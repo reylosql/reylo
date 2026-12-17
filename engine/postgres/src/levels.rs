@@ -56,6 +56,10 @@ impl Columns {
     /// The type of a relation's column, where the host gave it.
     pub(crate) fn type_of(&self, relation: &str, column: &str) -> Option<u32> {
         let position = self.0.get(relation)?.iter().position(|c| c == column)?;
+        self.type_at(relation, position)
+    }
+
+    fn type_at(&self, relation: &str, position: usize) -> Option<u32> {
         self.1.get(relation)?.get(position).copied().flatten()
     }
 }
@@ -174,8 +178,8 @@ impl Withs {
 struct Item {
     name: Option<String>,
     shown: Shown,
-    /// The catalog's relation the item is, by the name [`Columns`] keys it under, where its columns
-    /// keep their names.
+    /// The catalog relation under its [`Columns`] key. A column alias changes a
+    /// name in `shown`, not its position among the relation's live columns.
     relation: Option<String>,
     /// Whether the item's whole row is of no type the catalog has, so it describes as `record`: a
     /// derived table's, a WITH query's, a function's whose columns the statement defines, a
@@ -197,17 +201,30 @@ pub struct Level {
 
 impl Level {
     pub fn of(from: &[Node], withs: &Withs, columns: &Columns) -> Level {
+        Level::with_joins(from, withs, columns, None, &mut |_, _| {})
+    }
+
+    /// Each ON clause sees just its join's two sides, before the join's alias hides them.
+    /// A write's leftmost table is its target, never a same-named WITH query.
+    /// A MERGE can join it to a source that does read the WITH query.
+    pub(crate) fn with_joins(from: &[Node], withs: &Withs, columns: &Columns, statement: Option<&NodeEnum>, on: &mut dyn FnMut(&Level, &Node)) -> Level {
         let mut level = Level::default();
-        for item in from {
-            level.read(item, withs, columns);
+        let writing = !matches!(statement, None | Some(NodeEnum::SelectStmt(_)));
+        for (i, item) in from.iter().enumerate() {
+            level.read(item, withs, columns, writing && i == 0, on);
+        }
+        // The probe puts the target first for name resolution, but MERGE
+        // expands RETURNING * with every source column before the target's.
+        if matches!(statement, Some(NodeEnum::MergeStmt(_))) && level.items.len() > 1 {
+            level.items.rotate_left(1);
         }
         level
     }
 
-    fn read(&mut self, item: &Node, withs: &Withs, columns: &Columns) {
+    fn read(&mut self, item: &Node, withs: &Withs, columns: &Columns, target: bool, on: &mut dyn FnMut(&Level, &Node)) {
         match item.node.as_ref() {
             Some(NodeEnum::RangeVar(rv)) => {
-                let with = withs.get(&rv.relname).filter(|_| rv.schemaname.is_empty());
+                let with = withs.get(&rv.relname).filter(|_| !target && rv.schemaname.is_empty());
                 let shown = match with {
                     Some(shown) => shown.clone(),
                     None => {
@@ -218,8 +235,7 @@ impl Level {
                         }
                     }
                 };
-                let relation = (with.is_none() && rv.alias.as_ref().is_none_or(|a| a.colnames.is_empty()))
-                    .then(|| crate::analyze::relation_name(&rv.schemaname, &rv.relname));
+                let relation = with.is_none().then(|| crate::analyze::relation_name(&rv.schemaname, &rv.relname));
                 let name = rv.alias.as_ref().map_or_else(|| rv.relname.clone(), |a| a.aliasname.clone());
                 self.items.push(Item { name: Some(name), shown: shown.renamed(rv.alias.as_ref()), relation, anonymous: with.is_some() });
             }
@@ -248,8 +264,14 @@ impl Level {
             }
             Some(NodeEnum::JoinExpr(j)) => {
                 let mut inner = Level::default();
-                for side in [j.larg.as_deref(), j.rarg.as_deref()].into_iter().flatten() {
-                    inner.read(side, withs, columns);
+                if let Some(left) = j.larg.as_deref() {
+                    inner.read(left, withs, columns, target, on);
+                }
+                if let Some(right) = j.rarg.as_deref() {
+                    inner.read(right, withs, columns, false, on);
+                }
+                if let Some(quals) = j.quals.as_deref() {
+                    on(&inner, quals);
                 }
                 inner.merged |= j.is_natural || !j.using_clause.is_empty();
                 match &j.alias {
@@ -268,7 +290,7 @@ impl Level {
             }
             Some(NodeEnum::RangeTableSample(t)) => {
                 if let Some(relation) = t.relation.as_deref() {
-                    self.read(relation, withs, columns);
+                    self.read(relation, withs, columns, target, on);
                 }
             }
             // XMLTABLE, JSON_TABLE and whatever else a FROM takes: an item of unknown columns.
@@ -307,27 +329,44 @@ impl Level {
             Some(NodeEnum::String(s)) => Some(s.sval.as_str()),
             _ => None,
         }).collect::<Option<_>>()?;
-        let (item, column) = match fields.as_slice() {
-            [qualifier, column] => {
-                let mut named = self.items.iter().filter(|i| i.name.as_deref() == Some(*qualifier));
+        let (column, qualifier) = fields.split_last()?;
+        if qualifier.len() > 1 {
+            return None;
+        }
+        let (relation, position) = self.source_of(qualifier, column)?;
+        columns.type_at(relation, position)
+    }
+
+    /// The base relation and live column position, never a WITH query or derived table.
+    pub(crate) fn source_of(&self, qualifier: &[&str], column: &str) -> Option<(&str, usize)> {
+        let item = if qualifier.is_empty() { self.reader(column)? } else { self.qualified(qualifier)? };
+        let relation = item.relation.as_deref()?;
+        if !item.shown.exact { return None }
+        let mut positions = item.shown.names.iter().enumerate().filter(|(_, n)| n.as_deref() == Some(column));
+        let (position, _) = positions.next()?;
+        positions.next().is_none().then_some((relation, position))
+    }
+
+    fn qualified(&self, qualifier: &[&str]) -> Option<&Item> {
+        let (name, prefix) = qualifier.split_last()?;
+        let mut named = self.items.iter().filter(|i| i.name.as_deref() == Some(*name));
+        match prefix {
+            [] => {
                 let item = named.next()?;
-                if named.next().is_some() {
-                    return None;
-                }
-                (item, *column)
+                named.next().is_none().then_some(item)
             }
-            [column] => {
-                let mut showing = self.items.iter().enumerate().filter(|(_, i)| i.shown.has(column));
-                let (at, item) = showing.next()?;
-                let alone = self.items.iter().enumerate().all(|(i, other)| i == at || other.shown.names.iter().all(|n| n.as_deref().is_some_and(|n| n != *column)));
-                if showing.next().is_some() || !alone {
-                    return None;
+            [schema] | [_, schema] => {
+                // After a successful describe an explicit schema.table in FROM
+                // wins. Only in its absence can the search-path table be meant.
+                let full = crate::analyze::relation_name(schema, name);
+                if let Some(item) = named.clone().find(|i| i.relation.as_ref() == Some(&full)) {
+                    return Some(item);
                 }
-                (item, *column)
+                let short = crate::analyze::relation_name("", name);
+                named.find(|i| i.relation.as_ref() == Some(&short))
             }
-            _ => return None,
-        };
-        columns.type_of(item.relation.as_deref()?, column)
+            _ => None,
+        }
     }
 
     /// Whether an item of this FROM shows a column of this name, for certain.
@@ -355,27 +394,28 @@ impl Level {
     /// a name and shows its columns' names exactly, and no USING or NATURAL join merges any, which
     /// would put the merged ones first; one item goes by the name of a `name.*`.
     pub fn star(&self, qualifier: Option<&str>) -> Option<Vec<(String, String)>> {
-        let items: Vec<&Item> = match qualifier {
-            None if self.merged => return None,
-            None => self.items.iter().collect(),
-            Some(name) => {
-                let mut named = self.items.iter().filter(|i| i.name.as_deref() == Some(name));
-                let item = named.next()?;
-                if named.next().is_some() {
-                    return None;
-                }
-                vec![item]
-            }
+        self.star_fields(qualifier.as_slice())?.into_iter().map(|(item, position)| {
+            Some((item.name.clone()?, item.shown.names[position].clone()?))
+        }).collect()
+    }
+
+    /// The same expansion by base relation, keeping a place for every derived column.
+    pub(crate) fn star_sources(&self, qualifier: &[&str]) -> Option<Vec<(Option<&str>, usize)>> {
+        Some(self.star_fields(qualifier)?.into_iter().map(|(item, position)| (item.relation.as_deref(), position)).collect())
+    }
+
+    fn star_fields(&self, qualifier: &[&str]) -> Option<Vec<(&Item, usize)>> {
+        let items = match qualifier {
+            [] if self.merged => return None,
+            [] => self.items.as_slice(),
+            _ => std::slice::from_ref(self.qualified(qualifier)?),
         };
         let mut out = Vec::new();
         for item in items {
-            let name = item.name.as_ref()?;
             if !item.shown.exact {
                 return None;
             }
-            for column in &item.shown.names {
-                out.push((name.clone(), column.clone()?));
-            }
+            out.extend((0..item.shown.names.len()).map(|position| (item, position)));
         }
         Some(out)
     }
@@ -383,13 +423,17 @@ impl Level {
     /// The name of the one item a bare column name reads, for certain: the one that shows a
     /// column of the name where every other one's columns are known and none is it.
     pub fn reader_of(&self, column: &str) -> Option<String> {
+        self.reader(column)?.name.clone()
+    }
+
+    fn reader(&self, column: &str) -> Option<&Item> {
         let mut showing = self.items.iter().enumerate().filter(|(_, i)| i.shown.has(column));
         let (at, item) = showing.next()?;
         let alone = self.items.iter().enumerate().all(|(i, other)| i == at || other.shown.names.iter().all(|n| n.as_deref().is_some_and(|n| n != column)));
         if showing.next().is_some() || !alone {
             return None;
         }
-        item.name.clone()
+        Some(item)
     }
 
     /// Every column of the FROM, as `*` shows them.
@@ -579,7 +623,7 @@ fn shown_by(select: &SelectStmt, withs: &Withs, columns: &Columns) -> Shown {
     }
     if let Some(row) = select.values_lists.first() {
         let width = match row.node.as_ref() {
-            Some(NodeEnum::List(l)) => l.items.len(),
+            Some(NodeEnum::List(l)) if !l.items.iter().any(crate::infer::spreads) => l.items.len(),
             _ => return Shown::unknown(),
         };
         return Shown { names: (1..=width).map(|i| Some(format!("column{i}"))).collect(), exact: true };
@@ -588,6 +632,10 @@ fn shown_by(select: &SelectStmt, withs: &Withs, columns: &Columns) -> Shown {
     let mut shown = Shown { names: Vec::new(), exact: true };
     for target in &select.target_list {
         let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { return Shown::unknown() };
+        // A row expression's .* can stand for any number of columns.
+        if rt.val.as_deref().is_some_and(|v| crate::infer::spreads(v) && !crate::jsonshape::is_star(v)) {
+            return Shown::unknown();
+        }
         if !rt.name.is_empty() {
             shown.names.push(Some(rt.name.clone()));
             continue;

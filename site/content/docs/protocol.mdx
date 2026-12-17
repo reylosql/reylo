@@ -400,6 +400,15 @@ export interface Capabilities {
   transaction?: true;
   session?: true;
   external?: true;
+  reads?: { table: string; conditions: Condition[] }[]; // Postgres, from `reylo analyze`
+}
+
+export interface Condition {
+  sql: string;     // e.g. "org_id = :org_id"
+  column?: string; // the table's column it compares
+  op?: string;     // e.g. "=", ">", "IS NULL", with column on its left
+  param?: string;  // the parameter it's compared with
+  value?: string;  // or anything else, e.g. "now()"
 }
 
 export interface Diagnostic {
@@ -413,7 +422,7 @@ export interface Diagnostic {
 Rules for `result`, `capabilities`, and `diagnostics`:
 
 - **Keys and sort order.** Both `result.unique` and `result.order` appear only when `result.cardinality` is `"many"`.
-- **Upper-bound effects.** Each table in `capabilities.tables` maps to its strongest access level. The `tables` field becomes `"unknown"` when a function or trigger hides table access. Boolean flags appear only when true.
+- **Upper-bound effects.** Each table in `capabilities.tables` maps to its strongest access level. The `tables` field becomes `"unknown"` when a function or trigger hides table access. Boolean flags appear only when true. On Postgres, `reylo analyze` adds `reads`, each read of a table in the statement's plan with conditions every row it reads meets. It is empty when the plan reads no table, and absent when no plan was read, `tables` is `"unknown"`, or a foreign key's action may change rows.
 - **Diagnostic spans.** Offsets in `start` and `end` count UTF-16 code units in the original SQL file. A statement that fails to parse omits `kind` and reports the error in `diagnostics`.
 
 ## TypeScript helper

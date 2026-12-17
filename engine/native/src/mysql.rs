@@ -141,7 +141,7 @@ impl Connection {
     /// ([`unplanned`]); a trigger, a stored function and a loadable one don't run as MySQL plans.
     async fn scans(&mut self, analysis: &Analysis) -> Result<crate::scans::Planned, Value> {
         if let Some(why) = unplanned(analysis) {
-            return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(why.to_string()) });
+            return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(why.to_string()), reads: None });
         }
         self.fresh().await?;
         self.results.hold(self.conn.as_mut().expect(OPEN)).await;
@@ -160,7 +160,7 @@ impl Connection {
             Some(own) => own.format.is_none_or(|v| v == 1) || took,
             None => !self.formats,
         };
-        let mut planned = if first { plan(self.conn.as_mut().expect(OPEN), analysis, self.fold == Some(true)).await } else { Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(UNSET.to_string()) }) };
+        let mut planned = if first { plan(self.conn.as_mut().expect(OPEN), analysis, self.fold == Some(true)).await } else { Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(UNSET.to_string()), reads: None }) };
         if !took {
             over = Settings::default();
         }
@@ -358,7 +358,7 @@ async fn plan(conn: &mut Conn, analysis: &Analysis, fold: bool) -> Result<crate:
         // A lock, or a connection lost: the host's. A statement the server or the driver won't
         // explain (one whose text the driver reads a `:name` in) has no plan to read.
         Err(e) if answers::lock(&e).is_some() || matches!(e, mysql_async::Error::Io(_)) => return Err(answers::failed(e, |m| m)),
-        Err(e) => return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {e}")) }),
+        Err(e) => return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {e}")), reads: None }),
     };
     let Ok(plan) = serde_json::from_str::<Value>(&text(plan)) else { return Ok(Default::default()) };
     // Only a table the plan reads whole by a condition an index could serve needs the catalog: a

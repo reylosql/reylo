@@ -7,7 +7,7 @@ description: "Use in a Rust crate that depends on reylo or a project that import
 
 Reylo lets TypeScript import a `.sql` file as a typed query. The types come from the database itself: the parameters, the columns and their nullability, nested JSON and how many rows the query returns. Nothing is declared by hand, so a type is changed by changing the SQL or the schema, never by an annotation.
 
-This file and its `references/` cover what a project needs. The docs are https://reylo.dev/docs, with a page per database, https://reylo.dev/docs/postgres, https://reylo.dev/docs/mysql, https://reylo.dev/docs/sqlite, https://reylo.dev/docs/clickhouse, and https://reylo.dev/docs/sqlserver (ClickHouse and SQL Server are in preview), all served as Markdown at https://reylo.dev/llms.txt: read them for what this file and its references don't cover.
+This file and its `references/` cover what a project needs. The docs are https://reylo.dev/docs, with a page per database, https://reylo.dev/docs/postgres, https://reylo.dev/docs/mysql, https://reylo.dev/docs/sqlite, https://reylo.dev/docs/clickhouse, and https://reylo.dev/docs/sqlserver (ClickHouse and SQL Server are in preview), all served as Markdown at https://reylo.dev/llms.txt: read them for what this file and its references don't cover. Offline (or to match the installed version), run `reylo agent docs` to list bundled pages and `reylo agent docs --page <path>` to read one.
 
 ## The whole loop
 
@@ -59,6 +59,8 @@ On an error the database raised, `.run()` throws the driver's own error and `.tr
 - A `.reylo.yaml` file may also configure custom generators under `generators:` (mapping names to command argument lists; `[reylo, generate:typescript, <paths>, --out, <file>]` runs the built-in in order using the paths in its own arguments). Run `npx reylo generate` (or `npx reylo generate -g <name>`, repeatable) after schema or query changes rather than editing generated files by hand, or run a script directly without `.reylo.yaml` via `reylo generate [<paths>...] -- <command> [<args>...]` (using `DATABASE_URL` or `--url`), and use `defineGenerator()` from `reylo/generator` when writing a TypeScript generator (https://reylo.dev/docs/reylo/cli#custom-codegen).
 
 ## Writing a query
+
+- On Postgres, pass a plain value or an ID from the same primary key. TypeScript distinguishes direct integer, text, `varchar`, and UUID keys by schema, table, and column unless the project sets `js.brand_ids` to `false`. A foreign key with one unambiguous target takes its ID type. If two IDs are swapped, correct the arguments rather than widening their types.
 
 - One statement per `.sql` file, imported by a relative path: `import getUser from "./get_user.sql"`. The statement can be any one the database prepares: a query, an insert, an update, a delete. A file of several statements, such as a migration, is an error in the type check and fails a build, and a migration's `create table` fails once the table exists; leave migrations out with `exclude` in `tsconfig.json`, as in `"exclude": ["db/**"]`. On SQL Server a file holds a T-SQL batch, whose one result set is typed (`references/running.md`).
 - Each `.sql` module also exports its types: `Row`, one row of its result, and `Params`, the parameters `.run()` takes, as in `import type { Row } from "./get_user.sql"`. Name a query's row or parameters with them rather than declaring the shape again, which the type check can't keep in step with the query.

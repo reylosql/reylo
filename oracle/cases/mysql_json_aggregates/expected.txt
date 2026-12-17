@@ -17,7 +17,7 @@ nested.sql: many () -> { o: json { range: { low: int32, high: int32 }, ids: ({ i
 no_from.sql: one () -> { o: json { n: number(decimal), x: any } }
 outer_aggregate.sql: many () -> { o: json? }
 parameter.sql: many (p: int32) -> { o: json { p: int64?, total: number(decimal) } }
-rollup.sql: many () -> { o: json { store: any, total: any } }
+rollup.sql: many () -> { o: json { store: int32?, total: number(decimal)? } }
 scalar_subquery.sql: many () -> { id: int, o: json { total: number(decimal)? } }
 scalar_subquery_grouped.sql: many () -> { id: int, o: json { total: number(decimal)? }? }
 ungrouped.sql: one () -> { o: json { total: number(decimal)? } }

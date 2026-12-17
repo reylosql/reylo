@@ -298,17 +298,23 @@ test("reylo generate:typescript writes nothing where a name is taken twice or re
 });
 
 test("Postgres: the module carries JSON shapes and enum types, and runs on a driver", { skip: pgLive }, async () => {
-  const setup = "create type mood as enum ('happy', 'sad'); create table people (id int primary key, name text not null, mood mood not null, tags jsonb); insert into people values (1, 'ada', 'happy', '[\"x\"]')";
+  const setup = "create type mood as enum ('happy', 'sad'); create table teams (id int primary key); create table people (id int primary key, name text not null, mood mood not null, tags jsonb); insert into people values (1, 'ada', 'happy', '[\"x\"]')";
   const { url, drop } = await postgresDatabase("generate", setup);
   try {
     const root = project(
       {
+        "sql/get_team.sql": "select id from teams where id = :id\n",
         "sql/get_person.sql": "select id, name, mood, tags, json_build_object('id', id, 'name', name) as card from people where id = :id\n",
         "main.ts": [
           `import postgres from "postgres";`,
-          `import { getPerson } from "./queries.ts";`,
+          `import { getPerson, getTeam } from "./queries.ts";`,
           `const sql = postgres(process.env.DATABASE_URL!);`,
           `const person = await getPerson.run(sql, { id: 1 });`,
+          `if (person) {`,
+          `  getPerson.bindParams({ id: person.id });`,
+          `  // @ts-expect-error a person is not a team`,
+          `  getTeam.bindParams({ id: person.id });`,
+          `}`,
           `const mood: "happy" | "sad" | undefined = person?.mood;`,
           `const card: { id: number; name: string } | undefined = person?.card;`,
           `console.log(JSON.stringify({ mood, card, tags: person?.tags }));`,
@@ -318,12 +324,24 @@ test("Postgres: the module carries JSON shapes and enum types, and runs on a dri
       },
       { env: `DATABASE_URL=${url}\n`, drivers: ["postgres"] },
     );
-    const r = reylo(root, ["generate:typescript", "sql", "--out", "queries.ts"]);
+    const generate = () => reylo(root, ["generate:typescript", "sql", "--out", "queries.ts"]);
+    const r = generate();
     assert.equal(r.status, 0, r.err);
     assert.equal(typecheck(root), "");
     const run = spawnSync(process.execPath, [join(root, "main.ts")], { cwd: root, encoding: "utf8", env: { ...process.env, DATABASE_URL: url } });
     assert.equal(run.status, 0, run.stderr);
     assert.deepEqual(JSON.parse(run.stdout), { mood: "happy", card: { id: 1, name: "ada" }, tags: ["x"] });
+    writeFileSync(join(root, ".reylo.yaml"), "js:\n  brand_ids: false\n");
+    const plain = generate();
+    assert.equal(plain.status, 0, plain.err);
+    const generated = readFileSync(join(root, "queries.ts"), "utf8");
+    assert.doesNotMatch(generated, /~reylo:id|Id</);
+    assert.match(generated, /type Params = \{ id: number \}/);
+    assert.match(generated, /type Row = \{ id: number \}/);
+    writeFileSync(join(root, "main.ts"), `import { getPerson, getTeam } from "./queries.ts";
+declare const person: getPerson.Row;
+getTeam.bindParams({ id: person.id });`);
+    assert.equal(typecheck(root), "");
   } finally {
     await drop();
   }

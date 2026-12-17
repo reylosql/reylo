@@ -40,7 +40,7 @@ impl Drop for Project {
 #[test]
 fn a_command_whose_output_has_no_reader_exits_with_0() {
     let project = Project::new();
-    for args in [&["analyze", "q"][..], &["analyze", "q", "--format", "yaml"], &["analyze", "q", "--format", "typescript"], &["lint", "q"], &["run", "select * from users", "--format", "jsonl"], &["--help"], &["--version"], &["migrate", "--help"], &["analyze", "--help"]] {
+    for args in [&["analyze", "q"][..], &["analyze", "q", "--format", "yaml"], &["analyze", "q", "--format", "typescript"], &["lint", "q"], &["run", "select * from users", "--format", "jsonl"], &["--help"], &["--version"], &["migrate", "--help"], &["analyze", "--help"], &["agent", "docs"], &["agent", "docs", "--page", "/docs/postgres"], &["agent", "skill", "reylo"]] {
         let out = project.unread(args);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success() && !stderr.contains("panicked"), "reylo {}: {:?}\n{stderr}", args.join(" "), out.status);

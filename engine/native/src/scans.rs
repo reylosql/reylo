@@ -64,6 +64,9 @@ impl Scan {
 pub struct Planned {
     pub scans: Vec<Scan>,
     pub unchecked: Option<String>,
+    /// Each read of a table the plan makes ([`crate::reads`]), where it was asked for and the plan
+    /// was read: none is no word on them, where an empty list is a statement that reads no table.
+    pub reads: Option<Vec<reylo_engine_core::types::TableRead>>,
 }
 
 /// Adds each scan to the analysis's notes, which the type check shows in the query's hover and
@@ -113,6 +116,9 @@ pub struct PgCatalog {
     /// The columns, by schema, relation and name, whose type is text already, so that a cast of
     /// one to `text` still reads through its index.
     pub textual: std::collections::HashSet<(String, String, String)>,
+    /// The predicate of each partial index, by its table's schema and its name, as Postgres
+    /// writes it: a scan through one reads only rows that meet it, and its plan leaves it unsaid.
+    pub predicates: HashMap<(String, String), String>,
 }
 
 /// The relations a Postgres plan reads, by schema and name, which [`PgCatalog`] is read for.
@@ -650,7 +656,7 @@ pub fn placeholders(sql: &str, rewritten: &reylo_engine_core::lex::Rewritten) ->
 
 /// A condition as the plan writes it, its outer parentheses dropped and each `$n` outside a string
 /// written as the statement wrote its placeholder.
-fn written(condition: &str, placeholders: &HashMap<String, String>) -> String {
+pub(crate) fn written(condition: &str, placeholders: &HashMap<String, String>) -> String {
     let condition = condition.strip_prefix('(').and_then(|c| c.strip_suffix(')')).filter(|inner| balanced(inner)).unwrap_or(condition);
     let mut out = String::with_capacity(condition.len());
     let mut chars = condition.char_indices().peekable();
@@ -1122,7 +1128,7 @@ impl MysqlPlan {
             Some(Scan { table, alias, join, condition: None, columns })
         });
         let scans = distinct(scans.collect());
-        Planned { scans, unchecked }
+        Planned { scans, unchecked, reads: None }
     }
 }
 
@@ -1416,6 +1422,7 @@ mod tests {
             leading: [("calls", vec!["id", "workspace_id"]), ("models", vec!["name"]), ("workspaces", vec!["id"])].into_iter().map(|(t, c)| (key(t), c.into_iter().map(String::from).collect())).collect(),
             index_leading: [("calls_pkey", "id"), ("calls_workspace_id_at_idx", "workspace_id"), ("models_pkey", "name"), ("workspaces_pkey", "id")].into_iter().map(|(i, c)| (key(i), c.to_string())).collect(),
             textual: Default::default(),
+            predicates: Default::default(),
         }
     }
 
@@ -1779,7 +1786,7 @@ mod tests {
         for plan in [second, unplanned] {
             let read = mysql(&plan, false);
             assert!(!read.reads_whole());
-            assert_eq!(read.planned(&HashMap::new(), &HashMap::new()), Planned { scans: Vec::new(), unchecked: Some("in another version of explain's JSON than the first, which isn't read".to_string()) });
+            assert_eq!(read.planned(&HashMap::new(), &HashMap::new()), Planned { scans: Vec::new(), unchecked: Some("in another version of explain's JSON than the first, which isn't read".to_string()), reads: None });
         }
     }
 

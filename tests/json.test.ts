@@ -149,7 +149,7 @@ test("Postgres: a jsonb value nothing constrains is Json, and its parameter's nu
   try {
     const declared = await declarations(root, { "stage.sql": stage, "insert.sql": insert, "keep.sql": keep });
     assert.deepEqual(types(declared["stage.sql"]!), [WITH_BOTH, "export type Params = { stage: JsonInput };", "export type Row = { stage: Json; a: Json };"]);
-    assert.deepEqual(types(declared["insert.sql"]!), [WITH_INPUT, "export type Params = { payload: JsonInput; meta?: JsonInput };", "export type Row = { id: number };"]);
+    assert.deepEqual(types(declared["insert.sql"]!), [WITH_INPUT, "export type Params = { payload: JsonInput; meta?: JsonInput };", "export type Row = { id: Id<number, \"public.events.id\"> };"]);
     assert.deepEqual(types(declared["keep.sql"]!), [WITH_BOTH, "export type Params = { doc: JsonInput; keep?: JsonInput };", "export type Row = { doc: Json; keep: Json };"]);
     await closeSessions();
     const write = await built(root, "insert", insert);
@@ -190,7 +190,7 @@ test("Postgres: a float inside JSON is the number Postgres writes there, a numer
   try {
     const declared = await declarations(root, { "built.sql": built_, "whole.sql": whole });
     const nonFinite = `number | "NaN" | "Infinity" | "-Infinity" | null`;
-    assert.deepEqual(types(declared["built.sql"]!).slice(-1), [`export type Row = { id: number; doc: { rate: ${nonFinite}; amount: string | null; total: string | null; ratio: number | null; score: number | null; pair: (${nonFinite})[] } };`]);
+    assert.deepEqual(types(declared["built.sql"]!).slice(-1), [`export type Row = { id: Id<number, "public.prices.id">; doc: { rate: ${nonFinite}; amount: string | null; total: string | null; ratio: number | null; score: number | null; pair: (${nonFinite})[] } };`]);
     assert.deepEqual(types(declared["whole.sql"]!).slice(-1), [`export type Row = { rows: { id: number; rate: ${nonFinite}; amount: string | null; total: string | null; ratio: number | null; score: number | null }[] | null };`]);
     await closeSessions();
     // The module reads each numeric's digits, and holds the Postgres array inside the document to one level.
@@ -235,7 +235,7 @@ test("Postgres: a numeric inside JSON is its exact digits, a string, as a numeri
   await client.connect();
   try {
     const declared = await declarations(root, { "doc.sql": doc });
-    assert.deepEqual(types(declared["doc.sql"]!).slice(-1), ["export type Row = { id: number; amount: string; doc: { amount: string; total: string | null }; b: { amounts: string[] } };"]);
+    assert.deepEqual(types(declared["doc.sql"]!).slice(-1), ["export type Row = { id: Id<number, \"public.prices.id\">; amount: string; doc: { amount: string; total: string | null }; b: { amounts: string[] } };"]);
     await closeSessions();
     const read = await built(root, "doc", doc);
     const expected = [
@@ -412,6 +412,7 @@ test("MySQL: a DECIMAL inside JSON is its exact digits, a string, as a DECIMAL c
   const doc = `select id, json_object('amount', amount, 'total', total) as doc, (select json_arrayagg(amount) from prices) as amounts from prices order by id\n`;
   // Beside a column the server doesn't prepare outside its statement, and over a window the statement names.
   const beside = `select id as i, json_object('n', count(*)) as o, json_object('amount', amount) as doc from prices where id = 1 group by i\n`;
+  const grouped = `select id as i, json_object('amount', amount, 'top', max(total), 'n', count(*)) as doc from prices where id = 1 group by 1, amount\n`;
   const window = `select json_object('amount', amount, 'total', sum(amount) over w) as doc from prices where id = 1 window w as (order by id)\n`;
   try {
     const declared = await declarations(root, { "doc.sql": doc });
@@ -425,9 +426,11 @@ test("MySQL: a DECIMAL inside JSON is its exact digits, a string, as a DECIMAL c
     ];
     const alone = await built(root, "beside", beside);
     const windowed = await built(root, "window", window);
+    const mixed = await built(root, "grouped", grouped);
     for (const db of [own.db, mariadb]) {
       assert.deepEqual(((await read.run(db)) as object[]).map((row) => ({ ...row })), expected);
       assert.deepEqual(((await alone.run(db)) as { doc: unknown }).doc, { amount: "1.23456789012345678901" });
+      assert.deepEqual(((await mixed.run(db)) as { doc: unknown }).doc, { amount: "1.23456789012345678901", top: "12.50", n: 1 });
       assert.deepEqual(((await windowed.run(db)) as { doc: unknown }).doc, { amount: "1.23456789012345678901", total: "1.23456789012345678901" });
     }
   } finally {

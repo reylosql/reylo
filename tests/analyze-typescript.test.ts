@@ -21,7 +21,7 @@ import { typescriptOf } from "./typescript-format.ts";
 /** Every codec of `js.codecs` set to a type other than its default. */
 const CODECS: Codecs = { decimal: "number", bytes: "string", date: "Temporal.PlainDate", time: "Temporal.PlainTime", datetime: "Temporal.PlainDateTime", instant: "Temporal.Instant", duration: "Temporal.Duration", set: "Array", vector: "TypedArray", geometry: "GeoJSON", inet: "ip-address" };
 
-/** A package with no project file, and one whose project file sets every codec and lets Postgres arrays nest. */
+/** A package with no project file, and one whose project file sets every codec, lets Postgres arrays nest and leaves IDs unbranded. */
 function projects(): { plain: string; codecs: string } {
   // Apps on Bun, whose SQLite the type check can't ask, so that it holds each statement to the
   // engine's analysis alone, as the binary prints it: an app on node:sqlite would have it refuse
@@ -32,7 +32,7 @@ function projects(): { plain: string; codecs: string } {
   writeFileSync(join(plain, ".reylo.yaml"), "");
   const codecs = mkdtempSync(join(tmpdir(), "reylo-ts-codecs-"));
   writeFileSync(join(codecs, "package.json"), manifest);
-  writeFileSync(join(codecs, ".reylo.yaml"), `allow_nested_arrays: true\njs:\n  codecs:\n${Object.entries(CODECS).map(([k, v]) => `    ${k}: ${v}\n`).join("")}`);
+  writeFileSync(join(codecs, ".reylo.yaml"), `allow_nested_arrays: true\njs:\n  brand_ids: false\n  codecs:\n${Object.entries(CODECS).map(([k, v]) => `    ${k}: ${v}\n`).join("")}`);
   return { plain, codecs };
 }
 
@@ -133,11 +133,11 @@ async function check(cases: Case[]): Promise<{ statements: number; skipped: stri
           const sql = readFileSync(file, "utf8");
           const outcome = await session.analyze(sql);
           const analysis: Analysis | undefined = outcome.ok ? outcome.analysis : undefined;
-          for (const [printed, options] of [[bare, { codecs: {}, allowNestedArrays: false }], [coded, { codecs: CODECS, allowNestedArrays: true }]] as const) {
-            const expected = typescriptOf(sql, analysis, c.dialect, options.codecs, options.allowNestedArrays);
+          for (const [printed, options] of [[bare, {}], [coded, { codecs: CODECS, allowNestedArrays: true, brandIds: false }]] as const) {
+            const expected = typescriptOf(sql, analysis, c.dialect, options);
             const actual = printed.get(file);
             statements++;
-            if (actual !== expected) differences.push(`${c.name}/${file.split("/").at(-1)}${options.allowNestedArrays ? " (codecs)" : ""}:\n--- renderer\n${expected}--- reylo analyze\n${actual ?? "(nothing)\n"}`);
+            if (actual !== expected) differences.push(`${c.name}/${file.split("/").at(-1)}${printed === coded ? " (codecs)" : ""}:\n--- renderer\n${expected}--- reylo analyze\n${actual ?? "(nothing)\n"}`);
           }
         }
       } finally {

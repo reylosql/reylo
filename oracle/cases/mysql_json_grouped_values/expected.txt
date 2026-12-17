@@ -19,7 +19,7 @@ arrayagg_sub_group_outer.sql: many () -> { id: int, o: json { a: int32?[], m: in
 arrayagg_sub_left.sql: one () -> { o: json { a: string?[], m: string?, s: number(decimal)?, g: string? }? }
 arrayagg_sub_where_false.sql: one () -> { o: json { a: int32?[], c: int64 }? }
 arrayagg_ungrouped_sub.sql: one () -> { o: json { a: int32?[]?, m: int32?, c: int64 } }
-case_coalesce.sql: one () -> { o: json { k: any, c: any, a: any[], z: any }? }
+case_coalesce.sql: one () -> { o: json { k: string?, c: int64, a: int32[], z: string? }? }
 correlated_on_sub.sql: many () -> { o: json { m: int32?, c: int64, x: string? }? }
 correlated_on_ungrouped.sql: many () -> { o: json { m: int32?, c: int64, a: int32[]? } }
 cte_grouped.sql: many () -> { id: int, o: json? }
@@ -56,10 +56,10 @@ r_arrayagg_sub_in_arg.sql: many () -> { id: int | bigint?, o: json ({ k: int32? 
 r_cte_rollup_json.sql: many () -> { o: json? }
 r_derived_rollup_json.sql: many () -> { o: json? }
 r_derived_rollup_read_by_sub.sql: many () -> { o: json { k: string?, c: int64 }? }
-r_truth_rollup.sql: many () -> { o: json { t: any, b: any, c: any, l: any } }
+r_truth_rollup.sql: many () -> { o: json { t: (boolean | int64)?, b: (boolean | int64)?, c: boolean?, l: (boolean | int64)? } }
 r_two_levels.sql: many () -> { id: int | bigint?, o: json { o: { k: int32?, t: boolean? }? }? }
 rollup_arrayagg_grouped_anyvalue.sql: many () -> { id: int | bigint?, o: json { k: string?, c: int64? }? }
-rollup_arrayagg_items.sql: many () -> { id: int | bigint?, o: json { a: any[]?, c: any }? }
+rollup_arrayagg_items.sql: many () -> { id: int | bigint?, o: json { a: int32?[]?, c: int64? }? }
 rollup_arrayagg_only.sql: many () -> { id: int | bigint?, o: json { k: int32?, a: int32?[] }? }
 rollup_arrayagg_outer_mid.sql: one () -> { o: json { a: ({ k: int32?, p: int32? }?)[] }? }
 rollup_arrayagg_outer_nested_sub.sql: many () -> { id: int | bigint?, o: json { a: ({ k: any }?)[]? }? }
@@ -83,10 +83,10 @@ rollup_objectagg_outer.sql: many () -> { id: int | bigint?, o: json { o: any }? 
 rollup_outer_row.sql: many () -> { id: int | bigint?, o: json { k: int32?, c: int64?, a: int32?[] }? }
 rollup_outer_row_expr.sql: many () -> { id: int | bigint?, o: json { k: any, c: any }? }
 rollup_outer_row_ungrouped.sql: many () -> { id: int | bigint?, o: json { k: any, c: any }? }
-rollup_sub.sql: one () -> { o: json { t: any, c: any, a: any[]? }? }
+rollup_sub.sql: one () -> { o: json { t: string?, c: int64?, a: int32[]? }? }
 rollup_sub_no_agg.sql: one () -> { o: json { t: string? }? }
 rollup_three_levels.sql: many () -> { id: int | bigint?, o: json { k: int32?, x: int32?, c: int64?, a: int32?[] }? }
-rollup_top.sql: many () -> { o: json { t: any, c: any, a: any[]?, m: any } }
+rollup_top.sql: many () -> { o: json { t: string?, c: int64?, a: int32[]?, m: int32? } }
 rollup_top_arrayagg.sql: many () -> { o: json { t: string?, a: int32[]? } }
 rollup_truth_aggregated.sql: many () -> { o: json ({ k: boolean })[]? }
 rollup_truth_not_key.sql: many () -> { o: json { k: (boolean | int64)?, l: (boolean | int64)? }? }
@@ -101,7 +101,7 @@ rowless_mid_one_row_sub.sql: one () -> { o: json { n: int64, s: { c: int64, k: s
 rowless_strings.sql: one () -> { o: json { k: string?, c: string, a: int32[]? } }
 rowless_uncorrelated_sub.sql: one () -> { o: json? }
 rowless_window.sql: one () -> { o: json { r: uint64, l: (boolean | int64)?, n: int64, f: string? } }
-sibling_rollup_then_plain.sql: many () -> { id: int | bigint, a: json { t: any, c: any }?, b: json { t: string, a: int32[] }? }
+sibling_rollup_then_plain.sql: many () -> { id: int | bigint, a: json { t: string?, c: int64? }?, b: json { t: string, a: int32[] }? }
 single_row_stats.sql: one () -> { o: json { vs: number(double)?, ss: number(double)?, sd: number(double)?, v: number(double)?, ba: uint64 }? }
 single_row_stats_top.sql: many () -> { o: json { vs: number(double)?, ss: number(double)?, sd: number(double)? } }
 st_collect_sub.sql: one () -> { o: json { k: string?, g: { type: string, coordinates?: any, geometries?: any, bbox?: any, crs?: any }? }? }
@@ -119,5 +119,5 @@ truth_grouped_top.sql: many () -> { o: json { t: boolean | int64, i: boolean | i
 truth_split_sub.sql: one () -> { o: json { rl: boolean | int64, isn: boolean | int64, rx: boolean | int64, ns: boolean | int64, it: boolean | int64, ex: boolean | int64, ins: (boolean | int64)?, co: int64, if: int64, cs: int64, an: boolean | int64, xo: boolean | int64, nt: boolean | int64, c: int64 }? }
 truth_split_top.sql: many () -> { o: json { rl: boolean | int64, isn: boolean | int64, rx: boolean | int64, ns: boolean | int64, it: boolean | int64, ex: boolean | int64, ins: (boolean | int64)?, co: int64, if: int64, cs: int64, an: boolean | int64, xo: boolean | int64, nt: boolean | int64, jc: (boolean | int64)?, c: int64 } }
 truth_unsplit_grouped_sub.sql: one () -> { o: json { rl: boolean | int64, isn: boolean | int64, it: boolean | int64, co: int64, if: int64, a: (boolean | int64)[] }? }
-window_in_grouped_sub.sql: one () -> { o: json { r: any, s: any, l: any, c: any }? }
+window_in_grouped_sub.sql: one () -> { o: json { r: uint64, s: any, l: any, c: any }? }
 with_sub.sql: one () -> { o: json { m: int32?, a: int32?[], k: string? }? }
