@@ -11,8 +11,8 @@ json_filter.sql: many () -> { id: int4, j: json ({ pid: int32? })[]? } key (id)
 json_object.sql: many () -> { id: int4, j: json { pid: int32? } }
 renamed_away.sql: many () -> { id: int4, pid: int4? }
 renamed_away_inner_join_on.sql: many () -> { id: int4, pid: int4? }
-renamed_column.sql: many () -> { id: int4, pid: int4 } key (id, pid)
-renamed_first_columns.sql: many () -> { id: int4, pid: int4 } key (id, pid)
+renamed_column.sql: many () -> { id: int4, pid: int4 }
+renamed_first_columns.sql: many () -> { id: int4, pid: int4 }
 strict_call.sql: many () -> { id: int4, pid: int4? }
 user_call.sql: many () -> { id: int4, pid: int4? }
 user_comparison.sql: many () -> { id: int4, pid: int4? }
