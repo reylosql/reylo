@@ -539,8 +539,10 @@ test("reylo analyze says each read of a Postgres statement's plan, and tells non
     assert.deepEqual(cli(db.url, "delete from orgs where id = :id").capabilities, { tables: { "public.invoices": "write", "public.orgs": "write" } });
     assert.equal(reads("delete from orgs where id = :org_id and not exists (select 1 from invoices where org_id = :org_id and deleted_at is null)"), undefined);
     assert.equal(reads("with gone as (delete from orgs where id = :id returning id) insert into orgs (id, name) select id + 1, 'x' from gone"), undefined);
-    // An update that changes no key fires no action.
+    // An update fires no delete action, nor an update action unless it sets a column the key refers to.
     assert.deepEqual(reads("update orgs set name = :name where id = :id"), [["public.orgs", "id = :id"]]);
+    assert.deepEqual(reads("update orgs set id = :new where id = :id"), [["public.orgs", "id = :id"]]);
+    assert.deepEqual(reads("update invoices set cents = :cents where id = :id"), [["public.invoices", "id = :id"]]);
     // No table read is an empty list. No plan, and code that may read any table, say nothing.
     assert.deepEqual(reads("select 1 as n"), []);
     assert.deepEqual(reads("insert into invoices (id, org_id, cents) values (:id, :org_id, :cents)"), []);

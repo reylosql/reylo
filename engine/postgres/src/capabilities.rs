@@ -69,9 +69,14 @@ macro_rules! harmless_function {
 /// `$3` whether a row it writes may change a key another table's foreign key refers to; `$4` and
 /// `$5` how many names `$1` and `$2` hold; `$6` whether the statement may insert a row or set a
 /// column to its default; `$7` a `text[]` of the sequences its calls to `nextval` and `setval` name
-/// in constants, read as `regclass` reads them, and `$8` how many. One row `(name, access,
-/// foreign)` for each relation the statement reaches, qualified by its schema, with the most it may
-/// do to its rows (2 writes, 1 locks, 0 reads) and whether it is a foreign table; and a row with no
+/// in constants, read as `regclass` reads them, and `$8` how many; `$9` whether it may delete a row,
+/// `$10` whether it may update one, and `$11` a `text[]` of the columns its updates set. One row
+/// `(name, access, foreign, acted)` for each relation the statement reaches, qualified by its schema,
+/// with the most it may do to its rows (2 writes, 1 locks, 0 reads), whether it is a foreign table,
+/// and, the same in every row, whether a foreign key's action may fire on a relation the statement
+/// writes itself: a delete's on a delete (on an update too before Postgres 15, where moving a row to
+/// another partition deletes it), an update's on an update that sets a column the key refers to,
+/// which changes rows outside the statement's plan; and a row with no
 /// name where a default the statement may run calls `nextval` or `setval` and records no sequence,
 /// since it names one only as it runs (`nextval(('s'::text)::regclass)`, as old dumps write it).
 ///
@@ -108,7 +113,8 @@ pub const TABLES_QUERY: &str = concat!(
       UNION ALL SELECT y.polrelid, d.refobjid, true, false, false FROM pg_catalog.pg_policy y JOIN pg_catalog.pg_depend d \
         ON d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_policy"), " AND d.objid OPERATOR(pg_catalog.=) y.oid \
         AND d.refclassid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " AND d.refobjid OPERATOR(pg_catalog.<>) y.polrelid), \
-    w(oid, foreign_key) AS (SELECT n.oid, false FROM named n WHERE n.written UNION SELECT e.child, w.foreign_key OR e.foreign_key FROM edge e JOIN w ON e.parent OPERATOR(pg_catalog.=) w.oid WHERE e.written), \
+    w(oid) AS (SELECT n.oid FROM named n WHERE n.written UNION SELECT e.child FROM edge e JOIN w ON e.parent OPERATOR(pg_catalog.=) w.oid WHERE e.written), \
+    own(oid) AS (SELECT n.oid FROM named n WHERE n.written UNION SELECT e.child FROM edge e JOIN own ON e.parent OPERATOR(pg_catalog.=) own.oid WHERE e.written AND NOT e.foreign_key), \
     r(oid) AS (SELECT n.oid FROM named n UNION SELECT e.child FROM edge e JOIN r ON e.parent OPERATOR(pg_catalog.=) r.oid WHERE e.read), \
     up(oid) AS (SELECT w.oid FROM w UNION SELECT h.inhparent FROM pg_catalog.pg_inherits h JOIN up ON h.inhrelid OPERATOR(pg_catalog.=) up.oid), \
     defaulted(oid) AS (SELECT up.oid FROM up WHERE $6::pg_catalog.bool \
@@ -119,25 +125,32 @@ pub const TABLES_QUERY: &str = concat!(
       UNION SELECT ", catalog!("pg_type"), ", t.oid FROM pg_catalog.pg_attribute a JOIN defaulted x ON a.attrelid OPERATOR(pg_catalog.=) x.oid \
         JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) a.atttypid \
         WHERE a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped AND NOT a.atthasdef AND t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" AND t.typdefaultbin IS NOT NULL), \
-    reached(oid, access, foreign_key) AS ( \
-      SELECT w.oid, 2, w.foreign_key FROM w \
-      UNION ALL SELECT d.refobjid, 2, false FROM defaults x \
+    reached(oid, access) AS ( \
+      SELECT w.oid, 2 FROM w \
+      UNION ALL SELECT d.refobjid, 2 FROM defaults x \
         JOIN pg_catalog.pg_depend d ON d.classid OPERATOR(pg_catalog.=) x.classid AND d.objid OPERATOR(pg_catalog.=) x.objid \
           AND d.refclassid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " \
         WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_class s WHERE s.oid OPERATOR(pg_catalog.=) d.refobjid AND s.relkind OPERATOR(pg_catalog.=) 'S'::pg_catalog.\"char\") \
-      UNION ALL SELECT d.objid, 2, false FROM pg_catalog.pg_depend d JOIN defaulted x ON d.refobjid OPERATOR(pg_catalog.=) x.oid \
+      UNION ALL SELECT d.objid, 2 FROM pg_catalog.pg_depend d JOIN defaulted x ON d.refobjid OPERATOR(pg_catalog.=) x.oid \
         WHERE d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " AND d.refclassid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " \
           AND d.deptype OPERATOR(pg_catalog.=) ANY ('{a,i}'::pg_catalog.\"char\"[]) \
           AND EXISTS (SELECT 1 FROM pg_catalog.pg_class s WHERE s.oid OPERATOR(pg_catalog.=) d.objid AND s.relkind OPERATOR(pg_catalog.=) 'S'::pg_catalog.\"char\") \
-      UNION ALL SELECT pg_catalog.to_regclass(x.name)::pg_catalog.oid, 2, false FROM ",
+      UNION ALL SELECT pg_catalog.to_regclass(x.name)::pg_catalog.oid, 2 FROM ",
     names!("$7::pg_catalog.text[]", "$8::pg_catalog.int4", "x"),
     " WHERE pg_catalog.to_regclass(x.name) IS NOT NULL \
-      UNION ALL SELECT k.confrelid, 1, false FROM pg_catalog.pg_constraint k JOIN w ON k.conrelid OPERATOR(pg_catalog.=) w.oid WHERE k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
-      UNION ALL SELECT k.conrelid, 1, false FROM pg_catalog.pg_constraint k JOIN w ON k.confrelid OPERATOR(pg_catalog.=) w.oid \
+      UNION ALL SELECT k.confrelid, 1 FROM pg_catalog.pg_constraint k JOIN w ON k.conrelid OPERATOR(pg_catalog.=) w.oid WHERE k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
+      UNION ALL SELECT k.conrelid, 1 FROM pg_catalog.pg_constraint k JOIN w ON k.confrelid OPERATOR(pg_catalog.=) w.oid \
         WHERE $3::pg_catalog.bool AND k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
-      UNION ALL SELECT r.oid, 0, false FROM r) \
+      UNION ALL SELECT r.oid, 0 FROM r), \
+    acted(fired) AS (SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k JOIN own ON k.confrelid OPERATOR(pg_catalog.=) own.oid \
+      WHERE k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" AND ( \
+        k.confdeltype OPERATOR(pg_catalog.=) ANY ('{c,n,d}'::pg_catalog.\"char\"[]) AND ($9::pg_catalog.bool OR $10::pg_catalog.bool \
+          AND pg_catalog.to_number(pg_catalog.current_setting('server_version_num'::pg_catalog.text), '999999'::pg_catalog.text) OPERATOR(pg_catalog.<) '150000'::pg_catalog.numeric) \
+        OR k.confupdtype OPERATOR(pg_catalog.=) ANY ('{c,n,d}'::pg_catalog.\"char\"[]) AND $10::pg_catalog.bool AND EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a \
+          WHERE a.attrelid OPERATOR(pg_catalog.=) k.confrelid AND a.attnum OPERATOR(pg_catalog.=) ANY (k.confkey) \
+            AND a.attname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($11::pg_catalog.text[]))))) \
     SELECT ", qualified!(), ", \
-      pg_catalog.max(a.access), c.relkind OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\", pg_catalog.bool_or(a.foreign_key) \
+      pg_catalog.max(a.access), c.relkind OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\", (SELECT acted.fired FROM acted) \
     FROM reached a JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) a.oid JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace \
     GROUP BY 1, 3 \
     UNION ALL SELECT NULL::pg_catalog.text, 2, false, false WHERE EXISTS (SELECT 1 FROM defaults x \
@@ -364,7 +377,60 @@ fn tables_params(sql: &str, node: &NodeEnum, parsed: &analyze::Analysis) -> (Vec
     let read: Vec<&str> = parsed.named.iter().map(String::as_str).collect();
     let keys = !parsed.write_set.is_empty() && parsed.changes_keys;
     let inserts = !parsed.write_set.is_empty() && runs_defaults(sql);
-    (vec![json!(written), json!(read), json!(keys), json!(written.len()), json!(read.len()), json!(inserts), json!(sequences), json!(sequences.len())], named_sequences)
+    let (deletes, updates, set) = changes(sql);
+    (vec![json!(written), json!(read), json!(keys), json!(written.len()), json!(read.len()), json!(inserts), json!(sequences), json!(sequences.len()), json!(keys && deletes), json!(keys && updates), json!(set)], named_sequences)
+}
+
+/// Whether the statement may delete a row and whether it may update one, in itself, a WITH query,
+/// a MERGE's actions or an ON CONFLICT, and the columns its updates set, as its tree says, read
+/// whole: what decides which foreign key actions it may set off. A statement that does not parse
+/// may do either, to any column, which no column name ever is.
+fn changes(sql: &str) -> (bool, bool, Vec<String>) {
+    let anything = || (true, true, vec!["*".to_string()]);
+    let Ok(view) = crate::stack::view(sql) else { return anything() };
+    let Ok(tree) = view.json() else { return anything() };
+    let mut found = (false, false, Vec::new());
+    fn set_columns(clause: &Value, out: &mut Vec<String>) {
+        for target in clause.get("target_list").and_then(Value::as_array).into_iter().flatten() {
+            if let Some(name) = target.get("node").and_then(|n| n.get("ResTarget")).and_then(|r| r.get("name")).and_then(Value::as_str) {
+                if !out.iter().any(|c| c == name) {
+                    out.push(name.to_string());
+                }
+            }
+        }
+    }
+    fn walk(v: &Value, found: &mut (bool, bool, Vec<String>)) {
+        match v {
+            Value::Object(map) => {
+                if map.contains_key("DeleteStmt") {
+                    found.0 = true;
+                }
+                if let Some(update) = map.get("UpdateStmt") {
+                    found.1 = true;
+                    set_columns(update, &mut found.2);
+                }
+                if let Some(clause) = map.get("MergeWhenClause") {
+                    match clause.get("command_type").and_then(Value::as_i64) {
+                        Some(c) if c == CmdType::CmdDelete as i64 => found.0 = true,
+                        Some(c) if c == CmdType::CmdUpdate as i64 => {
+                            found.1 = true;
+                            set_columns(clause, &mut found.2);
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(conflict) = map.get("on_conflict_clause").filter(|c| c.get("action").and_then(Value::as_i64) == Some(syntax::postgres::protobuf::OnConflictAction::OnconflictUpdate as i64)) {
+                    found.1 = true;
+                    set_columns(conflict, &mut found.2);
+                }
+                map.values().for_each(|v| walk(v, found));
+            }
+            Value::Array(items) => items.iter().for_each(|v| walk(v, found)),
+            _ => {}
+        }
+    }
+    walk(tree, &mut found);
+    found
 }
 
 /// Whether the statement may run a written relation's defaults itself: an INSERT, a MERGE's INSERT,
@@ -626,7 +692,7 @@ fn locked(l: &syntax::postgres::protobuf::LockStmt, host: &Host, capabilities: &
         }
     }
     let none: &[&str] = &[];
-    match host.query(TABLES_QUERY, vec![json!(none), json!(names), json!(false), json!(0), json!(names.len()), json!(false), json!(none), json!(0)], Scope::Statement)? {
+    match host.query(TABLES_QUERY, vec![json!(none), json!(names), json!(false), json!(0), json!(names.len()), json!(false), json!(none), json!(0), json!(false), json!(false), json!(none)], Scope::Statement)? {
         Ok(rows) => rows.iter().filter_map(|row| row.first().and_then(Value::as_str)).for_each(|name| capabilities.touch(name, Access::Readlock)),
         Err(_) => capabilities.unknown_tables(),
     }
