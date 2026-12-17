@@ -5,6 +5,7 @@ double_column.sql: many () -> { id: int, score: double }
 double_compared.sql: many () -> { id: int, n: int }
 extract_of_real.sql: many () -> { id: int, n: int? }
 folded_double.sql: many () -> { id: int, v: double? }
+folded_values.sql: many () -> { id: int, v: double? }
 having_case.sql: many () -> { ids: json int32[]?, top: int | bigint? }
 having_ipv4.sql: many () -> { ids: json int32[]?, top: int | bigint? }
 having_json_valid.sql: many () -> { ids: json int32[]? }
