@@ -1724,6 +1724,7 @@ mod tests {
             "select d.m from (select id, @x as r, (select r from posts where id = 1) as m from users) d where d.m is not null",
             "select d.m from (select id, if(rand() < 0.5, id, null) as `\u{a0}r`, (select `\u{a0}r` from posts where id = 1) as m from users) d where d.m is not null",
             "select d.m from (select id, if(rand() < 0.5, id, null) as `\u{1}r`, (select `\u{1}r` from posts where id = 1) as m from users) d where d.m is not null",
+            "select d.m from (select id, if(rand() < 0.5, id, null) as `\u{1}r`, (select r from posts where id = 1) as m from users) d where d.m is not null",
             "select d.m from (select id, if(rand() < 0.5, id, null), (select `if(rand() < 0.5, id, null)` from posts where id = 1) as m from users) d where d.m is not null",
         ] {
             assert_eq!(tested(&query(sql), &none()), Vec::<usize>::new(), "{sql}");
