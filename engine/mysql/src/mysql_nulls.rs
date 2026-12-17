@@ -321,7 +321,7 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
     // proves nothing. MySQL drops the characters past print an alias (`AS`) begins with, as a
     // space, and keeps those of a name a column or a column list gives; whitespace past ASCII it
     // may keep or drop, so a name that begins with it after those is uncertain.
-    let reads = |written: &str, alias: bool| {
+    let reads = |written: &str, alias: bool, name: &str| {
         let written = if alias { written.trim_start_matches(|c: char| c.is_ascii() && !c.is_ascii_graphic()) } else { written };
         if alias && written.starts_with(char::is_whitespace) {
             return if crate::mysql_names::may_match(written.trim_start(), name) || crate::mysql_names::may_match(written, name) { None } else { Some(false) };
@@ -337,10 +337,10 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
     let place = if renames.is_empty() {
         None
     } else {
-        let mut read = renames.iter().enumerate().filter(|(_, r)| reads(r, false) != Some(false));
+        let mut read = renames.iter().enumerate().filter(|(_, r)| reads(r, false, name) != Some(false));
         match (read.next(), read.next()) {
             (None, _) => return reading.bare,
-            (Some((i, r)), None) if reads(r, false) == Some(true) => Some(i),
+            (Some((i, r)), None) if reads(r, false, name) == Some(true) => Some(i),
             _ => return false,
         }
     };
@@ -354,7 +354,7 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
         };
         let e = match item {
             SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr) if place == Some(i) => expr,
-            SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr) if place.is_none() => match written.as_ref().map(|(written, alias)| reads(written, *alias)) {
+            SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr) if place.is_none() => match written.as_ref().map(|(written, alias)| reads(written, *alias, name)) {
                 Some(Some(true)) => expr,
                 Some(Some(false)) => continue,
                 Some(None) => {
@@ -408,10 +408,10 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
         // table, one of the query around it; a bare one may be the alias of an item before this
         // one, whose expression the subquery then computes. A WITH query or a view the subquery
         // reads may give another value each time it is read.
-        let bare = |name: &str| name.trim_start_matches(|c: char| c.is_whitespace() || c.is_control()).to_string();
+        // MySQL drops the characters past print a name it looks up begins with, as it does an alias's.
         let aliased = |c: &[String]| match c {
             [name] => s.projection[..i].iter().all(|item| match item {
-                SelectItem::ExprWithAlias { expr, alias } if crate::mysql_names::may_match(&bare(&alias.value), &bare(name)) => {
+                SelectItem::ExprWithAlias { expr, alias } if [name.as_str(), name.trim_start_matches(|c: char| c.is_ascii() && !c.is_ascii_graphic())].into_iter().any(|name| reads(&alias.value, true, name) != Some(false)) => {
                     !crate::mysql_keys::calls_unvouched(expr) && read(expr).is_some_and(|names| names.tables.is_empty() && names.nested.is_empty() && names.own.iter().all(|c| mine(c) && holds(c)))
                 }
                 // An expression the query names by its text may be of any name.
@@ -1717,9 +1717,13 @@ mod tests {
             let sql = format!("with w as (select id, if(rand() < 0.5, id, null) as v from users), c as (select * from w), w2 as (select * from c) select d.m from (select id, if(rand() < 0.5, id, null) as r, {subquery} as m from users) d where d.m is not null");
             assert_eq!(tested(&query(&sql), &none()), Vec::<usize>::new(), "{sql}");
         }
-        // Nor one that reads a variable or an expression named by its text through the select list.
+        // Nor one that reads a variable or an expression named by its text through the select list,
+        // or an alias of a spelling MySQL may read as the name: a no-break space it keeps, and a
+        // character past print it drops from the name it looks up.
         for sql in [
             "select d.m from (select id, @x as r, (select r from posts where id = 1) as m from users) d where d.m is not null",
+            "select d.m from (select id, if(rand() < 0.5, id, null) as `\u{a0}r`, (select `\u{a0}r` from posts where id = 1) as m from users) d where d.m is not null",
+            "select d.m from (select id, if(rand() < 0.5, id, null) as `\u{1}r`, (select `\u{1}r` from posts where id = 1) as m from users) d where d.m is not null",
             "select d.m from (select id, if(rand() < 0.5, id, null), (select `if(rand() < 0.5, id, null)` from posts where id = 1) as m from users) d where d.m is not null",
         ] {
             assert_eq!(tested(&query(sql), &none()), Vec::<usize>::new(), "{sql}");
@@ -1736,6 +1740,7 @@ mod tests {
             "select x.m from (select u.id as user_id, (select max(id) from posts where user_id = u.id) as m from users u) x where x.m is not null",
             "select x.title from (select id, (select max(title) from posts where user_id = users.id) as title from users) x where x.title is not null",
             "select x.m from (select upper(u.name) as title, (select max(title) from posts where user_id = u.id) as m from users u) x where x.m is not null",
+            "select x.m from (select u.id as `\u{a0}r`, (select max(id) from posts where user_id = `\u{a0}r`) as m from users u) x where x.m is not null",
             "select x.m from (select json_value(doc, '$.a' returning signed) as m from users) x where x.m is not null",
             "with k as (select * from posts) select x.m from (select (select max(k.title) from k where k.user_id = users.id) as m from users) x where x.m is not null",
             "select x.m from (select (with k as (select * from posts) select max(k.title) from k where k.user_id = users.id) as m from users) x where x.m is not null",
