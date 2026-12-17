@@ -13,7 +13,7 @@ import { engine, Unreachable, type Analysis } from "../src/engine.ts";
 import type { Dialect as Database } from "../src/project.ts";
 import { analyze, type TypeDefs } from "../src/index.ts";
 import { nativeBinary } from "../src/native.ts";
-import { clickhouseDatabase, clickhouseLive, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, sqlserverDatabase, sqlserverLive } from "./helpers.ts";
+import { clickhouseDatabase, clickhouseLive, mssqlConfig, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, sqlserverDatabase, sqlserverLive } from "./helpers.ts";
 
 type StatementDescriptor = TypeDefs.StatementDescriptor;
 
@@ -300,6 +300,124 @@ test("analyze says what a SQL Server batch may do: the tables it reaches, and wh
     } finally {
       // A session the analysis left open on the login would refuse the drop.
       await db.pool.request().batch(`declare @k nvarchar(max) = N''; select @k += concat(N'kill ', session_id, N'; ') from sys.dm_exec_sessions where login_name = N'${login}'; exec (@k); drop user [${login}]; drop login [${login}];`);
+    }
+  } finally {
+    await db.drop();
+  }
+});
+
+test("analyze says what a SQL Server write writes where its target binds to a WITH query or an alias, as the catalog's collation compares names", { skip: sqlserverLive }, async () => {
+  const db = await sqlserverDatabase("reylo_analyze_api_bindings", `
+    create table users (id int primary key, email nvarchar(100) not null);
+    create table posts (id int primary key, author_id int not null references users (id) on delete cascade, title nvarchar(100));
+    create table docs (id int primary key, doc xml);
+    insert into users values (1, 'a');
+    insert into posts values (1, 1, 'a'), (2, 1, 'b');
+    insert into docs values (1, null);
+    go
+    create view counted with schemabinding as select author_id, count_big(*) as n from dbo.posts group by author_id;
+    go
+    create unique clustered index ix_counted on counted (author_id);
+  `);
+  const counts = "select (select count(*) from users) as users, (select count(*) from docs) as docs, (select count(*) from posts) as posts, (select count(*) from counted with (noexpand)) as counted";
+  // Each table whose rows the statement changes, run in a transaction that is rolled back.
+  const changed = async (sql: string) => {
+    const before = (await db.pool.request().query(counts)).recordset[0];
+    const tx = new db.mssql.Transaction(db.pool);
+    await tx.begin();
+    let after;
+    try {
+      await tx.request().input("id", db.mssql.Int, 1).query(sql.replace(":id", "@id"));
+      after = (await tx.request().query(counts)).recordset[0];
+    } finally {
+      await tx.rollback();
+    }
+    assert.deepEqual((await db.pool.request().query(counts)).recordset[0], before, `${sql}: rolled back`);
+    return Object.keys(before).filter((t) => before[t] !== after[t]).sort();
+  };
+  const tables = (t: Record<string, string>) => Object.fromEntries(Object.entries(t).map(([n, a]) => [`dbo.${n}`, a]));
+  const cascade = { tables: tables({ counted: "write", posts: "write", users: "write" }) };
+  // `docs` is a table, and a WITH query or an alias of its name over `users` deletes users' rows,
+  // and the posts and the indexed view their foreign key's action reaches.
+  const cases: [string, object, string[]][] = [
+    ["delete from users where id = :id", cascade, ["counted", "posts", "users"]],
+    ["with docs as (select id from dbo.users) delete from docs where id = :id", cascade, ["counted", "posts", "users"]],
+    [`with "docs" as (select id from dbo.users) delete from "docs" where id = :id`, cascade, ["counted", "posts", "users"]],
+    ["with [docs ] as (select id from dbo.users) delete from docs where id = :id", cascade, ["counted", "posts", "users"]],
+    ["with [DOCS] as (select id from dbo.users) delete from docs where id = :id", cascade, ["counted", "posts", "users"]],
+    ["delete docs from dbo.users as [docs ] where id = :id", cascade, ["counted", "posts", "users"]],
+    ["delete docs from (dbo.users as [docs ] cross join (values (1)) as v (x)) where id = :id", cascade, ["counted", "posts", "users"]],
+    // An alias comes before a WITH query of its name.
+    ["with docs as (select id from dbo.posts) delete docs from dbo.users as [DOCS ] where id = :id", cascade, ["counted", "posts", "users"]],
+    // A WITH query named like a table variable is what the variable's name names.
+    ["declare @q table (id int); with [@q] as (select id from dbo.users) delete from @q where id = :id", cascade, ["counted", "posts", "users"]],
+    // A name with a schema is the table's, whatever the WITH queries.
+    ["with [docs ] as (select id from dbo.users) delete from dbo.docs where id = :id", { tables: tables({ docs: "write", users: "read" }) }, ["docs"]],
+  ];
+  // More names than the server is asked to compare at once: a target the engine cannot bind
+  // writes a table it cannot name.
+  const joins = Array.from({ length: 260 }, (_, i) => `cross join (values (1)) as a${i} (x${i})`).join(" ");
+  cases.push([`delete docs from dbo.users as [docs ] ${joins} where id = :id`, { tables: "unknown", ddl: true, transaction: true, session: true, external: true }, ["counted", "posts", "users"]]);
+  try {
+    const found = await same(db.url, cases.map(([sql]) => sql));
+    for (const [i, [sql, capabilities, rows]] of cases.entries()) {
+      assert.deepEqual(found[i]!.capabilities, capabilities, sql);
+      assert.deepEqual(await changed(sql), rows, sql);
+    }
+  } finally {
+    await db.drop();
+  }
+});
+
+test("analyze binds a SQL Server lookup's name as a case-sensitive database's collation compares names", { skip: sqlserverLive }, async () => {
+  const db = await sqlserverDatabase("reylo_analyze_api_binding_cs", "create table customers (id int primary key); insert into customers values (1), (2);", {}, "Latin1_General_100_CS_AS");
+  try {
+    const [cased, padded, self] = await same(db.url, [
+      // `CUSTOMERS` is another name than `customers` here, so the lookup reads the table, by its key.
+      "with CUSTOMERS (id) as (select 1 union all select 1) select id from customers where id = :id",
+      // The spaces after a name are no part of it under any collation: the lookup reads the WITH query.
+      "with [customers ] (id) as (select 1 union all select 1) select id from customers where id = :id",
+      // A WITH query that names itself outside a set operation is one SQL Server refuses.
+      "with c (id) as (select id from c) select id from c",
+    ]);
+    assert.equal(cased!.result.cardinality, "at_most_one");
+    assert.equal(padded!.result.cardinality, "many");
+    assert.notDeepEqual(self!.diagnostics, []);
+    for (const [sql, rows] of [["with CUSTOMERS (id) as (select 1 union all select 1) select id from customers where id = 1", 1], ["with [customers ] (id) as (select 1 union all select 1) select id from customers where id = 1", 2]] as const) {
+      assert.equal((await db.pool.request().query(sql)).recordset.length, rows, sql);
+    }
+    // A contained database of the same collation and tables compares names under its own catalog's
+    // collation, which ignores case: there `CUSTOMERS` is the WITH query, and the schema it is kept
+    // by in reylo/.cache/ is another.
+    const admin = await new db.mssql.ConnectionPool(mssqlConfig(process.env.REYLO_TEST_SQLSERVER!, "master")).connect();
+    const name = `reylo_analyze_api_binding_contained_${process.pid}`;
+    const drop = `if db_id(N'${name}') is not null begin alter database [${name}] set single_user with rollback immediate; drop database [${name}]; end`;
+    try {
+      await admin.request().batch(`exec sp_configure 'contained database authentication', 1; reconfigure; ${drop}; create database [${name}] containment = partial collate Latin1_General_100_CS_AS`);
+      const pool = await new db.mssql.ConnectionPool(mssqlConfig(process.env.REYLO_TEST_SQLSERVER!, name)).connect();
+      try {
+        await pool.request().batch("create table customers (id int primary key); insert into customers values (1), (2);");
+        const url = new URL(db.url);
+        url.pathname = `/${name}`;
+        const [contained] = await same(url.href, ["with CUSTOMERS (id) as (select 1 union all select 1) select id from customers where id = :id"]);
+        assert.equal(contained!.result.cardinality, "many");
+        assert.equal((await pool.request().query("with CUSTOMERS (id) as (select 1 union all select 1) select id from customers where id = 1")).recordset.length, 2);
+        const sqlserver = await engine("sqlserver");
+        const schemas = await Promise.all([db.url, url.href].map(async (u) => {
+          const c = await sqlserver.open(u);
+          try {
+            return (await c.schema()).fingerprint;
+          } finally {
+            await c.close();
+          }
+        }));
+        assert.notEqual(schemas[0], schemas[1]);
+      } finally {
+        await pool.close();
+      }
+    } finally {
+      await admin.request().batch(drop);
+      await admin.close();
     }
   } finally {
     await db.drop();

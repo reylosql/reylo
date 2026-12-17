@@ -5,6 +5,10 @@ conv_by_param.sql: many (n: int) -> { id: int, code: varchar(≤10 bytes, window
 conv_delete.sql: many () -> { id: int }
 conv_update.sql: many () -> { id: int }
 cte_shadow.sql: many (id: int) -> { id: int, v: int? }
+cte_shadow_case.sql: many (id: int) -> { id: int, v: int? }
+cte_shadow_padded.sql: many (id: int) -> { id: int, v: int? }
+cte_shadow_qualified.sql: at_most_one (id: int) -> { id: int, v: int? }
+cte_shadow_quoted.sql: many (id: int) -> { id: int, v: int? }
 dis_by_k.sql: many (k: int) -> { id: int }
 fetch_one.sql: at_most_one () -> { id: int }
 group_by_empty.sql: many () -> { c: int? }

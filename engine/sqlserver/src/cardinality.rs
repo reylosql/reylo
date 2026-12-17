@@ -18,7 +18,8 @@
 //!   `1`, two `bigint`s one `float`, and `'ß'` the `N'ss'` a SQL collation keeps apart.
 //!   A variable the batch declared is such a value, of its declared type, where the statement
 //!   assigns no variable as it runs (`update … set @n = @n + 1`).
-//!   A common table expression named like a table is no table.
+//!   A common table expression named like a table is no table, as the catalog compares names
+//!   ([`crate::reads`]).
 //! - A write returns its `OUTPUT` rows, one per row it writes: an INSERT of one VALUES row or of
 //!   DEFAULT VALUES returns one, or at most one where a unique index ignores duplicates. A write
 //!   with no `OUTPUT` (or with an `OUTPUT … INTO`) returns none, or the rows its table's triggers
@@ -29,6 +30,7 @@ use crate::host::{as_str, Host, Lazy};
 use crate::api::Scope;
 use crate::grouping::Grouping;
 use crate::levels::{Level, Levels};
+use crate::reads::{Binding, Reading};
 use reylo_engine_core::types::Cardinality;
 use serde_json::{json, Value};
 use sqlparser::ast::{BinaryOperator, Expr, FromTable, OutputClause, Query, Select, SetExpr, Statement, TableFactor, TableWithJoins, TopQuantity};
@@ -67,20 +69,6 @@ pub struct Keys {
     pub ignores_duplicates: bool,
 }
 
-/// The names of the statement's common table expressions.
-fn ctes(statement: &Statement) -> Vec<String> {
-    match statement {
-        Statement::Query(q) => q.with.as_ref().map(|w| w.cte_tables.iter().map(|c| c.alias.name.value.clone()).collect()).unwrap_or_default(),
-        _ => Vec::new(),
-    }
-}
-
-/// Whether a table's name is one of the statement's common table expressions, as the statement
-/// writes it: bare, in brackets or in double quotes.
-fn is_cte(statement: &Statement, name: &sqlparser::ast::ObjectName) -> bool {
-    crate::sqlserver::names_cte(&ctes(statement), &name.to_string())
-}
-
 /// The one table a lookup reads or writes, with the name its columns are qualified by.
 fn lookup_table(statement: &Statement) -> Option<(&TableFactor, Option<&Expr>)> {
     match statement {
@@ -111,8 +99,10 @@ fn lone_select(q: &Query) -> Option<&Select> {
 }
 
 /// The unique keys of the table a lookup reads, and whether the table an INSERT writes ignores
-/// duplicates, asked where the statement is one.
-pub fn keys(statement: &Statement, host: &Host) -> Lazy<Keys> {
+/// duplicates, asked where the statement is one. A lookup's name has keys only where `reading` bound
+/// it to the catalog's object: a WITH query or an alias named like a table is no table, and one the
+/// walk could not bind may be either.
+pub fn keys(statement: &Statement, host: &Host, reading: &Reading) -> Lazy<Keys> {
     if let Statement::Insert(i) = statement {
         let sqlparser::ast::TableObject::TableName(name) = &i.table else { return Some(Keys::default()) };
         let ignores = match host.query(IGNORES_DUPLICATES, vec![json!(name.to_string())], Scope::Statement)? {
@@ -122,8 +112,8 @@ pub fn keys(statement: &Statement, host: &Host) -> Lazy<Keys> {
         };
         return Some(Keys { keys: Vec::new(), ignores_duplicates: ignores });
     }
-    let Some((TableFactor::Table { name, args: None, .. }, Some(_))) = lookup_table(statement) else { return Some(Keys::default()) };
-    if is_cte(statement, name) {
+    let Some((factor @ TableFactor::Table { name, args: None, .. }, Some(_))) = lookup_table(statement) else { return Some(Keys::default()) };
+    if reading.binding(factor) != Binding::Object {
         return Some(Keys::default());
     }
     let rows = match host.query(UNIQUE_KEYS, vec![json!(name.to_string())], Scope::Statement)? {
@@ -260,9 +250,6 @@ fn fetch_one(q: &Query) -> bool {
 fn lookup(statement: &Statement, keys: Option<&Keys>, names: Names) -> (Cardinality, Option<String>) {
     let Some((TableFactor::Table { name, alias, args: None, .. }, Some(selection))) = lookup_table(statement) else { return (Cardinality::Many, None) };
     let Some(keys) = keys else { return (Cardinality::Many, None) };
-    if is_cte(statement, name) {
-        return (Cardinality::Many, None);
-    }
     let qualifier = alias.as_ref().map(|a| a.name.value.clone()).or_else(|| name.0.last().map(|p| p.to_string().trim_matches(|c| c == '[' || c == ']').to_string()));
     let mut equal: Vec<(String, &Expr)> = Vec::new();
     pinned(selection, qualifier.as_deref(), &mut equal);
@@ -446,11 +433,6 @@ mod tests {
         assert_eq!(card("select a from t where id = @p_1 or id = 2", &[&["id"]]), Cardinality::Many);
         assert_eq!(card("select a from t join u on u.t_id = t.id where t.id = @p_1", &[&["id"]]), Cardinality::Many);
         assert_eq!(card("select a from t where ID = @p_1", &[&["id"]]), Cardinality::Many);
-        // A common table expression named like the table is not the table, however its name is quoted.
-        for name in ["t", "[t]", "\"T\""] {
-            let sql = format!("with t as (select id from dbo.t cross join (values (1), (2)) x (n)) select id from {name} where id = @p_1");
-            assert_eq!(card(&sql, &[&["id"]]), Cardinality::Many, "{sql}");
-        }
     }
 
     #[test]

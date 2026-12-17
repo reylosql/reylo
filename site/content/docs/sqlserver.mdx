@@ -169,6 +169,7 @@ left join orders o on o.user_id = u.id
 Reylo infers how many rows a query returns from its keys, aggregates, and `top`:
 
 - **A key**: `where id = @id` on a primary key or a unique key returns at most one row. A key SQL Server converts to compare doesn't count. Compared with a number, the `varchar` keys `'01'` and `'1'` both equal `1`.
+- **A `with` query shadowing a table** has no key, so a lookup against it returns any number of rows. SQL Server compares names under the database's catalog collation, so `with [users ]` or `with USERS` can shadow `users`. Qualify the table with its schema, like `dbo.users`, to read the table instead.
 - **A `top 1`**, `top (1)`, or `fetch next 1 rows only` returns at most one row.
 - **An aggregate** with no `group by` returns exactly one row. A `having` or `offset` clause, or a `top` that can be 0, lowers it to at most one.
 - **An aggregate in a subquery** reading only outer columns aggregates the outer query, such as `count(c.id)` in `(select count(c.id) from orders)`. The subquery returns a row per row it reads unless limited by `top 1` or `fetch next 1 rows only`. As a scalar column it can be `null`, and without that limit `without_array_wrapper` types it as a string instead of one object.

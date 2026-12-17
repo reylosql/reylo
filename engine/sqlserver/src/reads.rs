@@ -16,11 +16,23 @@
 //!
 //! What the names are, and what reading or writing each sets off (a view's tables, a synonym's
 //! object, a trigger, a foreign key's action), the catalog says ([`crate::capabilities`]).
+//!
+//! A name of one part binds as SQL Server binds it, compared under the catalog's collation
+//! ([`crate::identifiers`]): a write's target to an alias of the statement's own first, then to a
+//! WITH query in scope, then to the catalog's object. A WITH query sees the ones before it, and a
+//! name of a later one is the catalog's. Its own name in it is itself only in a set operation, as a
+//! recursive one is: anywhere else SQL Server refuses it (error 252), so the walk never compares it.
+//! The table an `output … into` or a `select … into` fills is always the catalog's. The walk records
+//! what each table factor binds to ([`Binding`]), which every other rule reads rather than deciding
+//! again; a name it cannot bind, where the server did not compare it, leaves the tables unknown.
 
 use std::ops::ControlFlow;
 
+use crate::host::{Host, Lazy};
+use crate::identifiers::{Identifiers, Same};
+use reylo_engine_core::fresh::Tables;
 use reylo_engine_core::types::Access;
-use sqlparser::ast::{DeclareType, Expr, FromTable, FunctionArg, FunctionArgExpr, Ident, ObjectName, Query, RaisErrorOption, Select, Set, Statement, TableFactor, TableObject, TableWithJoins, TransactionIsolationLevel, TransactionMode, Value, Visit, Visitor};
+use sqlparser::ast::{DeclareType, Expr, FromTable, FunctionArg, FunctionArgExpr, Ident, ObjectName, Query, RaisErrorOption, Select, Set, SetExpr, Statement, TableFactor, TableObject, TableWithJoins, TransactionIsolationLevel, TransactionMode, Value, Visit, Visitor};
 
 /// The table hints that hold the locks they take until the transaction ends. The others choose a
 /// lock's grain (`rowlock`), skip locked rows (`readpast`) or take no lock (`nolock`).
@@ -29,9 +41,9 @@ pub(crate) const HELD: &[&str] = &["holdlock", "serializable", "repeatableread",
 /// The table functions that read another server's data or a file.
 pub(crate) const OUTSIDE: &[&str] = &["openquery", "openrowset", "opendatasource"];
 
-/// What a batch does, as its tree says.
+/// What a batch does, as its tree says, for the tree it read: its bindings are that tree's factors.
 #[derive(Debug, Default)]
-pub struct Reading {
+pub struct Reading<'a> {
     /// Each name the batch uses in a table's place, as it writes it, with the most it does to the
     /// rows: a table, a view or a synonym, which the catalog tells apart.
     pub named: Vec<(String, Access)>,
@@ -51,7 +63,8 @@ pub struct Reading {
     /// Whether it holds a statement whose effect the engine does not read, which may do anything.
     pub unread: bool,
     /// Whether it may touch tables no name of its says: another server's, which a linked server may
-    /// loop back to this database, or another database's after a `use`.
+    /// loop back to this database, another database's after a `use`, or one behind a name the walk
+    /// could not bind.
     pub unknown: bool,
     /// Whether it deletes or updates rows, which a foreign key's action carries to the rows that
     /// refer to them.
@@ -59,49 +72,117 @@ pub struct Reading {
     /// Whether it writes rows of any table but its own variables', named or not: one a WITH query
     /// or a derived table reads from another server, which no name of its says, too.
     pub writes: bool,
+    /// What each table factor that names something binds to.
+    bindings: Vec<(*const TableFactor, Binding)>,
+    tree: std::marker::PhantomData<&'a [Statement]>,
 }
 
-impl Reading {
+/// What a table factor's name binds to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Binding {
+    /// An object of the catalog's, which the name names: a table, a view, a synonym, a function.
+    Object,
+    /// A WITH query, an alias or a table variable of the batch's own, which is no object.
+    Statement,
+    /// One or the other, as a comparison the server did not answer would tell.
+    Unknown,
+}
+
+impl Reading<'_> {
     /// Whether, as far as its tree says, it only reads.
     pub fn only_reads(&self) -> bool {
         !self.writes && self.named.iter().chain(&self.temporary).chain(&self.called).all(|(_, a)| *a == Access::Read) && !(self.ddl || self.transaction || self.session || self.external || self.unread || self.unknown)
     }
+
+    /// What the table factor `factor`, of the statements this reading walked, binds to; unknown for
+    /// one the walk did not bind.
+    pub fn binding(&self, factor: &TableFactor) -> Binding {
+        self.bindings.iter().find(|(f, _)| std::ptr::eq(*f, factor)).map_or(Binding::Unknown, |(_, b)| *b)
+    }
+
+    /// The tables it reads and writes, each as it writes it, for the passes after the analysis
+    /// ([`reylo_engine_core::fresh`]); none where it may touch a table no name of its says.
+    pub fn tables(&self) -> Option<Tables> {
+        if self.unknown {
+            return None;
+        }
+        let mut t = Tables::default();
+        for (name, access) in self.named.iter().chain(&self.temporary) {
+            let list = if *access == Access::Write { &mut t.write } else { &mut t.read };
+            list.push(name.clone());
+        }
+        t.write.extend(self.made.iter().cloned());
+        t.read.sort();
+        t.write.sort();
+        t.write.dedup();
+        Some(t)
+    }
 }
 
-/// What the batch does.
-pub fn read(statements: &[Statement]) -> Reading {
-    let mut walk = Walk::default();
+/// What the batch does, its names compared as the catalog compares them: read once by spelling,
+/// and read again once the server has ranked the spellings that reading could not tell apart.
+pub fn of<'a>(statements: &'a [Statement], host: &Host) -> Lazy<Reading<'a>> {
+    let spelled = Identifiers::default();
+    let reading = read(statements, &spelled);
+    let asked = spelled.asked();
+    if asked.is_empty() {
+        return Some(reading);
+    }
+    Some(read(statements, &Identifiers::ranked_by(&asked, host)?))
+}
+
+/// What the batch does where its collation compares names equal when `key` gives them one key:
+/// [`of`], the server's ranking answered so.
+#[cfg(test)]
+pub(crate) fn read_as<'a>(statements: &'a [Statement], key: &dyn Fn(&str) -> String) -> Reading<'a> {
+    use crate::api::{Answer, Answers, Need};
+    let mut answers = Answers::new();
+    for _ in 0..2 {
+        let host = Host::new(&answers);
+        if let Some(reading) = of(statements, &host) {
+            return reading;
+        }
+        for need in host.needs() {
+            if let Need::Query { id, params, .. } = need {
+                answers.insert(id, Answer::Rows { rows: crate::identifiers::ranks_by(&params, key).into() });
+            }
+        }
+    }
+    panic!("the reading took more than one ranking");
+}
+
+/// What the batch does, with its names compared as `identifiers` compares them.
+fn read<'a>(statements: &'a [Statement], identifiers: &Identifiers) -> Reading<'a> {
+    let mut walk = Walk::new(identifiers);
     for statement in statements {
         let _ = statement.visit(&mut walk);
     }
     walk.into_reading()
 }
 
-/// Whether, as far as its tree says, every statement of the batch only reads.
-pub fn only_reads(statements: &[Statement]) -> bool {
-    read(statements).only_reads()
-}
-
-#[derive(Default)]
-struct Walk {
+struct Walk<'a> {
+    identifiers: &'a Identifiers,
     /// Each name in a table's place, with the most done to it.
     named: Vec<(String, Access)>,
     called: Vec<(String, Access)>,
     /// The names it calls in a table's place, where a function's expression calls are not.
     placed: Vec<String>,
     made: Vec<String>,
-    /// The WITH queries in scope, a frame for each query that holds some, innermost last: each one's
-    /// name, with what it reads.
-    scopes: Vec<Vec<(String, Vec<Named>)>>,
+    /// A frame for each query being walked, innermost last, with the WITH queries it holds.
+    scopes: Vec<Frame>,
     /// The table factors a write's target stands in, where it names an alias or a WITH query: no
     /// table of their own.
     stand_ins: Vec<*const TableFactor>,
+    bindings: Vec<(*const TableFactor, Binding)>,
+    /// Each name of one part it touched, as written, with its part inside its quotes.
+    ones: Vec<(String, String)>,
     ddl: bool,
     transaction: bool,
     session: bool,
     external: bool,
     unread: bool,
-    /// Whether it may touch tables no name of its says: another server's, or another database's.
+    /// Whether it may touch tables no name of its says: another server's, another database's, or
+    /// one behind a name it could not bind.
     unknown: bool,
     cascades: bool,
     writes: bool,
@@ -109,14 +190,90 @@ struct Walk {
     holds_reads: bool,
 }
 
-/// A name in a table's place: called with arguments or not.
+/// A query's WITH queries, and which of its parent's it is the body of.
+struct Frame {
+    ctes: Vec<Cte>,
+    inside: Option<usize>,
+}
+
+/// A WITH query: its name inside its quotes, its body, whether it may refer to itself (a set
+/// operation, which a recursive one is), and the names in a table's place in its body.
+struct Cte {
+    name: String,
+    query: *const Query,
+    recursive: bool,
+    inner: Vec<Named>,
+}
+
+/// A name in a table's place, as the statement writes it, with its one part inside its quotes where
+/// it has one: called with arguments or not.
 #[derive(Clone, Debug)]
 struct Named {
     name: String,
+    one: Option<String>,
     called: bool,
 }
 
-impl Walk {
+/// What a name of one part binds to.
+enum Bound {
+    /// The WITH query `.1` of the frame `.0`.
+    Cte(usize, usize),
+    Object,
+    Unknown,
+}
+
+/// What a write's target writes.
+enum Target {
+    /// The object it names.
+    Object,
+    /// What the alias or the WITH query it names stands for, through others in turn: each name the
+    /// rows are written through, and whether every one is known.
+    Through(Vec<Named>, bool),
+    Unknown,
+}
+
+/// A name's one part inside its quotes, where it has one. A batch's variable (`@t`) is one too: a
+/// WITH query of its name, `[@t]`, is what it names.
+fn one_part(name: &ObjectName) -> Option<&str> {
+    match name.0.as_slice() {
+        [part] => part.as_ident().map(|i| i.value.as_str()),
+        _ => None,
+    }
+}
+
+/// What a name that binds to no WITH query or alias binds to: the batch's own table variable where
+/// it is one, else the catalog's object.
+fn own_or_object(name: &ObjectName) -> Binding {
+    match name.0.as_slice() {
+        [part] if part.as_ident().is_some_and(variable) => Binding::Statement,
+        _ => Binding::Object,
+    }
+}
+
+impl<'a> Walk<'a> {
+    fn new(identifiers: &'a Identifiers) -> Walk<'a> {
+        Walk {
+            identifiers,
+            named: Vec::new(),
+            called: Vec::new(),
+            placed: Vec::new(),
+            made: Vec::new(),
+            scopes: Vec::new(),
+            stand_ins: Vec::new(),
+            bindings: Vec::new(),
+            ones: Vec::new(),
+            ddl: false,
+            transaction: false,
+            session: false,
+            external: false,
+            unread: false,
+            unknown: false,
+            cascades: false,
+            writes: false,
+            holds_reads: false,
+        }
+    }
+
     fn touch(&mut self, name: String, access: Access) {
         match self.named.iter_mut().find(|(n, _)| *n == name) {
             Some((_, a)) => *a = (*a).max(access),
@@ -140,70 +297,199 @@ impl Walk {
         self.call(name, access);
     }
 
+    /// What `factor` binds to, where the walk has not bound it already, as a write's target.
+    fn bind(&mut self, factor: &TableFactor, binding: Binding) {
+        if !self.bindings.iter().any(|(f, _)| std::ptr::eq(*f, factor)) {
+            self.bindings.push((factor as *const TableFactor, binding));
+        }
+    }
+
     /// A statement whose effect the engine does not read.
     fn unread(&mut self) {
         self.unread = true;
         (self.ddl, self.transaction, self.session, self.external) = (true, true, true, true);
     }
 
-    /// The WITH query in scope a name of one part names, innermost first.
-    fn cte(&self, name: &str) -> Option<&Vec<Named>> {
-        self.scopes.iter().rev().flatten().find(|(n, _)| crate::sqlserver::names_cte(std::slice::from_ref(n), name)).map(|(_, inner)| inner)
+    /// The WITH queries of frame `k` a name in it sees, where it stands in the body of the one
+    /// `inside` names: those before it, and itself where it may be recursive, a set operation (the
+    /// server refuses one that names itself anywhere else). Anywhere else in the query, all of them.
+    fn visible(&self, k: usize, inside: Option<usize>) -> Vec<usize> {
+        let ctes = &self.scopes[k].ctes;
+        (0..ctes.len()).filter(|&j| inside.is_none_or(|i| j < i || (j == i && ctes[i].recursive))).collect()
     }
 
-    /// What writing `name` writes, with `factors` the statement's own: the table it names, or what
-    /// the alias or the WITH query it names stands for, through others in turn.
-    fn written(&self, name: &str, factors: &[&TableFactor], seen: &mut Vec<String>) -> Vec<Named> {
-        let aliased: Vec<&&TableFactor> = factors.iter().filter(|f| alias_of(f).is_some_and(|a| crate::sqlserver::names_cte(std::slice::from_ref(&a.value), name))).collect();
-        if !aliased.is_empty() {
-            return aliased.into_iter().flat_map(|f| self.under(f, seen)).collect();
+    /// What a name of one part binds to, seen from frame `from`, which sees the WITH queries
+    /// `inside` allows ([`Walk::visible`]), and the frames around it as the walk stands in them:
+    /// the first WITH query of its name, innermost first, as the catalog compares names, else an
+    /// object. A spelling alike binds at once; every other pair is asked, never short of an
+    /// unanswered one, so that what the server is asked holds every pair the binding turns on.
+    fn lookup(&self, name: &str, from: usize, inside: Option<usize>) -> Bound {
+        let mut unknown = false;
+        for k in (0..=from).rev() {
+            let visible = self.visible(k, if k == from { inside } else { self.scopes[k + 1].inside });
+            let ctes = &self.scopes[k].ctes;
+            let found = match visible.iter().find(|&&j| ctes[j].name == name) {
+                Some(&j) => Some(j),
+                None => {
+                    let mut found = None;
+                    for &j in &visible {
+                        match self.identifiers.same(&ctes[j].name, name) {
+                            Same::Yes => found = found.or(Some(j)),
+                            Same::Unknown => unknown = true,
+                            Same::No => {}
+                        }
+                    }
+                    found
+                }
+            };
+            if let Some(j) = found {
+                return if unknown { Bound::Unknown } else { Bound::Cte(k, j) };
+            }
         }
-        self.sources(name, seen)
-    }
-
-    /// What a name of one part stands for where it names a WITH query in scope: the names inside it,
-    /// through the WITH queries those name in turn; else the name itself. A recursive WITH query's
-    /// own name inside it stands for what it reads already.
-    fn sources(&self, name: &str, seen: &mut Vec<String>) -> Vec<Named> {
-        let Some(inner) = self.cte(name) else { return vec![Named { name: name.to_string(), called: false }] };
-        if seen.iter().any(|s| s.eq_ignore_ascii_case(name)) {
-            return Vec::new();
-        }
-        seen.push(name.to_string());
-        inner.clone().into_iter().flat_map(|n| if n.called { vec![n] } else { self.sources(&n.name, seen) }).collect()
-    }
-
-    /// What a table factor a write writes through stands for.
-    fn under(&self, factor: &TableFactor, seen: &mut Vec<String>) -> Vec<Named> {
-        match factor {
-            TableFactor::Table { name, args: Some(_), .. } => vec![Named { name: name.to_string(), called: true }],
-            TableFactor::Table { name, .. } => self.sources(&name.to_string(), seen),
-            TableFactor::Derived { subquery, .. } => names_in(subquery).into_iter().flat_map(|n| if n.called { vec![n] } else { self.sources(&n.name, seen) }).collect(),
-            other => names_in_factor(other),
+        if unknown {
+            Bound::Unknown
+        } else {
+            Bound::Object
         }
     }
 
-    /// The write `target` names, with `factors` the statement's own; a factor that stands in for an
-    /// alias or a WITH query is no table read.
-    fn write(&mut self, target: &str, factor: Option<&TableFactor>, factors: &[&TableFactor]) {
-        let written = self.written(target, factors, &mut Vec::new());
-        // A target that stands for nothing named still writes a table.
-        self.writes |= written.is_empty() || written.iter().any(|n| n.called || !n.name.starts_with('@'));
+    /// What the WITH query `j` of frame `k` stands for, into `out`: the names in it, through the
+    /// WITH queries those bind to in turn, each as seen from its body. A recursive one's own name
+    /// inside it stands for what it reads already. Whether every name bound.
+    fn expand(&self, k: usize, j: usize, seen: &mut Vec<(usize, usize)>, out: &mut Vec<Named>) -> bool {
+        if seen.contains(&(k, j)) {
+            return true;
+        }
+        seen.push((k, j));
+        let mut known = true;
+        for n in &self.scopes[k].ctes[j].inner {
+            known &= self.resolve(n, k, Some(j), seen, out);
+        }
+        known
+    }
+
+    /// A name in a table's place, seen from frame `from` ([`Walk::lookup`]), into `out`: a
+    /// function's, a name with a schema and an object's as it is; a WITH query's, what that stands
+    /// for. Whether it bound.
+    fn resolve(&self, n: &Named, from: usize, inside: Option<usize>, seen: &mut Vec<(usize, usize)>, out: &mut Vec<Named>) -> bool {
+        match n.one.as_deref().filter(|_| !n.called).map(|one| self.lookup(one, from, inside)) {
+            Some(Bound::Cte(k, j)) => self.expand(k, j, seen, out),
+            Some(Bound::Unknown) => false,
+            _ => {
+                out.push(n.clone());
+                true
+            }
+        }
+    }
+
+    /// The frame the walk stands in, where it stands in a query.
+    fn here(&self) -> Option<usize> {
+        self.scopes.len().checked_sub(1)
+    }
+
+    /// What a table factor a write writes through stands for, into `out`. Whether it bound.
+    fn under(&self, factor: &TableFactor, out: &mut Vec<Named>) -> bool {
+        let names = match factor {
+            TableFactor::Table { name, args: Some(_), .. } => vec![Named { name: name.to_string(), one: None, called: true }],
+            TableFactor::Table { name, .. } => vec![Named { name: name.to_string(), one: one_part(name).map(String::from), called: false }],
+            TableFactor::Derived { subquery, .. } => names_in(subquery, self.identifiers),
+            other => names_in_factor(other, self.identifiers),
+        };
+        let Some(here) = self.here() else {
+            out.extend(names);
+            return true;
+        };
+        let mut known = true;
+        for n in &names {
+            known &= self.resolve(n, here, None, &mut Vec::new(), out);
+        }
+        known
+    }
+
+    /// What writing `target` writes, with `factors` the statement's own: what an alias of theirs it
+    /// names stands for, else what a WITH query in scope it names does, else the object it names.
+    fn written(&self, target: &ObjectName, factors: &[&TableFactor]) -> Target {
+        let Some(one) = one_part(target) else { return Target::Object };
+        let aliased = |f: &&&TableFactor| alias_of(f).is_some_and(|a| a.value == one);
+        let mut unknown = false;
+        let mut hits: Vec<&TableFactor> = factors.iter().filter(aliased).copied().collect();
+        if hits.is_empty() {
+            for f in factors {
+                match alias_of(f).map(|a| self.identifiers.same(&a.value, one)) {
+                    Some(Same::Yes) => hits.push(f),
+                    Some(Same::Unknown) => unknown = true,
+                    _ => {}
+                }
+            }
+        }
+        if !hits.is_empty() && !unknown {
+            let mut out = Vec::new();
+            let known = hits.into_iter().fold(true, |known, f| self.under(f, &mut out) && known);
+            return Target::Through(out, known);
+        }
+        let bound = match self.here() {
+            Some(here) => self.lookup(one, here, None),
+            None => Bound::Object,
+        };
+        match bound {
+            _ if unknown => Target::Unknown,
+            Bound::Cte(k, j) => {
+                let mut out = Vec::new();
+                let known = self.expand(k, j, &mut Vec::new(), &mut out);
+                Target::Through(out, known)
+            }
+            Bound::Unknown => Target::Unknown,
+            Bound::Object => Target::Object,
+        }
+    }
+
+    /// The write `target` names, with `factor` the table factor it stands in and `factors` the
+    /// statement's own: a target that names an alias or a WITH query stands in for no table read.
+    fn write(&mut self, target: &ObjectName, factor: Option<&TableFactor>, factors: &[&TableFactor]) {
+        let binding = match self.written(target, factors) {
+            Target::Object => {
+                // A table variable is the batch's own: `[@t]`, in brackets, is a table's name.
+                let name = target.to_string();
+                if !name.starts_with('@') {
+                    self.writes = true;
+                    self.touch(name, Access::Write);
+                }
+                own_or_object(target)
+            }
+            Target::Through(written, known) => {
+                // A target that stands for nothing named still writes a table.
+                self.writes |= written.is_empty() || written.iter().any(|n| n.called || !n.name.starts_with('@'));
+                self.unknown |= !known;
+                for n in written {
+                    if n.called {
+                        self.call_in_place(n.name, Access::Write);
+                    } else if !n.name.starts_with('@') {
+                        self.touch(n.name, Access::Write);
+                    }
+                }
+                Binding::Statement
+            }
+            Target::Unknown => {
+                (self.writes, self.unknown) = (true, true);
+                Binding::Unknown
+            }
+        };
         if let Some(f) = factor {
-            if !(written.len() == 1 && written[0].name == target && !written[0].called) {
+            self.bind(f, binding);
+            if binding != Binding::Object {
                 self.stand_ins.push(f as *const TableFactor);
             }
         }
-        for n in written {
-            if n.called {
-                self.call_in_place(n.name, Access::Write);
-            } else if !n.name.starts_with('@') {
-                self.touch(n.name, Access::Write);
-            }
-        }
     }
 
-    fn into_reading(self) -> Reading {
+    /// The table an `output … into` fills, which SQL Server never binds to a WITH query (it refuses
+    /// one, with error 330): the object it names.
+    fn fill(&mut self, target: &ObjectName) {
+        self.writes = true;
+        self.touch(target.to_string(), Access::Write);
+    }
+
+    fn into_reading<'t>(self) -> Reading<'t> {
         let temporary = |name: &str| name.rsplit('.').next().unwrap_or(name).trim_start_matches('[').starts_with('#');
         let hold = |access: Access| if self.holds_reads { access.max(Access::Readlock) } else { access };
         let mut reading = Reading { made: self.made.clone(), ddl: self.ddl, transaction: self.transaction, session: self.session, external: self.external, unread: self.unread, unknown: self.unknown, cascades: self.cascades, writes: self.writes, ..Reading::default() };
@@ -215,6 +501,7 @@ impl Walk {
         }
         reading.named = self.named.iter().filter(|(n, _)| !temporary(n) && !n.starts_with('@') && !self.made.contains(n)).map(|(n, a)| (n.clone(), hold(*a))).collect();
         reading.called = self.called.iter().filter(|(n, _)| !temporary(n)).map(|(n, a)| (n.clone(), hold(*a))).collect();
+        reading.bindings = self.bindings;
         // A table no name of the batch's says is one whose code the engine does not see: it may
         // reach past the database, and on a write its triggers may do anything.
         if reading.unknown {
@@ -235,41 +522,87 @@ fn alias_of(factor: &TableFactor) -> Option<&Ident> {
     }
 }
 
-/// The table factors of a FROM: each relation and what it joins.
+/// Whether a query's body is a set operation, as a recursive WITH query's is.
+fn set_operation(body: &SetExpr) -> bool {
+    match body {
+        SetExpr::SetOperation { .. } => true,
+        SetExpr::Query(q) => set_operation(&q.body),
+        _ => false,
+    }
+}
+
+/// The table an `output … into` fills, as the statement names it; none where that is a table
+/// variable. The parser reads `output … into t (a)` as a call of `t`.
+fn filled_name(target: &Expr) -> Option<ObjectName> {
+    let name = match target {
+        Expr::Function(f) => f.name.clone(),
+        Expr::Identifier(i) => ObjectName::from(vec![i.clone()]),
+        Expr::CompoundIdentifier(parts) => ObjectName::from(parts.clone()),
+        _ => return None,
+    };
+    crate::sqlserver::filled(target).map(|_| name)
+}
+
+/// The table factors of a FROM: each relation and what it joins, and those inside a parenthesized
+/// join, whose aliases the statement sees as it sees the others.
 fn factors_of(from: &[TableWithJoins]) -> Vec<&TableFactor> {
-    from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).collect()
+    let mut out = Vec::new();
+    for t in from {
+        within(t, &mut out);
+    }
+    out
+}
+
+/// The factors of `t`, into `out`, its parenthesized joins' included.
+fn within<'a>(t: &'a TableWithJoins, out: &mut Vec<&'a TableFactor>) {
+    for f in std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)) {
+        out.push(f);
+        if let TableFactor::NestedJoin { table_with_joins, .. } = f {
+            within(table_with_joins, out);
+        }
+    }
 }
 
 /// The names in a table's place inside a query, WITH queries' names included.
-fn names_in(q: &Query) -> Vec<Named> {
-    let mut walk = Walk::default();
+fn names_in(q: &Query, identifiers: &Identifiers) -> Vec<Named> {
+    let mut walk = Walk::new(identifiers);
     let _ = q.visit(&mut walk);
-    places(walk)
+    walk.places()
 }
 
 /// The names in a table's place inside a table factor.
-fn names_in_factor(factor: &TableFactor) -> Vec<Named> {
-    let mut walk = Walk::default();
+fn names_in_factor(factor: &TableFactor, identifiers: &Identifiers) -> Vec<Named> {
+    let mut walk = Walk::new(identifiers);
     let _ = factor.visit(&mut walk);
-    places(walk)
+    walk.places()
 }
 
-/// The names a walk found in a table's place. A function its expressions call is in none: a write
-/// through the query writes no rows of it, and a hint on the query locks none.
-fn places(walk: Walk) -> Vec<Named> {
-    let Walk { named, called, placed, .. } = walk;
-    named.into_iter().map(|(name, _)| Named { name, called: false }).chain(called.into_iter().filter(|(n, _)| placed.contains(n)).map(|(name, _)| Named { name, called: true })).collect()
+impl Walk<'_> {
+    /// The names a walk found in a table's place. A function its expressions call is in none: a
+    /// write through the query writes no rows of it, and a hint on the query locks none. A name of
+    /// one part keeps its part, which binds where the query stands.
+    fn places(self) -> Vec<Named> {
+        let Walk { named, called, placed, ones, .. } = self;
+        let one = |name: &String| ones.iter().find(|(n, _)| n == name).map(|(_, o)| o.clone());
+        named.iter().map(|(name, _)| Named { name: name.clone(), one: one(name), called: false }).chain(called.into_iter().filter(|(n, _)| placed.contains(n)).map(|(name, _)| Named { name, one: None, called: true })).collect()
+    }
 }
 
 /// The table functions SQL Server reserves that search a table, which their first argument names.
 const SEARCHES: &[&str] = &["containstable", "freetexttable", "semantickeyphrasetable", "semanticsimilaritytable", "semanticsimilaritydetailstable"];
 
-impl Visitor for Walk {
+impl Visitor for Walk<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
-        let frame: Vec<(String, Vec<Named>)> = q.with.iter().flat_map(|w| &w.cte_tables).map(|cte| (cte.alias.name.value.clone(), names_in(&cte.query))).collect();
-        self.scopes.push(frame);
+        let inside = self.scopes.last().and_then(|f| f.ctes.iter().position(|c| std::ptr::eq(c.query, q)));
+        let ctes = q
+            .with
+            .iter()
+            .flat_map(|w| &w.cte_tables)
+            .map(|cte| Cte { name: cte.alias.name.value.clone(), query: cte.query.as_ref() as *const Query, recursive: set_operation(&cte.query.body), inner: names_in(&cte.query, self.identifiers) })
+            .collect();
+        self.scopes.push(Frame { ctes, inside });
         ControlFlow::Continue(())
     }
 
@@ -279,9 +612,9 @@ impl Visitor for Walk {
     }
 
     fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<()> {
-        let into = |w: &Statement| -> Vec<String> {
+        let into = |w: &Statement| -> Vec<ObjectName> {
             match crate::sqlserver::output(w) {
-                Some(sqlparser::ast::OutputClause::Output { into_table: Some(into), .. }) => into.targets.iter().filter_map(crate::sqlserver::filled).collect(),
+                Some(sqlparser::ast::OutputClause::Output { into_table: Some(into), .. }) => into.targets.iter().filter_map(filled_name).collect(),
                 _ => Vec::new(),
             }
         };
@@ -293,10 +626,10 @@ impl Visitor for Walk {
                     if name.0.len() == 1 && name.0[0].as_ident().is_some_and(|i| i.quote_style.is_none() && OUTSIDE.iter().any(|o| i.value.eq_ignore_ascii_case(o))) {
                         (self.external, self.unknown) = (true, true);
                     }
-                    self.write(&name.to_string(), None, &[]);
+                    self.write(name, None, &[]);
                 }
                 for t in into(statement) {
-                    self.write(&t, None, &[]);
+                    self.fill(&t);
                 }
             }
             Statement::Update(u) => {
@@ -308,10 +641,10 @@ impl Visitor for Walk {
                     // The target is the statement's own name for a table: none of its factors is
                     // its alias but another.
                     let others: Vec<&TableFactor> = factors.iter().copied().filter(|f| !std::ptr::eq(*f, &u.table.relation)).collect();
-                    self.write(&name.to_string(), Some(&u.table.relation), &others);
+                    self.write(name, Some(&u.table.relation), &others);
                 }
                 for t in into(statement) {
-                    self.write(&t, None, &[]);
+                    self.fill(&t);
                 }
                 self.cascades = true;
             }
@@ -324,26 +657,26 @@ impl Visitor for Walk {
                 match d.tables.as_slice() {
                     [] => {
                         if let Some(TableFactor::Table { name, .. }) = from.first().map(|t| &t.relation) {
-                            self.write(&name.to_string(), Some(&from[0].relation), &[]);
+                            self.write(name, Some(&from[0].relation), &[]);
                         }
                     }
                     tables => {
                         for t in tables {
-                            self.write(&t.to_string(), None, &factors);
+                            self.write(t, None, &factors);
                         }
                     }
                 }
                 for t in into(statement) {
-                    self.write(&t, None, &[]);
+                    self.fill(&t);
                 }
                 self.cascades = true;
             }
             Statement::Merge(m) => {
                 if let TableFactor::Table { name, .. } = &m.table {
-                    self.write(&name.to_string(), Some(&m.table), &[]);
+                    self.write(name, Some(&m.table), &[]);
                 }
                 for t in into(statement) {
-                    self.write(&t, None, &[]);
+                    self.fill(&t);
                 }
                 self.cascades = true;
             }
@@ -411,18 +744,37 @@ impl Visitor for Walk {
             }))
             .chain(alias.iter().flat_map(|a| &a.columns).map(|c| &c.name));
         let access = if hints.any(held) { Access::Readlock } else { Access::Read };
-        // A WITH query's name is no table: a hint on it holds the locks of what it reads.
-        if name.0.len() == 1 && args.is_none() && self.cte(&name.to_string()).is_some() {
-            if access != Access::Read {
-                for n in self.sources(&name.to_string(), &mut Vec::new()) {
-                    if n.called {
-                        self.call_in_place(n.name, access);
-                    } else {
-                        self.touch(n.name, access);
+        // A WITH query's name is no table: a hint on it holds the locks of what it reads. A name
+        // that may be one, where the server did not compare them, may be either.
+        let one = one_part(name).filter(|_| args.is_none());
+        if let (Some(one), Some(here)) = (one, self.here()) {
+            match self.lookup(one, here, None) {
+                Bound::Cte(k, j) => {
+                    self.bind(factor, Binding::Statement);
+                    if access != Access::Read {
+                        let mut under = Vec::new();
+                        self.unknown |= !self.expand(k, j, &mut Vec::new(), &mut under);
+                        for n in under {
+                            if n.called {
+                                self.call_in_place(n.name, access);
+                            } else {
+                                self.touch(n.name, access);
+                            }
+                        }
                     }
+                    return ControlFlow::Continue(());
                 }
+                Bound::Unknown => {
+                    self.bind(factor, Binding::Unknown);
+                    self.unknown = true;
+                    return ControlFlow::Continue(());
+                }
+                Bound::Object => {}
             }
-            return ControlFlow::Continue(());
+        }
+        self.bind(factor, own_or_object(name));
+        if let Some(one) = one {
+            self.ones.push((name.to_string(), one.to_string()));
         }
         // A full-text or semantic search reads the table its first argument names.
         if function.is_some_and(|f| SEARCHES.iter().any(|s| f.value.eq_ignore_ascii_case(s))) {
@@ -495,14 +847,19 @@ fn sets_variables(set: &Set) -> bool {
 mod tests {
     use super::*;
 
+    /// What a batch does, its names compared as a case-insensitive collation compares them.
+    fn reading(sql: &str) -> Reading<'static> {
+        let statements: &'static [Statement] = crate::batch::parse(sql).unwrap_or_else(|| panic!("{sql}: the parser reads it")).leak();
+        read_as(statements, &crate::identifiers::insensitive)
+    }
+
     fn reads(sql: &str) -> bool {
-        crate::batch::parse(sql).is_some_and(|s| only_reads(&s))
+        crate::batch::parse(sql).is_some() && reading(sql).only_reads()
     }
 
     /// That the parser reads the batch, and the walk finds it does more than read.
     fn more(sql: &str) {
-        let statements = crate::batch::parse(sql).unwrap_or_else(|| panic!("{sql}: the parser reads it"));
-        assert!(!only_reads(&statements), "{sql}");
+        assert!(!reading(sql).only_reads(), "{sql}");
     }
 
     #[test]
@@ -618,9 +975,6 @@ mod tests {
         // SQL Server ends the comment at the carriage return, and runs the update.
         more("select id from accounts where id = @p_1 -- one account\rupdate accounts set balance = balance - @p_2 where id = @p_1");
     }
-    fn reading(sql: &str) -> Reading {
-        read(&crate::batch::parse(sql).unwrap_or_else(|| panic!("{sql}: the parser reads it")))
-    }
 
     fn sorted(mut names: Vec<(String, Access)>) -> Vec<(String, Access)> {
         names.sort();
@@ -664,6 +1018,17 @@ mod tests {
             ("with q as (select id from dbo.jobs) select id from q with (updlock)", &[("dbo.jobs", Readlock)]),
             ("with q as (select id from dbo.jobs) select id from q", &[("dbo.jobs", Read)]),
             ("with p as (select id from dbo.jobs), q as (select id from p) select id from q with (xlock)", &[("dbo.jobs", Readlock)]),
+            // An alias inside a parenthesized join is one a write's target names, as the catalog
+            // compares names.
+            ("delete users from (dbo.audit_users as users join dbo.flags f on f.id = users.id) where users.id = 1", &[("dbo.audit_users", Write), ("dbo.flags", Read)]),
+            ("update x set n = 1 from (dbo.bill as [X ] join dbo.users u on u.id = [X ].id)", &[("dbo.bill", Write), ("dbo.users", Read)]),
+            // A later WITH query is not seen from an earlier one, and a WITH query sees itself only
+            // where it may be recursive.
+            ("with a as (select id from b), b as (select id from dbo.t) delete from a", &[("b", Write), ("dbo.t", Read)]),
+            ("with [r ] (n) as (select id from dbo.t union all select n + 1 from R where n < 3) delete from dbo.u where id in (select n from r)", &[("dbo.t", Read), ("dbo.u", Write)]),
+            // A WITH query named like a table variable is what the variable's name names.
+            ("declare @q table (id int); with [@q] as (select id from dbo.jobs) delete from @q where id = 1", &[("dbo.jobs", Write)]),
+            ("declare @q table (id int); with [@Q] as (select id from dbo.jobs) select id from @q with (updlock)", &[("dbo.jobs", Readlock)]),
         ];
         for (sql, expected) in cases {
             let r = reading(sql);
