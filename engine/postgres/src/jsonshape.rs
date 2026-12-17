@@ -686,7 +686,7 @@ impl Builder<'_> {
                         // would fail beside a bare column of the context's own probe. Where the
                         // statement's own expressions have a probe that carries it, that one does.
                         let from = Level::of(&self.stack[self.stack.len() - 1].from, self.withs.last().unwrap_or(&Withs::default()), self.columns);
-                        if !crate::infer::aggregates(expr, self.dialect, self.trust, None, Some(&self.fields), &|n| from.column_type(n, self.columns)) || self.outside_aggregates(self.stack.len() - 1) {
+                        if !crate::infer::aggregates(expr, self.dialect, self.trust, None, Some(&self.fields), &|n| from.column_type(n, self.columns)) || self.reads_grouped_rows(self.read_over(expr).1) {
                             return self.leaf(expr);
                         }
                         let top = self.stack.len() - 1;
@@ -869,12 +869,9 @@ impl Builder<'_> {
         // rows and it is a window.
         let items = match f.agg_filter.as_deref() {
             None => {
-                // A window call reads the grouped rows, so its argument is an expression of the
-                // query's own, under its GROUP BY, and no aggregate's.
-                let inside = usize::from(f.over.is_none());
-                self.in_aggregate += inside;
+                self.in_aggregate += 1;
                 let items = self.walk(value);
-                self.in_aggregate -= inside;
+                self.in_aggregate -= 1;
                 items
             }
             Some(filter) => {
@@ -1085,14 +1082,14 @@ impl Builder<'_> {
         // An expression of a query's own outside its aggregates' arguments may aggregate, so it
         // goes in the probe that carries the query's GROUP BY. A bare column is valid without it,
         // and stays beside the arguments.
-        let grouped = self.outside_aggregates(depth) && !matches!(expr.node, Some(NodeEnum::ColumnRef(_)));
+        let grouped = self.reads_grouped_rows(aggregates) && !matches!(expr.node, Some(NodeEnum::ColumnRef(_)));
         let mut wanted = self.drafted(&read_over, None);
         wanted.grouped = grouped;
         wanted.aggregates = aggregates;
         wanted.held = held;
-        // Under a GROUP BY no probe can carry ([`names_output`]), a value of both an aggregate and a
-        // column is refused, and every value of its probe with it: it has one of its own, under a
-        // context id of its own.
+        // A value of both an aggregate and a column is refused without its GROUP BY, where no probe
+        // can carry it ([`names_output`]) or a subquery's window call reads it, and every value of its
+        // probe with it: it has one of its own, under a context id of its own.
         if aggregates && !grouped && self.reads_beside_aggregates(&expr) {
             self.next_ctx += 1;
             wanted.ctx = self.next_ctx;
@@ -1124,6 +1121,16 @@ impl Builder<'_> {
     fn outside_aggregates(&self, at: usize) -> bool {
         let inside = if at == self.stack.len() - 1 { self.in_aggregate > 0 } else { self.stack[at].owned > 0 };
         !inside && self.groups.contains_key(&self.stack[at].ctx)
+    }
+
+    /// Whether a value where the walk stands, which `aggregates` or not, is read from its query's
+    /// grouped rows: outside its aggregates' arguments, or in a window call's. No aggregate holds
+    /// another, so a value of the statement's own that aggregates inside a call's argument stands in a
+    /// window call's. A subquery's may read a column of a query around it, which its GROUP BY does not
+    /// hold, and would cost the values beside it their probe.
+    fn reads_grouped_rows(&self, aggregates: bool) -> bool {
+        let top = self.stack.len() - 1;
+        self.outside_aggregates(top) || (aggregates && top == 0 && self.groups.contains_key(&self.stack[top].ctx))
     }
 
     /// Whether a plain aggregate where the walk stands has a row in every group: the query that owns
@@ -3127,6 +3134,10 @@ mod tests {
             let p = shapes(&format!("SELECT p.id AS g, jsonb_build_object('n', max(p.title)) AS o, {call} AS counts, jsonb_agg(min(p.title)) OVER () AS m FROM posts p GROUP BY g, p.title"));
             assert_eq!(p.probes.iter().map(|q| q.sql.as_str()).collect::<Vec<_>>(), ["SELECT max(p.title) AS a0, min(p.title) AS a1 FROM posts p", "SELECT count(*) + p.id AS a0 FROM posts p"], "{call}");
         }
+        // In a subquery it may read a column of the query around, which the subquery's GROUP BY does not
+        // hold, so it has a probe of its own there too.
+        let p = shapes("SELECT (SELECT jsonb_build_object('n', count(*), 'sums', jsonb_agg(max(c.id) + p.id) OVER (), 'top', jsonb_agg(max(c.id)) OVER ()) FROM comments c GROUP BY c.post_id LIMIT 1) AS o FROM posts p");
+        assert_eq!(p.probes.iter().map(|q| q.sql.as_str()).collect::<Vec<_>>(), ["SELECT count(*) AS a0 FROM comments c GROUP BY c.post_id", "SELECT max(c.id) + p.id AS a0 FROM comments c", "SELECT max(c.id) AS a0 FROM comments c"]);
     }
 
     #[test]

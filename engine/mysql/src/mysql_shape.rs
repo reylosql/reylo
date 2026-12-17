@@ -888,9 +888,9 @@ impl Builder<'_> {
     }
 
     /// Whether the walk stands in the select list of a query that groups or aggregates, outside the
-    /// arguments of its aggregates; a window call's read the grouped rows, as the rest of the list does.
+    /// arguments of its aggregates.
     fn outside_aggregates(&self) -> bool {
-        self.reads_grouped_rows() && self.groups.contains_key(&self.stack[self.stack.len() - 1].ctx)
+        self.in_aggregate == 0 && self.groups.contains_key(&self.stack[self.stack.len() - 1].ctx)
     }
 
     /// Whether an aggregate where the walk stands is one of a query whose every group holds a row:
@@ -987,12 +987,22 @@ impl Builder<'_> {
     /// `e` as an item of the probe for where the walk stands, the one that carries its query's GROUP BY
     /// where `grouped`: its probe and its place there.
     fn item(&mut self, e: Expr, grouped: bool) -> Option<(usize, usize)> {
-        let ctx = self.stack[self.stack.len() - 1].ctx;
+        let mut ctx = self.stack[self.stack.len() - 1].ctx;
+        // What a window call reads of the grouped rows may aggregate, and goes under the statement's
+        // GROUP BY then. It has a probe of its own where none can be carried, and in a subquery, where
+        // it may read a column of a query around it that the subquery's GROUP BY does not hold.
+        let windowed = self.in_window > 0 && self.reads_grouped_rows() && crate::mysql::has_aggregate(&e);
+        let carried = windowed && self.stack.len() == 1 && self.groups.contains_key(&ctx);
+        let grouped = grouped || carried;
+        if windowed && !carried {
+            self.next_ctx += 1;
+            ctx = self.next_ctx;
+        }
         let probe = match self.drafts.iter().position(|d| d.ctx == ctx && d.grouped == grouped) {
             Some(i) => i,
             None => {
                 let i = self.draft()?;
-                self.drafts[i].grouped = grouped;
+                (self.drafts[i].ctx, self.drafts[i].grouped) = (ctx, grouped);
                 i
             }
         };
@@ -1574,6 +1584,20 @@ mod tests {
         assert!(matches!(plan_of("select json_objectagg(u.name, u.id) over (partition by u.n) as o from users u").columns.first(), Some((0, Shape::Record { non_null: true, .. }))));
         assert!(matches!(plan_of("select json_objectagg(u.name, u.id) over (rows between 1 following and 1 following) as o from users u").columns.first(), Some((0, Shape::Record { non_null: false, .. }))));
         assert!(matches!(plan_of("select json_objectagg(u.name, u.id) as o from users u group by u.n with rollup").columns.first(), Some((0, Shape::Record { non_null: false, .. }))));
+    }
+
+    #[test]
+    fn a_window_call_reads_the_grouped_rows() {
+        let probes = |sql: &str| plan(&query(sql), &Columns::new()).probes.into_iter().map(|p| p.sql).collect::<Vec<_>>();
+        for call in ["json_arrayagg(count(*) + u.id) over ()", "json_objectagg(u.name, count(*) + u.id) over ()"] {
+            // What it aggregates goes in the probe that carries the GROUP BY: one without it would be
+            // refused for every column it holds.
+            assert_eq!(probes(&format!("select json_object('id', u.id, 'n', max(u.name)) as o, {call} as a from users u group by u.id, u.name")), ["SELECT u.id FROM users u", "SELECT max(u.name), count(*) + u.id FROM users u GROUP BY u.id, u.name"], "{call}");
+            // It has a probe of its own where the GROUP BY names a column of the select list, which no
+            // probe can carry, and in a subquery, where it may read a column of the query around.
+            assert_eq!(probes(&format!("select u.id as g, json_object('name', u.name) as o, {call} as a from users u group by g, u.name")), ["SELECT u.name FROM users u", "SELECT count(*) + u.id FROM users u"], "{call}");
+            assert_eq!(probes(&format!("select (select json_object('name', u.name, 'a', {call}) from users u group by u.id, u.name limit 1) as o")), ["SELECT u.name FROM users u", "SELECT count(*) + u.id FROM users u"], "{call}");
+        }
     }
 
     #[test]
