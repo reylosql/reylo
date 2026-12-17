@@ -28,6 +28,8 @@ test("defaults follow the value into nested objects, arrays, allOf, and the bran
   };
   assert.deepEqual(withDefaults(schema, [{ big: true }, {}]), [{ big: true, n: 1, size: "L" }, { n: 1, size: "S" }]);
   assert.deepEqual(withDefaults({ prefixItems: [{ default: 1 }, { default: 2 }] }, []), [1, 2]);
+  const keyed = { patternProperties: { "^x": { properties: { n: { default: 1 } } } }, additionalProperties: { properties: { m: { default: 2 } } } };
+  assert.deepEqual(withDefaults(keyed, { x1: {}, y: {} }), { x1: { n: 1 }, y: { m: 2 } });
 });
 
 test("a failure names its place as a JSON Pointer", () => {
@@ -35,9 +37,46 @@ test("a failure names its place as a JSON Pointer", () => {
   assert.deepEqual(validate(schema, { "a/b": [1, -1] }), { path: "/a~1b/1", message: "must be at least 0" });
   assert.deepEqual(validate(schema, { c: 1 }), { path: "/c", message: "is a key the schema does not allow" });
   assert.equal(validate(schema, { "a/b": [] }), undefined);
+  // `~` and `/` are escaped in every key a path names, in that order, and any other key is as it is.
+  for (const [key, segment] of [["a/b", "a~1b"], ["a~b", "a~0b"], ["~1", "~01"], ["ø", "ø"], ["", ""]] as const) {
+    const at = (message: string) => ({ path: `/0/${segment}`, message });
+    const one = (item: object) => ({ type: "array", items: item });
+    assert.deepEqual(validate(one({ properties: { [key]: { type: "integer" } } }), [{ [key]: "x" }]), at("must be integer, got a string"));
+    assert.deepEqual(validate(one({ additionalProperties: false }), [{ [key]: 1 }]), at("is a key the schema does not allow"));
+    assert.deepEqual(validate(one({ unevaluatedProperties: false }), [{ [key]: 1 }]), at("is a key the schema does not allow"));
+    assert.deepEqual(validate(one({ propertyNames: false }), [{ [key]: 1 }]), at("is a key whose name the schema does not allow"));
+  }
   // A format is asserted.
   assert.deepEqual(validate({ type: "string", format: "date-time" }, "2026-13-01T00:00:00Z"), { path: "", message: "must be a date-time" });
   assert.equal(validate({ type: "string", format: "date-time" }, "2026-10-20T10:00:00.5+02:00"), undefined);
+});
+
+test("unevaluatedProperties: false sees the keys every applicator at its place evaluated where it passed, and no others", () => {
+  const closed = (schema: object) => ({ ...schema, unevaluatedProperties: false });
+  const a = { properties: { a: true } };
+  for (const schema of [
+    closed({ allOf: [a] }),
+    closed({ anyOf: [{ required: ["none"] }, a] }),
+    closed({ oneOf: [a, { required: ["none"] }] }),
+    closed({ if: a }),
+    closed({ if: false, else: a }),
+    closed({ if: true, then: a }),
+    closed({ dependentSchemas: { a } }),
+    closed({ allOf: [{ anyOf: [{ if: { required: ["a"] }, then: { oneOf: [{ dependentSchemas: { a } }] } }] }] }),
+  ]) {
+    assert.equal(validate(schema, { a: 1 }), undefined, JSON.stringify(schema));
+    assert.deepEqual(validate(schema, { a: 1, b: 2 }), { path: "/b", message: "is a key the schema does not allow" }, JSON.stringify(schema));
+  }
+  for (const every of [{ unevaluatedProperties: true }, { additionalProperties: true }]) assert.equal(validate(closed({ anyOf: [every] }), { a: 1, b: 2 }), undefined);
+  // A subschema that fails after evaluating `b` evaluates nothing, nor does one inside `not` or at another place.
+  const b = { properties: { b: true }, allOf: [false] };
+  for (const schema of [closed({ anyOf: [a, b] }), closed({ if: b, else: a }), closed({ ...a, not: b }), closed({ properties: { a: { properties: { b: true } } } })]) {
+    assert.deepEqual(validate(schema, { a: { b: 2 }, b: 2 }), { path: "/b", message: "is a key the schema does not allow" }, JSON.stringify(schema));
+  }
+  // One closed at another place closes only its own.
+  const inner = { properties: { a: closed({ allOf: [{ properties: { x: true } }] }) } };
+  assert.equal(validate(closed(inner), { a: { x: 1 } }), undefined);
+  assert.deepEqual(validate(inner, { a: { x: 1, y: 1 }, b: 1 }), { path: "/a/y", message: "is a key the schema does not allow" });
 });
 
 // JSON.stringify writes the value the statement stores: it leaves out a key whose value is

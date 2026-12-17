@@ -23,7 +23,7 @@ use crate::returning::{self, Rows};
 use crate::types::{Cardinality, CheckFacts, DescribedColumn, DescribedStatement, Kind as TyKind, NonFinite, StatementKind, Type};
 use syntax::postgres::protobuf::node::Node as NodeEnum;
 use serde_json::{json, Value};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// How many statements one analysis may synthesize to settle its columns beside those the
@@ -569,14 +569,16 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
 fn analyze_here(sql: &str, host: &Host) -> Lazy<Analysis> {
     // Postgres types every use of `$1` as one parameter, which a cast or a column converts.
     let typing = crate::uses::Typing::Shared(&analyze::converted_at);
+    // Every analysis of this round reads the session from the same answers.
+    let session = Session::default();
     crate::uses::analyze(sql, Dialect::Postgres, host, typing, &|sql| {
-        crate::structured::analyze(sql, Dialect::Postgres, host, &|sql, marked, _| analyze_plain(sql, host, marked), &|diagnostics| bare_of(sql, Dialect::Postgres, diagnostics))
+        crate::structured::analyze(sql, Dialect::Postgres, host, &|sql, marked, _| analyze_plain(sql, host, marked, &session), &|_| None, &|diagnostics| bare_of(sql, Dialect::Postgres, diagnostics))
     })
 }
 
 /// The analysis of a statement without structured parameters; `marked` names the parameters cast
 /// to `nullable(…)`.
-fn analyze_plain(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
+fn analyze_plain(sql: &str, host: &Host, marked: &[String], session: &Session) -> Lazy<Analysis> {
     let lexed = match lexed(sql, Dialect::Postgres) {
         Ok(l) => l,
         Err(bare) => return Some(bare),
@@ -588,7 +590,7 @@ fn analyze_plain(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     if is_select {
         crate::bodies::ask(parsed.as_ref().map_or(&[], |p| p.functions.as_slice()), host);
     }
-    let engine = Engine::new(host);
+    let engine = Engine::new(host, session);
     let analysis = engine.run(sql, &lexed, marked)?;
     if !is_select {
         return Some(analysis);
@@ -596,13 +598,13 @@ fn analyze_plain(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     // The statement with each call replaced by the body it runs, analyzed as a statement of its own:
     // what that says narrows what the statement as written says, column for column.
     let nullable: HashSet<String> = analysis.rewritten.order.iter().enumerate().filter(|(_, n)| marked.contains(n)).map(|(k, _)| (k + 1).to_string()).collect();
-    let Some(expanded) = crate::bodies::expand(&analysis.rewritten.sql, &nullable, host)? else { return Some(analysis) };
+    let Some(expanded) = crate::bodies::expand(&analysis.rewritten.sql, &nullable, host, session)? else { return Some(analysis) };
     let Some((text, order)) = crate::bodies::renumbered(&expanded.sql) else { return Some(analysis) };
     // An argument the body reads as a parameter of its own may be null.
     let inner_marked: Vec<String> = order.iter().enumerate().filter(|(_, old)| nullable.contains(*old) || expanded.fresh.contains(*old)).map(|(i, _)| (i + 1).to_string()).collect();
     // An argument a body reads twice is one value, written twice here.
     let Ok(inner_lexed) = lex::lex(&text, Dialect::Postgres) else { return Some(analysis) };
-    let inner = Engine::new(host);
+    let inner = Engine::new(host, session);
     let read = inner.run(&text, &inner_lexed, &inner_marked)?;
     let (declared, found) = (engine.column_oids.borrow(), inner.column_oids.borrow());
     // A function whose body belies its label runs again for each call, where its body in place is a
@@ -692,9 +694,10 @@ fn narrowed(mut analysis: Analysis, declared: &[u32], read: Analysis, found: &[u
 /// the statement itself.
 pub fn describe(sql: &str, host: &Host) -> Lazy<Result<DescribedStatement, DbError>> {
     host.on_engine_stack(|host| {
-        let engine = Engine::new(host);
+        let session = Session::default();
+        let engine = Engine::new(host, &session);
         let parsed = analyze::analyze(sql).ok();
-        let trust = trust(host).map(|trust| Trust { null_equals: infer::compares_with_null(sql), ..trust });
+        let trust = session.trust(host).map(|trust| Trust { null_equals: infer::compares_with_null(sql), ..trust.clone() });
         let relations = relations_of(parsed.as_ref());
         engine.described(sql, parsed.as_ref(), &relations, trust.as_ref(), &[]).map(|r| r.map(|(_, described)| described))
     })
@@ -729,9 +732,10 @@ pub struct ShapedStatement {
 /// types, as they narrow [`analyze`]'s. `Some(Err)` is the server's refusal of the statement itself.
 pub fn shaped(sql: &str, host: &Host) -> Lazy<Result<ShapedStatement, DbError>> {
     host.on_engine_stack(|host| {
-        let engine = Engine::new(host);
+        let session = Session::default();
+        let engine = Engine::new(host, &session);
         let parsed = analyze::analyze(sql).ok();
-        let trust = trust(host).map(|trust| Trust { null_equals: infer::compares_with_null(sql), ..trust });
+        let trust = session.trust(host).map(|trust| Trust { null_equals: infer::compares_with_null(sql), ..trust.clone() });
         let relations = relations_of(parsed.as_ref());
         let described = engine.described(sql, parsed.as_ref(), &relations, trust.as_ref(), &[]);
         let columns = columns_where(true, sql, host);
@@ -756,7 +760,7 @@ pub fn trust(host: &Host) -> Lazy<Trust> {
     let operators = infer::postgres_operator_names();
     let functions = infer::postgres_function_names();
     let rows = host.query(TRUST_QUERY, vec![json!(operators), json!(functions)], Scope::Session)?;
-    let asked: HashSet<String> = operators.iter().chain(&functions).map(|n| n.to_string()).collect();
+    let asked: HashSet<String> = operators.iter().chain(functions).map(|n| n.to_string()).collect();
     let mut trust = Trust { shadowed: HashSet::new(), asked: Some(std::sync::Arc::new(asked)), cast_targets: Some(HashSet::new()), ..Default::default() };
     match rows {
         Ok(rows) => {
@@ -803,7 +807,7 @@ pub fn trust(host: &Host) -> Lazy<Trust> {
             }
             trust.overloads = Some(crate::resolution::Shared(std::sync::Arc::new(crate::resolution::Overloads::read(&rows, &mut trust.shadowed))));
         }
-        Err(_) => trust.shadowed.extend(operators.iter().chain(&functions).map(|n| n.to_string())),
+        Err(_) => trust.shadowed.extend(operators.iter().chain(functions).map(|n| n.to_string())),
     }
     Some(trust)
 }
@@ -813,22 +817,27 @@ pub fn trust(host: &Host) -> Lazy<Trust> {
 /// every operator a set-returning function implements. A view among the relations comes with its
 /// defining statement and the keys of the tables that statement reads, as an analysis reads them.
 pub fn catalog(host: &Host, functions: &[String], relations: &[String]) -> Lazy<Catalog> {
+    catalog_in(host, functions, relations, &Session::default())
+}
+
+/// [`catalog`], in an analysis that reads the session once ([`Session`]).
+pub(crate) fn catalog_in(host: &Host, functions: &[String], relations: &[String], session: &Session) -> Lazy<Catalog> {
     let relations = sorted(relations.to_vec());
-    let engine = Engine::new(host);
+    let engine = Engine::new(host, session);
     let prefetched = engine.prefetch(&relations);
-    let operators = set_returning_operators(host);
+    let operators = session.operators(host);
     let rows = catalog_rows(host, functions, &relations);
-    let trust = trust(host);
+    let trust = session.trust(host);
     let (Some(()), Some(operators), Some(rows), Some(trust)) = (prefetched, operators, rows, trust) else { return None };
     let (views, view_relations, view_functions) = engine.viewed(&relations)?;
     let view_rows = if views.is_empty() { None } else { Some(catalog_rows(host, &view_functions, &view_relations)?) };
-    let mut catalog = build_catalog(&operators, rows);
+    let mut catalog = build_catalog(operators, rows);
     if let Some(rows) = view_rows {
-        merge_keys(&mut catalog, build_catalog(&operators, rows));
+        merge_keys(&mut catalog, build_catalog(operators, rows));
     }
     crate::bodies::belied_labels(&mut catalog, host)?;
     catalog.views = views;
-    trusted(&mut catalog, &trust);
+    trusted(&mut catalog, trust);
     Some(catalog)
 }
 
@@ -870,8 +879,35 @@ fn trusted(catalog: &mut Catalog, trust: &Trust) {
     catalog.deterministic_only = trust.deterministic_only;
 }
 
-/// The operators some set-returning function implements, and the set-returning functions one argument can call.
-fn set_returning_operators(host: &Host) -> Lazy<(HashSet<String>, HashSet<String>, HashSet<String>)> {
+/// What an analysis asks of the session ([`Scope::Session`]), each read once: the host's answers do
+/// not change while it runs, whichever of its statements, engines, catalogs and function bodies
+/// reads them. What
+/// a statement says of itself (`null_equals`, its parameters) goes on a copy of its trust, never on
+/// this one.
+#[derive(Default)]
+pub(crate) struct Session {
+    trust: OnceCell<Lazy<Trust>>,
+    operators: OnceCell<Lazy<Operators>>,
+}
+
+impl Session {
+    /// The session's [`trust`].
+    pub(crate) fn trust(&self, host: &Host) -> Lazy<&Trust> {
+        self.trust.get_or_init(|| trust(host)).as_ref()
+    }
+
+    /// The session's [`set_returning_operators`].
+    fn operators(&self, host: &Host) -> Lazy<&Operators> {
+        self.operators.get_or_init(|| set_returning_operators(host)).as_ref()
+    }
+}
+
+/// The operators some set-returning function implements, the set-returning functions one argument
+/// can call, and the operators a function that is not immutable implements.
+type Operators = (HashSet<String>, HashSet<String>, HashSet<String>);
+
+/// The session's [`Operators`].
+fn set_returning_operators(host: &Host) -> Lazy<Operators> {
     let names = |sql, set_returning: bool| {
         host.query(sql, vec![], Scope::Session).map(|rows| rows.unwrap_or_default().iter().filter(|r| !set_returning || r.get(1).and_then(as_bool) == Some(true)).filter_map(|r| r.first().and_then(as_str).map(String::from)).collect::<HashSet<String>>())
     };
@@ -890,11 +926,11 @@ fn set_returning_operators(host: &Host) -> Lazy<(HashSet<String>, HashSet<String
 /// its label; those whose every overload is an aggregate; the operators a function that is not
 /// immutable implements. A question in the same round as the row-count proof's, with the same
 /// answers.
-fn immutable(host: &Host, functions: &[String]) -> Lazy<infer::Immutable> {
+fn immutable(host: &Host, functions: &[String], session: &Session) -> Lazy<infer::Immutable> {
     let rows = if functions.is_empty() { Some(Ok(Vec::new())) } else { host.query_each(cardinality::FUNCTIONS_QUERY, functions.iter().map(|f| vec![json!([f])]), Scope::Statement) };
-    let operators = set_returning_operators(host);
+    let operators = session.operators(host);
     let (rows, (_, _, mutable_operators)) = (rows?, operators?);
-    let mut immutable = infer::Immutable { mutable_operators, ..Default::default() };
+    let mut immutable = infer::Immutable { mutable_operators: mutable_operators.clone(), ..Default::default() };
     for row in rows.unwrap_or_default() {
         let Some(name) = row.first().and_then(as_str) else { continue };
         let flag = |at: usize| row.get(at).and_then(as_bool);
@@ -1011,6 +1047,8 @@ struct Comments {
 
 struct Engine<'a> {
     host: &'a Host<'a>,
+    /// What the analysis asks of the session, which its engines share.
+    session: &'a Session,
     registry: RefCell<TypeRegistry>,
     /// The parse-named relations' columns: relation oid → (name, attnum → NOT NULL).
     relations: RefCell<HashMap<u32, (String, HashMap<i32, bool>)>>,
@@ -1097,8 +1135,8 @@ struct Nullable {
 }
 
 impl<'a> Engine<'a> {
-    fn new(host: &'a Host<'a>) -> Engine<'a> {
-        Engine { host, registry: RefCell::new(TypeRegistry::with_builtins()), relations: RefCell::new(HashMap::new()), columns_by_name: RefCell::new(HashMap::new()), oids_by_name: RefCell::new(HashMap::new()), stored: RefCell::new(HashSet::new()), column_types: RefCell::new(HashMap::new()), written_facts: RefCell::new(HashMap::new()), views: RefCell::new(HashMap::new()), with_stack: RefCell::new(Vec::new()), probed: RefCell::new(HashSet::new()), prewarmed: RefCell::new(HashSet::new()), probing: RefCell::new(Vec::new()), probe_calls: Cell::new(0), settled: RefCell::new(HashMap::new()), assumptions: Cell::new(0), casts: RefCell::new(Vec::new()), pinned: Cell::new(false), written: RefCell::new(HashMap::new()), written_values: RefCell::new(HashMap::new()), comments: RefCell::new(Comments::default()), limits: Cell::new(Limits { probes: MAX_PROBES, calls: MAX_PROBE_CALLS }), column_oids: RefCell::new(Vec::new()), belied: RefCell::new(Vec::new()) }
+    fn new(host: &'a Host<'a>, session: &'a Session) -> Engine<'a> {
+        Engine { host, session, registry: RefCell::new(TypeRegistry::with_builtins()), relations: RefCell::new(HashMap::new()), columns_by_name: RefCell::new(HashMap::new()), oids_by_name: RefCell::new(HashMap::new()), stored: RefCell::new(HashSet::new()), column_types: RefCell::new(HashMap::new()), written_facts: RefCell::new(HashMap::new()), views: RefCell::new(HashMap::new()), with_stack: RefCell::new(Vec::new()), probed: RefCell::new(HashSet::new()), prewarmed: RefCell::new(HashSet::new()), probing: RefCell::new(Vec::new()), probe_calls: Cell::new(0), settled: RefCell::new(HashMap::new()), assumptions: Cell::new(0), casts: RefCell::new(Vec::new()), pinned: Cell::new(false), written: RefCell::new(HashMap::new()), written_values: RefCell::new(HashMap::new()), comments: RefCell::new(Comments::default()), limits: Cell::new(Limits { probes: MAX_PROBES, calls: MAX_PROBE_CALLS }), column_oids: RefCell::new(Vec::new()), belied: RefCell::new(Vec::new()) }
     }
 
     fn run(&self, sql: &str, lexed: &Lexed, marked: &[String]) -> Lazy<Analysis> {
@@ -1149,15 +1187,15 @@ impl<'a> Engine<'a> {
             diagnostics.push(diag(format!("The parameter {written} is cast to nullable(…), but it is written to {relation}.{column}, which refuses null: cast it to its type alone."), at.start, at.end - at.start, crate::structured::CODE));
         }
         let nullable = nullable.map(|n| n.params);
-        let immutable = immutable(self.host, parsed.as_ref().map(|p| p.functions.as_slice()).unwrap_or(&[]));
-        let trust = trust(self.host).zip(nullable.clone()).zip(immutable).map(|((mut trust, nullable), immutable)| {
+        let immutable = immutable(self.host, parsed.as_ref().map(|p| p.functions.as_slice()).unwrap_or(&[]), self.session);
+        let trust = self.session.trust(self.host).cloned().zip(nullable.clone()).zip(immutable).map(|((mut trust, nullable), immutable)| {
             trust.non_null_params = true;
             trust.nullable_params = nullable;
             trust.null_equals = infer::compares_with_null(&rewritten.sql);
             trust.immutable = Some(std::sync::Arc::new(immutable));
             trust
         });
-        let operators = set_returning_operators(self.host);
+        let operators = self.session.operators(self.host);
         let written = self.written_columns(parsed.as_ref(), &relations);
         // Each parameter written whole and bare, the SELECT that feeds an INSERT included, with its column.
         let bare_written = parsed.as_ref().map_or(Some(Vec::new()), |p| self.columns_of(&p.bare, &relations));
@@ -1201,9 +1239,9 @@ impl<'a> Engine<'a> {
         *self.column_oids.borrow_mut() = raw.columns.iter().map(|c| c.oid).collect();
         let trust = Trust { param_types: raw.params.clone(), ..trust };
         // The catalog the row-count proof reads, with what the describe and the trust settled.
-        let mut catalog = build_catalog(&operators, catalog_rows);
+        let mut catalog = build_catalog(operators, catalog_rows);
         if let Some(rows) = view_rows {
-            merge_keys(&mut catalog, build_catalog(&operators, rows));
+            merge_keys(&mut catalog, build_catalog(operators, rows));
         }
         *self.belied.borrow_mut() = crate::bodies::belied_labels(&mut catalog, self.host)?;
         catalog.views = view_definitions;
@@ -1272,6 +1310,19 @@ impl<'a> Engine<'a> {
             let delimiter = registry.delimiter(col.type_oid);
             columns.push(Column { name: col.name.clone(), ty, nullable, comment, delimiter, described: None });
         }
+        // Each parameter's columns by its number, gathered once: those it is written to, and those
+        // it is written to whole and bare.
+        let by_number = |list: &[(i32, u32, i32)]| {
+            let mut out: Vec<Vec<(u32, i32)>> = vec![Vec::new(); lexed.params.len()];
+            for &(n, rel, att) in list {
+                if let Some(columns) = usize::try_from(n).ok().and_then(|n| n.checked_sub(1)).and_then(|k| out.get_mut(k)) {
+                    columns.push((rel, att));
+                }
+            }
+            out
+        };
+        let (written_to, bare_written_to) = (by_number(&written), by_number(&bare_written));
+        let bare_numbers: HashSet<i32> = parsed.as_ref().map(|p| p.bare.iter().map(|(n, _, _)| *n).collect()).unwrap_or_default();
         let params = lexed
             .params
             .iter()
@@ -1282,18 +1333,18 @@ impl<'a> Engine<'a> {
                 // A parameter written whole to a JSON column a CHECK holds to a JSON Schema takes
                 // the values that schema admits, and those of every such column it fills.
                 let sources = self.written.borrow();
-                let schemas: Vec<(String, Validators)> = written.iter().filter(|(n, _, _)| *n == i as i32 + 1).flat_map(|(_, rel, att)| sources.get(&(*rel, *att)).cloned().unwrap_or_default()).collect();
+                let schemas: Vec<(String, Validators)> = written_to[i].iter().flat_map(|(rel, att)| sources.get(&(*rel, *att)).cloned().unwrap_or_default()).collect();
                 let document = if schemas.is_empty() { None } else { crate::schema_type::checked_type(&schemas) };
                 // A bare parameter written whole to a string column a CHECK keeps to a list of
                 // strings takes those strings alone, as its read does: the CHECK refuses every
                 // other value the write could give the column. A cast one is its cast's type,
                 // which may change the value on the way (`varchar(3)` cuts it short).
                 let kept = self.written_values.borrow();
-                let bare = parsed.as_ref().is_some_and(|p| p.bare.iter().any(|(n, _, _)| *n == i as i32 + 1));
-                let values = written
+                let bare = bare_numbers.contains(&(i as i32 + 1));
+                let values = written_to[i]
                     .iter()
-                    .filter(|(n, _, _)| bare && *n == i as i32 + 1)
-                    .filter_map(|(_, rel, att)| kept.get(&(*rel, *att)))
+                    .filter(|_| bare)
+                    .filter_map(|(rel, att)| kept.get(&(*rel, *att)))
                     .fold(None, |known: Option<Vec<String>>, values| Some(match known {
                         Some(known) => known.into_iter().filter(|v| values.contains(v)).collect(),
                         None => values.clone(),
@@ -1304,7 +1355,7 @@ impl<'a> Engine<'a> {
                 // a longer string, so the column's type is the stricter one, never the looser.
                 let modified = {
                     let types = self.column_types.borrow();
-                    let mut typmods = bare_written.iter().filter(|(n, _, _)| *n == i as i32 + 1).map(|(_, rel, att)| types.get(&(*rel, *att)).filter(|(t, _)| *t == o).map(|(_, m)| *m));
+                    let mut typmods = bare_written_to[i].iter().map(|(rel, att)| types.get(&(*rel, *att)).filter(|(t, _)| *t == o).map(|(_, m)| *m));
                     let first = typmods.next().flatten();
                     first.filter(|m| *m >= 0 && typmods.all(|other| other == Some(*m)))
                 };
@@ -1312,13 +1363,13 @@ impl<'a> Engine<'a> {
                 // A bare parameter written whole to a column the CHECKs hold to bounds, a divisor or a
                 // pattern takes them, as it takes the strings above.
                 let held = self.written_facts.borrow();
-                let facts = written
+                let facts = written_to[i]
                     .iter()
-                    .filter(|(n, _, _)| bare && *n == i as i32 + 1)
-                    .filter_map(|(_, rel, att)| held.get(&(*rel, *att)))
+                    .filter(|_| bare)
+                    .filter_map(|(rel, att)| held.get(&(*rel, *att)))
                     .fold(CheckFacts::default(), |known, facts| known.and(facts.clone()));
                 // A parameter written to columns that share one comment carries it.
-                let mut noted = written.iter().filter(|(n, _, _)| *n == i as i32 + 1).map(|(_, rel, att)| comments.written.get(&(*rel, *att)));
+                let mut noted = written_to[i].iter().map(|(rel, att)| comments.written.get(&(*rel, *att)));
                 let first = noted.next().flatten();
                 let comment = first.filter(|c| noted.all(|other| other == Some(*c))).cloned();
                 Param { nullable, comment, delimiter: registry.delimiter(o), ..Param::new(name.clone(), facts.apply(with_document(with_values(ty, values.as_deref(), registry.holds_strings(o)), document.as_ref()))) }
@@ -1638,10 +1689,10 @@ impl<'a> Engine<'a> {
         let mut written: Vec<String> = parsed.bare.iter().chain(checked.iter().copied()).map(|(_, relation, _)| relation.clone()).collect();
         written.sort();
         written.dedup();
-        let trust = trust(self.host);
+        let trust = self.session.trust(self.host);
         // Which CHECKs are enforced is a column only PostgreSQL 18 has, so the query waits on the
         // server's version, which `trust` holds.
-        let refusing = trust.as_ref().and_then(|trust| by_relation(self.host, refusals_query(trust), &written));
+        let refusing = trust.and_then(|trust| by_relation(self.host, refusals_query(trust), &written));
         let prefetched = self.prefetch(relations);
         let (refusing, (), trust) = (refusing?, prefetched?, trust?);
         // Per relation, by attribute: whether the column refuses null.
@@ -1674,7 +1725,7 @@ impl<'a> Engine<'a> {
             attnums.insert((relation.to_string(), column.to_string()), attnum as i32);
         }
         for (relation, expressions) in &generated {
-            for column in refused_by_generated(expressions, &trust) {
+            for column in refused_by_generated(expressions, trust) {
                 if let Some(&attnum) = attnums.get(&(relation.clone(), column)) {
                     refuses.insert((relation.clone(), attnum), true);
                 }
@@ -1683,7 +1734,7 @@ impl<'a> Engine<'a> {
         // The columns only a child of plain inheritance refuses null in, for the writes that reach it.
         let mut by_children: HashSet<(String, i32)> = HashSet::new();
         for (relation, expressions) in &inherited {
-            for column in refused_by_generated(expressions, &trust) {
+            for column in refused_by_generated(expressions, trust) {
                 if let Some(&attnum) = attnums.get(&(relation.clone(), column)) {
                     by_children.insert((relation.clone(), attnum));
                 }
@@ -2294,7 +2345,7 @@ impl<'a> Engine<'a> {
         *self.written_values.borrow_mut() = written.iter().filter_map(|key| Some((*key, checks.values.get(key)?.clone()))).collect();
         *self.written_facts.borrow_mut() = written.iter().filter_map(|key| Some((*key, checks.facts.get(key)?.clone()))).collect();
         self.refine(sql, &mut described, trust)?;
-        with_check_items(sql, parsed, &raw, &checks, &mut described);
+        with_check_items(&self.own_columns(sql, parsed, &raw), &raw, &checks, &mut described);
         self.written_values(sql, parsed, &raw, &mut described, trust)?;
         self.without_missing_rows(sql, parsed, &raw, &mut described);
         self.written_through(sql, parsed, &raw, &mut described)?;
@@ -2450,6 +2501,13 @@ impl<'a> Engine<'a> {
         Some(())
     }
 
+    /// [`own_columns`] over the relations the parse named.
+    fn own_columns(&self, sql: &str, parsed: Option<&Parsed>, raw: &RawDescribe) -> Vec<bool> {
+        let (relations, by_name, oids) = (self.relations.borrow(), self.columns_by_name.borrow(), self.oids_by_name.borrow());
+        let (width, names) = (|key: &str| table_width(&relations, &oids, key), |key: &str| column_names(&by_name, key));
+        own_columns(sql, parsed, raw, &relations, &Tables { width: &width, names: &names })
+    }
+
     /// Per result column that reads a table's column as it is, and per column of `written`, what
     /// its CHECKs say of its values: the strings they keep it to ([`check_values`]; the caller
     /// takes them only where `=` is the built-in one a CHECK resolved to), the JSON Schema they
@@ -2457,10 +2515,10 @@ impl<'a> Engine<'a> {
     /// ([`check_items`]). The describe names a column's table and attribute only for a bare
     /// reference (through a view or a subquery too), so an expression over the column is never
     /// one. Nothing read through a set operation, whose provenance names the leftmost arm only
-    /// ([`own_provenance`]). With `checked_only`, only the JSON, string, float, `numeric` and
+    /// ([`own_columns`]). With `checked_only`, only the JSON, string, float, `numeric` and
     /// array columns, the ones a CHECK says something of.
     fn checks(&self, sql: &str, raw: &RawDescribe, parsed: Option<&Parsed>, written: &[(u32, i32)], checked_only: bool, trust: &Trust) -> Lazy<Checks> {
-        let own = own_provenance(sql, parsed, raw.columns.len());
+        let own = self.own_columns(sql, parsed, raw);
         let json = |oid: u32| {
             let registry = self.registry.borrow();
             !checked_only || jsonshape::is_json(&registry, oid) || registry.holds_strings(oid) || registry.is_number(oid) || registry.get(registry.resolve_domain(oid)).is_some_and(|t| t.kind == crate::pgtypes::TypeKind::Array)
@@ -2473,12 +2531,12 @@ impl<'a> Engine<'a> {
     /// The comment of each result column, by position, that reads a column as it is, and of each
     /// column of `written`, by relation and attribute. The describe names a column's table and attribute only for a
     /// bare reference, so an expression over the column has none; nothing read through a set
-    /// operation, whose provenance names the leftmost arm only ([`own_provenance`]). A column read
+    /// operation, whose provenance names the leftmost arm only ([`own_columns`]). A column read
     /// through a view names the view's column, whose own comment is the one it takes; one the view
     /// leaves without a comment takes that of the column the view's definition reads it from, where
     /// it reads one as it is.
     fn comments(&self, sql: &str, raw: &RawDescribe, parsed: Option<&Parsed>, written: &[(u32, i32)]) -> Lazy<Comments> {
-        let own = own_provenance(sql, parsed, raw.columns.len());
+        let own = self.own_columns(sql, parsed, raw);
         let mut pairs: Vec<(u32, i32)> = raw.columns.iter().zip(&own).filter(|(c, own)| **own && c.table != 0 && c.attnum > 0).map(|(c, _)| (c.table, c.attnum)).collect();
         pairs.extend(written.iter().copied());
         // Each view column's source, through views of views as far as the definitions are known.
@@ -2491,7 +2549,7 @@ impl<'a> Engine<'a> {
             let Some(definition) = self.views.borrow().get(&relation).cloned() else { continue };
             match self.host.describe(&definition) {
                 Some(Ok(view)) => {
-                    let own = own_provenance(&definition, analyze::analyze(&definition).ok().as_ref(), view.columns.len());
+                    let own = self.own_columns(&definition, analyze::analyze(&definition).ok().as_ref(), &view);
                     let at = attnum as usize - 1;
                     let Some(source) = view.columns.get(at).filter(|c| own[at] && c.table != 0 && c.attnum > 0).map(|c| (c.table, c.attnum)) else { continue };
                     sources.insert((relation, attnum), source);
@@ -2744,22 +2802,18 @@ impl<'a> Engine<'a> {
         // Under the top SELECT's grouping sets, a column no set nulls keeps its provenance.
         let grouping_nulled = if grouping && parsed.is_some() { infer::grouping_nulled(sql, trust).map(|n| crate::analysis::by_column(n, &infer::target_places(sql, raw.columns.len()), raw.columns.len(), true)) } else { None };
         // A set operation anywhere: provenance names the leftmost arm's column, which says
-        // nothing about the other arms ([`own_provenance`]). Such a column stays nullable; one
+        // nothing about the other arms ([`own_columns`]). Such a column stays nullable; one
         // read from a WITH query is settled from that query's own probe, whose arms are combined.
-        let own = own_provenance(sql, parsed, raw.columns.len());
-        // A table read twice: a top-level `alias.column` names its reading, though, the table the
-        // alias is a reading of and whether an outer join of the top FROM nulls it. A column whose
-        // provenance a set operation leaves unsure is no column `own` vouches for, and is read
-        // here for none.
-        // A table's width is its columns the catalog read, where one relation goes by the name.
-        let width = |name: &str| {
-            let mut tables = known.values().filter(|(n, _)| n == name);
-            match (tables.next(), tables.next()) {
-                (Some((_, columns)), None) => Some(columns.len()),
-                _ => None,
-            }
-        };
-        let aliased = if repeated && !grouping { aliased_columns(sql, raw.columns.len(), &width) } else { Vec::new() };
+        let own = self.own_columns(sql, parsed, raw);
+        // A table read twice: an `alias.column` names its reading, though, the table the alias is
+        // a reading of, or the one a subquery's column reads, and whether an outer join on the
+        // way to it nulls it. A column whose provenance a set operation leaves unsure is no column
+        // `own` vouches for, and is read here for none.
+        let by_name = self.columns_by_name.borrow();
+        let oids = self.oids_by_name.borrow();
+        let (width, names) = (|key: &str| table_width(&known, &oids, key), |key: &str| column_names(&by_name, key));
+        let aliased = if repeated && !grouping { aliased_columns(sql, raw.columns.len(), &Tables { width: &width, names: &names }) } else { Vec::new() };
+        drop((by_name, oids));
         // A column read straight from a WITH query, a derived table or a function in FROM is as
         // nullable as that item's own result says, whatever the catalog says of the table column
         // behind it. Each item answers by its place in the FROM, so a table read twice changes
@@ -3394,7 +3448,7 @@ impl<'a> Engine<'a> {
     /// row, under the catalog an analysis of it reads ([`catalog`]).
     fn exactly_one(&self, sql: &str, trust: &Trust) -> Lazy<bool> {
         let Ok(parsed) = analyze::analyze(sql) else { return Some(false) };
-        let catalog = catalog(self.host, &parsed.functions, &relations_of(Some(&parsed)))?;
+        let catalog = catalog_in(self.host, &parsed.functions, &relations_of(Some(&parsed)), self.session)?;
         Some(cardinality::exactly_one(sql, Dialect::Postgres, trust, &catalog).is_ok())
     }
 
@@ -3498,7 +3552,7 @@ impl<'a> Engine<'a> {
             }
         }
         self.refine(sql, &mut described, trust)?;
-        with_check_items(sql, parsed.as_ref(), &raw, &checks, &mut described);
+        with_check_items(&self.own_columns(sql, parsed.as_ref(), &raw), &raw, &checks, &mut described);
         self.written_values(sql, parsed.as_ref(), &raw, &mut described, trust)?;
         self.without_missing_rows(sql, parsed.as_ref(), &raw, &mut described);
         self.written_through(sql, parsed.as_ref(), &raw, &mut described)?;
@@ -3710,7 +3764,7 @@ fn missing_rows(sql: &str, origins: &[bool], columns: &dyn Fn(&str) -> Option<Ve
     let Ok(parsed) = crate::stack::view(sql) else { return none };
     let Some(top) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return none };
     // (the rows RETURNING can name, the target relation, the RETURNING list)
-    let shape = |node: &NodeEnum| -> Option<(Rows, String, Vec<syntax::postgres::protobuf::Node>)> {
+    fn shape(node: &NodeEnum) -> Option<(Rows, String, &[syntax::postgres::protobuf::Node])> {
         let (relation, clause) = match node {
             NodeEnum::InsertStmt(s) => (s.relation.as_ref()?, &s.returning_clause),
             NodeEnum::UpdateStmt(s) => (s.relation.as_ref()?, &s.returning_clause),
@@ -3719,7 +3773,7 @@ fn missing_rows(sql: &str, origins: &[bool], columns: &dyn Fn(&str) -> Option<Ve
             _ => return None,
         };
         Some((Rows::of(node)?, analyze::relation_name(&relation.schemaname, &relation.relname), jsonshape::returning(clause)))
-    };
+    }
     let reads_missing = |rows: &Rows, relation: &str, node: &syntax::postgres::protobuf::Node| {
         let known = columns(relation);
         rows.reads_missing(node, &|name| known.as_ref().is_some_and(|k| k.iter().any(|c| c == name)))
@@ -3735,7 +3789,7 @@ fn missing_rows(sql: &str, origins: &[bool], columns: &dyn Fn(&str) -> Option<Ve
     };
     for cte in with.map(|w| w.ctes.as_slice()).unwrap_or_default() {
         let Some(NodeEnum::CommonTableExpr(c)) = cte.node.as_ref() else { continue };
-        let Some((rows, relation, returning)) = c.ctequery.as_deref().and_then(|q| q.node.as_ref()).and_then(&shape) else { continue };
+        let Some((rows, relation, returning)) = c.ctequery.as_deref().and_then(|q| q.node.as_ref()).and_then(shape) else { continue };
         if !rows.all_present() && returning.iter().any(|r| reads_missing(&rows, &relation, r)) {
             return vec![true; count];
         }
@@ -3745,7 +3799,7 @@ fn missing_rows(sql: &str, origins: &[bool], columns: &dyn Fn(&str) -> Option<Ve
         return none;
     }
     let mut out = Vec::with_capacity(count);
-    for target in &returning {
+    for target in returning {
         let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { return vec![true; count] };
         let Some(val) = rt.val.as_deref() else { return vec![true; count] };
         let star = match val.node.as_ref() {
@@ -3793,6 +3847,31 @@ struct SublinkRows {
     tables: Vec<String>,
 }
 
+/// [`own_provenance`], and each column a set operation elsewhere in the statement leaves sure
+/// of: one [`aliased_columns`] follows to a reading of the table the describe names it from,
+/// through derived tables and LATERAL subqueries and no set operation, whose provenance is that
+/// reading's column. `relations` names the parse-named relations by oid.
+fn own_columns(sql: &str, parsed: Option<&Parsed>, raw: &RawDescribe, relations: &HashMap<u32, (String, HashMap<i32, bool>)>, tables: &Tables) -> Vec<bool> {
+    let mut own = own_provenance(sql, parsed, raw.columns.len());
+    if parsed.is_none() || own.iter().all(|o| *o) {
+        return own;
+    }
+    for ((own, col), reading) in own.iter_mut().zip(&raw.columns).zip(aliased_columns(sql, raw.columns.len(), tables)) {
+        *own |= reading.is_some_and(|(table, _)| col.attnum > 0 && relations.get(&col.table).is_some_and(|(name, _)| *name == table));
+    }
+    own
+}
+
+/// A table's columns' names in order, by the name a statement gives the table.
+fn column_names(by_name: &HashMap<String, BTreeMap<i32, (String, bool)>>, name: &str) -> Option<Vec<String>> {
+    by_name.get(name).map(|columns| columns.values().map(|(column, _)| column.clone()).collect())
+}
+
+/// A table's width: its columns the catalog read, by the name the statement gives the table.
+fn table_width(relations: &HashMap<u32, (String, HashMap<i32, bool>)>, oids: &HashMap<String, u32>, key: &str) -> Option<usize> {
+    oids.get(key).and_then(|oid| relations.get(oid)).map(|(_, columns)| columns.len())
+}
+
 /// Per result column of `sql`, whether the provenance the describe reports for it is its own. A
 /// set operation's columns trace to its leftmost arm, so where the statement holds one anywhere,
 /// only a bare reference to a column of a table in its own FROM is sure to be that column,
@@ -3821,11 +3900,11 @@ fn own_provenance(sql: &str, parsed: Option<&Parsed>, count: usize) -> Vec<bool>
 }
 
 /// Mark the arrays of `described` whose elements a CHECK keeps non-null ([`check_items`]): a bare
-/// read of the column, by its own provenance ([`own_provenance`]). After [`Engine::refine`], which
+/// read of the column, by its own provenance ([`own_columns`]). After [`Engine::refine`], which
 /// says what the statement's SQL says of an array's elements, and knows nothing of a CHECK.
-fn with_check_items(sql: &str, parsed: Option<&Parsed>, raw: &RawDescribe, checks: &Checks, described: &mut DescribedStatement) {
-    for ((col, raw), own) in described.columns.iter_mut().zip(&raw.columns).zip(own_provenance(sql, parsed, raw.columns.len())) {
-        if own && checks.items.contains(&(raw.table, raw.attnum)) {
+fn with_check_items(own: &[bool], raw: &RawDescribe, checks: &Checks, described: &mut DescribedStatement) {
+    for ((col, raw), own) in described.columns.iter_mut().zip(&raw.columns).zip(own) {
+        if *own && checks.items.contains(&(raw.table, raw.attnum)) {
             col.nullable_items = Some(false);
         }
     }
@@ -5023,7 +5102,7 @@ fn merge_keys(into: &mut Catalog, from: Catalog) {
     into.labelled.extend(from.labelled);
 }
 
-fn build_catalog(set_returning: &(HashSet<String>, HashSet<String>, HashSet<String>), rows: CatalogRows) -> Catalog {
+fn build_catalog(set_returning: &Operators, rows: CatalogRows) -> Catalog {
     let mut catalog = Catalog { set_returning_operators: set_returning.0.clone(), set_returning_attributes: set_returning.1.clone(), mutable_operators: set_returning.2.clone(), columns: Columns::from_rows(&rows.columns), ..Catalog::default() };
     for row in rows.columns {
         if let (Some(rel), Some(cols)) = (row.first().and_then(as_str), row.get(1).and_then(as_strings)) {
@@ -5168,144 +5247,257 @@ fn build_catalog(set_returning: &(HashSet<String>, HashSet<String>, HashSet<Stri
     catalog
 }
 
+/// What a FROM item's name reads, for a column read as `name.column` and a `*` over it.
+#[derive(Debug, Clone)]
+enum Reading {
+    /// A reading of the table of this name, and whether an outer join nulls it; `key` is the name
+    /// the statement gives it, which the catalog's column names go by ([`analyze::relation_name`]),
+    /// and `renamed` the alias's column list, which renames its first columns.
+    Table { table: String, nulled: bool, key: String, renamed: Vec<String> },
+    /// A subquery's columns in order, each by the name it goes by, where the text says it, and the
+    /// table reading it is, where it is a bare column of a table its own FROM reads ([`query_columns`]).
+    Query(Vec<(Option<String>, Option<(String, bool)>)>),
+}
+
+/// One result column: the name it goes by, where the text says it for certain ([`jsonshape::figured_name`]), and the table reading it is.
+type ColumnReading = (Option<String>, Option<(String, bool)>);
+
+/// What the catalog says of a table by the name a statement gives it ([`analyze::relation_name`]),
+/// schema and all: how many columns it has, and their names in order.
+struct Tables<'a> {
+    width: &'a dyn Fn(&str) -> Option<usize>,
+    names: &'a dyn Fn(&str) -> Option<Vec<String>>,
+}
+
 /// For each result column that the top SELECT's target list, or a write's RETURNING list, writes
 /// as `alias.column`, or that `alias.*` or a bare `*` expands to, where the alias is a table of the
 /// top FROM (a write's target among them, and its old and new rows by their names, nulled where
-/// the statement may not have the row): that table's name, and whether an outer join there nulls
-/// the alias (a WHERE that rules the NULLs out is not read, which leaves the column nullable).
-/// `width` is how many columns a table has, which `alias.*` expands to; a bare `*` is every FROM
-/// item's in turn, as Postgres expands it. Nothing where a star of an item `width` does not answer
-/// for hides which target is which column, or the targets are not the columns.
-fn aliased_columns(sql: &str, count: usize, width: &dyn Fn(&str) -> Option<usize>) -> Vec<Option<(String, bool)>> {
-    use syntax::postgres::protobuf::{JoinType, Node};
-    /// `order` gets each item's reading in the order a bare `*` expands them, `None` for one it
-    /// does not count: a reading of no table, of a table named with its schema, or a join that
-    /// merges its sides' columns or hides them behind an alias.
-    fn items(node: &Node, nulled: bool, ctes: &[String], out: &mut HashMap<String, Option<(String, bool)>>, qualified: &mut Vec<String>, order: &mut Vec<Option<(String, bool)>>) {
-        match node.node.as_ref() {
-            Some(NodeEnum::RangeVar(rv)) => {
-                let alias = rv.alias.as_ref().map_or(rv.relname.clone(), |a| a.aliasname.clone());
-                let table = (!(rv.schemaname.is_empty() && ctes.contains(&rv.relname))).then(|| (rv.relname.clone(), nulled));
-                order.push(table.clone().filter(|_| rv.schemaname.is_empty()));
-                if !rv.schemaname.is_empty() {
-                    qualified.push(alias.clone());
-                }
-                out.insert(alias, table);
-            }
-            Some(NodeEnum::JoinExpr(j)) => {
-                if j.is_natural || !j.using_clause.is_empty() || j.alias.is_some() {
-                    order.push(None);
-                }
-                // A join with an alias of its own hides the names inside it.
-                if j.alias.is_some() {
-                    return;
-                }
-                let (left, right) = match j.jointype {
-                    t if t == JoinType::JoinLeft as i32 => (nulled, true),
-                    t if t == JoinType::JoinRight as i32 => (true, nulled),
-                    t if t == JoinType::JoinFull as i32 => (true, true),
-                    _ => (nulled, nulled),
-                };
-                for (side, nulled) in [(j.larg.as_deref(), left), (j.rarg.as_deref(), right)] {
-                    if let Some(side) = side {
-                        items(side, nulled, ctes, out, qualified, order);
-                    }
-                }
-            }
-            Some(NodeEnum::RangeSubselect(r)) => {
-                order.push(None);
-                if let Some(a) = &r.alias {
-                    out.insert(a.aliasname.clone(), None);
-                }
-            }
-            Some(NodeEnum::RangeFunction(f)) => {
-                order.push(None);
-                if let Some(a) = &f.alias {
-                    out.insert(a.aliasname.clone(), None);
-                }
-            }
-            _ => order.push(None),
-        }
-    }
+/// the statement may not have the row), or a derived table or a LATERAL subquery whose column of
+/// that name is such a column of its own FROM, as deep as they nest ([`query_columns`]): that
+/// table's name, and whether an outer join on the way to it nulls the reading (a WHERE that rules
+/// the NULLs out is not read, which leaves the column nullable). The way crosses no set operation
+/// and no grouping set, so the describe's provenance is that reading's column.
+/// `tables` says how many columns a table has, which `alias.*` expands to, and their names; a bare
+/// `*` is every FROM item's in turn, as Postgres expands it. Nothing where a star of an item it
+/// does not answer for hides which target is which column, or the targets are not the columns.
+fn aliased_columns(sql: &str, count: usize, tables: &Tables) -> Vec<Option<(String, bool)>> {
     let Ok(parsed) = crate::stack::view(sql) else { return Vec::new() };
     let Some(top) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return Vec::new() };
     let Some((targets, from, with)) = jsonshape::top_context(top) else { return Vec::new() };
     // A RETURNING list's old and new rows are the target's, read by its name.
     let rows = Rows::of(top);
-    let ctes: Vec<String> = with
-        .iter()
-        .flat_map(|w| w.ctes.iter())
-        .filter_map(|c| match c.node.as_ref() {
-            Some(NodeEnum::CommonTableExpr(c)) => Some(c.ctename.clone()),
-            _ => None,
-        })
-        .collect();
-    let (mut readings, mut qualified, mut order) = (HashMap::new(), Vec::new(), Vec::new());
+    let mut targets_read = Vec::with_capacity(targets.len());
+    for target in targets {
+        let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { return Vec::new() };
+        let (val, missing) = match (&rows, rt.val.as_deref()) {
+            (Some(rows), Some(val)) => rows.returned(val),
+            (_, val) => (val.cloned().unwrap_or_default(), false),
+        };
+        targets_read.push((val, jsonshape::figured_name(rt), missing));
+    }
+    let ctes = cte_names(&[], with);
+    let (mut readings, mut order) = (HashMap::new(), Vec::new());
     for item in &from {
-        items(item, false, &ctes, &mut readings, &mut qualified, &mut order);
+        from_readings(item, false, &ctes, tables, &mut readings, &mut order);
     }
     // A MERGE's RETURNING expands its source and its target in an order of its own.
     if matches!(top, NodeEnum::MergeStmt(_)) {
         order.push(None);
     }
-    let mut out = Vec::with_capacity(count);
-    for target in &targets {
-        let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { return Vec::new() };
-        let mut rt = rt.clone();
-        let (val, missing) = match (&rows, rt.val.as_deref()) {
-            (Some(rows), Some(val)) => rows.returned(val),
-            (_, val) => (val.cloned().unwrap_or_default(), false),
-        };
-        rt.val = Some(Box::new(val));
-        // `(x).*` is as many columns as `x` has fields, which nothing here counts.
-        if matches!(rt.val.as_deref().and_then(|v| v.node.as_ref()), Some(NodeEnum::AIndirection(i)) if i.indirection.iter().any(|n| matches!(n.node, Some(NodeEnum::AStar(_))))) {
-            return Vec::new();
+    let Some(out) = target_readings(&targets_read, &from, &readings, &order, tables, false) else { return Vec::new() };
+    if out.len() != count {
+        return Vec::new();
+    }
+    out.into_iter().map(|(_, reading)| reading).collect()
+}
+
+/// The names of the WITH queries in scope inside a query with this WITH clause, beside those of
+/// the queries around it.
+fn cte_names(around: &[String], with: Option<&syntax::postgres::protobuf::WithClause>) -> Vec<String> {
+    let mut names = around.to_vec();
+    names.extend(with.iter().flat_map(|w| w.ctes.iter()).filter_map(|c| match c.node.as_ref() {
+        Some(NodeEnum::CommonTableExpr(c)) => Some(c.ctename.clone()),
+        _ => None,
+    }));
+    names
+}
+
+/// What each name of a FROM item reads, into `out`; `order` gets each item's reading in the order a
+/// bare `*` expands them, `None` for one it does not count: a reading of no table, of a table named
+/// with its schema, a function, a subquery [`query_columns`] does not follow, or a join that merges
+/// its sides' columns or hides them behind an alias.
+fn from_readings(node: &syntax::postgres::protobuf::Node, nulled: bool, ctes: &[String], tables: &Tables, out: &mut HashMap<String, Option<Reading>>, order: &mut Vec<Option<Reading>>) {
+    use syntax::postgres::protobuf::JoinType;
+    match node.node.as_ref() {
+        Some(NodeEnum::RangeVar(rv)) => {
+            let alias = rv.alias.as_ref().map_or(rv.relname.clone(), |a| a.aliasname.clone());
+            let renamed = rv.alias.iter().flat_map(|a| a.colnames.iter()).map(|n| jsonshape::last_string(std::slice::from_ref(n)).unwrap_or_default()).collect();
+            let table = (!(rv.schemaname.is_empty() && ctes.contains(&rv.relname))).then(|| Reading::Table { table: rv.relname.clone(), nulled, key: analyze::relation_name(&rv.schemaname, &rv.relname), renamed });
+            order.push(table.clone());
+            out.insert(alias, table);
         }
-        let bare_star = rt.val.as_deref().is_some_and(jsonshape::is_star) && matches!(rt.val.as_deref().and_then(|v| v.node.as_ref()), Some(NodeEnum::ColumnRef(c)) if c.fields.len() == 1);
+        Some(NodeEnum::JoinExpr(j)) => {
+            if j.is_natural || !j.using_clause.is_empty() || j.alias.is_some() {
+                order.push(None);
+            }
+            // A join with an alias of its own hides the names inside it.
+            if j.alias.is_some() {
+                return;
+            }
+            let (left, right) = match j.jointype {
+                t if t == JoinType::JoinLeft as i32 => (nulled, true),
+                t if t == JoinType::JoinRight as i32 => (true, nulled),
+                t if t == JoinType::JoinFull as i32 => (true, true),
+                _ => (nulled, nulled),
+            };
+            for (side, nulled) in [(j.larg.as_deref(), left), (j.rarg.as_deref(), right)] {
+                if let Some(side) = side {
+                    from_readings(side, nulled, ctes, tables, out, order);
+                }
+            }
+        }
+        Some(NodeEnum::RangeSubselect(r)) => {
+            let reading = r.subquery.as_deref().and_then(jsonshape::as_select).and_then(|s| query_columns(s, ctes, tables)).map(|mut columns| {
+                // `(…) c (a, b)` renames the first columns.
+                for (column, name) in columns.iter_mut().zip(r.alias.iter().flat_map(|a| a.colnames.iter())) {
+                    column.0 = jsonshape::last_string(std::slice::from_ref(name));
+                }
+                Reading::Query(columns.into_iter().map(|(name, reading)| (name, reading.map(|(table, n)| (table, n || nulled)))).collect())
+            });
+            order.push(reading.clone());
+            if let Some(a) = &r.alias {
+                out.insert(a.aliasname.clone(), reading);
+            }
+        }
+        Some(NodeEnum::RangeFunction(f)) => {
+            order.push(None);
+            if let Some(a) = &f.alias {
+                out.insert(a.aliasname.clone(), None);
+            }
+        }
+        _ => order.push(None),
+    }
+}
+
+/// A subquery's columns, a derived table's or a LATERAL one's, as [`target_readings`] reads them
+/// over its own FROM. `None` for a set operation, whose provenance is its leftmost arm's, a
+/// `VALUES` list, and grouping sets, which null a key in the rows of a set that leaves it out.
+fn query_columns(select: &syntax::postgres::protobuf::SelectStmt, ctes: &[String], tables: &Tables) -> Option<Vec<ColumnReading>> {
+    use syntax::postgres::protobuf::SetOperation;
+    if (select.op != SetOperation::SetopNone as i32 && select.op != 0) || !select.values_lists.is_empty() || jsonshape::has_grouping_sets(select) {
+        return None;
+    }
+    let ctes = cte_names(ctes, select.with_clause.as_ref());
+    let (mut readings, mut order) = (HashMap::new(), Vec::new());
+    for item in &select.from_clause {
+        from_readings(item, false, &ctes, tables, &mut readings, &mut order);
+    }
+    let targets: Vec<(syntax::postgres::protobuf::Node, Option<String>, bool)> = select
+        .target_list
+        .iter()
+        .map(|t| match t.node.as_ref() {
+            Some(NodeEnum::ResTarget(rt)) => Some((rt.val.as_deref().cloned().unwrap_or_default(), jsonshape::figured_name(rt), false)),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    target_readings(&targets, &select.from_clause, &readings, &order, tables, true)
+}
+
+/// Each result column of a select list over a FROM whose names read `readings`: its name, where the
+/// text says it, and the table reading it is, nulled where `missing` says the row may not be there.
+/// `None` where a `*` hides which target is which column. In a `nested` query a bare name is a
+/// column of a query around it where its own FROM has none of the name, so it is followed only to
+/// a table the catalog says has the column, under its own names.
+fn target_readings(targets: &[(syntax::postgres::protobuf::Node, Option<String>, bool)], from: &[syntax::postgres::protobuf::Node], readings: &HashMap<String, Option<Reading>>, order: &[Option<Reading>], tables: &Tables, nested: bool) -> Option<Vec<ColumnReading>> {
+    use syntax::postgres::protobuf::Node;
+    // A table reading's columns' names as the statement sees them: the catalog's, the first ones
+    // renamed by the alias's column list. `None` where the catalog's do not answer for the table.
+    let visible = |key: &str, renamed: &[String]| -> Option<Vec<String>> {
+        let mut names = (tables.names)(key).filter(|names| Some(names.len()) == (tables.width)(key))?;
+        for (name, new) in names.iter_mut().zip(renamed) {
+            name.clone_from(new);
+        }
+        Some(names)
+    };
+    // A reading's columns, as a `*` over it expands them.
+    let expand = |reading: &Reading, missing: bool| -> Option<Vec<ColumnReading>> {
+        Some(match reading {
+            Reading::Table { table, nulled, key, renamed } => {
+                let width = (tables.width)(key)?;
+                let names: Vec<Option<String>> = match visible(key, renamed) {
+                    Some(names) => names.into_iter().map(Some).collect(),
+                    None => vec![None; width],
+                };
+                names.into_iter().map(|name| (name, Some((table.clone(), *nulled || missing)))).collect()
+            }
+            Reading::Query(columns) => columns.iter().map(|(name, r)| (name.clone(), r.clone().map(|(table, nulled)| (table, nulled || missing)))).collect(),
+        })
+    };
+    // The column of this name of a reading: a subquery's one column of the name, where the
+    // statement reads it (two would be ambiguous, so the one the text names is it).
+    let column = |reading: &Reading, name: &str| -> Option<(String, bool)> {
+        match reading {
+            Reading::Table { table, nulled, .. } => Some((table.clone(), *nulled)),
+            Reading::Query(columns) => {
+                let mut named = columns.iter().filter(|(n, _)| n.as_deref() == Some(name));
+                match (named.next(), named.next()) {
+                    (Some((_, reading)), None) => reading.clone(),
+                    _ => None,
+                }
+            }
+        }
+    };
+    let mut out = Vec::with_capacity(targets.len());
+    for (val, name, missing) in targets {
+        // `(x).*` is as many columns as `x` has fields, which nothing here counts.
+        if matches!(val.node.as_ref(), Some(NodeEnum::AIndirection(i)) if i.indirection.iter().any(|n| matches!(n.node, Some(NodeEnum::AStar(_))))) {
+            return None;
+        }
+        let bare_star = jsonshape::is_star(val) && matches!(val.node.as_ref(), Some(NodeEnum::ColumnRef(c)) if c.fields.len() == 1);
         if bare_star {
             // A bare `*` is every FROM item's columns in turn, a join's left side's then its
             // right side's, and a write's target's first.
-            for reading in &order {
-                let Some((table, nulled)) = reading else { return Vec::new() };
-                let Some(n) = width(table) else { return Vec::new() };
-                out.extend(std::iter::repeat_n(Some((table.clone(), *nulled || missing)), n));
+            for reading in order {
+                out.extend(expand(reading.as_ref()?, *missing)?);
             }
             continue;
         }
-        if rt.val.as_deref().is_some_and(jsonshape::is_star) {
-            // `a.*` is every column of the table `a` is a reading of, in order, as `a.column` is one.
-            // A table named with its schema may be another than the one its name finds.
-            let alias = match rt.val.as_deref().and_then(|v| v.node.as_ref()) {
+        if jsonshape::is_star(val) {
+            // `a.*` is every column of what `a` reads, in order, as `a.column` is one.
+            let alias = match val.node.as_ref() {
                 Some(NodeEnum::ColumnRef(c)) if c.fields.len() == 2 => match c.fields[0].node.as_ref() {
-                    Some(NodeEnum::String(alias)) if !qualified.contains(&alias.sval) => Some(alias.sval.as_str()),
+                    Some(NodeEnum::String(alias)) => Some(alias.sval.as_str()),
                     _ => None,
                 },
                 _ => None,
             };
-            let Some((table, nulled)) = alias.and_then(|a| readings.get(a).cloned().flatten()) else { return Vec::new() };
-            let Some(n) = width(&table) else { return Vec::new() };
-            out.extend(std::iter::repeat_n(Some((table, nulled || missing)), n));
+            out.extend(expand(alias.and_then(|a| readings.get(a).cloned().flatten()).as_ref()?, *missing)?);
             continue;
         }
-        let reading = match rt.val.as_deref().and_then(|v| v.node.as_ref()) {
-            Some(NodeEnum::ColumnRef(c)) if c.fields.len() == 2 => match c.fields[0].node.as_ref() {
-                Some(NodeEnum::String(alias)) => readings.get(&alias.sval).cloned().flatten(),
+        let reading = match val.node.as_ref() {
+            Some(NodeEnum::ColumnRef(c)) if c.fields.len() == 2 => match (c.fields[0].node.as_ref(), c.fields[1].node.as_ref()) {
+                (Some(NodeEnum::String(alias)), Some(NodeEnum::String(name))) => readings.get(&alias.sval).cloned().flatten().and_then(|r| column(&r, &name.sval)),
                 _ => None,
             },
-            // A bare name reads the FROM's one table where the FROM is one table and nothing else,
-            // as an INSERT's RETURNING reads its target.
-            Some(NodeEnum::ColumnRef(c)) if c.fields.len() == 1 && matches!(c.fields[0].node, Some(NodeEnum::String(_))) => match from.as_slice() {
-                [Node { node: Some(NodeEnum::RangeVar(rv)) }] => readings.get(rv.alias.as_ref().map_or(&rv.relname, |a| &a.aliasname)).cloned().flatten(),
+            // A bare name reads the FROM's one item where the FROM is one table or one subquery
+            // and nothing else, as an INSERT's RETURNING reads its target.
+            Some(NodeEnum::ColumnRef(c)) if c.fields.len() == 1 => match (from, c.fields[0].node.as_ref()) {
+                ([Node { node: Some(NodeEnum::RangeVar(rv)) }], Some(NodeEnum::String(name))) => {
+                    let reading = readings.get(rv.alias.as_ref().map_or(&rv.relname, |a| &a.aliasname)).cloned().flatten();
+                    let own = |r: &Reading| match r {
+                        Reading::Table { key, renamed, .. } => visible(key, renamed).is_some_and(|names| names.contains(&name.sval)),
+                        Reading::Query(_) => false,
+                    };
+                    reading.filter(|r| !nested || own(r)).and_then(|r| column(&r, &name.sval))
+                }
+                ([Node { node: Some(NodeEnum::RangeSubselect(r)) }], Some(NodeEnum::String(name))) => r.alias.as_ref().and_then(|a| readings.get(&a.aliasname).cloned().flatten()).and_then(|reading| column(&reading, &name.sval)),
                 _ => None,
             },
             _ => None,
         };
-        out.push(reading.map(|(table, nulled)| (table, nulled || missing)));
+        out.push((name.clone(), reading.map(|(table, nulled)| (table, nulled || *missing))));
     }
-    if out.len() != count {
-        return Vec::new();
-    }
-    out
+    Some(out)
 }
 
 /// The relation an INSERT writes and which of its columns each row writes.
@@ -5448,7 +5640,7 @@ fn result_targets(sql: &str, rewritten: &Rewritten) -> Option<Vec<ResultTarget>>
                 };
                 return Some(vec![ResultTarget::Unnamed(None); width]);
             }
-            first.target_list.clone()
+            first.target_list.as_slice()
         }
         NodeEnum::InsertStmt(s) => jsonshape::returning(&s.returning_clause),
         NodeEnum::UpdateStmt(s) => jsonshape::returning(&s.returning_clause),
@@ -5722,7 +5914,8 @@ mod tests {
         // A probe that reads only the statement's `$2` and `$3` would leave `$1` untyped.
         let none = HashMap::new();
         let host = Host::new(&none);
-        let engine = Engine::new(&host);
+        let session = Session::default();
+        let engine = Engine::new(&host, &session);
         *engine.casts.borrow_mut() = vec![Some("int4".into()), Some("text".into()), None];
         assert_eq!(engine.pin("WITH a AS (SELECT $2 AS x) SELECT x FROM a WHERE x = $3"), "WITH a AS (SELECT ($1::text) AS x) SELECT x FROM a WHERE x = $2");
         assert_eq!(engine.pin("SELECT $1 + $1"), "SELECT ($1::int4) + ($1::int4)");
@@ -6671,7 +6864,8 @@ mod tests {
 
     #[test]
     fn a_star_of_a_reading_is_its_tables_columns_by_that_reading() {
-        let width = |name: &str| (name == "users").then_some(3);
+        let names = |name: &str| (name == "users").then(|| vec!["id".to_string(), "name".to_string(), "email".to_string()]);
+        let width = Tables { width: &|name: &str| (name == "users").then_some(3), names: &names };
         let users = |nulled: bool| Some(("users".to_string(), nulled));
         assert_eq!(aliased_columns("select a.*, b.name from users a left join users b on b.id > a.id", 4, &width), [users(false), users(false), users(false), users(true)]);
         assert_eq!(aliased_columns("select a.name, b.* from users a left join users b on b.id > a.id", 4, &width), [users(false), users(true), users(true), users(true)]);
@@ -6680,15 +6874,54 @@ mod tests {
         assert_eq!(aliased_columns("select * from users a left join users b on b.id > a.id", 6, &width), [users(false), users(false), users(false), users(true), users(true), users(true)]);
         assert_eq!(aliased_columns("select b.name, * from users a right join users b on b.id > a.id", 7, &width), [users(false), users(true), users(true), users(true), users(false), users(false), users(false)]);
         assert!(aliased_columns("select * from users a left join users b using (id)", 5, &width).is_empty());
-        assert!(aliased_columns("select * from users a, (select 1) b", 4, &width).is_empty());
+        assert_eq!(aliased_columns("select * from users a, (select 1) b", 4, &width), [users(false), users(false), users(false), None]);
         assert!(aliased_columns("select * from other.users a left join users b on true", 6, &width).is_empty());
         assert!(aliased_columns("select p.*, a.name from users a left join posts p on p.user_id = a.id", 4, &width).is_empty());
         assert!(aliased_columns("select a.* from users a left join users b on b.id > a.id", 4, &width).is_empty());
         // `(x).*` counts as many columns as `x` has fields, and a table named with its schema may
         // be another `users`: neither may offset the count of the other.
-        assert!(aliased_columns("select a.*, b.id, (b.addr).* from other.users a left join users b on true", 5, &|name: &str| (name == "users").then_some(2)).is_empty());
+        assert!(aliased_columns("select a.*, b.id, (b.addr).* from other.users a left join users b on true", 5, &Tables { width: &|name: &str| (name == "users").then_some(2), names: &names }).is_empty());
         assert!(aliased_columns("select a.*, b.name from other.users a left join users b on true", 4, &width).is_empty());
         assert!(aliased_columns("select a.name, (b.addr).* from users a left join users b on true", 3, &width).is_empty());
+    }
+
+    #[test]
+    fn a_subquerys_column_is_the_reading_its_own_from_reads() {
+        let names = |name: &str| matches!(name, "users" | "public.users").then(|| vec!["id".to_string(), "name".to_string(), "email".to_string()]);
+        let width = Tables { width: &|name: &str| matches!(name, "users" | "public.users").then_some(3), names: &names };
+        let users = |nulled: bool| Some(("users".to_string(), nulled));
+        // A LATERAL subquery's and a derived table's bare columns, as deep as they nest, renamed
+        // by the alias's column list, and nulled by an outer join on the way to them.
+        assert_eq!(aliased_columns("select c.name, c.n from posts s, lateral (select u.name, 1 as n from users u where u.id = s.user_id) c", 2, &width), [users(false), None]);
+        assert_eq!(aliased_columns("select c.x from (select d.name from (select u.name from users u) d) c (x)", 1, &width), [users(false)]);
+        assert_eq!(aliased_columns("select c.name from posts s left join lateral (select u.name from users u) c on true", 1, &width), [users(true)]);
+        assert_eq!(aliased_columns("select c.name from posts s, lateral (select u.name from posts p left join users u on u.id = p.user_id) c", 1, &width), [users(true)]);
+        assert_eq!(aliased_columns("select c.* from posts s, lateral (select u.*, 2 from users u) c", 4, &width), [users(false), users(false), users(false), None]);
+        assert_eq!(aliased_columns("select name from (select name from users) c", 1, &width), [users(false)]);
+        // A set operation or grouping sets on the way, a WITH query's name, a name read from a
+        // query around the subquery, and a name two of its columns go by say nothing of it.
+        assert_eq!(aliased_columns("select c.name from (select u.name from users u union all select 'x') c", 1, &width), [None]);
+        assert_eq!(aliased_columns("select c.name from (select u.name from users u group by grouping sets ((u.name), ())) c", 1, &width), [None]);
+        assert_eq!(aliased_columns("with users as (select 'x' as name) select c.name from (select u.name from users u) c", 1, &width), [None]);
+        assert_eq!(aliased_columns("select c.name from (with users as (select 'x' as name) select u.name from users u) c", 1, &width), [None]);
+        assert_eq!(aliased_columns("select c.name from users s, lateral (select s.name from posts p) c", 1, &width), [None]);
+        assert_eq!(aliased_columns("select c.name from (select u.name, lower(u.email) as name from users u) c", 1, &width), [None]);
+        // A bare name in a subquery is its own table's only where the catalog says the table has
+        // the column under that name: else it is a column of a query around it.
+        assert_eq!(aliased_columns("select c.name from posts s, lateral (select name from users) c", 1, &width), [users(false)]);
+        assert_eq!(aliased_columns("select c.name from users s, lateral (select name from users u (a, b)) c", 1, &width), [None]);
+        assert_eq!(aliased_columns("select c.name from users s, lateral (select name from other.users) c", 1, &width), [None]);
+        assert_eq!(aliased_columns("select c.title from posts s, lateral (select title from users) c", 1, &width), [None]);
+        assert_eq!(aliased_columns("select c.name from posts s, lateral (select name from public.users) c", 1, &width), [users(false)]);
+        // A star of a table inside a subquery shows its columns by the catalog's names, the first
+        // ones renamed by the alias's column list.
+        assert_eq!(aliased_columns("select c.name from posts s, lateral (select u.* from users u) c", 1, &width), [users(false)]);
+        assert_eq!(aliased_columns("select c.a, c.name from (select u.* from users u (a)) c", 2, &width), [users(false), users(false)]);
+        assert_eq!(aliased_columns("select c.id from (select u.* from users u (a)) c", 1, &width), [None]);
+        assert_eq!(aliased_columns("select c.name from (select * from users u, posts p) c", 1, &width), [None]);
+        // A table named with its schema is the one the catalog answers for by that name.
+        assert_eq!(aliased_columns("select c.name from (select u.* from public.users u) c", 1, &width), [users(false)]);
+        assert_eq!(aliased_columns("select c.name from (select u.* from other.users u) c", 1, &width), [None]);
     }
 
     /// The describe of the statements [`replay_docs`]'s tables answer for whole rows: the probes

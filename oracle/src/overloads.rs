@@ -46,7 +46,7 @@ const QUERY: &str = "SELECT 'operator ' || o.oprname::pg_catalog.text || ' (' ||
 /// unchecked. False where the server has one the file does not list, or one it notes unchecked.
 pub async fn check(client: &Client, bless: bool) -> Result<bool, String> {
     let operators: Vec<String> = infer::postgres_operator_names().into_iter().map(String::from).collect();
-    let functions: Vec<String> = infer::postgres_function_names().into_iter().map(String::from).collect();
+    let functions: Vec<String> = infer::postgres_function_names().iter().copied().map(String::from).collect();
     let rows = client.query(QUERY, &[&operators, &functions]).await.map_err(|e| format!("overloads: {e}"))?;
     let server: Vec<String> = rows.iter().map(|row| row.get::<_, String>(0)).collect();
     let text = fs::read_to_string(FILE).unwrap_or_default();

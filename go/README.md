@@ -60,6 +60,7 @@ A value that may be null is a pointer; a slice or raw JSON is nil for null, and 
 | floats | `float32`, `float64` |
 | text | `string` |
 | `boolean`, `bit` (SQL Server) | `bool` |
+| `bit` in `::row(…)` / `::rows(…)` (MySQL) | `bool` for `bit` or `bit(1)`, `uint64` when wider (the integer its bits make) |
 | binary | `[]byte` |
 | `uuid`, `uniqueidentifier` | `uuid.UUID` (github.com/google/uuid) |
 | a timestamp with a zone | `time.Time`; Postgres's `infinity` is an error when the row is read |

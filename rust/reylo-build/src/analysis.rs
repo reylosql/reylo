@@ -436,7 +436,13 @@ async fn mysql(located: &Located, queries: &Path, sql: &str, session: &mut Sessi
             Err(Failure::Unreachable(why)) => return offline(located, queries, &statement, &server, false, &located.cannot_connect(&session.url, &why)),
             Err(other) => return Err(other.to_string()),
         };
-        let analysis = reylo_engine::clients::mysql_async::analyze_holding(conn, results, sql, &mut session.answers).await;
+        let (analysis, spent) = reylo_engine::clients::mysql_async::analyze_holding(conn, results, sql, &mut session.answers).await;
+        // A session the analysis spent is closed, and the next statement opens a new one.
+        if spent {
+            if let Some((conn, _)) = session.conn.take() {
+                let _ = conn.disconnect().await;
+            }
+        }
         if analysis.is_err() {
             // The connection may be what failed: the next statement opens a new one.
             session.conn = None;
@@ -938,6 +944,14 @@ mod tests {
             conn.query_first("show session status like 'Com_set_option'").await.unwrap()
         });
         assert_eq!(sets.unwrap().1, 2, "lock_wait_timeout and character_set_results, each once for the connection");
+        // A variable a statement's prepare sets is gone with its session before the next is prepared.
+        super::analyze(&dir, "select a from t where a in ((@reylo_build := 7), 3)").unwrap();
+        let left: Option<Option<i64>> = super::runtime().unwrap().block_on(async {
+            let mut session = super::MYSQL.lock().unwrap();
+            let (conn, _) = session.as_mut().unwrap().conn.as_mut().unwrap();
+            conn.query_first("select @reylo_build").await.unwrap()
+        });
+        assert_eq!(left, Some(None));
         run(&server, &format!("drop database {name}"));
         std::fs::remove_dir_all(&dir).unwrap();
     }

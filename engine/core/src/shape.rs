@@ -36,6 +36,10 @@ pub enum Shape {
     Merge { left: Box<Shape>, right: Box<Shape> },
     /// `a - 'key'` of an object: its keys but `key`. SQL NULL where `a` is.
     Without { object: Box<Shape>, key: String },
+    /// What a guard (`coalesce`, `ifnull`) around a constructor returns, where the guard's type may make
+    /// the document something else: `shape` where the server types column `index` of probe `probe`, the
+    /// guard, as JSON, or, where `parsed` by a cast to JSON, as text, and otherwise a value of its type.
+    Guarded { shape: Box<Shape>, probe: usize, index: usize, parsed: bool },
     /// Nothing the build derived.
     Unknown,
 }

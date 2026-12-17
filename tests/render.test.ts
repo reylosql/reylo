@@ -350,7 +350,7 @@ test("a decimal inside JSON is typed and read as a decimal column is, its digits
   const listed = checked(object({ n: { type: "number", format: "decimal", enum: [1.5, 2] } }));
   assert.equal(renderType(listed, "mysql"), "{ n: 1.5 | 2 }");
   assert.equal(jsonNumbers(listed, "mysql"), undefined);
-  // A document nested deeper than the reviver's stack holds is still read, and a decimal in it refused rather than rounded.
+  // A document nested deeper than the stack holds is still read, and a decimal in it refused rather than rounded.
   const deep = `${"[".repeat(100_000)}1.50${"]".repeat(100_000)}`;
   assert.ok(Array.isArray(exactJson(deep)));
   assert.throws(() => numbersInJson(exactJson(`{"n" : 1.50, "deep" : ${deep}}`), { keys: [["n", "decimal"]] }, "doc"), /the decimal 1\.5, whose digits were read as a JavaScript number/);
@@ -358,6 +358,21 @@ test("a decimal inside JSON is typed and read as a decimal column is, its digits
   assert.equal(readsExactJson([null, at]), true);
   assert.equal(readsExactJson([null, { keys: [["big", "integer"]] }]), false);
   assert.equal(readsExactJson(undefined), false);
+});
+
+test("a decimal inside JSON is the text the document writes it with, whatever the strings, keys and spacing around it hold", () => {
+  // Strings holding quotes, backslashes and number-like text before and after the decimals, a key
+  // spaced from its colon, a repeated key, an escaped one and `__proto__`.
+  const text = String.raw`{"s" : "a \"1.50\" \\", "t": "\\\"2.50", "1.50" : 1.50 , "d": 2.5, "u": "x \" 4.50 \\\\", "d"
+    : 3.10, "\u0064x": [-0, 1e3, 9007199254740993, 12345678901234567, 12.0, 7], "__proto__": 0.10, "w": {"x": 7, "y": "8.0"}}`;
+  const at = { keys: [["1.50", "decimal"], ["d", "decimal"], ["dx", { items: "decimal" }], ["__proto__", "decimal"], ["w", { keys: [["x", "decimal"]] }]] } as const;
+  const v = numbersInJson(exactJson(text), at, "doc") as Record<string, unknown>;
+  assert.deepEqual([v.s, v.t, v["1.50"], v.u, v.d, v.dx, v.w], ['a "1.50" \\', '\\"2.50', "1.50", 'x " 4.50 \\\\', "3.10", ["-0", "1e3", "9007199254740993", "12345678901234567", "12.0", "7"], { x: "7", y: "8.0" }]);
+  assert.equal(Object.getOwnPropertyDescriptor(v, "__proto__")?.value, "0.10");
+  // An array or object inside the document is read on its own too.
+  assert.deepEqual(numbersInJson((exactJson(text) as { w: unknown }).w, { keys: [["x", "decimal"]] }, "doc"), { x: "7", y: "8.0" });
+  // A document that is no JSON is refused as JSON.parse refuses it.
+  assert.throws(() => exactJson(`{"n": 1.50,}`), SyntaxError);
 });
 
 test("a row whose columns were not read is an object of them inside a document", () => {

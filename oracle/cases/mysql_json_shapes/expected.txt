@@ -7,6 +7,7 @@ array_agg_guarded_bad_cast.sql: one () -> { ids: text? }
 array_agg_guarded_cast.sql: one () -> { ids: json int32[] }
 array_agg_guarded_filled_array.sql: one () -> { ids: json? }
 array_agg_guarded_ifnull.sql: one () -> { ids: json int32[] }
+array_agg_guarded_item.sql: one () -> { o: json string[]? }
 array_agg_guarded_null.sql: one () -> { ids: json? }
 array_agg_guarded_null_document.sql: one () -> { ids: json? }
 array_agg_guarded_null_then_array.sql: one () -> { ids: json? }
@@ -29,6 +30,7 @@ array_agg_truth_object.sql: many () -> { l: json ({ t: boolean })[] }
 array_agg_truth_window.sql: many () -> { l: json (boolean | int64)[] }
 array_agg_window.sql: many () -> { ids: json int32[] }
 cast_as_json.sql: many () -> { o: json { id: int32 }, n: json? }
+cast_guarded_binary.sql: many () -> { o: json any?, d: json { k: any, t: { id: int32 } } }
 json_array_literal.sql: many () -> { a: json?, none: json? }
 json_functions.sql: many () -> { a: json?, b: json?, c: text?, merged: json?, changed: json?, removed: json?, k: json?, q: varchar?, u: varchar? }
 json_objectagg.sql: one () -> { by_name: json? }
@@ -64,8 +66,19 @@ object_group.sql: many () -> { o: json { id: int32, n: int64, last: int32? } }
 object_group_subquery.sql: one () -> { j: json { name: string, posts: int64 }? }
 object_group_subquery_limit.sql: one () -> { j: json { name: string, posts: int64 }? }
 object_guarded.sql: many () -> { first: json? }
+object_guarded_aggregate_json.sql: many () -> { o: json { k: int32[], l: int32[], o: { id: int32 } } }
+object_guarded_aggregate_text.sql: many () -> { o: json { k: string, o: string } }
+object_guarded_binary.sql: many () -> { o: json { k: any, i: any } }
+object_guarded_both_levels.sql: many () -> { o: json { posts: int32[] }, top: json int32[] }
+object_guarded_cast.sql: many () -> { o: json { posts: int32[], o: { id: int32 } } }
+object_guarded_column_top.sql: many () -> { o: json { id: int32 }, t: text }
+object_guarded_group_alias.sql: many () -> { uid: int, o: json { user: int32, posts: int32[], cast: int32[] } }
+object_guarded_json_fallback.sql: many () -> { o: json { c: { id: int32 }, e: { id: int32 }, n: { id: int32 }, v: { id: int32 } } }
+object_guarded_nested.sql: many () -> { o: json { k: int32[], t: string }, top: json int32[] }
 object_guarded_same_shape.sql: many () -> { first: json? }
 object_guarded_string.sql: many () -> { first: text }
+object_guarded_subquery.sql: many () -> { o: json { posts: int32[]?, author: { id: int32 }? }, top: json { id: int32 }? }
+object_guarded_window.sql: many () -> { o: json { id: int32?, ids: int32[], text: string } }
 object_if.sql: many () -> { o: json? }
 object_in_derived.sql: many () -> { o: json? }
 object_in_union.sql: many () -> { o: json? }
@@ -78,6 +91,7 @@ object_nested.sql: many () -> { o: json { user: { id: int32, name: string }, met
 object_null_literal_field.sql: many () -> { o: json { a: any, b: int64?, c: int32? } }
 object_odd_arguments.sql: many () -> { o: json { a: int32, b: string }, none: json {} }
 object_placeholder.sql: at_most_one (n: int32, s: varchar, id: int32) -> { o: json { n: (int64 | number(double) | number(decimal))?, s: string?, id: int32 } }
+object_placeholder_beside_with.sql: many (tag: varchar) -> { o: json { id: int32, title: string, tag: string? }? }
 object_placeholder_passed.sql: many (p: decimal, q: decimal, r: varchar, d: date, n: int32, m: int32, t: time) -> { o: json { a: (int64 | number(double) | number(decimal) | string)?, b: (int64 | number(double) | number(decimal) | string)?, c: string?, d: (string | string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/) | string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/) | string(/^-?[0-9]{2,}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/))?, e: (boolean | int64 | number(double) | number(decimal) | string)?, f: (int64 | number(double) | number(decimal))?, g: any } }
 object_right_join.sql: many () -> { o: json { user: int32?, post: int32 } }
 object_through_function.sql: many () -> { merged: json?, inserted: json? }

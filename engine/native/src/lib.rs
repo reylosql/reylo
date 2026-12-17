@@ -347,8 +347,9 @@ pub trait Program {
     fn fingerprint(&self) -> String;
     /// The answers to `run` requests of one connection that the host sent together
     /// ([`crate::serve`]), one for each, in their order, where the program answers them in fewer
-    /// round trips together than in turn, as Postgres's does; `None` where it does not, and each is
-    /// served in turn. A program that wraps another passes them on to it.
+    /// round trips together than in turn, as Postgres's does, or with fewer opens of a file, as
+    /// SQLite's does; `None` where it does not, and each is served in turn. A program that wraps
+    /// another passes them on to it.
     fn serve_runs(&mut self, requests: &[Value]) -> impl Future<Output = Option<Vec<Value>>>;
 }
 
@@ -370,7 +371,8 @@ pub fn serve<P: Program>(mut program: P, call: bool) {
 
 /// How many `run` requests of one connection are answered together at most ([`answer_lines`]), and
 /// how many inputs `reylo analyze` and `reylo lint` analyze together: enough that a round's needs
-/// fill a round trip to a distant server, few enough that the first answer waits on little.
+/// fill a round trip to a distant server, few enough that the first answer waits on little. A SQLite
+/// file's schema, parsed when it is opened, is so parsed once for many statements.
 #[doc(hidden)]
 pub const WINDOW: usize = 8;
 

@@ -13,6 +13,9 @@ use std::future::Future;
 /// The error a server answers a lock waited for until `lock_wait_timeout` with.
 const LOCK_WAIT_TIMEOUT: u16 = 1205;
 
+/// The error a server's parser answers a statement with that it can't read, before it runs any of it.
+const PARSE_ERROR: u16 = 1064;
+
 /// The error a server answers a statement `KILL QUERY` interrupted with.
 const QUERY_INTERRUPTED: u16 = 1317;
 
@@ -95,7 +98,7 @@ impl Results {
 /// unanswered, and where it can't be, the analysis fails with why.
 pub async fn analyze(conn: &mut Conn, sql: &str, cache: &mut AnswerCache<Describe>) -> Result<Analysis, ReplayError<HostError>> {
     let mut results = Results::default();
-    let analysis = analyze_holding(conn, &mut results, sql, cache).await;
+    let (analysis, _) = replay(conn, &mut results, sql, cache).await;
     // A connection a prepare left unanswered serves nothing more, the setting's restore included.
     if matches!(&analysis, Err(ReplayError::Host(e)) if e.kind == Kind::Unanswered) {
         return analysis;
@@ -110,23 +113,58 @@ pub async fn analyze(conn: &mut Conn, sql: &str, cache: &mut AnswerCache<Describ
 /// [`analyze`] over a connection of Reylo's own, which keeps `results` held from one analysis to the
 /// next. Whatever reads text in the session's own character set restores it first, a connection that
 /// replaces this one starts from the default, and a caller that stops waiting gives the connection up.
-pub async fn analyze_holding(conn: &mut Conn, results: &mut Results, sql: &str, cache: &mut AnswerCache<Describe>) -> Result<Analysis, ReplayError<HostError>> {
+///
+/// With the analysis, whether it spent the session, which its caller then closes, and opens another
+/// for the next. MySQL's prepare evaluates what it folds of a statement's constant expressions, a
+/// call compared with a BIGINT column or written in an IN list among them, as its plan does: a
+/// GET_LOCK there is taken by the describe itself, and waited for where another session holds it, for
+/// as long as the call says, which the server does past the prepare's deadline too; an assignment
+/// sets its variable, which a later statement on the session reads, and is planned by. So a session
+/// is spent where a prepare on it ran and the statement, itself or through a view it reads, may leave
+/// state there, or the engine can't say ([`reylo_engine_core::api::Analysis::does`]), whether or not
+/// the statement was then refused; and where a prepare went unanswered, whose reply may yet come. One
+/// that answers lets go of its named locks here, before the analysis is given: a server is told of a
+/// session's end without a reply, and ends it, locks and all, in its own time.
+pub async fn analyze_holding(conn: &mut Conn, results: &mut Results, sql: &str, cache: &mut AnswerCache<Describe>) -> (Result<Analysis, ReplayError<HostError>>, bool) {
+    let (analysis, ran) = replay(conn, results, sql, cache).await;
+    if matches!(&analysis, Err(ReplayError::Host(e)) if e.kind == Kind::Unanswered) {
+        return (analysis, true);
+    }
+    let spent = ran && analysis.as_ref().map_or(true, |analysis| analysis.does.as_ref().is_none_or(|does| does.session));
+    if spent {
+        let _ = conn.query_drop("do release_all_locks()").await;
+    }
+    (analysis, spent)
+}
+
+/// The analysis of `sql` over `conn`, with `results` held ([`Results`]), and whether a prepare of it
+/// ran there ([`Answers::ran`]).
+async fn replay(conn: &mut Conn, results: &mut Results, sql: &str, cache: &mut AnswerCache<Describe>) -> (Result<Analysis, ReplayError<HostError>>, bool) {
     results.hold(conn).await;
-    crate::replay::run_async::<Mysql, _>(sql, &mut Answers(conn), cache).await
+    let mut answers = Answers { conn, ran: false };
+    let analysis = crate::replay::run_async::<Mysql, _>(sql, &mut answers, cache).await;
+    (analysis, answers.ran)
 }
 
 /// The engine's needs, answered over a connection.
-pub struct Answers<'a>(pub &'a mut Conn);
+struct Answers<'a> {
+    conn: &'a mut Conn,
+    /// Whether the server may have run some of a statement it was sent to prepare: any but one its
+    /// parser refused, or that gave up waiting for a table's lock, which both come before it folds.
+    ran: bool,
+}
 
 impl AsyncAnswerer<Describe> for Answers<'_> {
     type Error = HostError;
 
     fn describe(&mut self, sql: &str) -> impl Future<Output = Result<Result<Describe, DbError>, HostError>> + Send {
-        let conn = &mut *self.0;
+        let Answers { conn, ran } = self;
         async move {
             let Ok(prepared) = tokio::time::timeout(PREPARE_DEADLINE, conn.prep(sql)).await else {
+                *ran = true;
                 return unanswered(conn).await;
             };
+            *ran |= !matches!(&prepared, Err(e) if lock(e).is_some() || matches!(e, ::mysql_async::Error::Server(e) if e.code == PARSE_ERROR));
             match prepared {
                 Ok(statement) => {
                     let columns: Vec<Value> = statement.columns().iter().map(|c| json!({ "name": c.name_str(), "type": c.column_type() as u8, "flags": c.flags().bits(), "charset": c.character_set(), "length": c.column_length(), "decimals": c.decimals(), "schema": c.schema_str(), "org_table": c.org_table_str(), "org_name": c.org_name_str() })).collect();
@@ -137,8 +175,8 @@ impl AsyncAnswerer<Describe> for Answers<'_> {
                 // Another session's metadata lock on a table the statement names ([`lock`]).
                 Err(e) if lock(&e).is_some() => Err(lock(&e).expect("matched")),
                 // A prepare interrupted (ER_QUERY_INTERRUPTED), as by `KILL QUERY` while it waited on
-                // such a lock: a prepare runs nothing, so the interruption says nothing of the
-                // statement either, and nothing is kept as its error.
+                // such a lock: the interruption is the server's, and says nothing of the statement
+                // either, so nothing is kept as its error.
                 Err(::mysql_async::Error::Server(e)) if e.code == QUERY_INTERRUPTED => Err(HostError::new(Kind::Transient, format!("The server interrupted the analysis of this statement: {} ({})", e.message, e.code)).code(e.code.to_string())),
                 // Any other error that is not the statement's, as a deadlock, the server's memory, its
                 // limit on prepared statements or a Vitess tablet not serving: the next analysis asks again.
@@ -151,7 +189,7 @@ impl AsyncAnswerer<Describe> for Answers<'_> {
     }
 
     fn query(&mut self, sql: &str, params: &[Value]) -> impl Future<Output = Result<Result<Vec<Vec<Value>>, DbError>, HostError>> + Send {
-        let conn = &mut *self.0;
+        let conn = &mut *self.conn;
         async move {
             let text = interpolate(sql, params).ok_or_else(|| HostError::new(Kind::Host, format!("cannot write {params:?} into the catalog query\n    {sql}")))?;
             let catalog = |e| failed(e, |m| format!("catalog query failed: {m}\n    {sql}"));

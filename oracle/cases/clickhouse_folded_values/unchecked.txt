@@ -1,0 +1,1 @@
+later_value.sql: Code: 32. DB::Exception: Attempt to read after eof: Cannot parse Int64 from String, because value is too short: In scope SELECT multiIf(exists((SELECT 1 FROM t2_996)), [1], '' = '', [CAST('a', 'Int64')], NULL) AS a, toInt64('') AS n. (ATTEMPT_TO_READ_AFTER_EOF)
