@@ -415,11 +415,11 @@ test("postgres: postgres.js, which binds a date or time string through new Date(
 
 test("what run returns goes back in: a SQLite truth value as 1 or 0, a Postgres extended or BC year in Postgres's own form", async () => {
   const s = (name: string) => ({ type: pgType(name) });
-  // SQLite: better-sqlite3 refuses a boolean and libSQL binds it as the REAL 1.0.
-  const lq: QueryModule<"sqlite"> = { dialect: "sqlite", sql: "select :a as a, :b as b, :n as n", params: ["a", "b", "n"], inputs: { a: s("numeric"), b: s("integer"), n: s("integer") } };
+  // SQLite: better-sqlite3 refuses a boolean, and libSQL binds a number as a REAL, so an integer's goes as a BigInt.
+  const lq: QueryModule<"sqlite"> = { dialect: "sqlite", sql: "select :a as a, :b as b, :n as n", params: ["a", "b", "n"], inputs: { a: s("numeric"), b: { type: liteType("integer") }, n: { type: liteType("integer") } } };
   const seen: unknown[][] = [];
   await execute({ execute: async (st: { args: unknown[] }) => (seen.push(st.args), { rows: [] }), executeMultiple: async () => {} }, lq, { a: true, b: false, n: 7 });
-  assert.deepEqual([...seen], [[1, 0, 7]]);
+  assert.deepEqual([...seen], [[1, 0n, 7n]]);
   // MySQL's drivers bind a boolean as 1 themselves.
   const mq: QueryModule<"mysql"> = { dialect: "mysql", sql: "select :f as f", params: ["f"], inputs: { f: s("int4") } };
   seen.length = 0;
@@ -2352,6 +2352,25 @@ test("sqlite: a parameter typed as an integer, and a truth value, bind as the IN
   const turso = await driver("@tursodatabase/database").connect(":memory:");
   assert.deepEqual(read(await execute(turso, q, params)), [expected]);
   turso.close();
+  // sqlite3 binds no BigInt, and binds a whole number past 32 bits as a REAL itself.
+  const wide = { dialect: "sqlite", sql: "select typeof(:n) as t", params: ["n"], inputs: { n: { type: integer } } } as const satisfies QueryModule<"sqlite">;
+  const kinds = async (db: unknown) => {
+    const out: unknown[] = [];
+    for (const n of [2 ** 31 - 1, 2 ** 31, -(2 ** 31), -(2 ** 31) - 1]) out.push(((await execute(db as never, wide, { n })) as { t: string }[])[0]!.t);
+    return out;
+  };
+  const both = new DatabaseSync(":memory:");
+  assert.deepEqual(await kinds(both), ["integer", "integer", "integer", "integer"]);
+  both.close();
+  const narrow = new sqlite3.Database(":memory:");
+  assert.deepEqual(await kinds(narrow), ["integer", "real", "integer", "real"]);
+  await new Promise((done) => narrow.close(done));
+  // A JSON parameter's truth value stays JSON's, alone and inside a document.
+  const json = { dialect: "sqlite", sql: "select json_type(json(:a)) as a, json_object('d', json(:d)) as d", params: ["a", "d"], inputs: { a: { type: { kind: "json" } }, d: { type: { kind: "json" } } } } as const satisfies QueryModule<"sqlite">;
+  const doc = new DatabaseSync(":memory:");
+  assert.deepEqual(plain(execute(doc, json, { a: true, d: false }) as object[]), [{ a: "true", d: '{"d":false}' }]);
+  assert.deepEqual(plain(execute(doc, json, { a: { b: true }, d: { b: false } }) as object[]), [{ a: "object", d: '{"d":{"b":false}}' }]);
+  doc.close();
 });
 
 test("sqlite: better-sqlite3's statement that returns no rows is run(), since its all() throws", () => {
