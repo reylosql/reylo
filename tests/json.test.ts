@@ -288,8 +288,7 @@ test("Postgres: JSON a statement builds keeps its types and its numbers' digits 
   const setup = "create table amounts (id int primary key, cost numeric(30,12) not null); insert into amounts values (1, 1234567890123456.123456789012)";
   const own = await postgresDatabase("reylo_json_beside_edits", setup);
   const root = project(own.url, "pg");
-  // More edited rows than the probes a statement may take: the last of them, and the edit after
-  // them, stay any JSON.
+  // However many edited rows there are, each of them and the edit after them keep their types.
   const rows = Array.from({ length: 12 }, (_, i) => `a${i}`);
   const edits = [...rows.map((a) => `to_jsonb(${a}) - 'cost' as ${a}`), `jsonb_build_object('rank', row_number() over w) - 'none' as ranked`];
   const beside = `select ${edits.join(", ")}, jsonb_build_object('a\\b', 1, 'price', a0.cost) as plain from ${rows.map((a) => `amounts ${a}`).join(", ")} window w as (order by a0.id)\n`;
@@ -299,7 +298,7 @@ test("Postgres: JSON a statement builds keeps its types and its numbers' digits 
   try {
     const row = types((await declarations(root, { "beside.sql": beside }))["beside.sql"]!).at(-1)!;
     assert.match(row, /; plain: \{ "a\\\\b": number; price: string \} \};$/);
-    assert.match(row, /\{ a0: \{ id: number \}; .*; a11: Json; ranked: Json; /);
+    assert.match(row, /\{ a0: \{ id: number \}; .*; a11: \{ id: number \}; ranked: \{ rank: number \}; /);
     await closeSessions();
     const read = await built(root, "beside", beside);
     for (const db of [own.sql, client]) {
