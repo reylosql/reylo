@@ -30,6 +30,7 @@ truth.sql: one () -> { big: json { *: (boolean | int64)? }?, nested: json { *: {
 wide_subqueries.sql: many () -> { w0: json ({ tag: string, cost: number(decimal) })[]?, w1: json ({ tag: string, cost: number(decimal) })[]?, w2: json ({ tag: string, cost: number(decimal) })[]?, w3: json ({ tag: string, cost: number(decimal) })[]?, w4: json ({ tag: string, cost: number(decimal) })[]?, w5: json ({ tag: string, cost: number(decimal) })[]?, w6: json ({ tag: string, cost: number(decimal) })[]?, by_id: json { *: number(decimal) }?, doc: json { price: number(decimal), quantity: int64? } }
 window_frames.sql: many () -> { id: int, running: json { *: int64? }, previous: json { *: int64? }? }
 windows_in_subquery.sql: many () -> { id: int, doc: json { cost: number(decimal)?, costs: number(decimal)?[]?, sums: { *: any }? }? }
+windows_over_a_case.sql: many () -> { doc: json { cost: number(decimal), popular: { *: int64 } } }
 windows_over_alias.sql: many () -> { g: int, costs: json number(decimal)[], counts: json { *: any }, doc: json { cost: number(decimal), counts: { *: int64 } } }
 windows_over_groups.sql: many () -> { costs: json number(decimal)[], counts: json { *: int64 }, doc: json { costs: number(decimal)[], counts: { *: int64 } } }
 with_query.sql: many () -> { bucket: varchar(≤20), totals: json?, j: json { b: string, t: any } }
