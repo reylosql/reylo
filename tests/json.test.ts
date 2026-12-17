@@ -284,6 +284,35 @@ test("Postgres: jsonb's || and - on objects its constructors build are the objec
   }
 });
 
+test("Postgres: JSON a statement builds keeps its types and its numbers' digits beside jsonb edits, however many and whatever they read, on every driver", { skip: pgLive }, async () => {
+  const setup = "create table amounts (id int primary key, cost numeric(30,12) not null); insert into amounts values (1, 1234567890123456.123456789012)";
+  const own = await postgresDatabase("reylo_json_beside_edits", setup);
+  const root = project(own.url, "pg");
+  // More edited rows than the probes the rest of a statement may take, and an edit whose probe does
+  // not describe, since no probe holds the statement's WINDOW clause.
+  const rows = Array.from({ length: 12 }, (_, i) => `a${i}`);
+  const edits = [...rows.map((a) => `to_jsonb(${a}) - 'cost' as ${a}`), `jsonb_build_object('rank', row_number() over w) - 'none' as ranked`];
+  const beside = `select ${edits.join(", ")}, jsonb_build_object('a\\b', 1, 'price', a0.cost) as plain from ${rows.map((a) => `amounts ${a}`).join(", ")} window w as (order by a0.id)\n`;
+  const pg = driver("pg");
+  const client = new pg.Client({ connectionString: own.url });
+  await client.connect();
+  try {
+    const row = types((await declarations(root, { "beside.sql": beside }))["beside.sql"]!).at(-1)!;
+    assert.match(row, /; plain: \{ "a\\\\b": number; price: string \} \};$/);
+    assert.match(row, /; a11: \{ id: number \}; /);
+    await closeSessions();
+    const read = await built(root, "beside", beside);
+    for (const db of [own.sql, client]) {
+      const [found] = (await read.run(db)) as { a11: unknown; ranked: unknown; plain: unknown }[];
+      assert.deepEqual([found!.a11, found!.ranked, found!.plain], [{ id: 1 }, { rank: 1 }, { "a\\b": 1, price: "1234567890123456.123456789012" }]);
+    }
+  } finally {
+    await client.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 test("Postgres: a JSON parameter keeps the -0 `.run()` returns from JSON a statement builds, which `json` keeps as written, and the text it holds for NaN and the infinities, and refuses a NaN, which JSON holds no number for, on every driver", { skip: pgLive }, async () => {
   const own = await postgresDatabase("reylo_json_back", "create table docs (id int primary key, j json not null, b jsonb not null)");
   const root = project(own.url, "pg");

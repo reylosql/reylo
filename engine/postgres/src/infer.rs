@@ -3168,16 +3168,12 @@ impl Reader<'_> {
                     return Expr::Unknown;
                 }
                 // An array literal that spells no NULL holds no NULL element, as the `'{}'` of
-                // `coalesce(array_agg(x), '{}')`; one that spells it anywhere, even quoted, may, and
-                // so may one every server does not read as written ([`crate::literals::as_written`]).
+                // `coalesce(array_agg(x), '{}')`; one that spells it anywhere, even quoted, may.
                 // It is still the text literal every other string is, and the same text read as
                 // another type (`'{}'::jsonb`) is not an array: what this says of its elements is
                 // then never asked.
-                if let (Dialect::Postgres, Some(text)) = (self.dialect, c.val.as_ref().and_then(|v| match v {
-                    protobuf::a_const::Val::Sval(s) => crate::literals::as_written(s),
-                    _ => None,
-                })) {
-                    let text = text.trim();
+                if let (Dialect::Postgres, Some(protobuf::a_const::Val::Sval(s))) = (self.dialect, c.val.as_ref()) {
+                    let text = s.sval.trim();
                     if text.starts_with('{') && text.ends_with('}') {
                         let items = if text.to_ascii_lowercase().contains("null") { vec![Expr::Unknown] } else { Vec::new() };
                         return Expr::Every(vec![Expr::Array { non_null: true, items, converted: None }], Ty::Is(oid::TEXT));
@@ -5586,8 +5582,8 @@ pub(crate) fn frame_holds_current_row(over: &protobuf::WindowDef, windows: &[Nod
 /// Whether a RANGE frame's offsets keep the current row in it. Postgres checks an interval
 /// offset's sign with a month as 30 days, then moves the bound field by field on the calendar, so
 /// a positive `'1 month -29 days'` can put the bound past the row. An offset written as a number,
-/// or as text with no minus sign that every server reads as written ([`crate::literals::as_written`]),
-/// moves every field one way; anything else, a parameter among them, may not.
+/// or as text with no minus sign, moves every field one way; anything else, a parameter among
+/// them, may not.
 fn range_offsets_hold_it(w: &protobuf::WindowDef) -> bool {
     const RANGE: i32 = 0x00002;
     const START_OFFSET_PRECEDING: i32 = 0x00800;
@@ -5596,7 +5592,7 @@ fn range_offsets_hold_it(w: &protobuf::WindowDef) -> bool {
         match node.and_then(|n| n.node.as_ref()) {
             Some(NodeEnum::AConst(c)) => match c.val.as_ref() {
                 Some(protobuf::a_const::Val::Ival(_) | protobuf::a_const::Val::Fval(_)) => true,
-                Some(protobuf::a_const::Val::Sval(t)) => crate::literals::as_written(t).is_some_and(|t| !t.contains('-')),
+                Some(protobuf::a_const::Val::Sval(t)) => !t.sval.contains('-'),
                 _ => false,
             },
             Some(NodeEnum::TypeCast(cast)) => one_way(cast.arg.as_deref()),
@@ -6237,13 +6233,12 @@ fn expands(node: &Node) -> bool {
     matches!(node.node.as_ref(), Some(NodeEnum::AIndirection(i)) if i.indirection.iter().any(|n| matches!(n.node, Some(NodeEnum::AStar(_)))))
 }
 
-/// A string literal, bare or cast to `text` or `varchar`, as every server reads it
-/// ([`crate::literals::as_written`]): one key of `->`. A cast to anything else is not one
-/// (`'0'::int` indexes an array).
+/// A string literal, bare or cast to `text` or `varchar`: one key of `->`. A cast to anything
+/// else is not one (`'0'::int` indexes an array).
 fn string_literal(node: &Node) -> Option<String> {
     match node.node.as_ref() {
         Some(NodeEnum::AConst(c)) => match c.val.as_ref() {
-            Some(protobuf::a_const::Val::Sval(s)) => crate::literals::as_written(s).map(str::to_string),
+            Some(protobuf::a_const::Val::Sval(s)) => Some(s.sval.clone()),
             _ => None,
         },
         Some(NodeEnum::TypeCast(t)) => {
@@ -6257,12 +6252,12 @@ fn string_literal(node: &Node) -> Option<String> {
     }
 }
 
-/// The keys of `#>`: a text array literal (`'{a,b}'`, cast to `text[]` or not) as every server
-/// reads it ([`crate::literals::as_written`]), or `ARRAY[…]` of string literals.
+/// The keys of `#>`: a text array literal (`'{a,b}'`, cast to `text[]` or not), or `ARRAY[…]` of
+/// string literals.
 fn text_array(node: &Node) -> Option<Vec<String>> {
     match node.node.as_ref() {
         Some(NodeEnum::AConst(c)) => match c.val.as_ref() {
-            Some(protobuf::a_const::Val::Sval(s)) => array_literal(crate::literals::as_written(s)?),
+            Some(protobuf::a_const::Val::Sval(s)) => array_literal(&s.sval),
             _ => None,
         },
         Some(NodeEnum::AArrayExpr(a)) => a.elements.iter().map(string_literal).collect(),
@@ -8060,16 +8055,13 @@ mod tests {
         assert_eq!(path("SELECT doc -> 'a' FROM t"), Some((keys(&["a"]), false, false)));
         assert_eq!(path("SELECT doc -> 'a' ->> 'b' FROM t"), Some((keys(&["a", "b"]), true, false)));
         assert_eq!(path("SELECT doc -> 'a'::text FROM t"), Some((keys(&["a"]), false, false)));
-        assert_eq!(path(r#"SELECT doc #> '{a, "b c"}' FROM t"#), Some((keys(&["a", "b c"]), false, true)));
+        assert_eq!(path(r#"SELECT doc #> '{a, "b c", "d\"e"}' FROM t"#), Some((keys(&["a", "b c", "d\"e"]), false, true)));
         assert_eq!(path("SELECT doc #>> ARRAY['a', 'b'] FROM t"), Some((keys(&["a", "b"]), true, true)));
         assert_eq!(path("SELECT doc #> '{}'::text[] FROM t"), Some((vec![], false, true)));
-        // A key that is no literal, or one with a backslash, which `standard_conforming_strings = off`
-        // reads otherwise, an array index, a read of a read's text and of anything but a column claim
-        // nothing.
+        // A key that is no literal, an array index, a read of a read's text and of anything but a
+        // column claim nothing.
         for sql in [
             "SELECT doc -> $1 FROM t",
-            r"SELECT doc -> 'a\b' FROM t",
-            r#"SELECT doc #> '{a, "d\"e"}' FROM t"#,
             "SELECT doc -> 0 FROM t",
             "SELECT doc -> '0'::int FROM t",
             "SELECT doc #> '{a,NULL}' FROM t",

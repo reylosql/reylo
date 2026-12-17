@@ -1893,6 +1893,11 @@ impl<'a> Engine<'a> {
     fn shapes(&self, sql: &str, trust: &Trust, columns: &Columns, params: &[u32], depth: usize) -> Lazy<(jsonshape::Plan, Vec<Option<jsonshape::Outcome>>)> {
         let plan = jsonshape::plan(sql, Dialect::Postgres, trust, columns);
         let mut pending = false;
+        // Each statement an edit of an object is read through is a query of its own, allowed what
+        // one is: the edit takes none of the probes the statement's other JSON needs.
+        let limits = self.limits.get();
+        let queries: usize = plan.edits.iter().zip(&plan.present).filter(|(edit, _)| **edit).map(|(_, present)| 1 + usize::from(present.is_some())).sum();
+        self.limits.set(Limits { probes: limits.probes + QUERY_PROBES * queries, calls: limits.calls + QUERY_PROBE_CALLS * queries });
         // Every probe is described before the items any of them reads are followed, so those
         // take what the probe budget leaves and never a probe the statement's own JSON needs.
         let mut described = Vec::with_capacity(plan.probes.len());
