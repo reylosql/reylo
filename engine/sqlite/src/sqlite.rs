@@ -4127,10 +4127,13 @@ impl Analyzer<'_> {
         if sel.having.is_some() {
             return Err("HAVING can remove the row".into());
         }
-        // SQLite marks the SELECT an aggregate belongs to: one whose arguments read only columns
-        // of a query around this one (`count(a.id)` in a subquery over `b`) is that query's, and
-        // leaves this one a row per row of its FROM.
-        if sel.aggregate && sel.columns.iter().any(|c| has_aggregate(&c.expr)) {
+        // With no GROUP BY, SQLite marks a SELECT an aggregate (`SF_Aggregate`) when its result
+        // set holds a call that belongs to it, which makes it one row whatever its FROM matches:
+        // a call with a FILTER too, and one written in a subquery that reads only this query's
+        // columns (`count(a.id)` in a subquery over `b`, in its ORDER BY or HAVING as well). A call
+        // that reads only a query around this one is that query's, and leaves this one a row per
+        // row of its FROM.
+        if sel.aggregate {
             return Ok(());
         }
         if sel.from.is_empty() && sel.where_.is_none() {
@@ -4224,8 +4227,10 @@ impl Analyzer<'_> {
             }
             return Err("GROUP BY returns one row per group; the engine proves one group only when every GROUP BY expression is pinned to one value: a column of a relation whose unique key the WHERE pins, or a column the WHERE equates to a value".into());
         }
-        if sel.having.is_some() {
-            return Err("HAVING leaves a row per group".into());
+        // An aggregate with no GROUP BY is one row ([`Self::one_before_limit`]), which a HAVING
+        // keeps or removes: SQLite refuses a HAVING on any other query.
+        if sel.aggregate {
+            return Ok(());
         }
         // With no FROM there is one row for the WHERE to keep or remove: SQLite has no
         // set-returning call a select list may make.
@@ -5176,13 +5181,6 @@ fn folded(n: &Node) -> Option<i64> {
 /// Whether a node of this operator sits anywhere in `n`.
 fn has_op(n: &Node, op: &str) -> bool {
     n.op == op || n.left.as_deref().is_some_and(|x| has_op(x, op)) || n.right.as_deref().is_some_and(|x| has_op(x, op)) || n.list.iter().any(|x| has_op(x, op)) || n.args.iter().any(|x| has_op(x, op))
-}
-
-fn has_aggregate(n: &Node) -> bool {
-    if n.op == "function" && n.agg && !n.window {
-        return true;
-    }
-    n.left.as_deref().is_some_and(has_aggregate) || n.right.as_deref().is_some_and(has_aggregate) || n.list.iter().any(has_aggregate) || n.args.iter().any(has_aggregate)
 }
 
 /// Whether an expression holds an aggregate call outside its subqueries, one with a FILTER
@@ -7001,6 +6999,45 @@ mod tests {
     }
 
     #[test]
+    fn an_aggregate_with_no_group_by_is_one_row_wherever_its_call_is_written() {
+        for (sql, cardinality) in [
+            ("select count(*) filter (where email is null) as n from users", "one"),
+            ("select sum(score) filter (where 0) as s, name from users where id > 5", "one"),
+            ("select count(*) filter (where 0) as n", "one"),
+            ("select max(1) as n where 0", "one"),
+            // The call is the outer query's where it reads only its columns, in the subquery's
+            // select list, ORDER BY, HAVING or FILTER alike.
+            ("select (select count(u.id) from posts p) as n from users u", "one"),
+            ("select (select max(p.id) from posts p order by count(u.id)) as n from users u", "one"),
+            ("select (select p.user_id from posts p group by p.user_id having count(u.id) > 0) as n from users u", "one"),
+            ("select (select count(*) filter (where u.id > 0) from posts p) as n from users u", "one"),
+            ("select (select s.n from (select count(u.id) as n from posts where 0) s) as n from users u", "one"),
+            // A HAVING keeps the row or removes it.
+            ("select count(email) as n from users having count(email) > 0", "at_most_one"),
+            ("select count(*) filter (where email is null) as n from users having count(*) > 0", "at_most_one"),
+            ("select max(1) as n having count(*) > 0", "at_most_one"),
+            ("select count(*) filter (where 0) as n from users limit 5 offset 1", "at_most_one"),
+            ("select count(*) filter (where 0) as n from users intersect select count(*) filter (where 0) from posts", "at_most_one"),
+            // A call that reads a subquery's own rows is that subquery's, and a window call is a
+            // row per row.
+            ("select (select count(*) filter (where p.id > 0) from posts p) as n from users u", "many"),
+            ("select (select (select count(p.id) from users x) from posts p) as n from users u", "many"),
+            ("select count(*) over () as n from users", "many"),
+            ("select count(*) filter (where email is null) over () as n from users", "many"),
+            ("select count(*) filter (where 0) as n from users union all select count(*) from posts", "many"),
+            ("select sum(count(*)) over () as n from users", "one"),
+            ("select max(id) over () as top, count(*) as n from users", "one"),
+        ] {
+            let a = analysis(sql);
+            assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
+            assert_eq!(a.cardinality, cardinality, "{sql}");
+        }
+        // One row of its own makes a scalar subquery its value, and a LEFT JOIN of it unpadded.
+        assert_eq!(col(&analysis("select u.id, (select count(*) filter (where p.user_id = 1) from posts p) as n from users u"), "n"), ("integer".into(), false));
+        assert_eq!(col(&analysis("select u.id, c.n from users u left join (select count(*) filter (where p.id > 0) as n from posts p) c on true"), "n"), ("integer".into(), false));
+    }
+
+    #[test]
     fn an_insert_select_returns_a_row_per_row_of_its_select() {
         for (sql, cardinality) in [
             ("insert into users (name) select :n returning id", "one"),
@@ -8747,12 +8784,14 @@ mod tests {
             "some: number[]; ids: number[]; every: (number | null)[]"
         );
         assert_eq!(typed("select json_group_array((select b.v)) filter (where b.v is not null) as doc from bb b"), "doc: (number | null)[]");
-        assert_eq!(typed("select (select json_group_array(b.v) filter (where b.v > a.v) from bb b where b.g = a.g) as doc from aa a"), "doc: number[] | null");
+        // A subquery whose aggregate is its own is one row, `[]` where no row passes; one whose
+        // aggregate is the outer query's is a row per row of its FROM.
+        assert_eq!(typed("select (select json_group_array(b.v) filter (where b.v > a.v) from bb b where b.g = a.g) as doc from aa a"), "doc: number[]");
         assert_eq!(typed("select (select json_group_array(a.v) filter (where a.v is not null) from bb b where b.g = a.g) as doc from aa a"), "doc: number[] | null");
         // An aggregate reads the rows of the query it belongs to, where a query around that one
         // may be in the row it returns over no rows.
-        assert_eq!(typed("select count(*) as n, (select (select json_group_array(a.id) filter (where b.id = 1)) from bb b) as doc from aa a where 0"), "n: number; doc: (number | null)[] | null");
-        assert_eq!(typed("select count(*) as n, (select (select json_group_array(a.id + b.id)) from bb b) as doc from aa a where 0"), "n: number; doc: (number | null)[] | null");
+        assert_eq!(typed("select count(*) as n, (select (select json_group_array(a.id) filter (where b.id = 1)) from bb b) as doc from aa a where 0"), "n: number; doc: (number | null)[]");
+        assert_eq!(typed("select count(*) as n, (select (select json_group_array(a.id + b.id)) from bb b) as doc from aa a where 0"), "n: number; doc: (number | null)[]");
         assert_eq!(typed("select json_object('items', json_group_array(json_object('v', v)) filter (where v is not null)) as doc from bb"), "doc: { items: { v: number }[] }");
         // An expression it tests is narrowed where it is stable: `->>` reads JSON's null as SQL's
         // NULL, where `->` keeps it a JSON null, which a test for SQL's NULL keeps.

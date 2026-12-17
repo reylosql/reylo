@@ -13,8 +13,26 @@ derived_limit_param.sql: at_most_one (n: int64) -> { n: int64 }
 derived_named.sql: one () -> { n: int64 }
 derived_nullable.sql: one () -> { top: string(UTF-8, ill-formed)?, n: int64 }
 derived_where.sql: at_most_one (min: int64) -> { n: int64 }
+filter_beside_column.sql: one () -> { name: TEXT(string(UTF-8, ill-formed) | bytes)?, s: int64? }
+filter_count.sql: one () -> { n: int64 }
+filter_derived.sql: one () -> { n: int64 }
+filter_distinct.sql: one () -> { n: int64 }
+filter_intersect.sql: at_most_one () -> { n: int64 }
+filter_left_join.sql: many () -> { id: INTEGER, n: int64 }
+filter_offset.sql: at_most_one () -> { n: int64 }
+filter_scalar.sql: many () -> { id: INTEGER, n: int64 }
+filter_sum.sql: one () -> { n: int64? }
+filter_union.sql: many () -> { n: int64 }
+filter_where.sql: one () -> { n: int64? }
+filter_with.sql: one () -> { s: int64? }
 full_join.sql: many () -> { n: int64?, m: int64? }
+having_count.sql: at_most_one () -> { n: int64, first: string(UTF-8, ill-formed)? }
+having_filter.sql: at_most_one () -> { n: int64 }
+having_limit.sql: at_most_one () -> { n: int64 }
+having_no_from.sql: at_most_one () -> { n: int64? }
+inner_filter.sql: many () -> { n: int64 }
 inner_join_never.sql: at_most_one () -> { n: int64, m: int64 }
+inner_owned_middle.sql: many () -> { n: int64? }
 intersect_limit.sql: at_most_one (id: int64) -> { id: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
 join_on_condition.sql: at_most_one () -> { n: int64, m: int64 }
 join_on_equal.sql: one () -> { n: int64, m: int64 }
@@ -30,12 +48,18 @@ left_join_one_row.sql: at_most_one (id: int64) -> { n: int64, name: TEXT(string(
 left_join_table_first.sql: at_most_one (id: int64) -> { n: int64?, name: TEXT(string(UTF-8, ill-formed) | bytes) }
 left_join_unpinned.sql: many (name: string(UTF-8, ill-formed)) -> { n: int64, name: TEXT(string(UTF-8, ill-formed) | bytes)? }
 many_side.sql: many () -> { n: int64, name: TEXT(string(UTF-8, ill-formed) | bytes) }
-outer_aggregate_derived.sql: many () -> { n: int64? }
-outer_aggregate_limit.sql: many () -> { n: int64? }
-outer_aggregate_scalar.sql: many () -> { n: int64? }
+no_from_filter.sql: one () -> { n: int64 }
+no_from_where.sql: one () -> { n: int64? }
+outer_aggregate_derived.sql: one () -> { n: int64? }
+outer_aggregate_limit.sql: one () -> { n: int64? }
+outer_aggregate_scalar.sql: one () -> { n: int64? }
 own_aggregate_derived.sql: many () -> { id: INTEGER, n: int64 }
 own_aggregate_limit.sql: many () -> { id: INTEGER, n: int64 }
 own_aggregate_limited.sql: many () -> { n: int64 }
+owned_in_subquery.sql: one () -> { n: int64? }
+owned_in_subquery_filter.sql: one () -> { n: int64? }
+owned_in_subquery_having.sql: one () -> { n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
+owned_in_subquery_order.sql: one () -> { n: int64? }
 scan.sql: many () -> { id: INTEGER, name: TEXT(string(UTF-8, ill-formed) | bytes), email: TEXT(string(UTF-8, ill-formed) | bytes)? }
 scan_limit_1.sql: at_most_one () -> { id: INTEGER, name: TEXT(string(UTF-8, ill-formed) | bytes), email: TEXT(string(UTF-8, ill-formed) | bytes)? }
 scan_limit_5.sql: many () -> { id: INTEGER, name: TEXT(string(UTF-8, ill-formed) | bytes), email: TEXT(string(UTF-8, ill-formed) | bytes)? }
@@ -43,5 +67,9 @@ scan_limit_negative.sql: many () -> { id: INTEGER, name: TEXT(string(UTF-8, ill-
 values.sql: many () -> { column1: int64 }
 values_joined.sql: many () -> { n: int64, column1: int64 }
 values_rows.sql: many () -> { column1: int64(1 | 2) } value
+window_beside_aggregate.sql: one () -> { top: int64?, n: int64 }
+window_count.sql: many () -> { n: int64 }
+window_filter.sql: many () -> { n: int64 }
+window_of_aggregate.sql: one () -> { n: int64? }
 with_count.sql: one () -> { n: int64 }
 with_deep.sql: one () -> { n: int64 }
