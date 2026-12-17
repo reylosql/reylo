@@ -345,17 +345,29 @@ fn schema_numbers(schema: &Value, dialect: Dialect, decimal: Option<&str>, root:
 /// are read as their digits beneath it: where the plans that read them don't agree, the union is
 /// read as it would be with no decimal read, each decimal beneath it the number JSON gives.
 pub(crate) fn union_plan(alternatives: &[Value], dialect: Dialect, decimal: Option<&str>, root: bool) -> (Option<Value>, bool) {
-    if let Some(at) = agreed(alternatives, dialect, decimal, root) {
+    let alternatives: Vec<&Value> = alternatives.iter().collect();
+    if let Some(at) = agreed(&alternatives, dialect, decimal, root) {
         return (at, true);
     }
-    (agreed(alternatives, dialect, None, root).flatten(), false)
+    (agreed(&alternatives, dialect, None, root).flatten(), false)
 }
 
-/// The plan a union's alternatives agree on (src/render.ts, `agreed`), `None` where they don't: an
+/// The plan a union's alternatives agree on (src/render.ts, `agreed`), `None` where they don't and a
+/// decimal is read, which `union_plan` then reads the union without; with none, alternatives that
+/// don't agree are read as nothing. `Some(None)` where it holds nothing to read.
+fn agreed(alternatives: &[&Value], dialect: Dialect, decimal: Option<&str>, root: bool) -> Option<Option<Value>> {
+    reading(alternatives, dialect, decimal, root).or(if decimal.is_none() { Some(None) } else { None })
+}
+
+/// The one plan that reads each of a union's alternatives as its own plan does (src/render.ts,
+/// `reading`), `None` where none does: objects whose keys are known key by key (`by_key`); else an
 /// integer or null reads as the integer, and so does a 64-bit integer beside a narrower one, and on
 /// SQLite beside a float; a plan that reads a decimal only where no alternative without a plan may
 /// hold a number anywhere. `Some(None)` where it holds nothing to read.
-fn agreed(alternatives: &[Value], dialect: Dialect, decimal: Option<&str>, root: bool) -> Option<Option<Value>> {
+fn reading(alternatives: &[&Value], dialect: Dialect, decimal: Option<&str>, root: bool) -> Option<Option<Value>> {
+    if let Some(at) = by_key(alternatives, dialect, decimal, root) {
+        return Some(at);
+    }
     let plans: Vec<Option<Value>> = alternatives.iter().map(|s| schema_numbers(s, dialect, decimal, root)).collect();
     let mut read: Vec<Option<&Value>> = Vec::new();
     for (s, plan) in alternatives.iter().zip(&plans) {
@@ -367,16 +379,104 @@ fn agreed(alternatives: &[Value], dialect: Dialect, decimal: Option<&str>, root:
             read.push(None);
         }
     }
-    let Some(first) = read.first() else { return Some(None) };
-    let Some(first) = *first else { return if decimal.is_none() { Some(None) } else { None } };
-    let first_text = first.to_string();
-    if !read.iter().all(|at| at.is_some_and(|v| v.to_string() == first_text)) {
-        return if decimal.is_none() { Some(None) } else { None };
+    if read.iter().all(Option::is_none) {
+        return Some(None);
     }
-    if plan_holds_decimal(first) && alternatives.iter().zip(&plans).any(|(s, plan)| plan.is_none() && holds_number(s)) {
+    let (first, rest) = read.split_first()?;
+    let at = rest.iter().try_fold((*first)?.clone(), |a, b| joined(&a, (*b)?))?;
+    if plan_holds_decimal(&at) && alternatives.iter().zip(&plans).any(|(s, plan)| plan.is_none() && holds_number(s)) {
         return None;
     }
-    Some(Some(first.clone()))
+    Some(Some(at))
+}
+
+/// Two readings of one value as one (src/render.ts, `joined`), `None` where none reads both: equal
+/// ones, and a 64-bit integer beside an unsigned one as the unsigned, which refuses every number the
+/// signed one's does.
+fn joined(a: &Value, b: &Value) -> Option<Value> {
+    if a.to_string() == b.to_string() {
+        return Some(a.clone());
+    }
+    let integer = |v: &Value| v == "integer" || v == "unsigned";
+    (integer(a) && integer(b)).then(|| Value::String("unsigned".into()))
+}
+
+/// The plan of a union of objects whose keys are known (`closed_properties`), beside values that are
+/// neither objects nor arrays and hold nothing to read (src/render.ts, `byKey`): each key, in the
+/// order the objects name them, is read as the objects that name it agree to read it (`reading`),
+/// since an object that doesn't name a key never holds it, and a plan of keys reads no value but an
+/// object. `None` where
+/// the union isn't such a union (a union beneath it counts as its alternatives), or where the objects
+/// that name a key don't agree, which leaves the union to its alternatives' whole plans.
+fn by_key(alternatives: &[&Value], dialect: Dialect, decimal: Option<&str>, root: bool) -> Option<Option<Value>> {
+    let mut objects: Vec<&Map<String, Value>> = Vec::new();
+    for s in flattened(alternatives) {
+        if let Some(properties) = closed_properties(s) {
+            objects.push(properties);
+        } else if holds_composite(s) || schema_numbers(s, dialect, decimal, root).is_some() {
+            return None;
+        }
+    }
+    if objects.is_empty() {
+        return None;
+    }
+    let mut keys: Vec<Value> = Vec::new();
+    let mut done: BTreeSet<&str> = BTreeSet::new();
+    for properties in &objects {
+        for (key, _) in js_entries(properties) {
+            if !done.insert(key.as_str()) {
+                continue;
+            }
+            let group: Vec<&Value> = objects.iter().filter_map(|p| p.get(key)).collect();
+            if let Some(at) = reading(&group, dialect, decimal, false)? {
+                keys.push(json!([key, at]));
+            }
+        }
+    }
+    Some((!keys.is_empty()).then(|| json!({ "keys": keys })))
+}
+
+/// A union's alternatives, each union among them as its own (src/render.ts, `flattened`).
+fn flattened<'v>(alternatives: &[&'v Value]) -> Vec<&'v Value> {
+    alternatives
+        .iter()
+        .flat_map(|s| match s.get("anyOf").and_then(Value::as_array) {
+            Some(any_of) => flattened(&any_of.iter().collect::<Vec<_>>()),
+            None => vec![*s],
+        })
+        .collect()
+}
+
+/// The properties of an object schema that admits no key it doesn't name (`additionalProperties:
+/// false`, no pattern), null beside it or not (src/render.ts, `closedProperties`).
+fn closed_properties(schema: &Value) -> Option<&Map<String, Value>> {
+    static NONE: LazyLock<Map<String, Value>> = LazyLock::new(Map::new);
+    let m = schema.as_object()?;
+    let kinds = kinds_of(m);
+    if !kinds.iter().any(|k| k == "object") || !kinds.iter().all(|k| k == "object" || k == "null") || m.get("additionalProperties") != Some(&Value::Bool(false)) || m.contains_key("patternProperties") {
+        return None;
+    }
+    match m.get("properties") {
+        None => Some(&NONE),
+        Some(properties) => properties.as_object(),
+    }
+}
+
+/// Whether a schema may hold an object or an array: one of either, any JSON, or a literal of one (src/render.ts, `holdsComposite`).
+fn holds_composite(schema: &Value) -> bool {
+    if is_false_schema(schema) {
+        return false;
+    }
+    let Some(m) = schema.as_object() else { return true };
+    let composite = |v: &Value| v.is_object() || v.is_array();
+    if let Some(values) = m.get("enum").and_then(Value::as_array) {
+        return values.iter().any(composite);
+    }
+    if let Some(c) = m.get("const") {
+        return composite(c);
+    }
+    let kinds = kinds_of(m);
+    kinds.is_empty() || kinds.iter().any(|k| k == "object" || k == "array")
 }
 
 /// Whether a plan reads a decimal anywhere (src/values.ts, `holdsDecimal`).
@@ -1083,6 +1183,18 @@ pub(crate) fn handle_emit(request: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plans_and_types_every_union_in_json_union_plans_json_as_src_render_ts_does() {
+        let cases: Vec<Value> = serde_json::from_str(include_str!("../../../tests/json-union-plans.json")).expect("valid cases");
+        for case in &cases {
+            let name = case["name"].as_str().unwrap();
+            let dialect = [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlite].into_iter().find(|d| d.name() == case["dialect"]).expect(name);
+            let decimal = json_decimal(dialect, &case["codecs"]);
+            assert_eq!(json_numbers(&case["type"], dialect, decimal.as_deref()).unwrap_or(Value::Null), case["plan"], "{name}");
+            assert_eq!(crate::typescript::render_type(&case["type"], dialect, &case["codecs"]), case["ts"].as_str().unwrap(), "{name}");
+        }
+    }
 
     #[test]
     fn emits_every_fixture_in_module_code_json_character_for_character() {

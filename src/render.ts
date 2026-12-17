@@ -242,20 +242,98 @@ function unionPlan(alternatives: unknown[], dialect: Dialect, decimal: JsonDecim
 }
 
 /**
- * The plan a union's alternatives agree on, `false` where they don't: an integer or null reads as
- * the integer, and so does a 64-bit integer beside a narrower one, whose numbers hold to 2^53, and
- * on SQLite beside a float, as an integer column that may hold a REAL reads; elsewhere an integer or
- * a float reads as neither, since a float's number past 2^53 is exact. A plan that reads a decimal
- * agrees only where no alternative without a plan may hold a number anywhere.
+ * The plan a union's alternatives agree on (`reading`), `false` where they don't and a decimal is
+ * read, which `unionPlan` then reads the union without; with none, alternatives that don't agree are
+ * read as nothing, each number the one JSON gives.
  */
 function agreed(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal | undefined, root: boolean): JsonNumbers | undefined | false {
+  const at = reading(alternatives, dialect, decimal, root);
+  return at !== null ? at : decimal === undefined ? undefined : false;
+}
+
+/**
+ * The one plan that reads each of a union's alternatives as its own plan does, null where none does:
+ * objects whose keys are known key by key (`byKey`); else readings that join (`joined`), beside which
+ * null reads as the integer, and so does a 64-bit integer beside a narrower one, whose numbers hold
+ * to 2^53, and on SQLite beside a float, as an integer column that may hold a REAL reads; elsewhere an
+ * integer or a float reads as neither, since a float's number past 2^53 is exact. A plan that reads
+ * a decimal agrees only where no alternative without a plan may hold a number anywhere.
+ */
+function reading(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal | undefined, root: boolean): JsonNumbers | undefined | null {
+  const keyed = byKey(alternatives, dialect, decimal, root);
+  if (keyed !== false) return keyed;
   const plans = alternatives.map((s) => schemaNumbers(s, dialect, decimal, root));
   const read = alternatives.flatMap((s, i) => (plans[i] !== undefined ? [plans[i]] : !admitsNumber(s) || integerOnly(s) || (dialect === "sqlite" && floatOnly(s)) ? [] : [undefined]));
-  if (!read.length) return undefined;
-  const first = read[0];
-  if (first === undefined || !read.every((at) => at !== undefined && JSON.stringify(at) === JSON.stringify(first))) return decimal === undefined ? undefined : false;
-  if (holdsDecimal(first) && alternatives.some((s, i) => plans[i] === undefined && holdsNumber(s))) return false;
-  return first;
+  if (read.every((at) => at === undefined)) return undefined;
+  const at = read.slice(1).reduce<JsonNumbers | undefined | null>(joined, read[0]);
+  if (at == null || (holdsDecimal(at) && alternatives.some((s, i) => plans[i] === undefined && holdsNumber(s)))) return null;
+  return at;
+}
+
+/**
+ * Two readings of one value as one, null where none reads both: equal ones, and a 64-bit integer
+ * beside an unsigned one as the unsigned, which refuses every number the signed one's does.
+ */
+function joined(a: JsonNumbers | undefined | null, b: JsonNumbers | undefined | null): JsonNumbers | null {
+  if (a == null || b == null) return null;
+  if (JSON.stringify(a) === JSON.stringify(b)) return a;
+  return (a === "integer" || a === "unsigned") && (b === "integer" || b === "unsigned") ? "unsigned" : null;
+}
+
+/**
+ * The plan of a union of objects whose keys are known (`closedProperties`), beside values that are
+ * neither objects nor arrays and hold nothing to read: each key, in the order the objects name them,
+ * is read as the objects that name it agree to read it (`reading`), since an object that doesn't
+ * name a key never holds it, and a plan of keys reads no value but an object. `false` where the union isn't
+ * such a union (a union beneath it counts as its alternatives), or where the objects that name a key
+ * don't agree, which leaves the union to its alternatives' whole plans.
+ */
+function byKey(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal | undefined, root: boolean): JsonNumbers | undefined | false {
+  const objects: Record<string, unknown>[] = [];
+  for (const s of flattened(alternatives)) {
+    const properties = closedProperties(s);
+    if (properties !== undefined) objects.push(properties);
+    else if (holdsComposite(s) || schemaNumbers(s, dialect, decimal, root) !== undefined) return false;
+  }
+  if (!objects.length) return false;
+  const keys: [string, JsonNumbers][] = [];
+  const done = new Set<string>();
+  for (const properties of objects) {
+    for (const key of Object.keys(properties)) {
+      if (done.has(key)) continue;
+      done.add(key);
+      const at = reading(objects.flatMap((p) => (Object.hasOwn(p, key) ? [p[key]] : [])), dialect, decimal, false);
+      if (at === null) return false;
+      if (at !== undefined) keys.push([key, at]);
+    }
+  }
+  return keys.length ? { keys } : undefined;
+}
+
+/** A union's alternatives, each union among them as its own. */
+const flattened = (alternatives: unknown[]): unknown[] =>
+  alternatives.flatMap((s) => (s !== null && typeof s === "object" && Array.isArray((s as Record<string, unknown>).anyOf) ? flattened((s as Record<string, unknown>).anyOf as unknown[]) : [s]));
+
+/** The properties of an object schema that admits no key it doesn't name (`additionalProperties: false`, no pattern), null beside it or not. */
+function closedProperties(schema: unknown): Record<string, unknown> | undefined {
+  if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return undefined;
+  const m = schema as Record<string, unknown>;
+  const kinds = kindsOf(m);
+  if (!kinds.includes("object") || !kinds.every((k) => k === "object" || k === "null") || m.additionalProperties !== false || m.patternProperties !== undefined) return undefined;
+  if (m.properties === undefined) return {};
+  return m.properties !== null && typeof m.properties === "object" && !Array.isArray(m.properties) ? (m.properties as Record<string, unknown>) : undefined;
+}
+
+/** Whether a schema may hold an object or an array: one of either, any JSON, or a literal of one. */
+function holdsComposite(schema: unknown): boolean {
+  if (isFalseSchema(schema)) return false;
+  if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return true;
+  const m = schema as Record<string, unknown>;
+  const composite = (v: unknown) => v !== null && typeof v === "object";
+  if (Array.isArray(m.enum)) return m.enum.some(composite);
+  if ("const" in m) return composite(m.const);
+  const kinds = kindsOf(m);
+  return !kinds.length || kinds.includes("object") || kinds.includes("array");
 }
 
 /** Whether a schema admits a number anywhere in a value: at its top, or in an array's items or an object's values. */
