@@ -62,6 +62,11 @@ struct File {
     path: String,
     /// The SQLite URI it opens by, where its URL sets options ([`reylo_engine_core::url::sqlite_target`]).
     uri: Option<String>,
+    /// Whether the URI may open the file `immutable`, which tells SQLite that nothing changes it, so
+    /// that a connection never reads a change made since it opened: none is given again. An option
+    /// of that name, whatever its value, may, and so may one whose name SQLite decodes first.
+    #[cfg(not(target_family = "wasm"))]
+    immutable: bool,
     /// Whether another process held the file the last time: the next request reads a copy at once.
     #[cfg(not(target_family = "wasm"))]
     held: std::cell::Cell<bool>,
@@ -384,9 +389,13 @@ impl File {
     fn new(target: &str) -> File {
         // A URI is one `sqlite_target` wrote, of an absolute path.
         let uri = target.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:")).then(|| target.to_string());
+        #[cfg(not(target_family = "wasm"))]
+        let immutable = uri.as_deref().is_some_and(|uri| reylo_engine_core::url::query(uri).split('&').map(|option| option.split('=').next().unwrap_or_default()).any(|name| name == "immutable" || name.contains('%')));
         File {
             path: uri.as_deref().and_then(|uri| reylo_engine_core::url::sqlite_path(uri, std::path::Path::new("/")).ok()).unwrap_or_else(|| target.to_string()),
             uri,
+            #[cfg(not(target_family = "wasm"))]
+            immutable,
             #[cfg(not(target_family = "wasm"))]
             held: std::cell::Cell::new(false),
             #[cfg(not(target_family = "wasm"))]
@@ -405,9 +414,9 @@ impl File {
     /// again after the checks it makes of a new one: so the next statement of a window
     /// ([`Connection::run`]) meets a schema changed, a lock taken or Turso's rows written since as a
     /// request alone would, and the schema is parsed again only where it changed. A connection to a
-    /// file since renamed, deleted or replaced ([`File::unmoved`]), or to a held file's copy made again
-    /// since, gives way to a new one; and so does any on WebAssembly, where a connection lives for
-    /// one request (below).
+    /// file opened `immutable`, which reads no change, to one since renamed, deleted or replaced
+    /// ([`File::unmoved`]), or to a held file's copy made again since, gives way to a new one; and so
+    /// does any on WebAssembly, where a connection lives for one request (below).
     fn reopen(&self, kept: Option<Db>) -> rusqlite::Result<Db> {
         if self.path == ":memory:" {
             return Db::open_in_memory();
@@ -419,7 +428,7 @@ impl File {
         };
         // A held file's connection reads its copy, which `open_copy` keeps while it stands.
         #[cfg(not(target_family = "wasm"))]
-        let (kept, copy) = if self.held.get() { (None, kept) } else { (kept.filter(|db| self.unmoved(db)), None) };
+        let (kept, copy) = if self.held.get() { (None, kept) } else { (kept.filter(|db| !self.immutable && self.unmoved(db)), None) };
         let db = match kept {
             Some(db) => db,
             None => {
@@ -950,6 +959,19 @@ mod tests {
         drop(app);
         let db = file.reopen(Some(marked(db))).unwrap();
         assert!(!file.held.get() && !kept(&db));
+        // A file opened `immutable` reads no change made since, so no connection to it is given
+        // again, however the option is spelled: SQLite decodes an option's name.
+        Db::open(&path).unwrap().execute_batch("drop index if exists users_email").unwrap();
+        for option in ["immutable=1", "immut%61ble=1"] {
+            Db::open(&path).unwrap().execute_batch("create index users_by_email on users (email)").unwrap();
+            let fixed = File::new(&reylo_engine_core::url::sqlite_target(&format!("sqlite:./app.db?{option}"), &dir).unwrap());
+            let other = marked(fixed.open().unwrap());
+            assert_eq!(scans(&other), 0, "{option}");
+            Db::open(&path).unwrap().execute_batch("drop index users_by_email").unwrap();
+            let other = fixed.reopen(Some(other)).unwrap();
+            assert!(!kept(&other), "{option}");
+            assert_eq!(scans(&other), 1, "{option}");
+        }
         drop(db);
         drop(file);
         std::fs::remove_dir_all(&dir).unwrap();
