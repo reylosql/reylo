@@ -99,7 +99,21 @@ pub async fn run(url: &str, regress: &Path, timeout_ms: u64) -> Result<bool, Str
                         t.with_params += 1;
                         continue;
                     }
-                    match tokio::time::timeout(timeout, client.simple_query(&sql)).await {
+                    // The setting makes the next transaction read-only, so a statement inside a block the script opened runs as it was.
+                    let read_only = crate::seed::read_only(&analysis);
+                    if read_only {
+                        let _ = client.batch_execute("SET default_transaction_read_only = on").await;
+                    }
+                    let outcome = tokio::time::timeout(timeout, client.simple_query(&sql)).await;
+                    if read_only {
+                        let refusal = match &outcome {
+                            Ok(Err(e)) if e.code() == Some(&tokio_postgres::error::SqlState::READ_ONLY_SQL_TRANSACTION) => Some(e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string())),
+                            _ => None,
+                        };
+                        t.held_read_only(&format!("{name}.sql"), &sql, refusal);
+                        let _ = client.batch_execute("SET default_transaction_read_only = off").await;
+                    }
+                    match outcome {
                         Ok(Ok(messages)) => t.judge(&format!("{name}.sql"), &sql, &analysis, &returned(&messages)),
                         _ => t.failed += 1,
                     }

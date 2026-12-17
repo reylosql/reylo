@@ -71,7 +71,7 @@
 //! changes nothing else; a problem found there says so.
 
 use reylo_engine_core::types::{ArrayType, BytesType, DateTimeType, DurationType, GeometrySubtype, GeometryType, InstantType, Kind, Size, SizeUnit, StringType, Type};
-use crate::seed::{beyond, schema_contradiction, decimal_contradiction, fact_contradiction, length_contradiction, literal_contradiction, report, tick_digits, Fill, Report, Scenario, Tally, EMPTY, SCENARIOS};
+use crate::seed::{beyond, schema_contradiction, decimal_contradiction, fact_contradiction, length_contradiction, literal_contradiction, not_read_only, read_only, report, tick_digits, Fill, Report, Scenario, Tally, EMPTY, SCENARIOS};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, OptsBuilder, Statement, Value as My};
 use reylo_engine::clients::mysql_async::{message, quote};
@@ -1419,7 +1419,75 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
         // The rows seeded into a table no rollback restores are still there.
         dirty = !state.loose().is_empty();
     }
+    problems.extend(written_though_read_only(server, state, statements, &tallies, dirty, timeout_ms).await?);
     Ok(report(statements, &tallies, timeout_ms, problems, notes))
+}
+
+/// What a statement the analysis calls read-only does that only a write or a lock does, each run
+/// once in a READ ONLY transaction, which refuses a write (1792), a stored function's too. The
+/// transaction takes no uncommitted row, so the plain state is committed for it first: the last of
+/// a case's runs. A row it locks and a named lock it keeps, which such a transaction allows, are
+/// read off the server after it.
+async fn written_though_read_only(server: &mut Server, state: &mut State<'_>, statements: &[(String, String, Value)], tallies: &[Tally], dirty: bool, timeout_ms: u64) -> Result<Vec<String>, String> {
+    let mut problems = Vec::new();
+    let reads: Vec<&(String, String, Value)> = statements.iter().zip(tallies).filter(|((_, _, analysis), tally)| read_only(analysis) && tally.refused.is_none()).map(|(statement, _)| statement).collect();
+    if reads.is_empty() {
+        return Ok(problems);
+    }
+    if dirty {
+        state.rebuild(server).await?;
+    }
+    state.begin_seeded(Scenario::Plain).await?;
+    state.conn.query_drop("COMMIT").await.map_err(|e| e.to_string())?;
+    state.conn.query_drop("START TRANSACTION READ ONLY").await.map_err(|e| e.to_string())?;
+    for (file, sql, analysis) in reads {
+        // Each parameter's first value, written into the text at its place.
+        let mut text = analysis["rewritten"]["sql"].as_str().unwrap_or(sql).to_string();
+        let params = analysis["params"].as_array().cloned().unwrap_or_default();
+        let order = analysis["rewritten"]["order"].as_array().cloned().unwrap_or_default();
+        let spans = analysis["rewritten"]["spans"].as_array().cloned().unwrap_or_default();
+        let literals: Vec<String> = order.iter().map(|name| params.iter().find(|p| p["name"] == *name).and_then(|p| bindings(&p["type"], None).into_iter().next()).map_or("NULL".into(), |b| b.literal)).collect();
+        if spans.len() != literals.len() {
+            continue;
+        }
+        for (span, literal) in spans.iter().zip(&literals).rev() {
+            if let (Some(start), Some(end)) = (span[2].as_u64(), span[3].as_u64()) {
+                text.replace_range(start as usize..end as usize, literal);
+            }
+        }
+        let shown = literals.join(", ");
+        let id = state.conn.id();
+        let (outcome, killed) = {
+            let mut none = |_: &[Returned], _: &[My]| {};
+            let mut run = Box::pin(query(&mut state.conn, &text, &mut none));
+            match tokio::time::timeout(Duration::from_millis(timeout_ms), &mut run).await {
+                Ok(outcome) => (outcome, false),
+                Err(_) => {
+                    server.admin.query_drop(format!("KILL QUERY {id}")).await.map_err(|e| e.to_string())?;
+                    (run.await, true)
+                }
+            }
+        };
+        if killed {
+            // A kill that came after the statement ended would stop the next one instead.
+            let _ = state.conn.query_drop("DO 0").await;
+        }
+        if let Err(mysql_async::Error::Server(e)) = &outcome {
+            if e.code == 1792 {
+                problems.push(not_read_only(file, &format!("{} ({})", e.message, e.code), &shown));
+            }
+        }
+        let held: Option<(u64, u64)> = state.conn.query_first("select (select count(*) from performance_schema.data_locks where thread_id = ps_current_thread_id()), release_all_locks()").await.map_err(|e| e.to_string())?;
+        let (rows, names) = held.unwrap_or_default();
+        if rows + names > 0 {
+            problems.push(not_read_only(file, &format!("it holds {rows} lock(s) on tables and rows and {names} named lock(s)"), &shown));
+            // The next statement is held to its own locks.
+            state.conn.query_drop("COMMIT").await.map_err(|e| e.to_string())?;
+            state.conn.query_drop("START TRANSACTION READ ONLY").await.map_err(|e| e.to_string())?;
+        }
+    }
+    state.conn.query_drop("ROLLBACK").await.map_err(|e| e.to_string())?;
+    Ok(problems)
 }
 
 /// Whether a server error is a NOT NULL column's refusal of NULL (1048, "Column … cannot be null")

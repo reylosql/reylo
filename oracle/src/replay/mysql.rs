@@ -104,7 +104,24 @@ async fn replay(server: &Owned, paths: &[PathBuf], timeout_ms: u64) -> Result<bo
                 t.with_params += 1;
                 continue;
             }
-            match tokio::time::timeout(timeout, returned(&mut conn, &sql)).await {
+            // The setting makes the next transaction read-only, so a statement inside one the script opened runs as it was.
+            let read_only = crate::seed::read_only(&analysis);
+            if read_only {
+                let _ = conn.query_drop("SET SESSION transaction_read_only = 1").await;
+            }
+            let outcome = tokio::time::timeout(timeout, returned(&mut conn, &sql)).await;
+            if read_only {
+                let refusal = match &outcome {
+                    Ok(Err(mysql_async::Error::Server(e))) if e.code == 1792 => Some(e.message.clone()),
+                    _ => None,
+                };
+                t.held_read_only(&name, &sql, refusal);
+                // A run the timeout stopped has its session replaced below.
+                if outcome.is_ok() {
+                    let _ = conn.query_drop("SET SESSION transaction_read_only = 0").await;
+                }
+            }
+            match outcome {
                 Ok(Ok(r)) => t.judge(&name, &sql, &analysis, &r),
                 Ok(Err(_)) => t.failed += 1,
                 Err(_) => {

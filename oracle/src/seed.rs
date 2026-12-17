@@ -183,6 +183,10 @@ pub(crate) fn report(statements: &[(String, String, Value)], tallies: &[Tally], 
             notes.push(format!("{file}: {} of {runs} run(s) timed out ({timeout_ms} ms) and count for nothing; {} ran", tally.timed_out, tally.ran));
         }
     }
+    let reads = statements.iter().filter(|(_, _, analysis)| read_only(analysis)).count();
+    if reads > 0 {
+        notes.push(format!("{reads} of {} statement(s) read-only by the analysis, each held to the database's own word", statements.len()));
+    }
     problems.sort();
     problems.dedup();
     Report { problems, notes, unchecked, empty_only, ran_whole, cut_off }
@@ -722,6 +726,18 @@ pub(crate) fn unwritten(analysis: &Value) -> Option<String> {
     analysis["diagnostics"].as_array()?.iter().find(|d| d["code"].as_u64() == Some(code)).map(|d| format!("the engine refused it: reylo{code}: {}", d["message"].as_str().unwrap_or("")))
 }
 
+/// Whether the analysis says the statement writes nothing (`readOnly`). Each database then judges
+/// it: the statement runs where the server itself refuses a write, so a verdict is held to what the
+/// server lets through rather than to the rule that gave it.
+pub(crate) fn read_only(analysis: &Value) -> bool {
+    analysis["readOnly"].as_bool() == Some(true)
+}
+
+/// The problem of a statement the analysis calls read-only that its database refused as a write.
+pub(crate) fn not_read_only(file: &str, why: &str, shown: &str) -> String {
+    format!("{file}: read-only by the analysis, and the database says otherwise: {why} with ({shown})")
+}
+
 pub async fn check(client: &Client, statements: &[(String, String, Value)], timeout_ms: u64) -> Result<Report, String> {
     let mut problems = Vec::new();
     let mut notes = Vec::new();
@@ -799,7 +815,9 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                     let text = text_of(&values);
                     // The savepoint goes first on its own: a statement that does not parse fails
                     // the whole query text it is sent in, a savepoint written before it included.
-                    client.batch_execute("SAVEPOINT q").await.map_err(|e| message(&e))?;
+                    // A statement called read-only runs with the transaction read-only, which the
+                    // rollback to the savepoint undoes.
+                    client.batch_execute(if read_only(analysis) { "SAVEPOINT q; SET LOCAL transaction_read_only = on" } else { "SAVEPOINT q" }).await.map_err(|e| message(&e))?;
                     let before = if named.is_some() { table_activity(client).await? } else { HashMap::new() };
                     let messages = match client.simple_query(&text).await {
                         Ok(m) => m,
@@ -810,6 +828,9 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                                 tally.timed_out += 1;
                             } else {
                                 tally.fail(message(&e));
+                            }
+                            if read_only(analysis) && e.code() == Some(&SqlState::READ_ONLY_SQL_TRANSACTION) {
+                                problems.push(not_read_only(file, &message(&e), &shown));
                             }
                             if let Some(db) = e.as_db_error() {
                                 let fields = [("constraint", db.constraint()), ("table", db.table()), ("column", db.column()), ("dataType", db.datatype()), ("schema", db.schema())];
@@ -1993,6 +2014,10 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                     // end holds none of them. A row returned before an error or the timeout was
                     // returned all the same, and a value in it that contradicts a type is reported.
                     let mut found = Vec::new();
+                    // SQLite refuses every write of a statement called read-only.
+                    if read_only(analysis) {
+                        db.run_batch("PRAGMA query_only = on").map_err(|e| e.to_string())?;
+                    }
                     let (returned, outcome) = run_sqlite_statement(db, &text, &bound, timeout_ms, |row| {
                         for (i, col) in columns.iter().enumerate() {
                             let name = col["name"].as_str().unwrap_or("?");
@@ -2062,6 +2087,14 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                             }
                         }
                     });
+                    if read_only(analysis) {
+                        db.run_batch("PRAGMA query_only = off").map_err(|e| e.to_string())?;
+                        if let Err(e) = &outcome {
+                            if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ReadOnly) {
+                                found.push(not_read_only(file, &e.to_string(), &shown));
+                            }
+                        }
+                    }
                     if db.in_autocommit() {
                         // The error ended the transaction, and the seeded rows went with it.
                         begin_seeded(db, &tables, scenario, timeout_ms, &mut refused)?;
@@ -2808,6 +2841,16 @@ mod tests {
         assert_eq!(fts_content("create virtual table r using fts5(title, content)"), None);
         assert_eq!(fts_content("create virtual table r using rtree(id, content='x')"), None);
         assert_eq!(fts_content("create table using_fts5 (content text default 'content=x')"), None);
+    }
+
+    /// The verdict is read by the name the engine writes it under: by another, no statement would
+    /// be read-only, and the check would pass on nothing.
+    #[test]
+    fn the_read_only_verdict_is_read_by_the_engine_s_own_name() {
+        let mut analysis = reylo_engine_core::analysis::bare_of("select 1", reylo_engine_core::dialect::Dialect::Postgres, Vec::new());
+        assert!(!read_only(&serde_json::to_value(&analysis).unwrap()));
+        analysis.read_only = true;
+        assert!(read_only(&serde_json::to_value(&analysis).unwrap()));
     }
 
     #[test]
