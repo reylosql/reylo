@@ -5931,13 +5931,17 @@ mod tests {
         let describe = |sql: &str| {
             asked.borrow_mut().push(sql.to_string());
             let list = sql.trim_start_matches("SELECT ").split(" FROM ").next().unwrap_or_default();
-            let columns: Vec<Value> = list.split(", ").map(|item| json!({ "name": "doc", "type": if item.starts_with("json_") { 245 } else { 3 }, "flags": u8::from(item == "qty" || item == "count(*)") })).collect();
+            let column = |name: &str, code: u8, not_null: bool| json!({ "name": name, "type": code, "flags": u8::from(not_null) });
+            let columns: Vec<Value> = if list.starts_with("json_object") {
+                std::iter::once(column("doc", 245, false)).chain(list.ends_with(" AS top").then(|| column("top", 3, false))).collect()
+            } else {
+                list.split(", ").map(|item| column(item, 3, item == "qty")).collect()
+            };
             json!({ "columns": columns, "params": [] })
         };
         let fields = |sql: &str| {
             asked.borrow_mut().clear();
-            let TyKind::Json(json) = &analyzed_by(sql, &describe).columns[0].r#type.kind else { panic!("{sql}") };
-            json.content.as_ref().map(|c| c.short()).unwrap_or_default()
+            analyzed_by(sql, &describe).columns[0].ty.short()
         };
         for (sql, qty, amt) in [
             ("select json_object('q', sum(qty), 'a', max(amt)) as doc from sales group by store", true, false),
