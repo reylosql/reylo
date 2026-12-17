@@ -1807,8 +1807,8 @@ mod tests {
     #[test]
     fn an_expression_with_a_parameter_anywhere_is_no_one_value() {
         // Every placeholder reads `?`, so `escape ?` in the select list and in the WHERE look alike.
-        assert_eq!(tested(&query("select case when title like 'a%' escape ? then 1 end as n from posts where case when title like 'a%' escape ? then 1 end is not null")), Vec::<usize>::new());
-        assert_eq!(tested(&query("select case when title like 'a%' escape '!' then 1 end as n from posts where case when title like 'a%' escape '!' then 1 end is not null")), vec![0]);
+        assert_eq!(tested(&query("select case when title like 'a%' escape ? then 1 end as n from posts where case when title like 'a%' escape ? then 1 end is not null"), &none()), Vec::<usize>::new());
+        assert_eq!(tested(&query("select case when title like 'a%' escape '!' then 1 end as n from posts where case when title like 'a%' escape '!' then 1 end is not null"), &none()), vec![0]);
     }
 
     #[test]
