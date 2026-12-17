@@ -2,7 +2,7 @@ bare.sql: many () -> { id: int, doc: json { name: string, tags?: string[], kind:
 constructor.sql: many () -> { o: json { d: { name: string, tags?: string[], kind: 'a' | 'b', *: any }, n: ((({ type: 'click', x: number } | { type: 'key', key: string })?)[])? } }
 consts.sql: many () -> { c: json? }
 derived.sql: many () -> { doc: json? }
-expression.sql: at_most_one () -> { n: json?, doc: json }
+expression.sql: at_most_one () -> { n: json string, doc: json }
 join.sql: many () -> { doc: json { name: string, tags?: string[], kind: 'a' | 'b', *: any }, plain: json? }
 pairs.sql: many () -> { p: json [string, integer]? }
 refs.sql: many () -> { a: json?, b: json string? }

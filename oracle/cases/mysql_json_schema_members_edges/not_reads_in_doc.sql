@@ -1,0 +1,1 @@
+select json_object('a', coalesce(doc->>'$.kind', 'zzz'), 'b', concat(doc->>'$.kind', '!'), 'c', if(id > 1, doc->'$.kind', json_quote('zzz')), 'd', case when id > 1 then doc->>'$.kind' else 'zzz' end, 'e', nullif(doc->>'$.kind', 'open'), 'f', json_extract(json_object('kind', 'zzz'), '$.kind')) as o from t
