@@ -963,12 +963,6 @@ impl Builder<'_> {
             || select.having.as_ref().is_some_and(|having| self.own_aggregates(having) > 0)
     }
 
-    /// Whether the walk stands in the select list of a query that groups or aggregates, outside the
-    /// arguments of its aggregates.
-    fn outside_aggregates(&self) -> bool {
-        self.in_aggregate == 0 && self.groups.contains_key(&self.stack[self.stack.len() - 1].ctx)
-    }
-
     /// Whether an aggregate where the walk stands is one of a query whose every group holds a row:
     /// the statement's ([`crate::mysql_nulls::input`]), or a scalar subquery's with a plain GROUP BY
     /// whose every aggregate is its own ([`Builder::subquery_group`]).
@@ -999,7 +993,7 @@ impl Builder<'_> {
         let empty = Expr::Function(ast::Function { name, args: call(Vec::new()), ..f.clone() });
         let args = std::iter::once(&empty).chain(fallbacks.iter().copied()).map(|a| FunctionArg::Unnamed(FunctionArgExpr::Expr(a.clone()))).collect();
         let guard = Expr::Function(ast::Function { args: call(args), ..f.clone() });
-        let grouped = self.outside_aggregates() && crate::mysql::has_aggregate(&guard);
+        let grouped = self.in_aggregate == 0 && crate::mysql::calls_aggregate(&guard);
         match self.item(guard, grouped) {
             Some((probe, index)) => Shape::Guarded { shape: Box::new(shape), probe, index, parsed: self.position == Position::Cast },
             None => Shape::Unknown,
@@ -1020,10 +1014,11 @@ impl Builder<'_> {
         // goes in the probe that carries the GROUP BY. Under a GROUP BY, where every group has a
         // row, a bare column is valid without it, and stays beside the arguments; beside an
         // aggregate with no GROUP BY it is NULL over no rows, which only a probe with the
-        // aggregate shows.
+        // aggregate shows. Where no probe can carry the GROUP BY ([`group_of`]), the server takes no
+        // column beside an aggregate, so the aggregates go in that probe alone.
         let ctx = self.stack[self.stack.len() - 1].ctx;
         let bare = matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_));
-        let grouped = self.outside_aggregates() && !(bare && self.groups.get(&ctx).is_some_and(|g| !g.is_empty()));
+        let grouped = self.in_aggregate == 0 && self.groups.get(&ctx).map_or_else(|| crate::mysql::calls_aggregate(e), |group| group.is_empty() || !bare);
         let Some((probe, index)) = self.item(e.clone(), grouped) else { return Shape::Unknown };
         // A query that groups WITH ROLLUP reads each of its keys, where its grouped rows are read
         // (a subquery it folds in among them), through a function of its own, which a document
@@ -1468,6 +1463,10 @@ mod tests {
         assert_eq!(probes("select json_object('n', count(*)) as o, user_id as uid from posts group by uid"), vec!["SELECT count(*) FROM posts"]);
         assert_eq!(probes("select json_object('n', count(*)) as o, user_id from posts group by 2"), vec!["SELECT count(*) FROM posts"]);
         assert_eq!(probes("select json_object('n', count(*)) as o, user_id from posts group by +2"), vec!["SELECT count(*) FROM posts"]);
+        // Nor is one WITH ROLLUP, and the server takes no column beside an aggregate without it.
+        for group in ["uid", "user_id with rollup"] {
+            assert_eq!(probes(&format!("select json_object('user', user_id, 'n', count(*), 'ids', json_arrayagg(id), 'any', case when count(*) > 1 then 1 end) as o, user_id as uid from posts group by {group}")), vec!["SELECT user_id, id FROM posts", "SELECT count(*), CASE WHEN count(*) > 1 THEN 1 END FROM posts"], "{group}");
+        }
         // A scalar subquery's own, under its GROUP BY, whatever its ORDER BY aggregates.
         assert_eq!(
             probes("select (select json_object('name', u.name, 'posts', count(*)) from users u join posts p on p.user_id = u.id group by u.id order by count(*) desc limit 1) as j"),
@@ -1475,7 +1474,7 @@ mod tests {
         );
         // An aggregate of the query around the subquery is one value for all of its rows, never
         // grouped by its GROUP BY.
-        assert_eq!(probes("select (select json_object('title', p.title, 'n', max(u.id)) from posts p group by p.title limit 1) as j from users u").len(), 1);
+        assert_eq!(probes("select (select json_object('title', p.title, 'n', max(u.id)) from posts p group by p.title limit 1) as j from users u"), vec!["SELECT p.title FROM posts p", "SELECT max(u.id) FROM posts p"]);
     }
 
     #[test]
@@ -1536,9 +1535,9 @@ mod tests {
     #[test]
     fn columns_planned_apart_share_no_probe() {
         let sql = |plan: Plan| (plan.probes.into_iter().map(|p| p.sql).collect::<Vec<_>>(), plan.shared);
-        let q = query("select u.id as k, json_object('n', count(*)) as a, json_object('id', u.id, 's', u.name) as b, (select json_object('t', p.title) from posts p limit 1) as c from users u group by k");
-        assert_eq!(sql(plan(&q, &Columns::new())), (vec!["SELECT count(*), u.id, u.name FROM users u".to_string(), "SELECT p.title FROM posts p".to_string()], vec![0]));
-        assert_eq!(sql(plan_apart(&q, &Columns::new()).unwrap()), (vec!["SELECT count(*) FROM users u".to_string(), "SELECT u.id, u.name FROM users u".to_string(), "SELECT p.title FROM posts p".to_string()], vec![]));
+        let q = query("select u.id as k, json_object('n', rank() over w) as a, json_object('id', u.id, 's', u.name) as b, (select json_object('t', p.title) from posts p limit 1) as c from users u group by k window w as (order by count(*))");
+        assert_eq!(sql(plan(&q, &Columns::new())), (vec!["SELECT rank() OVER w, u.id, u.name FROM users u WINDOW w AS (ORDER BY count(*))".to_string(), "SELECT p.title FROM posts p".to_string()], vec![0]));
+        assert_eq!(sql(plan_apart(&q, &Columns::new()).unwrap()), (vec!["SELECT rank() OVER w FROM users u WINDOW w AS (ORDER BY count(*))".to_string(), "SELECT u.id, u.name FROM users u".to_string(), "SELECT p.title FROM posts p".to_string()], vec![]));
         // A column's values under the GROUP BY and without it are two probes, shared or its own.
         let q = query("select json_object('k', u.n, 'c', count(*)) as a, json_object('id', u.id, 'm', max(u.n)) as b from users u group by u.id, u.n");
         assert_eq!(sql(plan(&q, &Columns::new())), (vec!["SELECT u.n, u.id FROM users u".to_string(), "SELECT count(*), max(u.n) FROM users u GROUP BY u.id, u.n".to_string()], vec![0, 1]));
