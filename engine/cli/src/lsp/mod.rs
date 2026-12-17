@@ -389,8 +389,9 @@ struct AnalysisPlace {
 struct Opened {
     session: Session,
     group: Option<Group>,
-    /// The newest place sent when a group's witness last moved: a statement sent no later reads
-    /// afresh, so that a server written to all the time costs one analysis more for each burst.
+    /// The newest place sent when a group's witness last moved, or the database gave none: a
+    /// statement sent no later reads afresh, so that a server written to all the time costs one
+    /// analysis more for each burst, and one that gives no witness is asked once.
     moved: u64,
 }
 
@@ -505,7 +506,10 @@ impl Analyzer {
                 let Ok(witness) = runtime.block_on(async { tokio::time::timeout(TIMEOUT, opened.session.witness(&url)).await }) else {
                     return self.unavailable(&key, uri, epoch, format!("the database took more than {} seconds to answer", TIMEOUT.as_secs()), false);
                 };
-                opened.group = witness.map(|witness| Group { closed: turn.newest, witness });
+                match witness {
+                    Some(witness) => opened.group = Some(Group { closed: turn.newest, witness }),
+                    None => opened.moved = turn.newest,
+                }
             }
         }
         let session = &mut opened.session;
