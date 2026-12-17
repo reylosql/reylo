@@ -1263,6 +1263,10 @@ fn output(s: &SelectStmt, n: i32) -> Option<&protobuf::Node> {
 struct From<'a> {
     items: Vec<Item<'a>>,
     conjuncts: Vec<Conjunct<'a>>,
+    /// The unflattened FROM, for field names shared with functions. Its visible columns
+    /// include renamed and derived outputs, not just the base tables' catalog columns.
+    clause: &'a [protobuf::Node],
+    level: OnceCell<Level>,
     /// The names of the statement's own and enclosing WITH queries, for resolving unqualified
     /// references. Only `with` introduces names when descending into a child statement.
     ctes: Vec<String>,
@@ -1337,7 +1341,7 @@ struct Conjunct<'a> {
 }
 
 /// The conjuncts of a condition's top-level `AND`.
-fn conjuncts_of(node: &protobuf::Node) -> Vec<&protobuf::Node> {
+pub(crate) fn conjuncts_of(node: &protobuf::Node) -> Vec<&protobuf::Node> {
     match node.node.as_ref() {
         Some(NodeEnum::BoolExpr(b)) if b.boolop == protobuf::BoolExprType::AndExpr as i32 => b.args.iter().flat_map(conjuncts_of).collect(),
         _ => vec![node],
@@ -1347,7 +1351,7 @@ fn conjuncts_of(node: &protobuf::Node) -> Vec<&protobuf::Node> {
 impl<'a> From<'a> {
     fn read(s: &'a SelectStmt, catalog: &Catalog) -> From<'a> {
         let ctes = with_names(s.with_clause.as_ref()).chain(catalog.enclosing_ctes.iter()).cloned().collect();
-        let mut from = From { items: Vec::new(), conjuncts: Vec::new(), ctes, using: Vec::new(), natural: false, refused: None, with: s.with_clause.as_ref(), one_row_ins: OnceCell::new() };
+        let mut from = From { items: Vec::new(), conjuncts: Vec::new(), clause: &s.from_clause, level: OnceCell::new(), ctes, using: Vec::new(), natural: false, refused: None, with: s.with_clause.as_ref(), one_row_ins: OnceCell::new() };
         from.joins(&s.from_clause, catalog);
         if let Some(w) = s.where_clause.as_deref() {
             for node in conjuncts_of(w) {
@@ -1365,9 +1369,16 @@ impl<'a> From<'a> {
         let (alias, renamed) = rv.alias.as_ref().map_or_else(|| (rv.relname.clone(), false), |a| (a.aliasname.clone(), !a.colnames.is_empty()));
         let item = Item { alias, source: Source::Relation(rv), nullable: false, proven_one: false, renamed, columns: Vec::new() };
         let conjuncts = where_clause.into_iter().flat_map(conjuncts_of).map(|node| Conjunct { node, may_pin: None, inner: true }).collect();
-        let mut from = From { items: vec![item], conjuncts, ctes, using: Vec::new(), natural: false, refused: None, with, one_row_ins: OnceCell::new() };
+        let mut from = From { items: vec![item], conjuncts, clause: joined, level: OnceCell::new(), ctes, using: Vec::new(), natural: false, refused: None, with, one_row_ins: OnceCell::new() };
         from.joins(joined, catalog);
         from
+    }
+
+    fn level(&self, catalog: &Catalog) -> &Level {
+        self.level.get_or_init(|| {
+            let withs = Withs::unknown(catalog.enclosing_ctes.iter().cloned()).with(self.with, &catalog.columns);
+            Level::of(self.clause, &withs, &catalog.columns)
+        })
     }
 
     /// An ON sees just the two sides of its join. Once the whole FROM is flat, discard
@@ -2019,7 +2030,7 @@ impl<'a> From<'a> {
             // A renamed table's columns are not the catalog's; a renamed subquery's go by their new names.
             [q, column] => {
                 let i = self.items.iter().position(|it| it.alias == *q && !(it.renamed && matches!(it.source, Source::Relation(_))))?;
-                if !self.has_column(i, column, catalog) && catalog.acting_attributes.as_ref().is_none_or(|names| names.contains(*column)) {
+                if catalog.acting_attributes.as_ref().is_none_or(|names| names.contains(*column)) && !self.has_column(i, column, catalog) && !self.level(catalog).has_column(q, column) {
                     return None;
                 }
                 Some((i, column.to_string()))
@@ -2072,6 +2083,11 @@ impl<'a> From<'a> {
     /// The type of a column a value reads: of an item here, or of an enclosing query's relation.
     fn type_of(&self, c: &protobuf::ColumnRef, catalog: &Catalog) -> Option<u32> {
         if let Some((i, column)) = self.column(c, catalog) {
+            // A range alias's column list renames by position. Looking the new name up
+            // in the underlying statement can find a different column of another type.
+            if !self.items[i].columns.is_empty() {
+                return None;
+            }
             return match &self.items[i].source {
                 Source::Relation(rv) => catalog.column_types.get(&catalog_name(rv))?.get(&column).copied(),
                 Source::With(cte, _) if cte.aliascolnames.is_empty() => match cte.ctequery.as_deref()?.node.as_ref()? {
@@ -2081,7 +2097,7 @@ impl<'a> From<'a> {
                 Source::Subquery(sub, _) => output_type(sub, &column, &self.ctes, catalog),
                 // As for a WITH query of the statement's own, a column list may rename a body with
                 // two columns of a name, which the body's names cannot tell apart.
-                Source::Enclosing(name) if self.items[i].columns.is_empty() => enclosing_body(catalog, name, |body, scope, own| if own.is_empty() { output_type(body, &column, &scope.enclosing_ctes, scope) } else { None }).flatten(),
+                Source::Enclosing(name) => enclosing_body(catalog, name, |body, scope, own| if own.is_empty() { output_type(body, &column, &scope.enclosing_ctes, scope) } else { None }).flatten(),
                 _ => None,
             };
         }
@@ -2360,24 +2376,28 @@ fn with_query_at_most_one(cte: &protobuf::CommonTableExpr, dialect: Dialect, tru
 /// an operator other than a built-in spelling no user defined, which a volatile function may
 /// implement (`id = (0 +? 0)`); or a cast that may call a user's cast function.
 fn calls_volatile(node: &protobuf::Node, catalog: &Catalog) -> bool {
+    calls_volatile_in(node, catalog, None)
+}
+
+fn calls_volatile_in(node: &protobuf::Node, catalog: &Catalog, level: Option<&Level>) -> bool {
     let Ok(tree) = serde_json::to_value(node) else { return true };
-    fn walk(v: &Value, catalog: &Catalog) -> bool {
+    fn walk(v: &Value, catalog: &Catalog, level: Option<&Level>) -> bool {
         match v {
             Value::Object(map) => map.iter().any(|(key, child)| {
                 let volatile = match key.as_str() {
                     "FuncCall" => last_name(child.get("funcname")).is_none_or(|n| !catalog.functions.contains(&n) || catalog.volatile.contains(&n)),
-                    "ColumnRef" | "AIndirection" => infer::field_call(key, child, catalog.acting_attributes.as_deref(), None),
+                    "ColumnRef" | "AIndirection" => infer::field_call(key, child, catalog.acting_attributes.as_deref(), level),
                     "AExpr" => operator_names(child).iter().any(|n| !trusted_operator(n, catalog)),
                     "TypeCast" => user_cast(child, catalog),
                     _ => false,
                 };
-                volatile || walk(child, catalog)
+                volatile || walk(child, catalog, if key == "SelectStmt" { None } else { level })
             }),
-            Value::Array(items) => items.iter().any(|i| walk(i, catalog)),
+            Value::Array(items) => items.iter().any(|i| walk(i, catalog, level)),
             _ => false,
         }
     }
-    walk(&tree, catalog)
+    walk(&tree, catalog, level)
 }
 
 /// The operators an `A_Expr` applies, by name: its own, or `<=` and `>=` for a BETWEEN.
@@ -3402,7 +3422,7 @@ fn stable_output(s: &SelectStmt, at: usize, trust: &Trust, catalog: &Catalog) ->
 
 fn stable_expression(from: &From, e: &protobuf::Node, trust: &Trust, catalog: &Catalog) -> bool {
     // `json_array(select …)` is a query of its own before analysis makes it a subquery.
-    if mentions_window(e) || mentions(e, "SubLink") || mentions(e, "JsonArrayQueryConstructor") || mentions(e, "JsonArrayAgg") || mentions(e, "JsonObjectAgg") || calls_volatile(e, catalog) {
+    if mentions_window(e) || mentions(e, "SubLink") || mentions(e, "JsonArrayQueryConstructor") || mentions(e, "JsonArrayAgg") || mentions(e, "JsonObjectAgg") || calls_volatile_in(e, catalog, Some(from.level(catalog))) {
         return false;
     }
     // A user's function of any name may turn on the order too, an aggregate or one whose body

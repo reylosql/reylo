@@ -515,9 +515,15 @@ impl Level {
     /// certain, or an item's whole row, or anything inside a subquery among its arguments, whose
     /// reads the walk does not place. One that reads none of them is a query's inside this one.
     pub fn may_read(&self, call: &Value) -> bool {
+        // A field written q.f can only be an aggregate of this query if q can name
+        // one of its items. A schema-qualified reference needs more than that test.
+        if let Some(fields) = call.get("fields").and_then(Value::as_array) {
+            return fields.len() != 2 || fields[0].pointer("/node/String/sval").and_then(Value::as_str).is_none_or(|q| self.names(q) != Some(false));
+        }
         let mut reads = Vec::new();
         let mut subquery = false;
-        for part in ["args", "agg_order", "agg_filter", "arg", "constructor"].iter().filter_map(|k| call.get(*k)) {
+        // A field aggregate's input includes any subscripts before the field selection.
+        for part in ["args", "agg_order", "agg_filter", "arg", "indirection", "constructor"].iter().filter_map(|k| call.get(*k)) {
             subquery |= references(part, &mut reads);
         }
         subquery || reads.iter().any(|fields| match fields.as_slice() {

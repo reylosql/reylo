@@ -348,10 +348,10 @@ pub(crate) fn untested(s: &SelectStmt, json: Option<&serde_json::Value>, trust: 
                     let windowed = child.get("over").is_some_and(|o| !o.is_null());
                     (!windowed && may_aggregate(child, trust) && (!inside || level.is_none_or(|l| l.may_read(child)))) || walk(child, inside, trust, level)
                 }
-                // An aggregate can also be written as a field selection. Inside a subquery
-                // the same qualifier may mean a different row.
+                // A field can be an aggregate of this SELECT only if it can read a row
+                // here and the row has no column of that name.
                 "ColumnRef" | "AIndirection" => {
-                    trust.immutable.as_ref().is_some_and(|i| field_call(key, child, i.aggregate_fields.as_ref(), if inside { None } else { level })) || walk(child, inside, trust, level)
+                    (trust.immutable.as_ref().is_some_and(|i| field_call(key, child, i.aggregate_fields.as_ref(), level)) && (!inside || level.is_none_or(|l| l.may_read(child)))) || walk(child, inside, trust, level)
                 }
                 // SQL/JSON's aggregates are nodes of their own.
                 "JsonArrayAgg" | "JsonObjectAgg" => !inside || level.is_none_or(|l| l.may_read(child)) || walk(child, inside, trust, level),
@@ -4979,11 +4979,12 @@ impl Scope {
             // refer to a sibling's column in the SELECT. Carry only tests bound locally.
             if from.len() != 1 || !std::ptr::eq(join, &from[0]) {
                 let joined = Level::of(std::slice::from_ref(join), &reader.withs, reader.columns);
-                if !joined.local_reads(qual) {
-                    continue;
+                for test in crate::cardinality::conjuncts_of(qual).into_iter().filter(|test| joined.local_reads(test)) {
+                    strict.extend(reader.narrowings(test, false));
                 }
+            } else {
+                strict.extend(reader.narrowings(qual, false));
             }
-            strict.extend(reader.narrowings(qual, false));
         }
         let converts = conversion_casts(reader.trust).is_some();
         Scope { tables, level, using, natural, converts, strict }
@@ -6307,49 +6308,33 @@ fn assignments(list: &[Node]) -> Vec<(String, Option<&Node>)> {
         .collect()
 }
 
-/// Whether a test of the top SELECT's WHERE or of an inner join's ON may narrow a column its target
-/// list reads by another name than the test's: under a `*` ([`Level::star`]), or bare where the
-/// test qualifies it, or the other way round. Even two identical qualified names can be
-/// repeated calls unless the item has a column of that name ([`Level::has_column`]).
+/// Whether narrowing needs the FROM's columns: a qualified read may be a field call,
+/// even inside a CASE or an aggregate filter. A nested ON sees only part of the FROM,
+/// so even bare names must be resolved there. A star needs the columns to expand it.
 pub fn narrows_by_name(sql: &str) -> bool {
-    /// Whether the column references under these nodes include a bare name, and one qualified by
-    /// a single other.
-    fn forms<'n>(nodes: impl IntoIterator<Item = &'n Node>) -> (bool, bool) {
-        fn walk(v: &serde_json::Value, forms: &mut (bool, bool)) {
-            match v {
-                serde_json::Value::Object(map) => {
-                    match map.get("ColumnRef").and_then(|c| c.get("fields")).and_then(serde_json::Value::as_array).map(Vec::len) {
-                        Some(1) => forms.0 = true,
-                        Some(2) => forms.1 = true,
-                        _ => {}
-                    }
-                    map.values().for_each(|c| walk(c, forms));
-                }
-                serde_json::Value::Array(items) => items.iter().for_each(|c| walk(c, forms)),
-                _ => {}
+    fn qualified(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::Object(map) => {
+                map.get("ColumnRef").and_then(|c| c.get("fields")).and_then(serde_json::Value::as_array).is_some_and(|f| f.len() == 2)
+                    || map.values().any(qualified)
             }
+            serde_json::Value::Array(items) => items.iter().any(qualified),
+            _ => false,
         }
-        let mut found = (false, false);
-        for node in nodes {
-            if let Ok(tree) = serde_json::to_value(node) {
-                walk(&tree, &mut found);
-            }
-        }
-        found
     }
     let Ok(parsed) = crate::stack::view(sql) else { return false };
+    if parsed.statement_json().is_some_and(qualified) {
+        return true;
+    }
     let Some(NodeEnum::SelectStmt(s)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return false };
     let mut quals = Vec::new();
     for item in &s.from_clause {
         inner_quals(item, &mut quals);
     }
-    let tests: Vec<&Node> = s.where_clause.as_deref().into_iter().chain(quals.into_iter().map(|(_, qual)| qual)).collect();
-    if tests.is_empty() {
-        return false;
+    if quals.iter().any(|(join, _)| s.from_clause.len() != 1 || !std::ptr::eq(*join, &s.from_clause[0])) {
+        return true;
     }
-    let star = s.target_list.iter().any(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if rt.val.as_deref().is_some_and(is_star)));
-    let ((read_bare, read_qualified), (tested_bare, tested_qualified)) = (forms(&s.target_list), forms(tests));
-    star || (read_bare && tested_qualified) || (read_qualified && (tested_bare || tested_qualified))
+    (s.where_clause.is_some() || !quals.is_empty()) && s.target_list.iter().any(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if rt.val.as_deref().is_some_and(is_star)))
 }
 
 /// The columns a `*` or `name.*` of a SELECT's target list reads, as qualified references, where
