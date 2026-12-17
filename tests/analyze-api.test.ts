@@ -552,8 +552,10 @@ test("reylo analyze says each read of a Postgres statement's plan, and tells non
     assert.deepEqual(reads("update invoices set cents = :cents where id = :id"), [["public.invoices", "id = :id"]]);
     // Moving a row out of a partition a key refers to deletes it there.
     assert.equal(reads("update shards set sh = 2 where id = :id"), undefined);
-    // A key on the partitioned table, which each partition copies, fires on no update that leaves its key alone.
-    assert.deepEqual(reads("update teams set label = :label where id = :id and org_id = :org_id"), [["public.teams", "id = :id", "org_id = :org_id"]]);
+    // A key on the partitioned table, which each partition copies, fires on no update that leaves its key alone,
+    // from Postgres 15, before which moving a row deletes it through the table's own key, so any update may.
+    const major = Number(cli(db.url, "select 1 as n").dialect.version.split(".")[0]);
+    assert.deepEqual(reads("update teams set label = :label where id = :id and org_id = :org_id"), major < 15 ? undefined : [["public.teams", "id = :id", "org_id = :org_id"]]);
     // No table read is an empty list. No plan, and code that may read any table, say nothing.
     assert.deepEqual(reads("select 1 as n"), []);
     assert.deepEqual(reads("insert into invoices (id, org_id, cents) values (:id, :org_id, :cents)"), []);
