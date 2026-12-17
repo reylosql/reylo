@@ -120,7 +120,11 @@ macro_rules! base_type {
 /// 18) is never validated, so `convalidated` leaves it out. A table's CHECK says nothing where the
 /// table, or a partition or child a scan reads, is a foreign table, whose rows the server never
 /// checks; a domain's input function checks every value. Nothing is read under `standard_conforming_strings` off, where the
-/// server prints a string's backslashes doubled and the parser would read them so.
+/// server prints a string's backslashes doubled and the parser would read them so. The only
+/// CHECKs that can match are the relation's own and those of a domain one of its columns is
+/// declared as, whose `conrelid` is 0: both are found through `pg_constraint`'s index on
+/// `(conrelid, contypid)` before each is tested against a column, so the work follows the
+/// relation's CHECKs and not every CHECK in the database.
 pub const CHECKS_QUERY: &str = concat!(
     "SELECT a.attrelid::pg_catalog.int8, a.attnum::pg_catalog.int4, a.attname::pg_catalog.text, pg_catalog.pg_get_expr(k.conbin, k.conrelid, true), ",
     check_function_array!("p.proname::pg_catalog.text"),
@@ -134,7 +138,10 @@ pub const CHECKS_QUERY: &str = concat!(
     pairs!(),
     " JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) u.rel AND a.attnum OPERATOR(pg_catalog.=) u.att AND NOT a.attisdropped \
     JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) a.atttypid \
-    JOIN pg_catalog.pg_constraint k ON k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" AND k.convalidated \
+    JOIN pg_catalog.pg_constraint k ON (k.conrelid OPERATOR(pg_catalog.=) $1::pg_catalog.oid \
+        OR (k.conrelid OPERATOR(pg_catalog.=) '0'::pg_catalog.oid AND k.contypid OPERATOR(pg_catalog.=) ANY (ARRAY(SELECT v.atttypid FROM pg_catalog.pg_attribute v \
+          WHERE v.attrelid OPERATOR(pg_catalog.=) $1::pg_catalog.oid AND v.attnum OPERATOR(pg_catalog.>) 0 AND NOT v.attisdropped)))) \
+      AND k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" AND k.convalidated \
       AND ((k.conrelid OPERATOR(pg_catalog.=) a.attrelid AND k.conkey[1] OPERATOR(pg_catalog.=) a.attnum AND k.conkey[2] IS NULL \
           AND (NOT k.connoinherit OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhparent OPERATOR(pg_catalog.=) a.attrelid)) \
           AND NOT EXISTS (WITH RECURSIVE tree(rel) AS (SELECT a.attrelid UNION SELECT i.inhrelid FROM tree t JOIN pg_catalog.pg_inherits i ON i.inhparent OPERATOR(pg_catalog.=) t.rel) \
