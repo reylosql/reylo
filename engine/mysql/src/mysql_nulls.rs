@@ -627,7 +627,8 @@ fn walk(e: &Expr, out: &mut Names) -> bool {
         Expr::Function(f) if f.over.is_some() => false,
         Expr::Function(f) => {
             let (mut read, whole) = crate::mysql::call_args(f);
-            let Some(clauses) = crate::mysql::clause_exprs(f) else { return false };
+            // A clause's calls are no argument, so [`crate::mysql_keys::calls_unvouched`] reads none.
+            let Some(clauses) = crate::mysql::clause_exprs(f).filter(|exprs| !exprs.iter().any(|e| crate::mysql_keys::calls_unvouched(e))) else { return false };
             read.extend(clauses);
             // `count(*)` names no column.
             all(&read, out) && (whole || crate::mysql::AGGREGATES.contains(&crate::mysql::builtin(f).as_str()))
