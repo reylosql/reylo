@@ -745,31 +745,54 @@ pub(crate) fn read_only(analysis: &Value) -> bool {
 
 /// Why a server refused a run in a read-only transaction, where that contradicts a read-only
 /// verdict. The verdict takes a function at its label, as the planner does, so a write inside one
-/// labelled `stable` or `immutable` is the label's: the error's context names each function it ran in.
-pub(crate) async fn refused_write(client: &Client, e: &tokio_postgres::Error) -> Result<Option<String>, tokio_postgres::Error> {
-    let Some(db) = e.as_db_error().filter(|db| *db.code() == SqlState::READ_ONLY_SQL_TRANSACTION) else { return Ok(None) };
-    let names: Vec<&str> = db.where_().unwrap_or_default().lines().filter_map(named_function).collect();
-    if !names.is_empty() {
-        // A frame names its function by a name its own search_path resolves, and not always with its
-        // arguments, so a name excuses the write only where every function of that name, in every
-        // schema, is labelled: never a write missed, at the cost of a name whose overloads differ.
-        let labelled = client.query_one("SELECT EXISTS (SELECT FROM pg_catalog.pg_proc WHERE proname::text = ANY ($1) GROUP BY proname HAVING bool_and(provolatile <> 'v'))", &[&names]).await?;
-        if labelled.get::<_, bool>(0) {
-            return Ok(None);
-        }
+/// labelled `stable` or `immutable` is the label's: the error's context names each function it ran
+/// in. A label that could not be read excuses nothing.
+pub(crate) async fn refused_write(client: &Client, e: &tokio_postgres::Error) -> Option<String> {
+    let db = e.as_db_error().filter(|db| *db.code() == SqlState::READ_ONLY_SQL_TRANSACTION)?;
+    let (names, identifiers) = frames(db.where_().unwrap_or_default());
+    if names.is_empty() && identifiers.is_empty() {
+        return Some(message(e));
     }
-    Ok(Some(message(e)))
+    // A frame names its function by a name its own search_path resolves, and not always with its
+    // arguments, so a name excuses the write only where every function of that name, in every
+    // schema, is labelled: never a write missed, at the cost of a name whose overloads differ.
+    // PL/pgSQL's identifier is read by the server's own parser, which keeps the catalog's spelling.
+    let labelled = client
+        .query_one(
+            "SELECT EXISTS (SELECT FROM pg_catalog.pg_proc WHERE proname::text = ANY ($1::text[] || ARRAY(SELECT parts[cardinality(parts)] FROM unnest($2::text[]) f, LATERAL pg_catalog.parse_ident(f, false) AS i(parts))) GROUP BY proname HAVING bool_and(provolatile <> 'v'))",
+            &[&names, &identifiers],
+        )
+        .await;
+    match labelled {
+        Ok(row) if row.get::<_, bool>(0) => None,
+        Ok(_) => Some(message(e)),
+        Err(lookup) => Some(format!("{} (the labels of the functions it ran in were not read: {})", message(e), message(&lookup))),
+    }
 }
 
-/// The function a line of an error's context names, without its schema: `SQL function "turn"
-/// statement 1`, `PL/pgSQL function s.turn() line 1 at RETURN`.
-fn named_function(frame: &str) -> Option<&str> {
-    let rest = &frame[frame.find("function ")? + "function ".len()..];
-    let name = match rest.strip_prefix('"') {
-        Some(quoted) => quoted.split('"').next()?,
-        None => rest.split(['(', ' ']).next()?,
-    };
-    Some(name.rsplit('.').next().unwrap_or(name))
+/// The functions an error's context ran in, as its lines name them. A line quoting the name, as SQL
+/// functions and the other procedural languages' do (`SQL function "a.b" statement 1`, `PL/Python
+/// function "turn"`), holds it as the catalog spells it. PL/pgSQL's names it as an identifier, with its
+/// schema where its search_path does not see it, its arguments and the rest of the line
+/// (`PL/pgSQL function app."getId"(integer) line 1 at RETURN`), which goes to the server's own
+/// `parse_ident`. No other line names a function, the text of a statement included.
+fn frames(context: &str) -> (Vec<&str>, Vec<&str>) {
+    let mut names = Vec::new();
+    let mut identifiers = Vec::new();
+    for line in context.lines() {
+        if let Some(rest) = line.strip_prefix("PL/pgSQL function ") {
+            // `parse_ident` refuses text that doesn't begin with an identifier, as an anonymous block's
+            // frame never does; a refusal would abort the transaction it runs in.
+            if rest.starts_with(|c: char| c == '"' || c == '_' || c.is_alphabetic()) {
+                identifiers.push(rest);
+            }
+        } else if let Some(rest) = line.strip_prefix("SQL function \"").or_else(|| line.strip_prefix("PL/").and_then(|l| l.split_once(" function \"")).map(|(_, rest)| rest)) {
+            if let Some(end) = rest.rfind('"') {
+                names.push(&rest[..end]);
+            }
+        }
+    }
+    (names, identifiers)
 }
 
 /// The problem of a statement the analysis calls read-only that its database refused as a write.
@@ -865,7 +888,7 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                     if let Err(e) = &outcome {
                         if read_only(analysis) && e.code() == Some(&SqlState::READ_ONLY_SQL_TRANSACTION) {
                             client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
-                            match refused_write(client, e).await.map_err(|e| message(&e))? {
+                            match refused_write(client, e).await {
                                 Some(why) => {
                                     problems.push(not_read_only(file, &why, &shown));
                                     tally.held = true;
@@ -2902,11 +2925,11 @@ mod tests {
     }
 
     #[test]
-    fn an_error_s_context_names_the_function_it_ran_in() {
-        assert_eq!(named_function("SQL function \"turn\" statement 1"), Some("turn"));
-        assert_eq!(named_function("PL/pgSQL function s.turn(integer) line 1 at RETURN"), Some("turn"));
-        assert_eq!(named_function("PL/pgSQL function turn() line 3 at SQL statement"), Some("turn"));
-        assert_eq!(named_function("while scanning block 0"), None);
+    fn an_error_s_context_names_the_functions_it_ran_in() {
+        let context = "SQL statement \"select nextval('turns'), 'SQL function \"x\"'\"\nPL/pgSQL function app.\"getId\"(integer) line 1 at PERFORM\nSQL function \"app.turn\" statement 1\nSQL function \"bump\" during inlining\nPL/Python function \"pyturn\"\nPL/pgSQL function \"position\".bump(integer) line 1 at RETURN\nPL/pgSQL function inline_code_block line 1 at RETURN\nPL/pgSQL function 1x line 1\nwhile scanning block 0";
+        let (names, identifiers) = frames(context);
+        assert_eq!(names, ["app.turn", "bump", "pyturn"]);
+        assert_eq!(identifiers, ["app.\"getId\"(integer) line 1 at PERFORM", "\"position\".bump(integer) line 1 at RETURN", "inline_code_block line 1 at RETURN"]);
     }
 
     /// A statement counts as held where a run held it, whatever its other runs did: never for a run

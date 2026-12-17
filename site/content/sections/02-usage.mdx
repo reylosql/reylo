@@ -1209,7 +1209,7 @@ Reylo also narrows each error to the names it can carry. A unique violation name
 
 ### `.readOnly`
 
-To tell whether a query only reads, read `.readOnly`. It is `true` only when the query can't write or have side effects, so it's safe to retry after a lost connection:
+To tell whether a query only reads, read `.readOnly`:
 
 ```ts twoslash
 import getUser from "./get_user.sql";
@@ -1218,7 +1218,7 @@ getUser.readOnly;
 //      ^?
 ```
 
-It is `false` whenever Reylo can't tell, or for:
+It is `true` only when the query can't write or have side effects, so it's safe to retry after a lost connection. It is `false` whenever Reylo can't tell, or for:
 
 - Writes (including after `with`, in `into`, or through a view, policy, or function), row locks, and session changes (`set`, user variables, `set_config`, or named and advisory locks).
 - Queries that reach outside the database (linked servers, files, or remote hosts) or run code Reylo can't read.

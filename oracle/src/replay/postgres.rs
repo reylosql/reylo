@@ -111,7 +111,7 @@ pub async fn run(url: &str, regress: &Path, timeout_ms: u64) -> Result<bool, Str
                             let held = tokio::time::timeout(timeout, client.simple_query(&sql)).await;
                             let _ = client.batch_execute(if inside { "ROLLBACK TO SAVEPOINT reylo_held; RELEASE SAVEPOINT reylo_held" } else { "ROLLBACK" }).await;
                             let refusal = match &held {
-                                Ok(Err(e)) => crate::seed::refused_write(&client, e).await.ok().flatten(),
+                                Ok(Err(e)) => crate::seed::refused_write(&client, e).await,
                                 _ => None,
                             };
                             if matches!(held, Ok(Ok(_))) || refusal.is_some() {
