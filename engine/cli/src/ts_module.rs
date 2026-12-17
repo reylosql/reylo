@@ -1234,7 +1234,7 @@ mod tests {
     #[test]
     fn plans_and_types_every_union_in_json_union_plans_json_as_src_render_ts_does() {
         let cases: Vec<Value> = serde_json::from_str(include_str!("../../../tests/json-union-plans.json")).expect("valid cases");
-        assert_eq!(cases.len(), 37);
+        assert_eq!(cases.len(), 39);
         for case in &cases {
             let name = case["name"].as_str().unwrap();
             let dialect: Dialect = serde_json::from_value(case["dialect"].clone()).expect(name);
