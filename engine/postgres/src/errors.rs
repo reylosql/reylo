@@ -4,7 +4,7 @@
 //! each constraint error may name.
 
 use crate::analyze;
-use crate::cardinality::{names, relation_named, ATTRIBUTE_FUNCTIONS_QUERY, COLUMNS_QUERY, FUNCTIONS_QUERY};
+use crate::cardinality::{by_relation, names, relation_named, ATTRIBUTE_FUNCTIONS_QUERY, COLUMNS_QUERY, FUNCTIONS_QUERY};
 use crate::host::Host;
 use reylo_engine_core::api::{Analysis, Scope};
 use reylo_engine_core::errors::Errors;
@@ -313,7 +313,7 @@ pub(crate) fn field_calls(parsed: &analyze::Analysis, host: &Host) -> Lazy<Vec<S
     let asked: Vec<&(String, String)> = parsed.columns.iter().filter(|(_, f)| callable.contains(f)).collect();
     let mut relations: Vec<&str> = asked.iter().map(|(t, _)| t.as_str()).collect();
     relations.dedup();
-    let columns = if relations.is_empty() { Ok(Vec::new()) } else { host.query_each(COLUMNS_QUERY, relations.iter().map(|t| vec![json!([t]), json!(1)]), Scope::Statement)? };
+    let columns = if relations.is_empty() { Ok(Vec::new()) } else { by_relation(host, COLUMNS_QUERY, &relations)? };
     let rows = columns.unwrap_or_default();
     let has = |t: &str, f: &str| rows.iter().any(|row| row.first().and_then(Value::as_str) == Some(t) && row.get(1).and_then(Value::as_array).is_some_and(|names| names.iter().any(|n| n.as_str() == Some(f))));
     let mut calls: Vec<String> = callable.iter().filter(|f| parsed.fields.contains(f)).cloned().collect();
