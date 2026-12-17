@@ -111,7 +111,7 @@ async function typeCheck(dir: string, tsconfig: string): Promise<void> {
   // Next's spinner pauses for console output, and not for a write to stdout.
   if (output.trim()) console.log(output.trimEnd());
   if (code !== 0) {
-    const hint = readsManifestExtensions(version) ? "" : ` TypeScript ${version} loads a content mapper only from a tsconfig entry that lists its extensions, so { "package": "reylo" } types no .sql import: install TypeScript 7.1.1-rc or later.`;
+    const hint = readsManifestExtensions(version) ? "" : ` TypeScript ${version} loads a content mapper only from a tsconfig entry that lists its extensions, so { "package": "reylo" } types no .sql import: install TypeScript 7.1 or later.`;
     throw stackless(`Failed to type check (tsc --runExternalCode).${hint}`);
   }
 }

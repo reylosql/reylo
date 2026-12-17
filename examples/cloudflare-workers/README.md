@@ -44,7 +44,7 @@ To deploy, with an account: `wrangler d1 create reylo-example`, put the `databas
 
 ## How Reylo is wired in
 
-- In `package.json`, `reylo` is a dependency (the plugin, and the run time each query module imports, which the Worker's bundle carries); a TypeScript 7.1 nightly, Vite, the Cloudflare Vite and Vitest plugins and wrangler are dev dependencies, and `reylo` brings the engine that analyzes each statement for the machine. D1 needs no driver package: the binding `env.DB` is the client, and `.run(env.DB, …)` takes it as it is. The `typecheck` script is `tsc --noEmit --runExternalCode`, the flag that lets `tsc` run the content mapper, and `build` runs it before `vite build`, which strips types without checking them.
+- In `package.json`, `reylo` is a dependency (the plugin, and the run time each query module imports, which the Worker's bundle carries); TypeScript 7.1, Vite, the Cloudflare Vite and Vitest plugins and wrangler are dev dependencies, and `reylo` brings the engine that analyzes each statement for the machine. D1 needs no driver package: the binding `env.DB` is the client, and `.run(env.DB, …)` takes it as it is. The `typecheck` script is `tsc --noEmit --runExternalCode`, the flag that lets `tsc` run the content mapper, and `build` runs it before `vite build`, which strips types without checking them.
 - In `vite.config.ts`, `reylo()` sits beside `cloudflare()`. It turns each `.sql` import into a module carrying the analyzed statement, in the dev server and in the build. The Cloudflare plugin makes any `.sql` import in a Worker a text module; `reylo()` resolves a relative `.sql` import first, in either order of the list, so the Worker gets the query.
 - The `.reylo.yaml` file sets `direct_url` to `dev.sqlite`, the development database `nub run setup` makes with `reylo migrate deploy`: the type check, the editor and `reylo/vite` read the schema there. It is in `.reylo.yaml` rather than in a `.env`, because wrangler and the Cloudflare plugin load `.env` into the Worker's `env` as secrets. The type check also compiles each statement on D1 as the installed wrangler runs it locally, since D1 refuses some functions its SQLite has (`json_pretty`, `power`).
 - The `reylo/` directory holds the schema, `schema.sql`, its migrations, `migrations/`, and the lock, `reylo.lock`, the order they run in ([Migrations](https://reylo.dev/docs/migrate)). In `wrangler.jsonc`, the D1 binding's `migrations_dir` names `reylo/migrations`, so `wrangler d1 migrations apply` runs the same files locally (`setup`) and on the remote database (`deploy`), and the tests apply them to their own database.
@@ -57,7 +57,7 @@ To deploy, with an account: `wrangler d1 create reylo-example`, put the `databas
 
 ## In your own project
 
-- Install from npm instead of the `link:` dependencies: `npm install reylo` and `npm install -D typescript@rc vite @cloudflare/vite-plugin @cloudflare/vitest-plugin @cloudflare/workers-types @types/node vitest wrangler`.
+- Install from npm instead of the `link:` dependencies: `npm install reylo` and `npm install -D typescript vite @cloudflare/vite-plugin @cloudflare/vitest-plugin @cloudflare/workers-types @types/node vitest wrangler`.
 
 ## Notes
 
