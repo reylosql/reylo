@@ -38,7 +38,7 @@
 //! `<program> call` answers the one request on standard input and exits, for a host that must have
 //! an answer before it can go on, as one reading the project file must.
 
-pub use reylo_engine_core::api::{Analysis, Column, DbError, Diagnostic, Param};
+pub use reylo_engine_core::api::{Analysis, Column, Columns, DbError, Diagnostic, Param};
 pub use reylo_engine_core::database::Database;
 pub use reylo_engine_core::dialect::Dialect;
 pub use reylo_engine_core::replay::{self, AnswerCache, Answerer, AsyncAnswerer, ConcurrentAnswerer, ReplayError};

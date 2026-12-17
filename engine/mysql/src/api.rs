@@ -7,7 +7,7 @@ use reylo_engine_core::dialect::Dialect;
 use reylo_engine_core::host::Lazy;
 use serde::Deserialize;
 
-pub use reylo_engine_core::api::{Analysis, Column, DbError, Diagnostic, Need, Param, Response, Scope};
+pub use reylo_engine_core::api::{Analysis, Asks, Column, DbError, Diagnostic, Need, Param, Response, Scope};
 
 /// What the host learned for one need: a describe is a [`MysqlDescribe`], which a host writes as
 /// `{"mysql": …}`.

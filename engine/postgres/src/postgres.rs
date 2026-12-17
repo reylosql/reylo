@@ -10,7 +10,7 @@
 
 use crate::analysis::{bare, bare_of, constant_key, diag, lexed, KeyClause, ResultTarget};
 use crate::analyze::{self, Analysis as Parsed};
-use crate::api::{Analysis, Column, DbError, Diagnostic, Param, RawDescribe, Scope};
+use crate::api::{Analysis, Asks, Column, DbError, Diagnostic, Param, RawDescribe, Scope};
 use crate::cardinality::{self, Catalog};
 use crate::dialect::Dialect;
 use crate::host::{as_bool, as_str, as_strings, as_u32, Host, Lazy};
@@ -881,11 +881,11 @@ pub(crate) fn catalog_in(host: &Host, functions: &[String], relations: &[String]
     let engine = Engine::new(host, session);
     let prefetched = engine.prefetch(&relations);
     let operators = session.operators(host);
-    let rows = catalog_rows(host, functions, &relations);
+    let rows = catalog_rows(host, functions, &relations, Reads::ALL);
     let trust = session.trust(host);
     let (Some(()), Some(operators), Some(rows), Some(trust)) = (prefetched, operators, rows, trust) else { return None };
     let (views, view_relations, view_functions) = engine.viewed(&relations)?;
-    let view_rows = if views.is_empty() { None } else { Some(catalog_rows(host, &view_functions, &view_relations)?) };
+    let view_rows = if views.is_empty() { None } else { Some(catalog_rows(host, &view_functions, &view_relations, Reads::ALL)?) };
     let mut catalog = build_catalog(operators, rows);
     if let Some(rows) = view_rows {
         merge_keys(&mut catalog, build_catalog(operators, rows));
@@ -1071,14 +1071,28 @@ fn by_oid(host: &Host, sql: &str, pairs: &[(u32, i32)]) -> Lazy<Result<Vec<Vec<V
     host.query_each(sql, relations.iter().map(|r| vec![json!(r)]), Scope::Statement)
 }
 
+/// Which of the catalog's rows [`catalog_rows`] reads beside the columns and the functions.
+#[derive(Clone, Copy)]
+struct Reads {
+    /// The unique keys, which only the row count, the result's keys and its order read.
+    keys: bool,
+    /// The triggers and rules, which say what a write returns and leaves out beside the row count.
+    triggers: bool,
+}
+
+impl Reads {
+    const ALL: Reads = Reads { keys: true, triggers: true };
+}
+
 /// The rows the row-count proof's catalog is built from: the unique keys, columns and skipping
-/// triggers of `relations`, and which of `functions` return a set or are volatile.
-fn catalog_rows(host: &Host, functions: &[String], relations: &[String]) -> Lazy<CatalogRows> {
+/// triggers of `relations`, and which of `functions` return a set or are volatile; of the keys and
+/// the triggers, those `reads` names, and none of the others.
+fn catalog_rows(host: &Host, functions: &[String], relations: &[String], reads: Reads) -> Lazy<CatalogRows> {
     let none = || Some(Ok(Vec::new()));
-    let keys = by_relation(host, cardinality::UNIQUE_KEYS_QUERY, relations);
+    let keys = if reads.keys { by_relation(host, cardinality::UNIQUE_KEYS_QUERY, relations) } else { none() };
     let columns = by_relation(host, cardinality::COLUMNS_QUERY, relations);
     let functions = if functions.is_empty() { none() } else { host.query_each(cardinality::FUNCTIONS_QUERY, functions.iter().map(|f| vec![json!([f])]), Scope::Statement) };
-    let triggers = by_relation(host, cardinality::TRIGGERS_QUERY, relations);
+    let triggers = if reads.triggers { by_relation(host, cardinality::TRIGGERS_QUERY, relations) } else { none() };
     let (Some(keys), Some(columns), Some(functions), Some(triggers)) = (keys, columns, functions, triggers) else { return None };
     // A catalog that does not say which triggers and rules act on the relations is read as one
     // where every one of them acts on every event: a write may then skip its row, change it, or be
@@ -1254,8 +1268,13 @@ impl<'a> Engine<'a> {
         let rewritten = lex::rewrite(sql, lexed, Target::Dollar);
         // The parameters cast to `nullable(…)`, by the number the rewrite gave each.
         let marked: HashSet<i32> = rewritten.order.iter().enumerate().filter(|(_, name)| marked.contains(name)).map(|(k, _)| k as i32 + 1).collect();
-        crate::errors::prefetch(&rewritten.sql, self.host);
-        crate::capabilities::prefetch(&rewritten.sql, self.host);
+        // What only the reads after the analysis turn on, asked in its first round, which a request
+        // for the columns alone never makes ([`Asks::Columns`]).
+        let whole = self.host.asks() == Asks::Analysis;
+        if whole {
+            crate::errors::prefetch(&rewritten.sql, self.host);
+            crate::capabilities::prefetch(&rewritten.sql, self.host);
+        }
         let (parsed, writes) = match analyze::with_writes(&rewritten.sql) {
             Ok((p, writes)) => (Some(p), writes),
             // A statement of a kind the analysis does not read (DDL, a session setting, EXPLAIN)
@@ -1313,8 +1332,12 @@ impl<'a> Engine<'a> {
             None => None,
         };
         let functions: &[String] = parsed.as_ref().map(|p| p.functions.as_slice()).unwrap_or(&[]);
-        let view_rows_of = |functions: &[String], relations: &[String]| catalog_rows(self.host, functions, relations);
-        let catalog_rows = catalog_rows(self.host, functions, &relations);
+        // A request for the columns alone reads no unique key, and the triggers and rules only of a
+        // statement that writes, where they say which columns its rows hold a value in and which
+        // an INSERT must write.
+        let reads = Reads { keys: whole, triggers: whole || parsed.as_ref().is_none_or(|p| !p.write_set.is_empty()) };
+        let view_rows_of = |functions: &[String], relations: &[String]| catalog_rows(self.host, functions, relations, reads);
+        let catalog_rows = catalog_rows(self.host, functions, &relations, reads);
         // The views the statement reads give the row-count proof the keys their statements keep,
         // from the keys of the tables they read, which are asked apart from the statement's own.
         let viewed = self.viewed(&relations);

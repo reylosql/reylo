@@ -7,7 +7,7 @@
 
 use reylo_engine_core::types::{Capabilities, StatementKind};
 use crate::host::Host;
-use reylo_engine_core::api::{Analysis, Scope};
+use reylo_engine_core::api::{Analysis, Asks, Scope};
 use reylo_engine_core::errors::{Does, Errors};
 use reylo_engine_core::fresh::Tables;
 use reylo_engine_core::host::Lazy;
@@ -115,10 +115,14 @@ fn request(kind: Option<StatementKind>, tables: &Tables, cascades: bool, by_sche
 
 /// Asks [`ERRORS_QUERY`] and [`VIEWS_QUERY`] in the statement's first round, beside its other needs,
 /// since they wait on nothing but the parse: asked only once the analysis is done, they would take a
-/// round of their own.
-pub fn prefetch(kind: Option<StatementKind>, tables: &Tables, others: Option<&[(String, String)]>, cascades: bool, by_schema: bool, host: &Host) {
-    if let Some(query) = request(kind, tables, cascades, by_schema) {
-        let _ = host.query(&query, Vec::new(), Scope::Statement);
+/// round of their own. The errors' query only for a request of the whole analysis, since only the
+/// errors read it, where `cascades` says whether a row the statement writes may change a key; the
+/// views' for every request, since they say what the statement does ([`through_views`]).
+pub fn prefetch(kind: Option<StatementKind>, tables: &Tables, others: Option<&[(String, String)]>, cascades: impl FnOnce() -> bool, by_schema: bool, host: &Host) {
+    if host.asks() == Asks::Analysis {
+        if let Some(query) = request(kind, tables, cascades(), by_schema) {
+            let _ = host.query(&query, Vec::new(), Scope::Statement);
+        }
     }
     if let Some(others) = others {
         let _ = views(tables, others, host);
