@@ -64,6 +64,8 @@ test("SQLite: a cast is SQLite's own, a date's to TEXT, JSON's through json(), a
     assert.equal(doc.text, "select json_extract(json(?), '$.a') as a, json_object('d', json(?), 's', ?) as d");
     assert.match(doc.code, /"doc":\{"type":\{"kind":"json"/);
     assert.deepEqual({ ...(await doc.query.run(db, { doc: { a: 5 }, inner: [1], text: "[1]" })) }, { a: 5, d: { d: [1], s: "[1]" } });
+    // A JSON truth value stays JSON's, alone as inside a document.
+    assert.deepEqual({ ...(await doc.query.run(db, { doc: { a: true }, inner: false, text: "t" })) }, { a: 1, d: { d: false, s: "t" } });
     const short = await built(root, url, "short", "select :s::varchar(3) as s, :x::real * 2 as x");
     await assert.rejects(short.query.run(db, { s: "abcd", x: 1 }), /Parameter "s" is varchar\(3\), at most 3 characters; got 4/);
     await assert.rejects(short.query.run(db, { s: "abc", x: "2" }), /Parameter "x" is real, a number other than NaN; got "2"/);
