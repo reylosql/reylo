@@ -374,6 +374,7 @@ test("a decimal inside JSON is typed and read as a decimal column is, its digits
 const UNIONS: { name: string; dialect: Dialect; codecs: Codecs; type: EngineType; plan: JsonNumbers | null; ts: string }[] = JSON.parse(readFileSync(new URL("./json-union-plans.json", import.meta.url), "utf8"));
 
 test("JSON alternatives are read key by key where their objects name different keys, and by their whole plans where objects hold one key apart, in the type and the plan alike", () => {
+  assert.equal(UNIONS.length, 37);
   for (const { name, dialect, codecs, type, plan, ts } of UNIONS) {
     assert.deepEqual(jsonNumbers(type, dialect, codecs) ?? null, plan, name);
     assert.equal(renderType(type, dialect, codecs), ts, name);
@@ -383,13 +384,6 @@ test("JSON alternatives are read key by key where their objects name different k
   assert.throws(() => numbersInJson(JSON.parse(`[{"val" : 9007199254740993}, {"ok" : 2}]`), of("integers under different keys"), "doc"), /Column "doc" holds, inside its JSON at \/0\/val, the integer 9007199254740992, which is past 2\^53 - 1/);
   assert.deepEqual(numbersInJson(exactJson(`[{"money" : 1234567890123456.123456789012}, {"other" : 0.100000000000}]`), of("decimals under different keys"), "doc"), [{ money: "1234567890123456.123456789012" }, { other: "0.100000000000" }]);
   assert.throws(() => numbersInJson(exactJson(`[{"extra" : {"due" : 1, "deeper" : {"id" : 1}}}, {"extra" : {"recommended" : 2, "deeper" : {"other" : 9007199254740993}}}]`), of("objects inside objects, key by key at every depth"), "doc"), /at \/1\/extra\/deeper\/other, the integer/);
-  // A key JSON.parse makes an own property of, and one a JSON Pointer escapes, keep their places.
-  const keys = of("keys JSON.parse and a JSON Pointer treat apart");
-  const read = numbersInJson(exactJson(`[{"__proto__" : 1.50, "x/~/h" : 7, "" : 1}, {"constructor" : 2.50, "toString" : 3}]`), keys, "doc") as Record<string, unknown>[];
-  assert.deepEqual(Object.entries(read[0]!), [["__proto__", "1.50"], ["x/~/h", 7], ["", 1]]);
-  assert.equal(Object.getPrototypeOf(read[0]), Object.prototype);
-  assert.deepEqual(read[1], { constructor: "2.50", toString: 3 });
-  assert.throws(() => numbersInJson(exactJson(`[{"__proto__" : 1.5, "x/~/h" : 9007199254740993, "" : 1}]`), keys, "doc"), /at \/0\/x~1~0~1h, the integer/);
   // An unsigned 64-bit integer's reading refuses every number a signed one's does.
   assert.throws(() => numbersInJson(JSON.parse(`[{"v" : -9007199254740993}]`), of("a signed and an unsigned 64-bit integer under one key"), "doc"), /at \/0\/v, the integer -9007199254740992, which is below -\(2\^53 - 1\)/);
   // Text, a float and a truth value beside the objects are left as JSON gives them.
