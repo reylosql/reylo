@@ -908,10 +908,15 @@ pub struct Capabilities {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub external: bool,
     /// Each read of a table in the database's own plan of the statement, with conditions every row
-    /// it reads meets: every read of the tables named, so absent where no plan was read and where
-    /// `tables` is unknown, and empty where the plan reads no table.
+    /// it reads meets: every read it makes, so absent where no plan was read, where `tables` is
+    /// unknown and where a foreign key's action may write, and empty where the plan reads no table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reads: Option<Vec<TableRead>>,
+    /// Whether a foreign key's action (`ON DELETE CASCADE`, `SET NULL`, `SET DEFAULT`) may write a
+    /// table, whose rows it changes through no read of the statement's plan: where it may, the
+    /// plan's reads are not every read, and are left out. Not in the format: it is the engine's.
+    #[serde(skip)]
+    pub foreign_key_writes: bool,
 }
 
 /// One read of a table in a statement's plan: the table, qualified as in `tables`, and each

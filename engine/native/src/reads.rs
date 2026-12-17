@@ -16,14 +16,29 @@ use std::collections::{HashMap, HashSet};
 
 /// Each read of a table in a Postgres plan, the same read twice (a partition each, under their
 /// partitioned table) as one. A row an INSERT's `on conflict do update` changes is read by no
-/// scan, only through the conflict, so it is a read too, under the conflict's own condition.
-pub fn postgres(plan: &Value, placeholders: &HashMap<String, String>, catalog: &PgCatalog) -> Vec<TableRead> {
+/// scan, only through the conflict, so it is a read too, under the conflict's own condition. None
+/// where a node reads tables it doesn't name: an extension's custom scan (Citus, TimescaleDB) or
+/// a foreign join or aggregate a foreign data wrapper sends to its server, whose reads are not here.
+pub fn postgres(plan: &Value, placeholders: &HashMap<String, String>, catalog: &PgCatalog) -> Option<Vec<TableRead>> {
     let root = plan.get(0).and_then(|p| p.get("Plan")).unwrap_or(plan);
+    if unnamed(root) {
+        return None;
+    }
     let mut computed = HashSet::new();
     subquery_results(root, &mut computed);
     let mut out = Vec::new();
     walk(root, &Context { placeholders, catalog, computed }, &mut out);
-    out
+    Some(out)
+}
+
+/// Whether a node of the plan reads tables it doesn't name ([`postgres`]).
+fn unnamed(node: &Value) -> bool {
+    let reads_unnamed = match node["Node Type"].as_str() {
+        Some("Custom Scan") => true,
+        Some("Foreign Scan") => node["Relation Name"].is_null(),
+        _ => false,
+    };
+    reads_unnamed || children(node).iter().any(unnamed)
 }
 
 struct Context<'c> {
@@ -70,9 +85,10 @@ fn walk(node: &Value, context: &Context, out: &mut Vec<TableRead>) {
                     conditions.push(condition);
                 }
             }
-            // A partition is read as its partitioned table, unless the statement names it itself.
-            let root = context.catalog.roots.get(&key(relation)).filter(|(_, root)| root != relation && alias != relation);
-            let (schema, relation) = root.map_or((schema, relation), |(s, r)| (s.as_str(), r.as_str()));
+            // A partition is read as its partitioned table, whose rows it holds, even where the
+            // statement names the partition itself.
+            let own = key(relation);
+            let (schema, relation) = context.catalog.roots.get(&own).filter(|root| **root != own).map_or((schema, relation), |(s, r)| (s.as_str(), r.as_str()));
             let read = TableRead { table: format!("{}.{}", identifier(schema), identifier(relation)), conditions };
             if !out.contains(&read) {
                 out.push(read);
@@ -302,7 +318,7 @@ mod tests {
     }
 
     fn reads(plan: Value, names: &[&str], catalog: &PgCatalog) -> Vec<(String, Vec<String>)> {
-        postgres(&json!([{ "Plan": plan }]), &named(names), catalog).into_iter().map(|r| (r.table, r.conditions.into_iter().map(|c| c.sql).collect())).collect()
+        postgres(&json!([{ "Plan": plan }]), &named(names), catalog).unwrap_or_default().into_iter().map(|r| (r.table, r.conditions.into_iter().map(|c| c.sql).collect())).collect()
     }
 
     fn read(table: &str, conditions: &[&str]) -> (String, Vec<String>) {
@@ -336,7 +352,7 @@ mod tests {
     #[test]
     fn a_condition_on_the_tables_own_column_says_its_column_operator_and_operand() {
         let plan = json!([{"Plan": scan("i", "(($1 = i.org_id) AND (i.deleted_at IS NULL) AND ((i.status)::text = 'paid'::text) AND (i.expires_at > now()) AND (o.id = i.org_id) AND ((i.created_at)::date = $1) AND ((i.org_id = $1) OR (i.cents = 0)))")}]);
-        let conditions: Vec<Value> = postgres(&plan, &named(&["org_id"]), &PgCatalog::default()).remove(0).conditions.iter().map(|c| serde_json::to_value(c).unwrap()).collect();
+        let conditions: Vec<Value> = postgres(&plan, &named(&["org_id"]), &PgCatalog::default()).unwrap_or_default().remove(0).conditions.iter().map(|c| serde_json::to_value(c).unwrap()).collect();
         assert_eq!(conditions, [
             json!({"sql": "org_id = :org_id", "column": "org_id", "op": "=", "param": "org_id"}),
             json!({"sql": "deleted_at IS NULL", "column": "deleted_at", "op": "IS NULL"}),
@@ -399,6 +415,22 @@ mod tests {
         }
         let part = |n: u32, alias: &str| json!({"Node Type": "Seq Scan", "Relation Name": format!("ev_p{n}"), "Schema": "public", "Alias": alias, "Filter": format!("({alias}.kind = $1)")});
         assert_eq!(reads(json!({"Node Type": "Append", "Plans": [part(1, "ev_1"), part(2, "ev_2")]}), &["kind"], &catalog), [read("public.ev", &["kind = :kind"])]);
-        assert_eq!(reads(part(2, "ev_p2"), &["kind"], &catalog), [read("public.ev_p2", &["kind = :kind"])]);
+        // A partition the statement names itself, whatever its alias, holds its table's rows.
+        assert_eq!(reads(part(2, "ev_p2"), &["kind"], &catalog), [read("public.ev", &["kind = :kind"])]);
+        assert_eq!(reads(part(1, "ev_1"), &["kind"], &catalog), [read("public.ev", &["kind = :kind"])]);
+        // A table of the same name in another schema is its own.
+        catalog.roots.insert(("tenant_1".into(), "ev".into()), ("public".into(), "ev".into()));
+        let other = json!({"Node Type": "Seq Scan", "Relation Name": "ev", "Schema": "tenant_1", "Alias": "ev", "Filter": "(ev.kind = $1)"});
+        assert_eq!(reads(other, &["kind"], &catalog), [read("public.ev", &["kind = :kind"])]);
+    }
+
+    #[test]
+    fn a_node_that_reads_tables_it_doesnt_name_leaves_no_word_on_the_reads() {
+        let catalog = PgCatalog::default();
+        let count = |node: Value| postgres(&json!([{ "Plan": node }]), &named(&[]), &catalog).map(|reads| reads.len());
+        assert_eq!(count(json!({"Node Type": "Custom Scan", "Custom Plan Provider": "ChunkAppend"})), None);
+        assert_eq!(count(json!({"Node Type": "Foreign Scan", "Relations": "(a) INNER JOIN (b)"})), None);
+        assert_eq!(count(json!({"Node Type": "Hash Join", "Plans": [scan("i", "(i.id = $1)"), {"Node Type": "Custom Scan"}]})), None);
+        assert_eq!(count(json!({"Node Type": "Foreign Scan", "Relation Name": "remote", "Schema": "public", "Alias": "remote"})), Some(1));
     }
 }

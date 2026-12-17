@@ -535,9 +535,12 @@ test("reylo analyze says each read of a Postgres statement's plan, and tells non
     // An upsert changes a row only its conflict finds.
     assert.deepEqual(reads("insert into invoices (id, org_id, cents) values (:id, :org_id, :cents) on conflict (id) do update set cents = excluded.cents"), [["public.invoices"]]);
     assert.deepEqual(reads("insert into invoices (id, org_id, cents) values (:id, :org_id, :cents) on conflict (id) do update set cents = excluded.cents where invoices.org_id = :org_id"), [["public.invoices", "org_id = :org_id"]]);
-    // A cascade changes a table no read names.
-    const cascade = cli(db.url, "delete from orgs where id = :id").capabilities!;
-    assert.deepEqual([cascade.tables, cascade.reads!.map((r) => r.table)], [{ "public.invoices": "write", "public.orgs": "write" }, ["public.orgs"]]);
+    // A cascade changes rows no read reaches, so there is no word on the reads, beside a read of the same table too.
+    assert.deepEqual(cli(db.url, "delete from orgs where id = :id").capabilities, { tables: { "public.invoices": "write", "public.orgs": "write" } });
+    assert.equal(reads("delete from orgs where id = :org_id and not exists (select 1 from invoices where org_id = :org_id and deleted_at is null)"), undefined);
+    assert.equal(reads("with gone as (delete from orgs where id = :id returning id) insert into orgs (id, name) select id + 1, 'x' from gone"), undefined);
+    // An update that changes no key fires no action.
+    assert.deepEqual(reads("update orgs set name = :name where id = :id"), [["public.orgs", "id = :id"]]);
     // No table read is an empty list. No plan, and code that may read any table, say nothing.
     assert.deepEqual(reads("select 1 as n"), []);
     assert.deepEqual(reads("insert into invoices (id, org_id, cents) values (:id, :org_id, :cents)"), []);

@@ -1694,7 +1694,7 @@
           "const": true
         },
         "reads": {
-          "description": "Each read of a table in the database's own plan of the statement, with conditions every row it reads meets. Where present, every row the statement reads or changes in a table of `tables` comes through one of these reads, but for a row it inserts, one a foreign key checks, and one a foreign key's action changes (`ON DELETE CASCADE`): a table no read names is touched only so, or not at all. Empty where the plan reads no table. Absent where no plan was read, and where `tables` is `unknown`, so nothing is known of the reads. Postgres only, in what `reylo analyze` prints.",
+          "description": "Each read of a table in the database's own plan of the statement, with conditions every row it reads meets. Where present, every row the statement reads or changes in a table comes through one of these reads, but for a row it inserts, one a foreign key or a unique constraint checks, and a sequence's value: a table of `tables` no read names is touched only so, or not at all. Empty where the plan reads no table. Absent where no plan was read, where `tables` is `unknown`, where a foreign key's action may change rows, and where the plan reads tables it doesn't name (an extension's custom scan, a foreign join), so nothing is known of the reads. Postgres only, in what `reylo analyze` prints.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/TableRead"
@@ -1719,7 +1719,7 @@
       "type": "object",
       "properties": {
         "table": {
-          "description": "The table, qualified as in `tables`: a partition's read names its partitioned table.",
+          "description": "The table, qualified as in `tables`. A partition's read names its partitioned table, which `tables` may not name where the statement names the partition itself.",
           "type": "string",
           "minLength": 1
         },

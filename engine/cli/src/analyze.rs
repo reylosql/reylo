@@ -435,14 +435,15 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
         // A table the statement reads whole, where an index could narrow the read, is a warning on
         // standard error, which fails nothing (`reylo lint` fails on it). A plan that fails says
         // nothing, and stops nothing: the next analysis finds a lost connection. The plan's reads go
-        // into the capabilities, but not beside tables the analysis can't name: code it doesn't read
-        // may read a table the plan reads too, so there they would not be every read.
+        // into the capabilities, but not beside tables the analysis can't name, where code it doesn't
+        // read may read them too, nor where a foreign key's action changes rows no read reaches:
+        // there they would not be every read.
         if let Some(analysis) = analysis.as_ref().filter(|_| descriptor.diagnostics.is_empty()) {
             if let Ok(planned) = window.scans(session, &input.sql, analysis).await {
                 for line in crate::scans::reported(dialect, input.file.as_deref(), &input.sql, &planned.scans, true) {
                     eprintln!("{line}");
                 }
-                if let Some(capabilities) = descriptor.capabilities.as_mut().filter(|c| !c.tables_unknown()) {
+                if let Some(capabilities) = descriptor.capabilities.as_mut().filter(|c| !c.tables_unknown() && !c.foreign_key_writes) {
                     capabilities.reads = planned.reads;
                 }
             }

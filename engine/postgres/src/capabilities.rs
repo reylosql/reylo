@@ -97,18 +97,18 @@ pub const TABLES_QUERY: &str = concat!(
     " JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) ",
     relation_named!("x.name"),
     "), \
-    edge(parent, child, read, written) AS ( \
-      SELECT h.inhparent, h.inhrelid, true, true FROM pg_catalog.pg_inherits h \
-      UNION ALL SELECT q.ev_class, d.refobjid, true, true FROM pg_catalog.pg_rewrite q JOIN pg_catalog.pg_depend d \
+    edge(parent, child, read, written, foreign_key) AS ( \
+      SELECT h.inhparent, h.inhrelid, true, true, false FROM pg_catalog.pg_inherits h \
+      UNION ALL SELECT q.ev_class, d.refobjid, true, true, false FROM pg_catalog.pg_rewrite q JOIN pg_catalog.pg_depend d \
         ON d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_rewrite"), " AND d.objid OPERATOR(pg_catalog.=) q.oid \
         AND d.refclassid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " AND d.refobjid OPERATOR(pg_catalog.<>) q.ev_class \
         WHERE q.rulename OPERATOR(pg_catalog.=) '_RETURN'::pg_catalog.name \
-      UNION ALL SELECT k.confrelid, k.conrelid, false, true FROM pg_catalog.pg_constraint k WHERE $3::pg_catalog.bool AND k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
+      UNION ALL SELECT k.confrelid, k.conrelid, false, true, true FROM pg_catalog.pg_constraint k WHERE $3::pg_catalog.bool AND k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
         AND (k.confdeltype OPERATOR(pg_catalog.=) ANY ('{c,n,d}'::pg_catalog.\"char\"[]) OR k.confupdtype OPERATOR(pg_catalog.=) ANY ('{c,n,d}'::pg_catalog.\"char\"[])) \
-      UNION ALL SELECT y.polrelid, d.refobjid, true, false FROM pg_catalog.pg_policy y JOIN pg_catalog.pg_depend d \
+      UNION ALL SELECT y.polrelid, d.refobjid, true, false, false FROM pg_catalog.pg_policy y JOIN pg_catalog.pg_depend d \
         ON d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_policy"), " AND d.objid OPERATOR(pg_catalog.=) y.oid \
         AND d.refclassid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " AND d.refobjid OPERATOR(pg_catalog.<>) y.polrelid), \
-    w(oid) AS (SELECT n.oid FROM named n WHERE n.written UNION SELECT e.child FROM edge e JOIN w ON e.parent OPERATOR(pg_catalog.=) w.oid WHERE e.written), \
+    w(oid, foreign_key) AS (SELECT n.oid, false FROM named n WHERE n.written UNION SELECT e.child, w.foreign_key OR e.foreign_key FROM edge e JOIN w ON e.parent OPERATOR(pg_catalog.=) w.oid WHERE e.written), \
     r(oid) AS (SELECT n.oid FROM named n UNION SELECT e.child FROM edge e JOIN r ON e.parent OPERATOR(pg_catalog.=) r.oid WHERE e.read), \
     up(oid) AS (SELECT w.oid FROM w UNION SELECT h.inhparent FROM pg_catalog.pg_inherits h JOIN up ON h.inhrelid OPERATOR(pg_catalog.=) up.oid), \
     defaulted(oid) AS (SELECT up.oid FROM up WHERE $6::pg_catalog.bool \
@@ -119,28 +119,28 @@ pub const TABLES_QUERY: &str = concat!(
       UNION SELECT ", catalog!("pg_type"), ", t.oid FROM pg_catalog.pg_attribute a JOIN defaulted x ON a.attrelid OPERATOR(pg_catalog.=) x.oid \
         JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) a.atttypid \
         WHERE a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped AND NOT a.atthasdef AND t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" AND t.typdefaultbin IS NOT NULL), \
-    reached(oid, access) AS ( \
-      SELECT w.oid, 2 FROM w \
-      UNION ALL SELECT d.refobjid, 2 FROM defaults x \
+    reached(oid, access, foreign_key) AS ( \
+      SELECT w.oid, 2, w.foreign_key FROM w \
+      UNION ALL SELECT d.refobjid, 2, false FROM defaults x \
         JOIN pg_catalog.pg_depend d ON d.classid OPERATOR(pg_catalog.=) x.classid AND d.objid OPERATOR(pg_catalog.=) x.objid \
           AND d.refclassid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " \
         WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_class s WHERE s.oid OPERATOR(pg_catalog.=) d.refobjid AND s.relkind OPERATOR(pg_catalog.=) 'S'::pg_catalog.\"char\") \
-      UNION ALL SELECT d.objid, 2 FROM pg_catalog.pg_depend d JOIN defaulted x ON d.refobjid OPERATOR(pg_catalog.=) x.oid \
+      UNION ALL SELECT d.objid, 2, false FROM pg_catalog.pg_depend d JOIN defaulted x ON d.refobjid OPERATOR(pg_catalog.=) x.oid \
         WHERE d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " AND d.refclassid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " \
           AND d.deptype OPERATOR(pg_catalog.=) ANY ('{a,i}'::pg_catalog.\"char\"[]) \
           AND EXISTS (SELECT 1 FROM pg_catalog.pg_class s WHERE s.oid OPERATOR(pg_catalog.=) d.objid AND s.relkind OPERATOR(pg_catalog.=) 'S'::pg_catalog.\"char\") \
-      UNION ALL SELECT pg_catalog.to_regclass(x.name)::pg_catalog.oid, 2 FROM ",
+      UNION ALL SELECT pg_catalog.to_regclass(x.name)::pg_catalog.oid, 2, false FROM ",
     names!("$7::pg_catalog.text[]", "$8::pg_catalog.int4", "x"),
     " WHERE pg_catalog.to_regclass(x.name) IS NOT NULL \
-      UNION ALL SELECT k.confrelid, 1 FROM pg_catalog.pg_constraint k JOIN w ON k.conrelid OPERATOR(pg_catalog.=) w.oid WHERE k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
-      UNION ALL SELECT k.conrelid, 1 FROM pg_catalog.pg_constraint k JOIN w ON k.confrelid OPERATOR(pg_catalog.=) w.oid \
+      UNION ALL SELECT k.confrelid, 1, false FROM pg_catalog.pg_constraint k JOIN w ON k.conrelid OPERATOR(pg_catalog.=) w.oid WHERE k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
+      UNION ALL SELECT k.conrelid, 1, false FROM pg_catalog.pg_constraint k JOIN w ON k.confrelid OPERATOR(pg_catalog.=) w.oid \
         WHERE $3::pg_catalog.bool AND k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
-      UNION ALL SELECT r.oid, 0 FROM r) \
+      UNION ALL SELECT r.oid, 0, false FROM r) \
     SELECT ", qualified!(), ", \
-      pg_catalog.max(a.access), c.relkind OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
+      pg_catalog.max(a.access), c.relkind OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\", pg_catalog.bool_or(a.foreign_key) \
     FROM reached a JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) a.oid JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace \
     GROUP BY 1, 3 \
-    UNION ALL SELECT NULL::pg_catalog.text, 2, false WHERE EXISTS (SELECT 1 FROM defaults x \
+    UNION ALL SELECT NULL::pg_catalog.text, 2, false, false WHERE EXISTS (SELECT 1 FROM defaults x \
       CROSS JOIN LATERAL (SELECT ad.adbin::pg_catalog.text FROM pg_catalog.pg_attrdef ad WHERE x.classid OPERATOR(pg_catalog.=) ", catalog!("pg_attrdef"), " AND ad.oid OPERATOR(pg_catalog.=) x.objid \
         UNION ALL SELECT t.typdefaultbin::pg_catalog.text FROM pg_catalog.pg_type t WHERE x.classid OPERATOR(pg_catalog.=) ", catalog!("pg_type"), " AND t.oid OPERATOR(pg_catalog.=) x.objid) AS e(tree) \
       CROSS JOIN LATERAL pg_catalog.regexp_matches(e.tree, ':funcid ([0-9]+)'::pg_catalog.text, 'g'::pg_catalog.text) AS m(found) \
@@ -438,6 +438,9 @@ fn reached(sql: &str, node: &NodeEnum, host: &Host, capabilities: &mut Capabilit
         // A foreign table's rows are another server's.
         if row.get(2).and_then(Value::as_bool) == Some(true) {
             capabilities.external = true;
+        }
+        if row.get(3).and_then(Value::as_bool) == Some(true) {
+            capabilities.foreign_key_writes = true;
         }
     }
     // A sequence's function a field selection calls (`('s'::regclass).nextval`) names its sequence

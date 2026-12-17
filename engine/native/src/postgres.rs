@@ -353,7 +353,7 @@ impl Connection {
                 Plan::Read(plan) => match &catalog {
                     Ok(Ok(catalog)) => {
                         let placeholders = crate::scans::placeholders(sql, &analysis.rewritten);
-                        let reads = reads.then(|| crate::reads::postgres(&plan, &placeholders, catalog));
+                        let reads = reads.then(|| crate::reads::postgres(&plan, &placeholders, catalog)).flatten();
                         Ok(crate::scans::Planned { scans: crate::scans::postgres(&plan, &placeholders, catalog), unchecked: None, reads })
                     }
                     Ok(Err(unread)) => Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with its indexes unread: {unread}")), reads: None }),
