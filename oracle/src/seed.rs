@@ -129,6 +129,9 @@ pub(crate) struct Tally {
     pub(crate) refused: Option<String>,
     /// Whether some of its runs over seeded rows were skipped ([`Tally::skips_seeded`]).
     pub(crate) cut_off: bool,
+    /// Whether a run where the database refuses a write ended, with rows or with that refusal: the
+    /// read-only verdict was held to the database's own word ([`read_only`]).
+    pub(crate) held: bool,
 }
 
 /// How many of one statement's runs over a seeded state the timeout may stop before its other runs
@@ -183,9 +186,14 @@ pub(crate) fn report(statements: &[(String, String, Value)], tallies: &[Tally], 
             notes.push(format!("{file}: {} of {runs} run(s) timed out ({timeout_ms} ms) and count for nothing; {} ran", tally.timed_out, tally.ran));
         }
     }
-    let held = statements.iter().zip(tallies).filter(|((_, _, analysis), tally)| read_only(analysis) && tally.ran > 0).count();
+    let held = tallies.iter().filter(|tally| tally.held).count();
     if held > 0 {
         notes.push(format!("{held} of {} statement(s) read-only by the analysis ran where the database refuses a write", statements.len()));
+    }
+    // A statement no run of which ended where the database refuses a write was not held to it.
+    let unheld: Vec<&str> = statements.iter().zip(tallies).filter(|((_, _, analysis), tally)| read_only(analysis) && tally.refused.is_none() && !tally.held).map(|((file, _, _), _)| file.as_str()).collect();
+    if !unheld.is_empty() {
+        notes.push(format!("read-only by the analysis, and no run where the database refuses a write ended to say so: {}", unheld.join(", ")));
     }
     problems.sort();
     problems.dedup();
@@ -846,14 +854,21 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                     client.batch_execute(if read_only(analysis) { "SAVEPOINT q; SET LOCAL transaction_read_only = on" } else { "SAVEPOINT q" }).await.map_err(|e| message(&e))?;
                     let before = if named.is_some() { table_activity(client).await? } else { HashMap::new() };
                     let mut outcome = client.simple_query(&text).await;
+                    let mut held = read_only(analysis);
                     // A refusal the verdict owns is a problem. One a function's label owns is not,
                     // and the statement runs again as written, for the checks of its rows.
                     if let Err(e) = &outcome {
                         if read_only(analysis) && e.code() == Some(&SqlState::READ_ONLY_SQL_TRANSACTION) {
                             client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
                             match refused_write(client, e).await.map_err(|e| message(&e))? {
-                                Some(why) => problems.push(not_read_only(file, &why, &shown)),
-                                None => outcome = client.simple_query(&text).await,
+                                Some(why) => {
+                                    problems.push(not_read_only(file, &why, &shown));
+                                    tally.held = true;
+                                }
+                                None => {
+                                    held = false;
+                                    outcome = client.simple_query(&text).await;
+                                }
                             }
                         }
                     }
@@ -972,6 +987,7 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                     }
                     client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
                     tally.ran += 1;
+                    tally.held |= held;
                     tally.ran_empty += usize::from(scenario == Scenario::Empty);
                     let rows: Vec<&tokio_postgres::SimpleQueryRow> = if reaches_a_driver(bound.described) {
                         messages.iter().filter_map(|m| match m {
@@ -2127,6 +2143,7 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                         if let Err(e) = &outcome {
                             if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ReadOnly) {
                                 found.push(not_read_only(file, &e.to_string(), &shown));
+                                tally.held = true;
                             }
                         }
                     }
@@ -2143,6 +2160,7 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                     match outcome {
                         Ok(()) => {
                             tally.ran += 1;
+                            tally.held |= read_only(analysis);
                             tally.ran_empty += usize::from(scenario == Scenario::Empty);
                             if beyond(cardinality, returned) {
                                 problems.push(format!("{file}: proven {cardinality}, returned {returned} rows with ({shown})"));
@@ -2884,6 +2902,18 @@ mod tests {
         assert_eq!(named_function("PL/pgSQL function s.turn(integer) line 1 at RETURN"), Some("turn"));
         assert_eq!(named_function("PL/pgSQL function turn() line 3 at SQL statement"), Some("turn"));
         assert_eq!(named_function("while scanning block 0"), None);
+    }
+
+    /// A statement counts as held where a run held it, whatever its other runs did: never for a run
+    /// that ended outside the read-only mode alone.
+    #[test]
+    fn a_read_only_verdict_counts_as_held_by_the_run_that_held_it() {
+        let analyzed = |file: &str| (file.to_string(), String::new(), json!({ "readOnly": true }));
+        let statements = vec![analyzed("ran_unheld.sql"), analyzed("failed_held.sql")];
+        let tallies = vec![Tally { ran: 3, ..Tally::default() }, Tally { failed: 3, held: true, ..Tally::default() }];
+        let notes = report(&statements, &tallies, 1000, Vec::new(), Vec::new()).notes;
+        assert!(notes.iter().any(|n| n.starts_with("1 of 2 statement(s) read-only")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.ends_with("to say so: ran_unheld.sql")), "{notes:?}");
     }
 
     /// The verdict is read by the name the engine writes it under: by another, no statement would

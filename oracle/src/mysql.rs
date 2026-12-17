@@ -1419,11 +1419,7 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
         // The rows seeded into a table no rollback restores are still there.
         dirty = !state.loose().is_empty();
     }
-    let (written, unheld) = written_though_read_only(server, state, statements, &tallies, dirty, timeout_ms).await?;
-    problems.extend(written);
-    if !unheld.is_empty() {
-        notes.push(format!("read-only by the analysis, and no run in a READ ONLY transaction ended to say so: {}", unheld.join(", ")));
-    }
+    problems.extend(written_though_read_only(server, state, statements, &mut tallies, dirty, timeout_ms).await?);
     Ok(report(statements, &tallies, timeout_ms, problems, notes))
 }
 
@@ -1431,13 +1427,12 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
 /// once in a READ ONLY transaction, which refuses a write (1792), a stored function's too. The
 /// transaction takes no uncommitted row, so the plain state is committed for it first: the last of
 /// a case's runs. A row it locks and a named lock it keeps, which such a transaction allows, are
-/// read off the server after it. With the statements no run of which ended, which it says nothing of.
-async fn written_though_read_only(server: &mut Server, state: &mut State<'_>, statements: &[(String, String, Value)], tallies: &[Tally], dirty: bool, timeout_ms: u64) -> Result<(Vec<String>, Vec<String>), String> {
+/// read off the server after it. A statement one of whose runs there ended counts as held.
+async fn written_though_read_only(server: &mut Server, state: &mut State<'_>, statements: &[(String, String, Value)], tallies: &mut [Tally], dirty: bool, timeout_ms: u64) -> Result<Vec<String>, String> {
     let mut problems = Vec::new();
-    let mut unheld = Vec::new();
-    let reads: Vec<&(String, String, Value)> = statements.iter().zip(tallies).filter(|((_, _, analysis), tally)| read_only(analysis) && tally.refused.is_none()).map(|(statement, _)| statement).collect();
+    let reads: Vec<usize> = statements.iter().zip(tallies.iter()).enumerate().filter(|(_, ((_, _, analysis), tally))| read_only(analysis) && tally.refused.is_none()).map(|(k, _)| k).collect();
     if reads.is_empty() {
-        return Ok((problems, unheld));
+        return Ok(problems);
     }
     if dirty {
         state.rebuild(server).await?;
@@ -1445,7 +1440,8 @@ async fn written_though_read_only(server: &mut Server, state: &mut State<'_>, st
     state.begin_seeded(Scenario::Plain).await?;
     state.conn.query_drop("COMMIT").await.map_err(|e| e.to_string())?;
     state.conn.query_drop("START TRANSACTION READ ONLY").await.map_err(|e| e.to_string())?;
-    for (file, sql, analysis) in reads {
+    for k in reads {
+        let (file, sql, analysis) = &statements[k];
         let text = analysis["rewritten"]["sql"].as_str().unwrap_or(sql);
         let params = analysis["params"].as_array().cloned().unwrap_or_default();
         let order = analysis["rewritten"]["order"].as_array().cloned().unwrap_or_default();
@@ -1454,12 +1450,10 @@ async fn written_though_read_only(server: &mut Server, state: &mut State<'_>, st
             Ok(statement) => statement,
             Err(mysql_async::Error::Server(e)) if e.code == 1792 => {
                 problems.push(not_read_only(file, &format!("{} ({})", e.message, e.code), ""));
+                tallies[k].held = true;
                 continue;
             }
-            Err(_) => {
-                unheld.push(file.clone());
-                continue;
-            }
+            Err(_) => continue,
         };
         // Each parameter bound as mysql2 binds it, by the type the prepare gives its first `?`.
         let hints: Vec<(u8, bool)> = statement.params().iter().map(|p| (p.column_type() as u8, p.flags().contains(mysql_async::consts::ColumnFlags::UNSIGNED_FLAG))).collect();
@@ -1499,9 +1493,7 @@ async fn written_though_read_only(server: &mut Server, state: &mut State<'_>, st
             break;
         }
         state.conn.close(statement).await.map_err(|e| e.to_string())?;
-        if !ran {
-            unheld.push(file.clone());
-        }
+        tallies[k].held |= ran;
         let held: Option<(u64, u64)> = state.conn.query_first("select (select count(*) from performance_schema.data_locks where thread_id = ps_current_thread_id()), release_all_locks()").await.map_err(|e| e.to_string())?;
         let (rows, names) = held.unwrap_or_default();
         if rows + names > 0 {
@@ -1512,7 +1504,7 @@ async fn written_though_read_only(server: &mut Server, state: &mut State<'_>, st
         }
     }
     state.conn.query_drop("ROLLBACK").await.map_err(|e| e.to_string())?;
-    Ok((problems, unheld))
+    Ok(problems)
 }
 
 /// Whether a server error is a NOT NULL column's refusal of NULL (1048, "Column … cannot be null")

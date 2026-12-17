@@ -916,7 +916,8 @@ pub async fn check(url: &str, statements: &[(String, String, Value)], timeout_ms
                 let (n, state) = transaction_state(&mut conn).await?;
                 // SQL Server has no read-only transaction, so its log says whether the run wrote. An
                 // error may have ended the transaction, and its log with it.
-                if n > 0 && read_only(analysis) {
+                if n > 0 && read_only(analysis) && before.is_some() {
+                    tallies[k].held = true;
                     let after = logged(&mut conn).await?;
                     if before != after {
                         problems.push(not_read_only(file, &format!("the transaction's log went from {} to {} records", before.as_deref().unwrap_or("no"), after.as_deref().unwrap_or("no")), &shown));

@@ -576,12 +576,14 @@ fn check(states: &[Http], analyzed: &[(String, String, Value)], reads: &HashMap<
                     Err(e) => {
                         if read_only(analysis) && e.contains("(READONLY)") {
                             problems.push(not_read_only(file, &unversioned(&e), &shown()));
+                            tally.held = true;
                         }
                         tally.fail(unversioned(&e));
                         continue;
                     }
                 };
                 tally.ran += 1;
+                tally.held |= read_only(analysis);
                 tally.ran_empty += usize::from(state == 1);
                 if writes {
                     // A statement typed as returning nothing returns no column and no row.
