@@ -1,0 +1,1 @@
+select jsonb_build_object('outer', rank() over w, 'inner', (select max(t.n) from (select rank() over w as n from regions r window w as (order by r.region)) t), 'price', s.price) as doc from sales s window w as (order by s.id)

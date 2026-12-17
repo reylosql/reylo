@@ -80,6 +80,7 @@ Commands:
   play                     Serve the playground on this machine
     --port <n>             The port, 4983 by default
     --no-open              Leave the browser closed
+  agent <command>          Browse bundled docs and agent skills offline
 
 Flags:
   -h, --help               Print this help
@@ -606,4 +607,17 @@ http://127.0.0.1:4983/?q=<sql>         the page, with a query in it
 GET  /api/analyze?q=<sql>               a query's Params, Returns and diagnostics
 POST /api/analyze  {"sql": "<sql>"}     the same
 GET  /api/schema                        the tables, their columns, functions and types
+```
+
+## `reylo agent`
+
+Reads bundled docs and agent skills offline for the installed `reylo` version ([details](/docs/reylo/cli#reylo-agent)).
+
+List the bundled pages and skills, or print one as Markdown:
+
+```sh
+reylo agent docs                        # usage and table of contents
+reylo agent docs --page /docs/postgres  # one page as Markdown
+reylo agent skill                       # bundled skills and reference files
+reylo agent skill reylo                 # one skill as Markdown
 ```

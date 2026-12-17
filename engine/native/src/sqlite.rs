@@ -146,14 +146,14 @@ impl Session {
 /// a function only the app's driver has) is unchecked, with SQLite's error.
 fn plan(db: &Db, analysis: &Analysis) -> Planned {
     match sqlite_scans(db, &analysis.rewritten.sql) {
-        Ok(scans) => Planned { scans, unchecked: None },
+        Ok(scans) => Planned { scans, unchecked: None, reads: None },
         Err(e) => {
             // The message alone: an input error's own text repeats the whole statement.
             let message = match e {
                 rusqlite::Error::SqlInputError { msg, .. } => msg,
                 other => other.to_string(),
             };
-            Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {message}")) }
+            Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {message}")), reads: None }
         }
     }
 }

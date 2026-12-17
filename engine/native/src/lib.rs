@@ -69,6 +69,8 @@ pub mod clients;
 pub mod server_errors;
 
 pub mod scans;
+#[cfg(feature = "postgres")]
+pub mod reads;
 
 /// Structured schema descriptor (`SchemaDescriptor`) read from a live database session, with RTD
 /// types on columns, constraints, triggers, policies, named types, and routines.

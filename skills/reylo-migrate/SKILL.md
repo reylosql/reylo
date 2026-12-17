@@ -7,7 +7,7 @@ description: "Use in a project whose schema Reylo Migrate keeps, which a reylo/s
 
 Reylo Migrate keeps a database's schema in one SQL file and writes each change to it as a migration, checked in a shadow database before it runs. It's the `reylo` command alone, so a project can use it without Reylo's type check.
 
-The docs are https://reylo.dev/docs/migrate, with the commands at https://reylo.dev/docs/migrate/cli, all served as Markdown at https://reylo.dev/llms.txt: read them for what this file doesn't cover.
+The docs are https://reylo.dev/docs/migrate, with the commands at https://reylo.dev/docs/migrate/cli, all served as Markdown at https://reylo.dev/llms.txt: read them for what this file doesn't cover. Offline (or to match the installed version), run `reylo agent docs` to list bundled pages and `reylo agent docs --page <path>` to read one (for example, `reylo agent docs --page migrate/cli`).
 
 ## Before changing anything
 

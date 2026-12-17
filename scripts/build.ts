@@ -58,6 +58,9 @@ if (cargoVersion !== pkg.version) throw new Error(`Cargo.toml: the workspace's v
 // The Go module runs the engine of its own version, which is reylo's.
 const goVersion = readFileSync(join(root, "go/internal/engine/engine.go"), "utf8").match(/^const Version = "([^"]+)"/m)?.[1];
 if (goVersion !== pkg.version) throw new Error(`go/internal/engine/engine.go: the Go module's Version is ${goVersion}, and reylo is ${pkg.version}; they move together`);
+// The bundled CLI docs snapshot (`reylo agent docs` / `reylo agent skill`) moves with reylo's release version.
+const cliDocsVersion = (JSON.parse(readFileSync(join(root, "engine/cli/docs/manifest.json"), "utf8")) as { version?: string }).version;
+if (cliDocsVersion !== pkg.version) throw new Error(`engine/cli/docs/manifest.json is at ${cliDocsVersion}, and reylo is ${pkg.version}; run \`nub run export-cli-docs\` in site/`);
 // A Cargo.toml in the docs asks for the crates at this release's minor version: Cargo reads "0.8" as
 // 0.8.x, so a page left at an older one installs that release's crates, and the binary they pin.
 {

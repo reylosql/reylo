@@ -140,10 +140,10 @@ test("a codec position is declared its codec's type, through every part Reylo de
     diagnostics: [],
     rewritten: { sql: "", order: ["since"], spans: [] },
   } as any;
-  const types = moduleTypes("select …", analysis, "postgres", { params: ["since"], placeholders: [] }, true, ".reylo.yaml", every);
+  const types = moduleTypes("select …", analysis, "postgres", { params: ["since"], placeholders: [] }, { codecs: every });
   assert.match(types.row, /id: bigint;[\s\S]*price: number;[\s\S]*total: number \| null;[\s\S]*at: Temporal\.Instant;[\s\S]*took: Temporal\.Duration/);
   assert.match(types.params, /since: Temporal\.Instant/);
-  const plain = moduleTypes("select …", analysis, "postgres", { params: ["since"], placeholders: [] }, true);
+  const plain = moduleTypes("select …", analysis, "postgres", { params: ["since"], placeholders: [] });
   assert.match(plain.row, /id: bigint;[\s\S]*price: string;[\s\S]*at: string/);
 });
 
@@ -399,7 +399,7 @@ test("a project's js.codecs reach the module a build writes and the types it dec
     // A column declared DATETIME holds whatever was written, which SQLite does not check, so it
     // takes no date's codec and keeps the type of what it may hold.
     assert.deepEqual(outcome.analysis.columns.map((c) => planOf(c.type, "sqlite", session.project.codecs) ?? null), [null, null, null, "bytes:string"]);
-    const types = moduleTypes(sql, outcome.analysis, "sqlite", await session.lex(sql), true, ".reylo.yaml", session.project.codecs);
+    const types = moduleTypes(sql, outcome.analysis, "sqlite", await session.lex(sql), session.project);
     assert.match(types.row, /id: bigint;[\s\S]*at: number \| string;[\s\S]*note: string \| null;[\s\S]*data: string \| null/);
     assert.match(types.params, /id: number \| bigint/);
     const { code } = await sqlModule(file, sql);
@@ -555,7 +555,7 @@ test("a project whose js.codecs.decimal names a library types each decimal as it
     assert.match(text, /min: import\("decimal\.js"\)\.Decimal/);
     // TypeScript reads the class from the app's install, from the declaration's own place.
     const declared = text.split("\n").filter((line) => /^export type (Params|Row) =/.test(line) || /^\s/.test(line)).join("\n");
-    writeFileSync(join(dir, "types.ts"), text.slice(text.indexOf("export type Params"), text.indexOf("export type QueryError")));
+    writeFileSync(join(dir, "types.ts"), text.slice(text.indexOf("\n") + 1, text.indexOf("export type QueryError")));
     writeFileSync(join(dir, "main.ts"), `import type { Params, Row } from "./types.js";\ndeclare const row: Row;\nexport const total: string = row.price.plus(1).toFixed();\nexport const params: Params = { min: row.price };\n// @ts-expect-error a parameter takes the class, not its text\nexport const text: Params = { min: "1.5" };\n`);
     writeFileSync(join(dir, "tsconfig.json"), JSON.stringify({ compilerOptions: { strict: true, noEmit: true, target: "esnext", module: "nodenext", moduleResolution: "nodenext", types: [] }, files: ["main.ts"] }));
     const tsc = spawnSync(process.execPath, [join(ROOT, "node_modules", "typescript", "bin", "tsc"), "-p", dir], { encoding: "utf8" });

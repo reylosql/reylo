@@ -14,6 +14,7 @@ pub mod bodies;
 pub mod api;
 pub mod capabilities;
 pub mod cardinality;
+pub mod conditions;
 #[cfg(test)]
 mod catalog_queries;
 pub mod errors;

@@ -692,7 +692,7 @@ select value ->> '$.title', value ->> '$.done' from json_each(:todos::json('{
     await assert.rejects(q.run(db, { todos: [{ title: "a" }, { title: "b" }, { title: "c" }] }), /must have at most 2 items/);
     // A parameter whose schema has a default at its root may be left out.
     const limitSql = `select id from todos order by id limit :n::json('{ "type": "integer", "minimum": 1, "maximum": 200, "default": 1 }')`;
-    assert.match(moduleTypes("", await analysis(root, url, limitSql), "sqlite", undefined, true).params, /\bn\?: number\b/);
+    assert.match(moduleTypes("", await analysis(root, url, limitSql), "sqlite", undefined).params, /\bn\?: number\b/);
     const limited = await built(root, url, "limited", limitSql);
     assert.deepEqual(plain(await limited.run(db, {})), [{ id: 1 }]);
     assert.deepEqual(plain(await limited.run(db, { n: 2 })), [{ id: 1 }, { id: 2 }]);

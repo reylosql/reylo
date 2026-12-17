@@ -23,6 +23,7 @@ guard_text_nullable.sql: many () -> { doc: json { last: string } }
 guard_text_object.sql: many () -> { doc: json { pair: string, ids: any } }
 guard_text_top.sql: many () -> { doc: text, obj: text }
 lone_aggregate.sql: one () -> { doc: json [number(decimal)?, int64, string?] }
+mixed_past_the_limit.sql: many () -> { k: varchar(≤20), t: json [string, number(decimal)], s1: json { t: string }?, s2: json { t: string }?, s3: json { t: string }?, s4: json { t: string }?, s5: json { t: string }?, s6: json { t: string }?, s7: json { t: string }? }
 nested.sql: many () -> { doc: json { label: string, pair: [int32, number(decimal)] } }
 nested_tuple.sql: many () -> { doc: json [int32, [string, [number(decimal), int64?]]] }
 nulls.sql: many () -> { doc: json [any, int32?, int32?, number(decimal), any, any] }
@@ -30,7 +31,7 @@ outer_join.sql: many () -> { doc: json [int32, string?, number(decimal)?, boolea
 param_cast.sql: many (amount: decimal, flag: int32) -> { doc: json [number(decimal)?, int64?] }
 params.sql: at_most_one (item: varchar, n: int32) -> { doc: json [string?, (int64 | number(double) | number(decimal))?, number(decimal)] }
 past_the_limit.sql: many () -> { s1: json { t: string }?, s2: json { t: string }?, s3: json { t: string }?, s4: json { t: string }?, s5: json { t: string }?, s6: json { t: string }?, s7: json { t: string }?, t: json?, doc: json { price: number(decimal), quantity: int64? } }
-rollup_column.sql: many () -> { doc: json [any, any] }
+rollup_column.sql: many () -> { doc: json [string?, int64?] }
 rollup_fallback.sql: many () -> { doc: json? }
 rollup_key.sql: many () -> { doc: json [string?, number(decimal)?]? }
 rollup_truth_aggregated.sql: many () -> { doc: json [boolean][]? }
@@ -42,7 +43,7 @@ scalar_items.sql: one () -> { doc: json [number(decimal)?, any, boolean?] }
 scalar_none.sql: one () -> { doc: json [int32, number(decimal)]? }
 truth_buffered.sql: many () -> { doc: json [boolean, boolean] }
 truth_in_aggregate.sql: one () -> { doc: json ([boolean, int8?, boolean])[]? }
-truth_rollup.sql: many () -> { doc: json [any, any, any, any] }
+truth_rollup.sql: many () -> { doc: json [(boolean | int64)?, any, any, any] }
 truth_split.sql: many () -> { doc: json [boolean | int64, int64, number(decimal), boolean?, int64] }
 truth_window.sql: many () -> { doc: json [(boolean | int64)?, int64?, number(decimal)?] }
 values.sql: many () -> { doc: json [boolean, boolean, boolean, int8?, boolean, any, string?, string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)?, string(/^base64:type[0-9]+:/)?, string?, string(/^base64:type[0-9]+:/)?, string?] }

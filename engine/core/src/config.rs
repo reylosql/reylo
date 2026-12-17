@@ -112,11 +112,14 @@ pub struct Js {
     /// check, which knows each dialect's (src/installed-drivers.ts).
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
     pub drivers: Option<Vec<String>>,
+    /// Whether TypeScript distinguishes Postgres IDs by their primary key. On when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub brand_ids: Option<bool>,
 }
 
 impl Js {
     fn is_empty(&self) -> bool {
-        self.codecs.is_empty() && self.drivers.is_none()
+        self.codecs.is_empty() && self.drivers.is_none() && self.brand_ids.is_none()
     }
 }
 
@@ -1022,6 +1025,17 @@ mod tests {
     }
 
     #[test]
+    fn js_brand_ids_is_a_boolean_and_survives_on_its_own() {
+        for enabled in [true, false] {
+            let parsed = parse(&format!("js:\n  brand_ids: {enabled}\n")).unwrap();
+            assert_eq!(serde_json::to_value(parsed).unwrap(), serde_json::json!({ "js": { "brand_ids": enabled } }));
+        }
+        assert!(parse("js:\n  brand_ids: 'false'\n").is_err());
+        let e = parse("js:\n  brand_ids: ${BRAND_IDS}\n").unwrap_err();
+        assert_eq!(e.unset.unwrap().key, "js.brand_ids");
+    }
+
+    #[test]
     fn js_codecs_name_a_typescript_type_per_family() {
         let text = "js:\n  codecs:\n    decimal: number\n    bytes: string\n    date: Temporal.PlainDate\n    time: Temporal.PlainTime\n    datetime: Temporal.PlainDateTime\n    instant: Temporal.Instant\n    duration: Temporal.Duration\n    set: Array\n";
         let p = parse(text).unwrap();
@@ -1061,7 +1075,7 @@ mod tests {
         let e = parse("js:\n  codecs:\n    local_datetime: Temporal.PlainDateTime\n").unwrap_err();
         assert!(e.message.contains("unknown field `local_datetime`"), "{}", e.message);
         let e = parse("js:\n  decode: {}\n").unwrap_err();
-        assert!(e.message.contains("unknown field `decode`, expected `codecs`"), "{}", e.message);
+        assert!(e.message.contains("unknown field `decode`, expected one of `codecs`, `drivers`, `brand_ids`"), "{}", e.message);
     }
 
     #[test]

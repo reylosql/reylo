@@ -1,0 +1,452 @@
+# SQL Server (preview)
+
+> How Reylo types SQL queries on SQL Server. Each column's type in TypeScript, null values, row counts, parameters, the mssql driver, migrations, and limits.
+
+[Reylo](https://reylo.dev/) is an engine that infers the types of SQL queries from your live database, for TypeScript.
+
+| | |
+| --- | --- |
+| SQL Server versions | 2019 or later, and Azure SQL; tested on 2022 |
+| Connection | A `sqlserver://` or `mssql://` URL in `DATABASE_URL` or [`direct_url`](https://reylo.dev/docs/configuration#direct_url) |
+| Driver | `mssql` ([Driver](https://reylo.dev/docs/sqlserver#driver)) |
+| Type checking | Reylo's engine connects to SQL Server itself, so your project needs no driver for it |
+
+The examples on this page use this schema:
+
+**View the schema behind the examples**
+
+```sql
+create table users (
+  id int identity(1, 1) primary key,
+  name nvarchar(100) not null,
+  email nvarchar(255) unique,
+  active bit not null default 1,
+  created_at datetime2(3) not null default sysutcdatetime()
+);
+```
+
+```sql
+create table orders (
+  id bigint identity(1, 1) primary key,
+  user_id int not null references users (id),
+  total decimal(12, 2) not null,
+  placed_at datetimeoffset(3) not null default sysdatetimeoffset(),
+  ships_on date,
+  receipt varbinary(max)
+);
+```
+
+## Connection
+
+Name the database with a `sqlserver://` (or `mssql://`) URL:
+
+`.env`:
+
+```sh
+DATABASE_URL="sqlserver://reylo:secret@localhost:1433/app?trustServerCertificate=true"
+```
+
+The connection is encrypted unless the URL says `encrypt=false`, which encrypts the login alone. Add `trustServerCertificate=true` for a server whose certificate your machine doesn't trust, such as one in Docker.
+
+Put the database in the URL's path, or set `database=` to override it. Reylo refuses two URL forms:
+
+- **Semicolon `;key=value` strings** like Prisma's and ADO.NET's (`sqlserver://localhost:1433;database=app;user=sa;password=…`). Use `sqlserver://user:password@host:port/database` instead; the error prints only the host, never the password.
+- **Named instances** like `mssql://sa:x@host/SQLEXPRESS/app` or `instanceName=SQLEXPRESS`. Reylo doesn't query SQL Server Browser, so pass the instance's port instead.
+
+## Microsoft Entra ID
+
+To sign in to Azure SQL with Microsoft Entra ID, say how in `authentication`:
+
+`.env`:
+
+```sh
+DATABASE_URL="sqlserver://myserver.database.windows.net/app?authentication=ActiveDirectoryDefault"
+```
+
+Where each value gets its token:
+
+| `authentication=` | Where the token comes from |
+| --- | --- |
+| `ActiveDirectoryDefault` | Each of the others in turn: a service principal the environment names, a workload identity, the Azure CLI, the Azure Developer CLI, then the host's managed identity |
+| `ActiveDirectoryAzureCli` | The Azure CLI, after `az login` |
+| `ActiveDirectoryManagedIdentity` | The Azure host's managed identity; a user-assigned one's client id is the URL's user |
+| `ActiveDirectoryWorkloadIdentity` | The token file Kubernetes mounts, with `AZURE_CLIENT_ID` and `AZURE_TENANT_ID` |
+| `ActiveDirectoryServicePrincipal` | An application's client secret: its client id is the URL's user, the secret its password, and its tenant `tenantId` or `AZURE_TENANT_ID` |
+
+The environment's service principal uses `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_CLIENT_SECRET`. This sign-in is for Reylo's own connection during type checking and migrations. Your `mssql` pool signs in as you configure it.
+
+## Where types come from
+
+Reylo types each query from SQL Server's own description of it.
+
+Reylo asks the live database to describe the query, with [`sp_describe_undeclared_parameters`](https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/sp-describe-undeclared-parameters-transact-sql) for its parameters and [`sys.dm_exec_describe_first_result_set`](https://learn.microsoft.com/en-us/sql/relational-databases/system-dynamic-management-views/sys-dm-exec-describe-first-result-set-transact-sql) for its columns. Reylo adds which columns are never null and how many rows the query returns.
+
+## Data types
+
+Each SQL Server type has one TypeScript type:
+
+| SQL type | TypeScript | The value `.run()` returns |
+| --- | --- | --- |
+| `tinyint`, `smallint`, `int`, `count(*)` | `number` | `2026` |
+| `bigint`, `count_big(*)` | `bigint` | `9007199254740993n` |
+| `bit` | `boolean` | `true` |
+| `decimal`, `numeric`, `money`, `smallmoney` | `string` | `"12.50"` |
+| `float`, `real` | `number` | `1.5` |
+| `char`, `varchar`, `nchar`, `nvarchar`, `text`, `ntext`, `xml` | `string` | `"Ada"` |
+| `binary`, `varbinary`, `image`, `rowversion` | `Uint8Array` | `Uint8Array.of(0, 255)` |
+| `uniqueidentifier` | `string` | `"6F9619FF-8B86-D011-B42D-00C04FC964FF"` |
+| `date` | `string` | `"2026-10-20"` |
+| `time` | `string` | `"10:00:00.123"` |
+| `datetime2`, `datetime`, `smalldatetime` | `string` | `"2026-10-20T10:00:00.123"` |
+| `datetimeoffset` | `string` | `"2026-10-20T10:00:00.123+05:30"` |
+| `for json` subquery | inferred object or array | `[{ id: 1, total: 12.5 }]` |
+
+A `uniqueidentifier` comes back in capitals, as SQL Server writes it. A `char`, `varchar`, or `text` column in a `_UTF8` collation can hold ill-formed UTF-8 bytes. SQL Server refuses `0xFF` yet stores `0xEDA080`, `0x618062`, and `0xF4908080`. Calling `.run()` returns them as `U+FFFD`, so use `cast(v as varbinary(100))` to read the raw bytes.
+
+### Decimals
+
+Decimals and money come back as their exact text, with their scale:
+
+`main.ts`:
+
+```ts
+import totals from "./ss_totals.sql";
+
+const sums = await totals.run(db);
+//    ^? const sums: {
+//           user_id: number;
+//           spent: string;
+//           orders: bigint;
+//       }[]
+```
+
+`ss_totals.sql`:
+
+```sql
+select user_id, sum(total) as spent, count_big(*) as orders
+from orders
+group by user_id
+```
+
+Reading decimals and money at runtime waits on tedious's `decimalAsString` option ([tediousjs/tedious#1839](https://github.com/tediousjs/tedious/pull/1839)). Until tedious releases it, `.run()` throws on decimal and money columns. Any decimal parameter that a JavaScript number would round throws too.
+
+### Dates and times
+
+A date or a time comes back as its ISO 8601 text, with as many digits as its type keeps: `"10:00:00.1234567"` from a `time(7)`. A `datetimeoffset` keeps the offset it was written with:
+
+`main.ts`:
+
+```ts
+import recentOrders from "./ss_recent_orders.sql";
+
+const recent = await recentOrders.run(db, { since: "2026-10-01T00:00:00Z" });
+//    ^? const recent: {
+//           id: bigint;
+//           placed_at: string;
+//           ships_on: string | null;
+//       }[]
+```
+
+`ss_recent_orders.sql`:
+
+```sql
+select id, placed_at, ships_on
+from orders
+where placed_at >= @since
+```
+
+Pass a date or time in the same format. A `datetimeoffset` parameter takes its offset or `Z` and works today. Reading `datetimeoffset` columns waits on tedious exposing the offset ([tediousjs/tedious#1840](https://github.com/tediousjs/tedious/pull/1840)). Until it ships, `.run()` throws on those columns.
+
+## Nullability
+
+Each column can be null unless Reylo can tell it never is ([Inference](https://reylo.dev/docs/inference#left-joins)). On SQL Server:
+
+- **The server's description.** Reylo starts from whether SQL Server describes each column as nullable. SQL Server marks most computed expressions nullable, such as `upper(name)`.
+- **Expressions over columns that are never null** are never null, such as `upper(u.name)` or `total * 2`. That holds with `ANSI_WARNINGS` on, as `mssql` sets it. An overflow then fails instead of giving `NULL`.
+- **A `where` test** makes its column non-null, even across a `left join`: `where o.total > @min` rules out a missing order.
+- **Counts and rankings** are never null: `count(*)`, `row_number()`, and `rank()`. In a group, neither is a `max` or `min` of a column that is never null.
+
+Compare non-null expressions with columns from a `left join`:
+
+`main.ts`:
+
+```ts
+import usersWithOrders from "./ss_users_with_orders.sql";
+
+const rows = await usersWithOrders.run(db);
+//    ^? const rows: {
+//           name: string;
+//           shout: string;
+//           total: string | null;
+//           ships_on: string | null;
+//       }[]
+```
+
+`ss_users_with_orders.sql`:
+
+```sql
+select u.name, upper(u.name) as shout, o.total, o.ships_on
+from users u
+left join orders o on o.user_id = u.id
+```
+
+## Cardinality
+
+Reylo infers how many rows a query returns from its keys, aggregates, and `top`:
+
+- **A key**: `where id = @id` on a primary key or a unique key returns at most one row. A key SQL Server converts to compare doesn't count. Compared with a number, the `varchar` keys `'01'` and `'1'` both equal `1`.
+- **A `top 1`**, `top (1)`, or `fetch next 1 rows only` returns at most one row.
+- **An aggregate** with no `group by` returns exactly one row. A `having` or `offset` clause, or a `top` that can be 0, lowers it to at most one.
+- **An aggregate in a subquery** reading only outer columns aggregates the outer query, such as `count(c.id)` in `(select count(c.id) from orders)`. The subquery returns a row per row it reads unless limited by `top 1` or `fetch next 1 rows only`. As a scalar column it can be `null`, and without that limit `without_array_wrapper` types it as a string instead of one object.
+- **A rollup or cube**: `group by rollup (…)` or `cube (…)` returns any number of rows even on a key lookup, because SQL Server adds total rows. Queries with `grouping sets`, `with rollup`, or `group by all` also return any number of rows. A plain `group by` on a key lookup still returns at most one row. A `top 1` or `fetch next 1 rows only` still limits `rollup (…)` or `cube (…)` to at most one.
+- **A write with `output`** returns what it outputs. An `insert … values` of one row returns one row, or at most one where a unique index ignores duplicates. An `update`, a `delete`, or a `merge` returns any number. A write with no `output` returns nothing, or the rows a trigger on its table returns.
+
+Inserting one row with `output` returns that single row:
+
+`main.ts`:
+
+```ts
+import addUser from "./ss_add_user.sql";
+
+const user = await addUser.run(db, { name: "Ada", email: "ada@example.com" });
+//    ^? const user: {
+//           id: number;
+//           created_at: string;
+//       }
+```
+
+`ss_add_user.sql`:
+
+```sql
+insert into users (name, email)
+output inserted.id, inserted.created_at
+values (@name, @email)
+```
+
+## Parameters
+
+### Placeholders
+
+Write parameters as `@name`, as T-SQL does, and pass `.run()` an object with those names:
+
+`ss_by_email.sql`:
+
+```sql
+select id, name from users where email = @email
+```
+
+Reylo's `:name` works too, as on every database, but one statement uses one of the two. A name with two `@`s, such as `@@rowcount`, is SQL Server's own function.
+
+### What a parameter takes
+
+A parameter accepts the same values `.run()` returns for its type. It's bound as the type SQL Server deduced. So a `varchar` column is compared with a `varchar`, and SQL Server can use its index:
+
+| SQL type | A parameter takes |
+| --- | --- |
+| `tinyint`, `smallint`, `int` | `number` |
+| `bigint` | `number`, `bigint`, or a string of digits |
+| `bit` | `boolean` |
+| `decimal`, `numeric`, `money`, `smallmoney` | `string` |
+| `float`, `real` | `number` |
+| `char`, `varchar`, `nchar`, `nvarchar` | `string` |
+| `binary`, `varbinary` | `Uint8Array` |
+| `uniqueidentifier`, `date`, `time`, `datetime2`, `datetimeoffset` | `string` |
+
+### Casts
+
+Cast a parameter whose type SQL Server can't deduce, as in a `select` list:
+
+`ss_echo.sql`:
+
+```sql
+select @n::int + 1 as next, cast(@label as nvarchar(40)) as label
+```
+
+Reylo writes `::int` as `cast(… as int)`. A `::text` cast maps to `nvarchar(max)`, `::boolean` to `bit`, and `::timestamptz` to `datetimeoffset(7)`.
+
+When wider text or binary input could change the result type, `.run()` rejects oversized values instead of widening them. Calling `query["~standard"].query.encode()` refuses those queries even for short values because it passes only raw values. Use `.run()` or cast the parameter in SQL instead. Direct comparisons such as `where title = @x` still accept longer values. Cast to a `max` type for longer inputs, as in `datalength(cast(@x as nvarchar(max)) + N'x')`. Use `nvarchar(max)` or `varchar(max)` for text, and `varbinary(max)` for bytes. Untyped `openjson(@doc)` also needs an explicit cast, such as `openjson(cast(@doc as nvarchar(max)))`.
+
+### Parameters that may be null
+
+A parameter accepts `null` in two places. Such a parameter is optional in `.run()`, and leaving it out passes `null`.
+
+**Cast to `nullable(…)`**
+
+A cast to `nullable(type)` makes the parameter that type or `null`. Read it into a variable to filter only when a value is given:
+
+**Written to a nullable column**
+
+A parameter written directly into a nullable column in an `insert` or `update` accepts `null` with no cast:
+
+Any other cast sets the parameter's whole type, so `@email::nvarchar(255)` never accepts `null`. Null tests, `isnull`, and `coalesce` don't make a parameter nullable.
+
+## Batches
+
+A file can hold a whole T-SQL batch:
+
+`main.ts`:
+
+```ts
+import recentByDays from "./ss_recent_by_days.sql";
+
+const recent = await recentByDays.run(db, { days: 7 });
+//    ^? const recent: {
+//           id: bigint;
+//           total: string;
+//           placed_at: string;
+//       }[]
+```
+
+`ss_recent_by_days.sql`:
+
+```sql
+declare @since datetime2(3) = dateadd(day, -@days, sysdatetime());
+
+select id, total, placed_at
+from orders
+where placed_at > @since
+```
+
+How Reylo types a batch:
+
+- **Parameters** are the `@name`s the batch doesn't declare, as `sp_executesql` reads it: `@days` here, while `@since` is a variable. An argument's name in an `exec`, as in `exec dbo.find_user @id = @id`, is the procedure's own.
+- **The result** is the statement that returns rows: a `select`, or a write with `output`. SQL Server types it across every path through the batch. Reylo narrows its nullability and cardinality as for a statement alone. A variable the batch declares counts as one value of its type. So `where id = @key` matches a key as a parameter does.
+- **A result in a branch** of an `if`, or after a `return`, may not come. So one row is at most one. Where each branch of an `if` returns rows, the types are SQL Server's alone.
+- **An `exec`** is typed by its procedure's first result set, and returns an array.
+- **A batch returns one result set.** A file whose batch may return two is an error, and `.run()` throws where a procedure returns a second.
+- **Session options** such as `set ansi_warnings off` disable Reylo's extra rules. Statements after it keep SQL Server's types alone.
+
+## JSON
+
+A subquery that ends in `for json path` is typed as the array it builds, and `.run()` returns it parsed:
+
+`main.ts`:
+
+```ts
+import ordersByUser from "./ss_orders_by_user.sql";
+
+const users = await ordersByUser.run(db);
+//    ^? const users: {
+//           id: number;
+//           name: string;
+//           orders: {
+//               id: number;
+//               total: string;
+//               ships_on?: string;
+//           }[];
+//       }[]
+```
+
+`ss_orders_by_user.sql`:
+
+```sql
+select u.id, u.name,
+  isnull((
+    select o.id, o.total, o.ships_on
+    from orders o
+    where o.user_id = u.id
+    order by o.id
+    for json path
+  ), '[]') as orders
+from users u
+```
+
+How Reylo infers nested JSON shapes:
+
+- **A NULL value leaves its key out** of the object, so a nullable column's key is optional. With `include_null_values`, it's `null` instead.
+- **Over no rows the subquery is NULL.** Wrap it in `isnull(…, '[]')` for an empty array.
+- **A name with dots**, as `o.total as [amount.value]`, nests its last part in objects named by the others.
+- **One object** instead of an array comes from `without_array_wrapper`, where the subquery returns at most one row, as with `top 1`. A `root('name')` wraps the whole in an object of that key.
+- **Inside a document**, a nested `for json` subquery is written as the JSON it builds. So are `json_query(…)` and `isnull(…, '[]')` of one, and SQL Server 2022's `json_object` and `json_array`. A `without_array_wrapper` subquery there, or `isnull` of one, is a string unless `json_query(…)` wraps it. So is any other text. A decimal keeps its exact digits as a string, as in a column. A `bigint` is a JSON number, and a `bit` is `true` or `false`. Dates, times, and binary data are strings.
+- **Floats inside JSON** keep 16 significant digits for `float` and 8 for `real`. So `0.30000000000000004` comes back as `0.3`, and the largest `float` comes back as `Infinity`. Use `convert(varchar(30), d, 3)` to write all 17 digits as text.
+- **Spatial and hierarchy columns** are refused inside `json_object()` and `json_array()`, naming the column that holds the document. SQL Server 2025 rejects `hierarchyid`, `geometry`, and `geography` at run time. SQL Server 2022 writes empty XML strings instead. Convert them with `h.ToString()` or `g.STAsText()`.
+- **SQL Server 2025's `json` type** (`json_object(… RETURNING json)` or a `json` column) writes numbers with exponents as scale-10 decimals. Values like `1e-7` become `0.0000001000`, and anything below `5e-11` becomes `0`. Unpaired surrogates are written as `U+FFFD`.
+- **A `json_query` path** like `json_query(doc, '$.child')` picks a nested value that may be missing. Reylo types it as nullable JSON.
+- **Joined tables under `for json auto`** nest by rules of their own, so such a document is any JSON. Over one table it's typed as `path` is.
+
+## Database errors
+
+With [`.try()`](https://reylo.dev/docs/typescript#try), an error SQL Server raised comes back as `{ error }`:
+
+| Field | What it holds |
+| --- | --- |
+| `number` | The error's number, as `2627` |
+| `state` | Its state, which tells apart the places one number is raised from |
+| `class` | Its severity, from 11 to 25 |
+| `message` | The server's message |
+| `constraint` | On a duplicate key, a foreign key, or a check, the constraint or the unique index |
+| `table` | The table the message names, as `dbo.users` |
+| `column` | The column a `NULL` is refused for, or a value is cut to fit |
+
+## Driver
+
+Reylo runs SQL Server queries on `mssql`. Pass `.run()` a `ConnectionPool`, a `Transaction`, or a `Request`:
+
+`main.ts`:
+
+```ts
+import sql from "mssql";
+import getUser from "./ss_get_user.sql";
+
+const pool = await new sql.ConnectionPool({
+  server: "localhost",
+  database: "app",
+  user: "reylo",
+  password: process.env.DB_PASSWORD,
+  options: { decimalAsString: true },
+}).connect();
+
+const user = await getUser.run(pool, { id: 1 });
+
+const tx = new sql.Transaction(pool);
+await tx.begin();
+await getUser.run(tx, { id: 1 });
+await tx.commit();
+```
+
+`ss_get_user.sql`:
+
+```sql
+select id, name, email from users where id = @id
+```
+
+Set `options.decimalAsString` so the pool reads exact decimals once tedious ships it ([tediousjs/tedious#1839](https://github.com/tediousjs/tedious/pull/1839)). Leave `options.useUTC` on, its default. Calling `.run()` on a pool with `useUTC: false` throws. Reylo decodes results itself, so other pool options don't affect Reylo queries. An [`AbortSignal`](https://reylo.dev/docs/typescript#cancellation) is checked before a query is sent; a running query finishes normally.
+
+## Migrations
+
+Both `reylo migrate` and `reylo db` support SQL Server ([Migrations](https://reylo.dev/docs/migrate)). Shadow databases require `CREATE ANY DATABASE`, which the `dbcreator` role grants. Migration files contain T-SQL batches separated by `GO` lines:
+
+`migrations/20261020100000_orders_view.sql`:
+
+```sql
+alter table orders add status varchar(10) not null default 'open';
+GO
+create view open_orders as select id, user_id, total from orders where status = 'open';
+```
+
+How SQL Server migrations behave:
+
+- **Views, procedures, and functions** each open a batch of their own. Triggers and `create schema` do too, and generated plans insert the `GO` lines.
+- **A repeat count** like `GO 3` runs the preceding batch that many times, matching `sqlcmd`.
+- **A statement after an `alter table … add`** that reads the new column goes in a later batch. SQL Server compiles a batch before it runs it.
+- **A file runs in one transaction**, which SQL Server's DDL joins, so a file that fails leaves nothing behind.
+- **Leave transaction control out of migration files.** A `commit` or `rollback` in a file, such as inside `begin try … begin catch`, ends Reylo's transaction. Reylo stops without recording the file, reporting that the file ended the transaction and what took effect isn't known. A file that leaves a transaction open or catches an error preventing commit is rolled back and reported as failed.
+- **Shadow databases** use the target database's collation and compatibility level. A function the target's level refuses, like `string_split` below level 130, fails in replay rather than on deploy.
+- **Unnamed constraints** like an unnamed primary key get different system names per database. Generated migrations look up the name before dropping it.
+- **A system-versioned table** is made and dropped with its history table, which a plan never touches on its own.
+
+## Limits
+
+What Reylo can't type or run on SQL Server yet, and what to do instead:
+
+| Limit | Instead |
+| --- | --- |
+| Reading `decimal`, `numeric`, `money`, `smallmoney`, or `datetimeoffset` columns at runtime | Waits on tedious ([tediousjs/tedious#1839](https://github.com/tediousjs/tedious/pull/1839), [tediousjs/tedious#1840](https://github.com/tediousjs/tedious/pull/1840)); `.run()` throws on them until both ship |
+| A batch that returns several result sets | A file for each result set |
+| A temporary table, which SQL Server describes in no batch | A table variable: `declare @t table (id int)` |
+| A cursor | A `select`, into a table variable where the batch reads the rows in steps |
+| `rows(…)` and `row(…)` parameters | A parameter per value |
+| An interactive, device-code, or password sign-in with Microsoft Entra ID | `az login`, then `authentication=ActiveDirectoryAzureCli` |
+| A statement that ends in `for json`, which SQL Server sends as text split over several rows | Select it as a subquery: `select (select … for json path) as rows` |
+| `migrate.exclude` in `.reylo.yaml` and `migrate(pool)` in code | Not yet supported in preview; run migrations with `reylo migrate` or `migrate({ url })` |
+| Lock warnings for blocking rewrites (in `reylo migrate new` and `--dry-run`) and dry-run counts of rows that break a new check, foreign key, or unique constraint | Not yet reported in preview; check a large table's lock cost before deploying (such as `alter column` to a narrower type) and verify rows with a `select` first, or the deploy fails and rolls the file back |

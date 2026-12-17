@@ -1378,7 +1378,7 @@ test("Postgres: a build fails on COPY ... TO STDOUT, which a typed file cannot h
     await assert.rejects(sqlModule(join(root, "copy.sql"), copy), /copy\.sql:1:1: COPY \.\.\. FROM STDIN and COPY \.\.\. TO STDOUT/);
     const outcome = await (await Session.for(root)).analyze(copy);
     assert.ok(outcome.ok);
-    const types = moduleTypes(copy, outcome.analysis, "postgres", undefined, true);
+    const types = moduleTypes(copy, outcome.analysis, "postgres", undefined);
     assert.deepEqual([types.params, types.row, types.cardinality], ["any", "any", undefined]);
   } finally {
     for (const session of Session.opened()) await session.close();

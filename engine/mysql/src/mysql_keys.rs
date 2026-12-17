@@ -836,6 +836,13 @@ pub(crate) const BUILTINS: &[&str] = &[
     "weekday", "weekofyear", "weight_string", "year", "yearweek",
 ];
 
+/// Whether a call is to a function the engine vouches gives every call over the same arguments one
+/// value: a built-in ([`BUILTINS`]), an aggregate or a window function.
+pub(crate) fn vouched(f: &ast::Function) -> bool {
+    let name = builtin(f);
+    f.over.is_some() || crate::mysql::AGGREGATES.contains(&name.as_str()) || BUILTINS.contains(&name.as_str())
+}
+
 /// Whether an expression calls a function the engine cannot vouch gives every call one value:
 /// neither a built-in ([`BUILTINS`]) nor an aggregate, as a stored function the database declares
 /// `NOT DETERMINISTIC` may be; or holds a form the walk does not read. A select list that calls
@@ -844,9 +851,7 @@ pub(crate) fn calls_unvouched(e: &Expr) -> bool {
     match e {
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_) | Expr::TypedString { .. } => false,
         Expr::Function(f) => {
-            let name = builtin(f);
-            let vouched = f.over.is_some() || crate::mysql::AGGREGATES.contains(&name.as_str()) || BUILTINS.contains(&name.as_str());
-            !vouched
+            !vouched(f)
                 || match &f.args {
                     ast::FunctionArguments::None => false,
                     ast::FunctionArguments::List(list) => list.args.iter().any(|a| match a {

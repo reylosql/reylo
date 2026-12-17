@@ -1,0 +1,1 @@
+select l.doc from regions r cross join lateral (select jsonb_build_object('rank', rank() over w, 'manager', r.manager, 'price', s.price) as doc, sum(s.price) over v as run from sales s where s.region = r.region window w as (partition by s.rep order by s.price), v as (order by region, id)) l

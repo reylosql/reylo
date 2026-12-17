@@ -23,6 +23,41 @@ pub enum Filled {
     Position(usize),
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Writes {
+    pub parts: Vec<PartialWrite>,
+    /// The rewrite event of each assignment in Analysis::bare, in the same order.
+    /// A WITH query can write the same table as the outer statement, by another event.
+    pub events: Vec<u32>,
+}
+
+/// A bare parameter assigned to part of a column. Only the destination
+/// part's nullability applies, never the column's key or value constraints.
+#[derive(Debug, Clone)]
+pub(crate) struct PartialWrite {
+    pub param: i32,
+    pub relation: String,
+    pub column: String,
+    pub path: Vec<Part>,
+    pub reach: Reach,
+}
+
+/// UPDATE ONLY stays on its target. An INSERT can be routed to a
+/// partition, and an ordinary UPDATE reaches plain inheritance too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reach {
+    Only,
+    Routed,
+    All,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Part {
+    Element,
+    Field(String),
+    Other,
+}
+
 /// One strict test that took a table off [`Analysis::nullable_tables`]: the column of it the test
 /// is strict in, as written, and the operators, functions and casts its strictness rests on, with
 /// their operands, which say for which types a user's of such a name is not the one.
@@ -77,19 +112,19 @@ pub struct Analysis {
     /// Whether a row the statement writes may change a key another table's foreign key refers
     /// to: an UPDATE, a DELETE, a MERGE, or an INSERT whose ON CONFLICT updates.
     pub changes_keys: bool,
-    /// Each parameter that is the whole value written to a column, bare or under a cast: an
-    /// INSERT's VALUES item, an UPDATE's or an ON CONFLICT's SET. (parameter number, relation, column)
+    /// Each parameter written whole, bare or under a cast, in VALUES or SET,
+    /// including MERGE actions and ON CONFLICT. (parameter number, relation, column)
     pub filled: Vec<(i32, String, Filled)>,
-    /// Each parameter that is, bare, with no cast, the whole value written to a column: an
-    /// INSERT's VALUES item or the column of the SELECT that feeds it, an UPDATE's or an ON
-    /// CONFLICT's SET, a row value's element. Such a parameter takes the column's nullability;
+    /// Each parameter of `filled` or `selected` written bare, including an element of
+    /// a row assignment. Such a parameter takes the column's nullability;
     /// a cast one is its cast's type, never null.
     pub bare: Vec<(i32, String, Filled)>,
     /// Each parameter that is, bare or under a cast, a whole column of the one SELECT that feeds
     /// an INSERT: written whole, as a VALUES item is, which the check of a parameter cast to
     /// `nullable(…)` against a column that refuses null reads beside `filled`.
     pub selected: Vec<(i32, String, Filled)>,
-    /// Where each parameter of `filled` and `selected` stands, as the byte offset of its `$n`.
+    /// Byte offsets of parameters converted by assignment, including those
+    /// assigned to a field or subscript rather than the whole column.
     pub written_at: Vec<usize>,
     /// The entries of `filled` that an UPDATE not written `ONLY` writes, wherever it stands, a
     /// data-modifying WITH included: it reaches the rows of the relation's children of plain
@@ -163,14 +198,20 @@ pub fn too_deep_note() -> String {
 
 /// Analyze one rewritten statement (placeholders already `$n`).
 pub fn analyze(sql: &str) -> Result<Analysis, AnalyzeError> {
+    with_writes(sql).map(|(analysis, _)| analysis)
+}
+
+type Parsed = (Analysis, Writes);
+
+pub(crate) fn with_writes(sql: &str) -> Result<Parsed, AnalyzeError> {
     crate::stack::kept(&ANALYZED, sql, || crate::stack::run(|| analyze_here(sql)))
 }
 
 thread_local! {
-    static ANALYZED: std::cell::RefCell<Vec<(String, Result<Analysis, AnalyzeError>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static ANALYZED: std::cell::RefCell<Vec<(String, Result<Parsed, AnalyzeError>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
+fn analyze_here(sql: &str) -> Result<Parsed, AnalyzeError> {
     let parsed = crate::stack::view(sql).map_err(|e| match e {
         syntax::postgres::Error::TooDeep => AnalyzeError::TooDeep,
         e => AnalyzeError::Parse(clean_parse_error(&e.to_string())),
@@ -224,6 +265,7 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
     let mut changes_keys = false;
     let mut filled: Vec<(i32, String, Filled)> = Vec::new();
     let mut bare: Vec<(i32, String, Filled)> = Vec::new();
+    let mut assignments = Writes::default();
     let mut inherited_fills: Vec<(i32, String, Filled)> = Vec::new();
     let mut selected: Vec<(i32, String, Filled)> = Vec::new();
     let mut written_at: Vec<usize> = Vec::new();
@@ -270,11 +312,12 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
             kind = StatementKind::Mutation;
             writes += 1;
             changes_keys |= key != "InsertStmt";
+            let actions = || node.get("merge_when_clauses").and_then(Value::as_array).into_iter().flatten()
+                .filter_map(|c| c.pointer("/node/MergeWhenClause"));
             // A MERGE that acts where the source matches no target row joins the source on the
             // nullable side (`transformMergeStmt`), as a LEFT JOIN of it would.
             if key == "MergeStmt" {
-                let clauses = node.get("merge_when_clauses").and_then(|c| c.as_array()).map(Vec::as_slice).unwrap_or_default();
-                let by_source = clauses.iter().filter_map(|c| c.get("node").and_then(|n| n.get("MergeWhenClause"))).any(|c| {
+                let by_source = actions().any(|c| {
                     c.get("match_kind").and_then(|k| k.as_i64()) == Some(protobuf::MergeMatchKind::MergeWhenNotMatchedBySource as i64)
                         && c.get("command_type").and_then(|k| k.as_i64()) != Some(protobuf::CmdType::CmdNothing as i64)
                 });
@@ -315,67 +358,69 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
             } else {
                 relnames.push(relname.to_string());
             }
-            // `reaching`: the write reaches the rows of the relation's children of plain inheritance.
-            let mut set = |targets: Option<&Value>, reaching: bool| {
-                for target in targets.and_then(|t| t.as_array()).into_iter().flatten() {
-                    let Some(rt) = target.get("node").and_then(|n| n.get("ResTarget")) else { continue };
-                    // `SET (a, b) = ($1, $2)` is a target per column, each the `colno`th element
-                    // of the row (`MultiAssignRef`); a subquery's column is no value written whole.
-                    let val = match rt.get("val").and_then(|v| v.get("node")).and_then(|n| n.get("MultiAssignRef")) {
-                        Some(multi) => multi.get("colno").and_then(|c| c.as_i64()).and_then(|c| usize::try_from(c).ok()?.checked_sub(1)).and_then(|i| multi.get("source")?.get("node")?.get("RowExpr")?.get("args")?.as_array()?.get(i)),
-                        None => rt.get("val"),
-                    };
-                    if let (Some(name), Some(n)) = (rt.get("name").and_then(|n| n.as_str()), val.and_then(direct_param_number)) {
-                        filled.push((n, relation.to_string(), Filled::Name(name.to_string())));
-                        written_at.extend(val.and_then(param_location));
-                        if reaching {
-                            inherited_fills.push((n, relation.to_string(), Filled::Name(name.to_string())));
+            enum Write { Update, Insert, Select }
+            let inherited = node.get("relation").and_then(|r| r.get("inh")).and_then(Value::as_bool) != Some(false);
+            let mut write = |val: &Value, target: Destination<'_>, kind: Write| {
+                let Some(n) = direct_param_number(val) else { return };
+                written_at.extend(param_location(val));
+                let reach = match kind {
+                    Write::Update if inherited => Reach::All,
+                    Write::Update => Reach::Only,
+                    Write::Insert | Write::Select => Reach::Routed,
+                };
+                let column = match target {
+                    Destination::Position(i) => Filled::Position(i),
+                    Destination::Named(rt) => {
+                        let Some(name) = rt.get("name").and_then(Value::as_str) else { return };
+                        if let Some(items) = rt.get("indirection").and_then(Value::as_array).filter(|items| !items.is_empty()) {
+                            if bare_param_number(val).is_some() {
+                                assignments.parts.push(PartialWrite { param: n, relation: relation.to_string(), column: name.to_string(), path: part_path(items), reach });
+                            }
+                            return;
                         }
-                        if val.and_then(bare_param_number).is_some() {
-                            bare.push((n, relation.to_string(), Filled::Name(name.to_string())));
-                        }
+                        Filled::Name(name.to_string())
                     }
+                };
+                let entry = (n, relation.to_string(), column);
+                if bare_param_number(val).is_some() {
+                    bare.push(entry.clone());
+                    assignments.events.push(match kind {
+                        Write::Update => crate::cardinality::TRIGGER_ROW_UPDATE,
+                        Write::Insert | Write::Select => crate::cardinality::TRIGGER_ROW_INSERT,
+                    } as u32);
+                }
+                if reach == Reach::All {
+                    inherited_fills.push(entry.clone());
+                }
+                match kind {
+                    Write::Select => selected.push(entry),
+                    _ => filled.push(entry),
                 }
             };
-            let inherited = node.get("relation").and_then(|r| r.get("inh")).and_then(Value::as_bool) != Some(false);
             match key {
-                "UpdateStmt" => set(node.get("target_list"), inherited),
+                "UpdateStmt" => set_values(node.get("target_list"), |v, c| write(v, c, Write::Update)),
                 "InsertStmt" => {
-                    set(node.get("on_conflict_clause").and_then(|o| o.get("target_list")), false);
-                    let columns: Vec<&str> = node
-                        .get("cols")
-                        .and_then(|c| c.as_array())
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|c| c.get("node")?.get("ResTarget")?.get("name")?.as_str())
-                        .collect();
-                    let column_at = |i: usize| if columns.is_empty() { Some(Filled::Position(i)) } else { columns.get(i).map(|c| Filled::Name(c.to_string())) };
-                    let select = node.get("select_stmt").and_then(|s| s.get("node")).and_then(|n| n.get("SelectStmt"));
-                    let rows = select.and_then(|s| s.get("values_lists")).and_then(|v| v.as_array());
+                    // ON CONFLICT updates only the relation being inserted into, not its children.
+                    set_values(node.pointer("/on_conflict_clause/target_list"), |v, c| write(v, c, Write::Insert));
+                    let columns = node.get("cols");
+                    let select = node.pointer("/select_stmt/node/SelectStmt");
+                    let rows = select.and_then(|s| s.get("values_lists")).and_then(Value::as_array);
                     for row in rows.into_iter().flatten() {
-                        let items = row.get("node").and_then(|n| n.get("List")).and_then(|l| l.get("items")).and_then(|i| i.as_array());
-                        for (i, item) in items.into_iter().flatten().enumerate() {
-                            let Some(n) = direct_param_number(item) else { continue };
-                            if let Some(column) = column_at(i) {
-                                filled.push((n, relation.to_string(), column.clone()));
-                                written_at.extend(param_location(item));
-                                if bare_param_number(item).is_some() {
-                                    bare.push((n, relation.to_string(), column));
-                                }
-                            }
-                        }
+                        insert_values(columns, row.pointer("/node/List/items"), |v, c| write(v, c, Write::Insert));
                     }
-                    // The columns of the one SELECT that feeds the INSERT write their values
-                    // whole, as a VALUES row's do; a set operation's columns are any arm's.
-                    let plain = select.is_some_and(|s| s.get("op").and_then(|o| o.as_i64()).is_none_or(|op| op == setop_none as i64 || op == 0));
-                    let targets = select.filter(|_| plain && rows.is_none_or(|r| r.is_empty())).and_then(|s| s.get("target_list")).and_then(|t| t.as_array());
-                    for (i, target) in targets.into_iter().flatten().enumerate() {
-                        let val = target.get("node").and_then(|n| n.get("ResTarget")).and_then(|rt| rt.get("val"));
-                        let (Some(n), Some(column)) = (val.and_then(direct_param_number), column_at(i)) else { continue };
-                        selected.push((n, relation.to_string(), column.clone()));
-                        written_at.extend(val.and_then(param_location));
-                        if val.and_then(bare_param_number).is_some() {
-                            bare.push((n, relation.to_string(), column));
+                    // A set operation's columns are any arm's, not direct writes.
+                    let plain = select.is_some_and(|s| s.get("op").and_then(Value::as_i64).is_none_or(|op| op == setop_none as i64 || op == 0));
+                    if plain && rows.is_none_or(|r| r.is_empty()) {
+                        insert_values(columns, select.and_then(|s| s.get("target_list")), |v, c| write(v, c, Write::Select));
+                    }
+                }
+                "MergeStmt" => {
+                    for action in actions() {
+                        let targets = action.get("target_list");
+                        match action.get("command_type").and_then(Value::as_i64) {
+                            Some(t) if t == protobuf::CmdType::CmdUpdate as i64 => set_values(targets, |v, c| write(v, c, Write::Update)),
+                            Some(t) if t == protobuf::CmdType::CmdInsert as i64 => insert_values(targets, action.get("values"), |v, c| write(v, c, Write::Insert)),
+                            _ => {}
                         }
                     }
                 }
@@ -565,7 +610,7 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
     columns.sort_unstable();
     columns.dedup();
 
-    Ok(Analysis {
+    Ok((Analysis {
         kind,
         statement,
         has_locking,
@@ -592,7 +637,7 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
         has_set_op,
         has_grouping_sets,
         nested_writes: writes > usize::from(statement != "select"),
-    })
+    }, assignments))
 }
 
 impl Analysis {
@@ -664,7 +709,7 @@ fn params_at_position_here(sql: &str, position: usize) -> Vec<i32> {
 
 /// Where each parameter stands whose place converts its value to a type of its own, as the byte
 /// offset of its `$n`: one directly under a cast (`$1::int`, `cast($1 as int)`), and one written
-/// whole to a column, which takes the column's type, as a MERGE action's SET and VALUES do too.
+/// by assignment, which takes the destination's type, even for a field or subscript.
 /// Each is the type the server gives a parameter used there alone. `None` where the statement
 /// does not parse.
 pub fn converted_at(sql: &str) -> Option<Vec<usize>> {
@@ -672,14 +717,10 @@ pub fn converted_at(sql: &str) -> Option<Vec<usize>> {
         let parsed = crate::stack::view(sql).ok()?;
         let tree = parsed.json().ok()?;
         let mut out: Vec<usize> = analyze(sql).map(|a| a.written_at).unwrap_or_default();
-        visit(&tree, &mut |key, node| match key {
-            "TypeCast" => out.extend(node.get("arg").filter(|a| bare_param_number(a).is_some()).and_then(param_location)),
-            "MergeWhenClause" => {
-                let set = node.get("target_list").and_then(Value::as_array).into_iter().flatten().filter_map(|t| t.get("node")?.get("ResTarget")?.get("val"));
-                let values = node.get("values").and_then(Value::as_array).into_iter().flatten();
-                out.extend(set.chain(values).filter_map(param_location));
+        visit(&tree, &mut |key, node| {
+            if key == "TypeCast" {
+                out.extend(node.get("arg").filter(|a| bare_param_number(a).is_some()).and_then(param_location));
             }
-            _ => {}
         });
         Some(out)
     })
@@ -1004,7 +1045,70 @@ fn visit(v: &Value, f: &mut dyn FnMut(&str, &Value)) {
     }
 }
 
-/// A node wrapper (`{"node": {"ParamRef": …}}`) that is a parameter, possibly through casts.
+enum Destination<'a> {
+    Named(&'a Value),
+    Position(usize),
+}
+
+/// Consecutive subscripts address one element of a multidimensional
+/// array. A slice instead takes an array, not an element.
+fn part_path(items: &[Value]) -> Vec<Part> {
+    let mut path = Vec::new();
+    for item in items {
+        if let Some(name) = item.pointer("/node/String/sval").and_then(Value::as_str) {
+            path.push(Part::Field(name.to_string()));
+        } else if item.pointer("/node/AIndices/is_slice").and_then(Value::as_bool) == Some(false) {
+            if path.last() != Some(&Part::Element) {
+                path.push(Part::Element);
+            }
+        } else {
+            return vec![Part::Other];
+        }
+    }
+    path
+}
+
+/// SET (a, b) = ($1, $2) has a target per column, each the `colno`th
+/// element of the row. A subquery's column is no value written whole.
+fn set_values(targets: Option<&Value>, mut write: impl FnMut(&Value, Destination<'_>)) {
+    for target in targets.and_then(Value::as_array).into_iter().flatten() {
+        let Some(rt) = target.pointer("/node/ResTarget") else { continue };
+        let val = match rt.pointer("/val/node/MultiAssignRef") {
+            Some(multi) => multi.get("colno").and_then(Value::as_u64).and_then(|c| usize::try_from(c).ok()?.checked_sub(1)).and_then(|i| {
+                let args = multi.pointer("/source/node/RowExpr/args")?.as_array()?;
+                args.iter().take_while(|arg| !spreads(arg)).nth(i)
+            }),
+            None => rt.get("val"),
+        };
+        if let Some(val) = val {
+            write(val, Destination::Named(rt));
+        }
+    }
+}
+
+/// A VALUES row or the target list of the SELECT feeding an INSERT.
+fn insert_values(columns: Option<&Value>, values: Option<&Value>, mut write: impl FnMut(&Value, Destination<'_>)) {
+    let columns = columns.and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    for (i, item) in values.and_then(Value::as_array).into_iter().flatten().enumerate() {
+        let val = item.pointer("/node/ResTarget/val").unwrap_or(item);
+        if spreads(val) { break }
+        if columns.is_empty() {
+            write(val, Destination::Position(i));
+        } else if let Some(rt) = columns.get(i).and_then(|c| c.pointer("/node/ResTarget")) {
+            write(val, Destination::Named(rt));
+        }
+    }
+}
+
+/// In a VALUES row, a SELECT list or a row assignment, a star shifts every
+/// following value out of its syntactic position. See [`crate::infer::spreads`].
+fn spreads(wrapper: &Value) -> bool {
+    let Some(node) = wrapper.get("node") else { return false };
+    let fields = node.get("ColumnRef").and_then(|c| c.get("fields"))
+        .or_else(|| node.get("AIndirection")?.get("indirection"));
+    fields.and_then(Value::as_array).is_some_and(|items| items.iter().any(|n| n.get("node").is_some_and(|v| v.get("AStar").is_some())))
+}
+
 /// The parameter a node is, bare: no cast around it.
 fn bare_param_number(wrapper: &Value) -> Option<i32> {
     wrapper.get("node")?.get("ParamRef")?.get("number").and_then(|n| n.as_i64()).map(|n| n as i32)
@@ -1019,6 +1123,7 @@ fn param_location(wrapper: &Value) -> Option<usize> {
     inner.get("TypeCast")?.get("arg").and_then(param_location)
 }
 
+/// A node wrapper (`{"node": {"ParamRef": …}}`) that is a parameter, possibly through casts.
 fn direct_param_number(wrapper: &Value) -> Option<i32> {
     let inner = wrapper.get("node")?;
     if let Some(p) = inner.get("ParamRef") {
@@ -1099,11 +1204,52 @@ mod tests {
         assert_eq!(a.bare, vec![named(1, "a")]);
         assert_eq!(analyze("INSERT INTO notes SELECT $1, $2").unwrap().bare, vec![(1, "notes".into(), Position(0)), (2, "notes".into(), Position(1))]);
         assert!(analyze("INSERT INTO notes (a) SELECT $1 UNION ALL SELECT $2").unwrap().bare.is_empty());
+        assert_eq!(analyze("INSERT INTO notes SELECT $1, t.*, $2 FROM t").unwrap().bare, vec![(1, "notes".into(), Position(0))]);
+        assert_eq!(analyze("INSERT INTO notes VALUES ($1, (row(1,2)).*, $2)").unwrap().bare, vec![(1, "notes".into(), Position(0))]);
+        assert_eq!(analyze("UPDATE notes SET (a,b,c,d) = ($1, (row(1,2)).*, $2), e = $3").unwrap().bare, vec![named(1, "a"), named(3, "e")]);
         assert_eq!(analyze("UPDATE notes SET a = $1, b = $2::text WHERE id = $3").unwrap().bare, vec![named(1, "a")]);
         // A relation named with its schema keeps it, as the write set names it.
         let a = analyze("UPDATE app.notes SET a = $1 WHERE id = $2").unwrap();
         assert_eq!(a.bare, vec![(1, "app.notes".to_string(), Name("a".into()))]);
         assert_eq!(a.write_set, ["app.notes"]);
+    }
+
+    #[test]
+    fn field_and_subscript_assignments_convert_but_do_not_fill_the_column() {
+        for sql in [
+            "UPDATE t SET doc['key'] = $1, pair.x = $2",
+            "UPDATE t SET (doc['key'], pair.x) = ($1, $2)",
+            "INSERT INTO t (doc['key'], pair.x) VALUES ($1, $2)",
+            "INSERT INTO t (doc['key'], pair.x) SELECT $1, $2",
+            "INSERT INTO t DEFAULT VALUES ON CONFLICT (id) DO UPDATE SET doc['key'] = $1, pair.x = $2",
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET doc['key'] = $1 WHEN NOT MATCHED THEN INSERT (pair.x) VALUES ($2)",
+        ] {
+            let (a, Writes { parts, .. }) = with_writes(sql).unwrap();
+            assert!(a.filled.is_empty() && a.bare.is_empty() && a.selected.is_empty() && a.inherited_fills.is_empty(), "{sql}");
+            assert_eq!(parts.len(), 2, "{sql}");
+            assert_eq!(parts[0].path, [Part::Element], "{sql}");
+            assert_eq!(parts[1].path, [Part::Field("x".into())], "{sql}");
+            assert_eq!(converted_at(sql).unwrap(), sql.match_indices('$').map(|(i, _)| i).collect::<Vec<_>>(), "{sql}");
+        }
+        let (_, Writes { parts, .. }) = with_writes("UPDATE t SET points[1][2].x = $1, a[1:2] = $2, b[1] = $3::text").unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].path, [Part::Element, Part::Field("x".into())]);
+        assert_eq!(parts[1].path, [Part::Other]);
+        let a = analyze("INSERT INTO t (doc['key'], author) VALUES ($1, $2)").unwrap();
+        assert_eq!(a.bare, [(2, "t".to_string(), Filled::Name("author".to_string()))]);
+    }
+
+    #[test]
+    fn merge_actions_write_the_target_by_name_or_position() {
+        let sql = "MERGE INTO notes n USING src s ON n.id=s.id WHEN MATCHED THEN UPDATE SET (a,b)=($1, $2::int) WHEN NOT MATCHED THEN INSERT (b,a) VALUES ($3,$4)";
+        let m = analyze(sql).unwrap();
+        let named = |n, column: &str| (n, "notes".to_string(), Filled::Name(column.to_string()));
+        assert_eq!(m.filled, [named(1, "a"), named(2, "b"), named(3, "b"), named(4, "a")]);
+        assert_eq!(m.bare, [named(1, "a"), named(3, "b"), named(4, "a")]);
+        assert_eq!(m.inherited_fills, [named(1, "a"), named(2, "b")]);
+        assert_eq!(m.written_at, sql.match_indices('$').map(|(i, _)| i).collect::<Vec<_>>());
+        let m = analyze("MERGE INTO notes n USING src s ON n.id=s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, $1, $2 + 1)").unwrap();
+        assert_eq!(m.bare, [(1, "notes".to_string(), Filled::Position(1))]);
     }
 
     #[test]

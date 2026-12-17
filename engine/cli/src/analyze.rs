@@ -428,17 +428,23 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
             Err(message) => return fail(&message),
         };
         let version = DialectVersion { name: dialect.name().to_string(), version: session.version().to_string() };
-        let (descriptor, analysis) = match window.check(session, target, at, &version).await {
+        let (mut descriptor, analysis) = match window.check(session, target, at, &version).await {
             Ok(checked) => checked,
             Err(failure) => return fail(&failed(input, &failure)),
         };
         // A table the statement reads whole, where an index could narrow the read, is a warning on
         // standard error, which fails nothing (`reylo lint` fails on it). A plan that fails says
-        // nothing, and stops nothing: the next analysis finds a lost connection.
+        // nothing, and stops nothing: the next analysis finds a lost connection. The plan's reads go
+        // into the capabilities, but not beside tables the analysis can't name, where code it doesn't
+        // read may read them too, nor where a foreign key's action changes rows no read reaches:
+        // there they would not be every read.
         if let Some(analysis) = analysis.as_ref().filter(|_| descriptor.diagnostics.is_empty()) {
             if let Ok(planned) = window.scans(session, &input.sql, analysis).await {
                 for line in crate::scans::reported(dialect, input.file.as_deref(), &input.sql, &planned.scans, true) {
                     eprintln!("{line}");
+                }
+                if let Some(capabilities) = descriptor.capabilities.as_mut().filter(|c| !c.tables_unknown() && !c.foreign_key_writes) {
+                    capabilities.reads = planned.reads;
                 }
             }
         }
@@ -476,7 +482,7 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
             }
             Format::TypeScript => {
                 let printed = match &analyzed {
-                    Some(analysis) => crate::typescript::printed(analysis, dialect, &serde_json::to_value(&project.config.js.codecs).unwrap_or(Value::Null), project.config.allow_nested_arrays.unwrap_or(false)),
+                    Some(analysis) => crate::typescript::printed(analysis, dialect, &project.config),
                     None => crate::typescript::Printed::unknown(),
                 };
                 if gap {
@@ -522,89 +528,52 @@ pub(crate) async fn check(session: &mut Session, sql: &str, version: &DialectVer
 }
 
 /// Only adjacent inputs on the same session can share a window. A pass owns it, not the session:
-/// a watch never carries pending output across a save. Each statement is checked once, when the
-/// window is read. Postgres plans the window's statements together ([`plannable`]), each in a
-/// transaction of its own and in file order, and reads their catalog once
-/// (`reylo_engine::postgres::Session::scans_window`). SQLite's plans come with the window, whose
-/// statements share a connection to the file where they can
+/// a watch never carries pending output across a save. Postgres's plans still run one at a time,
+/// in file order, each reading the catalog of the tables it reads at once, but of those no plan
+/// before it in the window read (`reylo_engine::postgres::Session::scans_known`); SQLite's come
+/// with the window, whose statements share a connection to the file where they can
 /// (`reylo_engine::sqlite::Session::analyze_window`).
 #[derive(Default)]
 pub(crate) struct Window {
-    slots: std::vec::IntoIter<Option<Slot>>,
+    slots: std::vec::IntoIter<Option<Result<(Analysis, Option<Planned>), Failure>>>,
     /// The plan the window made of the statement checked last, which [`Window::scans`] answers with.
-    planned: Option<Result<Planned, Failure>>,
-}
-
-/// A statement of the window, checked ([`checked`]), and its plan where the window made one.
-type Slot = (Result<(StatementDescriptor, Option<Analysis>), Failure>, Option<Result<Planned, Failure>>);
-
-/// The statements of a window Postgres plans with it, by their place in it: each with no diagnostic,
-/// up to the first the window didn't analyze or that no later statement can be read past, after
-/// which each is analyzed and planned at its turn, so that the plans stay in file order.
-fn plannable(slots: &[Option<Slot>]) -> Vec<(usize, &Analysis)> {
-    slots
-        .iter()
-        .take_while(|slot| matches!(slot, Some((Ok(_), _))))
-        .enumerate()
-        .filter_map(|(at, slot)| match slot {
-            Some((Ok((descriptor, Some(analysis))), _)) if descriptor.diagnostics.is_empty() => Some((at, analysis)),
-            _ => None,
-        })
-        .collect()
+    planned: Option<Planned>,
+    /// The catalog the window's Postgres plans read.
+    known: reylo_engine::postgres::Known,
 }
 
 impl Window {
     pub(crate) async fn check(&mut self, session: &mut Session, target: &Target, at: usize, version: &DialectVersion) -> Result<(StatementDescriptor, Option<Analysis>), Failure> {
         let input = &target.inputs[at];
         let database = target.database(input);
-        let check = |sql: &str, result| checked(result, sql, version, database.dialect, &database.project);
         self.planned = None;
         if self.slots.len() == 0 {
+            self.known = Default::default();
             let sql: Vec<_> = target.inputs[at..].iter().take(reylo_engine::WINDOW).take_while(|i| i.database == input.database).map(|i| i.sql.as_str()).collect();
             let slots: Vec<_> = match session {
-                Session::Postgres(pg) if sql.len() > 1 => {
-                    let mut slots: Vec<Option<Slot>> = pg.analyze_window(&sql).await.into_iter().zip(sql.iter().copied()).map(|(slot, sql)| slot.map(|result| (check(sql, result), None))).collect();
-                    let planned = plannable(&slots);
-                    let plans = pg.scans_window(&planned.iter().map(|&(at, analysis)| (sql[at], analysis)).collect::<Vec<_>>()).await;
-                    let planned: Vec<usize> = planned.into_iter().map(|(at, _)| at).collect();
-                    for (at, plan) in planned.into_iter().zip(plans) {
-                        if let Some(slot) = &mut slots[at] {
-                            slot.1 = Some(plan);
-                        }
-                    }
-                    slots
-                }
-                Session::Sqlite(sqlite) => sqlite
-                    .analyze_window(&sql)
-                    .into_iter()
-                    .zip(sql.iter().copied())
-                    .map(|(result, sql)| {
-                        let (result, planned) = match result {
-                            Ok((analysis, planned)) => (Ok(analysis), planned.map(Ok)),
-                            Err(failure) => (Err(failure), None),
-                        };
-                        Some((check(sql, result), planned))
-                    })
-                    .collect(),
+                Session::Postgres(pg) if sql.len() > 1 => pg.analyze_window(&sql).await.into_iter().map(|slot| slot.map(|result| result.map(|analysis| (analysis, None)))).collect(),
+                Session::Sqlite(sqlite) => sqlite.analyze_window(&sql).into_iter().map(Some).collect(),
                 _ => Vec::new(),
             };
             self.slots = slots.into_iter();
         }
-        match self.slots.next().flatten() {
-            Some((checked, planned)) => {
+        let result = match self.slots.next().flatten() {
+            Some(result) => result.map(|(analysis, planned)| {
                 self.planned = planned;
-                checked
-            }
-            None => check(&input.sql, session.analyze(&input.sql).await),
-        }
+                analysis
+            }),
+            None => session.analyze(&input.sql).await,
+        };
+        checked(result, &input.sql, version, database.dialect, &database.project)
     }
 
     /// The plan of the statement checked last: the window's, where it made one, else the session's
     /// of `sql` ([`Session::scans`]).
     pub(crate) async fn scans(&mut self, session: &mut Session, sql: &str, analysis: &Analysis) -> Result<Planned, Failure> {
-        match self.planned.take() {
-            Some(planned) => planned,
-            None => session.scans(sql, analysis).await,
+        match (self.planned.take(), session) {
+            (Some(planned), _) => Ok(planned),
+            (None, Session::Postgres(pg)) => pg.scans_known(sql, analysis, &mut self.known).await,
+            (None, session) => session.scans(sql, analysis).await,
         }
     }
 }
@@ -801,25 +770,5 @@ mod tests {
         }
         // A place at a line's end is marked there.
         assert_eq!(at("select 1\r\nx", 8), ["q.sql:1:9: here", "  select 1", "          ^"]);
-    }
-
-    #[test]
-    fn a_window_plans_its_statements_with_no_diagnostic_up_to_the_first_it_did_not_analyze() {
-        // An empty file is an empty SQLite database, which analyzes a statement here.
-        let file = std::env::temp_dir().join(format!("reylo-window-{}.db", std::process::id()));
-        std::fs::write(&file, b"").unwrap();
-        let analysis = reylo_engine::sqlite::Session::open(&file.to_string_lossy(), Path::new(".")).unwrap().analyze("select 1 as x").unwrap();
-        std::fs::remove_file(&file).unwrap();
-        let version = DialectVersion { name: "postgres".into(), version: "18".into() };
-        let slot = |diagnostics: usize| {
-            let mut descriptor = analysis.descriptor("select 1 as x", version.clone());
-            descriptor.diagnostics.extend((0..diagnostics).map(|_| Diagnostic { message: "x".into(), start: 0, end: 1, code: None }));
-            Some((Ok((descriptor, Some(analysis.clone()))), None))
-        };
-        let planned = |slots: Vec<Option<Slot>>| plannable(&slots).into_iter().map(|(at, _)| at).collect::<Vec<_>>();
-        assert_eq!(planned(vec![slot(0), slot(1), slot(0)]), [0, 2]);
-        // A statement the window didn't analyze, and one no later statement can be read past, end it.
-        assert_eq!(planned(vec![slot(0), None, slot(0)]), [0]);
-        assert_eq!(planned(vec![slot(0), Some((Err(Failure::Unreachable("gone".into())), None)), slot(0)]), [0]);
     }
 }

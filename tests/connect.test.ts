@@ -436,13 +436,13 @@ function postgresMessages(client: boolean, each: (type: number, message: Buffer)
  * A proxy in front of the TCP server `url` names, which keeps what its clients send, to count the statements in
  * it, and counts the round trips they waited on: each request sent while the connection had none unanswered.
  * Every request is answered with one ReadyForQuery: the startup, a simple query and the extended protocol's Sync.
- * It passes each message on whole, as `alter` gives it back where there is one, and keeps the text of each simple
+ * It passes each message on whole and in its order, as `alter` gives it back where there is one, once it has, and keeps the text of each simple
  * query, in the order they were sent, and how many connections were made through it. Once `cut`, it closes every
  * connection, and each later one as it is made, as a server that went away would; while `refuse`d, it closes each
  * connection as it is made, and keeps those made before. Its clients connect with
  * `sslmode=disable`, so that each stream opens with the startup message and nothing on it is encrypted.
  */
-async function recording(url: string, alter?: (type: number, message: Buffer) => Buffer): Promise<{ url: string; count: (text: string) => number; trips: () => number; queries: () => string[]; opened: () => number; cut: () => void; refuse: (refusing: boolean) => void; close: () => void }> {
+async function recording(url: string, alter?: (type: number, message: Buffer) => Buffer | Promise<Buffer>): Promise<{ url: string; count: (text: string) => number; trips: () => number; queries: () => string[]; opened: () => number; cut: () => void; refuse: (refusing: boolean) => void; close: () => void }> {
   const { hostname, port } = new URL(url);
   let sent = "";
   let trips = 0;
@@ -464,17 +464,20 @@ async function recording(url: string, alter?: (type: number, message: Buffer) =>
       });
     }
     let unanswered = 0;
+    let passing = Promise.resolve();
     const asked = postgresMessages(true, (type, message) => {
-      const passed = alter?.(type, message) ?? message;
-      if (cut) return;
-      sent += passed.toString("latin1");
-      upstream.write(passed);
-      // A simple query's text, which ends in a zero byte.
-      if (type === 0x51) queries.push(passed.subarray(5, passed.length - 1).toString("utf8"));
-      // The startup, a simple query ('Q') and a Sync ('S') each ask for a ReadyForQuery.
-      if (type !== 0 && type !== 0x51 && type !== 0x53) return;
-      if (unanswered === 0) trips++;
-      unanswered++;
+      passing = passing.then(async () => {
+        const passed = (await alter?.(type, message)) ?? message;
+        if (cut) return;
+        sent += passed.toString("latin1");
+        upstream.write(passed);
+        // A simple query's text, which ends in a zero byte.
+        if (type === 0x51) queries.push(passed.subarray(5, passed.length - 1).toString("utf8"));
+        // The startup, a simple query ('Q') and a Sync ('S') each ask for a ReadyForQuery.
+        if (type !== 0 && type !== 0x51 && type !== 0x53) return;
+        if (unanswered === 0) trips++;
+        unanswered++;
+      });
     });
     const answered = postgresMessages(false, (type) => {
       if (type === 0x5a) unanswered--;
@@ -600,6 +603,8 @@ test("Postgres: statements a host sends at once are analyzed together, their pla
     });
     assert.deepEqual(during.answers.map((answer: any) => answer.status), ["analysis", "locked", "analysis"]);
     assert.deepEqual([during.answers[0], during.answers[2]], [alone.answers[0], alone.answers[1]].map((answer, at) => ({ ...answer, id: [1, 3][at] })));
+    // What shows that a command line's window may keep its catalog is never asked here.
+    assert.equal(proxy.count("txid_current_snapshot"), 0);
   } finally {
     proxy.close();
     await drop();
@@ -672,10 +677,14 @@ function printedAsAlone(command: "lint" | "analyze", together: Awaited<ReturnTyp
   assert.equal(together.err, "");
 }
 
-test("Postgres: reylo lint and reylo analyze plan a window's statements in file order, each in a transaction of its own, read their catalog once, and print what each file prints alone", { skip: pgLive, timeout: 300_000 }, async () => {
+test("Postgres: reylo lint and reylo analyze plan each statement in file order, each in a transaction of its own, read the catalog of a table once a window, and print what each file prints alone", { skip: pgLive, timeout: 300_000 }, async () => {
   const { url, drop } = await postgresDatabase("reylo_cli_plans", PLANNED);
+  // What shows that nothing has committed since a catalog read, as the server reads it: held fixed, so that nothing
+  // another test commits ends what a window keeps; or named as a function the server lacks, which gives none.
+  const snapshot = "pg_catalog.txid_current_snapshot()";
+  let witness = "";
   // A DateStyle other than ISO's, which a statement that returns a date carries the error of once it is analyzed.
-  const proxy = await recording(`${url}?sslmode=disable&options=-c%20datestyle%3DSQL%2CDMY`);
+  const proxy = await recording(`${url}?sslmode=disable&options=-c%20datestyle%3DSQL%2CDMY`, (type, message) => (type === 0x50 && witness && message.includes(snapshot) ? Buffer.from(message.toString("latin1").replace(snapshot, witness), "latin1") : message));
   const statements = [
     "select /* 1 */ id from free where n = :n",
     "select /* 2 */ id from free where at = :at",
@@ -693,24 +702,32 @@ test("Postgres: reylo lint and reylo analyze plan a window's statements in file 
   ];
   const files = (numbers: readonly number[]) => Object.fromEntries(numbers.map((n) => [`q${String(n).padStart(2, "0")}.sql`, `${statements[n - 1]}\n`]));
   try {
-    // Seven files make one of the engine's windows of eight, and ten two.
-    for (const [numbers, order, catalogs] of [
-      [[1, 2, 6, 7, 8, 9, 10], [1, 2, 6, 7, 8, 9, 10], 1],
-      [[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [1, 2, 5, 6, 7, 8, 9, 10], 2],
-    ] as const) {
-      for (const command of ["lint", "analyze"] as const) {
-        const together = await planned(proxy, command, files(numbers));
-        const alone = await eachAlone(proxy, command, files(numbers));
-        printedAsAlone(command, together, alone);
-        assert.deepEqual(together.order, order);
-        // The catalog read once for each window, where each file alone reads its own: every plan but the one that reads no table and the one Postgres refuses.
-        assert.equal(together.catalogs, catalogs, command);
-        assert.equal(alone.reduce((sum, run) => sum + run.catalogs, 0), 6, command);
-        assert.equal(together.opened, 1);
-        if (command === "lint" && numbers.length === 10) {
-          assert.match(together.out, /^q03\.sql:1:16: .*missing/m);
-          assert.match(together.out, /^q04\.sql:1:\d+: .*DateStyle/m);
-          assert.match(together.out, /^» Postgres stopped planning q05\.sql with an error: /m);
+    // Seven files make one of the engine's windows of eight, and ten two. While nothing commits, a table's catalog is read
+    // by the first plan of a window that reads it: free, then the partitions, then held; and in the second window, free and
+    // held together. With no witness, each plan reads its own, as alone.
+    for (const [given, catalogs] of [[`'${"fixed".padEnd(snapshot.length - 2, "-")}'`, 3], ["pg_catalog.txid_current_snapshox()", 6]] as const) {
+      assert.equal(given.length, snapshot.length);
+      witness = given;
+      for (const [numbers, order] of [
+        [[1, 2, 6, 7, 8, 9, 10], [1, 2, 6, 7, 8, 9, 10]],
+        [[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [1, 2, 5, 6, 7, 8, 9, 10]],
+      ] as const) {
+        for (const command of ["lint", "analyze"] as const) {
+          const asked = proxy.count(given);
+          const together = await planned(proxy, command, files(numbers));
+          // A server that gives no witness is asked for none after the first plan of each window.
+          if (catalogs === 6) assert.equal(proxy.count(given) - asked, numbers.length > 8 ? 2 : 1, command);
+          const alone = await eachAlone(proxy, command, files(numbers));
+          printedAsAlone(command, together, alone);
+          assert.deepEqual(together.order, order);
+          assert.equal(alone.reduce((sum, run) => sum + run.catalogs, 0), 6, command);
+          assert.equal(together.catalogs, catalogs, `${command} with ${given}`);
+          assert.equal(together.opened, 1);
+          if (command === "lint" && numbers.length === 10) {
+            assert.match(together.out, /^q03\.sql:1:16: .*missing/m);
+            assert.match(together.out, /^q04\.sql:1:\d+: .*DateStyle/m);
+            assert.match(together.out, /^» Postgres stopped planning q05\.sql with an error: /m);
+          }
         }
       }
     }
@@ -720,34 +737,36 @@ test("Postgres: reylo lint and reylo analyze plan a window's statements in file 
   }
 });
 
-test("Postgres: a plan another session's lock stops is its file's alone, and the window's other plans and catalog stay on its session, with no connection opened in its place", { skip: pgLive, timeout: 120_000 }, async () => {
+test("Postgres: a plan another session's lock stops is its file's alone, the plans after it read their catalog again on a new session, and nothing is sent after the last", { skip: pgLive, timeout: 120_000 }, async () => {
   const { url, sql, drop } = await postgresDatabase("reylo_cli_plan_lock", PLANNED);
   let refusing = false;
-  // Once a window's first plan is sent, a connection opened in place of its session is refused.
+  // Once a window's first plan is sent, a connection opened in place of its session is refused. The snapshot is held
+  // fixed, so that only the session opened in place of the one the lock retired ends what the window keeps.
+  const snapshot = "pg_catalog.txid_current_snapshot()";
   const proxy: Recording = await recording(`${url}?sslmode=disable`, (type, message) => {
     if (refusing && type === 0x51 && message.includes(PLAN)) proxy.refuse(true);
-    return message;
+    return type === 0x50 && message.includes(snapshot) ? Buffer.from(message.toString("latin1").replace(snapshot, `'${"fixed".padEnd(snapshot.length - 2, "-")}'`), "latin1") : message;
   });
   // The statement's analysis opens the partitioned table, and passes; its plan opens each partition, and stops.
   const locked = "select /* 2 */ * from part where id = :id\n";
   try {
     await sql.begin(async (tx: any) => {
       await tx.unsafe("lock table part_a in access exclusive mode");
-      // The lock in the middle of a window, and on its last plan, after a table read whole.
-      for (const files of [
-        { "a.sql": "select /* 1 */ id from free where n = :n\n", "b.sql": locked, "c.sql": "select /* 3 */ id from free where at = :at\n" },
-        { "a.sql": "select /* 1 */ id from free where at = :at\n", "b.sql": locked },
-      ]) {
+      // The lock in the middle of a window: the plan after it, on a new session, reads free's catalog again.
+      const middle = { "a.sql": "select /* 1 */ id from free where n = :n\n", "b.sql": locked, "c.sql": "select /* 3 */ id from free where at = :at\n" };
+      // The lock on a window's last plan, after a table read whole, with a connection in its place refused.
+      const last = { "a.sql": "select /* 1 */ id from free where at = :at\n", "b.sql": locked };
+      for (const [files, refused, catalogs, opened] of [[middle, false, 2, 2], [last, true, 1, 1]] as const) {
         for (const command of ["lint", "analyze"] as const) {
           proxy.refuse(false);
           const alone = await eachAlone(proxy, command, files);
-          refusing = true;
+          refusing = refused;
           const together = await planned(proxy, command, files);
           refusing = false;
           proxy.refuse(false);
           printedAsAlone(command, together, alone);
           assert.deepEqual(together.order, Object.keys(files).map((_, at) => at + 1));
-          assert.deepEqual([together.catalogs, together.opened], [1, 1], command);
+          assert.deepEqual([together.catalogs, together.opened], [catalogs, opened], command);
           if (command === "lint") assert.match(together.out, /^b\.sql:1:1: A table this statement names is locked by another session/m);
         }
       }
@@ -758,28 +777,31 @@ test("Postgres: a plan another session's lock stops is its file's alone, and the
   }
 });
 
-test("Postgres: where a window's one catalog read fails, each plan's catalog is read on its own, and no plan is made again", { skip: pgLive, timeout: 120_000 }, async () => {
+test("Postgres: a catalog read that fails is its plan's alone, and the next plan of its tables reads it again", { skip: pgLive, timeout: 120_000 }, async () => {
   const { url, drop } = await postgresDatabase("reylo_cli_plan_catalog", PLANNED);
   let breaking = false;
-  // The window's catalog read names a function the server lacks, as it reaches the server.
+  // The first catalog read names a function the server lacks, as it reaches the server.
   const proxy = await recording(`${url}?sslmode=disable`, (type, message) => {
     if (!breaking || type !== 0x50 || !message.includes(CATALOG)) return message;
     breaking = false;
     return Buffer.from(message.toString("latin1").replace("pg_partition_root", "pg_partition_roox"), "latin1");
   });
-  // The last plan reads no table, so no catalog read, or failure to read one, is its.
-  const files = { "a.sql": "select /* 1 */ id from free where n = :n\n", "b.sql": "select /* 2 */ id from free where at = :at\n", "c.sql": "select /* 3 */ * from part where g = :g\n", "d.sql": "select /* 4 */ 1 as one\n" };
+  const files = { "a.sql": "select /* 1 */ id from free where n = :n\n", "b.sql": "select /* 2 */ id from free where at = :at\n" };
   try {
     for (const command of ["lint", "analyze"] as const) {
-      const alone = await eachAlone(proxy, command, files);
+      const [, b] = await eachAlone(proxy, command, files);
       breaking = true;
       const together = await planned(proxy, command, files);
       assert.equal(breaking, false, "no catalog read was sent");
-      printedAsAlone(command, together, alone);
-      assert.deepEqual(together.order, [1, 2, 3, 4]);
-      // The read that failed, then one for each plan that reads a table.
-      assert.equal(together.catalogs, 4, command);
-      assert.doesNotMatch(together.out + together.err, /roox/);
+      assert.deepEqual(together.order, [1, 2]);
+      // a.sql's read, which failed, and b.sql's of the same table.
+      assert.equal(together.catalogs, 2, command);
+      if (command === "lint") {
+        assert.match(together.out, /^» Postgres stopped planning a\.sql with its indexes unread: /);
+        assert.ok(together.out.includes(`\n${b!.out.split("\n\n")[0]}\n\n✗ Missing indexes: 1 of 2 statements reads every row of a table\n`), together.out);
+      } else {
+        assert.equal(together.err, b!.err);
+      }
     }
   } finally {
     proxy.close();
@@ -787,7 +809,41 @@ test("Postgres: where a window's one catalog read fails, each plan's catalog is 
   }
 });
 
-test("Postgres: a database lost midway through a window's plans is waited on once, and lint stops at the first statement still waiting on it", { skip: pgLive, timeout: 60_000 }, async () => {
+test("Postgres: an index another session replaces between two files is read again for the second, as when each is planned alone", { skip: pgLive, timeout: 120_000 }, async () => {
+  const { url, sql, drop } = await postgresDatabase("reylo_cli_plan_swap", "create table invoices (id int primary key, org_id int not null, at date, deleted_at timestamptz); create index invoices_org on invoices (org_id) where deleted_at is null; create index invoices_at on invoices (at)");
+  let [plans, swap] = [0, ""];
+  // Once the first file's plan and catalog are read, the second file's plan waits while another session commits the swap.
+  const proxy = await recording(`${url}?sslmode=disable`, async (type, message) => {
+    if (type === 0x51 && message.includes(PLAN) && ++plans === 2 && swap) await sql.begin((tx: any) => tx.unsafe(swap));
+    return message;
+  });
+  try {
+    for (const [command, files, change, kept] of [
+      // A partial index replaced by a full one of the same name: the second statement's read meets no deleted_at condition.
+      ["analyze", { "a.sql": "select id from invoices where org_id = :org and deleted_at is null\n", "b.sql": "select id from invoices where org_id = :org\n" }, "drop index invoices_org; create index invoices_org on invoices (org_id)", /deleted_at/],
+      // An index dropped: the second statement's filter on it is a table read whole.
+      ["lint", { "a.sql": "select id from invoices where org_id = :org and deleted_at is null\n", "b.sql": "select id from invoices where at = :at\n" }, "drop index invoices_at", /^✓ b\.sql$/m],
+    ] as const) {
+      [plans, swap] = [0, change];
+      const together = await planned(proxy, command, files);
+      swap = "";
+      const [b] = await eachAlone(proxy, command, { "b.sql": files["b.sql"] });
+      if (command === "analyze") {
+        const { file: _, ...second } = JSON.parse(together.out.trim().split("\n")[1]!);
+        assert.deepEqual(second, JSON.parse(b!.out));
+        assert.doesNotMatch(JSON.stringify(second.capabilities.reads), kept);
+      } else {
+        assert.ok(together.out.includes(b!.out.split("\n\n")[0]!), together.out);
+        assert.doesNotMatch(together.out, kept);
+      }
+    }
+  } finally {
+    proxy.close();
+    await drop();
+  }
+});
+
+test("Postgres: a database lost at a window's second plan is met there, after the lines of the file before it, and waited on once", { skip: pgLive, timeout: 60_000 }, async () => {
   const { url, drop } = await postgresDatabase("reylo_cli_plan_lost", PLANNED);
   let plans = 0;
   // The server goes away as the second plan is sent, which never reaches it.
@@ -796,14 +852,13 @@ test("Postgres: a database lost midway through a window's plans is waited on onc
     proxy.cut();
     return Buffer.alloc(0);
   });
-  const files = { "a.sql": "select /* 1 */ id from free where n = :n\n", "b.sql": "select /* 2 */ id from free where at = :at\n", "c.sql": "select /* 3 */ * from part where g = :g\n" };
+  const files = { "a.sql": "select /* 1 */ id from free where at = :at\n", "b.sql": "select /* 2 */ id from free where n = :n\n", "c.sql": "select /* 3 */ * from part where g = :g\n" };
   try {
     const run = await planned(proxy, "lint", files);
     assert.equal(run.status, 2, run.err);
-    // a.sql's plan was read, and its catalog, read once for the window after its plans, waits on the database too.
-    assert.equal(run.out, "");
-    assert.match(run.err, /^reylo lint: a\.sql: cannot reach the database: /);
-    // The plan that found it gone tried one connection in its place; the plan after it, and the catalog, none.
+    assert.match(run.out, /^a\.sql:1:\d+: Postgres reads every row of free/);
+    assert.match(run.err, /^reylo lint: b\.sql: cannot reach the database: /);
+    // The plan that found it gone tried one connection in its place, and nothing was sent after it.
     assert.deepEqual([plans, run.opened], [2, 2]);
   } finally {
     proxy.close();

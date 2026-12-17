@@ -1,0 +1,1 @@
+select jsonb_build_object('a', rank() over ("byRegion" order by s.price), 'b', rank() over "order", 'price', s.price) as doc from sales s window "byRegion" as (partition by s.region), "order" as (order by s.id)
