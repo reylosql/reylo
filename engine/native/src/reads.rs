@@ -132,14 +132,14 @@ fn condition(conjunct: &str, alias: &str, placeholders: &HashMap<String, String>
     condition.op = Some(op);
     match operand {
         None => {}
-        Some(Side::Param(n)) => {
+        // A parameter by the name the statement's descriptor gives it: `org_id` of `:org_id`, `1` of `$1`.
+        Some((Side::Param(n), _)) => {
             let number = format!("${n}");
-            let name = placeholders.get(&number).unwrap_or(&number);
-            condition.param = Some(name.strip_prefix(':').unwrap_or(name).to_string());
+            let written = placeholders.get(&number).unwrap_or(&number);
+            condition.param = Some(written.strip_prefix([':', '$']).unwrap_or(written).to_string());
         }
-        Some(Side::Column { qualifier: Some(q), name }) if q != alias => condition.value = Some(format!("{q}.{name}")),
-        Some(Side::Column { name, .. }) => condition.value = Some(name),
-        Some(Side::Sql(text)) => condition.value = Some(own(&text)),
+        // Anything else as the condition writes it, a quoted name keeping its quotes.
+        Some((_, text)) => condition.value = Some(own(&text)),
     }
     condition
 }
@@ -148,14 +148,14 @@ fn condition(conjunct: &str, alias: &str, placeholders: &HashMap<String, String>
 /// its left, and what it is compared with: `$1 = i.org_id` is `org_id`, `=` and `$1`. None where
 /// the condition is no comparison of one of the table's columns, or one whose operator has no
 /// mirror to put the column first with.
-fn own_comparison(conjunct: &str, alias: &str) -> Option<(String, String, Option<Side>)> {
+fn own_comparison(conjunct: &str, alias: &str) -> Option<(String, String, Option<(Side, String)>)> {
     let c = comparison(conjunct)?;
     let own = |side: &Side| match side {
         Side::Column { qualifier, name } if qualifier.as_deref().is_none_or(|q| q == alias) => Some(name.clone()),
         _ => None,
     };
     if let Some(column) = own(&c.left) {
-        return Some((column, c.op, c.right));
+        return Some((column, c.op, c.right.zip(c.right_text)));
     }
     let column = c.right.as_ref().and_then(own)?;
     let mirror = match c.op.as_str() {
@@ -167,7 +167,7 @@ fn own_comparison(conjunct: &str, alias: &str) -> Option<(String, String, Option
         ">=" => "<=",
         _ => return None,
     };
-    Some((column, mirror.to_string(), Some(c.left)))
+    Some((column, mirror.to_string(), Some((c.left, c.left_text))))
 }
 
 /// The indexes whose every entry a scan's rows come from: an index scan's own, and a bitmap
@@ -287,7 +287,8 @@ fn unqualified(condition: &str, alias: &str) -> String {
     let mut prev = None::<char>;
     let mut rest = condition;
     while let Some(c) = rest.chars().next() {
-        let at_word = quote.is_none() && !prev.is_some_and(|p| p.is_alphanumeric() || matches!(p, '_' | '"' | '.' | '$'));
+        // A placeholder's name (`:i.org_id`) or a cast's type (`::i.t`) holds no column.
+        let at_word = quote.is_none() && !prev.is_some_and(|p| p.is_alphanumeric() || matches!(p, '_' | '"' | '.' | '$' | ':'));
         if at_word {
             if let Some(after) = rest.strip_prefix(quoted.as_str()).or_else(|| if plain { rest.strip_prefix(bare.as_str()) } else { None }) {
                 rest = after;
@@ -351,15 +352,21 @@ mod tests {
 
     #[test]
     fn a_condition_on_the_tables_own_column_says_its_column_operator_and_operand() {
-        let plan = json!([{"Plan": scan("i", "(($1 = i.org_id) AND (i.deleted_at IS NULL) AND ((i.status)::text = 'paid'::text) AND (i.expires_at > now()) AND (o.id = i.org_id) AND ((i.created_at)::date = $1) AND ((i.org_id = $1) OR (i.cents = 0)))")}]);
-        let conditions: Vec<Value> = postgres(&plan, &named(&["org_id"]), &PgCatalog::default()).unwrap_or_default().remove(0).conditions.iter().map(|c| serde_json::to_value(c).unwrap()).collect();
+        let plan = json!([{"Plan": scan("i", "(($1 = i.org_id) AND (i.deleted_at IS NULL) AND ((i.status)::text = 'paid'::text) AND (i.expires_at > now()) AND (o.id = i.org_id) AND ((i.created_at)::date = $1) AND (i.\"otherId\" = o.\"Id\") AND (i.org_id = $3) AND (i.cents = $2) AND ((i.org_id = $1) OR (i.cents = 0)))")}]);
+        let mut names = named(&["org_id"]);
+        names.insert("$2".into(), "$2".into());
+        names.insert("$3".into(), ":i.org_id".into());
+        let conditions: Vec<Value> = postgres(&plan, &names, &PgCatalog::default()).unwrap_or_default().remove(0).conditions.iter().map(|c| serde_json::to_value(c).unwrap()).collect();
         assert_eq!(conditions, [
             json!({"sql": "org_id = :org_id", "column": "org_id", "op": "=", "param": "org_id"}),
             json!({"sql": "deleted_at IS NULL", "column": "deleted_at", "op": "IS NULL"}),
-            json!({"sql": "(status)::text = 'paid'::text", "column": "status", "op": "=", "value": "'paid'::text"}),
+            json!({"sql": "(status)::text = 'paid'::text"}),
             json!({"sql": "expires_at > now()", "column": "expires_at", "op": ">", "value": "now()"}),
             json!({"sql": "org_id = o.id", "column": "org_id", "op": "=", "value": "o.id"}),
             json!({"sql": "(created_at)::date = :org_id"}),
+            json!({"sql": "\"otherId\" = o.\"Id\"", "column": "otherId", "op": "=", "value": "o.\"Id\""}),
+            json!({"sql": "org_id = :i.org_id", "column": "org_id", "op": "=", "param": "i.org_id"}),
+            json!({"sql": "cents = $2", "column": "cents", "op": "=", "param": "2"}),
             json!({"sql": "(org_id = :org_id) OR (cents = 0)"}),
         ]);
     }

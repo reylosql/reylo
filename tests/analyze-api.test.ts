@@ -523,6 +523,10 @@ test("reylo analyze says each read of a Postgres statement's plan, and tells non
     create table orgs (id int primary key, name text not null);
     create table invoices (id int primary key, org_id int not null references orgs on delete cascade, cents int not null, created_at timestamptz not null default now(), deleted_at timestamptz);
     create function total(org int) returns bigint language sql stable as 'select sum(cents) from invoices where org_id = org';
+    create table shards (id int, sh int, primary key (id, sh)) partition by list (sh);
+    create table shards_1 partition of shards for values in (1);
+    create table shards_2 partition of shards for values in (2);
+    create table pinned (id int primary key, shard_id int, sh int, foreign key (shard_id, sh) references shards_1 on delete cascade);
   `);
   const reads = (sql: string) => cli(db.url, sql).capabilities?.reads?.map(({ table, conditions }) => [table, ...conditions.map((c) => c.sql)]);
   try {
@@ -543,6 +547,8 @@ test("reylo analyze says each read of a Postgres statement's plan, and tells non
     assert.deepEqual(reads("update orgs set name = :name where id = :id"), [["public.orgs", "id = :id"]]);
     assert.deepEqual(reads("update orgs set id = :new where id = :id"), [["public.orgs", "id = :id"]]);
     assert.deepEqual(reads("update invoices set cents = :cents where id = :id"), [["public.invoices", "id = :id"]]);
+    // Moving a row out of a partition a key refers to deletes it there.
+    assert.equal(reads("update shards set sh = 2 where id = :id"), undefined);
     // No table read is an empty list. No plan, and code that may read any table, say nothing.
     assert.deepEqual(reads("select 1 as n"), []);
     assert.deepEqual(reads("insert into invoices (id, org_id, cents) values (:id, :org_id, :cents)"), []);

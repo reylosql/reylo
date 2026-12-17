@@ -16,10 +16,13 @@ pub enum Side {
     Sql(String),
 }
 
-/// A comparison: `left op right`, or a test of `left` alone (`IS NULL`) with no right side.
+/// A comparison: `left op right`, or a test of `left` alone (`IS NULL`) with no right side, with
+/// each side's text as the condition writes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Comparison {
     pub left: Side,
+    pub left_text: String,
+    pub right_text: Option<String>,
     /// The operator as Postgres names it (`=`, `<`, `~~` for LIKE), with `ANY` or `ALL` after it
     /// where it compares with an array's elements, or `IS NULL` and `IS NOT NULL`.
     pub op: String,
@@ -28,9 +31,8 @@ pub struct Comparison {
 
 /// The comparison `condition` is, or none where it is anything else: an `OR`, a function call, a
 /// `BETWEEN`, an expression of several columns. A side cast to another type is its own expression,
-/// since a cast can lose some of the value (`created_at::date = $1` fixes no `created_at`), but for
-/// a cast to text under an equality, which two values share only where they are written alike: a
-/// plan writes one around every `varchar` (`(status)::text = 'paid'::text`).
+/// a cast to text too, since a cast can lose some of the value (`created_at::date = $1` fixes no
+/// `created_at`, and a `float8` written as text with fewer digits matches values it isn't).
 pub fn comparison(condition: &str) -> Option<Comparison> {
     const SELECT: &str = "SELECT ";
     // Parentheses around the whole condition are read past, so that each side's text is its own.
@@ -47,10 +49,10 @@ pub fn comparison(condition: &str) -> Option<Comparison> {
     let expr = target.val.as_deref()?.node.as_ref()?;
     match expr {
         NodeEnum::NullTest(t) => {
-            let left = side(t.arg.as_deref()?, "", false)?;
+            let left = side(t.arg.as_deref()?, "")?;
             matches!(left, Side::Column { .. }).then_some(())?;
             let op = if t.nulltesttype == protobuf::NullTestType::IsNull as i32 { "IS NULL" } else { "IS NOT NULL" };
-            Some(Comparison { left, op: op.into(), right: None })
+            Some(Comparison { left, left_text: String::new(), right_text: None, op: op.into(), right: None })
         }
         NodeEnum::AExpr(e) => {
             let quantified = if e.kind == protobuf::AExprKind::AexprOpAny as i32 {
@@ -72,22 +74,18 @@ pub fn comparison(condition: &str) -> Option<Comparison> {
                 Some(word) => unwrap(after.strip_prefix(word)?.trim()),
                 None => after,
             };
-            let left = side(e.lexpr.as_deref()?, before, op == "=")?;
-            let right = side(e.rexpr.as_deref()?, after, op == "=")?;
+            let left = side(e.lexpr.as_deref()?, before)?;
+            let right = side(e.rexpr.as_deref()?, after)?;
             let op = quantified.map_or_else(|| op.to_string(), |word| format!("{op} {word}"));
-            Some(Comparison { left, op, right: Some(right) })
+            Some(Comparison { left, left_text: unwrap(before).to_string(), right_text: Some(unwrap(after).to_string()), op, right: Some(right) })
         }
         _ => None,
     }
 }
 
-/// What `node`, written as `text` in the condition, is; where `equal`, a cast to text is read past.
-fn side(node: &protobuf::Node, text: &str, equal: bool) -> Option<Side> {
-    let node = match node.node.as_ref()? {
-        NodeEnum::TypeCast(cast) if equal && to_text(cast) && matches!(cast.arg.as_deref().and_then(|a| a.node.as_ref()), Some(NodeEnum::ColumnRef(_) | NodeEnum::ParamRef(_))) => cast.arg.as_deref()?.node.as_ref()?,
-        other => other,
-    };
-    Some(match node {
+/// What `node`, written as `text` in the condition, is.
+fn side(node: &protobuf::Node, text: &str) -> Option<Side> {
+    Some(match node.node.as_ref()? {
         NodeEnum::ParamRef(p) => Side::Param(p.number),
         NodeEnum::ColumnRef(c) => {
             let names: Option<Vec<&str>> = c.fields.iter().map(|f| match f.node.as_ref() {
@@ -102,11 +100,6 @@ fn side(node: &protobuf::Node, text: &str, equal: bool) -> Option<Side> {
         }
         _ => Side::Sql(unwrap(text).to_string()),
     })
-}
-
-/// Whether a cast is to `text` itself, not to an array of it.
-fn to_text(cast: &protobuf::TypeCast) -> bool {
-    cast.type_name.as_ref().is_some_and(|t| t.array_bounds.is_empty() && matches!(t.names.last().and_then(|n| n.node.as_ref()), Some(NodeEnum::String(s)) if s.sval == "text"))
 }
 
 /// `text` without one pair of parentheses around the whole of it.
@@ -139,13 +132,16 @@ mod tests {
     #[test]
     fn a_plan_condition_reads_as_its_column_operator_and_operand() {
         let read = |c: &str| comparison(c).map(|c| (c.left, c.op, c.right));
+        let texts = |c: &str| comparison(c).map(|c| (c.left_text, c.right_text));
+        assert_eq!(texts("(i.\"otherId\" = (o.id)::integer)").unwrap(), ("i.\"otherId\"".into(), Some("(o.id)::integer".into())));
         assert_eq!(read("(i.org_id = $1)").unwrap(), (column(Some("i"), "org_id"), "=".into(), Some(Side::Param(1))));
         assert_eq!(read("$2 = org_id").unwrap(), (Side::Param(2), "=".into(), Some(column(None, "org_id"))));
         assert_eq!(read("(invoices.deleted_at IS NULL)").unwrap(), (column(Some("invoices"), "deleted_at"), "IS NULL".into(), None));
         assert_eq!(read("(paid_at IS NOT NULL)").unwrap().1, "IS NOT NULL");
         assert_eq!(read("(expires_at > now())").unwrap(), (column(None, "expires_at"), ">".into(), Some(Side::Sql("now()".into()))));
-        // A plan casts a varchar column to text to compare it; a literal keeps its cast.
-        assert_eq!(read("((t.status)::text = 'a = (b'::text)").unwrap(), (column(Some("t"), "status"), "=".into(), Some(Side::Sql("'a = (b'::text".into()))));
+        // A literal keeps its cast, and a column cast to anything, text too, is no bare column.
+        assert_eq!(read("((t.status)::text = 'a = (b'::text)").unwrap(), (Side::Sql("(t.status)::text".into()), "=".into(), Some(Side::Sql("'a = (b'::text".into()))));
+        assert_eq!(read("(t.status = 'a = (b'::text)").unwrap().2, Some(Side::Sql("'a = (b'::text".into())));
         assert_eq!(read("(org_id = ANY ($1))").unwrap(), (column(None, "org_id"), "= ANY".into(), Some(Side::Param(1))));
         assert_eq!(read("(id = ANY ('{1,2}'::integer[]))").unwrap().2, Some(Side::Sql("'{1,2}'::integer[]".into())));
         assert_eq!(read("(\"Weird Col\" ~~ 'a%'::text)").unwrap().0, column(None, "Weird Col"));
@@ -155,7 +151,7 @@ mod tests {
         assert_eq!(read("((price)::integer = $1)").unwrap().0, Side::Sql("(price)::integer".into()));
         assert_eq!(read("((n)::text > '10'::text)").unwrap().0, Side::Sql("(n)::text".into()));
         assert_eq!(read("(org_id = ($1)::integer)").unwrap().2, Some(Side::Sql("($1)::integer".into())));
-        assert_eq!(read("((status)::text = ANY ($1))").unwrap().0, column(None, "status"));
+        assert_eq!(read("((amount)::text = ($1)::text)").unwrap(), (Side::Sql("(amount)::text".into()), "=".into(), Some(Side::Sql("($1)::text".into()))));
         // Anything but one comparison is none.
         for other in ["((org_id = $1) OR (cents = 0))", "(cents BETWEEN 1 AND 2)", "lower(email) IS NULL", "(NOT done)", "done"] {
             assert_eq!(comparison(other), None, "{other}");

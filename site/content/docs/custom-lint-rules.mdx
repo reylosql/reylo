@@ -157,7 +157,9 @@ Pair this with your linter's import rules to restrict which app modules can impo
 
 ### Required conditions
 
-On Postgres, `capabilities.reads` lists each table read from the database's plan and the conditions applied to every row. Check them to require tenant or soft-delete filters on protected tables:
+On Postgres, `capabilities.reads` lists each table read from the database's plan and the conditions applied to every row.
+
+Check them to require tenant or soft-delete filters on protected tables:
 
 ```ts title="scripts/rules.ts"
 // The conditions every read of each table must keep, outside reports, which read every org.
@@ -170,7 +172,8 @@ const required: Record<string, { column: string; op: string; param?: string }[]>
 
 export function requiredConditions({ file, capabilities }: Statement): string[] {
   if (file.startsWith("queries/reports/")) return [];
-  const { tables = {}, reads } = capabilities ?? {};
+  if (!capabilities) return ["has no capabilities to check"];
+  const { tables, reads } = capabilities;
   if (tables === "unknown") return ["may touch tables Reylo can't name"];
   const touched = new Set([...Object.keys(tables), ...(reads ?? []).map((read) => read.table)]);
   return Object.keys(required).filter((table) => touched.has(table)).flatMap((table) => {
