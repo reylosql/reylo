@@ -64,15 +64,22 @@ pub struct Plan {
 
 impl Plan {
     /// The statement with the aggregates of the JSON it builds selected beside its own columns, so
-    /// that what is asked of those says the same of them; itself where the JSON has none.
-    pub fn asking<'q>(&self, q: &'q Query) -> Cow<'q, Query> {
-        let mut asking = Cow::Borrowed(q);
-        if !self.aggregates.is_empty() {
-            if let SetExpr::Select(select) = asking.to_mut().body.as_mut() {
-                select.projection.extend(self.aggregates.iter().map(|(_, e)| SelectItem::UnnamedExpr(e.clone())));
-            }
+    /// that what is asked of those says the same of them, and how many columns come before them:
+    /// none where a wildcard hides their places, which nothing is asked of then. The statement
+    /// itself where its JSON has no such aggregate.
+    pub fn asking<'q>(&self, q: &'q Query) -> (Cow<'q, Query>, usize) {
+        let own = q.body.as_select().map_or(0, |s| s.projection.len());
+        if self.aggregates.is_empty() {
+            return (Cow::Borrowed(q), own);
         }
-        asking
+        let mut asking = q.clone();
+        let SetExpr::Select(select) = asking.body.as_mut() else { return (Cow::Borrowed(q), own) };
+        if select.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))) {
+            select.projection.clear();
+        }
+        let own = select.projection.len();
+        select.projection.extend(self.aggregates.iter().map(|(_, e)| SelectItem::UnnamedExpr(e.clone())));
+        (Cow::Owned(asking), own)
     }
 }
 

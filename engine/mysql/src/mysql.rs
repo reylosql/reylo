@@ -1105,9 +1105,9 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dia
     }
     // An aggregate whose every group holds a row, a column or a value in the JSON the statement
     // builds: the argument's flag over the rows it aggregates.
-    match grouped_flags(&plan.asking(q), &definitions, host) {
+    let (asking, own) = plan.asking(q);
+    match grouped_flags(&asking, &definitions, host) {
         Some(found) => {
-            let own = q.body.as_select().map_or(0, |s| s.projection.len());
             for i in found {
                 if i < own {
                     not_null.push(i);
