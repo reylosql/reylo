@@ -5580,24 +5580,30 @@ pub(crate) fn frame_holds_current_row(over: &protobuf::WindowDef, windows: &[Nod
 /// as `w` is defined, and `OVER (w …)` with the partitioning of the window it copies, and its ordering
 /// where it has none, under a frame of its own (`transformWindowDefinitions`). None where it names none.
 pub(crate) fn windows_inline(expr: &Node, windows: &[Node]) -> Option<Node> {
-    /// The window a name defines, and those defined before it, which it may copy.
-    fn named<'w>(name: &str, windows: &'w [Node]) -> Option<(&'w protobuf::WindowDef, &'w [Node])> {
-        windows.iter().enumerate().find_map(|(at, w)| match w.node.as_ref() {
-            Some(NodeEnum::WindowDef(w)) if w.name == name => Some((&**w, &windows[..at])),
-            _ => None,
-        })
-    }
-    fn whole(window: &protobuf::WindowDef, windows: &[Node]) -> Option<protobuf::WindowDef> {
-        let mut out = protobuf::WindowDef { name: String::new(), refname: String::new(), ..window.clone() };
-        if !window.refname.is_empty() {
-            let (copied, before) = named(&window.refname, windows)?;
-            let copied = whole(copied, before)?;
-            out.partition_clause = copied.partition_clause;
-            if out.order_clause.is_empty() {
-                out.order_clause = copied.order_clause;
+    /// A window with what it copies of those defined before it: each names one further back, so one
+    /// walk back reads the whole chain.
+    fn whole(window: &protobuf::WindowDef, before: &[Node]) -> Option<protobuf::WindowDef> {
+        let (mut copies, mut partition, mut order) = (&window.refname, &window.partition_clause, &window.order_clause);
+        for earlier in before.iter().rev() {
+            let Some(NodeEnum::WindowDef(earlier)) = earlier.node.as_ref() else { continue };
+            if copies.is_empty() {
+                break;
+            }
+            if earlier.name == *copies {
+                (copies, partition) = (&earlier.refname, &earlier.partition_clause);
+                if order.is_empty() {
+                    order = &earlier.order_clause;
+                }
             }
         }
-        Some(out)
+        copies.is_empty().then(|| protobuf::WindowDef {
+            partition_clause: partition.clone(),
+            order_clause: order.clone(),
+            frame_options: window.frame_options,
+            start_offset: window.start_offset.clone(),
+            end_offset: window.end_offset.clone(),
+            ..Default::default()
+        })
     }
     if windows.is_empty() {
         return None;
@@ -5615,7 +5621,10 @@ pub(crate) fn windows_inline(expr: &Node, windows: &[Node]) -> Option<Node> {
         let inline = if over.name.is_empty() {
             (!over.refname.is_empty()).then(|| whole(over, windows)).flatten()
         } else {
-            named(&over.name, windows).and_then(|(window, before)| whole(window, before))
+            windows.iter().enumerate().find_map(|(at, w)| match w.node.as_ref() {
+                Some(NodeEnum::WindowDef(w)) if w.name == over.name => whole(w, &windows[..at]),
+                _ => None,
+            })
         };
         if let Some(inline) = inline {
             *over = inline;

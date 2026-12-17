@@ -2702,6 +2702,9 @@ mod tests {
         // A copy, a chain and a frame, and a window no value names.
         same(&format!("SELECT {} FROM users u WINDOW v AS (ORDER BY $1), w AS (PARTITION BY u.name)", rank("(w ORDER BY u.id)")), &format!("SELECT {} FROM users u", rank("(PARTITION BY u.name ORDER BY u.id)")));
         same(&format!("SELECT {} FROM users u WINDOW w AS (PARTITION BY u.name ORDER BY u.id), v AS (w ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)", rank("v")), &format!("SELECT {} FROM users u", rank("(PARTITION BY u.name ORDER BY u.id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)")));
+        // However many windows stand between a window and the partitioning and ordering it copies.
+        let chain: String = (1..20_000).map(|n| format!(", w{n} AS (w{})", n - 1)).collect();
+        same(&format!("SELECT {} FROM users u WINDOW w0 AS (PARTITION BY u.name ORDER BY u.id){chain}", rank("(w19999 ROWS 2 PRECEDING)")), &format!("SELECT {} FROM users u", rank("(PARTITION BY u.name ORDER BY u.id ROWS 2 PRECEDING)")));
         // An aggregate in the window is one of the value's, read apart from a plain column where no
         // probe can carry the GROUP BY.
         same(&format!("SELECT u.id, {} FROM users u GROUP BY 1 WINDOW w AS (ORDER BY count(*))", rank("w")), &format!("SELECT u.id, {} FROM users u GROUP BY 1", rank("(ORDER BY count(*))")));
