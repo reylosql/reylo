@@ -61,10 +61,23 @@ pub(crate) enum Part {
 /// One strict test that took a table off [`Analysis::nullable_tables`]: the column of it the test
 /// is strict in, as written, and the operators, functions and casts its strictness rests on, with
 /// their operands, which say for which types a user's of such a name is not the one.
+///
+/// The column is written `q.f`, which Postgres reads as the column `f` of `q`'s row where the row
+/// has one, and otherwise as the call `f(q)` (`transformColumnRef`). The missing side's row is
+/// NULL, so its columns are, but a function that isn't strict answers a call over it (`pg_typeof`,
+/// `num_nonnulls`, a user's computed field): the test proves the joined row exists only where `f`
+/// is a column of `q`, or no function goes by `f`, which the host's catalog says.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Witness {
     pub column: Vec<String>,
     pub(crate) calls: Vec<crate::infer::StrictCall>,
+}
+
+impl Witness {
+    /// The name the test selects from the row, `f` of `q.f`.
+    pub fn field(&self) -> &str {
+        self.column.last().map_or("", String::as_str)
+    }
 }
 
 impl From<crate::infer::Strict> for Witness {
@@ -142,8 +155,8 @@ pub struct Analysis {
     /// outer join that nulls them, took off `nullable_tables`, each with every witness that did:
     /// the operators, functions and casts its strictness rests on (none for `IS NOT NULL`; see
     /// `infer::Strict`). A test proves the joined row exists only when those are the built-in
-    /// ones, which the parse alone cannot know: a host with the catalog's word puts back a table
-    /// no witness holds for.
+    /// ones, and its `q.f` is a column of `q` ([`Witness`]), which the parse alone cannot know: a
+    /// host with the catalog's word puts back a table no witness holds for.
     pub reductions: Vec<(String, Vec<Witness>)>,
     /// Each WITH query's name beside every relation it reads itself. The describe traces a column
     /// read through the query to its table, so an outer join that nulls the query nulls those
@@ -522,7 +535,7 @@ fn analyze_here(sql: &str) -> Result<Parsed, AnalyzeError> {
     // names, so a relation reduces only where the statement reads it once, and the test's
     // qualifier is that one occurrence's name in the top-level FROM: a test of `a.id` in a
     // self-join, or of a subquery that goes by the table's name, says nothing of the occurrence
-    // the join nulls.
+    // the join nulls. A test of `p.f` may be the call `f(p)`, which the host settles ([`Witness`]).
     let mut reductions: Vec<(String, Vec<Witness>)> = Vec::new();
     let once = |rel: &str| occurrences.get(rel) == Some(&1);
     if let NodeEnum::SelectStmt(s) = top {
