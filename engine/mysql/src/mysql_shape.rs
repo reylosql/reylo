@@ -29,8 +29,8 @@ use std::collections::{HashMap, HashSet};
 /// aggregate in a scalar subquery is ([`Builder::owns`]).
 pub type Columns = HashMap<String, HashSet<String>>;
 
-/// How many synthesized statements one statement may cost; past it the statement's shapes are
-/// abandoned rather than turning one prepare into dozens.
+/// How many synthesized statements one plan may cost; past it the statement's shapes are abandoned
+/// rather than turning one prepare into dozens.
 const MAX_PROBES: usize = 8;
 
 #[derive(Debug, Default)]
@@ -40,6 +40,8 @@ pub struct Plan {
     /// columns may share a name, and a `*` before it moves it.
     pub columns: Vec<(usize, Shape)>,
     pub probes: Vec<Probe>,
+    /// The probes that ask for values of several select items.
+    pub shared: Vec<usize>,
     /// The leaves (probe, index) whose expression is a truth value: MySQL types a comparison as
     /// an integer, but writes it into a JSON document as `true` or `false`.
     pub booleans: Vec<(usize, usize)>,
@@ -57,7 +59,18 @@ pub struct Plan {
 
 /// Read one statement's JSON constructors; the probes come back as text for the build to prepare.
 pub fn plan(q: &Query, columns: &Columns) -> Plan {
-    let SetExpr::Select(select) = q.body.as_ref() else { return Plan::default() };
+    planned(q, columns, false).unwrap_or_default()
+}
+
+/// [`plan`] with no probe shared by two select items, for a statement the server refused such a
+/// probe of: a value it doesn't prepare outside the statement then costs no other column its type.
+/// `None` where that takes more than [`MAX_PROBES`].
+pub fn plan_apart(q: &Query, columns: &Columns) -> Option<Plan> {
+    planned(q, columns, true)
+}
+
+fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
+    let SetExpr::Select(select) = q.body.as_ref() else { return None };
     // A probe of a statement read materialized is read so too ([`crate::mysql_derived`]).
     let hint = if crate::mysql_derived::is_materialized(q) { crate::mysql_derived::hint() } else { String::new() };
     let has_rows = crate::mysql_nulls::input(select).rows;
@@ -66,7 +79,7 @@ pub fn plan(q: &Query, columns: &Columns) -> Plan {
     // aggregate's arguments valid under its GROUP BY, which a probe of them carries ([`group_of`]).
     let groups = group_of(select).into_iter().map(|g| (0, g)).collect();
     let rolled = usize::from(crate::mysql_nulls::rolls_up(&select.group_by));
-    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), overflowed: false, booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), windows: select.named_window.clone(), position: Position::Column };
+    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), overflowed: false, booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), windows: select.named_window.clone(), position: Position::Column, apart, place: 0 };
     if b.may_be_rowless(select) {
         b.rowless.insert(0);
     }
@@ -79,9 +92,13 @@ pub fn plan(q: &Query, columns: &Columns) -> Plan {
         if !is_constructor(expr) && !matches!(expr, Expr::Subquery(_)) {
             continue;
         }
+        b.place = place;
         let before = b.drafts.len();
         let shape = b.walk(expr);
         if b.overflowed {
+            if apart {
+                return None;
+            }
             b.drafts.truncate(before);
             break;
         }
@@ -95,9 +112,10 @@ pub fn plan(q: &Query, columns: &Columns) -> Plan {
         None => text(&d.with, &hint, &d.items, from, group(d)),
     };
     let probes = b.drafts.iter().map(|d| Probe { sql: text(&d.with, &hint, &d.items, &d.from, group(d)), wider: d.wider.as_ref().map(|f| wider(d, f)) }).collect();
+    let shared = b.drafts.iter().enumerate().filter(|(_, d)| d.shared).map(|(i, _)| i).collect();
     b.wanted.sort_unstable();
     b.wanted.dedup();
-    Plan { columns, probes, booleans: b.booleans, either: b.either, digits: b.digits, wanted: b.wanted }
+    Some(Plan { columns, probes, shared, booleans: b.booleans, either: b.either, digits: b.digits, wanted: b.wanted })
 }
 
 /// The GROUP BY the probe of a query's own expressions outside an aggregate's arguments carries:
@@ -464,6 +482,10 @@ struct Builder<'a> {
     windows: Vec<ast::NamedWindowDefinition>,
     /// What reads the value now walked.
     position: Position,
+    /// Whether each select item has probes of its own ([`plan_apart`]), and the place of the one now
+    /// walked.
+    apart: bool,
+    place: usize,
 }
 
 /// What reads a value the walk reaches, which decides how a guard around a constructor is read.
@@ -518,6 +540,9 @@ struct Draft {
     wrap: Option<Wrap>,
     /// Whether the probe carries its query's GROUP BY ([`Builder::groups`]).
     grouped: bool,
+    /// The place of the select item it was begun for, and whether another's values joined it.
+    place: usize,
+    shared: bool,
     items: Vec<Expr>,
 }
 
@@ -962,7 +987,7 @@ impl Builder<'_> {
     /// where `grouped`: its probe and its place there.
     fn item(&mut self, e: Expr, grouped: bool) -> Option<(usize, usize)> {
         let ctx = self.stack[self.stack.len() - 1].ctx;
-        let probe = match self.drafts.iter().position(|d| d.ctx == ctx && d.grouped == grouped) {
+        let probe = match self.drafts.iter().position(|d| d.ctx == ctx && d.grouped == grouped && (!self.apart || d.place == self.place)) {
             Some(i) => i,
             None => {
                 let i = self.draft()?;
@@ -970,8 +995,10 @@ impl Builder<'_> {
                 i
             }
         };
-        self.drafts[probe].items.push(e);
-        Some((probe, self.drafts[probe].items.len() - 1))
+        let draft = &mut self.drafts[probe];
+        draft.shared |= draft.place != self.place;
+        draft.items.push(e);
+        Some((probe, draft.items.len() - 1))
     }
 
     fn draft(&mut self) -> Option<usize> {
@@ -1024,7 +1051,7 @@ impl Builder<'_> {
         };
         let wider = wider.filter(|w| w.len() != from.len());
         let wrap = wrap.filter(|_| wider.is_some());
-        self.drafts.push(Draft { ctx, with, from, wider, wrap, grouped: false, items: Vec::new() });
+        self.drafts.push(Draft { ctx, with, from, wider, wrap, grouped: false, place: self.place, shared: false, items: Vec::new() });
         Some(self.drafts.len() - 1)
     }
 }
@@ -1400,6 +1427,21 @@ mod tests {
         let sub = plan(&query("select (select json_object('n', count(*), 's', (select json_object('c', count(*), 'k', any_value(x.name)) from posts p)) from users x) as o"), &Columns::new());
         let Some((_, Shape::Object { fields, .. })) = sub.columns.first() else { panic!("{:?}", sub.columns) };
         assert!(matches!(fields[1].1, Shape::Object { non_null: false, .. }), "{fields:?}");
+    }
+
+    #[test]
+    fn columns_planned_apart_share_no_probe() {
+        let sql = |plan: Plan| (plan.probes.into_iter().map(|p| p.sql).collect::<Vec<_>>(), plan.shared);
+        let q = query("select json_object('n', row_number() over w) as a, json_object('id', u.id, 's', u.name) as b, (select json_object('t', p.title) from posts p limit 1) as c from users u window w as ()");
+        assert_eq!(sql(plan(&q, &Columns::new())), (vec!["SELECT row_number() OVER w, u.id, u.name FROM users u".to_string(), "SELECT p.title FROM posts p".to_string()], vec![0]));
+        assert_eq!(sql(plan_apart(&q, &Columns::new()).unwrap()), (vec!["SELECT row_number() OVER w FROM users u".to_string(), "SELECT u.id, u.name FROM users u".to_string(), "SELECT p.title FROM posts p".to_string()], vec![]));
+        // A column's values under the GROUP BY and without it are two probes, shared or its own.
+        let q = query("select json_object('k', u.n, 'c', count(*)) as a, json_object('id', u.id, 'm', max(u.n)) as b from users u group by u.id, u.n");
+        assert_eq!(sql(plan(&q, &Columns::new())), (vec!["SELECT u.n, u.id FROM users u".to_string(), "SELECT count(*), max(u.n) FROM users u GROUP BY u.id, u.n".to_string()], vec![0, 1]));
+        assert_eq!(plan_apart(&q, &Columns::new()).unwrap().probes.len(), 4);
+        // Past the limit, the statement keeps the plan whose probes are shared.
+        let wide = |n: usize| query(&format!("select {} from users u", (0..n).map(|i| format!("json_object('n', u.n) as c{i}")).collect::<Vec<_>>().join(", ")));
+        assert!(plan_apart(&wide(MAX_PROBES), &Columns::new()).is_some() && plan_apart(&wide(MAX_PROBES + 1), &Columns::new()).is_none());
     }
 
     #[test]
