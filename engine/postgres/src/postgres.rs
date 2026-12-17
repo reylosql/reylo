@@ -757,7 +757,7 @@ pub fn shaped(sql: &str, host: &Host) -> Lazy<Result<ShapedStatement, DbError>> 
 /// it says of the overloads of the others: one session-scoped query. A server that refuses it
 /// leaves every name shadowed.
 pub fn trust(host: &Host) -> Lazy<Trust> {
-    shared_trust(host).map(std::sync::Arc::unwrap_or_clone)
+    shared_trust(host).map(|trust| Trust::clone(&trust))
 }
 
 /// [`trust`], read once from the session's answer for every round and statement that shares it
@@ -6683,6 +6683,25 @@ mod tests {
             assert_eq!(past.notes, vec![crate::analyze::too_deep_note()], "{shape} at {}", n + 1);
             assert!(at.notes.is_empty(), "{shape} at {n}: {:?}", at.notes);
         }
+    }
+
+    #[test]
+    fn every_analysis_over_the_same_trust_answer_reads_one_trust() {
+        let asked: HashMap<String, Answer> = HashMap::new();
+        let host = Host::new(&asked);
+        assert!(trust(&host).is_none());
+        let needs = host.needs();
+        let [crate::api::Need::Query { id, .. }] = needs.as_slice() else { panic!("one query, not {needs:?}") };
+        let answer = || Answer::Rows { rows: vec![vec![json!("opaque f"), json!("lower"), Value::Null, json!(1), json!(8)]].into() };
+        let answers = HashMap::from([(id.clone(), answer())]);
+        // Each round's session, and a later statement's over the answers it was given, which share the rows.
+        let (round, later, copied) = (Session::default(), Session::default(), answers.clone());
+        let read = round.trust(&Host::new(&answers)).unwrap();
+        assert!(read.shadowed.contains("lower") && std::ptr::eq(read, later.trust(&Host::new(&copied)).unwrap()));
+        // The same rows answered again are read again.
+        let (again, refreshed) = (Session::default(), HashMap::from([(id.clone(), answer())]));
+        let fresh = again.trust(&Host::new(&refreshed)).unwrap();
+        assert!(!std::ptr::eq(read, fresh) && fresh.shadowed == read.shadowed);
     }
 
     #[test]
