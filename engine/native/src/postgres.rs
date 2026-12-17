@@ -94,7 +94,8 @@ impl Driven {
     /// `e`, a round's failure, the session given up on where the round stopped at another session's
     /// lock: a round of describes leaves the rest queued on it behind the same lock, which would each
     /// wait it out. Every round over the session fails through here, so that a lock is met one way
-    /// on every one.
+    /// on every one, but a plan's, which leaves nothing queued: its request gives the session up
+    /// once it has sent its last round ([`Connection::scans`]).
     fn met(&self, e: HostError) -> HostError {
         if e.kind == Kind::Locked {
             self.retire();
@@ -165,7 +166,8 @@ impl Driven {
     ///
     /// The plan waits on a lock for a second at most ([`PLAN_LOCK_WAIT`]): the analysis's describes
     /// waited already where they had to, or were answered from what the session learned before, so
-    /// a table another session holds locked stops the plan, and the lock is met as on every round. A
+    /// a table another session holds locked stops the plan, as a lock. The session goes on, its
+    /// transaction rolled back, until the request is done with it ([`Connection::scans`]). A
     /// type check, whose note the plan is, answers without it rather than wait out the session's
     /// bound; `reylo lint`, whose finding it is, says the statement wasn't checked. A server that
     /// took no `lock_timeout` when the session opened (`bounded`, [`bound_lock_wait`]), as Aurora
@@ -183,7 +185,7 @@ impl Driven {
         let rows = match client.simple_query(&batch).await {
             Ok(rows) => rows,
             Err(e) => {
-                let failed = self.session_error(&e);
+                let failed = self.session_failure(&e);
                 // The batch stopped at its error inside its transaction: on a session that goes on,
                 // end that, then let go of the statement if it was prepared, which a rollback leaves.
                 if !self.retired() && !client.is_closed() {
@@ -216,7 +218,12 @@ impl Driven {
     /// The error of a plan's round where it is the session's, or the connection's, rather than the
     /// plan's own, met as every round meets one ([`Driven::met`]).
     fn session_error(&self, e: &tokio_postgres::Error) -> Option<HostError> {
-        answers::session_error(e).or_else(|| self.client.is_closed().then(|| HostError::new(Kind::Lost, e.to_string()))).map(|e| self.met(e))
+        self.session_failure(e).map(|e| self.met(e))
+    }
+
+    /// [`Driven::session_error`], the session not yet given up on at a lock.
+    fn session_failure(&self, e: &tokio_postgres::Error) -> Option<HostError> {
+        answers::session_error(e).or_else(|| self.client.is_closed().then(|| HostError::new(Kind::Lost, e.to_string())))
     }
 }
 
@@ -326,9 +333,12 @@ impl Connection {
     /// own, so that a lock one meets is that statement's alone, then the catalog of every relation
     /// the plans read, read once for them all ([`Driven::plan_catalog`]). Where that read fails, as
     /// at a `statement_timeout`, each plan's catalog is read on its own, so that the failure is a
-    /// statement's own, as when each is planned alone; no plan is made again. A round that finds the
-    /// database out of reach is the last ([`Connection::unless_gone`]). Without the catalog no
-    /// candidate is confirmed, so none is reported.
+    /// statement's own, as when each is planned alone; no plan is made again. A plan stopped at a
+    /// lock gives its session up once the last round is sent, so that the catalog of the plans
+    /// before it is read on the session they were made on, as each statement's was when planned
+    /// alone, and a replacement is opened only by the next request. A round that finds the database out of reach
+    /// is the last ([`Connection::unless_gone`]). Without the catalog no candidate is confirmed, so
+    /// none is reported.
     async fn scans(&mut self, statements: &[(&str, &Analysis)]) -> Vec<Result<crate::scans::Planned, Value>> {
         let bounded = self.setup.is_some();
         let mut gone = None;
@@ -355,6 +365,9 @@ impl Connection {
             for relations in &relations {
                 own.push(self.catalog(&mut gone, relations).await);
             }
+        }
+        if plans.iter().any(|plan| matches!(plan, Err(failure) if failure["status"] == "locked")) {
+            self.client.retire();
         }
         // A plan that reads no relation is confirmed by no catalog, so no failure to read one is its.
         let none = Ok(Ok(Default::default()));

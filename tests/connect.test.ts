@@ -438,20 +438,22 @@ function postgresMessages(client: boolean, each: (type: number, message: Buffer)
  * Every request is answered with one ReadyForQuery: the startup, a simple query and the extended protocol's Sync.
  * It passes each message on whole, as `alter` gives it back where there is one, and keeps the text of each simple
  * query, in the order they were sent, and how many connections were made through it. Once `cut`, it closes every
- * connection, and each later one as it is made, as a server that went away would. Its clients connect with
+ * connection, and each later one as it is made, as a server that went away would; while `refuse`d, it closes each
+ * connection as it is made, and keeps those made before. Its clients connect with
  * `sslmode=disable`, so that each stream opens with the startup message and nothing on it is encrypted.
  */
-async function recording(url: string, alter?: (type: number, message: Buffer) => Buffer): Promise<{ url: string; count: (text: string) => number; trips: () => number; queries: () => string[]; opened: () => number; cut: () => void; close: () => void }> {
+async function recording(url: string, alter?: (type: number, message: Buffer) => Buffer): Promise<{ url: string; count: (text: string) => number; trips: () => number; queries: () => string[]; opened: () => number; cut: () => void; refuse: (refusing: boolean) => void; close: () => void }> {
   const { hostname, port } = new URL(url);
   let sent = "";
   let trips = 0;
   let opened = 0;
   let cut = false;
+  let refusing = false;
   const queries: string[] = [];
   const sockets = new Set<Socket>();
   const server = createServer((client) => {
     opened++;
-    if (cut) return void client.destroy();
+    if (cut || refusing) return void client.destroy();
     const upstream = connect(Number(port), hostname);
     for (const socket of [client, upstream]) {
       sockets.add(socket);
@@ -496,6 +498,9 @@ async function recording(url: string, alter?: (type: number, message: Buffer) =>
     cut: () => {
       cut = true;
       for (const socket of sockets) socket.destroy();
+    },
+    refuse: (on) => {
+      refusing = on;
     },
     close: () => {
       for (const socket of sockets) socket.destroy();
@@ -715,21 +720,36 @@ test("Postgres: reylo lint and reylo analyze plan a window's statements in file 
   }
 });
 
-test("Postgres: a plan another session's lock stops is its file's alone, and the plans after it in the window go on over a new session", { skip: pgLive, timeout: 120_000 }, async () => {
+test("Postgres: a plan another session's lock stops is its file's alone, and the window's other plans and catalog stay on its session, with no connection opened in its place", { skip: pgLive, timeout: 120_000 }, async () => {
   const { url, sql, drop } = await postgresDatabase("reylo_cli_plan_lock", PLANNED);
-  const proxy = await recording(`${url}?sslmode=disable`);
-  const files = { "a.sql": "select /* 1 */ id from free where n = :n\n", "b.sql": "select /* 2 */ * from part where id = :id\n", "c.sql": "select /* 3 */ id from free where at = :at\n" };
+  let refusing = false;
+  // Once a window's first plan is sent, a connection opened in place of its session is refused.
+  const proxy: Recording = await recording(`${url}?sslmode=disable`, (type, message) => {
+    if (refusing && type === 0x51 && message.includes(PLAN)) proxy.refuse(true);
+    return message;
+  });
+  // The statement's analysis opens the partitioned table, and passes; its plan opens each partition, and stops.
+  const locked = "select /* 2 */ * from part where id = :id\n";
   try {
     await sql.begin(async (tx: any) => {
-      // The statement's analysis opens the partitioned table, and passes; its plan opens each partition, and stops.
       await tx.unsafe("lock table part_a in access exclusive mode");
-      for (const command of ["lint", "analyze"] as const) {
-        const together = await planned(proxy, command, files);
-        printedAsAlone(command, together, await eachAlone(proxy, command, files));
-        assert.deepEqual(together.order, [1, 2, 3]);
-        // The lock retired the session: the plan after it, and the one catalog read of the others, went over another.
-        assert.deepEqual([together.catalogs, together.opened], [1, 2], command);
-        if (command === "lint") assert.match(together.out, /^b\.sql:1:1: A table this statement names is locked by another session/m);
+      // The lock in the middle of a window, and on its last plan, after a table read whole.
+      for (const files of [
+        { "a.sql": "select /* 1 */ id from free where n = :n\n", "b.sql": locked, "c.sql": "select /* 3 */ id from free where at = :at\n" },
+        { "a.sql": "select /* 1 */ id from free where at = :at\n", "b.sql": locked },
+      ]) {
+        for (const command of ["lint", "analyze"] as const) {
+          proxy.refuse(false);
+          const alone = await eachAlone(proxy, command, files);
+          refusing = true;
+          const together = await planned(proxy, command, files);
+          refusing = false;
+          proxy.refuse(false);
+          printedAsAlone(command, together, alone);
+          assert.deepEqual(together.order, Object.keys(files).map((_, at) => at + 1));
+          assert.deepEqual([together.catalogs, together.opened], [1, 1], command);
+          if (command === "lint") assert.match(together.out, /^b\.sql:1:1: A table this statement names is locked by another session/m);
+        }
       }
     });
   } finally {
