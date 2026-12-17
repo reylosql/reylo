@@ -1,0 +1,1 @@
+select p.user_id, jsonb_agg(sum(p.score)) over (partition by p.user_id order by p.title) as totals, jsonb_agg(jsonb_build_object('title', p.title, 'n', count(*), 'first', lower(min(p.title)))) over () as rows_seen from posts p group by p.user_id, p.title
