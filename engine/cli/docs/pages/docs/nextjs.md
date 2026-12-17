@@ -80,7 +80,7 @@ import listPosts from "./list_posts.sql";
 export default async function Page() {
   const posts = await listPosts.run(db);
   //    ^? const posts: {
-  //           id: number;
+  //           id: Id<number, "public.posts.id">;
   //           title: string;
   //           author: string;
   //       }[]

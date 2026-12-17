@@ -420,9 +420,13 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
     create function audited() returns int language plpgsql as $$ begin insert into audit (what) values ('read'); return 1; end $$;
     create view audited_jobs as select id, audited() as a from jobs;
     create function stamp(jobs) returns int language plpgsql as $$ begin insert into audit (what) values ('stamp'); return 1; end $$;
+    create table hubs (id int8 primary key);
+    create table spokes (id int8 primary key, hub_id int8 references hubs on delete cascade);
+    alter table hubs add column spoke_id int8 references spokes on delete cascade;
+    create view hub_names as select id from hubs;
   `);
   try {
-    const [read, view, inserted, deleted, locked, triggered, ticket, set, begin, notify, ddl, dottedRead, dottedWrite, schemaWrite, rehomed, retried, merged, domained, lockingView, hidden, shadowed, stamped, jobs, called, xid, into, domless, qualified, booked, document, scalar, legacy, counter, returned] = await same(db.url, [
+    const [read, view, inserted, deleted, locked, triggered, ticket, set, begin, notify, ddl, dottedRead, dottedWrite, schemaWrite, rehomed, retried, merged, domained, lockingView, hidden, shadowed, stamped, jobs, called, xid, into, domless, qualified, booked, document, scalar, legacy, counter, returned, crossed] = await same(db.url, [
       "select id, email from users where id = :id",
       "select title, email from titles",
       "insert into users (email) values (:email) returning id",
@@ -457,6 +461,7 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
       "insert into legacy (note) values (:note)",
       "select c.nextval, nextval('tickets') as n from counters c",
       "insert into counters (id, stamp) values (:id, 1) on conflict (id) do update set stamp = excluded.stamp + counters.nextval",
+      "with gone as (delete from spokes where id = :id returning hub_id) select h.id from hub_names h join gone on gone.hub_id = h.id",
     ]);
     assert.deepEqual(read!.capabilities, { tables: { "public.users": "read" } });
     // A view reads the tables it is made of.
@@ -514,6 +519,8 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
     assert.deepEqual(counter!.capabilities, { tables: { "public.counters": "read", "public.tickets": "write" } });
     // The row an insert proposes is its table's, whose columns win over a function of their name.
     assert.deepEqual(returned!.capabilities, { tables: { "public.counters": "write" } });
+    // A table a read reaches through a view and a write through a cascade, around a cycle of foreign keys, is written.
+    assert.deepEqual(crossed!.capabilities, { tables: { "public.hub_names": "read", "public.hubs": "write", "public.spokes": "write" } });
   } finally {
     await db.drop();
   }

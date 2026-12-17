@@ -11,7 +11,7 @@
 //! the engine what it holds ([`Holding`]): a lookup the answers miss takes the held answer at once,
 //! so a round goes on past it rather than ending to be replayed with it.
 
-use crate::api::{Answer, Answers, DbError, Describe, Need, Reading, Rows, Scope};
+use crate::api::{Answer, Answers, Asks, DbError, Describe, Need, Reading, Rows, Scope};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
@@ -28,6 +28,8 @@ pub struct Host<'a, D> {
     /// the database whatever else it takes, and what it reads after that it reads again in the
     /// next. A lookup past them takes only what the round took already.
     room: Cell<usize>,
+    /// What the request asks of its statement ([`Asks`]).
+    asks: Asks,
 }
 
 /// What a host holds beyond the answers it gave, read where a lookup would record its need, with
@@ -40,12 +42,24 @@ pub type Lazy<T> = Option<T>;
 
 impl<'a, D: Describe> Host<'a, D> {
     pub fn new(answers: &'a Answers<D>) -> Host<'a, D> {
-        Host::holding(answers, None)
+        Host::holding(answers, None, Asks::Analysis)
     }
 
-    /// A host that also reads what `held` holds, for as many lookups as its room.
-    pub(crate) fn holding(answers: &'a Answers<D>, held: Option<(Holding<'a, D>, usize)>) -> Host<'a, D> {
-        Host { answers, held: held.map(|(held, _)| held), needs: RefCell::new(Vec::new()), taken: Cell::new(0), room: Cell::new(held.map_or(0, |(_, room)| room)) }
+    /// A host that also reads what `held` holds, for as many lookups as its room, for a request
+    /// that asks what `asks` asks.
+    pub(crate) fn holding(answers: &'a Answers<D>, held: Option<(Holding<'a, D>, usize)>, asks: Asks) -> Host<'a, D> {
+        Host { answers, held: held.map(|(held, _)| held), needs: RefCell::new(Vec::new()), taken: Cell::new(0), room: Cell::new(held.map_or(0, |(_, room)| room)), asks }
+    }
+
+    /// A host of the same answers that reads nothing it holds beside them, for the same request.
+    pub fn answers_alone(&self) -> Host<'a, D> {
+        Host::holding(self.answers, None, self.asks)
+    }
+
+    /// What the request asks of its statement: its whole analysis, or the columns of its result
+    /// alone, which a read that only the rest of the analysis turns on is left out of ([`Asks`]).
+    pub fn asks(&self) -> Asks {
+        self.asks
     }
 
     /// The answers the host gave.
@@ -53,12 +67,13 @@ impl<'a, D: Describe> Host<'a, D> {
         self.answers
     }
 
-    /// Run `f` over these answers on the engine's stack ([`crate::stack`]), with what it held,
-    /// how many lookups took what it held and the needs it records carried back here.
+    /// Run `f` over these answers on the engine's stack ([`crate::stack`]), for the same request,
+    /// with what it held, how many lookups took what it held and the needs it records carried back
+    /// here.
     pub fn on_engine_stack<T: Send>(&self, f: impl FnOnce(&Host<'_, D>) -> T + Send) -> T {
-        let (answers, held, taken, room) = (self.answers, self.held, self.taken.get(), self.room.get());
+        let (answers, held, taken, room, asks) = (self.answers, self.held, self.taken.get(), self.room.get(), self.asks);
         let (value, needs, taken, room) = crate::stack::run(move || {
-            let host = Host { answers, held, needs: RefCell::new(Vec::new()), taken: Cell::new(taken), room: Cell::new(room) };
+            let host = Host { answers, held, needs: RefCell::new(Vec::new()), taken: Cell::new(taken), room: Cell::new(room), asks };
             let value = f(&host);
             (value, host.needs.into_inner(), host.taken.get(), host.room.get())
         });

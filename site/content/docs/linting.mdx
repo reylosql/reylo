@@ -1,0 +1,402 @@
+---
+title: Linting
+description: Check SQL files for database errors and missing indexes with reylo lint, or write custom lint rules over reylo analyze output.
+---
+
+Run `reylo lint` to check every `.sql` statement against your dev database for errors and missing indexes. Nothing executes and no rows are needed:
+
+```terminal
+$ reylo lint queries
+✓ queries/get_user.sql
+queries/latest-posts.sql:5:3: column u.emial does not exist (42703)
+    u.emial
+    ^^^^^^^
+queries/post.sql:3:25: operator does not exist: text = integer (42883)
+  join users u on u.email = p.author_id
+                          ^
+
+✗ Errors in 2 of 3 statements
+```
+
+## Missing indexes
+
+Reylo also plans each statement with `EXPLAIN` to catch unindexed filters and joins on Postgres, MySQL, and SQLite:
+
+```terminal
+$ reylo lint q
+q/calls_by_status.sql:1:20: Postgres reads every row of calls: no index serves its filter status = :status
+  select id, at from calls where status = :status
+                     ^^^^^
+✓ q/recent_calls.sql
+q/workspace_calls.sql:2:6: Postgres reads every row of workspaces: no index serves its filter name = :workspace
+  from workspaces w
+       ^^^^^^^^^^
+✓ q/workspaces.sql
+
+✗ Missing indexes: 2 of 4 statements read every row of a table
+```
+
+After adding indexes on `calls (status)` and `workspaces (name)`:
+
+```terminal
+$ reylo lint q
+✓ q/calls_by_status.sql
+✓ q/recent_calls.sql
+✓ q/workspace_calls.sql
+✓ q/workspaces.sql
+
+✓ No errors or missing indexes in 4 statements
+```
+
+Missing-index warnings also appear in your editor hover and generated TypeScript doc comments without failing the type check. If a table is locked when it's planned, those omit the warning rather than wait more than a second.
+
+## Watch mode and CI
+
+Pass `--watch` to check again whenever a `.sql` file is saved, added, or removed:
+
+```terminal
+$ reylo lint queries --watch
+Watching queries (checks on save, Ctrl-C to stop)
+
+06:39:15
+✓ queries/get_user.sql
+queries/latest-posts.sql:5:3: column u.emial does not exist (42703)
+    u.emial
+    ^^^^^^^
+✓ queries/post.sql
+
+✗ Errors in 1 of 3 statements
+
+06:39:19
+✓ queries/get_user.sql
+✓ queries/latest-posts.sql
+✓ queries/post.sql
+
+✓ No errors or missing indexes in 3 statements
+```
+
+Between saves, `--watch` sends no database traffic, so idle serverless databases stay suspended. It reloads `.reylo.yaml` and `.env` on change and refuses to start under `CI`.
+
+Pass files, directories, or quoted globs. Use `-` for standard input, and `--url` to target another database:
+
+```sh
+reylo lint q/calls_by_status.sql
+reylo lint q
+reylo lint 'q/**/*.sql'
+reylo lint - < q/calls_by_status.sql
+reylo lint q --watch
+```
+
+In CI, pair `reylo lint` with Reylo Migrate to apply pending migrations to a shadow database and lint against it:
+
+```sh
+reylo migrate deploy --dry-run -- reylo lint queries
+```
+
+The command exits 0 when every statement is clean. It exits 1 on an error, missing index, or locked table, and 2 when the database or input cannot be read.
+
+How `reylo lint` checks your queries:
+
+- **Errors.** Checks every statement against the database, including untyped parameters, using the same diagnostics as `reylo analyze`.
+- **Filters and joins.** Reports unindexed filters and joins from `EXPLAIN`, including Postgres and SQLite expression filters like `lower(name) = :name`. Unfiltered reads, `order by` sorts, `<>`, and the preserved side of an outer join aren't flagged. An `and` passes if any term is indexed, while `or` needs every branch indexed.
+- **Empty databases.** Postgres plans inside a rolled-back transaction with `enable_seqscan`, partition pruning, and custom plans off, then checks `pg_catalog`. MySQL binds typed stand-in values and checks `information_schema.statistics`. SQLite reads `EXPLAIN` and `EXPLAIN QUERY PLAN` against its index pragmas.
+- **Dialects.** Checks errors on every dialect. Index checks run on Postgres, MySQL, and SQLite; ClickHouse and SQL Server check errors only.
+- **MySQL lookups.** MySQL plans with parameter values filled in. When an earlier key lookup finds no row, MySQL stops planning and skips joined tables after it.
+- **Locked tables.** Planning waits at most a second on a locked table. A statement whose table is locked is reported as an error, and `reylo lint` exits with 1.
+
+## Custom lint rules [#custom-lint-rules]
+
+Each JSON line from [`reylo analyze`](/docs/reylo/cli#reylo-analyze) holds what Reylo infers for one statement. Write a custom rule as a plain function over it:
+
+```ts title="scripts/rules.ts"
+import type { TypeDefs } from "reylo";
+
+type Statement = TypeDefs.StatementDescriptor & { file: string };
+
+// Every query says what it does, which an editor shows on hover.
+export function documented({ comment }: Statement): string[] {
+  return comment ? [] : ["has no comment saying what it does"];
+}
+```
+
+Pipe `reylo analyze` into a small runner that calls every exported rule on each statement:
+
+```ts title="scripts/lint-queries.ts"
+import { text } from "node:stream/consumers";
+import * as rules from "./rules.ts";
+
+let failed = false;
+for (const line of (await text(process.stdin)).trim().split("\n")) {
+  const statement = JSON.parse(line);
+  for (const problem of Object.values(rules).flatMap((rule) => rule(statement))) {
+    console.error(`${statement.file}: ${problem}`);
+    failed = true;
+  }
+}
+process.exit(failed ? 1 : 0);
+```
+
+Run it against your dev database. Reylo analyzes each query without running it:
+
+```terminal
+$ reylo analyze 'queries/**/*.sql' | node scripts/lint-queries.ts
+queries/billing/free_invoices.sql: reads public.invoices without org_id = :org_id
+queries/billing/list_invoices.sql: sorts on no unique key, so rows that tie can move between pages
+queries/billing/set_cents.sql: reads public.invoices without deleted_at IS NULL
+queries/jobs/claim_job.sql: leaves state on its connection, which a pooler hands to other queries
+queries/jobs/set_tenant.sql: leaves state on its connection, which a pooler hands to other queries
+queries/orgs/delete_org.sql: touches public.invoices, which belongs to queries/billing/
+queries/orgs/delete_org.sql: touches public.invoices with no read to check
+queries/reports/archive_invoices.sql: touches public.invoices, which belongs to queries/billing/
+queries/reports/archive_invoices.sql: does more than read, but reports run on a replica
+queries/reports/revenue.sql: touches public.invoices, which belongs to queries/billing/
+queries/users/get_users.sql: has no comment saying what it does
+queries/users/get_users.sql: is named get_ but returns any number of rows
+```
+
+The patterns below run against this Postgres schema and set of queries:
+
+<Details summary="View the schema and queries" id="example-queries">
+
+```sql tab="schema.sql"
+create table orgs (id int primary key, name text not null);
+create table users (id int primary key, org_id int not null references orgs on delete cascade, email text not null unique);
+create table invoices (id int primary key, org_id int not null references orgs on delete cascade, cents int not null, created_at timestamptz not null default now(), deleted_at timestamptz);
+```
+
+```sql tab="queries/billing/free_invoices.sql"
+-- An org's invoices with nothing to pay.
+select id, cents from invoices
+where (org_id = :org_id or cents = 0) and deleted_at is null
+```
+
+```sql tab="queries/billing/get_invoice.sql"
+-- One invoice by its id.
+select id, org_id, cents from invoices where id = :id and org_id = :org_id and deleted_at is null
+```
+
+```sql tab="queries/billing/list_invoices.sql"
+-- An org's invoices, newest first.
+select id, cents, created_at from invoices
+where org_id = :org_id and deleted_at is null
+order by created_at desc
+```
+
+```sql tab="queries/billing/set_cents.sql"
+-- Changes an invoice's amount.
+update invoices set cents = :cents where id = :id and org_id = :org_id
+```
+
+```sql tab="queries/jobs/claim_job.sql"
+-- Holds a job's lock until the connection closes.
+select pg_advisory_lock(:job_id)
+```
+
+```sql tab="queries/jobs/set_tenant.sql"
+-- Sets the org for row-level security.
+select set_config('app.org_id', :org_id, false)
+```
+
+```sql tab="queries/orgs/delete_org.sql"
+-- Deletes an org and everything it owns.
+delete from orgs where id = :id
+```
+
+```sql tab="queries/reports/archive_invoices.sql"
+-- Deletes invoices older than a year.
+delete from invoices where created_at < now() - interval '1 year'
+```
+
+```sql tab="queries/reports/revenue.sql"
+-- Revenue per org.
+select o.id, o.name, coalesce(sum(i.cents), 0) as cents
+from orgs o left join invoices i on i.org_id = o.id
+group by o.id
+```
+
+```sql tab="queries/users/get_users.sql"
+select id, email from users where org_id = :org_id
+```
+
+```sql tab="queries/users/list_users.sql"
+-- An org's users, by email.
+select id, email from users where org_id = :org_id order by email
+```
+
+</Details>
+
+### Table ownership
+
+Map each protected table to its owning query directory, failing closed when `capabilities.tables` is `"unknown"`. Postgres qualifies names by schema (`public.invoices`), MySQL by database, and SQLite uses bare names:
+
+```ts title="scripts/rules.ts"
+// The directory that owns each table.
+const owners: Record<string, string> = {
+  "public.invoices": "queries/billing/",
+};
+
+export function ownership({ file, capabilities }: Statement): string[] {
+  const tables = capabilities?.tables ?? {};
+  if (tables === "unknown") return ["may touch tables Reylo can't name"];
+  return Object.keys(tables)
+    .filter((table) => owners[table] && !file.startsWith(owners[table]))
+    .map((table) => `touches ${table}, which belongs to ${owners[table]}`);
+}
+```
+
+The `delete_org.sql` query never names `invoices`, yet Reylo follows `on delete cascade` and reports the write:
+
+```terminal
+queries/orgs/delete_org.sql: touches public.invoices, which belongs to queries/billing/
+queries/reports/archive_invoices.sql: touches public.invoices, which belongs to queries/billing/
+queries/reports/revenue.sql: touches public.invoices, which belongs to queries/billing/
+```
+
+Pair this with your linter's import rules to restrict which app modules can import each owner directory.
+
+### Required conditions
+
+On Postgres, `capabilities.reads` lists each table read from the database's plan and the conditions applied to every row.
+
+Check them to require tenant or soft-delete filters on protected tables:
+
+```ts title="scripts/rules.ts"
+// The conditions every read of each table must keep, outside reports, which read every org.
+const required: Record<string, { column: string; op: string; param?: string }[]> = {
+  "public.invoices": [
+    { column: "org_id", op: "=", param: "org_id" },
+    { column: "deleted_at", op: "IS NULL" },
+  ],
+};
+
+export function requiredConditions({ file, capabilities }: Statement): string[] {
+  if (file.startsWith("queries/reports/")) return [];
+  if (!capabilities) return ["has no capabilities to check"];
+  const { tables, reads } = capabilities;
+  if (tables === "unknown") return ["may touch tables Reylo can't name"];
+  const touched = new Set([...Object.keys(tables), ...(reads ?? []).map((read) => read.table)]);
+  return Object.keys(required).filter((table) => touched.has(table)).flatMap((table) => {
+    const found = reads?.filter((read) => read.table === table) ?? [];
+    // A table written with no read is one the statement inserts into or a foreign key could reach.
+    if (!reads || (!found.length && tables[table] === "read")) return [`touches ${table} with no read to check`];
+    return found.flatMap(({ conditions }) =>
+      required[table]!
+        .filter((want) => !conditions.some((c) => c.column === want.column && c.op === want.op && c.param === want.param))
+        .map((want) => `reads ${table} without ${want.column} ${want.op}${want.param ? ` :${want.param}` : ""}`),
+    );
+  });
+}
+```
+
+An `OR` keeps both branches in one condition, `(org_id = :org_id) OR (cents = 0)`, which compares no single column, so it won't match. An `update` on `invoices` without `deleted_at is null` fails too:
+
+```terminal
+queries/billing/free_invoices.sql: reads public.invoices without org_id = :org_id
+queries/billing/set_cents.sql: reads public.invoices without deleted_at IS NULL
+queries/orgs/delete_org.sql: touches public.invoices with no read to check
+```
+
+The last one deletes invoices through `on delete cascade`, which no read covers, so Reylo leaves `reads` out.
+
+Each condition holds its `sql`, and where it compares one of the table's columns, the `column`, the `op` and the `param` or `value` it's compared with:
+
+```json
+{ "sql": "org_id = :org_id", "column": "org_id", "op": "=", "param": "org_id" }
+```
+
+Postgres carries equalities through joins, subqueries, and views, so `join orgs o on i.org_id = o.id where o.id = :org_id` still lists `org_id = :org_id` on `invoices`. Predicates from partial indexes the plan relies on appear too, and so do row-level security policies that apply to the role you analyze as, so run it as the role production connects as. A foreign key's check isn't a read, so an insert that points at another org's invoice passes the rule: a composite key such as `foreign key (org_id, invoice_id) references invoices (org_id, id)` keeps it in its org.
+
+### Read-only directories
+
+Require queries routed to a read replica to perform plain reads with no locks or side effects:
+
+```ts title="scripts/rules.ts"
+// Reports run on a read replica.
+export function readOnlyReports({ file, capabilities: c }: Statement): string[] {
+  if (!file.startsWith("queries/reports/")) return [];
+  const reads = c !== undefined && c.tables !== "unknown" && Object.values(c.tables).every((access) => access === "read");
+  return reads && !c.ddl && !c.transaction && !c.session && !c.external ? [] : ["does more than read, but reports run on a replica"];
+}
+```
+
+Any write or row lock under `queries/reports/` fails the rule:
+
+```terminal
+queries/reports/archive_invoices.sql: does more than read, but reports run on a replica
+```
+
+### Connection state
+
+A transaction pooler such as PgBouncer hands each query whichever connection is free. Flag statements that leave connection state so it cannot leak to unrelated queries:
+
+```ts title="scripts/rules.ts"
+// A pooler gives each query whichever connection is free.
+export function noConnectionState({ capabilities }: Statement): string[] {
+  return capabilities?.session ? ["leaves state on its connection, which a pooler hands to other queries"] : [];
+}
+```
+
+Session locks, temp tables, and `SET` or `set_config(…, false)` all set `capabilities.session`. So do `PREPARE` and `LISTEN`:
+
+```terminal
+queries/jobs/claim_job.sql: leaves state on its connection, which a pooler hands to other queries
+queries/jobs/set_tenant.sql: leaves state on its connection, which a pooler hands to other queries
+```
+
+### Names that match cardinality
+
+Check file prefixes against `result.cardinality` so `get_` queries return at most one row and `list_` queries return many:
+
+```ts title="scripts/rules.ts"
+// get_ returns one row at most, and list_ any number.
+export function namesMatchCardinality({ file, result }: Statement): string[] {
+  const name = file.split("/").at(-1)!;
+  if (name.startsWith("get_") && result.cardinality === "many") return ["is named get_ but returns any number of rows"];
+  if (name.startsWith("list_") && result.cardinality !== "many") return ["is named list_ but returns one row at most"];
+  return [];
+}
+```
+
+A `get_` query whose filter does not guarantee a unique row fails the check:
+
+```terminal
+queries/users/get_users.sql: is named get_ but returns any number of rows
+```
+
+### Stable pagination
+
+Require every `list_` query to sort on a unique key so tied rows cannot move between pages:
+
+```ts title="scripts/rules.ts"
+// A list sorts on a unique key, or rows that tie can move between pages.
+export function stablePages({ file, result }: Statement): string[] {
+  if (!file.split("/").at(-1)!.startsWith("list_")) return [];
+  const sorted = new Set(result.order?.map((key) => key.column));
+  const total = result.unique?.some((key) => key.every((column) => sorted.has(column)));
+  return total ? [] : ["sorts on no unique key, so rows that tie can move between pages"];
+}
+```
+
+Two invoices can share a `created_at`, so the invoice list fails:
+
+```terminal
+queries/billing/list_invoices.sql: sorts on no unique key, so rows that tie can move between pages
+```
+
+Sorting by `created_at desc, id desc` puts `id` into `result.order` and satisfies the rule.
+
+## What a rule can read
+
+Each JSON descriptor conforms to [Reylo Type Defs](/docs/typedefs) and exposes these fields:
+
+- **Statement metadata:** The `file` field holds the analyzed path, and `comment` holds leading SQL comments shown on hover. Statement type appears in `kind`, such as `select` or `delete`.
+- **Parameters and columns:** Both `params` and `result.columns` list the name, type, and nullability of every parameter and column.
+- **Cardinality, keys, and order:** The `result.cardinality` field distinguishes `one` and `at_most_one` from `many` and `none`. Unique column sets live in `result.unique`, and sorted columns live in `result.order`.
+- **Table access:** Each touched table in `capabilities.tables` maps to `read`, `readlock` for locks, or `write`. Analysis follows views, foreign-key actions, and sequence defaults. A function or trigger whose body Reylo doesn't read makes it `"unknown"`.
+- **Read conditions:** On Postgres, `capabilities.reads` lists each planned table read as `{ table, conditions }`. Each condition applies to every row read there, including join equalities and partial-index predicates, and gives its `sql` with its `column`, `op` and `param` or `value`. Only `reylo analyze` fills the field in. It is absent on other databases, when no plan is made, beside `"unknown"` tables, and when a foreign key's action may change rows.
+- **Side effects:** Flags on `capabilities` mark what else a statement may do:
+  - `ddl` changes the schema.
+  - `transaction` begins or ends a transaction.
+  - `session` leaves state on the connection.
+  - `external` reaches outside the database.
+- **Diagnostics:** Statement errors appear in `diagnostics`.

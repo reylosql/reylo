@@ -1,0 +1,1 @@
+select id, first_value(status) over (partition by customer_id order by placed) as first_status, last_value(total) over (order by id rows between current row and unbounded following) as last_total, first_value(total) over (order by id rows between 1 following and 1 following) as next_total, last_value(shipped) over (order by id rows current row) as shipped from orders

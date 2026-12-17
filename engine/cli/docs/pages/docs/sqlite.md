@@ -445,18 +445,20 @@ That includes `sql.js` and SQLite Wasm, plus packages like Prisma's adapters, As
 
 ## Nullability
 
-Each column can be null unless Reylo can tell it [never is](https://reylo.dev/docs/inference#left-joins). SQLite reports nothing about nulls, so Reylo reads the schema and its own table of functions. On SQLite:
+Each column can be null unless Reylo can tell it [never is](https://reylo.dev/docs?example=left-joins#inference). SQLite reports nothing about nulls, so Reylo reads the schema and its own table of functions. On SQLite:
 
 - **Division** by a column is nullable, since dividing by zero returns `NULL`. So is a remainder by a fraction under 1, such as `x % 0.5`. The one exception is arithmetic on a `REAL` with [no answer](https://reylo.dev/docs/sqlite#limits).
 - **A column beside an aggregate** with no `group by` is nullable. The query returns its one row over no rows too.
 - **Over a window**, `sum`, `avg` and `group_concat` are nullable.
 - **What a write returns.** A column a write sets to a non-null value isn't null in `returning`. A `before` trigger on the write turns this off.
+- **An aggregate's `filter (where …)`** narrows its own arguments the same way `where` narrows the select list.
+- **Testing a view, subquery, or non-recursive `with` query column** narrows it only when every read returns the same value. SQLite may evaluate it again, so a test won't narrow columns calling `random()` or date/time functions. Nor does it narrow columns with a scalar subquery or a function outside Reylo's table.
 
-To say a value is never null, write `coalesce(x, …)` or `where x is not null`.
+To say a value is never null, write `coalesce(x, …)`. Outside the cases above, `where x is not null` works too.
 
 ## Cardinality
 
-Reylo infers [how many rows](https://reylo.dev/docs/inference#unique-keys) a query returns. On SQLite:
+Reylo infers [how many rows](https://reylo.dev/docs?example=unique-keys#inference) a query returns. On SQLite:
 
 - **`integer primary key`** is a key, and so is a unique index. A partial index or one on an expression isn't.
 - **An insert with `returning`** returns a row per row it inserts. An `insert … select` inserts a row per row of its `select`. It returns `null` where something can skip the row, such as `on conflict do nothing`.
@@ -485,6 +487,8 @@ A parameter accepts the same values `.run()` returns for its type. You can pass 
 | `BLOB` | `Uint8Array` |
 | `NUMERIC`, a `BOOLEAN` or `DATE` column's included | `number`, `string` or `boolean` |
 | A typed JSON parameter | what its schema admits |
+
+For an `INTEGER` parameter, `.run()` binds whole numbers below 2^53 as SQLite `INTEGER`. Outside JSON parameters, `true` and `false` bind as `INTEGER` `1` and `0`. Integer division (`total_cents / :d`) and FTS5 `rowid` lookups then match a literal. Fractions like `2.5` stay `REAL`, and parameters that may be `REAL` keep the driver's binding. D1 and Durable Objects bind every number as `REAL`, and `sqlite3` binds one outside the 32-bit range as `REAL`.
 
 A `BLOB` parameter takes only a `Uint8Array`. It rejects base64 or hex text, which SQLite would store as `TEXT`. Decode the text into a `Uint8Array` first.
 

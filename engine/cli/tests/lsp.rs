@@ -170,6 +170,18 @@ impl Client {
         self.notify("textDocument/didOpen", json!({ "textDocument": { "uri": uri, "languageId": "sql", "version": 1, "text": text } }));
     }
 
+    /// Returns once the analysis of each of `uris`, files opened for the first time, is queued: the
+    /// server publishes such a file's diagnostics as it locates the file, then queues its analysis,
+    /// before it reads its next message, so a request answered after those publishes comes after the
+    /// analyses are queued.
+    fn fence(&mut self, uris: &[&str]) {
+        let until = Instant::now() + Duration::from_secs(30);
+        while !uris.iter().all(|uri| self.diagnostics.iter().any(|(u, _)| u == uri)) {
+            self.receive(until).expect("a file was never located");
+        }
+        self.request("textDocument/hover", json!({ "textDocument": { "uri": uris[0] }, "position": { "line": 0, "character": 0 } }));
+    }
+
     fn change(&mut self, uri: &str, version: i64, text: &str) {
         self.notify("textDocument/didChange", json!({ "textDocument": { "uri": uri, "version": version }, "contentChanges": [{ "text": text }] }));
     }
@@ -655,13 +667,7 @@ fn a_statement_behind_another_sessions_lock_waits_rather_than_shows_an_error() {
     let nested = format!("{table}_nested");
     run_in(&project.0, &format!("drop table if exists {table}, {nested}; create table {table} (id int primary key, name text not null); create table {nested} (like {table})"));
     // Another session holds the table's lock for longer than the editor waits for one.
-    let mut holder = Command::new(env!("CARGO_BIN_EXE_reylo")).args(["run", &format!("begin; lock table {table}, {nested} in access exclusive mode; select pg_sleep(60)")]).current_dir(&project.0).env_remove("DATABASE_URL").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-    let held = format!("select 'held-' || count(*) as h from pg_locks where relation = '{table}'::regclass and mode = 'AccessExclusiveLock'");
-    let until = Instant::now() + Duration::from_secs(30);
-    while !run_in(&project.0, &held).contains("held-1") {
-        assert!(Instant::now() < until, "the lock was never taken");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    let holder = hold(&project.0, &[table.as_str(), nested.as_str()]);
 
     let sqlite = Project::new("beside-lock");
     let mut client = Client::start(&project.0);
@@ -670,18 +676,8 @@ fn a_statement_behind_another_sessions_lock_waits_rather_than_shows_an_error() {
     client.open(&uri, &text);
     // Wait for the describe itself, not just the holder. The same request must still be
     // waiting when the other project's database diagnostic arrives.
-    let waiting = |relation: &str| run_in(&project.0, &format!("select 'wait' || 'ing-' || pid || '-' || waitstart as w from pg_locks where relation = '{relation}'::regclass and mode = 'AccessShareLock' and not granted and waitstart is not null"));
-    let wait_for_describe = |relation: &str| {
-        let until = Instant::now() + Duration::from_secs(30);
-        loop {
-            let locks = waiting(relation);
-            if locks.contains("waiting-") {
-                break locks;
-            }
-            assert!(Instant::now() < until, "the describe of {relation} never waited for the lock");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    };
+    let waiting = |relation: &str| waiting(&project.0, relation);
+    let wait_for_describe = |relation: &str| wait_for_describe(&project.0, relation);
     let before = wait_for_describe(&table);
     let other = sqlite.uri("q.sql");
     client.open(&other, "select nope from users");
@@ -717,8 +713,7 @@ fn a_statement_behind_another_sessions_lock_waits_rather_than_shows_an_error() {
     assert_eq!(waiting(&nested), before, "the new root waited for the old one");
 
     // The holding session ends, which a client stopped mid-`pg_sleep` would not end until it woke.
-    run_in(&project.0, &format!("select pg_terminate_backend(pid) from pg_locks where relation = '{table}'::regclass and mode = 'AccessExclusiveLock'"));
-    let _ = holder.wait();
+    release(&project.0, &table, holder);
     // The next analysis at the old root cannot finish before the delayed reply.
     switching.open(&uri, &format!("select nope from {table}"));
     switching.wait_for(&uri, "nope");
@@ -743,6 +738,95 @@ fn a_statement_behind_another_sessions_lock_waits_rather_than_shows_an_error() {
     run_in(&project.0, &format!("drop table {table}, {nested}"));
 }
 
+/// What `pg_locks` holds of the test database's `relation` in `mode`: a relation's oid is another
+/// relation's in another database.
+fn locks_of(relation: &str, mode: &str) -> String {
+    format!("from pg_locks where database = (select oid from pg_database where datname = current_database()) and relation = '{relation}'::regclass and mode = '{mode}'")
+}
+
+/// A session of its own that holds an exclusive lock on each of `relations` for longer than an
+/// editor waits for one, once the server has granted every lock, until [`release`].
+fn hold(dir: &Path, relations: &[&str]) -> Child {
+    let holder = Command::new(env!("CARGO_BIN_EXE_reylo")).args(["run", &format!("begin; lock table {} in access exclusive mode; select pg_sleep(60)", relations.join(", "))]).current_dir(dir).env_remove("DATABASE_URL").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let until = Instant::now() + Duration::from_secs(30);
+    for relation in relations {
+        while !run_in(dir, &format!("select 'held-' || count(*) as h {} and granted", locks_of(relation, "AccessExclusiveLock"))).contains("held-1") {
+            assert!(Instant::now() < until, "the lock on {relation} was never taken");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    holder
+}
+
+/// The describes waiting on `relation`, each by its session and when it began to wait.
+fn waiting(dir: &Path, relation: &str) -> String {
+    run_in(dir, &format!("select 'wait' || 'ing-' || pid || '-' || waitstart as w {} and not granted and waitstart is not null", locks_of(relation, "AccessShareLock")))
+}
+
+/// Once a describe waits on `relation`: what [`waiting`] lists.
+fn wait_for_describe(dir: &Path, relation: &str) -> String {
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let locks = waiting(dir, relation);
+        if locks.contains("waiting-") {
+            return locks;
+        }
+        assert!(Instant::now() < until, "the describe of {relation} never waited for the lock");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Ends the session [`hold`] started, the one granted the exclusive lock on `relation`.
+fn release(dir: &Path, relation: &str, mut holder: Child) {
+    run_in(dir, &format!("select pg_terminate_backend(pid) {} and granted", locks_of(relation, "AccessExclusiveLock")));
+    let _ = holder.wait();
+}
+
+/// A statement queued behind another reads what that one read only while nothing is written to the
+/// database between: a change made while it waits, which adds the column it reads and lets `a` hold
+/// NULL at once, sends it back to read afresh rather than read `a` as never NULL beside the new
+/// column, an answer no schema gave. An edit sent after the change reads the change too. Each lock
+/// below holds a describe, so that the order is the test's, and each must still hold it when it is
+/// released, on the server `REYLO_TEST_PG` names. Skipped without one.
+#[test]
+fn queued_statements_read_one_schema_and_an_edit_sent_after_them_reads_afresh() {
+    let Ok(url) = std::env::var("REYLO_TEST_PG") else { return };
+    let project = server_project("grouped", &url);
+    std::fs::write(project.0.join(".reylo.yaml"), "{}\n").unwrap();
+    let id = std::process::id();
+    let (gate, held, table) = (format!("lsp_gate_{id}"), format!("lsp_held_{id}"), format!("lsp_grouped_{id}"));
+    run_in(&project.0, &format!("drop table if exists {gate}, {held}, {table}; create table {gate} (id int); create table {held} (id int); create table {table} (id int primary key, a int not null); insert into {table} values (1, 1), (2, 2)"));
+    let (gate_holder, held_holder) = (hold(&project.0, &[gate.as_str()]), hold(&project.0, &[held.as_str()]));
+    let mut client = Client::start(&project.0);
+    // While the project's statement waits on `gate`, the next two are queued together.
+    client.open(&project.uri("busy.sql"), &format!("select id from {gate}\n"));
+    let busy = wait_for_describe(&project.0, &gate);
+    let (first, behind) = (project.uri("first.sql"), project.uri("behind.sql"));
+    let read = format!("select a from {table} where id = 1\n");
+    client.open(&first, &read);
+    // Its describe opens `held` before `table`, so that it waits having read nothing of `table`, and
+    // then reads the column the change adds.
+    let reading = format!("select t.a from {held} h right join {table} t on false where t.id = 2 and t.x = 0\n");
+    client.open(&behind, &reading);
+    client.fence(&[first.as_str(), behind.as_str()]);
+    assert_eq!(waiting(&project.0, &gate), busy, "the statement before them gave up on its lock");
+    release(&project.0, &gate, gate_holder);
+    // `first` is analyzed, reading that `a` holds no NULL, and `behind` waits on `held`.
+    let behind_wait = wait_for_describe(&project.0, &held);
+    let before = client.hover_until(&first, &read, "select", |v| v.contains("\na: "));
+    assert!(sql_lines(&before).any(|l| l == "a: int4"), "{before}");
+    run_in(&project.0, &format!("begin; alter table {table} alter column a drop not null, add column x int not null default 0; update {table} set a = null where id = 2; commit"));
+    let edited = format!("select a, x from {table} where id = 1\n");
+    client.change(&first, 2, &edited);
+    assert_eq!(waiting(&project.0, &held), behind_wait, "the queued statement gave up on its lock");
+    release(&project.0, &held, held_holder);
+    let after = client.hover_until(&behind, &reading, "select", |v| v.contains("\na: "));
+    assert!(sql_lines(&after).any(|l| l == "a: int4?"), "{after}");
+    let summary = client.hover_until(&first, &edited, "select", |v| v.contains("\nx: "));
+    assert!(sql_lines(&summary).any(|l| l == "a: int4?"), "{summary}");
+    client.finish();
+    run_in(&project.0, &format!("drop table {gate}, {held}, {table}"));
+}
 
 /// `reylo run` of `sql` in `dir`, whether it ran: for what a server may not have, as an extension.
 fn try_run(dir: &Path, sql: &str) -> bool {

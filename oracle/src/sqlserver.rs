@@ -25,7 +25,7 @@
 //! type each value comes back as, which is what a driver decodes by: a column the engine types
 //! `int` that comes back as a `bigint` contradicts it.
 
-use crate::seed::{assignments, contradiction_written, key_repeats, length_contradiction, out_of_order, report, tick_digits, Report, Scenario, Tally, EMPTY, SCENARIOS};
+use crate::seed::{assignments, contradiction_written, key_repeats, length_contradiction, not_read_only, out_of_order, read_only, report, tick_digits, Report, Scenario, Tally, EMPTY, SCENARIOS};
 use reylo_engine::AnswerCache;
 use reylo_engine_core::types::{Kind, SizeUnit, Type};
 use reylo_engine::sqlserver::Conn;
@@ -594,6 +594,13 @@ async fn transaction_state(conn: &mut Conn) -> Result<(i64, i64), String> {
     Ok((n(0), n(1)))
 }
 
+/// How many log records the session's transaction has written in the case's database: a statement
+/// that writes adds some, and one that reads adds none.
+async fn logged(conn: &mut Conn) -> Result<Option<String>, String> {
+    let rows = texts(conn, "select cast(sum(database_transaction_log_record_count) as bigint) from sys.dm_tran_database_transactions where transaction_id = current_transaction_id() and database_id = db_id()").await?;
+    Ok(rows.into_iter().next().and_then(|row| row.into_iter().next()).flatten())
+}
+
 /// Seeds every table in a transaction left open, as `scenario` says; the rows each took.
 async fn seed(conn: &mut Conn, tables: &[Table], scenario: Scenario, refused: &mut HashSet<String>, bare: &mut Vec<String>) -> Result<String, String> {
     exec(conn, "begin transaction").await?;
@@ -844,7 +851,9 @@ pub async fn check(url: &str, statements: &[(String, String, Value)], timeout_ms
                 }
                 let shown = values.join(", ");
                 exec(&mut conn, "save transaction q").await?;
+                let before = if read_only(analysis) { logged(&mut conn).await? } else { None };
                 let outcome = run_one(&mut conn, &run_text(rewritten, decls, &values), timeout_ms).await;
+                let succeeded = matches!(outcome, Outcome::Rows(..));
                 match outcome {
                     Outcome::TimedOut => {
                         tallies[k].timed_out += 1;
@@ -906,6 +915,15 @@ pub async fn check(url: &str, statements: &[(String, String, Value)], timeout_ms
                     }
                 }
                 let (n, state) = transaction_state(&mut conn).await?;
+                // SQL Server has no read-only transaction, so its log says whether the run wrote. An
+                // error may have ended the transaction, and its log with it.
+                if n > 0 && read_only(analysis) && before.is_some() {
+                    let after = logged(&mut conn).await?;
+                    tallies[k].held |= succeeded || before != after;
+                    if before != after {
+                        problems.push(not_read_only(file, &format!("the transaction's log went from {} to {} records", before.as_deref().unwrap_or("no"), after.as_deref().unwrap_or("no")), &shown));
+                    }
+                }
                 if n == 0 || state == -1 {
                     if n > 0 {
                         exec(&mut conn, "rollback transaction").await?;

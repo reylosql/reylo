@@ -64,6 +64,8 @@ test("SQLite: a cast is SQLite's own, a date's to TEXT, JSON's through json(), a
     assert.equal(doc.text, "select json_extract(json(?), '$.a') as a, json_object('d', json(?), 's', ?) as d");
     assert.match(doc.code, /"doc":\{"type":\{"kind":"json"/);
     assert.deepEqual({ ...(await doc.query.run(db, { doc: { a: 5 }, inner: [1], text: "[1]" })) }, { a: 5, d: { d: [1], s: "[1]" } });
+    // A JSON truth value stays JSON's, alone as inside a document.
+    assert.deepEqual({ ...(await doc.query.run(db, { doc: { a: true }, inner: false, text: "t" })) }, { a: 1, d: { d: false, s: "t" } });
     const short = await built(root, url, "short", "select :s::varchar(3) as s, :x::real * 2 as x");
     await assert.rejects(short.query.run(db, { s: "abcd", x: 1 }), /Parameter "s" is varchar\(3\), at most 3 characters; got 4/);
     await assert.rejects(short.query.run(db, { s: "abc", x: "2" }), /Parameter "x" is real, a number other than NaN; got "2"/);
@@ -72,6 +74,23 @@ test("SQLite: a cast is SQLite's own, a date's to TEXT, JSON's through json(), a
     await assert.rejects(short.query.run(db, { s: "abc", x: NaN }), /Parameter "x" is real, a number other than NaN; got NaN/);
     assert.deepEqual({ ...(await short.query.run(db, { s: "abc", x: 1.25 })) }, { s: "abc", x: 2.5 });
     await assert.rejects(built(root, url, "flag", "select :b::boolean as b"), /SQLite has no boolean type/);
+  } finally {
+    db.close();
+    await closeSessions();
+  }
+});
+
+test("SQLite: an integer parameter and a BOOLEAN column's truth value bind as the INTEGER a literal is, where node:sqlite binds a number as a REAL", async () => {
+  const root = project();
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec("create table posts (id integer primary key, likes integer not null, ready boolean not null)");
+  db.exec("insert into posts (likes, ready) values (7, true), (8, false)");
+  try {
+    const half = await built(root, "file:./app.db", "half", "select likes / :d as share, typeof(:d) as d from posts where id = :id");
+    assert.deepEqual({ ...(await half.query.run(db, { d: 2, id: 1 })) }, { share: 3, d: "integer" });
+    const ready = await built(root, "file:./app.db", "ready", "select id, typeof(:ready) as t from posts where ready = :ready");
+    assert.deepEqual(plain(await ready.query.run(db, { ready: true })), [{ id: 1, t: "integer" }]);
+    assert.deepEqual(plain(await ready.query.run(db, { ready: false })), [{ id: 2, t: "integer" }]);
   } finally {
     db.close();
     await closeSessions();

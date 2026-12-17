@@ -32,6 +32,11 @@ pub enum Shape {
     Param(i32),
     /// The value of a scalar subquery that may find no row: the shape inside, or NULL.
     Nullable(Box<Shape>),
+    /// `a || b` of two objects: the keys of both, each holding `b`'s value where both have it.
+    /// SQL NULL where either is.
+    Merge { left: Box<Shape>, right: Box<Shape> },
+    /// `a - 'key'` of an object: its keys but `key`. SQL NULL where `a` is.
+    Without { object: Box<Shape>, key: String },
     /// What a guard (`coalesce`, `ifnull`) around a constructor returns, where the guard's type may make
     /// the document something else: `shape` where the server types column `index` of probe `probe`, the
     /// guard, as JSON, or, where `parsed` by a cast to JSON, as text, and otherwise a value of its type.

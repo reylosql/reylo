@@ -29,7 +29,7 @@ writeFileSync(join(project, "package.json"), JSON.stringify({
   dependencies: { reylo: `link:${posixRelative(project, join(repo, "dist", "reylo"))}` },
   devDependencies: {
     "@types/node": "^26.6.1",
-    typescript: "7.1.0-dev.20261118.1",
+    typescript: "7.1.2",
   },
 }, null, 2));
 writeFileSync(join(project, "tsconfig.json"), JSON.stringify({

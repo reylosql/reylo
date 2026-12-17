@@ -159,12 +159,14 @@ Pass a date or time in the same format. A `datetimeoffset` parameter takes its o
 
 ## Nullability
 
-Each column can be null unless Reylo can tell it never is ([Inference](https://reylo.dev/docs/inference#left-joins)). On SQL Server:
+Each column can be null unless Reylo can tell it never is ([Inference](https://reylo.dev/docs?example=left-joins#inference)). On SQL Server:
 
 - **The server's description.** Reylo starts from whether SQL Server describes each column as nullable. SQL Server marks most computed expressions nullable, such as `upper(name)`.
 - **Expressions over columns that are never null** are never null, such as `upper(u.name)` or `total * 2`. That holds with `ANSI_WARNINGS` on, as `mssql` sets it. An overflow then fails instead of giving `NULL`.
 - **A `where` test** makes its column non-null, even across a `left join`: `where o.total > @min` rules out a missing order.
-- **Counts and rankings** are never null: `count(*)`, `row_number()`, and `rank()`. In a group, neither is a `max` or `min` of a column that is never null.
+- **Counts and rankings** are never null: `count(*)`, `count_big(*)`, `row_number()`, and `rank()`.
+- **Aggregates over non-empty groups.** With a non-null argument, `sum`, `avg`, `min`, `max`, and `string_agg` infer non-null when every group holds a row. That includes `string_agg` with `within group (order by …)`. It holds for a plain `group by`, a positive-count `having`, or a `select` with no `from` and no `where`. Groupings with `rollup`, `cube`, `grouping sets`, or `group by all` leave them nullable. For example, `select max(total) as largest from orders having count(*) > 0` infers a non-null `largest`. Calling `.run()` still returns a row or `null`.
+- **Window functions.** Over a window, `sum`, `avg`, `min`, `max`, `first_value`, and `last_value` infer non-null when their argument is non-null. That requires no frame clause, or a frame spanning the current row such as `rows between 1 preceding and 1 following`. Named windows like `over w` and frames that can be empty, such as `rows between 1 following and 2 following`, leave them nullable.
 
 Compare non-null expressions with columns from a `left join`:
 
@@ -194,12 +196,12 @@ left join orders o on o.user_id = u.id
 
 Reylo infers how many rows a query returns from its keys, aggregates, and `top`:
 
-- **A key**: `where id = @id` on a primary key or a unique key returns at most one row. A key SQL Server converts to compare doesn't count. Compared with a number, the `varchar` keys `'01'` and `'1'` both equal `1`.
+- **A key**: `where id = @id` on a primary key or a unique key returns at most one row. It doesn't count when SQL Server converts the key to a type where two keys can be equal. Compared with a number, the `varchar` keys `'01'` and `'1'` both equal `1`. Compared with a `real`, the `int` keys `16777216` and `16777217` are equal too.
 - **A `top 1`**, `top (1)`, or `fetch next 1 rows only` returns at most one row.
 - **An aggregate** with no `group by` returns exactly one row. A `having` or `offset` clause, or a `top` that can be 0, lowers it to at most one.
 - **An aggregate in a subquery** reading only outer columns aggregates the outer query, such as `count(c.id)` in `(select count(c.id) from orders)`. The subquery returns a row per row it reads unless limited by `top 1` or `fetch next 1 rows only`. As a scalar column it can be `null`, and without that limit `without_array_wrapper` types it as a string instead of one object.
 - **A rollup or cube**: `group by rollup (…)` or `cube (…)` returns any number of rows even on a key lookup, because SQL Server adds total rows. Queries with `grouping sets`, `with rollup`, or `group by all` also return any number of rows. A plain `group by` on a key lookup still returns at most one row. A `top 1` or `fetch next 1 rows only` still limits `rollup (…)` or `cube (…)` to at most one.
-- **A write with `output`** returns what it outputs. An `insert … values` of one row returns one row, or at most one where a unique index ignores duplicates. An `update`, a `delete`, or a `merge` returns any number. A write with no `output` returns nothing, or the rows a trigger on its table returns.
+- **A write with `output`** returns what it outputs. An `insert … values` of one row returns one row, or at most one where a unique index ignores duplicates. An `update` or `delete` matching a unique key as above returns at most one row. Any other `update`, `delete`, or `merge` returns any number. A write with no `output` returns nothing, or the rows a trigger on its table returns.
 
 Inserting one row with `output` returns that single row:
 

@@ -10,7 +10,7 @@ use reylo_engine_core::errors::Errors;
 use reylo_engine_core::host::Lazy;
 use serde::Deserialize;
 
-pub use reylo_engine_core::api::{Analysis, Column, DbError, Diagnostic, Need, Param, Response, Scope};
+pub use reylo_engine_core::api::{Analysis, Asks, Column, DbError, Diagnostic, Need, Param, Response, Scope};
 
 /// What the host learned for one need: a describe is a [`RawDescribe`].
 pub type Answer = reylo_engine_core::api::Answer<RawDescribe>;
@@ -90,7 +90,7 @@ fn round_of(sql: &str, host: &Host) -> Response {
     let bundles = matches!(server, Server::Same | Server::Other { answers: true });
     let own;
     let host = if bundles {
-        own = Host::new(host.answers());
+        own = host.answers_alone();
         &own
     } else {
         host
@@ -229,6 +229,85 @@ mod tests {
             let (asked, refused) = (kept.asked, kept.refused);
             assert_eq!(read(run::<Postgres, _>(sql, &mut kept, &mut cache).unwrap()), alone, "{version} {bundles}");
             assert_eq!(kept.asked - asked, refused, "{version} {bundles}");
+        }
+    }
+
+    /// A server that answers every describe with one integer column of `users` and every catalog
+    /// query with no rows, with the extension of `version` where it has one (bundling a round's needs
+    /// where `bundles`, and analyzing a statement whole where it holds this build), and writes down
+    /// the text of every catalog query it is asked, a bundle's own included.
+    struct Recording {
+        version: Option<Value>,
+        bundles: bool,
+        asked: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl reylo_engine_core::replay::ConcurrentAnswerer<RawDescribe> for Recording {
+        type Error = String;
+        fn describe(&self, _sql: &str) -> impl std::future::Future<Output = Result<Result<RawDescribe, DbError>, String>> + Send {
+            async { Ok(Ok(RawDescribe { params: vec![], columns: vec![RawColumn { name: "id".into(), oid: 23, table: 16384, attnum: 1, typmod: -1 }] })) }
+        }
+        fn query(&self, sql: &str, params: &[Value]) -> impl std::future::Future<Output = Result<Result<Vec<Vec<Value>>, DbError>, String>> + Send {
+            let mut asked = self.asked.lock().unwrap();
+            asked.push(sql.to_string());
+            let answered = match (sql, &self.version) {
+                (PROBE_QUERY, Some(_)) => vec![vec![json!("0.1.0")]],
+                (VERSION_QUERY, Some(version)) => vec![vec![version.clone()]],
+                (ANALYZE_QUERY, Some(_)) => vec![vec![json!({ "params": [], "columns": [Column::new("id", reylo_engine_core::types::Type::integer(32), false)], "cardinality": "many" })]],
+                (ANSWER_QUERY, Some(_)) if self.bundles => {
+                    let needs: Vec<Value> = serde_json::from_str(params[0].as_str().unwrap()).unwrap();
+                    asked.extend(needs.iter().filter(|need| need["kind"] == "query").filter_map(|need| need["sql"].as_str().map(String::from)));
+                    let answered = needs.iter().map(|need| {
+                        let answer = match need["kind"].as_str() {
+                            Some("describe") => json!({ "describe": { "params": [], "columns": [{ "name": "id", "oid": 23, "table": 16384, "attnum": 1 }] } }),
+                            _ => json!({ "rows": [] }),
+                        };
+                        (need["id"].as_str().unwrap().to_string(), answer)
+                    });
+                    vec![vec![Value::Object(answered.collect())]]
+                }
+                _ => Vec::new(),
+            };
+            async move { Ok(Ok(answered)) }
+        }
+    }
+
+    #[test]
+    fn a_request_for_the_columns_alone_reads_no_key_and_no_effect_through_the_extension_or_not() {
+        use crate::cardinality::{COLUMNS_QUERY, TRIGGERS_QUERY, UNIQUE_KEYS_QUERY};
+        use crate::capabilities::TABLES_QUERY;
+        use reylo_engine_core::replay::{columns_concurrent, run_concurrent};
+        fn read(value: impl serde::Serialize) -> Value {
+            serde_json::to_value(value).unwrap()
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let same = json!({ "fingerprint": crate::FINGERPRINT });
+        for (version, bundles) in [(None, false), (Some(json!({ "fingerprint": "another" })), true), (Some(same.clone()), false)] {
+            let server = || Recording { version: version.clone(), bundles, asked: Default::default() };
+            for (sql, writes) in [("select * from users", false), ("update users set id = id returning id", true)] {
+                let context = format!("{version:?} {bundles} {sql}");
+                let (whole, alone) = (server(), server());
+                let analysis = runtime.block_on(run_concurrent::<Postgres, _>(sql, &whole, &mut AnswerCache::until_cleared())).unwrap();
+                let columns = runtime.block_on(columns_concurrent::<Postgres, _>(sql, &alone, &mut AnswerCache::until_cleared())).unwrap();
+                assert_eq!((read(&columns.columns), read(&columns.diagnostics)), (read(&analysis.columns), read(&analysis.diagnostics)), "{context}");
+                let (whole, alone) = (whole.asked.into_inner().unwrap(), alone.asked.into_inner().unwrap());
+                let (whole_asks, alone_asks) = (|text: &str| whole.iter().any(|sql| sql == text), |text: &str| alone.iter().any(|sql| sql == text));
+                // What the capabilities read, only for the whole analysis.
+                assert!(whole_asks(TABLES_QUERY) && !alone_asks(TABLES_QUERY), "{context}: {whole:?} {alone:?}");
+                // A server with this build inside analyzes the statement whole, its columns read
+                // from that.
+                if version.as_ref() == Some(&same) {
+                    assert!(alone_asks(ANALYZE_QUERY), "{context}: {alone:?}");
+                    continue;
+                }
+                // The relation's columns, which type the result, are read either way; its keys only
+                // for the whole analysis, and its triggers and rules too where the statement writes,
+                // since they say what its rows hold.
+                assert!(whole_asks(COLUMNS_QUERY.sql()) && alone_asks(COLUMNS_QUERY.sql()), "{context}");
+                assert!(whole_asks(UNIQUE_KEYS_QUERY.sql()) && !alone_asks(UNIQUE_KEYS_QUERY.sql()), "{context}: {alone:?}");
+                assert!(whole_asks(TRIGGERS_QUERY.sql()), "{context}");
+                assert_eq!(alone_asks(TRIGGERS_QUERY.sql()), writes, "{context}: {alone:?}");
+            }
         }
     }
 }

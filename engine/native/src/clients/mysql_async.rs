@@ -5,7 +5,9 @@
 use crate::{server_errors, AnswerCache, Analysis, AsyncAnswerer, DbError, HostError, HostErrorKind as Kind, ReplayError};
 use ::mysql_async::prelude::Queryable;
 use ::mysql_async::{Conn, Value as My};
+use reylo_engine_core::api::Columns;
 use reylo_engine_core::database::Database;
+use reylo_engine_core::errors::Does;
 use reylo_engine_mysql::Mysql;
 use serde_json::{json, Value};
 use std::future::Future;
@@ -98,7 +100,7 @@ impl Results {
 /// unanswered, and where it can't be, the analysis fails with why.
 pub async fn analyze(conn: &mut Conn, sql: &str, cache: &mut AnswerCache<Describe>) -> Result<Analysis, ReplayError<HostError>> {
     let mut results = Results::default();
-    let (analysis, _) = replay(conn, &mut results, sql, cache).await;
+    let (analysis, _) = replay(conn, &mut results, async |answers| crate::replay::run_async::<Mysql, _>(sql, answers, cache).await).await;
     // A connection a prepare left unanswered serves nothing more, the setting's restore included.
     if matches!(&analysis, Err(ReplayError::Host(e)) if e.kind == Kind::Unanswered) {
         return analysis;
@@ -126,24 +128,37 @@ pub async fn analyze(conn: &mut Conn, sql: &str, cache: &mut AnswerCache<Describ
 /// that answers lets go of its named locks here, before the analysis is given: a server is told of a
 /// session's end without a reply, and ends it, locks and all, in its own time.
 pub async fn analyze_holding(conn: &mut Conn, results: &mut Results, sql: &str, cache: &mut AnswerCache<Describe>) -> (Result<Analysis, ReplayError<HostError>>, bool) {
-    let (analysis, ran) = replay(conn, results, sql, cache).await;
-    if matches!(&analysis, Err(ReplayError::Host(e)) if e.kind == Kind::Unanswered) {
-        return (analysis, true);
+    let (analysis, ran) = replay(conn, results, async |answers| crate::replay::run_async::<Mysql, _>(sql, answers, cache).await).await;
+    spending(conn, analysis, ran, |analysis| analysis.does.as_ref()).await
+}
+
+/// The columns of `sql`'s result alone ([`reylo_engine_core::api::Asks::Columns`]), as
+/// [`analyze_holding`] reads its analysis, with whether they spent the session.
+pub async fn columns_holding(conn: &mut Conn, results: &mut Results, sql: &str, cache: &mut AnswerCache<Describe>) -> (Result<Columns, ReplayError<HostError>>, bool) {
+    let (columns, ran) = replay(conn, results, async |answers| crate::replay::columns_async::<Mysql, _>(sql, answers, cache).await).await;
+    spending(conn, columns, ran, |columns| columns.does.as_ref()).await
+}
+
+/// What a replay settled over `conn`, with whether it spent the session ([`analyze_holding`]): where
+/// a prepare of the statement `ran` and what it `does` may leave state on the session.
+async fn spending<T>(conn: &mut Conn, settled: Result<T, ReplayError<HostError>>, ran: bool, does: impl Fn(&T) -> Option<&Does>) -> (Result<T, ReplayError<HostError>>, bool) {
+    if matches!(&settled, Err(ReplayError::Host(e)) if e.kind == Kind::Unanswered) {
+        return (settled, true);
     }
-    let spent = ran && analysis.as_ref().map_or(true, |analysis| analysis.does.as_ref().is_none_or(|does| does.session));
+    let spent = ran && settled.as_ref().map_or(true, |settled| does(settled).is_none_or(|does| does.session));
     if spent {
         let _ = conn.query_drop("do release_all_locks()").await;
     }
-    (analysis, spent)
+    (settled, spent)
 }
 
-/// The analysis of `sql` over `conn`, with `results` held ([`Results`]), and whether a prepare of it
-/// ran there ([`Answers::ran`]).
-async fn replay(conn: &mut Conn, results: &mut Results, sql: &str, cache: &mut AnswerCache<Describe>) -> (Result<Analysis, ReplayError<HostError>>, bool) {
+/// What `run` settles over `conn`, with `results` held ([`Results`]), and whether a prepare of the
+/// statement ran there ([`Answers::ran`]).
+async fn replay<T>(conn: &mut Conn, results: &mut Results, run: impl AsyncFnOnce(&mut Answers<'_>) -> T) -> (T, bool) {
     results.hold(conn).await;
     let mut answers = Answers { conn, ran: false };
-    let analysis = crate::replay::run_async::<Mysql, _>(sql, &mut answers, cache).await;
-    (analysis, answers.ran)
+    let settled = run(&mut answers).await;
+    (settled, answers.ran)
 }
 
 /// The engine's needs, answered over a connection.

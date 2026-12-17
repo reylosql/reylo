@@ -3,7 +3,7 @@
 //! each artifact instantiates `call::<D>` for exactly one `D`, and a native host that links several
 //! databases picks one per request ([`crate::api::dialect_of`]).
 
-use crate::api::{Analysis, Answers, Describe, Response};
+use crate::api::{Analysis, Answers, Asks, Describe, Response};
 use crate::dialect::Dialect;
 use crate::errors::Errors;
 use crate::host::{Host, Lazy};
@@ -65,8 +65,12 @@ pub fn read_only_by(rule: bool, capabilities: Option<&crate::types::Capabilities
 }
 
 /// The analysis with the errors it may raise, whether it writes nothing and what it may do, read in
-/// one more round ([`crate::errors`]).
+/// one more round ([`crate::errors`]); none of them for a request that asks for the columns alone
+/// ([`Asks::Columns`]), which is answered with those.
 pub fn with_facts<D: Database + ?Sized>(mut analysis: Analysis, host: &Host<'_, D::Describe>) -> Response {
+    if host.asks() == Asks::Columns {
+        return Response::Analysis { analysis };
+    }
     let errors = if analysis.diagnostics.is_empty() { D::errors(&analysis, host) } else { Some(None) };
     match errors {
         Some(errors) => {

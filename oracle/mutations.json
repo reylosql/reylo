@@ -69,5 +69,12 @@
   { "check": "a row count past the cardinality that only some parameter values give, on ClickHouse", "statement": "clickhouse_cardinality/filtered_numbers.sql", "pointer": "/cardinality", "value": "at_most_one", "problem": "rows, typed at most one" },
   { "check": "a type a CAST fixes, on a column computed from a scalar subquery, on ClickHouse", "statement": "clickhouse_scalar_subqueries/cast_answer.sql", "pointer": "/columns/0/described", "value": "Array(Int16)", "problem": "came back as a Array(Int32), typed Array(Int16)" },
   { "check": "a geometry of another SRID than its type fixes, on Postgres", "statement": "postgis_types/plain.sql", "pointer": "/columns/1/type/srid", "value": 3857, "problem": "column location typed with SRID 3857 holds a geometry of SRID 4326" },
-  { "check": "a geometry of another shape than its type fixes, on MySQL", "statement": "mysql_geometry/columns.sql", "pointer": "/columns/1/type/subtype", "value": "linestring", "problem": "column loc typed a Linestring holds a Point" }
+  { "check": "a geometry of another shape than its type fixes, on MySQL", "statement": "mysql_geometry/columns.sql", "pointer": "/columns/1/type/subtype", "value": "linestring", "problem": "column loc typed a Linestring holds a Point" },
+  { "check": "a write called read-only, on Postgres", "statement": "keyed_writes/delete_using_with.sql", "pointer": "/readOnly", "value": true, "problem": "cannot execute DELETE in a read-only transaction" },
+  { "check": "a write inside a volatile function in a quoted schema called read-only, on Postgres", "statement": "read_only_labels/bump.sql", "pointer": "/readOnly", "value": true, "problem": "cannot execute nextval() in a read-only transaction" },
+  { "check": "a write called read-only, on MySQL", "statement": "mysql_with_writes/delete_in.sql", "pointer": "/readOnly", "value": true, "problem": "Cannot execute statement in a READ ONLY transaction" },
+  { "check": "a write called read-only, on SQLite", "statement": "sqlite_keyed_writes/delete_key_filter_correlated.sql", "pointer": "/readOnly", "value": true, "problem": "attempt to write a readonly database" },
+  { "check": "a write called read-only, on ClickHouse", "statement": "clickhouse_writes/alter_delete.sql", "pointer": "/readOnly", "value": true, "problem": "read-only by the analysis, and the database says otherwise" },
+  { "check": "a write called read-only, on SQL Server", "statement": "sqlserver_writes/delete_top.sql", "pointer": "/readOnly", "value": true, "problem": "the transaction's log went from" },
+  { "check": "a locking read called read-only, on MySQL", "statement": "mysql_statements/select_for_share.sql", "pointer": "/readOnly", "value": true, "problem": "lock(s) on tables and rows" }
 ]

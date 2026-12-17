@@ -15,7 +15,8 @@
 //!   filtered and not disabled ([`UNIQUE_KEYS`]), compared with a value SQL Server converts to the
 //!   column's type rather than the other way round. A column converted to the value's type
 //!   compares as its conversion does, which can make two keys equal: `'01'` and `'1'` both equal
-//!   `1`, two `bigint`s one `float`, and `'ß'` the `N'ss'` a SQL collation keeps apart.
+//!   `1`, two `int`s one `real`, two `bigint`s one `float`, and `'ß'` the `N'ss'` a SQL collation
+//!   keeps apart.
 //!   A variable the batch declared is such a value, of its declared type, where the statement
 //!   assigns no variable as it runs (`update … set @n = @n + 1`).
 //!   A common table expression named like a table is no table.
@@ -31,7 +32,7 @@ use crate::grouping::Grouping;
 use crate::levels::{Level, Levels};
 use reylo_engine_core::types::Cardinality;
 use serde_json::{json, Value};
-use sqlparser::ast::{BinaryOperator, Expr, FromTable, OutputClause, Query, Select, SetExpr, Statement, TableFactor, TableWithJoins, TopQuantity};
+use sqlparser::ast::{BinaryOperator, DataType, ExactNumberInfo, Expr, FromTable, OutputClause, Query, Select, SetExpr, Statement, TableFactor, TableWithJoins, TopQuantity};
 
 /// The columns of each unique index of the table `@P1` names, in key order: an index that is
 /// unique, not filtered (a filtered one holds only its filter's rows to it), not disabled and not
@@ -345,12 +346,46 @@ fn value_type(e: &Expr, names: Names) -> Option<ValueType> {
             .into(),
         )),
         Expr::UnaryOp { op: sqlparser::ast::UnaryOperator::Minus | sqlparser::ast::UnaryOperator::Plus, expr } => match value_type(expr, names)? {
-            ValueType::Named(t) if matches!(t.as_str(), "int" | "numeric" | "float") => Some(ValueType::Named(t)),
+            ValueType::Named(t) if matches!(t.as_str(), "int" | "numeric" | "float" | "real") => Some(ValueType::Named(t)),
             _ => None,
         },
-        Expr::Cast { data_type, expr, .. } if value_type(expr, names).is_some() => Some(ValueType::Named(data_type.to_string().split('(').next().unwrap_or_default().trim().to_ascii_lowercase())),
+        Expr::Cast { data_type, expr, .. } if value_type(expr, names).is_some() => Some(ValueType::Named(system_type(data_type))),
         _ => None,
     }
+}
+
+/// The name SQL Server's catalog gives a type the batch writes, lowercase and without its length,
+/// precision or scale, as `type_name()` gives a key column's: the one reading of a CAST's type and a
+/// DECLARE's. A `float` of at most 24 bits is a `real`, and `float(25)` to `float(53)` and
+/// `double precision` are a `float`; a name in brackets is the type it names (`[real]`). Any other
+/// type keeps its name, which a type no rule here knows keeps too.
+pub(crate) fn system_type(data_type: &DataType) -> String {
+    // `float(n)`: a `real` up to 24 bits, a `float` up to 53, and no type past them.
+    let float = |bits: Option<u64>| match bits {
+        None | Some(25..=53) => Some("float"),
+        Some(1..=24) => Some("real"),
+        Some(_) => None,
+    };
+    let known = match data_type {
+        DataType::Real => Some("real"),
+        DataType::DoublePrecision => Some("float"),
+        DataType::Float(ExactNumberInfo::None) => float(None),
+        DataType::Float(ExactNumberInfo::Precision(bits)) => float(Some(*bits)),
+        // `float(p, s)` and `float unsigned`, which SQL Server has no type for.
+        DataType::Float(_) | DataType::FloatUnsigned(_) => None,
+        // A name in brackets, or one sqlparser has no type for (`datetime2(7)`).
+        DataType::Custom(name, modifiers) => match (name.0.as_slice(), name.0.first().and_then(|p| p.as_ident())) {
+            ([_], Some(ident)) if ident.value.eq_ignore_ascii_case("float") => match modifiers.as_slice() {
+                [] => float(None),
+                [bits] => bits.trim().parse().ok().and_then(|bits| float(Some(bits))),
+                _ => None,
+            },
+            ([_], Some(ident)) => return ident.value.to_ascii_lowercase(),
+            _ => None,
+        },
+        _ => return data_type.to_string().split('(').next().unwrap_or_default().trim().to_ascii_lowercase(),
+    };
+    known.map_or_else(|| data_type.to_string(), String::from)
 }
 
 /// A variable's declared type: by its name as written, else by the one name that matches it in any
@@ -394,8 +429,10 @@ fn keeps_column(column: &KeyColumn, value: &Expr, names: Names) -> bool {
         // a SQL collation compares Unicode by Windows rules, which equal `'ß'` and `'ss'`.
         ("string", "unicode") => column.collation.as_deref().is_some_and(|c| !c.to_ascii_uppercase().starts_with("SQL_")),
         ("integer", "integer" | "exact") | ("exact", "integer" | "exact") => true,
-        // A float holds every int but not every bigint.
-        ("integer", "approximate") => column.ty != "bigint",
+        // The key is converted to the value's floating-point type, whose 24 bits (`real`) hold
+        // every `smallint` but not every `int`, and whose 53 (`float`) every `int` but not every
+        // `bigint`: 16777216 and 16777217 are one `real`.
+        ("integer", "approximate") => matches!((column.ty.as_str(), ty.as_str()), ("tinyint" | "smallint", _) | ("int", "float")),
         ("approximate", "integer" | "exact" | "approximate") => true,
         ("bit", "bit" | "integer") => true,
         ("uuid", "string" | "unicode" | "uuid") => true,
@@ -504,6 +541,36 @@ mod tests {
         assert_eq!(typed("select id from t where k = 9007199254740992e0", &[&k], None), Cardinality::Many);
         assert_eq!(typed("select id from t where k = @p_1 + 1", &[&k], None), Cardinality::Many);
         assert_eq!(typed("select id from t where k = -5", &[&k], None), Cardinality::AtMostOne);
+        assert_eq!(typed("select id from t where k = cast(1 as float)", &[&k], None), Cardinality::Many);
+    }
+
+    #[test]
+    fn a_key_compared_as_a_float_counts_where_the_float_holds_every_key() {
+        // A `real` has 24 bits: 16777216 and 16777217 are one `real`, so two `int` keys can match.
+        let id = [("id", "int")];
+        for value in ["cast(16777216 as real)", "cast(@p_1 as real)", "try_cast(@p_1 as real)", "cast(@p_1 as float(1))", "cast(@p_1 as float(24))", "cast(@p_1 as [real])", "cast(@p_1 as [float](24))", "cast(@p_1 as FLOAT (24))"] {
+            for sql in [format!("select a from t where id = {value}"), format!("select a from t where {value} = id"), format!("update t set a = 1 output inserted.id where id = {value}"), format!("delete from t output deleted.id where id = {value}")] {
+                assert_eq!(typed(&sql, &[&id], None), Cardinality::Many, "{sql}");
+            }
+        }
+        // A `float` of 25 to 53 bits holds every `int`, and a `real` every `smallint` and `tinyint`.
+        for value in ["cast(16777216 as float)", "cast(@p_1 as float(25))", "cast(@p_1 as float(53))", "cast(@p_1 as double precision)", "cast(@p_1 as [float](53))", "16777216e0", "@p_1", "16777216"] {
+            for sql in [format!("select a from t where id = {value}"), format!("update t set a = 1 output inserted.id where {value} = id")] {
+                assert_eq!(typed(&sql, &[&id], None), Cardinality::AtMostOne, "{sql}");
+            }
+        }
+        for column in ["smallint", "tinyint"] {
+            assert_eq!(typed("select a from t where id = cast(@p_1 as real)", &[&[("id", column)]], None), Cardinality::AtMostOne, "{column}");
+            assert_eq!(typed("select a from t where id = -cast(@p_1 as float(24))", &[&[("id", column)]], None), Cardinality::AtMostOne, "{column}");
+            assert_eq!(declared_as("select a from t where id = +@n", &[&[("id", column)]], None, &[("@n", "real")]), Cardinality::AtMostOne, "{column}");
+        }
+        // A sign keeps the value's type.
+        assert_eq!(typed("select a from t where id = -cast(@p_1 as float(24))", &[&id], None), Cardinality::Many);
+        assert_eq!(declared_as("select a from t where id = -@n", &[&id], None, &[("@n", "real")]), Cardinality::Many);
+        // A type the engine doesn't know, and a precision SQL Server refuses, bound nothing.
+        for ty in ["dbo.real", "float(54)", "[float](x)", "double", "float(10, 2)"] {
+            assert_eq!(typed(&format!("select a from t where id = cast(@p_1 as {ty})"), &[&id], None), Cardinality::Many, "{ty}");
+        }
     }
 
     #[test]
@@ -514,6 +581,8 @@ mod tests {
         // A variable of a type the column converts to, one the batch never declared, and one an
         // UPDATE sets as it runs.
         assert_eq!(declared_as("select a from t where id = @n", &[&id], None, &[("@n", "float")]), Cardinality::AtMostOne);
+        assert_eq!(declared_as("select a from t where id = @n", &[&id], None, &[("@n", "real")]), Cardinality::Many);
+        assert_eq!(declared_as("update t set a = 1 output inserted.a where @n = id", &[&id], None, &[("@n", "real")]), Cardinality::Many);
         assert_eq!(declared_as("select a from t where id = @n", &[&id], None, &[("@n", "nvarchar")]), Cardinality::Many);
         assert_eq!(declared_as("select a from t where id = @m", &[&id], None, &[("@n", "int")]), Cardinality::Many);
         assert_eq!(declared_as("update t set @n = a, a = 1 output inserted.a where id = @n", &[&id], None, &[("@n", "int")]), Cardinality::Many);

@@ -10,8 +10,8 @@
 
 use crate::analysis::{bare, bare_of, constant_key, diag, lexed, KeyClause, ResultTarget};
 use crate::analyze::{self, Analysis as Parsed};
-use crate::api::{Analysis, Column, DbError, Diagnostic, Param, RawDescribe, Scope};
-use crate::cardinality::{self, Catalog};
+use crate::api::{Analysis, Asks, Column, DbError, Diagnostic, Param, RawDescribe, Scope};
+use crate::cardinality::{self, by_relation, Catalog, RelationQuery};
 use crate::dialect::Dialect;
 use crate::host::{as_bool, as_str, as_strings, as_u32, Host, Lazy};
 use crate::infer::{self, Coercion, Trust};
@@ -120,7 +120,12 @@ macro_rules! base_type {
 /// 18) is never validated, so `convalidated` leaves it out. A table's CHECK says nothing where the
 /// table, or a partition or child a scan reads, is a foreign table, whose rows the server never
 /// checks; a domain's input function checks every value. Nothing is read under `standard_conforming_strings` off, where the
-/// server prints a string's backslashes doubled and the parser would read them so.
+/// server prints a string's backslashes doubled and the parser would read them so. The only
+/// CHECKs that can match are the relation's own and those of a domain one of its columns is
+/// declared as, whose `conrelid` is 0: both are found through `pg_constraint`'s index on
+/// `(conrelid, contypid)` before each is tested against a column, so the work follows the
+/// relation's CHECKs and not every CHECK in the database. A domain the test below reads must be in
+/// that array of column types too.
 pub const CHECKS_QUERY: &str = concat!(
     "SELECT a.attrelid::pg_catalog.int8, a.attnum::pg_catalog.int4, a.attname::pg_catalog.text, pg_catalog.pg_get_expr(k.conbin, k.conrelid, true), ",
     check_function_array!("p.proname::pg_catalog.text"),
@@ -134,7 +139,10 @@ pub const CHECKS_QUERY: &str = concat!(
     pairs!(),
     " JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) u.rel AND a.attnum OPERATOR(pg_catalog.=) u.att AND NOT a.attisdropped \
     JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) a.atttypid \
-    JOIN pg_catalog.pg_constraint k ON k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" AND k.convalidated \
+    JOIN pg_catalog.pg_constraint k ON (k.conrelid OPERATOR(pg_catalog.=) $1::pg_catalog.oid \
+        OR (k.conrelid OPERATOR(pg_catalog.=) '0'::pg_catalog.oid AND k.contypid OPERATOR(pg_catalog.=) ANY (ARRAY(SELECT v.atttypid FROM pg_catalog.pg_attribute v \
+          WHERE v.attrelid OPERATOR(pg_catalog.=) $1::pg_catalog.oid AND v.attnum OPERATOR(pg_catalog.>) 0 AND NOT v.attisdropped)))) \
+      AND k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" AND k.convalidated \
       AND ((k.conrelid OPERATOR(pg_catalog.=) a.attrelid AND k.conkey[1] OPERATOR(pg_catalog.=) a.attnum AND k.conkey[2] IS NULL \
           AND (NOT k.connoinherit OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhparent OPERATOR(pg_catalog.=) a.attrelid)) \
           AND NOT EXISTS (WITH RECURSIVE tree(rel) AS (SELECT a.attrelid UNION SELECT i.inhrelid FROM tree t JOIN pg_catalog.pg_inherits i ON i.inhparent OPERATOR(pg_catalog.=) t.rel) \
@@ -160,8 +168,8 @@ macro_rules! check_reads { ($attnum:literal) => { concat!(
 ) } }
 // The query of the rows [`REFUSES_NULL_QUERY`] documents, with `$enforced` the condition a CHECK meets to count.
 macro_rules! refuses_null_query { ($enforced:literal) => { concat!(
-    "WITH RECURSIVE rels(name, oid) AS (SELECT DISTINCT x.name, c.oid FROM ",
-    cardinality::names!("$1::pg_catalog.text[]", "$2::pg_catalog.int4", "x"),
+    "WITH RECURSIVE rels(name, oid) AS (SELECT x.name, c.oid FROM ",
+    cardinality::relation!("x"),
     " JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) ",
     cardinality::relation_named!("x.name"),
     "), \
@@ -231,12 +239,12 @@ macro_rules! refuses_null_query { ($enforced:literal) => { concat!(
 /// foreign table, which enforces no NOT NULL. A
 /// foreign table's CHECKs check nothing, and are left out, and so is a CHECK `NOT ENFORCED`, which
 /// `conenforced` says (PostgreSQL 18; before it every CHECK is enforced, and the column does not
-/// exist, so [`REFUSES_NULL_QUERY_BEFORE_18`] reads none). `$1` is `text[]` of relation names as the
-/// statement writes them, schema-qualified or resolved through the search path, `$2` how many; the
-/// relation is named as `$1` names it.
-pub const REFUSES_NULL_QUERY: &str = refuses_null_query!("AND k.conenforced ");
+/// exist, so [`REFUSES_NULL_QUERY_BEFORE_18`] reads none). `$1` is a relation's name as the
+/// statement writes it, schema-qualified or resolved through the search path ([`RelationQuery`]);
+/// the relation is named as `$1` names it.
+pub const REFUSES_NULL_QUERY: RelationQuery = RelationQuery::new(refuses_null_query!("AND k.conenforced "));
 /// [`REFUSES_NULL_QUERY`] for a server before PostgreSQL 18 ([`Trust::jsonb_casts_raise`] says which).
-pub const REFUSES_NULL_QUERY_BEFORE_18: &str = refuses_null_query!("");
+pub const REFUSES_NULL_QUERY_BEFORE_18: RelationQuery = RelationQuery::new(refuses_null_query!(""));
 // A descendant's CHECK can constrain an element or field. Return its
 // expression and routing like a generation expression, with no NOT NULL
 // flag. Match by name: a child's attribute numbers can differ from its parent's.
@@ -252,10 +260,10 @@ macro_rules! part_refusals_query { ($enforced:literal) => { concat!(
     " WHERE a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped ",
     $enforced
 ) } }
-pub(crate) const PART_REFUSALS_QUERY: &str = part_refusals_query!("AND k.conenforced ");
-pub(crate) const PART_REFUSALS_QUERY_BEFORE_18: &str = part_refusals_query!("");
+pub(crate) const PART_REFUSALS_QUERY: RelationQuery = RelationQuery::new(part_refusals_query!("AND k.conenforced "));
+pub(crate) const PART_REFUSALS_QUERY_BEFORE_18: RelationQuery = RelationQuery::new(part_refusals_query!(""));
 
-fn refusals_query(trust: &Trust, parts: bool) -> &'static str {
+fn refusals_query(trust: &Trust, parts: bool) -> RelationQuery {
     match (parts, trust.jsonb_casts_raise) {
         (false, false) => REFUSES_NULL_QUERY,
         (false, true) => REFUSES_NULL_QUERY_BEFORE_18,
@@ -294,10 +302,10 @@ pub const REQUIRED_COLUMNS_QUERY: &str = concat!(
       LEFT JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) chain.typ AND t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" \
     GROUP BY cols.attname, cols.attnum, cols.attnotnull, cols.atthasdef, cols.attidentity, cols.attgenerated ORDER BY cols.attnum"
 );
-/// Every column of the relations the parse names, by name, so provenance and `NOT NULL` are
-/// settled without a second round for the tables the statement itself reads. `$1` is `text[]` of
-/// relation names as the statement writes them, schema-qualified or resolved through the search
-/// path, `$2` how many. The fifth column is a view's defining SELECT, on its first column; a
+/// Every column of a relation the parse names, by name, so provenance and `NOT NULL` are settled
+/// without a second round for the tables the statement itself reads. `$1` is the relation's name
+/// as the statement writes it, schema-qualified or resolved through the search path
+/// ([`RelationQuery`]). The fifth column is a view's defining SELECT, on its first column; a
 /// materialized view has none here, since its rows are those of its last REFRESH, which the
 /// tables' constraints of today say nothing of: it is a stored relation, its columns nullable and
 /// its keys its own unique indexes. The fourth column is the `NOT NULL` a write meets, which checks every new row
@@ -310,7 +318,7 @@ pub const REQUIRED_COLUMNS_QUERY: &str = concat!(
 /// A NOT ENFORCED constraint cannot be validated (pg_constraint.c, CreateConstraintEntry).
 /// A partitioned parent's key covers its partitions, unlike plain inheritance. The copies
 /// of a foreign key Postgres makes for the partitions aren't competing keys.
-pub const RELATION_COLUMNS_QUERY: &str = concat!(
+pub const RELATION_COLUMNS_QUERY: RelationQuery = RelationQuery::new(concat!(
     "SELECT c.oid::pg_catalog.int8, c.relname::pg_catalog.text, a.attnum::pg_catalog.int4, a.attnotnull, \
     CASE WHEN c.relkind OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" AND a.attnum OPERATOR(pg_catalog.=) 1 THEN pg_catalog.pg_get_viewdef(c.oid) END, \
     a.attname::pg_catalog.text, a.attnotnull AND ",
@@ -334,12 +342,12 @@ pub const RELATION_COLUMNS_QUERY: &str = concat!(
          AND (f.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" OR (f.contype OPERATOR(pg_catalog.=) 'p'::pg_catalog.\"char\" AND f.conkey[2] IS NULL)) \
          AND a.attnum OPERATOR(pg_catalog.=) ANY (f.conkey)) \
        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint f WHERE f.conrelid OPERATOR(pg_catalog.=) t.oid AND f.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
-         AND b.attnum OPERATOR(pg_catalog.=) ANY (f.conkey))) FROM (SELECT DISTINCT n.name FROM ",
-    cardinality::names!("$1::pg_catalog.text[]", "$2::pg_catalog.int4", "n"),
-    ") AS x JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) ",
+         AND b.attnum OPERATOR(pg_catalog.=) ANY (f.conkey))) FROM ",
+    cardinality::relation!("x"),
+    " JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) ",
     cardinality::relation_named!("x.name"),
     " JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) c.oid AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped"
-);
+));
 /// What the catalog says of the names the expression rules read ([`crate::infer::Trust`]): `$1` is
 /// `text[]` of operator names, `$2` the `text[]` of function names. Each row is `(what, a name, an
 /// `int8[]` of type oids, two `int8`s)`:
@@ -589,8 +597,8 @@ const DETERMINISTIC_ONLY: &str = "deterministic";
 /// The tag of [`TRUST_QUERY`]'s row of the types a user's implicit cast converts to `path`.
 const PATHS_CAST_FROM: &str = "path cast";
 
-/// `$1` is `text[]` of relation names as the statement writes them, `$2` how many: one row per unique index of
-/// each that is a plain or a partitioned table, `(the name, the index's key columns with NULL for
+/// `$1` is a relation's name as the statement writes it ([`RelationQuery`]): one row per unique index of
+/// it where it is a plain or a partitioned table, `(the name, the index's key columns with NULL for
 /// a key part that is an expression, the index's predicate as the server prints it)`, and for such
 /// a table with no unique index one row of the name beside NULLs. These are the indexes an `ON
 /// CONFLICT (…)` may infer as its arbiter (the planner's `infer_arbiter_indexes`), and more: an
@@ -598,7 +606,7 @@ const PATHS_CAST_FROM: &str = "path cast";
 /// OVERLAPS` (PostgreSQL 18) is unique by name and an exclusion constraint in fact, which the
 /// planner infers for no column list, so it is none of them. A view, whose write goes to another
 /// relation, has no row.
-pub const ARBITERS_QUERY: &str = concat!(
+pub const ARBITERS_QUERY: RelationQuery = RelationQuery::new(concat!(
     "SELECT x.name, \
       CASE WHEN i.indexrelid IS NOT NULL THEN ARRAY(SELECT a.attname::pg_catalog.text \
         FROM pg_catalog.generate_series(0, i.indnkeyatts::pg_catalog.int4 OPERATOR(pg_catalog.-) 1) AS k \
@@ -607,12 +615,12 @@ pub const ARBITERS_QUERY: &str = concat!(
         ORDER BY k) END, \
       pg_catalog.pg_get_expr(i.indpred, i.indrelid, true) \
     FROM ",
-    cardinality::names!("$1::pg_catalog.text[]", "$2::pg_catalog.int4", "x"),
+    cardinality::relation!("x"),
     " JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) ",
     cardinality::relation_named!("x.name"),
     " AND c.relkind OPERATOR(pg_catalog.=) ANY ('{r,p}'::pg_catalog.\"char\"[]) \
     LEFT JOIN pg_catalog.pg_index i ON i.indrelid OPERATOR(pg_catalog.=) c.oid AND i.indisunique AND NOT i.indisexclusion"
-);
+));
 
 /// The analysis of a Postgres statement as its author wrote it: lexed, its structured parameters
 /// expanded, and replayed through `host`. The direct entry for a host that links this crate
@@ -898,11 +906,11 @@ pub(crate) fn catalog_in(host: &Host, functions: &[String], relations: &[String]
     let engine = Engine::new(host, session);
     let prefetched = engine.prefetch(&relations);
     let operators = session.operators(host);
-    let rows = catalog_rows(host, functions, &relations);
+    let rows = catalog_rows(host, functions, &relations, Reads::ALL);
     let trust = session.trust(host);
     let (Some(()), Some(operators), Some(rows), Some(trust)) = (prefetched, operators, rows, trust) else { return None };
     let (views, view_relations, view_functions) = engine.viewed(&relations)?;
-    let view_rows = if views.is_empty() { None } else { Some(catalog_rows(host, &view_functions, &view_relations)?) };
+    let view_rows = if views.is_empty() { None } else { Some(catalog_rows(host, &view_functions, &view_relations, Reads::ALL)?) };
     let mut catalog = build_catalog(operators, rows);
     if let Some(rows) = view_rows {
         merge_keys(&mut catalog, build_catalog(operators, rows));
@@ -1073,12 +1081,6 @@ fn column_identity(column: u32, key: &Value) -> Option<String> {
     Some(names.iter().map(|s| crate::pgtypes::quote_ident(s)).collect::<Vec<_>>().join("."))
 }
 
-/// A catalog query of `$1` a `text[]` of relation names and `$2` how many, asked of each relation
-/// on its own, so that a later statement naming it reads no more ([`Host::query_each`]).
-fn by_relation(host: &Host, sql: &str, relations: &[String]) -> Lazy<Result<Vec<Vec<Value>>, DbError>> {
-    host.query_each(sql, relations.iter().map(|r| vec![json!([r]), json!(1)]), Scope::Statement)
-}
-
 /// A catalog query of `$1` a relation's oid, asked of each of `pairs`' relations once, with what it
 /// says of their other columns too, which nothing reads.
 fn by_oid(host: &Host, sql: &str, pairs: &[(u32, i32)]) -> Lazy<Result<Vec<Vec<Value>>, DbError>> {
@@ -1088,14 +1090,28 @@ fn by_oid(host: &Host, sql: &str, pairs: &[(u32, i32)]) -> Lazy<Result<Vec<Vec<V
     host.query_each(sql, relations.iter().map(|r| vec![json!(r)]), Scope::Statement)
 }
 
+/// Which of the catalog's rows [`catalog_rows`] reads beside the columns and the functions.
+#[derive(Clone, Copy)]
+struct Reads {
+    /// The unique keys, which only the row count, the result's keys and its order read.
+    keys: bool,
+    /// The triggers and rules, which say what a write returns and leaves out beside the row count.
+    triggers: bool,
+}
+
+impl Reads {
+    const ALL: Reads = Reads { keys: true, triggers: true };
+}
+
 /// The rows the row-count proof's catalog is built from: the unique keys, columns and skipping
-/// triggers of `relations`, and which of `functions` return a set or are volatile.
-fn catalog_rows(host: &Host, functions: &[String], relations: &[String]) -> Lazy<CatalogRows> {
+/// triggers of `relations`, and which of `functions` return a set or are volatile; of the keys and
+/// the triggers, those `reads` names, and none of the others.
+fn catalog_rows(host: &Host, functions: &[String], relations: &[String], reads: Reads) -> Lazy<CatalogRows> {
     let none = || Some(Ok(Vec::new()));
-    let keys = by_relation(host, cardinality::UNIQUE_KEYS_QUERY, relations);
+    let keys = if reads.keys { by_relation(host, cardinality::UNIQUE_KEYS_QUERY, relations) } else { none() };
     let columns = by_relation(host, cardinality::COLUMNS_QUERY, relations);
     let functions = if functions.is_empty() { none() } else { host.query_each(cardinality::FUNCTIONS_QUERY, functions.iter().map(|f| vec![json!([f])]), Scope::Statement) };
-    let triggers = by_relation(host, cardinality::TRIGGERS_QUERY, relations);
+    let triggers = if reads.triggers { by_relation(host, cardinality::TRIGGERS_QUERY, relations) } else { none() };
     let (Some(keys), Some(columns), Some(functions), Some(triggers)) = (keys, columns, functions, triggers) else { return None };
     // A catalog that does not say which triggers and rules act on the relations is read as one
     // where every one of them acts on every event: a write may then skip its row, change it, or be
@@ -1204,6 +1220,8 @@ struct Engine<'a> {
     /// The rows the statement writes that need not be as its targets hold them, which every other
     /// statement the analysis reads of it reads as its RETURNING does ([`Engine::written_through`]).
     written_rows: RefCell<Option<WrittenRows>>,
+    /// Whether the JSON shapes are read with jsonb's edits of objects ([`jsonshape::plan`]).
+    edited: Cell<bool>,
 }
 
 struct WrittenColumn {
@@ -1262,7 +1280,7 @@ struct Nullable {
 
 impl<'a> Engine<'a> {
     fn new(host: &'a Host<'a>, session: &'a Session) -> Engine<'a> {
-        Engine { host, session, identities: RefCell::new(HashMap::new()), registry: RefCell::new(TypeRegistry::with_builtins()), relations: RefCell::new(HashMap::new()), columns_by_name: RefCell::new(HashMap::new()), oids_by_name: RefCell::new(HashMap::new()), stored: RefCell::new(HashSet::new()), column_types: RefCell::new(HashMap::new()), written_facts: RefCell::new(HashMap::new()), views: RefCell::new(HashMap::new()), with_stack: RefCell::new(Vec::new()), probed: RefCell::new(HashSet::new()), prewarmed: RefCell::new(HashSet::new()), probing: RefCell::new(Vec::new()), probe_calls: Cell::new(0), settled: RefCell::new(HashMap::new()), assumptions: Cell::new(0), casts: RefCell::new(Vec::new()), pinned: Cell::new(false), written: RefCell::new(HashMap::new()), written_values: RefCell::new(HashMap::new()), comments: RefCell::new(Comments::default()), limits: Cell::new(Limits { probes: MAX_PROBES, calls: MAX_PROBE_CALLS }), written_rows: RefCell::new(None), column_oids: RefCell::new(Vec::new()), belied: RefCell::new(Vec::new()) }
+        Engine { host, session, identities: RefCell::new(HashMap::new()), registry: RefCell::new(TypeRegistry::with_builtins()), relations: RefCell::new(HashMap::new()), columns_by_name: RefCell::new(HashMap::new()), oids_by_name: RefCell::new(HashMap::new()), stored: RefCell::new(HashSet::new()), column_types: RefCell::new(HashMap::new()), written_facts: RefCell::new(HashMap::new()), views: RefCell::new(HashMap::new()), with_stack: RefCell::new(Vec::new()), probed: RefCell::new(HashSet::new()), prewarmed: RefCell::new(HashSet::new()), probing: RefCell::new(Vec::new()), probe_calls: Cell::new(0), settled: RefCell::new(HashMap::new()), assumptions: Cell::new(0), casts: RefCell::new(Vec::new()), pinned: Cell::new(false), written: RefCell::new(HashMap::new()), written_values: RefCell::new(HashMap::new()), comments: RefCell::new(Comments::default()), limits: Cell::new(Limits { probes: MAX_PROBES, calls: MAX_PROBE_CALLS }), written_rows: RefCell::new(None), edited: Cell::new(false), column_oids: RefCell::new(Vec::new()), belied: RefCell::new(Vec::new()) }
     }
 
     fn run(&self, sql: &str, lexed: &Lexed, marked: &[String]) -> Lazy<Analysis> {
@@ -1271,8 +1289,13 @@ impl<'a> Engine<'a> {
         let rewritten = lex::rewrite(sql, lexed, Target::Dollar);
         // The parameters cast to `nullable(…)`, by the number the rewrite gave each.
         let marked: HashSet<i32> = rewritten.order.iter().enumerate().filter(|(_, name)| marked.contains(name)).map(|(k, _)| k as i32 + 1).collect();
-        crate::errors::prefetch(&rewritten.sql, self.host);
-        crate::capabilities::prefetch(&rewritten.sql, self.host);
+        // What only the reads after the analysis turn on, asked in its first round, which a request
+        // for the columns alone never makes ([`Asks::Columns`]).
+        let whole = self.host.asks() == Asks::Analysis;
+        if whole {
+            crate::errors::prefetch(&rewritten.sql, self.host);
+            crate::capabilities::prefetch(&rewritten.sql, self.host);
+        }
         let (parsed, writes) = match analyze::with_writes(&rewritten.sql) {
             Ok((p, writes)) => (Some(p), writes),
             // A statement of a kind the analysis does not read (DDL, a session setting, EXPLAIN)
@@ -1330,8 +1353,13 @@ impl<'a> Engine<'a> {
             None => None,
         };
         let functions: &[String] = parsed.as_ref().map(|p| p.functions.as_slice()).unwrap_or(&[]);
-        let view_rows_of = |functions: &[String], relations: &[String]| catalog_rows(self.host, functions, relations);
-        let catalog_rows = catalog_rows(self.host, functions, &relations);
+        // A request for the columns alone reads no unique key, and the triggers and rules only of a
+        // statement that writes, where they say which columns its rows hold a value in and which
+        // an INSERT must write: the row count and the result's keys read without them are not its
+        // answer.
+        let reads = Reads { keys: whole, triggers: whole || parsed.as_ref().is_none_or(|p| !p.write_set.is_empty()) };
+        let view_rows_of = |functions: &[String], relations: &[String]| catalog_rows(self.host, functions, relations, reads);
+        let catalog_rows = catalog_rows(self.host, functions, &relations, reads);
         // The views the statement reads give the row-count proof the keys their statements keep,
         // from the keys of the tables they read, which are asked apart from the statement's own.
         let viewed = self.viewed(&relations);
@@ -2102,8 +2130,31 @@ impl<'a> Engine<'a> {
     /// settles it ([`Shaped`]): the JSON its own constructors build, the fields of a whole row of no
     /// type the catalog has or of an array of rows, the JSON or the rows it reads straight from a
     /// WITH query or a derived table, and a WITH query's SEARCH or CYCLE column of rows. `None`
-    /// where the describe's type stands.
+    /// where the describe's type stands. A column is read with the edits of objects the statement
+    /// holds where it then keeps every type it has without them ([`jsonshape::holds_edit`]).
     fn shaped_columns(&self, sql: &str, described: &[DescribedColumn], trust: &Trust, columns: &Columns, params: &[u32]) -> Lazy<(Vec<Option<Shaped>>, TargetPlaces)> {
+        let first = self.read_columns(sql, described, trust, columns, params);
+        if !jsonshape::holds_edit(sql) {
+            return first;
+        }
+        self.edited.set(true);
+        let edited = self.read_columns(sql, described, trust, columns, params);
+        self.edited.set(false);
+        let ((first, places), (edited, _)) = (first?, edited?);
+        // The second reading where it says more and keeps all the first says: elsewhere the column is
+        // exactly what it is without the edits.
+        let gains = |was: &Type, now: &Type| jsonshape::keeps(was, now) && !jsonshape::keeps(now, was);
+        let shaped = described.iter().zip(first).zip(edited).map(|((col, was), now)| match (was, now) {
+            (Some(was), Some(now)) if gains(&was.ty, &now.ty) => Some(Shaped { nullable: was.nullable && now.nullable, ..now }),
+            (None, Some(now)) if gains(&Type::json(), &now.ty) => Some(Shaped { nullable: col.nullable && now.nullable, ..now }),
+            (was, _) => was,
+        });
+        // The places are the first reading's, which the edits do not move.
+        Some((shaped.collect(), places))
+    }
+
+    /// [`Engine::shaped_columns`] in one reading of `sql` ([`jsonshape::plan`]).
+    fn read_columns(&self, sql: &str, described: &[DescribedColumn], trust: &Trust, columns: &Columns, params: &[u32]) -> Lazy<(Vec<Option<Shaped>>, TargetPlaces)> {
         let (plan, outcomes) = self.shapes(sql, trust, columns, params, MAX_ITEM_DEPTH)?;
         // Each target's shape, in the column the target is.
         let places = self.places(sql, described.len(), trust)?;
@@ -2181,8 +2232,10 @@ impl<'a> Engine<'a> {
         }
         if let (true, Some(trust), Some(columns)) = (self.pinned.get(), trust, columns) {
             self.prewarmed.borrow_mut().insert(sql.to_string());
-            for probe in jsonshape::plan(sql, Dialect::Postgres, trust, columns).statements() {
-                self.prewarm_probe(&probe.sql, trust);
+            for edited in [false, true].into_iter().filter(|edited| !edited || jsonshape::holds_edit(sql)) {
+                for probe in jsonshape::plan(sql, Dialect::Postgres, trust, columns, edited).statements() {
+                    self.prewarm_probe(&probe.sql, trust);
+                }
             }
         }
     }
@@ -2190,7 +2243,7 @@ impl<'a> Engine<'a> {
     /// The JSON shapes `sql`'s own constructors build, with the describes of the probes they read
     /// and the JSON each probe column reads from a WITH query or a derived table ([`Engine::built`]).
     fn shapes(&self, sql: &str, trust: &Trust, columns: &Columns, params: &[u32], depth: usize) -> Lazy<(jsonshape::Plan, Vec<Option<jsonshape::Outcome>>)> {
-        let plan = jsonshape::plan(sql, Dialect::Postgres, trust, columns);
+        let plan = jsonshape::plan(sql, Dialect::Postgres, trust, columns, self.edited.get());
         let mut pending = false;
         // Every probe is described before the items any of them reads are followed, so those
         // take what the probe budget leaves and never a probe the statement's own JSON needs.
@@ -2303,7 +2356,7 @@ impl<'a> Engine<'a> {
                 Some(None) if queries[item].lateral && star.is_some() => {
                     let Some(probe) = star.and_then(|name| jsonshape::column_probe(sql, name, column)) else { continue };
                     match self.probe(&probe, trust) {
-                        Some(Some(found)) if found.columns.len() == 1 => match self.shaped_columns(&probe, &found.columns, trust, columns, params) {
+                        Some(Some(found)) if found.columns.len() == 1 => match self.read_columns(&probe, &found.columns, trust, columns, params) {
                             Some((mut shaped, _)) => out[at] = shaped.swap_remove(0).map(|s| jsonshape::Built { ty: s.ty, non_null: !s.nullable, unresolved: s.unresolved }),
                             None => pending = true,
                         },
@@ -6794,12 +6847,12 @@ mod tests {
                     }
                     crate::api::Need::Query { id, sql, .. } => {
                         let rows = match sql.as_str() {
-                            RELATION_COLUMNS_QUERY => vec![
+                            q if q == RELATION_COLUMNS_QUERY.sql() => vec![
                                 vec![json!(16400), json!("users"), json!(1), json!(true), Value::Null, json!("id"), json!(true)],
                                 vec![json!(16400), json!("users"), json!(2), json!(true), Value::Null, json!("name"), json!(true)],
                             ],
-                            cardinality::UNIQUE_KEYS_QUERY => vec![vec![json!("users"), json!(["id"]), json!([null]), Value::Null]],
-                            cardinality::COLUMNS_QUERY => vec![vec![json!("users"), json!(["id", "name"]), json!([23, 25]), json!([true, true]), json!(false)]],
+                            q if q == cardinality::UNIQUE_KEYS_QUERY.sql() => vec![vec![json!("users"), json!(["id"]), json!([null]), Value::Null]],
+                            q if q == cardinality::COLUMNS_QUERY.sql() => vec![vec![json!("users"), json!(["id", "name"]), json!([23, 25]), json!([true, true]), json!(false)]],
                             _ => vec![],
                         };
                         answers.insert(id, Answer::Rows { rows: rows.into() });
@@ -6830,7 +6883,7 @@ mod tests {
                         }
                         crate::api::Need::Query { id, sql, .. } => {
                             let rows = match sql.as_str() {
-                                RELATION_COLUMNS_QUERY => columns
+                                q if q == RELATION_COLUMNS_QUERY.sql() => columns
                                     .iter()
                                     .enumerate()
                                     .map(|(i, (name, typid, typmod))| vec![json!(16400), json!("items"), json!(i + 1), json!(false), Value::Null, json!(name), json!(false), json!(true), json!("items"), json!(typid), json!(typmod)])
@@ -6890,9 +6943,9 @@ mod tests {
                         }
                         crate::api::Need::Query { id, sql, .. } => {
                             let rows = match sql.as_str() {
-                                RELATION_COLUMNS_QUERY => columns.iter().enumerate().map(|(i, (name, not_null))| vec![json!(16400), json!("users"), json!(i + 1), json!(not_null), Value::Null, json!(name), json!(not_null)]).collect(),
-                                REFUSES_NULL_QUERY => columns.iter().enumerate().map(|(i, (name, _))| refusals(i, name)).collect(),
-                                cardinality::UNIQUE_KEYS_QUERY => vec![vec![json!("users"), json!(["id"]), json!([null]), Value::Null], vec![json!("users"), json!(["email"]), json!([null]), Value::Null]],
+                                q if q == RELATION_COLUMNS_QUERY.sql() => columns.iter().enumerate().map(|(i, (name, not_null))| vec![json!(16400), json!("users"), json!(i + 1), json!(not_null), Value::Null, json!(name), json!(not_null)]).collect(),
+                                q if q == REFUSES_NULL_QUERY.sql() => columns.iter().enumerate().map(|(i, (name, _))| refusals(i, name)).collect(),
+                                q if q == cardinality::UNIQUE_KEYS_QUERY.sql() => vec![vec![json!("users"), json!(["id"]), json!([null]), Value::Null], vec![json!("users"), json!(["email"]), json!([null]), Value::Null]],
                                 _ => vec![],
                             };
                             answers.insert(id, Answer::Rows { rows: rows.into() });
@@ -7143,11 +7196,11 @@ mod tests {
                     }
                     crate::api::Need::Query { id, sql, .. } => {
                         let rows = match sql.as_str() {
-                            RELATION_COLUMNS_QUERY => tables
+                            q if q == RELATION_COLUMNS_QUERY.sql() => tables
                                 .iter()
                                 .flat_map(|(rel, _, name, fields)| fields.iter().enumerate().map(move |(i, f)| vec![json!(rel), json!(name), json!(i + 1), json!(f.2), Value::Null, json!(f.0), json!(f.2)]))
                                 .collect(),
-                            TYPE_QUERY | RELATION_TYPES_QUERY => tables.iter().map(|(rel, oid, name, fields)| composite(*oid, name, *rel, fields)).collect(),
+                            q if q == TYPE_QUERY || q == RELATION_TYPES_QUERY.sql() => tables.iter().map(|(rel, oid, name, fields)| composite(*oid, name, *rel, fields)).collect(),
                             CHECKS_QUERY => vec![vec![json!(16420), json!(2), json!("kind"), json!("kind = ANY (ARRAY['click'::text, 'key'::text])"), Value::Null, Value::Null, Value::Null]],
                             _ => vec![],
                         };
@@ -7186,14 +7239,14 @@ mod tests {
                 }
                 for need in host.needs() {
                     let crate::api::Need::Query { id, sql, params, .. } = need else { panic!("the catalog asks for no describe") };
-                    let named = |name: &str| params[0].as_array().is_some_and(|names| names.iter().any(|n| n == name));
+                    let named = |name: &str| params[0] == name;
                     let rows = match sql.as_str() {
-                        RELATION_COLUMNS_QUERY => views
+                        q if q == RELATION_COLUMNS_QUERY.sql() => views
                             .iter()
                             .filter(|(_, name, _)| named(name))
                             .map(|(oid, name, definition)| vec![json!(oid), json!(name), json!(1), json!(true), if definition.is_empty() { Value::Null } else { json!(definition) }, json!("id"), json!(true)])
                             .collect(),
-                        cardinality::UNIQUE_KEYS_QUERY if named("todos") => vec![vec![json!("todos"), json!(["id"]), json!([null]), Value::Null]],
+                        q if q == cardinality::UNIQUE_KEYS_QUERY.sql() && named("todos") => vec![vec![json!("todos"), json!(["id"]), json!([null]), Value::Null]],
                         _ => vec![],
                     };
                     answers.insert(id, Answer::Rows { rows: rows.into() });
@@ -7372,13 +7425,8 @@ mod tests {
                         }
                         crate::api::Need::Query { id, sql, params, .. } => {
                             let rows = match sql.as_str() {
-                                RELATION_COLUMNS_QUERY => {
-                                    let names: Vec<String> = serde_json::from_value(params[0].clone()).unwrap();
-                                    if names.iter().any(|n| n == "users") {
-                                        ["id", "name"].iter().enumerate().map(|(i, c)| vec![json!(USERS), json!("users"), json!(i + 1), json!(true), Value::Null, json!(c), json!(true)]).collect()
-                                    } else {
-                                        vec![]
-                                    }
+                                q if q == RELATION_COLUMNS_QUERY.sql() && params[0] == "users" => {
+                                    ["id", "name"].iter().enumerate().map(|(i, c)| vec![json!(USERS), json!("users"), json!(i + 1), json!(true), Value::Null, json!(c), json!(true)]).collect()
                                 }
                                 ATTNOTNULL_QUERY => {
                                     let rel: u32 = serde_json::from_value(params[0].clone()).unwrap();
@@ -7487,17 +7535,11 @@ mod tests {
                         }
                         crate::api::Need::Query { id, sql, params, .. } => {
                             let rows = match sql.as_str() {
-                                RELATION_COLUMNS_QUERY => {
-                                    let names: Vec<String> = serde_json::from_value(params[0].clone()).unwrap();
-                                    let mut rows = Vec::new();
-                                    if names.iter().any(|n| n == "users") {
-                                        rows.extend(relation(USERS, "users", &["id", "age", "email"], None));
-                                    }
-                                    if names.iter().any(|n| n == "adults") {
-                                        rows.extend(relation(ADULTS, "adults", &["id", "years"], Some(definition)));
-                                    }
-                                    rows
-                                }
+                                q if q == RELATION_COLUMNS_QUERY.sql() => match params[0].as_str().unwrap() {
+                                    "users" => relation(USERS, "users", &["id", "age", "email"], None),
+                                    "adults" => relation(ADULTS, "adults", &["id", "years"], Some(definition)),
+                                    _ => Vec::new(),
+                                },
                                 COMMENTS_QUERY => {
                                     let rel: u32 = serde_json::from_value(params[0].clone()).unwrap();
                                     comments.iter().filter(|((r, _), _)| *r == rel).map(|((r, a), c)| vec![json!(r), json!(a), json!(c)]).collect()

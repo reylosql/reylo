@@ -68,7 +68,7 @@ import getUser from "./get_user.sql";
 const db = new pg.Pool({ connectionString: process.env.DATABASE_URL });
 const user = await getUser.run(db, { id: 1 });
 //    ^? const user: {
-//           id: number;
+//           id: Id<number, "public.users.id">;
 //           name: string;
 //           email: string | null;
 //       } | null

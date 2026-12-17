@@ -24,7 +24,6 @@ on:
       - site/play-page/**
       - site/vite.play.config.ts
       - site/public/typedefs/**
-      - site/content/docs/cli.mdx
       - site/content/docs/migrate-cli.mdx
   # release.yml runs the whole of this before it stages anything, so a release passes every check
   workflow_call:

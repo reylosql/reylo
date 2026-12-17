@@ -11,6 +11,20 @@ import { previewInMarkdown } from '@/lib/preview-headings';
 import { expandErrors } from '@/lib/sql-errors';
 import { DATABASE_NAMES, DATABASES } from '@/lib/typedefs';
 
+/** Expand `<InferenceExplorer />` into a concise Markdown summary of Reylo's SQL type inference rules. */
+function expandInferenceExplorer(text: string): string {
+  if (!text.includes('<InferenceExplorer')) return text;
+  const summary = [
+    '- **Nullability & joins:** Tracks `NOT NULL` columns, nullable `LEFT JOIN` outputs, `WHERE` narrowing (`IS NOT NULL`), and expression nullability.',
+    '- **Cardinality:** Infers single rows (`Row`), optional rows (`Row | null`), or arrays (`Row[]`) from primary keys, unique constraints, aggregates, `LIMIT 1`, and `RETURNING` / upserts.',
+    '- **Aggregates, windows & subqueries:** Types `GROUP BY` / `ROLLUP` nullability, window functions (`row_number`, `lag`), CTEs, lateral joins, and scalar subqueries.',
+    '- **Enums & literal unions:** Infers database enums, `CHECK (col IN (…))` constraints, and `CASE` literal unions.',
+    '- **JSON & JSON Schema:** Structurally types `json_agg` / `json_build_object` trees, nested fetching, JSON Schema `CHECK` columns, and validated JSON parameters (including discriminated `oneOf` unions).',
+    '- **Lists & bulk operations:** Types list filters (`ANY(:ids)`, `json_table`, `json_each`), bulk inserts, and nested multi-table inserts.',
+  ].join('\n');
+  return text.replace(/<InferenceExplorer\s*\/>/g, summary);
+}
+
 /** Each `<LinkCard>` inside `<LinkCards>` as a Markdown bullet link so `.md` and `/llms.txt` keep card links. */
 function expandLinkCards(text: string): string {
   if (!text.includes('<LinkCard')) return text;
@@ -170,8 +184,8 @@ export async function markdownOf(slug: string): Promise<string> {
   const files = [path.resolve('content/docs', own), ...(PAGE_SECTIONS[own] ?? []).map((name) => path.resolve('content/sections', name))];
   // Expand Twoslash `^?` answers on the pre-expansion `builtContent` text first (while `blockId()`
   // matches Darjeeling's cache), then expand inference cards, error examples, comparison tables,
-  // and TypeDefs cards.
-  const sources = (await Promise.all(files.map((file) => readFile(file, 'utf8')))).map((text, i) => previewInMarkdown(expandTypeDefs(expandLinkCards(expandAnchors(expandAsides(expandSteps(expandCompare(expandErrors(expandInferenceCards(expandTwoslashQueries(builtContent(text), path.relative(process.cwd(), files[i]!))))))))))));
+  // `<InferenceExplorer />`, `<LinkCards>`, and TypeDefs cards.
+  const sources = (await Promise.all(files.map((file) => readFile(file, 'utf8')))).map((text, i) => previewInMarkdown(expandTypeDefs(expandLinkCards(expandInferenceExplorer(expandAnchors(expandAsides(expandSteps(expandCompare(expandErrors(expandInferenceCards(expandTwoslashQueries(builtContent(text), path.relative(process.cwd(), files[i]!)))))))))))));
   const page = docsUrl(slug ? `/${slug}` : '/');
   // A preview page, whose title carries its pill on the page, says so in its title here.
   const entry = allPageItems().find((item) => item.href === page);

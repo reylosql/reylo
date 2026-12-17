@@ -5,8 +5,6 @@
  * browser reads it too (lib/content.ts) and that module reads the disk.
  */
 export const PAGE_SECTIONS: Record<string, readonly string[]> = {
-  'typescript.mdx': ['01-setup.mdx', '02-usage.mdx', '02b-parameters.mdx', '02c-clauses.mdx', '08b-tracing.mdx', '08c-codegen.mdx'],
-  'inference.mdx': ['03-inference.mdx'],
+  'typescript.mdx': ['01-setup.mdx', '02-usage.mdx', '02b-parameters.mdx', '02d-primitives.mdx', '02c-clauses.mdx', '08b-tracing.mdx'],
   'configuration.mdx': ['04-configuration.mdx'],
-  'faq.mdx': ['09-faq.mdx'],
 };

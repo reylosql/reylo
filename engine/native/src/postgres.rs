@@ -10,7 +10,7 @@ use crate::tls::{self, Check};
 use crate::{Failure, Program};
 use crate::clients::tokio_postgres::{self as answers, Describe, Prepared};
 use crate::{AnswerCache, HostError, HostErrorKind as Kind, ReplayError};
-use reylo_engine_core::api::Analysis;
+use reylo_engine_core::api::{Analysis, Column, Columns, Diagnostic};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -140,12 +140,25 @@ impl Driven {
             Some(prepared) => answers::analyze_prepared(self, prepared, sql, cache).await,
             None => answers::analyze(self, sql, cache).await,
         };
-        let mut analysis = analyzed.map_err(|e| match e {
+        let mut analysis = analyzed.map_err(|e| self.met_replay(e))?;
+        held_to_iso(&analysis.columns, &mut analysis.diagnostics, sql, &self.date_style);
+        Ok(analysis)
+    }
+
+    /// The columns of `sql`'s result alone over the session ([`reylo_engine_core::api::Asks::Columns`]),
+    /// as [`Driven::analyze`] reads its analysis with `prepared`.
+    pub async fn columns(&self, prepared: &Prepared, sql: &str, cache: &mut AnswerCache<Describe>) -> Result<Columns, ReplayError<HostError>> {
+        let mut columns = answers::columns_prepared(self, prepared, sql, cache).await.map_err(|e| self.met_replay(e))?;
+        held_to_iso(&columns.columns, &mut columns.diagnostics, sql, &self.date_style);
+        Ok(columns)
+    }
+
+    /// A replay's failure, met as [`Driven::met`] meets a round's.
+    fn met_replay(&self, e: ReplayError<HostError>) -> ReplayError<HostError> {
+        match e {
             ReplayError::Host(e) => ReplayError::Host(self.met(e)),
             other => other,
-        })?;
-        held_to_iso(&mut analysis, sql, &self.date_style);
-        Ok(analysis)
+        }
     }
 
     /// The schema's fingerprint over the session ([`schema`]).
@@ -354,6 +367,11 @@ impl Connection {
         self.round(async |client, prepared, answers| client.analyze(Some(prepared), sql, answers).await).await
     }
 
+    /// The columns of one statement's result alone over the connection ([`Driven::columns`]).
+    async fn columns(&mut self, sql: &str) -> Result<Columns, Value> {
+        self.round(async |client, prepared, answers| client.columns(prepared, sql, answers).await).await
+    }
+
     /// A query's rows over the connection ([`Driven::query`]); the statement's error is an answer too.
     async fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>, Value> {
         self.round(async |client, prepared, _| client.query(prepared, sql, params).await.map_err(ReplayError::Host)).await?.map_err(|e| refused(&e))
@@ -465,7 +483,7 @@ impl Connection {
         for ((slot, result), text) in window.iter_mut().zip(results).zip(sql) {
             *slot = match result {
                 Some(Ok(mut analysis)) => {
-                    held_to_iso(&mut analysis, text, &client.date_style);
+                    held_to_iso(&analysis.columns, &mut analysis.diagnostics, text, &client.date_style);
                     Some(Ok(analysis))
                 }
                 // Retry only interrupted statements, never a settled cancellation or refusal.
@@ -618,17 +636,17 @@ pub const DATE_STYLE: u32 = 24;
 /// fingerprint, which the session's DateStyle is part of
 /// ([`crate::engines::postgres::schema_fingerprint`]), so the error goes when the style does. A Rust build keeps the same entry and reads past the error, since sqlx reads
 /// every value in the binary format, which no DateStyle changes (rust/reylo-build/src/analysis.rs).
-fn held_to_iso(analysis: &mut Analysis, sql: &str, date_style: &str) {
+fn held_to_iso(columns: &[Column], diagnostics: &mut Vec<Diagnostic>, sql: &str, date_style: &str) {
     let style = date_style.split(',').next().unwrap_or_default().trim();
-    if style.is_empty() || style.eq_ignore_ascii_case("iso") || !analysis.diagnostics.is_empty() {
+    if style.is_empty() || style.eq_ignore_ascii_case("iso") || !diagnostics.is_empty() {
         return;
     }
-    let Some(column) = analysis.columns.iter().find(|c| writes_dates(&c.ty)) else { return };
+    let Some(column) = columns.iter().find(|c| writes_dates(&c.ty)) else { return };
     let message = format!(
         "Column \"{}\" holds a date or a time, which this database writes in the {style} style (its DateStyle is {date_style}, set on the role, the database or the server) and .run() reads in the ISO style alone: set it to ISO, as in alter database … set datestyle = 'ISO', or on every connection, the application's too, as options=-c%20datestyle%3DISO in a URL. A connection keeps the style it started with, so an editor's type check sees the change once its TypeScript server restarts.",
         column.name
     );
-    analysis.diagnostics.push(reylo_engine_core::api::Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: DATE_STYLE, server_code: None });
+    diagnostics.push(Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: DATE_STYLE, server_code: None });
 }
 
 /// Whether a value of the type holds a date, a timestamp or a timestamptz as the server's text: in
@@ -752,6 +770,13 @@ impl Session {
 
     pub async fn analyze(&mut self, sql: &str) -> Result<Analysis, Failure> {
         self.connection.analyze(sql).await.map_err(|answer| Failure::of(&answer))
+    }
+
+    /// The columns of a statement's result alone, for a reader of the schema that never runs the
+    /// statement: what only the rest of its analysis reads is never asked
+    /// ([`reylo_engine_core::api::Asks::Columns`]).
+    pub async fn columns(&mut self, sql: &str) -> Result<Columns, Failure> {
+        self.connection.columns(sql).await.map_err(|answer| Failure::of(&answer))
     }
 
     /// Internal to the CLI. No plan runs until every request here has settled or the connection
@@ -1420,6 +1445,65 @@ mod tests {
         assert_eq!(super::failure(&error)["status"], "unreachable");
     }
 
+    /// On the server `REYLO_TEST_PG` names: a request for a table's columns alone, asked on a session
+    /// before and after statements analyzed whole there, changes no analysis, a write's errors and
+    /// what it may do included, and answers the columns a whole analysis of it gives.
+    #[test]
+    fn a_request_for_the_columns_alone_changes_no_analysis_beside_it_on_a_session() {
+        let Ok(base) = std::env::var("REYLO_TEST_PG") else {
+            eprintln!("skipped: REYLO_TEST_PG is not set");
+            return;
+        };
+        let t = format!("reylo_columns_{}", std::process::id());
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let (setup, _) = super::open(&base).await.expect("the test server");
+            setup
+                .batch_execute(&format!(
+                    "drop view if exists {t}_v; drop table if exists {t}; \
+                     create table {t} (id int primary key, email text not null unique, parent int references {t}(id), placed date); \
+                     comment on column {t}.email is 'Where to write'; \
+                     create function {t}_touch() returns trigger language plpgsql as $$ begin return new; end $$; \
+                     create trigger {t}_touch before insert on {t} for each row execute function {t}_touch(); \
+                     create view {t}_v as select t.id, p.email from {t} t left join {t} p on p.id = t.parent"
+                ))
+                .await
+                .unwrap();
+            let probes = [format!("select * from public.{t}"), format!("select * from public.{t}_v"), "select null::pg_catalog.int4 as v".to_string()];
+            let statements = [format!("select id, email from {t} where id = $1"), format!("insert into {t} (id, email) values ($1, $2) returning id"), format!("delete from {t} where id = $1"), probes[0].clone()];
+            fn read(value: impl serde::Serialize) -> serde_json::Value {
+                serde_json::to_value(value).unwrap()
+            }
+            let mut fresh = Vec::new();
+            for sql in probes.iter().chain(&statements) {
+                fresh.push(read(&super::Session::open(&base).await.expect("the test server").analyze(sql).await.expect("analyzed")));
+            }
+            let (fresh_probes, fresh_statements) = fresh.split_at(probes.len());
+            // The columns alone first, then the statements; and the statements first, then the columns.
+            for columns_first in [true, false] {
+                let mut session = super::Session::open(&base).await.expect("the test server");
+                let mut columns = Vec::new();
+                if columns_first {
+                    for probe in &probes {
+                        columns.push(session.columns(probe).await.expect("the columns"));
+                    }
+                }
+                for (sql, fresh) in statements.iter().zip(fresh_statements) {
+                    assert_eq!(&read(&session.analyze(sql).await.expect("analyzed")), fresh, "{sql}");
+                }
+                if !columns_first {
+                    for probe in &probes {
+                        columns.push(session.columns(probe).await.expect("the columns"));
+                    }
+                }
+                for ((probe, columns), fresh) in probes.iter().zip(columns).zip(fresh_probes) {
+                    assert_eq!((read(&columns.columns), read(&columns.diagnostics)), (fresh["columns"].clone(), fresh["diagnostics"].clone()), "{probe}");
+                }
+            }
+            setup.batch_execute(&format!("drop view {t}_v; drop table {t}; drop function {t}_touch()")).await.unwrap();
+        });
+    }
+
     /// The DateStyle error ([`super::held_to_iso`]) turns on the session's style, which the schema's
     /// fingerprint reads, so an entry that holds the error goes when the style does.
     #[test]
@@ -1580,7 +1664,7 @@ mod tests {
             let sql = "select placed_at, n from orders";
             let mut a = reylo_engine_core::analysis::bare_of(sql, reylo_engine_core::dialect::Dialect::Postgres, Vec::new());
             a.columns = columns.into_iter().enumerate().map(|(i, ty)| Column::new(format!("c{i}"), ty, false)).collect();
-            held_to_iso(&mut a, sql, style);
+            held_to_iso(&a.columns, &mut a.diagnostics, sql, style);
             a.diagnostics.iter().map(|d| (d.code, d.start, d.length, d.message.clone())).collect::<Vec<_>>()
         };
         // The ISO style, whatever the order of its fields, and a session that reported none.

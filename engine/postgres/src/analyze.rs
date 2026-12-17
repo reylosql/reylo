@@ -1023,12 +1023,12 @@ fn relnames_in(v: &Value) -> Vec<String> {
 }
 
 /// The last name of a list of `String` nodes: a function's, an operator's or a type's, without its schema.
-fn last_sval(list: Option<&Value>) -> Option<&str> {
+pub(crate) fn last_sval(list: Option<&Value>) -> Option<&str> {
     list?.as_array()?.last()?.get("node")?.get("String")?.get("sval")?.as_str()
 }
 
 /// Generic walk: calls `f(key, value)` for every object entry, recursing into everything.
-fn visit(v: &Value, f: &mut dyn FnMut(&str, &Value)) {
+pub(crate) fn visit(v: &Value, f: &mut dyn FnMut(&str, &Value)) {
     match v {
         Value::Object(map) => {
             for (k, val) in map {

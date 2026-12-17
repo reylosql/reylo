@@ -79,6 +79,11 @@ pub(crate) struct Input {
     pub(crate) database: usize,
 }
 
+/// What a run carries from one request to the next on SQLite: a connection to the file, for a
+/// short window of statements ([`reylo_engine::sqlite::Lease`]). The other databases' sessions
+/// hold a connection of their own, and leave it untouched.
+pub(crate) use reylo_engine::sqlite::Lease;
+
 /// One database's statements, over one connection.
 pub(crate) enum Session {
     Postgres(reylo_engine::postgres::Session),
@@ -147,30 +152,57 @@ impl Session {
     /// could narrow the read ([`reylo_engine::scans`]). ClickHouse reports none: its one index is
     /// the sort key a table's parts are stored in, and reading every part is the ordinary plan of an
     /// analytic query there, not a missing index. SQL Server's plans aren't read yet ([`crate::lint`]
-    /// says so).
-    pub(crate) async fn scans(&mut self, sql: &str, analysis: &Analysis) -> Result<reylo_engine::scans::Planned, Failure> {
+    /// says so). SQLite reads the file through `lease`'s connection ([`Lease`]).
+    pub(crate) async fn scans(&mut self, sql: &str, analysis: &Analysis, lease: &mut Lease) -> Result<reylo_engine::scans::Planned, Failure> {
         match self {
             Session::Postgres(s) => s.scans(sql, analysis).await,
             Session::Mysql(s) => s.scans(analysis).await,
-            Session::Sqlite(s) => s.scans(analysis),
+            Session::Sqlite(s) => lease.scans(s, analysis),
             Session::Clickhouse(_) | Session::Sqlserver(_) => Ok(Default::default()),
         }
     }
 
-    pub(crate) async fn schema(&mut self) -> Result<reylo_engine::Schema, Failure> {
+    /// What shows that nothing the session reads has changed, where the database gives one. On
+    /// Postgres it is one row: the transaction snapshot, which changes as any transaction ends, a
+    /// schema change's included; and the backend and its start, the server's start and the
+    /// session's last read of its configuration, without a change to which the session settings the
+    /// schema's fingerprint holds (the search path, the date style, the server's version) stay as
+    /// they were. A standby, whose snapshot leaves out the transactions it replays, gives none, and
+    /// nor does Aurora DSQL, whose transactions are its own. A witness stands only for what is read
+    /// after it: one read later that is the same says nothing changed between the two. `url` is the
+    /// one the session opened. `reylo generate:typescript` reads one before a read of the schema it
+    /// may skip later, and the editor before a group of statements shares what they read.
+    pub(crate) async fn witness(&mut self, url: &str) -> Option<String> {
+        const WITNESS: &str = "select pg_catalog.pg_is_in_recovery(), pg_catalog.pg_current_snapshot()::pg_catalog.text, pg_catalog.pg_backend_pid()::pg_catalog.text, (select a.backend_start::pg_catalog.text from pg_catalog.pg_stat_activity a where a.pid operator(pg_catalog.=) pg_catalog.pg_backend_pid()), pg_catalog.pg_postmaster_start_time()::pg_catalog.text, pg_catalog.pg_conf_load_time()::pg_catalog.text";
+        let Session::Postgres(pg) = self else { return None };
+        if reylo_engine::postgres::dsql_region_of(url).is_some() {
+            return None;
+        }
+        let rows = pg.query(WITNESS).await.ok()?;
+        let (recovering, rest) = rows.first()?.split_first()?;
+        if recovering.as_bool()? {
+            return None;
+        }
+        rest.iter().map(|v| v.as_str()).collect::<Option<Vec<_>>>().map(|parts| parts.join(" "))
+    }
+
+    /// The schema's fingerprint; SQLite reads the file through `lease`'s connection ([`Lease`]).
+    pub(crate) async fn schema(&mut self, lease: &mut Lease) -> Result<reylo_engine::Schema, Failure> {
         match self {
             Session::Postgres(s) => s.schema().await,
             Session::Mysql(s) => s.schema().await,
-            Session::Sqlite(s) => s.schema(),
+            Session::Sqlite(s) => lease.schema(s),
             Session::Sqlserver(s) => s.schema().await,
             Session::Clickhouse(s) => s.schema(),
         }
     }
 
     /// Analyzes `sql` against `label`, returning `(analysis, kept, after, again)` for cache safety.
-    pub(crate) async fn analyze_for(&mut self, sql: &str, label: Option<&str>) -> Result<(Analysis, bool, Option<String>, bool), Failure> {
+    /// SQLite reads the file through `lease`'s connection ([`Lease`]).
+    pub(crate) async fn analyze_for(&mut self, sql: &str, label: Option<&str>, lease: &mut Lease) -> Result<(Analysis, bool, Option<String>, bool), Failure> {
         match self {
             Session::Clickhouse(s) => s.analyze_for(sql, label),
+            Session::Sqlite(s) => Ok((lease.analyze(s, sql)?, true, None, true)),
             other => Ok((other.analyze(sql).await?, true, None, true)),
         }
     }
@@ -573,7 +605,7 @@ impl Window {
         match (self.planned.take(), session) {
             (Some(planned), _) => Ok(planned),
             (None, Session::Postgres(pg)) => pg.scans_known(sql, analysis, &mut self.known).await,
-            (None, session) => session.scans(sql, analysis).await,
+            (None, session) => session.scans(sql, analysis, &mut Lease::default()).await,
         }
     }
 }

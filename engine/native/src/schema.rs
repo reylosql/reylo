@@ -382,10 +382,18 @@ fn optional_rows(label: &str, res: Result<Vec<Vec<Value>>, crate::Failure>) -> R
     }
 }
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver"))]
+#[cfg(any(feature = "sqlite", feature = "sqlserver"))]
 fn analyzed_columns(res: Result<crate::Analysis, crate::Failure>) -> Result<HashMap<String, (Type, bool, Option<String>)>, crate::Failure> {
+    typed_columns(res.map(crate::Columns::from))
+}
+
+/// Each column of a statement's result by its name, with its type, nullability and comment: none
+/// where the statement has a diagnostic or its analysis failed, but for a lost connection, which ends
+/// the read.
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver"))]
+fn typed_columns(res: Result<crate::Columns, crate::Failure>) -> Result<HashMap<String, (Type, bool, Option<String>)>, crate::Failure> {
     match res {
-        Ok(a) if a.diagnostics.is_empty() => Ok(a.columns.into_iter().map(|c| (c.name, (c.ty, c.nullable, c.comment))).collect()),
+        Ok(c) if c.diagnostics.is_empty() => Ok(c.columns.into_iter().map(|c| (c.name, (c.ty, c.nullable, c.comment))).collect()),
         Ok(_) => Ok(HashMap::new()),
         Err(err) if is_connection_failure(&err) => Err(err),
         Err(_) => Ok(HashMap::new()),
@@ -857,7 +865,7 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
     let mut tables = Vec::with_capacity(table_metas.len());
     for meta in table_metas {
         let qualified = format!("{}.{}", quote_double(&meta.schema), quote_double(&meta.name));
-        let analyzed = analyzed_columns(session.analyze(&format!("select * from {qualified}")).await)?;
+        let analyzed = typed_columns(session.columns(&format!("select * from {qualified}")).await)?;
         let mut columns = Vec::new();
         for c in cols_by_rel.remove(&meta.oid).unwrap_or_default() {
             let (ty, nullable, comment) = analyzed.get(&c.name).cloned().unwrap_or_else(|| (unknown_type(), !c.notnull, c.comment.clone()));
@@ -965,8 +973,8 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
             None
         };
         let qualified = format!("{}.{}", quote_double(&schema), quote_double(&name));
-        let ty = match session.analyze(&format!("select null::{qualified} as v")).await {
-            Ok(a) if a.diagnostics.is_empty() => a.columns.into_iter().next().map(|c| c.ty).unwrap_or_else(unknown_type),
+        let ty = match session.columns(&format!("select null::{qualified} as v")).await {
+            Ok(c) if c.diagnostics.is_empty() => c.columns.into_iter().next().map(|c| c.ty).unwrap_or_else(unknown_type),
             Ok(_) => unknown_type(),
             Err(err) if is_connection_failure(&err) => return Err(err),
             Err(_) => unknown_type(),
@@ -1168,8 +1176,8 @@ pub async fn merge_postgres_domains(
             Some(s) => format!("{}.{}", quote_double(s), quote_double(&dom_name)),
             None => quote_double(&dom_name),
         };
-        let ty = match session.analyze(&format!("select null::{qualified} as v")).await {
-            Ok(a) if a.diagnostics.is_empty() => a.columns.into_iter().next().map(|c| c.ty).unwrap_or_else(unknown_type),
+        let ty = match session.columns(&format!("select null::{qualified} as v")).await {
+            Ok(c) if c.diagnostics.is_empty() => c.columns.into_iter().next().map(|c| c.ty).unwrap_or_else(unknown_type),
             Ok(_) => unknown_type(),
             Err(err) if is_connection_failure(&err) => return Err(err),
             Err(_) => unknown_type(),
@@ -1402,7 +1410,7 @@ pub async fn read_mysql(session: &mut crate::mysql::Session) -> Result<SchemaDes
             HashMap::new()
         } else {
             let select_list: Vec<String> = table_cols.iter().map(|c| quote_backtick(&c.name)).collect();
-            analyzed_columns(session.analyze(&format!("select {} from {}", select_list.join(", "), quote_backtick(&name))).await)?
+            typed_columns(session.columns(&format!("select {} from {}", select_list.join(", "), quote_backtick(&name))).await)?
         };
         let mut columns = Vec::new();
         for c in table_cols {

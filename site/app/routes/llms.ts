@@ -30,9 +30,13 @@ export async function loader() {
   for (const group of pageGroups) {
     indexLines.push(`## ${group.label}`, '');
     for (const item of group.items) {
-      const slug = contentSlugOf(item.href);
-      const summary = summaryOf(bySlug.get(slug) ?? '');
-      indexLines.push(`- [${item.title}](${siteUrl}${markdownPath(slug)})${summary ? `: ${summary}` : ''}`);
+      if (item.href) {
+        const slug = contentSlugOf(item.href);
+        const summary = summaryOf(bySlug.get(slug) ?? '');
+        indexLines.push(`- [${item.title}](${siteUrl}${markdownPath(slug)})${summary ? `: ${summary}` : ''}`);
+      } else {
+        indexLines.push(`- **${item.title}**`);
+      }
       for (const child of item.items ?? []) {
         const childSlug = contentSlugOf(child.href);
         const childSummary = summaryOf(bySlug.get(childSlug) ?? '');

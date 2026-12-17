@@ -263,7 +263,7 @@ from orders o
 join users u on u.id = o.user_id
 ```
 
-Passing a duplicate key to `json_object()` is a type error. Inside `json_object`, an aggregate can sit beside the query's columns wherever its `group by` allows. So `json_object('name', u.name, 'posts', count(*))` with `group by u.id` is `{ name: string; posts: number }`. A `group by 1` or by an alias gives such an object `Json` values. A `JSON` column inside built JSON may be `null`, even when `NOT NULL`, since it can hold JSON's `null`.
+Passing a duplicate key to `json_object()` is a type error. Inside `json_object`, an aggregate can sit beside the query's columns wherever its `group by` allows. So `json_object('name', u.name, 'posts', count(*))` with `group by u.id` is `{ name: string; posts: number }`. A `JSON` column inside built JSON may be `null`, even when `NOT NULL`, since it can hold JSON's `null`.
 
 A schema's type carries through `json_arrayagg`:
 
@@ -381,7 +381,7 @@ A `VECTOR`, new in MySQL 9, comes back as a `number[]` of 32-bit floats. A vecto
 
 ## Nullability
 
-Each column can be null unless Reylo can tell it [never is](https://reylo.dev/docs/inference#left-joins). On MySQL:
+Each column can be null unless Reylo can tell it [never is](https://reylo.dev/docs?example=left-joins#inference). On MySQL:
 
 - **The server's flags.** Reylo starts from whether MySQL reports each column `NOT NULL`. MySQL is cautious with string and date functions, most casts and division, which stay nullable even over a `NOT NULL` column: `length(name)` is never null, and `upper(name)` can be.
 - **Tests through `coalesce`, `ifnull` and `<=>`** don't make their column non-null, and neither does a test under an `or` that tests another column.
@@ -396,7 +396,7 @@ To say a value is never null, write `coalesce(x, …)` or `ifnull(x, …)`. Outs
 
 ## Cardinality
 
-Reylo infers [how many rows](https://reylo.dev/docs/inference#unique-keys) a query returns. On MySQL:
+Reylo infers [how many rows](https://reylo.dev/docs?example=unique-keys#inference) a query returns. On MySQL:
 
 - **A write returns nothing.** MySQL has no `returning`, so every write is `void`, as is `select … into @variable`.
 - **`values row(…)`** of one row returns that row.
@@ -842,7 +842,7 @@ What Reylo can't type on MySQL, and what to do instead:
 | A query MySQL reads otherwise than Reylo's parser, by its `sql_mode` (`count (x)` without `IGNORE_SPACE`, `not` under `HIGH_NOT_PRECEDENCE`) or by a `SET_VAR` hint | None: Reylo keeps MySQL's types, every column can be null, and it has no row counts or JSON shapes |
 | A `rows(…)` or `row(…)` text member read in a non-`utf8mb4` database uses that database's charset. Characters outside it raise an error | Name the charset in the member's type: `b text character set utf8mb4` |
 | A `/*! … */` comment, which MySQL runs as SQL, so it's an error | Write it as plain SQL |
-| `with … insert`, which MySQL 8.4 rejects | Put the `with` after `insert into … (…)`, as in [Bulk inserts](https://reylo.dev/docs/inference#bulk-inserts) |
+| `with … insert`, which MySQL 8.4 rejects | Put the `with` after `insert into … (…)`, as in [Bulk inserts](https://reylo.dev/docs?example=bulk-inserts#inference) |
 | A chain of more than 2,000 operators, as in `a or b or …` or `union all`, or a query nested past 200 levels | None: Reylo falls back to MySQL's own types, every column can be null, and any number of rows. The query's hover says why |
 | A statement other than a query, such as `create index` or `show tables` | None: it returns nothing, or rows whose columns are all nullable, as MySQL reports |
 | `explain` and `call`, whose rows MySQL describes only once they run | None: each is an error |

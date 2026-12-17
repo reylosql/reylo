@@ -146,6 +146,32 @@ Postgres types a `sum()` by what it adds up. An `integer` column sums to a `bigi
 - `sum(2::bigint)` → `"2"`
 - `sum(2.5::numeric)` → `"2.5"`
 
+### IDs
+
+In TypeScript, an unambiguous foreign key takes the ID type of its primary key:
+
+`main.ts`:
+
+```ts
+import orders from "./pg_orders_by_user.sql";
+
+const rows = await orders.run(db, { user: 42 });
+//    ^? const rows: {
+//           id: Id<bigint, "public.orders.id">;
+//           user_id: Id<number, "public.users.id">;
+//       }[]
+```
+
+`pg_orders_by_user.sql`:
+
+```sql
+select id, user_id from orders where user_id = :user
+```
+
+Reylo distinguishes single-column primary keys of type integer, text, `varchar`, or UUID. The schema, table, and column names identify the key across databases.
+
+You can pass a plain value or an ID of the right type. Casts, expressions, and views keep the underlying type. Widening an ID to a plain `string`, `number`, or `bigint` loses the distinction. To turn off the check for a project, set [`js.brand_ids`](https://reylo.dev/docs/configuration#jsbrand_ids) to `false`.
+
 ### Decimals
 
 A `numeric` comes back as its exact text, keeping the column's scale, and so does an `avg()`. A `money` comes back as its exact decimal text too. A `money` parameter takes that text, to the cent:
@@ -252,7 +278,7 @@ const rows = await events.run(db);
 select kind, payload from events
 ```
 
-JSON your query builds is typed from what you put in it. That covers the `build_object`, `build_array` and `agg` functions, and `to_jsonb` of a whole row:
+JSON your query builds is typed from what you put in it. That covers the `build_object`, `build_array` and `agg` functions, `to_jsonb` of a whole row, and built `jsonb` objects edited with `||` or `- 'key'`:
 
 `main.ts`:
 
@@ -283,7 +309,7 @@ from orders o
 join users u on u.id = o.user_id
 ```
 
-A key given twice is an error. A JSON value inside built JSON may be `null`, even from a `not null` column, since it can hold JSON's `null`. A JSON Schema `CHECK` that refuses null rules that out.
+A key given twice in one object is an error, or `Json` under an edit that keeps it. With `||`, a shared key takes the right side's value. A JSON value inside built JSON may be `null`, even from a `not null` column, since it can hold JSON's `null`. A JSON Schema `CHECK` that refuses null rules that out.
 
 A schema's type carries through an aggregate, and `to_jsonb` of a row is typed column by column, enums included:
 
@@ -554,7 +580,7 @@ import buyers from "./pg_buyers.sql";
 
 const rows = await buyers.run(db);
 //    ^? const rows: {
-//           id: bigint;
+//           id: Id<bigint, "public.orders.id">;
 //           buyer: {
 //               id: number;
 //               name: string;
@@ -589,7 +615,7 @@ import authors from "./pg_authors.sql";
 
 const rows = await authors.run(db);
 //    ^? const rows: {
-//           id: number;
+//           id: Id<number, "public.users.id">;
 //           orders: {
 //               id: bigint;
 //               total: string;
@@ -641,7 +667,7 @@ import deliveries from "./pg_deliveries.sql";
 
 const rows = await deliveries.run(db);
 //    ^? const rows: {
-//           id: bigint;
+//           id: Id<bigint, "public.orders.id">;
 //           delivery: {
 //               empty: true;
 //           } | {
@@ -673,7 +699,7 @@ Postgres writes a range of integers or dates as `[)`, whatever the query wrote, 
 
 ## Nullability
 
-Each column can be null unless Reylo can tell it [never is](https://reylo.dev/docs/inference#left-joins). On Postgres:
+Each column can be null unless Reylo can tell it [never is](https://reylo.dev/docs?example=left-joins#inference). On Postgres:
 
 - **Inherited tables.** A `NOT NULL` constraint holds in every table that inherits from its table.
 - **Whole rows.** Postgres types a subquery's whole row only as `record`. Reylo types it field by field.
@@ -685,7 +711,7 @@ Each column can be null unless Reylo can tell it [never is](https://reylo.dev/do
 
 ## Cardinality
 
-Reylo infers [how many rows](https://reylo.dev/docs/inference#unique-keys) a query returns. On Postgres:
+Reylo infers [how many rows](https://reylo.dev/docs?example=unique-keys#inference) a query returns. On Postgres:
 
 - **Unique indexes on an expression** count when the query compares the same expression, cast included.
 - **Partial unique indexes** count only when the `where` includes the index's condition.
@@ -915,7 +941,7 @@ reserved.release();
 How postgres.js runs queries:
 
 - **Prepared statements.** Reylo prepares queries on each connection, as postgres.js prepares its own. Behind a transaction pooler like PgBouncer, pass `prepare: false` and Reylo runs unprepared too.
-- **Custom plans.** Setting `plan_cache_mode` plans each run with its values. Without it, Postgres can switch to a generic plan after five runs, slowing [optional filters](https://reylo.dev/docs/inference#dynamic-filtering).
+- **Custom plans.** Setting `plan_cache_mode` plans each run with its values. Without it, Postgres can switch to a generic plan after five runs, slowing [optional filters](https://reylo.dev/docs/typescript#dynamic-queries).
 - **Row transforms.** Using `transform.row` needs postgres.js 4.2, and isn't supported on a hand-written query without `columns`.
 - **Cancellation.** On postgres.js 4.2 and later, `{ signal }` cancels queued and running queries on Postgres, writes included. A statement that finishes before the cancel lands resolves; older versions check the signal before sending only. On a pool, Reylo reserves a connection for the query so no other caller's query queues behind it. Waiting for that connection is bounded by the signal and `queue_timeout`, not `query_timeout` (which starts only when the query is sent). Use postgres.js 4.3.0 or later; on 4.2, a late cancel can still stop the connection's next query with `57014`. Inside a transaction or reserved connection, a late cancel can still stop another concurrent query on that connection.
 
@@ -990,7 +1016,7 @@ await getUser.run(reserved, { id: 1 });
 reserved.release();
 ```
 
-Bun.sql prepares each statement once per connection. Setting `plan_cache_mode` keeps a query with [optional filters](https://reylo.dev/docs/inference#dynamic-filtering) using its indexes.
+Bun.sql prepares each statement once per connection. Setting `plan_cache_mode` keeps a query with [optional filters](https://reylo.dev/docs/typescript#dynamic-queries) using its indexes.
 
 From Bun 1.4.4, Reylo decodes the bytes Bun receives itself, so each type comes back as on the other drivers. Before 1.4.4, Bun loses a timestamp's microseconds and dates before 1 AD. It also fails on some arrays, such as a `NULL` in an `int4[]`, and parses JSON itself, so a `numeric` inside JSON throws unless cast to `text`.
 

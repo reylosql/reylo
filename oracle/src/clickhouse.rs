@@ -25,7 +25,7 @@
 //! a map, an enum's value is one of its labels, and each value is within its type descriptor (a
 //! decimal's digits, an instant's tick).
 
-use crate::seed::{assignments, contradiction, report, Report, Tally};
+use crate::seed::{assignments, contradiction, not_read_only, read_only, report, Report, Tally};
 use reylo_engine::clients::clickhouse::{self as answers, Outcome, Server as Http};
 use reylo_engine::engines::clickhouse::types::{self, Arg, Named};
 use reylo_engine::AnswerCache;
@@ -560,6 +560,11 @@ fn check(states: &[Http], analyzed: &[(String, String, Value)], reads: &HashMap<
                     continue;
                 }
                 let mut request = fields.clone();
+                // The server refuses a write to a statement called read-only; `2` still takes the
+                // run's settings.
+                if read_only(analysis) {
+                    request.push(("readonly".into(), "2".into()));
+                }
                 request.extend(params.iter().zip(values).map(|((name, _), value)| (format!("param_{name}"), value.clone())));
                 let shown = || format!("{}{}", params.iter().zip(values).map(|((name, _), value)| format!("{name} = {value}")).collect::<Vec<_>>().join(", "), if state == 1 { "; every table empty" } else { "" });
                 let (returned, rows) = match ask(http, sent, &request) {
@@ -569,11 +574,16 @@ fn check(states: &[Http], analyzed: &[(String, String, Value)], reads: &HashMap<
                         continue;
                     }
                     Err(e) => {
+                        if read_only(analysis) && e.contains("(READONLY)") {
+                            problems.push(not_read_only(file, &unversioned(&e), &shown()));
+                            tally.held = true;
+                        }
                         tally.fail(unversioned(&e));
                         continue;
                     }
                 };
                 tally.ran += 1;
+                tally.held |= read_only(analysis);
                 tally.ran_empty += usize::from(state == 1);
                 if writes {
                     // A statement typed as returning nothing returns no column and no row.

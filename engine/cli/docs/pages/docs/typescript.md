@@ -2,13 +2,34 @@
 
 > Import .sql files into TypeScript with full type inference. A TypeScript 7.1 content mapper types each query from your live Postgres, MySQL, SQLite, ClickHouse, or SQL Server database.
 
-Reylo imports each `.sql` file as a typed TypeScript module. It runs on TypeScript [content mappers](https://github.com/microsoft/typescript-go/pull/4712), introduced in [TypeScript 7.1](https://devblogs.microsoft.com/typescript/announcing-typescript-7-1-rc/), so types come straight from your [live database](https://reylo.dev/docs).
+Reylo imports `.sql` files as typed TypeScript modules via TypeScript 7.1 [content mappers](https://devblogs.microsoft.com/typescript/announcing-typescript-7-1/#content-mappers). Once set up, write plain SQL and import it directly:
+
+`main.ts`:
+
+```ts
+import postgres from "postgres";
+import getUser from "./get_user.sql";
+
+const db = postgres(process.env.DATABASE_URL!);
+const user = await getUser.run(db, { id: 1 });
+//    ^? const user: {
+//           id: Id<number, "public.users.id">;
+//           name: string;
+//           email: string | null;
+//       } | null
+```
+
+`get_user.sql`:
+
+```sql
+select id, name, email from users where id = :id::int
+```
 
 ## Setup
 
 To install Reylo, you'll need:
 
-- **TypeScript 7.1.1-rc or later** — install the release candidate with `npm i -D typescript@rc` (`7.1.0-beta` does not work)
+- **TypeScript 7.1 or later** — install with `npm i -D typescript`
 - **Node 24 or later**
 - **A running dev database** — Reylo reads your current schema from it ([Database](https://reylo.dev/docs/typescript#database) points Reylo at it):
   - **Postgres** — 14 to 19, including Neon and PGlite
@@ -24,7 +45,7 @@ Set up Reylo in this project. Reylo lets TypeScript import .sql files, with type
 
 Each setup has a complete, working example project to copy, whose README's "How Reylo is wired in" lists every line Reylo needs. Install from npm, since the examples link local builds: https://github.com/reylosql/reylo/tree/main/examples
 
-1. Check the requirements and install Reylo, which brings its engine for the machine, and TypeScript 7.1.1-rc or later as typescript@rc (not 7.1.0-beta): https://reylo.dev/docs/typescript#setup
+1. Check the requirements and install Reylo, which brings its engine for the machine, and TypeScript 7.1 or later (npm install -D typescript): https://reylo.dev/docs/typescript#setup
 2. Add { "package": "reylo" } to the contentMappers of tsconfig.json, and add a typecheck script that runs tsc --noEmit --runExternalCode (after next typegen on Next.js): https://reylo.dev/docs/typescript#typescript
 3. Make .sql imports load wherever the project runs code, with Node's --import or the plugin for its runtime, bundler or framework: https://reylo.dev/docs/typescript#plugins
    The example for that setup shows it end to end (node, nub, bun, vite, nextjs, esbuild, rolldown, rollup, webpack, rspack, jest or cloudflare-workers): https://github.com/reylosql/reylo/tree/main/examples/<name>
@@ -32,7 +53,7 @@ Each setup has a complete, working example project to copy, whose README's "How 
 4. Point Reylo at the development database with DATABASE_URL, or with direct_url in .reylo.yaml: https://reylo.dev/docs/typescript#database
 5. Set up the editor the project uses, or VS Code's settings when nothing in the project names an editor: https://reylo.dev/docs/typescript#editors
 6. Write a first query and run it with the project's own driver: https://reylo.dev/docs/typescript#usage and https://reylo.dev/docs/typescript#run
-   For more queries, from nested JSON to bulk inserts, see https://reylo.dev/docs/inference
+   For more queries, from nested JSON to bulk inserts, see https://reylo.dev/docs#inference
 7. Run the typecheck script. The query's types come from the database; an error in a .sql file shows at its line and column.
 8. Install Reylo's agent skill, which gives later sessions its rules for writing queries: npx skills add reylosql/reylo --skill reylo
 ```
@@ -45,7 +66,7 @@ Install Reylo, which brings its engine for your machine, and TypeScript 7.1:
 
 ```sh
 npm install reylo
-npm install -D typescript@rc
+npm install -D typescript
 ```
 
 ### TypeScript
@@ -420,9 +441,11 @@ createdb "$db" 2>/dev/null
 echo "postgres://localhost:5432/$db"
 ```
 
+Reylo caches analyzed query types in `reylo/.cache/`, which carries its own `.gitignore` so git skips it. See [offline builds](https://reylo.dev/docs/deployment#offline-builds) for how builds fall back to that cache.
+
 ### Editor
 
-Hover over a query to see its types and the associated SQL statement. If a filter or join has no [serving index](https://reylo.dev/docs/cli#reylo-lint), the hover notes it without failing the type check.
+Hover over a query to see its types and the associated SQL statement. If a filter or join has no [serving index](https://reylo.dev/docs/linting), the hover notes it without failing the type check.
 
 Go-to-definition on a row property jumps to that column in the `.sql` file. Find references on a SQL column shows its TypeScript reads.
 
@@ -597,7 +620,7 @@ import getUser from "./get_user.sql";
 getUser.sql; // "select id, name, email from users where id = $1::int"
 ```
 
-To get the file's contents as written, before Reylo compiles its [parameters](https://reylo.dev/docs/inference#naming), use `.raw`. Its path in your project is `.source`, for your [logs and traces](https://reylo.dev/docs/typescript#observability).
+To get the file's contents as written, before Reylo compiles its [parameters](https://reylo.dev/docs/typescript#named-parameters), use `.raw`. Its path in your project is `.source`, for your [logs and traces](https://reylo.dev/docs/typescript#observability).
 
 ### `.run()`
 
@@ -611,7 +634,7 @@ const db = postgres(process.env.DATABASE_URL!);
 
 const user = await getUser.run(db, { id: 1 });
 //    ^? const user: {
-//           id: number;
+//           id: Id<number, "public.users.id">;
 //           name: string;
 //           email: string | null;
 //       } | null
@@ -1919,19 +1942,24 @@ Reylo also narrows each error to the names it can carry. A unique violation name
 
 ### `.readOnly`
 
-To tell whether a query writes nothing, read `.readOnly`. It is `true` only when nothing in the query can write. Such a query is safe to retry after a lost connection:
+To tell whether a query only reads, read `.readOnly`:
 
 ```ts
 import getUser from "./get_user.sql";
 
 getUser.readOnly;
-//      ^? Postgres: Query<{ id: number; }, { id: number; name: string; email: string | null; }, "maybeOne", "postgres", QueryError>.readOnly: boolean
+//      ^? Postgres: Query<{ id: number; }, { id: Id<number, "public.users.id">; name: string; email: string | null; }, "maybeOne", "postgres", QueryError>.readOnly: boolean
 //         MySQL: Query<{ id: number; }, { id: number; name: string; email: string | null; }, "maybeOne", "mysql", QueryError>.readOnly: boolean
 //         SQLite: Query<{ id: number; }, { id: number; name: string; email: string | null; }, "maybeOne", "sqlite", QueryError>.readOnly: boolean
 //         SQL Server: Query<{ id: number; }, { id: number; name: string; email: string | null; }, "maybeOne", "sqlserver", Readonly<SqlserverErrorFields>>.readOnly: boolean
 ```
 
-A write is `false`. So is a query that locks rows or calls a volatile function, including through a view or policy. A function of your own counts by the volatility it declares.
+It is `true` only when the query can't write or have side effects, so it's safe to retry after a lost connection. It is `false` whenever Reylo can't tell, or for:
+
+- Writes (including after `with`, in `into`, or through a view, policy, or function), row locks, and session changes (`set`, user variables, `set_config`, or named and advisory locks).
+- Queries that reach outside the database (linked servers, files, or remote hosts) or run code Reylo can't read.
+
+On Postgres, a function from you or an extension counts by its declared volatility (`volatile` by default). On MySQL, a query that calls a stored function is always `false`. On SQL Server, a query that reads tables is `false` for a login without `VIEW DEFINITION`.
 
 When `.extend()` adds a filter or sort to the SQL, `.readOnly` is `false`. Reylo hasn't analyzed that SQL. Paging and counting keep the statement's own flag. A count drops sorts, so only a filter makes its `.readOnly` `false`.
 
@@ -2085,7 +2113,7 @@ Reylo infers parameter types from your SQL and checks every value passed to `.ru
 
 ### Named parameters
 
-Write parameters as `:name` (or `@name` on SQL Server) and pass an object with those keys to `.run()`. Where the query doesn't pin down a type, add a cast such as `:q::text` ([Inference](https://reylo.dev/docs/inference#casts)).
+Write parameters as `:name` (or `@name` on SQL Server) and pass an object with those keys to `.run()`. Where the query doesn't pin down a type, add a [cast](https://reylo.dev/docs/typescript#casts) such as `:q::text`:
 
 `main.ts`:
 
@@ -2144,7 +2172,85 @@ await createUser.run(db, { name: "Grace", email: null });
 insert into users (name, email) values (:name, :email)
 ```
 
-Writing `coalesce(:x, col)` or `:x is null` does not make `:x` nullable on its own; add `::nullable(…)` to accept `null`. Any other parameter rejects `null` or omission at compile time and throws in `.run()`. See [Nullable parameters](https://reylo.dev/docs/inference#nullable-parameters) for casts, JSON `null`, and ClickHouse.
+Writing `coalesce(:x, col)` or `:x is null` does not make `:x` nullable on its own; add `::nullable(…)` to accept `null`. Any other parameter rejects `null` or omission at compile time and throws in `.run()`.
+
+### Casts
+
+Where a query doesn't pin down a parameter's type, cast it. Reylo compiles the cast to each database's own syntax:
+
+Postgres:
+
+```sql
+select id, name
+from users
+where name like concat('%', :q::text, '%')
+```
+
+```ts
+// Params
+{ q: string }
+// Returns
+{ id: Id<number, "public.users.id">; name: string }[]
+```
+
+MySQL and SQLite:
+
+```sql
+select id, name
+from users
+where name like concat('%', :q::text, '%')
+```
+
+```ts
+// Params
+{ q: string }
+// Returns
+{ id: number; name: string }[]
+```
+
+Where nothing gives a parameter a type:
+
+**When a parameter's type cannot be inferred**
+
+It's an error that says to [cast it](https://reylo.dev/docs/typescript#casts), unless [`allow_untyped_params: true`](https://reylo.dev/docs/configuration#allow_untyped_params) types it `unknown`.
+
+**Postgres**
+
+Postgres types a parameter from its context. A bare `select :x` is a `string`, and `select :x is null` needs a cast.
+
+**MySQL**
+
+A bare `select :x` is a `string`. Beside a bare `NULL`, like `greatest(null, :x)` or `coalesce(:x, null, 1)`, MySQL types `:x` as a binary string. Inside an aggregate, a `case` without `else` like `min(case when id = 1 then :x end)` types the column as binary too. So the same query returns bytes on one driver and text on another.
+
+Reylo reports an error there, even with `allow_untyped_params: true`. Write MySQL's own `cast()` instead of `:x::text`, which compiles to a bare placeholder:
+
+```sql
+select greatest(null, cast(:x as char))
+```
+
+Use `cast(:x as binary)` or `:x::binary` when the parameter should be bytes.
+
+**SQLite**
+
+A bare `select :x` has no type until a cast gives it one. Neither does an argument of a table-valued function, except `json_each` and `json_tree`:
+
+```sql
+select length(:text::text) as n
+```
+
+A function your application registers fails the type check. Reylo prepares the statement in its own SQLite, which doesn't have it. Apply that function in TypeScript instead.
+
+**ClickHouse**
+
+ClickHouse infers no parameter types. Declare each one as `{x:String}` or `:x::String`; a bare `:x` is an error.
+
+**SQL Server**
+
+SQL Server types a parameter from its context, and a bare `select @x` is an error until a cast types it:
+
+```sql
+select len(@text::text) as n
+```
 
 ### Repeated parameters
 
@@ -2156,6 +2262,124 @@ update users set email = :email where id = :id and email <> :email
 ```
 
 A repeated parameter accepts `null` only when every use accepts `null`. Tighter limits win within the same kind, such as `varchar(20)` beside `text` or `int` beside `bigint`. Uses of different kinds, differing casts, or incompatible limits error and name the fix. On Postgres, a test like `:min is null` still needs a cast at each use.
+
+## Primitives
+
+Reylo decodes values itself so every driver agrees: 64-bit integers are `bigint` and decimals are strings. Instants decode as UTC ISO 8601 strings instead of `Date`, or override with [`js.codecs`](https://reylo.dev/docs/configuration#jscodecs):
+
+**Postgres**
+
+**TypeScript**
+
+| SQL type | TypeScript |
+| --- | --- |
+| `smallint`, `integer`, `oid` | `number` |
+| `bigint` | `bigint` |
+| `real`, `double precision` | `number` |
+| `numeric`, `money` | `string` |
+| `text`, `varchar`, `char` | `string` |
+| `boolean` | `boolean` |
+| `uuid` | `string` |
+| `date` | `string`, as `2026-10-20` |
+| `timestamp` | `string`, as `2026-10-20T10:00:00.123456` |
+| `timestamptz` | `string`, the instant in UTC, as `2026-10-20T08:00:00.123456Z` |
+| `time`, `timetz` | `string` |
+| `interval` | `string`, an ISO 8601 duration, as `P1DT2H3M4S` |
+| `json`, `jsonb` | `Json`, any JSON value, unless [its schema or the query](https://reylo.dev/docs?example=json#inference) types it |
+| `bytea` | `Uint8Array` |
+| An array | an array of its element type, a `NULL` element `null` |
+| An enum | the union of its labels |
+| A domain | its base type |
+| A row value of a table, a subquery or a composite type | an object of its fields |
+| `point`, `box`, `circle` and the other geometric types | an object of its fields, as `{ x, y }` |
+| A range | an object of its bounds, as `{ lower: 1, upper: 5, bounds: "[)" }`; a multirange an array of them |
+| pgvector's `vector`, `halfvec` | `number[]` |
+| `hstore` | `Record<string, string \| null>` |
+| Every other type (`inet`, `cidr`, `tsvector`, `xml`, …) | a `string`, as the database writes it |
+
+**MySQL**
+
+**TypeScript**
+
+| SQL type | TypeScript |
+| --- | --- |
+| `TINYINT`, `SMALLINT`, `MEDIUMINT`, `INT`, `YEAR` | `number` |
+| `BOOLEAN` (a `TINYINT(1)`), `BIT(1)` | `boolean` |
+| A comparison, `IS NULL`, `IN`, `BETWEEN`, `LIKE`, `EXISTS`, `NOT`, `AND`, `OR` | `boolean` |
+| `BIGINT`, `count(*)` | `bigint` |
+| `DECIMAL` | `string` |
+| `FLOAT`, `DOUBLE` | `number` |
+| `CHAR`, `VARCHAR`, `TEXT` | `string` |
+| `ENUM` | the union of its labels |
+| `SET` | a `Set` of its labels |
+| `DATE` | `string`, as `2026-10-20` |
+| `DATETIME`, `TIMESTAMP` | `string`, as `2026-10-20T10:00:00.123` |
+| `TIME` | `string` |
+| `JSON` | `Json`, any JSON value, unless [its schema or the query](https://reylo.dev/docs?example=json#inference) types it |
+| `BINARY`, `VARBINARY`, `BLOB`, `BIT` wider than 1 | `Uint8Array` |
+| `VECTOR` | `number[]` |
+
+**SQLite**
+
+**TypeScript**
+
+| Declared type | TypeScript |
+| --- | --- |
+| `INTEGER`, `INT`, `count(*)` | `number` |
+| `BIGINT`, `INT8`, `UNSIGNED BIG INT` | `bigint` |
+| `REAL` | `number` |
+| `TEXT` | `string` |
+| `BLOB` | `Uint8Array` |
+| `BOOLEAN`, `BOOL` | `boolean` |
+| A comparison, `IS NULL`, `IN`, `BETWEEN`, `LIKE`, `EXISTS`, `NOT`, `AND`, `OR` | `boolean` |
+| `NUMERIC`, `DATE`, `DATETIME` | `number \| string` |
+| No type, or `ANY` in a `STRICT` table | `unknown` |
+| `json_object(…)`, `json_group_array(…)` | [the object or array it builds](https://reylo.dev/docs?example=json#inference) |
+
+**ClickHouse**
+
+**TypeScript**
+
+| SQL type | TypeScript |
+| --- | --- |
+| `Int8`, `Int16`, `Int32`, `UInt8`, `UInt16`, `UInt32` | `number` |
+| `Int64` to `Int256`, `UInt64` to `UInt256`, `count()` | `bigint` |
+| `Float32`, `Float64`, `BFloat16` | `number` |
+| `Decimal` | `string` |
+| `String`, `FixedString` | `string` |
+| `Bool` | `boolean` |
+| `UUID`, `IPv4`, `IPv6` | `string` |
+| `Date`, `Date32` | `string`, as `2026-10-20` |
+| `DateTime`, `DateTime64` | `string`, the instant in UTC, as `2026-10-20T08:00:00.123Z` |
+| `Enum8`, `Enum16` | the union of its labels |
+| `Array(T)` | an array of its element type |
+| `Tuple(…)` | a tuple, or an object of its fields where they have names |
+| `Map(K, V)` | an array of `{ key, value }` pairs |
+| `Nullable(T)` | `T \| null` |
+| `LowCardinality(T)` | the type of `T` |
+| `JSON`, `Dynamic`, `AggregateFunction`, an interval, `Time`, `Time64` | not yet: select it as [a type Reylo reads](https://reylo.dev/docs/clickhouse#unread-types) |
+
+**SQL Server**
+
+**TypeScript**
+
+| SQL type | TypeScript |
+| --- | --- |
+| `tinyint`, `smallint`, `int`, `count(*)` | `number` |
+| `bigint`, `count_big(*)` | `bigint` |
+| `bit` | `boolean` |
+| `decimal`, `numeric`, `money`, `smallmoney` | `string` |
+| `float`, `real` | `number` |
+| `char`, `varchar`, `nchar`, `nvarchar`, `text`, `ntext`, `xml` | `string` |
+| `binary`, `varbinary`, `image`, `rowversion` | `Uint8Array` |
+| `uniqueidentifier` | `string`, in capitals |
+| `date` | `string`, as `2026-10-20` |
+| `time` | `string` |
+| `datetime2`, `datetime`, `smalldatetime` | `string`, as `2026-10-20T10:00:00.123` |
+| `datetimeoffset` | `string`, with the offset it was written with, as `2026-10-20T10:00:00.123+05:30` |
+| A `for json` subquery, `json_object(…)`, `json_array(…)` | [the object or array it builds](https://reylo.dev/docs?example=json#inference) |
+
+Each database's page has every rule and edge case: [Postgres](https://reylo.dev/docs/postgres#data-types), [MySQL](https://reylo.dev/docs/mysql#data-types), [SQLite](https://reylo.dev/docs/sqlite#data-types), [ClickHouse](https://reylo.dev/docs/clickhouse#data-types), and [SQL Server](https://reylo.dev/docs/sqlserver#data-types).
 
 ## Dynamic queries (preview)
 
@@ -2357,7 +2581,7 @@ Trace queries and catch Postgres schema drift at run time.
 
 ### Tracing
 
-Subscribe to Node's [tracing channel](https://nodejs.org/api/diagnostics_channel.html#class-tracingchannel) `reylo:query`, and wrap each query in a span:
+Subscribe to Node's [tracing channel](https://nodejs.org/api/diagnostics_channel.html#class-tracingchannel) `reylo:query` to wrap each query in a span (streams are untraced):
 
 ```ts
 import { tracingChannel } from "node:diagnostics_channel";
@@ -2429,84 +2653,3 @@ When every column matches or the driver doesn't report column types, `changed` i
 - **Same kind of value.** Retypes Reylo reads the same way, like `int4` to `int2` or `varchar` to `text`.
 - **Types your database created.** A retype to an enum, a composite or an extension's type, like `hstore` or `vector`.
 - **Other databases.** MySQL, SQLite, and SQL Server aren't checked, and [ClickHouse](https://reylo.dev/docs/clickhouse#nullability) throws on any mismatch.
-
-## Codegen (preview)
-
-Reylo can write your queries to one TypeScript file instead.
-
-```sh
-npx reylo generate:typescript 'src/queries/**/*.sql' --out src/queries.ts
-```
-
-Each `.sql` file becomes an export, named after the file in camelCase:
-
-```text
-src/
-  queries.ts          written by reylo generate
-  queries/
-    users/
-      get_user.sql    getUser
-    posts/
-      list-posts.sql  listPosts
-```
-
-Import the queries from that file:
-
-```ts
-import postgres from "postgres";
-import { getUser } from "./queries.ts";
-
-const db = postgres(process.env.DATABASE_URL!);
-const user = await getUser.run(db, { id: 1 });
-```
-
-The file needs no TypeScript 7.1, content mapper, bundler plugin or preload. It includes only the drivers declared in its package or elsewhere in its workspace, or listed in [`js.drivers`](https://reylo.dev/docs/configuration#jsdrivers). Generate it again when your drivers change.
-
-Directory walks and globs skip `node_modules`, git-ignored paths, and your `reylo/` folder. Pass `--url` to type queries against another database instead of the project's default:
-
-```sh
-npx reylo generate:typescript 'src/queries/**/*.sql' --out src/queries.ts --url "$STAGING_DATABASE_URL"
-```
-
-### Types
-
-Each export's parameter and row types are on its name:
-
-```ts
-import { getUser } from "./queries.ts";
-
-const params: getUser.Params = { id: 1 };
-const user: getUser.Row | null = await getUser.run(db, params);
-```
-
-### Names
-
-Two `.sql` files with the same name fail, whatever folders they're in:
-
-```terminal
-$ npx reylo generate:typescript 'src/queries/**/*.sql' --out src/queries.ts
-✗ src/queries/admin/get-user.sql and src/queries/users/get_user.sql are both the export getUser: rename one
-```
-
-### CI
-
-Generate again in CI, against its database, and fail when the file changed:
-
-```sh
-npx reylo generate:typescript 'src/queries/**/*.sql' --out src/queries.ts && git diff --exit-code
-```
-
-An edited query runs its old SQL until the file is written again.
-
-### Custom generators
-
-Configure your own generators under [`generators`](https://reylo.dev/docs/configuration#generators) in `.reylo.yaml` and run them with `reylo generate`:
-
-`.reylo.yaml`:
-
-```yaml
-generators:
-  zod: [node, scripts/gen-zod.ts]
-```
-
-Each generator receives your full database schema and analyzed queries over [JSON-RPC on stdio](https://reylo.dev/docs/reylo/cli#custom-codegen). Use `defineGenerator()` from `reylo/generator` in TypeScript, or speak NDJSON in any language. For one-off scripts, pipe [`reylo analyze`](https://reylo.dev/docs/reylo/cli#reylo-analyze) or call [`analyze()`](https://reylo.dev/docs/reylo/cli#javascript-api) directly.

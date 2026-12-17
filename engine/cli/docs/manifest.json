@@ -15,14 +15,59 @@
           "file": "pages/docs/typescript.md"
         },
         {
-          "slug": "/docs/inference",
-          "title": "Inference",
-          "file": "pages/docs/inference.md"
+          "slug": "/docs/lsp",
+          "title": "LSP",
+          "file": "pages/docs/lsp.md"
+        },
+        {
+          "slug": "/docs/linting",
+          "title": "Linting",
+          "file": "pages/docs/linting.md"
+        },
+        {
+          "slug": "/docs/codegen",
+          "title": "Codegen",
+          "file": "pages/docs/codegen.md"
         },
         {
           "slug": "/docs/reylo/cli",
           "title": "CLI",
           "file": "pages/docs/reylo/cli.md"
+        },
+        {
+          "slug": "/docs/configuration",
+          "title": "Configuration",
+          "file": "pages/docs/configuration.md"
+        },
+        {
+          "slug": "/docs/dialects",
+          "title": "Dialects",
+          "file": "pages/docs/dialects.md"
+        },
+        {
+          "slug": "/docs/postgres",
+          "title": "Postgres",
+          "file": "pages/docs/postgres.md"
+        },
+        {
+          "slug": "/docs/mysql",
+          "title": "MySQL",
+          "file": "pages/docs/mysql.md"
+        },
+        {
+          "slug": "/docs/sqlite",
+          "title": "SQLite",
+          "file": "pages/docs/sqlite.md"
+        },
+        {
+          "slug": "/docs/clickhouse",
+          "title": "ClickHouse (preview)",
+          "file": "pages/docs/clickhouse.md"
+        },
+        {
+          "slug": "/docs/sqlserver",
+          "title": "SQL Server (preview)",
+          "file": "pages/docs/sqlserver.md"
         },
         {
           "slug": "/docs/deployment",
@@ -80,19 +125,29 @@
           "file": "pages/docs/aurora-dsql.md"
         },
         {
-          "slug": "/docs/lsp",
-          "title": "LSP",
-          "file": "pages/docs/lsp.md"
+          "slug": "/docs/typedefs",
+          "title": "Type Defs (preview)",
+          "file": "pages/docs/typedefs.md"
+        },
+        {
+          "slug": "/docs/protocol",
+          "title": "Protocol (preview)",
+          "file": "pages/docs/protocol.md"
         },
         {
           "slug": "/docs/compare",
-          "title": "Comparison",
+          "title": "Comparisons",
           "file": "pages/docs/compare.md"
         },
         {
-          "slug": "/docs/faq",
-          "title": "FAQ",
-          "file": "pages/docs/faq.md"
+          "slug": "/docs/drizzle",
+          "title": "Drizzle",
+          "file": "pages/docs/drizzle.md"
+        },
+        {
+          "slug": "/docs/prisma",
+          "title": "Prisma",
+          "file": "pages/docs/prisma.md"
         }
       ]
     },
@@ -108,6 +163,11 @@
           "slug": "/docs/migrate/usage",
           "title": "Usage",
           "file": "pages/docs/migrate/usage.md"
+        },
+        {
+          "slug": "/docs/migrate/cli",
+          "title": "CLI",
+          "file": "pages/docs/migrate/cli.md"
         },
         {
           "slug": "/docs/migrate/dialects",
@@ -160,89 +220,14 @@
           "file": "pages/docs/fly.md"
         },
         {
-          "slug": "/docs/migrate/cli",
-          "title": "CLI",
-          "file": "pages/docs/migrate/cli.md"
-        },
-        {
-          "slug": "/docs/migrate/compare",
-          "title": "Comparison",
-          "file": "pages/docs/migrate/compare.md"
-        }
-      ]
-    },
-    {
-      "label": "Guides",
-      "pages": [
-        {
-          "slug": "/docs/drizzle",
-          "title": "Migrating from Drizzle",
-          "file": "pages/docs/drizzle.md"
-        },
-        {
-          "slug": "/docs/prisma",
-          "title": "Migrating from Prisma",
-          "file": "pages/docs/prisma.md"
-        },
-        {
           "slug": "/docs/database-per-tenant",
-          "title": "Running a database per tenant",
+          "title": "Database per tenant",
           "file": "pages/docs/database-per-tenant.md"
         },
         {
-          "slug": "/docs/custom-lint-rules",
-          "title": "Writing custom lint rules",
-          "file": "pages/docs/custom-lint-rules.md"
-        }
-      ]
-    },
-    {
-      "label": "Reference",
-      "pages": [
-        {
-          "slug": "/docs/configuration",
-          "title": ".reylo.yaml",
-          "file": "pages/docs/configuration.md"
-        },
-        {
-          "slug": "/docs/cli",
-          "title": "CLI",
-          "file": "pages/docs/cli.md"
-        },
-        {
-          "slug": "/docs/typedefs",
-          "title": "Type Defs (preview)",
-          "file": "pages/docs/typedefs.md"
-        },
-        {
-          "slug": "/docs/protocol",
-          "title": "Protocol (preview)",
-          "file": "pages/docs/protocol.md"
-        },
-        {
-          "slug": "/docs/postgres",
-          "title": "Postgres",
-          "file": "pages/docs/postgres.md"
-        },
-        {
-          "slug": "/docs/mysql",
-          "title": "MySQL",
-          "file": "pages/docs/mysql.md"
-        },
-        {
-          "slug": "/docs/sqlite",
-          "title": "SQLite",
-          "file": "pages/docs/sqlite.md"
-        },
-        {
-          "slug": "/docs/clickhouse",
-          "title": "ClickHouse (preview)",
-          "file": "pages/docs/clickhouse.md"
-        },
-        {
-          "slug": "/docs/sqlserver",
-          "title": "SQL Server (preview)",
-          "file": "pages/docs/sqlserver.md"
+          "slug": "/docs/migrate/compare",
+          "title": "Comparisons",
+          "file": "pages/docs/migrate/compare.md"
         }
       ]
     }

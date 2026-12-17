@@ -180,14 +180,14 @@ for (const version of ["7.1.0-beta", "7.1.0-dev.20261111.1"]) {
     await assert.rejects(afterCompile({})({ projectDir: root, distDir: join(root, ".next") }), (error: Error) => {
       assert.equal(
         error.message,
-        `Failed to type check (tsc --runExternalCode). TypeScript ${version} loads a content mapper only from a tsconfig entry that lists its extensions, so { "package": "reylo" } types no .sql import: install TypeScript 7.1.1-rc or later.`,
+        `Failed to type check (tsc --runExternalCode). TypeScript ${version} loads a content mapper only from a tsconfig entry that lists its extensions, so { "package": "reylo" } types no .sql import: install TypeScript 7.1 or later.`,
       );
       return true;
     });
   });
 }
 
-for (const version of ["7.1.0-dev.20261112.1", "7.1.0", "7.1.1-rc", "7.2.0-dev.20261211.1", "8.0.0"]) {
+for (const version of ["7.1.0-dev.20261112.1", "7.1.0", "7.1.1-rc", "7.1.2", "7.2.0-dev.20261211.1", "8.0.0"]) {
   test(`a failed check on TypeScript ${version} says only that it failed`, async () => {
     const root = withTypeScript(version, 2);
     await assert.rejects(afterCompile({})({ projectDir: root, distDir: join(root, ".next") }), /^Error: Failed to type check \(tsc --runExternalCode\)\.$/);

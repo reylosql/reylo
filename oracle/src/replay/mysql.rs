@@ -104,7 +104,28 @@ async fn replay(server: &Owned, paths: &[PathBuf], timeout_ms: u64) -> Result<bo
                 t.with_params += 1;
                 continue;
             }
-            match tokio::time::timeout(timeout, returned(&mut conn, &sql)).await {
+            // The setting makes the next transaction read-only: the statement's own, where it runs in none the script opened and opens none that outlives it.
+            let read_only = crate::seed::read_only(&analysis) && matches!(conn.query_first::<u8, _>(ALONE_QUERY).await, Ok(Some(1)));
+            // A script that turned the setting on itself keeps it on.
+            let turned = read_only && matches!(conn.query_first::<u8, _>("select @@session.transaction_read_only").await, Ok(Some(0)));
+            if turned {
+                let _ = conn.query_drop("SET SESSION transaction_read_only = 1").await;
+            }
+            let outcome = tokio::time::timeout(timeout, returned(&mut conn, &sql)).await;
+            if read_only {
+                let refusal = match &outcome {
+                    Ok(Err(mysql_async::Error::Server(e))) if e.code == 1792 => Some(e.message.clone()),
+                    _ => None,
+                };
+                if matches!(outcome, Ok(Ok(_))) || refusal.is_some() {
+                    t.held_read_only(&name, &sql, refusal);
+                }
+                // A run the timeout stopped has its session replaced below.
+                if turned && outcome.is_ok() {
+                    let _ = conn.query_drop("SET SESSION transaction_read_only = 0").await;
+                }
+            }
+            match outcome {
                 Ok(Ok(r)) => t.judge(&name, &sql, &analysis, &r),
                 Ok(Err(_)) => t.failed += 1,
                 Err(_) => {
@@ -123,6 +144,9 @@ async fn replay(server: &Owned, paths: &[PathBuf], timeout_ms: u64) -> Result<bo
     println!("{restarts} time(s) the server was made again after a script left it unreachable");
     Ok(t.report())
 }
+
+/// 1 where the session's next statement is a transaction of its own.
+const ALONE_QUERY: &str = "select @@autocommit = 1 and not exists (select 1 from performance_schema.events_transactions_current where thread_id = ps_current_thread_id() and state = 'ACTIVE' and autocommit = 'NO')";
 
 /// The rows a statement returned, and per column whether any held NULL; a second result (a statement that returns several) is not this statement's.
 async fn returned(conn: &mut Conn, sql: &str) -> Result<Returned, mysql_async::Error> {

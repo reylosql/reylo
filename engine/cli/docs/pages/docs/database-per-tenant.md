@@ -1,4 +1,4 @@
-# Running a database per tenant
+# Database per tenant
 
 > Keep each tenant's own SQLite database on the latest schema with Reylo Migrate.
 

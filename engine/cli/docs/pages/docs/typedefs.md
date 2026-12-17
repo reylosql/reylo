@@ -2,7 +2,7 @@
 
 > A format for types, which says what values a column, a parameter or a field can hold.
 
-Reylo writes the type of every parameter and column it [analyzes](https://reylo.dev/docs/inference) in it. A type says which values a slot can hold. That's enough to pick a representation in any language. The `reylo generate` JSON-RPC protocol, `SchemaDescriptor`, and `reylo analyze` CLI output live in [Protocol](https://reylo.dev/docs/protocol).
+Reylo writes the type of every parameter and column it [analyzes](https://reylo.dev/docs#inference) in it. A type says which values a slot can hold. That's enough to pick a representation in any language. The `reylo generate` JSON-RPC protocol, `SchemaDescriptor`, and `reylo analyze` CLI output live in [Protocol](https://reylo.dev/docs/protocol).
 
 ## Types
 
@@ -1317,7 +1317,21 @@ export interface Capabilities {
   transaction?: true;
   session?: true;
   external?: true;
+  reads?: TableRead[];
 }
 
 export type Access = "read" | "readlock" | "write";
+
+export interface TableRead {
+  table: string;
+  conditions: Condition[];
+}
+
+export interface Condition {
+  sql: string;
+  column?: string;
+  op?: string;
+  param?: string;
+  value?: string;
+}
 ```

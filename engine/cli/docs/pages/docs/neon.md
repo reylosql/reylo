@@ -61,7 +61,7 @@ import getUser from "./get_user.sql";
 const sql = neon(process.env.DATABASE_URL!);
 const user = await getUser.run(sql, { id: 1 });
 //    ^? const user: {
-//           id: number;
+//           id: Id<number, "public.users.id">;
 //           name: string;
 //           email: string | null;
 //       } | null

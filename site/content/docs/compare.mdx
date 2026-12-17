@@ -1,18 +1,29 @@
 ---
-title: Comparison
-description: How Reylo compares with Prisma, Drizzle, Kysely and TypeORM, and with sqlc, sqlx, PgTyped, Prisma TypedSQL, SafeQL, TypeSQL and Postgres Typed SQL.
+title: Comparisons
+description: How Reylo compares with Prisma, Drizzle, Kysely, TypeORM, sqlc, sqlx, PgTyped, Prisma TypedSQL, SafeQL, TypeSQL, Atlas, Flyway, and Liquibase.
 ---
 
-Hover a cross or half circle to see why, or a row's name to see what it asks.
+Every mark comes from real runs; hover a mark or row name for details:
+
+<LinkCards>
+  <LinkCard title="Drizzle" href="/docs/drizzle" icon="drizzle" description="Live database SQL inference vs Drizzle's TypeScript schema, sharing connections, and migrating." />
+  <LinkCard title="Prisma" href="/docs/prisma" icon="prisma" description="Zero-codegen SQL files vs Prisma Client, nested JSON fetching, and moving off Prisma Migrate." />
+</LinkCards>
 
 ## ORMs and query builders
 
-ORMs and query builders get their types from a schema kept in your code.
+ORMs and query builders derive their types from a schema kept in your code:
 
 <CompareTable set="orm" />
 
 ## SQL tools
 
-SQL-first tools infer types from `.sql` files or tagged templates using codegen, compiler plugins, or macros.
+SQL-first tools infer types from `.sql` files or tagged templates using codegen, compiler plugins, or macros:
 
 <CompareTable />
+
+## Migration tools
+
+Declarative schema diffing and migration safety compared across [Reylo Migrate](/docs/migrate) and other migration tools:
+
+<CompareTable set="migrate" />

@@ -46,8 +46,7 @@ use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::Path;
 
-/// The CLI page's own block (site/content/docs/cli.mdx), which shows the Rust lines only where the
-/// docs show Rust. `engine` is left out: a language's tooling runs it, not a person.
+/// The top-level help. `engine` is left out: a language's tooling runs it, not a person.
 const USAGE: &str = "Usage: reylo <command> [flags]
 
 Commands:

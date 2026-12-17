@@ -82,7 +82,23 @@ fn run_script(file: &Path, text: &str, path: &Path, timeout_ms: u64, t: &mut Tal
                 t.with_params += 1;
                 continue;
             }
-            match crate::seed::with_deadline(&db, timeout_ms, || returned(&db, &sql)) {
+            let read_only = crate::seed::read_only(&analysis);
+            // A script that turned the setting on itself keeps it on.
+            let turned = read_only && db.query_row("PRAGMA query_only", [], |row| row.get::<_, i64>(0)).ok() == Some(0);
+            if turned {
+                let _ = db.execute_batch("PRAGMA query_only = on");
+            }
+            let outcome = crate::seed::with_deadline(&db, timeout_ms, || returned(&db, &sql));
+            if read_only {
+                let refusal = outcome.as_ref().err().filter(|e| e.sqlite_error_code() == Some(rusqlite::ErrorCode::ReadOnly)).map(|e| e.to_string());
+                if outcome.is_ok() || refusal.is_some() {
+                    t.held_read_only(&name, &sql, refusal);
+                }
+                if turned {
+                    let _ = db.execute_batch("PRAGMA query_only = off");
+                }
+            }
+            match outcome {
                 Ok(r) => t.judge(&name, &sql, &analysis, &r),
                 Err(_) => t.failed += 1,
             }

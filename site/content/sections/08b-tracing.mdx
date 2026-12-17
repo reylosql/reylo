@@ -8,7 +8,7 @@ Trace queries and catch Postgres schema drift at run time.
 
 ### Tracing
 
-Subscribe to Node's [tracing channel](https://nodejs.org/api/diagnostics_channel.html#class-tracingchannel) `reylo:query`, and wrap each query in a span:
+Subscribe to Node's [tracing channel](https://nodejs.org/api/diagnostics_channel.html#class-tracingchannel) `reylo:query` to wrap each query in a span (streams are untraced):
 
 ```ts twoslash
 type Span = { recordException(error: unknown): void; end(): void };

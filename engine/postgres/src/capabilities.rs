@@ -94,6 +94,12 @@ macro_rules! harmless_function {
 /// tables that refer to it. A read reaches the read relations, their partitions and inheritance
 /// children, and through views and policies the relations they read, as
 /// [`crate::errors::ERRORS_QUERY`] reaches them.
+///
+/// What a read reaches, what a write reaches, and what a write reaches through no foreign key's
+/// action (`own`) are one walk, as in [`crate::errors::ERRORS_QUERY`]: `path` 0, 1 and 2 of each
+/// relation reached. `acted` reads `own` as an array,
+/// which `pg_constraint` is scanned once against: no index of it leads with `confrelid`, so a join
+/// may be planned as a scan of it for each relation of `own`.
 pub const TABLES_QUERY: &str = concat!(
     "WITH RECURSIVE \
     named(oid, written) AS ( \
@@ -106,7 +112,7 @@ pub const TABLES_QUERY: &str = concat!(
     " JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) ",
     relation_named!("x.name"),
     "), \
-    edge(parent, child, read, written, foreign_key) AS ( \
+    edge(parent, child, read, written, foreign_key) AS MATERIALIZED ( \
       SELECT h.inhparent, h.inhrelid, true, true, false FROM pg_catalog.pg_inherits h \
       UNION ALL SELECT q.ev_class, d.refobjid, true, true, false FROM pg_catalog.pg_rewrite q JOIN pg_catalog.pg_depend d \
         ON d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_rewrite"), " AND d.objid OPERATOR(pg_catalog.=) q.oid \
@@ -117,9 +123,13 @@ pub const TABLES_QUERY: &str = concat!(
       UNION ALL SELECT y.polrelid, d.refobjid, true, false, false FROM pg_catalog.pg_policy y JOIN pg_catalog.pg_depend d \
         ON d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_policy"), " AND d.objid OPERATOR(pg_catalog.=) y.oid \
         AND d.refclassid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " AND d.refobjid OPERATOR(pg_catalog.<>) y.polrelid), \
-    w(oid) AS (SELECT n.oid FROM named n WHERE n.written UNION SELECT e.child FROM edge e JOIN w ON e.parent OPERATOR(pg_catalog.=) w.oid WHERE e.written), \
-    own(oid) AS (SELECT n.oid FROM named n WHERE n.written UNION SELECT e.child FROM edge e JOIN own ON e.parent OPERATOR(pg_catalog.=) own.oid WHERE e.written AND NOT e.foreign_key), \
-    r(oid) AS (SELECT n.oid FROM named n UNION SELECT e.child FROM edge e JOIN r ON e.parent OPERATOR(pg_catalog.=) r.oid WHERE e.read), \
+    walk(oid, path) AS ((SELECT n.oid, 0 FROM named n UNION ALL SELECT n.oid, 1 FROM named n WHERE n.written UNION ALL SELECT n.oid, 2 FROM named n WHERE n.written) \
+      UNION SELECT e.child, t.path FROM walk t JOIN edge e ON e.parent OPERATOR(pg_catalog.=) t.oid \
+        WHERE (t.path OPERATOR(pg_catalog.=) 0 AND e.read) OR (t.path OPERATOR(pg_catalog.=) 1 AND e.written) \
+          OR (t.path OPERATOR(pg_catalog.=) 2 AND e.written AND NOT e.foreign_key)), \
+    w(oid) AS (SELECT t.oid FROM walk t WHERE t.path OPERATOR(pg_catalog.=) 1), \
+    own(oid) AS (SELECT t.oid FROM walk t WHERE t.path OPERATOR(pg_catalog.=) 2), \
+    r(oid) AS (SELECT t.oid FROM walk t WHERE t.path OPERATOR(pg_catalog.=) 0), \
     up(oid) AS (SELECT w.oid FROM w UNION SELECT h.inhparent FROM pg_catalog.pg_inherits h JOIN up ON h.inhrelid OPERATOR(pg_catalog.=) up.oid), \
     defaulted(oid) AS (SELECT up.oid FROM up WHERE $6::pg_catalog.bool \
       UNION SELECT k.conrelid FROM pg_catalog.pg_constraint k JOIN w ON k.confrelid OPERATOR(pg_catalog.=) w.oid WHERE $3::pg_catalog.bool AND k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
@@ -146,8 +156,8 @@ pub const TABLES_QUERY: &str = concat!(
       UNION ALL SELECT k.conrelid, 1 FROM pg_catalog.pg_constraint k JOIN w ON k.confrelid OPERATOR(pg_catalog.=) w.oid \
         WHERE $3::pg_catalog.bool AND k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
       UNION ALL SELECT r.oid, 0 FROM r), \
-    acted(fired) AS (SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k JOIN own ON k.confrelid OPERATOR(pg_catalog.=) own.oid \
-      WHERE k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" AND ( \
+    acted(fired) AS (SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k \
+      WHERE k.confrelid OPERATOR(pg_catalog.=) ANY (ARRAY(SELECT own.oid FROM own)) AND k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" AND ( \
         k.confdeltype OPERATOR(pg_catalog.=) ANY ('{c,n,d}'::pg_catalog.\"char\"[]) AND ($9::pg_catalog.bool OR $10::pg_catalog.bool \
           AND pg_catalog.to_number(pg_catalog.current_setting('server_version_num'::pg_catalog.text), '999999'::pg_catalog.text) OPERATOR(pg_catalog.<) '150000'::pg_catalog.numeric \
           AND EXISTS (SELECT 1 FROM pg_catalog.pg_class p WHERE p.oid OPERATOR(pg_catalog.=) k.confrelid AND p.relkind OPERATOR(pg_catalog.=) 'p'::pg_catalog.\"char\") \
