@@ -500,8 +500,10 @@ Each column can be null unless Reylo can tell it [never is](/docs/inference#left
 - **A column beside an aggregate** with no `group by` is nullable. The query returns its one row over no rows too.
 - **Over a window**, `sum`, `avg` and `group_concat` are nullable.
 - **What a write returns.** A column a write sets to a non-null value isn't null in `returning`. A `before` trigger on the write turns this off.
+- **An aggregate's `filter (where …)`** narrows its own arguments the same way `where` narrows the select list.
+- **Testing a view, subquery, or non-recursive `with` query column** narrows it only when every read returns the same value. SQLite may evaluate it again, so a test won't narrow columns calling `random()` or date/time functions. Nor does it narrow columns with a scalar subquery or a function outside Reylo's table.
 
-To say a value is never null, write `coalesce(x, …)` or `where x is not null`.
+To say a value is never null, write `coalesce(x, …)`. Outside the cases above, `where x is not null` works too.
 
 ## Cardinality
 

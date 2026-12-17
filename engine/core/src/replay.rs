@@ -168,7 +168,7 @@ const ANSWER: usize = 1 << 10;
 fn weight<D>(answer: &Answer<D>) -> usize {
     let Answer::Rows { rows } = answer else { return 0 };
     let mut values: Vec<&Value> = rows.iter().flatten().collect();
-    let mut weight = std::mem::size_of_val(rows.as_slice());
+    let mut weight = std::mem::size_of_val::<[Vec<Value>]>(rows);
     while let Some(value) = values.pop() {
         weight += std::mem::size_of::<Value>();
         match value {
@@ -499,7 +499,7 @@ fn answer<D, E>(answered: Result<Result<D, DbError>, E>) -> Result<Answer<D>, Re
 
 fn rows<D, E>(answered: Result<Result<Vec<Vec<Value>>, DbError>, E>) -> Result<Answer<D>, ReplayError<E>> {
     Ok(match answered.map_err(ReplayError::Host)? {
-        Ok(rows) => Answer::Rows { rows },
+        Ok(rows) => Answer::Rows { rows: rows.into() },
         Err(error) => Answer::Error { error },
     })
 }
@@ -1579,5 +1579,119 @@ mod tests {
         let warm = run::<Prefetch, _>("select 1", &mut host, &mut cache).unwrap();
         assert_eq!(serde_json::to_value(&cold).unwrap(), serde_json::to_value(&warm).unwrap());
         assert_eq!((host.describes, host.queries), asked);
+    }
+
+    /// Where the rows [`Shared`] read were held, each time it read them.
+    static READ: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+    /// A database that reads the server's version in every round, and the statement's describe once
+    /// it has the version, so that a statement not yet described reads the version from what each
+    /// round before it was given.
+    struct Shared;
+
+    impl Database for Shared {
+        const DIALECT: Dialect = Dialect::Postgres;
+        const FINGERPRINT: &'static str = "shared";
+        type Describe = String;
+
+        fn analyze(sql: &str, host: &Host<'_, String>) -> Lazy<Analysis> {
+            let version = host.rows("select version()", vec![], Scope::Session)?;
+            READ.lock().unwrap().push(version.as_ref().unwrap().as_ptr() as usize);
+            host.describe(sql)?.unwrap();
+            Some(crate::analysis::bare_of(sql, Dialect::Postgres, Vec::new()))
+        }
+    }
+
+    #[test]
+    fn every_reader_of_an_answer_reads_the_rows_the_cache_keeps() {
+        let kept = |cache: &AnswerCache<String>| {
+            cache.entries.values().flat_map(HashMap::values).find_map(|kept| match &kept.answer {
+                Answer::Rows { rows } => Some(rows.as_ptr() as usize),
+                _ => None,
+            })
+        };
+        let read = || std::mem::take(&mut *READ.lock().unwrap());
+        // Given fresh, carried from round to round, taken from the cache inside a round and at a
+        // round's end, by each replay.
+        let (mut counting, pipelined, mut cache) = (Counting::default(), Pipelined::default(), AnswerCache::until_cleared());
+        run::<Shared, _>("select 1", &mut counting, &mut cache).unwrap();
+        run::<Shared, _>("select 2", &mut counting, &mut cache).unwrap();
+        ready(run_async::<Shared, _>("select 3", &mut counting, &mut cache)).unwrap();
+        settled(run_concurrent::<Shared, _>("select 4", &pipelined, &mut cache)).unwrap();
+        for result in settled(run_window::<Shared, _>(&["select 5", "select 6"], &pipelined, &mut cache)) {
+            result.unwrap().unwrap();
+        }
+        assert_eq!((counting.queries, pipelined.0.lock().unwrap().queries), (1, 0));
+        let reads = read();
+        assert_eq!(reads.len(), 6 * 2);
+        assert!(reads.iter().all(|&at| Some(at) == kept(&cache)));
+        // Given fresh to each statement of a window that asked for it.
+        let mut fresh = AnswerCache::until_cleared();
+        for result in settled(run_window::<Shared, _>(&["select 7", "select 8"], &pipelined, &mut fresh)) {
+            result.unwrap().unwrap();
+        }
+        let reads = read();
+        assert_eq!(reads.len(), 4);
+        assert!(reads.iter().all(|&at| Some(at) == kept(&fresh)));
+    }
+
+    /// How many readings of a version's rows were made ([`Count`]).
+    static READINGS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// How many rows an answer has, counting each reading made.
+    struct Count(usize);
+
+    impl crate::api::Reading for Count {
+        fn read(rows: Result<&[Vec<Value>], &DbError>) -> Count {
+            READINGS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Count(rows.map_or(0, <[_]>::len))
+        }
+    }
+
+    /// Whether an answer has rows, a reading of another type than [`Count`].
+    struct HasRows(bool);
+
+    impl crate::api::Reading for HasRows {
+        fn read(rows: Result<&[Vec<Value>], &DbError>) -> HasRows {
+            HasRows(rows.is_ok())
+        }
+    }
+
+    /// A database that reads how many rows the server's version has, in every round, as [`Shared`]
+    /// reads the rows themselves.
+    struct Reads;
+
+    impl Database for Reads {
+        const DIALECT: Dialect = Dialect::Postgres;
+        const FINGERPRINT: &'static str = "reading";
+        type Describe = String;
+
+        fn analyze(sql: &str, host: &Host<'_, String>) -> Lazy<Analysis> {
+            assert_eq!(host.read::<Count>("select version()", vec![], Scope::Session)?.0, 1);
+            host.describe(sql)?.unwrap();
+            Some(crate::analysis::bare_of(sql, Dialect::Postgres, Vec::new()))
+        }
+    }
+
+    #[test]
+    fn a_reading_of_an_answer_is_made_once_for_every_round_and_statement_that_shares_it() {
+        let readings = || READINGS.load(std::sync::atomic::Ordering::SeqCst);
+        let (mut counting, mut cache) = (Counting::default(), AnswerCache::until_cleared());
+        run::<Reads, _>("select 1", &mut counting, &mut cache).unwrap();
+        run::<Reads, _>("select 2", &mut counting, &mut cache).unwrap();
+        assert_eq!(readings(), 1);
+        // An answer asked again is read again.
+        cache.clear();
+        run::<Reads, _>("select 3", &mut counting, &mut cache).unwrap();
+        assert_eq!((readings(), counting.queries), (2, 2));
+        // A refusal reads as itself, and a reading of another type than the one the rows keep as its own.
+        let refused = DbError { message: "permission denied".into(), code: Some("42501".into()), position: None };
+        let answers: Answers<String> = Answers::from([("query:select version()|[]".to_string(), Answer::Error { error: refused }), ("query:show setting|[]".to_string(), Answer::Rows { rows: vec![vec![json!("on")]].into() })]);
+        let host = Host::new(&answers);
+        for _ in 0..2 {
+            assert_eq!(host.read::<Count>("select version()", vec![], Scope::Session).map(|read| read.0), Some(0));
+            assert_eq!(host.read::<Count>("show setting", vec![], Scope::Session).map(|read| read.0), Some(1));
+            assert_eq!(host.read::<HasRows>("show setting", vec![], Scope::Session).map(|read| read.0), Some(true));
+        }
     }
 }

@@ -133,7 +133,7 @@ mod tests {
         for need in host.needs() {
             if let Need::Query { id, sql, params, .. } = need {
                 assert_eq!(sql, ranked(3));
-                answers.insert(id, Answer::Rows { rows: ranks_by(&params, &|s| s.trim_end_matches(' ').to_string()) });
+                answers.insert(id, Answer::Rows { rows: ranks_by(&params, &|s| s.trim_end_matches(' ').to_string()).into() });
             }
         }
         let ranked = Identifiers::ranked_by(&spellings, &Host::new(&answers)).unwrap();

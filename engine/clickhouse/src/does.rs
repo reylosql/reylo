@@ -603,7 +603,7 @@ mod tests {
                 answers.insert(
                     id,
                     match server.answer(&sql) {
-                        Ok(rows) => Answer::Rows { rows },
+                        Ok(rows) => Answer::Rows { rows: rows.into() },
                         Err(error) => Answer::Error { error },
                     },
                 );

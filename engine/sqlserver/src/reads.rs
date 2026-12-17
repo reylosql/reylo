@@ -144,7 +144,7 @@ pub(crate) fn read_as<'a>(statements: &'a [Statement], key: &dyn Fn(&str) -> Str
         }
         for need in host.needs() {
             if let Need::Query { id, params, .. } = need {
-                answers.insert(id, Answer::Rows { rows: crate::identifiers::ranks_by(&params, key) });
+                answers.insert(id, Answer::Rows { rows: crate::identifiers::ranks_by(&params, key).into() });
             }
         }
     }

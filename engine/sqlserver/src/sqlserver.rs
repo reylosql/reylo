@@ -560,7 +560,7 @@ mod tests {
             for need in host.needs() {
                 if let crate::api::Need::Query { id, sql, params, .. } = need {
                     let a = match if sql == crate::identifiers::ranked(params.len()) { rank(&params) } else { answer(&sql, &params) } {
-                        Ok(rows) => crate::api::Answer::Rows { rows },
+                        Ok(rows) => crate::api::Answer::Rows { rows: rows.into() },
                         Err(error) => crate::api::Answer::Error { error },
                     };
                     answers.insert(id, a);

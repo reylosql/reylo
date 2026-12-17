@@ -226,7 +226,7 @@ pub fn refine(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilities>> {
     if written.is_empty() || all {
         return Some(Some(capabilities));
     }
-    let Ok(rows) = host.query(SCHEMA_QUERY, Vec::new(), Scope::Session)? else {
+    let Ok(rows) = host.rows(SCHEMA_QUERY, Vec::new(), Scope::Session)? else {
         unread(&mut capabilities);
         return Some(Some(capabilities));
     };

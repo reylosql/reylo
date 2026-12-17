@@ -204,7 +204,7 @@ mod tests {
     use super::*;
 
     fn rows(value: Value) -> Answer {
-        Answer::Rows { rows: vec![vec![value]] }
+        Answer::Rows { rows: vec![vec![value]].into() }
     }
 
     fn probe_id() -> String {
@@ -219,7 +219,7 @@ mod tests {
     fn a_server_without_the_extension_is_asked_once_and_left_alone() {
         let mut answers = HashMap::new();
         assert_eq!(server(&Host::new(&answers)), None);
-        answers.insert(probe_id(), Answer::Rows { rows: vec![] });
+        answers.insert(probe_id(), Answer::Rows { rows: vec![].into() });
         let host = Host::new(&answers);
         assert_eq!(server(&host), Some(Server::Absent));
         assert!(host.needs().is_empty());

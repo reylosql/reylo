@@ -3110,7 +3110,7 @@ mod tests {
             for need in host.needs() {
                 if let Need::Query { id, sql: q, .. } = need {
                     let answer = if q.contains("pg_attribute") || q.contains("pragma_table_xinfo") || q.contains("information_schema.columns") { rows.clone() } else { Vec::new() };
-                    answers.insert(id, Answer::Rows { rows: answer });
+                    answers.insert(id, Answer::Rows { rows: answer.into() });
                 }
             }
         }
@@ -3181,7 +3181,7 @@ mod tests {
                 }
                 for need in host.needs() {
                     if let Need::Query { id, .. } = need {
-                        answers.insert(id, Answer::Rows { rows: Vec::new() });
+                        answers.insert(id, Answer::Rows { rows: Vec::new().into() });
                     }
                 }
             }
