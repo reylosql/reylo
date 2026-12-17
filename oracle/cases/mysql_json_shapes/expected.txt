@@ -50,6 +50,10 @@ object_aggregate_field.sql: one () -> { o: json { n: int64, max: int32?, names: 
 object_alias_of_column.sql: many () -> { o: varchar(≤20), name: json { id: int32 } }
 object_array_value.sql: many () -> { o: json { id: int32, pair: any } }
 object_backticked_constructor.sql: many () -> { o: json?, l: json? }
+object_beside_group_alias.sql: many () -> { i: int, o: json { n: int64 }, doc: json { score: number(decimal)?, t: boolean } }
+object_beside_lone_aggregate.sql: one () -> { o: json?, c: json { n: int64, r: number(decimal)? } }
+object_beside_rollup.sql: many () -> { o: json { n: int64? }, doc: json { name: string?, t: (boolean | int64)? }? }
+object_beside_window.sql: many () -> { o: json { n: uint64 }, doc: json { score: number(decimal)?, big: int64?, t: boolean } }
 object_case.sql: many () -> { o: json? }
 object_cast_text.sql: many () -> { o: json { a: any, b: any, c: any, d: boolean } }
 object_cast_text_column.sql: many () -> { o: json { a: any } }
