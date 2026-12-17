@@ -369,6 +369,14 @@ impl Level {
         }
     }
 
+    /// Whether `qualifier.column` reads a column of the one item of this FROM that goes by
+    /// `qualifier`, for certain. Postgres reads it as the call `column(qualifier)` of a function of
+    /// the item's row where the item has no such column, which a function that isn't strict answers
+    /// for a NULL row too.
+    pub fn has_column(&self, qualifier: &str, column: &str) -> bool {
+        self.qualified(&[qualifier]).is_some_and(|item| item.shown.has(column))
+    }
+
     /// Whether an item of this FROM shows a column of this name, for certain.
     pub fn shows(&self, column: &str) -> bool {
         self.items.iter().any(|i| i.shown.has(column))

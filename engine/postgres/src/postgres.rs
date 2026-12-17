@@ -927,7 +927,7 @@ pub(crate) fn catalog_in(host: &Host, functions: &[String], relations: &[String]
 /// is in the server's `$n` form. For the main statement this is the question the row-count proof
 /// asks of the same relations, so it costs no query of its own.
 fn level_columns(sql: &str, host: &Host) -> Lazy<Columns> {
-    columns_where(crate::levels::needed(sql) || infer::narrows_star(sql), sql, host)
+    columns_where(crate::levels::needed(sql) || infer::narrows_by_name(sql), sql, host)
 }
 
 /// The columns [`jsonshape::plan`] reads for `sql`, for a host that plans the shapes itself: none,
@@ -2538,44 +2538,35 @@ impl<'a> Engine<'a> {
     /// The tables on the nullable side of an outer join, with the ones a strict WHERE reduced only
     /// by tests that may hold of NULL put back ([`witness_holds`]), or that may call a function of
     /// the missing row ([`analyze::Witness`]). A WITH query among them brings the relations it
-    /// reads, which is where the describe traces its columns. A table's columns are the catalog's,
-    /// asked of the relations as the row-count proof asks them; a WITH query's are none it says.
-    fn unreduced(&self, parsed: &Parsed, trust: &Trust) -> Lazy<Vec<String>> {
-        use crate::resolution::Operand;
-        let rows = if parsed.reductions.is_empty() { Vec::new() } else { by_relation(self.host, cardinality::COLUMNS_QUERY, &relations_of(Some(parsed)))?.unwrap_or_default() };
-        let column = |relation: &str, witness: &analyze::Witness| -> Option<Operand> {
-            if parsed.with_tables.iter().any(|(query, _)| query == relation) {
-                return None;
-            }
-            // The rows are keyed by the name as the catalog was asked it, quoted where it must be.
-            let asked = analyze::relation_name("", relation);
-            let row = rows.iter().find(|r| r.first().and_then(as_str) == Some(asked.as_str()))?;
-            // An alias's column list names the first columns, in the catalog's order, in place of
-            // their own names (`buildRelationAliases`).
-            let name = witness.field();
-            let at = match witness.renamed.iter().position(|n| n == name) {
-                Some(at) => at,
-                None => row.get(1).and_then(as_strings)?.iter().position(|c| c == name).filter(|at| *at >= witness.renamed.len())?,
-            };
-            // A domain's column, or one the catalog does not type, is of no type the build vouches for.
-            let types = |at_column: usize| row.get(at_column)?.as_array()?.get(at).and_then(as_u32);
-            Some(match (types(2), types(5)) {
-                (Some(base), Some(declared)) if base == declared => Operand::Is(base),
-                _ => Operand::Opaque,
-            })
-        };
-        let called = self.function_names(parsed.reductions.iter().flat_map(|(relation, witnesses)| witnesses.iter().filter(|w| column(relation, w).is_none()).map(|w| w.field())))?;
+    /// reads, which is where the describe traces its columns. `sql` is the statement `parsed` reads.
+    fn unreduced(&self, sql: &str, parsed: &Parsed, trust: &Trust) -> Lazy<Vec<String>> {
+        let (level, rows) = if parsed.reductions.is_empty() { (None, Vec::new()) } else { self.top_level(sql, parsed)? };
+        let column = |w: &analyze::Witness| witness_column(level.as_ref(), &rows, w);
+        let called = self.function_names(parsed.reductions.iter().flat_map(|(_, witnesses)| witnesses).filter(|w| column(w).is_none()).map(|w| w.field()))?;
         let mut tables = parsed.nullable_tables.clone();
         for (relation, witnesses) in &parsed.reductions {
-            let holds = |w: &analyze::Witness| match column(relation, w) {
-                Some(read) => witness_holds(w, read, trust),
-                None => !called.contains(w.field()) && witness_holds(w, Operand::Opaque, trust),
-            };
-            if !witnesses.iter().any(holds) {
+            if !witnesses.iter().any(|w| witness_reads(w, column(w), &called, trust)) {
                 tables.push(relation.clone());
             }
         }
         Some(parsed.nulled_tables(tables))
+    }
+
+    /// The FROM of `sql`'s top SELECT as [`crate::levels::Level`] reads it, with the rows of
+    /// [`cardinality::COLUMNS_QUERY`] it reads them by, asked of the relations `parsed` names as
+    /// the row-count proof asks them: which item a name of its WHERE or of an ON qualifies, and the
+    /// columns that item shows for certain. `None` for any other statement.
+    fn top_level(&self, sql: &str, parsed: &Parsed) -> Lazy<(Option<crate::levels::Level>, Vec<Vec<Value>>)> {
+        use crate::levels::{Level, Withs};
+        let rows = by_relation(self.host, cardinality::COLUMNS_QUERY, &relations_of(Some(parsed)))?.unwrap_or_default();
+        let level = crate::stack::view(sql).ok().and_then(|tree| match tree.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref()? {
+            NodeEnum::SelectStmt(s) => {
+                let columns = Columns::from_rows(&rows);
+                Some(Level::of(&s.from_clause, &Withs::default().with(s.with_clause.as_ref(), &columns), &columns))
+            }
+            _ => None,
+        });
+        Some((level, rows))
     }
 
     /// Which of `names` some function goes by, of any schema, arity or kind
@@ -3153,7 +3144,7 @@ impl<'a> Engine<'a> {
             by_oid(self.host, ATTNOTNULL_QUERY, &pairs)
         };
         let nullable_tables: Vec<String> = match parsed {
-            Some(p) => self.unreduced(p, trust)?,
+            Some(p) => self.unreduced(sql, p, trust)?,
             None => Vec::new(),
         };
         let nullable_tables: &[String] = &nullable_tables;
@@ -3434,15 +3425,17 @@ impl<'a> Engine<'a> {
                 exact.insert(i);
             }
         }
-        // A test's `q.f` is the item's column `f` where its settled columns hold one, and else the
-        // call `f(q)` where some function goes by `f` ([`analyze::Witness`]).
-        let has = |item: usize, name: &str| settled.get(&item).is_some_and(|columns| columns.iter().any(|c| c.name == name));
-        let called = self.function_names(queries.iter().enumerate().filter(|(i, _)| read(*i)).flat_map(|(i, q)| q.reduced.iter().map(|w| w.field()).filter(move |f| !has(i, f))))?;
         // An item an outer join nulls, but for a WHERE test strict in one of its columns that holds
-        // of NULL nowhere, its operands' types unread ([`witness_holds`]), or one paired with every
-        // row that returns exactly one.
-        let reduced = |item: usize| queries[item].reduced.iter().any(|w| (has(item, w.field()) || !called.contains(w.field())) && witness_holds(w, crate::resolution::Operand::Opaque, trust));
-        let nulled = |item: usize| queries[item].with.is_none() && queries[item].nulled && !exact.contains(&item) && !reduced(item);
+        // of NULL nowhere and reads a column ([`witness_reads`]), or one paired with every row that
+        // returns exactly one.
+        let witnesses: Vec<&analyze::Witness> = queries.iter().enumerate().filter(|(i, _)| read(*i)).flat_map(|(_, q)| &q.reduced).collect();
+        let (level, rows) = match (witnesses.is_empty(), analyze::analyze(sql)) {
+            (false, Ok(parsed)) => self.top_level(sql, &parsed)?,
+            _ => (None, Vec::new()),
+        };
+        let column = |w: &analyze::Witness| witness_column(level.as_ref(), &rows, w);
+        let called = self.function_names(witnesses.iter().filter(|w| column(w).is_none()).map(|w| w.field()))?;
+        let nulled = |item: usize| queries[item].with.is_none() && queries[item].nulled && !exact.contains(&item) && !queries[item].reduced.iter().any(|w| witness_reads(w, column(w), &called, trust));
         let answer = |item: usize, column: &ItemColumn| (queries[item].with.clone().filter(|_| queries[item].nulled), ItemColumn { nullable: column.nullable || nulled(item), ..column.clone() });
         // A column the item did not settle, of an item an outer join nulls by its place: NULL
         // wherever the join finds no row, whatever it reads. By its provenance it may be a column
@@ -5454,6 +5447,36 @@ fn witness_holds(witness: &analyze::Witness, column: crate::resolution::Operand,
     })
 }
 
+/// Where a witness's `q.f` is a column of the item `q` for certain
+/// ([`crate::levels::Level::has_column`]), the type its test reads it as: the catalog's for a
+/// table's column (`rows`, those of [`cardinality::COLUMNS_QUERY`]), and a domain's or any other
+/// item's of no type the build vouches for. `None` where it may be the call `f(q)`.
+fn witness_column(level: Option<&crate::levels::Level>, rows: &[Vec<Value>], witness: &analyze::Witness) -> Option<crate::resolution::Operand> {
+    use crate::resolution::Operand;
+    let [q, f] = witness.column.as_slice() else { return None };
+    let level = level.filter(|level| level.has_column(q, f))?;
+    let typed = || -> Option<Operand> {
+        let (relation, at) = level.source_of(&[q.as_str()], f)?;
+        let row = rows.iter().find(|r| r.first().and_then(as_str) == Some(relation))?;
+        let types = |column: usize| row.get(column)?.as_array()?.get(at).and_then(as_u32);
+        match (types(2), types(5)) {
+            (Some(base), Some(declared)) if base == declared => Some(Operand::Is(base)),
+            _ => None,
+        }
+    };
+    Some(typed().unwrap_or(Operand::Opaque))
+}
+
+/// Whether a witness proves the joined row exists: its `q.f` reads a column of `q`'s row, of the
+/// type `column` gives it, or is no call, since no function goes by `f` (`called` holds the names
+/// some function goes by), and its test holds of NULL nowhere ([`witness_holds`]).
+fn witness_reads(witness: &analyze::Witness, column: Option<crate::resolution::Operand>, called: &HashSet<String>, trust: &Trust) -> bool {
+    match column {
+        Some(read) => witness_holds(witness, read, trust),
+        None => !called.contains(witness.field()) && witness_holds(witness, crate::resolution::Operand::Opaque, trust),
+    }
+}
+
 /// A column reference's names, where each is a plain name.
 fn bare_fields(c: &syntax::postgres::protobuf::ColumnRef) -> Option<Vec<String>> {
     c.fields.iter().map(|f| match f.node.as_ref() {
@@ -6573,14 +6596,14 @@ mod tests {
         for _ in 0..8 {
             let host = Host::new(&answers);
             let session = Session::default();
-            if let Some(tables) = Engine::new(&host, &session).unreduced(&parsed, trust) {
+            if let Some(tables) = Engine::new(&host, &session).unreduced(sql, &parsed, trust) {
                 return !tables.iter().any(|t| t == "users");
             }
             for need in host.needs() {
                 let crate::api::Need::Query { id, sql, params, .. } = need else { panic!("only catalog queries") };
                 let asked = |name: &str| params.first() == Some(&json!([name]));
-                let rows = if sql == cardinality::COLUMNS_QUERY && asked("users") {
-                    vec![vec![json!("users"), json!(["id", "email", "code", "format"]), json!([oid::INT8, oid::TEXT, oid::TEXT, oid::TEXT]), json!([true, true, true, true]), json!(false), json!([oid::INT8, oid::TEXT, 30000, oid::TEXT])]]
+                let rows = if sql == cardinality::COLUMNS_QUERY && (asked("users") || asked("public.users")) {
+                    vec![vec![params[0][0].clone(), json!(["id", "email", "code", "format"]), json!([oid::INT8, oid::TEXT, oid::TEXT, oid::TEXT]), json!([true, true, true, true]), json!(false), json!([oid::INT8, oid::TEXT, 30000, oid::TEXT])]]
                 } else if sql == cardinality::FUNCTIONS_QUERY && (asked("format") || asked("pg_typeof")) {
                     vec![vec![params[0][0].clone(), json!(false), json!(false), json!(false), json!(false), json!(false), json!(false), json!(false)]]
                 } else {
@@ -6625,6 +6648,11 @@ mod tests {
         assert!(held("SELECT p.id FROM posts p LEFT JOIN users AS u(a, b, c) ON u.a = p.author_id WHERE u.format IS NOT NULL"));
         assert!(held("SELECT p.id FROM posts p LEFT JOIN users AS u(a, b, c, pg_typeof) ON u.a = p.author_id WHERE u.pg_typeof IS NOT NULL"));
         assert!(!held("SELECT p.id FROM posts p LEFT JOIN users AS u(a, b, c, d) ON u.a = p.author_id JOIN teams t ON t.name = u.format"));
+        // A schema's table, and a WITH query's columns, read from its statement.
+        assert!(held("SELECT p.id FROM posts p LEFT JOIN public.users u ON u.id = p.author_id WHERE u.format IS NOT NULL"));
+        assert!(held("WITH users AS (SELECT 1 AS id, text 'x' AS format) SELECT p.id FROM posts p LEFT JOIN users u ON u.id = p.author_id WHERE u.format IS NOT NULL"));
+        // A WHERE that tests a call leaves a later inner join's test of a column to prove the row.
+        assert!(held("SELECT p.id FROM posts p LEFT JOIN users u ON u.id = p.author_id JOIN teams t ON t.id = u.id WHERE u.pg_typeof IS NOT NULL"));
         // A WITH query of the name is no table of the catalog's.
         assert!(!held("WITH users AS (SELECT 1 AS id) SELECT p.id FROM posts p LEFT JOIN users u ON u.id = p.author_id WHERE u.format IS NOT NULL"));
         assert!(held("WITH users AS (SELECT 1 AS id) SELECT p.id FROM posts p LEFT JOIN users u ON u.id = p.author_id WHERE u.id IS NOT NULL"));

@@ -66,14 +66,12 @@ pub(crate) enum Part {
 /// has one, and otherwise as the call `f(q)` (`transformColumnRef`). The missing side's row is
 /// NULL, so its columns are, but a function that isn't strict answers a call over it (`pg_typeof`,
 /// `num_nonnulls`, a user's computed field): the test proves the joined row exists only where `f`
-/// is a column of `q`, or no function goes by `f`, which the host's catalog says.
+/// is a column of `q` for certain, as the statement's scope says with the catalog's columns
+/// ([`crate::levels::Level::has_column`]), or no function goes by `f`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Witness {
     pub column: Vec<String>,
     pub(crate) calls: Vec<crate::infer::StrictCall>,
-    /// The names the alias of the table it tests gives the table's first columns (`AS p(a, b)`),
-    /// in place of their own: a column a list names is read by the list's name alone.
-    pub renamed: Vec<String>,
 }
 
 impl Witness {
@@ -85,7 +83,7 @@ impl Witness {
 
 impl From<crate::infer::Strict> for Witness {
     fn from(s: crate::infer::Strict) -> Witness {
-        Witness { column: s.column, calls: s.calls, renamed: Vec::new() }
+        Witness { column: s.column, calls: s.calls }
     }
 }
 
@@ -539,46 +537,33 @@ fn analyze_here(sql: &str) -> Result<Parsed, AnalyzeError> {
     // qualifier is that one occurrence's name in the top-level FROM: a test of `a.id` in a
     // self-join, or of a subquery that goes by the table's name, says nothing of the occurrence
     // the join nulls. A test of `p.f` may be the call `f(p)`, which the host settles ([`Witness`]).
+    //
+    // A strict ON conjunct of an inner join above the outer join that nulls a relation rejects its
+    // null extension too: `posts p LEFT JOIN users u ON … JOIN teams t ON t.id = u.team_id` reads
+    // only rows where `u` exists (the planner's `reduce_outer_joins`). The relation must appear
+    // once in the statement, in the top-level FROM, so its name is its alone and no outer join
+    // above that inner join nulls it again. Each test of the WHERE and of such an ON is a witness
+    // of its own, and the host keeps the reduction where any one holds.
     let mut reductions: Vec<(String, Vec<Witness>)> = Vec::new();
     let once = |rel: &str| occurrences.get(rel) == Some(&1);
     if let NodeEnum::SelectStmt(s) = top {
-        if let Some(w) = s.where_clause.as_deref() {
-            let aliases = alias_map(&s.from_clause);
-            let strict = crate::infer::strict_in(w);
-            nullable_tables.retain(|rel| {
-                if !once(rel) {
-                    return true;
-                }
-                let witnesses: Vec<Witness> = strict
-                    .iter()
-                    .filter_map(|st| match st.column.as_slice() {
-                        [q, _] => aliases.get(q).filter(|(r, _)| r == rel).map(|(_, renamed)| Witness { renamed: renamed.clone(), ..Witness::from(st.clone()) }),
-                        _ => None,
-                    })
-                    .collect();
-                if witnesses.is_empty() {
-                    return true;
-                }
-                reductions.push((rel.clone(), witnesses));
-                false
-            });
-        }
-        // A strict ON conjunct of an inner join above the outer join that nulls a relation
-        // rejects its null extension too: `posts p LEFT JOIN users u ON … JOIN teams t ON t.id =
-        // u.team_id` reads only rows where `u` exists (the planner's `reduce_outer_joins`). The
-        // relation must appear once in the statement, in the top-level FROM, so its name is its
-        // alone and no outer join above that inner join nulls it again.
+        let aliases = alias_map(&s.from_clause);
+        let strict = s.where_clause.as_deref().map(crate::infer::strict_in).unwrap_or_default();
         nullable_tables.retain(|rel| {
             if !once(rel) {
                 return true;
             }
-            match s.from_clause.iter().find_map(|item| reduced_by_joins(item, rel)) {
-                Some(witnesses) => {
-                    reductions.push((rel.clone(), witnesses));
-                    false
-                }
-                None => true,
+            let mut witnesses: Vec<Witness> = strict
+                .iter()
+                .filter(|st| matches!(st.column.as_slice(), [q, _] if aliases.get(q).is_some_and(|r| r == rel)))
+                .map(|st| Witness::from(st.clone()))
+                .collect();
+            witnesses.extend(s.from_clause.iter().find_map(|item| reduced_by_joins(item, rel)).unwrap_or_default());
+            if witnesses.is_empty() {
+                return true;
             }
+            reductions.push((rel.clone(), witnesses));
+            false
         });
     }
 
@@ -745,16 +730,15 @@ pub fn converted_at(sql: &str) -> Option<Vec<usize>> {
 }
 
 /// Every table name referenced below a node.
-/// The name each FROM item goes by → the relation it is, for the plain tables of a FROM, with the
-/// names its alias gives the relation's first columns.
-fn alias_map(from: &[protobuf::Node]) -> HashMap<String, (String, Vec<String>)> {
-    fn walk(node: &protobuf::Node, out: &mut HashMap<String, (String, Vec<String>)>) {
+/// The name each FROM item goes by → the relation it is, for the plain tables of a FROM. An alias
+/// on a join hides the names of the items under it.
+fn alias_map(from: &[protobuf::Node]) -> HashMap<String, String> {
+    fn walk(node: &protobuf::Node, out: &mut HashMap<String, String>) {
         match node.node.as_ref() {
             Some(NodeEnum::RangeVar(rv)) => {
-                let (alias, renamed) = named_by(rv);
-                out.insert(alias, (rv.relname.clone(), renamed));
+                out.insert(named_by(rv), rv.relname.clone());
             }
-            Some(NodeEnum::JoinExpr(j)) => {
+            Some(NodeEnum::JoinExpr(j)) if j.alias.is_none() => {
                 if let Some(l) = j.larg.as_deref() {
                     walk(l, out);
                 }
@@ -775,11 +759,12 @@ fn alias_map(from: &[protobuf::Node]) -> HashMap<String, (String, Vec<String>)> 
 /// Whether the joins above relation `rel`'s place in a FROM item leave its row existing in every
 /// row they return, though an outer join among them nulls it: the witnesses of the inner join's
 /// ON conjuncts strict in it that reject its null extension last (`None` when no outer join
-/// below nulls it, or when one nulls it again above).
+/// below nulls it, or when one nulls it again above). An alias on a join hides the relation's
+/// name from the ON clauses above it.
 fn reduced_by_joins(item: &protobuf::Node, rel: &str) -> Option<Vec<Witness>> {
     /// The joins from `node` down to the relation, each with whether the relation is on its
     /// right side, and the relation's alias.
-    fn path<'a>(node: &'a protobuf::Node, rel: &str, out: &mut Vec<(&'a protobuf::JoinExpr, bool)>) -> Option<(String, Vec<String>)> {
+    fn path<'a>(node: &'a protobuf::Node, rel: &str, out: &mut Vec<(&'a protobuf::JoinExpr, bool)>) -> Option<String> {
         match node.node.as_ref() {
             Some(NodeEnum::RangeVar(rv)) if rv.relname == rel => Some(named_by(rv)),
             Some(NodeEnum::JoinExpr(j)) => {
@@ -797,8 +782,9 @@ fn reduced_by_joins(item: &protobuf::Node, rel: &str) -> Option<Vec<Witness>> {
     }
     use protobuf::JoinType;
     let mut joins = Vec::new();
-    let (alias, renamed) = path(item, rel, &mut joins)?;
+    let alias = path(item, rel, &mut joins)?;
     let mut nulled = false;
+    let mut hidden = false;
     let mut witnesses: Vec<Witness> = Vec::new();
     for (join, right) in joins.iter().rev() {
         let kind = join.jointype;
@@ -807,7 +793,7 @@ fn reduced_by_joins(item: &protobuf::Node, rel: &str) -> Option<Vec<Witness>> {
             witnesses.clear();
             continue;
         }
-        if nulled && kind == JoinType::JoinInner as i32 && join.using_clause.is_empty() && !join.is_natural {
+        if nulled && !hidden && kind == JoinType::JoinInner as i32 && join.using_clause.is_empty() && !join.is_natural {
             let strict: Vec<Witness> = join
                 .quals
                 .as_deref()
@@ -815,27 +801,21 @@ fn reduced_by_joins(item: &protobuf::Node, rel: &str) -> Option<Vec<Witness>> {
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|st| matches!(st.column.as_slice(), [q, _] if *q == alias))
-                .map(|st| Witness { renamed: renamed.clone(), ..Witness::from(st) })
+                .map(Witness::from)
                 .collect();
             if !strict.is_empty() {
                 nulled = false;
                 witnesses = strict;
             }
         }
+        hidden |= join.alias.is_some();
     }
     (!nulled && !witnesses.is_empty()).then_some(witnesses)
 }
 
-/// The name a table in a FROM goes by, its alias's or its own, and the names its alias's column
-/// list gives its first columns.
-fn named_by(rv: &protobuf::RangeVar) -> (String, Vec<String>) {
-    match rv.alias.as_ref() {
-        Some(a) => (a.aliasname.clone(), a.colnames.iter().filter_map(|n| match n.node.as_ref() {
-            Some(NodeEnum::String(s)) => Some(s.sval.clone()),
-            _ => None,
-        }).collect()),
-        None => (rv.relname.clone(), Vec::new()),
-    }
+/// The name a table in a FROM goes by, its alias's or its own.
+fn named_by(rv: &protobuf::RangeVar) -> String {
+    rv.alias.as_ref().map_or_else(|| rv.relname.clone(), |a| a.aliasname.clone())
 }
 
 /// A relation's name as `to_regclass` reads it back, the way a statement may write it: each part
@@ -1470,6 +1450,9 @@ mod tests {
             "SELECT x.name FROM (SELECT b.name FROM users a LEFT JOIN users b ON b.id = a.boss) x, users u WHERE u.id = $1",
             "SELECT u.name FROM posts p LEFT JOIN users u ON u.id = p.author_id CROSS JOIN (SELECT 1 AS id) AS users WHERE users.id = 1",
             "SELECT u.name FROM posts p LEFT JOIN users u ON u.id = p.author_id JOIN teams t ON t.id = u.team_id, users v WHERE v.id = 1",
+            // An alias on the join hides `u`: `u.id` reads the join's column, which may be `posts`'s.
+            "SELECT u.a FROM (posts p LEFT JOIN users u ON u.id = p.author_id) AS u(a) WHERE u.a IS NOT NULL",
+            "SELECT 1 FROM (posts p LEFT JOIN users u ON u.id = p.author_id) AS u(a) JOIN teams t ON t.id = u.a",
         ] {
             let (nullable, _) = reduced(sql);
             assert!(nullable.contains(&"users".to_string()), "{sql}: {nullable:?}");
@@ -1477,6 +1460,9 @@ mod tests {
         // A table the statement reads by its own name.
         let (nullable, _) = reduced("SELECT posts.id FROM posts LEFT JOIN users ON users.id = posts.author_id WHERE users.name = 'x'");
         assert!(nullable.is_empty(), "{nullable:?}");
+        // The WHERE's tests and a later inner join's are each a witness, for the host to take the one it proves.
+        let (_, reductions) = reduced("SELECT p.id FROM posts p LEFT JOIN users u ON u.id = p.author_id JOIN teams t ON t.id = u.team_id WHERE u.name = 'x'");
+        assert_eq!(reductions, vec![("users".to_string(), 2)]);
     }
 
     #[test]

@@ -4904,8 +4904,8 @@ struct Scope {
     /// The plain tables of the FROM by the name each goes by; empty when an outer join sits
     /// anywhere in it, since a nulled table's whole row is NULL.
     tables: HashMap<String, String>,
-    /// Every name a FROM item goes by, tables or not.
-    names: Vec<String>,
+    /// The FROM, with the columns each item shows for certain ([`Level::has_column`]).
+    level: Level,
     /// The column names a USING join merges, and whether a NATURAL join merges any.
     using: Vec<String>,
     natural: bool,
@@ -4926,12 +4926,12 @@ impl Scope {
     /// reads, its target first, and its WHERE.
     fn over(from: &[Node], filter: Option<&Node>, quals_narrow: bool, reader: &mut Reader) -> Scope {
         let mut tables = HashMap::new();
-        let mut names = Vec::new();
         let mut outer_join = false;
         let (mut using, mut natural) = (Vec::new(), false);
         for item in from {
-            from_names(item, &mut tables, &mut names, &mut outer_join, &mut using, &mut natural);
+            from_names(item, &mut tables, &mut outer_join, &mut using, &mut natural);
         }
+        let level = Level::of(from, &reader.withs, reader.columns);
         if outer_join {
             tables.clear();
         }
@@ -4946,7 +4946,7 @@ impl Scope {
             strict.extend(reader.narrowings(qual, false));
         }
         let converts = conversion_casts(reader.trust).is_some();
-        Scope { tables, names, using, natural, converts, strict }
+        Scope { tables, level, using, natural, converts, strict }
     }
 
     /// The claim for a target that is a bare column reference, if the SELECT proves one.
@@ -4974,12 +4974,14 @@ impl Scope {
     }
 
     /// Whether a column the WHERE tests, `tested`, is the column `read`: the same text, or one of
-    /// them bare and the other qualified by a FROM item of this SELECT. A bare name that resolves
-    /// at all resolves to exactly one FROM item's column, so that is the one, except a name a
-    /// USING or NATURAL join merges: the merged column is the left side's under a LEFT JOIN and
-    /// `coalesce` of both under a FULL one, so a test of it proves nothing of a side's own. A test
-    /// of a side's column does prove the merged one, which is NULL only where both sides are,
-    /// unless the merged column may be that side's converted through a user's cast function.
+    /// them bare and the other qualified by a FROM item of this SELECT that has a column of the
+    /// name for certain, since where it has none the qualified one is the call of a function of its
+    /// row ([`Level::has_column`]). A bare name that resolves at all resolves to exactly one FROM
+    /// item's column, so that is the one, except a name a USING or NATURAL join merges: the merged
+    /// column is the left side's under a LEFT JOIN and `coalesce` of both under a FULL one, so a
+    /// test of it proves nothing of a side's own. A test of a side's column does prove the merged
+    /// one, which is NULL only where both sides are, unless the merged column may be that side's
+    /// converted through a user's cast function.
     fn same_column(&self, tested: &[String], read: &[String]) -> bool {
         if tested == read {
             return true;
@@ -4991,7 +4993,7 @@ impl Scope {
             (2, 1) => (read, tested),
             _ => return false,
         };
-        bare[0] == qualified[1] && self.names.contains(&qualified[0])
+        bare[0] == qualified[1] && self.level.has_column(&qualified[0], &qualified[1])
     }
 }
 
@@ -5016,12 +5018,11 @@ fn inner_quals<'n>(item: &'n Node, out: &mut Vec<&'n Node>) {
 }
 
 /// The names a FROM item's relations go by, through its joins, and the columns its joins merge.
-fn from_names(item: &Node, tables: &mut HashMap<String, String>, names: &mut Vec<String>, outer_join: &mut bool, using: &mut Vec<String>, natural: &mut bool) {
+fn from_names(item: &Node, tables: &mut HashMap<String, String>, outer_join: &mut bool, using: &mut Vec<String>, natural: &mut bool) {
     match item.node.as_ref() {
         Some(NodeEnum::RangeVar(rv)) => {
             let name = rv.alias.as_ref().map(|a| a.aliasname.clone()).unwrap_or_else(|| rv.relname.clone());
-            tables.insert(name.clone(), rv.relname.clone());
-            names.push(name);
+            tables.insert(name, rv.relname.clone());
         }
         Some(NodeEnum::JoinExpr(j)) => {
             if j.jointype != protobuf::JoinType::JoinInner as i32 {
@@ -5033,11 +5034,9 @@ fn from_names(item: &Node, tables: &mut HashMap<String, String>, names: &mut Vec
                 _ => None,
             }));
             for side in [j.larg.as_deref(), j.rarg.as_deref()].into_iter().flatten() {
-                from_names(side, tables, names, outer_join, using, natural);
+                from_names(side, tables, outer_join, using, natural);
             }
         }
-        Some(NodeEnum::RangeSubselect(r)) => names.extend(r.alias.as_ref().map(|a| a.aliasname.clone())),
-        Some(NodeEnum::RangeFunction(r)) => names.extend(r.alias.as_ref().map(|a| a.aliasname.clone())),
         _ => {}
     }
 }
@@ -6254,17 +6253,49 @@ fn assignments(list: &[Node]) -> Vec<(String, Option<&Node>)> {
         .collect()
 }
 
-/// Whether the top SELECT has a `*` in its target list that a test of its WHERE or of an inner
-/// join's ON may narrow a column of, which needs the columns of its relations ([`Level::star`]).
-pub fn narrows_star(sql: &str) -> bool {
+/// Whether a test of the top SELECT's WHERE or of an inner join's ON may narrow a column its target
+/// list reads by another name than the test's: under a `*` ([`Level::star`]), or bare where the
+/// test qualifies it, or the other way round ([`Level::has_column`]). Either needs the columns of
+/// its relations.
+pub fn narrows_by_name(sql: &str) -> bool {
+    /// Whether the column references under these nodes include a bare name, and one qualified by
+    /// a single other.
+    fn forms<'n>(nodes: impl IntoIterator<Item = &'n Node>) -> (bool, bool) {
+        fn walk(v: &serde_json::Value, forms: &mut (bool, bool)) {
+            match v {
+                serde_json::Value::Object(map) => {
+                    match map.get("ColumnRef").and_then(|c| c.get("fields")).and_then(serde_json::Value::as_array).map(Vec::len) {
+                        Some(1) => forms.0 = true,
+                        Some(2) => forms.1 = true,
+                        _ => {}
+                    }
+                    map.values().for_each(|c| walk(c, forms));
+                }
+                serde_json::Value::Array(items) => items.iter().for_each(|c| walk(c, forms)),
+                _ => {}
+            }
+        }
+        let mut found = (false, false);
+        for node in nodes {
+            if let Ok(tree) = serde_json::to_value(node) {
+                walk(&tree, &mut found);
+            }
+        }
+        found
+    }
     let Ok(parsed) = crate::stack::view(sql) else { return false };
     let Some(NodeEnum::SelectStmt(s)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return false };
-    let star = s.target_list.iter().any(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if rt.val.as_deref().is_some_and(is_star)));
     let mut quals = Vec::new();
     for item in &s.from_clause {
         inner_quals(item, &mut quals);
     }
-    star && (s.where_clause.is_some() || !quals.is_empty())
+    let tests: Vec<&Node> = s.where_clause.as_deref().into_iter().chain(quals).collect();
+    if tests.is_empty() {
+        return false;
+    }
+    let star = s.target_list.iter().any(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if rt.val.as_deref().is_some_and(is_star)));
+    let ((read_bare, read_qualified), (tested_bare, tested_qualified)) = (forms(&s.target_list), forms(tests));
+    star || (read_bare && tested_qualified) || (read_qualified && tested_bare)
 }
 
 /// The columns a `*` or `name.*` of a SELECT's target list reads, as qualified references, where
@@ -6934,10 +6965,12 @@ mod tests {
         let expanded = pg("SELECT (NULL::empty).*, now() AS at, (t).* FROM todos t");
         assert!(expanded.star);
         assert_eq!(expanded.claims(3), [None, None, None]);
-        assert!(narrows_star("SELECT * FROM todos WHERE title = $1"));
-        assert!(narrows_star("SELECT t.* FROM todos t JOIN owners o ON o.id = t.owner_id"));
-        assert!(!narrows_star("SELECT * FROM todos"));
-        assert!(!narrows_star("SELECT title FROM todos WHERE title = $1"));
+        assert!(narrows_by_name("SELECT * FROM todos WHERE title = $1"));
+        assert!(narrows_by_name("SELECT t.* FROM todos t JOIN owners o ON o.id = t.owner_id"));
+        assert!(narrows_by_name("SELECT title FROM todos t WHERE t.title = $1"));
+        assert!(narrows_by_name("SELECT t.title FROM todos t JOIN owners o ON o.id = owner_id"));
+        assert!(!narrows_by_name("SELECT * FROM todos"));
+        assert!(!narrows_by_name("SELECT title FROM todos WHERE title = $1"));
     }
 
     #[test]
