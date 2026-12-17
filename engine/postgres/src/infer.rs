@@ -5000,8 +5000,13 @@ impl Scope {
 /// The ON clauses of the inner joins of a FROM item that no outer join nulls a side of: those of
 /// the item itself and of the preserved side of each outer join in it. A row of an inner join
 /// passed its ON; a nulled side's row did not have to, since an outer join adds one of NULLs.
+/// None under an alias on a join, which hides the names those ON clauses read: outside it, the
+/// same spelling names the alias's own column, or another item.
 fn inner_quals<'n>(item: &'n Node, out: &mut Vec<&'n Node>) {
     let Some(NodeEnum::JoinExpr(j)) = item.node.as_ref() else { return };
+    if j.alias.is_some() {
+        return;
+    }
     let (left, right) = (j.larg.as_deref(), j.rarg.as_deref());
     let sides = match protobuf::JoinType::try_from(j.jointype) {
         Ok(protobuf::JoinType::JoinInner) => {
@@ -5018,13 +5023,14 @@ fn inner_quals<'n>(item: &'n Node, out: &mut Vec<&'n Node>) {
 }
 
 /// The names a FROM item's relations go by, through its joins, and the columns its joins merge.
+/// An alias on a join hides the names under it.
 fn from_names(item: &Node, tables: &mut HashMap<String, String>, outer_join: &mut bool, using: &mut Vec<String>, natural: &mut bool) {
     match item.node.as_ref() {
         Some(NodeEnum::RangeVar(rv)) => {
             let name = rv.alias.as_ref().map(|a| a.aliasname.clone()).unwrap_or_else(|| rv.relname.clone());
             tables.insert(name, rv.relname.clone());
         }
-        Some(NodeEnum::JoinExpr(j)) => {
+        Some(NodeEnum::JoinExpr(j)) if j.alias.is_none() => {
             if j.jointype != protobuf::JoinType::JoinInner as i32 {
                 *outer_join = true;
             }
