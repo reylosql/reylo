@@ -76,8 +76,8 @@ pub struct Member {
     pub not_null: bool,
     /// `?`: a `not null` key the caller may leave out, so that the column's default applies.
     pub optional: bool,
-    /// In insert position on MySQL, for an ENUM or a SET whose labels a collation may hold equal,
-    /// the character set and collation of the column it is stored in ([`stored_in`]).
+    /// In insert position on MySQL, the character set and collation of the column an ENUM or a SET
+    /// is stored in, which tell its labels apart, read from the catalog ([`stored_in`]).
     pub collation: Option<(String, String)>,
     /// Byte offsets in the author's text: the whole member, its name and its type.
     pub span: (usize, usize),
@@ -1391,16 +1391,10 @@ fn bare_text(m: &Member) -> bool {
     text_member(m) && !text_qualified(m) && !t.starts_with("enum") && !t.starts_with("set")
 }
 
-/// Whether a MySQL member is an ENUM or a SET, naming no character set of its own, with two labels
-/// some collation may hold equal: two that differ only in case, or any past ASCII, as `resume` and
-/// `résumé`. Any other keeps the collation of the connection, which its labels read the same in.
-fn near_labels(m: &Member) -> bool {
+/// Whether a MySQL member is an ENUM or a SET that names no character set of its own.
+fn bare_labels(m: &Member) -> bool {
     let t = mysql_type(&m.ty);
-    if !text_member(m) || text_qualified(m) || !(t.starts_with("enum") || t.starts_with("set")) {
-        return false;
-    }
-    let mut seen = std::collections::BTreeSet::new();
-    m.ty.split(['\'', '"']).skip(1).step_by(2).any(|label| !label.is_ascii() || !seen.insert(label.to_ascii_lowercase()))
+    text_member(m) && !text_qualified(m) && (t.starts_with("enum") || t.starts_with("set"))
 }
 
 /// Whether a MySQL text member's type says more than its name and length or labels: a character
@@ -1690,9 +1684,9 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                 // column names none for would compare in the connection's, as in ON DUPLICATE KEY
                 // UPDATE, and one named on that column would clash with a table's column of another
                 // collation. A character set other than JSON's own would convert the JSON's text
-                // into it. An ENUM or a SET whose labels a collation may hold equal (`near_labels`)
-                // takes the character set and collation of the table's column: JSON_TABLE keeps the
-                // first label its own column's collation holds equal to the value, `m` for `M`.
+                // into it. An ENUM's or a SET's column takes the table's column's own character set
+                // and collation instead (`stored_in`): JSON_TABLE keeps the first label its column's
+                // collation holds equal to the value, `m` for `M` in one that ignores case.
                 // Every other member passes through as the JSON_TABLE reads it, and is decoded in
                 // the list the insert writes, so ON DUPLICATE KEY UPDATE sees it as it always has.
                 w.push("(");
@@ -1947,11 +1941,10 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
             f.copied = copies(f, c, dialect);
         }
     }
-    // On MySQL an insert's ENUM or SET whose labels are near is declared as the column it is stored
-    // in, a round later too.
+    // On MySQL an insert's ENUM or SET is declared as the column it is stored in, a round later too.
     if dialect == Dialect::Mysql {
         for (f, t) in found.iter_mut().zip(&tables) {
-            if f.insert && f.members.iter().any(near_labels) {
+            if f.insert && f.members.iter().any(bare_labels) {
                 stored_in(f, &t.clone()?);
             }
         }
@@ -2445,11 +2438,10 @@ pub fn copies(f: &Found, columns: &[TableColumn], dialect: Dialect) -> Option<Ve
     Some(f.members.iter().map(|m| if m.omittable() { column_of(columns, &m.name, dialect).and_then(|c| c.default.clone()) } else { None }).collect())
 }
 
-/// Gives each ENUM and SET of an insert's column list whose labels are near ([`near_labels`]) the
-/// character set and collation of the column it is stored in, which tells them apart, from
-/// `columns`, the catalog's columns of the table.
+/// Gives each ENUM and SET of an insert's column list the character set and collation of the column
+/// it is stored in, from `columns`, the catalog's columns of the table.
 fn stored_in(f: &mut Found, columns: &[TableColumn]) {
-    for m in f.members.iter_mut().filter(|m| near_labels(m)) {
+    for m in f.members.iter_mut().filter(|m| bare_labels(m)) {
         m.collation = column_of(columns, &m.name, Dialect::Mysql).and_then(|c| c.collation.clone());
     }
 }
@@ -3204,11 +3196,11 @@ mod tests {
     fn a_mysql_inserts_labels_are_read_in_the_collation_of_the_column_they_are_stored_in() {
         use serde_json::json;
         let column = |name: &str, ty: &str, charset: &str, collation: &str| vec![json!(name), json!(ty.split('(').next()), json!(ty), json!(1), json!(0), json!(0), json!(charset), json!(collation)];
-        let rows = vec![column("e", "enum('m','M')", "utf8mb4", "utf8mb4_bin"), column("S", "set('ab','AB')", "latin1", "latin1_general_cs"), column("a", "enum('resume','résumé')", "utf8mb4", "utf8mb4_0900_as_ci"), column("o", "enum('new','it''s done')", "latin1", "latin1_bin"), column("v", "varchar(9)", "latin1", "latin1_bin")];
+        let rows = vec![column("e", "enum('m','M')", "utf8mb4", "utf8mb4_bin"), column("S", "set('a','b')", "latin1", "latin1_swedish_ci"), column("q", "enum('a\"b','A\"b')", "utf8mb4", "utf8mb4_bin"), column("v", "varchar(9)", "latin1", "latin1_bin")];
         let of = |sql: &str| drive(sql, Dialect::Mysql, rows.clone()).1.last().unwrap().clone();
         for kind in ["row", "rows"] {
-            let insert = of(&format!("insert into t :p::{kind}(e enum('m','M') not null, s set('ab','AB') not null, a enum('resume','résumé') not null, o enum('new','it''s done') not null, v varchar(9) not null)"));
-            for declared in ["`e` enum('m','M') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PATH", "`s` set('ab','AB') CHARACTER SET latin1 COLLATE latin1_general_cs PATH", "`a` enum('resume','résumé') CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_ci PATH", "`o` enum('new','it''s done') PATH", "`v` varchar(9) PATH"] {
+            let insert = of(&format!("insert into t :p::{kind}(e enum('m','M') not null, s set('a','b') not null, q enum('a\"b','A\"b') not null, v varchar(9) not null)"));
+            for declared in ["`e` enum('m','M') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PATH", "`s` set('a','b') CHARACTER SET latin1 COLLATE latin1_swedish_ci PATH", "`q` enum('a\"b','A\"b') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PATH", "`v` varchar(9) PATH"] {
                 assert!(insert.contains(declared), "{declared} in {insert}");
             }
         }
