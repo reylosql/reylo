@@ -605,8 +605,9 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     // The unique keys, columns and views of the tables the query reads, which its cardinality
     // reads, and whose views' own calls the flags below may miss: the views alone for a request
     // for the columns alone ([`Asks::Columns`]), whose row count, read from no keys, is not its answer.
+    let reads = if host.asks() == Asks::Analysis { Reads::ALL } else { Reads { keys: false, columns: false } };
     let keys = match &parsed {
-        Some(statement @ Statement::Query(q)) if !assigns(q) && write(statement).is_none() => catalog(host, q, host.asks() == Asks::Analysis).map(|keys| Keys { rebound: crate::mysql_derived::rebound(q), ..keys }),
+        Some(statement @ Statement::Query(q)) if !assigns(q) && write(statement).is_none() => catalog(host, q, reads).map(|keys| Keys { rebound: crate::mysql_derived::rebound(q), ..keys }),
         _ => None,
     };
     let mut never_null = proven.never_null(&raw.columns);
@@ -1075,7 +1076,8 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dia
     // (`mysql_nulls::tracks`): asked where the query reads a view, before anything turns on them.
     let mut definitions = crate::mysql_nulls::Views::over(views);
     if crate::mysql_keys::tables_anywhere(q, None).into_iter().any(|t| views.names(&ast::ObjectName(vec![ast::ObjectNamePart::Identifier(ast::Ident::new(t))]))) {
-        let keys = catalog(host, q, true)?;
+        // Their columns and definitions alone: no key is read here.
+        let keys = catalog(host, q, Reads { keys: false, columns: true })?;
         definitions.columns = keys.columns.iter().filter(|(table, _)| keys.views.contains_key(*table)).map(|(table, columns)| (table.clone(), columns.iter().map(|(column, _)| column.clone()).collect())).collect();
         definitions.schema = keys.schema.clone();
         definitions.definitions = keys.views;
@@ -3863,16 +3865,30 @@ fn check_documents(clause: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Which of a table's catalog rows [`catalog`] reads beside its view's definition.
+#[derive(Clone, Copy)]
+struct Reads {
+    /// The unique keys, which only the row count reads.
+    keys: bool,
+    /// The columns, which the row count and the views' own queries read.
+    columns: bool,
+}
+
+impl Reads {
+    const ALL: Reads = Reads { keys: true, columns: true };
+}
+
 /// The unique keys, columns and views of every table a query reads, and of every table those
-/// views read in turn: a round for each level of views. The views alone where `keyed` is false.
-fn catalog(host: &Host, q: &Query, keyed: bool) -> Lazy<Keys> {
+/// views read in turn: a round for each level of views. Of the keys and the columns, those `reads`
+/// names, and none of the others.
+fn catalog(host: &Host, q: &Query, reads: Reads) -> Lazy<Keys> {
     let mut keys = Keys::default();
     let mut names = crate::mysql_keys::tables_anywhere(q, None);
     // Each name as written: where the server keeps case, `K` and `k` are two tables, each fetched.
     let mut seen: HashSet<String> = names.iter().cloned().collect();
     while !names.is_empty() {
-        let found = if keyed { unique_keys(host, &names) } else { Some(Keys::default()) };
-        let columns = if keyed { answered_by_table(host, KEY_COLUMNS_QUERY, &names) } else { Some(Ok(Default::default())) };
+        let found = if reads.keys { unique_keys(host, &names) } else { Some(Keys::default()) };
+        let columns = if reads.columns { answered_by_table(host, KEY_COLUMNS_QUERY, &names) } else { Some(Ok(Default::default())) };
         let views = by_table(host, VIEW_DEFINITIONS_QUERY, &names);
         let (Some(found), Some(columns), Some(views)) = (found, columns, views) else { return None };
         keys.of.extend(found.of);
@@ -6171,7 +6187,7 @@ mod tests {
     }
 
     /// A request for the columns alone reads the views, whose calls may make a column the server
-    /// flags NOT NULL hold NULL, and neither a table's keys nor the errors, which no column turns on.
+    /// flags NOT NULL hold NULL, and neither the keys nor the errors, which no column turns on.
     #[test]
     fn a_request_for_the_columns_alone_reads_the_views_and_no_key() {
         use reylo_engine_core::replay::{columns_concurrent, run_concurrent, AnswerCache};
@@ -6188,12 +6204,10 @@ mod tests {
             let asks = |asked: &[String], text: &str| asked.iter().any(|sql| sql == text);
             assert!(asks(&alone, VIEW_DEFINITIONS_QUERY) && asks(&whole, VIEW_DEFINITIONS_QUERY), "{sql}: {alone:?}");
             assert!(alone.iter().all(|sql| whole.contains(sql)) && alone.len() < whole.len(), "{sql}: {whole:?} {alone:?}");
-            // A table's keys only for the whole analysis; a view's columns, which its own query reads, either way.
-            if sql.ends_with("users") {
-                for keyed in [UNIQUE_KEYS_QUERY, KEY_COLUMNS_QUERY] {
-                    assert!(asks(&whole, keyed) && !asks(&alone, keyed), "{sql}: {alone:?}");
-                }
-            }
+            // Keys only for the whole analysis; columns too, but for a view's, which its own query is read by.
+            assert!(asks(&whole, UNIQUE_KEYS_QUERY) && !asks(&alone, UNIQUE_KEYS_QUERY), "{sql}: {alone:?}");
+            assert!(asks(&whole, KEY_COLUMNS_QUERY), "{sql}: {whole:?}");
+            assert_eq!(asks(&alone, KEY_COLUMNS_QUERY), sql.ends_with(" v"), "{sql}: {alone:?}");
         }
         // `from_days` may give NULL where the server flags NOT NULL, and the view's own query says so.
         let columns = runtime.block_on(columns_concurrent::<crate::api::Mysql, _>("select d from v", &Recording::default(), &mut AnswerCache::until_cleared())).unwrap();
