@@ -199,14 +199,22 @@ pub(crate) fn refine(was: &mut Type, now: &Type) -> bool {
         *was = now.clone();
         return true;
     }
-    // An edit may establish that every item is present. A tuple then fills an array of
-    // anything of that length, never an arbitrary schema a CHECK gave the column.
+    // An edit can type the items of JSON_ARRAY even when another item may be omitted.
+    // It may also show every item is present. Only fill an array of anything with the
+    // same bound, never replace a narrower schema a CHECK gave the column.
     if let Kind::Json(JsonType { content: None, schema: Some(_) }) = &was.kind {
-        let fixed = match &now.kind {
+        let array = match &now.kind {
             Kind::Json(JsonType { content: Some(c), .. }) if !c.nullable => &c.ty,
             _ => now,
         };
-        if matches!(&fixed.kind, Kind::Tuple(t) if was.kind == shifting_array(t.elements.len(), serde_json::json!({})).kind) {
+        let len = match &array.kind {
+            Kind::Tuple(t) => Some(t.elements.len()),
+            Kind::Json(JsonType { schema: Some(s), .. }) if s["type"] == "array" && s["items"].as_object().is_some_and(|o| !o.is_empty()) => {
+                s["maxItems"].as_u64().and_then(|n| usize::try_from(n).ok())
+            }
+            _ => None,
+        };
+        if len.is_some_and(|n| was.kind == shifting_array(n, serde_json::json!({})).kind) {
             *was = now.clone();
             return true;
         }
@@ -3978,6 +3986,10 @@ mod tests {
         let strings = shifting_array(2, serde_json::json!({ "type": "string" }));
         assert_eq!(refined(&any, &fixed), fixed);
         assert_eq!(refined(&any, &built(&fixed)), built(&fixed));
+        assert_eq!(refined(&any, &strings), strings);
+        assert_eq!(refined(&any, &any), any);
+        assert_eq!(refined(&strings, &any), strings);
+        assert_eq!(refined(&shifting_array(1, serde_json::json!({})), &strings), shifting_array(1, serde_json::json!({})));
         assert_eq!(refined(&strings, &fixed), strings);
         assert_eq!(refined(&fixed, &any), fixed);
         assert_eq!(refined(&tuple(known.clone(), was_values), &tuple(Type::json(), now_values.clone())), tuple(known, now_values));

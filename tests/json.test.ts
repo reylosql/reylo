@@ -511,13 +511,13 @@ test("Postgres: an object aggregate's values are typed as its value is, under an
   const totals = `select bucket, jsonb_object_agg(tag, cost) as totals, json_object_agg(tag, jsonb_build_object('note', note, 'paid', ok)) as notes from amounts group by bucket order by bucket\n`;
   const fallback = `select coalesce(jsonb_object_agg(tag, cost), '{}') as totals from amounts where id > :above::int\n`;
   const quantities = `select jsonb_object_agg(tag, qty) as quantities from amounts where id > :above::int\n`;
-  // One array keeps its positions, the other can omit an item. Neither costs the total its digits.
+  // Whether or not a NULL item drops out, the edited rows and their total keep their digits.
   const edits = `select jsonb_build_object(
     'by_tag', jsonb_object_agg(tag, jsonb_build_array(to_jsonb(a) - 'qty')),
     'short', json_object_agg(tag, json_array(to_jsonb(a) - 'qty', a.note absent on null)),
     'present', json_object_agg(tag, json_array(to_jsonb(a) - 'qty' absent on null)),
     'total', jsonb_build_object('cost', sum(a.cost)) - 'qty'
-  ) as doc from amounts a where id = 1\n`;
+  ) as doc from amounts a where id in (1, 2)\n`;
   const repeated = `select jsonb_build_object('cost', sum(cost), 'by_tag', jsonb_object_agg(tag, jsonb_build_object('n', 1, 'n', 2))) - 'unused' as doc from amounts where id = 1\n`;
   // Nine JSON columns, the last of which keeps its type whatever the ones before it take.
   const wide = `select ${Array.from({ length: 7 }, (_, i) => `(select jsonb_agg(w.cost) from amounts w where w.id > ${i}) as w${i}`).join(", ")}, (select jsonb_object_agg(k.tag, k.cost) from amounts k) as by_tag, jsonb_build_object('cost', a.cost) as doc from amounts a where a.id = 1\n`;
@@ -539,10 +539,12 @@ test("Postgres: an object aggregate's values are typed as its value is, under an
     for (const db of [own.sql, client]) {
       const cost = "1234567890123456.123456789012";
       const alpha = { id: 1, bucket: "busy", tag: "alpha", cost, note: "warm", ok: true };
-      const { doc } = await edited.run(db) as { doc: { by_tag: object; present: object; total: object } };
-      assert.deepEqual(doc.by_tag, { alpha: [alpha] });
-      assert.deepEqual(doc.present, { alpha: [alpha] });
-      assert.deepEqual(doc.total, { cost });
+      const beta = { id: 2, bucket: "busy", tag: "beta", cost: "15.000000000001", note: null, ok: false };
+      const { doc } = await edited.run(db) as { doc: { by_tag: object; short: object; present: object; total: object } };
+      assert.deepEqual(doc.by_tag, { alpha: [alpha], beta: [beta] });
+      assert.deepEqual(doc.short, { alpha: [alpha, "warm"], beta: [beta] });
+      assert.deepEqual(doc.present, { alpha: [alpha], beta: [beta] });
+      assert.deepEqual(doc.total, { cost: "1234567890123471.123456789013" });
       assert.deepEqual({ ...((await withRepeat.run(db)) as object) }, { doc: { cost, by_tag: { alpha: { n: 2 } } } });
       const rows = ((await byBucket.run(db)) as object[]).map((row) => ({ ...row }));
       assert.deepEqual(rows, [
