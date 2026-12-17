@@ -515,25 +515,31 @@ fn written(of: &str) -> String {
 /// - Each `Executable` table, and each view whose query names what may run: one of those
 ///   functions, an Executable table, `executable`, a view, or a table one of whose ALIAS columns
 ///   names such a function. With the names it names among those, and its query.
-/// - Each column whose expression names such a function, by its table and its kind.
+/// - Each column whose expression names such a function, by its table and its kind; and each
+///   column of such a table whose values the table stores (`stored`), neither an ALIAS nor an
+///   EPHEMERAL one.
 /// - The current database.
 ///
 /// A name is matched as a whole word, in any letters, so that what a text names that may run is
 /// among what it matches: which views may run, through what they name, is read off these rows
 /// ([`runs_while_checked`]).
-fn risks() -> String {
+pub(crate) fn risks() -> String {
     let called = format!("(SELECT groupArray(lowerUTF8(name)) FROM system.functions WHERE {RUNS} OR origin = 'SQLUserDefined')");
-    let named = format!("arrayConcat({called}, (SELECT groupArray(lowerUTF8(name)) FROM system.tables WHERE engine IN ('Executable', 'ExecutablePool', 'View')), ['executable', 'eval'], (SELECT groupArray(lowerUTF8(table)) FROM system.columns WHERE default_kind = 'ALIAS' AND hasAny({}, {called})))", written("default_expression"));
+    let calls = format!("hasAny({}, {called})", written("default_expression"));
+    let computed = format!("default_kind IN ('ALIAS', 'DEFAULT', 'MATERIALIZED', 'EPHEMERAL') AND {calls}");
+    let named = format!("arrayConcat({called}, (SELECT groupArray(lowerUTF8(name)) FROM system.tables WHERE engine IN ('Executable', 'ExecutablePool', 'View')), ['executable', 'eval'], (SELECT groupArray(lowerUTF8(table)) FROM system.columns WHERE default_kind = 'ALIAS' AND {calls}))");
     let names = |of: &str| format!("arrayIntersect({}, {named})", written(of));
     let what = format!("multiIf(name = 'generateSerialID', 'serial', origin = 'SQLUserDefined' AND notEmpty(arrayFilter(w -> w <> lowerUTF8(name), {})), 'sql', origin = 'SQLUserDefined', 'pure', origin = 'System', 'provider', 'command')", names("create_query"));
     let parts = [
         format!("SELECT 'function', name, toString(case_insensitive), {what}, if(origin = 'SQLUserDefined', create_query, ''), '' FROM system.functions WHERE {RUNS} OR origin = 'SQLUserDefined'"),
         format!("SELECT 'table', database, name, engine, if(engine = 'View', as_select, ''), arrayStringConcat({}, '\n') FROM system.tables WHERE engine IN ('Executable', 'ExecutablePool') OR (engine = 'View' AND notEmpty({}))", names("as_select"), names("as_select")),
-        format!("SELECT 'column', database, table, name, default_kind, default_expression FROM system.columns WHERE default_kind IN ('ALIAS', 'DEFAULT', 'MATERIALIZED', 'EPHEMERAL') AND hasAny({}, {called})", written("default_expression")),
+        format!("SELECT 'column', database, table, name, default_kind, default_expression FROM system.columns WHERE {computed}"),
+        format!("SELECT 'stored', database, table, name, '', '' FROM system.columns WHERE default_kind IN ('', 'DEFAULT', 'MATERIALIZED') AND (database, table) IN (SELECT database, table FROM system.columns WHERE {computed})"),
         "SELECT 'database', currentDatabase(), '', '', '', ''".to_string(),
     ];
-    // A filter the session gives every result would be given this one's too.
-    format!("SELECT * FROM (\n{}\n) SETTINGS additional_result_filter = ''", parts.join("\nUNION ALL "))
+    // A session's result filter or row limit must not hide a function, table or column from
+    // the check. Where a resource bound stops the answer, take an error rather than a prefix.
+    format!("SELECT * FROM (\n{}\n) SETTINGS additional_result_filter = '', limit = 0, offset = 0, result_overflow_mode = 'throw'", parts.join("\nUNION ALL "))
 }
 
 /// The names, lowercase, a statement's text writes, as [`written`] reads them: where the server
@@ -593,7 +599,7 @@ enum Of {
     Statement,
     View(String),
     Function(String),
-    Columns(String),
+    Columns(String, String),
 }
 
 impl Of {
@@ -603,7 +609,7 @@ impl Of {
             Of::Statement => (String::new(), String::new()),
             Of::View(name) => (format!(" in the query of the view {name}, which the statement reads,"), " in the view's query".to_string()),
             Of::Function(name) => (format!(" in the SQL function {name}, which the statement calls,"), " in the function's definition".to_string()),
-            Of::Columns(name) => (format!(" in a column of {name} that the server computes as the statement reads or writes it,"), " in the column's expression".to_string()),
+            Of::Columns(database, table) => (format!(" in a column of {} that the server computes as the statement reads or writes it,", table_name(database, table)), " in the column's expression".to_string()),
         }
     }
 }
@@ -628,9 +634,9 @@ fn does(name: &str, kind: &str) -> String {
 }
 
 /// Why the type check would run a call of `name` (of the `kind` [`risks`] says) as it checks a
-/// statement, where it stands as `place` says, `materialized` where an argument is written as
-/// `materialize(…)`: `None` where it would not.
-fn ran(name: &str, kind: &str, place: Place, materialized: bool, of: &Of) -> Option<String> {
+/// statement, where it stands as `place` says, `unfoldable` where an argument is a full column:
+/// `None` where it would not.
+fn ran(name: &str, kind: &str, place: Place, unfoldable: bool, of: &Of) -> Option<String> {
     let (at, there) = of.place();
     let does = does(name, kind);
     let materialize = format!("an argument written as materialize(…), ClickHouse's own function that turns a value into a full column, so that the server leaves the call to the run: {name}(materialize(…))");
@@ -649,7 +655,9 @@ fn ran(name: &str, kind: &str, place: Place, materialized: bool, of: &Of) -> Opt
     if place.lambda {
         return Some(format!("{name}(…) stands{at} in a lambda, which ClickHouse computes as it checks the statement where the lambda's array is a constant, {reason}, so checking it would run it each time: {does}. Call {name} outside the lambda{there}, with {materialize}."));
     }
-    (!materialized).then(|| format!("ClickHouse computes a call as it checks the statement where its arguments are constants, as a parameter's value is while the type check runs, {reason}, so Reylo types a call of {name}{at} only where it cannot run while checked: {does}. Give it {materialize}."))
+    // In a table's own column, one of the table's stored columns is such an argument too.
+    let stored = if matches!(of, Of::Columns(..)) { ", or one of the table's stored columns" } else { "" };
+    (!unfoldable).then(|| format!("ClickHouse computes a call as it checks the statement where it can fold its arguments into constants, as it does a parameter's value while the type check runs, {reason}, so Reylo types a call of {name}{at} only where an argument is one the server cannot fold: {does}. Give it {materialize}{stored}."))
 }
 
 /// Why the type check would set code running past the server as it checks a statement, which it
@@ -658,10 +666,12 @@ fn ran(name: &str, kind: &str, place: Place, materialized: bool, of: &Of) -> Opt
 /// reads the statement, a parameter's value among them, runs a subquery that gives a value then
 /// too, and computes a lambda's calls where its array is a constant; and the type check reads the
 /// statement several times. So a call of a function that runs past the server ([`RUNS`]) is typed
-/// only where an argument is written as `materialize(…)`, which makes a full column of anything,
-/// and outside such subqueries and lambdas, and outside a SQL function's arguments, which its body
-/// may put in either; and `generateSerialID`, which the server computes only for rows, outside such
-/// subqueries. ClickHouse runs the command of an `Executable` table, and of `executable()`, as it
+/// only where an argument is one the server cannot fold into a constant: one written as
+/// `materialize(…)`, which makes a full column of anything, or, in a table's own column, one of the
+/// table's stored columns, which the catalog names; and outside such subqueries and lambdas, and
+/// outside a SQL function's arguments, which its body may put in either; and `generateSerialID`,
+/// which the server computes only for rows, outside such subqueries. ClickHouse runs the
+/// command of an `Executable` table, and of `executable()`, as it
 /// describes a statement that reads one, so no statement that reads one is typed.
 ///
 /// What the statement reads is read by the same rule where it stands: a view's query (a
@@ -673,7 +683,7 @@ fn ran(name: &str, kind: &str, place: Place, materialized: bool, of: &Of) -> Opt
 /// catalog says may run ([`risks`], asked once a session): one round, and one more for each level of
 /// what it reads that may. `selects` are what the check reads as SELECTs, each with whether the
 /// check asks the server of it as it is; `written` is asked with the first round.
-pub fn runs_while_checked(selects: &[(String, bool)], written: impl FnOnce() -> Lazy<Option<Written>>, host: &Host) -> Lazy<Option<String>> {
+pub(crate) fn runs_while_checked(selects: &[(String, bool)], written: impl FnOnce() -> Lazy<Option<Written>>, host: &Host) -> Lazy<Option<String>> {
     let mut pending: Vec<Reading> = selects.iter().map(|(text, own)| Reading { text: text.clone(), place: Place::default(), of: Of::Statement, own: *own }).collect();
     let catalog = host.query(&risks(), Vec::new(), Scope::Session);
     let parses: Vec<_> = pending.iter().map(|reading| host.query(&format!("{}{}", crate::clickhouse::PARSED, reading.text), Vec::new(), Scope::Statement)).collect();
@@ -686,12 +696,14 @@ pub fn runs_while_checked(selects: &[(String, bool)], written: impl FnOnce() -> 
     let target = target?;
     let rows = match rows {
         Ok(rows) => rows,
-        // A session the server does not answer it, as one it does not show its catalog, is checked
-        // as it was, as the schema's fingerprint does: what its calls are, Reylo cannot tell.
-        Err(_) => return Some(None),
+        // A failed catalog read is not an empty catalog: even a direct call could run.
+        Err(e) => return Some(Some(format!("Reylo cannot check which calls ClickHouse would run while describing the statement: {}", e.message))),
     };
-    let rows: Vec<Vec<&str>> = rows.iter().map(|row| texts(row)).filter(|row| row.len() == 6).collect();
-    let current = rows.iter().find(|row| row[0] == "database").map_or("", |row| row[1]);
+    let rows: Vec<Vec<&str>> = rows.iter().map(|row| texts(row)).collect();
+    let current = rows.iter().find(|row| row.first() == Some(&"database")).and_then(|row| row.get(1));
+    let Some(&current) = current.filter(|_| rows.iter().all(|row| row.len() == 6)) else {
+        return Some(Some("ClickHouse returned an incomplete catalog, so Reylo cannot check which calls it would run while describing the statement.".into()));
+    };
     let row = |kind: &str| -> Vec<&Vec<&str>> { rows.iter().filter(|row| row[0] == kind).collect() };
     // What the catalog says a call of `name` does, as the server finds a function by its name.
     let kind = |name: &str| row("function").into_iter().find(|r| r[1] == name || (r[2] == "1" && r[1].eq_ignore_ascii_case(name))).map(|r| (r[3], r[4]));
@@ -733,7 +745,7 @@ pub fn runs_while_checked(selects: &[(String, bool)], written: impl FnOnce() -> 
         let computed = columns(&database, &target.table, &["DEFAULT", "MATERIALIZED", "EPHEMERAL"]);
         if !computed.is_empty() {
             let name = table_name(&database, &target.table);
-            read(format!("written {name}"), format!("SELECT\n{}\nFROM {name}", computed.iter().map(|e| format!("(\n{e}\n)")).collect::<Vec<_>>().join(",\n")), Place::default(), Of::Columns(name), &mut first);
+            read(format!("written {name}"), format!("SELECT\n{}\nFROM {name}", computed.iter().map(|e| format!("(\n{e}\n)")).collect::<Vec<_>>().join(",\n")), Place::default(), Of::Columns(database.clone(), target.table.clone()), &mut first);
         }
     }
     let mut answers = Some(answers);
@@ -799,7 +811,12 @@ pub fn runs_while_checked(selects: &[(String, bool)], written: impl FnOnce() -> 
                         }
                     }
                     Some((kind, _)) => {
-                        if let Some(why) = ran(&call.name, kind, place, call.materialized, &reading.of) {
+                        let stored = |column: &String| {
+                            let Of::Columns(database, table) = &reading.of else { return false };
+                            rows.iter().any(|r| r[0] == "stored" && r[1] == database && r[2] == table
+                                && (column == r[3] || *column == format!("{table}.{}", r[3]) || *column == format!("{database}.{table}.{}", r[3])))
+                        };
+                        if let Some(why) = ran(&call.name, kind, place, call.materialized || call.columns.iter().any(stored), &reading.of) {
                             return Some(Some(why));
                         }
                     }
@@ -825,7 +842,7 @@ pub fn runs_while_checked(selects: &[(String, bool)], written: impl FnOnce() -> 
                     let computed = columns(database, table, &["ALIAS"]);
                     if !computed.is_empty() {
                         let name = table_name(database, table);
-                        read(format!("columns {name}"), format!("SELECT\n{}\nFROM {name}", computed.iter().map(|e| format!("(\n{e}\n)")).collect::<Vec<_>>().join(",\n")), place, Of::Columns(name), &mut next);
+                        read(format!("columns {name}"), format!("SELECT\n{}\nFROM {name}", computed.iter().map(|e| format!("(\n{e}\n)")).collect::<Vec<_>>().join(",\n")), place, Of::Columns(database.to_string(), table.to_string()), &mut next);
                     }
                 }
             }
@@ -914,7 +931,7 @@ mod tests {
                 if self.hidden {
                     return Err(DbError { message: "Code: 497. DB::Exception: Not enough privileges. (ACCESS_DENIED)".into(), code: Some("497".into()), position: None });
                 }
-                return Ok(self.risks.iter().chain([&["database", "app", "", "", "", ""]]).map(|row| row.iter().map(|value| json!(value)).collect()).collect());
+                return Ok(self.risks.iter().map(|row| row.iter().map(|value| json!(value)).collect()).collect());
             }
             // The tree of a text, or of the text asked with SETTINGS where the server gives no other for that.
             if let Some(text) = sql.strip_prefix(crate::clickhouse::ANALYZED) {
@@ -1417,6 +1434,11 @@ mod tests {
             ["table", "app", "plain", "View", "SELECT 1 AS r", ""],
             ["column", "app", "t", "k", "ALIAS", "side_effect('alias')"],
             ["column", "app", "w", "d", "DEFAULT", "side_effect('default')"],
+            // A table whose column calls the function on a column it stores.
+            ["column", "app", "docs", "e", "MATERIALIZED", "side_effect(body)"],
+            ["stored", "app", "docs", "body", "", ""],
+            ["stored", "app", "docs", "e", "", ""],
+            ["database", "app", "", "", "", ""],
         ];
         let stand_in = materialize(call("defaultValueOfTypeName", &[constant("String /*reylo 0*/")]));
         let lambda = |body: Node| {
@@ -1465,6 +1487,7 @@ mod tests {
             ("SELECT side_effect(NULL) AS r".into(), statement(call("side_effect", &[vec!["CONSTANT id: 7, constant_value: NULL, constant_value_type: Nullable(Nothing)".to_string()]]))),
             ("SELECT id FROM t".into(), reading(name("t"))),
             ("SELECT\n(\nside_effect('alias')\n)\nFROM app.t".into(), reading(name("app.t")).replacen("IDENTIFIER id: 8, identifier: r", &under(&call("side_effect", &[constant("alias")]), 0).join("\n      "), 1)),
+            ("SELECT\n(\nside_effect(body)\n)\nFROM app.docs".into(), reading(name("app.docs")).replacen("IDENTIFIER id: 8, identifier: r", &under(&call("side_effect", &[name("body")]), 0).join("\n      "), 1)),
             ("SELECT\n(\nside_effect('default')\n)\nFROM app.w".into(), reading(name("app.w")).replacen("IDENTIFIER id: 8, identifier: r", &under(&call("side_effect", &[constant("default")]), 0).join("\n      "), 1)),
             ("SELECT `a\nb` AS r FROM t".into(), "QUERY id: 0\n  PROJECTION\n    LIST id: 1, nodes: 1\n      IDENTIFIER id: 2, alias: a\nb, identifier: r\n  JOIN TREE\n    IDENTIFIER id: 3, identifier: t".into()),
             ("SELECT `a\nb` AS r".into(), "QUERY id: 0\n  PROJECTION\n    LIST id: 1, nodes: 1\n      CONSTANT id: 2, alias: a\nb, constant_value: UInt64_1, constant_value_type: UInt8\n  JOIN TREE\n    IDENTIFIER id: 3, identifier: system.one".into()),
@@ -1528,16 +1551,25 @@ mod tests {
         // A view whose query names what runs nothing is read past, and nothing more is asked.
         let (answer, asked) = run(&server, |host| runs_while_checked(&[("SELECT r FROM over".to_string(), true)], || Some(None), host));
         assert_eq!((answer, asked.len()), (None, 2));
-        // A server that does not show the session its catalog leaves it as it was.
-        assert_eq!(checked(&Server { hidden: true, ..checking() }, "SELECT side_effect('x') AS r"), None);
+        // A denied catalog query cannot turn off the guard, even for a direct call.
+        assert!(checked(&Server { hidden: true, ..checking() }, "SELECT side_effect('x') AS r").is_some_and(|why| why.contains("ACCESS_DENIED")));
+        // An empty answer is missing even the current database; it cannot clear a call either.
+        assert!(checked(&Server { risks: Vec::new(), ..checking() }, "SELECT side_effect('x') AS r").is_some_and(|why| why.contains("incomplete catalog")));
     }
 
     #[test]
     fn writing_a_table_reads_the_defaults_it_computes() {
-        let server = checking();
-        let write = |defaults: bool| run(&server, |host| runs_while_checked(&[], || Some(Some(Written { database: None, table: "w".into(), defaults, feeds: true })), host)).0;
-        assert!(write(true).is_some_and(|why| why.contains("in a column of app.w")));
-        assert_eq!(write(false), None);
+        let mut server = checking();
+        let write = |server: &Server, table: &str, defaults: bool| run(server, |host| runs_while_checked(&[], || Some(Some(Written { database: None, table: table.into(), defaults, feeds: true })), host)).0;
+        assert!(write(&server, "w", true).is_some_and(|why| why.contains("in a column of app.w") && why.contains("or one of the table's stored columns")));
+        assert_eq!(write(&server, "w", false), None);
+        // A column the table stores is an argument the server cannot fold, as materialize(…) is.
+        assert_eq!(write(&server, "docs", true), None);
+        // A name alone does not suffice: a column stored elsewhere says nothing of this one.
+        server.risks.retain(|r| r[0] != "stored" || r[3] != "body");
+        server.risks.push(["stored", "other", "docs", "body", "", ""]);
+        server.risks.push(["stored", "app", "other", "body", "", ""]);
+        assert!(write(&server, "docs", true).is_some_and(|why| why.contains("in a column of app.docs")));
     }
 
     #[test]

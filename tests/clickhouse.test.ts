@@ -736,6 +736,9 @@ test("ClickHouse: a statement whose check would run code past the server is refu
     const of = (name: string) => found[name]!.diagnostics.map((d) => d.messageText).join("\n");
     assert.match(of("table.sql"), /^ClickHouse runs the command of the Executable table [\w.]+\.ex as it checks a statement that reads it/);
     assert.match(of("view.sql"), /^ClickHouse runs the command of the Executable table [\w.]+\.ex in the query of the view [\w.]+\.over_ex/);
+    // A session's filter and row limit must not hide the view or its source from the guard.
+    const limited = await transform(project(`${db.url}?ch_limit=1&ch_additional_result_filter=0`), { "view.sql": files["view.sql"] });
+    assert.equal(limited["view.sql"]!.diagnostics[0]!.messageText, of("view.sql"));
     assert.match(of("function.sql"), /^ClickHouse runs the command of executable\(…\)/);
     assert.match(of("serial.sql"), /^generateSerialID\(…\) stands in a subquery that gives a value/);
     if (ai) {

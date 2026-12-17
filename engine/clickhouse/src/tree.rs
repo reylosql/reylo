@@ -976,7 +976,7 @@ pub fn items(lines: &[&str]) -> Option<Vec<Item>> {
 /// the arguments of a SQL function, which the server computes wherever the function's body puts
 /// them, as the catalog's reader says ([`parse`] never does).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Place {
+pub(crate) struct Place {
     pub value: bool,
     pub lambda: bool,
     pub argument: bool,
@@ -991,7 +991,7 @@ impl Place {
 
 /// A call as a statement's parse writes it ([`parse`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Call {
+pub(crate) struct Call {
     /// The function's name, as the statement writes it.
     pub name: String,
     /// Whether one of its arguments is written as `materialize(…)`, the statement's own and not
@@ -1001,11 +1001,13 @@ pub struct Call {
     pub place: Place,
     /// The functions whose arguments it stands among, the nearest first.
     pub within: Vec<String>,
+    /// Each of its arguments that is a name alone, as the parse writes it.
+    pub columns: Vec<String>,
 }
 
 /// What a statement's parse calls and reads, each with where it stands ([`parse`]).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Parse {
+pub(crate) struct Parse {
     pub calls: Vec<Call>,
     /// Each name read as a table, as the parse writes it (`db.t` or `t`): a table of a FROM or a
     /// JOIN, and the set an `IN` reads.
@@ -1034,7 +1036,7 @@ const QUERIED: [&str; 2] = ["view", "viewIfPermitted"];
 /// computes as a scalar subquery's. A WITH query read as a table (`WITH s AS (…)`) stands wherever a
 /// name reads it: the server reads it in that place. A name a WITH clause gives a subquery
 /// (`WITH (…) AS w`) gives its value.
-pub fn parse(lines: &[&str]) -> Option<Parse> {
+pub(crate) fn parse(lines: &[&str]) -> Option<Parse> {
     let tree = Tree::read(lines, &[])?;
     let text = |i: usize| tree.nodes[i].1;
     let named = |i: usize, key: &str| text(i).split_once(key).map(|(_, name)| name.to_string());
@@ -1081,12 +1083,14 @@ pub fn parse(lines: &[&str]) -> Option<Parse> {
     for i in 0..tree.nodes.len() {
         match tree.kind(i) {
             "FUNCTION" => {
-                let materialized = tree.listed(i, "ARGUMENTS").is_some_and(|args| args.iter().any(|&a| called(a) == Some("materialize") && !stand_in(a)));
+                let args = tree.listed(i, "ARGUMENTS").unwrap_or_default();
+                let materialized = args.iter().any(|&a| called(a) == Some("materialize") && !stand_in(a));
                 let (place, within) = at(i);
+                let columns: Vec<String> = args.iter().filter(|&&a| tree.kind(a) == "IDENTIFIER").filter_map(|&a| named(a, ", identifier: ")).collect();
                 // Each name the line writes as a call's: a name of the statement's may write one too.
                 for (from, key) in text(i).match_indices("function_name: ") {
                     let rest = &text(i)[from + key.len()..];
-                    out.calls.push(Call { name: rest.split_once(", ").map_or(rest, |(name, _)| name).to_string(), materialized, place, within: within.clone() });
+                    out.calls.push(Call { name: rest.split_once(", ").map_or(rest, |(name, _)| name).to_string(), materialized, place, within: within.clone(), columns: columns.clone() });
                 }
             }
             "TABLE_FUNCTION" => out.table_functions.extend(named(i, ", table_function_name: ").map(|name| (name, at(i).0))),
@@ -1125,20 +1129,44 @@ fn alias(text: &str) -> Option<&str> {
     Some(rest.match_indices(", ").map(|(at, _)| at).find(|&at| field(at)).map_or(rest, |at| &rest[..at]))
 }
 
+/// A lambda binds its parameters in an ARGUMENTS section. ClickHouse 25.11 writes them
+/// as a list of identifiers, 26.8 as ARGUMENT nodes.
+fn binds(tree: &Tree<'_>, lambda: usize, name: &str) -> bool {
+    tree.children(lambda).iter().any(|&a| {
+        tree.kind(a) == "ARGUMENTS" && (a + 1..tree.end(a)).any(|i| {
+            let key = match tree.kind(i) {
+                "ARGUMENT" => ", name: ",
+                "IDENTIFIER" => ", identifier: ",
+                _ => return false,
+            };
+            tree.nodes[i].1.split_once(key).is_some_and(|(_, n)| n == name)
+        })
+    })
+}
+
 /// Where the node at `i` of a parse stands ([`parse`]), through each query it stands in, with the
 /// functions whose arguments it stands among, the nearest first; `tables` being the names read as
 /// tables. A node a name stands for stands wherever the name is read too: a WITH query read as a
 /// table there and only there, and an expression with an alias wherever the alias is, since the
-/// server puts the expression in its place. `seen` holds the nodes whose readers are being placed,
-/// so that one a name inside it reads adds nothing more.
+/// server puts the expression in its place. Each alias's readers contribute once to the union,
+/// even when a later alias reads the earlier one more than once.
 fn place(tree: &Tree<'_>, i: usize, seen: &mut Vec<usize>, read: &dyn Fn(usize) -> Read, tables: &[usize]) -> (Place, Vec<String>) {
     let mut out = Place::default();
     let mut within: Vec<String> = Vec::new();
-    // Each identifier outside the node at `k` that reads `name`, or a part of what it names.
-    let readers = |k: usize, name: &str| -> Vec<usize> {
-        (0..tree.nodes.len())
+    // An alias belongs to its query, including nested queries. Where a WITH binding reaches
+    // another UNION branch the server writes it in that branch's WITH as well.
+    let readers = |k: usize, name: &str, cte: bool| -> Vec<usize> {
+        let scope = std::iter::successors(tree.parent(k), |&p| tree.parent(p)).find(|&p| tree.kind(p) == "QUERY").unwrap_or(0);
+        // A lambda parameter shadows an outer expression of the same name.
+        let bound = |j: usize| std::iter::successors(tree.parent(j), |&p| tree.parent(p)).take_while(|&p| p != scope).any(|p| {
+            tree.kind(p) == "LAMBDA" && !(p < k && k < tree.end(p)) && binds(tree, p, name)
+        });
+        (scope..tree.end(scope))
             .filter(|&j| (j < k || j >= tree.end(k)) && tree.kind(j) == "IDENTIFIER")
-            .filter(|&j| tree.nodes[j].1.split_once(", identifier: ").is_some_and(|(_, n)| n == name || n.strip_prefix(name).is_some_and(|rest| rest.starts_with('.'))))
+            // A field reads an expression's value, but s.r is a column of the rows FROM s,
+            // not a second, scalar use of the WITH query s.
+            .filter(|&j| tree.nodes[j].1.split_once(", identifier: ").is_some_and(|(_, n)| n == name || (!cte && n.strip_prefix(name).is_some_and(|rest| rest.starts_with('.')))))
+            .filter(|&j| tables.contains(&j) || !bound(j))
             .collect()
     };
     let mut at = Some(i);
@@ -1154,12 +1182,11 @@ fn place(tree: &Tree<'_>, i: usize, seen: &mut Vec<usize>, read: &dyn Fn(usize) 
                         if !seen.contains(&k) {
                             seen.push(k);
                             // As a table where a name reads it so; anywhere else, as a value.
-                            for j in readers(k, &name) {
+                            for j in readers(k, &name, true) {
                                 let (there, functions) = place(tree, j, seen, read, tables);
                                 out = out.or(if tables.contains(&j) { there } else { Place { value: true, ..there } });
                                 within.extend(functions);
                             }
-                            seen.pop();
                         }
                         return (out, within);
                     }
@@ -1171,12 +1198,11 @@ fn place(tree: &Tree<'_>, i: usize, seen: &mut Vec<usize>, read: &dyn Fn(usize) 
         let table = tree.parent(k).is_some_and(|p| TABLE_SECTIONS.contains(&tree.nodes[p].1));
         if let Some(name) = alias(tree.nodes[k].1).filter(|_| !table && !seen.contains(&k)) {
             seen.push(k);
-            for j in readers(k, name) {
+            for j in readers(k, name, false) {
                 let (there, functions) = place(tree, j, seen, read, tables);
                 out = out.or(there);
                 within.extend(functions);
             }
-            seen.pop();
         }
         at = tree.parent(k);
     }
@@ -2233,7 +2259,7 @@ mod tests {
             LAMBDA id: 4
               ARGUMENTS id: 5
                 ARGUMENT id: 0, name: x
-              EXPRESSION 
+              EXPRESSION
                 FUNCTION id: 6, function_name: side_effect, function_type: ordinary
                   ARGUMENTS
                     LIST id: 7, nodes: 1
@@ -2392,6 +2418,57 @@ mod tests {
         assert_eq!(side(9), [(true, top)]);
         assert!(functions.calls.iter().any(|call| call.name == "count" && call.place == value));
         assert_eq!(functions.tables, [("t".to_string(), value)]);
+    }
+
+    #[test]
+    fn only_a_read_of_the_binding_carries_its_call() {
+        let side = |lines: &str| super::parse(&lines.lines().collect::<Vec<_>>()).unwrap().calls.into_iter().find(|call| call.name == "side_effect").unwrap().place;
+        // Qualifying the column of a WITH query changes neither a table read nor a scalar one.
+        for k in [2, 3] {
+            assert_eq!(side(&PARSES[k].1.replace("identifier: r", "identifier: s.r")), side(PARSES[k].1));
+        }
+        // A global WITH is repeated across UNION branches, where one reads s as a scalar.
+        let indent = |k: usize, depth: usize| PARSES[k].1.lines().map(|line| format!("{}{line}", " ".repeat(depth))).collect::<Vec<_>>().join("\n");
+        let shared = format!("UNION id: 30, union_mode: UNION_ALL\n  QUERIES\n    LIST id: 31, nodes: 2\n{}\n{}", indent(2, 6), indent(3, 6));
+        let calls = super::parse(&shared.lines().collect::<Vec<_>>()).unwrap().calls;
+        assert_eq!(calls.iter().filter(|call| call.name == "side_effect").map(|call| call.place.value).collect::<Vec<_>>(), [false, true]);
+        // A WITH local to a derived table cannot reach a scalar subquery outside it.
+        let local = format!("QUERY id: 20\n  PROJECTION\n    LIST id: 21, nodes: 1\n      QUERY id: 22, is_subquery: 1\n        JOIN TREE\n          IDENTIFIER id: 23, identifier: s\n  JOIN TREE\n{}", indent(2, 4));
+        assert_eq!(side(&local), Place::default());
+        // An unrelated column in another branch is not a read of the first branch's alias.
+        let union = PARSES[7].1.replace("IDENTIFIER id: 12, identifier: name", "QUERY id: 12, is_subquery: 1
+              PROJECTION
+                LIST id: 14, nodes: 1
+                  IDENTIFIER id: 15, identifier: r");
+        assert_eq!(side(&union), Place::default());
+        // SELECT side_effect(materialize(name)) AS x, arrayMap(x -> x, tags) FROM t.
+        // With a different argument the lambda captures x instead.
+        let lambda = "QUERY id: 0
+  PROJECTION
+    LIST id: 1, nodes: 2
+      FUNCTION id: 2, alias: x, function_name: side_effect, function_type: ordinary
+        ARGUMENTS
+          LIST id: 3, nodes: 1
+            FUNCTION id: 4, function_name: materialize, function_type: ordinary
+              ARGUMENTS
+                LIST id: 5, nodes: 1
+                  IDENTIFIER id: 6, identifier: name
+      FUNCTION id: 7, function_name: arrayMap, function_type: ordinary
+        ARGUMENTS
+          LIST id: 8, nodes: 2
+            LAMBDA id: 9
+              ARGUMENTS id: 10
+                ARGUMENT id: 0, name: x
+              EXPRESSION
+                IDENTIFIER id: 11, identifier: x
+            IDENTIFIER id: 12, identifier: tags
+  JOIN TREE
+    IDENTIFIER id: 13, identifier: t";
+        assert_eq!(side(lambda), Place::default());
+        assert!(side(&lambda.replace(", name: x", ", name: y")).lambda);
+        let old = lambda.replace("ARGUMENTS id: 10\n                ARGUMENT id: 0, name: x", "ARGUMENTS \n                LIST id: 10, nodes: 1\n                  IDENTIFIER id: 14, identifier: x");
+        assert_eq!(side(&old), Place::default());
+        assert!(side(&old.replace("id: 14, identifier: x", "id: 14, identifier: y")).lambda);
     }
 
     /// The parse of each statement above it where a name carries what it names elsewhere, as ClickHouse 26.9 writes it.

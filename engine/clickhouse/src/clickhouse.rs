@@ -1478,36 +1478,36 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     let columns = parameters.columns(&first);
     let select = if insert { None } else { as_select(body, lexed, &code, true) };
     let values = written.as_ref().and_then(|w| w.rows.as_ref());
-    // What running it may do: write its table, and run what the SELECT it is checked as reads and
-    // calls, each parameter a column: an INSERT's own SELECT, the values of its VALUES, or the
-    // SELECT of the rows a DELETE or an UPDATE changes.
+    // The same SELECTs tell what checking the write may run, and what the write itself may do.
+    // VALUES is checked row by row, not as the one SELECT the guard parses, so a parse failure
+    // of that SELECT alone does not tell us that the write would fail before running a call.
     let checked = parameters.text(body, lexed, &columns);
-    let selects: Option<Vec<String>> = match (&written, &select) {
+    let checks = match (&written, &select) {
         (Some(w), _) => match (&w.rows, w.select) {
-            (_, Some(start)) => Some(vec![checked.sql[moved(&checked, start)..].to_string()]),
-            (Some((_, rows)), None) if rows.iter().all(|&(start, end)| reads_as_select(body, lexed, &code, start, end)) => {
+            (_, Some(start)) => Some((checked.sql[moved(&checked, start)..].to_string(), true)),
+            (Some((_, rows)), None) if !rows.is_empty() => {
                 let values: Vec<String> = rows.iter().map(|&(start, end)| format!("(\n{}\n)", &checked.sql[moved(&checked, start)..moved(&checked, end)])).collect();
-                Some(if values.is_empty() { Vec::new() } else { vec![format!("SELECT\n{}", values.join(",\n"))] })
+                Some((format!("SELECT\n{}", values.join(",\n")), false))
             }
             _ => None,
         },
-        (None, Some((edits, _))) => Some(vec![edited(&checked, edits)]),
+        (None, Some((edits, _))) => Some((edited(&checked, edits), true)),
         (None, None) => None,
     };
+    // The trailing SETTINGS on an INSERT … SELECT or an UPDATE: the last such word outside
+    // parentheses followed by a setting's name and its `=`, unlike a column called settings.
+    let settings = top_words(body, lexed, &code).into_iter().rev().find(|(at, word)| {
+        let name = code_after(body, lexed, at + word.len());
+        word == "settings" && name_length(&body[name..]).is_some_and(|length| body.as_bytes().get(code_after(body, lexed, name + length)) == Some(&b'='))
+    }).map(|(at, _)| at);
     // An INSERT … SELECT is built as it would run, and building a read computes what its filters,
     // joins and groupings compute without a column, the set of an IN among them: it is built
     // reading no row, as the server builds `SELECT * FROM (…) WHERE 0`, with the SELECT's own
     // trailing SETTINGS, which are the INSERT's too, after it.
-    let select_settings = written.as_ref().and_then(|w| w.select).and_then(|start| {
-        top_words(body, lexed, &code).into_iter().rev().find(|(at, word)| {
-            let name = code_after(body, lexed, at + word.len());
-            *at > start && word == "settings" && name_length(&body[name..]).is_some_and(|length| body.as_bytes().get(code_after(body, lexed, name + length)) == Some(&b'='))
-        })
-    });
     let reading_nothing = |text: &Rewritten| -> Rewritten {
         let Some(start) = written.as_ref().and_then(|w| w.select) else { return text.clone() };
-        let closed = match &select_settings {
-            Some((at, _)) => with_written(text, *at, "\n) WHERE 0\n"),
+        let closed = match settings.filter(|&at| at > start) {
+            Some(at) => with_written(text, at, "\n) WHERE 0\n"),
             None => with_written(text, body.len(), "\n) WHERE 0"),
         };
         with_written(&closed, start, "SELECT * FROM (\n")
@@ -1543,38 +1543,18 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     let assigned = if insert || lexed.placeholders.is_empty() { None } else { as_select(body, lexed, &code, false).filter(|(_, assignments)| !assignments.is_empty()) };
     // An `UPDATE … SET`, which ClickHouse reads otherwise than an `ALTER TABLE … UPDATE`.
     let lightweight = typed.kind == Some(StatementKind::Update);
-    // The SETTINGS clause that ends it: the last such word outside every parenthesis that a
-    // setting's name and its `=` follow, which a column named as the clause is does not have.
-    let update_settings = top_words(body, lexed, &code).into_iter().rev().map(|(at, word)| (at, word)).find(|(at, word)| {
-        let name = code_after(body, lexed, at + word.len());
-        word == "settings" && name_length(&body[name..]).is_some_and(|length| body.as_bytes().get(code_after(body, lexed, name + length)) == Some(&b'='))
-    });
-    let update_settings = update_settings.map(|(at, _)| at).filter(|_| lightweight);
-    // What checking the write would set running past the server, refused before anything is
-    // described or built: the SELECT it is checked as, which the check asks of as it is; the rows
-    // of VALUES, as one SELECT of them all, which it does not, and of which it asks each row, or
-    // the values in one that compute with a parameter; and the defaults of the table the parse
-    // says it writes.
-    let checks: Vec<(String, bool)> = match (&written, &select) {
-        (Some(w), _) => match (&w.rows, w.select) {
-            (_, Some(start)) => vec![(checked.sql[moved(&checked, start)..].to_string(), true)],
-            (Some((_, rows)), None) => {
-                let values: Vec<String> = rows.iter().map(|&(start, end)| format!("(\n{}\n)", &checked.sql[moved(&checked, start)..moved(&checked, end)])).collect();
-                if values.is_empty() { Vec::new() } else { vec![(format!("SELECT\n{}", values.join(",\n")), false)] }
-            }
-            _ => Vec::new(),
-        },
-        (None, Some((edits, _))) => vec![(edited(&checked, edits), true)],
-        (None, None) => Vec::new(),
+    let update_settings = settings.filter(|_| lightweight);
+    let written_name = |names: &[String]| crate::does::Written {
+        database: names.first().filter(|_| names.len() == 2).cloned(),
+        table: names[names.len() - 1].clone(),
+        defaults: typed.kind != Some(StatementKind::Delete),
+        feeds: insert,
     };
     let written_table = || -> Lazy<Option<crate::does::Written>> {
         let Ok(rows) = parsed.as_ref()? else { return Some(None) };
-        Some(target(&node_lines(rows)).and_then(|target| match target.names.as_slice() {
-            [] => None,
-            names => Some(crate::does::Written { database: names.first().filter(|_| names.len() == 2).cloned(), table: names[names.len() - 1].clone(), defaults: typed.kind != Some(StatementKind::Delete), feeds: insert }),
-        }))
+        Some(target(&node_lines(rows)).filter(|target| !target.names.is_empty()).map(|target| written_name(&target.names)))
     };
-    if let Some(why) = crate::does::runs_while_checked(&checks, written_table, host)? {
+    if let Some(why) = crate::does::runs_while_checked(checks.as_slice(), written_table, host)? {
         return refuse(vec![whole(sql, why, 10, None)]);
     }
     // Whether the text reads as the SELECT it is checked as.
@@ -1687,8 +1667,15 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     let to = target.as_ref().map(|target| match target.names.as_slice() {
         [] if written.as_ref().is_some_and(|w| w.function) => crate::does::Target::Function,
         [] => crate::does::Target::Unnamed,
-        names => crate::does::Target::Table(crate::does::Written { database: names.first().filter(|_| names.len() == 2).cloned(), table: names[names.len() - 1].clone(), defaults: typed.kind != Some(StatementKind::Delete), feeds: insert }),
+        names => crate::does::Target::Table(written_name(names)),
     });
+    // Even a VALUES row read by the destination column's type had to pass the guard above.
+    // Its run-time capabilities, though, cannot be inferred from a SELECT of that text.
+    let selects = match values {
+        Some((_, rows)) if rows.is_empty() => Some(Vec::new()),
+        Some((_, rows)) if rows.iter().any(|&(start, end)| !reads_as_select(body, lexed, &code, start, end)) => None,
+        _ => checks.map(|(text, _)| vec![text]),
+    };
     let capabilities = crate::does::of_write(selects, to, host);
     let described_table: Option<Described> = match table {
         Some(answer) => Some(answer?),
@@ -2721,10 +2708,15 @@ mod tests {
             }
             for need in host.needs() {
                 let Need::Query { id, sql, .. } = need else { panic!("ClickHouse asks no describe") };
-                // A write's parse, where the test says nothing of it, is the one its text reads as.
-                let answered = match answer(&sql) {
-                    Ok(rows) if rows.is_empty() && sql.starts_with(AST) => Ok(parse_of(&sql[AST.len()..])),
-                    answered => answered,
+                // These tests have no executable functions, tables or computed columns.
+                let answered = if sql == crate::does::risks() {
+                    Ok(vec![vec![json!("database"), json!("app"), json!(""), json!(""), json!(""), json!("")]])
+                } else {
+                    // A write's parse, where the test says nothing of it, is the one its text reads as.
+                    match answer(&sql) {
+                        Ok(rows) if rows.is_empty() && sql.starts_with(AST) => Ok(parse_of(&sql[AST.len()..])),
+                        answered => answered,
+                    }
                 };
                 answers.insert(id, match answered {
                     Ok(rows) => Answer::Rows { rows: rows.into() },
@@ -2890,8 +2882,6 @@ mod tests {
         // The catalog, where the function is of `origin`, and the table that is read or written.
         let catalog = |origin: &'static str| {
             move |sent: &str| match sent.split_once("UNION ALL ").map_or(sent, |(first, _)| first) {
-                // Nothing that may run as the statement is checked.
-                part if part.contains("toString(case_insensitive)") => Ok(Vec::new()),
                 part if part.starts_with("SELECT 'function'") => Ok(vec![row(["function", "side_effect", origin, "", "", ""]), row(["table", "app", "t", "MergeTree", "", "0"])]),
                 part if part.starts_with("SELECT 'written'") => Ok(vec![row(["written", "app", "t", "MergeTree", "", "0"])]),
                 _ => server(&[("r", "String")], tree)(sent),
