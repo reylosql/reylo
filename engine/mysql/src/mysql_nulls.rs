@@ -414,6 +414,8 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
                 SelectItem::ExprWithAlias { expr, alias } if crate::mysql_names::may_match(&bare(&alias.value), &bare(name)) => {
                     !crate::mysql_keys::calls_unvouched(expr) && read(expr).is_some_and(|names| names.tables.is_empty() && names.nested.is_empty() && names.own.iter().all(|c| mine(c) && holds(c)))
                 }
+                // An expression the query names by its text may be of any name.
+                SelectItem::UnnamedExpr(expr) => parts(expr).is_some(),
                 _ => true,
             }),
             _ => true,
@@ -508,8 +510,6 @@ struct Names {
     nested: Vec<Vec<String>>,
     /// The tables its subqueries read.
     tables: Vec<ast::ObjectName>,
-    /// Whether it names a variable, which the statement may assign between two reads.
-    variable: bool,
 }
 
 /// What an expression names; `None` where it has a part this does not read.
@@ -522,7 +522,7 @@ fn read(e: &Expr) -> Option<Names> {
 /// or one that may give another value each time MySQL runs it.
 fn read_query(q: &Query, out: &mut Names) -> bool {
     fn expr(e: &Expr, out: &mut Names) -> bool {
-        let Some(names) = read(e).filter(|names| !names.variable && !crate::mysql_keys::calls_unvouched(e)) else { return false };
+        let Some(names) = read(e).filter(|_| !crate::mysql_keys::calls_unvouched(e)) else { return false };
         out.nested.extend(names.own.into_iter().chain(names.nested));
         out.tables.extend(names.tables);
         true
@@ -570,10 +570,8 @@ fn walk(e: &Expr, out: &mut Names) -> bool {
         exprs.iter().fold(true, |whole, e| walk(e, out) && whole)
     }
     match e {
-        _ if crate::mysql::is_variable(e) => {
-            out.variable = true;
-            true
-        }
+        // A variable may be assigned between two reads of it.
+        _ if crate::mysql::is_variable(e) => false,
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
             out.own.extend(parts(e));
             true
@@ -1664,9 +1662,18 @@ mod tests {
             "(select r from posts where id = 1)",
             "(select w.v from w where w.id = 1)",
             "(select @x := if(@x is null, 1, null) from posts where id = 1)",
+            "@x",
+            "@x + 1",
         ] {
             let sql = format!("with w as (select id, if(rand() < 0.5, id, null) as v from users) select d.m from (select id, if(rand() < 0.5, id, null) as r, {subquery} as m from users) d where d.m is not null");
             assert_eq!(tested(&query(&sql), &none()), Vec::<usize>::new(), "{sql}");
+        }
+        // Nor one that reads a variable or an expression named by its text through the select list.
+        for sql in [
+            "select d.m from (select id, @x as r, (select r from posts where id = 1) as m from users) d where d.m is not null",
+            "select d.m from (select id, if(rand() < 0.5, id, null), (select `if(rand() < 0.5, id, null)` from posts where id = 1) as m from users) d where d.m is not null",
+        ] {
+            assert_eq!(tested(&query(sql), &none()), Vec::<usize>::new(), "{sql}");
         }
         // A LATERAL table's own column, qualified, and one a subquery computes from a column that
         // holds, through a derived table or beside one whose other column does not.
