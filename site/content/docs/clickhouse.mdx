@@ -93,6 +93,20 @@ How Reylo uses your client:
 
 Reylo asks your live ClickHouse server to [`DESCRIBE`](https://clickhouse.com/docs/sql-reference/statements/describe-table) each query and reads every column's exact type without executing it. ClickHouse evaluates scalar subqueries during `DESCRIBE`, so Reylo also describes queries with every table treated as empty. Each column takes whichever type holds both results, or `unknown` if neither does.
 
+ClickHouse evaluates constant calls during type checking. So Reylo refuses executable, WebAssembly and AI functions unless an argument uses `materialize(…)`. That built-in ClickHouse function wraps a column or parameter so the call runs only at execution:
+
+```sql dialect="clickhouse"
+-- refused: requires materialize(...)
+select summarize(name) from users
+select summarize({text:String})
+
+-- accepted: materialize defers the call to query execution
+select summarize(materialize(name)) from users
+select summarize(materialize({text:String}))
+```
+
+Those calls are always refused inside scalar subqueries, `EXISTS`, lambdas and a SQL function's arguments, even with `materialize(…)`. Reylo also refuses `generateSerialID()` in a scalar subquery, and reads of `Executable` or `ExecutablePool` tables and of `executable()`. The same rule applies through views, SQL functions, `ALIAS` columns and write defaults.
+
 ClickHouse's type system determines nullability directly: a column can be null only when typed `Nullable` or `Variant`. Reylo infers row cardinality separately using [`EXPLAIN QUERY TREE`](https://clickhouse.com/docs/sql-reference/statements/explain).
 
 ## Data types
