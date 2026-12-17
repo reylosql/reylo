@@ -1,6 +1,6 @@
 ---
 name: reylo
-description: "Use in a Rust crate that depends on reylo or a project that imports .sql files with Reylo, which a tsconfig.json whose contentMappers names reylo, a .reylo.yaml file, a reylo dependency or a file reylo generate wrote shows: switching databases, writing or changing a query, calling its .run(), .runSync(), .bindClient(), or .bindParams(), passing it a database client, tracing or logging its queries, fixing an error the type check reports in a .sql file, or evaluating, planning or carrying out a move of a project to Reylo from Prisma."
+description: "Use in a Rust crate that depends on reylo or a project that imports .sql files with Reylo, which a tsconfig.json whose contentMappers names reylo, a .reylo.yaml file, a reylo dependency or a file reylo generate wrote shows: switching databases, writing or changing a query, calling its .run(), .runSync(), .bindClient(), or .bindParams(), passing it a database client, tracing or logging its queries, fixing an error the type check reports in a .sql file, or evaluating, planning or carrying out a move of a project to Reylo from Prisma. Also use when explicitly asked to review or audit an app's existing SQL with Reylo, even in a project that does not use Reylo."
 ---
 
 # Reylo
@@ -8,6 +8,28 @@ description: "Use in a Rust crate that depends on reylo or a project that import
 Reylo lets TypeScript import a `.sql` file as a typed query. The types come from the database itself: the parameters, the columns and their nullability, nested JSON and how many rows the query returns. Nothing is declared by hand, so a type is changed by changing the SQL or the schema, never by an annotation.
 
 This file and its `references/` cover what a project needs. The docs are https://reylo.dev/docs, with a page per database, https://reylo.dev/docs/postgres, https://reylo.dev/docs/mysql, https://reylo.dev/docs/sqlite, https://reylo.dev/docs/clickhouse, and https://reylo.dev/docs/sqlserver (ClickHouse and SQL Server are in preview), all served as Markdown at https://reylo.dev/llms.txt: read them for what this file and its references don't cover. Offline (or to match the installed version), run `reylo agent docs` to list bundled pages and `reylo agent docs --page <path>` to read one.
+
+## Reviewing existing SQL
+
+Use this when explicitly asked to review an app's SQL with Reylo, even outside Reylo projects. Make no app edits, generated code or Reylo config.
+
+1. Start from the requested caller. Trace its pool or database, source location, binds and row or null handling.
+2. Create a fresh temp directory outside the app with a `queries/` folder inside it. Copy exact static SQL from files or literals into `queries/`, matching cached queries to source. Put one statement per `.sql` file with its original placeholders. Never guess dynamic SQL or execute extracted queries; report gaps.
+3. Batch per database with the standalone `reylo` CLI against a verified dev or disposable schema. Never point it at production, and keep credentials off the command line.
+
+From a fresh temp directory holding `queries/` and a matching SQLite `dev.db`:
+
+```sh
+reylo analyze queries --url sqlite:./dev.db >results.jsonl 2>diagnostics.txt
+```
+
+How to interpret output and report findings:
+
+- Redirected stdout is JSON lines, with `file` added for multiple inputs.
+- Stderr holds statement diagnostics and scan warnings on Postgres, MySQL and SQLite. Scan warnings don't fail `analyze` the way they fail `lint`, so skip `reylo lint`.
+- Exit `1` means at least one statement had a diagnostic. Treat those statements as unchecked, and still use the clean descriptors. Exit `2` means the invocation failed.
+- Compare `result.cardinality` with row handling and nullability with decoders. Verify realistic inputs and writer invariants before calling a query broken. A `many` result alone isn't a bug, first-row APIs may be deliberate, and `LIMIT 1` can still pick the wrong row.
+- Cite caller locations with concrete evidence, like a synthetic case or query plan. Keep leads and unchecked queries separate from confirmed findings.
 
 ## The whole loop
 
