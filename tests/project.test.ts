@@ -345,7 +345,7 @@ test("a variable reads as engine/core/src/variable-cases.json says, as the engin
 // Every key of the library's, each reading a variable from the environment, the env files it names, or a fallback.
 const EVERY_KEY = {
   "package.json": "{}",
-  ".reylo.yaml": "direct_url: file:./x.db\nenv: [.env.${STAGE}, .env]\nallow_untyped_params: ${LOOSE:-false}\nallow_nested_arrays: ${NESTED}\nsqlcommenter: ${COMMENTS:-true}\ndir: ${REYLO_DIR:-db}\njs:\n  codecs:\n    decimal: ${DECIMAL}\nmigrate:\n  exclude:\n    tables: [${EXTRA_TABLE:-audit_*}]\n  strict_checks: ${STRICT}\nshadow_url: ${SHADOW_URL}\ngenerators:\n  py: [uvx, gen, --token, ${TOKEN}]\n",
+  ".reylo.yaml": "direct_url: file:./x.db\nenv: [.env.${STAGE}, .env]\nallow_untyped_params: ${LOOSE:-false}\nallow_nested_arrays: ${NESTED}\nsqlcommenter: ${COMMENTS:-true}\ndir: ${REYLO_DIR:-db}\njs:\n  brand_ids: ${BRAND_IDS:-false}\n  codecs:\n    decimal: ${DECIMAL}\nmigrate:\n  exclude:\n    tables: [${EXTRA_TABLE:-audit_*}]\n  strict_checks: ${STRICT}\nshadow_url: ${SHADOW_URL}\ngenerators:\n  py: [uvx, gen, --token, ${TOKEN}]\n",
   ".env.test": "LOOSE=true\nDECIMAL=number\n",
   ".env": "LOOSE=false\nNESTED=true\nSTRICT=false\n",
 };
@@ -356,7 +356,7 @@ function readsEveryKey(reader: Parameters<typeof resolveProject>[0]) {
   const r = resolveProject(reader, root, { STAGE: "test", COMMENTS: "false" });
   assert.equal(r.error, undefined);
   // Booleans and an enum, the first file to set a variable winning, the environment over every file.
-  assert.deepEqual([r.strictParams, r.allowNestedArrays, r.sqlcommenter, r.codecs], [false, true, false, { decimal: "number" }]);
+  assert.deepEqual([r.strictParams, r.allowNestedArrays, r.brandIds, r.sqlcommenter, r.codecs], [false, true, false, false, { decimal: "number" }]);
   assert.equal(r.cache, join(root, "db", ".cache"));
   assert.deepEqual(r.exclude, { tables: ["audit_*"] });
   assert.ok(r.watched.includes(join(root, ".env.test")));

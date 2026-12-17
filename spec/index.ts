@@ -544,7 +544,31 @@ export interface Capabilities {
   session?: true;
   /** Reaches past the connection and the data: the server's settings (`ALTER SYSTEM`, `SET GLOBAL`), another session (`NOTIFY`, ending a backend), a file or the network. */
   external?: true;
+  /** Each read of a table in the database's own plan of the statement, with conditions every row it reads meets. Where present, every row the statement reads or changes in a table comes through one of these reads, but for a row it inserts, one a foreign key or a unique constraint checks, and a sequence's value: a table of `tables` no read names is touched only so, or not at all. Empty where the plan reads no table. Absent where no plan was read, where `tables` is `unknown`, where a foreign key's action may change rows, and where the plan reads tables it doesn't name (an extension's custom scan, a foreign join), so nothing is known of the reads. Postgres only, in what `reylo analyze` prints. */
+  reads?: TableRead[];
 }
 
 /** The most a statement may do to a table's rows, each covering the ones before it: `read`; `readlock`, which reads them and locks them until its transaction ends (`FOR UPDATE`, `LOCK TABLE`); and `write`, which inserts, updates or deletes them. */
 export type Access = "read" | "readlock" | "write";
+
+/** One read of a table in a statement's plan. */
+export interface TableRead {
+  /** The table, qualified as in `tables`. A partition's read names its partitioned table, which `tables` may not name where the statement names the partition itself. */
+  table: string;
+  /** Conditions every row read here meets, one conjunct each. Not every one the statement applies: one the plan states in no single table's terms, or in doubt, is left out. A partial index's predicate the read relies on is one too, and so is a row-level security policy's where the role that analyzes is held to it. */
+  conditions: Condition[];
+}
+
+/** A condition every row of a read meets. Where it compares one of the table's columns, `column`, `op` and `param` or `value` say how: `org_id = :org_id` is `org_id`, `=` and the parameter `org_id`. */
+export interface Condition {
+  /** The condition as the database writes it, the table's own columns unqualified and each parameter as the statement names it: `deleted_at IS NULL`, `(org_id = :org_id) OR (cents = 0)`. */
+  sql: string;
+  /** The table's column the condition compares. */
+  column?: string;
+  /** The operator, with `column` on its left, as the database names it: `=`, `<>`, `>`, `~~` for `LIKE`, `= ANY` against an array's elements, `IS NULL`, `IS NOT NULL`. */
+  op?: string;
+  /** The parameter `column` is compared with, by its name. */
+  param?: string;
+  /** Anything else `column` is compared with, as the database writes it: `now()`, `'paid'::text`, another table's column (`o.id`). */
+  value?: string;
+}

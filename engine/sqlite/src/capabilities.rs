@@ -68,7 +68,7 @@ pub fn of_statement(t: &Tree) -> (Capabilities, bool) {
     for name in &t.unsafe_calls {
         unnamed_writes |= unsafe_call(name, &mut capabilities);
     }
-    let Capabilities { tables, ddl, transaction, session, external } = &capabilities;
+    let Capabilities { tables, ddl, transaction, session, external, reads: _, foreign_key_writes: _ } = &capabilities;
     let named_reads = match tables {
         CapabilityTables::Named(tables) => tables.values().all(|access| *access == Access::Read),
         CapabilityTables::Unknown(_) => true,

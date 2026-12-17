@@ -13,7 +13,7 @@ use crate::ts_module::{
 };
 use crate::typescript::{
     analysis_with_bases, cardinality_type, export_name, full_doc_comment, full_module_types, items, js_string,
-    leading_comment, reylo_import, standard_query, statement_after, strip_comments, without_mark, RESERVED, UNTYPED,
+    leading_comment, reylo_import, standard_query, statement_after, strip_comments, without_mark, TypeOptions, RESERVED, UNTYPED,
 };
 use reylo_build::generate::{cacheable, forget_entry, matching, needs_recheck, newest_entry, read_entry, write_entry};
 use reylo_engine::project::{self, Project};
@@ -265,11 +265,10 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
     let project_file_path = project.file.clone();
     let project_file_shown = project.file.as_deref().map(|f| relative_posix(base, f)).unwrap_or_else(|| ".reylo.yaml".into());
     let cache_dir = project.home().map_err(|msg| vec![format!("{where_file}: {msg}")])?.join(".cache");
-    let codecs = serde_json::to_value(&project.config.js.codecs).unwrap_or(Value::Null);
+    let options = TypeOptions::new(&project.config);
     project.need("js.drivers").map_err(|msg| vec![format!("{where_file}: {msg}")])?;
     let configured_drivers = project.config.js.drivers.clone();
     let strict_params = project.strict_params();
-    let allow_nested_arrays = project.config.allow_nested_arrays.unwrap_or(false);
     let sqlcommenter = project.config.sqlcommenter.unwrap_or(true);
     let has_geometry_codec = project.config.js.codecs.geometry.is_some();
     let url_runs_command = project.url_runs_command();
@@ -498,9 +497,9 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
         marks,
         source: &source,
         dialect,
-        codecs: &codecs,
+        codecs: &options.codecs,
         sqlcommenter,
-        allow_nested_arrays,
+        allow_nested_arrays: options.allow_nested_arrays,
         drivers: drivers.as_deref(),
     };
     let libs = module_libraries(&input);
@@ -517,8 +516,7 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
         &placeholders,
         strict_params,
         &project_file_shown,
-        &codecs,
-        allow_nested_arrays && dialect == Dialect::Postgres,
+        &options,
     )
     .map_err(|e| vec![format!("{where_file}: {e}")])?;
     if !types.diagnostics.is_empty() {

@@ -1,21 +1,13 @@
 import { posts } from '@/lib/blog';
 import { apiMarkdown, REYLO_API } from '@/lib/live/api-docs';
-import { allPageItems, markdownPath, pageGroups, siteUrl } from '@/lib/layout.shared';
+import { allPageItems, contentSlugOf, markdownPath, pageGroups, siteUrl } from '@/lib/layout.shared';
 import { markdownOf } from '@/lib/markdown';
 
 // Every page as Markdown, for a coding agent or a language model (https://llmstxt.org): a concise
 // page index at the top (so an agent can fetch a single page's .md file directly), followed by the
 // full Markdown of every page in sidebar order, plus the playground's API (/play/api.md). Written to build/client/llms.txt at build time.
 
-/** Map a sidebar href back to its content/docs slug ('' for index.mdx). */
-function slugOf(href: string): string {
-  if (href === '/docs') return '';
-  if (href.startsWith('/docs/reylo/')) return `reylo-${href.slice('/docs/reylo/'.length)}`;
-  if (href.startsWith('/docs/migrate/')) return `migrate-${href.slice('/docs/migrate/'.length)}`;
-  return href.replace(/^\/docs\//, '');
-}
-
-const PAGES: readonly string[] = allPageItems().map((item) => slugOf(item.href));
+const PAGES: readonly string[] = allPageItems().map((item) => contentSlugOf(item.href));
 
 /** First blockquote line of a rendered page Markdown (its frontmatter description). */
 function summaryOf(md: string): string {
@@ -38,11 +30,11 @@ export async function loader() {
   for (const group of pageGroups) {
     indexLines.push(`## ${group.label}`, '');
     for (const item of group.items) {
-      const slug = slugOf(item.href);
+      const slug = contentSlugOf(item.href);
       const summary = summaryOf(bySlug.get(slug) ?? '');
       indexLines.push(`- [${item.title}](${siteUrl}${markdownPath(slug)})${summary ? `: ${summary}` : ''}`);
       for (const child of item.items ?? []) {
-        const childSlug = slugOf(child.href);
+        const childSlug = contentSlugOf(child.href);
         const childSummary = summaryOf(bySlug.get(childSlug) ?? '');
         indexLines.push(`  - [${child.title}](${siteUrl}${markdownPath(childSlug)})${childSummary ? `: ${childSummary}` : ''}`);
       }

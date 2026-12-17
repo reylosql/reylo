@@ -907,6 +907,41 @@ pub struct Capabilities {
     /// the network.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub external: bool,
+    /// Each read of a table in the database's own plan of the statement, with conditions every row
+    /// it reads meets: every read it makes, so absent where no plan was read, where `tables` is
+    /// unknown and where a foreign key's action may write, and empty where the plan reads no table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reads: Option<Vec<TableRead>>,
+    /// Whether a foreign key's action (`ON DELETE CASCADE`, `SET NULL`, `SET DEFAULT`) may write a
+    /// table, whose rows it changes through no read of the statement's plan: where it may, the
+    /// plan's reads are not every read, and are left out. Not in the format: it is the engine's.
+    #[serde(skip)]
+    pub foreign_key_writes: bool,
+}
+
+/// One read of a table in a statement's plan: the table, qualified as in `tables`, and each
+/// condition the database applies to every row it reads there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableRead {
+    pub table: String,
+    pub conditions: Vec<Condition>,
+}
+
+/// A condition every row of a read meets: its text, as the database writes it with the table's own
+/// columns unqualified and each parameter as the statement names it, and where it compares one of
+/// the table's columns, the column, the operator with the column on its left (`=`, `>`, `IS NULL`,
+/// `= ANY`), and the parameter or the other value it is compared with.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Condition {
+    pub sql: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
 }
 
 /// The tables a statement touches, by the name the database qualifies each with, or `unknown`.
@@ -974,6 +1009,10 @@ impl Capabilities {
     pub fn check(&self) -> Result<(), String> {
         match &self.tables {
             CapabilityTables::Named(tables) if tables.keys().any(String::is_empty) => Err("a table of capabilities has no name".into()),
+            _ if self.reads.iter().flatten().any(|read| read.table.is_empty()) => Err("a read of capabilities names no table".into()),
+            _ if self.reads.iter().flatten().flat_map(|read| &read.conditions).any(|c| c.column.is_some() != c.op.is_some() || (c.param.is_some() || c.value.is_some()) && c.column.is_none() || c.param.is_some() && c.value.is_some()) => {
+                Err("a condition of a read has `param` or `value` without `column`, both of them, or `column` without `op`".into())
+            }
             _ => Ok(()),
         }
     }
@@ -2882,6 +2921,14 @@ mod tests {
         let named = read(json!({"tables": {"public.jobs": "readlock", "public.posts": "write"}}));
         assert!(!named.tables_unknown());
         assert!(read(json!({"tables": "unknown", "ddl": true, "session": true, "external": true})).tables_unknown());
+        let planned = read(json!({"tables": {"public.invoices": "read"}, "reads": [{"table": "public.invoices", "conditions": [{"sql": "org_id = :org_id", "column": "org_id", "op": "=", "param": "org_id"}, {"sql": "deleted_at IS NULL", "column": "deleted_at", "op": "IS NULL"}, {"sql": "(org_id = :org_id) OR (cents = 0)"}]}]}));
+        assert_eq!(planned.reads.as_deref().map(<[TableRead]>::len), Some(1));
+        assert!(Capabilities { reads: Some(vec![TableRead::default()]), ..Capabilities::default() }.check().is_err());
+        let checked = |condition: Condition| Capabilities { reads: Some(vec![TableRead { table: "t".into(), conditions: vec![condition] }]), ..Capabilities::default() }.check();
+        assert!(checked(Condition { sql: "a = $1".into(), param: Some("p".into()), ..Condition::default() }).is_err());
+        assert!(checked(Condition { sql: "a = $1".into(), column: Some("a".into()), ..Condition::default() }).is_err());
+        assert!(checked(Condition { sql: "a = $1".into(), column: Some("a".into()), op: Some("=".into()), param: Some("p".into()), value: Some("1".into()) }).is_err());
+        assert!(checked(Condition { sql: "a = $1".into(), column: Some("a".into()), op: Some("=".into()), param: Some("p".into()), ..Condition::default() }).is_ok());
         assert_eq!(read(json!({"tables": {}, "transaction": true})).tables, CapabilityTables::default());
         assert!(serde_json::from_value::<Capabilities>(json!({"tables": "all"})).is_err());
         assert!(serde_json::from_value::<Capabilities>(json!({"tables": {"t": "lock"}})).is_err());

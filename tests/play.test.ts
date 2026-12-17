@@ -30,6 +30,33 @@ const get = async (url: string, headers: Record<string, string> = {}): Promise<{
   return { status: res.status, body: res.headers.get("content-type")?.startsWith("application/json") ? await res.json() : await res.text() };
 };
 
+test("Postgres: the playground respects js.brand_ids on both sides of a query", { skip: pgLive }, async () => {
+  const { url, drop } = await postgresDatabase("reylo_play_ids", "create table users(id text primary key)");
+  try {
+    const play = await startPlay({ cwd: project({ ".reylo.yaml": "js:\n  brand_ids: false\n" }), port: 0, env: { DATABASE_URL: url } });
+    try {
+      const { body } = await get(`${play.url}api/analyze?q=${encodeURIComponent("select id from users where id = :id")}`);
+      assert.equal(body.params, "{ id: string }");
+      assert.equal(body.element, "{ id: string }");
+    } finally {
+      await play.close();
+    }
+  } finally {
+    await drop();
+  }
+});
+
+test("Postgres: the playground keeps angle brackets in a key's values", { skip: pgLive }, async (t) => {
+  const { url, drop } = await postgresDatabase("reylo_play_ops", "create table ops (sign text primary key check (sign in ('<', '>')))");
+  t.after(drop);
+  const play = await startPlay({ cwd: project({}), port: 0, env: { DATABASE_URL: url } });
+  t.after(() => play.close());
+  const { body } = await get(`${play.url}api/analyze?q=${encodeURIComponent("select sign from ops where sign = :sign")}`);
+  assert.deepEqual(body.diagnostics, []);
+  assert.equal(body.params, '{ sign: Id<string, "public.ops.sign"> }');
+  assert.equal(body.element, '{ sign: Id<"<" | ">", "public.ops.sign"> }');
+});
+
 test("a warmed playground reports a lost database on the first repeated query", { skip: pgLive }, async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   const { url, drop } = await postgresDatabase("reylo_play", "create table users (name text not null)");

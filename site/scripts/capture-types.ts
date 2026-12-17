@@ -30,10 +30,9 @@ import mysql from 'mysql2/promise';
 import mssql from 'mssql';
 import { createClient } from '@clickhouse/client';
 import { Session } from '../../src/analyze.ts';
-import { ident, orNull, renderParamType, renderType } from '../../src/render.ts';
 import { docComment, leadingComment, statementAfter } from '../../src/doc-comment.ts';
-import { queryErrorType, standardColumnsType } from '../../src/module-types.ts';
-import { NO_PARAMS, queryModule } from '../../src/query-module.ts';
+import { moduleTypes } from '../../src/module-types.ts';
+import { queryModule } from '../../src/query-module.ts';
 import type { Analysis } from '../../src/engine.ts';
 import { analysisWithBases } from '../../src/engine-type.ts';
 import { descriptor } from '../../src/descriptor.ts';
@@ -101,43 +100,25 @@ function fail(message: string): never {
  */
 async function render(session: Session, source: string, written: string, sql: string, strict = session.project.strictParams): Promise<{ text: string; analysis: Analysis; raw: Analysis } | { error: string }> {
   const project = session.project;
-  const paramType = (q: Analysis['params'][number], rendered: string): string => {
-    if (q.type.kind === 'unknown') return 'unknown';
-    return q.nullable ? orNull(rendered) : rendered;
-  };
-  const emit = (compiled: string, paramsType: string, rowType: string, cardinality: string, names: string[], queryError = queryErrorType(project.dialect, undefined), columns?: string, ordered = false) => {
-    const leading = leadingComment(written, project.dialect);
-    const prose = leading.prose;
-    const shown = statementAfter(written, leading);
-    return queryModule({ fileName: source, params: paramsType, row: rowType, cardinality, dialect: project.dialect, queryError, doc: docComment(prose, shown), texts: { sql: compiled, raw: written, names, sqlDoc: docComment('', compiled.trim(), '', '  ') }, columns, ordered });
-  };
-  let names: string[] = [];
+  let lexed;
   try {
-    ({ params: names } = await session.lex(sql));
+    lexed = await session.lex(sql);
   } catch {}
   const outcome = await session.analyze(sql);
   if (!outcome.ok) return { error: outcome.message };
   const analysis = analysisWithBases(outcome.analysis);
   const dialect = project.dialect;
-  if (dialect === 'mysql') names = analysis.params.map((q) => q.name);
-  // The mapper places these in the file as errors; a statement on the page must have none.
-  if (analysis.diagnostics.length) return { error: analysis.diagnostics.map((d) => d.message).join('; ') };
-  if (strict) {
-    const untyped = analysis.params.filter((q) => q.type.kind === 'unknown');
-    if (untyped.length) return { error: `nothing types ${untyped.map((q) => `:${q.name}`).join(', ')}` };
-  }
-  const inferred = analysis.cardinality === 'at_most_one' ? 'maybeOne' : analysis.cardinality;
-  const order = names;
   if (dialect === 'postgres' && analysis.kind === undefined) return { error: 'the statement is empty' };
-  const columns = analysis.columns.map((c) => `${ident(c.name)}: ${c.nullable ? orNull(renderType(c.type, dialect)) : renderType(c.type, dialect)}`);
-  // A statement whose one column has no name gives that column's values.
-  const [only] = analysis.columns;
-  const rowType = analysis.value && only ? (only.nullable ? orNull(renderType(only.type, dialect)) : renderType(only.type, dialect)) : columns.length ? `{ ${columns.join('; ')} }` : 'never';
-  const typed = analysis.params.map((q) => [q.name, paramType(q, renderParamType(q.type, dialect, false, q.members))] as const);
-  // A parameter that takes null may be left out, and so may a typed JSON one whose schema has a `default`.
-  const optional = new Set(analysis.params.filter((q) => q.nullable || q.optional).map((q) => q.name));
-  const paramTypes = typed.map(([name, type]) => `${ident(name)}${optional.has(name) ? '?' : ''}: ${type}`);
-  return { text: emit(analysis.rewritten.sql.trimEnd(), paramTypes.length ? `{ ${paramTypes.join('; ')} }` : NO_PARAMS, rowType, inferred, order, queryErrorType(dialect, analysis.errors), standardColumnsType(analysis.columns, dialect), analysis.ordered === true), analysis, raw: outcome.analysis };
+  const types = moduleTypes(sql, outcome.analysis, dialect, lexed, { strictParams: strict });
+  if (types.diagnostics.length) return { error: types.diagnostics.map((d) => d.message).join('; ') };
+  const leading = leadingComment(written, dialect);
+  const compiled = analysis.rewritten.sql.trimEnd();
+  const text = queryModule({
+    ...types, fileName: source, dialect, ordered: analysis.ordered === true,
+    doc: docComment(leading.prose, statementAfter(written, leading)),
+    texts: { sql: compiled, raw: written, names: types.names, sqlDoc: docComment('', compiled.trim(), '', '  ') },
+  });
+  return { text, analysis, raw: outcome.analysis };
 }
 
 // ---- The scratch databases ----

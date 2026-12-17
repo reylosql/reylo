@@ -19,11 +19,11 @@ const analysis = {
 } as unknown as Analysis;
 
 test("a Postgres array column is typed with one dimension by default, and at any depth under allow_nested_arrays", () => {
-  const flat = moduleTypes("", analysis, "postgres", undefined, true);
+  const flat = moduleTypes("", analysis, "postgres", undefined);
   assert.match(flat.row, /cells: \(number \| null\)\[\]/);
   assert.match(flat.row, /stacked: \(number \| null\)\[\]\[\]/);
   assert.equal(reyloImport(flat.row), `import type { Query, QueryColumns } from "reylo";`);
-  const nested = moduleTypes("", analysis, "postgres", undefined, true, ".reylo.yaml", {}, true);
+  const nested = moduleTypes("", analysis, "postgres", undefined, { allowNestedArrays: true });
   assert.match(nested.row, /cells: NestedArray<number \| null>/);
   // An array the statement builds of arrays keeps its levels, over the arrays it collects.
   assert.match(nested.row, /stacked: NestedArray<number \| null>\[\]/);
@@ -46,7 +46,7 @@ test("an array of a type the format structures as an array, such as bit or lseg,
     { name: "stacked", nullable: false, type: { kind: "array", label: "_bit", element: { type: arrayOf("_bit", bit) } } },
   ];
   const whole = { ...analysis, columns } as unknown as Analysis;
-  const nested = moduleTypes("", whole, "postgres", undefined, true, ".reylo.yaml", {}, true);
+  const nested = moduleTypes("", whole, "postgres", undefined, { allowNestedArrays: true });
   assert.match(nested.row, /flags: NestedArray<string \| null>;/);
   assert.match(nested.row, /segments: NestedArray<\{ x: number; y: number \}\[\] \| null>;/);
   assert.match(nested.row, /embeddings: NestedArray<number\[\] \| null>;/);
@@ -63,8 +63,8 @@ test("an array column inside JSON a statement builds is typed at any depth under
   // A document holding an int4 array column, as Postgres writes it there.
   const cells = { type: "array", items: { anyOf: [{ type: "integer", format: "int32", minimum: -2147483648, maximum: 2147483647 }, { type: "null" }] } };
   const built = { ...analysis, columns: [{ name: "doc", nullable: false, type: { kind: "json", label: "jsonb", schema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", properties: { cells }, required: ["cells"], additionalProperties: false } } }] } as unknown as Analysis;
-  assert.match(moduleTypes("", built, "postgres", undefined, true).row, /cells: \(number \| null\)\[\]/);
-  const nested = moduleTypes("", built, "postgres", undefined, true, ".reylo.yaml", {}, true);
+  assert.match(moduleTypes("", built, "postgres", undefined).row, /cells: \(number \| null\)\[\]/);
+  const nested = moduleTypes("", built, "postgres", undefined, { allowNestedArrays: true });
   assert.match(nested.row, /cells: NestedArray<number \| null>/);
   assert.equal(reyloImport(nested.row), `import type { NestedArray, Query, QueryColumns } from "reylo";`);
 });
@@ -74,11 +74,11 @@ test("an array of a domain over an array type holds whole arrays: one dimension 
   const int4 = { kind: "integer", bits: 32, label: "int4" };
   const ints = { kind: "array", label: "public._ints", element: { nullable: true, type: { kind: "array", label: "public.ints", element: { nullable: true, type: int4 } } } };
   const whole = { ...analysis, columns: [{ name: "x", nullable: false, type: ints }], domains: { "public.ints": "_int4" } } as unknown as Analysis;
-  assert.match(moduleTypes("", whole, "postgres", undefined, true).row, /x: \(\(number \| null\)\[\] \| null\)\[\]/);
-  assert.match(moduleTypes("", whole, "postgres", undefined, true, ".reylo.yaml", {}, true).row, /x: NestedArray<NestedArray<number \| null> \| null>/);
+  assert.match(moduleTypes("", whole, "postgres", undefined).row, /x: \(\(number \| null\)\[\] \| null\)\[\]/);
+  assert.match(moduleTypes("", whole, "postgres", undefined, { allowNestedArrays: true }).row, /x: NestedArray<NestedArray<number \| null> \| null>/);
   // A parameter writes each whole array as one element, so the level outside them is one dimension.
   const param = { ...whole, params: [{ name: "x", nullable: false, type: ints }] } as unknown as Analysis;
-  assert.match(moduleTypes("", param, "postgres", undefined, true, ".reylo.yaml", {}, true).params, /x: NestedArray<number>\[\]/);
+  assert.match(moduleTypes("", param, "postgres", undefined, { allowNestedArrays: true }).params, /x: NestedArray<number>\[\]/);
 });
 
 test("a Postgres array parameter is typed with one dimension by default, and at any depth under allow_nested_arrays, so it takes back what a column of its type returns", () => {
@@ -92,15 +92,15 @@ test("a Postgres array parameter is typed with one dimension by default, and at 
       { name: "segments", nullable: false, type: { kind: "array", label: "_lseg", element: { type: lseg } } },
     ],
   } as unknown as Analysis;
-  const flat = moduleTypes("", withParams, "postgres", undefined, true);
+  const flat = moduleTypes("", withParams, "postgres", undefined);
   assert.match(flat.params, /cells: number\[\]; segments: \{ x: number; y: number \}\[\]\[\]/);
-  const nested = moduleTypes("", withParams, "postgres", undefined, true, ".reylo.yaml", {}, true);
+  const nested = moduleTypes("", withParams, "postgres", undefined, { allowNestedArrays: true });
   assert.match(nested.params, /cells: NestedArray<number>; segments: NestedArray<\{ x: number; y: number \}\[\]>/);
   assert.equal(reyloImport(`${nested.params} ${nested.row}`), `import type { NestedArray, Query, QueryColumns } from "reylo";`);
   // A JSON element may be an array itself, which a parameter writes whole, so a jsonb[] stays one level.
   const docs = { ...analysis, params: [{ name: "docs", nullable: false, type: { kind: "array", label: "_jsonb", element: { type: { kind: "json", label: "jsonb" } } } }] } as unknown as Analysis;
-  assert.match(moduleTypes("", docs, "postgres", undefined, true, ".reylo.yaml", {}, true).params, /docs: JsonInput\[\]/);
+  assert.match(moduleTypes("", docs, "postgres", undefined, { allowNestedArrays: true }).params, /docs: JsonInput\[\]/);
   // A column of it too: `.run()` holds an array of JSON to one dimension under the flag.
   const column = { ...analysis, columns: [{ name: "docs", nullable: false, type: { kind: "array", label: "_jsonb", element: { nullable: true, type: { kind: "json", label: "jsonb" } } } }] } as unknown as Analysis;
-  assert.match(moduleTypes("", column, "postgres", undefined, true, ".reylo.yaml", {}, true).row, /docs: Json\[\]/);
+  assert.match(moduleTypes("", column, "postgres", undefined, { allowNestedArrays: true }).row, /docs: Json\[\]/);
 });

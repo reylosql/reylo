@@ -193,6 +193,25 @@ Postgres types a `sum()` by what it adds up. An `integer` column sums to a `bigi
 
 </Pairs>
 
+### IDs
+
+In TypeScript, an unambiguous foreign key takes the ID type of its primary key:
+
+```ts twoslash tab="main.ts"
+import orders from "./pg_orders_by_user.sql";
+
+const rows = await orders.run(db, { user: 42 });
+//    ^?
+```
+
+```sql tab="pg_orders_by_user.sql"
+select id, user_id from orders where user_id = :user
+```
+
+Reylo distinguishes single-column primary keys of type integer, text, `varchar`, or UUID. The schema, table, and column names identify the key across databases.
+
+You can pass a plain value or an ID of the right type. Casts, expressions, and views keep the underlying type. Widening an ID to a plain `string`, `number`, or `bigint` loses the distinction. To turn off the check for a project, set [`js.brand_ids`](/docs/configuration#jsbrand_ids) to `false`.
+
 ### Decimals
 
 A `numeric` comes back as its exact text, keeping the column's scale, and so does an `avg()`. A `money` comes back as its exact decimal text too. A `money` parameter takes that text, to the cent:

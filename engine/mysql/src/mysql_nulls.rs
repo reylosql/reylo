@@ -183,7 +183,7 @@ impl<'a> Scope<'a> {
 
     /// Whether an expression reads only columns that [`Scope::tracks`] says prove their row.
     fn reads_tracked(&self, e: &Expr) -> bool {
-        read(e).is_some_and(|columns| columns.iter().all(|c| self.tracks(c)))
+        read(e).is_some_and(|names| names.nested.is_empty() && names.tables.is_empty() && names.own.iter().all(|c| self.tracks(c)))
     }
 }
 
@@ -299,7 +299,7 @@ struct Reading {
 /// and their columns are as they are stored. Merged, a column is its expression, computed where it
 /// is read. One of the item's own FROM read as it is passes on whether it is NULL. Any other holds
 /// where each column it reads does and is for certain the item's own, as a bare name inside a
-/// LATERAL table is not, and where an outer join around may null-extend its row, only if the
+/// LATERAL table is not, those its subqueries read of the item included, and where an outer join around may null-extend its row, only if the
 /// expression is itself NULL there, for one of those columns ([`answering`]): what reads the column
 /// may not ask whether the row is there. `1 + 1`, a parameter, a subquery, `id is null` and
 /// `coalesce(at, now())` are not. None holds that calls what may give another value each time, or that is a
@@ -321,7 +321,7 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
     // proves nothing. MySQL drops the characters past print an alias (`AS`) begins with, as a
     // space, and keeps those of a name a column or a column list gives; whitespace past ASCII it
     // may keep or drop, so a name that begins with it after those is uncertain.
-    let reads = |written: &str, alias: bool| {
+    let reads = |written: &str, alias: bool, name: &str| {
         let written = if alias { written.trim_start_matches(|c: char| c.is_ascii() && !c.is_ascii_graphic()) } else { written };
         if alias && written.starts_with(char::is_whitespace) {
             return if crate::mysql_names::may_match(written.trim_start(), name) || crate::mysql_names::may_match(written, name) { None } else { Some(false) };
@@ -337,10 +337,10 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
     let place = if renames.is_empty() {
         None
     } else {
-        let mut read = renames.iter().enumerate().filter(|(_, r)| reads(r, false) != Some(false));
+        let mut read = renames.iter().enumerate().filter(|(_, r)| reads(r, false, name) != Some(false));
         match (read.next(), read.next()) {
             (None, _) => return reading.bare,
-            (Some((i, r)), None) if reads(r, false) == Some(true) => Some(i),
+            (Some((i, r)), None) if reads(r, false, name) == Some(true) => Some(i),
             _ => return false,
         }
     };
@@ -354,7 +354,7 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
         };
         let e = match item {
             SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr) if place == Some(i) => expr,
-            SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr) if place.is_none() => match written.as_ref().map(|(written, alias)| reads(written, *alias)) {
+            SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr) if place.is_none() => match written.as_ref().map(|(written, alias)| reads(written, *alias, name)) {
                 Some(Some(true)) => expr,
                 Some(Some(false)) => continue,
                 Some(None) => {
@@ -396,17 +396,80 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
         if let Some(c) = parts(e).filter(|c| mine(c)) {
             return tracks(&c, &s.from, &scope, cx, reading.extended, reading.outer, depth);
         }
-        // A call the engine cannot vouch gives one value ([`crate::mysql_keys::calls_unvouched`])
-        // is called again where the column is read, after the test, and may give NULL there.
-        let Some(mut columns) = read(e).filter(|_| !crate::mysql_keys::calls_unvouched(e) && !floating_cast(e)) else { return false };
-        columns.sort_unstable();
-        columns.dedup();
-        let holds = columns.iter().all(|c| mine(c) && tracks(c, &s.from, &scope, cx, false, reading.outer, depth));
+        // What it reads, where the walk reads all of it and it calls nothing that may give another
+        // value at the read after the test ([`walk`]).
+        let Some(mut names) = read(e).filter(|_| !floating_cast(e)) else { return false };
+        for columns in [&mut names.own, &mut names.nested] {
+            columns.sort_unstable();
+            columns.dedup();
+        }
+        let holds = |c: &Vec<String>| tracks(c, &s.from, &scope, cx, false, reading.outer, depth);
+        // A name in a subquery that no item here has is the subquery's own, or, inside a LATERAL
+        // table, one of the query around it; a bare one may be the alias of an item before this
+        // one, whose expression the subquery then computes, read as `reads` reads a name, and with
+        // the characters past print it begins with dropped, as MySQL may look it up. A WITH query or
+        // a view the subquery reads may give another value each time it is read ([`steady`]).
+        let aliased = |c: &[String]| match c {
+            [name] => s.projection[..i].iter().all(|item| match item {
+                SelectItem::ExprWithAlias { expr, alias } if [name.as_str(), name.trim_start_matches(|c: char| c.is_ascii() && !c.is_ascii_graphic())].into_iter().any(|name| reads(&alias.value, true, name) != Some(false)) => {
+                    read(expr).is_some_and(|names| names.tables.is_empty() && names.nested.is_empty() && names.own.iter().all(|c| mine(c) && holds(c)))
+                }
+                // An expression the query names by its text may be of any name.
+                SelectItem::UnnamedExpr(expr) => parts(expr).is_some(),
+                _ => true,
+            }),
+            _ => true,
+        };
+        let nested = steady(names.tables, &scope, cx) && names.nested.iter().all(|c| !reading.outer && holds(c) && aliased(c));
+        let holds = nested && names.own.iter().all(|c| mine(c) && holds(c));
         return holds && (!reading.extended || answering(e).into_iter().filter_map(parts).any(|c| mine(&c) && tracks(&c, &s.from, &scope, cx, true, reading.outer, depth)));
     }
     // A name an item writes by its text, or one it may be, may be the one a wildcard seemed to
     // hold, or a bare name's.
     !unnamed && !unsure && (held || reading.bare)
+}
+
+/// Whether the tables a subquery reads give each read the same rows: a table's are stored, and a WITH
+/// query's or a view's are its query's, which hold where that query reads all it names and calls
+/// nothing that may give another value ([`read_query`]), and so do the tables it reads in turn,
+/// each name read in the scope MySQL reads it in: inside a WITH query, the ones before it (and
+/// itself in a WITH RECURSIVE); inside a view, none. A view whose query the engine does not hold, a
+/// name of a WITH query the server's case rules leave open, and one MySQL may read otherwise where
+/// it is read ([`crate::mysql_derived::rebound`]) hold nothing.
+fn steady(tables: Vec<ast::ObjectName>, ctes: &[With], cx: &Cx) -> bool {
+    let mut tables: Vec<(ast::ObjectName, usize)> = tables.into_iter().map(|t| (t, ctes.len())).collect();
+    let mut seen = Vec::new();
+    while let Some((table, sees)) = tables.pop() {
+        if seen.contains(&(table.clone(), sees)) {
+            continue;
+        }
+        seen.push((table.clone(), sees));
+        let scope = &ctes[..sees];
+        let (query, inner) = match table.0.as_slice() {
+            [ast::ObjectNamePart::Identifier(one)] => match crate::mysql_names::with_query(scope.iter().map(|(c, _)| c.alias.name.value.as_str()), &one.value) {
+                // A WITH query MySQL may read otherwise where it is read holds nothing.
+                crate::mysql_names::Reads::With(i) if cx.rebound.get_or_init(|| crate::mysql_derived::rebound(cx.text)).has(&scope[i].0.alias.name.value) => return false,
+                crate::mysql_names::Reads::With(i) => (Some(scope[i].0.query.as_ref()), if scope[i].1 { i + 1 } else { i }),
+                crate::mysql_names::Reads::Unknown => return false,
+                crate::mysql_names::Reads::Table => (None, 0),
+            },
+            _ => (None, 0),
+        };
+        let query = match query {
+            Some(query) => query,
+            None if !cx.views.viewed.names(&table) => continue,
+            None => match cx.views.held(&table) {
+                Some((view, _)) => view,
+                None => return false,
+            },
+        };
+        let mut read = Names::default();
+        if !read_query(query, &mut read) {
+            return false;
+        }
+        tables.extend(read.tables.into_iter().map(|t| (t, inner)));
+    }
+    true
 }
 
 /// Whether a WITH query of a WITH RECURSIVE reads itself, which MySQL materializes.
@@ -477,26 +540,83 @@ fn parts(e: &Expr) -> Option<Vec<String>> {
     }
 }
 
-/// The columns an expression names outside its subqueries, each as its parts in lower case; `None`
-/// where it has a part this does not read.
-fn read(e: &Expr) -> Option<Vec<Vec<String>>> {
-    let mut columns = Vec::new();
-    walk(e, &mut columns).then_some(columns)
+/// What an expression names, each column as its parts in lower case.
+#[derive(Default)]
+struct Names {
+    /// The columns it names outside its subqueries.
+    own: Vec<Vec<String>>,
+    /// Those its subqueries name, at any depth: their own, and those of the queries around them.
+    nested: Vec<Vec<String>>,
+    /// The tables its subqueries read.
+    tables: Vec<ast::ObjectName>,
+}
+
+/// What an expression names; `None` where it has a part this does not read.
+fn read(e: &Expr) -> Option<Names> {
+    let mut names = Names::default();
+    walk(e, &mut names).then_some(names)
+}
+
+/// Add what a subquery names, at any depth, to `out`; false where it has a part this does not read,
+/// or one that may give another value each time MySQL runs it.
+fn read_query(q: &Query, out: &mut Names) -> bool {
+    fn expr(e: &Expr, out: &mut Names) -> bool {
+        let Some(names) = read(e) else { return false };
+        out.nested.extend(names.own.into_iter().chain(names.nested));
+        out.tables.extend(names.tables);
+        true
+    }
+    fn factor(f: &TableFactor, out: &mut Names) -> bool {
+        match f {
+            TableFactor::Table { name, args: None, .. } => {
+                out.tables.push(name.clone());
+                true
+            }
+            TableFactor::Derived { subquery, .. } => read_query(subquery, out),
+            TableFactor::JsonTable { json_expr, .. } => expr(json_expr, out),
+            TableFactor::NestedJoin { table_with_joins, .. } => joined(table_with_joins, out),
+            _ => false,
+        }
+    }
+    fn joined(item: &TableWithJoins, out: &mut Names) -> bool {
+        factor(&item.relation, out) && item.joins.iter().all(|j| factor(&j.relation, out) && crate::mysql::join_on(&j.join_operator).is_none_or(|on| expr(on, out)))
+    }
+    fn body(b: &SetExpr, out: &mut Names) -> bool {
+        match b {
+            SetExpr::Select(s) => {
+                let GroupByExpr::Expressions(keys, _) = &s.group_by else { return false };
+                s.named_window.is_empty()
+                    && s.qualify.is_none()
+                    && s.from.iter().all(|item| joined(item, out))
+                    && s.projection.iter().filter_map(crate::mysql::item_expr).chain(&s.selection).chain(keys).chain(&s.having).all(|e| expr(e, out))
+            }
+            SetExpr::Query(q) => read_query(q, out),
+            SetExpr::SetOperation { left, right, .. } => body(left, out) && body(right, out),
+            _ => false,
+        }
+    }
+    let ordered = match q.order_by.as_ref().map(|o| &o.kind) {
+        None => true,
+        Some(ast::OrderByKind::Expressions(keys)) => keys.iter().all(|key| expr(&key.expr, out)),
+        Some(_) => false,
+    };
+    ordered && declared(q).all(|(cte, _)| read_query(&cte.query, out)) && body(&q.body, out)
 }
 
 /// Read an expression's columns into `out` ([`read`]); false where it has a part this does not read.
-fn walk(e: &Expr, out: &mut Vec<Vec<String>>) -> bool {
-    fn all(exprs: &[&Expr], out: &mut Vec<Vec<String>>) -> bool {
+fn walk(e: &Expr, out: &mut Names) -> bool {
+    fn all(exprs: &[&Expr], out: &mut Names) -> bool {
         exprs.iter().fold(true, |whole, e| walk(e, out) && whole)
     }
     match e {
-        _ if crate::mysql::is_variable(e) => true,
+        // A variable may be assigned between two reads of it.
+        _ if crate::mysql::is_variable(e) => false,
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
-            out.extend(parts(e));
+            out.own.extend(parts(e));
             true
         }
         Expr::MatchAgainst { columns, .. } => {
-            out.extend(columns.iter().map(|name| {
+            out.own.extend(columns.iter().map(|name| {
                 name.0.iter().filter_map(|p| match p {
                     ast::ObjectNamePart::Identifier(i) => Some(i.value.to_ascii_lowercase()),
                     _ => None,
@@ -504,13 +624,14 @@ fn walk(e: &Expr, out: &mut Vec<Vec<String>>) -> bool {
             }));
             true
         }
-        Expr::Value(_) | Expr::TypedString { .. } | Expr::Exists { .. } => true,
+        Expr::Value(_) | Expr::TypedString { .. } => true,
         // MySQL folds a subquery of no table into the expression (`(select x.v)` is `x.v`, `1 in
         // (select x.v)` is `1 = x.v`), whose columns are then its own. One of a table it reads
-        // apart, and a table whose select list holds one that reads its rows it materializes,
-        // unless a MERGE hint or a view's ALGORITHM = MERGE forces it not to.
-        Expr::Subquery(q) => !folded(q),
-        Expr::InSubquery { expr, subquery, .. } => !folded(subquery) && walk(expr, out),
+        // apart, at each read of the expression where a MERGE hint or a view's ALGORITHM = MERGE has
+        // it merge the table whose select list holds one that reads its rows.
+        Expr::Subquery(q) => !folded(q) && read_query(q, out),
+        Expr::Exists { subquery, .. } => read_query(subquery, out),
+        Expr::InSubquery { expr, subquery, .. } => !folded(subquery) && read_query(subquery, out) && walk(expr, out),
         Expr::Prefixed { value, .. } => walk(value, out),
         Expr::Nested(x)
         | Expr::UnaryOp { expr: x, .. }
@@ -530,7 +651,8 @@ fn walk(e: &Expr, out: &mut Vec<Vec<String>>) -> bool {
         | Expr::IsNotFalse(x) => walk(x, out),
         Expr::Interval(i) => walk(&i.value, out),
         Expr::BinaryOp { left, right, .. } => all(&[left, right], out),
-        Expr::Like { expr, pattern, .. } | Expr::RLike { expr, pattern, .. } => all(&[expr, pattern], out),
+        Expr::Like { expr, pattern, escape_char, .. } => all(&[&**expr, &**pattern].into_iter().chain(escape_char.as_deref()).collect::<Vec<_>>(), out),
+        Expr::RLike { expr, pattern, .. } => all(&[expr, pattern], out),
         Expr::InList { expr, list, .. } => all(&std::iter::once(&**expr).chain(list).collect::<Vec<_>>(), out),
         Expr::Between { expr, low, high, .. } => all(&[expr, low, high], out),
         Expr::MemberOf(m) => all(&[&m.value, &m.array], out),
@@ -541,11 +663,25 @@ fn walk(e: &Expr, out: &mut Vec<Vec<String>>) -> bool {
             let parts: Vec<&Expr> = operand.as_deref().into_iter().chain(conditions.iter().flat_map(|c| [&c.condition, &c.result])).chain(else_result.as_deref()).collect();
             all(&parts, out)
         }
-        // An aggregate's or a window's call reads the rows themselves, no one column of a row.
-        Expr::Function(f) if f.over.is_some() || crate::mysql::AGGREGATES.contains(&crate::mysql::builtin(f).as_str()) => true,
+        Expr::Tuple(items) => all(&items.iter().collect::<Vec<_>>(), out),
+        // A call the engine cannot vouch gives one value ([`crate::mysql_keys::vouched`]) is called
+        // again where its column is read, after the test, and may give NULL there.
+        Expr::Function(f) if !crate::mysql_keys::vouched(f) || matches!(f.args, ast::FunctionArguments::Subquery(_)) => false,
+        // A window's call reads its partition's rows, a subquery's own, in the order it gives them.
+        Expr::Function(f) if f.over.is_some() => match &f.over {
+            Some(ast::WindowType::WindowSpec(spec)) => {
+                let (mut read, whole) = crate::mysql::call_args(f);
+                read.extend(spec.partition_by.iter().chain(spec.order_by.iter().map(|key| &key.expr)));
+                all(&read, out) && (whole || crate::mysql::builtin(f) == "count")
+            }
+            _ => false,
+        },
         Expr::Function(f) => {
-            let (args, whole) = crate::mysql::call_args(f);
-            all(&args, out) && whole
+            let (mut read, whole) = crate::mysql::call_args(f);
+            let Some(clauses) = crate::mysql::clause_exprs(f) else { return false };
+            read.extend(clauses);
+            // `count(*)` names no column.
+            all(&read, out) && (whole || crate::mysql::AGGREGATES.contains(&crate::mysql::builtin(f).as_str()))
         }
         _ => false,
     }
@@ -731,7 +867,8 @@ fn one_value(e: &Expr) -> bool {
         Expr::Value(v) => !matches!(v.value, ast::Value::Placeholder(_)),
         Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) | Expr::IsTrue(inner) | Expr::IsFalse(inner) | Expr::Cast { expr: inner, .. } | Expr::Collate { expr: inner, .. } => one_value(inner),
         Expr::BinaryOp { left, right, .. } => one_value(left) && one_value(right),
-        Expr::Like { expr, pattern, .. } | Expr::RLike { expr, pattern, .. } => one_value(expr) && one_value(pattern),
+        Expr::Like { expr, pattern, escape_char, .. } => one_value(expr) && one_value(pattern) && escape_char.as_deref().is_none_or(one_value),
+        Expr::RLike { expr, pattern, .. } => one_value(expr) && one_value(pattern),
         Expr::InList { expr, list, .. } => one_value(expr) && list.iter().all(one_value),
         Expr::Between { expr, low, high, .. } => one_value(expr) && one_value(low) && one_value(high),
         Expr::Case { operand, conditions, else_result, .. } => {
@@ -794,9 +931,11 @@ pub(crate) fn rolls_up(group_by: &GroupByExpr) -> bool {
     !modifiers.is_empty() || exprs.iter().any(|e| matches!(e, Expr::Rollup(_) | Expr::Cube(_) | Expr::GroupingSets(_)))
 }
 
-/// A bare column reference, as its parts in lower case.
+/// A bare column reference, as its parts in lower case; not a variable, which the statement may
+/// assign between a test and the read.
 fn column(e: &Expr) -> Option<Vec<String>> {
     match e {
+        _ if crate::mysql::is_variable(e) => None,
         Expr::Nested(inner) => column(inner),
         Expr::Identifier(i) => Some(vec![i.value.to_ascii_lowercase()]),
         Expr::CompoundIdentifier(parts) if parts.len() == 2 => Some(parts.iter().map(|p| p.value.to_ascii_lowercase()).collect()),
@@ -1538,10 +1677,84 @@ mod tests {
         // A WITH query whose names MySQL reads again inside another WITH, as that one's.
         let rebound = "with z as (select user_id, id as x from posts) select p.x from users u left join (with posts as (select id as user_id, 1 + 1 as id from users) select z.user_id, z.x from z) p on p.user_id = u.id + 100 where p.x is not null";
         assert_eq!(tested(&query(rebound), &none()), Vec::<usize>::new());
-        // A LATERAL table's own column, qualified, and one beside a subquery of a table hold.
+        // A subquery that reads a column of the table's FROM is computed again at each read of the
+        // column where MySQL merges the table, so it holds only where that column does: not a
+        // constant of a table an outer join null-extends, nor what may be another value each time.
+        let constant = "users u left join (select user_id, 1 + 1 as v from posts) z on z.user_id = u.id + 100";
+        let volatile = "(select id, if(rand() < 0.5, id, null) as v from users) z";
+        for subquery in [
+            "(select z.v from posts where id = 1)",
+            "(select v from posts where id = 1)",
+            "(select max(p.id + z.v) from posts p)",
+            "(select p.id from posts p where p.id = z.v)",
+            "(select p.id from posts p join posts q on q.id = z.v limit 1)",
+            "(select max(p.id) from posts p group by z.v)",
+            "(select max(p.id) from posts p having max(p.id) > z.v)",
+            "(select p.id from posts p order by p.id = z.v limit 1)",
+            "(select max(p.id) from posts p where p.id in (select q.id from posts q where q.id = z.v))",
+            "(select max(d.id) from (select id from posts) d where d.id = z.v)",
+            "(select id from posts where id = z.v union select id from posts where id = 1)",
+            "(select nullif(group_concat(p.id order by p.id * z.v), '1,2') from posts p)",
+            "case when exists (select 1 from posts p where p.id = z.v) then 1 end",
+            "case when 1 in (select p.id from posts p where p.id = z.v) then 1 end",
+        ] {
+            for from in [constant, volatile] {
+                let sql = format!("select d.m from (select {subquery} as m from {from}) d where d.m is not null");
+                assert_eq!(tested(&query(&sql), &none()), Vec::<usize>::new(), "{sql}");
+            }
+        }
+        // Nor does one that may give another value each time it runs, in any part of it, or that reads
+        // an alias of the select list, a WITH query or a variable that may.
+        for subquery in [
+            "(select p.v from posts p order by rand() limit 1)",
+            "(select count(*) from posts p group by p.id * rand() limit 1)",
+            "(select 1 from posts where rand() < 0.5 union select 1 from posts where rand() < 0.5)",
+            "(select j.v from json_table(if(rand() < 0.5, '[1]', '[]'), '$[*]' columns (v int path '$')) j)",
+            "(select nullif(group_concat(id order by rand()), '1,2') from posts)",
+            "(select nullif(p.id, 1) from posts p order by row_number() over (order by rand()) limit 1)",
+            "(select max(w) from (select nullif(row_number() over (partition by rand() < 0.5), 1) as w from posts) q)",
+            "(select r from posts where id = 1)",
+            "(select w.v from w where w.id = 1)",
+            "(select max(x.v) from (select w.v from w) x where x.v > 0)",
+            "(with k as (select id, if(rand() < 0.5, id, null) as v from posts) select max(k.v) from k)",
+            "(select c.v from c where c.id = 1)",
+            "(select @x := if(@x is null, 1, null) from posts where id = 1)",
+            "@x",
+            "@x + 1",
+        ] {
+            let sql = format!("with w as (select id, if(rand() < 0.5, id, null) as v from users), c as (select * from w), w2 as (select * from c) select d.m from (select id, if(rand() < 0.5, id, null) as r, {subquery} as m from users) d where d.m is not null");
+            assert_eq!(tested(&query(&sql), &none()), Vec::<usize>::new(), "{sql}");
+        }
+        // Nor one that reads a variable or an expression named by its text through the select list,
+        // or an alias of a spelling MySQL may read as the name: a no-break space it keeps, and a
+        // character past print it drops from the name it looks up.
+        for sql in [
+            "select d.m from (select id, @x as r, (select r from posts where id = 1) as m from users) d where d.m is not null",
+            "select d.m from (select id, if(rand() < 0.5, id, null) as `\u{a0}r`, (select `\u{a0}r` from posts where id = 1) as m from users) d where d.m is not null",
+            "select d.m from (select id, if(rand() < 0.5, id, null) as `\u{1}r`, (select `\u{1}r` from posts where id = 1) as m from users) d where d.m is not null",
+            "select d.m from (select id, if(rand() < 0.5, id, null) as `\u{1}r`, (select r from posts where id = 1) as m from users) d where d.m is not null",
+            "select d.m from (select id, if(rand() < 0.5, id, null), (select `if(rand() < 0.5, id, null)` from posts where id = 1) as m from users) d where d.m is not null",
+        ] {
+            assert_eq!(tested(&query(sql), &none()), Vec::<usize>::new(), "{sql}");
+        }
+        // A LATERAL table's own column, qualified, and one a subquery computes from a column that
+        // holds, through a derived table or beside one whose other column does not.
         for sql in [
             "select x.m from users u join lateral (select p.title as m from posts p where p.user_id = u.id) x on true where x.m is not null",
             "select x.m from (select id, (select max(id) from posts where user_id = users.id) as m from users) x where x.m is not null",
+            "select x.m from (select u.id, (select p.title from posts p where p.user_id = u.id order by p.id desc limit 1) as m from (select * from users) u) x where x.m is not null",
+            "select x.m from (select (select count(*) from posts p where p.user_id = z.id) as m from (select id, if(rand() < 0.5, id, null) as v from users) z) x where x.m is not null",
+            "select x.m from (select (select j.v from json_table(u.doc, '$' columns (v int path '$')) j) as m from users u) x where x.m is not null",
+            "select x.m from (select case when exists (select 1 from posts p where p.user_id = u.id) then u.name end as m from users u) x where x.m is not null",
+            "select x.m from (select u.id as user_id, (select max(id) from posts where user_id = u.id) as m from users u) x where x.m is not null",
+            "select x.title from (select id, (select max(title) from posts where user_id = users.id) as title from users) x where x.title is not null",
+            "select x.m from (select upper(u.name) as title, (select max(title) from posts where user_id = u.id) as m from users u) x where x.m is not null",
+            "select x.m from (select u.id as `\u{a0}r`, (select max(id) from posts where user_id = `\u{a0}r`) as m from users u) x where x.m is not null",
+            "select x.m from (select json_value(doc, '$.a' returning signed) as m from users) x where x.m is not null",
+            "with k as (select * from posts) select x.m from (select (select max(k.title) from k where k.user_id = users.id) as m from users) x where x.m is not null",
+            "select x.m from (select (with k as (select * from posts) select max(k.title) from k where k.user_id = users.id) as m from users) x where x.m is not null",
+            "select x.m from (select (select d.title from (select p.title, p.user_id, row_number() over (partition by p.user_id order by p.id desc) as rn from posts p) d where d.rn = 1 and d.user_id = users.id) as m from users) x where x.m is not null",
+            "select x.m from (select id, (select group_concat(p.title order by p.id) from posts p where (p.user_id, p.id) in ((users.id, 1))) as m from users) x where x.m is not null",
         ] {
             assert_eq!(tested(&query(sql), &none()), vec![0], "{sql}");
         }
@@ -1589,6 +1802,20 @@ mod tests {
         let unread = Views::over(&v);
         assert_eq!(reduce(&query(&sql), &unread), None);
         assert!(reduce(&query(&format!("select p.m {join} posts p on p.user_id = u.id where p.m is not null")), &unread).is_some());
+    }
+
+    #[test]
+    fn an_expression_with_a_parameter_anywhere_is_no_one_value() {
+        // Every placeholder reads `?`, so `escape ?` in the select list and in the WHERE look alike.
+        assert_eq!(tested(&query("select case when title like 'a%' escape ? then 1 end as n from posts where case when title like 'a%' escape ? then 1 end is not null"), &none()), Vec::<usize>::new());
+        assert_eq!(tested(&query("select case when title like 'a%' escape '!' then 1 end as n from posts where case when title like 'a%' escape '!' then 1 end is not null"), &none()), vec![0]);
+    }
+
+    #[test]
+    fn a_variable_is_no_column_a_test_proves() {
+        // The statement may assign it between the test and the read, as a stored function does.
+        assert_eq!(tested(&query("select clr() as c, @x as v from users where @x is not null"), &none()), Vec::<usize>::new());
+        assert_eq!(strict("@x is not null and p.id > 0"), ["p.id"]);
     }
 
     #[test]

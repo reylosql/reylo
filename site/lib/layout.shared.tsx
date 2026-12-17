@@ -1,6 +1,28 @@
-import type { PageList } from 'darjeeling/shell';
-import type { DocsProduct } from '@/components/product-switcher';
 import { SHOW_RUST } from './languages.ts';
+
+export type DocsProduct = 'reylo' | 'migrate';
+
+// Mirrored locally from darjeeling's `PageList` so Node scripts (`site/scripts/tsconfig.json`,
+// `module: "nodenext"`) can import `pageGroups` and `docsUrl` without pulling in React/DOM or
+// darjeeling/shell's extensionless declaration imports.
+export type PageListEntry = {
+  title: string;
+  href: string;
+  code?: boolean;
+  chip?: string;
+  badge?: string;
+  external?: boolean;
+};
+
+export type PageListItem = PageListEntry & {
+  items?: PageListEntry[];
+  expandable?: boolean;
+};
+
+export type PageListGroup = {
+  label?: string;
+  items: PageListItem[];
+};
 
 export const githubUrl = 'https://github.com/reylosql/reylo';
 
@@ -23,6 +45,14 @@ export const docsUrl = (url: string) =>
         ? `/docs/migrate/${url.slice('/migrate-'.length)}`
         : `/docs${url}`;
 
+/** Inverse of `docsUrl`: map a `/docs...` href back to its `content/docs` stem (`''` for `index.mdx`). */
+export const contentSlugOf = (href: string): string => {
+  if (href === introUrl) return '';
+  if (href.startsWith('/docs/reylo/')) return `reylo-${href.slice('/docs/reylo/'.length)}`;
+  if (href.startsWith('/docs/migrate/')) return `migrate-${href.slice('/docs/migrate/'.length)}`;
+  return href.replace(/^\/docs\//, '');
+};
+
 /** The docs site's address: reylo.dev, which every other Reylo domain redirects to (wiki/docs-site.md). */
 export const siteUrl = 'https://reylo.dev';
 
@@ -43,7 +73,7 @@ export const siteTitle = 'Reylo — Import .sql files into TypeScript, fully typ
 export const docsTitle = (title: string, brand = 'Reylo') =>
   title === brand || title.startsWith(`${brand} `) ? title : `${title} — ${brand}`;
 
-const reyloItems: PageList['groups'][number]['items'] = [
+const reyloItems: PageListItem[] = [
   { title: 'Intro', href: introUrl },
   { title: SHOW_RUST ? 'Usage with TypeScript' : 'Usage', href: '/docs/typescript' },
   ...(SHOW_RUST ? [{ title: 'Usage with Rust', href: '/docs/rust' }] : []),
@@ -78,7 +108,7 @@ const migrateDeployItems = [
   { title: 'Fly.io', href: '/docs/fly' },
 ];
 
-const migrateItems: PageList['groups'][number]['items'] = [
+const migrateItems: PageListItem[] = [
   { title: 'Intro', href: migrateDocsUrl },
   { title: 'Usage', href: '/docs/migrate/usage' },
   {
@@ -100,14 +130,14 @@ const migrateItems: PageList['groups'][number]['items'] = [
 ];
 
 // Guide titles always start with a gerund.
-const guideItems: PageList['groups'][number]['items'] = [
+const guideItems: PageListItem[] = [
   { title: 'Migrating from Drizzle', href: '/docs/drizzle' },
   { title: 'Migrating from Prisma', href: '/docs/prisma' },
   { title: 'Running a database per tenant', href: '/docs/database-per-tenant' },
   { title: 'Writing custom lint rules', href: '/docs/custom-lint-rules' },
 ];
 
-const referenceItems: PageList['groups'][number]['items'] = [
+const referenceItems: PageListItem[] = [
   { title: '.reylo.yaml', href: '/docs/configuration', code: true },
   { title: 'CLI', href: '/docs/cli' },
   { title: 'Type Defs', href: '/docs/typedefs', badge: 'Preview' },
@@ -119,7 +149,7 @@ const referenceItems: PageList['groups'][number]['items'] = [
   { title: 'SQL Server', href: '/docs/sqlserver', badge: 'Preview' },
 ];
 
-const migrateReferenceItems: PageList['groups'][number]['items'] = [
+const migrateReferenceItems: PageListItem[] = [
   { title: '.reylo.yaml', href: '/docs/configuration', code: true },
   { title: 'CLI', href: '/docs/cli' },
 ];
@@ -127,7 +157,7 @@ const migrateReferenceItems: PageList['groups'][number]['items'] = [
 /**
  * Every docs page grouped by product and reference, used by `/llms.txt` and `allPageItems()`.
  */
-export const pageGroups: PageList['groups'] = [
+export const pageGroups: PageListGroup[] = [
   { label: 'Reylo', items: reyloItems },
   { label: 'Reylo Migrate', items: migrateItems },
   { label: 'Guides', items: guideItems },
@@ -160,8 +190,8 @@ export const pageLinks = [
  * ProductSwitcher), with nested subpages (`items`) expanded only when viewing their parent page or
  * one of those subpages.
  */
-export function visiblePageGroups(current: string): PageList['groups'] {
-  const scoped: PageList['groups'] =
+export function visiblePageGroups(current: string): PageListGroup[] {
+  const scoped: PageListGroup[] =
     productOf(current) === 'migrate'
       ? [{ items: migrateItems }, { label: 'Guides', items: guideItems }, { label: 'Reference', items: migrateReferenceItems }]
       : [{ items: reyloItems }, { label: 'Guides', items: guideItems }, { label: 'Reference', items: referenceItems }];

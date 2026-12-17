@@ -1,6 +1,7 @@
 columns.sql: at_most_one (id: int4) -> { o: jsonb object, a: jsonb any[]?, reversed: jsonb object?, plain: json any[]?, and_more: jsonb object?, or_null: jsonb any[]?, d: jsonb object?, loose: jsonb?, or_other: jsonb?, not_kind: jsonb?, number: jsonb? }
 elements.sql: many () -> { first: jsonb? }
 key.sql: many () -> { x: jsonb?, x_text: text(¬NUL)? }
+partial_params.sql: at_most_one (status: jsonb) -> { o: jsonb object }
 returning.sql: one (id: int4, o: jsonb object) -> { o: jsonb object }
 row.sql: many () -> { doc: jsonb? }
 shadowed.sql: many () -> { doc: jsonb? }
