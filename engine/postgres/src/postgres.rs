@@ -1821,8 +1821,13 @@ impl<'a> Engine<'a> {
         if let Some(clause) = predicate {
             equalities(&level, clause);
         }
+        // An INSTEAD rule can redirect a bare assignment and substitute an
+        // expression for RETURNING even when Describe names the original key.
+        let written = self.written_rows.borrow();
         for &(number, rel, att) in bare_written {
-            record(number, (rel, att), None);
+            if !written.as_ref().is_some_and(|rows| rows.targets.contains(&rel)) {
+                record(number, (rel, att), None);
+            }
         }
         let mut counts = HashMap::new();
         for p in &lexed.placeholders {
@@ -1836,6 +1841,9 @@ impl<'a> Engine<'a> {
             }
         }
 
+        if written.as_ref().is_some_and(|rows| rows.taken_over) {
+            return Some(());
+        }
         // Use the same places as the shape analysis, including the server's
         // widths when more than one star can expand. An origin alone cannot
         // distinguish a bare read from the same column cast to its own type.
