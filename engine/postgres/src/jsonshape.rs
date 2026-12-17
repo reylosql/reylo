@@ -202,7 +202,7 @@ fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, ahea
         _ => HashSet::new(),
     };
     let nonempty = matches!(top, NodeEnum::SelectStmt(s) if dialect == Dialect::Postgres && crate::infer::statement_nonempty_input(s, trust));
-    let mut builder = Builder { stack: vec![Frame { nonempty, ..Frame::new(0, from, filter) }], dialect, trust, columns, withs, rows: Rows::of(top), ahead, next_ctx: 0, drafts: Vec::new(), overflowed: false, groups: group.into_iter().map(|g| (0, g)).collect(), in_aggregate: 0, grouping_sets, under_aggregate: false, laterals: 0, windows, fields, lockstep: crate::infer::targets_lockstep(top, targets, statement, dialect, trust), untested };
+    let mut builder = Builder { stack: vec![Frame { nonempty, windows, ..Frame::new(0, from, filter) }], dialect, trust, columns, withs, rows: Rows::of(top), ahead, next_ctx: 0, drafts: Vec::new(), overflowed: false, groups: group.into_iter().map(|g| (0, g)).collect(), in_aggregate: 0, grouping_sets, under_aggregate: false, laterals: 0, fields, lockstep: crate::infer::targets_lockstep(top, targets, statement, dialect, trust), untested };
     let mut columns: Vec<(usize, Shape)> = Vec::new();
     for (place, target) in targets.iter().enumerate() {
         let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { continue };
@@ -454,8 +454,6 @@ struct Builder<'a> {
     under_aggregate: bool,
     /// How many LATERAL subqueries' targets have been read, which [`MAX_LATERAL`] bounds.
     laterals: usize,
-    /// The top statement's `WINDOW` clause, which `OVER w` names a window of.
-    windows: Vec<Node>,
     /// The columns the statement's own rows may have ([`crate::infer::row_fields`]).
     fields: HashSet<String>,
     /// Whether the top statement's select list may call more than one set-returning function,
@@ -488,11 +486,13 @@ struct Frame {
     from_item: bool,
     /// Whether every group its own aggregates read holds a row ([`crate::infer::nonempty_input`]).
     nonempty: bool,
+    /// Its `WINDOW` clause, which `OVER w` names a window of.
+    windows: Vec<Node>,
 }
 
 impl Frame {
     fn new(ctx: usize, from: Vec<Node>, filter: Option<Node>) -> Frame {
-        Frame { ctx, from, filter, aggregate_filter: None, owned: 0, from_item: false, nonempty: false }
+        Frame { ctx, from, filter, aggregate_filter: None, owned: 0, from_item: false, nonempty: false, windows: Vec::new() }
     }
 }
 
@@ -584,7 +584,7 @@ impl Builder<'_> {
                     // over a frame that always holds the current row ([`Builder::has_rows`]). The
                     // windows are the top statement's.
                     let has_a_row = match f.over.as_deref() {
-                        Some(over) => self.stack.len() == 1 && crate::infer::frame_holds_current_row(over, &self.windows),
+                        Some(over) => self.stack.len() == 1 && crate::infer::frame_holds_current_row(over, &self.stack[0].windows),
                         None => self.has_rows(f),
                     };
                     let grouped = self.dialect == Dialect::Postgres && has_a_row && f.agg_filter.is_none();
@@ -833,7 +833,7 @@ impl Builder<'_> {
                 // or a window call over a frame that holds the current row, has a row; anywhere
                 // else it may be NULL.
                 let has_a_row = match inner.over.as_deref() {
-                    Some(over) => self.stack.len() == 1 && crate::infer::frame_holds_current_row(over, &self.windows),
+                    Some(over) => self.stack.len() == 1 && crate::infer::frame_holds_current_row(over, &self.stack[0].windows),
                     None => self.has_rows(inner),
                 };
                 let non_null = has_a_row && inner.agg_filter.is_none();
@@ -872,7 +872,7 @@ impl Builder<'_> {
                 let own_rows = owner == Some(depth) || (f.over.is_some() && self.reads(depth));
                 let top = &self.stack[depth];
                 self.next_ctx += 1;
-                let frame = Frame { aggregate_filter: Some(filter.clone()), ..Frame::new(self.next_ctx, top.from.clone(), top.filter.clone()) };
+                let frame = Frame { aggregate_filter: Some(filter.clone()), windows: top.windows.clone(), ..Frame::new(self.next_ctx, top.from.clone(), top.filter.clone()) };
                 if !own_rows {
                     self.untested.insert(self.next_ctx);
                 }
@@ -1057,11 +1057,14 @@ impl Builder<'_> {
         if let Some(n) = param_number(expr) {
             return Shape::Param(n);
         }
+        // A probe holds no WINDOW clause, so a window the expression names is written in it.
+        let depth = self.stack.len() - 1;
+        let inline = crate::infer::windows_inline(expr, &self.stack[depth].windows);
+        let expr = inline.as_ref().unwrap_or(expr);
         // A probe binds nothing, so an expression reading a placeholder cannot go in one.
         if contains_param(expr) {
             return Shape::Unknown;
         }
-        let depth = self.stack.len() - 1;
         let (read_over, aggregates, held) = self.read_over(expr);
         // A bare name the probe over this FROM alone would read as something else is read over
         // this FROM and every one around it, as one: a column there is a column before an item's
@@ -1245,7 +1248,7 @@ impl Builder<'_> {
         }
         let filter = select.where_clause.as_deref().filter(|_| from_item).cloned();
         let nonempty = self.dialect == Dialect::Postgres && crate::infer::nonempty_input(select, self.trust, Some(level));
-        self.stack.push(Frame { from_item, nonempty, ..Frame::new(self.next_ctx, select.from_clause.clone(), filter) });
+        self.stack.push(Frame { from_item, nonempty, windows: select.window_clause.clone(), ..Frame::new(self.next_ctx, select.from_clause.clone(), filter) });
     }
 
     /// The query on the way to where the walk stands that owns an aggregate call, as its JSON
@@ -2684,6 +2687,28 @@ mod tests {
         assert_eq!(p.probes[1].sql, "SELECT c.body AS a0 FROM comments c");
         let Shape::Object { fields, .. } = &p.columns[0].1 else { panic!() };
         assert!(matches!(&fields[1].1, Shape::Array { non_null: true, .. }));
+    }
+
+    #[test]
+    fn a_named_window_is_probed_as_the_same_window_written_inline() {
+        // Whatever the statement around it, so the two plan the same probes of the same values.
+        let same = |named: &str, inline: &str| {
+            let (a, b) = (shapes(named), shapes(inline));
+            assert!(!b.probes.is_empty() && b.probes.iter().all(|p| p.sql.contains("SELECT")), "{inline}");
+            assert_eq!(a, b, "{named}");
+        };
+        let rank = |over: &str| format!("jsonb_build_object('rank', rank() OVER {over}, 'id', u.id) AS o");
+        same(&format!("SELECT {} FROM users u WINDOW w AS (ORDER BY u.id)", rank("w")), &format!("SELECT {} FROM users u", rank("(ORDER BY u.id)")));
+        // A copy, a chain and a frame, and a window no value names.
+        same(&format!("SELECT {} FROM users u WINDOW v AS (ORDER BY $1), w AS (PARTITION BY u.name)", rank("(w ORDER BY u.id)")), &format!("SELECT {} FROM users u", rank("(PARTITION BY u.name ORDER BY u.id)")));
+        same(&format!("SELECT {} FROM users u WINDOW w AS (PARTITION BY u.name ORDER BY u.id), v AS (w ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)", rank("v")), &format!("SELECT {} FROM users u", rank("(PARTITION BY u.name ORDER BY u.id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)")));
+        // An aggregate in the window is one of the value's, read apart from a plain column where no
+        // probe can carry the GROUP BY.
+        same(&format!("SELECT u.id, {} FROM users u GROUP BY 1 WINDOW w AS (ORDER BY count(*))", rank("w")), &format!("SELECT u.id, {} FROM users u GROUP BY 1", rank("(ORDER BY count(*))")));
+        // A placeholder in the window costs the value that names it and no other.
+        same(&format!("SELECT {} FROM users u WINDOW w AS (ORDER BY u.id + $1)", rank("w")), &format!("SELECT {} FROM users u", rank("(ORDER BY u.id + $1)")));
+        // A subquery names windows of its own.
+        same("SELECT (SELECT jsonb_build_object('r', rank() OVER w) FROM posts p WINDOW w AS (ORDER BY p.id) LIMIT 1) AS o FROM users u WINDOW w AS (ORDER BY u.name)", "SELECT (SELECT jsonb_build_object('r', rank() OVER (ORDER BY p.id)) FROM posts p LIMIT 1) AS o FROM users u");
     }
 
     #[test]

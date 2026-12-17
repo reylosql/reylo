@@ -162,48 +162,14 @@ impl Rows {
     /// whether it reads a row that may be missing anywhere ([`Rows::reads_missing`]).
     pub fn rewrite(&self, expr: &Node, no_column: &dyn Fn(&str) -> bool) -> (Node, bool) {
         let mut out = expr.clone();
-        self.map(&mut out, no_column);
-        (out, self.reads_missing(expr, &|name| !no_column(name)))
-    }
-
-    fn map(&self, node: &mut Node, no_column: &dyn Fn(&str) -> bool) {
-        let each = |nodes: &mut [Node]| nodes.iter_mut().for_each(|n| self.map(n, no_column));
-        match node.node.as_mut() {
-            Some(NodeEnum::ColumnRef(c)) => {
+        visit(&mut out, &mut |node| {
+            if let NodeEnum::ColumnRef(c) = node {
                 if let Some((read, _)) = self.read(c, no_column) {
                     *c = read;
                 }
             }
-            Some(NodeEnum::AExpr(a)) => {
-                a.lexpr.iter_mut().chain(a.rexpr.iter_mut()).for_each(|n| self.map(n, no_column));
-            }
-            Some(NodeEnum::BoolExpr(b)) => each(&mut b.args),
-            Some(NodeEnum::FuncCall(f)) => {
-                each(&mut f.args);
-                each(&mut f.agg_order);
-                f.agg_filter.iter_mut().for_each(|n| self.map(n, no_column));
-            }
-            Some(NodeEnum::TypeCast(t)) => t.arg.iter_mut().for_each(|n| self.map(n, no_column)),
-            Some(NodeEnum::CollateClause(c)) => c.arg.iter_mut().for_each(|n| self.map(n, no_column)),
-            Some(NodeEnum::NamedArgExpr(a)) => a.arg.iter_mut().for_each(|n| self.map(n, no_column)),
-            Some(NodeEnum::CoalesceExpr(c)) => each(&mut c.args),
-            Some(NodeEnum::MinMaxExpr(m)) => each(&mut m.args),
-            Some(NodeEnum::CaseExpr(c)) => {
-                c.arg.iter_mut().chain(c.defresult.iter_mut()).for_each(|n| self.map(n, no_column));
-                each(&mut c.args);
-            }
-            Some(NodeEnum::CaseWhen(w)) => w.expr.iter_mut().chain(w.result.iter_mut()).for_each(|n| self.map(n, no_column)),
-            Some(NodeEnum::NullTest(t)) => t.arg.iter_mut().for_each(|n| self.map(n, no_column)),
-            Some(NodeEnum::BooleanTest(t)) => t.arg.iter_mut().for_each(|n| self.map(n, no_column)),
-            Some(NodeEnum::AArrayExpr(a)) => each(&mut a.elements),
-            Some(NodeEnum::RowExpr(r)) => each(&mut r.args),
-            Some(NodeEnum::AIndirection(i)) => i.arg.iter_mut().for_each(|n| self.map(n, no_column)),
-            Some(NodeEnum::List(l)) => each(&mut l.items),
-            Some(NodeEnum::SortBy(s)) => s.node.iter_mut().for_each(|n| self.map(n, no_column)),
-            // A subquery has names of its own, and anything else is left as it is written: a probe
-            // that still reads `o.name` fails to describe, and proves nothing.
-            _ => {}
-        }
+        });
+        (out, self.reads_missing(expr, &|name| !no_column(name)))
     }
 
     /// Whether an expression of the RETURNING list may read a row that a returned row lacks:
@@ -275,6 +241,53 @@ pub fn target(sql: &str) -> Option<String> {
         _ => return None,
     };
     Some(crate::analyze::relation_name(&relation.schemaname, &relation.relname))
+}
+
+/// Calls `each` on an expression and on every expression in it outside its subqueries, whose names
+/// are their own. A kind not read here is left as it is written: a probe that still holds what `each`
+/// would have rewritten fails to describe, and proves nothing.
+pub(crate) fn visit(node: &mut Node, each: &mut dyn FnMut(&mut NodeEnum)) {
+    fn all<'n>(nodes: impl Iterator<Item = &'n mut Node>, each: &mut dyn FnMut(&mut NodeEnum)) {
+        nodes.for_each(|n| visit(n, each));
+    }
+    fn one(node: &mut Option<Box<Node>>, each: &mut dyn FnMut(&mut NodeEnum)) {
+        all(node.as_deref_mut().into_iter(), each);
+    }
+    let Some(node) = node.node.as_mut() else { return };
+    each(node);
+    match node {
+        NodeEnum::AExpr(a) => {
+            one(&mut a.lexpr, each);
+            one(&mut a.rexpr, each);
+        }
+        NodeEnum::BoolExpr(b) => all(b.args.iter_mut(), each),
+        NodeEnum::FuncCall(f) => {
+            all(f.args.iter_mut().chain(f.agg_order.iter_mut()), each);
+            one(&mut f.agg_filter, each);
+        }
+        NodeEnum::TypeCast(t) => one(&mut t.arg, each),
+        NodeEnum::CollateClause(c) => one(&mut c.arg, each),
+        NodeEnum::NamedArgExpr(a) => one(&mut a.arg, each),
+        NodeEnum::CoalesceExpr(c) => all(c.args.iter_mut(), each),
+        NodeEnum::MinMaxExpr(m) => all(m.args.iter_mut(), each),
+        NodeEnum::CaseExpr(c) => {
+            one(&mut c.arg, each);
+            one(&mut c.defresult, each);
+            all(c.args.iter_mut(), each);
+        }
+        NodeEnum::CaseWhen(w) => {
+            one(&mut w.expr, each);
+            one(&mut w.result, each);
+        }
+        NodeEnum::NullTest(t) => one(&mut t.arg, each),
+        NodeEnum::BooleanTest(t) => one(&mut t.arg, each),
+        NodeEnum::AArrayExpr(a) => all(a.elements.iter_mut(), each),
+        NodeEnum::RowExpr(r) => all(r.args.iter_mut(), each),
+        NodeEnum::AIndirection(i) => one(&mut i.arg, each),
+        NodeEnum::List(l) => all(l.items.iter_mut(), each),
+        NodeEnum::SortBy(s) => one(&mut s.node, each),
+        _ => {}
+    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,1 @@
+select r.region, (select jsonb_agg(x.doc) from (select jsonb_build_object('rank', rank() over w, 'price', s.price) as doc from sales s where s.region = r.region window w as (order by s.id)) x) as docs from regions r

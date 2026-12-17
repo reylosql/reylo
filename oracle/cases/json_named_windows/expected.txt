@@ -1,0 +1,23 @@
+chained.sql: many () -> { doc: jsonb { rank: int64, price: number(decimal) | 'NaN' } }
+clause_unused.sql: many () -> { doc: jsonb { price: number(decimal) | 'NaN' } }
+copied.sql: many () -> { doc: jsonb { rank: int64, price: number(decimal) | 'NaN' } }
+correlated_window.sql: many () -> { doc: jsonb { rank: int64, price: number(decimal) | 'NaN' }? }
+framed.sql: many () -> { doc: jsonb { first: number(decimal) | 'NaN' | 'Infinity' | '-Infinity', next: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')?, price: number(decimal) | 'NaN' } }
+grouped.sql: many () -> { doc: jsonb { region: string, total: number(decimal) | 'NaN' | 'Infinity' | '-Infinity', rank: int64 } }
+in_case.sql: many () -> { doc: jsonb { rank: int64, price: number(decimal) | 'NaN' }? }
+inline.sql: many () -> { doc: jsonb { rank: int64, price: number(decimal) | 'NaN', qty: int64? } }
+json_text.sql: many () -> { doc: json { rank: int64, price: number(decimal) | 'NaN' } }
+lateral.sql: many () -> { doc: jsonb { rank: int64, price: number(decimal) | 'NaN' }, beside: jsonb { region: string } }
+one_object.sql: many () -> { doc: jsonb { rank: int64, price: number(decimal) | 'NaN', qty: int64? } }
+outer_join.sql: many () -> { doc: jsonb { rank: int64, manager: string?, price: number(decimal) | 'NaN' } }
+parameter_in_window.sql: many (1: int8) -> { doc: jsonb { total: number(decimal) | 'NaN' | 'Infinity' | '-Infinity', price: number(decimal) | 'NaN' } }
+parameter_partition.sql: many (1: text(¬NUL)) -> { doc: jsonb { rank: int64, price: number(decimal) | 'NaN' } }
+returning_row.sql: one () -> { doc: jsonb { price: number(decimal) | 'NaN' } }
+running_total.sql: many () -> { doc: jsonb { total: number(decimal) | 'NaN' | 'Infinity' | '-Infinity', share: number(decimal) | 'NaN' | 'Infinity' | '-Infinity', price: number(decimal) | 'NaN' } }
+same_name_inside.sql: many () -> { doc: jsonb { outer: int64, inner: int64?, price: number(decimal) | 'NaN' } }
+scalar_subquery.sql: many () -> { doc: jsonb { rank: int64, price: number(decimal) | 'NaN' }?, beside: jsonb { manager: string? } }
+sql_json.sql: many () -> { doc: json { rank: int64, price: number(decimal) | 'NaN' } }
+subquery.sql: many () -> { region: text(¬NUL), docs: jsonb any[]? } key (region)
+two_objects.sql: many () -> { ranked: jsonb { rank: int64 }, doc: jsonb { price: number(decimal) | 'NaN', qty: int64? } }
+windowed_array.sql: many () -> { prices: jsonb (number(decimal) | 'NaN')[], doc: jsonb { price: number(decimal) | 'NaN' } }
+with_query.sql: many () -> { doc: jsonb { rank: int64, price: number(decimal) | 'NaN' } }

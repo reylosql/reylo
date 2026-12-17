@@ -5114,7 +5114,7 @@ impl Reader<'_> {
             return operand;
         }
         let Some(leaves) = self.leaves.as_mut() else { return operand };
-        leaves.push(arg.clone());
+        leaves.push(windows_inline(arg, self.windows).unwrap_or_else(|| arg.clone()));
         self.sources.push(arg.clone());
         let at = leaves.len() - 1;
         self.operands.push(at);
@@ -5573,6 +5573,56 @@ pub(crate) fn frame_holds_current_row(over: &protobuf::WindowDef, windows: &[Nod
         })
     };
     frame.is_some_and(|w| holds_current_row(w.frame_options) && range_offsets_hold_it(w))
+}
+
+/// `expr` with each window it names, of the `WINDOW` clause of the SELECT it stands in, written where it
+/// is called, so that a statement holding the expression alone reads it as that SELECT does: `OVER w`
+/// as `w` is defined, and `OVER (w …)` with the partitioning of the window it copies, and its ordering
+/// where it has none, under a frame of its own (`transformWindowDefinitions`). None where it names none.
+pub(crate) fn windows_inline(expr: &Node, windows: &[Node]) -> Option<Node> {
+    /// The window a name defines, and those defined before it, which it may copy.
+    fn named<'w>(name: &str, windows: &'w [Node]) -> Option<(&'w protobuf::WindowDef, &'w [Node])> {
+        windows.iter().enumerate().find_map(|(at, w)| match w.node.as_ref() {
+            Some(NodeEnum::WindowDef(w)) if w.name == name => Some((&**w, &windows[..at])),
+            _ => None,
+        })
+    }
+    fn whole(window: &protobuf::WindowDef, windows: &[Node]) -> Option<protobuf::WindowDef> {
+        let mut out = protobuf::WindowDef { name: String::new(), refname: String::new(), ..window.clone() };
+        if !window.refname.is_empty() {
+            let (copied, before) = named(&window.refname, windows)?;
+            let copied = whole(copied, before)?;
+            out.partition_clause = copied.partition_clause;
+            if out.order_clause.is_empty() {
+                out.order_clause = copied.order_clause;
+            }
+        }
+        Some(out)
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    let mut out = expr.clone();
+    let mut found = false;
+    crate::returning::visit(&mut out, &mut |node| {
+        let over = match node {
+            NodeEnum::FuncCall(call) => call.over.as_deref_mut(),
+            NodeEnum::JsonObjectAgg(agg) => agg.constructor.as_deref_mut().and_then(|c| c.over.as_deref_mut()),
+            NodeEnum::JsonArrayAgg(agg) => agg.constructor.as_deref_mut().and_then(|c| c.over.as_deref_mut()),
+            _ => None,
+        };
+        let Some(over) = over else { return };
+        let inline = if over.name.is_empty() {
+            (!over.refname.is_empty()).then(|| whole(over, windows)).flatten()
+        } else {
+            named(&over.name, windows).and_then(|(window, before)| whole(window, before))
+        };
+        if let Some(inline) = inline {
+            *over = inline;
+            found = true;
+        }
+    });
+    found.then_some(out)
 }
 
 /// Whether a RANGE frame's offsets keep the current row in it. Postgres checks an interval
