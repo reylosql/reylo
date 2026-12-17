@@ -5,7 +5,8 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
-import { connect, createServer, type AddressInfo } from "node:net";
+import { createServer, request } from "node:http";
+import type { AddressInfo } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -668,15 +669,18 @@ test("ClickHouse: reylo generate types each column as the catalog declares it, i
     alter table source modify column n Nullable(String);
     `,
   );
-  // Each request the generator's run makes passes through here, counted by its request line.
+  // Each request the generator's run makes passes through here, counted as HTTP parses it, and
+  // sent on to the server with its body, its answer streamed back with its status and headers.
   let requests = 0;
   const server = new URL(address);
-  const relay = createServer((socket) => {
-    const upstream = connect(Number(server.port), server.hostname);
-    socket.on("data", (chunk) => (requests += chunk.toString("latin1").match(/^(?:GET|POST) \S+ HTTP\/1\.[01]\r$/gm)?.length ?? 0));
-    socket.pipe(upstream).pipe(socket);
-    socket.on("error", () => upstream.destroy());
-    upstream.on("error", () => socket.destroy());
+  const relay = createServer((incoming, answer) => {
+    requests++;
+    const upstream = request({ host: server.hostname, port: server.port, method: incoming.method, path: incoming.url, headers: incoming.headers }, (response) => {
+      answer.writeHead(response.statusCode!, response.rawHeaders);
+      response.pipe(answer);
+    });
+    upstream.on("error", () => answer.destroy());
+    incoming.pipe(upstream);
   });
   await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
   const through = new URL(address);
