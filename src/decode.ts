@@ -680,7 +680,7 @@ async function queryPg(c: AnyClient, text: string, values: unknown[], columns: C
   const signal = cancellable(c) ? take?.(false) : undefined;
   if (signal === undefined) return pgFamily(c, (types) => c.query({ text, values, types }), columns, load, exact);
   const types = pgTypes(c, exact);
-  const client = await checkedOut<AnyClient>(c.connect(), signal, (client) => client.release());
+  const client = await checkedOut<AnyClient>(c.connect(), signal, releaseIdle);
   let cancel: { end(): void } | undefined;
   let failed = false;
   // A checked-out client the connection drops emits an error, which pool.query() listens for too.
@@ -688,9 +688,10 @@ async function queryPg(c: AnyClient, text: string, values: unknown[], columns: C
   client.on("error", fail);
   let result: PgResult;
   try {
-    // A `connect` listener's statement may still run on a new client: Postgres's cancel request
-    // stops whatever the connection runs when it lands, so this one is sent once that is done.
-    if (client.readyForQuery !== true) await drained(client, signal);
+    // A `connect` listener's statements may still run on a new client: Postgres's cancel request
+    // stops whatever the connection runs when it lands, so this one is sent once it is idle.
+    while (client.readyForQuery !== true) await drained(client, signal);
+    if (signal.aborted) throw signal.reason;
     const running = client.query({ text, values, types: types.table });
     // An error from here on may leave the connection in any state, so the client goes, as pool.query()'s does.
     running.catch(fail);
@@ -699,8 +700,9 @@ async function queryPg(c: AnyClient, text: string, values: unknown[], columns: C
     cancel?.end();
     client.off("error", fail);
     // Destroyed after a cancel request, so one that lands late stops nothing of the next
-    // borrower's, and after an error, as pool.query() does.
-    client.release(failed || cancel !== undefined);
+    // borrower's, and after an error, as pool.query() does; else given back once idle.
+    if (failed || cancel !== undefined) client.release(true);
+    else releaseIdle(client);
   }
   // What the result needs from the catalog is read on the pool, never on a client a cancel may still reach.
   return pgFamilyRows(c, types, result, columns, load, exact);
@@ -719,6 +721,22 @@ function deepest(c: AnyClient, key: string): AnyClient | undefined {
     if (Object.prototype.hasOwnProperty.call(proto, key)) found = proto;
   }
   return found;
+}
+
+/** Gives `client` back to its pool once it runs nothing, a `connect` listener's statements included, or destroyed if its connection ends first. */
+function releaseIdle(client: AnyClient): void {
+  if (client.readyForQuery === true) return void client.release();
+  const settle = (destroy: boolean) => {
+    client.off("drain", idle);
+    client.off("error", lost);
+    client.off("end", lost);
+    client.release(destroy);
+  };
+  const idle = () => (client.readyForQuery === true ? settle(false) : undefined);
+  const lost = () => settle(true);
+  client.on("drain", idle);
+  client.once("error", lost);
+  client.once("end", lost);
 }
 
 /** Once `client` has run every statement queued on it; its error if its connection ends first, or the signal's reason if that aborts first. */

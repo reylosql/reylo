@@ -138,6 +138,15 @@ async function runsToItsEnd<T>(run: (signal: AbortSignal) => Promise<T>): Promis
   return value;
 }
 
+/** Once every statement in `runs` has settled, those added while waiting too, and the client has had a moment to go back to its pool. */
+async function settled(runs: Promise<unknown>[]) {
+  for (let seen = -1; seen !== runs.length; ) {
+    seen = runs.length;
+    await Promise.all(runs);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
 /** A statement of five seconds a signal of `after` ms (150 by default) cancelled on the server: rejected with the signal's reason well before it would have ended. */
 async function cancels(run: (signal: AbortSignal) => Promise<unknown>, after = 150) {
   const signal = AbortSignal.timeout(after);
@@ -192,11 +201,36 @@ test("pg: on a Pool, a running statement is cancelled on the server, a write too
     // A connect listener's own statement on a new client runs before the cancel can reach anything.
     const setup = new pg.Pool({ connectionString: PG, max: 1 });
     const setupRuns: Promise<unknown>[] = [];
-    setup.on("connect", (c: { query(sql: string): Promise<unknown> }) => void setupRuns.push(c.query("select pg_sleep(0.3)")));
+    // Its second statement, queued once the first is done, runs before Reylo's too.
+    setup.on("connect", (c: { query(sql: string): Promise<unknown>; once(event: "drain", listener: () => void): void }) => {
+      setupRuns.push(c.query("select pg_sleep(0.3)"));
+      c.once("drain", () => void setupRuns.push(c.query("select pg_sleep(0.2)")));
+    });
     try {
       await assert.rejects(one.run(setup, {}, { signal: AbortSignal.timeout(100) }), { name: "TimeoutError" });
-      await Promise.all(setupRuns);
+      // Aborted while it was being set up, the client goes back once it is idle.
+      assert.equal(setup.idleCount, 0);
+      await settled(setupRuns);
+      assert.equal(setupRuns.length, 2);
+      assert.equal(setup.idleCount, 1);
       assert.equal(await one.run(setup, {}, { signal: new AbortController().signal }), 1);
+      // Aborted while the second runs, setup still finishes, and the write is never sent.
+      setupRuns.length = 0;
+      await client.query("create table reylo_setup_write (id int)");
+      const fresh = new pg.Pool({ connectionString: PG, max: 1 });
+      fresh.on("connect", (c: { query(sql: string): Promise<unknown>; once(event: "drain", listener: () => void): void }) => {
+        setupRuns.push(c.query("select 1"));
+        c.once("drain", () => void setupRuns.push(c.query("select pg_sleep(0.4)")));
+      });
+      try {
+        const write = defineQuery<Record<never, never>, never, "none", "postgres">({ dialect: "postgres", sql: "insert into reylo_setup_write values (1)", params: [], cardinality: "none" });
+        await assert.rejects(write.run(fresh, {}, { signal: AbortSignal.timeout(100) }), { name: "TimeoutError" });
+        await settled(setupRuns);
+        assert.equal((await client.query("select count(*)::int as n from reylo_setup_write")).rows[0].n, 0);
+      } finally {
+        await fresh.end();
+        await client.query("drop table reylo_setup_write");
+      }
     } finally {
       await setup.end();
     }
