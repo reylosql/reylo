@@ -74,9 +74,11 @@ macro_rules! harmless_function {
 /// `(name, access, foreign, acted)` for each relation the statement reaches, qualified by its schema,
 /// with the most it may do to its rows (2 writes, 1 locks, 0 reads), whether it is a foreign table,
 /// and, the same in every row, whether a foreign key's action may fire on a relation the statement
-/// writes itself: a delete's on a delete (on an update too before Postgres 15, where moving a row to
-/// another partition deletes it), an update's on an update that sets a column the key refers to,
-/// which changes rows outside the statement's plan; and a row with no
+/// writes itself: a delete's on a delete (on an update of a partitioned table too before Postgres 15,
+/// where moving a row to another partition deletes it), an update's on an update that sets a column
+/// the key refers to (any, through a view, whose names the table's columns need not share, and a
+/// stored generated one, which a column it is made from sets), which changes rows outside the
+/// statement's plan; and a row with no
 /// name where a default the statement may run calls `nextval` or `setval` and records no sequence,
 /// since it names one only as it runs (`nextval(('s'::text)::regclass)`, as old dumps write it).
 ///
@@ -145,10 +147,13 @@ pub const TABLES_QUERY: &str = concat!(
     acted(fired) AS (SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k JOIN own ON k.confrelid OPERATOR(pg_catalog.=) own.oid \
       WHERE k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" AND ( \
         k.confdeltype OPERATOR(pg_catalog.=) ANY ('{c,n,d}'::pg_catalog.\"char\"[]) AND ($9::pg_catalog.bool OR $10::pg_catalog.bool \
-          AND pg_catalog.to_number(pg_catalog.current_setting('server_version_num'::pg_catalog.text), '999999'::pg_catalog.text) OPERATOR(pg_catalog.<) '150000'::pg_catalog.numeric) \
-        OR k.confupdtype OPERATOR(pg_catalog.=) ANY ('{c,n,d}'::pg_catalog.\"char\"[]) AND $10::pg_catalog.bool AND EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a \
-          WHERE a.attrelid OPERATOR(pg_catalog.=) k.confrelid AND a.attnum OPERATOR(pg_catalog.=) ANY (k.confkey) \
-            AND a.attname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($11::pg_catalog.text[]))))) \
+          AND pg_catalog.to_number(pg_catalog.current_setting('server_version_num'::pg_catalog.text), '999999'::pg_catalog.text) OPERATOR(pg_catalog.<) '150000'::pg_catalog.numeric \
+          AND EXISTS (SELECT 1 FROM pg_catalog.pg_class p WHERE p.oid OPERATOR(pg_catalog.=) k.confrelid AND p.relkind OPERATOR(pg_catalog.=) 'p'::pg_catalog.\"char\")) \
+        OR k.confupdtype OPERATOR(pg_catalog.=) ANY ('{c,n,d}'::pg_catalog.\"char\"[]) AND $10::pg_catalog.bool AND ( \
+          '*'::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($11::pg_catalog.text[]) \
+          OR EXISTS (SELECT 1 FROM named n JOIN pg_catalog.pg_class v ON v.oid OPERATOR(pg_catalog.=) n.oid WHERE n.written AND v.relkind OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\") \
+          OR EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a WHERE a.attrelid OPERATOR(pg_catalog.=) k.confrelid AND a.attnum OPERATOR(pg_catalog.=) ANY (k.confkey) \
+            AND (a.attname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($11::pg_catalog.text[]) OR a.attgenerated OPERATOR(pg_catalog.=) 's'::pg_catalog.\"char\")))))) \
     SELECT ", qualified!(), ", \
       pg_catalog.max(a.access), c.relkind OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\", (SELECT acted.fired FROM acted) \
     FROM reached a JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) a.oid JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace \
