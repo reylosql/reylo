@@ -760,7 +760,7 @@ pub fn describe(sql: &str, host: &Host) -> Lazy<Result<DescribedStatement, DbErr
         let session = Session::default();
         let engine = Engine::new(host, &session);
         let parsed = analyze::analyze(sql).ok();
-        let trust = session.trust(host).map(|trust| Trust { null_equals: infer::compares_with_null(sql), ..trust.clone() });
+        let trust = session.statement_trust(host, sql, parsed.as_ref());
         let relations = relations_of(parsed.as_ref());
         engine.described(sql, parsed.as_ref(), &relations, trust.as_ref(), &[]).map(|r| r.map(|(_, described)| described))
     })
@@ -798,7 +798,7 @@ pub fn shaped(sql: &str, host: &Host) -> Lazy<Result<ShapedStatement, DbError>> 
         let session = Session::default();
         let engine = Engine::new(host, &session);
         let parsed = analyze::analyze(sql).ok();
-        let trust = session.trust(host).map(|trust| Trust { null_equals: infer::compares_with_null(sql), ..trust.clone() });
+        let trust = session.statement_trust(host, sql, parsed.as_ref());
         let relations = relations_of(parsed.as_ref());
         let described = engine.described(sql, parsed.as_ref(), &relations, trust.as_ref(), &[]);
         let columns = columns_where(true, sql, host);
@@ -976,42 +976,58 @@ impl Session {
         self.trust.get_or_init(|| shared_trust(host)).as_deref()
     }
 
+    /// Whether a predicate may be reused depends on the statement's own calls, even when
+    /// the host only asks for the described columns or their shapes.
+    fn statement_trust(&self, host: &Host, sql: &str, parsed: Option<&Parsed>) -> Lazy<Trust> {
+        let (trust, immutable) = (self.trust(host), immutable(host, parsed, self));
+        Some(Trust { null_equals: infer::compares_with_null(sql), immutable: Some(std::sync::Arc::new(immutable?)), ..trust?.clone() })
+    }
+
     /// The session's [`set_returning_operators`].
     fn operators(&self, host: &Host) -> Lazy<&Operators> {
         self.operators.get_or_init(|| set_returning_operators(host)).as_ref()
     }
 }
 
-/// The operators some set-returning function implements, the set-returning functions one argument
-/// can call, and the operators a function that is not immutable implements.
-type Operators = (HashSet<String>, HashSet<String>, HashSet<String>);
+/// The operators and field selections that might return a set or vary between calls.
+struct Operators {
+    set_returning: HashSet<String>,
+    attributes: HashSet<String>,
+    acting_attributes: Option<std::sync::Arc<HashSet<String>>>,
+    aggregate_attributes: Option<HashSet<String>>,
+    mutable: HashSet<String>,
+}
 
 /// The session's [`Operators`].
 fn set_returning_operators(host: &Host) -> Lazy<Operators> {
-    let names = |sql, set_returning: bool| {
-        host.rows(sql, vec![], Scope::Session).map(|rows| rows.unwrap_or_default().iter().filter(|r| !set_returning || r.get(1).and_then(as_bool) == Some(true)).filter_map(|r| r.first().and_then(as_str).map(String::from)).collect::<HashSet<String>>())
-    };
-    let (operators, attributes) = (names(cardinality::SET_RETURNING_OPERATORS_QUERY, false), names(cardinality::ATTRIBUTE_FUNCTIONS_QUERY, true));
+    let operators = host.rows(cardinality::SET_RETURNING_OPERATORS_QUERY, vec![], Scope::Session);
+    let attributes = host.rows(cardinality::ATTRIBUTE_FUNCTIONS_QUERY, vec![], Scope::Session);
     // A server that refuses the question leaves every operator mutable.
     let mutable = host.rows(cardinality::MUTABLE_OPERATORS_QUERY, vec![], Scope::Session).map(|rows| match rows {
         Ok(rows) => rows.iter().filter_map(|r| r.first().and_then(as_str).map(String::from)).collect(),
         Err(_) => infer::postgres_operator_names().into_iter().map(String::from).collect::<HashSet<String>>(),
     });
-    Some((operators?, attributes?, mutable?))
+    let attributes = attributes?.ok();
+    Some(Operators {
+        set_returning: operators?.unwrap_or_default().iter().filter_map(|r| r.first().and_then(as_str).map(String::from)).collect(),
+        attributes: attributes.as_deref().unwrap_or_default().iter().filter(|r| r.get(1).and_then(as_bool) == Some(true)).filter_map(|r| r.first().and_then(as_str).map(String::from)).collect(),
+        acting_attributes: attributes.as_deref().map(crate::errors::acting_attributes).map(std::sync::Arc::new),
+        aggregate_attributes: attributes.as_deref().map(|rows| rows.iter().filter(|r| r.get(3).and_then(as_bool) != Some(false)).filter_map(|r| r.first().and_then(as_str).map(String::from)).collect()),
+        mutable: mutable?,
+    })
 }
 
 /// What the catalog says of the functions `functions` names and of every operator, for the
 /// narrowing of expressions ([`infer::Immutable`]): the functions whose every overload is
 /// immutable, a user's or an extension's `language sql` one left out, since its body may belie
 /// its label; those whose every overload is an aggregate; the operators a function that is not
-/// immutable implements. A question in the same round as the row-count proof's, with the same
-/// answers.
-fn immutable(host: &Host, functions: &[String], session: &Session) -> Lazy<infer::Immutable> {
+/// immutable implements; and the field selections that may call a function twice.
+fn immutable(host: &Host, parsed: Option<&Parsed>, session: &Session) -> Lazy<infer::Immutable> {
+    let functions = parsed.map(|p| p.functions.as_slice()).unwrap_or(&[]);
     let rows = if functions.is_empty() { Some(Ok(Vec::new())) } else { host.query_each(cardinality::FUNCTIONS_QUERY, functions.iter().map(|f| vec![json!([f])]), Scope::Statement) };
-    let operators = session.operators(host);
-    let (rows, (_, _, mutable_operators)) = (rows?, operators?);
-    let mut immutable = infer::Immutable { mutable_operators: mutable_operators.clone(), ..Default::default() };
-    for row in rows.unwrap_or_default() {
+    let operators = session.operators(host)?;
+    let mut immutable = infer::Immutable { mutable_operators: operators.mutable.clone(), field_calls: operators.acting_attributes.clone(), aggregate_fields: operators.aggregate_attributes.clone(), ..Default::default() };
+    for row in rows?.unwrap_or_default() {
         let Some(name) = row.first().and_then(as_str) else { continue };
         let flag = |at: usize| row.get(at).and_then(as_bool);
         if flag(2) == Some(false) && flag(3) == Some(false) && flag(5) == Some(false) {
@@ -1172,10 +1188,9 @@ struct Engine<'a> {
     /// view's columns, so they are settled from this statement instead. Not a materialized
     /// view's: its rows are those the statement returned at its last REFRESH.
     views: RefCell<HashMap<u32, String>>,
-    /// The WITH queries being settled, outermost first: the statement text of each, the columns
-    /// taken as nullable for a read of the query from inside itself, and whether such a read
-    /// happened. See `with_columns`.
-    with_stack: RefCell<Vec<(String, HashSet<String>, bool)>>,
+    /// The WITH queries being settled, outermost first: the statement text of each, the output
+    /// positions taken as nullable for a read from inside itself, and whether such a read happened.
+    with_stack: RefCell<Vec<(String, HashSet<usize>, bool)>>,
     /// The statements probed so far. The budget is on distinct statements, which is what costs
     /// a describe; settling one again under another assumption costs nothing.
     probed: RefCell<HashSet<String>>,
@@ -1336,12 +1351,9 @@ impl<'a> Engine<'a> {
             diagnostics.push(diag(format!("The parameter {written} is cast to nullable(…), but it is written to {relation}.{column}, which refuses null: cast it to its type alone."), at.start, at.end - at.start, crate::structured::CODE));
         }
         let nullable = nullable.map(|n| n.params);
-        let immutable = immutable(self.host, parsed.as_ref().map(|p| p.functions.as_slice()).unwrap_or(&[]), self.session);
-        let trust = self.session.trust(self.host).cloned().zip(nullable.clone()).zip(immutable).map(|((mut trust, nullable), immutable)| {
+        let trust = self.session.statement_trust(self.host, &rewritten.sql, parsed.as_ref()).zip(nullable.clone()).map(|(mut trust, nullable)| {
             trust.non_null_params = true;
             trust.nullable_params = nullable;
-            trust.null_equals = infer::compares_with_null(&rewritten.sql);
-            trust.immutable = Some(std::sync::Arc::new(immutable));
             trust
         });
         let operators = self.session.operators(self.host);
@@ -3319,23 +3331,25 @@ impl<'a> Engine<'a> {
             if query.sql.is_empty() {
                 continue;
             }
-            // The query reading itself: the answer is the assumption it is being settled under,
-            // for the columns it reads by name. A `*` there finds no column list of its width. A
+            // The query reading itself: assume only outputs the server actually described,
+            // by position since the two reads may rename them. Another name can be a call. A
             // probe binds nothing, so the statement read from may be one with NULL in place of the
             // query's placeholders (`jsonshape::select_text`): it is the same query.
             let same = jsonshape::without_placeholders(&query.sql);
             if let Some(entry) = self.with_stack.borrow_mut().iter_mut().find(|(text, _, _)| *text == query.sql || jsonshape::without_placeholders(text) == same) {
                 entry.2 = true;
                 self.assumptions.set(self.assumptions.get() + 1);
-                let assumed = &entry.1;
-                let named = reads.iter().filter_map(|r| match r {
-                    ItemRead::Column { item, column } if *item == i => Some(ItemColumn { name: column.clone(), nullable: assumed.contains(column), document: None, values: None }),
-                    _ => None,
+                let Ok(raw) = self.host.describe(&self.pin(&entry.0))? else { continue };
+                let named = raw.columns.iter().enumerate().map(|(at, c)| ItemColumn {
+                    name: query.columns.get(at).cloned().unwrap_or_else(|| c.name.clone()),
+                    nullable: entry.1.contains(&at),
+                    document: None,
+                    values: None,
                 });
                 settled.insert(i, named.collect());
                 continue;
             }
-            let mut assumed: HashSet<String> = HashSet::new();
+            let mut assumed = HashSet::new();
             // The type of the one value a function's probe describes.
             let mut value_type = None;
             loop {
@@ -3394,7 +3408,7 @@ impl<'a> Engine<'a> {
                     .enumerate()
                     .map(|(i, c)| ItemColumn { name: query.columns.get(i).cloned().unwrap_or_else(|| c.name.clone()), nullable: c.nullable, document: c.document.clone(), values: c.values.clone() })
                     .collect();
-                let refuted: Vec<String> = columns.iter().filter(|c| c.nullable && !assumed.contains(&c.name)).map(|c| c.name.clone()).collect();
+                let refuted: Vec<usize> = columns.iter().enumerate().filter_map(|(at, c)| (c.nullable && !assumed.contains(&at)).then_some(at)).collect();
                 if !read_itself || refuted.is_empty() {
                     settled.insert(i, columns);
                     whole.insert(i);
@@ -5538,8 +5552,8 @@ fn merge_keys(into: &mut Catalog, from: Catalog) {
     into.labelled.extend(from.labelled);
 }
 
-fn build_catalog(set_returning: &Operators, rows: CatalogRows) -> Catalog {
-    let mut catalog = Catalog { set_returning_operators: set_returning.0.clone(), set_returning_attributes: set_returning.1.clone(), mutable_operators: set_returning.2.clone(), columns: Columns::from_rows(&rows.columns), ..Catalog::default() };
+fn build_catalog(operators: &Operators, rows: CatalogRows) -> Catalog {
+    let mut catalog = Catalog { set_returning_operators: operators.set_returning.clone(), set_returning_attributes: operators.attributes.clone(), acting_attributes: operators.acting_attributes.clone(), mutable_operators: operators.mutable.clone(), columns: Columns::from_rows(&rows.columns), ..Catalog::default() };
     for row in rows.columns {
         if let (Some(rel), Some(cols)) = (row.first().and_then(as_str), row.get(1).and_then(as_strings)) {
             let types: Vec<Option<u32>> = row.get(2).and_then(Value::as_array).map(|a| a.iter().map(as_u32).collect()).unwrap_or_default();
@@ -5695,7 +5709,7 @@ enum Reading {
     Query(Vec<(Option<String>, Option<(String, bool)>)>),
 }
 
-/// One result column: the name it goes by, where the text says it for certain ([`jsonshape::figured_name`]), and the table reading it is.
+/// One result column: the name it goes by, where the text says it for certain ([`jsonshape::certain_name`]), and the table reading it is.
 type ColumnReading = (Option<String>, Option<(String, bool)>);
 
 /// What the catalog says of a table by the name a statement gives it ([`analyze::relation_name`]),
@@ -5729,7 +5743,7 @@ fn aliased_columns(sql: &str, count: usize, tables: &Tables) -> Vec<Option<(Stri
             (Some(rows), Some(val)) => rows.returned(val),
             (_, val) => (val.cloned().unwrap_or_default(), false),
         };
-        targets_read.push((val, jsonshape::figured_name(rt), missing));
+        targets_read.push((val, jsonshape::certain_name(rt), missing));
     }
     let ctes = cte_names(&[], with);
     let (mut readings, mut order) = (HashMap::new(), Vec::new());
@@ -5832,7 +5846,7 @@ fn query_columns(select: &syntax::postgres::protobuf::SelectStmt, ctes: &[String
         .target_list
         .iter()
         .map(|t| match t.node.as_ref() {
-            Some(NodeEnum::ResTarget(rt)) => Some((rt.val.as_deref().cloned().unwrap_or_default(), jsonshape::figured_name(rt), false)),
+            Some(NodeEnum::ResTarget(rt)) => Some((rt.val.as_deref().cloned().unwrap_or_default(), jsonshape::certain_name(rt), false)),
             _ => None,
         })
         .collect::<Option<_>>()?;
@@ -6088,12 +6102,10 @@ fn result_targets(sql: &str, rewritten: &Rewritten) -> Option<Vec<ResultTarget>>
         .iter()
         .map(|item| {
             let NodeEnum::ResTarget(rt) = item.node.as_ref()? else { return None };
-            if !rt.name.is_empty() {
-                return Some(ResultTarget::Named);
-            }
             let val = rt.val.as_deref()?;
             Some(match val.node.as_ref()? {
                 _ if crate::infer::spreads(val) => ResultTarget::Star,
+                _ if !rt.name.is_empty() => ResultTarget::Named,
                 NodeEnum::ColumnRef(_) => ResultTarget::Named,
                 _ => {
                     let start = rewritten.to_original(rt.location.max(0) as usize).min(sql.len());

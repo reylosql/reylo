@@ -451,7 +451,7 @@ fn names_output(item: &Node, targets: &[Node]) -> bool {
             // A bare column with no alias goes by its own name, which reads that column whether
             // Postgres takes the name for the FROM's or the select list's.
             let own = |rt: &ResTarget| rt.name.is_empty() && matches!(rt.val.as_deref().and_then(|v| v.node.as_ref()), Some(NodeEnum::ColumnRef(_)));
-            targets.iter().any(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if !own(rt) && target_name(rt).as_deref() == Some(name.sval.as_str())))
+            targets.iter().any(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if !own(rt) && certain_name(rt).is_none_or(|n| n == name.sval)))
         }
         _ => false,
     }
@@ -1869,7 +1869,7 @@ fn column_names(body: &SelectStmt, lists: &[Vec<Node>]) -> Option<Vec<Option<Str
         .target_list
         .iter()
         .map(|t| match t.node.as_ref() {
-            Some(NodeEnum::ResTarget(rt)) => target_name(rt),
+            Some(NodeEnum::ResTarget(rt)) => certain_name(rt),
             _ => None,
         })
         .collect();
@@ -2519,72 +2519,54 @@ pub(crate) fn single_target(select: &SelectStmt) -> Option<&ResTarget> {
     }
 }
 
-/// The name the result column carries: its alias, else the name Postgres derives.
-pub(crate) fn target_name(rt: &ResTarget) -> Option<String> {
-    if !rt.name.is_empty() {
-        return Some(rt.name.clone());
-    }
-    default_name(rt.val.as_deref()?)
-}
-
-/// The name the result column carries, where it is its alias or one the port of `FigureColname`
-/// figures: `None` for `?column?` and for a name the port does not know, either of which a bare
-/// name elsewhere in the statement may be.
-pub(crate) fn figured_name(rt: &ResTarget) -> Option<String> {
-    if !rt.name.is_empty() {
-        return Some(rt.name.clone());
-    }
-    figure(rt.val.as_deref()?).map(|(name, _)| name)
-}
-
-/// The name the result column carries for certain: its alias, or the one the port of `FigureColname`
-/// figures at full strength (a column's, a function's, a construct's own). A weaker one (a cast's
-/// type, `case`) stands where the port reads no name for the operand, which Postgres may.
+/// The name of a single output column, if known. An expanding target ignores its alias.
 pub(crate) fn certain_name(rt: &ResTarget) -> Option<String> {
+    let value = rt.val.as_deref()?;
+    if crate::infer::spreads(value) {
+        return None;
+    }
     if !rt.name.is_empty() {
         return Some(rt.name.clone());
     }
-    figure(rt.val.as_deref()?).filter(|(_, strength)| *strength == 2).map(|(name, _)| name)
+    implicit_name(value).map(|(name, _)| name)
 }
 
-/// The name Postgres gives a target with no alias, as its `FigureColname` does for the
-/// expressions a constructor target is: a function's own name, `coalesce`, a cast's operand's
-/// name before the type's, and a scalar subquery's column's. `?column?` where it finds none.
-fn default_name(node: &Node) -> Option<String> {
-    Some(figure(node).map_or_else(|| "?column?".to_string(), |(name, _)| name))
-}
-
-/// The name `FigureColnameInternal` finds for an expression and how strongly: 2 for a name of
-/// its own, 1 for a cast's type, which an outer cast's operand name outranks.
-fn figure(node: &Node) -> Option<(String, u8)> {
+/// The name Postgres gives an entry of a select list that has no alias, with its strength as
+/// Postgres's `FigureColname` ranks it (0 for `?column?`, 1 for a type's or `case`, 2 for a name
+/// of its own); `None` for an expression whose name the engine does not read, which may be any.
+fn implicit_name(node: &Node) -> Option<(String, u8)> {
+    let unnamed = || Some(("?column?".to_string(), 0));
     match node.node.as_ref()? {
-        NodeEnum::ColumnRef(c) => match c.fields.last()?.node.as_ref()? {
-            NodeEnum::String(s) => Some((s.sval.clone(), 2)),
-            _ => None,
+        NodeEnum::ColumnRef(c) => Some((last_string(&c.fields)?, 2)),
+        NodeEnum::FuncCall(f) => Some((last_string(&f.funcname)?, 2)),
+        NodeEnum::AExpr(e) if e.kind == protobuf::AExprKind::AexprNullif as i32 => Some(("nullif".into(), 2)),
+        NodeEnum::AExpr(_) | NodeEnum::AConst(_) | NodeEnum::BoolExpr(_) | NodeEnum::ParamRef(_) | NodeEnum::NullTest(_) | NodeEnum::BooleanTest(_) => unnamed(),
+        NodeEnum::TypeCast(t) => match implicit_name(t.arg.as_deref()?)? {
+            (name, 2) => Some((name, 2)),
+            _ => Some((last_string(&t.type_name.as_ref()?.names)?, 1)),
         },
-        NodeEnum::FuncCall(f) => Some((func_name(f)?, 2)),
-        NodeEnum::CoalesceExpr(_) => Some(("coalesce".to_string(), 2)),
-        NodeEnum::TypeCast(t) => match t.arg.as_deref().and_then(figure) {
-            Some((name, 2)) => Some((name, 2)),
-            _ => Some((t.type_name.as_ref().and_then(|tn| last_string(&tn.names))?, 1)),
+        NodeEnum::CollateClause(c) => implicit_name(c.arg.as_deref()?),
+        NodeEnum::CaseExpr(c) => match c.defresult.as_deref() {
+            None => Some(("case".into(), 1)),
+            Some(d) => match implicit_name(d)? {
+                (name, 2) => Some((name, 2)),
+                _ => Some(("case".into(), 1)),
+            },
         },
-        NodeEnum::CollateClause(c) => figure(c.arg.as_deref()?),
-        // The subquery's one column, by the name it goes by there.
-        NodeEnum::SubLink(s) if s.sub_link_type == protobuf::SubLinkType::ExprSublink as i32 => {
-            let rt = single_target(as_select(s.subselect.as_deref()?)?)?;
-            Some((target_name(rt)?, 2))
-        }
-        NodeEnum::SubLink(s) if s.sub_link_type == protobuf::SubLinkType::ExistsSublink as i32 => Some(("exists".to_string(), 2)),
-        NodeEnum::SubLink(s) if s.sub_link_type == protobuf::SubLinkType::ArraySublink as i32 => Some(("array".to_string(), 2)),
-        NodeEnum::CaseExpr(c) => match c.defresult.as_deref().and_then(figure) {
-            Some((name, 2)) => Some((name, 2)),
-            _ => Some(("case".to_string(), 1)),
-        },
-        NodeEnum::AArrayExpr(_) => Some(("array".to_string(), 2)),
-        NodeEnum::RowExpr(_) => Some(("row".to_string(), 2)),
-        NodeEnum::MinMaxExpr(m) => Some((if m.op == protobuf::MinMaxOp::IsGreatest as i32 { "greatest" } else { "least" }.to_string(), 2)),
+        NodeEnum::CoalesceExpr(_) => Some(("coalesce".into(), 2)),
+        NodeEnum::AArrayExpr(_) => Some(("array".into(), 2)),
+        NodeEnum::RowExpr(_) => Some(("row".into(), 2)),
+        NodeEnum::GroupingFunc(_) => Some(("grouping".into(), 2)),
+        NodeEnum::MinMaxExpr(m) => Some((if m.op == protobuf::MinMaxOp::IsGreatest as i32 { "greatest" } else { "least" }.into(), 2)),
         NodeEnum::SqlvalueFunction(v) => Some((crate::infer::sql_value_function_name(v)?.to_string(), 2)),
-        NodeEnum::GroupingFunc(_) => Some(("grouping".to_string(), 2)),
+        // A scalar subquery contributes its analyzed output name at full strength, even a
+        // cast's type. Never upgrade a guess about an unknown expression or a star to a name.
+        NodeEnum::SubLink(l) if l.sub_link_type == protobuf::SubLinkType::ExprSublink as i32 => {
+            let rt = single_target(as_select(l.subselect.as_deref()?)?)?;
+            Some((certain_name(rt)?, 2))
+        }
+        NodeEnum::SubLink(l) if l.sub_link_type == protobuf::SubLinkType::ExistsSublink as i32 => Some(("exists".into(), 2)),
+        NodeEnum::SubLink(l) if l.sub_link_type == protobuf::SubLinkType::ArraySublink as i32 => Some(("array".into(), 2)),
         _ => None,
     }
 }
@@ -3439,12 +3421,12 @@ mod tests {
         assert_eq!(first_name("SELECT CASE WHEN id > 1 THEN jsonb_build_object('a', 1) END FROM t").as_deref(), Some("case"));
     }
 
-    /// The name Postgres gives the first target of `sql`, as [`target_name`] reads it.
+    /// The name Postgres gives the first target of `sql`, as [`certain_name`] reads it.
     fn first_name(sql: &str) -> Option<String> {
         let parsed = crate::stack::parse(sql).unwrap();
         let Some(NodeEnum::SelectStmt(s)) = parsed.protobuf.stmts[0].stmt.as_deref().and_then(|n| n.node.as_ref()) else { panic!("{sql}") };
         let Some(NodeEnum::ResTarget(rt)) = s.target_list[0].node.as_ref() else { panic!("{sql}") };
-        target_name(rt)
+        certain_name(rt)
     }
 
     #[test]

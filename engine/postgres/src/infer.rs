@@ -348,6 +348,11 @@ pub(crate) fn untested(s: &SelectStmt, json: Option<&serde_json::Value>, trust: 
                     let windowed = child.get("over").is_some_and(|o| !o.is_null());
                     (!windowed && may_aggregate(child, trust) && (!inside || level.is_none_or(|l| l.may_read(child)))) || walk(child, inside, trust, level)
                 }
+                // An aggregate can also be written as a field selection. Inside a subquery
+                // the same qualifier may mean a different row.
+                "ColumnRef" | "AIndirection" => {
+                    trust.immutable.as_ref().is_some_and(|i| field_call(key, child, i.aggregate_fields.as_ref(), if inside { None } else { level })) || walk(child, inside, trust, level)
+                }
                 // SQL/JSON's aggregates are nodes of their own.
                 "JsonArrayAgg" | "JsonObjectAgg" => !inside || level.is_none_or(|l| l.may_read(child)) || walk(child, inside, trust, level),
                 _ => walk(child, inside, trust, level),
@@ -982,6 +987,12 @@ pub struct Immutable {
     pub listed: HashSet<String>,
     pub some_aggregate: HashSet<String>,
     pub mutable_operators: HashSet<String>,
+    /// Field selections that may call a volatile function or a user's or extension's function.
+    /// The same catalog covers probes of views whose calls the statement itself never names.
+    pub field_calls: Option<std::sync::Arc<HashSet<String>>>,
+    /// Names of one-argument aggregates that field notation can call, unless the query
+    /// that lists them was refused.
+    pub aggregate_fields: Option<HashSet<String>>,
 }
 
 impl Immutable {
@@ -991,11 +1002,15 @@ impl Immutable {
     /// no subquery and no window call. With `group`, it is also a value of the group: every
     /// column it reads stands inside an aggregate call.
     pub fn holds(&self, node: &Node, group: bool) -> bool {
-        fn walk(v: &serde_json::Value, me: &Immutable, aggregated: bool, group: bool) -> bool {
+        self.holds_in(node, group, None)
+    }
+
+    fn holds_in(&self, node: &Node, group: bool, level: Option<&Level>) -> bool {
+        fn walk(v: &serde_json::Value, me: &Immutable, aggregated: bool, group: bool, level: Option<&Level>) -> bool {
             match v {
                 serde_json::Value::Object(map) => map.iter().all(|(key, child)| {
                     if !key.starts_with(|c: char| c.is_ascii_uppercase()) {
-                        return walk(child, me, aggregated, group);
+                        return walk(child, me, aggregated, group, level);
                     }
                     // A constant or a parameter is one value for the whole statement.
                     if matches!(key.as_str(), "AConst" | "ParamRef") {
@@ -1003,8 +1018,8 @@ impl Immutable {
                     }
                     let mut inside = aggregated;
                     let allowed = match key.as_str() {
-                        "ColumnRef" => !group || aggregated,
-                        "String" | "List" | "CoalesceExpr" | "CaseExpr" | "CaseWhen" | "NullTest" | "BooleanTest" | "BoolExpr" | "MinMaxExpr" | "AIndirection" | "AIndices" | "RowExpr" | "CollateClause" => true,
+                        "ColumnRef" | "AIndirection" => (key != "ColumnRef" || !group || aggregated) && !field_call(key, child, me.field_calls.as_deref(), level),
+                        "String" | "List" | "CoalesceExpr" | "CaseExpr" | "CaseWhen" | "NullTest" | "BooleanTest" | "BoolExpr" | "MinMaxExpr" | "AIndices" | "RowExpr" | "CollateClause" => true,
                         "AExpr" => crate::cardinality::operator_names(child).iter().all(|n| !me.mutable_operators.contains(n)),
                         "FuncCall" => {
                             let name = child.get("funcname").and_then(serde_json::Value::as_array).and_then(|n| n.last()).and_then(|n| n.pointer("/node/String/sval")).and_then(serde_json::Value::as_str);
@@ -1014,14 +1029,29 @@ impl Immutable {
                         }
                         _ => false,
                     };
-                    allowed && walk(child, me, inside, group)
+                    allowed && walk(child, me, inside, group, level)
                 }),
-                serde_json::Value::Array(items) => items.iter().all(|i| walk(i, me, aggregated, group)),
+                serde_json::Value::Array(items) => items.iter().all(|i| walk(i, me, aggregated, group, level)),
                 _ => true,
             }
         }
-        serde_json::to_value(node).is_ok_and(|tree| walk(&tree, self, false, group))
+        serde_json::to_value(node).is_ok_and(|tree| walk(&tree, self, false, group, level))
     }
+}
+
+/// A qualified reference can call the function named by its last field. Each selection
+/// after a parenthesized expression can itself be a call, as in `(p).f.g`.
+pub(crate) fn field_call(key: &str, node: &serde_json::Value, calls: Option<&HashSet<String>>, level: Option<&Level>) -> bool {
+    let names = |key: &str| node.get(key).and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(|n| n.pointer("/node/String/sval").and_then(serde_json::Value::as_str));
+    if key == "AIndirection" {
+        return names("indirection").any(|f| calls.is_none_or(|c| c.contains(f)));
+    }
+    column_call(&names("fields").collect::<Vec<_>>(), calls, level)
+}
+
+fn column_call(fields: &[impl AsRef<str>], calls: Option<&HashSet<String>>, level: Option<&Level>) -> bool {
+    let [.., q, f] = fields else { return false };
+    calls.is_none_or(|c| c.contains(f.as_ref())) && !(fields.len() == 2 && level.is_some_and(|l| l.has_column(q.as_ref(), f.as_ref())))
 }
 
 impl Trust {
@@ -1276,7 +1306,7 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
         };
         // A grouping key is NULL in the rows a grouping set leaves it out of, whatever it is.
         let claim = match &keys {
-            Some(keys) => claim.map(|c| keys.null(c, Some((position, crate::jsonshape::figured_name(rt).as_deref(), starred)), val, trust)),
+            Some(keys) => claim.map(|c| keys.null(c, Some((position, crate::jsonshape::certain_name(rt).as_deref(), starred)), val, trust)),
             None => claim,
         };
         if plan.star {
@@ -1325,7 +1355,7 @@ pub fn grouping_nulled(sql: &str, trust: &Trust) -> Option<Vec<bool>> {
                 return Some(true);
             }
             let tree = key_tree(&serde_json::to_value(val).unwrap_or_default());
-            let name = crate::jsonshape::figured_name(rt);
+            let name = crate::jsonshape::certain_name(rt);
             Some(keys.holds(&tree, trust, true) || (keys.constant && !aggregated(&tree, trust)) || keys.is_key(Some((position, name.as_deref(), starred)), &tree))
         })
         .collect()
@@ -1669,7 +1699,7 @@ impl GroupingKeys {
             // A bare name in the GROUP BY may be an output column's, its alias or else the name
             // Postgres gives it (`rollup (coalesce)`), which a name the port does not figure may
             // be any of.
-            let named = match crate::jsonshape::figured_name(rt) {
+            let named = match crate::jsonshape::certain_name(rt) {
                 Some(name) => keys.names.contains(&name),
                 None => !keys.names.is_empty(),
             };
@@ -3463,7 +3493,9 @@ impl Reader<'_> {
                                 Some(NodeEnum::String(s)) => Some(s.sval.clone()),
                                 _ => None,
                             }).collect();
-                            self.narrowed.extend(fields.map(|column| Narrowing { column, expr: None, checks: Vec::new() }));
+                            if let Some(column) = fields.filter(|column| self.repeatable_column(column)) {
+                                self.narrowed.push(Narrowing { column, expr: None, checks: Vec::new() });
+                            }
                         }
                     }
                 }
@@ -3943,7 +3975,7 @@ impl Reader<'_> {
         let value = inner_reader.read(inner);
         // The subquery's own grouping sets null their keys in its rows, as the statement's do.
         // Its one target is output column 1, by the name it carries.
-        let name = single_target(select).and_then(crate::jsonshape::figured_name);
+        let name = single_target(select).and_then(crate::jsonshape::certain_name);
         let value = if select.group_clause.iter().any(|g| matches!(g.node, Some(NodeEnum::GroupingSet(_)))) { GroupingKeys::of(select).null(value, Some((0, name.as_deref(), false)), inner, self.trust) } else { value };
         if array {
             // Its elements are the subquery's values: arrays of arrays where they are arrays
@@ -4822,7 +4854,7 @@ pub fn lateral_columns(sql: &str, trust: &Trust) -> Option<Vec<(String, bool)>> 
         .target_list
         .iter()
         .map(|t| match t.node.as_ref() {
-            Some(NodeEnum::ResTarget(rt)) => crate::jsonshape::target_name(rt),
+            Some(NodeEnum::ResTarget(rt)) => crate::jsonshape::certain_name(rt),
             _ => None,
         })
         .collect::<Option<_>>()?;
@@ -4942,7 +4974,15 @@ impl Scope {
         for item in from {
             inner_quals(item, &mut quals);
         }
-        for qual in quals.into_iter().filter(|_| quals_narrow) {
+        for (join, qual) in quals.into_iter().filter(|_| quals_narrow) {
+            // An ON sees only its two sides. A bare name there may be a whole row, yet
+            // refer to a sibling's column in the SELECT. Carry only tests bound locally.
+            if from.len() != 1 || !std::ptr::eq(join, &from[0]) {
+                let joined = Level::of(std::slice::from_ref(join), &reader.withs, reader.columns);
+                if !joined.local_reads(qual) {
+                    continue;
+                }
+            }
             strict.extend(reader.narrowings(qual, false));
         }
         let converts = conversion_casts(reader.trust).is_some();
@@ -5002,7 +5042,7 @@ impl Scope {
 /// passed its ON; a nulled side's row did not have to, since an outer join adds one of NULLs.
 /// None under an alias on a join, which hides the names those ON clauses read: outside it, the
 /// same spelling names the alias's own column, or another item.
-fn inner_quals<'n>(item: &'n Node, out: &mut Vec<&'n Node>) {
+fn inner_quals<'n>(item: &'n Node, out: &mut Vec<(&'n Node, &'n Node)>) {
     let Some(NodeEnum::JoinExpr(j)) = item.node.as_ref() else { return };
     if j.alias.is_some() {
         return;
@@ -5010,7 +5050,7 @@ fn inner_quals<'n>(item: &'n Node, out: &mut Vec<&'n Node>) {
     let (left, right) = (j.larg.as_deref(), j.rarg.as_deref());
     let sides = match protobuf::JoinType::try_from(j.jointype) {
         Ok(protobuf::JoinType::JoinInner) => {
-            out.extend(j.quals.as_deref());
+            out.extend(j.quals.as_deref().map(|qual| (item, qual)));
             [left, right]
         }
         Ok(protobuf::JoinType::JoinLeft) => [left, None],
@@ -5048,6 +5088,11 @@ fn from_names(item: &Node, tables: &mut HashMap<String, String>, outer_join: &mu
 }
 
 impl Reader<'_> {
+    fn repeatable_column(&self, fields: &[String]) -> bool {
+        let level = self.scope.as_ref().and_then(|s| s.last());
+        self.trust.immutable.as_ref().is_none_or(|i| !column_call(fields, i.field_calls.as_deref(), level))
+    }
+
     /// The column references a test is strict in at its top level ([`strict_in`]), where every
     /// cast it rests on keeps its argument's nullability, and every operator and function it rests
     /// on is the built-in one, or else resolves to it for its operands' types: each such call is
@@ -5065,13 +5110,16 @@ impl Reader<'_> {
             // Another expression than a column, where it is one value wherever the row computes
             // it and the claim rests on built-ins alone.
             if let Some(expr) = &strict.expr {
-                let one_value = self.trust.immutable.as_ref().is_some_and(|immutable| immutable.holds(expr, group));
+                let one_value = self.trust.immutable.as_ref().is_some_and(|immutable| immutable.holds_in(expr, group, self.scope.as_ref().and_then(|s| s.last())));
                 if one_value && !strict.calls.iter().any(|c| self.trust.call_checked(c)) {
                     out.push(Narrowing { column: Vec::new(), expr: Some(written(expr)), checks: Vec::new() });
                 }
                 continue;
             }
             if group || out.iter().any(|n| n.column == strict.column && n.checks.is_empty()) {
+                continue;
+            }
+            if !self.repeatable_column(&strict.column) {
                 continue;
             }
             let mut checks = Vec::new();
@@ -6261,8 +6309,8 @@ fn assignments(list: &[Node]) -> Vec<(String, Option<&Node>)> {
 
 /// Whether a test of the top SELECT's WHERE or of an inner join's ON may narrow a column its target
 /// list reads by another name than the test's: under a `*` ([`Level::star`]), or bare where the
-/// test qualifies it, or the other way round ([`Level::has_column`]). Either needs the columns of
-/// its relations.
+/// test qualifies it, or the other way round. Even two identical qualified names can be
+/// repeated calls unless the item has a column of that name ([`Level::has_column`]).
 pub fn narrows_by_name(sql: &str) -> bool {
     /// Whether the column references under these nodes include a bare name, and one qualified by
     /// a single other.
@@ -6295,13 +6343,13 @@ pub fn narrows_by_name(sql: &str) -> bool {
     for item in &s.from_clause {
         inner_quals(item, &mut quals);
     }
-    let tests: Vec<&Node> = s.where_clause.as_deref().into_iter().chain(quals).collect();
+    let tests: Vec<&Node> = s.where_clause.as_deref().into_iter().chain(quals.into_iter().map(|(_, qual)| qual)).collect();
     if tests.is_empty() {
         return false;
     }
     let star = s.target_list.iter().any(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if rt.val.as_deref().is_some_and(is_star)));
     let ((read_bare, read_qualified), (tested_bare, tested_qualified)) = (forms(&s.target_list), forms(tests));
-    star || (read_bare && tested_qualified) || (read_qualified && tested_bare)
+    star || (read_bare && tested_qualified) || (read_qualified && (tested_bare || tested_qualified))
 }
 
 /// The columns a `*` or `name.*` of a SELECT's target list reads, as qualified references, where

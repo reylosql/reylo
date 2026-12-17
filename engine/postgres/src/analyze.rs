@@ -76,7 +76,7 @@ pub struct Witness {
 
 impl Witness {
     /// The name the test selects from the row, `f` of `q.f`.
-    pub fn field(&self) -> &str {
+    pub(crate) fn field(&self) -> &str {
         self.column.last().map_or("", String::as_str)
     }
 }
@@ -729,7 +729,6 @@ pub fn converted_at(sql: &str) -> Option<Vec<usize>> {
     })
 }
 
-/// Every table name referenced below a node.
 /// The name each FROM item goes by → the relation it is, for the plain tables of a FROM. An alias
 /// on a join hides the names of the items under it.
 fn alias_map(from: &[protobuf::Node]) -> HashMap<String, String> {
@@ -795,22 +794,19 @@ fn reduced_by_joins(item: &protobuf::Node, rel: &str) -> Option<Vec<Witness>> {
             nulled = true;
             witnesses.clear();
         } else if nulled && kind == JoinType::JoinInner as i32 && join.using_clause.is_empty() && !join.is_natural {
-            let strict: Vec<Witness> = join
+            // Any later ON may prove the row present, even when a previous test turns out
+            // to be a call. Only another outer join invalidates the earlier tests.
+            witnesses.extend(join
                 .quals
                 .as_deref()
                 .map(crate::infer::strict_in)
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|st| matches!(st.column.as_slice(), [q, _] if *q == alias))
-                .map(Witness::from)
-                .collect();
-            if !strict.is_empty() {
-                nulled = false;
-                witnesses = strict;
-            }
+                .map(Witness::from));
         }
     }
-    (!nulled && !witnesses.is_empty()).then_some(witnesses)
+    (!witnesses.is_empty()).then_some(witnesses)
 }
 
 /// The name a table in a FROM goes by, its alias's or its own.

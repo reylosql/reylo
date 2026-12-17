@@ -97,6 +97,9 @@ pub struct Catalog {
     pub set_returning_operators: HashSet<String>,
     /// Names of set-returning functions one argument can call, in any schema: `(x).f` and `t.f` call `f` where `x` or `t` has no field of the name.
     pub set_returning_attributes: HashSet<String>,
+    /// Field selections that may call a volatile function, or a user's or extension's,
+    /// by name. None where the server refused the catalog question.
+    pub acting_attributes: Option<std::sync::Arc<HashSet<String>>>,
     /// Per relation, the column lists of its unique keys: every unique, valid, non-partial index
     /// over plain columns. This is the fact [`at_most_one`] rests on, and it is a fact about the
     /// database rather than about the statement — adding an index makes a read provably single
@@ -684,17 +687,16 @@ pub const MUTABLE_OPERATORS_QUERY: &str = "SELECT DISTINCT o.oprname::pg_catalog
 
 /// The functions one argument can call, as `(x).f` and `t.f` do where the value has no field `f`
 /// (none that takes `internal`, which no SQL value is),
-/// that return a set, are volatile, or are a user's or an extension's: `(proname, returns a set,
-/// may act)`, the last where an overload is volatile or a user's or an extension's, whose code the
-/// verdicts on what a statement does read. A built-in of any other kind returns one value, reads
-/// alone and raises the server's own errors.
+/// that return a set, may act (volatile or a user's or an extension's), or aggregate:
+/// (name, returns a set, may act, aggregates). Even `p.count` can mean `count(p)`.
 pub const ATTRIBUTE_FUNCTIONS_QUERY: &str = "SELECT p.proname::pg_catalog.text, pg_catalog.bool_or(p.proretset), \
-      pg_catalog.bool_or(p.provolatile OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" OR p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid) \
+      pg_catalog.bool_or(p.provolatile OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" OR p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid), \
+      pg_catalog.bool_or(p.prokind OPERATOR(pg_catalog.=) 'a'::pg_catalog.\"char\") \
     FROM pg_catalog.pg_proc p \
     WHERE p.pronargs OPERATOR(pg_catalog.>=) '1'::pg_catalog.int2 AND p.pronargs OPERATOR(pg_catalog.-) p.pronargdefaults OPERATOR(pg_catalog.<=) '1'::pg_catalog.int2 \
       AND NOT EXISTS (SELECT 1 FROM pg_catalog.generate_series(0, p.pronargs::pg_catalog.int4 OPERATOR(pg_catalog.-) 1) AS i \
         WHERE p.proargtypes[i] OPERATOR(pg_catalog.=) 'pg_catalog.internal'::pg_catalog.regtype::pg_catalog.oid) \
-      AND (p.proretset OR p.provolatile OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" OR p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid) \
+      AND (p.proretset OR p.prokind OPERATOR(pg_catalog.=) 'a'::pg_catalog.\"char\" OR p.provolatile OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" OR p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid) \
     GROUP BY p.proname";
 
 /// The answers the proofs have given while one public proof runs ([`answering`]), by what each was
@@ -1346,9 +1348,7 @@ impl<'a> From<'a> {
     fn read(s: &'a SelectStmt, catalog: &Catalog) -> From<'a> {
         let ctes = with_names(s.with_clause.as_ref()).chain(catalog.enclosing_ctes.iter()).cloned().collect();
         let mut from = From { items: Vec::new(), conjuncts: Vec::new(), ctes, using: Vec::new(), natural: false, refused: None, with: s.with_clause.as_ref(), one_row_ins: OnceCell::new() };
-        for item in &s.from_clause {
-            from.flatten(item, s.with_clause.as_ref(), false);
-        }
+        from.joins(&s.from_clause, catalog);
         if let Some(w) = s.where_clause.as_deref() {
             for node in conjuncts_of(w) {
                 from.conjuncts.push(Conjunct { node, may_pin: None, inner: true });
@@ -1366,19 +1366,31 @@ impl<'a> From<'a> {
         let item = Item { alias, source: Source::Relation(rv), nullable: false, proven_one: false, renamed, columns: Vec::new() };
         let conjuncts = where_clause.into_iter().flat_map(conjuncts_of).map(|node| Conjunct { node, may_pin: None, inner: true }).collect();
         let mut from = From { items: vec![item], conjuncts, ctes, using: Vec::new(), natural: false, refused: None, with, one_row_ins: OnceCell::new() };
-        for item in joined {
-            from.flatten(item, with, false);
-        }
+        from.joins(joined, catalog);
         from
     }
 
-    fn flatten(&mut self, node: &'a protobuf::Node, with: Option<&'a protobuf::WithClause>, nullable: bool) {
+    /// An ON sees just the two sides of its join. Once the whole FROM is flat, discard
+    /// any conjunct the proof would read against a sibling instead, even by a bare name.
+    fn joins(&mut self, items: &'a [protobuf::Node], catalog: &Catalog) {
+        let mut tests = Vec::new();
+        for item in items {
+            self.flatten(item, false, &mut tests);
+        }
+        for (visible, test) in tests {
+            if visible.len() == self.items.len() || self.reads(test.node, catalog).is_some_and(|reads| reads.iter().all(|(i, _)| visible.contains(i))) {
+                self.conjuncts.push(test);
+            }
+        }
+    }
+
+    fn flatten(&mut self, node: &'a protobuf::Node, nullable: bool, tests: &mut Vec<(std::ops::Range<usize>, Conjunct<'a>)>) {
         let named = |a: &protobuf::Alias| (a.aliasname.clone(), !a.colnames.is_empty());
         let columns = |a: Option<&protobuf::Alias>| a.map(|a| a.colnames.iter().filter_map(field_name).map(String::from).collect()).unwrap_or_default();
         match node.node.as_ref() {
             Some(NodeEnum::RangeVar(rv)) => {
                 let (alias, renamed) = rv.alias.as_ref().map(named).unwrap_or_else(|| (rv.relname.clone(), false));
-                let cte = with.filter(|_| rv.schemaname.is_empty()).and_then(|w| {
+                let cte = self.with.filter(|_| rv.schemaname.is_empty()).and_then(|w| {
                     w.ctes.iter().find_map(|c| match c.node.as_ref() {
                         Some(NodeEnum::CommonTableExpr(c)) if c.ctename == rv.relname => Some((c, w.recursive)),
                         _ => None,
@@ -1419,11 +1431,11 @@ impl<'a> From<'a> {
                 };
                 let start = self.items.len();
                 if let Some(l) = j.larg.as_deref() {
-                    self.flatten(l, with, left);
+                    self.flatten(l, left, tests);
                 }
                 let middle = self.items.len();
                 if let Some(r) = j.rarg.as_deref() {
-                    self.flatten(r, with, right);
+                    self.flatten(r, right, tests);
                 }
                 let end = self.items.len();
                 // USING and NATURAL equate columns the parse tree does not spell out, so they
@@ -1439,7 +1451,7 @@ impl<'a> From<'a> {
                         (Vec::new(), false)
                     };
                     for node in conjuncts_of(quals) {
-                        self.conjuncts.push(Conjunct { node, may_pin: Some(may_pin.clone()), inner });
+                        tests.push((start..end, Conjunct { node, may_pin: Some(may_pin.clone()), inner }));
                     }
                 }
             }
@@ -2005,7 +2017,13 @@ impl<'a> From<'a> {
         }
         match parts.as_slice() {
             // A renamed table's columns are not the catalog's; a renamed subquery's go by their new names.
-            [q, column] => self.items.iter().position(|it| it.alias == *q && !(it.renamed && matches!(it.source, Source::Relation(_)))).map(|i| (i, column.to_string())),
+            [q, column] => {
+                let i = self.items.iter().position(|it| it.alias == *q && !(it.renamed && matches!(it.source, Source::Relation(_))))?;
+                if !self.has_column(i, column, catalog) && catalog.acting_attributes.as_ref().is_none_or(|names| names.contains(*column)) {
+                    return None;
+                }
+                Some((i, column.to_string()))
+            }
             [column] if self.merged(column) => None,
             [column] => {
                 let mut having = (0..self.items.len()).filter(|i| self.has_column(*i, column, catalog));
@@ -2348,6 +2366,7 @@ fn calls_volatile(node: &protobuf::Node, catalog: &Catalog) -> bool {
             Value::Object(map) => map.iter().any(|(key, child)| {
                 let volatile = match key.as_str() {
                     "FuncCall" => last_name(child.get("funcname")).is_none_or(|n| !catalog.functions.contains(&n) || catalog.volatile.contains(&n)),
+                    "ColumnRef" | "AIndirection" => infer::field_call(key, child, catalog.acting_attributes.as_deref(), None),
                     "AExpr" => operator_names(child).iter().any(|n| !trusted_operator(n, catalog)),
                     "TypeCast" => user_cast(child, catalog),
                     _ => false,
@@ -3026,46 +3045,12 @@ fn named_entry<'a>(s: &'a SelectStmt, name: &str) -> Named<'a> {
     found
 }
 
-/// The name Postgres gives an entry of a select list that has no alias, with its strength as
-/// Postgres's `FigureColname` ranks it (0 for `?column?`, 1 for a type's or `case`, 2 for a name
-/// of its own); `None` for an expression whose name the engine does not read, which may be any.
-fn implicit_name(node: &protobuf::Node) -> Option<(String, u8)> {
-    let unnamed = || Some(("?column?".to_string(), 0));
-    let last = |nodes: &[protobuf::Node]| nodes.last().and_then(field_name).map(String::from);
-    match node.node.as_ref()? {
-        NodeEnum::ColumnRef(c) => Some((last(&c.fields)?, 2)),
-        NodeEnum::FuncCall(f) => Some((last(&f.funcname)?, 2)),
-        NodeEnum::AExpr(e) if e.kind == protobuf::AExprKind::AexprNullif as i32 => Some(("nullif".into(), 2)),
-        NodeEnum::AExpr(_) | NodeEnum::AConst(_) | NodeEnum::BoolExpr(_) | NodeEnum::ParamRef(_) | NodeEnum::NullTest(_) | NodeEnum::BooleanTest(_) => unnamed(),
-        NodeEnum::TypeCast(t) => match implicit_name(t.arg.as_deref()?)? {
-            (name, 2) => Some((name, 2)),
-            _ => Some((last(&t.type_name.as_ref()?.names)?, 1)),
-        },
-        NodeEnum::CollateClause(c) => implicit_name(c.arg.as_deref()?),
-        NodeEnum::CaseExpr(c) => match c.defresult.as_deref() {
-            None => Some(("case".into(), 1)),
-            Some(d) => match implicit_name(d)? {
-                (name, 2) => Some((name, 2)),
-                _ => Some(("case".into(), 1)),
-            },
-        },
-        NodeEnum::CoalesceExpr(_) => Some(("coalesce".into(), 2)),
-        NodeEnum::AArrayExpr(_) => Some(("array".into(), 2)),
-        NodeEnum::RowExpr(_) => Some(("row".into(), 2)),
-        NodeEnum::GroupingFunc(_) => Some(("grouping".into(), 2)),
-        NodeEnum::MinMaxExpr(m) => Some((if m.op == protobuf::MinMaxOp::IsGreatest as i32 { "greatest" } else { "least" }.into(), 2)),
-        NodeEnum::SubLink(l) if l.sub_link_type == protobuf::SubLinkType::ExistsSublink as i32 => Some(("exists".into(), 2)),
-        NodeEnum::SubLink(l) if l.sub_link_type == protobuf::SubLinkType::ArraySublink as i32 => Some(("array".into(), 2)),
-        _ => None,
-    }
-}
-
 /// The name an entry of a select list gives its output column, as Postgres names it.
 enum EntryName {
     /// A `*`, `t.*` or `(composite).*`, whose columns keep their own names: an alias on one is
     /// ignored (`t.* as x`).
     Expands,
-    /// An alias, or the name Postgres gives an entry without one ([`implicit_name`]).
+    /// An alias, or the name Postgres gives an entry without one ([`crate::jsonshape::certain_name`]).
     Named(String),
     /// An expression whose name the engine does not read, which may be any.
     Unread,
@@ -3075,9 +3060,7 @@ enum EntryName {
 fn entry_name(r: &protobuf::ResTarget) -> EntryName {
     match r.val.as_deref() {
         Some(value) if crate::infer::spreads(value) => EntryName::Expands,
-        _ if !r.name.is_empty() => EntryName::Named(r.name.clone()),
-        Some(value) => implicit_name(value).map_or(EntryName::Unread, |(name, _)| EntryName::Named(name)),
-        None => EntryName::Unread,
+        _ => crate::jsonshape::certain_name(r).map_or(EntryName::Unread, EntryName::Named),
     }
 }
 
@@ -4035,7 +4018,10 @@ fn catalog_name(rv: &protobuf::RangeVar) -> String {
 /// - A bare NULL is no value where the statement compares one by `=` ([`Catalog::null_equals`]):
 ///   under `transform_null_equals`, `id = NULL` is `id IS NULL`, which every NULL key matches.
 fn equality_bounds(catalog: &Catalog, relation: &str, column: &str, value: &protobuf::Node, type_of: &dyn Fn(&protobuf::Node) -> Option<u32>) -> bool {
-    if mentions(value, "CollateClause") || calls_volatile(value, catalog) || (catalog.null_equals && infer::is_null_constant(value)) {
+    // A reference whose column type the FROM resolved is a column even when a volatile
+    // function goes by the same name.
+    let column_read = matches!(value.node.as_ref(), Some(NodeEnum::ColumnRef(_))) && type_of(value).is_some();
+    if mentions(value, "CollateClause") || (!column_read && calls_volatile(value, catalog)) || (catalog.null_equals && infer::is_null_constant(value)) {
         return false;
     }
     let Some(column_type) = catalog.column_types.get(relation).and_then(|types| types.get(column)).copied() else { return true };
@@ -4821,7 +4807,7 @@ mod tests {
     use super::*;
 
     fn catalog() -> Catalog {
-        let mut c = Catalog::default();
+        let mut c = Catalog { acting_attributes: Some(Default::default()), ..Catalog::default() };
         c.unique_keys.insert("users".into(), vec![vec!["id".into()], vec!["email".into()]]);
         c.unique_keys.insert("posts".into(), vec![vec!["id".into()]]);
         for f in ["count", "lower", "abs", "floor"] {
@@ -5415,6 +5401,7 @@ mod tests {
             functions: set(&["generate_series", "unnest", "count", "sum", "max", "abs", "lower"]),
             set_returning: set(&["generate_series", "unnest"]),
             set_returning_operators: HashSet::new(),
+            acting_attributes: Some(Default::default()),
             unique_keys: [
                 ("todos".to_string(), key(&["id"])),
                 ("org_members".to_string(), key(&["org_id", "user_id"])),

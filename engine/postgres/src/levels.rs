@@ -373,8 +373,20 @@ impl Level {
     /// `qualifier`, for certain. Postgres reads it as the call `column(qualifier)` of a function of
     /// the item's row where the item has no such column, which a function that isn't strict answers
     /// for a NULL row too.
-    pub fn has_column(&self, qualifier: &str, column: &str) -> bool {
+    pub(crate) fn has_column(&self, qualifier: &str, column: &str) -> bool {
         self.qualified(&[qualifier]).is_some_and(|item| item.shown.has(column))
+    }
+
+    /// Whether an ON's references still denote the same rows or columns in a larger FROM.
+    /// A bare whole-row name, unlike a column, can be shadowed by a sibling's column.
+    pub(crate) fn local_reads(&self, expr: &Node) -> bool {
+        let Ok(tree) = serde_json::to_value(expr) else { return false };
+        let mut reads = Vec::new();
+        !references(&tree, &mut reads) && reads.iter().all(|fields| match fields.as_slice() {
+            [Some(column)] => self.shows(column),
+            [Some(item), _] => self.names(item) == Some(true),
+            _ => false,
+        })
     }
 
     /// Whether an item of this FROM shows a column of this name, for certain.
@@ -640,36 +652,23 @@ fn shown_by(select: &SelectStmt, withs: &Withs, columns: &Columns) -> Shown {
     let mut shown = Shown { names: Vec::new(), exact: true };
     for target in &select.target_list {
         let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { return Shown::unknown() };
-        // A row expression's .* can stand for any number of columns.
-        if rt.val.as_deref().is_some_and(|v| crate::infer::spreads(v) && !crate::jsonshape::is_star(v)) {
-            return Shown::unknown();
-        }
-        if !rt.name.is_empty() {
-            shown.names.push(Some(rt.name.clone()));
+        let Some(value) = rt.val.as_deref() else { return Shown::unknown() };
+        if !crate::infer::spreads(value) {
+            shown.names.push(crate::jsonshape::certain_name(rt));
             continue;
         }
-        match rt.val.as_deref().and_then(|v| v.node.as_ref()) {
-            Some(NodeEnum::ColumnRef(c)) => match c.fields.split_last() {
-                Some((last, before)) if matches!(last.node, Some(NodeEnum::AStar(_))) => {
-                    let all = match before.last() {
-                        None => level.all(),
-                        Some(item) => {
-                            let name = last_string(std::slice::from_ref(item));
-                            match level.items.iter().find(|i| name.is_some() && before.len() == 1 && i.name == name) {
-                                Some(item) => item.shown.clone(),
-                                None => Shown::unknown(),
-                            }
-                        }
-                    };
-                    shown.exact &= all.exact;
-                    shown.names.extend(all.names);
-                }
-                _ => shown.names.push(crate::jsonshape::certain_name(rt)),
-            },
-            // The name Postgres gives a target with no alias, where it is certain (`FigureColname`):
-            // a column's, a function's, a cast's operand's, a construct's own.
-            _ => shown.names.push(crate::jsonshape::certain_name(rt)),
-        }
+        // An expanding target ignores its alias. A row expression's .* can stand for any
+        // number of columns; a qualified star keeps the item's own names.
+        let Some(NodeEnum::ColumnRef(c)) = value.node.as_ref() else { return Shown::unknown() };
+        let Some((_, before)) = c.fields.split_last() else { return Shown::unknown() };
+        let all = match before {
+            [] => level.all(),
+            [name] => last_string(std::slice::from_ref(name)).and_then(|n| level.qualified(&[&n])).map_or_else(Shown::unknown, |item| item.shown.clone()),
+            // A schema-qualified star can refer past an alias here to an outer query.
+            _ => Shown::unknown(),
+        };
+        shown.exact &= all.exact;
+        shown.names.extend(all.names);
     }
     shown
 }
