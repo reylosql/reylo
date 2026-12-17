@@ -1,0 +1,51 @@
+aggregated.sql: one () -> { doc: json ([string, number(decimal)])[]? }
+aggregated_grouped.sql: many () -> { tag: varchar(≤20), doc: json ([int32, number(decimal)])[] }
+averages.sql: one () -> { doc: json [number(decimal)?, number(decimal)?, number(decimal)?] }
+beside_any_value.sql: many () -> { k: varchar(≤20), t: json [int64], doc: json { price: number(decimal) } }
+beside_group_alias.sql: many () -> { p: decimal(30,12), t: json [int64], doc: json { price: number(decimal) } }
+beside_guard.sql: many () -> { k: varchar(≤20), t: json [number(decimal)], doc: json { price: number(decimal) } }
+beside_guard_in_object.sql: many () -> { doc: json { k: string, pair: any } }
+beside_in_object.sql: many () -> { k: varchar(≤20), doc: json { top: int32, rows: [number(decimal)[]] } }
+beside_rollup.sql: many () -> { t: json [int64?], doc: json { price: number(decimal)? }? }
+beside_window.sql: many () -> { t: json [uint64, string], doc: json { price: number(decimal), quantity: int64? } }
+bit_digits.sql: many () -> { doc: json [any, string(/^base64:type[0-9]+:/)?] }
+cast.sql: many () -> { doc: json [int32, number(decimal)] }
+derived.sql: many () -> { doc: json [int32, number(decimal)] }
+direct.sql: many () -> { doc: json [int32, string, number(decimal)] }
+division.sql: many () -> { doc: json [number(decimal)?, number(decimal)?, int64?] }
+duplicate_key.sql: one () -> { doc: json [{ a: any }] } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.
+empty.sql: many () -> { doc: json never[], again: json never[] }
+fallback.sql: many () -> { doc: json [int32, number(decimal)], other: json [string] }
+guard_column_top.sql: at_most_one () -> { doc: json number(decimal)[], pair: text }
+guard_json.sql: many () -> { doc: json [string, int32[], int32[], [int32][]] }
+guard_text.sql: many () -> { doc: json [string, string] }
+guard_text_nullable.sql: many () -> { doc: json { last: string } }
+guard_text_object.sql: many () -> { doc: json { pair: string, ids: any } }
+guard_text_top.sql: many () -> { doc: text, obj: text }
+lone_aggregate.sql: one () -> { doc: json [number(decimal)?, int64, string?] }
+nested.sql: many () -> { doc: json { label: string, pair: [int32, number(decimal)] } }
+nested_tuple.sql: many () -> { doc: json [int32, [string, [number(decimal), int64?]]] }
+nulls.sql: many () -> { doc: json [any, int32?, int32?, number(decimal), any, any] }
+outer_join.sql: many () -> { doc: json [int32, string?, number(decimal)?, boolean] }
+param_cast.sql: many (amount: decimal, flag: int32) -> { doc: json [number(decimal)?, int64?] }
+params.sql: at_most_one (item: varchar, n: int32) -> { doc: json [string?, (int64 | number(double) | number(decimal))?, number(decimal)] }
+past_the_limit.sql: many () -> { s1: json { t: string }?, s2: json { t: string }?, s3: json { t: string }?, s4: json { t: string }?, s5: json { t: string }?, s6: json { t: string }?, s7: json { t: string }?, t: json?, doc: json { price: number(decimal), quantity: int64? } }
+rollup_column.sql: many () -> { doc: json [any, any] }
+rollup_fallback.sql: many () -> { doc: json? }
+rollup_key.sql: many () -> { doc: json [string?, number(decimal)?]? }
+rollup_truth_aggregated.sql: many () -> { doc: json [boolean][]? }
+rollup_truth_not_key.sql: many () -> { doc: json [(boolean | int64)?]? }
+rollup_truth_strict_key.sql: many () -> { doc: json [(boolean | int64)?, (boolean | int64)?]? }
+scalar_aggregate.sql: one () -> { doc: json [int64, number(decimal)?] }
+scalar_correlated.sql: many () -> { id: int, doc: json [string, number(decimal)]? }
+scalar_items.sql: one () -> { doc: json [number(decimal)?, any, boolean?] }
+scalar_none.sql: one () -> { doc: json [int32, number(decimal)]? }
+truth_buffered.sql: many () -> { doc: json [boolean, boolean] }
+truth_in_aggregate.sql: one () -> { doc: json ([boolean, int8?, boolean])[]? }
+truth_rollup.sql: many () -> { doc: json [any, any, any, any] }
+truth_split.sql: many () -> { doc: json [boolean | int64, int64, number(decimal), boolean?, int64] }
+truth_window.sql: many () -> { doc: json [(boolean | int64)?, int64?, number(decimal)?] }
+values.sql: many () -> { doc: json [boolean, boolean, boolean, int8?, boolean, any, string?, string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)?, string(/^base64:type[0-9]+:/)?, string?, string(/^base64:type[0-9]+:/)?, string?] }
+wide_integer.sql: many () -> { doc: json [int64?, int64?, int64?] }
+window_lone_aggregate.sql: one () -> { doc: json [number(decimal)?[], int64], same: json { prices: number(decimal)?[], n: int64 } }
+with_query.sql: many () -> { doc: json [int32, number(decimal), int64?] }

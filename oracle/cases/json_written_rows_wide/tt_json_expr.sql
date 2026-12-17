@@ -1,0 +1,1 @@
+insert into tt values (5, 'a', 1, 1, '{x}') returning jsonb_build_object('x', tag || '', 'u', upper(tag), 'a', array[tag], 'n', tags[1], 'c', case when id > 0 then tag end, 'sub', (select tt.tag), 'q', qty + 0) as doc

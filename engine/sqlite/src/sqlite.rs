@@ -4571,6 +4571,14 @@ fn i_of(slot: Position) -> usize {
     }
 }
 
+/// The type SQLite's analysis gives a column declared as a structured parameter's member is
+/// written, where its describe of the expansion says less: a BOOLEAN, which the expansion's cast
+/// gives NUMERIC affinity, named by its declaration as a column declared so is. None for every
+/// other type.
+pub(crate) fn member_type(written: &str) -> Option<Type> {
+    is_boolean_declared(written).then(|| stored("numeric").named(written.trim()))
+}
+
 /// Whether a column's declared type is `BOOLEAN` or `BOOL`, in any case.
 fn is_boolean_declared(declared: &str) -> bool {
     let d = declared.trim();

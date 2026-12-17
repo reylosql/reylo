@@ -1,0 +1,1 @@
+insert into ruled values (1, 2) returning to_jsonb(ruled) as doc, (select to_jsonb(b) from base_t b where b.id = 1) as unrelated, jsonb_build_object('b', (select jsonb_build_object('v', b.v, 'amount', b.amount) from base_t b where b.id = 1)) as inside

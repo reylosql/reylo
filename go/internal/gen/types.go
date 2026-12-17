@@ -112,6 +112,15 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 	if t.Kind == "never" {
 		return "", fmt.Errorf("%s is never, which holds no value and has no Go type", at.where)
 	}
+	if at.param && at.inJSON && m.pkg.dialect == "mysql" && t.Kind == "array" && t.Label == "bit" {
+		// A row parameter's BIT member goes as the integer its bits make, which MySQL reads into
+		// the BIT from JSON, a BIT(1) as a truth value; not as the base64 text a document it
+		// builds holds.
+		if t.Size != nil && t.Size.Exact != nil && *t.Size.Exact == 1 {
+			return "bool", nil
+		}
+		return "uint64", nil
+	}
 	if at.inJSON {
 		if g, ok := m.inDocument(t); ok {
 			return g, nil

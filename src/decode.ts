@@ -31,7 +31,7 @@
 import { civilFromDays, coerce, coercePostgres, DecodeError, describe, elementKind, holdsArray, holdsJsonArray, holdsRareKind, instantOfDate, isLevel, isRareKind, isRowKind, ParameterError, rowFields, rowKind, rowLabel, postgresInterval, postgresTypesFor, postgresYear, readsExactJson, scalarKind, textDecoder, utf8, wholeArrayKind, withFraction, stale, type withinDimensions, type Columns, type Decoder, type JsonElements, type Kind } from "./values.ts";
 import { bareName, holdsWholeArrays, type EngineType } from "./engine-type.ts";
 import { lastOfEach, namesInResult, rowOf, type RowBuilder } from "./row.ts";
-import { arrayLiteral, asByteaHex, driversOf, EFFECT_SQL, knexDriver, takeSignal, isJsonValue, isTime, jsonElements, takesFloat, jsonText, postgresText, vectorParameter, type AbortSignal, type AnyClient as Client, type Batcher, type Bound, type EffectSql, type Marks, type QueryModule, type Runtime, type DriverClient } from "./execute.ts";
+import { arrayLiteral, asByteaHex, checkedOut, driversOf, EFFECT_SQL, knexDriver, takeSignal, whileRunning, isJsonValue, isTime, jsonElements, takesFloat, jsonText, postgresText, vectorParameter, type AbortSignal, type AnyClient as Client, type Batcher, type Bound, type EffectSql, type Marks, type QueryModule, type Runtime, type DriverClient } from "./execute.ts";
 import { readPostgresError } from "./query-error.ts";
 import { inSavepoint } from "./savepoint.ts";
 import { markRetyped, readingRetyped, type Retyped } from "./trace.ts";
@@ -647,18 +647,136 @@ export const asText = { getTypeParser: () => (x: string) => x };
 const isNeonFunction = (c: AnyClient) => typeof c === "function" && typeof (c as AnyClient).transaction === "function" && typeof (c as AnyClient).typed !== "function" && typeof (c as AnyClient).commitDistributed !== "function";
 
 /**
+ * pg's own Pool, whose clients Reylo checks out itself: not a Client or PoolClient, nor Neon's
+ * Pool or @vercel/postgres's, whose clients are Neon's over a WebSocket (`neonConfig`).
+ */
+export function pgPool(c: unknown): (AnyClient & { connect(): Promise<any> }) | undefined {
+  if (!c || typeof c !== "object" || !("Client" in c)) return;
+  const pool = c as AnyClient;
+  const proto = pool.Client?.prototype;
+  if (typeof pool.connect === "function" && typeof pool.idleCount === "number" && typeof proto?.getTypeParser === "function" && !("neonConfig" in proto)) return pool as AnyClient & { connect(): Promise<any> };
+}
+
+/**
  * Runs a Postgres statement on pg's Client, PoolClient or Pool, or Neon's or @vercel/postgres's,
  * with Reylo's decoder table. pg's native client and a client set up to read binary are refused.
  */
-async function queryPg(c: AnyClient, text: string, values: unknown[], columns: Columns | undefined, exact: boolean): Promise<unknown[]> {
+async function queryPg(c: AnyClient, text: string, values: unknown[], columns: Columns | undefined, exact: boolean, take?: (readOnly: boolean) => AbortSignal | undefined): Promise<unknown[]> {
   if (isPgNative(c)) throw refusePgNative();
   // pg's Pool, Neon's and @vercel/postgres's: query() checks a client out of the pool, and the
   // table goes with the query, so a `connect` listener's parsers do not apply either.
   // pg goes by truthiness (a JavaScript app's `binary: 1`), so this does: refused only once pg asked
   // for a binary parser, a write would have committed before its error.
-  if (typeof c.getTypeParser === "function" ? c.binary : c.options?.binary) throw refuseBinary();
+  const pool = typeof c.getTypeParser !== "function";
+  if (pool ? c.options?.binary : c.binary) throw refuseBinary();
   const load: Load = async (sql) => (await c.query({ text: sql, rowMode: "array", types: asText })).rows;
-  return pgFamily(c, (types) => c.query({ text, values, types }), columns, load, exact);
+  // On pg's own Pool, a statement with a signal runs on a client checked out for it alone
+  // (`cancellable`). pg settles a statement only once the server has answered, so one that may
+  // write takes the signal too: a write the cancel came too late for resolves. A Client or
+  // PoolClient is its caller's, who may have queued more statements behind this one for a late
+  // cancel request to stop; Neon's Pool sends over a WebSocket its proxy may not cancel through;
+  // and a pool whose query() a wrapper replaced runs it: on those the signal is checked before
+  // the statement is sent alone.
+  const signal = cancellable(c) ? take?.(false) : undefined;
+  if (signal === undefined) return pgFamily(c, (types) => c.query({ text, values, types }), columns, load, exact);
+  const types = pgTypes(c, exact);
+  const client = await checkedOut<AnyClient>(c.connect(), signal, releaseIdle);
+  let cancel: { end(): void } | undefined;
+  let failed = false;
+  // A checked-out client the connection drops emits an error, which pool.query() listens for too,
+  // and one a `connect` listener closes ends.
+  const fail = () => void (failed = true);
+  client.on("error", fail);
+  client.on("end", fail);
+  let result: PgResult;
+  try {
+    // A `connect` listener's statements may still run on a new client: Postgres's cancel request
+    // stops whatever the connection runs when it lands, so this one is sent once it is idle.
+    while (client.readyForQuery !== true) await drained(client, signal);
+    if (signal.aborted) throw signal.reason;
+    const running = client.query({ text, values, types: types.table });
+    // An error from here on may leave the connection in any state, so the client goes, as pool.query()'s does.
+    running.catch(fail);
+    result = await whileRunning(running, signal, () => void (cancel = cancelPg(c, client)));
+  } finally {
+    cancel?.end();
+    client.off("error", fail);
+    client.off("end", fail);
+    // Destroyed after a cancel request, so one that lands late stops nothing of the next
+    // borrower's, and after an error, as pool.query() does; else given back once idle.
+    if (failed || cancel !== undefined) client.release(true);
+    else releaseIdle(client);
+  }
+  // What the result needs from the catalog is read on the pool, never on a client a cancel may still reach.
+  return pgFamilyRows(c, types, result, columns, load, exact);
+}
+
+/** pg's own Pool whose query() and connect() are pg-pool's own, not ones a wrapper replaced, and not in pipeline mode, where more than one statement runs at once. */
+function cancellable(c: AnyClient): boolean {
+  if (!pgPool(c) || c.options?.pipeline) return false;
+  return c.query === deepest(c, "query")?.query && c.connect === deepest(c, "connect")?.connect;
+}
+
+/** The last prototype of `c`'s chain that defines `key` itself: the base class's. */
+function deepest(c: AnyClient, key: string): AnyClient | undefined {
+  let found: AnyClient | undefined;
+  for (let proto = Object.getPrototypeOf(c); proto && proto !== Object.prototype; proto = Object.getPrototypeOf(proto)) {
+    if (Object.prototype.hasOwnProperty.call(proto, key)) found = proto;
+  }
+  return found;
+}
+
+/** Gives `client` back to its pool once it runs nothing, a `connect` listener's statements included, or destroyed if its connection ends first. */
+function releaseIdle(client: AnyClient): void {
+  if (client.readyForQuery === true) return void client.release();
+  const settle = (destroy: boolean) => {
+    client.off("drain", idle);
+    client.off("error", lost);
+    client.off("end", lost);
+    client.release(destroy);
+  };
+  const idle = () => (client.readyForQuery === true ? settle(false) : undefined);
+  const lost = () => settle(true);
+  client.on("drain", idle);
+  client.once("error", lost);
+  client.once("end", lost);
+}
+
+/** Once `client` has run every statement queued on it; its error if its connection ends first, or the signal's reason if that aborts first. */
+function drained(client: AnyClient, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const settle = (error?: unknown) => {
+      client.off("drain", done);
+      client.off("error", lost);
+      client.off("end", lost);
+      signal.removeEventListener("abort", abort);
+      if (error === undefined) resolve();
+      else reject(error);
+    };
+    const done = () => settle();
+    const lost = (error?: unknown) => settle(error ?? new Error("Connection terminated"));
+    const abort = () => settle(signal.reason);
+    client.once("drain", done);
+    client.once("error", lost);
+    client.once("end", lost);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+  });
+}
+
+/**
+ * Sends Postgres's cancel request for the statement `client` runs, on a connection of its own made
+ * as the pool makes its clients' (its stream and TLS settings), as pg's Client#cancel does: the
+ * request on the socket's connect, which the server takes before any TLS, and needs no free slot
+ * or sign-in. Its errors are dropped (the statement then runs to its end), and `end()` closes it.
+ */
+function cancelPg(pool: AnyClient, client: AnyClient): { end(): void } {
+  const connection: AnyClient = new pool.Client(pool.options).connection;
+  connection.on("error", () => {});
+  connection.on("connect", () => connection.cancel(client.processID, client.secretKey));
+  if (typeof client.host === "string" && client.host.startsWith("/")) connection.connect(`${client.host}/.s.PGSQL.${client.port}`);
+  else connection.connect(client.port, client.host);
+  return { end: () => connection.stream?.destroy?.() };
 }
 
 // pg-promise sends a { text, values, types } object to pg as it is, on the database, a task or a
@@ -1485,7 +1603,7 @@ export const pgliteDriver: PostgresDriver = {
 /** pg's Client, PoolClient and Pool, and Neon's and @vercel/postgres's, which are pg's shape. */
 export const pgDriver: PostgresDriver = {
   label: "query(text, values) as on pg, Neon's Pool and Client, and @vercel/postgres",
-  run: (c, p) => (typeof c.query === "function" && typeof c.manyOrNone !== "function" && !isPglite(c) && !isNeonFunction(c) && (typeof c.getTypeParser === "function" || (typeof c.connect === "function" && typeof c.Client === "function")) ? queryPg(c, p.text, withJson(p), p.query.columns, readsExactJson(p.query.nonFinite)) : undefined),
+  run: (c, p) => (typeof c.query === "function" && typeof c.manyOrNone !== "function" && !isPglite(c) && !isNeonFunction(c) && (typeof c.getTypeParser === "function" || (typeof c.connect === "function" && typeof c.Client === "function")) ? queryPg(c, p.text, withJson(p), p.query.columns, readsExactJson(p.query.nonFinite), p.take) : undefined),
 };
 
 /** Neon's neon() function: from 1.0 its query(text, params, options); before, the function itself, called with them. Its unsafe() builds a fragment for a template instead of running anything. */

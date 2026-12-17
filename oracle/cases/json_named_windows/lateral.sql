@@ -1,0 +1,1 @@
+select l.doc, jsonb_build_object('region', r.region) as beside from regions r cross join lateral (select jsonb_build_object('rank', rank() over w, 'price', s.price) as doc from sales s where s.region = r.region window w as (order by s.id)) l

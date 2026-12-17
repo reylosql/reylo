@@ -119,6 +119,29 @@ test("SQLite: a real member takes the infinities `.run()` returns and -0, and re
   }
 });
 
+test("SQLite: a BOOLEAN member takes the truth value its column returns or a number, finds its rows by either, and refuses text its cast would read as a number", async () => {
+  const root = project();
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec("create table flags (id integer primary key, on_off boolean not null); insert into flags values (1, 1), (2, 0)");
+  const url = "file:./app.db";
+  try {
+    const read = await built(root, url, "flags_read", "select id, on_off from flags order by id");
+    const rows = await read.run(db);
+    assert.deepEqual(plain(rows), [{ id: 1, on_off: true }, { id: 2, on_off: false }]);
+    const found = await built(root, url, "flags_found", "select f.id from flags f join :keys::rows(on_off boolean not null) as k on k.on_off = f.on_off order by f.id");
+    assert.deepEqual(plain(await found.run(db, { keys: [{ on_off: true }] })), [{ id: 1 }]);
+    assert.deepEqual(plain(await found.run(db, { keys: [{ on_off: 0 }] })), [{ id: 2 }]);
+    const insert = await built(root, url, "flags_insert", "insert into flags :r::rows(id integer not null, on_off boolean not null)");
+    await insert.run(db, { r: rows.map((r: { id: number; on_off: boolean }) => ({ ...r, id: r.id + 10 })) });
+    assert.deepEqual(plain(await read.run(db)).slice(2), [{ id: 11, on_off: true }, { id: 12, on_off: false }]);
+    // "true" would be cast to 0, the number its text begins with.
+    await assert.rejects(found.run(db, { keys: [{ on_off: "true" }] }), /"on_off" is boolean, true or false, or a number; got "true"/);
+  } finally {
+    db.close();
+    await closeSessions();
+  }
+});
+
 test("SQLite: rows that leave out different keys go in one insert, each such row with its column's default copied from the catalog", async () => {
   const root = project();
   const db = new DatabaseSync(join(root, "app.db"));
@@ -853,6 +876,70 @@ test("MySQL: a rows read picks an ENUM's label in the database's collation", { s
     const insert = await built(root, my.url, "label_insert", "insert into w (e) select r.e from :p::rows(e enum('a', 'A')) r");
     await insert.run(my.db, { p: [{ e: "A" }] });
     assert.deepEqual(plain((await my.db.query("select hex(e) as e from w"))[0]), [{ e: "41" }]);
+  } finally {
+    await closeSessions();
+    await my.drop();
+  }
+});
+
+test("MySQL: a truth-value member takes a boolean, written as 1 or 0, and an enum member exactly its labels, which go in, find their rows and come back", { skip: mysqlLive }, async () => {
+  const my = await mysqlDatabase("reylo_rows_declared");
+  const root = project("mysql2");
+  try {
+    await my.db.query("create table tasks (id int primary key, done bool not null, status enum('new','it''s done','gone') not null)");
+    const insert = await built(root, my.url, "tasks_insert", "insert into tasks :r::rows(id int not null, done bool not null, status enum('new','it''s done','gone') not null)");
+    await insert.run(my.db, { r: [{ id: 1, done: true, status: "it's done" }, { id: 2, done: false, status: "new" }, { id: 3, done: 1, status: "gone" }] });
+    const read = await built(root, my.url, "tasks_read", "select id, done, status from tasks order by id");
+    assert.deepEqual(plain(await read.run(my.db)), [{ id: 1, done: true, status: "it's done" }, { id: 2, done: false, status: "new" }, { id: 3, done: true, status: "gone" }]);
+    const found = await built(root, my.url, "tasks_found", "select t.id from tasks t join :keys::rows(done boolean not null, status enum('new','it''s done','gone') not null) as k on k.done = t.done and k.status = t.status order by t.id");
+    assert.deepEqual(plain(await found.run(my.db, { keys: [{ done: true, status: "gone" }, { done: false, status: "new" }] })), [{ id: 2 }, { id: 3 }]);
+    // MySQL would read "3" as the third label: the run time refuses it.
+    await assert.rejects(found.run(my.db, { keys: [{ done: true, status: "3" }] }), /one of "new", "it's done", "gone"; got "3"/);
+  } finally {
+    await closeSessions();
+    await my.drop();
+  }
+});
+
+test("MySQL: an insert's ENUM and SET members store the label a bound value does, told apart as the column tells them, whatever the database's and the connection's collation hold equal", { skip: mysqlLive }, async () => {
+  const my = await mysqlDatabase("reylo_rows_labels");
+  const name = new URL(my.url).pathname.slice(1);
+  const root = project("mysql2");
+  const types = `e enum('m','M') not null, a enum('resume','résumé') not null, q enum('a"b','A"b') not null, s set('m','M') not null, b enum('m','M') not null, bs set('m','M') not null, c enum('new','done') not null`;
+  const given = [{ e: "m", a: "resume", q: 'a"b', s: "m", c: "new" }, { e: "M", a: "résumé", q: 'A"b', s: "M", c: "done" }, { e: "M", a: "resume", q: 'A"b', s: "M,m", c: "new" }].map((r, i) => ({ id: i + 1, ...r, b: r.e, bs: r.s }));
+  const stored = given.map((r) => (r.s === "M,m" ? { ...r, s: "m,M", bs: "m,M" } : r));
+  // Two columns of the binary character set, which the catalog gives no name for.
+  const binary = (columns: string) => columns.replace(/\b(bs? (?:enum|set)\('m','M'\)) collate utf8mb4_bin/g, "$1 character set binary");
+  try {
+    await my.db.query(`create table kept (id int primary key, ${binary(types.replace(/(M|é|A"b)'\) not null/g, "$1') collate utf8mb4_bin not null"))}, at int, done int, same int)`);
+    const all = async (columns = "id, cast(e as char) as e, cast(a as char) as a, cast(q as char) as q, cast(s as char) as s, cast(c as char) as c, cast(b as char) as b, cast(bs as char) as bs") => plain((await my.db.query(`select ${columns} from kept order by id`))[0]);
+    for (const database of ["utf8mb4_0900_ai_ci", "utf8mb4_bin"]) {
+      await my.db.query(`alter database ${name} character set utf8mb4 collate ${database}`);
+      const row = await built(root, my.url, `row_${database}`, `insert into kept :r::row(id int not null, ${types})`);
+      const rows = await built(root, my.url, `rows_${database}`, `insert into kept :r::rows(id int not null, ${types})`);
+      const upsert = await built(root, my.url, `upsert_${database}`, `insert into kept :r::rows(id int not null, ${types}) as new on duplicate key update same = new.c = kept.c, done = new.c = 'DONE', at = new.e + 0, e = new.e, a = new.a, q = new.q, s = new.s, b = new.b, bs = new.bs, c = new.c`);
+      // A read, stored in no one column, tells its labels apart where its type says so.
+      const typed = types.replace(/(M|é|A"b)'\) not null/g, "$1') character set utf8mb4 binary not null");
+      const select = await built(root, my.url, `select_${database}`, `insert into kept (id, e, a, q, s, b, bs, c) select r.id, r.e, r.a, r.q, r.s, r.b, r.bs, r.c from :r::rows(id int not null, ${typed}) r`);
+      for (const connection of ["utf8mb4_unicode_ci", "utf8mb4_bin"]) {
+        await my.db.query(`set collation_connection = ${connection}`);
+        const where = `in a ${database} database over a ${connection} connection`;
+        await my.db.query("delete from kept");
+        for (const r of given) await row.run(my.db, { r });
+        assert.deepEqual(await all(), stored, `each row ${where}`);
+        for (const [how, write] of Object.entries({ rows, select })) {
+          await my.db.query("delete from kept");
+          await write.run(my.db, { r: given });
+          assert.deepEqual(await all(), stored, `${how} ${where}`);
+        }
+        await my.db.query("delete from kept");
+        await my.db.query(`insert into kept (id, e, a, q, s, b, bs, c) values (1, 'M', 'résumé', 'A"b', 'M', 'M', 'M', 'new'), (2, 'm', 'resume', 'a"b', 'm', 'm', 'm', 'new')`);
+        await upsert.run(my.db, { r: given });
+        assert.deepEqual(await all(), stored, `upsert ${where}`);
+        // A label keeps its position, and compares as its column does, the column itself included.
+        assert.deepEqual(await all("at, done, same"), [{ at: 1, done: 0, same: 1 }, { at: 2, done: 1, same: 0 }, { at: null, done: null, same: null }], `upsert's own use of a label ${where}`);
+      }
+    }
   } finally {
     await closeSessions();
     await my.drop();

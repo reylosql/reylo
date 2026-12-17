@@ -3,8 +3,6 @@ title: Migrating from Drizzle
 description: Move a Drizzle project's queries, schema, and migrations to Reylo. Covers sharing your Drizzle connection, converting queries, SQL schema rules, Reylo Migrate, and deployment.
 ---
 
-<p className="dk-subheader">Move your queries, schema, and migrations from Drizzle to Reylo</p>
-
 Pass your Drizzle `db`, `tx`, or nested savepoint straight to `.run()` to adopt [Reylo](/) incrementally without replacing your database client:
 
 ```ts twoslash tab="main.ts"
@@ -279,6 +277,8 @@ where (input.email is null or starts_with(u.email, input.email))
 ```
 
 </InferenceCard>
+
+SQLite reads every row for this query, so add optional filters there with `.extend()` instead ([Dynamic queries](/docs/typescript#dynamic-queries)). Over postgres.js or Bun.sql, create the client with `connection: { plan_cache_mode: "force_custom_plan" }` to keep the index ([postgres.js](/docs/postgres#postgresjs)).
 
 ### Upserts and bulk inserts
 

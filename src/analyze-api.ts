@@ -8,7 +8,7 @@ import { basename } from "node:path";
 import type { StatementDescriptor } from "../spec/index.ts";
 import type { AnalyzeInput } from "./build-time.ts";
 import { NotMysql, reason, refusedLogin } from "./connection.ts";
-import { anyEngine, engine, Unreachable, type Analysis, type Connection, type Engine } from "./engine.ts";
+import { anyEngine, engine, Unreachable, type Analysis, type Connection, type Engine, type Schema } from "./engine.ts";
 import { descriptor, SCHEMA } from "./descriptor.ts";
 import { placeholdersOf, untypedParams } from "./module-types.ts";
 import { dialectOf, PROJECT_FILE, resolveProject, sqliteTarget, sqliteUrlProblem, type Dialect as Database } from "./project.ts";
@@ -84,14 +84,15 @@ async function analyzeOn(dialect: Database, target: string, sql: string, strict:
 /**
  * Drops the answers the engine keeps for the connection where the schema changed since they were
  * read, as the type check drops them (src/analyze.ts, `#took`): the schema's fingerprint, which
- * changes when anything an analysis reads changes, is read at each call, so that every call reads
- * the schema as it stands, and one call's answers serve the next while it stands. Where the server
- * refuses the fingerprint's query, nothing tells a change, and they are dropped at every call.
+ * changes when anything an analysis reads changes, is read for each call (`read`), so that every
+ * call reads the schema as it stands, and one call's answers serve the next while it stands. Where
+ * the server refuses the fingerprint's query, nothing tells a change, and they are dropped at every
+ * call.
  */
 async function current(entry: Shared, c: Connection): Promise<void> {
   let schema: string | undefined;
   try {
-    const { fingerprint, stamp } = await c.schema();
+    const { fingerprint, stamp } = await read(entry, c);
     schema = JSON.stringify([fingerprint, stamp]);
   } catch (e) {
     if (e instanceof Unreachable || e instanceof NotMysql) throw e;
@@ -102,14 +103,27 @@ async function current(entry: Shared, c: Connection): Promise<void> {
 }
 
 /**
+ * The schema's fingerprint, read once for the calls that ask for it before the read is sent, as
+ * the calls of one `Promise.all` do. The read is sent a microtask after the first call asks, and no
+ * longer shared once it is sent, so a call that asks after that waits for a read of its own, and no
+ * call takes a fingerprint read before it was made.
+ */
+function read(entry: Shared, c: Connection): Promise<Schema> {
+  return (entry.reading ??= Promise.resolve().then(() => {
+    entry.reading = undefined;
+    return c.schema();
+  }));
+}
+
+/**
  * How long a connection stays open after its last call, so that calls made one after another,
  * such as an editor's as its user types, share it and the answers it holds. One the server closes
  * meanwhile is opened again by the engine at the next request.
  */
 const IDLE = 60_000;
 
-/** A connection, how many calls are using it, and the schema its answers were read from (`current`). */
-type Shared = { connection: Promise<Connection>; calls: number; timer?: ReturnType<typeof setTimeout>; schema?: string | undefined };
+/** A connection, how many calls are using it, the schema its answers were read from (`current`), and the read of it not yet sent (`read`). */
+type Shared = { connection: Promise<Connection>; calls: number; timer?: ReturnType<typeof setTimeout>; schema?: string | undefined; reading?: Promise<Schema> | undefined };
 
 /** The open connections, by database and URL. */
 const connections = new Map<string, Shared>();

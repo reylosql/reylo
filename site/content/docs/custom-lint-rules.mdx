@@ -3,8 +3,6 @@ title: Writing custom lint rules
 description: Write custom SQL lint rules over Reylo's analysis output to enforce table ownership, read replicas, connection hygiene, and stable pagination.
 ---
 
-<p className="dk-subheader">Build your own SQL linters on top of Reylo</p>
-
 Each JSON line from [`reylo analyze`](/docs/reylo/cli#reylo-analyze) holds what Reylo infers for one statement. A custom lint rule is a function over it:
 
 ```ts title="scripts/rules.ts"

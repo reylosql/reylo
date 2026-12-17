@@ -25,12 +25,17 @@ pub enum Shape {
     Row { probe: usize },
     /// `alias.*` on a function of the FROM: the row of probe `row` where `value`, the same
     /// reference read as one value, is of a row type, and that value where the function returns
-    /// one of any other type.
-    RowOrValue { row: usize, value: Box<Shape> },
+    /// one of any other type. `row` is `None` in a query's select list, where `alias.*` is the
+    /// row's columns and never the row.
+    RowOrValue { row: Option<usize>, value: Box<Shape> },
     /// A bound parameter, `$n`; its type is the one the statement's own describe reported.
     Param(i32),
     /// The value of a scalar subquery that may find no row: the shape inside, or NULL.
     Nullable(Box<Shape>),
+    /// What a guard (`coalesce`, `ifnull`) around a constructor returns, where the guard's type may make
+    /// the document something else: `shape` where the server types column `index` of probe `probe`, the
+    /// guard, as JSON, or, where `parsed` by a cast to JSON, as text, and otherwise a value of its type.
+    Guarded { shape: Box<Shape>, probe: usize, index: usize, parsed: bool },
     /// Nothing the build derived.
     Unknown,
 }

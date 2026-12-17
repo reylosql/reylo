@@ -1,0 +1,1 @@
+with z as (select user_id, id as x from posts) select u.id, p.x from users u left join (with posts as (select id as user_id, 1 + 1 as id from users) select z.user_id, z.x from z) p on p.user_id = u.id + 100 where p.x is not null

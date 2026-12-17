@@ -1,0 +1,1 @@
+select (select jsonb_build_object('rank', rank() over w, 'price', s.price) from sales s where s.region = r.region window w as (order by s.id) limit 1) as doc, jsonb_build_object('manager', r.manager) as beside from regions r

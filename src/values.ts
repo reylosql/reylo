@@ -1846,6 +1846,23 @@ export function bigInteger(v: number | bigint | string, column: string): unknown
 }
 
 /**
+ * A MySQL BIT's bytes, as `.run()` returns them, as the integer their bits make, the first byte
+ * the most significant: a number below 2^53 and a BigInt from there, or undefined where it takes
+ * more than `width` bits (a BIT holds 64 at most). MySQL reads an integer into a BIT alike wherever
+ * it stands, and a string by where: an insert stores its bytes as the bits, and a comparison reads
+ * the number its text spells, so the bytes bound as a string match no row.
+ */
+export function bitsInteger(bytes: Uint8Array, width = 64): number | bigint | undefined {
+  let at = 0;
+  while (at < bytes.length && bytes[at] === 0) at++;
+  if (bytes.length - at > Math.ceil(width / 8)) return undefined;
+  let n = BigInt(0);
+  for (; at < bytes.length; at++) n = (n << BigInt(8)) | BigInt(bytes[at]!);
+  if (n >> BigInt(width) !== BigInt(0)) return undefined;
+  return n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : n;
+}
+
+/**
  * A truth value as a boolean: true, false, 1, 0, `1n`, `0n`, `t`, `f`, `true`, `false`, `1`, `0`,
  * and a BIT(1)'s one byte. MySQL and SQLite have no boolean type and store one as an integer (a
  * TINYINT(1), a BIT(1), a column SQLite declares BOOLEAN), which neither database holds to 0 and 1:
