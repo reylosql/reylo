@@ -1,4 +1,4 @@
-// The type format's page (content/docs/typedefs.mdx), the CLI page (content/docs/reylo-cli.mdx) and the dialect pages:
+// The type format's page (content/docs/typedefs.mdx), the CLI page (content/docs/cli.mdx) and the dialect pages:
 // each `<TypeDef>` card (lib/typedefs.ts) becomes the docs' card of labelled rows (`TypeDefCard`,
 // components/mdx.tsx), Types, Holds and Databases, its example types first held to the format's
 // JSON Schema, so that the build fails on one the format refuses; each `<Analyzed>` card the command
