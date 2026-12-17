@@ -31,6 +31,8 @@ python3 -c 'import sqlite3, sys; sqlite3.connect(sys.argv[1]).executescript(open
 
 echo '::group::demo-reylo, on Postgres'
 DATABASE_URL="$server/rust_demo" cargo run -q -p demo-reylo --features live
+# Force another expansion, this time without the URL: the cache must cover both macros.
+env -u DATABASE_URL REYLO_ANALYSIS_KEY=offline cargo build -q -p demo-reylo --features live
 echo '::endgroup::'
 echo '::group::demo-docs, the docs site'"'"'s snippets'
 DATABASE_URL="$server/rust_docs" MIGRATE_URL="$server/rust_docs_migrate" cargo run -q -p demo-docs --features live
@@ -104,6 +106,29 @@ if grep -q 'panicked' "${RUNNER_TEMP:-/tmp}/build-script.log"; then
   echo '::error::the build script panicked'
   exit 1
 fi
+echo '::endgroup::'
+
+echo '::group::inline SQL and argument errors point at the literal and the expression'
+cp "$queries" "${RUNNER_TEMP:-/tmp}/queries.rs"
+cat >> "$queries" <<'EOF'
+fn inline_errors(id: i64) {
+    let _ = reylo::sql!("select nme from users");
+    let _ = reylo::sql!("select name from users where id = $1", id + 1);
+    let _ = reylo::sql!("select name from users where id = :id", id = id + 2);
+}
+EOF
+refused=0
+report=${RUNNER_TEMP:-/tmp}/inline.jsonl
+DATABASE_URL="$server/rust_demo" cargo check -q -p demo-reylo --features live --message-format=json > "$report" || refused=$?
+mv "${RUNNER_TEMP:-/tmp}/queries.rs" "$queries"
+[ "$refused" -ne 0 ] || { echo '::error::demo-reylo compiled with invalid inline queries'; exit 1; }
+jq -r 'select(.reason == "compiler-message") | .message.rendered' "$report"
+jq -es '
+  [.[] | select(.reason == "compiler-message") | .message | select(.level == "error") |
+   select(.code.code == "E0308" or (.message | contains("column \"nme\" does not exist (42703)"))) |
+   .spans[] | select(.is_primary) | .text[] | .text[.highlight_start - 1:.highlight_end - 1]] |
+  sort == ["\"select nme from users\"", "id + 1", "id + 2"]
+' "$report"
 echo '::endgroup::'
 
 echo '::group::a cast into an enum that cannot hold the value fails to compile'

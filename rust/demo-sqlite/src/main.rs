@@ -47,6 +47,10 @@ mod read_user_row {}
 async fn main() -> Result<(), sqlx::Error> {
     // The file the macro read at compile time, wherever the demo is run from.
     let pool = sqlx::SqlitePool::connect(concat!("sqlite:", env!("CARGO_MANIFEST_DIR"), "/demo.db")).await?;
+    let user = reylo::sql!("select name from users where id = ?", 1).run(&pool).await?.expect("ada");
+    assert_eq!(user.name, "ada");
+    let rows = reylo::sql!("select name from users where id = ?2 or id = ?1 order by id", 1, 2).run(&pool).await?;
+    assert_eq!(rows.len(), 2);
 
     let rows = names_and_titles::Query.run(&pool).await?;
     let title: &Option<String> = &rows[rows.len() - 1].title;

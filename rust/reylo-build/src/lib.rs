@@ -182,11 +182,62 @@ pub fn items(dialect: Dialect, options: Options, analysis: &Value, span: Span) -
 /// `shared`, each Postgres enum type is read from `__reylo_shared_root::<schema>`, which the
 /// generator that writes the file points at its schema modules.
 pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, overrides: &Overrides, shared: bool) -> syn::Result<Generated> {
+    generate_items(dialect, options, analysis, span, overrides, if shared { Target::Shared } else { Target::Module })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Module,
+    Shared,
+    Expression,
+}
+
+/// The same items in a block of their own. Leave the arguments outside the module and
+/// in call order: Rust checks each expression against its field and evaluates it once.
+#[doc(hidden)]
+pub fn expression(dialect: Dialect, options: Options, analysis: &Value, span: Span, args: impl ExactSizeIterator<Item = syn::Expr>) -> syn::Result<TokenStream> {
+    let items = generate_items(dialect, options, analysis, span, &Overrides::default(), Target::Expression)?.tokens;
+    let positional = analysis["style"] == "positional";
+    // Named arguments get Rust's errors for missing, duplicate or unknown fields. Don't
+    // expose the internal field names of positional parameters in an arity error.
+    let count = analysis["params"].as_array().map_or(0, Vec::len);
+    if (positional || count == 0) && args.len() != count {
+        return Err(syn::Error::new(span, format!("SQL argument count: expected {count}, got {}", args.len())));
+    }
+    let mut fields = Vec::new();
+    for (i, arg) in args.enumerate() {
+        if positional {
+            if matches!(arg, syn::Expr::Assign(_)) {
+                return Err(syn::Error::new_spanned(arg, "the statement uses positional parameters: pass each value without a name"));
+            }
+            let field = format_ident!("_{}", i + 1);
+            fields.push(quote!(#field: #arg));
+        } else {
+            let (name, value) = match &arg {
+                syn::Expr::Assign(a) => (&*a.left, &*a.right),
+                _ => (&arg, &arg),
+            };
+            let field = match name {
+                syn::Expr::Path(p) if p.qself.is_none() => p.path.get_ident(),
+                _ => None,
+            }.ok_or_else(|| syn::Error::new_spanned(name, "name the argument, as `id = user.id` or just `id` for `:id`"))?;
+            fields.push(quote!(#field: #value));
+        }
+    }
+    Ok(quote!({
+        mod __reylo_sql { #items }
+        __reylo_sql::Params { #(#fields,)* }
+    }))
+}
+
+fn generate_items(dialect: Dialect, options: Options, analysis: &Value, span: Span, overrides: &Overrides, target: Target) -> syn::Result<Generated> {
     if let Some(diagnostics) = analysis["diagnostics"].as_array().filter(|d| !d.is_empty()) {
         let messages: Vec<&str> = diagnostics.iter().filter_map(|d| d["message"].as_str()).collect();
         return Err(syn::Error::new(span, messages.join("\n")));
     }
-    if analysis["style"].as_str() == Some("positional") {
+    let positional = analysis["style"] == "positional";
+    let expression = target == Target::Expression;
+    if positional && !expression {
         return Err(syn::Error::new(span, "name each parameter, `:id`: it becomes a field of `Query`"));
     }
     let read = |key: &str| syn::Error::new(span, format!("the analysis's {key} could not be read: build again where the database can be reached"));
@@ -195,7 +246,7 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
     let domains = serde_json::from_value(analysis.get("domains").cloned().unwrap_or(Value::Null)).unwrap_or_default();
     // `/// One user, by id.`: rustdoc reads each line after the space a written comment leaves.
     let doc = analysis["comment"].as_str().map(|c| format!(" {}", c.replace('\n', "\n "))).map(|c| quote!(#[doc = #c]));
-    let mut types = Types::new(dialect, options, domains, span, shared);
+    let mut types = Types::new(dialect, options, domains, span, target == Target::Shared);
     let mut conversions = Conversions::default();
 
     // The row: one field per column, typed by its descriptor or by the crate's own type for it.
@@ -273,8 +324,22 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
     let mut declared_count = 0;
     let mut encodes = std::collections::HashMap::new();
     let mut borrows = false;
-    for param in &params {
-        let field = field_ident(&param.name, span)?;
+    let order: Vec<String> = analysis["rewritten"]["order"].as_array().cloned().unwrap_or_default().iter().filter_map(|v| v.as_str().map(String::from)).collect();
+    let mut uses = std::collections::HashMap::new();
+    if expression {
+        for name in &order {
+            *uses.entry(name).or_insert(0) += 1;
+        }
+    }
+    for (i, param) in params.iter().enumerate() {
+        let field = if positional {
+            if param.name != (i + 1).to_string() {
+                return Err(syn::Error::new(span, format!("number positional parameters from 1 without gaps: parameter {} is missing", i + 1)));
+            }
+            format_ident!("_{}", i + 1)
+        } else {
+            field_ident(&param.name, span)?
+        };
         let (shape, borrowed) = types.param(&param.ty, param.nullable, &param.name)?;
         let own = params_partial.and_then(|p| p.fields.iter().find(|f| f.name == param.name));
         let this = quote!(&self.#field);
@@ -318,7 +383,18 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
             }
             None => {
                 borrows |= borrowed;
-                (shape.ty(), shape.encode(this))
+                // A one-shot query can give sqlx the whole value, including an array or JSON.
+                // Repeated placeholders bind once per occurrence. Only sqlx 0.9 can take
+                // a reference to the field without borrowing it for the life of a stream.
+                let encode = match shape.innermost().1 {
+                    types::Leaf::Plain | types::Leaf::Json(_) if expression => match uses.get(&param.name).copied() {
+                        Some(2..) if options.sqlx_0_8 => shape.encode(this),
+                        Some(2..) => this,
+                        _ => quote!(self.#field),
+                    },
+                    _ => shape.encode(this),
+                };
+                (shape.ty(), encode)
             }
         };
         let (attrs, vis) = match own {
@@ -329,7 +405,6 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
         encodes.insert(param.name.clone(), encode);
     }
     // Bound in the order the rewritten statement numbers them, a parameter written twice bound twice.
-    let order: Vec<String> = analysis["rewritten"]["order"].as_array().cloned().unwrap_or_default().iter().filter_map(|v| v.as_str().map(String::from)).collect();
     let mut binds = Vec::new();
     for name in &order {
         let encode = encodes.get(name).cloned().unwrap_or_else(|| {
@@ -350,6 +425,7 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
     // sqlx 0.8 binds a borrowed value for the life of the query, so a stream of rows lives no longer
     // than the text it was given.
     let outlives = borrows.then(|| quote!('a: 'e,));
+    let receiver = if expression { quote!(self) } else { quote!(&self) };
     let (out, run, stream) = if columns.is_empty() {
         (quote!(u64), quote!(::core::result::Result::Ok(#query.execute(db).await?.rows_affected())), quote!())
     } else {
@@ -369,7 +445,7 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
                 quote! {
                     /// Runs the statement and hands its rows on one at a time, as they arrive.
                     #[allow(dead_code)]
-                    pub fn stream<'e, 'c: 'e, E>(&self, db: E) -> ::reylo::__private::BoxStream<'e, ::reylo::sqlx::Result<Row>>
+                    pub fn stream<'e, 'c: 'e, E>(#receiver, db: E) -> ::reylo::__private::BoxStream<'e, ::reylo::sqlx::Result<Row>>
                     where
                         #outlives
                         E: 'e + ::reylo::sqlx::Executor<'c, Database = #db>,
@@ -443,7 +519,7 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
         #decode
         impl #lifetime Params #lifetime {
             /// Runs the statement on a pool, a connection or a transaction.
-            pub async fn run<'e, E>(&self, db: E) -> ::reylo::sqlx::Result<#out>
+            pub async fn run<'e, E>(#receiver, db: E) -> ::reylo::sqlx::Result<#out>
             where
                 E: ::reylo::sqlx::Executor<'e, Database = #db>,
             {
@@ -938,6 +1014,30 @@ mod tests {
         }
         assert_eq!(field_ident("type", Span::call_site()).unwrap().to_string(), "r#type");
         assert_eq!(field_ident("name", Span::call_site()).unwrap().to_string(), "name");
+    }
+
+    #[test]
+    fn only_an_expression_takes_positional_arguments_and_moves_their_values() {
+        let mut analysis = serde_json::json!({
+            "style": "positional", "columns": [],
+            "params": [
+                { "name": "1", "type": { "kind": "array", "element": { "type": { "kind": "integer", "bits": 32, "label": "int4" } }, "label": "_int4" } },
+                { "name": "2", "type": { "kind": "json", "label": "jsonb" } }
+            ],
+            "rewritten": { "sql": "update users set data = $2 where id = any($1)", "order": ["1", "2"] }
+        });
+        let db = super::Dialect::Postgres;
+        let options = super::Options::default();
+        let span = Span::call_site();
+        assert!(super::items(db, options, &analysis, span).unwrap_err().to_string().contains("name each parameter"));
+        let call = |analysis: &serde_json::Value, args: Vec<syn::Expr>| super::expression(db, options, analysis, span, args.into_iter());
+        let args = || vec![syn::parse_quote!(ids), syn::parse_quote!(doc)];
+        let tokens = call(&analysis, args()).unwrap().to_string().replace(' ', "");
+        assert!(tokens.contains(".bind(self._1).bind(self._2)"), "{tokens}");
+        assert!(call(&analysis, vec![]).unwrap_err().to_string().contains("expected 2, got 0"));
+        assert!(call(&analysis, vec![syn::parse_quote!(ids = list), syn::parse_quote!(doc)]).unwrap_err().to_string().contains("without a name"));
+        analysis["params"][1]["name"] = "3".into();
+        assert!(call(&analysis, args()).unwrap_err().to_string().contains("parameter 2 is missing"));
     }
 
     /// The module of `params`, each with the type written beside it in the crate's own `Params`.

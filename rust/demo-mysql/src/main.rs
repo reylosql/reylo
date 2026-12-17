@@ -71,6 +71,11 @@ mod set_place {}
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
     let pool = sqlx::MySqlPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL names the demo database")).await?;
+    let user = reylo::sql!("select name from users where id = ?", 1).run(&pool).await?.expect("ada");
+    assert_eq!(user.name, "ada");
+    let mut calls = 0;
+    let rows = reylo::sql!("select name from users where id = :id or id = :id", id = { calls += 1; 2 }).run(&pool).await?;
+    assert_eq!((calls, rows[0].name.as_str()), (1, "bob"));
 
     let rows = names_and_titles::Query.run(&pool).await?;
     let title: &Option<String> = &rows[rows.len() - 1].title;

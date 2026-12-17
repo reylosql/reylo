@@ -7,10 +7,47 @@ use futures_util::TryStreamExt;
 use queries::*;
 use reylo::Enum;
 
+async fn inline(pool: &sqlx::PgPool) -> sqlx::Result<()> {
+    let count: i64 = reylo::sql!("select count(*) as n from users").run(pool).await?.n;
+    assert_eq!(count, 2);
+    let id = 1;
+    let user = reylo::sql!("select name, mood, jsonb_build_object('id', id) as profile from users where id = $1", id).run(pool).await?.expect("ada");
+    let profile_id: i32 = user.profile.0.id;
+    assert_eq!((user.name.as_str(), profile_id), ("ada", id));
+    let mood: Mood = user.mood.expect("mood").cast();
+    assert!(matches!(mood, Mood::Ok));
+    let users = reylo::sql!("select id from users where mood = :mood", mood = mood.cast()).run(pool).await?;
+    assert_eq!(users[0].id, id);
+    let doc = serde_json::json!({ "name": "ada" });
+    let name = reylo::sql!("select $1::jsonb ->> 'name' as name", doc).run(pool).await?.name;
+    assert_eq!(name.as_deref(), Some("ada"));
+
+    let mut conn = pool.acquire().await?;
+    let post = reylo::sql!("select status, case when id = 1 then 'ok' else 'sad' end as mood from posts where id = :id", id,).run(&mut *conn).await?.expect("post");
+    assert_eq!(post.status.label(), "draft");
+    assert_eq!(post.status.cast::<Publication>(), Publication::Draft);
+    assert_eq!(post.mood.cast::<Mood>(), Mood::Ok);
+    let ids = vec![1, 2];
+    let mut stream = reylo::sql!("select name from users where id = any($1::int[]) order by id", ids).stream(&mut *conn);
+    assert_eq!(stream.try_next().await?.expect("first").name, "ada");
+    assert_eq!(stream.try_next().await?.expect("second").name, "bob");
+    assert!(stream.try_next().await?.is_none());
+
+    let mut tx = pool.begin().await?;
+    let changed: u64 = reylo::sql!("update users set name = $2 where id = $1", id, "new").run(&mut *tx).await?;
+    assert_eq!(changed, 1);
+    let row = reylo::sql!("select id from users where id = :id and name = :name", name = "new", id).run(&mut *tx).await?;
+    assert_eq!(row.expect("updated").id, id);
+    let names: Vec<_> = reylo::sql!("select name from users order by id").stream(&mut *tx).try_collect().await?;
+    assert_eq!(names[0].name, "new");
+    tx.rollback().await
+}
+
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL names the demo database");
     let pool = sqlx::PgPool::connect(&url).await?;
+    inline(&pool).await?;
 
     let rows = names_and_titles::Query.run(&pool).await?;
     let title: &Option<String> = &rows[rows.len() - 1].title;

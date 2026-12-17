@@ -275,6 +275,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 $(migrate_main PgPool)
     let pool = sqlx::PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL")).await?;
     // A text parameter the rows' stream borrows.
+    let name = String::from("a");
+    let mut inline = reylo::sql!("select id from items where name <> \$1", &name).stream(&pool);
+    assert_eq!(inline.next().await.expect("one row")?.id, 2);
+    drop(inline);
     let rows: Vec<other_items::Row> = other_items::Query { name: "a" }.stream(&pool).map(|row| row.expect("a row")).collect().await;
     assert_eq!(rows.len(), 1);
     // A value of the enum the CHECK lists, whose encoder writes into the buffer each sqlx version
@@ -375,6 +379,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 $(migrate_main MySqlPool)
     let pool = sqlx::MySqlPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL")).await?;
     // sqlx 0.8 reads no text of a binary collation into a String; Reylo's decoder does.
+    assert_eq!(reylo::sql!("select word from words where id = ?", 1).run(&pool).await?.expect("hello").word, "Hello");
     let word: String = word::Query { id: 1 }.run(&pool).await?.expect("hello").word;
     assert_eq!(word, "Hello");
     let mut tx = pool.begin().await?;

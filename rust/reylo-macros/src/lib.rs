@@ -37,6 +37,27 @@ use quote::{format_ident, quote};
 use syn::ext::IdentExt;
 use syn::{Item, ItemEnum, ItemMod, LitStr, UseTree};
 
+/// A query in expression position, with its arguments: `reylo::sql!("select name from users where id = $1", id).run(&pool)`.
+#[proc_macro]
+pub fn sql(input: TokenStream) -> TokenStream {
+    use syn::parse::{Parse, Parser};
+    let parse = |input: syn::parse::ParseStream| {
+        let sql: LitStr = input.parse()?;
+        if !input.is_empty() {
+            input.parse::<syn::Token![,]>()?;
+        }
+        let args = input.parse_terminated(syn::Expr::parse, syn::Token![,])?;
+        let (dialect, analysis) = analyze(&sql, &sql.value())?;
+        let query = reylo_build::expression(dialect, options(), &analysis, sql.span(), args.into_iter())?;
+        let inputs = query_inputs();
+        Ok(quote!({ #inputs #query }))
+    };
+    parse.parse(input).unwrap_or_else(|e| {
+        let error = e.to_compile_error();
+        quote!({ #error })
+    }).into()
+}
+
 /// A statement, typed by the database at compile time: `#[reylo::query("select …")] pub mod get_user {}`.
 #[proc_macro_attribute]
 pub fn query(attr: TokenStream, item: TokenStream) -> TokenStream {
@@ -64,15 +85,13 @@ fn expand(sql: &LitStr, module: ItemMod) -> TokenStream2 {
         let stand_ins = reylo_build::stand_ins(&overrides);
         quote!(#error #stand_ins)
     });
-    let tracked = tracked();
-    let key = analysis_key();
+    let inputs = query_inputs();
     quote! {
         #(#attrs)*
         #vis mod #ident {
             #[allow(unused_imports)]
             use super::*;
-            #(const _: &str = ::core::include_str!(#tracked);)*
-            #key
+            #inputs
             #body
             #(#own)*
         }
@@ -145,6 +164,16 @@ fn migrations() -> syn::Result<TokenStream2> {
     Ok(quote!({
         ::reylo::migrate::Migrator::__new(#shown, &[#(#files),*], #lock, #schema, #exclude)
     }))
+}
+
+/// Both forms of query have the same Cargo dependencies.
+fn query_inputs() -> TokenStream2 {
+    let tracked = tracked();
+    let key = analysis_key();
+    quote! {
+        #(const _: &str = ::core::include_str!(#tracked);)*
+        #key
+    }
 }
 
 /// Include only the schema and lock. A build script can watch paths alone, but `include_str!`
