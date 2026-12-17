@@ -529,10 +529,26 @@ struct Draft {
     /// Whether every aggregate they call belongs to a query every group of which holds a row
     /// ([`Plan::held`]).
     held: bool,
+    /// For values whose windows read what their calls alone do not, the probe the calls alone belong
+    /// in, which they are read apart from ([`Builder::leaf`]).
+    home: Option<Box<Draft>>,
     /// Whether the probe reads its FROM with every enclosing one already, for a bare name the
     /// FROM alone would read as something else ([`Builder::renamed_in_probe`]).
     widened: bool,
     items: Vec<Node>,
+}
+
+impl Draft {
+    /// Whether a value of `other` goes in this probe: one that reads the same FROM, narrowed the
+    /// same way, apart from the same one where either is.
+    fn shares(&self, other: &Draft) -> bool {
+        let apart = match (&self.home, &other.home) {
+            (None, None) => true,
+            (Some(home), Some(other)) => home.shares(other),
+            _ => false,
+        };
+        apart && self.ctx == other.ctx && self.row.is_none() && other.row.is_none() && self.grouped == other.grouped && self.aggregates == other.aggregates && self.held == other.held && self.widened == other.widened && self.from == other.from && self.filter == other.filter && self.wider == other.wider
+    }
 }
 
 impl Builder<'_> {
@@ -1060,16 +1076,33 @@ impl Builder<'_> {
         // A probe holds no WINDOW clause, so a window the expression names is written in it.
         let depth = self.stack.len() - 1;
         let inline = crate::infer::windows_inline(expr, &self.stack[depth].windows);
-        let expr = inline.as_ref().unwrap_or(expr);
-        // A probe binds nothing, so an expression reading a placeholder cannot go in one.
-        if contains_param(expr) {
+        let (named, expr) = (expr, inline.as_ref().unwrap_or(expr));
+        // A probe binds nothing, so an expression reading a placeholder cannot go in one, nor can one
+        // that calls a function over a window in a place none is written in.
+        if contains_param(expr) || (!self.stack[depth].windows.is_empty() && names_window(expr)) {
             return Shape::Unknown;
         }
-        let (read_over, aggregates, held) = self.read_over(expr);
-        // A bare name the probe over this FROM alone would read as something else is read over
-        // this FROM and every one around it, as one: a column there is a column before an item's
-        // row, as in the statement.
-        let widened = self.renamed_in_probe(expr, depth);
+        // An expression of a query's own outside its aggregates' arguments may aggregate, so it
+        // goes in the probe that carries the query's GROUP BY. A bare column is valid without it,
+        // and stays beside the arguments.
+        let grouped = self.outside_aggregates(depth) && !matches!(expr.node, Some(NodeEnum::ColumnRef(_)));
+        let draft = |expr: &Node| {
+            let (read_over, aggregates, held) = self.read_over(expr);
+            let mut draft = Draft { grouped, aggregates, held, ..self.drafted(&read_over, None) };
+            // A bare name the probe over this FROM alone would read as something else is read over
+            // this FROM and every one around it, as one: a column there is a column before an item's
+            // row, as in the statement.
+            if self.renamed_in_probe(expr, depth) {
+                draft.from = draft.wider.take()?;
+                draft.widened = true;
+            }
+            Some(draft)
+        };
+        let Some(mut wanted) = draft(expr) else { return Shape::Unknown };
+        // A window may aggregate or name a column of a FROM around, where its call alone does not. The
+        // server may refuse that beside the values read so, as a column of the window that no GROUP BY
+        // of the probe holds, so the value is read apart from them.
+        wanted.home = inline.as_ref().and_then(|_| draft(named)).filter(|home| !home.shares(&wanted)).map(Box::new);
         // A RETURNING's old and new rows are no relation a probe can select from: the expression
         // reads the target relation's columns in their place, and is NULL where it reads a row
         // the statement may not have.
@@ -1077,22 +1110,8 @@ impl Builder<'_> {
             Some(rows) => rows.rewrite(expr, &|name| self.no_column(name)),
             None => (expr.clone(), false),
         };
-        // An expression of a query's own outside its aggregates' arguments may aggregate, so it
-        // goes in the probe that carries the query's GROUP BY. A bare column is valid without it,
-        // and stays beside the arguments.
-        let grouped = self.outside_aggregates(depth) && !matches!(expr.node, Some(NodeEnum::ColumnRef(_)));
-        let mut wanted = self.drafted(&read_over, None);
-        wanted.grouped = grouped;
-        wanted.aggregates = aggregates;
-        wanted.held = held;
-        if widened {
-            let Some(wider) = wanted.wider.take() else { return Shape::Unknown };
-            wanted.from = wider;
-            wanted.widened = true;
-        }
         // Values whose probes would read the same FROM, narrowed the same way, share one.
-        let same = |d: &Draft| d.ctx == wanted.ctx && d.row.is_none() && d.grouped == wanted.grouped && d.aggregates == wanted.aggregates && d.held == wanted.held && d.widened == wanted.widened && d.from == wanted.from && d.filter == wanted.filter && d.wider == wanted.wider;
-        let probe = match self.drafts.iter().position(same) {
+        let probe = match self.drafts.iter().position(|d| d.shares(&wanted)) {
             Some(i) => i,
             None => match self.push_draft(wanted) {
                 Some(i) => i,
@@ -1343,16 +1362,24 @@ impl Builder<'_> {
         let (from, wider) = if from.is_empty() && !wider.is_empty() { (wider, None) } else { (from, Some(wider)) };
         let wider = wider.filter(|w| w.len() != from.len());
         let inner = inner.filter(|_| wider.is_some());
-        Draft { ctx, row, from, filter, wider, inner, grouped: false, aggregates: false, held: false, widened: false, items: Vec::new() }
+        Draft { ctx, row, from, filter, wider, inner, grouped: false, aggregates: false, held: false, home: None, widened: false, items: Vec::new() }
     }
 
-    /// A probe to describe, within the budget.
+    /// A probe to describe, within the budget: one read apart from another ([`Draft::home`]) counts
+    /// as that one, so that a window named or written out of the call leaves the rest what they had.
     fn push_draft(&mut self, draft: Draft) -> Option<usize> {
-        if self.drafts.len() >= MAX_PROBES {
+        self.drafts.push(draft);
+        let mut counted: Vec<&Draft> = Vec::new();
+        for draft in self.drafts.iter().map(|d| d.home.as_deref().unwrap_or(d)) {
+            if !counted.iter().any(|d| d.shares(draft)) {
+                counted.push(draft);
+            }
+        }
+        if counted.len() > MAX_PROBES {
+            self.drafts.pop();
             self.overflowed = true;
             return None;
         }
-        self.drafts.push(draft);
         Some(self.drafts.len() - 1)
     }
 }
@@ -2445,6 +2472,22 @@ fn contains_param<T: serde::Serialize>(node: &T) -> bool {
     serde_json::to_value(node).is_ok_and(|v| hunt(&v))
 }
 
+/// Whether an expression calls a function over a window by a name, outside its subqueries, whose
+/// windows are their own.
+fn names_window(expr: &Node) -> bool {
+    fn hunt(v: &Value) -> bool {
+        match v {
+            Value::Object(map) => map.iter().any(|(key, child)| match key.as_str() {
+                "over" => ["name", "refname"].iter().any(|name| child.get(name).and_then(Value::as_str).is_some_and(|n| !n.is_empty())),
+                "subselect" => false,
+                _ => hunt(child),
+            }),
+            Value::Array(items) => items.iter().any(hunt),
+            _ => false,
+        }
+    }
+    serde_json::to_value(expr).is_ok_and(|v| hunt(&v))
+}
 
 #[cfg(test)]
 mod tests {
@@ -2705,9 +2748,21 @@ mod tests {
         // However many windows stand between a window and the partitioning and ordering it copies.
         let chain: String = (1..20_000).map(|n| format!(", w{n} AS (w{})", n - 1)).collect();
         same(&format!("SELECT {} FROM users u WINDOW w0 AS (PARTITION BY u.name ORDER BY u.id){chain}", rank("(w19999 ROWS 2 PRECEDING)")), &format!("SELECT {} FROM users u", rank("(PARTITION BY u.name ORDER BY u.id ROWS 2 PRECEDING)")));
-        // An aggregate in the window is one of the value's, read apart from a plain column where no
-        // probe can carry the GROUP BY.
-        same(&format!("SELECT u.id, {} FROM users u GROUP BY 1 WINDOW w AS (ORDER BY count(*))", rank("w")), &format!("SELECT u.id, {} FROM users u GROUP BY 1", rank("(ORDER BY count(*))")));
+        // What the window reads and its call alone does not, an aggregate or a column of a FROM around,
+        // is read in a probe apart: the server may refuse it, and nothing beside it, a value that
+        // aggregates least of all, loses its type with it.
+        let probes = |sql: &str| shapes(sql).probes.into_iter().map(|p| p.sql).collect::<Vec<_>>();
+        assert_eq!(probes("SELECT u.name, jsonb_build_object('n', count(*), 'rank', rank() OVER w, 'name', u.name) AS o FROM users u GROUP BY 1 WINDOW w AS (ORDER BY count(*), u.name)"), ["SELECT count(*) AS a0 FROM users u", "SELECT rank() OVER (ORDER BY count(*), u.name) AS a0 FROM users u", "SELECT u.name AS a0 FROM users u"]);
+        assert_eq!(probes("SELECT jsonb_build_object('n', count(*), 'rank', rank() OVER w, 'name', upper(u.name)) AS o FROM users u GROUP BY u.name WINDOW w AS (ORDER BY count(*), u.name)"), ["SELECT count(*) AS a0 FROM users u GROUP BY u.name", "SELECT rank() OVER (ORDER BY count(*), u.name) AS a0 FROM users u GROUP BY u.name", "SELECT upper(u.name) AS a0 FROM users u GROUP BY u.name"]);
+        // It counts as the probe its call alone belongs in, so the rest of the statement has the probes
+        // it has where the window reads nothing more: beside a value of that probe, and without one.
+        for (beside, rest, typed) in [("", 7, 8), ("", 8, 8), (", 'up', upper(u.name)", 7, 8), (", 'up', upper(u.name)", 8, 8), (", 'n', count(*)", 6, 7), (", 'n', count(*)", 7, 7)] {
+            let columns: Vec<String> = (0..rest).map(|n| format!("(SELECT jsonb_build_object('t', p.title) FROM posts p LIMIT 1) AS c{n}")).collect();
+            let wide = |order: &str| shapes(&format!("SELECT jsonb_build_object('rank', rank() OVER w{beside}) AS o, {} FROM users u GROUP BY u.name WINDOW w AS (ORDER BY {order})", columns.join(", "))).columns.len();
+            assert_eq!((wide("count(*)"), wide("u.name")), (typed, typed), "{beside} {rest}");
+        }
+        // A window named where none is written in costs that value alone.
+        assert_eq!(probes("SELECT jsonb_build_object('j', json_scalar(rank() OVER w), 'id', u.id) AS o FROM users u WINDOW w AS (ORDER BY u.id)"), ["SELECT u.id AS a0 FROM users u"]);
         // A placeholder in the window costs the value that names it and no other.
         same(&format!("SELECT {} FROM users u WINDOW w AS (ORDER BY u.id + $1)", rank("w")), &format!("SELECT {} FROM users u", rank("(ORDER BY u.id + $1)")));
         // A subquery names windows of its own.
