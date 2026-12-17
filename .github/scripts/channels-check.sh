@@ -80,9 +80,6 @@ homebrew() {
   local gems=formula_test
   [ -n "${REYLO_DOWNLOAD_URL:-}" ] || gems="$gems,audit,ast,style"
   retry brew install-bundler-gems --add-groups="$gems" || true
-  # Only the download is tried again: an install that failed after it can leave the formula counted
-  # as installed, and a second install then passes.
-  retry brew fetch reylocheck/test/reylo
   brew install reylocheck/test/reylo
   brew test reylocheck/test/reylo
   # The audit reads the formula's URLs, so it runs on a release's own.
