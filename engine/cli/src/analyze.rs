@@ -157,6 +157,27 @@ impl Session {
         }
     }
 
+    /// What shows that what the session read still holds, where the database gives one. On
+    /// Postgres it is one row: the transaction snapshot, which changes as any transaction ends, a
+    /// schema change's included; and the backend and its start, the server's start and the
+    /// session's last read of its configuration, without a change to which the session settings the
+    /// schema's fingerprint holds (the search path, the date style, the server's version) stay as
+    /// they were. A standby, whose snapshot leaves out the transactions it replays, gives none, and
+    /// nor does Aurora DSQL, whose transactions are its own. `url` is the one the session opened.
+    pub(crate) async fn witness(&mut self, url: &str) -> Option<String> {
+        const WITNESS: &str = "select pg_catalog.pg_is_in_recovery(), pg_catalog.pg_current_snapshot()::pg_catalog.text, pg_catalog.pg_backend_pid()::pg_catalog.text, (select a.backend_start::pg_catalog.text from pg_catalog.pg_stat_activity a where a.pid operator(pg_catalog.=) pg_catalog.pg_backend_pid()), pg_catalog.pg_postmaster_start_time()::pg_catalog.text, pg_catalog.pg_conf_load_time()::pg_catalog.text";
+        let Session::Postgres(pg) = self else { return None };
+        if reylo_engine::postgres::dsql_region_of(url).is_some() {
+            return None;
+        }
+        let rows = pg.query(WITNESS).await.ok()?;
+        let (recovering, rest) = rows.first()?.split_first()?;
+        if recovering.as_bool()? {
+            return None;
+        }
+        rest.iter().map(|v| v.as_str()).collect::<Option<Vec<_>>>().map(|parts| parts.join(" "))
+    }
+
     pub(crate) async fn schema(&mut self) -> Result<reylo_engine::Schema, Failure> {
         match self {
             Session::Postgres(s) => s.schema().await,

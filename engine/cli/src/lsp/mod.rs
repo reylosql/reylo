@@ -16,7 +16,7 @@ use reylo_engine_core::api::Analysis;
 use reylo_engine_core::dialect::Dialect as Engine;
 use reylo_engine_core::types::Type;
 use reylo_migrate::db::Db;
-use schedule::{Job, Pool};
+use schedule::{Job, Pool, Turn};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
@@ -382,7 +382,44 @@ struct AnalysisPlace {
     project: Option<Box<Project>>,
     /// A session for each package whose files it has analyzed, opened on the SQLite engines that
     /// package's app runs on, as packages that take one project from above share its place.
-    sessions: HashMap<PathBuf, Session>,
+    sessions: HashMap<PathBuf, Opened>,
+}
+
+/// A package's session, and the statements reading what it has learned since it last forgot.
+struct Opened {
+    session: Session,
+    group: Option<Group>,
+    /// The newest place sent when a group's witness last moved: a statement sent no later reads
+    /// afresh, so that a server written to all the time costs one analysis more for each burst.
+    moved: u64,
+}
+
+/// Statements that read what their session learned since the first of them forgot what it knew: the
+/// first, then those sent before it was taken. Each was sent before anything the session now knows
+/// was read, so none reads an answer older than its own text; one sent later, such as an edit made
+/// since, starts a group of its own. What a statement asks that the group hasn't read is read as it
+/// asks, after what the group read, so a change to the schema between the two could pair a column
+/// the change made with a fact read before it, an answer no schema gave. A group so holds only while
+/// the database's witness stands ([`Session::witness`]), read before the first statement reads
+/// anything: where the one read after a statement's analysis is the same, nothing changed between,
+/// and where it moved, the statement is analyzed again afresh. A database that gives no witness
+/// keeps no group.
+struct Group {
+    /// The newest place sent when the first was taken ([`Turn::newest`]).
+    closed: u64,
+    /// The witness read before the first read anything.
+    witness: String,
+}
+
+impl Group {
+    /// Whether a statement taken at `turn` joins `group`; if not, the group ends.
+    fn join(group: &mut Option<Group>, turn: Turn) -> bool {
+        if group.as_ref().is_some_and(|g| turn.sent <= g.closed) {
+            return true;
+        }
+        *group = None;
+        false
+    }
 }
 
 struct Analyzer {
@@ -410,13 +447,18 @@ impl Job for AnalyzeJob {
         }
     }
 
-    fn run(self, worker: &mut Analyzer, runtime: &tokio::runtime::Runtime) {
+    fn run(self, worker: &mut Analyzer, runtime: &tokio::runtime::Runtime, turn: Turn) {
         match self {
             Self::Register { place, database, base, project } => {
                 let kept = worker.place.take().filter(|p| p.database == database);
-                worker.place = Some(AnalysisPlace { id: place, database, base, project, sessions: kept.map(|p| p.sessions).unwrap_or_default() });
+                let mut sessions = kept.map(|p| p.sessions).unwrap_or_default();
+                // No group runs across a registration.
+                for opened in sessions.values_mut() {
+                    opened.group = None;
+                }
+                worker.place = Some(AnalysisPlace { id: place, database, base, project, sessions });
             }
-            Self::Statement { uri, place, text, epoch } => worker.analyze(runtime, uri, place, text, epoch),
+            Self::Statement { uri, place, text, epoch } => worker.analyze(runtime, uri, place, text, epoch, turn),
         }
     }
 }
@@ -432,7 +474,7 @@ impl Analyzer {
     }
 
     /// Analyzes a file of one statement on its database.
-    fn analyze(&mut self, runtime: &tokio::runtime::Runtime, uri: String, key: PlaceId, text: String, epoch: u64) {
+    fn analyze(&mut self, runtime: &tokio::runtime::Runtime, uri: String, key: PlaceId, text: String, epoch: u64, turn: Turn) {
         let Some(place) = self.place.as_mut().filter(|p| p.id == key) else { return };
         let Some((url, name)) = place.database.clone() else { return };
         // The package of the file, whose app's SQLite engines its statements are read with.
@@ -443,7 +485,7 @@ impl Analyzer {
             match opened {
                 Ok(Ok(mut session)) => match runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.for_an_editor(LOCK_WAIT_SECONDS)).await }) {
                     Ok(Ok(())) => {
-                        place.sessions.insert(app.clone(), session);
+                        place.sessions.insert(app.clone(), Opened { session, group: None, moved: 0 });
                     }
                     Ok(Err(why)) => return self.unavailable(&key, uri, epoch, why, false),
                     Err(_) => return self.unavailable(&key, uri, epoch, format!("the database took more than {} seconds to set up a session", TIMEOUT.as_secs()), false),
@@ -452,11 +494,37 @@ impl Analyzer {
                 Err(_) => return self.unavailable(&key, uri, epoch, format!("the database took more than {} seconds to connect", TIMEOUT.as_secs()), false),
             }
         }
-        let session = place.sessions.get_mut(&app).expect("opened above");
-        let version = reylo_engine_core::types::DialectVersion { name: name.name().to_string(), version: session.version().to_string() };
+        let opened = place.sessions.get_mut(&app).expect("opened above");
+        let version = reylo_engine_core::types::DialectVersion { name: name.name().to_string(), version: opened.session.version().to_string() };
         // The schema may have changed since the last analysis, which an editor can't tell the session.
-        session.forget();
-        let result = runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.analyze(&text)).await });
+        let joined = Group::join(&mut opened.group, turn);
+        if !joined {
+            opened.session.forget();
+            // Only a statement sent after this one and before it was taken can join its group.
+            if turn.newest > turn.sent && turn.sent > opened.moved {
+                let Ok(witness) = runtime.block_on(async { tokio::time::timeout(TIMEOUT, opened.session.witness(&url)).await }) else {
+                    return self.unavailable(&key, uri, epoch, format!("the database took more than {} seconds to answer", TIMEOUT.as_secs()), false);
+                };
+                opened.group = witness.map(|witness| Group { closed: turn.newest, witness });
+            }
+        }
+        let session = &mut opened.session;
+        let mut result = runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.analyze(&text)).await });
+        if joined && matches!(result, Ok(Ok(_) | Err(Failure::Error(_)))) {
+            let Ok(witness) = runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.witness(&url)).await }) else {
+                return self.unavailable(&key, uri, epoch, format!("the database took more than {} seconds to answer", TIMEOUT.as_secs()), false);
+            };
+            if witness.is_none() || witness.as_deref() != opened.group.as_ref().map(|g| g.witness.as_str()) {
+                opened.group = None;
+                opened.moved = turn.newest;
+                session.forget();
+                result = runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.analyze(&text)).await });
+            }
+        }
+        // What an analysis that didn't finish read is left to no other statement.
+        if !matches!(result, Ok(Ok(_))) {
+            opened.group = None;
+        }
         let lines = Lines::new(&text);
         let (analysis, found) = match result {
             Ok(Ok(analysis)) => {
@@ -470,6 +538,8 @@ impl Analyzer {
                     // is given up on, as an analysis that runs out of time is.
                     if planned.is_err() {
                         place.sessions.remove(&app);
+                    } else if !matches!(planned, Ok(Ok(_))) {
+                        opened.group = None;
                     }
                     if let Ok(Ok(planned)) = planned {
                         for scan in &planned.scans {
@@ -523,7 +593,7 @@ impl Job for ReadJob {
         }
     }
 
-    fn run(self, worker: &mut Reader, runtime: &tokio::runtime::Runtime) {
+    fn run(self, worker: &mut Reader, runtime: &tokio::runtime::Runtime, _: Turn) {
         match self {
             Self::Register { place, dialect, database, base } => {
                 let db = worker.place.take().filter(|p| p.database == database).and_then(|p| p.db);
@@ -1822,6 +1892,16 @@ mod tests {
         }
         assert_eq!(server.docs[&uri].found, [json!("latest")]);
         assert!(server.retrying.is_empty() && server.pending.is_empty());
+    }
+
+    #[test]
+    fn a_group_takes_only_statements_sent_before_its_first_was_taken() {
+        let mut group = Some(Group { closed: 9, witness: String::new() });
+        for sent in 2..=9 {
+            assert!(Group::join(&mut group, Turn { sent, newest: 12 }));
+        }
+        // One sent after the group's first was taken reads afresh, an edit made since among them.
+        assert!(!Group::join(&mut group, Turn { sent: 10, newest: 12 }) && group.is_none());
     }
 
     #[test]
