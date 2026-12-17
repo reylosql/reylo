@@ -420,17 +420,53 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
             }),
             _ => true,
         };
-        let stored = |t: &ast::ObjectName| match t.0.as_slice() {
-            [ast::ObjectNamePart::Identifier(one)] if !matches!(crate::mysql_names::with_query(scope.iter().map(|(c, _)| c.alias.name.value.as_str()), &one.value), crate::mysql_names::Reads::Table) => false,
-            _ => !cx.views.viewed.names(t),
-        };
-        let nested = names.tables.iter().all(stored) && names.nested.iter().all(|c| !reading.outer && holds(c) && aliased(c));
+        let nested = steady(names.tables, &scope, cx) && names.nested.iter().all(|c| !reading.outer && holds(c) && aliased(c));
         let holds = nested && names.own.iter().all(|c| mine(c) && holds(c));
         return holds && (!reading.extended || answering(e).into_iter().filter_map(parts).any(|c| mine(&c) && tracks(&c, &s.from, &scope, cx, true, reading.outer, depth)));
     }
     // A name an item writes by its text, or one it may be, may be the one a wildcard seemed to
     // hold, or a bare name's.
     !unnamed && !unsure && (held || reading.bare)
+}
+
+/// Whether the tables a subquery reads give each read the same rows: a table's are stored, and a WITH
+/// query's or a view's are its query's, which hold where that query reads all it names and calls
+/// nothing that may give another value ([`read_query`]), and so do the tables it reads in turn. A
+/// view whose query the engine does not hold, and a name of a WITH query the server's case rules
+/// leave open, hold nothing.
+fn steady(mut tables: Vec<ast::ObjectName>, ctes: &[With], cx: &Cx) -> bool {
+    let mut seen = Vec::new();
+    while let Some(table) = tables.pop() {
+        if seen.contains(&table) {
+            continue;
+        }
+        let query = match table.0.as_slice() {
+            [ast::ObjectNamePart::Identifier(one)] => match crate::mysql_names::with_query(ctes.iter().map(|(c, _)| c.alias.name.value.as_str()), &one.value) {
+                crate::mysql_names::Reads::With(i) => Some(ctes[i].0.query.as_ref()),
+                crate::mysql_names::Reads::Unknown => return false,
+                crate::mysql_names::Reads::Table => None,
+            },
+            _ => None,
+        };
+        let query = match query {
+            Some(query) => query,
+            None if !cx.views.viewed.names(&table) => {
+                seen.push(table);
+                continue;
+            }
+            None => match cx.views.held(&table) {
+                Some((view, _)) => view,
+                None => return false,
+            },
+        };
+        let mut read = Names::default();
+        if !read_query(query, &mut read) {
+            return false;
+        }
+        tables.extend(read.tables);
+        seen.push(table);
+    }
+    true
 }
 
 /// Whether a WITH query of a WITH RECURSIVE reads itself, which MySQL materializes.
@@ -561,7 +597,7 @@ fn read_query(q: &Query, out: &mut Names) -> bool {
         Some(ast::OrderByKind::Expressions(keys)) => keys.iter().all(|key| expr(&key.expr, out)),
         Some(_) => false,
     };
-    ordered && q.with.is_none() && body(&q.body, out)
+    ordered && declared(q).all(|(cte, _)| read_query(&cte.query, out)) && body(&q.body, out)
 }
 
 /// Read an expression's columns into `out` ([`read`]); false where it has a part this does not read.
@@ -624,8 +660,15 @@ fn walk(e: &Expr, out: &mut Names) -> bool {
             all(&parts, out)
         }
         Expr::Tuple(items) => all(&items.iter().collect::<Vec<_>>(), out),
-        // A window's call reads other rows than its own.
-        Expr::Function(f) if f.over.is_some() => false,
+        // A window's call reads its partition's rows, a subquery's own, in the order it gives them.
+        Expr::Function(f) if f.over.is_some() => match &f.over {
+            Some(ast::WindowType::WindowSpec(spec)) => {
+                let (mut read, whole) = crate::mysql::call_args(f);
+                read.extend(spec.partition_by.iter().chain(spec.order_by.iter().map(|key| &key.expr)));
+                all(&read, out) && (whole || crate::mysql::builtin(f) == "count")
+            }
+            _ => false,
+        },
         Expr::Function(f) => {
             let (mut read, whole) = crate::mysql::call_args(f);
             // A clause's calls are no argument, so [`crate::mysql_keys::calls_unvouched`] reads none.
@@ -1661,6 +1704,8 @@ mod tests {
             "(select nullif(group_concat(id order by rand()), '1,2') from posts)",
             "(select r from posts where id = 1)",
             "(select w.v from w where w.id = 1)",
+            "(select max(x.v) from (select w.v from w) x where x.v > 0)",
+            "(with k as (select id, if(rand() < 0.5, id, null) as v from posts) select max(k.v) from k)",
             "(select @x := if(@x is null, 1, null) from posts where id = 1)",
             "@x",
             "@x + 1",
@@ -1688,6 +1733,9 @@ mod tests {
             "select x.title from (select id, (select max(title) from posts where user_id = users.id) as title from users) x where x.title is not null",
             "select x.m from (select upper(u.name) as title, (select max(title) from posts where user_id = u.id) as m from users u) x where x.m is not null",
             "select x.m from (select json_value(doc, '$.a' returning signed) as m from users) x where x.m is not null",
+            "with k as (select * from posts) select x.m from (select (select max(k.title) from k where k.user_id = users.id) as m from users) x where x.m is not null",
+            "select x.m from (select (with k as (select * from posts) select max(k.title) from k where k.user_id = users.id) as m from users) x where x.m is not null",
+            "select x.m from (select (select d.title from (select p.title, p.user_id, row_number() over (partition by p.user_id order by p.id desc) as rn from posts p) d where d.rn = 1 and d.user_id = users.id) as m from users) x where x.m is not null",
             "select x.m from (select id, (select group_concat(p.title order by p.id) from posts p where (p.user_id, p.id) in ((users.id, 1))) as m from users) x where x.m is not null",
         ] {
             assert_eq!(tested(&query(sql), &none()), vec![0], "{sql}");
