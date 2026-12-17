@@ -20,7 +20,7 @@ subquery_outer_aggregate.sql: many () -> { j: jsonb { title: string, name: strin
 subquery_ungrouped_mix.sql: one () -> { j: jsonb { titles: string[]?, n: int64 } }
 sum_beside_column.sql: many () -> { j: jsonb { name: string, total: int64? } }
 ungrouped_mix.sql: one () -> { j: jsonb { titles: string[]?, n: int64 } }
-window_in_subquery.sql: many () -> { id: int8, o: jsonb { n: int64, score: int32?, titles: any[]?, ids: any[]? }? } key (id)
+window_in_subquery.sql: many () -> { id: int8, o: jsonb { n: int64, score: int32?, titles: string[]?, ids: any[]? }? } key (id)
 window_over_groups.sql: many () -> { titles: jsonb string[], counts: jsonb int64[], o: jsonb { titles: string[], n: int64, score: int32? } }
 window_over_groups_defaulted.sql: many () -> { scores: jsonb int64[], o: jsonb { id: int64, title: string } }
 window_over_groups_filtered.sql: many () -> { titles: jsonb string?[]?, counts: jsonb int64[] }
