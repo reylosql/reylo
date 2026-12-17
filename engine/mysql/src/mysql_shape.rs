@@ -859,9 +859,9 @@ impl Builder<'_> {
     }
 
     /// Whether the walk stands in the select list of a query that groups or aggregates, outside the
-    /// arguments of its aggregates.
+    /// arguments of its aggregates; a window call's read the grouped rows, as the rest of the list does.
     fn outside_aggregates(&self) -> bool {
-        self.in_aggregate == 0 && self.groups.contains_key(&self.stack[self.stack.len() - 1].ctx)
+        self.reads_grouped_rows() && self.groups.contains_key(&self.stack[self.stack.len() - 1].ctx)
     }
 
     /// Whether an aggregate where the walk stands is one of a query whose every group holds a row:

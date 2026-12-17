@@ -6,8 +6,9 @@ every_type.sql: one () -> { notes: json { *: string? }?, dates: json { *: string
 fallback.sql: one () -> { totals: json { *: number(decimal) }, casted: json { *: number(decimal) } }
 fallback_other.sql: one () -> { list: json?, filled: json? }
 grouped.sql: many () -> { bucket: varchar(≤20), totals: json { *: number(decimal) }, quantities: json { *: int64? } }
-guard_in_document.sql: many () -> { bucket: varchar(≤20), text_guard: json { k: any }, object_guard: json { k: { *: number(decimal) } } }
-having.sql: many () -> { totals: json { *: number(decimal) }? }
+guard_in_document.sql: many () -> { bucket: varchar(≤20), text_guard: json { k: string }, object_guard: json { k: { *: number(decimal) } } }
+guarded_values.sql: one () -> { as_text: json { *: string }?, as_object: json { *: { id: int32 } }?, parsed: json { *: { id: int32 } }? }
+having.sql: many () -> { totals: json { *: number(decimal) } }
 in_array.sql: one () -> { all_totals: json any[]? }
 in_object.sql: one () -> { summary: json { n: int64, totals: { *: number(decimal) }? } }
 in_object_empty.sql: one () -> { summary: json { n: int64, totals: { *: number(decimal) }? } }

@@ -869,9 +869,12 @@ impl Builder<'_> {
         // rows and it is a window.
         let items = match f.agg_filter.as_deref() {
             None => {
-                self.in_aggregate += 1;
+                // A window call reads the grouped rows, so its argument is an expression of the
+                // query's own, under its GROUP BY, and no aggregate's.
+                let inside = usize::from(f.over.is_none());
+                self.in_aggregate += inside;
                 let items = self.walk(value);
-                self.in_aggregate -= 1;
+                self.in_aggregate -= inside;
                 items
             }
             Some(filter) => {
@@ -1087,6 +1090,13 @@ impl Builder<'_> {
         wanted.grouped = grouped;
         wanted.aggregates = aggregates;
         wanted.held = held;
+        // Under a GROUP BY no probe can carry ([`names_output`]), a value of both an aggregate and a
+        // column is refused, and every value of its probe with it: it has one of its own, under a
+        // context id of its own.
+        if aggregates && !grouped && self.reads_beside_aggregates(&expr) {
+            self.next_ctx += 1;
+            wanted.ctx = self.next_ctx;
+        }
         if widened {
             let Some(wider) = wanted.wider.take() else { return Shape::Unknown };
             wanted.from = wider;
@@ -1309,6 +1319,23 @@ impl Builder<'_> {
         let aggregates: Vec<&Value> = found.into_iter().filter(|f| crate::infer::surely_aggregate(f, self.trust)).collect();
         let owners: Vec<usize> = aggregates.iter().filter_map(|f| self.owner(f)).collect();
         ((0..self.stack.len()).map(|at| self.reads(at) || owners.contains(&at)).collect(), !aggregates.is_empty(), held && !aggregates.is_empty())
+    }
+
+    /// Whether `expr` reads a column outside the aggregates it calls, which no probe without the
+    /// query's GROUP BY can hold.
+    fn reads_beside_aggregates(&self, expr: &Node) -> bool {
+        fn beside(v: &Value, trust: &Trust) -> bool {
+            match v {
+                Value::Object(map) => map.iter().any(|(key, child)| match key.as_str() {
+                    "ColumnRef" => true,
+                    "FuncCall" if crate::infer::surely_aggregate(child, trust) => false,
+                    _ => beside(child, trust),
+                }),
+                Value::Array(items) => items.iter().any(|i| beside(i, trust)),
+                _ => false,
+            }
+        }
+        serde_json::to_value(expr).is_ok_and(|tree| beside(&tree, self.trust))
     }
 
     /// The probe of the query where the walk stands: its FROM, and for a correlated value every FROM
@@ -3086,6 +3113,20 @@ mod tests {
         let Shape::Object { fields, .. } = &p.columns[0].1 else { panic!() };
         assert_eq!(fields[0].1, Shape::Array { items: Box::new(Shape::Column { probe: 0, index: 0 }), non_null: false, distinct: false });
         assert_eq!(fields[1].1, Shape::Array { items: Box::new(Shape::Column { probe: 1, index: 0 }), non_null: false, distinct: false });
+    }
+
+    #[test]
+    fn a_window_call_reads_the_grouped_rows() {
+        // What it aggregates goes in the probe that carries the GROUP BY, as a value outside every
+        // aggregate does, where a probe without one would be refused for every column it holds.
+        for call in ["jsonb_agg(count(*) + p.id) OVER ()", "jsonb_object_agg(p.title, count(*) + p.id) OVER ()"] {
+            let p = shapes(&format!("SELECT {call} AS counts, jsonb_build_object('n', max(p.title)) AS o FROM posts p GROUP BY p.id, p.title"));
+            assert_eq!(p.probes.iter().map(|q| q.sql.as_str()).collect::<Vec<_>>(), ["SELECT count(*) + p.id AS a0, max(p.title) AS a1 FROM posts p GROUP BY p.id, p.title"], "{call}");
+            // Grouped by a name the select list gives, no probe can carry it, and the value that is
+            // refused without it has a probe of its own.
+            let p = shapes(&format!("SELECT p.id AS g, jsonb_build_object('n', max(p.title)) AS o, {call} AS counts, jsonb_agg(min(p.title)) OVER () AS m FROM posts p GROUP BY g, p.title"));
+            assert_eq!(p.probes.iter().map(|q| q.sql.as_str()).collect::<Vec<_>>(), ["SELECT max(p.title) AS a0, min(p.title) AS a1 FROM posts p", "SELECT count(*) + p.id AS a0 FROM posts p"], "{call}");
+        }
     }
 
     #[test]
