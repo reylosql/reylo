@@ -1361,17 +1361,15 @@ struct Level {
     /// How many aggregate calls the expression being typed stands inside: their arguments are
     /// read from the rows aggregated, each a row that is there.
     aggregating: u32,
-    /// The cursors of the arm's own FROM items.
-    own: HashSet<i64>,
     /// The same cursors of the arms around this one, each read here outside its arm's
     /// aggregates: a subquery's read of such an arm's column (`(select e.name)`) is NULL in the
     /// row that arm returns over no rows.
     around: HashSet<i64>,
-    /// How many of the aggregate calls the expression stands inside read none of this arm's own
-    /// items for certain. SQLite gives an aggregate to the innermost query whose items it reads,
-    /// so such a call is an arm's around this one (`(select json_group_array(name) from posts)`
-    /// over `users` aggregates the users), and reads that arm's rows, each one there.
-    foreign: u32,
+    /// The cursors of the arm around this one that an aggregate call the expression stands inside
+    /// belongs to ([`Analyzer::owner`]): `(select json_group_array(name) from posts)` over `users`
+    /// aggregates the users, and reads their rows, each one there, though an arm around theirs
+    /// may still be in the row it returns over no rows.
+    owned: HashSet<i64>,
     /// Expressions other than columns, as written ([`written`]), that a strict WHERE test of the arm
     /// is strict in and that are one value wherever the row computes them ([`Analyzer::tested`]):
     /// not NULL in a returned row. Inside an aggregate's arguments, a strict test of its FILTER
@@ -1416,18 +1414,8 @@ fn level_of(sel: &Sel, extras: &Extras, stable: &dyn Fn(&Node) -> bool) -> Level
         }
     }
     let reduced = strict.into_iter().filter(|c| outer.contains(c)).collect();
-    let lone = if sel.aggregate && sel.group_by.is_empty() { own.clone() } else { HashSet::new() };
-    Level { narrowed, reduced, grouped: !sel.group_by.is_empty(), lone, aggregating: 0, own, around: HashSet::new(), foreign: 0, tested: HashSet::new(), windowed: sel.window }
-}
-
-/// Whether an expression reads a column of one of `cursors`, or may: a subquery in it may read
-/// one in any of its clauses.
-fn reads_cursor(n: &Node, cursors: &HashSet<i64>) -> bool {
-    if (n.op == "column" && cursors.contains(&n.cursor)) || n.select.is_some() {
-        return true;
-    }
-    n.left.iter().chain(&n.right).chain(&n.filter_where).any(|x| reads_cursor(x, cursors))
-        || n.list.iter().chain(&n.args).chain(&n.order_by).chain(&n.partition_by).any(|x| reads_cursor(x, cursors))
+    let lone = if sel.aggregate && sel.group_by.is_empty() { own } else { HashSet::new() };
+    Level { narrowed, reduced, grouped: !sel.group_by.is_empty(), lone, aggregating: 0, around: HashSet::new(), owned: HashSet::new(), tested: HashSet::new(), windowed: sel.window }
 }
 
 /// Which arguments of a call to a built-in make it NULL where they are NULL.
@@ -2019,7 +2007,7 @@ impl Analyzer<'_> {
         // its NULL (or the item's null extension) out of every returned row.
         let (narrowed, reduced, lone) = {
             let level = self.level.borrow();
-            (n.column.as_ref().is_some_and(|c| level.narrowed.contains(&(n.cursor, c.clone()))), level.reduced.contains(&n.cursor), (level.aggregating == 0 && level.lone.contains(&n.cursor)) || (level.foreign == 0 && level.around.contains(&n.cursor)))
+            (n.column.as_ref().is_some_and(|c| level.narrowed.contains(&(n.cursor, c.clone()))), level.reduced.contains(&n.cursor), (level.aggregating == 0 && level.lone.contains(&n.cursor)) || (level.around.contains(&n.cursor) && !level.owned.contains(&n.cursor)))
         };
         for froms in scope.iter().rev() {
             if let Some(f) = froms.iter().find(|f| f.cursor == n.cursor) {
@@ -2154,7 +2142,7 @@ impl Analyzer<'_> {
         if level.tested.is_empty() {
             return false;
         }
-        let unseen = cursors(n).unwrap_or_default().iter().any(|c| (level.aggregating == 0 && level.lone.contains(c)) || (level.foreign == 0 && level.around.contains(c)));
+        let unseen = cursors(n).unwrap_or_default().iter().any(|c| (level.aggregating == 0 && level.lone.contains(c)) || (level.around.contains(c) && !level.owned.contains(c)));
         !unseen && written(n).is_some_and(|w| level.tested.contains(&w))
     }
 
@@ -2627,7 +2615,7 @@ impl Analyzer<'_> {
         // value reaches each writer it holds ([`Analyzer::refuse_unwritten`]).
         if self.checked.borrow_mut().insert(n as *const Node as usize) {
             match n.op.as_str() {
-                "function" => self.refuse_unwritten(n, scope),
+                "function" => self.aggregated(n, scope, || self.refuse_unwritten(n, scope)),
                 "select" | "column" | "cast" => {
                     let _ = self.type_of(n, scope);
                 }
@@ -2823,10 +2811,7 @@ impl Analyzer<'_> {
         if !aggregate && filter.is_none() {
             return f();
         }
-        // SQLite gives an aggregate to the innermost query whose items its arguments, its ORDER BY
-        // or its FILTER read: only a call seen to read none of this arm's own items is an arm's
-        // around it.
-        let foreign = aggregate && !reads_cursor(n, &self.level.borrow().own);
+        let owned = if aggregate { self.owner(n, scope) } else { None };
         let (mut narrowed, mut reduced, mut tested) = (Vec::new(), Vec::new(), Vec::new());
         for x in filter.map(|t| strict_all(t, self.extras)).unwrap_or_default() {
             if x.op == "column" {
@@ -2840,7 +2825,7 @@ impl Analyzer<'_> {
         {
             let mut level = self.level.borrow_mut();
             level.aggregating += u32::from(aggregate);
-            level.foreign += u32::from(foreign);
+            level.owned.extend(owned.into_iter().flatten());
             level.narrowed.extend(narrowed);
             level.reduced.extend(reduced);
             level.tested.extend(tested);
@@ -2848,6 +2833,16 @@ impl Analyzer<'_> {
         let out = f();
         self.level.replace(outer);
         out
+    }
+
+    /// The cursors of the arm around this one that aggregate call `n` belongs to: SQLite gives an
+    /// aggregate to the innermost query whose items its arguments, its ORDER BY or its FILTER read
+    /// (`sqlite3ReferencesSrcList`), and one that reads none to this one. `None` where that is this
+    /// arm, the last of `scope`, or may be: a subquery among them may read this arm's items.
+    fn owner(&self, n: &Node, scope: &ScopeStack) -> Option<HashSet<i64>> {
+        let read: Vec<i64> = n.args.iter().chain(&n.order_by).chain(n.filter_where.as_deref()).map(cursors).collect::<Option<Vec<_>>>()?.concat();
+        let (at, froms) = scope.iter().enumerate().rev().find(|(_, froms)| froms.iter().any(|f| read.contains(&f.cursor)))?;
+        (at + 1 < scope.len()).then(|| froms.iter().map(|f| f.cursor).collect())
     }
 
     /// Whether `n` is an aggregate call, a FILTER's included, in a query with a window call
@@ -7261,6 +7256,11 @@ mod tests {
         assert_eq!(typed("select json_group_array((select b.v)) filter (where b.v is not null) as doc from bb b"), "doc: (number | null)[]");
         assert_eq!(typed("select (select json_group_array(b.v) filter (where b.v > a.v) from bb b where b.g = a.g) as doc from aa a"), "doc: number[] | null");
         assert_eq!(typed("select (select json_group_array(a.v) filter (where a.v is not null) from bb b where b.g = a.g) as doc from aa a"), "doc: number[] | null");
+        // An aggregate reads the rows of the query it belongs to, where a query around that one
+        // may be in the row it returns over no rows.
+        assert_eq!(typed("select count(*) as n, (select (select json_group_array(a.id) filter (where b.id = 1)) from bb b) as doc from aa a where 0"), "n: number; doc: (number | null)[] | null");
+        assert_eq!(typed("select count(*) as n, (select (select json_group_array(a.id + b.id)) from bb b) as doc from aa a where 0"), "n: number; doc: (number | null)[] | null");
+        assert_eq!(typed("select json_object('items', json_group_array(json_object('v', v)) filter (where v is not null)) as doc from bb"), "doc: { items: { v: number }[] }");
         // An expression it tests is narrowed where it is stable: `->>` reads JSON's null as SQL's
         // NULL, where `->` keeps it a JSON null, which a test for SQL's NULL keeps.
         assert_eq!(typed("select json_group_array(lower(s ->> '$.k')) filter (where s ->> '$.k' is not null) as doc from bb"), "doc: string[]");
