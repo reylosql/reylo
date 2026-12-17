@@ -171,7 +171,7 @@ export async function markdownOf(slug: string): Promise<string> {
   // Expand Twoslash `^?` answers on the pre-expansion `builtContent` text first (while `blockId()`
   // matches Darjeeling's cache), then expand inference cards, error examples, comparison tables,
   // and TypeDefs cards.
-  const sources = (await Promise.all(files.map((file) => readFile(file, 'utf8')))).map((text, i) => previewInMarkdown(expandTypeDefs(expandLinkCards(expandAnchors(expandAsides(expandSteps(expandCompare(expandErrors(expandInferenceCards(expandTwoslashQueries(builtContent(text.replace(/\r\n/g, '\n')), path.relative(process.cwd(), files[i]!))))))))))));
+  const sources = (await Promise.all(files.map((file) => readFile(file, 'utf8')))).map((text, i) => previewInMarkdown(expandTypeDefs(expandLinkCards(expandAnchors(expandAsides(expandSteps(expandCompare(expandErrors(expandInferenceCards(expandTwoslashQueries(builtContent(text), path.relative(process.cwd(), files[i]!))))))))))));
   const page = docsUrl(slug ? `/${slug}` : '/');
   // A preview page, whose title carries its pill on the page, says so in its title here.
   const entry = allPageItems().find((item) => item.href === page);
@@ -183,7 +183,7 @@ export async function markdownOf(slug: string): Promise<string> {
 /** A blog post of content/blog as Markdown, at /blog/<slug>.md, with its date and release link. */
 export async function blogMarkdownOf(slug: string, meta?: { date: string; release?: { tag: string; url: string } }): Promise<string> {
   const file = path.resolve('content/blog', `${slug}.mdx`);
-  const raw = (await readFile(file, 'utf8')).replace(/\r\n/g, '\n');
+  const raw = await readFile(file, 'utf8');
   const expanded = expandAnchors(expandAsides(expandSteps(expandCompare(expandTwoslashQueries(builtContent(raw), path.relative(process.cwd(), file))))));
   const rendered = (await pageMarkdown([expanded], { site: siteUrl, page: `/blog/${slug}` }))
     .replace(/^# "([^"\n]+)"$/m, '# $1')
