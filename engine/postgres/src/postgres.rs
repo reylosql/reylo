@@ -2543,14 +2543,20 @@ impl<'a> Engine<'a> {
     fn unreduced(&self, parsed: &Parsed, trust: &Trust) -> Lazy<Vec<String>> {
         use crate::resolution::Operand;
         let rows = if parsed.reductions.is_empty() { Vec::new() } else { by_relation(self.host, cardinality::COLUMNS_QUERY, &relations_of(Some(parsed)))?.unwrap_or_default() };
-        let column = |relation: &str, name: &str| -> Option<Operand> {
+        let column = |relation: &str, witness: &analyze::Witness| -> Option<Operand> {
             if parsed.with_tables.iter().any(|(query, _)| query == relation) {
                 return None;
             }
             // The rows are keyed by the name as the catalog was asked it, quoted where it must be.
             let asked = analyze::relation_name("", relation);
             let row = rows.iter().find(|r| r.first().and_then(as_str) == Some(asked.as_str()))?;
-            let at = row.get(1).and_then(as_strings)?.iter().position(|c| c == name)?;
+            // An alias's column list names the first columns, in the catalog's order, in place of
+            // their own names (`buildRelationAliases`).
+            let name = witness.field();
+            let at = match witness.renamed.iter().position(|n| n == name) {
+                Some(at) => at,
+                None => row.get(1).and_then(as_strings)?.iter().position(|c| c == name).filter(|at| *at >= witness.renamed.len())?,
+            };
             // A domain's column, or one the catalog does not type, is of no type the build vouches for.
             let types = |at_column: usize| row.get(at_column)?.as_array()?.get(at).and_then(as_u32);
             Some(match (types(2), types(5)) {
@@ -2558,10 +2564,10 @@ impl<'a> Engine<'a> {
                 _ => Operand::Opaque,
             })
         };
-        let called = self.function_names(parsed.reductions.iter().flat_map(|(relation, witnesses)| witnesses.iter().filter(|w| column(relation, w.field()).is_none()).map(|w| w.field())))?;
+        let called = self.function_names(parsed.reductions.iter().flat_map(|(relation, witnesses)| witnesses.iter().filter(|w| column(relation, w).is_none()).map(|w| w.field())))?;
         let mut tables = parsed.nullable_tables.clone();
         for (relation, witnesses) in &parsed.reductions {
-            let holds = |w: &analyze::Witness| match column(relation, w.field()) {
+            let holds = |w: &analyze::Witness| match column(relation, w) {
                 Some(read) => witness_holds(w, read, trust),
                 None => !called.contains(w.field()) && witness_holds(w, Operand::Opaque, trust),
             };
@@ -6598,6 +6604,9 @@ mod tests {
         assert!(!held("SELECT p.id FROM posts p LEFT JOIN users u ON u.id = p.author_id WHERE u.code = 'x'"), "a domain's column");
         assert!(!held("SELECT p.id FROM posts p LEFT JOIN users u ON u.id = p.author_id WHERE u.email = p.title"), "another column, of no type the test reads");
         assert!(held("SELECT p.id FROM posts p LEFT JOIN users u ON u.id = p.author_id WHERE u.email IS NOT NULL"));
+        // An alias's name for a column is of that column's type.
+        assert!(held("SELECT p.id FROM posts p LEFT JOIN users AS u(i, e) ON u.i = p.author_id WHERE u.e = 'x'"));
+        assert!(!held("SELECT p.id FROM posts p LEFT JOIN users AS u(i, c, e) ON u.i = p.author_id WHERE u.e = 'x'"), "the domain's column, renamed");
     }
 
     #[test]
@@ -6611,6 +6620,11 @@ mod tests {
         assert!(held("SELECT p.id FROM posts p LEFT JOIN users u ON u.id = p.author_id WHERE u.format IS NOT NULL"));
         // No column and no function: a column the catalog leaves out, as a system column is.
         assert!(held("SELECT p.id FROM posts p LEFT JOIN users u ON u.id = p.author_id WHERE u.ctid IS NOT NULL"));
+        // An alias's column list names the first columns in place of their own names.
+        assert!(!held("SELECT p.id FROM posts p LEFT JOIN users AS u(a, b, c, d) ON u.a = p.author_id WHERE u.format IS NOT NULL"));
+        assert!(held("SELECT p.id FROM posts p LEFT JOIN users AS u(a, b, c) ON u.a = p.author_id WHERE u.format IS NOT NULL"));
+        assert!(held("SELECT p.id FROM posts p LEFT JOIN users AS u(a, b, c, pg_typeof) ON u.a = p.author_id WHERE u.pg_typeof IS NOT NULL"));
+        assert!(!held("SELECT p.id FROM posts p LEFT JOIN users AS u(a, b, c, d) ON u.a = p.author_id JOIN teams t ON t.name = u.format"));
         // A WITH query of the name is no table of the catalog's.
         assert!(!held("WITH users AS (SELECT 1 AS id) SELECT p.id FROM posts p LEFT JOIN users u ON u.id = p.author_id WHERE u.format IS NOT NULL"));
         assert!(held("WITH users AS (SELECT 1 AS id) SELECT p.id FROM posts p LEFT JOIN users u ON u.id = p.author_id WHERE u.id IS NOT NULL"));

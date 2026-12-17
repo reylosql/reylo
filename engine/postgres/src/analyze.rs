@@ -71,6 +71,9 @@ pub(crate) enum Part {
 pub struct Witness {
     pub column: Vec<String>,
     pub(crate) calls: Vec<crate::infer::StrictCall>,
+    /// The names the alias of the table it tests gives the table's first columns (`AS p(a, b)`),
+    /// in place of their own: a column a list names is read by the list's name alone.
+    pub renamed: Vec<String>,
 }
 
 impl Witness {
@@ -82,7 +85,7 @@ impl Witness {
 
 impl From<crate::infer::Strict> for Witness {
     fn from(s: crate::infer::Strict) -> Witness {
-        Witness { column: s.column, calls: s.calls }
+        Witness { column: s.column, calls: s.calls, renamed: Vec::new() }
     }
 }
 
@@ -548,8 +551,10 @@ fn analyze_here(sql: &str) -> Result<Parsed, AnalyzeError> {
                 }
                 let witnesses: Vec<Witness> = strict
                     .iter()
-                    .filter(|st| matches!(st.column.as_slice(), [q, _] if aliases.get(q).is_some_and(|r| r == rel)))
-                    .map(|st| Witness::from(st.clone()))
+                    .filter_map(|st| match st.column.as_slice() {
+                        [q, _] => aliases.get(q).filter(|(r, _)| r == rel).map(|(_, renamed)| Witness { renamed: renamed.clone(), ..Witness::from(st.clone()) }),
+                        _ => None,
+                    })
                     .collect();
                 if witnesses.is_empty() {
                     return true;
@@ -740,13 +745,14 @@ pub fn converted_at(sql: &str) -> Option<Vec<usize>> {
 }
 
 /// Every table name referenced below a node.
-/// The name each FROM item goes by → the relation it is, for the plain tables of a FROM.
-fn alias_map(from: &[protobuf::Node]) -> HashMap<String, String> {
-    fn walk(node: &protobuf::Node, out: &mut HashMap<String, String>) {
+/// The name each FROM item goes by → the relation it is, for the plain tables of a FROM, with the
+/// names its alias gives the relation's first columns.
+fn alias_map(from: &[protobuf::Node]) -> HashMap<String, (String, Vec<String>)> {
+    fn walk(node: &protobuf::Node, out: &mut HashMap<String, (String, Vec<String>)>) {
         match node.node.as_ref() {
             Some(NodeEnum::RangeVar(rv)) => {
-                let alias = rv.alias.as_ref().map(|a| a.aliasname.clone()).unwrap_or_else(|| rv.relname.clone());
-                out.insert(alias, rv.relname.clone());
+                let (alias, renamed) = named_by(rv);
+                out.insert(alias, (rv.relname.clone(), renamed));
             }
             Some(NodeEnum::JoinExpr(j)) => {
                 if let Some(l) = j.larg.as_deref() {
@@ -773,9 +779,9 @@ fn alias_map(from: &[protobuf::Node]) -> HashMap<String, String> {
 fn reduced_by_joins(item: &protobuf::Node, rel: &str) -> Option<Vec<Witness>> {
     /// The joins from `node` down to the relation, each with whether the relation is on its
     /// right side, and the relation's alias.
-    fn path<'a>(node: &'a protobuf::Node, rel: &str, out: &mut Vec<(&'a protobuf::JoinExpr, bool)>) -> Option<String> {
+    fn path<'a>(node: &'a protobuf::Node, rel: &str, out: &mut Vec<(&'a protobuf::JoinExpr, bool)>) -> Option<(String, Vec<String>)> {
         match node.node.as_ref() {
-            Some(NodeEnum::RangeVar(rv)) if rv.relname == rel => Some(rv.alias.as_ref().map_or_else(|| rv.relname.clone(), |a| a.aliasname.clone())),
+            Some(NodeEnum::RangeVar(rv)) if rv.relname == rel => Some(named_by(rv)),
             Some(NodeEnum::JoinExpr(j)) => {
                 for (side, right) in [(j.larg.as_deref(), false), (j.rarg.as_deref(), true)] {
                     out.push((j, right));
@@ -791,7 +797,7 @@ fn reduced_by_joins(item: &protobuf::Node, rel: &str) -> Option<Vec<Witness>> {
     }
     use protobuf::JoinType;
     let mut joins = Vec::new();
-    let alias = path(item, rel, &mut joins)?;
+    let (alias, renamed) = path(item, rel, &mut joins)?;
     let mut nulled = false;
     let mut witnesses: Vec<Witness> = Vec::new();
     for (join, right) in joins.iter().rev() {
@@ -809,7 +815,7 @@ fn reduced_by_joins(item: &protobuf::Node, rel: &str) -> Option<Vec<Witness>> {
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|st| matches!(st.column.as_slice(), [q, _] if *q == alias))
-                .map(Witness::from)
+                .map(|st| Witness { renamed: renamed.clone(), ..Witness::from(st) })
                 .collect();
             if !strict.is_empty() {
                 nulled = false;
@@ -818,6 +824,18 @@ fn reduced_by_joins(item: &protobuf::Node, rel: &str) -> Option<Vec<Witness>> {
         }
     }
     (!nulled && !witnesses.is_empty()).then_some(witnesses)
+}
+
+/// The name a table in a FROM goes by, its alias's or its own, and the names its alias's column
+/// list gives its first columns.
+fn named_by(rv: &protobuf::RangeVar) -> (String, Vec<String>) {
+    match rv.alias.as_ref() {
+        Some(a) => (a.aliasname.clone(), a.colnames.iter().filter_map(|n| match n.node.as_ref() {
+            Some(NodeEnum::String(s)) => Some(s.sval.clone()),
+            _ => None,
+        }).collect()),
+        None => (rv.relname.clone(), Vec::new()),
+    }
 }
 
 /// A relation's name as `to_regclass` reads it back, the way a statement may write it: each part
