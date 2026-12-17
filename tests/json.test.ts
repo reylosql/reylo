@@ -499,7 +499,7 @@ test("MySQL: json_array is a tuple of its values, each as inside json_object: a 
   const docs = `select json_array(id, tag, price) as doc, json_object('pair', json_array(id = 1, price)) as nested, json_array() as none from entries order by id\n`;
   const lists = `select json_arrayagg(json_array(tag, price)) as list from entries where id > 1\n`;
   const counts = `select json_array(quantity) as doc from entries where id = :id\n`;
-  // A tuple costs no other document its types: beside a value no probe can prepare alone, and past the number of probes one statement takes.
+  // A tuple costs no other document its types: beside a value no probe can prepare alone, and beside many other documents.
   const beside = `select price as p, json_array(count(*)) as pair, json_object('price', price) as doc from entries where id = 1 group by p\n`;
   const many = `select ${Array.from({ length: 7 }, (_, i) => `(select json_object('tag', e${i}.tag) from entries e${i} where e${i}.id = 1 limit 1) as s${i}`).join(", ")}, json_array((select f.price from entries f where f.id = 1 limit 1)) as pair, json_object('price', price) as doc from entries where id = 1\n`;
   try {

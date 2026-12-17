@@ -1120,9 +1120,9 @@ impl Builder<'_> {
         wanted.held = held;
         // A value of both an aggregate and a column is valid only under its GROUP BY, which no probe can
         // carry where it may name a column of the select list ([`names_output`]), and under which the
-        // server takes no column of a query around. Where it is outside the probe that carries the
-        // GROUP BY it has one of its own, so that it costs no other value its type.
-        if aggregates && !grouped && self.reads_beside_aggregates(&expr) {
+        // server takes no column of a query around. There it has a probe of its own, so that it costs
+        // no other value its type; anywhere else its probe carries the GROUP BY.
+        if aggregates && !grouped && self.reads_beside_aggregates(&expr) && (!self.groups.contains_key(self.opened.get(&wanted.ctx).unwrap_or(&wanted.ctx)) || self.may_read_around(&expr, depth)) {
             wanted.ctx = self.apart(wanted.ctx);
         }
         if widened {
@@ -1145,6 +1145,12 @@ impl Builder<'_> {
         } else {
             shape
         }
+    }
+
+    /// Whether `expr`, read in the query at `depth`, may read a column of a query around it: a read its
+    /// FROM doesn't show for certain, or one inside a subquery of it ([`Level::owns_every_read`]).
+    fn may_read_around(&self, expr: &Node, depth: usize) -> bool {
+        depth > 0 && !Level::of(&self.stack[depth].from, self.withs.last().unwrap_or(&Withs::default()), self.columns).owns_every_read(expr)
     }
 
     /// A context id of its own over what `ctx` reads, whose probe carries the query's GROUP BY where a
@@ -2694,10 +2700,10 @@ mod tests {
     fn a_window_call_reads_the_grouped_rows() {
         let probes = |sql: &str| shapes(sql).probes.into_iter().map(|p| p.sql).collect::<Vec<_>>();
         // A column beside an aggregate there is the GROUP BY's to allow: without it the server refuses
-        // the probe, and every value the probe holds loses its type. It has a probe of its own.
+        // the probe, and every value the probe holds loses its type.
         assert_eq!(
             probes("SELECT jsonb_agg(max(p.title)) OVER () AS a, jsonb_agg(count(*) + p.id) OVER () AS b, jsonb_build_object('n', count(*)) AS o FROM posts p GROUP BY p.id, p.title"),
-            ["SELECT max(p.title) AS a0 FROM posts p", "SELECT count(*) + p.id AS a0 FROM posts p GROUP BY p.id, p.title", "SELECT count(*) AS a0 FROM posts p GROUP BY p.id, p.title"]
+            ["SELECT max(p.title) AS a0, count(*) + p.id AS a1 FROM posts p GROUP BY p.id, p.title", "SELECT count(*) AS a0 FROM posts p GROUP BY p.id, p.title"]
         );
         assert_eq!(
             probes("SELECT jsonb_agg(count(*) + p.id) FILTER (WHERE p.id > 1) OVER () AS a FROM posts p GROUP BY p.id"),
@@ -2728,7 +2734,6 @@ mod tests {
             let own = probes(&format!("SELECT jsonb_agg({value}) OVER () AS a FROM posts p GROUP BY p.id"));
             assert!(own.len() == 1 && !own[0].contains("GROUP BY"), "{own:?}");
         }
-        // A column beside an aggregate is the GROUP BY's to allow, in a probe no other value shares.
         for call in ["jsonb_agg(count(*) + p.id) OVER ()", "jsonb_object_agg(p.title, count(*) + p.id) OVER ()"] {
             let p = shapes(&format!("SELECT {call} AS counts, jsonb_build_object('n', max(p.title)) AS o FROM posts p GROUP BY p.id, p.title"));
             assert_eq!(p.probes.iter().map(|q| q.sql.as_str()).collect::<Vec<_>>(), ["SELECT count(*) + p.id AS a0 FROM posts p GROUP BY p.id, p.title", "SELECT max(p.title) AS a0 FROM posts p GROUP BY p.id, p.title"], "{call}");
@@ -2737,6 +2742,12 @@ mod tests {
             let p = shapes(&format!("SELECT p.id AS g, jsonb_build_object('n', max(p.title)) AS o, {call} AS counts, jsonb_agg(min(p.title)) OVER () AS m FROM posts p GROUP BY g, p.title"));
             assert_eq!(p.probes.iter().map(|q| q.sql.as_str()).collect::<Vec<_>>(), ["SELECT max(p.title) AS a0, min(p.title) AS a1 FROM posts p", "SELECT count(*) + p.id AS a0 FROM posts p"], "{call}");
         }
+        // Where the GROUP BY can carry it, it stays with the rest, whose probe carries it for them too:
+        // a subquery's read of the grouped column is valid only under it.
+        assert_eq!(
+            probes("SELECT jsonb_agg(count(*) + (SELECT p.id)) OVER () AS a, jsonb_agg(count(*) + p.id) OVER () AS b FROM posts p GROUP BY p.id"),
+            ["SELECT count(*) + (SELECT p.id) AS a0, count(*) + p.id AS a1 FROM posts p GROUP BY p.id"]
+        );
         // In a subquery it may read a column of the query around, which the subquery's GROUP BY does not
         // hold, so it has a probe of its own there too.
         let p = shapes("SELECT (SELECT jsonb_build_object('n', count(*), 'sums', jsonb_agg(max(c.id) + p.id) OVER (), 'top', jsonb_agg(max(c.id)) OVER ()) FROM comments c GROUP BY c.post_id LIMIT 1) AS o FROM posts p");

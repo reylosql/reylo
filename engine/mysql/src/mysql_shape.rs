@@ -1104,7 +1104,7 @@ impl Builder<'_> {
         // a bare column, so it goes in a probe apart from theirs. One that reads a column beside its
         // aggregate is valid only under the GROUP BY, and has a probe of its own there: no other value
         // loses its type where no probe can carry it, or where the column is one of a query around.
-        let windowed = self.in_window > 0 && self.reads_grouped_rows() && crate::mysql::has_aggregate(&e);
+        let windowed = self.in_window > 0 && self.reads_grouped_rows() && crate::mysql::calls_aggregate_surely(&e);
         if windowed && crate::mysql::reads_row(&e, &Columns::new()) {
             self.next_ctx += 1;
             if let Some(group) = self.groups.get(&ctx).cloned() {
@@ -1527,11 +1527,13 @@ mod tests {
         let shapes = |plan: Plan| plan.columns.into_iter().map(|(place, shape)| (place, matches!(shape, Shape::Tuple { .. }))).collect::<Vec<_>>();
         let nested = |n: usize| (0..n).map(|i| format!("(select json_object('t', p.title) from posts p where p.id = {i}) as c{i}")).collect::<Vec<_>>().join(", ");
         let wide = |n: usize| query(&format!("select json_array((select max(p.id) from posts p)) as t, {}, json_object('n', u.n) as o from users u", nested(n)));
-        assert_eq!(shapes(plan(&wide(6), &Columns::new())).first(), Some(&(0, true)));
-        assert_eq!(shapes(plan(&wide(7), &Columns::new())), (1..9).map(|place| (place, false)).collect::<Vec<_>>());
-        // Nor where each select item is planned apart, or their probes are shared again.
+        // However many objects follow it, the tuple and every one of them are typed.
+        for n in [6, 7, 40] {
+            assert_eq!(shapes(plan(&wide(n), &Columns::new())), std::iter::once((0, true)).chain((1..n + 2).map(|place| (place, false))).collect::<Vec<_>>(), "{n}");
+        }
+        // Where each select item is planned apart too.
         let objects = |n: usize| query(&format!("select json_array(u.n) as t, {} from users u", (0..n).map(|i| format!("json_object('n', u.n) as c{i}")).collect::<Vec<_>>().join(", ")));
-        assert_eq!([7, 8, 9].map(|n| { let p = plan_apart(&objects(n), &Columns::new()); (p.probes.len(), shapes(p)[0]) }), [(8, (0, true)), (8, (1, false)), (1, (1, false))]);
+        assert_eq!([7, 8, 9].map(|n| { let p = plan_apart(&objects(n), &Columns::new()); (p.probes.len(), shapes(p)[0]) }), [(8, (0, true)), (9, (0, true)), (10, (0, true))]);
         // Its values are asked for in probes of their own, beside an object and inside one.
         for sql in ["select json_array(count(*)) as t, json_object('p', any_value(u.n)) as o, u.id as k from users u group by k", "select json_object('p', any_value(u.n), 't', json_array(count(*))) as o, u.id as k from users u group by k"] {
             let mut probes: Vec<String> = plan(&query(sql), &Columns::new()).probes.into_iter().map(|p| p.sql).collect();
@@ -1828,6 +1830,11 @@ mod tests {
                 "{mixed}"
             );
         }
+        // An aggregate under a CASE is one, as anywhere else in the value.
+        assert_eq!(
+            probes("select json_object('name', u.name, 'b', json_objectagg(u.name, case when count(*) > 1 then u.id else 0 end) over ()) as o from users u group by u.id, u.name"),
+            ["SELECT u.name FROM users u", "SELECT CASE WHEN count(*) > 1 THEN u.id ELSE 0 END FROM users u GROUP BY u.id, u.name"]
+        );
     }
 
     #[test]
