@@ -997,17 +997,17 @@ impl Proven {
 /// What the server says of a plan's probes: each one's prepare, `None` where it refuses it, with the
 /// JSON Schema a CHECK holds each JSON column it reads to, and the text it prepared.
 #[derive(Default)]
-struct Probed {
+struct Probed<'p> {
     outcomes: Vec<Option<MysqlDescribe>>,
     documents: Vec<Vec<Option<Value>>>,
-    texts: Vec<String>,
+    texts: Vec<&'p str>,
 }
 
 /// Prepare a plan's probes, and whether an answer is still to come.
-fn probe(plan: &crate::mysql_shape::Plan, host: &Host, dialect: &SessionDialect) -> (Probed, bool) {
+fn probe<'p>(probes: &'p [crate::shape::Probe], host: &Host, dialect: &SessionDialect) -> (Probed<'p>, bool) {
     let mut probed = Probed::default();
     let mut pending = false;
-    for probe in &plan.probes {
+    for probe in probes {
         let mut described = &probe.sql;
         let mut outcome = host.describe(&probe.sql);
         if let (Some(Err(_)), Some(wider)) = (&outcome, &probe.wider) {
@@ -1023,7 +1023,7 @@ fn probe(plan: &crate::mysql_shape::Plan, host: &Host, dialect: &SessionDialect)
         pending |= documents.is_none();
         probed.documents.push(documents.unwrap_or_default());
         probed.outcomes.push(outcome);
-        probed.texts.push(described.clone());
+        probed.texts.push(described);
     }
     (probed, pending)
 }
@@ -1098,12 +1098,12 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dia
             None => pending = true,
         }
     }
-    let (mut probed, mut waits) = probe(&plan, host, dialect);
+    let (mut probed, mut waits) = probe(&plan.probes, host, dialect);
     // A probe the server refuses for one column's value is asked again for each column alone.
     if !waits && plan.shared.iter().any(|&i| probed.outcomes[i].is_none()) {
         if let Some(apart) = crate::mysql_shape::plan_apart(q, &columns) {
             plan = apart;
-            (probed, waits) = probe(&plan, host, dialect);
+            (probed, waits) = probe(&plan.probes, host, dialect);
         }
     }
     pending |= waits;
