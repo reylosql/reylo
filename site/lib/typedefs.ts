@@ -1,5 +1,5 @@
 // The cards of the type format's page (content/docs/typedefs.mdx), of the CLI page
-// (content/docs/cli.mdx), and of the dialect pages' type lists.
+// (content/docs/reylo-cli.mdx), and of the dialect pages' type lists.
 //
 // A `<TypeDef>` card is one kind: its examples, written by hand as one jsonc block of types, each
 // under a comment of its own, which the build holds to the format's JSON Schema; the values the kind
