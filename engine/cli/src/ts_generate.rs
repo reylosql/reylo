@@ -958,19 +958,18 @@ mod tests {
     }
 
     /// The databases the cache's tests run on: a SQLite file always, and a database of its own on
-    /// each server `REYLO_TEST_PG` and `REYLO_TEST_MYSQL` name, with the server's URL to drop it by.
-    async fn test_databases(root: &Path) -> Vec<(String, Option<String>)> {
+    /// each server `REYLO_TEST_PG` and `REYLO_TEST_MYSQL` name, with the server's URL and the
+    /// database's name to drop it by.
+    async fn test_databases(root: &Path) -> Vec<(String, Option<(String, String)>)> {
         std::fs::write(root.join("test.db"), b"").unwrap();
         let mut databases = vec![(format!("file:{}", root.join("test.db").display()), None)];
         let name = format!("reylo_generate_{}", std::process::id());
         for var in ["REYLO_TEST_PG", "REYLO_TEST_MYSQL"] {
             let Ok(server) = std::env::var(var) else { continue };
-            let host = server.find("://").map_or(0, |at| at + 3);
-            let authority = &server[..server[host..].find('/').map_or(server.len(), |at| host + at)];
             let mut admin = Db::connect(&server, root).await.unwrap();
             admin.exec(&format!("drop database if exists {name}")).await.unwrap();
             admin.exec(&format!("create database {name}")).await.unwrap();
-            databases.push((format!("{authority}/{name}"), Some(server)));
+            databases.push((reylo_migrate::db::with_database(&server, &name), Some((server, name.clone()))));
         }
         databases
     }
@@ -1019,9 +1018,16 @@ mod tests {
                 db.exec("drop table x").await.unwrap();
                 assert!(query_of(&mut runner, "s2", &file(&dir, 2), &dir, &out).await.is_ok(), "{dialect:?}");
                 assert_eq!(fingerprint(&mut runner).await, before, "{dialect:?}: the schema is the one before");
-                let entries: Vec<Value> = std::fs::read_dir(dir.join("reylo/.cache/queries")).unwrap().flatten().filter_map(|e| read_entry(&e.path())).collect();
-                let of_x: Vec<&str> = entries.iter().filter(|e| items(&e["analysis"]["columns"]).iter().any(|c| c["name"] == "b")).map(|e| e["schema"].as_str().unwrap()).collect();
-                assert_eq!(of_x, [with_x.as_str()], "{dialect:?}: the analysis that read x is kept under the schema with x alone");
+                // Each statement's entry is under the schema it read: the second's under the one with x.
+                let entry = |sql: &str| {
+                    let key = statement_key(dialect, sql);
+                    let found: Vec<Value> = std::fs::read_dir(dir.join("reylo/.cache/queries")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&key)).filter_map(|e| read_entry(&e.path())).collect();
+                    assert_eq!(found.len(), 1, "{dialect:?}: {sql}");
+                    found.into_iter().next().unwrap()
+                };
+                let kept: Vec<Value> = statements.iter().map(|sql| entry(sql)).collect();
+                assert_eq!(kept.iter().map(|e| e["schema"].as_str().unwrap()).collect::<Vec<_>>(), [before.as_str(), with_x.as_str(), before.as_str()], "{dialect:?}");
+                assert!(items(&kept[1]["analysis"]["columns"]).iter().any(|c| c["name"] == "b"), "{dialect:?}: the second statement read x");
                 // A later run, with that cache and with none, finds x gone.
                 let clean = test_project(&root, &format!("{}-between-clean", dialect.name()), &statements);
                 let mut results = Vec::new();
@@ -1032,8 +1038,7 @@ mod tests {
                 assert!(results[0].is_err(), "{dialect:?}: {:?}", results[0]);
                 assert_eq!(results[0], results[1], "{dialect:?}");
                 drop((runner, db));
-                if let Some(server) = server {
-                    let name = url.rsplit('/').next().unwrap().to_string();
+                if let Some((server, name)) = server {
                     let force = if dialect == Dialect::Postgres { " with (force)" } else { "" };
                     Db::connect(&server, &root).await.unwrap().exec(&format!("drop database if exists {name}{force}")).await.unwrap();
                 }
