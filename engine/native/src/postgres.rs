@@ -246,11 +246,23 @@ struct Connection {
     prepared: Prepared,
     /// What a session of this connection runs under, set again on a connection that replaces it.
     setup: Option<String>,
+    /// How many sessions a lock has retired, past which a window's catalog is not kept ([`Known`]).
+    locks: u64,
+}
+
+/// The catalog the command line's plans in one window read ([`Connection::scan`]), which the plans
+/// after them in the window take what they need of rather than read it again. A lock that retires
+/// the session ends it, since a lock on a table is often a change to its schema under way.
+#[derive(Default)]
+pub struct Known {
+    catalog: crate::scans::PgCatalog,
+    read: Vec<(String, String)>,
+    locks: u64,
 }
 
 impl Connection {
     fn new(client: Driven, url: &str, bridge: Option<String>, setup: Option<String>) -> Connection {
-        Connection { client, url: url.to_string(), bridge, answers: AnswerCache::until_cleared(), prepared: Prepared::default(), setup }
+        Connection { client, url: url.to_string(), bridge, answers: AnswerCache::until_cleared(), prepared: Prepared::default(), setup, locks: 0 }
     }
 
     /// The client opened again where the server closed it. The program learns of a closed
@@ -274,6 +286,7 @@ impl Connection {
             // What the connection learned goes with the session: a lock on a table is often a
             // change to its schema under way, which the answers kept before it miss.
             self.answers.clear();
+            self.locks += 1;
             let mut tries = 0;
             while let Err(failure) = self.reopen().await {
                 if failure["code"] != TOO_MANY_CONNECTIONS || tries == REPLACEMENT_TRIES {
@@ -356,6 +369,33 @@ impl Connection {
                 },
             })
             .collect()
+    }
+
+    /// The tables the statement `sql` reads every row of where an index could narrow the read: its
+    /// plan ([`Driven::plan`]), then the catalog of each relation it reads that `known` doesn't hold
+    /// yet ([`Driven::plan_catalog`]), read before anything else is sent, as when each statement is
+    /// planned alone, and kept in `known` for the statements after it.
+    async fn scan(&mut self, sql: &str, analysis: &Analysis, known: &mut Known) -> Result<crate::scans::Planned, Value> {
+        let bounded = self.setup.is_some();
+        let plan = match self.round(async |client, _, _| client.plan(analysis, bounded).await.map_err(ReplayError::Host)).await? {
+            Plan::Read(plan) => plan,
+            Plan::Unread(planned) => return Ok(planned),
+        };
+        if known.locks != self.locks {
+            *known = Known { locks: self.locks, ..Known::default() };
+        }
+        let missing: Vec<_> = crate::scans::postgres_relations(&plan).into_iter().filter(|relation| !known.read.contains(relation)).collect();
+        // With no relation to read, no round.
+        if !missing.is_empty() {
+            match self.round(async |client, _, _| client.plan_catalog(&missing).await.map_err(ReplayError::Host)).await? {
+                Ok(catalog) => {
+                    known.catalog.extend(catalog);
+                    known.read.extend(missing);
+                }
+                Err(unread) => return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with its indexes unread: {unread}")) }),
+            }
+        }
+        Ok(crate::scans::Planned { scans: crate::scans::postgres(&plan, &crate::scans::placeholders(sql, &analysis.rewritten), &known.catalog), unchecked: None })
     }
 
     /// Statements analyzed over the connection with their needs asked together
@@ -676,9 +716,16 @@ impl Session {
     }
 
     /// The tables the statement `sql` reads every row of where an index could narrow the read
-    /// ([`Connection::scans`]).
+    /// ([`Connection::scan`]).
     pub async fn scans(&mut self, sql: &str, analysis: &Analysis) -> Result<crate::scans::Planned, Failure> {
-        self.connection.scans(&[(sql, analysis)]).await.pop().expect("a plan for the statement").map_err(|answer| Failure::of(&answer))
+        self.scans_known(sql, analysis, &mut Known::default()).await
+    }
+
+    /// [`Session::scans`], the catalog `known` holds read only where the plan reads a relation it
+    /// lacks, and what is read kept in it. Internal to the CLI.
+    #[doc(hidden)]
+    pub async fn scans_known(&mut self, sql: &str, analysis: &Analysis, known: &mut Known) -> Result<crate::scans::Planned, Failure> {
+        self.connection.scan(sql, analysis, known).await.map_err(|answer| Failure::of(&answer))
     }
 
     /// The schema's fingerprint ([`Connection::schema`]).
