@@ -24,6 +24,10 @@
   {"root": "<real>", "url": "file://<base>/a/shared.db", "name": "<base>/a/shared.db"},
   {"root": "<real>", "url": "file://<base>/a/link/../shared.db", "name": "<base>/a/link/../shared.db"},
   {"root": "<link>", "url": "file://localhost<base>/a//link/%2E/%2e%2E/shared.db?mode=ro", "name": "<base>/a//link/./../shared.db"},
+  {"root": "<real>", "url": "file://<base>/a/shared%00db", "name": "<base>/a/shared\u0000db"},
+  {"root": "<real>", "url": "file://<base>/a/%00/../shared.db", "name": "<base>/a/\u0000/../shared.db"},
+  {"root": "<real>", "url": "file://<base>/a/%00%2e/shared%00.db", "name": "<base>/a/\u0000./shared\u0000.db"},
+  {"root": "<real>", "url": "file://<base>/a/./shared%2500.db", "name": "<base>/a/./shared%00.db"},
   {"root": "<link>", "url": "sqlite::memory:", "name": ":memory:"},
   {"root": "<link>", "url": "sqlite:./app.db?mode=memory", "name": ":memory:"}
 ]

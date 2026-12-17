@@ -512,6 +512,17 @@ test("the type check and the generators open the SQLite file the app opens, wher
       }
     }
   }
+  // A NUL, which no file's name holds, is read as one, and never as the `.` of a file that is there.
+  for (const path of [beside.replace("shared.db", "shared%00db"), beside.replace("shared.db", `%00${sep}..${sep}shared.db`)]) {
+    rmSync(join(real, "reylo"), { recursive: true, force: true });
+    writeFileSync(join(real, ".env"), `DATABASE_URL=${fileUrl(path)}\n`);
+    const session = await Session.open(real, {});
+    const checked = await session.analyze("select * from places\n");
+    await session.close();
+    assert.ok(!checked.ok, `the type check on ${path}`);
+    for (const [command, out] of GENERATORS) assert.notEqual(reylo(real, [command, "src", "--out", out]).status, 0, `${command} on ${path}`);
+    assert.equal(existsSync(join(real, "reylo", ".cache", "queries")), false);
+  }
   // One cache through both roots, with the same URL and statement: one entry for each database opened,
   // whoever writes it, and each root goes on reading its own. Two here on Windows, and one elsewhere.
   rmSync(join(real, "reylo"), { recursive: true, force: true });

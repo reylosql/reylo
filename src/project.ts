@@ -848,9 +848,11 @@ function writtenPath(url: string): string {
   const unusable = sqliteUrlProblem(url);
   if (unusable) throw new Error(`Cannot read the SQLite URL ${url}: ${unusable}.`);
   if (!/^file:\/\//i.test(url)) return percentDecode(written.replace(/^(file|sqlite):(\/\/)?/i, ""));
-  // A URL's parser takes the `.` and `..` segments from the text, so it reads a NUL for each of their dots, which no path holds.
+  // A URL's parser takes the `.` and `..` segments from the text, so each of their dots is given to it
+  // behind a NUL, and a NUL the URL writes behind another, which keeps a path no file has from naming one.
   const dots = /(?<=[/\\])(?:\.|%2e){1,2}(?=[/\\?#]|$)/gi;
-  return fileURLToPath(url.replace(dots, (segment) => segment.replace(/\.|%2e/gi, "%00"))).replaceAll("\0", ".");
+  const kept = url.replace(/%00|\0/g, "%00%00").replace(dots, (segment) => segment.replace(/\.|%2e/gi, "%00."));
+  return fileURLToPath(kept).replace(/\0([\0.])/g, "$1");
 }
 
 /** A path's segments, without its `.` ones and repeated separators. */
