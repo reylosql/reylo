@@ -2313,6 +2313,47 @@ test("sqlite: sql.js's Database answers at once, its statements read row by row 
   }
 });
 
+test("sqlite: a parameter typed as an integer, and a truth value, bind as the INTEGER the same value written in the statement is, on every driver", { skip: existsSync(join(DRIVERS, "sql.js")) ? false : "lab/drivers is not installed" }, async () => {
+  const integer = liteType("integer");
+  const level: EngineType = { kind: "enum", type: integer, values: [{ value: "1" }, { value: "2" }] };
+  const sql = "select typeof(:n) as t, 7 / :n as q, json_object('n', :n) as j, typeof(:b) as tb, typeof(:e) as te, typeof(:r) as tr, typeof(:u) as tu";
+  const q: QueryModule<"sqlite"> = { dialect: "sqlite", sql, params: ["n", "b", "e", "r", "u"], inputs: { n: { type: integer }, b: { type: { kind: "boolean" } }, e: { type: level }, r: { type: liteType("real") }, u: { type: oneOf(integer, liteType("text")) } } };
+  const params = { n: 2, b: true, e: 1, r: 2, u: 2 };
+  // better-sqlite3, node:sqlite and libSQL bind a number as a REAL, which divides as one and is
+  // written in JSON as 2.0; the rest bind a whole number as an INTEGER themselves.
+  const expected = { t: "integer", q: 3, j: '{"n":2}', tb: "integer", te: "integer", tu: "integer" };
+  const read = (rows: unknown) => (rows as Record<string, unknown>[]).map(({ t, q, j, tb, te, tu }) => ({ t, q: Number(q), j, tb, te, tu }));
+  const node = new DatabaseSync(":memory:");
+  assert.deepEqual(read(execute(node, q, params)), [expected]);
+  // A REAL's parameter goes as the driver binds the number given.
+  assert.equal((execute(node, q, params) as { tr: string }[])[0]!.tr, "real");
+  node.close();
+  const Better = driver("better-sqlite3");
+  const better = new Better(":memory:");
+  assert.deepEqual(read(execute(better, q, params)), [expected]);
+  better.close();
+  const libsql = driver("@libsql/client").createClient({ url: ":memory:" });
+  assert.deepEqual(read(await execute(libsql, q, params)), [expected]);
+  libsql.close();
+  const sqlite3 = driver("sqlite3");
+  const callback = new sqlite3.Database(":memory:");
+  assert.deepEqual(read(await execute(callback, q, params)), [expected]);
+  await new Promise((done) => callback.close(done));
+  const promised = await driver("sqlite").open({ filename: ":memory:", driver: sqlite3.Database });
+  assert.deepEqual(read(await execute(promised, q, params)), [expected]);
+  await promised.close();
+  const SQL = await driver("sql.js")();
+  const js = new SQL.Database();
+  assert.deepEqual(read(execute(js, q, params)), [expected]);
+  js.close();
+  const wasm = new (await sqliteWasm()).oo1.DB(":memory:");
+  assert.deepEqual(read(execute(wasm, q, params)), [expected]);
+  wasm.close();
+  const turso = await driver("@tursodatabase/database").connect(":memory:");
+  assert.deepEqual(read(await execute(turso, q, params)), [expected]);
+  turso.close();
+});
+
 test("sqlite: better-sqlite3's statement that returns no rows is run(), since its all() throws", () => {
   const calls: Call[] = [];
   const db = {

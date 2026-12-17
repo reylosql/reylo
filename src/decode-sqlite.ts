@@ -43,6 +43,7 @@ import { lastOfEach, namesInResult, rowOf, type RowBuilder } from "./row.ts";
 import { bigInteger, DecodeError, toBytes, exactInteger, ParameterError, refuseTruth, truth, type Columns, type Kind } from "./values.ts";
 import { driversOf, EFFECT_SQL, executeSync, isDurableObjectSql, kindOf, knexDriver, type AnyClient as Client, type Batcher, type Bound, type DriverClient, type EffectSql, type QueryModule, type Runtime } from "./execute.ts";
 import { readSqliteError } from "./query-error.ts";
+import { membersOf, type EngineType } from "./engine-type.ts";
 import { withoutEmptyStatements } from "./empty-statements.ts";
 
 type AnyClient = Record<string, any>;
@@ -711,8 +712,11 @@ export const d1Driver: SqliteDriver = {
     const statement = c.prepare(bound.text);
     // A statement with first() is D1's; a wrapper's around it may have bind() and skip first().
     if (typeof statement.first === "function") return d1Statement(statement, prepared).all().then((r: { results: unknown[] }) => d1Rows(query, r));
-    if (typeof statement.bind === "function") refuseInfinities(bound.names, bound.values);
-    return statement.all(...bound.values).then((rows: unknown[]) => normalize(rows, query.columns));
+    // A wrapper's around D1 has bind(), and its values reach D1, which refuses a BigInt.
+    const d1 = typeof statement.bind === "function";
+    if (d1) refuseInfinities(bound.names, bound.values);
+    const type = typeAt(query, bound.names);
+    return statement.all(...(d1 ? bound.values.map((v, i) => numberOrDigits(v, type(i), "d1")) : bound.values)).then((rows: unknown[]) => normalize(rows, query.columns));
   },
   // batch() runs D1's statements as one, all of them or none: it is D1's only atomic write, since
   // D1 refuses BEGIN. Its results are in the statements' order.
@@ -911,6 +915,32 @@ function bindSqlite(_query: QueryModule<"sqlite">, bound: Bound, _run: boolean):
   return bound;
 }
 
+/**
+ * A parameter's value as SQLite's drivers bind it. better-sqlite3, node:sqlite and libSQL bind
+ * every number as a REAL, and SQLite computes with the storage class it is given: `7 / ?` is 3.5
+ * where `7 / 2` is 3, `json_object('d', ?)` writes `2.0`, and FTS5 from 3.51.0 to 3.54.1 ignores a
+ * REAL rowid beside MATCH. So where the parameter's type holds only integers, a safe whole number
+ * goes as a BigInt, the INTEGER the same number written in the statement is; and a truth value goes
+ * as 1 or 0 the same way, as SQLite's own TRUE and FALSE are (better-sqlite3 refuses a boolean). A
+ * driver that binds no BigInt gets each such number back (`numberOrDigits`). A query without
+ * `inputs` gets neither.
+ */
+function sqliteValue(type: EngineType, _kind: Kind, v: unknown): unknown {
+  if (typeof v === "boolean") return v ? 1n : 0n;
+  return typeof v === "number" && Number.isSafeInteger(v) && integersOnly(type) ? BigInt(v) : v;
+}
+
+/** Whether every member of `type` a number may be is an integer (a truth value is SQLite's 1 or 0), and one is. */
+function integersOnly(type: EngineType): boolean {
+  let integer = false;
+  for (const member of membersOf(type)) {
+    const t = member.kind === "literal" || member.kind === "enum" ? member.type : member;
+    if (t.kind === "integer" || t.kind === "boolean") integer = true;
+    else if (t.kind !== "string" && t.kind !== "bytes" && t.kind !== "null") return false;
+  }
+  return integer;
+}
+
 /** SQLite's half of the run time (src/execute.ts, `Runtime`), which `defineSqliteQuery` passes. */
 export const sqlite: Runtime<"sqlite"> = {
   dialect: "sqlite",
@@ -923,10 +953,7 @@ export const sqlite: Runtime<"sqlite"> = {
   readError: readSqliteError,
   readErrorSync: readSqliteError,
   decoder: sqliteDecoder,
-  // A truth value, which a BOOLEAN column returns, goes as 1 or 0: better-sqlite3 refuses a boolean
-  // ("SQLite3 can only bind numbers, strings, bigints, buffers, and null") and libSQL binds `true` as
-  // the REAL 1.0. A query without `inputs` gets neither.
-  encode: (_type, _kind, v) => (typeof v === "boolean" ? (v ? 1 : 0) : v),
+  encode: sqliteValue,
 };
 
 /** Every SQLite driver, in the order they are tried, which `defineQuery` passes; a module passes the ones its project installs (src/loader.ts, `moduleDrivers`). */
