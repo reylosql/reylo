@@ -845,7 +845,19 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                     // rollback to the savepoint undoes.
                     client.batch_execute(if read_only(analysis) { "SAVEPOINT q; SET LOCAL transaction_read_only = on" } else { "SAVEPOINT q" }).await.map_err(|e| message(&e))?;
                     let before = if named.is_some() { table_activity(client).await? } else { HashMap::new() };
-                    let messages = match client.simple_query(&text).await {
+                    let mut outcome = client.simple_query(&text).await;
+                    // A refusal the verdict owns is a problem. One a function's label owns is not,
+                    // and the statement runs again as written, for the checks of its rows.
+                    if let Err(e) = &outcome {
+                        if read_only(analysis) && e.code() == Some(&SqlState::READ_ONLY_SQL_TRANSACTION) {
+                            client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
+                            match refused_write(client, e).await.map_err(|e| message(&e))? {
+                                Some(why) => problems.push(not_read_only(file, &why, &shown)),
+                                None => outcome = client.simple_query(&text).await,
+                            }
+                        }
+                    }
+                    let messages = match outcome {
                         Ok(m) => m,
                         Err(e) => {
                             client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
@@ -854,11 +866,6 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                                 tally.timed_out += 1;
                             } else {
                                 tally.fail(message(&e));
-                            }
-                            if read_only(analysis) {
-                                if let Some(why) = refused_write(client, &e).await.map_err(|e| message(&e))? {
-                                    problems.push(not_read_only(file, &why, &shown));
-                                }
                             }
                             if let Some(db) = e.as_db_error() {
                                 let fields = [("constraint", db.constraint()), ("table", db.table()), ("column", db.column()), ("dataType", db.datatype()), ("schema", db.schema())];

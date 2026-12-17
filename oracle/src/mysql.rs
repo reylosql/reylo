@@ -1449,11 +1449,21 @@ async fn written_though_read_only(server: &mut Server, state: &mut State<'_>, st
         let text = analysis["rewritten"]["sql"].as_str().unwrap_or(sql);
         let params = analysis["params"].as_array().cloned().unwrap_or_default();
         let order = analysis["rewritten"]["order"].as_array().cloned().unwrap_or_default();
-        let Ok(statement) = state.conn.prep(text).await else {
-            unheld.push(file.clone());
-            continue;
+        // A READ ONLY transaction refuses a write as it prepares it.
+        let statement = match state.conn.prep(text).await {
+            Ok(statement) => statement,
+            Err(mysql_async::Error::Server(e)) if e.code == 1792 => {
+                problems.push(not_read_only(file, &format!("{} ({})", e.message, e.code), ""));
+                continue;
+            }
+            Err(_) => {
+                unheld.push(file.clone());
+                continue;
+            }
         };
-        let pools: Vec<Vec<Bound>> = params.iter().map(|p| bindings(&p["type"], None)).collect();
+        // Each parameter bound as mysql2 binds it, by the type the prepare gives its first `?`.
+        let hints: Vec<(u8, bool)> = statement.params().iter().map(|p| (p.column_type() as u8, p.flags().contains(mysql_async::consts::ColumnFlags::UNSIGNED_FLAG))).collect();
+        let pools: Vec<Vec<Bound>> = params.iter().map(|p| bindings(&p["type"], order.iter().position(|n| *n == p["name"]).and_then(|i| hints.get(i).copied()))).collect();
         // The first values it runs with to its end are the ones it is held on.
         let mut ran = false;
         let mut shown = String::new();
