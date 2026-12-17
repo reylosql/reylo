@@ -20,16 +20,18 @@ filter_outer_level.sql: many () -> { doc: json int64[]? }
 filter_right_join.sql: one () -> { ids: json int64[], every: json int64?[] }
 filter_scalar_subquery.sql: many () -> { doc: json int64?[] }
 filter_siblings.sql: one () -> { doc: json { some: int64[], all: int64?[] } }
-filter_sql_null.sql: many () -> { doc: json any[] }
+filter_sql_null.sql: many () -> { doc: json string[] }
 filter_view.sql: many () -> { doc: json int64[] }
 filter_volatile.sql: many () -> { doc: json int64?[] }
 filter_volatile_expression.sql: many () -> { doc: json ((int64 | number)?)[] }
 filter_window.sql: many () -> { doc: json int64[] }
+filter_window_nested.sql: one () -> { doc: json int64?[][] }
+filter_window_nested_grouped.sql: many () -> { doc: json { *: int64?[] } }
 filter_window_partition.sql: many () -> { doc: json int64[] }
 inner_on.sql: one () -> { doc: json int64?[] }
 mixed.sql: one () -> { sums: json ((int64 | number)?)[], vs: json int64[] }
-recursive_swapped.sql: one () -> { doc: json int64?[] }
-recursive_volatile.sql: one () -> { doc: json int64?[] }
+recursive_swapped.sql: one () -> { doc: json int64[] }
+recursive_volatile.sql: one () -> { doc: json int64[] }
 reduced.sql: one () -> { ids: json int64[], vs: json int64?[] }
 stable_aggregate.sql: one () -> { doc: json int64[] }
 stable_chain.sql: one () -> { doc: json (int64 | number)[] }

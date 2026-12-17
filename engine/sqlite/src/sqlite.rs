@@ -339,7 +339,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     }
     // The parameters cast to `nullable(…)`, by the `?n` the tree names each by.
     let nullable_params: HashSet<String> = lexed.params.iter().enumerate().filter(|(_, name)| marked.contains(name)).map(|(k, _)| format!("?{}", k + 1)).collect();
-    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), unwritable: std::cell::RefCell::new(None), checked: std::cell::RefCell::new(HashSet::new()), recursion: std::cell::RefCell::new(Vec::new()), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()), bound: std::cell::RefCell::new(HashMap::new()), stable_columns: std::cell::RefCell::new(HashMap::new()), stabilizing: std::cell::RefCell::new(Vec::new()) };
+    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), unwritable: std::cell::RefCell::new(None), checked: std::cell::RefCell::new(HashSet::new()), recursion: std::cell::RefCell::new(Vec::new()), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()), bound: std::cell::RefCell::new(HashMap::new()), stable_columns: std::cell::RefCell::new(HashMap::new()) };
     let a = Analyzer { nullable_values: a.bare_nullable().into_iter().chain(a.nullable_params.iter().cloned()).collect(), ..a };
     // A command (DDL, a PRAGMA, a transaction's control) has no tree to read: SQLite's prepare
     // says what it takes and returns, and nothing says where a column comes from, so each is of
@@ -1340,10 +1340,6 @@ struct Analyzer<'a> {
     /// by the SELECT's node and `k`, each worked out once: a chain of views whose columns each read
     /// several of the view below is read in time linear in its size.
     stable_columns: std::cell::RefCell<HashMap<(usize, usize), bool>>,
-    /// The recursive WITH queries whose columns' stability is being settled, innermost last: each
-    /// one's name and which of its columns its reads of itself are taken to be stable
-    /// ([`Analyzer::recursive_stable`]).
-    stabilizing: std::cell::RefCell<Vec<(String, Vec<bool>)>>,
 }
 
 /// What one SELECT arm's WHERE and grouping prove of the expressions in its select list.
@@ -1972,9 +1968,6 @@ impl Analyzer<'_> {
             first = prior;
         }
         let width = first.columns.len();
-        // Which of its columns its reads of itself are stable in, for each arm's WHERE to narrow.
-        let stable = self.recursive_stable(name, sub, scope);
-        self.stabilizing.borrow_mut().push((name.to_string(), stable));
         let mut inner = scope.clone();
         inner.push(&first.from);
         let outer = self.level.replace(self.level_within(first, &inner));
@@ -1998,7 +1991,6 @@ impl Analyzer<'_> {
             }
             assumed = got.iter().zip(&assumed).map(|(g, a)| Fact { ty: g.ty.clone(), non_null: g.non_null && a.non_null }).collect();
         }
-        self.stabilizing.borrow_mut().pop();
         if settled.is_none() {
             *self.shapes.borrow_mut() = shapes;
             *self.settled.borrow_mut() = nested;
@@ -2824,7 +2816,10 @@ impl Analyzer<'_> {
     /// items, and nowhere else, not in the call's siblings nor in a subquery among its arguments.
     fn aggregated<T>(&self, n: &Node, scope: &ScopeStack, f: impl FnOnce() -> T) -> T {
         let aggregate = n.op == "function" && n.agg && !n.over;
-        let filter = n.filter_where.as_deref();
+        // A window call's FILTER tests the row the window reads, where an aggregate among its
+        // arguments reads its group's rows, which the FILTER never tested: `json(json_group_array(v))`
+        // inside `json_group_array(…) filter (where v is not null) over ()` holds the group's NULLs.
+        let filter = n.filter_where.as_deref().filter(|_| aggregate || !n.args.iter().any(holds_aggregate));
         if !aggregate && filter.is_none() {
             return f();
         }
@@ -4058,19 +4053,18 @@ impl Analyzer<'_> {
     }
 
     /// Whether a column is one value wherever a row reads it: a table's, a virtual table's and a
-    /// table-valued function's, which the row holds; a subquery's, a view's or a WITH query's where
-    /// its expression is stable in every arm ([`Self::derived_stable`]), and a recursive WITH
-    /// query's where it is so as its reads of itself are ([`Self::recursive_stable`]). A column of
-    /// no item in scope is not.
+    /// table-valued function's, which the row holds; a recursive WITH query's, inside it or out,
+    /// since SQLite computes each of its rows once into the queue it reads them back from, and
+    /// neither flattens it nor pushes a WHERE term into it; and any other subquery's, view's or
+    /// WITH query's where its expression is stable in every arm ([`Self::derived_stable`]). A
+    /// column of no item in scope is not.
     fn stable_column(&self, n: &Node, scope: &ScopeStack) -> bool {
         let Some((at, f)) = scope.iter().enumerate().rev().find_map(|(at, froms)| Some((at, froms.iter().find(|f| f.cursor == n.cursor)?))) else { return false };
-        let name = f.table.as_deref().unwrap_or_default();
         match (&f.subquery, usize::try_from(n.index)) {
-            (Some(sub), Ok(k)) if f.cte && reads_itself(sub) => self.recursive_stable(name, sub, &scope[..at]).get(k).copied().unwrap_or(false),
+            (Some(sub), _) if f.cte && reads_itself(sub) => true,
             (Some(sub), Ok(k)) => self.derived_stable(sub, k, &scope[..at]),
-            (None, Ok(k)) if f.recursive => self.stabilizing.borrow().iter().rev().find(|(query, _)| query.eq_ignore_ascii_case(name)).and_then(|(_, assumed)| assumed.get(k).copied()).unwrap_or(false),
-            (None, _) => !f.recursive,
             (Some(_), Err(_)) => false,
+            (None, _) => true,
         }
     }
 
@@ -4081,44 +4075,13 @@ impl Analyzer<'_> {
         if let Some(found) = self.stable_columns.borrow().get(&key) {
             return *found;
         }
-        let stable = self.arms_stable(sub, k, scope);
-        self.stable_columns.borrow_mut().insert(key, stable);
-        stable
-    }
-
-    /// Whether column `k` is stable in every arm of `sub`.
-    fn arms_stable(&self, sub: &Sel, k: usize, scope: &[&[From]]) -> bool {
-        sub.arms().all(|arm| {
+        let stable = sub.arms().all(|arm| {
             let mut inner = scope.to_vec();
             inner.push(&arm.from);
             std::iter::once(arm.columns.get(k).map(|c| &c.expr)).chain(arm.rows.iter().map(|row| row.get(k))).all(|e| e.is_some_and(|e| self.stable(e, &inner)))
-        })
-    }
-
-    /// Which columns of a recursive WITH query are stable, as a greatest fixed point: each is first
-    /// taken to be, for the query's reads of itself; one whose expression in an arm is not stable
-    /// under that assumption is taken not to be, and the arms are read again, until nothing
-    /// changes. What survives holds by induction over the recursion, each row computed from rows
-    /// before it. SQLite reads the query itself in no subquery, so nothing else read on the way
-    /// turns on the assumption.
-    fn recursive_stable(&self, name: &str, sub: &Sel, scope: &[&[From]]) -> Vec<bool> {
-        let width = sub.arms().last().map_or(0, |first| first.columns.len());
-        let key = |k: usize| (sub as *const Sel as usize, k);
-        if let Some(found) = (0..width).map(|k| self.stable_columns.borrow().get(&key(k)).copied()).collect::<Option<Vec<bool>>>() {
-            return found;
-        }
-        let mut assumed = vec![true; width];
-        loop {
-            self.stabilizing.borrow_mut().push((name.to_string(), assumed.clone()));
-            let got: Vec<bool> = (0..width).map(|k| assumed[k] && self.arms_stable(sub, k, scope)).collect();
-            self.stabilizing.borrow_mut().pop();
-            if got == assumed {
-                break;
-            }
-            assumed = got;
-        }
-        self.stable_columns.borrow_mut().extend(assumed.iter().enumerate().map(|(k, stable)| (key(k), *stable)));
-        assumed
+        });
+        self.stable_columns.borrow_mut().insert(key, stable);
+        stable
     }
 }
 
@@ -4561,6 +4524,12 @@ fn has_aggregate(n: &Node) -> bool {
         return true;
     }
     n.left.as_deref().is_some_and(has_aggregate) || n.right.as_deref().is_some_and(has_aggregate) || n.list.iter().any(has_aggregate) || n.args.iter().any(has_aggregate)
+}
+
+/// Whether an expression holds an aggregate call outside its subqueries, one with a FILTER
+/// included.
+fn holds_aggregate(n: &Node) -> bool {
+    (n.op == "function" && n.agg && !n.over) || n.left.iter().chain(&n.right).any(|x| holds_aggregate(x)) || n.list.iter().chain(&n.args).any(holds_aggregate)
 }
 
 /// Whether `n` is a scalar subquery that reads nothing of the statement around it: one value for
@@ -7264,10 +7233,11 @@ mod tests {
         assert_eq!(typed("select x.p from (select lag(v) over (order by id) as p from bb) x where x.p is not null"), "p: number");
         assert_eq!(typed("select x.f from (select g, json_group_array(v) ->> '$[0]' as f from bb group by g) x where x.f is not null"), "f: unknown");
         assert_eq!(typed("select j.value as val from json_each('[1, null]') j where j.value is not null"), "val: unknown");
-        // A recursive WITH query's column is stable where it is so as its reads of itself are.
+        // SQLite computes each row of a recursive WITH query once, into the queue it reads the
+        // rows back from, so its columns are stable, `random()` and all.
         assert_eq!(typed("with recursive r(x) as (select v from bb union all select x - 1 from r where x > 0) select r.x from r where r.x is not null"), "x: number");
-        assert_eq!(typed("with recursive r(n, x) as (select 1, case when random() < 0 then 1 end union all select n + 1, x from r where n < 3) select r.x from r where r.x is not null"), "x: number | null");
-        assert_eq!(typed("with recursive r(n, a, b) as (select 1, 1, case when random() < 0 then 1 end union all select n + 1, b, a from r where n < 3) select r.a from r where r.a is not null"), "a: number | null");
+        assert_eq!(typed("with recursive r(n, x) as (select 1, case when random() < 0 then 1 end union all select n + 1, x from r where n < 3) select r.x from r where r.x is not null"), "x: number");
+        assert_eq!(typed("with recursive r(n, a, b) as (select 1, 1, case when random() < 0 then 1 end union all select n + 1, b, a from r where n < 3 and r.b is not null) select r.a from r where r.a is not null"), "a: number");
     }
 
     #[test]
@@ -7279,6 +7249,9 @@ mod tests {
         assert_eq!(typed("select json_group_object(cast(id as text), v) filter (where v > 0) as doc from bb"), "doc: { [key: string]: number }");
         assert_eq!(typed("select json(jsonb_group_array(v) filter (where not (v is null))) as doc from bb"), "doc: number[]");
         assert_eq!(typed("select json_group_array(v) filter (where v is not null) over (order by id rows between 1 preceding and current row) as doc from bb"), "doc: number[]");
+        // A window call's FILTER tests the row it reads, never the group an aggregate inside it reads.
+        assert_eq!(typed("select json_group_array(json(json_group_array(v))) filter (where v is not null) over () as doc from bb"), "doc: ((number | null)[])[]");
+        assert_eq!(typed("select json_group_object('all', json(json_group_array(v))) filter (where v > 0) over (partition by g) as doc from bb group by g"), "doc: { [key: string]: (number | null)[] }");
         // Its siblings, the outer join's other rows and other queries read rows it never tested.
         assert_eq!(typed("select json_object('some', json_group_array(v) filter (where v is not null), 'all', json_group_array(v)) as doc from bb"), "doc: { some: number[]; all: (number | null)[] }");
         assert_eq!(
