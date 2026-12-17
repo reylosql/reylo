@@ -453,8 +453,9 @@ struct Builder<'a> {
     /// that only aggregates): what the probe of its own expressions outside an aggregate carries.
     /// The top statement's is context 0's, and a scalar subquery's its own ([`Builder::subquery_group`]).
     groups: HashMap<usize, Vec<Node>>,
-    /// By the context of a part of a query's select list read apart (a window's FILTER, a defaulted
-    /// aggregate), the query's own, whose GROUP BY a probe there carries where a value needs it.
+    /// By the context of a part of a select list read apart (a window's FILTER, a defaulted aggregate),
+    /// the context whose GROUP BY a probe there carries where a value needs it: the query's, for a
+    /// window, which reads its grouped rows.
     opened: HashMap<usize, usize>,
     /// How many aggregates of the query the walk stands in it is inside the arguments of.
     in_aggregate: usize,
@@ -891,8 +892,8 @@ impl Builder<'_> {
                 if !own_rows {
                     self.untested.insert(self.next_ctx);
                 }
-                // A window's FILTER reads the grouped rows' own columns and no aggregate, so it keeps
-                // or drops a group whole, and what the window reads is read under the GROUP BY.
+                // A window's FILTER reads the grouped rows, by their own columns and no aggregate, and
+                // what the window reads there is read under the GROUP BY.
                 if f.over.is_some() {
                     self.opened.insert(self.next_ctx, top.ctx);
                 }
@@ -1341,23 +1342,33 @@ impl Builder<'_> {
         ((0..self.stack.len()).map(|at| self.reads(at) || owners.contains(&at)).collect(), !aggregates.is_empty(), held && !aggregates.is_empty())
     }
 
-    /// Whether `expr` reads a column outside its subqueries and everything that may aggregate. A type's
-    /// modifier (`geometry(Point)`) is written as a column and is none.
+    /// Whether `expr` reads a column of its own query beside a call that surely aggregates there: each
+    /// outside every query nested in it, and the column outside every call that may aggregate. A
+    /// type's modifier (`geometry(Point)`) is written as a column and is none.
     fn reads_beside_aggregates(&self, expr: &Node) -> bool {
-        fn beside(v: &Value, trust: &Trust) -> bool {
+        fn read(v: &Value, trust: &Trust, found: &mut (bool, bool)) {
             match v {
-                Value::Object(map) => map.iter().any(|(key, child)| match key.as_str() {
-                    "ColumnRef" => true,
-                    "SubLink" => child.get("testexpr").is_some_and(|test| beside(test, trust)),
-                    "JsonArrayAgg" | "JsonObjectAgg" | "typmods" => false,
-                    "FuncCall" if crate::infer::may_aggregate(child, trust) => false,
-                    _ => beside(child, trust),
-                }),
-                Value::Array(items) => items.iter().any(|i| beside(i, trust)),
-                _ => false,
+                Value::Object(map) => {
+                    for (key, child) in map {
+                        match key.as_str() {
+                            "ColumnRef" => found.0 = true,
+                            "SubLink" => child.get("testexpr").into_iter().for_each(|test| read(test, trust, found)),
+                            "SelectStmt" | "JsonArrayAgg" | "JsonObjectAgg" | "typmods" => {}
+                            "FuncCall" if crate::infer::surely_aggregate(child, trust) => found.1 = true,
+                            "FuncCall" if crate::infer::may_aggregate(child, trust) => {}
+                            _ => read(child, trust, found),
+                        }
+                    }
+                }
+                Value::Array(items) => items.iter().for_each(|i| read(i, trust, found)),
+                _ => {}
             }
         }
-        serde_json::to_value(expr).is_ok_and(|tree| beside(&tree, self.trust))
+        let mut found = (false, false);
+        if let Ok(tree) = serde_json::to_value(expr) {
+            read(&tree, self.trust, &mut found);
+        }
+        found == (true, true)
     }
 
     /// The probe of the query where the walk stands: its FROM, and for a correlated value every FROM
@@ -2693,8 +2704,8 @@ mod tests {
         );
         // An aggregate alone is valid without the GROUP BY, which may name what a probe does not hold,
         // such as a column of the select list. So is one beside a subquery's own columns, another
-        // aggregate's or a type's modifier.
-        for value in ["max(p.title)", "max(p.title) || (SELECT c.body FROM comments c LIMIT 1)", "max(p.title) || JSON_ARRAYAGG(p.title)::text", "max(p.body)::geometry(point)"] {
+        // aggregate's or a type's modifier, and a column beside a subquery's own aggregate.
+        for value in ["max(p.title)", "max(p.title) || (SELECT c.body FROM comments c LIMIT 1)", "max(p.title) || JSON_ARRAY(SELECT c.body FROM comments c)::text", "max(p.title) || JSON_ARRAYAGG(p.title)::text", "max(p.body)::geometry(point)", "p.title || JSON_ARRAY(SELECT max(c.body) FROM comments c)::text"] {
             let own = probes(&format!("SELECT jsonb_agg({value}) OVER () AS a FROM posts p GROUP BY p.id"));
             assert!(own.len() == 1 && !own[0].contains("GROUP BY"), "{own:?}");
         }
