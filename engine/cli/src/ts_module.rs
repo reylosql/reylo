@@ -360,10 +360,11 @@ fn agreed(alternatives: &[&Value], dialect: Dialect, decimal: Option<&str>, root
 }
 
 /// The one plan that reads each of a union's alternatives as its own plan does (src/render.ts,
-/// `reading`), `None` where none does: objects whose keys are known key by key (`by_key`); else an
-/// integer or null reads as the integer, and so does a 64-bit integer beside a narrower one, and on
-/// SQLite beside a float; a plan that reads a decimal only where no alternative without a plan may
-/// hold a number anywhere. `Some(None)` where it holds nothing to read.
+/// `reading`), `None` where none does: objects whose keys are known key by key (`by_key`); else
+/// readings that join (`joined`), beside which null reads as the integer, and so does a 64-bit
+/// integer beside a narrower one, and on SQLite beside a float; a plan that reads a decimal only
+/// where no alternative without a plan may hold a number anywhere. `Some(None)` where it holds
+/// nothing to read.
 fn reading(alternatives: &[&Value], dialect: Dialect, decimal: Option<&str>, root: bool) -> Option<Option<Value>> {
     if let Some(at) = by_key(alternatives, dialect, decimal, root) {
         return Some(at);
@@ -405,9 +406,9 @@ fn joined(a: &Value, b: &Value) -> Option<Value> {
 /// neither objects nor arrays and hold nothing to read (src/render.ts, `byKey`): each key, in the
 /// order the objects name them, is read as the objects that name it agree to read it (`reading`),
 /// since an object that doesn't name a key never holds it, and a plan of keys reads no value but an
-/// object. `None` where
-/// the union isn't such a union (a union beneath it counts as its alternatives), or where the objects
-/// that name a key don't agree, which leaves the union to its alternatives' whole plans.
+/// object. `None` where the union isn't such a union (a union beneath it counts as its
+/// alternatives), or where the objects that name a key don't agree, which leaves the union to its
+/// alternatives' whole plans.
 fn by_key(alternatives: &[&Value], dialect: Dialect, decimal: Option<&str>, root: bool) -> Option<Option<Value>> {
     let mut objects: Vec<&Map<String, Value>> = Vec::new();
     for s in flattened(alternatives) {

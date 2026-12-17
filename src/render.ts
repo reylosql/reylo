@@ -284,9 +284,9 @@ function joined(a: JsonNumbers | undefined | null, b: JsonNumbers | undefined | 
  * The plan of a union of objects whose keys are known (`closedProperties`), beside values that are
  * neither objects nor arrays and hold nothing to read: each key, in the order the objects name them,
  * is read as the objects that name it agree to read it (`reading`), since an object that doesn't
- * name a key never holds it, and a plan of keys reads no value but an object. `false` where the union isn't
- * such a union (a union beneath it counts as its alternatives), or where the objects that name a key
- * don't agree, which leaves the union to its alternatives' whole plans.
+ * name a key never holds it, and a plan of keys reads no value but an object. `false` where the
+ * union isn't such a union (a union beneath it counts as its alternatives), or where the objects
+ * that name a key don't agree, which leaves the union to its alternatives' whole plans.
  */
 function byKey(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal | undefined, root: boolean): JsonNumbers | undefined | false {
   const objects: Record<string, unknown>[] = [];
