@@ -1,3 +1,4 @@
+ansi_defaults_off.sql: many () -> { note: nvarchar(≤50 units, UTF-16, ill-formed)? }
 assign_then_set.sql: one (min: decimal(38,19)) -> { n: int? }
 block.sql: at_most_one (flag: int, id: int) -> { id: int, note: nvarchar(≤50 units, UTF-16, ill-formed)? }
 branch.sql: at_most_one (flag: int, id: int) -> { id: int, note: nvarchar(≤50 units, UTF-16, ill-formed)? }
