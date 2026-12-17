@@ -124,7 +124,8 @@ macro_rules! base_type {
 /// CHECKs that can match are the relation's own and those of a domain one of its columns is
 /// declared as, whose `conrelid` is 0: both are found through `pg_constraint`'s index on
 /// `(conrelid, contypid)` before each is tested against a column, so the work follows the
-/// relation's CHECKs and not every CHECK in the database.
+/// relation's CHECKs and not every CHECK in the database. A domain the test below reads must be in
+/// that array of column types too.
 pub const CHECKS_QUERY: &str = concat!(
     "SELECT a.attrelid::pg_catalog.int8, a.attnum::pg_catalog.int4, a.attname::pg_catalog.text, pg_catalog.pg_get_expr(k.conbin, k.conrelid, true), ",
     check_function_array!("p.proname::pg_catalog.text"),

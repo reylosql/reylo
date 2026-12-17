@@ -1,6 +1,7 @@
--- A column's CHECKs are its table's on that column alone and its own domain's: a CHECK of another
--- table on the same attribute number, a domain no column of the table is declared as, and the CHECKs
--- of the domain under the column's own say nothing of it.
+-- A column takes its table's CHECKs on that column alone and its own domain's: a CHECK of another
+-- table on the same attribute number and a domain no column of the table is declared as never reach
+-- it. The CHECKs of the domain under the column's own hold too, but only the column's own domain's
+-- are read, so `d` takes none.
 create domain mood as text check (value in ('ok', 'sad'));
 create domain shade as text check (value in ('red', 'blue'));
 create domain dim_shade as shade check (value <> 'red');
