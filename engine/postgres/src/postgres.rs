@@ -769,14 +769,14 @@ fn shared_trust(host: &Host) -> Lazy<std::sync::Arc<Trust>> {
 }
 
 impl reylo_engine_core::api::Reading for Trust {
-    /// [`trust`] as the answer to [`TRUST_QUERY`] says.
     fn read(rows: Result<&[Vec<Value>], &DbError>) -> Trust {
-        trust_of(rows, &infer::postgres_operator_names(), infer::postgres_function_names())
+        trust_of(rows)
     }
 }
 
-/// [`trust`] as `rows` say, the answer to [`TRUST_QUERY`] of `operators` and `functions`.
-fn trust_of(rows: Result<&[Vec<Value>], &DbError>, operators: &[&str], functions: &[&str]) -> Trust {
+/// [`trust`] as `rows` say, the answer to [`TRUST_QUERY`] of the names the expression rules read.
+fn trust_of(rows: Result<&[Vec<Value>], &DbError>) -> Trust {
+    let (operators, functions) = (infer::postgres_operator_names(), infer::postgres_function_names());
     let asked: HashSet<String> = operators.iter().chain(functions).map(|n| n.to_string()).collect();
     let mut trust = Trust { shadowed: HashSet::new(), asked: Some(std::sync::Arc::new(asked)), cast_targets: Some(HashSet::new()), ..Default::default() };
     match rows {

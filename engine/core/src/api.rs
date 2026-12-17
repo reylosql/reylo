@@ -75,7 +75,8 @@ struct Read {
 
 /// What an engine makes of a catalog query's rows, made once for every holder of the same rows
 /// ([`Host::read`]). The type says how it is read, so whichever round or statement reads an answer
-/// first, the reading is the same; it reads the rows alone.
+/// first, the reading is the same; it reads the rows alone. It lives as long as they do, and a cache
+/// that keeps them weighs the rows alone ([`crate::replay::AnswerCache`]).
 pub trait Reading: Send + Sync + 'static {
     /// The reading of `rows`, or of the database's refusal of the query.
     fn read(rows: Result<&[Vec<Value>], &DbError>) -> Self;
