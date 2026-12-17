@@ -1,14 +1,19 @@
+bare_name_beside_a_call.sql: many () -> { nn: int4? }
 builtin_num_nonnulls.sql: many () -> { id: int4, pid: int4? }
 builtin_typeof.sql: many () -> { id: int4, pid: int4? }
+call_beside_an_inner_join.sql: many () -> { id: int4, pid: int4 }
 column.sql: many () -> { id: int4, pid: int4 } key (id, pid)
 column_named_like_a_computed_field.sql: many () -> { id: int4, pid: int4 } key (id, pid)
 column_named_like_a_function.sql: many () -> { id: int4, pid: int4 } key (id, pid)
 derived.sql: many () -> { id: int4, pid: int4? }
 derived_column.sql: many () -> { id: int4, pid: int4 } key (id, pid)
 expression.sql: many () -> { id: int4, pid: int4? }
+function_item_named_like_a_function.sql: many () -> { ordinality: int8? }
 inner_join_on.sql: many () -> { id: int4, pid: int4? }
+join_alias_hides_its_items.sql: many () -> { pid: int4? }
 json_filter.sql: many () -> { id: int4, j: json ({ pid: int32? })[]? } key (id)
 json_object.sql: many () -> { id: int4, j: json { pid: int32? } }
+qualified_column_named_like_a_function.sql: many () -> { id: int4, pid: int4 } key (id, pid)
 renamed_away.sql: many () -> { id: int4, pid: int4? }
 renamed_away_inner_join_on.sql: many () -> { id: int4, pid: int4? }
 renamed_column.sql: many () -> { id: int4, pid: int4 }
@@ -19,3 +24,4 @@ user_comparison.sql: many () -> { id: int4, pid: int4? }
 volatile_call.sql: many () -> { id: int4, pid: int4? }
 with_query.sql: many () -> { id: int4, pid: int4? }
 with_query_column.sql: many () -> { id: int4, pid: int4 } key (id, pid)
+with_query_column_named_like_a_function.sql: many () -> { id: int4, pid: int4 } key (id, pid)
