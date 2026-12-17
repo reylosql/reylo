@@ -115,6 +115,7 @@ fn inline_errors(id: i64) {
     let _ = reylo::sql!("select nme from users");
     let _ = reylo::sql!("select name from users where id = $1", id + 1);
     let _ = reylo::sql!("select name from users where id = :id", id = id + 2);
+    let _ = reylo::sql!("select name from users where id = :id", id);
 }
 EOF
 refused=0
@@ -125,10 +126,18 @@ mv "${RUNNER_TEMP:-/tmp}/queries.rs" "$queries"
 jq -r 'select(.reason == "compiler-message") | .message.rendered' "$report"
 jq -es '
   [.[] | select(.reason == "compiler-message") | .message | select(.level == "error") |
-   select(.code.code == "E0308" or (.message | contains("column \"nme\" does not exist (42703)"))) |
+   select(.code.code == "E0308" or (.message | contains("column \"nme\" does not exist (42703)") or contains("omit the argument"))) |
    .spans[] | select(.is_primary) | .text[] | .text[.highlight_start - 1:.highlight_end - 1]] |
-  sort == ["\"select nme from users\"", "id + 1", "id + 2"]
+  sort == ["\"select nme from users\"", "id", "id + 1", "id + 2"]
 ' "$report"
+# An unresolved local can stop rustc before it checks any argument's type.
+cp "$queries" "${RUNNER_TEMP:-/tmp}/queries.rs"
+printf '\nfn missing() { let _ = reylo::sql!("select name from users where id = :missing_id"); }\n' >> "$queries"
+refused=0
+DATABASE_URL="$server/rust_demo" cargo check -q -p demo-reylo --features live 2> "${RUNNER_TEMP:-/tmp}/missing.log" || refused=$?
+mv "${RUNNER_TEMP:-/tmp}/queries.rs" "$queries"
+cat "${RUNNER_TEMP:-/tmp}/missing.log"
+[ "$refused" -ne 0 ] && grep -q 'cannot find value `missing_id`' "${RUNNER_TEMP:-/tmp}/missing.log" || exit 1
 echo '::endgroup::'
 
 echo '::group::a cast into an enum that cannot hold the value fails to compile'

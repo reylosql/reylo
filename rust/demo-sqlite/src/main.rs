@@ -51,6 +51,8 @@ async fn main() -> Result<(), sqlx::Error> {
     assert_eq!(user.name, "ada");
     let rows = reylo::sql!("select name from users where id = ?2 or id = ?1 order by id", 1, 2).run(&pool).await?;
     assert_eq!(rows.len(), 2);
+    let r#type = 2;
+    assert_eq!(reylo::sql!("select name from users where id = @type").run(&pool).await?.expect("bob").name, "bob");
 
     let rows = names_and_titles::Query.run(&pool).await?;
     let title: &Option<String> = &rows[rows.len() - 1].title;

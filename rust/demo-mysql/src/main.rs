@@ -73,6 +73,8 @@ async fn main() -> Result<(), sqlx::Error> {
     let pool = sqlx::MySqlPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL names the demo database")).await?;
     let user = reylo::sql!("select name from users where id = ?", 1).run(&pool).await?.expect("ada");
     assert_eq!(user.name, "ada");
+    let id = 1;
+    assert_eq!(reylo::sql!("select name from users where id = :id").run(&pool).await?.expect("ada").name, user.name);
     let mut calls = 0;
     let rows = reylo::sql!("select name from users where id = :id or id = :id", id = { calls += 1; 2 }).run(&pool).await?;
     assert_eq!((calls, rows[0].name.as_str()), (1, "bob"));

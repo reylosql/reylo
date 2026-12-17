@@ -37,7 +37,8 @@ use quote::{format_ident, quote};
 use syn::ext::IdentExt;
 use syn::{Item, ItemEnum, ItemMod, LitStr, UseTree};
 
-/// A query in expression position, with its arguments: `reylo::sql!("select name from users where id = $1", id).run(&pool)`.
+/// An inline query: `reylo::sql!("select name from users where id = $1", id).run(&pool)`.
+/// Like `format!`, `:id` takes the local `id` or an explicit `id = user.id`.
 #[proc_macro]
 pub fn sql(input: TokenStream) -> TokenStream {
     use syn::parse::{Parse, Parser};
@@ -48,7 +49,7 @@ pub fn sql(input: TokenStream) -> TokenStream {
         }
         let args = input.parse_terminated(syn::Expr::parse, syn::Token![,])?;
         let (dialect, analysis) = analyze(&sql, &sql.value())?;
-        let query = reylo_build::expression(dialect, options(), &analysis, sql.span(), args.into_iter())?;
+        let query = reylo_build::expression(dialect, options(), &analysis, sql.span(), &args)?;
         let inputs = query_inputs();
         Ok(quote!({ #inputs #query }))
     };

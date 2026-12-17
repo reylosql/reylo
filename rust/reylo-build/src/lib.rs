@@ -185,27 +185,32 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
     generate_items(dialect, options, analysis, span, overrides, if shared { Target::Shared } else { Target::Module })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Target {
+type Arguments = syn::punctuated::Punctuated<syn::Expr, syn::Token![,]>;
+
+enum Target<'a> {
     Module,
     Shared,
-    Expression,
+    Expression(&'a Arguments),
 }
 
 /// The same items in a block of their own. Leave the arguments outside the module and
 /// in call order: Rust checks each expression against its field and evaluates it once.
 #[doc(hidden)]
-pub fn expression(dialect: Dialect, options: Options, analysis: &Value, span: Span, args: impl ExactSizeIterator<Item = syn::Expr>) -> syn::Result<TokenStream> {
-    let items = generate_items(dialect, options, analysis, span, &Overrides::default(), Target::Expression)?.tokens;
-    let positional = analysis["style"] == "positional";
-    // Named arguments get Rust's errors for missing, duplicate or unknown fields. Don't
-    // expose the internal field names of positional parameters in an arity error.
-    let count = analysis["params"].as_array().map_or(0, Vec::len);
+pub fn expression(dialect: Dialect, options: Options, analysis: &Value, span: Span, args: &Arguments) -> syn::Result<TokenStream> {
+    Ok(generate_items(dialect, options, analysis, span, &Overrides::default(), Target::Expression(args))?.tokens)
+}
+
+/// As in `format!`, a name in the literal refers to the local of that name unless
+/// the call supplies it explicitly. Only the engine decides what is a placeholder.
+fn arguments(args: &Arguments, params: &[Param], positional: bool, span: Span) -> syn::Result<Vec<TokenStream>> {
+    use syn::ext::IdentExt;
+    let count = params.len();
     if (positional || count == 0) && args.len() != count {
         return Err(syn::Error::new(span, format!("SQL argument count: expected {count}, got {}", args.len())));
     }
     let mut fields = Vec::new();
-    for (i, arg) in args.enumerate() {
+    let mut explicit = BTreeSet::new();
+    for (i, arg) in args.iter().enumerate() {
         if positional {
             if matches!(arg, syn::Expr::Assign(_)) {
                 return Err(syn::Error::new_spanned(arg, "the statement uses positional parameters: pass each value without a name"));
@@ -213,30 +218,36 @@ pub fn expression(dialect: Dialect, options: Options, analysis: &Value, span: Sp
             let field = format_ident!("_{}", i + 1);
             fields.push(quote!(#field: #arg));
         } else {
-            let (name, value) = match &arg {
-                syn::Expr::Assign(a) => (&*a.left, &*a.right),
-                _ => (&arg, &arg),
+            let syn::Expr::Assign(a) = arg else {
+                return Err(syn::Error::new_spanned(arg, "the statement uses named parameters: pass `id = value` for `:id`, or omit the argument to use the local `id`"));
             };
-            let field = match name {
+            let field = match &*a.left {
                 syn::Expr::Path(p) if p.qself.is_none() => p.path.get_ident(),
                 _ => None,
-            }.ok_or_else(|| syn::Error::new_spanned(name, "name the argument, as `id = user.id` or just `id` for `:id`"))?;
+            }.ok_or_else(|| syn::Error::new_spanned(&a.left, "name the argument, as `id = user.id`"))?;
+            explicit.insert(field.unraw().to_string());
+            let value = &a.right;
             fields.push(quote!(#field: #value));
         }
     }
-    Ok(quote!({
-        mod __reylo_sql { #items }
-        __reylo_sql::Params { #(#fields,)* }
-    }))
+    if !positional {
+        for param in params.iter().filter(|p| !explicit.contains(&p.name)) {
+            let mut field = field_ident(&param.name, span)?;
+            // Resolve in the literal's context, including when it came through macro_rules!.
+            field.set_span(span);
+            fields.push(quote!(#field));
+        }
+    }
+    Ok(fields)
 }
 
-fn generate_items(dialect: Dialect, options: Options, analysis: &Value, span: Span, overrides: &Overrides, target: Target) -> syn::Result<Generated> {
+fn generate_items(dialect: Dialect, options: Options, analysis: &Value, span: Span, overrides: &Overrides, target: Target<'_>) -> syn::Result<Generated> {
     if let Some(diagnostics) = analysis["diagnostics"].as_array().filter(|d| !d.is_empty()) {
         let messages: Vec<&str> = diagnostics.iter().filter_map(|d| d["message"].as_str()).collect();
         return Err(syn::Error::new(span, messages.join("\n")));
     }
     let positional = analysis["style"] == "positional";
-    let expression = target == Target::Expression;
+    let expression = matches!(target, Target::Expression(_));
     if positional && !expression {
         return Err(syn::Error::new(span, "name each parameter, `:id`: it becomes a field of `Query`"));
     }
@@ -246,7 +257,7 @@ fn generate_items(dialect: Dialect, options: Options, analysis: &Value, span: Sp
     let domains = serde_json::from_value(analysis.get("domains").cloned().unwrap_or(Value::Null)).unwrap_or_default();
     // `/// One user, by id.`: rustdoc reads each line after the space a written comment leaves.
     let doc = analysis["comment"].as_str().map(|c| format!(" {}", c.replace('\n', "\n "))).map(|c| quote!(#[doc = #c]));
-    let mut types = Types::new(dialect, options, domains, span, target == Target::Shared);
+    let mut types = Types::new(dialect, options, domains, span, matches!(target, Target::Shared));
     let mut conversions = Conversions::default();
 
     // The row: one field per column, typed by its descriptor or by the crate's own type for it.
@@ -528,7 +539,15 @@ fn generate_items(dialect: Dialect, options: Options, analysis: &Value, span: Sp
             #stream
         }
     };
-    Ok(Generated { tokens: finished.named(tokens), shared: finished.shared })
+    let mut tokens = finished.named(tokens);
+    if let Target::Expression(args) = target {
+        let fields = arguments(args, &params, positional, span)?;
+        tokens = quote!({
+            mod __reylo_sql { #tokens }
+            __reylo_sql::Params { #(#fields,)* }
+        });
+    }
+    Ok(Generated { tokens, shared: finished.shared })
 }
 
 /// The functions between the module's enums and the crate's own: one each way per pair, each an
@@ -1030,7 +1049,7 @@ mod tests {
         let options = super::Options::default();
         let span = Span::call_site();
         assert!(super::items(db, options, &analysis, span).unwrap_err().to_string().contains("name each parameter"));
-        let call = |analysis: &serde_json::Value, args: Vec<syn::Expr>| super::expression(db, options, analysis, span, args.into_iter());
+        let call = |analysis: &serde_json::Value, args: Vec<syn::Expr>| super::expression(db, options, analysis, span, &args.into_iter().collect());
         let args = || vec![syn::parse_quote!(ids), syn::parse_quote!(doc)];
         let tokens = call(&analysis, args()).unwrap().to_string().replace(' ', "");
         assert!(tokens.contains(".bind(self._1).bind(self._2)"), "{tokens}");

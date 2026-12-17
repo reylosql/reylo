@@ -14,6 +14,16 @@ async fn inline(pool: &sqlx::PgPool) -> sqlx::Result<()> {
     let user = reylo::sql!("select name, mood, jsonb_build_object('id', id) as profile from users where id = $1", id).run(pool).await?.expect("ada");
     let profile_id: i32 = user.profile.0.id;
     assert_eq!((user.name.as_str(), profile_id), ("ada", id));
+    // A forwarded literal captures at its caller, not the local in the forwarding macro.
+    macro_rules! lookup {
+        ($sql:literal) => {{
+            let id = 2;
+            let _ = id;
+            reylo::sql!($sql)
+        }};
+    }
+    let captured = lookup!("select name from users where id = :id /* :not_a_parameter */").run(pool).await?.expect("ada");
+    assert_eq!(captured.name, user.name);
     let mood: Mood = user.mood.expect("mood").cast();
     assert!(matches!(mood, Mood::Ok));
     let users = reylo::sql!("select id from users where mood = :mood", mood = mood.cast()).run(pool).await?;
@@ -23,7 +33,7 @@ async fn inline(pool: &sqlx::PgPool) -> sqlx::Result<()> {
     assert_eq!(name.as_deref(), Some("ada"));
 
     let mut conn = pool.acquire().await?;
-    let post = reylo::sql!("select status, case when id = 1 then 'ok' else 'sad' end as mood from posts where id = :id", id,).run(&mut *conn).await?.expect("post");
+    let post = reylo::sql!("select status, case when id = 1 then 'ok' else 'sad' end as mood from posts where id = :id").run(&mut *conn).await?.expect("post");
     assert_eq!(post.status.label(), "draft");
     assert_eq!(post.status.cast::<Publication>(), Publication::Draft);
     assert_eq!(post.mood.cast::<Mood>(), Mood::Ok);
@@ -36,7 +46,7 @@ async fn inline(pool: &sqlx::PgPool) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;
     let changed: u64 = reylo::sql!("update users set name = $2 where id = $1", id, "new").run(&mut *tx).await?;
     assert_eq!(changed, 1);
-    let row = reylo::sql!("select id from users where id = :id and name = :name", name = "new", id).run(&mut *tx).await?;
+    let row = reylo::sql!("select id from users where id = :id and name = :name", name = "new",).run(&mut *tx).await?;
     assert_eq!(row.expect("updated").id, id);
     let names: Vec<_> = reylo::sql!("select name from users order by id").stream(&mut *tx).try_collect().await?;
     assert_eq!(names[0].name, "new");
