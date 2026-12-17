@@ -225,7 +225,10 @@ fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, ahea
     let text = |from: &[Node], inner: Option<usize>, d: &Draft| match inner {
         Some(at) => wrapped_text(version, &d.items, &from[..at], &from[at..], d.filter.as_ref(), with),
         None => {
-            let group = builder.groups.get(&d.ctx).filter(|_| d.grouped).map_or(&[][..], Vec::as_slice);
+            // What a window call reads of the grouped rows may aggregate too, and reads a column
+            // beside its aggregate only under the GROUP BY: a probe that holds such a value is
+            // refused without it.
+            let group = builder.groups.get(&d.ctx).filter(|_| d.grouped || (d.aggregates && d.items.iter().any(|i| builder.reads_beside_aggregates(i)))).map_or(&[][..], Vec::as_slice);
             grouped_select_text(version, &d.items, from, d.filter.as_ref(), group, with)
         }
     };
@@ -681,6 +684,7 @@ impl Builder<'_> {
                         // own over the same `FROM`: a probe without the statement's GROUP BY
                         // would fail beside a bare column of the context's own probe. Where the
                         // statement's own expressions have a probe that carries it, that one does.
+                        // It is read under the same GROUP BY, where it needs one.
                         let from = Level::of(&self.stack[self.stack.len() - 1].from, self.withs.last().unwrap_or(&Withs::default()), self.columns);
                         if !crate::infer::aggregates(expr, self.dialect, self.trust, None, Some(&self.fields), &|n| from.column_type(n, self.columns)) || self.outside_aggregates(self.stack.len() - 1) {
                             return self.leaf(expr);
@@ -688,6 +692,9 @@ impl Builder<'_> {
                         let top = self.stack.len() - 1;
                         self.next_ctx += 1;
                         let ctx = std::mem::replace(&mut self.stack[top].ctx, self.next_ctx);
+                        if let Some(group) = self.groups.get(&ctx).cloned() {
+                            self.groups.insert(self.next_ctx, group);
+                        }
                         let shape = self.leaf(expr);
                         self.stack[top].ctx = ctx;
                         shape
@@ -1307,6 +1314,25 @@ impl Builder<'_> {
         let aggregates: Vec<&Value> = found.into_iter().filter(|f| crate::infer::surely_aggregate(f, self.trust)).collect();
         let owners: Vec<usize> = aggregates.iter().filter_map(|f| self.owner(f)).collect();
         ((0..self.stack.len()).map(|at| self.reads(at) || owners.contains(&at)).collect(), !aggregates.is_empty(), held && !aggregates.is_empty())
+    }
+
+    /// Whether `expr` reads a column outside its subqueries and everything that may aggregate. A type's
+    /// modifier (`geometry(Point)`) is written as a column and is none.
+    fn reads_beside_aggregates(&self, expr: &Node) -> bool {
+        fn beside(v: &Value, trust: &Trust) -> bool {
+            match v {
+                Value::Object(map) => map.iter().any(|(key, child)| match key.as_str() {
+                    "ColumnRef" => true,
+                    "SubLink" => child.get("testexpr").is_some_and(|test| beside(test, trust)),
+                    "JsonArrayAgg" | "JsonObjectAgg" | "typmods" => false,
+                    "FuncCall" if crate::infer::may_aggregate(child, trust) => false,
+                    _ => beside(child, trust),
+                }),
+                Value::Array(items) => items.iter().any(|i| beside(i, trust)),
+                _ => false,
+            }
+        }
+        serde_json::to_value(expr).is_ok_and(|tree| beside(&tree, self.trust))
     }
 
     /// The probe of the query where the walk stands: its FROM, and for a correlated value every FROM
@@ -2603,6 +2629,28 @@ mod tests {
         let drafted = Trust { drafted: Some(false), ..Trust::default() };
         let drafted = plan("SELECT jsonb_build_object('titles', (SELECT jsonb_agg(p.title))) AS o FROM posts p GROUP BY p.author_id", Dialect::Postgres, &drafted, &columns);
         assert!(matches!(&drafted.columns[0].1, Shape::Object { fields, .. } if matches!(fields[0].1, Shape::Array { non_null: false, .. })), "{:?}", drafted.columns);
+    }
+
+    #[test]
+    fn a_window_call_reads_the_grouped_rows() {
+        let probes = |sql: &str| shapes(sql).probes.into_iter().map(|p| p.sql).collect::<Vec<_>>();
+        // A column beside an aggregate there is the GROUP BY's to allow: without it the server refuses
+        // the probe, and every value the probe holds loses its type.
+        assert_eq!(
+            probes("SELECT jsonb_agg(max(p.title)) OVER () AS a, jsonb_agg(count(*) + p.id) OVER () AS b, jsonb_build_object('n', count(*)) AS o FROM posts p GROUP BY p.id, p.title"),
+            ["SELECT max(p.title) AS a0, count(*) + p.id AS a1 FROM posts p GROUP BY p.id, p.title", "SELECT count(*) AS a0 FROM posts p GROUP BY p.id, p.title"]
+        );
+        assert_eq!(
+            probes("SELECT jsonb_agg(coalesce(count(*) + p.id, 0)) OVER () AS a, jsonb_agg(p.id) OVER () AS b FROM posts p GROUP BY p.id"),
+            ["SELECT COALESCE(count(*) + p.id, 0) AS a0 FROM posts p GROUP BY p.id", "SELECT p.id AS a0 FROM posts p"]
+        );
+        // An aggregate alone is valid without the GROUP BY, which may name what a probe does not hold,
+        // such as a column of the select list. So is one beside a subquery's own columns, another
+        // aggregate's or a type's modifier.
+        for value in ["max(p.title)", "max(p.title) || (SELECT c.body FROM comments c LIMIT 1)", "max(p.id) + json_array_length(JSON_ARRAYAGG(p.title))", "max(p.body)::geometry(point)"] {
+            let own = probes(&format!("SELECT jsonb_agg({value}) OVER () AS a FROM posts p GROUP BY p.id"));
+            assert!(own.len() == 1 && !own[0].contains("GROUP BY"), "{own:?}");
+        }
     }
 
     #[test]

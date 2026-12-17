@@ -1,0 +1,1 @@
+select u.id, (select jsonb_build_object('n', count(*), 'score', max(p.score), 'titles', jsonb_agg(max(p.title)) over (), 'ids', jsonb_agg(max(p.id) + u.id) over ()) from posts p group by p.user_id order by p.user_id limit 1) as o from users u
