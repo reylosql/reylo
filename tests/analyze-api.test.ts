@@ -28,10 +28,17 @@ function cli(url: string, sql: string): StatementDescriptor {
   return descriptor;
 }
 
+/** A descriptor but the reads of its plan, which the command line makes for its warnings and the API doesn't make. */
+function unplanned(d: StatementDescriptor): StatementDescriptor {
+  if (!d.capabilities) return d;
+  const { reads: _, ...capabilities } = d.capabilities;
+  return { ...d, capabilities };
+}
+
 /** Each statement's descriptor from the API, checked against the command line's for it. */
 async function same(url: string, statements: string[]): Promise<StatementDescriptor[]> {
   const found = await Promise.all(statements.map((sql) => analyze({ url, sql })));
-  for (const [i, sql] of statements.entries()) assert.deepEqual(found[i], cli(url, sql), sql);
+  for (const [i, sql] of statements.entries()) assert.deepEqual(found[i], unplanned(cli(url, sql)), sql);
   return found;
 }
 
@@ -507,6 +514,56 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
     assert.deepEqual(counter!.capabilities, { tables: { "public.counters": "read", "public.tickets": "write" } });
     // The row an insert proposes is its table's, whose columns win over a function of their name.
     assert.deepEqual(returned!.capabilities, { tables: { "public.counters": "write" } });
+  } finally {
+    await db.drop();
+  }
+});
+
+test("reylo analyze says each read of a Postgres statement's plan, and tells none from no word on them", { skip: pgLive }, async () => {
+  const db = await postgresDatabase("reylo_analyze_reads", `
+    create table orgs (id int primary key, name text not null);
+    create table invoices (id int primary key, org_id int not null references orgs on delete cascade, cents int not null, created_at timestamptz not null default now(), deleted_at timestamptz);
+    create function total(org int) returns bigint language sql stable as 'select sum(cents) from invoices where org_id = org';
+    create table shards (id int, sh int, primary key (id, sh)) partition by list (sh);
+    create table shards_1 partition of shards for values in (1);
+    create table shards_2 partition of shards for values in (2);
+    create table pinned (id int primary key, shard_id int, sh int, foreign key (shard_id, sh) references shards_1 on delete cascade);
+    create table teams (id int, org_id int, label text, primary key (id, org_id)) partition by list (org_id);
+    create table teams_1 partition of teams for values in (1);
+    create table members (id int primary key, team_id int, org_id int, foreign key (team_id, org_id) references teams on delete cascade);
+  `);
+  const reads = (sql: string) => cli(db.url, sql).capabilities?.reads?.map(({ table, conditions }) => [table, ...conditions.map((c) => c.sql)]);
+  try {
+    assert.deepEqual(cli(db.url, "select id from invoices where org_id = :org_id").capabilities!.reads, [{ table: "public.invoices", conditions: [{ sql: "org_id = :org_id", column: "org_id", op: "=", param: "org_id" }] }]);
+    // A subquery's result, which Postgres before 17 writes as it writes a parameter, is never taken for one.
+    const computed = cli(db.url, "select id from invoices where org_id = (select max(id) from orgs where id <> :org_id)").capabilities!.reads!;
+    assert.equal(computed.filter((r) => r.table === "public.invoices").flatMap((r) => r.conditions).some((c) => c.param !== undefined), false);
+    // A cast that loses some of the value leaves its column unsaid.
+    assert.deepEqual(cli(db.url, "select id from invoices where created_at::date = :day").capabilities!.reads![0]!.conditions, [{ sql: "(created_at)::date = :day" }]);
+    // An upsert changes a row only its conflict finds.
+    assert.deepEqual(reads("insert into invoices (id, org_id, cents) values (:id, :org_id, :cents) on conflict (id) do update set cents = excluded.cents"), [["public.invoices"]]);
+    assert.deepEqual(reads("insert into invoices (id, org_id, cents) values (:id, :org_id, :cents) on conflict (id) do update set cents = excluded.cents where invoices.org_id = :org_id"), [["public.invoices", "org_id = :org_id"]]);
+    // A cascade changes rows no read reaches, so there is no word on the reads, beside a read of the same table too.
+    assert.deepEqual(cli(db.url, "delete from orgs where id = :id").capabilities, { tables: { "public.invoices": "write", "public.orgs": "write" } });
+    assert.equal(reads("delete from orgs where id = :org_id and not exists (select 1 from invoices where org_id = :org_id and deleted_at is null)"), undefined);
+    assert.equal(reads("with gone as (delete from orgs where id = :id returning id) insert into orgs (id, name) select id + 1, 'x' from gone"), undefined);
+    // An update fires no delete action, nor an update action unless it sets a column the key refers to.
+    assert.deepEqual(reads("update orgs set name = :name where id = :id"), [["public.orgs", "id = :id"]]);
+    assert.deepEqual(reads("update orgs set id = :new where id = :id"), [["public.orgs", "id = :id"]]);
+    assert.deepEqual(reads("update invoices set cents = :cents where id = :id"), [["public.invoices", "id = :id"]]);
+    // Moving a row out of a partition a key refers to deletes it there.
+    assert.equal(reads("update shards set sh = 2 where id = :id"), undefined);
+    // A key on the partitioned table, which each partition copies, fires on no update that leaves its key alone,
+    // from Postgres 15, before which moving a row deletes it through the table's own key, so any update may.
+    const major = Number(cli(db.url, "select 1 as n").dialect.version.split(".")[0]);
+    assert.deepEqual(reads("update teams set label = :label where id = :id and org_id = :org_id"), major < 15 ? undefined : [["public.teams", "id = :id", "org_id = :org_id"]]);
+    // No table read is an empty list. No plan, and code that may read any table, say nothing.
+    assert.deepEqual(reads("select 1 as n"), []);
+    assert.deepEqual(reads("insert into invoices (id, org_id, cents) values (:id, :org_id, :cents)"), []);
+    assert.equal(reads("begin"), undefined);
+    assert.deepEqual([cli(db.url, "select total(:org_id) as n, id from invoices where org_id = :org_id").capabilities], [{ tables: "unknown", ddl: true, session: true, external: true }]);
+    // The API makes no plan, so it has no word on them either.
+    assert.equal((await analyze({ url: db.url, sql: "select id from invoices where org_id = :org_id" })).capabilities!.reads, undefined);
   } finally {
     await db.drop();
   }

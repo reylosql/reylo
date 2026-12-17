@@ -192,7 +192,7 @@ impl Driven {
                 }
                 return match failed {
                     Some(e) => Err(e),
-                    None => Ok(Plan::Unread(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string()))) })),
+                    None => Ok(Plan::Unread(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string()))), reads: None })),
                 };
             }
         };
@@ -209,7 +209,7 @@ impl Driven {
     async fn plan_catalog(&self, relations: &[(String, String)]) -> Result<Result<crate::scans::PgCatalog, String>, HostError> {
         match scan_catalog(&self.client, relations).await {
             Ok(catalog) => Ok(Ok(catalog)),
-            Err(e) => self.session_error(&e).map_or_else(|| Ok(Err(e.to_string())), Err),
+            Err(e) => self.session_error(&e).map_or_else(|| Ok(Err(e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string()))), Err),
         }
     }
 
@@ -338,8 +338,9 @@ impl Connection {
     /// order: each statement's plan ([`Driven::plan`]) a round of its own, in a transaction of its
     /// own, so that a lock one meets is that statement's alone, then the catalog of every relation
     /// the plans read, read once for them all ([`Driven::plan_catalog`]). Without the catalog no
-    /// candidate is confirmed, so none is reported.
-    async fn scans(&mut self, statements: &[(&str, &Analysis)]) -> Vec<Result<crate::scans::Planned, Value>> {
+    /// candidate is confirmed, so none is reported. With `reads`, each plan's reads too
+    /// ([`crate::reads`]), which a partial index of the catalog's is part of.
+    async fn scans(&mut self, statements: &[(&str, &Analysis)], reads: bool) -> Vec<Result<crate::scans::Planned, Value>> {
         let bounded = self.setup.is_some();
         let mut plans = Vec::with_capacity(statements.len());
         for (_, analysis) in statements {
@@ -363,18 +364,23 @@ impl Connection {
             .map(|(plan, (sql, analysis))| match plan? {
                 Plan::Unread(planned) => Ok(planned),
                 Plan::Read(plan) => match &catalog {
-                    Ok(Ok(catalog)) => Ok(crate::scans::Planned { scans: crate::scans::postgres(&plan, &crate::scans::placeholders(sql, &analysis.rewritten), catalog), unchecked: None }),
-                    Ok(Err(unread)) => Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with its indexes unread: {unread}")) }),
+                    Ok(Ok(catalog)) => {
+                        let placeholders = crate::scans::placeholders(sql, &analysis.rewritten);
+                        let reads = reads.then(|| crate::reads::postgres(&plan, &placeholders, catalog)).flatten();
+                        Ok(crate::scans::Planned { scans: crate::scans::postgres(&plan, &placeholders, catalog), unchecked: None, reads })
+                    }
+                    Ok(Err(unread)) => Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with its indexes unread: {unread}")), reads: None }),
                     Err(failure) => Err(failure.clone()),
                 },
             })
             .collect()
     }
 
-    /// The tables the statement `sql` reads every row of where an index could narrow the read: its
-    /// plan ([`Driven::plan`]), then the catalog of each relation it reads that `known` doesn't hold
-    /// yet ([`Driven::plan_catalog`]), read before anything else is sent, as when each statement is
-    /// planned alone, and kept in `known` for the statements after it.
+    /// The tables the statement `sql` reads every row of where an index could narrow the read, and
+    /// each read its plan makes ([`crate::reads`]): its plan ([`Driven::plan`]), then the catalog of
+    /// each relation it reads that `known` doesn't hold yet ([`Driven::plan_catalog`]), read before
+    /// anything else is sent, as when each statement is planned alone, and kept in `known` for the
+    /// statements after it.
     async fn scan(&mut self, sql: &str, analysis: &Analysis, known: &mut Known) -> Result<crate::scans::Planned, Value> {
         let bounded = self.setup.is_some();
         let plan = match self.round(async |client, _, _| client.plan(analysis, bounded).await.map_err(ReplayError::Host)).await? {
@@ -392,10 +398,11 @@ impl Connection {
                     known.catalog.extend(catalog);
                     known.read.extend(missing);
                 }
-                Err(unread) => return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with its indexes unread: {unread}")) }),
+                Err(unread) => return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with its indexes unread: {unread}")), reads: None }),
             }
         }
-        Ok(crate::scans::Planned { scans: crate::scans::postgres(&plan, &crate::scans::placeholders(sql, &analysis.rewritten), &known.catalog), unchecked: None })
+        let placeholders = crate::scans::placeholders(sql, &analysis.rewritten);
+        Ok(crate::scans::Planned { scans: crate::scans::postgres(&plan, &placeholders, &known.catalog), unchecked: None, reads: crate::reads::postgres(&plan, &placeholders, &known.catalog) })
     }
 
     /// Statements analyzed over the connection with their needs asked together
@@ -458,7 +465,7 @@ impl Connection {
             }
         }
         let planned: Vec<usize> = (0..statements.len()).filter(|&at| statements[at].1 && analyses[at].as_ref().is_ok_and(|a| a.diagnostics.is_empty())).collect();
-        let scans = self.scans(&planned.iter().filter_map(|&at| Some((statements[at].0, analyses[at].as_ref().ok()?))).collect::<Vec<_>>()).await;
+        let scans = self.scans(&planned.iter().filter_map(|&at| Some((statements[at].0, analyses[at].as_ref().ok()?))).collect::<Vec<_>>(), false).await;
         for (at, planned) in planned.into_iter().zip(scans) {
             if let (Ok(analysis), Ok(planned)) = (&mut analyses[at], planned) {
                 crate::scans::note(analysis, &planned.scans, "Postgres");
@@ -636,7 +643,8 @@ async fn scan_catalog(client: &Client, relations: &[(String, String)]) -> Result
         .query_typed(
             "select n.nspname::pg_catalog.text, c.relname::pg_catalog.text, rn.nspname::pg_catalog.text, r.relname::pg_catalog.text, i.relname::pg_catalog.text, a.attname::pg_catalog.text, \
              coalesce(am.amname OPERATOR(pg_catalog.=) 'btree' and x.indisvalid and x.indpred is null, false), \
-             coalesce(a.atttypid OPERATOR(pg_catalog.=) ANY ('{text,varchar,bpchar,name}'::pg_catalog.regtype[]::pg_catalog.oid[]), false) \
+             coalesce(a.atttypid OPERATOR(pg_catalog.=) ANY ('{text,varchar,bpchar,name}'::pg_catalog.regtype[]::pg_catalog.oid[]), false), \
+             pg_catalog.pg_get_expr(x.indpred, x.indrelid) \
              from pg_catalog.pg_class c \
              join pg_catalog.pg_namespace n on n.oid OPERATOR(pg_catalog.=) c.relnamespace \
              left join pg_catalog.pg_class r on r.oid OPERATOR(pg_catalog.=) pg_catalog.pg_partition_root(c.oid)::pg_catalog.oid \
@@ -653,6 +661,9 @@ async fn scan_catalog(client: &Client, relations: &[(String, String)]) -> Result
         let key = (row.get::<_, String>(0), row.get::<_, String>(1));
         if let (Some(schema), Some(root)) = (row.get::<_, Option<String>>(2), row.get::<_, Option<String>>(3)) {
             catalog.roots.insert(key.clone(), (schema, root));
+        }
+        if let (Some(index), Some(predicate)) = (row.get::<_, Option<String>>(4), row.get::<_, Option<String>>(8)) {
+            catalog.predicates.insert((key.0.clone(), index), predicate);
         }
         let leading = catalog.leading.entry(key.clone()).or_default();
         if let (Some(index), Some(column)) = (row.get::<_, Option<String>>(4), row.get::<_, Option<String>>(5)) {
@@ -715,8 +726,8 @@ impl Session {
         self.connection.query(sql, &[]).await.map_err(|answer| Failure::of(&answer))
     }
 
-    /// The tables the statement `sql` reads every row of where an index could narrow the read
-    /// ([`Connection::scan`]).
+    /// The tables the statement `sql` reads every row of where an index could narrow the read, and
+    /// each read its plan makes ([`Connection::scan`]).
     pub async fn scans(&mut self, sql: &str, analysis: &Analysis) -> Result<crate::scans::Planned, Failure> {
         self.scans_known(sql, analysis, &mut Known::default()).await
     }

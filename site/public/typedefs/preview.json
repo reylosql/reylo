@@ -1692,6 +1692,13 @@
         "external": {
           "description": "Reaches past the connection and the data: the server's settings (`ALTER SYSTEM`, `SET GLOBAL`), another session (`NOTIFY`, ending a backend), a file or the network.",
           "const": true
+        },
+        "reads": {
+          "description": "Each read of a table in the database's own plan of the statement, with conditions every row it reads meets. Where present, every row the statement reads or changes in a table comes through one of these reads, but for a row it inserts, one a foreign key or a unique constraint checks, and a sequence's value: a table of `tables` no read names is touched only so, or not at all. Empty where the plan reads no table. Absent where no plan was read, where `tables` is `unknown`, where a foreign key's action may change rows, and where the plan reads tables it doesn't name (an extension's custom scan, a foreign join), so nothing is known of the reads. Postgres only, in what `reylo analyze` prints.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TableRead"
+          }
         }
       },
       "required": [
@@ -1706,6 +1713,78 @@
         "readlock",
         "write"
       ]
+    },
+    "TableRead": {
+      "description": "One read of a table in a statement's plan.",
+      "type": "object",
+      "properties": {
+        "table": {
+          "description": "The table, qualified as in `tables`. A partition's read names its partitioned table, which `tables` may not name where the statement names the partition itself.",
+          "type": "string",
+          "minLength": 1
+        },
+        "conditions": {
+          "description": "Conditions every row read here meets, one conjunct each. Not every one the statement applies: one the plan states in no single table's terms, or in doubt, is left out. A partial index's predicate the read relies on is one too, and so is a row-level security policy's where the role that analyzes is held to it.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Condition"
+          }
+        }
+      },
+      "required": [
+        "table",
+        "conditions"
+      ],
+      "unevaluatedProperties": false
+    },
+    "Condition": {
+      "description": "A condition every row of a read meets. Where it compares one of the table's columns, `column`, `op` and `param` or `value` say how: `org_id = :org_id` is `org_id`, `=` and the parameter `org_id`.",
+      "type": "object",
+      "properties": {
+        "sql": {
+          "description": "The condition as the database writes it, the table's own columns unqualified and each parameter as the statement names it: `deleted_at IS NULL`, `(org_id = :org_id) OR (cents = 0)`.",
+          "type": "string",
+          "minLength": 1
+        },
+        "column": {
+          "description": "The table's column the condition compares.",
+          "type": "string",
+          "minLength": 1
+        },
+        "op": {
+          "description": "The operator, with `column` on its left, as the database names it: `=`, `<>`, `>`, `~~` for `LIKE`, `= ANY` against an array's elements, `IS NULL`, `IS NOT NULL`.",
+          "type": "string",
+          "minLength": 1
+        },
+        "param": {
+          "description": "The parameter `column` is compared with, by its name.",
+          "type": "string",
+          "minLength": 1
+        },
+        "value": {
+          "description": "Anything else `column` is compared with, as the database writes it: `now()`, `'paid'::text`, another table's column (`o.id`).",
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "sql"
+      ],
+      "dependentRequired": {
+        "column": [
+          "op"
+        ],
+        "op": [
+          "column"
+        ],
+        "param": [
+          "column"
+        ],
+        "value": [
+          "column"
+        ]
+      },
+      "unevaluatedProperties": false
     }
   }
 }
