@@ -105,8 +105,7 @@ macro_rules! relname {
 /// What a write reaches and what a read reaches are one walk, which reads the edges between
 /// relations once: a relation comes once for each kind of path that reaches it (`path` 0 a read's,
 /// 1 a write's), so one that both reach is in both. `coded`'s types are distinct and joined: a
-/// search of them with `ANY` may be planned to build their set again for each relation reached,
-/// once for each partition of a table written.
+/// search of them with `ANY` may be planned to build their set again for each relation reached.
 pub const ERRORS_QUERY: &str = concat!(
     "WITH RECURSIVE \
     named(oid, written) AS ( \

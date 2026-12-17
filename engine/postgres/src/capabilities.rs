@@ -99,7 +99,7 @@ macro_rules! harmless_function {
 /// action (`own`) are one walk, as in [`crate::errors::ERRORS_QUERY`]: `path` 0, 1 and 2 of each
 /// relation reached. `acted` reads `own` as an array,
 /// which `pg_constraint` is scanned once against: no index of it leads with `confrelid`, so a join
-/// may be planned as a scan of it for each relation the write reaches.
+/// may be planned as a scan of it for each relation of `own`.
 pub const TABLES_QUERY: &str = concat!(
     "WITH RECURSIVE \
     named(oid, written) AS ( \

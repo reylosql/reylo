@@ -519,7 +519,7 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
     assert.deepEqual(counter!.capabilities, { tables: { "public.counters": "read", "public.tickets": "write" } });
     // The row an insert proposes is its table's, whose columns win over a function of their name.
     assert.deepEqual(returned!.capabilities, { tables: { "public.counters": "write" } });
-    // A table a read reaches through a view and a write through a cascade, around a cycle of them, is written.
+    // A table a read reaches through a view and a write through a cascade, around a cycle of foreign keys, is written.
     assert.deepEqual(crossed!.capabilities, { tables: { "public.hub_names": "read", "public.hubs": "write", "public.spokes": "write" } });
   } finally {
     await db.drop();
