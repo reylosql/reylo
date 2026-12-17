@@ -37,7 +37,7 @@ loose_grouped_top.sql: many () -> { o: json { t: string, x: string?, s: int32?, 
 loose_having_sub_grouped.sql: one () -> { o: json { t: string, a: int32[], m: int32? }? }
 loose_rollup_no_agg.sql: many () -> { o: json { u: int32?, t: string? }? }
 loose_rollup_top.sql: many () -> { o: json { t: string?, x: string?, c: int64? } }
-loose_sub_no_from_agg.sql: many () -> { id: int, o: json { x: string?, m: int32?, a: int32?[]? }? }
+loose_sub_no_from_agg.sql: many () -> { id: int, o: json { x: string?, m: int32?, a: int32[]? }? }
 loose_sub_outer_bare.sql: many () -> { o: json { nm: string, x: string?, c: int64 }? }
 loose_top_grouped_outer.sql: many () -> { o: json { k: string, c: int64 }? }
 loose_truth_beside_agg_no_group.sql: many () -> { o: json { t: (boolean | int64)?, b: (boolean | int64)?, n: int64 } }

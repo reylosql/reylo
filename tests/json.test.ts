@@ -412,6 +412,7 @@ test("MySQL: a DECIMAL inside JSON is its exact digits, a string, as a DECIMAL c
   const doc = `select id, json_object('amount', amount, 'total', total) as doc, (select json_arrayagg(amount) from prices) as amounts from prices order by id\n`;
   // Beside a column the server doesn't prepare outside its statement, and over a window the statement names.
   const beside = `select id as i, json_object('n', count(*)) as o, json_object('amount', amount) as doc from prices where id = 1 group by i\n`;
+  const grouped = `select id as i, json_object('amount', amount, 'top', max(total), 'n', count(*)) as doc from prices where id = 1 group by 1, amount\n`;
   const window = `select json_object('amount', amount, 'total', sum(amount) over w) as doc from prices where id = 1 window w as (order by id)\n`;
   try {
     const declared = await declarations(root, { "doc.sql": doc });
@@ -425,9 +426,11 @@ test("MySQL: a DECIMAL inside JSON is its exact digits, a string, as a DECIMAL c
     ];
     const alone = await built(root, "beside", beside);
     const windowed = await built(root, "window", window);
+    const mixed = await built(root, "grouped", grouped);
     for (const db of [own.db, mariadb]) {
       assert.deepEqual(((await read.run(db)) as object[]).map((row) => ({ ...row })), expected);
       assert.deepEqual(((await alone.run(db)) as { doc: unknown }).doc, { amount: "1.23456789012345678901" });
+      assert.deepEqual(((await mixed.run(db)) as { doc: unknown }).doc, { amount: "1.23456789012345678901", top: "12.50", n: 1 });
       assert.deepEqual(((await windowed.run(db)) as { doc: unknown }).doc, { amount: "1.23456789012345678901", total: "1.23456789012345678901" });
     }
   } finally {
