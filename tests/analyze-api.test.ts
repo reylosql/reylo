@@ -709,43 +709,37 @@ test("analyze reads the fingerprint once for the calls of a batch, and once for 
   }
 });
 
-test("the calls of one batch to several databases read each database's fingerprint, and its own catalog", { skip: pgLive || mysqlLive }, async () => {
+test("the calls of one batch to several databases read each database's fingerprint, and its own catalog", { skip: pgLive || mysqlLive }, async (t) => {
   const one = sqliteFile("create table notes (id integer primary key, body text)");
   const two = sqliteFile("create table notes (id integer primary key, title text, body text)");
   const pg = await postgresDatabase("reylo_analyze_api_batches", "create table notes (id int primary key, topic text)");
+  t.after(() => pg.drop());
   const my = await mysqlDatabase("reylo_analyze_api_batches", "create table notes (id int primary key, author int, topic text)");
-  try {
-    const expected: [string, string[]][] = [[`file:${one}`, ["id", "body"]], [`file:${two}`, ["id", "title", "body"]], [pg.url, ["id", "topic"]], [my.url, ["id", "author", "topic"]]];
-    await watching(["sqlite", "postgres", "mysql"], async (w) => {
-      const calls = Array.from({ length: 4 }, () => expected).flat();
-      const found = await Promise.all(calls.map(([url]) => notesColumns(url)));
-      assert.deepEqual(found, calls.map(([, names]) => names));
-      assert.deepEqual([w.opened, w.read, w.forgot, w.ran], [4, 4, 4, 16]);
-    });
-  } finally {
-    await pg.drop();
-    await my.drop();
-  }
+  t.after(() => my.drop());
+  const expected: [string, string[]][] = [[`file:${one}`, ["id", "body"]], [`file:${two}`, ["id", "title", "body"]], [pg.url, ["id", "topic"]], [my.url, ["id", "author", "topic"]]];
+  await watching(["sqlite", "postgres", "mysql"], async (w) => {
+    const calls = Array.from({ length: 4 }, () => expected).flat();
+    const found = await Promise.all(calls.map(([url]) => notesColumns(url)));
+    assert.deepEqual(found, calls.map(([, names]) => names));
+    assert.deepEqual([w.opened, w.read, w.forgot, w.ran], [4, 4, 4, 16]);
+  });
 });
 
-test("analyze opens its connection again where the server closed it between calls", { skip: pgLive || mysqlLive }, async () => {
+test("analyze opens its connection again where the server closed it between calls", { skip: pgLive || mysqlLive }, async (t) => {
   const pg = await postgresDatabase("reylo_analyze_api_gone", "create table notes (id int primary key, body text)");
+  t.after(() => pg.drop());
   const my = await mysqlDatabase("reylo_analyze_api_gone", "create table notes (id int primary key, body text)");
-  try {
-    assert.equal(await bodyNullable(pg.url), true);
-    assert.equal(await bodyNullable(my.url), true);
-    const ended = await pg.sql`select pg_terminate_backend(pid) as ended from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid()`;
-    assert.ok(ended.length > 0);
-    const [others] = await my.rows("select group_concat(id) as ids from information_schema.processlist where db = database() and id <> connection_id()");
-    const ids = String((others as { ids: string | null }).ids ?? "").split(",").filter(Boolean);
-    assert.ok(ids.length > 0);
-    for (const id of ids) await my.db.query(`kill ${Number(id)}`);
-    assert.equal(await bodyNullable(pg.url), true);
-    assert.equal(await bodyNullable(my.url), true);
-  } finally {
-    await pg.drop();
-    await my.drop();
-  }
+  t.after(() => my.drop());
+  assert.equal(await bodyNullable(pg.url), true);
+  assert.equal(await bodyNullable(my.url), true);
+  const ended = await pg.sql`select pg_terminate_backend(pid) as ended from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid()`;
+  assert.ok(ended.length > 0);
+  const [others] = await my.rows("select group_concat(id) as ids from information_schema.processlist where db = database() and id <> connection_id()");
+  const ids = String((others as { ids: string | null }).ids ?? "").split(",").filter(Boolean);
+  assert.ok(ids.length > 0);
+  for (const id of ids) await my.db.query(`kill ${Number(id)}`);
+  assert.equal(await bodyNullable(pg.url), true);
+  assert.equal(await bodyNullable(my.url), true);
 });
 
 /**
