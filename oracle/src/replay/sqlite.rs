@@ -89,7 +89,9 @@ fn run_script(file: &Path, text: &str, path: &Path, timeout_ms: u64, t: &mut Tal
             let outcome = crate::seed::with_deadline(&db, timeout_ms, || returned(&db, &sql));
             if read_only {
                 let refusal = outcome.as_ref().err().filter(|e| e.sqlite_error_code() == Some(rusqlite::ErrorCode::ReadOnly)).map(|e| e.to_string());
-                t.held_read_only(&name, &sql, refusal);
+                if outcome.is_ok() || refusal.is_some() {
+                    t.held_read_only(&name, &sql, refusal);
+                }
                 let _ = db.execute_batch("PRAGMA query_only = off");
             }
             match outcome {

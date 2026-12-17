@@ -434,10 +434,9 @@ const STABLE_WRITES: &[&str] = &["txid_current", "pg_current_xact_id"];
 /// argument's default that does or that locks, and sets off nothing else of a user's or an
 /// extension's that is: an operator or a cast. A function is taken at its label, as Postgres asks
 /// of whoever writes one: one labelled `stable` or `immutable` that calls a volatile function goes
-/// unseen, but where the analysis read its body and found the label wrong ([`Analysis::does`]). A
-/// type's input and output write nothing.
+/// unseen. A type's input and output write nothing.
 pub fn read_only(analysis: &Analysis, host: &Host) -> Lazy<bool> {
-    if !analysis.diagnostics.is_empty() || analysis.does.as_ref().is_some_and(|does| !does.unlisted.is_empty()) {
+    if !analysis.diagnostics.is_empty() {
         return Some(false);
     }
     let quiet = |f: &str, stable: bool| if stable { !STABLE_WRITES.contains(&f) } else { VOLATILE_READS.contains(&f) };

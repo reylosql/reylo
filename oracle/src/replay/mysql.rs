@@ -104,8 +104,8 @@ async fn replay(server: &Owned, paths: &[PathBuf], timeout_ms: u64) -> Result<bo
                 t.with_params += 1;
                 continue;
             }
-            // The setting makes the next transaction read-only, so a statement inside one the script opened runs as it was.
-            let read_only = crate::seed::read_only(&analysis);
+            // The setting makes the next transaction read-only: the statement's own, where it runs in none the script opened and opens none that outlives it.
+            let read_only = crate::seed::read_only(&analysis) && matches!(conn.query_first::<u8, _>(ALONE_QUERY).await, Ok(Some(1)));
             if read_only {
                 let _ = conn.query_drop("SET SESSION transaction_read_only = 1").await;
             }
@@ -115,7 +115,9 @@ async fn replay(server: &Owned, paths: &[PathBuf], timeout_ms: u64) -> Result<bo
                     Ok(Err(mysql_async::Error::Server(e))) if e.code == 1792 => Some(e.message.clone()),
                     _ => None,
                 };
-                t.held_read_only(&name, &sql, refusal);
+                if matches!(outcome, Ok(Ok(_))) || refusal.is_some() {
+                    t.held_read_only(&name, &sql, refusal);
+                }
                 // A run the timeout stopped has its session replaced below.
                 if outcome.is_ok() {
                     let _ = conn.query_drop("SET SESSION transaction_read_only = 0").await;
@@ -140,6 +142,9 @@ async fn replay(server: &Owned, paths: &[PathBuf], timeout_ms: u64) -> Result<bo
     println!("{restarts} time(s) the server was made again after a script left it unreachable");
     Ok(t.report())
 }
+
+/// 1 where the session's next statement is a transaction of its own.
+const ALONE_QUERY: &str = "select @@autocommit = 1 and not exists (select 1 from performance_schema.events_transactions_current where thread_id = ps_current_thread_id() and state = 'ACTIVE' and autocommit = 'NO')";
 
 /// The rows a statement returned, and per column whether any held NULL; a second result (a statement that returns several) is not this statement's.
 async fn returned(conn: &mut Conn, sql: &str) -> Result<Returned, mysql_async::Error> {

@@ -183,9 +183,9 @@ pub(crate) fn report(statements: &[(String, String, Value)], tallies: &[Tally], 
             notes.push(format!("{file}: {} of {runs} run(s) timed out ({timeout_ms} ms) and count for nothing; {} ran", tally.timed_out, tally.ran));
         }
     }
-    let reads = statements.iter().filter(|(_, _, analysis)| read_only(analysis)).count();
-    if reads > 0 {
-        notes.push(format!("{reads} of {} statement(s) read-only by the analysis, each held to the database's own word", statements.len()));
+    let held = statements.iter().zip(tallies).filter(|((_, _, analysis), tally)| read_only(analysis) && tally.ran > 0).count();
+    if held > 0 {
+        notes.push(format!("{held} of {} statement(s) read-only by the analysis ran where the database refuses a write", statements.len()));
     }
     problems.sort();
     problems.dedup();
@@ -733,6 +733,32 @@ pub(crate) fn read_only(analysis: &Value) -> bool {
     analysis["readOnly"].as_bool() == Some(true)
 }
 
+/// Why a server refused a run in a read-only transaction, where that contradicts a read-only
+/// verdict. The verdict takes a function at its label, as the planner does, so a write inside one
+/// labelled `stable` or `immutable` is the label's: the error's context names each function it ran in.
+pub(crate) async fn refused_write(client: &Client, e: &tokio_postgres::Error) -> Result<Option<String>, tokio_postgres::Error> {
+    let Some(db) = e.as_db_error().filter(|db| *db.code() == SqlState::READ_ONLY_SQL_TRANSACTION) else { return Ok(None) };
+    let names: Vec<&str> = db.where_().unwrap_or_default().lines().filter_map(|frame| named_function(frame)).collect();
+    if !names.is_empty() {
+        let labelled = client.query_one("SELECT EXISTS (SELECT FROM pg_catalog.pg_proc WHERE proname::text = ANY ($1) AND provolatile <> 'v')", &[&names]).await?;
+        if labelled.get::<_, bool>(0) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(message(e)))
+}
+
+/// The function a line of an error's context names, without its schema: `SQL function "turn"
+/// statement 1`, `PL/pgSQL function s.turn() line 1 at RETURN`.
+fn named_function(frame: &str) -> Option<&str> {
+    let rest = &frame[frame.find("function ")? + "function ".len()..];
+    let name = match rest.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next()?,
+        None => rest.split(['(', ' ']).next()?,
+    };
+    Some(name.rsplit('.').next().unwrap_or(name))
+}
+
 /// The problem of a statement the analysis calls read-only that its database refused as a write.
 pub(crate) fn not_read_only(file: &str, why: &str, shown: &str) -> String {
     format!("{file}: read-only by the analysis, and the database says otherwise: {why} with ({shown})")
@@ -829,8 +855,10 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                             } else {
                                 tally.fail(message(&e));
                             }
-                            if read_only(analysis) && e.code() == Some(&SqlState::READ_ONLY_SQL_TRANSACTION) {
-                                problems.push(not_read_only(file, &message(&e), &shown));
+                            if read_only(analysis) {
+                                if let Some(why) = refused_write(client, &e).await.map_err(|e| message(&e))? {
+                                    problems.push(not_read_only(file, &why, &shown));
+                                }
                             }
                             if let Some(db) = e.as_db_error() {
                                 let fields = [("constraint", db.constraint()), ("table", db.table()), ("column", db.column()), ("dataType", db.datatype()), ("schema", db.schema())];
@@ -2841,6 +2869,14 @@ mod tests {
         assert_eq!(fts_content("create virtual table r using fts5(title, content)"), None);
         assert_eq!(fts_content("create virtual table r using rtree(id, content='x')"), None);
         assert_eq!(fts_content("create table using_fts5 (content text default 'content=x')"), None);
+    }
+
+    #[test]
+    fn an_error_s_context_names_the_function_it_ran_in() {
+        assert_eq!(named_function("SQL function \"turn\" statement 1"), Some("turn"));
+        assert_eq!(named_function("PL/pgSQL function s.turn(integer) line 1 at RETURN"), Some("turn"));
+        assert_eq!(named_function("PL/pgSQL function turn() line 3 at SQL statement"), Some("turn"));
+        assert_eq!(named_function("while scanning block 0"), None);
     }
 
     /// The verdict is read by the name the engine writes it under: by another, no statement would

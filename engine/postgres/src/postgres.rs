@@ -1410,8 +1410,7 @@ impl<'a> Engine<'a> {
             notes,
             tables: None,
             domains: Default::default(),
-            // A function whose body belies its label may run anything, whatever the label says.
-            does: Some(self.belied.borrow().clone()).filter(|belied| !belied.is_empty()).map(|unlisted| reylo_engine_core::errors::Does { unlisted, ..Default::default() }),
+            does: None,
             places: Default::default(),
         };
         // The domains its types name, with the base type each is made from.

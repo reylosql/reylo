@@ -36,7 +36,7 @@ pub struct Tally {
     /// Other refusals of statements the database ran.
     pub refused: Vec<String>,
     pub contradictions: Vec<String>,
-    /// Statements the analysis calls read-only, each run where the database refuses a write.
+    /// Statements the analysis calls read-only that ran where the database refuses a write.
     pub read_only: usize,
 }
 
@@ -111,7 +111,7 @@ impl Tally {
             println!("    {a}");
         }
         println!("{} of {} columns of the statements that ran inferred non-null; {} statements inferred one or at_most_one", self.non_null, self.columns, self.bounded);
-        println!("{} of the statements are read-only by the analysis, each run where the database refuses a write", self.read_only);
+        println!("{} of the statements are read-only by the analysis and ran where the database refuses a write", self.read_only);
         println!("{} of the statements that ran were typed from the describe alone, their syntax beyond the engine's parser:", self.unread.len());
         for u in &self.unread {
             println!("    {u}");

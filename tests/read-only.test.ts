@@ -28,7 +28,6 @@ test("on Postgres, only a SELECT that sets off nothing volatile is read-only", {
   const db = await postgresDatabase("read_only", `create table t (id int primary key, name text);
     create sequence s;
     create function reader() returns int stable language sql as 'select 1';
-    create function next_turn() returns int stable language sql as 'select nextval(''s'')::int';
     create function writer() returns int language plpgsql as $$ begin insert into t values (1, 'x'); return 1; end $$;
     create function same(text, text) returns boolean language sql immutable as 'select $1 = $2';
     create operator === (leftarg = text, rightarg = text, function = same);
@@ -148,8 +147,6 @@ test("on Postgres, only a SELECT that sets off nothing volatile is read-only", {
       ["select id from locking_view", false],
       ["select id from locking_inside", false],
       ["select id from lock_guarded", false],
-      // Labelled stable over a body that calls a volatile function, which the key's lookup reads.
-      ["select id from t where id = next_turn()", false],
       // Assigns the transaction an ID, though labelled stable.
       ["select txid_current()", false],
       ["select pg_current_xact_id()", false],

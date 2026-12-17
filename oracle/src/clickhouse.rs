@@ -560,8 +560,8 @@ fn check(states: &[Http], analyzed: &[(String, String, Value)], reads: &HashMap<
                     continue;
                 }
                 let mut request = fields.clone();
-                // The server refuses a write, and a table function that can write or reach another
-                // host, to a statement called read-only; `2` still takes the run's settings.
+                // The server refuses a write to a statement called read-only; `2` still takes the
+                // run's settings.
                 if read_only(analysis) {
                     request.push(("readonly".into(), "2".into()));
                 }
