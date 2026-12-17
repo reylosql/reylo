@@ -48,10 +48,10 @@ const ROW_FNS: &[&str] = &["to_json", "to_jsonb", "row_to_json"];
 const TUPLE_FNS: &[&str] = &["json_build_array", "jsonb_build_array"];
 /// `array_to_json(a)`: the JSON array of a Postgres array's elements, NULL for a NULL array.
 const ARRAY_TO_JSON: &str = "array_to_json";
-/// The calls whose object a jsonb `||` or `-` edits ([`edit`]): what they build is jsonb.
+/// The calls whose object a jsonb `||` or `-` edits ([`edits`]): what they build is jsonb.
 const JSONB_OBJECT_FNS: &[&str] = &["jsonb_build_object", "to_jsonb"];
 /// Every operator name the shapes read on Postgres, for the trust check, as [`POSTGRES_FUNCTIONS`]
-/// is of the functions: jsonb's `||` and `-`, which edit an object ([`edit`]).
+/// is of the functions: jsonb's `||` and `-`, which edit an object ([`edits`]).
 pub const POSTGRES_OPERATORS: &[&str] = &["||", "-"];
 /// `array_agg(x)`: a Postgres array of `x`, read as a shape only for a whole row of no type the
 /// catalog has ([`Builder::anonymous_row`]).
@@ -89,8 +89,6 @@ pub struct Plan {
     /// group of which holds a row ([`crate::infer::nonempty_input`]): the probe's own SELECT reads
     /// it over at least that group's rows, so its groups hold a row too ([`Trust::drafted`]).
     pub held: Vec<bool>,
-    /// Per probe, whether its values are those of an object a jsonb `||` or `-` edits ([`Draft::edit`]).
-    pub edits: Vec<bool>,
 }
 
 impl Plan {
@@ -138,13 +136,48 @@ pub struct Resolved {
 }
 
 /// Read one rewritten statement's JSON constructors. Nothing runs against the database here;
-/// the probes come back as text for the build to describe.
-pub fn plan(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> Plan {
-    crate::stack::run(|| plan_here(sql, dialect, trust, columns))
+/// the probes come back as text for the build to describe. With `edited`, an object a jsonb `||` or
+/// `-` edits ([`edits`]) is read as the object it makes, and without, as the one value it is
+/// ([`holds_edit`]).
+pub fn plan(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edited: bool) -> Plan {
+    crate::stack::run(|| plan_with(sql, dialect, trust, columns, edited, false))
 }
 
-fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> Plan {
-    plan_with(sql, dialect, trust, columns, false)
+/// Whether `sql` may hold an edit of an object ([`edits`]), which reads its shapes twice: without the
+/// edits and then with them. An edit's operands take probes the statement's other JSON may need, and a
+/// value of theirs may fail the probe it shares, so the second reading only adds to the first, where
+/// [`keeps`] says it does.
+pub fn holds_edit(sql: &str) -> bool {
+    use crate::analyze::{last_sval, visit};
+    let named = |node: &Value, names: &str, known: &[&str]| last_sval(node.get(names)).is_some_and(|n| known.contains(&n));
+    crate::stack::run(|| {
+        let mut holds = false;
+        if let Ok(tree) = crate::stack::view(sql) {
+            if let Ok(json) = tree.json() {
+                // An edit's innermost operator stands after a call that builds jsonb.
+                visit(json, &mut |key, node| {
+                    holds |= key == "AExpr" && named(node, "name", POSTGRES_OPERATORS) && node.pointer("/lexpr/node/FuncCall").is_some_and(|f| named(f, "funcname", JSONB_OBJECT_FNS));
+                });
+            }
+        }
+        holds
+    })
+}
+
+/// Whether `now`, a column's type with the statement's edits read, keeps all that `was`, its type
+/// without them, says: they are one type, but where `was` is JSON of any kind, as it is for an edit.
+pub fn keeps(was: &Type, now: &Type) -> bool {
+    let slot = |was: &Slot, now: &Slot| (was.nullable || !now.nullable) && keeps(&was.ty, &now.ty);
+    match (&was.kind, &now.kind) {
+        (Kind::Unknown | Kind::Json(JsonType { content: None, schema: None }), _) => true,
+        (Kind::Json(JsonType { content: Some(was), .. }), Kind::Json(JsonType { content: Some(now), .. })) => slot(was, now),
+        (Kind::Array(was), Kind::Array(now)) => (&was.size, was.distinct) == (&now.size, now.distinct) && slot(&was.element, &now.element),
+        (Kind::Struct(was), Kind::Struct(now)) => {
+            let field = |(was, now): (&Field, &Field)| was.name == now.name && was.optional == now.optional && (was.nullable || !now.nullable) && keeps(&was.ty, &now.ty);
+            was.fields.len() == now.fields.len() && (&was.patterns, &was.extra) == (&now.patterns, &now.extra) && was.fields.iter().zip(&now.fields).all(field)
+        }
+        _ => was == now,
+    }
 }
 
 /// Whether [`plan`] reads the columns of the statement's relations: for a scalar subquery, whose
@@ -166,10 +199,12 @@ pub fn probes_ahead(sql: &str) -> Vec<Probe> {
 }
 
 fn probes_ahead_here(sql: &str) -> Vec<Probe> {
-    plan_with(sql, Dialect::Postgres, &Trust::default(), &Columns::default(), true).statements().cloned().collect()
+    let plan = |edited| plan_with(sql, Dialect::Postgres, &Trust::default(), &Columns::default(), edited, true);
+    let edited = holds_edit(sql).then(|| plan(true));
+    std::iter::once(plan(false)).chain(edited).flat_map(|p| p.statements().cloned().collect::<Vec<_>>()).collect()
 }
 
-fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, ahead: bool) -> Plan {
+fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edited: bool, ahead: bool) -> Plan {
     let Ok(parsed) = crate::stack::view(sql) else { return Plan::default() };
     let version = parsed.protobuf.version;
     let Some(top) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else {
@@ -212,24 +247,19 @@ fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, ahea
         _ => HashSet::new(),
     };
     let nonempty = matches!(top, NodeEnum::SelectStmt(s) if dialect == Dialect::Postgres && crate::infer::statement_nonempty_input(s, trust));
-    let mut builder = Builder { stack: vec![Frame { nonempty, ..Frame::new(0, from, filter) }], dialect, trust, columns, withs, rows: Rows::of(top), ahead, next_ctx: 0, drafts: Vec::new(), in_edit: false, overflowed: false, groups: group.into_iter().map(|g| (0, g)).collect(), in_aggregate: 0, grouping_sets, under_aggregate: false, laterals: 0, windows, fields, lockstep: crate::infer::targets_lockstep(top, targets, statement, dialect, trust), untested };
+    let mut builder = Builder { stack: vec![Frame { nonempty, ..Frame::new(0, from, filter) }], dialect, trust, columns, withs, rows: Rows::of(top), edited, ahead, next_ctx: 0, drafts: Vec::new(), overflowed: false, groups: group.into_iter().map(|g| (0, g)).collect(), in_aggregate: 0, grouping_sets, under_aggregate: false, laterals: 0, windows, fields, lockstep: crate::infer::targets_lockstep(top, targets, statement, dialect, trust), untested };
     let mut columns: Vec<(usize, Shape)> = Vec::new();
     for (place, target) in targets.iter().enumerate() {
         let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { continue };
         let Some(val) = rt.val.as_deref() else { continue };
-        if !is_constructor(val) && !builder.reads_lateral(val) && !builder.reads_anonymous_row(val) {
+        if !is_constructor(val, edited) && !builder.reads_lateral(val) && !builder.reads_anonymous_row(val) {
             continue;
         }
-        let before = builder.mark();
+        let before = builder.drafts.len();
         let shape = builder.walk(val);
         if builder.overflowed {
-            builder.rewind(before);
+            builder.drafts.truncate(before);
             break;
-        }
-        // An edit the build cannot read is one value, as its describe has it.
-        if !builds(&shape) && constructor(val).is_some_and(edits) {
-            builder.rewind(before);
-            continue;
         }
         if shape != Shape::Unknown {
             columns.push((place, shape));
@@ -267,8 +297,7 @@ fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, ahea
         })
         .collect();
     let held = builder.drafts.iter().map(|d| d.held).collect();
-    let edits = builder.drafts.iter().map(|d| d.edit).collect();
-    Plan { columns, probes, present, held, edits }
+    Plan { columns, probes, present, held }
 }
 
 /// Turn one shape plus its probes' describes into the column's type.
@@ -454,12 +483,12 @@ struct Builder<'a> {
     /// The old and the new row a RETURNING list can name where the builder stands
     /// ([`crate::returning`]); none in a SELECT.
     rows: Option<Rows>,
+    /// Whether an edit of an object is read as the object it makes ([`plan`]).
+    edited: bool,
     /// Planning ahead of the columns: every probe they could allow is drafted.
     ahead: bool,
     next_ctx: usize,
     drafts: Vec<Draft>,
-    /// Whether the walk stands in an edit of an object ([`Builder::edited`]).
-    in_edit: bool,
     /// Set once the probe budget is spent, which abandons the statement's inference.
     overflowed: bool,
     /// For each query that groups or aggregates, by its context id, its GROUP BY (empty for one
@@ -551,9 +580,6 @@ struct Draft {
     /// Whether every aggregate they call belongs to a query every group of which holds a row
     /// ([`Plan::held`]).
     held: bool,
-    /// Whether its values are an edit's ([`Builder::edited`]): an edit is also one value, beside which
-    /// the statement's other JSON has the probes it would have, so it takes none of them.
-    edit: bool,
     /// Whether the probe reads its FROM with every enclosing one already, for a bare name the
     /// FROM alone would read as something else ([`Builder::renamed_in_probe`]).
     widened: bool,
@@ -680,7 +706,7 @@ impl Builder<'_> {
             Some(NodeEnum::CoalesceExpr(c)) => {
                 let Some(first) = c.args.first() else { return Shape::Unknown };
                 // What the walk drafts for `x` goes unread where the whole is one value.
-                let drafted = self.mark();
+                let drafted = self.drafts.clone();
                 match (self.walk(first), &c.args[1..]) {
                     (shape, []) => shape,
                     (shape @ (Shape::Object { non_null: true, .. } | Shape::Array { non_null: true, .. } | Shape::Tuple { non_null: true, .. }), _) => shape,
@@ -697,11 +723,11 @@ impl Builder<'_> {
                     // An `x` the build cannot explain leaves the whole unexplained too, and it
                     // costs no probe: one may aggregate in a way no probe without a GROUP BY takes.
                     (Shape::Unknown, _) => {
-                        self.rewind(drafted);
+                        self.drafts = drafted;
                         Shape::Unknown
                     }
                     _ => {
-                        self.rewind(drafted);
+                        self.drafts = drafted;
                         // An aggregate there goes in a probe of its own, under a context id of its
                         // own over the same `FROM`: a probe without the statement's GROUP BY
                         // would fail beside a bare column of the context's own probe. Where the
@@ -736,8 +762,8 @@ impl Builder<'_> {
             },
             // A CASE whose one branch builds JSON and whose others are NULL: that branch's shape,
             // nullable. Two branches that build JSON may build two shapes.
-            Some(NodeEnum::CaseExpr(c)) => match case_branch(c) {
-                Some((built, _)) => force_nullable(self.walk(built)),
+            Some(NodeEnum::CaseExpr(c)) => match case_branch(c, self.edited) {
+                Some(built) => force_nullable(self.walk(built)),
                 None => self.leaf(expr),
             },
             // A cast to JSON of what the statement builds is that value, in its shape. Of anything
@@ -747,11 +773,11 @@ impl Builder<'_> {
             Some(NodeEnum::TypeCast(t)) => match (t.arg.as_deref(), casts_to_json(t)) {
                 (Some(arg), true) => {
                     // What the walk drafts for the operand goes unread where the cast is the value.
-                    let drafted = self.mark();
+                    let drafted = self.drafts.clone();
                     match self.walk(arg) {
                         shape if builds(&shape) => shape,
                         _ => {
-                            self.rewind(drafted);
+                            self.drafts = drafted;
                             Shape::Nullable(Box::new(self.leaf(expr)))
                         }
                     }
@@ -814,37 +840,20 @@ impl Builder<'_> {
                     force_nullable(shape)
                 }
             }
-            Some(NodeEnum::AExpr(_)) if self.dialect == Dialect::Postgres && edits(expr) => self.edited(expr),
+            // A LATERAL subquery's is the column its FROM shows, one value.
+            Some(NodeEnum::AExpr(a)) if self.edited && edits(a) && !self.stack.iter().any(|f| f.from_item) => {
+                // What the walk drafts for its operands goes unread where the whole is one value.
+                let drafted = self.drafts.clone();
+                self.object(expr).unwrap_or_else(|| {
+                    self.drafts = drafted;
+                    self.leaf(expr)
+                })
+            }
             _ => self.leaf(expr),
         }
     }
 
-    /// The object an edit makes ([`edits`]), or the one value it is where the build cannot read an
-    /// operand ([`Builder::object`]). Its operands are read under a context id of their own over the
-    /// same rows: no probe of their values holds another's, which would lose its type where the
-    /// probe does not describe.
-    fn edited(&mut self, expr: &Node) -> Shape {
-        let top = self.stack.len() - 1;
-        self.next_ctx += 1;
-        let outer = std::mem::replace(&mut self.stack[top].ctx, self.next_ctx);
-        let in_edit = std::mem::replace(&mut self.in_edit, true);
-        if let Some(group) = self.groups.get(&outer).cloned() {
-            self.groups.insert(self.next_ctx, group);
-        }
-        if self.untested.contains(&outer) {
-            self.untested.insert(self.next_ctx);
-        }
-        let drafted = self.mark();
-        let object = self.object(expr);
-        self.stack[top].ctx = outer;
-        self.in_edit = in_edit;
-        object.unwrap_or_else(|| {
-            self.rewind(drafted);
-            self.leaf(expr)
-        })
-    }
-
-    /// The object an operand of an edit, or the edit itself, is: what a constructor builds or a whole
+    /// The object an edit ([`edits`]) or an operand of one is: what a constructor builds or a whole
     /// row ([`builds_object`]), or what a jsonb `||` or `-` makes of two such where the operator is
     /// the built-in for jsonb. None for anything else: a user's operator, and an operand that builds
     /// no object (`to_jsonb(5)`, whose `||` is an array).
@@ -1022,8 +1031,7 @@ impl Builder<'_> {
             _ => return None,
         };
         let alias = r.alias.as_ref()?.aliasname.clone();
-        // An edit there is the column the FROM shows, one value ([`edits`]).
-        constructor(&target).is_some_and(|core| !edits(core)).then_some(Lateral { body, target, nulled, alias })
+        is_constructor(&target, false).then_some(Lateral { body, target, nulled, alias })
     }
 
     /// Whether `expr` is a column of a LATERAL subquery that builds JSON ([`Builder::lateral_target`]),
@@ -1415,31 +1423,17 @@ impl Builder<'_> {
         let (from, wider) = if from.is_empty() && !wider.is_empty() { (wider, None) } else { (from, Some(wider)) };
         let wider = wider.filter(|w| w.len() != from.len());
         let inner = inner.filter(|_| wider.is_some());
-        Draft { ctx, row, from, filter, wider, inner, grouped: false, aggregates: false, held: false, edit: self.in_edit, widened: false, items: Vec::new() }
+        Draft { ctx, row, from, filter, wider, inner, grouped: false, aggregates: false, held: false, widened: false, items: Vec::new() }
     }
 
-    /// A probe to describe, within the budget. An edit's are outside it ([`Draft::edit`]).
+    /// A probe to describe, within the budget.
     fn push_draft(&mut self, draft: Draft) -> Option<usize> {
-        if !draft.edit && self.drafts.iter().filter(|d| !d.edit).count() >= MAX_PROBES {
+        if self.drafts.len() >= MAX_PROBES {
             self.overflowed = true;
             return None;
         }
         self.drafts.push(draft);
         Some(self.drafts.len() - 1)
-    }
-
-    /// Where the drafts stand: how many items each holds. A walk only adds drafts and items, so
-    /// this is all [`Builder::rewind`] needs to undo one.
-    fn mark(&self) -> Vec<usize> {
-        self.drafts.iter().map(|d| d.items.len()).collect()
-    }
-
-    /// The drafts as they stood at `mark`: what a walk drafted since goes unread.
-    fn rewind(&mut self, mark: Vec<usize>) {
-        self.drafts.truncate(mark.len());
-        for (draft, items) in self.drafts.iter_mut().zip(mark) {
-            draft.items.truncate(items);
-        }
     }
 }
 
@@ -1509,28 +1503,28 @@ pub(crate) fn has_grouping_sets(s: &SelectStmt) -> bool {
 }
 
 /// Whether this expression is a JSON constructor the build speaks for, rather than an ordinary
-/// expression that happens to be typed json.
-fn is_constructor(expr: &Node) -> bool {
-    constructor(expr).is_some()
-}
-
-/// The constructor at the core of an expression the build speaks for ([`is_constructor`]): itself, or
-/// the one a `coalesce`, a cast to JSON, a CASE or a scalar subquery holds.
-fn constructor(expr: &Node) -> Option<&Node> {
-    match expr.node.as_ref()? {
-        NodeEnum::FuncCall(f) => {
+/// expression that happens to be typed json: with `edited`, an edit of an object too ([`edits`]).
+fn is_constructor(expr: &Node, edited: bool) -> bool {
+    match expr.node.as_ref() {
+        Some(NodeEnum::FuncCall(f)) => {
             let name = func_name(f).unwrap_or_default();
-            (OBJECT_FNS.contains(&name.as_str()) || AGG_FNS.contains(&name.as_str()) || ROW_FNS.contains(&name.as_str()) || TUPLE_FNS.contains(&name.as_str()) || name == ARRAY_TO_JSON).then_some(expr)
+            OBJECT_FNS.contains(&name.as_str()) || AGG_FNS.contains(&name.as_str()) || ROW_FNS.contains(&name.as_str()) || TUPLE_FNS.contains(&name.as_str()) || name == ARRAY_TO_JSON
         }
-        NodeEnum::JsonObjectConstructor(_) | NodeEnum::JsonArrayConstructor(_) => Some(expr),
-        NodeEnum::AExpr(_) => edits(expr).then_some(expr),
-        NodeEnum::CoalesceExpr(c) => c.args.first().and_then(constructor),
-        NodeEnum::TypeCast(t) => t.arg.as_deref().filter(|_| casts_to_json(t)).and_then(constructor),
-        NodeEnum::CaseExpr(c) => case_branch(c).map(|(_, core)| core),
-        NodeEnum::SubLink(s) if s.sub_link_type == protobuf::SubLinkType::ExprSublink as i32 => {
-            s.subselect.as_deref().and_then(as_select).and_then(single_target).and_then(|rt| rt.val.as_deref()).and_then(constructor)
+        Some(NodeEnum::JsonObjectConstructor(_) | NodeEnum::JsonArrayConstructor(_)) => true,
+        Some(NodeEnum::CoalesceExpr(c)) => c.args.first().is_some_and(|a| is_constructor(a, edited)),
+        Some(NodeEnum::TypeCast(t)) => casts_to_json(t) && t.arg.as_deref().is_some_and(|a| is_constructor(a, edited)),
+        Some(NodeEnum::CaseExpr(c)) => case_branch(c, edited).is_some(),
+        Some(NodeEnum::AExpr(a)) => edited && edits(a),
+        Some(NodeEnum::SubLink(s)) => {
+            s.sub_link_type == protobuf::SubLinkType::ExprSublink as i32
+                && s.subselect
+                    .as_deref()
+                    .and_then(as_select)
+                    .and_then(single_target)
+                    .and_then(|rt| rt.val.clone())
+                    .is_some_and(|v| is_constructor(&v, edited))
         }
-        _ => None,
+        _ => false,
     }
 }
 
@@ -1555,17 +1549,17 @@ fn edit(a: &protobuf::AExpr) -> Option<Edit<'_>> {
     }
 }
 
-/// Whether an expression is an edit of objects: [`edit`]'s operators over calls that build jsonb
+/// Whether an operator edits objects: [`edit`]'s operators over calls that build jsonb
 /// ([`JSONB_OBJECT_FNS`]) and nothing else, so never arithmetic or text. What each call builds is
 /// read where it is walked ([`Builder::object`]).
-fn edits(expr: &Node) -> bool {
+fn edits(a: &protobuf::AExpr) -> bool {
     let operand = |node: &Node| match node.node.as_ref() {
         Some(NodeEnum::FuncCall(f)) => !f.func_variadic && crate::infer::builtin_name(&f.funcname).is_some_and(|n| JSONB_OBJECT_FNS.contains(&n.as_str())),
-        _ => edits(node),
+        Some(NodeEnum::AExpr(a)) => edits(a),
+        _ => false,
     };
-    let Some(NodeEnum::AExpr(a)) = expr.node.as_ref() else { return false };
     match edit(a) {
-        Some(Edit::Merge(left, right)) => operand(left) && operand(right),
+        Some(Edit::Merge(left, right)) => operand(right) && operand(left),
         Some(Edit::Without(object, _)) => operand(object),
         None => false,
     }
@@ -1792,10 +1786,9 @@ fn column_names(body: &SelectStmt, lists: &[Vec<Node>]) -> Option<Vec<Option<Str
 }
 
 /// The one branch of a CASE that builds JSON, where every other branch is NULL (no `ELSE` is
-/// `ELSE NULL`), with the constructor at its core ([`constructor`]). A CASE has a `WHEN`, so with one
-/// such branch it always has a NULL one too.
-fn case_branch(c: &protobuf::CaseExpr) -> Option<(&Node, &Node)> {
-    let mut built: Option<(&Node, &Node)> = None;
+/// `ELSE NULL`). A CASE has a `WHEN`, so with one such branch it always has a NULL one too.
+fn case_branch(c: &protobuf::CaseExpr, edited: bool) -> Option<&Node> {
+    let mut built: Option<&Node> = None;
     let results = c.args.iter().map(|w| match w.node.as_ref() {
         Some(NodeEnum::CaseWhen(w)) => w.result.as_deref(),
         _ => None,
@@ -1803,7 +1796,7 @@ fn case_branch(c: &protobuf::CaseExpr) -> Option<(&Node, &Node)> {
     for result in results.chain(c.defresult.as_deref().map(Some)) {
         match result {
             Some(r) if is_null_const(r) => {}
-            Some(r) if built.is_none() => built = Some((r, constructor(r)?)),
+            Some(r) if built.is_none() && is_constructor(r, edited) => built = Some(r),
             _ => return None,
         }
     }
@@ -2104,29 +2097,33 @@ impl ResolveCtx<'_> {
         col.facts.apply(col.non_finite.apply(crate::postgres::with_document(crate::postgres::with_values(crate::postgres::with_distinct(crate::postgres::with_items(ty, items), col.distinct_items), col.values.as_deref(), self.registry.holds_strings(col.type_oid)), col.document.as_ref())))
     }
 
-    /// An operand of an edit as (the fields of the object it is, whether it can never be null): none
-    /// where it is no object of known keys ([`keys`]), or holds one that names a key twice
-    /// ([`crate::analysis::repeated_field`]), an error of no statement where an edit was any JSON. An
-    /// operand that is an edit was read so itself.
-    fn operand(&self, shape: &Shape, path: &str, lost: &mut Vec<String>) -> (Option<Vec<Field>>, bool) {
-        let (ty, non_null) = self.node(shape, path, lost);
-        let known = |fields: &Vec<Field>| matches!(shape, Shape::Merge { .. } | Shape::Without { .. }) || fields.iter().all(|f| crate::analysis::repeated_field(&f.ty).is_none());
-        (keys(ty).filter(known), non_null)
-    }
-
-    /// An object a jsonb `||` or `-` edits, as (type, whether the value can never be null): the
-    /// `fields` it leaves, with the paths under them its operands could not type, where every
-    /// operand is an object of known keys ([`keys`]). Where one is anything else (a function's one
-    /// value, a probe that failed), or the edit leaves a key a row of two columns of one name holds
-    /// twice, the jsonb it is.
-    fn edited(&self, fields: Option<Vec<Field>>, non_null: bool, lost: Vec<String>, unresolved: &mut Vec<String>) -> (Type, bool) {
-        let distinct = |fields: &Vec<Field>| fields.iter().map(|f| f.name.as_str()).collect::<HashSet<_>>().len() == fields.len();
-        match fields.filter(distinct) {
-            Some(fields) => {
-                unresolved.extend(lost);
-                (Type::structure(fields), non_null)
+    /// The fields of the object an edit or an operand of one is, with whether the value can never be
+    /// null: `a || b` is NULL where either is, and holds `b`'s fields over `a`'s, and `a - 'key'` is
+    /// NULL where `a` is, and holds `a`'s but `key`. No fields where an operand is no object of known
+    /// keys ([`keys`]): a function's one value, or a probe that failed.
+    fn object(&self, shape: &Shape, path: &str, unresolved: &mut Vec<String>) -> (Option<Vec<Field>>, bool) {
+        match shape {
+            Shape::Merge { left, right } => {
+                let ((left, left_non_null), (right, right_non_null)) = (self.object(left, path, unresolved), self.object(right, path, unresolved));
+                let fields = left.zip(right).map(|(mut fields, over)| {
+                    let replaced: HashSet<&str> = over.iter().map(|f| f.name.as_str()).collect();
+                    fields.retain(|f| !replaced.contains(f.name.as_str()));
+                    fields.extend(over);
+                    fields
+                });
+                (fields, left_non_null && right_non_null)
             }
-            None => (self.registry.render(oid::JSONB), non_null),
+            Shape::Without { object, key } => {
+                let (object, non_null) = self.object(object, path, unresolved);
+                (object.map(|mut fields| {
+                    fields.retain(|f| f.name != *key);
+                    fields
+                }), non_null)
+            }
+            _ => {
+                let (ty, non_null) = self.node(shape, path, unresolved);
+                (keys(ty), non_null)
+            }
         }
     }
 
@@ -2272,31 +2269,12 @@ impl ResolveCtx<'_> {
                     (Type::unknown(), false)
                 }
             },
-            // `a || b` and `a - 'key'` are NULL where an operand is, and an object of known keys
-            // where each operand is one: `b`'s keys over `a`'s, or `a`'s but `key`.
-            Shape::Merge { left, right } => {
-                let (mut lost, mut over_lost) = (Vec::new(), Vec::new());
-                let (left, left_non_null) = self.operand(left, path, &mut lost);
-                let (right, right_non_null) = self.operand(right, path, &mut over_lost);
-                let fields = left.zip(right).map(|(mut fields, over)| {
-                    let replaced: HashSet<&str> = over.iter().map(|f| f.name.as_str()).collect();
-                    lost.retain(|p| field_of(p, path, &fields).is_none_or(|name| !replaced.contains(name)));
-                    fields.retain(|f| !replaced.contains(f.name.as_str()));
-                    lost.append(&mut over_lost);
-                    fields.extend(over);
-                    fields
-                });
-                self.edited(fields, left_non_null && right_non_null, lost, unresolved)
-            }
-            Shape::Without { object, key } => {
-                let mut lost = Vec::new();
-                let (object, non_null) = self.operand(object, path, &mut lost);
-                let fields = object.map(|mut fields| {
-                    lost.retain(|p| field_of(p, path, &fields) != Some(key.as_str()));
-                    fields.retain(|f| f.name != *key);
-                    fields
-                });
-                self.edited(fields, non_null, lost, unresolved)
+            // An edit that leaves an object naming a key twice, a row of two columns of one name,
+            // is JSON and no error, as it is where the edit is not read.
+            Shape::Merge { .. } | Shape::Without { .. } => {
+                let (fields, non_null) = self.object(shape, path, unresolved);
+                let ty = fields.map(Type::structure).filter(|ty| crate::analysis::repeated_field(ty).is_none());
+                (ty.unwrap_or_else(|| self.registry.render(oid::JSONB)), non_null)
             }
             // A placeholder carries the type the statement's own describe gave it; whether it
             // arrived null is the caller's business, so the field stays nullable.
@@ -2323,14 +2301,6 @@ fn keys(ty: Type) -> Option<Vec<Field>> {
         Kind::Struct(s) if s.patterns.is_empty() && s.extra.is_none() && s.fields.iter().all(|f| !f.optional) => Some(s.fields),
         _ => None,
     }
-}
-
-/// The field of the object at `path`, one of `fields`, that `lost` lies under, a path an operand of
-/// an edit could not type, which goes with its field where the edit takes that key off or replaces
-/// it. A key may hold a `.` itself, so of the fields whose paths begin `lost` it is the longest.
-fn field_of<'f>(lost: &str, path: &str, fields: &'f [Field]) -> Option<&'f str> {
-    let begins = |at: &str| lost.strip_prefix(at).is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with("[]"));
-    fields.iter().map(|f| (f.name.as_str(), display_path(&join(path, &f.name)))).filter(|(_, at)| begins(at)).max_by_key(|(_, at)| at.len()).map(|(name, _)| name)
 }
 
 fn join(path: &str, key: &str) -> String {
@@ -2567,8 +2537,7 @@ fn returns_json(output: Option<&protobuf::JsonOutput>) -> bool {
 /// is nullable under grouping sets, in a RETURNING's old or new row and beside a set-returning call.
 fn builds(shape: &Shape) -> bool {
     match shape {
-        Shape::Object { .. } | Shape::Array { .. } | Shape::Tuple { .. } => true,
-        Shape::Merge { .. } | Shape::Without { .. } => true,
+        Shape::Object { .. } | Shape::Array { .. } | Shape::Tuple { .. } | Shape::Merge { .. } | Shape::Without { .. } => true,
         Shape::Nullable(inner) => builds(inner),
         _ => false,
     }
@@ -2662,7 +2631,7 @@ mod tests {
 
     fn shapes(sql: &str) -> Plan {
         let columns: Columns = [("users", vec!["id", "email", "name", "doc"]), ("posts", vec!["id", "author_id", "title", "body"]), ("comments", vec!["id", "post_id", "body", "created_at"])].into_iter().collect();
-        plan(sql, Dialect::Postgres, &Trust::default(), &columns)
+        plan(sql, Dialect::Postgres, &Trust::default(), &columns, false)
     }
 
     #[test]
@@ -2814,7 +2783,7 @@ mod tests {
         // A drafted FROM may hold that query's, whose aggregate the GROUP BY beside it never groups.
         let columns: Columns = [("posts", vec!["id", "author_id", "title", "body"])].into_iter().collect();
         let drafted = Trust { drafted: Some(false), ..Trust::default() };
-        let drafted = plan("SELECT jsonb_build_object('titles', (SELECT jsonb_agg(p.title))) AS o FROM posts p GROUP BY p.author_id", Dialect::Postgres, &drafted, &columns);
+        let drafted = plan("SELECT jsonb_build_object('titles', (SELECT jsonb_agg(p.title))) AS o FROM posts p GROUP BY p.author_id", Dialect::Postgres, &drafted, &columns, false);
         assert!(matches!(&drafted.columns[0].1, Shape::Object { fields, .. } if matches!(fields[0].1, Shape::Array { non_null: false, .. })), "{:?}", drafted.columns);
     }
 
@@ -3048,7 +3017,7 @@ mod tests {
         assert!(!whole("SELECT to_jsonb(p) AS o FROM posts p"));
         // A user's function of an aggregate's name is not one.
         let trust = Trust { shadowed: ["count".to_string()].into_iter().collect(), ..Trust::default() };
-        let p = plan("SELECT json_build_object('n', (SELECT count(*) FROM posts)) AS o FROM users u", Dialect::Postgres, &trust, &Columns::default());
+        let p = plan("SELECT json_build_object('n', (SELECT count(*) FROM posts)) AS o FROM users u", Dialect::Postgres, &trust, &Columns::default(), false);
         let Shape::Object { fields, .. } = &p.columns[0].1 else { panic!() };
         assert!(matches!(fields[0].1, Shape::Nullable(_)));
     }
@@ -3093,10 +3062,10 @@ mod tests {
             "SELECT to_jsonb(u) AS o FROM users u",
             "SELECT json_agg(u.name) AS o FROM users u",
         ] {
-            assert!(leaf(&plan(sql, Dialect::Postgres, &trust, &columns)), "{sql}");
+            assert!(leaf(&plan(sql, Dialect::Postgres, &trust, &columns, false)), "{sql}");
         }
         // The subquery is one row by an aggregate only where the name is the built-in's.
-        let p = plan("SELECT (SELECT coalesce(json_agg(u.name), '[]') FROM users u) AS o", Dialect::Postgres, &trust, &columns);
+        let p = plan("SELECT (SELECT coalesce(json_agg(u.name), '[]') FROM users u) AS o", Dialect::Postgres, &trust, &columns, false);
         assert!(matches!(p.columns[0].1, Shape::Nullable(_)), "{:?}", p.columns);
         assert!(crate::infer::postgres_function_names().contains(&"jsonb_build_object"));
     }
@@ -3459,9 +3428,9 @@ mod tests {
         assert_eq!(present("SELECT to_jsonb(u) AS j FROM users u LEFT JOIN posts p ON p.user_id = u.id"), [None]);
         assert_eq!(present("SELECT to_jsonb(j) AS j FROM users u LEFT JOIN (posts p JOIN comments c ON c.post_id = p.id) AS j ON true"), [Some("SELECT j.* FROM users u JOIN (posts p JOIN comments c ON c.post_id = p.id ) j ON true".to_string())]);
         assert_eq!(present("SELECT to_jsonb(u) AS j FROM users u"), [None]);
+        assert_eq!(present("SELECT jsonb_build_object('id', p.id) AS j FROM users u LEFT JOIN posts p ON p.user_id = u.id"), [None]);
         // A sampled table by its alias.
         assert!(present("SELECT to_jsonb(p) AS j FROM users u LEFT JOIN posts p TABLESAMPLE SYSTEM (50) ON p.user_id = u.id")[0].as_deref().is_some_and(|sql| sql.contains("JOIN posts p TABLESAMPLE") && !sql.contains("LEFT")));
-        assert_eq!(present("SELECT jsonb_build_object('id', p.id) AS j FROM users u LEFT JOIN posts p ON p.user_id = u.id"), [None]);
         // A derived table by its alias.
         assert_eq!(present("SELECT to_jsonb(d) AS j FROM users u LEFT JOIN (SELECT 1 AS n) d ON true"), [Some("SELECT d.* FROM users u JOIN (SELECT 1 AS n) d ON true".to_string())]);
     }
@@ -3476,73 +3445,77 @@ mod tests {
         let r = resolve(&p.columns[0].1, &[Some(outcome)], &registry, &[]);
         assert_eq!(r.unresolved, vec!["posts[].tags", "posts[]", "posts"]);
     }
+    /// The shapes with the statement's edits of objects read ([`holds_edit`]).
+    fn edited(sql: &str) -> Plan {
+        let columns: Columns = [("users", vec!["id", "email", "name", "doc"]), ("posts", vec!["id", "author_id", "title", "body"])].into_iter().collect();
+        plan(sql, Dialect::Postgres, &Trust::default(), &columns, true)
+    }
 
     #[test]
     fn jsonbs_operators_edit_the_objects_its_constructors_build() {
         let without = |object: Shape, key: &str| Shape::Without { object: Box::new(object), key: key.into() };
         let merge = |left: Shape, right: Shape| Shape::Merge { left: Box::new(left), right: Box::new(right) };
-        // Keys taken off a whole row, and an object laid over that: each operand as it builds,
-        // under the operator.
-        assert_eq!(shapes("SELECT to_jsonb(u) - 'doc' - 'email' AS u FROM users u").columns[0].1, without(without(Shape::Row { probe: 0 }, "doc"), "email"));
-        // A sampled table is the table it samples: an alias that renames its columns leaves its
-        // whole row the names of the table's type.
-        let sampled = shapes("SELECT to_jsonb(c) - 'id' AS o FROM users c (a) TABLESAMPLE SYSTEM (100)");
-        assert!(matches!(&sampled.columns[..], [(_, Shape::Without { object, .. })] if matches!(**object, Shape::RowOrValue { .. })), "{:?}", sampled.columns);
-        let p = shapes("SELECT (to_jsonb(u) - 'doc') || jsonb_build_object('doc', u.name) AS u FROM users u");
-        assert_eq!(p.columns[0].1, merge(without(Shape::Row { probe: 0 }, "doc"), Shape::Object { fields: vec![("doc".into(), Shape::Column { probe: 1, index: 0 })], non_null: true }));
-        // Inside a constructor, an aggregate, a scalar subquery and a CASE, and under a cast to jsonb.
-        let without_doc = || without(Shape::Row { probe: 0 }, "doc");
         let object = |key: &str, probe: usize, index: usize| Shape::Object { fields: vec![(key.into(), Shape::Column { probe, index })], non_null: true };
+        let without_doc = || without(Shape::Row { probe: 0 }, "doc");
+        // Keys taken off a whole row, and an object laid over that: each operand as it builds, under
+        // the operator. Inside a constructor, an aggregate, a scalar subquery and a CASE too, and
+        // under a cast to jsonb.
         for (sql, shape) in [
+            ("SELECT to_jsonb(u) - 'doc' - 'email' AS o FROM users u", without(without_doc(), "email")),
+            ("SELECT (to_jsonb(u) - 'doc') || jsonb_build_object('doc', u.name) AS o FROM users u", merge(without_doc(), object("doc", 1, 0))),
             ("SELECT jsonb_build_object('u', to_jsonb(u) - 'doc') AS o FROM users u", Shape::Object { fields: vec![("u".into(), without_doc())], non_null: true }),
+            ("SELECT JSON_OBJECT('u': to_jsonb(u) - 'doc') AS o FROM users u", Shape::Object { fields: vec![("u".into(), without_doc())], non_null: true }),
             ("SELECT jsonb_agg(to_jsonb(u) || jsonb_build_object('n', 1)) AS o FROM users u", Shape::Array { items: Box::new(merge(Shape::Row { probe: 0 }, object("n", 1, 0))), non_null: false, distinct: false }),
             ("SELECT (SELECT to_jsonb(u) - 'doc' FROM users u WHERE u.id = p.author_id) AS o FROM posts p", Shape::Nullable(Box::new(without_doc()))),
             ("SELECT CASE WHEN u.id > 1 THEN to_jsonb(u) - 'doc' END AS o FROM users u", Shape::Nullable(Box::new(without_doc()))),
             ("SELECT (jsonb_build_object('a', 1) || jsonb_build_object('b', 2))::jsonb AS o", merge(object("a", 0, 0), object("b", 0, 1))),
         ] {
-            assert_eq!(shapes(sql).columns, vec![(0, shape)], "{sql}");
+            assert!(holds_edit(sql), "{sql}");
+            assert_eq!(edited(sql).columns, vec![(0, shape)], "{sql}");
+        }
+        // Read without its edits, a statement has the shapes and the probes it has where each is a
+        // value of its own.
+        for target in ["{}", "jsonb_build_object('v', {}, 'id', u.id)", "coalesce({}, '{}')", "CASE WHEN u.id > 1 THEN {} END", "jsonb_agg({})"] {
+            let target = |value: &str| shapes(&format!("SELECT {} AS o, jsonb_build_object('id', u.id) AS p FROM users u", target.replacen("{}", value, 1)));
+            let (read, value) = (target("to_jsonb(u) - 'doc'"), target("u.doc"));
+            assert_eq!(read.columns, value.columns);
+            assert_eq!(read.probes.iter().map(|p| p.sql.replace("to_jsonb(u) - 'doc'", "u.doc")).collect::<Vec<_>>(), value.probes.iter().map(|p| p.sql.clone()).collect::<Vec<_>>());
         }
         // Anything else is no edit: a key that is no literal, an operand that is no call of jsonb's
-        // constructors, another operator, and an operator or a call a schema names.
-        for sql in [
-            "SELECT to_jsonb(u) - u.name AS o FROM users u",
-            "SELECT to_jsonb(u) - 'doc'::text AS o FROM users u",
+        // constructors, another operator, an operator or a call a schema names, arithmetic and text.
+        for value in [
+            "to_jsonb(u) - u.name",
+            "to_jsonb(u) - 'doc'::text",
             // `standard_conforming_strings = off` reads a backslash in a key otherwise.
-            "SELECT to_jsonb(u) - 'a\\b' AS o FROM users u",
-            "SELECT to_jsonb(u) || u.doc AS o FROM users u",
-            "SELECT json_build_object('a', 1)::jsonb - 'a' AS o",
-            "SELECT jsonb_build_array(1) || jsonb_build_object('a', 1) AS o",
-            "SELECT to_jsonb(u) #- '{doc}' AS o FROM users u",
-            "SELECT app.to_jsonb(u) - 'doc' AS o FROM users u",
-            "SELECT to_jsonb(u) OPERATOR(app.-) 'doc' AS o FROM users u",
+            "to_jsonb(u) - 'a\\b'",
+            "to_jsonb(u) || u.doc",
+            "json_build_object('a', 1)::jsonb - 'a'",
+            "jsonb_build_array(1) || jsonb_build_object('a', 1)",
+            "to_jsonb(u) #- '{doc}'",
+            "app.to_jsonb(u) - 'doc'",
+            "to_jsonb(u) OPERATOR(app.-) 'doc'",
+            "(u.id - 1) - '1'",
+            "(u.name || ' ') || (u.email || '!')",
         ] {
-            assert_eq!(shapes(sql).columns, vec![], "{sql}");
+            let sql = format!("SELECT {value} AS o FROM users u");
+            assert!(edited(&sql).columns.is_empty(), "{sql}");
+        }
+        for value in ["(u.id - 1) - '1'", "u.doc - 'a'", "jsonb_build_object('next', u.id - 1, 'name', u.name || u.email)"] {
+            assert!(!holds_edit(&format!("SELECT {value} AS o FROM users u")), "{value}");
         }
         // An operand that builds no object, or one under a key a server may read as another, leaves
-        // the whole the value it is without the edit: a target as its describe has it, and inside an
-        // object one of the context's values.
+        // the whole one value, and so does a LATERAL subquery's, the column its FROM shows.
         for value in ["to_jsonb(u.id) || jsonb_build_object('a', u.name)", "jsonb_build_object('a', u.name) - 'a' || to_jsonb(u.name)", "to_jsonb(u) || jsonb_build_object('a\\b', u.name)"] {
-            for target in [value.to_string(), format!("coalesce({value}, '{{}}')"), format!("({value})::jsonb"), format!("CASE WHEN u.id > 1 THEN {value} END")] {
-                let p = shapes(&format!("SELECT {target} AS o FROM users u"));
-                assert!(p.columns.is_empty() && p.probes.is_empty(), "{target}: {p:?}");
-            }
-            let p = shapes(&format!("SELECT jsonb_build_object('v', {value}, 'id', u.id) AS o FROM users u"));
+            let p = edited(&format!("SELECT jsonb_build_object('v', {value}, 'id', u.id) AS o FROM users u"));
             assert_eq!(p.columns, vec![(0, Shape::Object { fields: vec![("v".into(), Shape::Column { probe: 0, index: 0 }), ("id".into(), Shape::Column { probe: 0, index: 1 })], non_null: true })], "{value}");
             assert_eq!(p.probes.len(), 1, "{value}");
         }
-        // Arithmetic and text are no edits, wherever one is looked for, and a LATERAL subquery's
-        // edit is the column its FROM shows.
-        for value in ["(u.id - 1) - '1'", "(u.name || ' ') || (u.email || '!')", "(jsonb_build_object('a', 1) || u.doc) - 'a'"] {
-            assert_eq!(shapes(&format!("SELECT {value} AS o FROM users u")).columns, vec![], "{value}");
-            let p = shapes(&format!("SELECT jsonb_build_object('v', CASE WHEN u.id > 1 THEN {value} ELSE NULL END) AS o FROM users u"));
-            assert!(p.probes.len() == 1 && p.probes[0].sql.starts_with("SELECT CASE"), "{value}: {:?}", p.probes);
-        }
-        for value in ["(u.id - 1) - '1'", "to_jsonb(u) - 'doc'"] {
-            let p = shapes(&format!("SELECT jsonb_build_object('v', l.o) AS o FROM posts p, LATERAL (SELECT {value} AS o FROM users u WHERE u.id = p.author_id) l"));
-            assert!(p.probes.len() == 1 && p.probes[0].sql.starts_with("SELECT l.o AS a0"), "{value}: {:?}", p.probes);
-        }
-        // An object no operator edits keeps such a key, and what is beside it.
-        assert!(matches!(&shapes("SELECT jsonb_build_object('a\\b', u.id, 'n', u.name) AS o FROM users u").columns[..], [(0, Shape::Object { fields, .. })] if fields.len() == 2));
+        let p = edited("SELECT l.o, l.p FROM posts p, LATERAL (SELECT to_jsonb(u) - 'doc' AS o, jsonb_build_object('u', to_jsonb(u) - 'doc') AS p FROM users u WHERE u.id = p.author_id) l");
+        assert!(matches!(&p.columns[..], [(1, Shape::Object { fields, .. })] if matches!(fields[0].1, Shape::Column { .. })), "{:?}", p.columns);
+        // A sampled table is the table it samples: an alias that renames its columns leaves its
+        // whole row the names of the table's type.
+        let sampled = edited("SELECT to_jsonb(c) - 'id' AS o FROM users c (a) TABLESAMPLE SYSTEM (100)");
+        assert!(matches!(&sampled.columns[..], [(_, Shape::Without { object, .. })] if matches!(**object, Shape::RowOrValue { .. })), "{:?}", sampled.columns);
         // A user's operator or constructor of the name may be the one, which builds what it likes.
         let columns: Columns = [("users", vec!["id", "name", "doc"])].into_iter().collect();
         for (name, sql) in [
@@ -3552,30 +3525,34 @@ mod tests {
             ("to_jsonb", "SELECT to_jsonb(u) - 'doc' AS o FROM users u"),
         ] {
             let trust = Trust { shadowed: [name.to_string()].into_iter().collect(), ..Trust::default() };
-            let p = plan(sql, Dialect::Postgres, &trust, &columns);
-            assert!(p.columns.is_empty() && p.probes.is_empty(), "{name}: {sql}");
+            let p = plan(sql, Dialect::Postgres, &trust, &columns, true);
+            assert_eq!(p.columns, vec![(0, Shape::Column { probe: 0, index: 0 })], "{name}: {sql}");
         }
     }
 
     #[test]
-    fn an_edit_costs_the_rest_of_the_statement_no_probe() {
-        // However many edits a statement holds, and of whatever rows, its other JSON is read by the
-        // probes it has without them, as a sibling column and as a sibling field.
-        let rels: Vec<String> = (0..40).map(|i| format!("users u{i}")).collect();
-        let without = shapes(&format!("SELECT jsonb_build_object('price', u0.id) AS o FROM {}", rels.join(", "))).probes;
-        let inputs: Vec<String> = (0..13).map(|i| format!("'k{i}', to_jsonb(u{i})")).collect();
-        let wide = format!("jsonb_build_object({}) - 'k{{i}}'", inputs.join(", "));
-        for edit in [wide.as_str(), "to_jsonb(u{i}) - 'doc'", "to_jsonb(u{i}) || jsonb_build_object('n', u{i}.id)", "to_jsonb(u{i}) || to_jsonb(u0) || jsonb_build_object('n', {i}) - 'doc'", "jsonb_build_object('a', u{i}.id) || jsonb_build_object('b', {i})"] {
-            for n in [1, 9, 40] {
-                let edits: Vec<String> = (0..n).map(|i| edit.replace("{i}", &i.to_string())).collect();
-                let columns: Vec<String> = edits.iter().enumerate().map(|(i, e)| format!("{e} AS e{i}")).collect();
-                let p = shapes(&format!("SELECT {}, jsonb_build_object('price', u0.id) AS o FROM {}", columns.join(", "), rels.join(", ")));
-                assert_eq!(p.columns.len(), n + 1, "{edit} {n}");
-                assert!(matches!(&p.columns[n].1, Shape::Object { fields, .. } if matches!(fields[0].1, Shape::Column { probe, index: 0 } if p.probes[probe] == without[0])), "{edit} {n}: {:?}", p.columns[n]);
-                let fields: Vec<String> = edits.iter().enumerate().map(|(i, e)| format!("'e{i}', {e}")).collect();
-                let p = shapes(&format!("SELECT jsonb_build_object({}, 'price', u0.id) AS o FROM {}", fields.join(", "), rels.join(", ")));
-                assert!(matches!(&p.columns[..], [(0, Shape::Object { fields, .. })] if matches!(fields[n].1, Shape::Column { probe, index: 0 } if p.probes[probe] == without[0])), "{edit} {n}");
-            }
+    fn a_column_takes_its_edited_type_where_that_keeps_the_types_it_has() {
+        let structure = |fields: &[(&str, Type, bool)]| Type::structure(fields.iter().map(|(name, ty, nullable)| Field::new(*name, ty.clone(), *nullable)).collect());
+        let registry = TypeRegistry::with_builtins();
+        let (int, text) = (registry.render(oid::INT4), registry.render(oid::TEXT));
+        let built = |ty: &Type| document(ty.clone());
+        let was = structure(&[("edit", Type::json(), true), ("id", int.clone(), false), ("name", text.clone(), true)]);
+        let now = structure(&[("edit", structure(&[("n", int.clone(), false)]), false), ("id", int.clone(), false), ("name", text.clone(), false)]);
+        // JSON of any kind is now an object, and a field is NULL where it was or never.
+        for (was, now) in [(&was, &now), (&built(&was), &built(&now)), (&Type::array(Slot::nullable(was.clone())), &Type::array(Slot::non_null(now.clone()))), (&Type::json(), &built(&now)), (&Type::unknown(), &int)] {
+            assert!(keeps(was, now) && keeps(now, now), "{was:?} {now:?}");
+            assert!(*was == Type::unknown() || !keeps(now, was), "{was:?} {now:?}");
+        }
+        // Any other type, name, or count of fields is a type the edit cost it.
+        for now in [
+            structure(&[("edit", int.clone(), false), ("id", text.clone(), false), ("name", text.clone(), true)]),
+            structure(&[("edit", int.clone(), false), ("id", Type::json(), false), ("name", text.clone(), true)]),
+            structure(&[("edit", int.clone(), false), ("id", int.clone(), true), ("name", text.clone(), true)]),
+            structure(&[("edit", int.clone(), false), ("key", int.clone(), false), ("name", text.clone(), true)]),
+            structure(&[("edit", int.clone(), false), ("id", int.clone(), false)]),
+            Type::json(),
+        ] {
+            assert!(!keeps(&was, &now), "{now:?}");
         }
     }
 
@@ -3588,7 +3565,7 @@ mod tests {
         let values = || outcome(vec![column("a0", oid::BOOL, "bool", true), column("a1", oid::INT4, "int4", false)], false);
         // The right operand's value wins where both have a key, nullable or not, and the key taken
         // off is gone.
-        let p = shapes("SELECT (to_jsonb(u) - 'doc') || jsonb_build_object('name', u.ok, 'n', 1) AS o FROM users u");
+        let p = edited("SELECT (to_jsonb(u) - 'doc') || jsonb_build_object('name', u.ok, 'n', 1) AS o FROM users u");
         let r = resolve(&p.columns[0].1, &[row(false), values()], &registry, &[]);
         assert!(r.non_null && r.unresolved.is_empty());
         assert_eq!(r.ty.short(), "json { id: int8, name: bool?, n: int4 }");
@@ -3600,23 +3577,15 @@ mod tests {
         let jsonb = |r: &Resolved| matches!(r.ty.kind, Kind::Json(JsonType { content: None, .. }));
         let value = Shape::Without { object: Box::new(Shape::RowOrValue { row: 0, value: Box::new(Shape::Nullable(Box::new(Shape::Column { probe: 1, index: 0 }))) }), key: "a".into() };
         let r = resolve(&value, &[row(false), outcome(vec![column("coalesce", oid::INT4, "int4", true)], false)], &registry, &[]);
-        assert!(jsonb(&r) && !r.non_null && r.unresolved.is_empty(), "{:?}", r.ty);
-        // A row of two columns of one name is no error of the edit's: where it leaves both, the whole
-        // is the jsonb it is.
+        assert!(jsonb(&r) && !r.non_null, "{:?}", r.ty);
+        // A row of two columns of one name is no error of the edit's: where it leaves both, at the
+        // top or inside a field, the whole is the jsonb it is.
         let joined = || outcome(vec![column("id", oid::INT8, "int8", false), column("name", oid::TEXT, "text", false), column("id", oid::INT4, "int4", false)], false);
-        let edited = |key: &str| resolve(&Shape::Without { object: Box::new(Shape::Row { probe: 0 }), key: key.into() }, &[joined()], &registry, &[]);
-        assert!(jsonb(&edited("name")) && edited("name").non_null);
-        assert_eq!(edited("id").ty.short(), "json { name: text(¬NUL) }");
-        // Nor is one an operand holds inside it.
+        let left = |key: &str| resolve(&Shape::Without { object: Box::new(Shape::Row { probe: 0 }), key: key.into() }, &[joined()], &registry, &[]);
+        assert!(jsonb(&left("name")) && left("name").non_null);
+        assert_eq!(left("id").ty.short(), "json { name: text(¬NUL) }");
         let inside = Shape::Without { object: Box::new(Shape::Object { fields: vec![("s".into(), Shape::Row { probe: 0 })], non_null: true }), key: "k".into() };
         assert!(jsonb(&resolve(&inside, &[joined()], &registry, &[])));
-        // What an operand could not type is lost only where the edit keeps its key.
-        let lost = |sql: &str| resolve(&shapes(sql).columns[0].1, &[outcome(vec![column("a0", oid::INT4, "int4", false)], false)], &registry, &[]).unresolved;
-        assert_eq!(lost("SELECT jsonb_build_object('k', to_jsonb(1), 'n', 1) - 'n' AS doc"), vec!["k"]);
-        assert_eq!(lost("SELECT jsonb_build_object('k', to_jsonb(1), 'n', 1) - 'k' AS doc"), Vec::<String>::new());
-        assert_eq!(lost("SELECT jsonb_build_object('k', to_jsonb(1)) || jsonb_build_object('k', 2) AS doc"), Vec::<String>::new());
-        // A key with a `.` in it is no path into the key before the `.`.
-        assert_eq!(lost("SELECT jsonb_build_object('k', 1, 'k.id', to_jsonb(2)) - 'k.id' AS doc"), Vec::<String>::new());
         let field = |optional: bool| Field { optional, ..Field::new("a", Type::json(), false) };
         let open = Type::new(Kind::Struct(StructType { fields: vec![field(false)], patterns: Vec::new(), extra: Some(Box::new(Slot::non_null(Type::json()))) }));
         assert!(keys(open).is_none() && keys(Type::structure(vec![field(true)])).is_none() && keys(Type::structure(vec![field(false)])).is_some());

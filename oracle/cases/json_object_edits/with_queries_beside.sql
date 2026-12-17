@@ -1,0 +1,1 @@
+with d as (select to_jsonb(t) - 'qty' as edited, jsonb_build_object('cost', t.cost) as beside from amounts t), e as (select d.edited, d.beside from d) select e.edited, e.beside, jsonb_build_object('doc', e.beside, 'edited', e.edited) as doc from e
