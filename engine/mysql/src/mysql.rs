@@ -1328,7 +1328,7 @@ pub(crate) fn clause_exprs(f: &ast::Function) -> Option<Vec<&Expr>> {
     for clause in &list.clauses {
         match clause {
             ast::FunctionArgumentClause::OrderBy(keys) => out.extend(keys.iter().map(|key| &key.expr)),
-            ast::FunctionArgumentClause::Separator(_) | ast::FunctionArgumentClause::Using(_) => {}
+            ast::FunctionArgumentClause::Separator(_) | ast::FunctionArgumentClause::Using(_) | ast::FunctionArgumentClause::JsonReturningClause(_) => {}
             _ => return None,
         }
     }

@@ -408,9 +408,12 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
         // table, one of the query around it; a bare one may be the alias of an item before this
         // one, whose expression the subquery then computes. A WITH query or a view the subquery
         // reads may give another value each time it is read.
+        let bare = |name: &str| name.trim_start_matches(|c: char| c.is_whitespace() || c.is_control()).to_string();
         let aliased = |c: &[String]| match c {
             [name] => s.projection[..i].iter().all(|item| match item {
-                SelectItem::ExprWithAlias { expr, alias } if crate::mysql_names::may_match(alias.value.trim_start(), name) => parts(expr).is_some_and(|c| mine(&c) && holds(&c)),
+                SelectItem::ExprWithAlias { expr, alias } if crate::mysql_names::may_match(&bare(&alias.value), &bare(name)) => {
+                    !crate::mysql_keys::calls_unvouched(expr) && read(expr).is_some_and(|names| names.tables.is_empty() && names.nested.is_empty() && names.own.iter().all(|c| mine(c) && holds(c)))
+                }
                 _ => true,
             }),
             _ => true,
@@ -1676,6 +1679,8 @@ mod tests {
             "select x.m from (select case when exists (select 1 from posts p where p.user_id = u.id) then u.name end as m from users u) x where x.m is not null",
             "select x.m from (select u.id as user_id, (select max(id) from posts where user_id = u.id) as m from users u) x where x.m is not null",
             "select x.title from (select id, (select max(title) from posts where user_id = users.id) as title from users) x where x.title is not null",
+            "select x.m from (select upper(u.name) as title, (select max(title) from posts where user_id = u.id) as m from users u) x where x.m is not null",
+            "select x.m from (select json_value(doc, '$.a' returning signed) as m from users) x where x.m is not null",
             "select x.m from (select id, (select group_concat(p.title order by p.id) from posts p where (p.user_id, p.id) in ((users.id, 1))) as m from users) x where x.m is not null",
         ] {
             assert_eq!(tested(&query(sql), &none()), vec![0], "{sql}");
