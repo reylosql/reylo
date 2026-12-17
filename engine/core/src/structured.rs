@@ -2299,9 +2299,9 @@ pub const PG_TABLE_QUERY: &str = concat!(
 /// Every column of a SQLite table: its name and its schema.
 pub const SQLITE_TABLE_QUERY: &str = "select name, type, \"notnull\", dflt_value, pk, hidden, (select count(*) from pragma_table_xinfo(?1, ?2) where pk > 0) from pragma_table_xinfo(?1, ?2)";
 
-/// Every column of a MySQL table: its schema (the session's, when null) and its name. The catalog
-/// gives a text column no character set where it is `binary`, which an ENUM and a SET always have
-/// one of, so theirs is named.
+/// Every column of a MySQL table: its schema (the session's, when null) and its name. An ENUM or a
+/// SET always has a character set, and the catalog gives NULL where it is `binary`, so the query
+/// names that one.
 pub const MYSQL_TABLE_QUERY: &str = "select column_name, data_type, column_type, is_nullable = 'NO', \
     column_default is not null or extra like '%auto_increment%', extra like '%VIRTUAL GENERATED%' or extra like '%STORED GENERATED%', \
     if(data_type in ('enum', 'set'), coalesce(character_set_name, 'binary'), character_set_name), if(data_type in ('enum', 'set'), coalesce(collation_name, 'binary'), collation_name) \
