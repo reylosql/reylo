@@ -1,7 +1,7 @@
 // Streaming is an import, not a query method: an app that never calls it needs no cursor code.
 import type { ParamsArg, Query } from "./index.ts";
 import { checkedOut, isSignal, signalOf, type AbortSignal, type AnyClient as Client, type PgQueryClient, type QueryModule } from "./execute.ts";
-import { appPackage, asText, fits, refuseBinary } from "./decode.ts";
+import { appPackage, asText, fits, pgPool, refuseBinary } from "./decode.ts";
 import { errorsAt, MODULE } from "./query-internals.ts";
 
 type PgPool = PgQueryClient & {
@@ -24,14 +24,6 @@ type Cursor = {
 };
 type CursorClass = new (text: string, values: readonly unknown[], options: { rowMode: "array"; types: typeof asText }) => Cursor;
 let Cursor: CursorClass | undefined;
-
-/** The pg Pool alone, not a Client or PoolClient whose other queries would queue behind the portal. */
-function cursorPool(client: unknown): { connect(): Promise<Client> } | undefined {
-  if (!client || typeof client !== "object" || !("Client" in client)) return;
-  const pool = client as { Client: Client; idleCount?: number; connect(): Promise<Client> };
-  const proto = pool.Client?.prototype;
-  if (typeof pool.connect === "function" && typeof pool.idleCount === "number" && typeof proto?.getTypeParser === "function" && !("neonConfig" in proto)) return pool;
-}
 
 /** Aim for 4 MiB on the next fetch, using the last page's wire width. */
 function nextSize(rows: Page["rows"]): number {
@@ -154,7 +146,8 @@ export async function* stream<P, Row, Names extends readonly string[] = readonly
   const named = module.named ?? errorsAt(where);
   const columns = module.columns;
   if (module.readOnly !== true || query.dialect !== "postgres" || query.cardinality !== "many" || !columns) throw new TypeError(`${where}stream() takes a read-only, many-row Postgres query with known columns.`);
-  const pg = cursorPool(pool);
+  // The pg Pool alone, not a Client or PoolClient whose other queries would queue behind the portal.
+  const pg = pgPool(pool);
   if (!pg) throw new TypeError(`${where}stream() takes a pg Pool.`);
   const hasParams = module.params.length > 0;
   if (!hasParams && args.length > 1) throw new TypeError(`${where}For a query without parameters, pass options directly after the query.`);

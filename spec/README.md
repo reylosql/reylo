@@ -70,6 +70,7 @@ A `json` value is JSON, parsed directly without a separate type-driven decoder. 
      - a struct with `extra` has a field, since one with none is a map; a struct lists its named fields before its pattern fields;
      - a tuple has an element or an optional one;
      - a table of capabilities names each table it lists;
+     - a read of capabilities names its table, and a condition of one has `param` or `value` only beside `column`, never both, and `column` only beside `op`;
      - a table's columns are never optional, and `unique` and `order` appear only where its cardinality is `many`, each naming its columns, and `order` each once;
      - a UUID's versions are 1 to 8, in order, each once;
      - a field's `default` appears only beside `optional`, and a field is never both `read_only` and `write_only`;

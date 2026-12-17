@@ -9,7 +9,8 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { build } from "esbuild";
 import { descriptor } from "../src/descriptor.ts";
-import { engine, type Analysis } from "../src/engine.ts";
+import { engine, Unreachable, type Analysis } from "../src/engine.ts";
+import type { Dialect as Database } from "../src/project.ts";
 import { analyze, type TypeDefs } from "../src/index.ts";
 import { nativeBinary } from "../src/native.ts";
 import { clickhouseDatabase, clickhouseLive, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, sqlserverDatabase, sqlserverLive } from "./helpers.ts";
@@ -27,10 +28,17 @@ function cli(url: string, sql: string): StatementDescriptor {
   return descriptor;
 }
 
+/** A descriptor but the reads of its plan, which the command line makes for its warnings and the API doesn't make. */
+function unplanned(d: StatementDescriptor): StatementDescriptor {
+  if (!d.capabilities) return d;
+  const { reads: _, ...capabilities } = d.capabilities;
+  return { ...d, capabilities };
+}
+
 /** Each statement's descriptor from the API, checked against the command line's for it. */
 async function same(url: string, statements: string[]): Promise<StatementDescriptor[]> {
   const found = await Promise.all(statements.map((sql) => analyze({ url, sql })));
-  for (const [i, sql] of statements.entries()) assert.deepEqual(found[i], cli(url, sql), sql);
+  for (const [i, sql] of statements.entries()) assert.deepEqual(found[i], unplanned(cli(url, sql)), sql);
   return found;
 }
 
@@ -511,6 +519,56 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
   }
 });
 
+test("reylo analyze says each read of a Postgres statement's plan, and tells none from no word on them", { skip: pgLive }, async () => {
+  const db = await postgresDatabase("reylo_analyze_reads", `
+    create table orgs (id int primary key, name text not null);
+    create table invoices (id int primary key, org_id int not null references orgs on delete cascade, cents int not null, created_at timestamptz not null default now(), deleted_at timestamptz);
+    create function total(org int) returns bigint language sql stable as 'select sum(cents) from invoices where org_id = org';
+    create table shards (id int, sh int, primary key (id, sh)) partition by list (sh);
+    create table shards_1 partition of shards for values in (1);
+    create table shards_2 partition of shards for values in (2);
+    create table pinned (id int primary key, shard_id int, sh int, foreign key (shard_id, sh) references shards_1 on delete cascade);
+    create table teams (id int, org_id int, label text, primary key (id, org_id)) partition by list (org_id);
+    create table teams_1 partition of teams for values in (1);
+    create table members (id int primary key, team_id int, org_id int, foreign key (team_id, org_id) references teams on delete cascade);
+  `);
+  const reads = (sql: string) => cli(db.url, sql).capabilities?.reads?.map(({ table, conditions }) => [table, ...conditions.map((c) => c.sql)]);
+  try {
+    assert.deepEqual(cli(db.url, "select id from invoices where org_id = :org_id").capabilities!.reads, [{ table: "public.invoices", conditions: [{ sql: "org_id = :org_id", column: "org_id", op: "=", param: "org_id" }] }]);
+    // A subquery's result, which Postgres before 17 writes as it writes a parameter, is never taken for one.
+    const computed = cli(db.url, "select id from invoices where org_id = (select max(id) from orgs where id <> :org_id)").capabilities!.reads!;
+    assert.equal(computed.filter((r) => r.table === "public.invoices").flatMap((r) => r.conditions).some((c) => c.param !== undefined), false);
+    // A cast that loses some of the value leaves its column unsaid.
+    assert.deepEqual(cli(db.url, "select id from invoices where created_at::date = :day").capabilities!.reads![0]!.conditions, [{ sql: "(created_at)::date = :day" }]);
+    // An upsert changes a row only its conflict finds.
+    assert.deepEqual(reads("insert into invoices (id, org_id, cents) values (:id, :org_id, :cents) on conflict (id) do update set cents = excluded.cents"), [["public.invoices"]]);
+    assert.deepEqual(reads("insert into invoices (id, org_id, cents) values (:id, :org_id, :cents) on conflict (id) do update set cents = excluded.cents where invoices.org_id = :org_id"), [["public.invoices", "org_id = :org_id"]]);
+    // A cascade changes rows no read reaches, so there is no word on the reads, beside a read of the same table too.
+    assert.deepEqual(cli(db.url, "delete from orgs where id = :id").capabilities, { tables: { "public.invoices": "write", "public.orgs": "write" } });
+    assert.equal(reads("delete from orgs where id = :org_id and not exists (select 1 from invoices where org_id = :org_id and deleted_at is null)"), undefined);
+    assert.equal(reads("with gone as (delete from orgs where id = :id returning id) insert into orgs (id, name) select id + 1, 'x' from gone"), undefined);
+    // An update fires no delete action, nor an update action unless it sets a column the key refers to.
+    assert.deepEqual(reads("update orgs set name = :name where id = :id"), [["public.orgs", "id = :id"]]);
+    assert.deepEqual(reads("update orgs set id = :new where id = :id"), [["public.orgs", "id = :id"]]);
+    assert.deepEqual(reads("update invoices set cents = :cents where id = :id"), [["public.invoices", "id = :id"]]);
+    // Moving a row out of a partition a key refers to deletes it there.
+    assert.equal(reads("update shards set sh = 2 where id = :id"), undefined);
+    // A key on the partitioned table, which each partition copies, fires on no update that leaves its key alone,
+    // from Postgres 15, before which moving a row deletes it through the table's own key, so any update may.
+    const major = Number(cli(db.url, "select 1 as n").dialect.version.split(".")[0]);
+    assert.deepEqual(reads("update teams set label = :label where id = :id and org_id = :org_id"), major < 15 ? undefined : [["public.teams", "id = :id", "org_id = :org_id"]]);
+    // No table read is an empty list. No plan, and code that may read any table, say nothing.
+    assert.deepEqual(reads("select 1 as n"), []);
+    assert.deepEqual(reads("insert into invoices (id, org_id, cents) values (:id, :org_id, :cents)"), []);
+    assert.equal(reads("begin"), undefined);
+    assert.deepEqual([cli(db.url, "select total(:org_id) as n, id from invoices where org_id = :org_id").capabilities], [{ tables: "unknown", ddl: true, session: true, external: true }]);
+    // The API makes no plan, so it has no word on them either.
+    assert.equal((await analyze({ url: db.url, sql: "select id from invoices where org_id = :org_id" })).capabilities!.reads, undefined);
+  } finally {
+    await db.drop();
+  }
+});
+
 test("analyze names an extension's own tables only where the statement runs that extension's code", { skip: pgLive }, async () => {
   const db = await postgresDatabase("reylo_analyze_api_extension_tables", `
     create extension hstore;
@@ -568,24 +626,177 @@ test("analyze reads the catalog as it stands at each call, though calls share a 
   }
 });
 
-test("analyze opens its connection again where the server closed it between calls", { skip: pgLive || mysqlLive }, async () => {
-  const pg = await postgresDatabase("reylo_analyze_api_gone", "create table notes (id int primary key, body text)");
-  const my = await mysqlDatabase("reylo_analyze_api_gone", "create table notes (id int primary key, body text)");
+/**
+ * What `analyze` asks of the connections the engines of `dialects` open: how many it opens, and how
+ * many fingerprints it reads, times it drops the answers kept for a connection and statements it
+ * analyzes on them. A fingerprint read fails, once read, with `refuse` while it is set, and the
+ * first read after `hold` is set waits for its `gate` once read, `taken` resolved.
+ */
+type Watched = { opened: number; read: number; forgot: number; ran: number; refuse?: Error | undefined; hold?: { taken: () => void; gate: Promise<void> } | undefined };
+
+/** `run`, with what `analyze` asks of each connection opened meanwhile counted in its argument. */
+async function watching<T>(dialects: Database[], run: (w: Watched) => Promise<T>): Promise<T> {
+  const w: Watched = { opened: 0, read: 0, forgot: 0, ran: 0 };
+  const engines = await Promise.all(dialects.map(async (dialect) => {
+    const e = await engine(dialect);
+    const open = e.open;
+    e.open = async (...args) => {
+      const c = await open.apply(e, args);
+      w.opened++;
+      return {
+        ...c,
+        schema: async () => {
+          w.read++;
+          const schema = await c.schema();
+          const hold = w.hold;
+          w.hold = undefined;
+          if (hold) {
+            hold.taken();
+            await hold.gate;
+          }
+          if (w.refuse) throw w.refuse;
+          return schema;
+        },
+        forget: async () => {
+          w.forgot++;
+          await c.forget();
+        },
+        analyze: async (...asked) => {
+          w.ran++;
+          return c.analyze(...asked);
+        },
+      };
+    };
+    return { e, open };
+  }));
   try {
-    assert.equal(await bodyNullable(pg.url), true);
-    assert.equal(await bodyNullable(my.url), true);
-    const ended = await pg.sql`select pg_terminate_backend(pid) as ended from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid()`;
-    assert.ok(ended.length > 0);
-    const [others] = await my.rows("select group_concat(id) as ids from information_schema.processlist where db = database() and id <> connection_id()");
-    const ids = String((others as { ids: string | null }).ids ?? "").split(",").filter(Boolean);
-    assert.ok(ids.length > 0);
-    for (const id of ids) await my.db.query(`kill ${Number(id)}`);
-    assert.equal(await bodyNullable(pg.url), true);
-    assert.equal(await bodyNullable(my.url), true);
+    return await run(w);
   } finally {
-    await pg.drop();
-    await my.drop();
+    for (const { e, open } of engines) e.open = open;
   }
+}
+
+/** The names of the columns of `select * from notes` at `url`, as `analyze` reads them. */
+const notesColumns = async (url: string) => (await analyze({ url, sql: "select * from notes" })).result.columns.map((c) => c.name);
+
+/**
+ * Holds that the calls `analyze` gets for one database before its fingerprint read is sent share
+ * that read, and that every other call reads one of its own: a batch's calls, calls one after
+ * another, a call made while a read is out after the schema changed, and the batches of a server
+ * that refuses the fingerprint's query, whose calls each drop the answers kept. A batch whose read
+ * can't reach the database fails each of its calls, and the next call opens the connection again.
+ */
+async function sharesTheRead(dialect: Database, url: string, change: (sql: string) => Promise<void>): Promise<void> {
+  const columns = () => notesColumns(url);
+  const batch = (n: number) => Promise.all(Array.from({ length: n }, columns));
+  await watching([dialect], async (w) => {
+    const count = () => {
+      const counted = [w.opened, w.read, w.forgot, w.ran];
+      w.opened = w.read = w.forgot = w.ran = 0;
+      return counted;
+    };
+    assert.deepEqual(await batch(8), Array(8).fill(["id", "body"]));
+    // A connection opened anew holds no answers of its own, but they are dropped once all the same, as at any change.
+    assert.deepEqual(count(), [1, 1, 1, 8]);
+    assert.deepEqual(await batch(8), Array(8).fill(["id", "body"]));
+    assert.deepEqual(count(), [0, 1, 0, 8]);
+    for (let i = 0; i < 3; i++) assert.deepEqual(await columns(), ["id", "body"]);
+    assert.deepEqual(count(), [0, 3, 0, 3]);
+
+    const taken = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    w.hold = { taken: taken.resolve, gate: gate.promise };
+    const before = columns();
+    await taken.promise;
+    await change("alter table notes add column added integer");
+    const after = columns();
+    // The call made after the change asks for the fingerprint while the earlier read is still held.
+    await new Promise((resolve) => setImmediate(resolve));
+    gate.resolve();
+    // The call made before the change may read the schema before or after it, and the one made after it reads it after.
+    assert.ok([2, 3].includes((await before).length));
+    assert.deepEqual(await after, ["id", "body", "added"]);
+    assert.deepEqual(count().slice(0, 2), [0, 2]);
+
+    w.refuse = new Error("permission denied for the fingerprint's query");
+    assert.deepEqual(await batch(4), Array(4).fill(["id", "body", "added"]));
+    await change("alter table notes add column other integer");
+    assert.deepEqual(await batch(4), Array(4).fill(["id", "body", "added", "other"]));
+    assert.deepEqual(count(), [0, 2, 8, 8]);
+    w.refuse = undefined;
+    // The first fingerprint read after the refusals tells no change from a schema the kept answers were read from.
+    assert.deepEqual(await columns(), ["id", "body", "added", "other"]);
+    assert.deepEqual(count(), [0, 1, 1, 1]);
+
+    w.refuse = new Unreachable(new Error("the server closed the connection"));
+    for (const call of await Promise.allSettled(Array.from({ length: 4 }, columns))) {
+      assert.equal(call.status, "rejected");
+      assert.match((call as PromiseRejectedResult).reason.message, /^Cannot reach the database: the server closed the connection/);
+    }
+    w.refuse = undefined;
+    assert.deepEqual(await columns(), ["id", "body", "added", "other"]);
+    assert.deepEqual(count(), [1, 2, 1, 1]);
+  });
+}
+
+test("analyze reads the fingerprint once for the calls of a batch, and once for each call after its read is sent: on SQLite", async () => {
+  const file = sqliteFile("create table notes (id integer primary key, body text)");
+  await sharesTheRead("sqlite", `file:${file}`, async (sql) => {
+    const db = new DatabaseSync(file);
+    db.exec(sql);
+    db.close();
+  });
+});
+
+test("analyze reads the fingerprint once for the calls of a batch, and once for each call after its read is sent: on Postgres", { skip: pgLive }, async () => {
+  const db = await postgresDatabase("reylo_analyze_api_batch", "create table notes (id int primary key, body text)");
+  try {
+    await sharesTheRead("postgres", db.url, async (sql) => void (await db.sql.unsafe(sql)));
+  } finally {
+    await db.drop();
+  }
+});
+
+test("analyze reads the fingerprint once for the calls of a batch, and once for each call after its read is sent: on MySQL", { skip: mysqlLive }, async () => {
+  const db = await mysqlDatabase("reylo_analyze_api_batch", "create table notes (id int primary key, body text)");
+  try {
+    await sharesTheRead("mysql", db.url, async (sql) => void (await db.db.query(sql)));
+  } finally {
+    await db.drop();
+  }
+});
+
+test("the calls of one batch to several databases read each database's fingerprint, and its own catalog", { skip: pgLive || mysqlLive }, async (t) => {
+  const one = sqliteFile("create table notes (id integer primary key, body text)");
+  const two = sqliteFile("create table notes (id integer primary key, title text, body text)");
+  const pg = await postgresDatabase("reylo_analyze_api_batches", "create table notes (id int primary key, topic text)");
+  t.after(() => pg.drop());
+  const my = await mysqlDatabase("reylo_analyze_api_batches", "create table notes (id int primary key, author int, topic text)");
+  t.after(() => my.drop());
+  const expected: [string, string[]][] = [[`file:${one}`, ["id", "body"]], [`file:${two}`, ["id", "title", "body"]], [pg.url, ["id", "topic"]], [my.url, ["id", "author", "topic"]]];
+  await watching(["sqlite", "postgres", "mysql"], async (w) => {
+    const calls = Array.from({ length: 4 }, () => expected).flat();
+    const found = await Promise.all(calls.map(([url]) => notesColumns(url)));
+    assert.deepEqual(found, calls.map(([, names]) => names));
+    assert.deepEqual([w.opened, w.read, w.forgot, w.ran], [4, 4, 4, 16]);
+  });
+});
+
+test("analyze opens its connection again where the server closed it between calls", { skip: pgLive || mysqlLive }, async (t) => {
+  const pg = await postgresDatabase("reylo_analyze_api_gone", "create table notes (id int primary key, body text)");
+  t.after(() => pg.drop());
+  const my = await mysqlDatabase("reylo_analyze_api_gone", "create table notes (id int primary key, body text)");
+  t.after(() => my.drop());
+  assert.equal(await bodyNullable(pg.url), true);
+  assert.equal(await bodyNullable(my.url), true);
+  const ended = await pg.sql`select pg_terminate_backend(pid) as ended from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid()`;
+  assert.ok(ended.length > 0);
+  const [others] = await my.rows("select group_concat(id) as ids from information_schema.processlist where db = database() and id <> connection_id()");
+  const ids = String((others as { ids: string | null }).ids ?? "").split(",").filter(Boolean);
+  assert.ok(ids.length > 0);
+  for (const id of ids) await my.db.query(`kill ${Number(id)}`);
+  assert.equal(await bodyNullable(pg.url), true);
+  assert.equal(await bodyNullable(my.url), true);
 });
 
 /**

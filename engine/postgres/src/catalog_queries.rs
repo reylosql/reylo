@@ -279,6 +279,8 @@ const UNFINGERPRINTED_COLUMNS: &[(&str, &str)] = &[
     ("confrelid", "the table a foreign key refers to, which pg_get_constraintdef writes"),
     ("confdeltype", "a foreign key's ON DELETE, which pg_get_constraintdef writes"),
     ("confupdtype", "a foreign key's ON UPDATE, which pg_get_constraintdef writes"),
+    ("confkey", "the columns a foreign key refers to, which pg_get_constraintdef writes"),
+    ("conparentid", "a partition's copy of its table's constraint, which the table's own constraint and pg_inherits say"),
     ("indkey", "an index's columns, which pg_get_indexdef writes"),
     ("indnkeyatts", "how many of an index's columns are its key, which pg_get_indexdef writes as INCLUDE"),
     ("indisunique", "whether an index is unique, which pg_get_indexdef writes"),

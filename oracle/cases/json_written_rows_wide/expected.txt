@@ -1,0 +1,27 @@
+pv_partitioned.sql: many () -> { doc: jsonb { qty: int64?, tag: string? } }
+r_array_row.sql: many () -> { doc: jsonb { a: ((({ id: int32?, tag: string?, qty: int64?, score: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')?, tags: string?[]? })?)[])? }, ar: (public.r{ id: int4?, tag: text(¬NUL)?, qty: int8?, score: numeric?, tags: text(¬NUL)?[]? }?)[]? }
+r_json.sql: many () -> { doc: jsonb { tag: string?, qty: int64?, score: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')?, tags: string?[]?, x: string?, k: string?, j: { id: int32?, tag: string?, qty: int64?, score: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')?, tags: string?[]? } } }
+r_newold.sql: many () -> { doc: jsonb { n: string?, nr: { id: int32?, tag: string?, qty: int64?, score: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')?, tags: string?[]? } } }
+r_whole_main.sql: many () -> { row: public.r{ id: int4?, tag: text(¬NUL)?, qty: int8?, score: numeric?, tags: text(¬NUL)?[]? }?, tg: text(¬NUL)?[]? }
+r_with.sql: many () -> { doc: jsonb { tag: string?, x: string?, k: string }? }
+r_with_cols.sql: many () -> { doc: jsonb { tag: string?, x: string? } }
+t_plain.sql: one () -> { doc: jsonb { tag: 'a' | 'b', qty: int64?, score: number(decimal), tags: string[], x: string } }
+tt_expr_main.sql: at_most_one () -> { x: text(¬NUL)?, a: text(¬NUL)?[], u: text(¬NUL)?, s: numeric? }
+tt_insert_select.sql: at_most_one () -> { x: text(¬NUL)?, doc: jsonb { x: string?, t: string? } }
+tt_json_expr.sql: at_most_one () -> { doc: jsonb { x: string?, u: string?, a: string?[], n: string?, c: string?, sub: string?, q: int64? } }
+tt_json_fields.sql: at_most_one () -> { doc: jsonb { tag: string?, qty: int64?, score: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')?, tags: string?[]? } }
+tt_json_shared_leaf.sql: at_most_one () -> { x: text(¬NUL)?, doc: jsonb { x: string? } }
+tt_json_whole.sql: at_most_one () -> { doc: jsonb { row: { id: int32?, tag: string?, qty: int64?, score: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')?, tags: string?[]? }, j: { id: int32?, tag: string?, qty: int64?, score: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')?, tags: string?[]? }, r: any } }
+tt_merge.sql: many () -> { doc: jsonb { tag: string?, sid: int32, tags: string?[]? } }
+tt_shared_other.sql: at_most_one () -> { u: text(¬NUL)?, doc: jsonb { x: string? } }
+tt_update.sql: many () -> { doc: jsonb { tag: string?, old: { id: int32?, tag: string?, qty: int64?, score: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')?, tags: string?[]? }, new: { id: int32?, tag: string?, qty: int64?, score: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')?, tags: string?[]? }, ot: string?, nt: string? } }
+tt_whole_main.sql: at_most_one () -> { row: public.tt{ id: int4?, tag: text(¬NUL)?, qty: int8?, score: numeric?, tags: text(¬NUL)?[]? } }
+tt_with.sql: at_most_one () -> { doc: jsonb { tag: string?, x: string?, tags: string?[]? }, y: text(¬NUL)? }
+tw_delete.sql: many () -> { doc: jsonb { qty: int64, q: int64 } }
+tw_from_derived.sql: many () -> { x: int8?, doc: jsonb { s: int64? } }
+tw_insert_self.sql: many () -> { x: int8?, doc: jsonb { q: int64?, qq: int64? } }
+tw_sub_target.sql: many () -> { doc: jsonb { s: int64?[]?, u: (('a' | 'b')[])? } }
+tw_update_from.sql: many () -> { doc: jsonb { q: int64?, o: int32, oa: int32 } }
+tw_upsert.sql: many () -> { doc: jsonb { qty: int64?, q: int64? }, x: int8? }
+tw_with_delete.sql: many () -> { doc: jsonb { q: int64? } }
+tww_view_view.sql: many () -> { doc: jsonb { qty: int64?, q: int64? } }

@@ -934,9 +934,11 @@ await client.query("commit");
 client.release();
 ```
 
-A client created with `binary: true` isn't supported, and neither is `pg.native`. A retry wrapper around a `Pool` must stay a `Pool`, as a subclass or a proxy. On any other object, `.run()` throws before it runs the query.
+How `pg` runs queries:
 
-Queries on `pg` run unnamed, so Postgres plans each call. Wrappers that add a `name` aren't supported. Use [postgres.js](#postgresjs) or [`Bun.sql`](#bunsql) if you want statements prepared once per connection.
+- **Options and wrappers.** A client created with `binary: true` isn't supported, and neither is `pg.native`. A retry wrapper around a `Pool` must stay a `Pool`, as a subclass or a proxy; on any other object, `.run()` throws before it runs the query.
+- **Unnamed queries.** Queries on `pg` run unnamed, so Postgres plans each call. Wrappers that add a `name` aren't supported. Use [postgres.js](#postgresjs) or [`Bun.sql`](#bunsql) if you want statements prepared once per connection.
+- **Cancellation.** On a `Pool`, [`{ signal }`](/docs/typescript#cancellation) cancels a running query, writes included, and stops waiting for a free connection. A statement that finishes before the cancel lands resolves. Reylo checks out a connection for the query and closes it after a cancel, so a late cancel can't stop another caller's query. A `Client` or a client taken from the pool checks the signal before sending only. So does a `Pool` with `pipeline: true` or a custom `query()` or `connect()`, without ending the wait for a connection.
 
 ### postgres.js
 

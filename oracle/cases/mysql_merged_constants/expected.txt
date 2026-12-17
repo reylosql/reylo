@@ -19,6 +19,9 @@ lateral_own.sql: many () -> { id: int, m: text(≤65535) }
 lateral_with.sql: many () -> { id: int, user_id: int?, m: text(≤65535)? }
 listed_space.sql: many () -> { id: int,  v: int?, v: bigint | int? }
 literal_compared.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
+merge_hint.sql: many () -> { m: int | bigint? }
+merge_hint_having.sql: many () -> { best: int | bigint? }
+merge_view.sql: many () -> { id: int | bigint, m: int | bigint? }
 nbsp_alias.sql: many () -> { id: int,  v: bigint | int? }
 nested.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
 outer_column.sql: many () -> { id: int, user_id: int?, m: int? }
@@ -31,6 +34,14 @@ select_all.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
 spaced_alias.sql: many () -> { id: int, v: bigint | int? }
 starred_unnamed.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
 subquery.sql: many () -> { id: int, user_id: int?, m: bigint? }
+subquery_latest.sql: many () -> { id: int, latest: text }
+subquery_of_alias.sql: many () -> { id: int, m: bigint | int? }
+subquery_of_constant.sql: many () -> { id: int, m: bigint | int? }
+subquery_of_random_row.sql: many () -> { m: int | bigint? }
+subquery_of_with_query.sql: many () -> { m: int | bigint? }
+subquery_ordered_concat.sql: many () -> { m: text? }
+subquery_own_name.sql: many () -> { id: int, title: text }
+subquery_window_random.sql: many () -> { m: int | bigint? }
 unnamed_column.sql: many () -> { id: int, m: bigint | int? }
 value_for_null_row.sql: many () -> { id: int, user_id: int?, day: text? }
 view.sql: many () -> { id: int, user_id: int | bigint?, label: varchar? }
@@ -43,5 +54,6 @@ windowed.sql: many () -> { id: int, user_id: int, m: bigint }
 windowed_case.sql: many () -> { id: int, user_id: int, m: int }
 windowed_in.sql: many () -> { id: int, user_id: int, m: int }
 with_case.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
+with_names_itself.sql: many () -> { m: int | bigint? }
 with_query.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
 with_shadows_table.sql: many () -> { id: int, user_id: int?, m: bigint | int? }

@@ -1111,6 +1111,32 @@ struct Engine<'a> {
     /// How many distinct statements the analysis may probe, and how many probe calls it may make
     /// ([`Engine::allow`]).
     limits: Cell<Limits>,
+    /// The rows the statement writes that need not be as its targets hold them, which every other
+    /// statement the analysis reads of it reads as its RETURNING does ([`Engine::written_through`]).
+    written_rows: RefCell<Option<WrittenRows>>,
+}
+
+/// The relations a write returns rows of that need not be as the relations hold them
+/// ([`Engine::written_through`]).
+struct WrittenRows {
+    targets: HashSet<u32>,
+    /// Whether an INSTEAD rule puts its own RETURNING list in place of every reference to the
+    /// statement's target.
+    taken_over: bool,
+}
+
+impl WrittenRows {
+    /// Every column of `described` read from such a relation as nullable, holding anything of its
+    /// type, and a whole row of it as no row the relation stores, whose fields are as nullable. Under an INSTEAD rule, every column of the statement itself, and of any other statement
+    /// every one but a column of another relation, which reads no reference to the target.
+    fn mark(&self, raw: &RawDescribe, described: &mut DescribedStatement, own: bool) {
+        for (col, raw) in described.columns.iter_mut().zip(&raw.columns) {
+            let others = raw.table != 0 && !self.targets.contains(&raw.table);
+            if (self.taken_over && (own || !others)) || (raw.attnum > 0 && self.targets.contains(&raw.table)) {
+                *col = DescribedColumn { nullable: true, nullable_items: None, distinct_items: false, values: None, document: None, non_finite: Default::default(), facts: Default::default(), whole_row: false, ..col.clone() };
+            }
+        }
+    }
 }
 
 /// What one analysis may spend on probes ([`MAX_PROBES`], [`QUERY_PROBES`]).
@@ -1136,7 +1162,7 @@ struct Nullable {
 
 impl<'a> Engine<'a> {
     fn new(host: &'a Host<'a>, session: &'a Session) -> Engine<'a> {
-        Engine { host, session, registry: RefCell::new(TypeRegistry::with_builtins()), relations: RefCell::new(HashMap::new()), columns_by_name: RefCell::new(HashMap::new()), oids_by_name: RefCell::new(HashMap::new()), stored: RefCell::new(HashSet::new()), column_types: RefCell::new(HashMap::new()), written_facts: RefCell::new(HashMap::new()), views: RefCell::new(HashMap::new()), with_stack: RefCell::new(Vec::new()), probed: RefCell::new(HashSet::new()), prewarmed: RefCell::new(HashSet::new()), probing: RefCell::new(Vec::new()), probe_calls: Cell::new(0), settled: RefCell::new(HashMap::new()), assumptions: Cell::new(0), casts: RefCell::new(Vec::new()), pinned: Cell::new(false), written: RefCell::new(HashMap::new()), written_values: RefCell::new(HashMap::new()), comments: RefCell::new(Comments::default()), limits: Cell::new(Limits { probes: MAX_PROBES, calls: MAX_PROBE_CALLS }), column_oids: RefCell::new(Vec::new()), belied: RefCell::new(Vec::new()) }
+        Engine { host, session, registry: RefCell::new(TypeRegistry::with_builtins()), relations: RefCell::new(HashMap::new()), columns_by_name: RefCell::new(HashMap::new()), oids_by_name: RefCell::new(HashMap::new()), stored: RefCell::new(HashSet::new()), column_types: RefCell::new(HashMap::new()), written_facts: RefCell::new(HashMap::new()), views: RefCell::new(HashMap::new()), with_stack: RefCell::new(Vec::new()), probed: RefCell::new(HashSet::new()), prewarmed: RefCell::new(HashSet::new()), probing: RefCell::new(Vec::new()), probe_calls: Cell::new(0), settled: RefCell::new(HashMap::new()), assumptions: Cell::new(0), casts: RefCell::new(Vec::new()), pinned: Cell::new(false), written: RefCell::new(HashMap::new()), written_values: RefCell::new(HashMap::new()), comments: RefCell::new(Comments::default()), limits: Cell::new(Limits { probes: MAX_PROBES, calls: MAX_PROBE_CALLS }), written_rows: RefCell::new(None), column_oids: RefCell::new(Vec::new()), belied: RefCell::new(Vec::new()) }
     }
 
     fn run(&self, sql: &str, lexed: &Lexed, marked: &[String]) -> Lazy<Analysis> {
@@ -2267,6 +2293,9 @@ impl<'a> Engine<'a> {
         self.allow(sql);
         let raw = self.host.describe(sql);
         let prefetched = self.prefetch(relations);
+        // Which targets a write returns rows of that they need not hold, asked in the first round:
+        // every probe settled after it reads those rows so.
+        let written_rows = self.written_through(sql, parsed);
         if let Some((_, queries)) = infer::item_reads(sql) {
             for query in queries.iter().filter(|q| !q.sql.is_empty()) {
                 self.prewarm(&query.sql);
@@ -2310,6 +2339,9 @@ impl<'a> Engine<'a> {
         self.pinned.set(true);
         self.prewarmed.borrow_mut().insert(sql.to_string());
         self.prewarm_tree(sql, trust);
+        // Every statement the analysis reads of this one, its own probes first, reads the rows it
+        // returns as the write returns them.
+        *self.written_rows.borrow_mut() = written_rows?;
         // Nullability from provenance, then from the SQL.
         let settled = self.settle(sql, &raw, parsed, trust);
         let (Some(()), Some(mut described), Some(checks), Some(comments)) = (types, settled, checks, comments) else { return None };
@@ -2348,7 +2380,9 @@ impl<'a> Engine<'a> {
         with_check_items(&self.own_columns(sql, parsed, &raw), &raw, &checks, &mut described);
         self.written_values(sql, parsed, &raw, &mut described, trust)?;
         self.without_missing_rows(sql, parsed, &raw, &mut described);
-        self.written_through(sql, parsed, &raw, &mut described)?;
+        if let Some(written) = self.written_rows.borrow().as_ref() {
+            written.mark(&raw, &mut described, true);
+        }
         Some(Ok((raw, described)))
     }
 
@@ -2462,9 +2496,12 @@ impl<'a> Engine<'a> {
     /// reference to the target, inside an expression too, so under one every column is nullable.
     /// A rule that runs ALSO, or for another event, leaves the statement's own row. A probe is
     /// settled this way too, as a data-modifying WITH query is; the statement that reads one
-    /// writes the target as well, so a column it reads from it steps back with it.
-    fn written_through(&self, sql: &str, parsed: Option<&Parsed>, raw: &RawDescribe, described: &mut DescribedStatement) -> Lazy<()> {
-        let Some(parsed) = parsed.filter(|p| p.kind == analyze::StatementKind::Mutation && !p.write_set.is_empty()) else { return Some(()) };
+    /// writes the target as well, so a column it reads from it steps back with it. So does a column
+    /// of every other statement the analysis reads of it, which reads the target's rows where the
+    /// statement reads the rows it wrote, as a JSON value of its RETURNING list does
+    /// ([`WrittenRows::mark`]).
+    fn written_through(&self, sql: &str, parsed: Option<&Parsed>) -> Lazy<Option<WrittenRows>> {
+        let Some(parsed) = parsed.filter(|p| p.kind == analyze::StatementKind::Mutation && !p.write_set.is_empty()) else { return Some(None) };
         let plain_delete = parsed.statement == "delete" && !parsed.nested_writes;
         let rules = by_relation(self.host, cardinality::TRIGGERS_QUERY, &parsed.write_set)?;
         // The statement's own event, where it is the statement's one write: a MERGE's is either,
@@ -2493,12 +2530,7 @@ impl<'a> Engine<'a> {
             _ => 0,
         } as u32;
         let taken_over = own != 0 && returning::target(sql).is_some_and(|name| ruled(&name, own));
-        for (col, raw) in described.columns.iter_mut().zip(&raw.columns) {
-            if taken_over || (raw.attnum > 0 && targets.contains(&raw.table)) {
-                *col = DescribedColumn { nullable: true, nullable_items: None, distinct_items: false, values: None, document: None, non_finite: Default::default(), facts: Default::default(), ..col.clone() };
-            }
-        }
-        Some(())
+        Some(Some(WrittenRows { targets, taken_over }))
     }
 
     /// [`own_columns`] over the relations the parse named.
@@ -3555,7 +3587,12 @@ impl<'a> Engine<'a> {
         with_check_items(&self.own_columns(sql, parsed.as_ref(), &raw), &raw, &checks, &mut described);
         self.written_values(sql, parsed.as_ref(), &raw, &mut described, trust)?;
         self.without_missing_rows(sql, parsed.as_ref(), &raw, &mut described);
-        self.written_through(sql, parsed.as_ref(), &raw, &mut described)?;
+        if let Some(written) = self.written_through(sql, parsed.as_ref())? {
+            written.mark(&raw, &mut described, true);
+        }
+        if let Some(written) = self.written_rows.borrow().as_ref() {
+            written.mark(&raw, &mut described, false);
+        }
         Some(Some(described))
     }
 

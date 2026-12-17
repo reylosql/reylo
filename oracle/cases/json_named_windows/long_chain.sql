@@ -1,0 +1,1 @@
+select jsonb_build_object('rank', rank() over e, 'sum', sum(s.price) over (e rows 1 preceding), 'price', s.price) as doc from sales s window a as (partition by s.region), b as (a), c as (b order by s.id), d as (c), e as (d)
