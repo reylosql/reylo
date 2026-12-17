@@ -79,6 +79,11 @@ pub(crate) struct Input {
     pub(crate) database: usize,
 }
 
+/// What a run carries from one request to the next on SQLite: a connection to the file, for a
+/// short window of statements ([`reylo_engine::sqlite::Lease`]). The other databases' sessions
+/// hold a connection of their own, and leave it untouched.
+pub(crate) use reylo_engine::sqlite::Lease;
+
 /// One database's statements, over one connection.
 pub(crate) enum Session {
     Postgres(reylo_engine::postgres::Session),
@@ -147,30 +152,33 @@ impl Session {
     /// could narrow the read ([`reylo_engine::scans`]). ClickHouse reports none: its one index is
     /// the sort key a table's parts are stored in, and reading every part is the ordinary plan of an
     /// analytic query there, not a missing index. SQL Server's plans aren't read yet ([`crate::lint`]
-    /// says so).
-    pub(crate) async fn scans(&mut self, sql: &str, analysis: &Analysis) -> Result<reylo_engine::scans::Planned, Failure> {
+    /// says so). SQLite reads the file through `lease`'s connection ([`Lease`]).
+    pub(crate) async fn scans(&mut self, sql: &str, analysis: &Analysis, lease: &mut Lease) -> Result<reylo_engine::scans::Planned, Failure> {
         match self {
             Session::Postgres(s) => s.scans(sql, analysis).await,
             Session::Mysql(s) => s.scans(analysis).await,
-            Session::Sqlite(s) => s.scans(analysis),
+            Session::Sqlite(s) => lease.scans(s, analysis),
             Session::Clickhouse(_) | Session::Sqlserver(_) => Ok(Default::default()),
         }
     }
 
-    pub(crate) async fn schema(&mut self) -> Result<reylo_engine::Schema, Failure> {
+    /// The schema's fingerprint; SQLite reads the file through `lease`'s connection ([`Lease`]).
+    pub(crate) async fn schema(&mut self, lease: &mut Lease) -> Result<reylo_engine::Schema, Failure> {
         match self {
             Session::Postgres(s) => s.schema().await,
             Session::Mysql(s) => s.schema().await,
-            Session::Sqlite(s) => s.schema(),
+            Session::Sqlite(s) => lease.schema(s),
             Session::Sqlserver(s) => s.schema().await,
             Session::Clickhouse(s) => s.schema(),
         }
     }
 
     /// Analyzes `sql` against `label`, returning `(analysis, kept, after, again)` for cache safety.
-    pub(crate) async fn analyze_for(&mut self, sql: &str, label: Option<&str>) -> Result<(Analysis, bool, Option<String>, bool), Failure> {
+    /// SQLite reads the file through `lease`'s connection ([`Lease`]).
+    pub(crate) async fn analyze_for(&mut self, sql: &str, label: Option<&str>, lease: &mut Lease) -> Result<(Analysis, bool, Option<String>, bool), Failure> {
         match self {
             Session::Clickhouse(s) => s.analyze_for(sql, label),
+            Session::Sqlite(s) => Ok((lease.analyze(s, sql)?, true, None, true)),
             other => Ok((other.analyze(sql).await?, true, None, true)),
         }
     }
@@ -567,7 +575,7 @@ impl Window {
     pub(crate) async fn scans(&mut self, session: &mut Session, sql: &str, analysis: &Analysis) -> Result<Planned, Failure> {
         match self.planned.take() {
             Some(planned) => Ok(planned),
-            None => session.scans(sql, analysis).await,
+            None => session.scans(sql, analysis, &mut Lease::default()).await,
         }
     }
 }

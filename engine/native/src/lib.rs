@@ -374,7 +374,9 @@ pub fn serve<P: Program>(mut program: P, call: bool) {
 /// How many `run` requests of one connection are answered together at most ([`answer_lines`]), and
 /// how many inputs `reylo analyze` and `reylo lint` analyze together: enough that a round's needs
 /// fill a round trip to a distant server, few enough that the first answer waits on little. A SQLite
-/// file's schema, parsed when it is opened, is so parsed once for many statements.
+/// file's schema, parsed when it is opened, is so parsed once for many statements, and the file is
+/// held by one connection for no more: `reylo generate:typescript` reads it through one for as many
+/// statements in a row (`sqlite::Lease`).
 #[doc(hidden)]
 pub const WINDOW: usize = 8;
 

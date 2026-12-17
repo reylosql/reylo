@@ -21,9 +21,10 @@ pub struct Sqlite {
     next: u64,
 }
 
-/// A database file, opened afresh for each request, or for each window of requests sent together
-/// ([`Connection::run`]), so that each reads the file as it is then: a connection kept open would
-/// keep the schema it read first (see `open`).
+/// A database file, opened afresh for each request, for each window of requests sent together
+/// ([`Connection::run`]), or for each window of requests a run carries a connection through
+/// ([`Lease`]), so that each reads the file as it is then: a connection kept open would keep the
+/// schema it read first (see `open`).
 struct Connection {
     file: File,
     /// The engine's answers, kept between statements as the loader's session keeps them.
@@ -37,22 +38,112 @@ impl Connection {
     /// The analyses of statements sent together, in their order, each planned where `plans` asks and
     /// SQLite found nothing wrong with it ([`plan`]), as each would be answered alone. They share a
     /// connection to the file, which parses its schema once, and which each statement takes through
-    /// the checks of a new one ([`File::reopen`]). A statement whose analysis failed, or whose plan
-    /// prepared a command, leaves the next a new connection: SQLite runs some commands as it prepares
-    /// them, and a PRAGMA's flag (`foreign_keys`, `automatic_index`) would change every later plan.
+    /// the checks of a new one ([`File::reopen`]), where the statement before left it ([`reusable`]).
     fn run(&mut self, sql: &[&str], plans: bool) -> Vec<Result<(Analysis, Option<Planned>), Failure>> {
         let mut kept = None;
         sql.iter()
             .map(|text| {
-                let db = self.file.reopen(kept.take()).map_err(|e| Failure::Unreachable(e.to_string()))?;
-                let analysis = answers::analyze_with(&db, text, &mut self.answers, &self.functions).map_err(|e| Failure::Error(e.to_string()))?;
-                let planned = (plans && analysis.diagnostics.is_empty()).then(|| plan(&db, &analysis));
-                if planned.is_none() || matches!(analysis.kind, Some(StatementKind::Select | StatementKind::Insert | StatementKind::Update | StatementKind::Delete)) {
-                    kept = Some(db);
-                }
-                Ok((analysis, planned))
+                let (result, next) = self.analyze(kept.take(), text, plans);
+                kept = next;
+                result
             })
             .collect()
+    }
+
+    /// One statement's analysis, read through `kept` where it is given ([`File::reopen`]), and its
+    /// plan where `plans` asks and SQLite found nothing wrong with it; with the connection it read
+    /// through, where the next request may read through it too ([`reusable`]).
+    fn analyze(&mut self, kept: Option<Db>, sql: &str, plans: bool) -> (Result<(Analysis, Option<Planned>), Failure>, Option<Db>) {
+        let db = match self.file.reopen(kept) {
+            Ok(db) => db,
+            Err(e) => return (Err(Failure::Unreachable(e.to_string())), None),
+        };
+        let analysis = match answers::analyze_with(&db, sql, &mut self.answers, &self.functions) {
+            Ok(analysis) => analysis,
+            Err(e) => return (Err(Failure::Error(e.to_string())), None),
+        };
+        let planned = (plans && analysis.diagnostics.is_empty()).then(|| plan(&db, &analysis));
+        let next = reusable(&db, planned.is_some().then_some(&analysis)).then_some(db);
+        (Ok((analysis, planned)), next)
+    }
+
+    /// The schema's fingerprint and its stamp as `db` reads them ([`schema`]), with the functions
+    /// listed beside the file's folded in: every analysis reads them, so they name its entries too.
+    fn schema(&self, db: &Db) -> rusqlite::Result<crate::Schema> {
+        let schema = schema(db)?;
+        if self.functions.is_empty() {
+            return Ok(schema);
+        }
+        Ok(crate::Schema::of(&[vec![json!(schema.fingerprint)], vec![Value::from(self.functions.iter().map(|row| Value::from(row.clone())).collect::<Vec<_>>())]], schema.stamp))
+    }
+}
+
+/// Whether the connection a request just read the file through may be given to the next request
+/// ([`File::reopen`]), which reads through it what a new connection would: one outside a
+/// transaction, where no plan prepared the statement `prepared` was analyzed as, or the statement
+/// is a query or a write. SQLite runs some commands as it prepares them, and a PRAGMA's flag
+/// (`foreign_keys`, `automatic_index`) would change every later plan. A request that failed gives
+/// its connection to none.
+fn reusable(db: &Db, prepared: Option<&Analysis>) -> bool {
+    db.is_autocommit() && prepared.is_none_or(|analysis| matches!(analysis.kind, Some(StatementKind::Select | StatementKind::Insert | StatementKind::Update | StatementKind::Delete)))
+}
+
+/// A connection to a session's file carried from one request of a run to the next, as a window of
+/// statements sent together shares one ([`Connection::run`]): each request takes it through the
+/// checks of a new connection ([`File::reopen`]) and leaves it where the next may read through it
+/// too ([`reusable`]), so the schema is parsed again only where it changed. Its owner lets it go
+/// once the window is done ([`Lease::continues`]) and between windows, so that the file is held for
+/// a few statements at most: a connection open on a file in WAL mode holds it shared, which keeps
+/// the log the app's last connection would remove and makes a process that locks the file for
+/// itself wait. A lease given to another session than the one it read for gives that one a new
+/// connection. Internal to the CLI.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct Lease {
+    kept: Option<Db>,
+    /// The session whose file `kept` reads ([`Session::id`]); none is 0.
+    session: u64,
+    /// How many statements were analyzed through it.
+    analyzed: usize,
+}
+
+impl Lease {
+    /// The connection the lease holds for `session`'s file, given up where it held one for another.
+    fn take(&mut self, session: &Session) -> Option<Db> {
+        if self.session != session.id {
+            *self = Lease { kept: None, session: session.id, analyzed: 0 };
+        }
+        self.kept.take()
+    }
+
+    /// Whether another statement may be analyzed through it: fewer than [`WINDOW`](crate::WINDOW) were.
+    pub fn continues(&self) -> bool {
+        self.analyzed < crate::WINDOW
+    }
+
+    /// `sql`'s analysis, as [`Session::analyze`] answers it.
+    pub fn analyze(&mut self, session: &mut Session, sql: &str) -> Result<Analysis, Failure> {
+        let kept = self.take(session);
+        self.analyzed += 1;
+        let (result, next) = session.connection.analyze(kept, sql, false);
+        self.kept = next;
+        result.map(|(analysis, _)| analysis)
+    }
+
+    /// The plan of the statement analyzed as `analysis`, as [`Session::scans`] answers it.
+    pub fn scans(&mut self, session: &mut Session, analysis: &Analysis) -> Result<Planned, Failure> {
+        let db = session.connection.file.reopen(self.take(session)).map_err(|e| Failure::Unreachable(e.to_string()))?;
+        let planned = plan(&db, analysis);
+        self.kept = reusable(&db, Some(analysis)).then_some(db);
+        Ok(planned)
+    }
+
+    /// The schema's fingerprint, as [`Session::schema`] answers it.
+    pub fn schema(&mut self, session: &mut Session) -> Result<crate::Schema, Failure> {
+        let db = session.connection.file.reopen(self.take(session)).map_err(|e| Failure::Unreachable(e.to_string()))?;
+        let schema = session.connection.schema(&db).map_err(|e| Failure::Error(e.to_string()))?;
+        self.kept = reusable(&db, None).then_some(db);
+        Ok(schema)
     }
 }
 
@@ -85,15 +176,22 @@ pub struct Session {
     /// The version of the SQLite that types the statements, as `3.53.4`: the engine's own, not
     /// the one that reads the file here.
     pub version: String,
+    /// Which session of the process this is, from 1, which a [`Lease`] holds a connection for.
+    id: u64,
 }
 
 impl Session {
     /// The database file `target` names, as the project's URL names it (`sqliteTarget` in
     /// src/project.ts), for the app of the project at or above `project`.
     pub fn open(target: &str, project: &std::path::Path) -> Result<Session, crate::Failure> {
+        static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let file = File::new(target);
         file.open().map_err(|e| crate::Failure::Unreachable(e.to_string()))?;
-        Ok(Session { connection: Connection { file, answers: AnswerCache::until_cleared(), functions: engine_functions(project) }, version: crate::engines::sqlite::sqlite_tree::version().to_string() })
+        Ok(Session {
+            connection: Connection { file, answers: AnswerCache::until_cleared(), functions: engine_functions(project) },
+            version: crate::engines::sqlite::sqlite_tree::version().to_string(),
+            id: OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+        })
     }
 
     /// Drops the answers kept from earlier statements, for a caller that outlives a schema change.
@@ -101,8 +199,10 @@ impl Session {
         self.connection.answers.clear();
     }
 
+    /// `sql`'s analysis, read through a new connection to the file: a run that carries one from a
+    /// request to the next analyzes through [`Lease::analyze`].
     pub fn analyze(&mut self, sql: &str) -> Result<Analysis, Failure> {
-        self.connection.run(&[sql], false).pop().expect("an analysis of the statement").map(|(analysis, _)| analysis)
+        Lease::default().analyze(self, sql)
     }
 
     /// The analyses of statements read together, each with its plan, through one connection to the
@@ -123,24 +223,16 @@ impl Session {
         }
     }
 
-    /// The tables the statement reads every row of where an index could narrow the read ([`plan`]).
+    /// The tables the statement reads every row of where an index could narrow the read ([`plan`]),
+    /// read through a new connection, as [`Session::analyze`] reads.
     pub fn scans(&mut self, analysis: &Analysis) -> Result<Planned, Failure> {
-        let db = self.connection.file.open().map_err(|e| Failure::Unreachable(e.to_string()))?;
-        Ok(plan(&db, analysis))
+        Lease::default().scans(self, analysis)
     }
 
-    /// The schema's fingerprint, with the project's SQLite engine functions folded in as `Op::Schema` does.
+    /// The schema's fingerprint, with the project's SQLite engine functions folded in as `Op::Schema`
+    /// does, read through a new connection, as [`Session::analyze`] reads.
     pub fn schema(&mut self) -> Result<crate::Schema, crate::Failure> {
-        let db = self.connection.file.open().map_err(|e| crate::Failure::Unreachable(e.to_string()))?;
-        let s = schema(&db).map_err(|e| crate::Failure::Error(e.to_string()))?;
-        if self.connection.functions.is_empty() {
-            Ok(s)
-        } else {
-            Ok(crate::Schema::of(
-                &[vec![json!(s.fingerprint)], vec![Value::from(self.connection.functions.iter().map(|row| Value::from(row.clone())).collect::<Vec<_>>())]],
-                s.stamp,
-            ))
-        }
+        Lease::default().schema(self)
     }
 }
 
@@ -326,10 +418,8 @@ impl Program for Sqlite {
                 None => closed(id),
                 Some(c) => match c.file.open() {
                     Err(e) => json!({ "status": "unreachable", "message": e.to_string() }),
-                    // The functions listed beside the file's are read by every analysis, so they name its entries too.
-                    Ok(db) => match schema(&db) {
-                        Ok(schema) if c.functions.is_empty() => schema.answer(),
-                        Ok(schema) => crate::Schema::of(&[vec![json!(schema.fingerprint)], vec![Value::from(c.functions.iter().map(|row| Value::from(row.clone())).collect::<Vec<_>>())]], schema.stamp).answer(),
+                    Ok(db) => match c.schema(&db) {
+                        Ok(schema) => schema.answer(),
                         Err(e) => json!({ "status": "error", "message": e.to_string() }),
                     },
                 },
@@ -1091,6 +1181,177 @@ mod tests {
             drop(host);
             drop(app);
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A lease carries one connection from a statement's analysis to its plan and the schema read
+    /// after it, and on to the next statement's, for a window of statements, as `reylo generate`
+    /// makes those requests; each request reads what the same request alone reads, through a new
+    /// connection, whatever changes between them: an index or a column made, a host's PRAGMA on
+    /// its own connection, the file deleted and built again (which Windows refuses while it is
+    /// open), another process's lock. The plan of a command, the end of a window and another
+    /// session each give the next request a new connection, and nothing holds the file once its
+    /// owner lets a finished window go.
+    #[cfg(unix)]
+    #[test]
+    fn a_lease_reads_each_request_as_one_alone_does_and_lets_the_file_go_after_its_window() {
+        let _turn = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("reylo-sqlite-lease-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        const SCHEMA: &str = "create table orgs (id integer primary key, name text not null) strict;
+             create table users (id integer primary key, org_id integer not null references orgs on delete cascade, email text not null) strict;
+             create table models (name text, provider text) strict;
+             create table calls (id integer primary key, model text) strict;";
+        // Two windows' worth: a lookup, a command that would turn a foreign key's action off in every
+        // later plan on the connection that prepared it, that action, a statement SQLite refuses,
+        // and a join SQLite builds an automatic index for.
+        let statements = ["select id, email from users where email = :email", "pragma foreign_keys = off", "delete from orgs where id = :id", "select nope from orgs", "select c.id, m.provider from calls c join models m on m.name = c.model"];
+        let window: Vec<&str> = statements.iter().copied().cycle().take(crate::WINDOW + 2).collect();
+        // Each request made through the lease and alone, which must answer alike.
+        struct Both {
+            leased: Session,
+            lease: Lease,
+            alone: Session,
+        }
+        impl Both {
+            fn analyze(&mut self, sql: &str) -> Analysis {
+                let value = |r: &Result<Analysis, Failure>| r.as_ref().map(|a| serde_json::to_value(a).unwrap()).map_err(|e| e.to_string());
+                let (leased, alone) = (self.lease.analyze(&mut self.leased, sql), self.alone.analyze(sql));
+                assert_eq!(value(&leased), value(&alone), "{sql}");
+                leased.unwrap()
+            }
+            fn scans(&mut self, analysis: &Analysis) -> Planned {
+                let (leased, alone) = (self.lease.scans(&mut self.leased, analysis), self.alone.scans(analysis));
+                assert_eq!(leased.as_ref().map_err(|e| e.to_string()), alone.as_ref().map_err(|e| e.to_string()));
+                leased.unwrap()
+            }
+            fn schema(&mut self) -> crate::Schema {
+                let (leased, alone) = (self.lease.schema(&mut self.leased), self.alone.schema());
+                assert_eq!(leased.as_ref().map_err(|e| e.to_string()), alone.as_ref().map_err(|e| e.to_string()));
+                leased.unwrap()
+            }
+            /// What a host sends once the schema's fingerprint moved.
+            fn forget(&mut self) {
+                self.leased.forget();
+                self.alone.forget();
+            }
+            /// Marks the lease's connection by a setting of its own, which a new one doesn't have.
+            fn mark(&self) {
+                self.lease.kept.as_ref().expect("a connection kept").pragma_update(None, "cache_size", 77).unwrap();
+            }
+            fn kept(&self) -> bool {
+                self.lease.kept.as_ref().is_some_and(|db| db.query_row("pragma cache_size", [], |r| r.get::<_, i64>(0)).unwrap() == 77)
+            }
+        }
+        for wal in [false, true] {
+            let path = dir.join(format!("app-{wal}.db"));
+            let log = std::path::PathBuf::from(format!("{}-wal", path.display()));
+            let mode = if wal { "pragma journal_mode = wal;" } else { "" };
+            let mut app = Some(Db::open(&path).unwrap());
+            app.as_ref().unwrap().execute_batch(&format!("{mode}{SCHEMA}")).unwrap();
+            let open = || Session::open(path.to_str().unwrap(), &dir).unwrap();
+            let mut both = Both { leased: open(), lease: Lease::default(), alone: open() };
+            let scans = |planned: &Planned| planned.scans.iter().map(|s| s.table.clone()).collect::<Vec<_>>();
+            let mut rebuilt = None;
+            for (at, sql) in window.iter().enumerate() {
+                let before = both.lease.kept.is_some();
+                if before {
+                    both.mark();
+                }
+                let analysis = both.analyze(sql);
+                // The first statement of each window reads through a new connection, and so does the
+                // first after the file was built again; the rest read through the one the request
+                // before left, where it left one. (A copy of a locked file is read through its
+                // connection again only once the file has settled, which `open_copy`'s test covers.)
+                let new = at % crate::WINDOW == 0 || at == 4;
+                if at <= crate::WINDOW {
+                    assert_eq!(both.kept(), before && !new, "{at}: {sql}");
+                }
+                match at {
+                    // An index made between a statement's analysis and its plan serves the plan,
+                    // on the same connection.
+                    0 => {
+                        app.as_ref().unwrap().execute_batch("create index users_email on users (email)").unwrap();
+                        both.mark();
+                        assert_eq!(scans(&both.scans(&analysis)), Vec::<String>::new());
+                        assert!(both.kept());
+                    }
+                    // A command's plan gives its connection to none, and the delete after it still
+                    // reaches the users its action deletes.
+                    1 => {
+                        both.scans(&analysis);
+                        assert!(both.lease.kept.is_none());
+                    }
+                    2 => {
+                        assert_eq!(scans(&both.scans(&analysis)), ["users"]);
+                        // A column made between the plan and the schema read moves the schema the read finds.
+                        let read = both.schema();
+                        app.as_ref().unwrap().execute_batch("alter table orgs add column plan text").unwrap();
+                        let moved = both.schema();
+                        assert!(moved.fingerprint != read.fingerprint && moved.stamp > read.stamp);
+                        both.forget();
+                        // A host's query runs on its own connection, and leaves the lease's as it was.
+                        both.mark();
+                        both.leased.query("pragma foreign_keys = off").unwrap();
+                        assert!(both.kept());
+                    }
+                    3 => assert!(!analysis.diagnostics.is_empty(), "{sql}"),
+                    // The file built again is the one read.
+                    4 => {
+                        assert_eq!(both.lease.kept.as_ref().unwrap().query_row("pragma user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 7);
+                        both.scans(&analysis);
+                    }
+                    _ if analysis.diagnostics.is_empty() => {
+                        both.scans(&analysis);
+                    }
+                    _ => {}
+                }
+                let read = both.schema();
+                // The owner lets a finished window go.
+                if !both.lease.continues() {
+                    both.lease = Lease::default();
+                }
+                if at == 3 {
+                    // The file deleted and built again in its place, with the same schema.
+                    drop(app.take());
+                    std::fs::remove_file(&path).unwrap();
+                    let _ = std::fs::remove_file(&log);
+                    let db = Db::open(&path).unwrap();
+                    db.execute_batch(&format!("{mode}{SCHEMA} create index users_email on users (email); alter table orgs add column plan text; pragma user_version = 7;")).unwrap();
+                    app = Some(db);
+                    rebuilt = Some(read.fingerprint);
+                } else if at == 4 {
+                    assert_eq!(rebuilt.as_ref(), Some(&read.fingerprint));
+                } else if at == crate::WINDOW - 1 {
+                    // A finished window holds nothing: the app's last connection closes the log, which
+                    // a connection still open in WAL mode would keep, and another process may lock
+                    // the file for itself, which the next statement reads a copy of.
+                    assert!(both.lease.kept.is_none());
+                    drop(app.take());
+                    assert!(!wal || !log.exists());
+                    let db = Db::open(&path).unwrap();
+                    db.execute_batch(&format!("{mode}pragma locking_mode = exclusive; begin exclusive;")).unwrap_or_else(|e| panic!("wal: {wal}: {e}"));
+                    app = Some(db);
+                }
+            }
+            assert!(both.leased.connection.file.held.get());
+            drop(app);
+            // A lease given to another session reads that session's file, through a new connection.
+            let other = dir.join(format!("other-{wal}.db"));
+            Db::open(&other).unwrap().execute_batch("create table users (id integer primary key, handle text not null)").unwrap();
+            let mut session = Session::open(other.to_str().unwrap(), &dir).unwrap();
+            both.mark();
+            let analysis = both.lease.analyze(&mut session, "select * from users").unwrap();
+            assert!(!both.kept());
+            assert_eq!(serde_json::to_value(&analysis).unwrap(), serde_json::to_value(Session::open(other.to_str().unwrap(), &dir).unwrap().analyze("select * from users").unwrap()).unwrap());
+            assert_eq!(both.lease.session, session.id);
+        }
+        // A connection inside a transaction is given to no other request.
+        let db = File::new(dir.join("app-false.db").to_str().unwrap()).open().unwrap();
+        assert!(reusable(&db, None));
+        db.execute_batch("begin").unwrap();
+        assert!(!reusable(&db, None));
+        drop(db);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

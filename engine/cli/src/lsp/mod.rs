@@ -465,7 +465,7 @@ impl Analyzer {
                 // A table the statement reads whole, where an index could narrow the read, is a
                 // warning on the table's name. A plan that fails or runs out of time says nothing.
                 if found.is_empty() {
-                    let planned = runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.scans(&text, &analysis)).await });
+                    let planned = runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.scans(&text, &analysis, &mut crate::analyze::Lease::default())).await });
                     // A plan cut off part way may leave its transaction open on the session, which
                     // is given up on, as an analysis that runs out of time is.
                     if planned.is_err() {
