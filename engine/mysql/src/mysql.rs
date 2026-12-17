@@ -1859,54 +1859,72 @@ pub(crate) fn reads_row(e: &Expr, columns: &crate::mysql_shape::Columns) -> bool
 /// (`columns`), which is the table the server resolves such a name to first. Anything else may
 /// read the outer row.
 fn uncorrelated(q: &Query, columns: &crate::mysql_shape::Columns) -> bool {
-    type Own<'c> = Vec<(String, Option<&'c HashSet<String>>)>;
-    fn own_only(e: &Expr, own: &Own) -> bool {
-        let all = |e: &Expr| own_only(e, own);
-        match e {
-            Expr::Value(_) | Expr::TypedString { .. } => true,
-            Expr::Identifier(i) => own.iter().all(|(_, columns)| columns.is_some()) && own.iter().any(|(_, columns)| columns.is_some_and(|c| c.contains(&i.value.to_ascii_lowercase()))),
-            Expr::CompoundIdentifier(parts) => matches!(parts.as_slice(), [qualifier, _] if own.iter().any(|(name, _)| *name == qualifier.value)),
-            // A window, a FILTER, an ordered set and a call's clauses (`group_concat`'s ORDER BY and
-            // SEPARATOR) are parts the walk does not read, which may name a column of a query around.
-            Expr::Function(f) if f.over.is_some() || f.filter.is_some() || !f.within_group.is_empty() => false,
-            Expr::Function(f) => match &f.args {
-                ast::FunctionArguments::None => true,
-                ast::FunctionArguments::Subquery(_) => false,
-                ast::FunctionArguments::List(list) => list.clauses.is_empty() && list.args.iter().all(|a| match a {
-                    FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) | FunctionArg::Named { arg: FunctionArgExpr::Expr(x), .. } | FunctionArg::ExprNamed { arg: FunctionArgExpr::Expr(x), .. } => all(x),
-                    // `count(*)` reads no column.
-                    FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => true,
-                    _ => false,
-                }),
-            },
-            Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => all(inner),
-            Expr::BinaryOp { left, right, .. } => all(left) && all(right),
-            Expr::Case { operand, conditions, else_result, .. } => operand.as_deref().is_none_or(all) && conditions.iter().all(|c| all(&c.condition) && all(&c.result)) && else_result.as_deref().is_none_or(all),
-            Expr::InList { expr, list, .. } => all(expr) && list.iter().all(all),
-            Expr::Between { expr, low, high, .. } => all(expr) && all(low) && all(high),
-            _ => false,
-        }
-    }
     let SetExpr::Select(s) = q.body.as_ref() else { return false };
     let grouped = !matches!(&s.group_by, GroupByExpr::Expressions(keys, modifiers) if keys.is_empty() && modifiers.is_empty());
     if q.with.is_some() || q.order_by.is_some() || s.having.is_some() || grouped {
         return false;
     }
-    let mut own: Own = Vec::new();
-    for t in &s.from {
-        let TableFactor::Table { name, alias, args: None, .. } = &t.relation else { return false };
-        let [ast::ObjectNamePart::Identifier(table)] = name.0.as_slice() else { return false };
-        if !t.joins.is_empty() || alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
-            return false;
-        }
-        own.push((alias.as_ref().map_or(&table.value, |a| &a.name.value).clone(), columns.get(&table.value)));
-    }
+    let Some(own) = own_tables(&s.from, columns) else { return false };
     s.selection.as_ref().is_none_or(|e| own_only(e, &own))
         && s.projection.iter().all(|i| match i {
             SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => own_only(e, &own),
             SelectItem::Wildcard(_) => true,
             _ => false,
         })
+}
+
+/// Whether an expression reads no column but those of the tables of `from` ([`uncorrelated`]): none
+/// of a query around it.
+pub(crate) fn reads_own(e: &Expr, from: &[TableWithJoins], columns: &crate::mysql_shape::Columns) -> bool {
+    own_tables(from, columns).is_some_and(|own| own_only(e, &own))
+}
+
+/// The tables of a FROM of tables alone, each by its bare name with no join and no column list of
+/// its alias's ([`Own`]); `None` for any other FROM.
+fn own_tables<'c>(from: &[TableWithJoins], columns: &'c crate::mysql_shape::Columns) -> Option<Own<'c>> {
+    let mut own: Own = Vec::new();
+    for t in from {
+        let TableFactor::Table { name, alias, args: None, .. } = &t.relation else { return None };
+        let [ast::ObjectNamePart::Identifier(table)] = name.0.as_slice() else { return None };
+        if !t.joins.is_empty() || alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
+            return None;
+        }
+        own.push((alias.as_ref().map_or(&table.value, |a| &a.name.value).clone(), columns.get(&table.value)));
+    }
+    Some(own)
+}
+
+/// The tables of a FROM a column may be read from as its own: each one's name as a qualifier names it,
+/// and its columns by the catalog, where it has them.
+type Own<'c> = Vec<(String, Option<&'c HashSet<String>>)>;
+
+/// Whether an expression reads no column but those of the tables `own` lists ([`uncorrelated`]).
+fn own_only(e: &Expr, own: &Own) -> bool {
+    let all = |e: &Expr| own_only(e, own);
+    match e {
+        Expr::Value(_) | Expr::TypedString { .. } => true,
+        Expr::Identifier(i) => own.iter().all(|(_, columns)| columns.is_some()) && own.iter().any(|(_, columns)| columns.is_some_and(|c| c.contains(&i.value.to_ascii_lowercase()))),
+        Expr::CompoundIdentifier(parts) => matches!(parts.as_slice(), [qualifier, _] if own.iter().any(|(name, _)| *name == qualifier.value)),
+        // A window, a FILTER, an ordered set and a call's clauses (`group_concat`'s ORDER BY and
+        // SEPARATOR) are parts the walk does not read, which may name a column of a query around.
+        Expr::Function(f) if f.over.is_some() || f.filter.is_some() || !f.within_group.is_empty() => false,
+        Expr::Function(f) => match &f.args {
+            ast::FunctionArguments::None => true,
+            ast::FunctionArguments::Subquery(_) => false,
+            ast::FunctionArguments::List(list) => list.clauses.is_empty() && list.args.iter().all(|a| match a {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) | FunctionArg::Named { arg: FunctionArgExpr::Expr(x), .. } | FunctionArg::ExprNamed { arg: FunctionArgExpr::Expr(x), .. } => all(x),
+                // `count(*)` reads no column.
+                FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => true,
+                _ => false,
+            }),
+        },
+        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => all(inner),
+        Expr::BinaryOp { left, right, .. } => all(left) && all(right),
+        Expr::Case { operand, conditions, else_result, .. } => operand.as_deref().is_none_or(all) && conditions.iter().all(|c| all(&c.condition) && all(&c.result)) && else_result.as_deref().is_none_or(all),
+        Expr::InList { expr, list, .. } => all(expr) && list.iter().all(all),
+        Expr::Between { expr, low, high, .. } => all(expr) && all(low) && all(high),
+        _ => false,
+    }
 }
 
 /// The positions of the columns that are an IF or a CASE with a BIT among its results. The server

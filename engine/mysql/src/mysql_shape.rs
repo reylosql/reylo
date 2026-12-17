@@ -66,8 +66,8 @@ pub struct Plan {
     /// may hand back NULL for it whatever the read finds: in a ROLLUP's super-aggregate row, or over
     /// no rows beside an aggregate.
     pub member_items: Vec<(usize, Member, bool)>,
-    /// The tables each probe of the columns those reads read names ([`Builder::read`]): the last
-    /// probes, one list each, in order.
+    /// The tables each probe of the columns those reads read ([`Builder::read`]) may read them from
+    /// ([`tables_read`]): the last probes, one list each, in order.
     pub sources: Vec<Vec<String>>,
 }
 
@@ -132,7 +132,7 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
     // aggregate's arguments valid under its GROUP BY, which a probe of them carries ([`group_of`]).
     let groups = group_of(select).into_iter().map(|g| (0, g)).collect();
     let rolled = usize::from(crate::mysql_nulls::rolls_up(&select.group_by));
-    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), aggregates: Vec::new(), members: Vec::new(), member_items: Vec::new(), sources: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), aggregated: HashSet::new(), position: Position::Column, apart, in_tuple: false, place: 0 };
+    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), aggregates: Vec::new(), members: Vec::new(), member_items: Vec::new(), sources: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), aggregated: HashSet::new(), nulled_rows: 0, position: Position::Column, apart, in_tuple: false, place: 0 };
     b.over_no_rows(0, q);
     let mut columns = Vec::new();
     for (place, item) in select.projection.iter().enumerate() {
@@ -550,12 +550,11 @@ struct Builder<'a> {
     /// ([`Plan::members`], [`Plan::member_items`]), each column a place in `sources`.
     members: Vec<((usize, usize), Member)>,
     member_items: Vec<(usize, Member, bool)>,
-    /// Per query, the probe of the columns its member reads read, with the tables its FROM names: bare
-    /// columns over tables alone, whose prepare names each column's own table and name, which the
-    /// column's CHECK is found by ([`crate::mysql`]'s `documents`). These are planned apart from the
+    /// Per query, the probe of the columns its member reads read: bare columns over tables alone,
+    /// whose prepare names each column's own table and name, which the column's CHECK is found by ([`crate::mysql`]'s `documents`). These are planned apart from the
     /// probes of values, whose items they change nothing of, and asked after them
     /// ([`Builder::sources_kept`]).
-    sources: Vec<(Draft, Vec<String>)>,
+    sources: Vec<Draft>,
     /// How the function that writes the value now walked reads a truth value.
     reads: Reads,
     /// Whether every group the statement's own aggregates read holds a row
@@ -591,6 +590,11 @@ struct Builder<'a> {
     /// Of those, the ones that surely aggregate: a call outside every window's, which a window
     /// call's arguments read the one row of too ([`Builder::nulled_over_no_rows`]).
     aggregated: HashSet<usize>,
+    /// How many of the subqueries the walk stands in read the row of a query inside the statement
+    /// that is NULL over no rows ([`Builder::nulled_over_no_rows`]): a value that may read a column of
+    /// a query around the one the walk stands in may be NULL there, whatever its probe says, even
+    /// where the subquery itself returns a row.
+    nulled_rows: usize,
     /// What reads the value now walked.
     position: Position,
     /// Whether each select item has probes of its own ([`plan_apart`]), and the place of the one now
@@ -903,6 +907,9 @@ impl Builder<'_> {
                 let SetExpr::Select(select) = q.body.as_ref() else { return Shape::Unknown };
                 let Some(inner) = single_projection(q) else { return Shape::Unknown };
                 let around = self.stack[self.stack.len() - 1].ctx;
+                // The statement's own row is read whole, with the catalog's columns (`rowless` in
+                // `crate::mysql`).
+                let nulled = around != 0 && self.nulled_over_no_rows(around) && crate::mysql::reads_row(e, self.columns);
                 let group = self.subquery_group(q, select);
                 let outer_ctes = self.ctes.len();
                 self.ctes.extend(with_names(q));
@@ -923,7 +930,9 @@ impl Builder<'_> {
                 // The subquery's select list is outside its own aggregates, wherever it stands.
                 let in_aggregate = std::mem::take(&mut self.in_aggregate);
                 let in_window = std::mem::take(&mut self.in_window);
+                self.nulled_rows += usize::from(nulled);
                 let shape = self.walk_as(inner, Reads::Result);
+                self.nulled_rows -= usize::from(nulled);
                 self.in_aggregate = in_aggregate;
                 self.in_window = in_window;
                 self.rolled -= rolls_up;
@@ -943,11 +952,10 @@ impl Builder<'_> {
                         other => force_nullable(other),
                     }
                 };
-                // Over no rows, a query that aggregates with no GROUP BY hands back NULL for a
-                // subquery of its one row that reads that row, whatever the subquery returns. The
-                // statement's own such columns are read whole, with the catalog's columns
-                // (`rowless` in `crate::mysql`); a query inside it is read here.
-                if around != 0 && self.nulled_over_no_rows(around) && crate::mysql::reads_row(e, self.columns) {
+                // Over no rows, a query that aggregates with no GROUP BY hands back a row of NULLs, which
+                // a subquery that reads that row may answer with NULL, and in which a value it reads of
+                // that row is NULL ([`Builder::nulled_rows`]).
+                if nulled {
                     match shape {
                         Shape::Column { .. } => Shape::Nullable(Box::new(shape)),
                         other => force_nullable(other),
@@ -1142,7 +1150,15 @@ impl Builder<'_> {
         // super-aggregate rows null nothing of and which exist wherever it is read. A query around
         // it that rolls up nulls its columns all the same.
         let rolled = self.rolled > usize::from(own) || (own && self.reads_grouped_rows());
-        let nulled = rolled || (self.nulled_over_no_rows(ctx) && crate::mysql::reads_row(e, self.columns));
+        // A bare name is its own FROM's where the catalog gives a table of it the column, which the
+        // plan asks for.
+        let from = &self.stack[self.stack.len() - 1].from;
+        let outer = self.nulled_rows > 0 && !crate::mysql::reads_own(e, from, self.columns);
+        if outer {
+            let unknown: Vec<String> = crate::mysql::table_names(from).unwrap_or_default().into_iter().filter(|t| !self.columns.contains_key(t)).collect();
+            self.wanted.extend(unknown);
+        }
+        let nulled = rolled || ((outer || self.nulled_over_no_rows(ctx)) && crate::mysql::reads_row(e, self.columns));
         if nulled {
             return Shape::Nullable(Box::new(Shape::Column { probe, index }));
         }
@@ -1194,21 +1210,17 @@ impl Builder<'_> {
     /// column's origin: a WITH it starts with may stand in for a table, and so may a derived table.
     fn read(&mut self, (column, keys, text): (&Expr, Vec<String>, bool)) -> Option<Member> {
         let ctx = self.stack[self.stack.len() - 1].ctx;
-        let at = match self.sources.iter().position(|(d, _)| d.ctx == ctx) {
+        let at = match self.sources.iter().position(|d| d.ctx == ctx) {
             Some(at) => at,
             None => {
-                let draft = self.drafted().filter(|d| d.with.is_empty())?;
-                let mut tables = crate::mysql::table_names(&draft.from)?;
+                let draft = self.drafted().filter(|d| d.with.is_empty() && crate::mysql::table_names(&d.from).is_some())?;
                 // The wider form names the tables of every query around it, read as they are.
                 let wider = draft.wider.filter(|w| draft.wrap.is_none() && crate::mysql::table_names(w).is_some());
-                tables.extend(wider.iter().filter_map(|w| crate::mysql::table_names(w)).flatten());
-                tables.sort();
-                tables.dedup();
-                self.sources.push((Draft { wider, wrap: None, items: Vec::new(), ..draft }, tables));
+                self.sources.push(Draft { wider, wrap: None, items: Vec::new(), ..draft });
                 self.sources.len() - 1
             }
         };
-        let items = &mut self.sources[at].0.items;
+        let items = &mut self.sources[at].items;
         let index = match items.iter().position(|i| i == column) {
             Some(index) => index,
             None => {
@@ -1245,12 +1257,16 @@ impl Builder<'_> {
         };
         self.members.retain_mut(|(_, m)| renumbered(m.column).map(|column| m.column = column).is_some());
         self.member_items.retain_mut(|(_, m, _)| renumbered(m.column).map(|column| m.column = column).is_some());
-        let mut sources: Vec<Option<(Draft, Vec<String>)>> = std::mem::take(&mut self.sources).into_iter().map(Some).collect();
+        let mut sources: Vec<Option<Draft>> = std::mem::take(&mut self.sources).into_iter().map(Some).collect();
         named
             .iter()
             .filter_map(|(probe, indexes)| {
-                let (draft, tables) = sources[*probe].take()?;
-                let items = indexes.iter().map(|&i| draft.items[i].clone()).collect();
+                let draft = sources[*probe].take()?;
+                let items: Vec<Expr> = indexes.iter().map(|&i| draft.items[i].clone()).collect();
+                let from: Vec<TableWithJoins> = draft.from.iter().chain(draft.wider.iter().flatten()).cloned().collect();
+                let mut tables: Vec<String> = items.iter().flat_map(|column| tables_read(column, &from)).collect();
+                tables.sort();
+                tables.dedup();
                 Some((Draft { items, ..draft }, tables))
             })
             .collect()
@@ -1306,6 +1322,30 @@ impl Builder<'_> {
         let wrap = wrap.filter(|_| wider.is_some());
         Some(Draft { ctx, with, from, windows, wider, wrap, grouped: false, windowed: false, in_tuple: self.in_tuple, place: self.place, shared: false, items: Vec::new() })
     }
+}
+
+/// The tables of a FROM of tables alone a column may be read from, whose CHECKs say whether to ask
+/// for it ([`Plan::sources`]): the one its qualifier names, by its alias or else its name, or every
+/// one where the qualifier names none of them or there is none. Which it is, the column's prepare
+/// says.
+fn tables_read(column: &Expr, from: &[TableWithJoins]) -> Vec<String> {
+    let tables: Vec<(String, String)> = from
+        .iter()
+        .flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)))
+        .filter_map(|factor| match factor {
+            TableFactor::Table { name, alias, .. } => {
+                let table = name.0.last()?.as_ident()?.value.clone();
+                Some((alias.as_ref().map_or_else(|| table.clone(), |a| a.name.value.clone()), table))
+            }
+            _ => None,
+        })
+        .collect();
+    let qualifier = match column {
+        Expr::CompoundIdentifier(parts) if parts.len() >= 2 => Some(&parts[parts.len() - 2].value),
+        _ => None,
+    };
+    let named: Vec<String> = tables.iter().filter(|(by, _)| qualifier.is_some_and(|q| q.eq_ignore_ascii_case(by))).map(|(_, table)| table.clone()).collect();
+    if named.is_empty() { tables.into_iter().map(|(_, table)| table).collect() } else { named }
 }
 
 /// The leaves a shape reads its values from, into `out`.
@@ -2333,7 +2373,39 @@ mod tests {
         let plan = plan(&q, &Columns::new());
         let source = &plan.probes[plan.probes.len() - 1];
         assert_eq!((source.sql.as_str(), source.wider.as_deref()), ("SELECT a.doc FROM bb b", Some("SELECT a.doc FROM aa a, bb b")));
-        assert_eq!(plan.sources, vec![vec!["aa".to_string(), "bb".to_string()]]);
+        assert_eq!(plan.sources, vec![vec!["aa".to_string()]]);
+    }
+
+    #[test]
+    fn a_member_reads_column_is_asked_for_by_the_checks_of_the_table_its_qualifier_names() {
+        let sources = |sql: &str| plan(&query(sql), &Columns::new()).sources;
+        let names = |names: &[&str]| vec![names.iter().map(|n| n.to_string()).collect::<Vec<_>>()];
+        assert_eq!(sources("select json_object('k', a.doc->>'$.kind') as v from bb b join aa a on a.id = b.aa_id"), names(&["aa"]));
+        assert_eq!(sources("select json_object('k', bb.doc->>'$.kind') as v from bb join aa on aa.id = bb.aa_id"), names(&["bb"]));
+        assert_eq!(sources("select json_object('k', doc->>'$.kind') as v from bb b join aa a on a.id = b.aa_id"), names(&["aa", "bb"]));
+        assert_eq!(sources("select json_object('k', x.doc->>'$.kind', 'j', b.doc->'$.kind') as v from bb b join aa a on a.id = b.aa_id"), names(&["aa", "bb"]));
+    }
+
+    #[test]
+    fn a_value_a_subquery_reads_of_a_row_that_is_null_over_no_rows_may_be_null() {
+        // The middle query returns its one row over no rows, of NULLs, and the innermost, which has
+        // no FROM, a row that reads them: its values may be NULL, a member read's and a column's.
+        let fields = |sql: &str| {
+            let plan = plan(&query(sql), &Columns::new());
+            let Some((_, Shape::Object { fields, .. })) = plan.columns.first() else { panic!("{sql}: {plan:?}") };
+            let Some((_, Shape::Object { fields, .. })) = fields.first() else { panic!("{sql}: {fields:?}") };
+            let Some((_, Shape::Object { fields, .. })) = fields.first() else { panic!("{sql}: {fields:?}") };
+            fields.iter().map(|(_, shape)| matches!(shape, Shape::Nullable(_))).collect::<Vec<_>>()
+        };
+        let inner = "(select json_object('y', (select json_object('k', t1.doc->'$.kind', 'i', t1.id, 'c', 1)), 'n', count(*)) from t t1{})";
+        assert_eq!(fields(&format!("select json_object('o', {}) as v from nodoc", inner.replace("{}", ""))), [true, true, false]);
+        // A value of the innermost query's own FROM is read from rows that are there.
+        assert_eq!(fields("select json_object('o', (select json_object('y', (select json_object('k', t1.doc->'$.kind', 'p', p.id) from posts p limit 1), 'n', count(*)) from t t1)) as v from nodoc"), [true, false]);
+        // A subquery of the statement's own such row is read with the statement's columns (`rowless` in `crate::mysql`).
+        let top = plan(&query("select (select json_object('k', x.doc->'$.kind') from t t1 limit 1) as o, count(*) as n from nodoc x"), &Columns::new());
+        assert!(matches!(&top.columns[0].1, Shape::Object { fields, .. } if !matches!(fields[0].1, Shape::Nullable(_))), "{top:?}");
+        // Grouped, it returns no row over no rows.
+        assert_eq!(fields(&format!("select json_object('o', {}) as v from nodoc", inner.replace("{}", " group by t1.id"))), [false, false, false]);
     }
 
     #[test]
