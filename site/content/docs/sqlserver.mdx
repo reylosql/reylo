@@ -227,7 +227,7 @@ Cast a parameter whose type SQL Server can't deduce, as in a `select` list:
 select @n::int + 1 as next, cast(@label as nvarchar(40)) as label
 ```
 
-Reylo writes `::int` as `cast(… as int)`. A `::text` cast maps to `nvarchar(max)`, `::boolean` to `bit`, and `::timestamptz` to `datetimeoffset(7)`.
+Reylo writes `::int` as `cast(… as int)`. It maps `::text` to `nvarchar(max)`, `::boolean` to `bit`, and `::timestamptz` to `datetimeoffset(7)`. Precision casts `::float(1)`–`::float(24)` and `::real` map to `real`, while `::float(25)`–`::float(53)` and bare `::float` map to `float`. Precisions outside 1–53 are refused.
 
 When wider text or binary input could change the result type, `.run()` rejects oversized values instead of widening them. Calling `query["~standard"].query.encode()` refuses those queries even for short values because it passes only raw values. Use `.run()` or cast the parameter in SQL instead. Direct comparisons such as `where title = @x` still accept longer values. Cast to a `max` type for longer inputs, as in `datalength(cast(@x as nvarchar(max)) + N'x')`. Use `nvarchar(max)` or `varchar(max)` for text, and `varbinary(max)` for bytes. Untyped `openjson(@doc)` also needs an explicit cast, such as `openjson(cast(@doc as nvarchar(max)))`.
 

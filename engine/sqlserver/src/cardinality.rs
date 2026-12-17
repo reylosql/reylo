@@ -361,10 +361,10 @@ fn value_type(e: &Expr, names: Names) -> Option<ValueType> {
 /// type keeps its name, which a type no rule here knows keeps too.
 pub(crate) fn system_type(data_type: &DataType) -> String {
     // `float(n)`: a `real` up to 24 bits, a `float` up to 53, and no type past them.
-    let float = |bits: Option<u64>| match bits {
-        None | Some(25..=53) => Some("float"),
-        Some(1..=24) => Some("real"),
-        Some(_) => None,
+    let float = |bits: Option<u64>| match bits.map(reylo_engine_core::structured::single_precision) {
+        None | Some(Some(false)) => Some("float"),
+        Some(Some(true)) => Some("real"),
+        Some(None) => None,
     };
     let known = match data_type {
         DataType::Real => Some("real"),
