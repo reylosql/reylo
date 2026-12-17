@@ -10,6 +10,7 @@ import { build, context, type Plugin } from "esbuild";
 import reylo from "../src/esbuild.ts";
 import { releaseConnections, Session } from "../src/analyze.ts";
 import { bundledModule } from "../src/loader.ts";
+import { workspace } from "./helpers.ts";
 
 const env = Object.fromEntries(["DATABASE_URL", "REYLO_ANALYSIS_URL", "REYLO_CONFIG"].map((name) => [name, process.env[name]]));
 before(() => { for (const name of Object.keys(env)) delete process.env[name]; });
@@ -561,4 +562,15 @@ test("reylo/esbuild's watch mode rebuilds reylo's migrations placeholder when a 
   } finally {
     await ctx.dispose();
   }
+});
+
+// The `project` option names the project whose migrations the bundle carries, relative to the
+// build's working directory, where the app that runs them owns none.
+test("reylo/esbuild takes the migrations of the project its project option names, and fails the build where it names none", async () => {
+  const { app } = workspace();
+  const placeholder = join(import.meta.dirname, "..", "src", "embedded-migrations.ts");
+  writeFileSync(join(app, "entry.mjs"), `export { files } from ${JSON.stringify(placeholder)};\n`);
+  const bundle = (options?: { project: string }) => build({ absWorkingDir: app, entryPoints: ["entry.mjs"], bundle: true, format: "esm", platform: "node", write: false, plugins: [reylo(options)], logLevel: "silent" });
+  assert.match((await bundle({ project: "../../packages/db" })).outputFiles[0]!.text, /init\.sql/);
+  await assert.rejects(bundle({ project: "." }), /reylo: The project option names .*migrator, and its project has no migrations directory/);
 });

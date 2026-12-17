@@ -1,10 +1,11 @@
 // The project file, `.reylo.yaml` (or `.reylo.yml`), and the connection it names. The file sits
 // beside the nearest manifest with a project file or migration markers, else the nearest manifest;
-// `REYLO_CONFIG` names another file. It is parsed by the engine so that every reylo tool reads the same YAML, and is
-// resolved here against the environment: the process environment first, then the `.env` files the
-// project file names under `env` (by default `.env.local`, then `.env`, beside it), and a `${VAR}`
-// in a URL is replaced from that. A `$(command)` in `direct_url` is replaced by what the command
-// prints, so that a secret can come from a password manager or a cloud's token command instead of
+// `REYLO_CONFIG` names another file. It is read by the engine so that every reylo tool reads the
+// same YAML the same way, with the variables of the environment: the process environment first,
+// then the `.env` files the project file names under `env` (by default `.env.local`, then `.env`,
+// beside it), each `${VAR}` substituted in the value YAML reads it in and read as that key's type
+// (engine/core/src/config.rs), and a key that needs one nothing sets refused where it is read. A `$(command)` in `direct_url` is
+// replaced by what the command prints, so that a secret can come from a password manager or a cloud's token command instead of
 // a file. The URL's scheme names the dialect. The connection is the shadow database of
 // `reylo migrate deploy --dry-run -- <command>` inside that command, else
 // `direct_url`, else `${DATABASE_URL}`, and never `url`, which the file keeps for another use
@@ -18,7 +19,9 @@ import { createRequire } from "node:module";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type Engine, MissingEngine } from "./engine.ts";
+import type { Response } from "./engine-core.ts";
 import { nativeBinary } from "./native.ts";
+import { canonical } from "./file-stamp.ts";
 import { DECIMAL_LIBRARIES, type Codecs, type DecimalLibrary, type Library } from "./codecs.ts";
 import { driverNames } from "./installed-drivers.ts";
 import { observe, type BuildInputs } from "./build-inputs.ts";
@@ -36,11 +39,13 @@ export type ProjectFile = {
   sqlcommenter?: boolean;
   /** The directory of the project's own files, `reylo` beside the project file when absent. */
   dir?: string;
-  js?: { codecs?: Codecs; drivers?: string[] };
+  js?: { codecs?: Codecs; drivers?: string[]; brand_ids?: boolean };
   /** Reylo Migrate's settings, which its own code reads. */
   migrate?: { exclude?: unknown; schema?: string; strict_checks?: boolean };
   /** Third-party code generators run by `reylo generate`. */
   generators?: Record<string, string[]>;
+  /** Each key whose value names a variable nothing sets, with no fallback, and those variables, by name: the value keeps it as written, and is refused where it is read. */
+  unset?: Record<string, string[]>;
 };
 
 export type ResolvedProject = {
@@ -57,6 +62,8 @@ export type ResolvedProject = {
   strictParams: boolean;
   /** Whether a Postgres array column may hold nested arrays, typed at any depth and with nothing refused, as a parameter of its type takes them: false unless the file says `allow_nested_arrays: true`. */
   allowNestedArrays: boolean;
+  /** Whether TypeScript distinguishes Postgres IDs by their primary key. */
+  brandIds: boolean;
   /** Whether each statement carries a sqlcommenter comment naming its file (src/sqlcommenter.ts): true unless the file says `sqlcommenter: false`. */
   sqlcommenter: boolean;
   /** The type `.run()` gives each family of values where the file's `js.codecs` names one (src/codecs.ts). */
@@ -82,8 +89,10 @@ export type ResolvedProject = {
   error: string | undefined;
   /** Why the project file couldn't be read, which leaves every setting at its default, the directory included. */
   unread?: string | undefined;
-  /** The project file's `migrate.exclude`, as the engine read it, for Reylo Migrate's own code. */
+  /** The project file's `migrate.exclude`, as the engine read it, for Reylo Migrate's own code, which refuses it first where `need` does. */
   exclude?: unknown;
+  /** Why a key its caller reads can't be read: its value names a variable nothing sets, with no fallback. The type check's own keys are refused in `error`; a caller that reads another asks here first (`migrate.exclude`, and `dir` for the migrations). */
+  need: (key: string) => string | undefined;
   /** Whether the project file's `migrate.schema` declares the schema, in place of `schema.sql`. */
   schemaDeclared: boolean;
   /** That the file sets `url`, which Reylo does not read, and no `direct_url`: said once per project, never an error. */
@@ -377,51 +386,87 @@ const FAILED_COMMAND_TTL = 60_000;
 /** A part of `direct_url`: text as written, or a `$(command)` whose output takes its place. */
 type UrlPart = { text: string } | { command: string };
 
+/** A text with each variable replaced by its value: the text, each variable whose value it took, in order, and each it needs that nothing sets. */
+export type Interpolated = { value: string; read: string[]; unset: string[] };
+
 /**
- * `direct_url` cut into its text and its `$(command)`s. A command ends at the `)` that balances
- * its `$(`, outside quotes, as in a shell. A `$(` left open is the offset it opens at.
+ * `text` with each `${VAR}` replaced by its value, which `get` gives where something sets it, and
+ * each `${VAR:-fallback}` by its variable's, or where that is unset or empty by its fallback, read
+ * the same way, as a shell reads one; a variable that needs one nothing sets is kept as written. A
+ * name is a letter or `_`, then letters, digits and `_`, a fallback may span lines, and a `${`
+ * that opens neither stays as written. A value is never read for variables again. The engine reads
+ * a value the same way (`substitute` in engine/core/src/substitute.rs), and both are held to
+ * engine/core/src/variable-cases.json.
  */
-/**
- * `text` with each `${VAR}` replaced by `required(VAR)`, and each `${VAR:-fallback}` by `set(VAR)`,
- * or where that is unset or empty by its fallback, read the same way, as a shell reads one. A
- * `${` that opens neither stays as written.
- */
-function interpolate(text: string, set: (name: string) => string | undefined, required: (name: string) => string): string {
-  let out = "";
+export function interpolate(text: string, get: (name: string) => string | undefined): Interpolated {
+  const out: Interpolated = { value: "", read: [], unset: [] };
   let rest = text;
   for (;;) {
     const at = rest.indexOf("${");
-    if (at < 0) return out + rest;
-    out += rest.slice(0, at);
+    if (at < 0) {
+      out.value += rest;
+      return out;
+    }
+    out.value += rest.slice(0, at);
     const after = rest.slice(at + 2);
     const opened = /^([A-Za-z_][A-Za-z0-9_]*)(\}|:-)/.exec(after);
-    if (!opened) {
-      out += "${";
-      rest = after;
-    } else if (opened[2] === "}") {
-      out += required(opened[1]!);
-      rest = after.slice(opened[0].length);
-    } else {
-      const body = after.slice(opened[0].length);
-      let depth = 1;
-      let end = 0;
-      for (; end < body.length; end++) {
-        if (body.startsWith("${", end)) {
+    // Where a fallback's own `}` falls, past any `${…}` inside it; -1 where it never closes.
+    let end = -1;
+    if (opened?.[2] === ":-") {
+      for (let depth = 1, i = opened[0].length; i < after.length; i++) {
+        if (after.startsWith("${", i)) {
           depth++;
-          end++;
-        } else if (body[end] === "}" && --depth === 0) break;
+          i++;
+        } else if (after[i] === "}" && --depth === 0) {
+          end = i;
+          break;
+        }
       }
-      if (depth !== 0) {
-        out += "${";
-        rest = after;
-      } else {
-        out += set(opened[1]!) || interpolate(body.slice(0, end), set, required);
-        rest = body.slice(end + 1);
-      }
+    }
+    if (!opened || (opened[2] === ":-" && end < 0)) {
+      out.value += "${";
+      rest = after;
+      continue;
+    }
+    const name = opened[1]!;
+    const value = get(name);
+    const close = opened[2] === "}" ? opened[0].length : end + 1;
+    const fallback = opened[2] === "}" ? undefined : after.slice(opened[0].length, end);
+    rest = after.slice(close);
+    if (fallback === undefined ? value !== undefined : value) {
+      out.read.push(name);
+      out.value += value;
+      continue;
+    }
+    const read = fallback === undefined ? { value: "", read: [], unset: [name] } : interpolate(fallback, get);
+    if (read.unset.length) {
+      out.unset.push(...read.unset);
+      out.value += `\${${after.slice(0, close)}`;
+    } else {
+      out.read.push(...read.read);
+      out.value += read.value;
     }
   }
 }
 
+/** The message for a key of the project file `file` that names variables nothing sets, which names the env files read: none for `env`, which reads the environment alone (`unset_message` in engine/native/src/project.rs). */
+function unsetMessage(file: string, key: string, names: string[], envFiles: string[]): string {
+  const named = names.map((n) => `\${${n}}`).join(", ");
+  if (key === "env") return `${file}: "env" names ${named}, which the environment does not set.`;
+  return `${file}: "${key}" names ${named}, which neither the environment nor ${envFiles.join(" nor ")} sets.`;
+}
+
+/** The variables the env files set, each read by `read`, the first file to set one winning. */
+function fileVariables(files: string[], read: (path: string) => Record<string, string>): Record<string, string> {
+  const variables: Record<string, string> = {};
+  for (const path of [...files].reverse()) Object.assign(variables, read(path));
+  return variables;
+}
+
+/**
+ * `direct_url` cut into its text and its `$(command)`s. A command ends at the `)` that balances
+ * its `$(`, outside quotes, as in a shell. A `$(` left open is the offset it opens at.
+ */
 function urlParts(written: string): UrlPart[] | { open: number } {
   const parts: UrlPart[] = [];
   let text = "";
@@ -480,7 +525,7 @@ function inUserinfo(parts: UrlPart[]): Set<UrlPart> {
   return inside;
 }
 
-/** What each command printed, by directory and command: run once per process, and again on a refused login or after a failure has stood a minute. */
+/** What each command printed, by directory, command and the environment it ran in: run once per process, and again on a refused login or after a failure has stood a minute. */
 const commandOutputs = new Map<string, { value: string } | { error: string; at: number }>();
 
 /** The engine binary, whose `reylo shell -c` runs a command on Windows, or why there is none. */
@@ -494,7 +539,7 @@ function windowsShell(): { binary: string } | { error: string } {
 
 /** What a command prints, its trailing newlines dropped, or why it printed nothing usable. */
 function commandOutput(command: string, cwd: string, env: Record<string, string>, fresh: boolean): { value: string } | { error: string } {
-  const key = `${cwd}\0${command}`;
+  const key = `${cwd}\0${command}\0${JSON.stringify(Object.entries(env).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))}`;
   const kept = commandOutputs.get(key);
   if (!fresh && kept && ("value" in kept || Date.now() - kept.at < FAILED_COMMAND_TTL)) return kept;
   // On Windows, which has no sh, in Reylo's own shell, which reads it as `sh -c` does elsewhere,
@@ -538,6 +583,20 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   let config: ProjectFile = {};
   let error: string | undefined;
   let text: string | undefined;
+  let envFiles = DEFAULT_ENV_FILES.map((f) => resolve(root, f));
+  // Each env file is read once, so that every value taken from it, and where it came from, agree.
+  const envFileValues = new Map<string, Record<string, string>>();
+  const envFile = (path: string): Record<string, string> => {
+    let values = envFileValues.get(path);
+    if (!values) {
+      // Stamped before it is read, so that a change after the read shows.
+      observe(options.inputs, path);
+      envFileValues.set(path, (values = readEnvFile(path)));
+    }
+    return values;
+  };
+  const environment: Record<string, string> = {};
+  for (const [name, value] of Object.entries(env)) if (value !== undefined) environment[name] = value;
   if (file) {
     observe(options.inputs, file);
     try {
@@ -551,10 +610,19 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
     } else if (text !== undefined) {
       if (engine instanceof MissingEngine) error = `${shown(file)}: ${engine.message}`;
       else {
-        const r = engine.call({ op: "config", text });
-        if (r.status === "config") config = r.config as ProjectFile;
-        else if (r.status === "configError") error = `${shown(file)}:${place(text, r.error.start)}: ${r.error.message}`;
-        else error = `${shown(file)}: ${r.status === "error" ? r.message : `unexpected ${r.status}`}`;
+        const refused = (r: Response, read: string[]) => {
+          if (r.status === "configError") return r.error.unset ? unsetMessage(shown(file), r.error.unset.key, r.error.unset.names, read.map(shown)) : `${shown(file)}:${place(text!, r.error.start)}: ${r.error.message}`;
+          return `${shown(file)}: ${r.status === "error" ? r.message : `unexpected ${r.status}`}`;
+        };
+        // The files its variables are read from first, which the `env` key names from the environment alone.
+        const listed = engine.call({ op: "envFiles", text, environment }) as Response;
+        if (listed.status !== "envFiles") error = refused(listed, []);
+        else {
+          envFiles = (listed.env ?? DEFAULT_ENV_FILES).map((f) => resolve(root, f));
+          const r = engine.call({ op: "config", text, environment, files: fileVariables(envFiles, envFile) }) as Response;
+          if (r.status === "config") config = r.config as ProjectFile;
+          else error = refused(r, envFiles);
+        }
       }
     }
   }
@@ -565,13 +633,25 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   const below = env.REYLO_CONFIG ? undefined : misplaced(options.from ?? projectDir, env);
   if (below) error = `${shown(below.file)} is not read: Reylo reads the project file beside ${shown(below.manifest)}; move it there, or name it in REYLO_CONFIG.`;
   const unread = error;
-  const envFiles = (config.env ?? DEFAULT_ENV_FILES).map((f) => resolve(root, f));
+  // Each env file it names is an input, whether or not a value came from it, since a variable it sets would win over a later file's.
   for (const path of envFiles) observe(options.inputs, path);
+  // A key whose value names a variable nothing sets is refused where it is read, and reads as absent.
+  const unset = config.unset ?? {};
+  const within = (inner: string, outer: string) => inner === outer || inner.startsWith(`${outer}.`);
+  const need = (key: string): string | undefined => {
+    const held = Object.keys(unset).find((k) => within(k, key) || within(key, k));
+    return held === undefined ? undefined : unsetMessage(shown(file!), held, unset[held]!, envFiles.map(shown));
+  };
+  const typeCheckReads = (key: string): boolean => {
+    const refused = need(key);
+    error ??= refused;
+    return refused === undefined;
+  };
   // The process environment wins; among the files, the first that sets a variable does.
   const lookup = (name: string): { value: string; source: string } | undefined => {
     if (env[name] !== undefined) return { value: env[name]!, source: `${name} in the environment` };
     for (const path of envFiles) {
-      const value = readEnvFile(path)[name];
+      const value = envFile(path)[name];
       if (value !== undefined) return { value, source: `${name} in ${shown(path)}` };
     }
     return undefined;
@@ -604,26 +684,19 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
       // The text's ${VAR}s are Reylo's; a command's are its shell's, so that no value is read as
       // shell syntax, and its shell sees the variables the text would: the environment's, then
       // the `.env` files'.
-      const texts = parts.map((part) =>
-        "text" in part
-          ? interpolate(part.text, (name) => {
-              const hit = lookup(name);
-              if (hit?.value) sources.push(hit.source);
-              return hit?.value;
-            }, (name) => {
-              const hit = lookup(name);
-              if (!hit) missing.push(name);
-              else sources.push(hit.source);
-              return hit?.value ?? "";
-            })
-          : undefined,
-      );
+      const texts = parts.map((part) => {
+        if (!("text" in part)) return undefined;
+        const read = interpolate(part.text, (name) => lookup(name)?.value);
+        missing.push(...read.unset);
+        for (const name of read.read) sources.push(lookup(name)!.source);
+        return read.value;
+      });
       urlSource += sources.length ? `, ${sources.join(", ")}` : "";
       if (missing.length) {
-        error ??= `${shown(file!)}: "direct_url" names ${missing.map((m) => `\${${m}}`).join(", ")}, which neither the environment nor ${envFiles.map(shown).join(" nor ")} sets.`;
+        error ??= unsetMessage(shown(file!), "direct_url", missing, envFiles.map(shown));
       } else if (parts.some((part) => "command" in part)) {
         const shellEnv: Record<string, string> = {};
-        for (const path of [...envFiles].reverse()) Object.assign(shellEnv, readEnvFile(path));
+        for (const path of [...envFiles].reverse()) Object.assign(shellEnv, envFile(path));
         for (const [name, value] of Object.entries(options.inputs ? env : { ...process.env, ...env })) if (value !== undefined) shellEnv[name] = value;
         const encoded = inUserinfo(parts);
         const build = (fresh: boolean): { url: string } | { error: string } => {
@@ -682,13 +755,13 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   const watched = [...new Set([...(file ? [file] : []), ...both, ...(below ? [below.file] : []), ...markers]), ...envFiles, ...(dialect === "sqlite" ? ["package.json", "pnpm-workspace.yaml"].map((f) => join(own ?? root, f)) : [])];
   // No URL names the database: the entries of the cache, which a build with no URL reads
   // (src/analyze.ts), do where they are all of one dialect.
-  const cache = join(resolve(root, config.dir ?? "reylo"), ".cache");
+  const cache = join(resolve(root, (typeCheckReads("dir") ? config.dir : undefined) ?? "reylo"), ".cache");
   const cached = url ? [] : cachedDialects(cache);
   if (cached.length === 1) dialect = cached[0];
   // Checked against the dialect a URL or the cache names, and taken only then: with neither, a build
   // reads whichever dialect's cache entries it finds, which a list of another's drivers would refuse.
   const known = url ? dialect !== undefined : cached.length === 1;
-  const drivers = known ? config.js?.drivers : undefined;
+  const drivers = known && typeCheckReads("js.drivers") ? config.js?.drivers : undefined;
   if (drivers !== undefined) {
     // The place of a name in the key's list, or of the key.
     const at = (name?: string) => {
@@ -699,7 +772,7 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
     };
     error ??= driversProblem(drivers, dialect!, at);
   }
-  return { file, root, package: own ?? root, cache, markers, dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, ...(drivers !== undefined && { drivers }), url, urlSource, refreshUrl, watched, error, unread, ...(config.migrate?.exclude !== undefined && { exclude: config.migrate.exclude }), schemaDeclared: config.migrate?.schema !== undefined, notice, missingUrl };
+  return { file, root, package: own ?? root, cache, markers, dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, brandIds: config.js?.brand_ids ?? true, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, ...(drivers !== undefined && { drivers }), url, urlSource, refreshUrl, watched, error, unread, ...(config.migrate?.exclude !== undefined && { exclude: config.migrate.exclude }), schemaDeclared: config.migrate?.schema !== undefined, notice, missingUrl, need };
 }
 
 /** Why `js.drivers` can't name the drivers of a `dialect` project, the place of a name, or of the key, written by `at`. */
@@ -734,15 +807,64 @@ export function sqliteUrlProblem(url: string): string | undefined {
  * in-memory database (`sqlite_path` in engine/core/src/url.rs; both are held to
  * sqlite-url-cases.json): the query and the fragment are no part of the path, which is
  * percent-decoded, and `:memory:` under any scheme, or a `mode=memory` option, is the in-memory database.
+ * A `..` stays as written, for the system to resolve: it follows a link before the `..` after it, so
+ * that the file is the one the app's own driver, the binary and the migrations open.
  */
 export function sqlitePath(url: string, baseDir: string): string {
+  const raw = writtenPath(url);
+  if (raw === ":memory:" || isAbsolute(raw)) return raw;
+  // Windows takes a `..` from the text itself, as `resolve` does, which also reads a path that names a drive alone (`C:app.db`).
+  return process.platform === "win32" ? resolve(baseDir, raw) : under(resolve(baseDir), segments(raw));
+}
+
+/**
+ * The name a SQLite URL's database keeps its entries in `reylo/.cache/` by (`sqlite_name` in
+ * engine/core/src/url.rs; both are held to sqlite-name-cases.json): `root`'s real directory, since the
+ * type check and a bundler may spell it two ways (through a link, by a Windows short name, in another
+ * drive-letter case) and a bundler watches the entry of the name it reads, and the URL's path from
+ * there without its `.` segments and repeated separators. A link below the root stays as written, so
+ * that a database keeps its name where the link is pointed elsewhere or leads nowhere. An absolute
+ * path is as the URL writes it.
+ *
+ * A `..` is taken in the order the system takes it, so that two files opened never share a name.
+ * Where a link is followed first, it stays as written after the real directory. Windows takes it from
+ * the path's text first (`textual`), so that one out of a linked root leads beside the link: it is
+ * taken from the text here too, and the directory it leads to is the one named by its real path.
+ */
+export function sqliteName(url: string, root: string, textual = process.platform === "win32"): string {
+  const raw = writtenPath(url);
+  if (raw === ":memory:" || isAbsolute(raw)) return raw;
+  let dir = resolve(root);
+  const below: string[] = [];
+  for (const part of segments(raw)) {
+    if (part !== ".." || !textual) below.push(part);
+    else if (below.pop() === undefined) dir = dirname(dir);
+  }
+  return under(canonical(dir), below);
+}
+
+/** The path a SQLite URL writes, decoded, or `:memory:`. */
+function writtenPath(url: string): string {
   const [written, query] = queryOf(url);
   if (query.split("&").includes("mode=memory")) return ":memory:";
   const unusable = sqliteUrlProblem(url);
   if (unusable) throw new Error(`Cannot read the SQLite URL ${url}: ${unusable}.`);
-  const raw = /^file:\/\//i.test(url) ? fileURLToPath(url) : percentDecode(written.replace(/^(file|sqlite):(\/\/)?/i, ""));
-  if (raw === ":memory:") return raw;
-  return isAbsolute(raw) ? raw : resolve(baseDir, raw);
+  if (!/^file:\/\//i.test(url)) return percentDecode(written.replace(/^(file|sqlite):(\/\/)?/i, ""));
+  // A URL's parser takes the `.` and `..` segments from the text, so each of their dots is given to it
+  // behind a NUL, and a NUL the URL writes behind another, which keeps a path no file has from naming one.
+  const dots = /(?<=[/\\])(?:\.|%2e){1,2}(?=[/\\?#]|$)/gi;
+  const kept = url.replace(/%00|\0/g, "%00%00").replace(dots, (segment) => segment.replace(/\.|%2e/gi, "%00."));
+  return fileURLToPath(kept).replace(/\0([\0.])/g, "$1");
+}
+
+/** A path's segments, without its `.` ones and repeated separators. */
+function segments(path: string): string[] {
+  return path.split(sep === "\\" ? /[\\/]/ : "/").filter((part) => part !== "" && part !== ".");
+}
+
+/** `parts` below `dir`, each `..` among them kept, which `join` would take from the text. */
+function under(dir: string, parts: string[]): string {
+  return parts.reduce((path, part) => `${path.endsWith(sep) ? path : path + sep}${part}`, dir);
 }
 
 /**

@@ -3,7 +3,9 @@
 //! nothing but read tables ([`reads_only`]): ClickHouse runs code a statement calls as it reads,
 //! so a SELECT may write, run a command or reach past the database as surely as a write does.
 //!
-//! The tree is the one the server resolves the statement to (`EXPLAIN QUERY TREE`): each function
+//! The tree is the one the server resolves the statement to, before its passes rewrite it
+//! (`EXPLAIN QUERY TREE passes = 1`), which keeps both branches of a choice a subquery's answer
+//! settles where the rewritten tree keeps only the one the data takes today: each function
 //! it calls, each table it reads and each table function, those of its subqueries and of what the
 //! server folded into a constant included ([`crate::tree::reached`]). Each is what the server says
 //! it is:
@@ -14,15 +16,17 @@
 //!   server's own, those of the category `AI` call a model's provider and [`EXTERNAL`] lists the
 //!   rest that reach past the database. A dictionary function reads the dictionary its first
 //!   argument names, and `joinGet` the Join table.
-//! - A table, by its engine. One that keeps its rows in ClickHouse ([`keeps`]), or passes on
-//!   those other tables of ClickHouse's keep ([`passes`]), is read; a view is read as its query
-//!   is, which is read in turn; an `Executable` table runs a command; any other reads past
-//!   ClickHouse: a URL, a file, another database, a queue it consumes.
+//! - A table, by its engine. One that keeps its rows in ClickHouse ([`keeps`]), or stands for one
+//!   ClickHouse keeps ([`stands_for`]), is read; a view is read as its query is, which is read in
+//!   turn, and a materialized view as its target is, which the round after reads (a server that
+//!   names no view's target in `system.tables`, as those before 26.6 do not, leaves it unread); one that reads other tables its definition chooses ([`forwards`]), whose engines the
+//!   tree does not show, and an `Executable` table, which runs a command, are unread; any other
+//!   reads past ClickHouse: a URL, a file, another database, a queue it consumes.
 //! - A table function, by `system.table_functions`, whose `allow_readonly` is the server's word
-//!   that it modifies nothing and reaches no host a statement names. Of those, [`NAMED`] read
-//!   no table the tree does not name, [`UNNAMED`] read tables it does not, and any other, as
-//!   `eval`, which runs a query a text holds, is unread. `executable` runs a command, and any
-//!   other reaches past ClickHouse.
+//!   that it modifies nothing and reaches no host a statement names. Of those, [`NAMED`] read no
+//!   table, and any other is unread: `merge` and `cluster` read tables whose engines the tree does
+//!   not show, and `eval` runs a query a text holds. `executable` runs a command, and any other
+//!   reaches past ClickHouse.
 //!
 //! A write writes the table it names, and the SELECT it is checked as is read as a statement is
 //! ([`of_write`]). It also runs its table's defaults, read the same way, and an INSERT the
@@ -39,8 +43,8 @@
 //! (`additional_result_filter`) is SQL the tree writes as text, which may call anything: what it
 //! runs is unread.
 //!
-//! What a table or a dictionary is made over is taken as ClickHouse's own: the tables one passes
-//! on the rows of, the source a dictionary reads, whether the server loads it ahead or, for a
+//! What a table or a dictionary is made over is taken as ClickHouse's own: the table one stands
+//! for, the source a dictionary reads, whether the server loads it ahead or, for a
 //! direct or cache layout, on a call, and the default it computes as a read where a column was
 //! added after a part's rows were written. Each is made by whoever made the table or the
 //! dictionary, which no statement shows. A
@@ -81,20 +85,31 @@ const JOINS: &[&str] = &["joinGet", "joinGetOrNull"];
 /// makes its rows of its arguments. `view` is none of them: the tree holds its query unread.
 const NAMED: &[&str] = &["numbers", "numbers_mt", "primes", "values", "SQLStandardValues", "null", "generateRandom", "generate_series", "generateSeries", "input", "fuzzJSON", "fuzzQuery"];
 
-/// The table functions a read-only user may call that read tables of ClickHouse's their
-/// arguments name, which the tree does not.
-const UNNAMED: &[&str] = &["merge", "cluster", "clusterAllReplicas"];
-
 /// Whether a table of `engine` keeps its own rows in ClickHouse, or makes or drops them, so that
 /// neither reading it nor writing it reaches another table or past the database.
 fn keeps(engine: &str) -> bool {
     engine.ends_with("MergeTree") || matches!(engine, "Memory" | "Log" | "TinyLog" | "StripeLog" | "Set" | "Join" | "Null" | "EmbeddedRocksDB" | "KeeperMap" | "GenerateRandom")
 }
 
-/// Whether a table of `engine` passes on the rows other tables of ClickHouse's keep: reading it
-/// reads those, and writing it writes them, and whatever they feed.
-fn passes(engine: &str) -> bool {
-    matches!(engine, "Distributed" | "Merge" | "Buffer" | "MaterializedView" | "Alias" | "Dictionary" | "TimeSeries")
+/// Whether a table of `engine` stands for one ClickHouse keeps, read as it: the same table on
+/// each server of a cluster (`Distributed`), a dictionary's data, a time series' tables. Writing
+/// it writes those, and whatever they feed.
+fn stands_for(engine: &str) -> bool {
+    matches!(engine, "Distributed" | "Dictionary" | "TimeSeries")
+}
+
+/// The question of the catalog about the table each of the materialized views `views` (each by
+/// its database's name and its own) writes and is read as: rows `('target', view's database,
+/// view's name, target's database, target's name, target's engine, target's query)`.
+fn targets(views: &BTreeSet<(String, String)>) -> String {
+    let listed = views.iter().map(|(database, name)| format!("({}, {})", literal(database), literal(name))).collect::<Vec<_>>().join(", ");
+    format!("SELECT 'target', m.database, m.name, t.database, t.name, t.engine, t.as_select FROM system.tables AS m INNER JOIN system.tables AS t ON t.database = m.target_database AND t.name = m.target_table WHERE (m.database, m.name) IN ({listed})")
+}
+
+/// Whether a table of `engine` reads other tables of the server's that its definition chooses, by
+/// a pattern or by a name, of any engine: one of them may run a command or reach past the server.
+fn forwards(engine: &str) -> bool {
+    matches!(engine, "Merge" | "Buffer" | "Alias")
 }
 
 /// Whether running a statement that may do `capabilities` reads tables and does nothing else:
@@ -216,127 +231,6 @@ fn readable(text: &str) -> bool {
     lex::lex(text, Dialect::Clickhouse).is_ok_and(|lexed| unreadable_name(text, &lexed).is_none())
 }
 
-/// What the catalog says of what the type check may set running as it describes a statement
-/// ([`runs_while_checked`]): the functions that run code of a user's or call a model's provider,
-/// with `generateSerialID`, and the names that stand for them; each SQL function, with its
-/// definition; each table that runs a command, and each view, with its query; and the current
-/// database.
-const RUNS: &str = "SELECT 'function', name, toString(case_insensitive), toString(origin), categories FROM system.functions WHERE origin NOT IN ('System', 'SQLUserDefined') OR categories = 'AI' OR name = 'generateSerialID' OR alias_to IN (SELECT name FROM system.functions WHERE categories = 'AI')
-UNION ALL SELECT 'sql', name, '', '', create_query FROM system.functions WHERE origin = 'SQLUserDefined'
-UNION ALL SELECT 'table', database, name, engine, as_select FROM system.tables WHERE engine IN ('Executable', 'ExecutablePool', 'View')
-UNION ALL SELECT 'database', currentDatabase(), '', '', ''";
-
-/// Whether the type check would set code running past the server as it describes the statements
-/// `statements` (a SELECT, or what a write is checked as), and if so why. ClickHouse computes a call
-/// whose arguments hold no column as it reads a statement, and runs a subquery it reads as a value
-/// then too, and the type check describes a statement several times, so a call in either place
-/// would run each time: one to an executable or a WebAssembly function, a command of the server's,
-/// or to an AI function, a call to a model's provider, and `generateSerialID` in such a subquery,
-/// which advances its counter. ClickHouse runs an `Executable` table's command, and the
-/// `executable()` function's, as it describes a statement that reads one. A view is read for the
-/// same by its query, and a SQL function by its definition. The question is asked of the parse
-/// (`EXPLAIN QUERY TREE run_passes = 0`), which the server builds and runs nothing for, before
-/// anything is described.
-pub fn runs_while_checked(statements: &[String], host: &Host) -> Lazy<Option<String>> {
-    let catalog = host.query(RUNS, Vec::new(), Scope::Statement);
-    let parsed = |text: &String| host.query(&format!("{}{text}", crate::clickhouse::PARSED), Vec::new(), Scope::Statement);
-    let first: Vec<_> = statements.iter().map(parsed).collect();
-    let Ok(rows) = catalog? else { return Some(None) };
-    let rows: Vec<Vec<&str>> = rows.iter().map(|row| texts(row)).collect();
-    let current = rows.iter().find(|row| row.first() == Some(&"database")).and_then(|row| row.get(1).copied()).unwrap_or_default();
-    let lower = |name: &str| name.to_lowercase();
-    // The functions whose calls run past the server, by kind, each also by its names in any case
-    // where the server reads it so.
-    let mut commands: Vec<(String, bool, &str)> = Vec::new();
-    for row in rows.iter().filter(|row| row.first() == Some(&"function") && row.len() == 5) {
-        let what = if row[1] == "generateSerialID" {
-            "serial"
-        } else if row[3] == "System" {
-            "provider"
-        } else {
-            "command"
-        };
-        commands.push((row[1].to_string(), row[2] == "1", what));
-    }
-    // A SQL function whose definition names one of them, or another such SQL function, is read as it.
-    let sql: Vec<(&str, String)> = rows.iter().filter(|row| row.first() == Some(&"sql") && row.len() == 5).map(|row| (row[1], lower(row[4]))).collect();
-    loop {
-        let known: Vec<(String, &str)> = commands.iter().map(|(name, _, what)| (lower(name), *what)).collect();
-        let more: Vec<(String, bool, &str)> = sql
-            .iter()
-            .filter(|(name, _)| !commands.iter().any(|(known, ..)| known == name))
-            .filter_map(|(name, definition)| {
-                let named: Vec<&str> = known.iter().filter(|(known, _)| definition.contains(known.as_str())).map(|(_, what)| *what).collect();
-                let what = ["command", "provider", "serial"].into_iter().find(|what| named.contains(what))?;
-                Some((name.to_string(), false, what))
-            })
-            .collect();
-        if more.is_empty() {
-            break;
-        }
-        commands.extend(more);
-    }
-    let kind_of = |name: &str| commands.iter().find(|(known, insensitive, _)| known == name || (*insensitive && lower(known) == lower(name))).map(|(_, _, what)| *what);
-    let tables: Vec<(&str, &str, &str, &str)> = rows.iter().filter(|row| row.first() == Some(&"table") && row.len() == 5).map(|row| (row[1], row[2], row[3], row[4])).collect();
-    let run = |name: &str, what: &str| match what {
-        "command" => format!("the command the server runs for {name}"),
-        "provider" => format!("a call of {name} to the model's provider"),
-        _ => format!("{name}, which advances its counter"),
-    };
-    let mut views: BTreeSet<String> = BTreeSet::new();
-    let mut answers = first;
-    for depth in 0..DEPTH {
-        let mut next: Vec<String> = Vec::new();
-        for answer in std::mem::take(&mut answers) {
-            // A statement the server cannot parse is described by nothing, and a view's query
-            // that does not parse alone, as a parameterized view's, is left to the run.
-            let Ok(found) = answer? else { continue };
-            let lines = crate::clickhouse::node_lines(&found);
-            let (calls, named) = tree::written_calls(&lines);
-            // A name that writes a call's name where no call stands may part a call's line from
-            // what tells where it stands.
-            let placed: Vec<&str> = calls.iter().flatten().map(|call| call.name.as_str()).collect();
-            if let Some(name) = named.iter().find(|name| kind_of(name).is_some() && !placed.contains(&name.as_str())) {
-                return Some(Some(format!("The type check cannot tell where this statement calls {name}, since a name in it holds a line break, and checking a call of {name} may run it: write the name without the line break.")));
-            }
-            for call in calls.iter().flatten() {
-                let Some(what) = kind_of(&call.name) else { continue };
-                if call.in_subquery {
-                    return Some(Some(format!("ClickHouse runs a subquery that gives a value as it reads the statement, and the type check reads the statement several times, so checking it would run {} each time. Call {} outside the subquery, in the statement's own SELECT.", run(&call.name, what), call.name)));
-                }
-                if call.constant && what != "serial" {
-                    return Some(Some(format!("ClickHouse computes {name}(…) as it reads the statement, since no column is among its arguments, and the type check reads the statement several times, so checking it would run {} each time. Wrap an argument in materialize(…), ClickHouse's own function that turns a constant into a full column, so that the server leaves the call to the run: {name}(materialize(…)).", run(&call.name, what), name = call.name)));
-                }
-            }
-            for name in tree::tables(&lines) {
-                let matched: Vec<&(&str, &str, &str, &str)> = tables.iter().filter(|(database, table, ..)| name == format!("{database}.{table}") || (*database == current && name == *table)).collect();
-                if matched.is_empty() && name == "executable" {
-                    return Some(Some("ClickHouse runs the command of executable(…) as it describes a statement that reads it, and the type check describes the statement several times, so checking it would run the command each time. Reylo types no statement that reads executable(…).".to_string()));
-                }
-                for (database, table, engine, query) in matched {
-                    match *engine {
-                        "View" => {
-                            if views.insert(format!("{database}.{table}")) && !query.is_empty() {
-                                next.push(query.to_string());
-                            }
-                        }
-                        _ => return Some(Some(format!("ClickHouse runs the command of the {engine} table {name} as it describes a statement that reads it, and the type check describes the statement several times, so checking it would run the command each time. Reylo types no statement that reads an {engine} table."))),
-                    }
-                }
-            }
-        }
-        if next.is_empty() {
-            return Some(None);
-        }
-        // Views nested deeper than the engine reads are left to the run, as the verdict leaves them unread.
-        if depth + 1 == DEPTH {
-            return Some(None);
-        }
-        answers = next.iter().map(parsed).collect();
-    }
-    Some(None)
-}
-
 /// A text in quotes, as a literal of a query of the engine's own.
 fn literal(text: &str) -> String {
     crate::types::quoted(text)
@@ -401,8 +295,11 @@ fn reach(trees: Vec<String>, mut written: Option<Written>, host: &Host) -> Lazy<
     // The tables and dictionaries a call names, to be asked of the catalog with the next round's.
     let mut named: BTreeSet<String> = BTreeSet::new();
     let mut dictionary_names: BTreeSet<String> = BTreeSet::new();
+    // The materialized views read, by database and name, whose targets the next round reads.
+    let mut materialized: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut followed: BTreeSet<(String, String)> = BTreeSet::new();
     for _ in 0..DEPTH {
-        if trees.is_empty() && written.is_none() && named.is_empty() && dictionary_names.is_empty() {
+        if trees.is_empty() && written.is_none() && named.is_empty() && dictionary_names.is_empty() && materialized.is_empty() {
             return Some(capabilities);
         }
         // A text whose names may read as the tree's own lines is asked nothing.
@@ -410,7 +307,7 @@ fn reach(trees: Vec<String>, mut written: Option<Written>, host: &Host) -> Lazy<
             unread(&mut capabilities);
             trees.retain(|(text, _)| readable(text));
         }
-        let answers: Vec<_> = trees.iter().map(|(text, set)| host.query(&format!("{}{text}{}", crate::clickhouse::TREE, if *set { SETTINGS } else { "" }), Vec::new(), Scope::Statement)).collect();
+        let answers: Vec<_> = trees.iter().map(|(text, set)| host.query(&format!("{}{text}{}", crate::clickhouse::ANALYZED, if *set { SETTINGS } else { "" }), Vec::new(), Scope::Statement)).collect();
         let mut reached = Reached::default();
         let mut again = Vec::new();
         for ((text, set), answer) in std::mem::take(&mut trees).into_iter().zip(answers) {
@@ -429,14 +326,20 @@ fn reach(trees: Vec<String>, mut written: Option<Written>, host: &Host) -> Lazy<
         // The dictionaries the calls of this round name are asked in the next, with what the
         // catalog says the calls are.
         let asked_dictionaries = std::mem::take(&mut dictionary_names);
+        let asked_targets = std::mem::take(&mut materialized);
         let rows = catalog(&reached, &named, written.as_ref()).map(|sql| host.query(&sql, Vec::new(), Scope::Statement));
         let found = (!asked_dictionaries.is_empty()).then(|| host.query(&dictionaries(&asked_dictionaries), Vec::new(), Scope::Statement));
+        let aimed = (!asked_targets.is_empty()).then(|| host.query(&targets(&asked_targets), Vec::new(), Scope::Statement));
         let rows = match rows {
             Some(rows) => rows?,
             None => Ok(Vec::new()),
         };
         let found = match found {
             Some(found) => Some(found?),
+            None => None,
+        };
+        let aimed = match aimed {
+            Some(aimed) => Some(aimed?),
             None => None,
         };
         let Ok(rows) = rows else {
@@ -499,6 +402,10 @@ fn reach(trees: Vec<String>, mut written: Option<Written>, host: &Host) -> Lazy<
                 _ => unread(&mut capabilities),
             }
         }
+        // Each table read, by its database, its name, its engine and its query: those the trees
+        // name, and the targets of the materialized views the last round read, a target each read
+        // as it is; a materialized view the server names no target of is unread.
+        let mut read: Vec<(String, String, String, String)> = Vec::new();
         for name in &reached.tables {
             // A name with what the server writes of FINAL after it, which a name may hold too: either.
             let bare = name.rsplit_once(", final: ").map(|(bare, _)| bare);
@@ -506,21 +413,36 @@ fn reach(trees: Vec<String>, mut written: Option<Written>, host: &Host) -> Lazy<
             if matched.is_empty() {
                 unread(&mut capabilities);
             }
-            for row in matched {
-                let (database, table, engine, query) = (row[1], row[2], row[3], row[4]);
-                capabilities.touch(table_name(database, table), Access::Read);
-                match engine {
-                    _ if database == "system" || keeps(engine) || passes(engine) => {}
-                    // A view's query, read in the next round, once however many times it is read.
-                    "View" if query.is_empty() => unread(&mut capabilities),
-                    "View" => {
-                        if views.insert(table_name(database, table)) {
-                            trees.push((query.to_string(), false));
-                        }
-                    }
-                    "Executable" | "ExecutablePool" => unread(&mut capabilities),
-                    _ => capabilities.external = true,
+            read.extend(matched.into_iter().map(|row| (row[1].to_string(), row[2].to_string(), row[3].to_string(), row[4].to_string())));
+        }
+        if !asked_targets.is_empty() {
+            let aimed: Vec<Vec<&str>> = aimed.as_ref().and_then(|aimed| aimed.as_ref().ok()).map(|rows| rows.iter().map(|row| texts(row)).collect()).unwrap_or_default();
+            for (database, name) in &asked_targets {
+                let target = aimed.iter().find(|row| row.len() == 7 && row[1] == database && row[2] == name);
+                match target {
+                    Some(row) => read.push((row[3].to_string(), row[4].to_string(), row[5].to_string(), row[6].to_string())),
+                    None => unread(&mut capabilities),
                 }
+            }
+        }
+        for (database, table, engine, query) in read {
+            capabilities.touch(table_name(&database, &table), Access::Read);
+            match engine.as_str() {
+                _ if database == "system" || keeps(&engine) || stands_for(&engine) => {}
+                // A view's query, read in the next round, once however many times it is read.
+                "View" if query.is_empty() => unread(&mut capabilities),
+                "View" => {
+                    if views.insert(table_name(&database, &table)) {
+                        trees.push((query, false));
+                    }
+                }
+                "MaterializedView" => {
+                    if followed.insert((database.clone(), table.clone())) {
+                        materialized.insert((database, table));
+                    }
+                }
+                engine if forwards(engine) || matches!(engine, "Executable" | "ExecutablePool") => unread(&mut capabilities),
+                _ => capabilities.external = true,
             }
         }
         for name in &reached.table_functions {
@@ -531,7 +453,6 @@ fn reach(trees: Vec<String>, mut written: Option<Written>, host: &Host) -> Lazy<
             };
             match (row.get(2).copied(), name.as_str()) {
                 (Some("1"), name) if NAMED.contains(&name) => {}
-                (Some("1"), name) if UNNAMED.contains(&name) => capabilities.unknown_tables(),
                 (Some("1"), _) | (_, "executable") => unread(&mut capabilities),
                 _ => {
                     capabilities.external = true;
@@ -551,7 +472,7 @@ fn reach(trees: Vec<String>, mut written: Option<Written>, host: &Host) -> Lazy<
                 engine if keeps(engine) => {}
                 // The tables it passes its rows on to, and the views they feed, are named nowhere here;
                 // a write to a view is the server's error, and one to an Executable table runs its command.
-                engine if passes(engine) || matches!(engine, "View" | "Executable" | "ExecutablePool") => unread(&mut capabilities),
+                engine if stands_for(engine) || forwards(engine) || matches!(engine, "View" | "MaterializedView" | "Executable" | "ExecutablePool") => unread(&mut capabilities),
                 _ => capabilities.external = true,
             }
             if target.feeds && row[5] != "0" {
@@ -563,9 +484,12 @@ fn reach(trees: Vec<String>, mut written: Option<Written>, host: &Host) -> Lazy<
             }
         }
     }
-    // Views nested deeper than the engine reads.
-    if !trees.is_empty() {
+    // Views nested deeper than the engine reads, and the tables and dictionaries their calls name.
+    if !trees.is_empty() || !materialized.is_empty() {
         unread(&mut capabilities);
+    }
+    if !named.is_empty() || !dictionary_names.is_empty() {
+        capabilities.unknown_tables();
     }
     Some(capabilities)
 }
@@ -590,9 +514,8 @@ mod tests {
         defaults: Vec<(&'static str, &'static str, &'static str)>,
         table_functions: Vec<(&'static str, &'static str)>,
         dictionaries: Vec<(&'static str, &'static str)>,
-        /// The parse of each text, and what the catalog says of what may run as one is described.
-        parsed: Vec<(String, String)>,
-        runs: Vec<[&'static str; 5]>,
+        /// Each materialized view of `app` by its name, with its target's `database.name`.
+        targets: Vec<(&'static str, &'static str)>,
     }
 
     impl Server {
@@ -617,15 +540,8 @@ mod tests {
 
         fn answer(&self, sql: &str) -> Result<Vec<Vec<Value>>, DbError> {
             let missing = || DbError { message: format!("Code: 62. DB::Exception: no answer for {sql}"), code: Some("62".into()), position: None };
-            if sql == RUNS {
-                return Ok(self.runs.iter().map(|row| row.iter().map(|value| json!(value)).collect()).collect());
-            }
-            if let Some(text) = sql.strip_prefix(crate::clickhouse::PARSED) {
-                let (_, tree) = self.parsed.iter().find(|(asked, _)| asked == text).ok_or_else(missing)?;
-                return Ok(tree.lines().map(|line| vec![json!(line)]).collect());
-            }
             // The tree of a text, or of the text asked with SETTINGS where the server gives no other for that.
-            if let Some(text) = sql.strip_prefix(crate::clickhouse::TREE) {
+            if let Some(text) = sql.strip_prefix(crate::clickhouse::ANALYZED) {
                 let found = |text: &str| self.trees.iter().find(|(asked, _)| asked == text).map(|(_, tree)| tree);
                 let tree = found(text).or_else(|| text.strip_suffix(SETTINGS).and_then(found)).ok_or_else(missing)?;
                 return Ok(tree.lines().map(|line| vec![json!(line)]).collect());
@@ -633,6 +549,17 @@ mod tests {
             let quoted = |text: &str| literal(text);
             if sql.starts_with("SELECT database, name FROM system.dictionaries") {
                 return Ok(self.dictionaries.iter().filter(|(database, name)| sql.contains(&quoted(&format!("{database}.{name}"))) || sql.contains(&quoted(name))).map(|(database, name)| vec![json!(database), json!(name)]).collect());
+            }
+            if sql.starts_with("SELECT 'target'") {
+                return Ok(self
+                    .targets
+                    .iter()
+                    .filter(|(view, _)| sql.contains(&format!("({}, {})", quoted("app"), quoted(view))))
+                    .filter_map(|(view, target)| {
+                        let (database, name, engine, query, _) = self.tables.iter().find(|(database, name, ..)| format!("{database}.{name}") == *target)?;
+                        Some(["target", "app", view, database, name, engine, query.as_str()].iter().map(|value| json!(value)).collect())
+                    })
+                    .collect());
             }
             let mut rows = Vec::new();
             for part in sql.split("\nUNION ALL ") {
@@ -676,7 +603,7 @@ mod tests {
                 answers.insert(
                     id,
                     match server.answer(&sql) {
-                        Ok(rows) => Answer::Rows { rows },
+                        Ok(rows) => Answer::Rows { rows: rows.into() },
                         Err(error) => Answer::Error { error },
                     },
                 );
@@ -716,7 +643,7 @@ mod tests {
         assert!(reads_only(&capabilities));
         // A query with no FROM reads `system.one`, which is named for none.
         let server = Server::new().tree("SELECT 1", &query("system.one", &["CONSTANT id: 2, constant_value: UInt64_1, constant_value_type: UInt8"]));
-        assert_eq!(run(&server, |host| of_select("SELECT 1", false, host)), (Capabilities::default(), vec![format!("{}SELECT 1", crate::clickhouse::TREE)]));
+        assert_eq!(run(&server, |host| of_select("SELECT 1", false, host)), (Capabilities::default(), vec![format!("{}SELECT 1", crate::clickhouse::ANALYZED)]));
     }
 
     #[test]
@@ -727,7 +654,7 @@ mod tests {
         server.functions.extend([("__getScalar", "System", "Internal"), ("generateSerialID", "System", "Other")]);
         let (capabilities, asked) = run(&server, |host| of_select(text, false, host));
         assert_eq!(capabilities, Capabilities { external: true, ..Capabilities::default() });
-        assert_eq!(asked[..2], [format!("{}{text}", crate::clickhouse::TREE), format!("{}{text}{SETTINGS}", crate::clickhouse::TREE)]);
+        assert_eq!(asked[..2], [format!("{}{text}", crate::clickhouse::ANALYZED), format!("{}{text}{SETTINGS}", crate::clickhouse::ANALYZED)]);
         // One the tree asked again still leaves out.
         let still = Server { trees: vec![(text.to_string(), hidden)], ..Server::new() };
         assert_eq!(select(&still, text), unread_capabilities());
@@ -935,6 +862,20 @@ mod tests {
             .table("app", "t, final: 1", "Executable");
         assert_eq!(select(&server, "posing"), unread_capabilities());
         assert_eq!(select(&server, "final"), unread_capabilities());
+        // A materialized view is read as its target is: one ClickHouse keeps, or one that reads a URL.
+        let mut server = Server::new()
+            .tree("kept", &query("app.mv", &[]))
+            .tree("fetched", &query("app.mvu", &[]))
+            .tree("aimless", &query("app.mvx", &[]))
+            .table("app", "mv", "MaterializedView")
+            .table("app", "mvu", "MaterializedView")
+            .table("app", "mvx", "MaterializedView")
+            .table("app", "copies", "MergeTree")
+            .table("app", "rows", "URL");
+        server.targets.extend([("mv", "app.copies"), ("mvu", "app.rows")]);
+        assert_eq!(select(&server, "kept"), Capabilities { tables: tables(&[("app.copies", Access::Read), ("app.mv", Access::Read)]), ..Capabilities::default() });
+        assert_eq!(select(&server, "fetched"), Capabilities { tables: tables(&[("app.mvu", Access::Read), ("app.rows", Access::Read)]), external: true, ..Capabilities::default() });
+        assert_eq!(select(&server, "aimless"), unread_capabilities());
         // Views nested as deep as the engine reads, each over the next and the last over a table,
         // and one deeper.
         let nested = |views: usize| {
@@ -948,6 +889,16 @@ mod tests {
         };
         assert!(reads_only(&nested(DEPTH - 1)));
         assert_eq!(nested(DEPTH), unread_capabilities());
+        // A Join table a call names in the deepest view the engine reads, which no round after asks of.
+        let mut server = Server::new().tree("joined", &query("app.v0", &[])).table("app", "j", "Join");
+        server.functions.push(("joinGet", "System", "Other"));
+        for depth in 0..DEPTH - 1 {
+            let text = format!("SELECT * FROM app.v{}", depth + 1);
+            let inner = if depth + 2 == DEPTH { query("system.one", &["FUNCTION id: 2, function_name: joinGet, function_type: ordinary, result_type: String\n        ARGUMENTS\n          LIST id: 3, nodes: 1\n            CONSTANT id: 4, constant_value: 'j', constant_value_type: String"]) } else { query(&format!("app.v{}", depth + 1), &[]) };
+            server = server.view(Box::leak(format!("v{depth}").into_boxed_str()), &text).tree(&text, &inner);
+        }
+        let joined = select(&server, "joined");
+        assert!(joined.tables_unknown() && reads_only(&joined), "{joined:?}");
     }
 
     #[test]
@@ -963,9 +914,8 @@ mod tests {
         server.table_functions.extend([("numbers", "1"), ("url", "0"), ("merge", "1"), ("executable", "0"), ("eval", "1"), ("view", "1")]);
         assert_eq!(select(&server, "numbers"), Capabilities::default());
         assert_eq!(select(&server, "url"), Capabilities { tables: CapabilityTables::Unknown(Unknown::Unknown), external: true, ..Capabilities::default() });
-        // merge() reads tables its arguments name, which the tree does not: it still only reads.
-        let merged = select(&server, "merge");
-        assert!(merged.tables_unknown() && reads_only(&merged));
+        // merge() reads tables its arguments choose, of any engine.
+        assert_eq!(select(&server, "merge"), unread_capabilities());
         assert_eq!(select(&server, "executable"), unread_capabilities());
         // eval() runs a query a text holds, whatever the server lets a read-only user call, and the
         // tree holds view()'s query unread.
@@ -1016,77 +966,6 @@ mod tests {
         assert_eq!(run(&server, |host| of_write(None, Some(Target::Table(Written { database: None, table: "t".into(), defaults: true, feeds: true })), host)).0, unread_capabilities());
         assert_eq!(run(&server, |host| of_write(Some(Vec::new()), Some(Target::Unnamed), host)).0, unread_capabilities());
         assert_eq!(run(&server, write("missing", true, true)).0, unread_capabilities());
-    }
-
-    /// A server whose catalog has an executable function, `side_effect`, an AI function, a SQL
-    /// function over the first, `generateSerialID`, an Executable table `ex`, and a view `v` whose
-    /// query calls `side_effect` on a constant, each statement parsed as ClickHouse 26.9 parses it.
-    fn checking() -> Server {
-        let mut server = Server::new();
-        server.runs = vec![
-            ["function", "side_effect", "0", "ExecutableUserDefined", ""],
-            ["function", "aiGenerate", "0", "System", "AI"],
-            ["function", "AIGenerate", "1", "System", ""],
-            ["function", "generateSerialID", "0", "System", "Other"],
-            ["sql", "wrapped", "", "", "CREATE FUNCTION wrapped AS x -> side_effect(x)"],
-            ["table", "app", "ex", "Executable", ""],
-            ["table", "app", "v", "View", "SELECT side_effect('in_view') AS r"],
-            ["database", "app", "", "", ""],
-        ];
-        let call = |name: &str, argument: &str| format!("QUERY id: 0\n  PROJECTION\n    LIST id: 1, nodes: 1\n      FUNCTION id: 2, alias: r, function_name: {name}, function_type: ordinary\n        ARGUMENTS\n          LIST id: 3, nodes: 1\n            {argument}\n  JOIN TREE\n    IDENTIFIER id: 5, identifier: t");
-        let constant = "CONSTANT id: 4, constant_value: 'x', constant_value_type: String";
-        let column = "IDENTIFIER id: 4, identifier: name";
-        let reading = |name: &str| format!("QUERY id: 0\n  PROJECTION\n    LIST id: 1, nodes: 1\n      IDENTIFIER id: 2, identifier: x\n  JOIN TREE\n    {name}");
-        server.parsed = vec![
-            ("constant".into(), call("side_effect", constant)),
-            ("column".into(), call("side_effect", column)),
-            ("ai".into(), call("AIGenerate", constant)),
-            ("serial".into(), call("generateSerialID", constant)),
-            ("wrapped".into(), call("wrapped", constant)),
-            ("wrapped column".into(), call("wrapped", column)),
-            ("parameter".into(), "QUERY id: 0\n  PROJECTION\n    LIST id: 1, nodes: 1\n      FUNCTION id: 2, alias: r, function_name: side_effect, function_type: ordinary\n        ARGUMENTS\n          LIST id: 3, nodes: 1\n            FUNCTION id: 4, function_name: materialize, function_type: ordinary\n              ARGUMENTS\n                LIST id: 5, nodes: 1\n                  FUNCTION id: 6, function_name: defaultValueOfTypeName, function_type: ordinary\n                    ARGUMENTS\n                      LIST id: 7, nodes: 1\n                        CONSTANT id: 8, constant_value: 'String /*reylo 0*/', constant_value_type: String\n  JOIN TREE\n    IDENTIFIER id: 9, identifier: system.one".into()),
-            ("parameter materialized".into(), "QUERY id: 0\n  PROJECTION\n    LIST id: 1, nodes: 1\n      FUNCTION id: 2, alias: r, function_name: side_effect, function_type: ordinary\n        ARGUMENTS\n          LIST id: 3, nodes: 1\n            FUNCTION id: 10, function_name: materialize, function_type: ordinary\n              ARGUMENTS\n                LIST id: 11, nodes: 1\n                  FUNCTION id: 4, function_name: materialize, function_type: ordinary\n                    ARGUMENTS\n                      LIST id: 5, nodes: 1\n                        FUNCTION id: 6, function_name: defaultValueOfTypeName, function_type: ordinary\n                          ARGUMENTS\n                            LIST id: 7, nodes: 1\n                              CONSTANT id: 8, constant_value: 'String /*reylo 0*/', constant_value_type: String\n  JOIN TREE\n    IDENTIFIER id: 9, identifier: system.one".into()),
-            ("materialized".into(), "QUERY id: 0\n  PROJECTION\n    LIST id: 1, nodes: 1\n      FUNCTION id: 2, alias: b, function_name: arrayMap, function_type: ordinary\n        ARGUMENTS\n          LIST id: 3, nodes: 2\n            LAMBDA id: 4\n              ARGUMENTS id: 5\n                ARGUMENT id: 0, name: y\n              EXPRESSION \n                FUNCTION id: 6, function_name: side_effect, function_type: ordinary\n                  ARGUMENTS\n                    LIST id: 7, nodes: 1\n                      FUNCTION id: 8, function_name: materialize, function_type: ordinary\n                        ARGUMENTS\n                          LIST id: 9, nodes: 1\n                            IDENTIFIER id: 10, identifier: y\n            CONSTANT id: 11, constant_value: Array_['a'], constant_value_type: Array(String)\n  JOIN TREE\n    IDENTIFIER id: 12, identifier: system.one".into()),
-            ("lambda".into(), "QUERY id: 0\n  PROJECTION\n    LIST id: 1, nodes: 1\n      FUNCTION id: 2, alias: b, function_name: arrayMap, function_type: ordinary\n        ARGUMENTS\n          LIST id: 3, nodes: 2\n            LAMBDA id: 4\n              ARGUMENTS id: 5\n                ARGUMENT id: 0, name: y\n              EXPRESSION \n                FUNCTION id: 6, function_name: side_effect, function_type: ordinary\n                  ARGUMENTS\n                    LIST id: 7, nodes: 1\n                      IDENTIFIER id: 10, identifier: y\n            IDENTIFIER id: 11, identifier: tags\n  JOIN TREE\n    IDENTIFIER id: 12, identifier: t".into()),
-            ("with".into(), "QUERY id: 0\n  WITH\n    LIST id: 1, nodes: 1\n      CONSTANT id: 2, alias: k, constant_value: 'x', constant_value_type: String\n  PROJECTION\n    LIST id: 3, nodes: 1\n      FUNCTION id: 4, alias: a, function_name: side_effect, function_type: ordinary\n        ARGUMENTS\n          LIST id: 5, nodes: 1\n            IDENTIFIER id: 6, identifier: k\n  JOIN TREE\n    IDENTIFIER id: 7, identifier: system.one".into()),
-            ("scalar".into(), "QUERY id: 0\n  PROJECTION\n    LIST id: 1, nodes: 1\n      QUERY id: 2, alias: c, is_subquery: 1\n        PROJECTION\n          LIST id: 3, nodes: 1\n            FUNCTION id: 4, function_name: generateSerialID, function_type: ordinary\n              ARGUMENTS\n                LIST id: 5, nodes: 1\n                  IDENTIFIER id: 6, identifier: name\n        JOIN TREE\n          IDENTIFIER id: 7, identifier: t\n  JOIN TREE\n    IDENTIFIER id: 9, identifier: system.one".into()),
-            ("from".into(), "QUERY id: 0\n  PROJECTION\n    LIST id: 1, nodes: 1\n      IDENTIFIER id: 2, identifier: r\n  JOIN TREE\n    QUERY id: 3, is_subquery: 1\n      PROJECTION\n        LIST id: 4, nodes: 1\n          FUNCTION id: 5, alias: r, function_name: side_effect, function_type: ordinary\n            ARGUMENTS\n              LIST id: 6, nodes: 1\n                IDENTIFIER id: 7, identifier: name\n      JOIN TREE\n        IDENTIFIER id: 8, identifier: t".into()),
-            ("table".into(), reading("IDENTIFIER id: 3, identifier: ex")),
-            ("qualified".into(), reading("IDENTIFIER id: 3, identifier: app.ex")),
-            ("function".into(), reading("TABLE_FUNCTION id: 3, table_function_name: executable")),
-            ("view".into(), reading("IDENTIFIER id: 3, identifier: v")),
-            ("SELECT side_effect('in_view') AS r".into(), call("side_effect", constant)),
-            ("parted".into(), "QUERY id: 0\n  PROJECTION\n    LIST id: 1, nodes: 1\n      IDENTIFIER id: 2, alias: a\n      b, function_name: side_effect, function_type: ordinary\n  JOIN TREE\n    IDENTIFIER id: 3, identifier: t".into()),
-        ];
-        server
-    }
-
-    #[test]
-    fn checking_a_statement_runs_nothing_past_the_server() {
-        let server = checking();
-        let refused = |text: &str| run(&server, |host| runs_while_checked(&[text.to_string()], host)).0;
-        // A call the server computes as it reads: no column among its arguments, a parameter's
-        // value, a name a WITH clause gives a constant, a lambda's parameter over a constant; and an
-        // AI function by a name that stands for it, and a SQL function whose definition calls one.
-        for text in ["constant", "ai", "parameter", "with", "lambda", "wrapped"] {
-            let why = refused(text).unwrap_or_else(|| panic!("{text}"));
-            assert!(why.contains("materialize(…), ClickHouse's own function that turns a constant into a full column"), "{text}: {why}");
-        }
-        // generateSerialID, computed only as it runs, but in a subquery that gives a value.
-        assert!(refused("serial").is_none());
-        assert!(refused("scalar").is_some_and(|why| why.contains("outside the subquery")));
-        // A command a table or a table function runs as the statement is described, and a view's query.
-        for text in ["table", "qualified", "function"] {
-            assert!(refused(text).is_some_and(|why| why.contains("runs the command")), "{text}");
-        }
-        assert!(refused("view").is_some_and(|why| why.contains("materialize")));
-        // What the server leaves to the run: a column among the arguments, or one materialize(…)
-        // makes; a FROM's subquery that does so.
-        for text in ["column", "wrapped column", "materialized", "parameter materialized", "from"] {
-            assert_eq!(refused(text), None, "{text}");
-        }
-        // A name whose line break parts a call's line.
-        assert!(refused("parted").is_some_and(|why| why.contains("line break")));
     }
 
     #[test]

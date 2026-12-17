@@ -1,0 +1,1 @@
+select date_trunc('month', s.sold_on) as month, jsonb_build_object('month', date_trunc('month', s.sold_on), 'rank', rank() over w) as doc from sales s group by month window w as (order by sum(s.price) desc)

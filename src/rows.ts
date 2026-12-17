@@ -6,10 +6,10 @@
 // written again without the keys a call leaves out, so every row of a call gives the same keys.
 // Nothing here changes a value: a value the database would round, truncate or read in a zone
 // nobody chose is refused.
-import { asList, holdsWholeArrays, namedFields, type EngineType, type JsonSchema } from "./engine-type.ts";
+import { asList, holdsWholeArrays, isMysqlBits, namedFields, type EngineType, type JsonSchema } from "./engine-type.ts";
 import type { Marks } from "./execute.ts";
 import { validate, withDefaults } from "./json-schema.ts";
-import { columnKind, delimiterOf, describe, given, hstoreText, isLevel, ParameterError, postgresInterval, postgresLiteral, postgresYear, RawJson as Raw, vectorText, writeJson, zoned } from "./values.ts";
+import { bitsInteger, columnKind, delimiterOf, describe, given, hstoreText, isLevel, ParameterError, postgresInterval, postgresLiteral, postgresYear, RawJson as Raw, vectorText, writeJson, zoned } from "./values.ts";
 
 export { describe, zoned } from "./values.ts";
 
@@ -68,17 +68,20 @@ export function prepareRows(name: string, type: RowsType, value: unknown, dialec
     for (const key of Object.keys(r)) {
       if (!known.has(key) && r[key] !== undefined) fail(`${where}the column list names no key "${key}" (it names ${type.fields.map((f) => `"${f.name}"`).join(", ")}).`);
     }
-    const keys = new Set<string>();
     const written: Record<string, unknown> = {};
-    // Defined, not assigned: an assignment to `__proto__` would set the row's prototype and write no key.
-    const put = (name: string, value: unknown) => void Object.defineProperty(written, name, { value, writable: true, enumerable: true, configurable: true });
+    // Assigned where no object has the name, and defined where every object has it: an assignment
+    // to `__proto__` would set the row's prototype, and one to a name an app put on
+    // Object.prototype would run its setter or fail, writing no key either way.
+    const put = (name: string, value: unknown) => {
+      if (name in written) Object.defineProperty(written, name, { value, writable: true, enumerable: true, configurable: true });
+      else written[name] = value;
+    };
     for (const f of type.fields) {
       const v = given(r, f.name);
       if (v === undefined) {
         if (!f.optional) fail(`${where}"${f.name}" is ${f.written} not null, and the row leaves it out.`);
         continue;
       }
-      keys.add(f.name);
       if (v === null) {
         if (!f.nullable) fail(`${where}"${f.name}" is ${f.written} not null, and the row gives null${f.optional ? `; leave the key out for the column's default` : ""}.`);
         put(f.name, null);
@@ -95,14 +98,17 @@ export function prepareRows(name: string, type: RowsType, value: unknown, dialec
     }
     // One statement inserts every row of a call, so on MySQL, which copies no default, its column
     // list is the same for each: a key one row leaves out and another gives cannot have its
-    // default in one and its value in the other.
+    // default in one and its value in the other. A row's keys are the members it wrote.
     if (inserted) {
       if (present === undefined) {
-        present = keys;
+        present = new Set(type.fields.filter((f) => Object.hasOwn(written, f.name)).map((f) => f.name));
         first = i;
       } else {
-        const differ = type.fields.find((f) => present!.has(f.name) !== keys.has(f.name));
-        if (differ) fail(`row ${i + 1} ${keys.has(differ.name) ? "gives" : "leaves out"} "${differ.name}", which row ${first + 1} ${keys.has(differ.name) ? "leaves out" : "gives"}. Every row of one call gives the same keys, since one insert writes them all and a key left out takes its column's default: give "${differ.name}" in every row, or in none.`);
+        const differ = type.fields.find((f) => present!.has(f.name) !== Object.hasOwn(written, f.name));
+        if (differ) {
+          const gives = Object.hasOwn(written, differ.name);
+          fail(`row ${i + 1} ${gives ? "gives" : "leaves out"} "${differ.name}", which row ${first + 1} ${gives ? "leaves out" : "gives"}. Every row of one call gives the same keys, since one insert writes them all and a key left out takes its column's default: give "${differ.name}" in every row, or in none.`);
+        }
       }
     }
     out.push(written);
@@ -183,6 +189,8 @@ function check(type: EngineType, written: string, v: unknown, dialect: Dialect, 
       return check(asList(type), written, v, dialect, fail);
     case "enum":
       if (type.type.kind === "string") {
+        // Exactly a label: MySQL's JSON_TABLE reads other text as a label's position where it spells
+        // a number, and stores one it can't match as the empty error value with a warning alone.
         const labels = type.values.map((l) => l.value);
         if (typeof v === "string" && labels.includes(v)) return v;
         return fail(`is the enum ${type.label ?? written}, one of ${labels.map((l) => JSON.stringify(l)).join(", ")}; got ${describe(v)}.`);
@@ -237,11 +245,21 @@ function check(type: EngineType, written: string, v: unknown, dialect: Dialect, 
 /** A whole number's range: two's complement in its bits, or from 0 where it is unsigned; SQLite's INTEGER 64 bits whatever it is declared. */
 function integerRange(type: EngineType, dialect: Dialect): readonly [bigint, bigint] | undefined {
   if (type.kind !== "integer" || (dialect !== "sqlite" && type.bits === undefined)) return undefined;
-  const bits = BigInt(dialect === "sqlite" ? 64 : type.bits!);
+  const width = dialect === "sqlite" ? 64 : type.bits!;
+  // The signed ranges nearly every member has, made once.
+  const known = type.unsigned ? undefined : width === 16 ? INTEGERS.int2 : width === 32 ? INTEGERS.int4 : width === 64 ? INTEGERS.int8 : undefined;
+  if (known) return known;
+  const bits = BigInt(width);
   return type.unsigned ? [BigInt(0), BigInt(2) ** bits - BigInt(1)] : [-(BigInt(2) ** (bits - BigInt(1))), BigInt(2) ** (bits - BigInt(1)) - BigInt(1)];
 }
 
 function scalar(type: EngineType, written: string, v: unknown, dialect: Dialect, fail: (message: string) => never): unknown {
+  // A SQLite BOOLEAN takes the truth value it returns or a number, as its parameter does
+  // (src/render.ts): the cast its reader writes would read text as the number its digits begin.
+  if (type.kind === "union" && columnKind(type, dialect) === "bool") {
+    if (typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v))) return v;
+    return fail(`is ${written}, true or false, or a number; got ${describe(v)}.`);
+  }
   // A union is either, where the database decides by the value.
   if (type.kind === "union") {
     // -0 tries a float member first, which keeps its sign, where an integer member would write 0.
@@ -259,11 +277,29 @@ function scalar(type: EngineType, written: string, v: unknown, dialect: Dialect,
   const range = integerRange(type, dialect);
   if (range) {
     // A 64-bit integer takes its digits too, as its parameter type says; it, and every SQLite
-    // integer, is written as its digits, which JSON reads exactly.
+    // integer, is written as its digits, which JSON reads exactly: on Postgres as text, and
+    // elsewhere as a number where it is one exactly, else as its digits written as they are,
+    // whatever toJSON an app gives BigInt.
     const wide = kind === "int8";
     const n = integer(range, wide, written, v, fail, dialect !== "postgres");
     if (!wide && dialect !== "sqlite") return Number(n);
-    return dialect === "postgres" ? n.toString() : new Raw(n.toString());
+    if (dialect === "postgres") return n.toString();
+    const exact = Number(n);
+    return Number.isSafeInteger(exact) ? exact : new Raw(n.toString());
+  }
+  // A MySQL BIT goes as the integer its bits make, as a parameter does (src/values.ts,
+  // `bitsInteger`): JSON_TABLE reads a BIT column's value as an integer, and a string's as the
+  // number its text spells. A BIT(1) takes the truth value `.run()` returns, or 1 or 0.
+  if (dialect === "mysql" && type.kind === "array" && type.label === "bit") {
+    if (!isMysqlBits(type)) {
+      if (typeof v === "boolean" || v === 0 || v === 1) return v;
+      return fail(`is ${written}, true or false, or 1 or 0; got ${describe(v)}.`);
+    }
+    if (!(v instanceof Uint8Array)) return fail(`is ${written}, its bits' bytes, a Uint8Array; got ${describe(v)}.`);
+    const width = type.size?.exact ?? 64;
+    const bits = bitsInteger(v, width);
+    if (bits === undefined) return fail(`is ${written}, at most ${width} bits; got bytes holding more, which the database would refuse.`);
+    return typeof bits === "bigint" ? new Raw(bits.toString()) : bits;
   }
   if (type.kind === "uuid") {
     if (typeof v === "string" && /^\{?[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}\}?$/i.test(v)) return v;

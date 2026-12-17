@@ -44,6 +44,34 @@ const DISCONNECT_CHECK: &str = "select pg_catalog.set_config('client_connection_
 /// waiter) stops no plan.
 const PLAN_LOCK_WAIT: &str = "select pg_catalog.set_config('lock_timeout', '1s', true) from pg_catalog.pg_settings where name OPERATOR(pg_catalog.=) 'lock_timeout' and (setting::pg_catalog.int8 OPERATOR(pg_catalog.=) 0 or setting::pg_catalog.int8 OPERATOR(pg_catalog.>) 1000); ";
 
+/// What is asked behind a plan where the command line keeps a window's catalog
+/// ([`Connection::scan`]): the snapshot of the server's transactions, which moves as any of them
+/// ends, a schema change's included, with the backend and the server's start, so that a session
+/// opened again, or another server, is not taken for the same. A standby, whose snapshot leaves out
+/// the transactions it replays, gives none.
+const WITNESS: &str = "select case when pg_catalog.pg_is_in_recovery() then null else pg_catalog.concat_ws(' ', pg_catalog.txid_current_snapshot(), pg_catalog.pg_backend_pid(), pg_catalog.pg_postmaster_start_time()) end";
+
+/// The outputs of two futures polled together, so that the requests each sends go out together.
+async fn both<A: std::future::Future, B: std::future::Future>(a: A, b: B) -> (A::Output, B::Output) {
+    let (mut a, mut b) = (std::pin::pin!(a), std::pin::pin!(b));
+    let (mut first, mut second) = (None, None);
+    std::future::poll_fn(|cx| {
+        if first.is_none() {
+            if let std::task::Poll::Ready(output) = std::future::Future::poll(a.as_mut(), cx) {
+                first = Some(output);
+            }
+        }
+        if second.is_none() {
+            if let std::task::Poll::Ready(output) = std::future::Future::poll(b.as_mut(), cx) {
+                second = Some(output);
+            }
+        }
+        if first.is_some() && second.is_some() { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }
+    })
+    .await;
+    (first.expect("settled"), second.expect("settled"))
+}
+
 /// The URL parameters tokio-postgres reads itself. libpq's TLS settings are read here (`sslmode`,
 /// `sslrootcert`, `sslcert`, `sslkey`, `sslpassword`), and `ssl`, which node-postgres and
 /// postgres.js read; any other parameter is left out, since tokio-postgres refuses a parameter it
@@ -155,13 +183,13 @@ impl Driven {
         crate::ConcurrentAnswerer::query(&answers::PreparedAnswers(&self.client, prepared), sql, params).await.map_err(|e| self.met(e))
     }
 
-    /// The tables the statement `sql` reads every row of where an index could narrow the read
-    /// ([`crate::scans::postgres`]), from the plan Postgres makes for any values of the parameters
-    /// (a generic plan, which `explain execute` of a prepared statement gives on every version)
-    /// with sequential scans and partition pruning off, held to the catalog's indexes. `analysis`
-    /// is the statement's, whose rewritten text is the one Postgres prepares. The whole plan is one
-    /// batch inside a transaction it ends itself, so a transaction pooler keeps it on one session
-    /// and nothing of it outlives the batch. A statement Postgres won't plan so reports none.
+    /// The plan Postgres makes of a statement for any values of its parameters (a generic plan,
+    /// which `explain execute` of a prepared statement gives on every version), with sequential
+    /// scans and partition pruning off, which [`crate::scans::postgres`] reads for the tables the
+    /// statement reads every row of where an index could narrow the read. `analysis` is the
+    /// statement's, whose rewritten text is the one Postgres prepares. The whole plan is one batch
+    /// inside a transaction it ends itself, so a transaction pooler keeps it on one session and
+    /// nothing of it outlives the batch. A statement Postgres won't plan so reports none.
     ///
     /// The plan waits on a lock for a second at most ([`PLAN_LOCK_WAIT`]): the analysis's describes
     /// waited already where they had to, or were answered from what the session learned before, so
@@ -170,10 +198,12 @@ impl Driven {
     /// bound; `reylo lint`, whose finding it is, says the statement wasn't checked. A server that
     /// took no `lock_timeout` when the session opened (`bounded`, [`bound_lock_wait`]), as Aurora
     /// DSQL, which waits on no lock, plans without one.
-    async fn plan(&self, sql: &str, analysis: &Analysis, bounded: bool) -> Result<crate::scans::Planned, HostError> {
+    ///
+    /// With `witness`, on a server `bounded`, what shows that a catalog read before the plan still
+    /// holds ([`WITNESS`]) is asked right behind the batch, a request of its own in the same round
+    /// trip: a server that can't give one plans as ever, with none.
+    async fn plan(&self, analysis: &Analysis, bounded: bool, witness: bool) -> Result<(Plan, Option<String>), HostError> {
         let client = &self.client;
-        // An error that is the session's, or the connection's, rather than the plan's.
-        let session = |e: &tokio_postgres::Error| answers::session_error(e).or_else(|| client.is_closed().then(|| HostError::new(Kind::Lost, e.to_string()))).map(|e| self.met(e));
         let values = if analysis.rewritten.order.is_empty() { String::new() } else { format!("({})", vec!["null"; analysis.rewritten.order.len()].join(", ")) };
         // The statement's text ends on a line of its own, so a `--` comment at its end ends there.
         // A name of its own each time, so that a statement a failed batch leaves on a pooled
@@ -182,10 +212,13 @@ impl Driven {
         let name = format!("reylo_scans_{}_{}", std::process::id(), PLANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let bound = if bounded { PLAN_LOCK_WAIT } else { "" };
         let batch = format!("begin; {bound}set local enable_seqscan = off; set local enable_partition_pruning = off; set local plan_cache_mode = force_generic_plan; prepare {name} as {}\n; explain (verbose, format json, costs off) execute {name}{values}; deallocate {name}; rollback", analysis.rewritten.sql);
-        let rows = match client.simple_query(&batch).await {
+        let asked = async { if bounded && witness { client.query_typed(WITNESS, &[]).await.ok() } else { None } };
+        let (rows, witness) = both(client.simple_query(&batch), asked).await;
+        let witness = witness.as_ref().and_then(|rows| rows.first()?.try_get::<_, Option<String>>(0).ok().flatten());
+        let rows = match rows {
             Ok(rows) => rows,
             Err(e) => {
-                let failed = session(&e);
+                let failed = self.session_error(&e);
                 // The batch stopped at its error inside its transaction: on a session that goes on,
                 // end that, then let go of the statement if it was prepared, which a rollback leaves.
                 if !self.retired() && !client.is_closed() {
@@ -194,27 +227,40 @@ impl Driven {
                 }
                 return match failed {
                     Some(e) => Err(e),
-                    None => Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string()))) }),
+                    None => Ok((Plan::Unread(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string()))), reads: None }), None)),
                 };
             }
         };
-        let Some(plan) = rows.iter().find_map(|m| match m {
+        let plan = rows.iter().find_map(|m| match m {
             // `explain (format json)`'s answer, an array: the setting the batch opens with is a row too.
             tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0).and_then(|text| serde_json::from_str::<Value>(text).ok()).filter(Value::is_array),
             _ => None,
-        }) else {
-            return Ok(Default::default());
-        };
-        // Without the catalog no candidate is confirmed, so none is reported.
-        let catalog = match scan_catalog(client, &crate::scans::postgres_relations(&plan)).await {
-            Ok(catalog) => catalog,
-            Err(e) => match session(&e) {
-                Some(e) => return Err(e),
-                None => return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with its indexes unread: {e}")) }),
-            },
-        };
-        Ok(crate::scans::Planned { scans: crate::scans::postgres(&plan, &crate::scans::placeholders(sql, &analysis.rewritten), &catalog), unchecked: None })
+        });
+        Ok((plan.map_or_else(|| Plan::Unread(Default::default()), Plan::Read), witness))
     }
+
+    /// The catalog's word on the relations plans read ([`scan_catalog`]), or the server's reason
+    /// for not giving it, which leaves those plans unchecked.
+    async fn plan_catalog(&self, relations: &[(String, String)]) -> Result<Result<crate::scans::PgCatalog, String>, HostError> {
+        match scan_catalog(&self.client, relations).await {
+            Ok(catalog) => Ok(Ok(catalog)),
+            Err(e) => self.session_error(&e).map_or_else(|| Ok(Err(e.to_string())), Err),
+        }
+    }
+
+    /// The error of a plan's round where it is the session's, or the connection's, rather than the
+    /// plan's own, met as every round meets one ([`Driven::met`]).
+    fn session_error(&self, e: &tokio_postgres::Error) -> Option<HostError> {
+        answers::session_error(e).or_else(|| self.client.is_closed().then(|| HostError::new(Kind::Lost, e.to_string()))).map(|e| self.met(e))
+    }
+}
+
+/// A statement's plan, as [`Driven::plan`] reads it.
+enum Plan {
+    /// `explain (format json)`'s answer, which [`crate::scans::postgres`] reads with the catalog.
+    Read(Value),
+    /// No plan to read, and what is reported in its place.
+    Unread(crate::scans::Planned),
 }
 
 impl std::ops::Deref for Driven {
@@ -235,6 +281,19 @@ struct Connection {
     prepared: Prepared,
     /// What a session of this connection runs under, set again on a connection that replaces it.
     setup: Option<String>,
+}
+
+/// The catalog the command line's plans in one window read ([`Connection::scan`]), which the plans
+/// after them in the window take what they need of rather than read it again, while the witness
+/// each plan reads ([`WITNESS`]) shows that nothing has committed since it was read.
+#[derive(Default)]
+pub struct Known {
+    catalog: crate::scans::PgCatalog,
+    read: Vec<(String, String)>,
+    witness: Option<String>,
+    /// Whether a plan was read with no witness beside it: the server gives none, so the rest of
+    /// the window asks for none.
+    unwitnessed: bool,
 }
 
 impl Connection {
@@ -260,6 +319,9 @@ impl Connection {
     /// the old one. A refusal for too many connections is asked again, as [`open_replacement`] asks it.
     async fn ready(&mut self) -> Result<(), Value> {
         if self.client.retired() {
+            // What the connection learned goes with the session: a lock on a table is often a
+            // change to its schema under way, which the answers kept before it miss.
+            self.answers.clear();
             let mut tries = 0;
             while let Err(failure) = self.reopen().await {
                 if failure["code"] != TOO_MANY_CONNECTIONS || tries == REPLACEMENT_TRIES {
@@ -307,10 +369,162 @@ impl Connection {
         self.round(async |client, _, _| client.describe(sql).await.map_err(ReplayError::Host)).await?.map_err(|e| refused(&e))
     }
 
-    /// The tables the statement reads every row of where an index could narrow the read ([`Driven::plan`]).
-    async fn scans(&mut self, sql: &str, analysis: &Analysis) -> Result<crate::scans::Planned, Value> {
+    /// The tables each statement reads every row of where an index could narrow the read, in their
+    /// order: each statement's plan ([`Driven::plan`]) a round of its own, in a transaction of its
+    /// own, so that a lock one meets is that statement's alone, then the catalog of every relation
+    /// the plans read, read once for them all ([`Driven::plan_catalog`]). Without the catalog no
+    /// candidate is confirmed, so none is reported. With `reads`, each plan's reads too
+    /// ([`crate::reads`]), which a partial index of the catalog's is part of.
+    async fn scans(&mut self, statements: &[(&str, &Analysis)], reads: bool) -> Vec<Result<crate::scans::Planned, Value>> {
         let bounded = self.setup.is_some();
-        self.round(async |client, _, _| client.plan(sql, analysis, bounded).await.map_err(ReplayError::Host)).await
+        let mut plans = Vec::with_capacity(statements.len());
+        for (_, analysis) in statements {
+            plans.push(self.round(async |client, _, _| client.plan(analysis, bounded, false).await.map(|(plan, _)| plan).map_err(ReplayError::Host)).await);
+        }
+        let mut relations = Vec::new();
+        for plan in &plans {
+            if let Ok(Plan::Read(plan)) = plan {
+                for relation in crate::scans::postgres_relations(plan) {
+                    if !relations.contains(&relation) {
+                        relations.push(relation);
+                    }
+                }
+            }
+        }
+        // With no relation to read, no round: one would open again a session a plan's lock retired.
+        let catalog = if relations.is_empty() { Ok(Ok(Default::default())) } else { self.round(async |client, _, _| client.plan_catalog(&relations).await.map_err(ReplayError::Host)).await };
+        plans
+            .into_iter()
+            .zip(statements)
+            .map(|(plan, (sql, analysis))| match plan? {
+                Plan::Unread(planned) => Ok(planned),
+                Plan::Read(plan) => match &catalog {
+                    Ok(Ok(catalog)) => {
+                        let placeholders = crate::scans::placeholders(sql, &analysis.rewritten);
+                        let reads = reads.then(|| crate::reads::postgres(&plan, &placeholders, catalog)).flatten();
+                        Ok(crate::scans::Planned { scans: crate::scans::postgres(&plan, &placeholders, catalog), unchecked: None, reads })
+                    }
+                    Ok(Err(unread)) => Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with its indexes unread: {unread}")), reads: None }),
+                    Err(failure) => Err(failure.clone()),
+                },
+            })
+            .collect()
+    }
+
+    /// The tables the statement `sql` reads every row of where an index could narrow the read, and
+    /// each read its plan makes ([`crate::reads`]): its plan ([`Driven::plan`]), then the catalog of
+    /// each relation it reads that `known` doesn't hold yet ([`Driven::plan_catalog`]), read before
+    /// anything else is sent, as when each statement is planned alone, and kept in `known` for the
+    /// statements after it.
+    async fn scan(&mut self, sql: &str, analysis: &Analysis, known: &mut Known) -> Result<crate::scans::Planned, Value> {
+        let bounded = self.setup.is_some();
+        // Aurora DSQL's transactions are its own, so its snapshot shows nothing of another's.
+        let asking = !known.unwitnessed && dsql_region_of(&self.url).is_none();
+        let (plan, witness) = self.round(async |client, _, _| client.plan(analysis, bounded, asking).await.map_err(ReplayError::Host)).await?;
+        let plan = match plan {
+            Plan::Read(plan) => plan,
+            Plan::Unread(planned) => return Ok(planned),
+        };
+        // Something committed since the catalog was read, a schema change perhaps, or the session is
+        // another's, or the server gives no witness: the plan reads all of its own.
+        if witness.is_none() || witness != known.witness {
+            *known = Known { unwitnessed: known.unwitnessed || witness.is_none(), witness, ..Known::default() };
+        }
+        let missing: Vec<_> = crate::scans::postgres_relations(&plan).into_iter().filter(|relation| !known.read.contains(relation)).collect();
+        // With no relation to read, no round.
+        if !missing.is_empty() {
+            match self.round(async |client, _, _| client.plan_catalog(&missing).await.map_err(ReplayError::Host)).await? {
+                Ok(catalog) => {
+                    known.catalog.extend(catalog);
+                    known.read.extend(missing);
+                }
+                Err(unread) => return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with its indexes unread: {unread}")), reads: None }),
+            }
+        }
+        let placeholders = crate::scans::placeholders(sql, &analysis.rewritten);
+        Ok(crate::scans::Planned { scans: crate::scans::postgres(&plan, &placeholders, &known.catalog), unchecked: None, reads: crate::reads::postgres(&plan, &placeholders, &known.catalog) })
+    }
+
+    /// Statements analyzed over the connection with their needs asked together
+    /// ([`crate::replay::run_window`]), in their order. A slot is `None` where the window stopped
+    /// before the statement's analysis finished, as at a session that ended under it: its caller
+    /// analyzes it on its own ([`Connection::analyze`]), on a session opened again.
+    async fn analyze_window(&mut self, sql: &[&str]) -> Vec<Option<Result<Analysis, Value>>> {
+        let mut window: Vec<_> = sql.iter().map(|_| None).collect();
+        // A session that cannot be opened again fails the first statement as it would alone, and
+        // each after it tries again on its own.
+        if let Err(failure) = self.ready().await {
+            if let Some(first) = window.first_mut() {
+                *first = Some(Err(failure));
+            }
+            return window;
+        }
+        let client = &self.client;
+        let host = answers::PreparedAnswers(client, &self.prepared);
+        let results = crate::replay::run_window::<crate::engines::postgres::Postgres, _>(sql, &host, &mut self.answers).await;
+        for ((slot, result), text) in window.iter_mut().zip(results).zip(sql) {
+            *slot = match result {
+                Some(Ok(mut analysis)) => {
+                    held_to_iso(&mut analysis, text, &client.date_style);
+                    Some(Ok(analysis))
+                }
+                // Retry only interrupted statements, never a settled cancellation or refusal.
+                // The next request opens the replacement through Connection::ready.
+                Some(Err(ReplayError::Host(e))) if e.kind == Kind::Ended || (client.is_closed() && e.code.is_none()) => {
+                    client.retire();
+                    None
+                }
+                Some(Err(error)) => {
+                    if matches!(&error, ReplayError::Host(e) if e.kind == Kind::Locked) {
+                        client.retire();
+                    }
+                    Some(Err(crate::failed(&error, false)))
+                }
+                None => None,
+            };
+        }
+        window
+    }
+
+    /// The analyses of statements the host sent together, in their order, each with a note for each
+    /// table its plan reads whole, for the type check's hover, where its flag asks for the plan
+    /// ([`crate::plans`]). A plan that fails, or stops at a lock, says nothing, and fails nothing.
+    async fn run(&mut self, statements: &[(&str, bool)]) -> Vec<Result<Analysis, Value>> {
+        let mut analyses = Vec::with_capacity(statements.len());
+        match statements {
+            // A statement sent alone is analyzed as it always was.
+            [(one, _)] => analyses.push(self.analyze(one).await),
+            _ => {
+                let sql: Vec<&str> = statements.iter().map(|(sql, _)| *sql).collect();
+                for (slot, text) in self.analyze_window(&sql).await.into_iter().zip(sql) {
+                    analyses.push(match slot {
+                        Some(analyzed) => analyzed,
+                        None => self.analyze(text).await,
+                    });
+                }
+            }
+        }
+        let planned: Vec<usize> = (0..statements.len()).filter(|&at| statements[at].1 && analyses[at].as_ref().is_ok_and(|a| a.diagnostics.is_empty())).collect();
+        let scans = self.scans(&planned.iter().filter_map(|&at| Some((statements[at].0, analyses[at].as_ref().ok()?))).collect::<Vec<_>>(), false).await;
+        for (at, planned) in planned.into_iter().zip(scans) {
+            if let (Ok(analysis), Ok(planned)) = (&mut analyses[at], planned) {
+                crate::scans::note(analysis, &planned.scans, "Postgres");
+            }
+        }
+        analyses
+    }
+}
+
+/// The statement a `run` asks for, and whether it asks for its plan's notes ([`crate::plans`]).
+fn statement(request: &Value) -> (&str, bool) {
+    (request["sql"].as_str().unwrap_or_default(), crate::plans(request))
+}
+
+/// The program's answer to a `run`: its analysis, or why there is none.
+fn answered(analyzed: Result<Analysis, Value>) -> Value {
+    match analyzed {
+        Ok(analysis) => json!({ "status": "analysis", "analysis": analysis }),
+        Err(failure) => failure,
     }
 }
 
@@ -445,7 +659,8 @@ pub fn cache_fingerprint() -> String {
 /// entries the others write ([`crate::Schema`]): the answer of the engine's query
 /// ([`crate::engines::postgres::schema_fingerprint`]), one MD5.
 pub async fn schema(client: &Client) -> Result<crate::Schema, tokio_postgres::Error> {
-    let rows = client.query(crate::engines::postgres::schema_fingerprint::QUERY.as_str(), &[]).await?;
+    // With no parameter to type, one round trip: the query is parsed and run together, unnamed.
+    let rows = client.query_typed(crate::engines::postgres::schema_fingerprint::QUERY.as_str(), &[]).await?;
     Ok(crate::Schema::of(&rows.iter().map(|row| vec![row.get::<_, Option<String>>(0).map_or(Value::Null, Value::from)]).collect::<Vec<_>>(), None))
 }
 
@@ -462,11 +677,14 @@ async fn scan_catalog(client: &Client, relations: &[(String, String)]) -> Result
         return Ok(catalog);
     }
     let (schemas, names): (Vec<String>, Vec<String>) = relations.iter().cloned().unzip();
+    // Its parameters typed here, so it is parsed and run in one round trip, unnamed.
+    let text_array = tokio_postgres::types::Type::TEXT_ARRAY;
     let rows = client
-        .query(
+        .query_typed(
             "select n.nspname::pg_catalog.text, c.relname::pg_catalog.text, rn.nspname::pg_catalog.text, r.relname::pg_catalog.text, i.relname::pg_catalog.text, a.attname::pg_catalog.text, \
              coalesce(am.amname OPERATOR(pg_catalog.=) 'btree' and x.indisvalid and x.indpred is null, false), \
-             coalesce(a.atttypid OPERATOR(pg_catalog.=) ANY ('{text,varchar,bpchar,name}'::pg_catalog.regtype[]::pg_catalog.oid[]), false) \
+             coalesce(a.atttypid OPERATOR(pg_catalog.=) ANY ('{text,varchar,bpchar,name}'::pg_catalog.regtype[]::pg_catalog.oid[]), false), \
+             pg_catalog.pg_get_expr(x.indpred, x.indrelid) \
              from pg_catalog.pg_class c \
              join pg_catalog.pg_namespace n on n.oid OPERATOR(pg_catalog.=) c.relnamespace \
              left join pg_catalog.pg_class r on r.oid OPERATOR(pg_catalog.=) pg_catalog.pg_partition_root(c.oid)::pg_catalog.oid \
@@ -476,13 +694,16 @@ async fn scan_catalog(client: &Client, relations: &[(String, String)]) -> Result
              left join pg_catalog.pg_am am on am.oid OPERATOR(pg_catalog.=) i.relam \
              left join pg_catalog.pg_attribute a on a.attrelid OPERATOR(pg_catalog.=) c.oid and a.attnum OPERATOR(pg_catalog.=) x.indkey[0] \
              where (n.nspname::pg_catalog.text, c.relname::pg_catalog.text) in (select * from rows from (pg_catalog.unnest($1::pg_catalog.text[]), pg_catalog.unnest($2::pg_catalog.text[])))",
-            &[&schemas, &names],
+            &[(&schemas, text_array.clone()), (&names, text_array)],
         )
         .await?;
     for row in rows {
         let key = (row.get::<_, String>(0), row.get::<_, String>(1));
         if let (Some(schema), Some(root)) = (row.get::<_, Option<String>>(2), row.get::<_, Option<String>>(3)) {
             catalog.roots.insert(key.clone(), (schema, root));
+        }
+        if let (Some(index), Some(predicate)) = (row.get::<_, Option<String>>(4), row.get::<_, Option<String>>(8)) {
+            catalog.predicates.insert((key.0.clone(), index), predicate);
         }
         let leading = catalog.leading.entry(key.clone()).or_default();
         if let (Some(index), Some(column)) = (row.get::<_, Option<String>>(4), row.get::<_, Option<String>>(5)) {
@@ -537,39 +758,7 @@ impl Session {
     /// has been retired. The ordinary single-statement path takes any unfinished slot in order.
     #[doc(hidden)]
     pub async fn analyze_window(&mut self, sql: &[&str]) -> Vec<Option<Result<Analysis, Failure>>> {
-        let connection = &mut self.connection;
-        if let Err(error) = connection.ready().await {
-            return vec![Some(Err(Failure::of(&error)))];
-        }
-        let client = &connection.client;
-        let host = answers::PreparedAnswers(client, &connection.prepared);
-        let results = crate::replay::run_window::<crate::engines::postgres::Postgres, _>(sql, &host, &mut connection.answers).await;
-        let mut window = Vec::with_capacity(sql.len());
-        for (slot, text) in results.into_iter().zip(sql) {
-            window.push(match slot {
-                Some(Ok(mut analysis)) => {
-                    held_to_iso(&mut analysis, text, &client.date_style);
-                    Some(Ok(analysis))
-                }
-                // Retry only interrupted statements, never a settled cancellation or refusal.
-                // The next request opens the replacement through Connection::ready.
-                Some(Err(ReplayError::Host(e))) if e.kind == Kind::Ended || (client.is_closed() && e.code.is_none()) => {
-                    client.retire();
-                    None
-                }
-                Some(Err(error)) => {
-                    if matches!(&error, ReplayError::Host(e) if e.kind == Kind::Locked) {
-                        client.retire();
-                    }
-                    Some(Err(Failure::of(&crate::failed(&error, false))))
-                }
-                None => None,
-            });
-        }
-        if client.retired() {
-            connection.answers.clear();
-        }
-        window
+        self.connection.analyze_window(sql).await.into_iter().map(|slot| slot.map(|analyzed| analyzed.map_err(|answer| Failure::of(&answer)))).collect()
     }
 
     /// Runs a catalog query on this session and returns its rows as JSON values.
@@ -577,10 +766,17 @@ impl Session {
         self.connection.query(sql, &[]).await.map_err(|answer| Failure::of(&answer))
     }
 
-    /// The tables the statement `sql` reads every row of where an index could narrow the read
-    /// ([`Connection::scans`]).
+    /// The tables the statement `sql` reads every row of where an index could narrow the read, and
+    /// each read its plan makes ([`Connection::scans`]).
     pub async fn scans(&mut self, sql: &str, analysis: &Analysis) -> Result<crate::scans::Planned, Failure> {
-        self.connection.scans(sql, analysis).await.map_err(|answer| Failure::of(&answer))
+        self.connection.scans(&[(sql, analysis)], true).await.pop().expect("a plan for the statement").map_err(|answer| Failure::of(&answer))
+    }
+
+    /// [`Session::scans`], the catalog `known` holds read only where the plan reads a relation it
+    /// lacks, and what is read kept in it ([`Connection::scan`]). Internal to the CLI.
+    #[doc(hidden)]
+    pub async fn scans_known(&mut self, sql: &str, analysis: &Analysis, known: &mut Known) -> Result<crate::scans::Planned, Failure> {
+        self.connection.scan(sql, analysis, known).await.map_err(|answer| Failure::of(&answer))
     }
 
     /// The schema's fingerprint ([`Connection::schema`]).
@@ -596,6 +792,13 @@ impl Program for Postgres {
 
     fn fingerprint(&self) -> String {
         cache_fingerprint()
+    }
+
+    async fn serve_runs(&mut self, requests: &[Value]) -> Option<Vec<Value>> {
+        let conn = requests.first()?["conn"].as_u64().unwrap_or(0);
+        let Some(c) = self.connections.get_mut(&conn) else { return Some(requests.iter().map(|_| closed(conn)).collect()) };
+        let statements: Vec<(&str, bool)> = requests.iter().map(statement).collect();
+        Some(c.run(&statements).await.into_iter().map(answered).collect())
     }
 
     async fn serve(&mut self, request: &Value) -> Option<Value> {
@@ -616,28 +819,13 @@ impl Program for Postgres {
                     Ok(Started { client, driver, version, date_style }) => {
                         let setup = lock_wait(&client).await;
                         self.next += 1;
-                        self.connections.insert(self.next, Connection::new(Driven::new(client, driver, date_style), url, bridge, setup));
+                        self.connections.insert(self.next, Connection { answers: crate::lasting(), ..Connection::new(Driven::new(client, driver, date_style), url, bridge, setup) });
                         json!({ "status": "opened", "conn": self.next, "version": server_version(&version) })
                     }
                     Err(failure) => failure,
                 }
             }
-            crate::Op::Run => {
-                let c = self.connections.get_mut(&conn).expect("open, checked above");
-                match c.analyze(sql).await {
-                    Ok(mut analysis) => {
-                        // A table read whole is a note of the analysis, for the type check's hover.
-                        // A plan that fails, or stops at a lock, says nothing, and fails nothing.
-                        if analysis.diagnostics.is_empty() {
-                            if let Ok(planned) = c.scans(sql, &analysis).await {
-                                crate::scans::note(&mut analysis, &planned.scans, "Postgres");
-                            }
-                        }
-                        json!({ "status": "analysis", "analysis": analysis })
-                    }
-                    Err(failure) => failure,
-                }
-            }
+            crate::Op::Run => answered(self.connections.get_mut(&conn).expect("open, checked above").run(&[statement(request)]).await.pop().expect("an analysis of the statement")),
             // A statement described on the connection, as the engine's own describe reads it: for a
             // host that runs the engine's analysis over this connection itself (EngineCore's `analyze`).
             crate::Op::Describe => match self.connections.get_mut(&conn).expect("open, checked above").describe(sql).await {

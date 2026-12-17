@@ -1,11 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { promisify } from "node:util";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { connect, createServer, type AddressInfo, type Server } from "node:net";
+import { connect, createServer, type AddressInfo, type Server, type Socket } from "node:net";
 import { Session } from "../src/analyze.ts";
 import { engine, reason, Unreachable } from "../src/engine.ts";
 import { hostUrl } from "../src/host-url.ts";
@@ -410,6 +411,461 @@ test("Postgres: a window interrupted by a disconnect finishes on a replacement s
   }
 });
 
+/**
+ * Each message of a stream of Postgres's protocol, by its type, with its bytes, as its bytes arrive in pieces of
+ * any size. A client's stream opens with its startup message, which has no type: `each` gets 0 for it.
+ */
+function postgresMessages(client: boolean, each: (type: number, message: Buffer) => void): (bytes: Buffer) => void {
+  let buffered = Buffer.alloc(0);
+  let startup = client;
+  return (bytes) => {
+    buffered = Buffer.concat([buffered, bytes]);
+    for (;;) {
+      const at = startup ? 0 : 1;
+      if (buffered.length < at + 4) return;
+      const length = buffered.readInt32BE(at);
+      if (buffered.length < at + length) return;
+      each(startup ? 0 : buffered[0]!, buffered.subarray(0, at + length));
+      buffered = buffered.subarray(at + length);
+      startup = false;
+    }
+  };
+}
+
+/**
+ * A proxy in front of the TCP server `url` names, which keeps what its clients send, to count the statements in
+ * it, and counts the round trips they waited on: each request sent while the connection had none unanswered.
+ * Every request is answered with one ReadyForQuery: the startup, a simple query and the extended protocol's Sync.
+ * It passes each message on whole and in its order, as `alter` gives it back where there is one, once it has, and keeps the text of each simple
+ * query, in the order they were sent, and how many connections were made through it. Once `cut`, it closes every
+ * connection, and each later one as it is made, as a server that went away would; while `refuse`d, it closes each
+ * connection as it is made, and keeps those made before. Its clients connect with
+ * `sslmode=disable`, so that each stream opens with the startup message and nothing on it is encrypted.
+ */
+async function recording(url: string, alter?: (type: number, message: Buffer) => Buffer | Promise<Buffer>): Promise<{ url: string; count: (text: string) => number; trips: () => number; queries: () => string[]; opened: () => number; cut: () => void; refuse: (refusing: boolean) => void; close: () => void }> {
+  const { hostname, port } = new URL(url);
+  let sent = "";
+  let trips = 0;
+  let opened = 0;
+  let cut = false;
+  let refusing = false;
+  const queries: string[] = [];
+  const sockets = new Set<Socket>();
+  const server = createServer((client) => {
+    opened++;
+    if (cut || refusing) return void client.destroy();
+    const upstream = connect(Number(port), hostname);
+    for (const socket of [client, upstream]) {
+      sockets.add(socket);
+      socket.on("error", () => {});
+      socket.on("close", () => {
+        client.destroy();
+        upstream.destroy();
+      });
+    }
+    let unanswered = 0;
+    let passing = Promise.resolve();
+    const asked = postgresMessages(true, (type, message) => {
+      passing = passing.then(async () => {
+        const passed = (await alter?.(type, message)) ?? message;
+        if (cut) return;
+        sent += passed.toString("latin1");
+        upstream.write(passed);
+        // A simple query's text, which ends in a zero byte.
+        if (type === 0x51) queries.push(passed.subarray(5, passed.length - 1).toString("utf8"));
+        // The startup, a simple query ('Q') and a Sync ('S') each ask for a ReadyForQuery.
+        if (type !== 0 && type !== 0x51 && type !== 0x53) return;
+        if (unanswered === 0) trips++;
+        unanswered++;
+      });
+    });
+    const answered = postgresMessages(false, (type) => {
+      if (type === 0x5a) unanswered--;
+    });
+    client.on("data", asked);
+    upstream.on("data", (bytes: Buffer) => {
+      answered(bytes);
+      client.write(bytes);
+    });
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  const at = new URL(url);
+  at.hostname = "127.0.0.1";
+  at.port = String((server.address() as AddressInfo).port);
+  return {
+    url: at.href,
+    count: (text) => sent.split(text).length - 1,
+    trips: () => trips,
+    queries: () => [...queries],
+    opened: () => opened,
+    cut: () => {
+      cut = true;
+      for (const socket of sockets) socket.destroy();
+    },
+    refuse: (on) => {
+      refusing = on;
+    },
+    close: () => {
+      for (const socket of sockets) socket.destroy();
+      server.close();
+    },
+  };
+}
+
+/** `reylo engine postgres`, driven as a host drives it: `ask` gives the answers to its requests, which it writes in one write, so that the program has every line of them when it reads the first, as it has the requests a type check sends at once whenever they reach it before it reads. */
+function engineProcess(signal: AbortSignal) {
+  // Stopped with the test, so that one that times out leaves no engine waiting.
+  const child = spawn(nativeBinary(), ["engine", "postgres"], { stdio: ["pipe", "pipe", "inherit"], signal });
+  let buffered = "";
+  const waiting: { done: (answer: any) => void; failed: (error: Error) => void }[] = [];
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+    buffered += chunk;
+    for (let end = buffered.indexOf("\n"); end !== -1; end = buffered.indexOf("\n")) {
+      const line = buffered.slice(0, end);
+      buffered = buffered.slice(end + 1);
+      waiting.shift()?.done(JSON.parse(line));
+    }
+  });
+  // An engine that stops fails what it has not answered, rather than leave the test waiting on it.
+  const stopped = (why: string) => {
+    for (const request of waiting.splice(0)) request.failed(new Error(`the engine ${why} with a request unanswered`));
+  };
+  child.on("error", (e) => stopped(`could not start: ${e.message}`));
+  child.on("close", (code, signal) => stopped(`stopped (${code ?? signal})`));
+  child.stdin.on("error", () => {});
+  return {
+    ask: (requests: object[]): Promise<any[]> => {
+      const answers = requests.map(() => new Promise<any>((done, failed) => waiting.push({ done, failed })));
+      child.stdin.write(requests.map((request) => `${JSON.stringify(request)}\n`).join(""));
+      return Promise.all(answers);
+    },
+    end: () => child.stdin.end(),
+  };
+}
+
+test("Postgres: statements a host sends at once are analyzed together, their plans' catalog read once, and each answered as it is alone, in order", { skip: pgLive, timeout: 120_000 }, async (t) => {
+  const { url, sql, drop } = await postgresDatabase("reylo_runs_together", "create table held (id int primary key); create table free (id int primary key, n int not null, at date); create index free_n on free (n)");
+  // A DateStyle other than ISO's, so that the statement that returns a date carries its error, and a lock waited for a second.
+  const proxy = await recording(`${url}?sslmode=disable&options=-c%20datestyle%3DSQL%2CDMY%20-c%20lock_timeout%3D1s`);
+  const statements = [
+    "select id, n from free where n = :n",
+    "select id from free where n + 1 = :n",
+    "select missing from free",
+    "select at from free",
+    "select f.id from free f join held h on h.id = f.n",
+    "insert into held (id) values (:id) returning id",
+    // The same statement twice, as two files can hold it.
+    "select id from free where n + 1 = :n",
+  ];
+  const catalog = "x.indkey[0]";
+  const plans = "explain (verbose, format json, costs off)";
+  type Asked = (p: ReturnType<typeof engineProcess>, runs: object[]) => Promise<any[]>;
+  const oneAtATime: Asked = async (p, runs) => {
+    const answers = [];
+    for (const run of runs) answers.push(...(await p.ask([run])));
+    return answers;
+  };
+  const atOnce: Asked = (p, runs) => p.ask(runs);
+  const answered = async (asked: Asked, texts = statements, options = {}) => {
+    const p = engineProcess(t.signal);
+    try {
+      const [opened] = await p.ask([{ op: "open", url: proxy.url, id: 0 }]);
+      assert.equal(opened.status, "opened", JSON.stringify(opened));
+      const [catalogs, explains, trips] = [proxy.count(catalog), proxy.count(plans), proxy.trips()];
+      const answers = await asked(p, texts.map((text, at) => ({ op: "run", conn: opened.conn, sql: text, id: at + 1, ...options })));
+      assert.deepEqual(answers.map((answer) => answer.id), texts.map((_, at) => at + 1));
+      return { answers, catalogs: proxy.count(catalog) - catalogs, explains: proxy.count(plans) - explains, trips: proxy.trips() - trips };
+    } finally {
+      p.end();
+    }
+  };
+  try {
+    const alone = await answered(oneAtATime);
+    const together = await answered(atOnce);
+    assert.deepEqual(together.answers, alone.answers);
+    assert.deepEqual(alone.answers.map((answer) => [answer.status, answer.analysis?.diagnostics.length]), [["analysis", 0], ["analysis", 0], ["analysis", 1], ["analysis", 1], ["analysis", 0], ["analysis", 0], ["analysis", 0]]);
+    assert.match(alone.answers[1].analysis.notes.join("\n"), /every row/);
+    assert.match(alone.answers[3].analysis.diagnostics[0].message, /DateStyle/);
+    // Each statement's plan in a transaction of its own, and the catalog of every table they read once.
+    assert.equal(together.explains, alone.explains);
+    assert.equal(alone.explains, 5);
+    assert.equal(alone.catalogs, alone.explains);
+    assert.equal(together.catalogs, 1);
+    // Without plans, the analyses alone: their needs asked together wait on fewer round trips than one statement's at a time.
+    const [aloneUnplanned, togetherUnplanned] = [await answered(oneAtATime, statements, { scans: false }), await answered(atOnce, statements, { scans: false })];
+    assert.deepEqual(togetherUnplanned.answers, aloneUnplanned.answers);
+    assert.ok(togetherUnplanned.trips < aloneUnplanned.trips, `${togetherUnplanned.trips} round trips together, ${aloneUnplanned.trips} one at a time`);
+    // Another session's lock is the statement's own that names its table: the statements queued behind it on the session the lock retired are analyzed on another.
+    const locked = [statements[0]!, "select id from held", statements[1]!];
+    const during = await sql.begin(async (tx: any) => {
+      await tx.unsafe("lock table held in access exclusive mode");
+      return answered(atOnce, locked);
+    });
+    assert.deepEqual(during.answers.map((answer: any) => answer.status), ["analysis", "locked", "analysis"]);
+    assert.deepEqual([during.answers[0], during.answers[2]], [alone.answers[0], alone.answers[1]].map((answer, at) => ({ ...answer, id: [1, 3][at] })));
+    // What shows that a command line's window may keep its catalog is never asked here.
+    assert.equal(proxy.count("txid_current_snapshot"), 0);
+  } finally {
+    proxy.close();
+    await drop();
+  }
+});
+
+/** The schema of the command line's plan tests: a table an index serves and one it doesn't, a partial index, a join, and a partitioned table, whose plan opens each partition where its describe opens the partitioned table alone. */
+const PLANNED = "create table held (id int primary key); create table free (id int primary key, n int not null, at date); create index free_n on free (n); create index free_recent on free (at) where at > '2020-01-01'; create table part (id int not null, g int) partition by range (id); create table part_a partition of part for values from (0) to (100); create table part_b partition of part default; create index part_id on part (id)";
+/** What the engine sends for a statement's plan, and for the catalog of the relations plans read. */
+const PLAN = "explain (verbose, format json, costs off)";
+const CATALOG = "x.indkey[0]";
+
+type Recording = Awaited<ReturnType<typeof recording>>;
+
+/**
+ * `reylo <command>` over `files`, written to a directory of their own, against the server `proxy` stands in front of:
+ * what it printed, and what it sent: each plan's statement by the number in its comment, in the order the plans were
+ * sent, the catalog reads, and the connections it made. Each plan must be a transaction of its own, begun and rolled
+ * back in its one batch.
+ */
+async function planned(proxy: Recording, command: "lint" | "analyze", files: Record<string, string>) {
+  const cwd = mkdtempSync(join(tmpdir(), "reylo-cli-plans-"));
+  for (const [name, text] of Object.entries(files)) writeFileSync(join(cwd, name), text);
+  const [catalogs, queries, opened] = [proxy.count(CATALOG), proxy.queries().length, proxy.opened()];
+  const env = Object.fromEntries(Object.entries({ ...process.env, NO_COLOR: "1" }).filter(([name]) => name !== "DATABASE_URL" && name !== "REYLO_CONFIG"));
+  const child = spawn(nativeBinary(), [command, ...Object.keys(files), "--url", proxy.url], { cwd, env, signal: AbortSignal.timeout(60_000) });
+  let [out, err] = ["", ""];
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => (out += chunk));
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => (err += chunk));
+  const [status] = (await once(child, "close")) as [number | null];
+  const plans = proxy.queries().slice(queries).filter((query) => query.includes(PLAN));
+  for (const plan of plans) assert.ok(plan.startsWith("begin; ") && plan.endsWith("; rollback") && plan.split(PLAN).length === 2, plan);
+  return { status, out, err, order: plans.map((plan) => Number(/\/\* (\d+) \*\//.exec(plan)?.[1])), catalogs: proxy.count(CATALOG) - catalogs, opened: proxy.opened() - opened };
+}
+
+/** `files` run one at a time, each as the only file of its run. */
+async function eachAlone(proxy: Recording, command: "lint" | "analyze", files: Record<string, string>) {
+  const runs = [];
+  for (const [name, text] of Object.entries(files)) runs.push(await planned(proxy, command, { [name]: text }));
+  return runs;
+}
+
+/** Asserts that `together`, one run over every file, printed what each file's own run printed (`alone`), in the files' order, and planned what they planned. */
+function printedAsAlone(command: "lint" | "analyze", together: Awaited<ReturnType<typeof planned>>, alone: Awaited<ReturnType<typeof planned>>[]) {
+  assert.deepEqual(together.order, alone.flatMap((run) => run.order));
+  assert.equal(together.status, Math.max(...alone.map((run) => run.status ?? 2)), together.err);
+  if (command === "analyze") {
+    // Several statements' lines name their files, which a run of one leaves out.
+    assert.deepEqual(
+      together.out.trim().split("\n").map((line) => {
+        const { file: _, ...descriptor } = JSON.parse(line);
+        return descriptor;
+      }),
+      alone.map((run) => JSON.parse(run.out)),
+    );
+    assert.equal(together.err, alone.map((run) => run.err).join(""));
+    return;
+  }
+  // A file's own lines come before the blank line that sets off the last ones.
+  const lines = alone.map((run) => run.out.split("\n\n")[0]!.replace(/\n?$/, "\n")).join("");
+  const n = alone.length;
+  const erring = alone.filter((run) => run.out.includes("✗ Errors in 1 of 1 statement\n")).length;
+  const scanning = alone.filter((run) => run.out.includes("✗ Missing indexes: 1 of 1 statement reads")).length;
+  const partial = alone.filter((run) => run.out.includes("stopped planning")).length;
+  const last =
+    erring + scanning > 0
+      ? `\n${erring ? `✗ Errors in ${erring} of ${n} statements\n` : ""}${scanning ? `✗ Missing indexes: ${scanning} of ${n} statements ${scanning === 1 ? "reads" : "read"} every row of a table\n` : ""}`
+      : `\n✓ No errors or missing indexes in ${n - partial} statements\n`;
+  assert.equal(together.out, lines + last);
+  assert.equal(together.err, "");
+}
+
+test("Postgres: reylo lint and reylo analyze plan each statement in file order, each in a transaction of its own, read the catalog of a table once a window, and print what each file prints alone", { skip: pgLive, timeout: 300_000 }, async () => {
+  const { url, drop } = await postgresDatabase("reylo_cli_plans", PLANNED);
+  // What shows that nothing has committed since a catalog read, as the server reads it: held fixed, so that nothing
+  // another test commits ends what a window keeps; or named as a function the server lacks, which gives none.
+  const snapshot = "pg_catalog.txid_current_snapshot()";
+  let witness = "";
+  // A DateStyle other than ISO's, which a statement that returns a date carries the error of once it is analyzed.
+  const proxy = await recording(`${url}?sslmode=disable&options=-c%20datestyle%3DSQL%2CDMY`, (type, message) => (type === 0x50 && witness && message.includes(snapshot) ? Buffer.from(message.toString("latin1").replace(snapshot, witness), "latin1") : message));
+  const statements = [
+    "select /* 1 */ id from free where n = :n",
+    "select /* 2 */ id from free where at = :at",
+    // An error Postgres refuses the statement with, and one the engine adds to a finished analysis: neither is planned.
+    "select /* 3 */ missing from free",
+    "select /* 4 */ at from free where id = :id",
+    // A plan Postgres refuses, which is its file's alone.
+    "select /* 5 */ id from free where id = 1 / 0",
+    // A plan that reads no table, which no catalog read confirms.
+    "select /* 6 */ 1 as one",
+    "select /* 7 */ * from part where id = :id",
+    "select /* 8 */ * from part where g = :g",
+    "select /* 9 */ f.id from free f join held h on h.id = f.n where f.at > :at",
+    "select /* 10 */ id from held where id = :id",
+  ];
+  const files = (numbers: readonly number[]) => Object.fromEntries(numbers.map((n) => [`q${String(n).padStart(2, "0")}.sql`, `${statements[n - 1]}\n`]));
+  try {
+    // Seven files make one of the engine's windows of eight, and ten two. While nothing commits, a table's catalog is read
+    // by the first plan of a window that reads it: free, then the partitions, then held; and in the second window, free and
+    // held together. With no witness, each plan reads its own, as alone.
+    for (const [given, catalogs] of [[`'${"fixed".padEnd(snapshot.length - 2, "-")}'`, 3], ["pg_catalog.txid_current_snapshox()", 6]] as const) {
+      assert.equal(given.length, snapshot.length);
+      witness = given;
+      for (const [numbers, order] of [
+        [[1, 2, 6, 7, 8, 9, 10], [1, 2, 6, 7, 8, 9, 10]],
+        [[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [1, 2, 5, 6, 7, 8, 9, 10]],
+      ] as const) {
+        for (const command of ["lint", "analyze"] as const) {
+          const asked = proxy.count(given);
+          const together = await planned(proxy, command, files(numbers));
+          // A server that gives no witness is asked for none after the first plan of each window.
+          if (catalogs === 6) assert.equal(proxy.count(given) - asked, numbers.length > 8 ? 2 : 1, command);
+          const alone = await eachAlone(proxy, command, files(numbers));
+          printedAsAlone(command, together, alone);
+          assert.deepEqual(together.order, order);
+          assert.equal(alone.reduce((sum, run) => sum + run.catalogs, 0), 6, command);
+          assert.equal(together.catalogs, catalogs, `${command} with ${given}`);
+          assert.equal(together.opened, 1);
+          if (command === "lint" && numbers.length === 10) {
+            assert.match(together.out, /^q03\.sql:1:16: .*missing/m);
+            assert.match(together.out, /^q04\.sql:1:\d+: .*DateStyle/m);
+            assert.match(together.out, /^» Postgres stopped planning q05\.sql with an error: /m);
+          }
+        }
+      }
+    }
+  } finally {
+    proxy.close();
+    await drop();
+  }
+});
+
+test("Postgres: a plan another session's lock stops is its file's alone, the plans after it read their catalog again on a new session, and nothing is sent after the last", { skip: pgLive, timeout: 120_000 }, async () => {
+  const { url, sql, drop } = await postgresDatabase("reylo_cli_plan_lock", PLANNED);
+  let refusing = false;
+  // Once a window's first plan is sent, a connection opened in place of its session is refused. The snapshot is held
+  // fixed, so that only the session opened in place of the one the lock retired ends what the window keeps.
+  const snapshot = "pg_catalog.txid_current_snapshot()";
+  const proxy: Recording = await recording(`${url}?sslmode=disable`, (type, message) => {
+    if (refusing && type === 0x51 && message.includes(PLAN)) proxy.refuse(true);
+    return type === 0x50 && message.includes(snapshot) ? Buffer.from(message.toString("latin1").replace(snapshot, `'${"fixed".padEnd(snapshot.length - 2, "-")}'`), "latin1") : message;
+  });
+  // The statement's analysis opens the partitioned table, and passes; its plan opens each partition, and stops.
+  const locked = "select /* 2 */ * from part where id = :id\n";
+  try {
+    await sql.begin(async (tx: any) => {
+      await tx.unsafe("lock table part_a in access exclusive mode");
+      // The lock in the middle of a window: the plan after it, on a new session, reads free's catalog again.
+      const middle = { "a.sql": "select /* 1 */ id from free where n = :n\n", "b.sql": locked, "c.sql": "select /* 3 */ id from free where at = :at\n" };
+      // The lock on a window's last plan, after a table read whole, with a connection in its place refused.
+      const last = { "a.sql": "select /* 1 */ id from free where at = :at\n", "b.sql": locked };
+      for (const [files, refused, catalogs, opened] of [[middle, false, 2, 2], [last, true, 1, 1]] as const) {
+        for (const command of ["lint", "analyze"] as const) {
+          proxy.refuse(false);
+          const alone = await eachAlone(proxy, command, files);
+          refusing = refused;
+          const together = await planned(proxy, command, files);
+          refusing = false;
+          proxy.refuse(false);
+          printedAsAlone(command, together, alone);
+          assert.deepEqual(together.order, Object.keys(files).map((_, at) => at + 1));
+          assert.deepEqual([together.catalogs, together.opened], [catalogs, opened], command);
+          if (command === "lint") assert.match(together.out, /^b\.sql:1:1: A table this statement names is locked by another session/m);
+        }
+      }
+    });
+  } finally {
+    proxy.close();
+    await drop();
+  }
+});
+
+test("Postgres: a catalog read that fails is its plan's alone, and the next plan of its tables reads it again", { skip: pgLive, timeout: 120_000 }, async () => {
+  const { url, drop } = await postgresDatabase("reylo_cli_plan_catalog", PLANNED);
+  let breaking = false;
+  // The first catalog read names a function the server lacks, as it reaches the server.
+  const proxy = await recording(`${url}?sslmode=disable`, (type, message) => {
+    if (!breaking || type !== 0x50 || !message.includes(CATALOG)) return message;
+    breaking = false;
+    return Buffer.from(message.toString("latin1").replace("pg_partition_root", "pg_partition_roox"), "latin1");
+  });
+  const files = { "a.sql": "select /* 1 */ id from free where n = :n\n", "b.sql": "select /* 2 */ id from free where at = :at\n" };
+  try {
+    for (const command of ["lint", "analyze"] as const) {
+      const [, b] = await eachAlone(proxy, command, files);
+      breaking = true;
+      const together = await planned(proxy, command, files);
+      assert.equal(breaking, false, "no catalog read was sent");
+      assert.deepEqual(together.order, [1, 2]);
+      // a.sql's read, which failed, and b.sql's of the same table.
+      assert.equal(together.catalogs, 2, command);
+      if (command === "lint") {
+        assert.match(together.out, /^» Postgres stopped planning a\.sql with its indexes unread: /);
+        assert.ok(together.out.includes(`\n${b!.out.split("\n\n")[0]}\n\n✗ Missing indexes: 1 of 2 statements reads every row of a table\n`), together.out);
+      } else {
+        assert.equal(together.err, b!.err);
+      }
+    }
+  } finally {
+    proxy.close();
+    await drop();
+  }
+});
+
+test("Postgres: an index another session replaces between two files is read again for the second, as when each is planned alone", { skip: pgLive, timeout: 120_000 }, async () => {
+  const { url, sql, drop } = await postgresDatabase("reylo_cli_plan_swap", "create table invoices (id int primary key, org_id int not null, at date, deleted_at timestamptz); create index invoices_org on invoices (org_id) where deleted_at is null; create index invoices_at on invoices (at)");
+  let [plans, swap] = [0, ""];
+  // Once the first file's plan and catalog are read, the second file's plan waits while another session commits the swap.
+  const proxy = await recording(`${url}?sslmode=disable`, async (type, message) => {
+    if (type === 0x51 && message.includes(PLAN) && ++plans === 2 && swap) await sql.begin((tx: any) => tx.unsafe(swap));
+    return message;
+  });
+  try {
+    for (const [command, files, change, kept] of [
+      // A partial index replaced by a full one of the same name: the second statement's read meets no deleted_at condition.
+      ["analyze", { "a.sql": "select id from invoices where org_id = :org and deleted_at is null\n", "b.sql": "select id from invoices where org_id = :org\n" }, "drop index invoices_org; create index invoices_org on invoices (org_id)", /deleted_at/],
+      // An index dropped: the second statement's filter on it is a table read whole.
+      ["lint", { "a.sql": "select id from invoices where org_id = :org and deleted_at is null\n", "b.sql": "select id from invoices where at = :at\n" }, "drop index invoices_at", /^✓ b\.sql$/m],
+    ] as const) {
+      [plans, swap] = [0, change];
+      const together = await planned(proxy, command, files);
+      swap = "";
+      const [b] = await eachAlone(proxy, command, { "b.sql": files["b.sql"] });
+      if (command === "analyze") {
+        const { file: _, ...second } = JSON.parse(together.out.trim().split("\n")[1]!);
+        assert.deepEqual(second, JSON.parse(b!.out));
+        assert.doesNotMatch(JSON.stringify(second.capabilities.reads), kept);
+      } else {
+        assert.ok(together.out.includes(b!.out.split("\n\n")[0]!), together.out);
+        assert.doesNotMatch(together.out, kept);
+      }
+    }
+  } finally {
+    proxy.close();
+    await drop();
+  }
+});
+
+test("Postgres: a database lost at a window's second plan is met there, after the lines of the file before it, and waited on once", { skip: pgLive, timeout: 60_000 }, async () => {
+  const { url, drop } = await postgresDatabase("reylo_cli_plan_lost", PLANNED);
+  let plans = 0;
+  // The server goes away as the second plan is sent, which never reaches it.
+  const proxy: Recording = await recording(`${url}?sslmode=disable`, (type, message) => {
+    if (type !== 0x51 || !message.includes(PLAN) || ++plans < 2) return message;
+    proxy.cut();
+    return Buffer.alloc(0);
+  });
+  const files = { "a.sql": "select /* 1 */ id from free where at = :at\n", "b.sql": "select /* 2 */ id from free where n = :n\n", "c.sql": "select /* 3 */ * from part where g = :g\n" };
+  try {
+    const run = await planned(proxy, "lint", files);
+    assert.equal(run.status, 2, run.err);
+    assert.match(run.out, /^a\.sql:1:\d+: Postgres reads every row of free/);
+    assert.match(run.err, /^reylo lint: b\.sql: cannot reach the database: /);
+    // The plan that found it gone tried one connection in its place, and nothing was sent after it.
+    assert.deepEqual([plans, run.opened], [2, 2]);
+  } finally {
+    proxy.close();
+    await drop();
+  }
+});
+
 test("reylo analyze and reylo generate stop waiting on another session's lock at 10 s, as the type check does", { skip: pgLive }, async () => {
   const { url, sql, drop } = await postgresDatabase("reylo_lock_wait_cli", "create table users (id bigint primary key, name text not null)");
   const project = mkdtempSync(join(tmpdir(), "reylo-lock-project-"));
@@ -422,7 +878,7 @@ test("reylo analyze and reylo generate stop waiting on another session's lock at
       // The generator runs under no lock_timeout of its own, so only the engine's bound ends its wait; it reads the schema's fingerprint first, whose catalog functions wait on the same lock. The analysis takes a shorter one from its URL.
       for (const [args, said] of [
         [["analyze", "q.sql", "--url", `${url}?options=-c%20lock_timeout%3D1s`], /A table this statement names is locked by another session, and the analysis stopped waiting for it at lock_timeout/],
-        [["generate", "q.sql", "-g", "rust-sqlx", "--out", "queries.rs"], /A table this statement names is locked by another session, and the analysis stopped waiting for it at lock_timeout/],
+        [["generate:rust-sqlx", "q.sql", "--out", "queries.rs"], /A table this statement names is locked by another session, and the analysis stopped waiting for it at lock_timeout/],
       ] as const) {
         const run = spawnSync(nativeBinary(), args, { cwd: project, encoding: "utf8", timeout: 20_000 });
         assert.equal(run.signal, null, `reylo ${args.join(" ")} was still waiting after 20 s`);

@@ -1,0 +1,54 @@
+aggregate_owner_over_no_rows.sql: one () -> { n: int64, doc: json ((int64 | number)?)[]? }
+compound_arm.sql: one () -> { doc: json int64?[] }
+cte_materialized.sql: one () -> { doc: json int64?[] }
+cte_twice.sql: one () -> { doc: json int64?[] }
+either_arm.sql: one () -> { doc: json int64?[] }
+filter_beside_window.sql: many () -> { doc: json int64[], n: int64 }
+filter_correlated.sql: many () -> { doc: json int64[]? }
+filter_distinct.sql: many () -> { doc: json int64[] }
+filter_either.sql: many () -> { doc: json int64[] }
+filter_full_join.sql: many () -> { ids: json int64[], aids: json int64[] }
+filter_grouped.sql: many () -> { g: INTEGER, doc: json int64[] }
+filter_items.sql: many () -> { doc: json int64[] }
+filter_json_null.sql: many () -> { doc: json any[] }
+filter_jsonb.sql: many () -> { doc: json int64[] }
+filter_jsonb_object.sql: many () -> { doc: json { *: int64 } }
+filter_left_join.sql: many () -> { some: json int64[], ids: json int64[], every: json int64?[] }
+filter_nested_object.sql: many () -> { doc: json { items: ({ v: int64 })[] } }
+filter_not_strict.sql: many () -> { doc: json int64?[] }
+filter_object.sql: many () -> { doc: json { *: int64 } }
+filter_ordered.sql: many () -> { doc: json int64[] }
+filter_outer_level.sql: many () -> { doc: json int64[]? }
+filter_owner_over_no_rows.sql: one () -> { n: int64, doc: json int64?[]? }
+filter_right_join.sql: one () -> { ids: json int64[], every: json int64?[] }
+filter_scalar_subquery.sql: many () -> { doc: json int64?[] }
+filter_siblings.sql: one () -> { doc: json { some: int64[], all: int64?[] } }
+filter_sql_null.sql: many () -> { doc: json string[] }
+filter_view.sql: many () -> { doc: json int64[] }
+filter_volatile.sql: many () -> { doc: json int64?[] }
+filter_volatile_expression.sql: many () -> { doc: json ((int64 | number)?)[] }
+filter_window.sql: many () -> { doc: json int64[] }
+filter_window_nested.sql: one () -> { doc: json int64?[][] }
+filter_window_nested_grouped.sql: many () -> { doc: json { *: int64?[] } }
+filter_window_partition.sql: many () -> { doc: json int64[] }
+inner_on.sql: one () -> { doc: json int64?[] }
+mixed.sql: one () -> { sums: json ((int64 | number)?)[], vs: json int64[] }
+recursive_swapped.sql: one () -> { doc: json int64[] }
+recursive_volatile.sql: one () -> { doc: json int64[] }
+reduced.sql: one () -> { ids: json int64[], vs: json int64?[] }
+stable_aggregate.sql: one () -> { doc: json int64[] }
+stable_chain.sql: one () -> { doc: json (int64 | number)[] }
+stable_each.sql: one () -> { doc: json any[] }
+stable_first_item.sql: one () -> { doc: json any[] }
+stable_recursive.sql: one () -> { doc: json (int64 | number)[] }
+stable_view.sql: one () -> { doc: json int64[] }
+stable_window.sql: one () -> { doc: json int64[] }
+subquery_parenthesized.sql: many () -> { v: int64? }
+tested_expression.sql: one () -> { doc: json ((int64 | number)?)[] }
+values_row.sql: one () -> { doc: json int64?[] }
+view_alias.sql: many () -> { w: int64? }
+view_column.sql: many () -> { v: int64? }
+view_derived.sql: one () -> { doc: json ((int64 | number)?)[] }
+view_grouped.sql: many () -> { doc: json int64?[] }
+view_star.sql: many () -> { v: int64? }
+view_where.sql: one () -> { doc: json int64?[] }

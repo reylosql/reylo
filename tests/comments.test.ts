@@ -60,10 +60,10 @@ test("Postgres: a field that reads a column as it is carries the column's commen
     // An alias keeps the column's comment; an expression over a column has none. A type with a
     // doc comment has a field per line, since TypeScript reads one only where a line starts with it.
     assert.deepEqual(types(out["user.sql"]!), {
-      params: "{ id: number }",
+      params: "{ id: Id<number, \"public.users.id\"> }",
       row: `{
   /** The user's id */
-  id: number;
+  id: Id<number, "public.users.id">;
   /** Age (in years) */
   age: number | null;
   /** Age (in years) */
@@ -83,7 +83,7 @@ test("Postgres: a field that reads a column as it is carries the column's commen
     assert.equal(types(out["adults.sql"]!).row, "{\n  /** An adult's id */\n  id: number;\n  /** Age (in years) */\n  years: number;\n}");
     // A parameter written to a column carries the column's comment.
     assert.deepEqual(types(out["update.sql"]!), {
-      params: "{\n  /** Age (in years) */\n  age?: number | null;\n  /** Free text; a *\\/ ends nothing */\n  note?: string | null;\n  id: number;\n}",
+      params: "{\n  /** Age (in years) */\n  age?: number | null;\n  /** Free text; a *\\/ ends nothing */\n  note?: string | null;\n  id: Id<number, \"public.users.id\">;\n}",
       row: "{\n  /** Age (in years) */\n  age: number | null;\n}",
     });
 

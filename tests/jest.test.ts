@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -63,6 +63,22 @@ test("Vitest needs nothing beyond reylo/vite", { skip }, () => {
   assert.match(r.output, /Tests\s+1 passed/);
 });
 
+// Vitest's watch mode in a project whose test adds a line to `seen.txt` each run. `until` waits for a
+// run that carries `want`, and `carried` is what the runs carried, in order, a run that carries what
+// the one before it did left out. Neither counts runs: Vitest may run the test again with nothing
+// changed, since its watcher reports a file for any event the file system raises on it.
+function watching(dir: string, seen: () => string[]) {
+  const child = spawn(process.execPath, [`${lab}/node_modules/vitest/vitest.mjs`, "--watch"], { cwd: dir, env: env(), stdio: ["ignore", "pipe", "pipe"] });
+  let output = "";
+  child.stdout.on("data", (chunk) => (output += chunk));
+  child.stderr.on("data", (chunk) => (output += chunk));
+  const until = async (want: string) => {
+    for (const deadline = Date.now() + 30_000; seen().at(-1) !== want; await sleep(100)) if (Date.now() > deadline) assert.fail(`the runs carried ${JSON.stringify(seen())}, the last not ${want}:\n${output}`);
+  };
+  const carried = () => seen().filter((line, i, lines) => line !== lines[i - 1]);
+  return { until, carried, kill: () => child.kill() };
+}
+
 // A project outside the repository on lab/jest's Vitest, with Vitest's module cache on (its default
 // from 5.0.5; lab/jest's 5.0.3 has it off) and a statement a unique index changes from `many` to
 // `maybeOne`. Each run of its test adds the cardinality its module carries to `seen.txt`.
@@ -82,8 +98,19 @@ function cachedProject() {
     db.close();
   };
   exec("create table users (id integer primary key, name text not null, email text)");
+  // The type check, here its session, as the content mapper opens one, which writes the statement's
+  // entry to `reylo/.cache/`, the entry its module is built from.
+  const typeCheck = async (at = dir) => {
+    const session = await Session.open(at, {});
+    try {
+      const outcome = await session.analyze(readFileSync(`${dir}/by-email.sql`, "utf8"));
+      assert.ok(outcome.ok, outcome.ok ? "" : outcome.message);
+    } finally {
+      await session.close();
+    }
+  };
   const seen = () => (existsSync(`${dir}/seen.txt`) ? readFileSync(`${dir}/seen.txt`, "utf8").trim().split("\n") : []);
-  return { dir, exec, seen };
+  return { dir, exec, typeCheck, seen };
 }
 
 test("Vitest's module cache makes a .sql module again after a migration", { skip }, () => {
@@ -100,34 +127,42 @@ test("Vitest's module cache makes a .sql module again after a migration", { skip
 });
 
 test("Vitest's watch mode makes a .sql module again when the type check analyzes it anew", { skip }, async () => {
-  const { dir, exec, seen } = cachedProject();
-  // The type check (here its session, as the content mapper opens one) writes the statement's entry
-  // to `reylo/.cache/`, which the module is built from; it is there before Vitest starts, so that its
-  // first run writes none. The session opens on the directory's real path, as Vitest sees it (on
-  // macOS the temporary directory is under a link), since an entry is named for its database's.
-  const typeCheck = async () => {
-    const session = await Session.open(realpathSync(dir), {});
-    try {
-      const outcome = await session.analyze(readFileSync(`${dir}/by-email.sql`, "utf8"));
-      assert.ok(outcome.ok, outcome.ok ? "" : outcome.message);
-    } finally {
-      await session.close();
-    }
-  };
-  await typeCheck();
-  const watch = spawn(process.execPath, [`${lab}/node_modules/vitest/vitest.mjs`, "--watch"], { cwd: dir, env: env(), stdio: ["ignore", "pipe", "pipe"] });
-  let output = "";
-  watch.stdout.on("data", (chunk) => (output += chunk));
-  watch.stderr.on("data", (chunk) => (output += chunk));
-  const until = async (lines: number) => {
-    for (const deadline = Date.now() + 30_000; seen().length < lines; await sleep(100)) if (Date.now() > deadline) assert.fail(`no run ${lines} of the test:\n${output}`);
-  };
+  const { dir, exec, typeCheck, seen } = cachedProject();
+  // The entry is there before Vitest starts, so that its first run writes none. The type check
+  // reaches the project through a link, as an editor may, where Vite spells the directory its own way.
+  const link = `${dir}-link`;
+  symlinkSync(dir, link, "dir");
+  await typeCheck(link);
+  const watch = watching(dir, seen);
   try {
-    await until(1);
+    await watch.until("many");
     exec("create unique index users_email on users(email)");
+    await typeCheck(link);
+    await watch.until("maybeOne");
+    assert.deepEqual(watch.carried(), ["many", "maybeOne"]);
+  } finally {
+    watch.kill();
+  }
+});
+
+test("Vitest's watch mode makes a .sql module again when the database's directory is a link pointed at another database", { skip }, async () => {
+  const { dir, exec, typeCheck, seen } = cachedProject();
+  mkdirSync(`${dir}/v1`);
+  mkdirSync(`${dir}/v2`);
+  copyFileSync(`${dir}/app.db`, `${dir}/v1/app.db`);
+  exec("create unique index users_email on users(email)");
+  copyFileSync(`${dir}/app.db`, `${dir}/v2/app.db`);
+  symlinkSync(`${dir}/v1`, `${dir}/current`, "dir");
+  writeFileSync(`${dir}/.reylo.yaml`, "direct_url: file:./current/app.db\n");
+  await typeCheck();
+  const watch = watching(dir, seen);
+  try {
+    await watch.until("many");
+    rmSync(`${dir}/current`);
+    symlinkSync(`${dir}/v2`, `${dir}/current`, "dir");
     await typeCheck();
-    await until(2);
-    assert.deepEqual(seen(), ["many", "maybeOne"]);
+    await watch.until("maybeOne");
+    assert.deepEqual(watch.carried(), ["many", "maybeOne"]);
   } finally {
     watch.kill();
   }
@@ -170,20 +205,16 @@ test("Vitest's module cache makes reylo's migrations placeholder again after a m
 
 test("Vitest's watch mode makes reylo's migrations placeholder again when a migration is added or removed", { skip }, async () => {
   const { dir, migrations, seen } = migrationsProject();
-  const watch = spawn(process.execPath, [`${lab}/node_modules/vitest/vitest.mjs`, "--watch"], { cwd: dir, env: env(), stdio: ["ignore", "pipe", "pipe"] });
-  let output = "";
-  watch.stdout.on("data", (chunk) => (output += chunk));
-  watch.stderr.on("data", (chunk) => (output += chunk));
-  const until = async (lines: number) => {
-    for (const deadline = Date.now() + 30_000; seen().length < lines; await sleep(100)) if (Date.now() > deadline) assert.fail(`no run ${lines} of the test:\n${output}`);
-  };
+  const watch = watching(dir, seen);
+  const one = "20260101000000_users.sql";
+  const both = `${one} 20260102000000_name.sql`;
   try {
-    await until(1);
+    await watch.until(one);
     writeFileSync(`${migrations}/20260102000000_name.sql`, "alter table users add column name text;\n");
-    await until(2);
+    await watch.until(both);
     rmSync(`${migrations}/20260102000000_name.sql`);
-    await until(3);
-    assert.deepEqual(seen(), ["20260101000000_users.sql", "20260101000000_users.sql 20260102000000_name.sql", "20260101000000_users.sql"]);
+    await watch.until(one);
+    assert.deepEqual(watch.carried(), [one, both, one]);
   } finally {
     watch.kill();
   }

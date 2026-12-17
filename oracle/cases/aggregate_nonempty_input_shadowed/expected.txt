@@ -1,0 +1,3 @@
+grouped.sql: many () -> { s: int8, j: json int32[] }
+star_count.sql: at_most_one () -> { s: int8?, j: json int32[]?, a: int4[]? }
+user_count.sql: at_most_one () -> { s: int8?, j: json int32[]?, a: int4[]? }

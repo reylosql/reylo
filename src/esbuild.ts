@@ -8,9 +8,10 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { isPlaceholder } from "./placeholder.ts";
 import { releaseConnections, tooling } from "./tooling-loader.ts";
+import { migrationsRoot, pluginOptions, type PluginOptions } from "./plugin-options.ts";
 
 type Build = {
-  /** esbuild's; the project whose migrations the bundle carries is its working directory. */
+  /** esbuild's; the build's root is its working directory. */
   initialOptions?: { absWorkingDir?: string };
   onStart?(callback: () => void): void;
   onLoad(options: { filter: RegExp }, callback: (args: { path: string }) => Promise<{ contents?: string; loader?: "js"; watchFiles?: string[]; watchDirs?: string[]; warnings?: { text: string }[]; errors?: { text: string }[] } | undefined>): void;
@@ -19,7 +20,8 @@ type Build = {
   onDispose?(callback: () => void): void;
 };
 
-export default function reylo() {
+export default function reylo(options?: PluginOptions) {
+  const given = pluginOptions(options);
   return {
     name: "reylo",
     setup(build: Build) {
@@ -76,8 +78,13 @@ export default function reylo() {
       build.onLoad({ filter: /embedded-migrations\.[jt]s$/ }, async (args) => {
         if (!isPlaceholder(args.path)) return undefined;
         const root = build.initialOptions?.absWorkingDir ?? process.cwd();
-        const { code, watched, dirs, warning } = await (await tooling(root)).embeddedModule(root);
+        const { dir, named } = migrationsRoot(given, root);
+        const { code, watched, dirs, warning, error } = await (await tooling(root)).embeddedModule(dir, named);
         // In watch mode a migration added or removed rebuilds it, as an edit to one does.
+        if (error !== undefined) {
+          if (!build.initialOptions) throw new Error(`reylo: ${error}`);
+          return { errors: [{ text: `reylo: ${error}` }], watchFiles: watched, watchDirs: dirs };
+        }
         return { contents: code, loader: "js", watchFiles: watched, watchDirs: dirs, ...(warning && { warnings: [{ text: warning }] }) };
       });
       build.onEnd?.(async () => {

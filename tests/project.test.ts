@@ -1,10 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, relative, sep } from "node:path";
 import { engine } from "../src/engine.ts";
-import { dialectOf, findProjectFile, MANIFESTS, OWN_CONFIG, ownershipCandidates, packageDir, packageLocator, readEnvFile, resolveProject, sqlitePath, sqliteTarget, sqliteUrl, urlQuery } from "../src/project.ts";
+import { dialectOf, findProjectFile, interpolate, MANIFESTS, OWN_CONFIG, ownershipCandidates, packageDir, packageLocator, readEnvFile, resolveProject, sqliteName, sqlitePath, sqliteTarget, sqliteUrl, urlQuery } from "../src/project.ts";
+import { projectFileReader } from "../src/migrate-host.ts";
 import { Session } from "../src/analyze.ts";
 
 // The engine's core reads the project file, whichever database's engine is asked.
@@ -334,6 +336,57 @@ test("a key the library does not know, and a variable nothing sets, are errors t
   assert.match(resolveProject(e, odd, {}).error!, /^Cannot tell the database from the URL \("direct_url" in \.reylo\.yaml\)/);
 });
 
+test("a variable reads as engine/core/src/variable-cases.json says, as the engine reads it", () => {
+  // The engine's `substitute` is held to the same cases (engine/core/src/substitute.rs).
+  const cases: { case: string; text: string; vars: Record<string, string>; value: string; read: string[]; unset: string[] }[] = JSON.parse(readFileSync(new URL("../engine/core/src/variable-cases.json", import.meta.url), "utf8"));
+  for (const c of cases) assert.deepEqual(interpolate(c.text, (name) => (Object.hasOwn(c.vars, name) ? c.vars[name] : undefined)), { value: c.value, read: c.read, unset: c.unset }, c.case);
+});
+
+// Every key of the library's, each reading a variable from the environment, the env files it names, or a fallback.
+const EVERY_KEY = {
+  "package.json": "{}",
+  ".reylo.yaml": "direct_url: file:./x.db\nenv: [.env.${STAGE}, .env]\nallow_untyped_params: ${LOOSE:-false}\nallow_nested_arrays: ${NESTED}\nsqlcommenter: ${COMMENTS:-true}\ndir: ${REYLO_DIR:-db}\njs:\n  brand_ids: ${BRAND_IDS:-false}\n  codecs:\n    decimal: ${DECIMAL}\nmigrate:\n  exclude:\n    tables: [${EXTRA_TABLE:-audit_*}]\n  strict_checks: ${STRICT}\nshadow_url: ${SHADOW_URL}\ngenerators:\n  py: [uvx, gen, --token, ${TOKEN}]\n",
+  ".env.test": "LOOSE=true\nDECIMAL=number\n",
+  ".env": "LOOSE=false\nNESTED=true\nSTRICT=false\n",
+};
+
+/** What `resolveProject` makes of EVERY_KEY, through `reader`, and of files that name variables nothing sets. */
+function readsEveryKey(reader: Parameters<typeof resolveProject>[0]) {
+  const root = tree(EVERY_KEY);
+  const r = resolveProject(reader, root, { STAGE: "test", COMMENTS: "false" });
+  assert.equal(r.error, undefined);
+  // Booleans and an enum, the first file to set a variable winning, the environment over every file.
+  assert.deepEqual([r.strictParams, r.allowNestedArrays, r.brandIds, r.sqlcommenter, r.codecs], [false, true, false, false, { decimal: "number" }]);
+  assert.equal(r.cache, join(root, "db", ".cache"));
+  assert.deepEqual(r.exclude, { tables: ["audit_*"] });
+  assert.ok(r.watched.includes(join(root, ".env.test")));
+  // `shadow_url` and the generator's token need variables nothing sets, and the type check reads neither.
+  // One it reads is refused, naming it.
+  const project = (yaml: string) => tree({ "package.json": "{}", ".reylo.yaml": `direct_url: file:./x.db\n${yaml}` });
+  assert.equal(resolveProject(reader, project("dir: ${REYLO_DIR}\n"), {}).error, '.reylo.yaml: "dir" names ${REYLO_DIR}, which neither the environment nor .env.local nor .env sets.');
+  // `migrate.exclude` is the migrations' to read and refuse, never the type check's.
+  const exclude = resolveProject(reader, project("migrate:\n  exclude:\n    tables: [${EXTRA_TABLE}]\n"), {});
+  assert.equal(exclude.error, undefined);
+  assert.equal(exclude.need("migrate.exclude"), '.reylo.yaml: "migrate.exclude.tables" names ${EXTRA_TABLE}, which neither the environment nor .env.local nor .env sets.');
+  assert.equal(exclude.need("dir"), undefined);
+  // What a variable holds is a value of its own key, read as that key's type, so it can't write a key, one that runs a command least of all.
+  assert.equal(resolveProject(reader, project("migrate: { strict_checks: ${S:-true} }\n"), { S: 'true, schema: "$(touch pwned)"' }).error, ".reylo.yaml:2:27: migrate.strict_checks: invalid type: map, expected a boolean");
+  // A quoted variable nothing sets is named as a bare one is.
+  assert.equal(resolveProject(reader, project('js:\n  codecs:\n    decimal: "${DECIMAL}"\n'), {}).error, '.reylo.yaml: "js.codecs.decimal" names ${DECIMAL}, which neither the environment nor .env.local nor .env sets.');
+  // The env files are named from the environment alone.
+  assert.equal(resolveProject(reader, root, {}).error, '.reylo.yaml: "env" names ${STAGE}, which the environment does not set.');
+  // A boolean that needs a variable nothing sets refuses the file, naming it.
+  assert.equal(resolveProject(reader, project("allow_untyped_params: ${LOOSE}\n"), {}).error, '.reylo.yaml: "allow_untyped_params" names ${LOOSE}, which neither the environment nor .env.local nor .env sets.');
+}
+
+test("every key reads its variables from the environment and the env files the environment names", async () => {
+  readsEveryKey(await engine("postgres"));
+});
+
+test("the deploy's WebAssembly module reads the project file's variables as the engine does", async () => {
+  readsEveryKey((await projectFileReader()) as Parameters<typeof resolveProject>[0]);
+});
+
 test("a $(command) in direct_url is replaced by what it prints, once per process, percent-encoded in the user or password", { skip: posixShell }, async () => {
   const e = await engine("postgres");
   // The command counts its runs in a file beside it, and prints a password a URL cannot hold as it is.
@@ -458,6 +511,46 @@ test("reylo/.cache/ names an entry by its statement, then its server: never by u
   assert.equal((await entry("allow_untyped_params: false\n", {}))[0], statement);
   // Another dialect is another statement.
   assert.notEqual((await entry("allow_untyped_params: false\n", { DATABASE_URL: "mysql://root@127.0.0.1:3306/app" }))[0], statement);
+});
+
+test("reylo/.cache/ names a SQLite database's entry from the project's real directory, as the binary names it", async () => {
+  // The binary is held to the same cases (engine/core/src/url.rs). `<link>` is a link to the project,
+  // `<real>`; of what is below it, `current` and `linked.db` are links, and `dangling` one to nothing.
+  // `windows` is the name Windows gives where it is another: it takes a `..` before it follows a link.
+  const cases: { root: string; url: string; name: string; windows?: string }[] = JSON.parse(readFileSync(new URL("../engine/core/src/sqlite-name-cases.json", import.meta.url), "utf8"));
+  const base = realpathSync.native(tree({ "b/proj/package.json": "{}", "b/proj/data/x.db": "", "a/shared.db": "", "elsewhere/v1/app.db": "" }));
+  const real = join(base, "b", "proj");
+  const link = join(base, "a", "link");
+  symlinkSync(real, link, "dir");
+  symlinkSync(join(base, "elsewhere", "v1"), join(real, "current"), "dir");
+  symlinkSync(join(base, "nowhere"), join(real, "dangling"), "dir");
+  symlinkSync(join(base, "elsewhere", "v1", "app.db"), join(real, "linked.db"), "file");
+  const named = async (root: string, url: string) => {
+    const session = await Session.open(root, { DATABASE_URL: url });
+    await session.close();
+    return basename(session.entryFile("select 1"));
+  };
+  const suffix = (name: string) => `-${createHash("sha256").update(name).digest("hex").slice(0, 16)}.json`;
+  const windows = process.platform === "win32";
+  for (const c of cases) {
+    const at = c.root.replace("<real>", real).replace("<link>", link).replaceAll("/", sep);
+    // A `file://` URL writes a Windows path after a slash and with slashes, which it is read without.
+    const url = c.url.replace("<base>", windows && c.url.startsWith("file://") ? `/${base.replaceAll("\\", "/")}` : base);
+    // Any other absolute path is as the URL writes it, and one from the project takes the system's separator.
+    const path = (name: string) => (/^(file|sqlite):<base>/.test(c.url) ? name : name.replaceAll("/", sep)).replace("<real>", real).replace("<base>", base);
+    assert.ok((await named(at, url)).endsWith(suffix(path((windows ? c.windows : undefined) ?? c.name))), `${c.url} from ${c.root}`);
+    // Windows' names by the rule itself on every system.
+    assert.equal(sqliteName(url, at, true), path(c.windows ?? c.name), `${c.url} from ${c.root}, as Windows names it`);
+  }
+  // Windows spells one directory more ways yet: in any case, and by its short name, as the system's temporary directory may be.
+  if (windows) {
+    // A path that names a drive alone is the project's, where that is the project's drive.
+    assert.equal(sqlitePath("sqlite:C:app.db", "C:\\proj"), "C:\\proj\\app.db");
+    for (const at of [real[0]!.toLowerCase() + real.slice(1), real.toUpperCase(), join(tmpdir(), relative(realpathSync.native(tmpdir()), real))]) {
+      assert.ok((await named(at, "file:./app.db")).endsWith(suffix(join(real, "app.db"))), at);
+      assert.ok((await named(at, "file:../shared.db")).endsWith(suffix(join(base, "b", "shared.db"))), `beside ${at}`);
+    }
+  }
 });
 
 test("js.drivers names drivers of the project's dialect, each by a name the dialect's run time knows", async () => {

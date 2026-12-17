@@ -49,7 +49,7 @@ Set `DATABASE_URL` to your development database (or put it in `.env`) and build.
 To keep SQL in `.sql` files instead of inline strings, generate one Rust module file with the [CLI](https://reylo.dev/docs/cli):
 
 ```sh
-reylo generate -g rust-sqlx --out src/queries.rs
+reylo generate:rust-sqlx --out src/queries.rs
 ```
 
 To generate into Cargo's `OUT_DIR` without committing generated files, call `reylo_build::rust_sqlx()` from `build.rs` with [`reylo-build`](https://crates.io/crates/reylo-build).

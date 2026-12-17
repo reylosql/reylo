@@ -144,6 +144,20 @@ fn every_postgres_request_answers_a_lock_as_one() {
             async { holder.batch_execute("rollback").await.unwrap() },
         )
         .await;
+        // `run`s the host sent together: the one answered from what the connection learned before
+        // answers without its plan's note, the one whose describe meets the lock answers `locked`,
+        // and the one that names another table is analyzed, though its describe was queued behind
+        // the lock on the session the lock retired.
+        let mut program = crate::postgres::Postgres::default();
+        let conn = opened(&mut program, &url, &table).await;
+        holder.batch_execute(&format!("begin; lock table {table} in access exclusive mode")).await.unwrap();
+        let runs: Vec<Value> = [analyzed(&table), format!("select name from {table}"), "select 1 as n".to_string()].into_iter().map(|sql| json!({ "op": "run", "conn": conn, "sql": sql })).collect();
+        let answers = within(Duration::from_secs(6), "runs sent together", program.serve_runs(&runs)).await.expect("answered together");
+        holder.batch_execute("rollback").await.unwrap();
+        let statuses: Vec<&str> = answers.iter().map(|answer| answer["status"].as_str().unwrap_or_default()).collect();
+        assert_eq!(statuses, ["analysis", "locked", "analysis"], "{answers:?}");
+        let again = within(Duration::from_secs(6), "runs after the lock", program.serve_runs(&runs)).await.expect("answered together");
+        assert!(again.iter().all(|answer| answer["status"] == "analysis"), "{again:?}");
         // A command line's session (`reylo lint`): the plan of a statement analyzed before the lock
         // meets it within a second, as a lock, and plans once the lock is gone.
         let mut session = crate::postgres::Session::open(&url).await.expect("the test server");
@@ -183,13 +197,18 @@ fn every_mysql_request_answers_a_lock_as_one() {
             async { holder.borrow_mut().query_drop("unlock tables").await.unwrap() },
         )
         .await;
-        // A command line's session (`reylo lint`), as on Postgres.
+        // A command line's session (`reylo lint`), as on Postgres, with a `lock_wait_timeout` of its
+        // own, which each plan puts back, the second taking it from the first.
         let mut session = crate::mysql::Session::open(&url).await.expect("the test server");
+        session.query("set session lock_wait_timeout = 7").await.expect("set");
         let analysis = session.analyze(&analyzed(&table)).await.expect("analyzed");
         holder.borrow_mut().query_drop(format!("lock tables {table} write")).await.unwrap();
         planned_at_the_lock(session.scans(&analysis)).await;
+        planned_at_the_lock(session.scans(&analysis)).await;
         holder.borrow_mut().query_drop("unlock tables").await.unwrap();
         session.scans(&analysis).await.expect("planned once the lock is gone");
+        let kept = session.query("select @@session.lock_wait_timeout").await.expect("rows");
+        assert_eq!(kept[0][0].to_string().trim_matches('"'), "7");
         setup.query_drop(format!("drop database {database}")).await.unwrap();
     });
 }

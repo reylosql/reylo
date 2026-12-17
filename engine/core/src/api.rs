@@ -12,12 +12,15 @@
 
 use crate::database::Database;
 use crate::dialect::Dialect;
+use crate::host::{Holding, Host};
 use crate::lex;
 use crate::types::{self, Cardinality, DialectVersion, ResultRows, StatementDescriptor, StatementKind, Type};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::any::Any;
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", bound(deserialize = "D: DeserializeOwned"))]
@@ -26,8 +29,6 @@ pub enum Request<D> {
     Ping,
     /// Placeholders only; no database.
     Lex { sql: String, dialect: Dialect },
-    /// The project file's text, `.reylo.yaml`.
-    Config { text: String },
     /// The whole analysis, given what the host has answered so far.
     Analyze {
         sql: String,
@@ -51,12 +52,66 @@ pub enum Answer<D> {
         #[serde(alias = "mysql")]
         describe: D,
     },
-    Rows { rows: Vec<Vec<Value>> },
+    Rows { rows: Rows },
     Error { error: DbError },
 }
 
 /// The answers of a request, by need id.
 pub type Answers<D> = HashMap<String, Answer<D>>;
+
+/// A catalog query's rows, each an array of its values in column order. They never change once
+/// answered, so the cache and each statement's answers hold one copy between them, which a reader
+/// that takes them with [`Host::rows`] shares too, and what an engine reads from them ([`Reading`])
+/// is read once for all of those ([`Host::read`]).
+#[derive(Clone, Default, Deserialize)]
+#[serde(from = "Vec<Vec<Value>>")]
+pub struct Rows(Arc<Answered>);
+
+#[derive(Default)]
+struct Answered {
+    rows: Vec<Vec<Value>>,
+    /// The first reading made of them ([`Rows::reading`]).
+    reading: OnceLock<Arc<dyn Any + Send + Sync>>,
+}
+
+/// What an engine makes of a catalog query's rows, made once for every holder of the same rows
+/// ([`Host::read`]). The type says how it is read, so whichever round or statement reads an answer
+/// first, the reading is the same; it reads the rows alone. The rows keep one reading, the first
+/// made, for as long as they live, and a cache that keeps them weighs the rows alone
+/// ([`crate::replay::AnswerCache`]).
+pub trait Reading: Send + Sync + 'static {
+    /// The reading of `rows`, or of the database's refusal of the query.
+    fn read(rows: Result<&[Vec<Value>], &DbError>) -> Self;
+}
+
+impl Rows {
+    /// The rows' reading as `T`: the one they keep, made now if none is, else made again for a
+    /// reading of another type than the one they keep.
+    pub(crate) fn reading<T: Reading>(&self) -> Arc<T> {
+        let kept = self.0.reading.get_or_init(|| -> Arc<dyn Any + Send + Sync> { Arc::new(T::read(Ok(&self.0.rows))) });
+        Arc::clone(kept).downcast().unwrap_or_else(|_| Arc::new(T::read(Ok(&self.0.rows))))
+    }
+}
+
+impl From<Vec<Vec<Value>>> for Rows {
+    fn from(rows: Vec<Vec<Value>>) -> Rows {
+        Rows(Arc::new(Answered { rows, reading: OnceLock::new() }))
+    }
+}
+
+impl std::ops::Deref for Rows {
+    type Target = [Vec<Value>];
+
+    fn deref(&self) -> &[Vec<Value>] {
+        &self.0.rows
+    }
+}
+
+impl std::fmt::Debug for Rows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.rows.fmt(f)
+    }
+}
 
 /// The payload of a database that never asks for a describe: SQLite prepares inside the engine.
 /// No describe answer reads as one.
@@ -110,6 +165,9 @@ pub struct Diagnostic {
 /// beside it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Param {
+    /// The qualified primary key of a direct value, for TypeScript only. Not part of RTD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
     pub name: String,
     #[serde(rename = "type")]
     pub ty: Type,
@@ -162,7 +220,7 @@ pub struct Member {
 impl Param {
     /// A parameter of `ty`, with nothing else known of it.
     pub fn new(name: impl Into<String>, ty: Type) -> Param {
-        Param { name: name.into(), ty, nullable: false, optional: false, comment: None, schema: None, cast: None, bind_length: None, delimiter: None, members: Vec::new() }
+        Param { name: name.into(), ty, identity: None, nullable: false, optional: false, comment: None, schema: None, cast: None, bind_length: None, delimiter: None, members: Vec::new() }
     }
 
     /// The parameter as the format writes it.
@@ -174,6 +232,9 @@ impl Param {
 /// A result column: the format's field of a row ([`types::Field`]) and what Reylo's run time reads beside it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Column {
+    /// The qualified primary key of a direct value, for TypeScript only. Not part of RTD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
     pub name: String,
     #[serde(rename = "type")]
     pub ty: Type,
@@ -199,7 +260,7 @@ pub struct Column {
 impl Column {
     /// A column of `ty`, with nothing else known of it.
     pub fn new(name: impl Into<String>, ty: Type, nullable: bool) -> Column {
-        Column { name: name.into(), ty, nullable, comment: None, delimiter: None, described: None }
+        Column { name: name.into(), ty, identity: None, nullable, comment: None, delimiter: None, described: None }
     }
 
     /// The column as the format writes it: a field of the result's record.
@@ -402,23 +463,27 @@ impl Analysis {
 /// the stack of whatever thread the host called from (a Windows main thread has 1 MiB). Every host
 /// takes a round through here: [`call`]'s requests and [`crate::replay`]'s. The file's text is read
 /// as its database reads a statement (a byte order mark as blank space), and refused where it holds
-/// none, before the database's own round.
-pub(crate) fn round<D: Database>(sql: &str, answers: &Answers<D::Describe>) -> Response {
+/// none, before the database's own round. A replay hands over what its cache holds as `held`, with
+/// how many lookups may take from it, and gets back with the response how many took a held answer
+/// first ([`Host::taken`]).
+pub(crate) fn round<D: Database>(sql: &str, answers: &Answers<D::Describe>, held: Option<(Holding<'_, D::Describe>, usize)>) -> (Response, usize) {
     crate::stack::run(|| {
         let sql = unmarked(sql);
         let sql = sql.as_ref();
         if holds_no_statement(sql, D::DIALECT) {
             let mut analysis = crate::analysis::bare_of(sql, D::DIALECT, vec![crate::analysis::diag(lex::no_statement(), 0, sql.trim_end().len(), 10)]);
             finish(&mut analysis, sql, D::DIALECT);
-            return Response::Analysis { analysis };
+            return (Response::Analysis { analysis }, 0);
         }
-        match D::round(sql, answers) {
+        let host = Host::holding(answers, held);
+        let response = match D::round(sql, &host) {
             Response::Analysis { mut analysis } => {
                 finish(&mut analysis, sql, D::DIALECT);
                 Response::Analysis { analysis }
             }
             other => other,
-        }
+        };
+        (response, host.taken())
     })
 }
 
@@ -502,6 +567,8 @@ pub enum Response {
     Lexed { lexed: lex::Lexed },
     Config { config: crate::config::Project },
     ConfigError { error: crate::config::ConfigError },
+    /// The `.env` files the project file names, `None` where it names none.
+    EnvFiles { env: Option<Vec<String>> },
     Need { needs: Vec<Need> },
     Analysis { analysis: Analysis },
     Error { message: String },
@@ -531,6 +598,7 @@ pub fn call<D: Database>(request: &str) -> String {
 fn call_here<D: Database>(request: &str) -> String {
     let head = serde_json::from_str::<Head>(request).ok();
     let response = match head {
+        Some(Head { op, .. }) if op == "config" || op == "envFiles" => return project_file(request),
         Some(Head { op, dialect: Some(other) }) if op == "analyze" && other != D::DIALECT => {
             Response::Error { message: format!("this engine reads {} statements, not {} ones", D::DIALECT.name(), other.name()) }
         }
@@ -540,13 +608,9 @@ fn call_here<D: Database>(request: &str) -> String {
                 Ok(lexed) => Response::Lexed { lexed },
                 Err(e) => Response::Error { message: e.message },
             },
-            Ok(Request::Config { text }) => match crate::config::parse(&text) {
-                Ok(config) => Response::Config { config },
-                Err(error) => Response::ConfigError { error },
-            },
             Ok(Request::Analyze { sql, mut answers, .. }) => {
                 D::unbundle(&mut answers);
-                round::<D>(&sql, &answers)
+                round::<D>(&sql, &answers, None).0
             }
             Err(e) => Response::Error { message: format!("bad request: {e}") },
         },
@@ -554,9 +618,59 @@ fn call_here<D: Database>(request: &str) -> String {
     serde_json::to_string(&response).expect("response serializes")
 }
 
+/// A request about the project file, which every artifact answers alike ([`project_file`]): the
+/// variables are the host's to read, the process environment and the env files the file names.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase")]
+enum ProjectFile {
+    /// The file read with those variables ([`crate::config::read`]).
+    Config {
+        text: String,
+        #[serde(default)]
+        environment: HashMap<String, String>,
+        #[serde(default)]
+        files: HashMap<String, String>,
+    },
+    /// The env files it names, which its `env` key reads from the environment alone
+    /// ([`crate::config::env_files`]).
+    EnvFiles {
+        text: String,
+        #[serde(default)]
+        environment: HashMap<String, String>,
+    },
+}
+
+/// One request about the project file in, one response out, both JSON text: what [`call`] answers
+/// `config` and `envFiles` with, and what the migrations' WebAssembly host answers them with.
+pub fn project_file(request: &str) -> String {
+    let response = match serde_json::from_str::<ProjectFile>(request) {
+        Ok(ProjectFile::Config { text, environment, files }) => match crate::config::read(&text, crate::config::Variables { environment: Some(&environment), files: Some(&files) }) {
+            Ok(config) => Response::Config { config },
+            Err(error) => Response::ConfigError { error },
+        },
+        Ok(ProjectFile::EnvFiles { text, environment }) => match crate::config::env_files(&text, &environment) {
+            Ok(env) => Response::EnvFiles { env },
+            Err(error) => Response::ConfigError { error },
+        },
+        Err(e) => Response::Error { message: format!("bad request: {e}") },
+    };
+    serde_json::to_string(&response).expect("response serializes")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answers_the_project_file_with_the_hosts_variables() {
+        let ask = |request: Value| serde_json::from_str::<Value>(&project_file(&request.to_string())).unwrap();
+        let text = "env: [.env.${STAGE}]\nmigrate:\n  strict_checks: ${STRICT}\n";
+        assert_eq!(ask(serde_json::json!({ "op": "envFiles", "text": text, "environment": { "STAGE": "test" } })), serde_json::json!({ "status": "envFiles", "env": [".env.test"] }));
+        let read = ask(serde_json::json!({ "op": "config", "text": text, "environment": { "STAGE": "test" }, "files": { "STRICT": "false" } }));
+        assert_eq!(read, serde_json::json!({ "status": "config", "config": { "env": [".env.test"], "migrate": { "strict_checks": false } } }));
+        let refused = ask(serde_json::json!({ "op": "config", "text": text, "environment": { "STAGE": "test" } }));
+        assert_eq!((refused["status"].as_str(), &refused["error"]["unset"]), (Some("configError"), &serde_json::json!({ "key": "migrate.strict_checks", "names": ["STRICT"] })));
+    }
 
     #[test]
     fn a_byte_order_mark_is_blank_space_in_its_own_bytes() {

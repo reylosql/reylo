@@ -9,7 +9,7 @@
 //! }
 //! ```
 //!
-//! The rest of the crate is what `#[reylo::query]` and `reylo generate -g rust-sqlx` run: a statement's
+//! The rest of the crate is what `#[reylo::query]` and `reylo generate:rust-sqlx` run: a statement's
 //! analysis as the Rust items of its module:
 //!
 //! - `Params`, a struct of the statement's parameters, one field per `:name` (a text parameter a
@@ -37,11 +37,11 @@ mod cache;
 /// A statement's analysis, from the project's database or `reylo/.cache/`.
 #[cfg(feature = "analyze")]
 pub mod analysis;
-/// The `.sql` files a path, a directory or a glob names, for `reylo generate -g rust-sqlx`.
+/// The `.sql` files a path, a directory or a glob names, for `reylo generate:rust-sqlx`.
 #[cfg(feature = "generate")]
 #[doc(hidden)]
 pub mod files;
-/// The modules written to files, as `reylo generate -g rust-sqlx` writes them; a build script's are
+/// The modules written to files, as `reylo generate:rust-sqlx` writes them; a build script's are
 /// `rust_sqlx()`'s.
 #[cfg(feature = "generate")]
 #[doc(hidden)]
@@ -275,7 +275,7 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
     let mut borrows = false;
     for param in &params {
         let field = field_ident(&param.name, span)?;
-        let (shape, borrowed) = types.param_with_members(&param.ty, param.nullable, &param.name, &param.members)?;
+        let (shape, borrowed) = types.param(&param.ty, param.nullable, &param.name)?;
         let own = params_partial.and_then(|p| p.fields.iter().find(|f| f.name == param.name));
         let this = quote!(&self.#field);
         let (ty, encode) = match own {

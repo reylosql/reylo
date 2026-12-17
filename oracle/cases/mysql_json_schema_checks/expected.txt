@@ -9,6 +9,7 @@ refs.sql: many () -> { a: json?, b: json string? }
 repeated_key.sql: many () -> { dup: json }
 repeated_key_constructor.sql: many () -> { o: json { d: any } }
 tagged.sql: at_most_one (id: int32) -> { payload: json { type: 'click', x: number } | { type: 'key', key: string }? }
+tuple.sql: many () -> { o: json [{ name: string, tags?: string[], kind: 'a' | 'b', *: any }, ((({ type: 'click', x: number } | { type: 'key', key: string })?)[])?] }
 view.sql: many () -> { doc: json }
 with_query.sql: many () -> { doc: json? }
 words.sql: many () -> { w: json 'it''s' | 'a\b' | 'café' | '😀'? }

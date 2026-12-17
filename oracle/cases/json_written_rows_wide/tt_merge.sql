@@ -1,0 +1,1 @@
+merge into tt using (values (8), (1)) s(id) on tt.id = s.id when not matched then insert values (s.id, 'a', 1, 1, '{x}') when matched then update set qty = 1 returning jsonb_build_object('tag', tt.tag, 'sid', s.id, 'tags', tt.tags) as doc

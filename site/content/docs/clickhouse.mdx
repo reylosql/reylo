@@ -3,8 +3,6 @@ title: ClickHouse
 description: Infer TypeScript types directly from ClickHouse SQL queries. Covers setup, clients, data types, nullability, cardinality, parameters, writes and limits.
 ---
 
-<p className="dk-subheader">How Reylo types queries on ClickHouse</p>
-
 [Reylo](/) infers TypeScript types for ClickHouse SQL queries directly from your live server:
 
 | | |
@@ -94,18 +92,6 @@ How Reylo uses your client:
 ## Where types come from [#sources]
 
 Reylo asks your live ClickHouse server to [`DESCRIBE`](https://clickhouse.com/docs/sql-reference/statements/describe-table) each query and reads every column's exact type without executing it. ClickHouse evaluates scalar subqueries during `DESCRIBE`, so Reylo also describes queries with every table treated as empty. Each column takes whichever type holds both results, or `unknown` if neither does.
-
-Reylo refuses executable, WebAssembly, and AI calls that ClickHouse would evaluate during `DESCRIBE`. Wrap constant arguments or parameters in ClickHouse's `materialize()` function to defer them to execution:
-
-```sql
--- refused: ClickHouse evaluates parameters as constants during DESCRIBE
-select summarize({text:String}) as summary
-
--- accepted: ClickHouse's materialize() defers the call to execution
-select summarize(materialize({text:String})) as summary
-```
-
-Reads of `Executable` or `ExecutablePool` tables and `executable()` always run during `DESCRIBE`, so Reylo refuses them outright. Move refused calls inside scalar subqueries, `IN` subqueries, or `WITH` queries out to the outer `SELECT`.
 
 ClickHouse's type system determines nullability directly: a column can be null only when typed `Nullable` or `Variant`. Reylo infers row cardinality separately using [`EXPLAIN QUERY TREE`](https://clickhouse.com/docs/sql-reference/statements/explain).
 

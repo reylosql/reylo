@@ -1,0 +1,31 @@
+array_elements.sql: one () -> { names: text(¬NUL)?[] }
+bare_star.sql: many () -> { id: int8, user_id: int8, title: text(¬NUL), id: int8?, name: text(¬NUL)?, email: text(¬NUL)?, kind: text(¬NUL, 'a' | 'b')?, name: text(¬NUL)? } !! reylo14: Columns 1 and 4 are both named "id", and a row keeps only the last of them. Give one of them another name with `as`. !! reylo14: Columns 5 and 8 are both named "name", and a row keeps only the last of them. Give one of them another name with `as`.
+delete_returning.sql: many () -> { name: text(¬NUL)? }
+grouping_sets_in_lateral.sql: many () -> { name: text(¬NUL)? }
+inside_derived.sql: many () -> { name: text(¬NUL)? }
+inside_with.sql: many () -> { name: text(¬NUL)? }
+join_alias_hides.sql: many () -> { name: text(¬NUL)? }
+json_agg_derived.sql: many () -> { id: int8, names: jsonb ({ n: string? })[]? }
+json_agg_top.sql: one () -> { names: jsonb string?[]? }
+json_build_in_lateral.sql: many () -> { o: jsonb { n: string? } }
+json_object_top.sql: many () -> { o: jsonb { n: string? } }
+left_join_in_derived.sql: many () -> { name: text(¬NUL)? }
+left_join_in_with.sql: many () -> { name: text(¬NUL)? }
+left_lateral_before.sql: many () -> { name: text(¬NUL)? }
+merge_returning.sql: many () -> { name: text(¬NUL)? }
+nested_laterals.sql: many () -> { name: text(¬NUL)? }
+nodes_issue_shape.sql: many (id: text(¬NUL)) -> { name: text(¬NUL)? }
+qualified_by_hidden_name.sql: many () -> { name: text(¬NUL)? }
+renamed_by_outer_alias_list.sql: many () -> { x: text(¬NUL)? }
+renamed_check_column.sql: many () -> { kind: text(¬NUL, 'a' | 'b')? }
+renamed_comma_after_left_join.sql: many () -> { name: text(¬NUL)?, id: int8 }
+renamed_full_join.sql: many () -> { name: text(¬NUL)? }
+renamed_left_join.sql: many () -> { name: text(¬NUL)? }
+renamed_primary_key.sql: many () -> { id: text(¬NUL)? }
+renamed_right_join.sql: many () -> { name: text(¬NUL)? }
+rollup_in_from.sql: many () -> { name: text(¬NUL)? }
+schema_twin.sql: many () -> { name: text(¬NUL)? }
+schema_twin_elsewhere.sql: many () -> { name: text(¬NUL) }
+star_of_lateral.sql: many () -> { name: text(¬NUL)?, a: int8 }
+two_levels_down.sql: many () -> { name: text(¬NUL)? }
+update_returning.sql: many () -> { name: text(¬NUL)? }

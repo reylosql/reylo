@@ -13,7 +13,7 @@ const reyloVersion = (): string => (version ??= (JSON.parse(readFileSync(path.re
  * and each `{{version}}` written as Reylo's version, so that an example pinning one, such as an
  * image's tag, pins the release the docs describe. Every reader of content/ reads it through this.
  */
-export const builtContent = (source: string): string => rustContent(source).replaceAll('{{version}}', reyloVersion);
+export const builtContent = (source: string): string => rustContent(source.replace(/\r\n/g, '\n')).replaceAll('{{version}}', reyloVersion);
 
 const DRAFT_STUB = '---\ntitle: ""\ndescription: ""\ndate: "1970-01-01"\ndraft: true\n---\n';
 

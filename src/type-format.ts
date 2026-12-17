@@ -12,15 +12,32 @@ type Node =
   | { kind: "tuple"; items: { type: Node; optional: boolean; rest: boolean }[] }
   | { kind: "readonly"; of: Node };
 
-// A doc comment is one token, the field's that follows it.
-const TOKEN = /\/\*\*[\s\S]*?\*\/|"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[A-Za-z_$][\w$]*(?:<[^<>]*>)?|\.\.\.|\[\]|[{}()[\]|;:?,]/g;
+// Keep strings and doc comments whole: a bracket inside either never opens or closes a generic.
+const TOKEN = /\/\*\*[\s\S]*?\*\/|"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[A-Za-z_$][\w$]*(<)?|\.\.\.|\[\]|[{}()[\]|;:?,]|(\S)/g;
+
+/** A generic is one name, with its arguments exactly as the renderer wrote them. */
+function tokenize(text: string): string[] {
+  const tokens: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (const match of text.matchAll(TOKEN)) {
+    const [token, open, unread] = match;
+    if (open) {
+      if (depth === 0) start = match.index;
+      depth++;
+    } else if (depth) {
+      if (token === ">" && --depth === 0) tokens.push(text.slice(start, match.index + 1));
+    } else if (unread) {
+      throw new Error(`type-format: no form reads "${unread}" in ${text}`);
+    } else tokens.push(token);
+  }
+  if (depth) throw new Error(`type-format: unclosed generic in ${text}`);
+  return tokens;
+}
 
 /** The type's text as a tree. Throws on text outside the forms src/render.ts writes. */
 export function parseType(text: string): Node {
-  const tokens = text.match(TOKEN) ?? [];
-  // Text no token matches would be dropped without a word, and the type printed wrong.
-  const unread = text.replace(TOKEN, "").trim();
-  if (unread) throw new Error(`type-format: no form reads "${unread}" in ${text}`);
+  const tokens = tokenize(text);
   let at = 0;
   const peek = () => tokens[at];
   const take = (expected?: string) => {
