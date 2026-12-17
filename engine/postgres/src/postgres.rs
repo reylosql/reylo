@@ -6601,9 +6601,11 @@ mod tests {
             }
             for need in host.needs() {
                 let crate::api::Need::Query { id, sql, params, .. } = need else { panic!("only catalog queries") };
+                // A relation's query takes its name, the functions' query an array of names.
+                let relation = |name: &str| params.first() == Some(&json!(name));
                 let asked = |name: &str| params.first() == Some(&json!([name]));
-                let rows = if sql == cardinality::COLUMNS_QUERY && (asked("users") || asked("public.users")) {
-                    vec![vec![params[0][0].clone(), json!(["id", "email", "code", "format"]), json!([oid::INT8, oid::TEXT, oid::TEXT, oid::TEXT]), json!([true, true, true, true]), json!(false), json!([oid::INT8, oid::TEXT, 30000, oid::TEXT])]]
+                let rows = if sql == cardinality::COLUMNS_QUERY.sql() && (relation("users") || relation("public.users")) {
+                    vec![vec![params[0].clone(), json!(["id", "email", "code", "format"]), json!([oid::INT8, oid::TEXT, oid::TEXT, oid::TEXT]), json!([true, true, true, true]), json!(false), json!([oid::INT8, oid::TEXT, 30000, oid::TEXT])]]
                 } else if sql == cardinality::FUNCTIONS_QUERY && (asked("format") || asked("pg_typeof")) {
                     vec![vec![params[0][0].clone(), json!(false), json!(false), json!(false), json!(false), json!(false), json!(false), json!(false)]]
                 } else {
