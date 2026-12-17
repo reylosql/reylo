@@ -1,6 +1,6 @@
 import { defineSite } from 'darjeeling/site';
 import { ogLogo, ogMark } from './components/og-logo';
-import { docsUrl, githubUrl, siteTitle, siteUrl } from './lib/layout.shared';
+import { docsUrl, githubUrl, introUrl, siteTitle, siteUrl } from './lib/layout.shared';
 import { ogAlt } from './lib/og';
 
 // What Reylo's docs are, for Darjeeling (darjeeling/README.md, "A site's config"): the 404 page,
@@ -18,7 +18,15 @@ export default defineSite({
   pageUrl: (slug) => `${siteUrl}${docsUrl(slug ? `/${slug}` : '/')}`,
   author: { name: 'Colin McDonnell', url: 'https://github.com/colinhacks' },
   x: { creator: '@colinhacks' },
-  footer: 'Released under the MIT License. Copyright © 2026 Colin McDonnell.',
+  nav: [
+    { label: 'Docs', href: introUrl },
+    { label: 'Playground', href: '/play' },
+    { label: 'Migrate', href: '/migrate' },
+    { label: 'Blog', href: '/blog' },
+  ],
+  editBase: `${githubUrl}/blob/main/site/content/docs`,
+  variadic: true,
+  footer: '© 2026 Pullfrog, Inc. · MIT',
   /** The home-screen tile's background, the page's own (public/icon-*.png, written by brand/mark.ts). */
   color: '#0e0e0e',
   ogAlt,

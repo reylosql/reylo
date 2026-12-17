@@ -29,7 +29,7 @@ integer_arithmetic.sql: many () -> { a: bigint, b: bigint, c: bigint, d: bigint,
 integer_near_overflow.sql: many () -> { a: bigint, b: bigint, c: bigint, d: bigint, e: bigint, f: bigint, g: bigint, h: bigint | int }
 integer_overflow.sql: many () -> { a: bigint, b: bigint, c: bigint, d: bigint, e: bigint, f: bigint, g: bigint, h: bigint | int }
 intersect.sql: many () -> { a: int | bigint }
-json_values.sql: many () -> { a: json, b: json?, c: text?, d: json?, e: varchar?, f: bigint?, g: bigint?, h: json { n: int32 }, i: json?, j: varchar?, k: bigint?, l: json?, m: bigint?, o: json?, p: text?, q: text?, r: bigint?, s: bigint | int, u: json?, v: varchar?, w: bigint?, x: bigint | int, z: json?, aa: boolean?, ab: json?, ac: json?, ad: json?, ae: bigint? }
+json_values.sql: many () -> { a: json, b: json?, c: text?, d: json?, e: varchar?, f: bigint?, g: bigint?, h: json { n: int32 }, i: json [int32], j: varchar?, k: bigint?, l: json?, m: bigint?, o: json?, p: text?, q: text?, r: bigint?, s: bigint | int, u: json?, v: varchar?, w: bigint?, x: bigint | int, z: json?, aa: boolean?, ab: json?, ac: json?, ad: json?, ae: bigint? }
 left_join.sql: many () -> { id: int, name: varchar(≤20), other_id: int?, label: varchar(≤20)?, maybe_label: varchar(≤20)?, shown: varchar, missing: boolean, next: bigint?, loud: varchar?, len: bigint?, zero: bigint }
 left_join_chain.sql: many () -> { id: int, label: varchar(≤20)?, second: varchar(≤20)? }
 left_join_derived.sql: many () -> { id: int, c: bigint?, m: varchar? }

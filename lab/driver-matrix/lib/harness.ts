@@ -1194,9 +1194,10 @@ export const SCENARIOS: Scenario[] = [
         }
         params.inf = null;
       }
-      // mariadb and PlanetScale write a -0 parameter into the statement as 0, and Reylo leaves the
-      // text a driver writes to the driver, so the DOUBLE's -0 goes back in as 0.
-      const signless = d === "mysql" && /^(mariadb|@planetscale\/database|drizzle-orm \(planetscale-serverless\))$/.test(ctx.job.pkg);
+      // mariadb 3's execute() and PlanetScale send a -0 parameter as 0, which Reylo leaves to the
+      // driver, so the DOUBLE's -0 goes back in as 0. mariadb 2 has no execute(), and Reylo writes
+      // its values into the statement, where a -0 keeps its sign, as on mysql2.
+      const signless = d === "mysql" && (/^(@planetscale\/database|drizzle-orm \(planetscale-serverless\))$/.test(ctx.job.pkg) || (ctx.job.pkg === "mariadb" && !ctx.job.version.startsWith("2.")));
       eq(await call(ctx, q.roundTrip, client, params), Object.fromEntries(Object.keys(ROUND_TRIP[d]).map((c) => [c, (d1Json(ctx) && c in D1_JSON && D1_JSON[c] === null) || (noInfinity && c === "inf") ? null : !(signless && c === "zero")])), "each column equal to the value it returned");
       const withNulls = Object.keys(ROUND_TRIP[d]).find((c) => ROUND_TRIP_ARRAYS.has(c) && Array.isArray(row[c]) && (row[c] as unknown[]).includes(null));
       if (withNulls) {
