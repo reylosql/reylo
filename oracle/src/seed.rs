@@ -748,16 +748,35 @@ pub(crate) fn read_only(analysis: &Value) -> bool {
 /// labelled `stable` or `immutable` is the label's: the error's context names each function it ran in.
 pub(crate) async fn refused_write(client: &Client, e: &tokio_postgres::Error) -> Result<Option<String>, tokio_postgres::Error> {
     let Some(db) = e.as_db_error().filter(|db| *db.code() == SqlState::READ_ONLY_SQL_TRANSACTION) else { return Ok(None) };
-    let names: Vec<&str> = db.where_().unwrap_or_default().lines().filter_map(|frame| named_function(frame)).collect();
-    if !names.is_empty() {
-        // The context names a function without its arguments, so a name excuses the write only
-        // where every function of it is labelled.
-        let labelled = client.query_one("SELECT EXISTS (SELECT FROM pg_catalog.pg_proc WHERE proname::text = ANY ($1) GROUP BY proname HAVING bool_and(provolatile <> 'v'))", &[&names]).await?;
+    let frames: Vec<&str> = db.where_().unwrap_or_default().lines().collect();
+    // A frame that gives the function's arguments names one function. One that gives its name
+    // alone excuses the write only where every function of that name is labelled.
+    let signatures: Vec<&str> = frames.iter().filter_map(|frame| signature(frame)).collect();
+    let names: Vec<&str> = frames.iter().filter(|frame| signature(frame).is_none()).filter_map(|frame| named_function(frame)).collect();
+    if !signatures.is_empty() || !names.is_empty() {
+        let labelled = client
+            .query_one(
+                "SELECT EXISTS (SELECT FROM pg_catalog.pg_proc WHERE oid = ANY (SELECT pg_catalog.to_regprocedure(s) FROM pg_catalog.unnest($1::text[]) s) AND provolatile <> 'v') \
+                 OR EXISTS (SELECT FROM pg_catalog.pg_proc WHERE proname::text = ANY ($2) GROUP BY proname HAVING bool_and(provolatile <> 'v'))",
+                &[&signatures, &names],
+            )
+            .await?;
         if labelled.get::<_, bool>(0) {
             return Ok(None);
         }
     }
     Ok(Some(message(e)))
+}
+
+/// The function a line of an error's context names with its arguments, as `to_regprocedure` reads
+/// it: `PL/pgSQL function s.turn(integer) line 1 at RETURN` gives `s.turn(integer)`.
+fn signature(frame: &str) -> Option<&str> {
+    let rest = &frame[frame.find("function ")? + "function ".len()..];
+    if rest.starts_with('"') {
+        return None;
+    }
+    let close = rest.find(')')?;
+    rest[..close].contains('(').then(|| &rest[..=close])
 }
 
 /// The function a line of an error's context names, without its schema: `SQL function "turn"
@@ -2906,6 +2925,8 @@ mod tests {
         assert_eq!(named_function("PL/pgSQL function s.turn(integer) line 1 at RETURN"), Some("turn"));
         assert_eq!(named_function("PL/pgSQL function turn() line 3 at SQL statement"), Some("turn"));
         assert_eq!(named_function("while scanning block 0"), None);
+        assert_eq!(signature("PL/pgSQL function s.turn(integer) line 1 at RETURN"), Some("s.turn(integer)"));
+        assert_eq!(signature("SQL function \"turn\" statement 1"), None);
     }
 
     /// A statement counts as held where a run held it, whatever its other runs did: never for a run
