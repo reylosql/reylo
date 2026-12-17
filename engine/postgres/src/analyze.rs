@@ -759,8 +759,9 @@ fn alias_map(from: &[protobuf::Node]) -> HashMap<String, String> {
 /// Whether the joins above relation `rel`'s place in a FROM item leave its row existing in every
 /// row they return, though an outer join among them nulls it: the witnesses of the inner join's
 /// ON conjuncts strict in it that reject its null extension last (`None` when no outer join
-/// below nulls it, or when one nulls it again above). An alias on a join hides the relation's
-/// name from the ON clauses above it.
+/// below nulls it, or when one nulls it again above). Under an alias on a join, none: the alias
+/// hides the relation's name from the ON clauses above it, and the host reads a test's name in the
+/// top-level FROM, where the join's alias may name another item ([`Witness`]).
 fn reduced_by_joins(item: &protobuf::Node, rel: &str) -> Option<Vec<Witness>> {
     /// The joins from `node` down to the relation, each with whether the relation is on its
     /// right side, and the relation's alias.
@@ -783,15 +784,17 @@ fn reduced_by_joins(item: &protobuf::Node, rel: &str) -> Option<Vec<Witness>> {
     use protobuf::JoinType;
     let mut joins = Vec::new();
     let alias = path(item, rel, &mut joins)?;
+    if joins.iter().any(|(join, _)| join.alias.is_some()) {
+        return None;
+    }
     let mut nulled = false;
-    let mut hidden = false;
     let mut witnesses: Vec<Witness> = Vec::new();
     for (join, right) in joins.iter().rev() {
         let kind = join.jointype;
         if (kind == JoinType::JoinLeft as i32 && *right) || (kind == JoinType::JoinRight as i32 && !*right) || kind == JoinType::JoinFull as i32 {
             nulled = true;
             witnesses.clear();
-        } else if nulled && !hidden && kind == JoinType::JoinInner as i32 && join.using_clause.is_empty() && !join.is_natural {
+        } else if nulled && kind == JoinType::JoinInner as i32 && join.using_clause.is_empty() && !join.is_natural {
             let strict: Vec<Witness> = join
                 .quals
                 .as_deref()
@@ -806,7 +809,6 @@ fn reduced_by_joins(item: &protobuf::Node, rel: &str) -> Option<Vec<Witness>> {
                 witnesses = strict;
             }
         }
-        hidden |= join.alias.is_some();
     }
     (!nulled && !witnesses.is_empty()).then_some(witnesses)
 }
@@ -1448,9 +1450,11 @@ mod tests {
             "SELECT x.name FROM (SELECT b.name FROM users a LEFT JOIN users b ON b.id = a.boss) x, users u WHERE u.id = $1",
             "SELECT u.name FROM posts p LEFT JOIN users u ON u.id = p.author_id CROSS JOIN (SELECT 1 AS id) AS users WHERE users.id = 1",
             "SELECT u.name FROM posts p LEFT JOIN users u ON u.id = p.author_id JOIN teams t ON t.id = u.team_id, users v WHERE v.id = 1",
-            // An alias on the join hides `u`: `u.id` reads the join's column, which may be `posts`'s.
+            // An alias on the join hides `u`: `u.a` reads the join's column, which may be `posts`'s,
+            // and an ON inside the join reduces nothing, since the host reads its `u` as the alias.
             "SELECT u.a FROM (posts p LEFT JOIN users u ON u.id = p.author_id) AS u(a) WHERE u.a IS NOT NULL",
             "SELECT 1 FROM (posts p LEFT JOIN users u ON u.id = p.author_id) AS u(a) JOIN teams t ON t.id = u.a",
+            "SELECT 1 FROM (posts p LEFT JOIN users u ON u.id = p.author_id JOIN teams t ON t.id = u.n) AS u(n)",
         ] {
             let (nullable, _) = reduced(sql);
             assert!(nullable.contains(&"users".to_string()), "{sql}: {nullable:?}");

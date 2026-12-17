@@ -664,11 +664,11 @@ fn shown_by(select: &SelectStmt, withs: &Withs, columns: &Columns) -> Shown {
                     shown.exact &= all.exact;
                     shown.names.extend(all.names);
                 }
-                Some((last, _)) => shown.names.push(last_string(std::slice::from_ref(last))),
-                None => shown.names.push(None),
+                _ => shown.names.push(crate::jsonshape::certain_name(rt)),
             },
-            Some(NodeEnum::FuncCall(f)) => shown.names.push(last_string(&f.funcname)),
-            _ => shown.names.push(None),
+            // The name Postgres gives a target with no alias, where it is certain (`FigureColname`):
+            // a column's, a function's, a cast's operand's, a construct's own.
+            _ => shown.names.push(crate::jsonshape::certain_name(rt)),
         }
     }
     shown
