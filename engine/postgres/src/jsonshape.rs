@@ -3619,7 +3619,7 @@ mod tests {
         // An operand that resolves to no object of known keys leaves the whole the jsonb it is: a
         // function's one value, and an object of more keys than its fields or one that may lack one.
         let jsonb = |r: &Resolved| matches!(r.ty.kind, Kind::Json(JsonType { content: None, .. }));
-        let value = Shape::Without { object: Box::new(Shape::RowOrValue { row: 0, value: Box::new(Shape::Nullable(Box::new(Shape::Column { probe: 1, index: 0 }))) }), key: "a".into() };
+        let value = Shape::Without { object: Box::new(Shape::RowOrValue { row: Some(0), value: Box::new(Shape::Nullable(Box::new(Shape::Column { probe: 1, index: 0 }))) }), key: "a".into() };
         let r = resolve(&value, &[row(false), outcome(vec![column("coalesce", oid::INT4, "int4", true)], false)], &registry, &[]);
         assert!(jsonb(&r) && !r.non_null, "{:?}", r.ty);
         // A row of two columns of one name is no error of the edit's: where it leaves both, at the
