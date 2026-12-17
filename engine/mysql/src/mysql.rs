@@ -1341,6 +1341,21 @@ pub(crate) fn call_args(f: &ast::Function) -> (Vec<&Expr>, bool) {
     }
 }
 
+/// The expressions a call's clauses compute (`group_concat(x order by y separator ',')`); `None`
+/// where it has one MySQL does not write.
+pub(crate) fn clause_exprs(f: &ast::Function) -> Option<Vec<&Expr>> {
+    let ast::FunctionArguments::List(list) = &f.args else { return Some(Vec::new()) };
+    let mut out = Vec::new();
+    for clause in &list.clauses {
+        match clause {
+            ast::FunctionArgumentClause::OrderBy(keys) => out.extend(keys.iter().map(|key| &key.expr)),
+            ast::FunctionArgumentClause::Separator(_) | ast::FunctionArgumentClause::Using(_) | ast::FunctionArgumentClause::JsonReturningClause(_) => {}
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
 /// Whether an expression calls an aggregate that is its query's: one at this level, not under
 /// OVER, or one in the WHERE of a subquery, which can only be an outer query's. An aggregate in a
 /// subquery's own select list is taken for the subquery's. Every form MySQL writes is walked; a

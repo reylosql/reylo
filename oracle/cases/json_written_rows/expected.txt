@@ -1,0 +1,13 @@
+deleted_row.sql: many () -> { doc: jsonb { id: int32, tag: string, qty: int64 } }
+rule_beside_unrelated.sql: many () -> { doc: jsonb { id: int32?, v: int32? }, unrelated: jsonb { id: int32, v: int32, amount: number(decimal) | 'NaN' }?, inside: jsonb { b: ({ v: int32, amount: number(decimal) | 'NaN' })? } }
+rule_expression.sql: many () -> { x: int4?, doc: jsonb { w: int32?, v: int32? } }
+rule_row.sql: many () -> { doc: jsonb { id: int32?, v: int32? } }
+rule_with_query.sql: many () -> { x: int4?, doc: jsonb { v: int32? }? }
+table_row.sql: one () -> { doc: jsonb { id: int32, tag: string, qty: int64? } }
+trigger_expression.sql: at_most_one () -> { x: int4?, doc: jsonb { w: int32? } }
+trigger_row.sql: at_most_one () -> { doc: jsonb { id: int32?, v: int32? } }
+view_beside_unrelated.sql: many () -> { doc: jsonb { id: int32?, tag: string?, qty: int64? }, unrelated: jsonb { id: int32, v: int32, amount: number(decimal) | 'NaN' }? }
+view_columns.sql: many () -> { doc: jsonb { qty: int64?, tag: string? } }
+view_expression.sql: many () -> { x: int8?, doc: jsonb { q: int64?, qty: int64? } }
+view_row.sql: many () -> { doc: jsonb { id: int32?, tag: string?, qty: int64? } }
+with_query_write.sql: many () -> { doc: jsonb { qty: int64?, tag: string? }, row: jsonb? }
