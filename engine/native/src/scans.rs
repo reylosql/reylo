@@ -121,6 +121,17 @@ pub struct PgCatalog {
     pub predicates: HashMap<(String, String), String>,
 }
 
+impl PgCatalog {
+    /// Adds the catalog `other` holds of other relations.
+    pub fn extend(&mut self, other: PgCatalog) {
+        self.roots.extend(other.roots);
+        self.leading.extend(other.leading);
+        self.index_leading.extend(other.index_leading);
+        self.textual.extend(other.textual);
+        self.predicates.extend(other.predicates);
+    }
+}
+
 /// The relations a Postgres plan reads, by schema and name, which [`PgCatalog`] is read for.
 pub fn postgres_relations(plan: &Value) -> Vec<(String, String)> {
     let mut out = Vec::new();

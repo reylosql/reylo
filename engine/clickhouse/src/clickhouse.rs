@@ -2655,7 +2655,7 @@ mod tests {
                     answered => answered,
                 };
                 answers.insert(id, match answered {
-                    Ok(rows) => Answer::Rows { rows },
+                    Ok(rows) => Answer::Rows { rows: rows.into() },
                     Err(error) => Answer::Error { error },
                 });
             }
