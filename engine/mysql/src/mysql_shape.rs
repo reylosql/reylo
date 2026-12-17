@@ -30,8 +30,8 @@ use std::collections::{HashMap, HashSet};
 /// aggregate in a scalar subquery is ([`Builder::owns`]).
 pub type Columns = HashMap<String, HashSet<String>>;
 
-/// How many synthesized statements one statement may cost; past it the statement's shapes are
-/// abandoned rather than turning one prepare into dozens.
+/// How many synthesized statements one plan may cost; past it the statement's shapes are abandoned
+/// rather than turning one prepare into dozens.
 const MAX_PROBES: usize = 8;
 
 #[derive(Debug, Default)]
@@ -41,6 +41,8 @@ pub struct Plan {
     /// columns may share a name, and a `*` before it moves it.
     pub columns: Vec<(usize, Shape)>,
     pub probes: Vec<Probe>,
+    /// The probes that ask for values of several select items.
+    pub shared: Vec<usize>,
     /// The leaves (probe, index) whose expression is a truth value: MySQL types a comparison as
     /// an integer, but writes it into a JSON document as `true` or `false`.
     pub booleans: Vec<(usize, usize)>,
@@ -85,16 +87,27 @@ impl Plan {
 
 /// Read one statement's JSON constructors; the probes come back as text for the build to prepare.
 pub fn plan(q: &Query, columns: &Columns) -> Plan {
-    let SetExpr::Select(select) = q.body.as_ref() else { return Plan::default() };
+    planned(q, columns, false).unwrap_or_default()
+}
+
+/// [`plan`] with no probe shared by two select items, for a statement the server refused such a
+/// probe of: a value it doesn't prepare outside the statement then costs no other column its type.
+/// `None` where that takes more than [`MAX_PROBES`].
+pub fn plan_apart(q: &Query, columns: &Columns) -> Option<Plan> {
+    planned(q, columns, true)
+}
+
+fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
+    let SetExpr::Select(select) = q.body.as_ref() else { return None };
     // A probe of a statement read materialized is read so too ([`crate::mysql_derived`]).
     let hint = if crate::mysql_derived::is_materialized(q) { crate::mysql_derived::hint() } else { String::new() };
     let has_rows = crate::mysql_nulls::input(select).rows;
-    let top = Level { ctx: 0, from: select.from.clone(), with: q.with.clone() };
+    let top = Level { ctx: 0, from: select.from.clone(), with: q.with.clone(), windows: select.named_window.clone() };
     // A statement that groups or aggregates keeps every expression of its select list outside an
     // aggregate's arguments valid under its GROUP BY, which a probe of them carries ([`group_of`]).
     let groups = group_of(select).into_iter().map(|g| (0, g)).collect();
     let rolled = usize::from(crate::mysql_nulls::rolls_up(&select.group_by));
-    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), overflowed: false, booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), aggregates: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), windows: select.named_window.clone(), position: Position::Column };
+    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), overflowed: false, booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), aggregates: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), position: Position::Column, apart, place: 0 };
     if b.may_be_rowless(select) {
         b.rowless.insert(0);
     }
@@ -107,9 +120,13 @@ pub fn plan(q: &Query, columns: &Columns) -> Plan {
         if !is_constructor(expr) && !matches!(expr, Expr::Subquery(_)) {
             continue;
         }
+        b.place = place;
         let before = b.drafts.len();
         let shape = b.walk(expr);
         if b.overflowed {
+            if apart {
+                return None;
+            }
             b.drafts.truncate(before);
             break;
         }
@@ -117,15 +134,19 @@ pub fn plan(q: &Query, columns: &Columns) -> Plan {
             columns.push((place, shape));
         }
     }
-    let group = |d: &Draft| b.groups.get(&d.ctx).filter(|_| d.grouped).map_or(&[][..], Vec::as_slice);
-    let wider = |d: &Draft, from: &[TableWithJoins]| match &d.wrap {
-        Some(w) => wrapped_text(w, &hint, &d.items, from, group(d)),
-        None => text(&d.with, &hint, &d.items, from, group(d)),
+    let after = |d: &Draft| {
+        let group = b.groups.get(&d.ctx).filter(|_| d.grouped).map_or(&[][..], Vec::as_slice);
+        format!("{}{}", group_text(group), window_text(&d.windows, &d.items))
     };
-    let probes = b.drafts.iter().map(|d| Probe { sql: text(&d.with, &hint, &d.items, &d.from, group(d)), wider: d.wider.as_ref().map(|f| wider(d, f)) }).collect();
+    let wider = |d: &Draft, from: &[TableWithJoins]| match &d.wrap {
+        Some(w) => wrapped_text(w, &hint, &d.items, from, &after(d)),
+        None => text(&d.with, &hint, &d.items, from, &after(d)),
+    };
+    let probes = b.drafts.iter().map(|d| Probe { sql: text(&d.with, &hint, &d.items, &d.from, &after(d)), wider: d.wider.as_ref().map(|f| wider(d, f)) }).collect();
+    let shared = b.drafts.iter().enumerate().filter(|(_, d)| d.shared).map(|(i, _)| i).collect();
     b.wanted.sort_unstable();
     b.wanted.dedup();
-    Plan { columns, probes, booleans: b.booleans, either: b.either, digits: b.digits, aggregates: b.aggregates, never_null: HashSet::new(), wanted: b.wanted }
+    Some(Plan { columns, probes, shared, booleans: b.booleans, either: b.either, digits: b.digits, aggregates: b.aggregates, never_null: HashSet::new(), wanted: b.wanted })
 }
 
 /// The GROUP BY the probe of a query's own expressions outside an aggregate's arguments carries:
@@ -334,12 +355,12 @@ pub(crate) const WRAPPED: &str = "reylo_probe";
 /// `SELECT reylo_probe.* FROM <around>, LATERAL (SELECT <items> FROM <from>) AS reylo_probe`: a
 /// probe whose FROM reads the tables of `around` as a subquery reads a query around it. Each item
 /// is named by its position, since a derived table's columns need names of their own.
-fn wrapped_text(wrap: &Wrap, hint: &str, items: &[Expr], wider: &[TableWithJoins], group: &[Expr]) -> String {
+fn wrapped_text(wrap: &Wrap, hint: &str, items: &[Expr], wider: &[TableWithJoins], after: &str) -> String {
     let (around, from) = wider.split_at(wrap.at);
     let items: Vec<String> = items.iter().enumerate().map(|(i, e)| format!("{e} AS a{i}")).collect();
     let from: Vec<String> = from.iter().map(|f| f.to_string()).collect();
     let mut tables: Vec<String> = around.iter().map(|f| f.to_string()).collect();
-    tables.push(format!("LATERAL ({}SELECT {} FROM {}{}) AS {WRAPPED}", wrap.inner_with, items.join(", "), from.join(", "), group_text(group)));
+    tables.push(format!("LATERAL ({}SELECT {} FROM {}{after}) AS {WRAPPED}", wrap.inner_with, items.join(", "), from.join(", ")));
     format!("{}SELECT {hint}{WRAPPED}.* FROM {}", wrap.with, tables.join(", "))
 }
 
@@ -411,13 +432,14 @@ fn correlated_on(t: &TableWithJoins) -> bool {
     read.iter().any(|q| !names.iter().any(|n| n.eq_ignore_ascii_case(q)))
 }
 
-fn text(with: &str, hint: &str, items: &[Expr], from: &[TableWithJoins], group: &[Expr]) -> String {
+/// `SELECT <items> FROM <from>`, with the clauses that come `after`.
+fn text(with: &str, hint: &str, items: &[Expr], from: &[TableWithJoins], after: &str) -> String {
     let items: Vec<String> = items.iter().map(|e| e.to_string()).collect();
     if from.is_empty() {
-        format!("{with}SELECT {hint}{}{}", items.join(", "), group_text(group))
+        format!("{with}SELECT {hint}{}{after}", items.join(", "))
     } else {
         let from: Vec<String> = from.iter().map(|f| f.to_string()).collect();
-        format!("{with}SELECT {hint}{} FROM {}{}", items.join(", "), from.join(", "), group_text(group))
+        format!("{with}SELECT {hint}{} FROM {}{after}", items.join(", "), from.join(", "))
     }
 }
 
@@ -429,6 +451,45 @@ fn group_text(group: &[Expr]) -> String {
     format!(" GROUP BY {}", group.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(", "))
 }
 
+/// ` WINDOW <windows>`: the definitions of a query's clause that the items' calls name, and those that
+/// these copy. Nothing where they name none. Another definition may aggregate, or bind a parameter.
+fn window_text(windows: &[ast::NamedWindowDefinition], items: &[Expr]) -> String {
+    if windows.is_empty() {
+        return String::new();
+    }
+    let mut names = Vec::new();
+    items.iter().for_each(|e| windows_named(e, &mut names));
+    let mut kept: Vec<&ast::NamedWindowDefinition> = Vec::new();
+    while let Some(name) = names.pop() {
+        let Some(found) = windows.iter().find(|w| w.0.value.eq_ignore_ascii_case(&name.value)) else { continue };
+        if !kept.contains(&found) {
+            kept.push(found);
+            names.extend(match &found.1 {
+                ast::NamedWindowExpr::NamedWindow(name) => Some(name),
+                ast::NamedWindowExpr::WindowSpec(spec) => spec.window_name.as_ref(),
+            });
+        }
+    }
+    if kept.is_empty() {
+        return String::new();
+    }
+    format!(" WINDOW {}", windows.iter().filter(|w| kept.contains(w)).map(|w| w.to_string()).collect::<Vec<_>>().join(", "))
+}
+
+/// The windows an expression's calls name of its query's WINDOW clause: `OVER w`, or a copy of one,
+/// `OVER (w …)`. A subquery in it names its own.
+fn windows_named<'e>(e: &'e Expr, out: &mut Vec<&'e ast::Ident>) {
+    let Expr::Function(f) = e else {
+        return crate::mysql::operands(e).into_iter().flatten().for_each(|part| windows_named(part, out));
+    };
+    out.extend(match &f.over {
+        Some(ast::WindowType::NamedWindow(name)) => Some(name),
+        Some(ast::WindowType::WindowSpec(spec)) => spec.window_name.as_ref(),
+        None => None,
+    });
+    crate::mysql::call_args(f).0.into_iter().for_each(|arg| windows_named(arg, out));
+}
+
 /// One query the builder stands in: the statement, or a scalar subquery inside it.
 #[derive(Clone)]
 struct Level {
@@ -438,6 +499,8 @@ struct Level {
     from: Vec<TableWithJoins>,
     /// The query's own WITH, which its FROM and its items may read.
     with: Option<ast::With>,
+    /// The query's WINDOW clause, which an OVER clause of its own SELECT names windows of.
+    windows: Vec<ast::NamedWindowDefinition>,
 }
 
 struct Builder<'a> {
@@ -489,10 +552,12 @@ struct Builder<'a> {
     /// aggregate's call ([`crate::mysql::reads_row`]) is NULL there, which its probe, with no
     /// aggregate of its own, never shows.
     rowless: HashSet<usize>,
-    /// The statement's WINDOW clause, which an OVER clause of its own SELECT names windows of.
-    windows: Vec<ast::NamedWindowDefinition>,
     /// What reads the value now walked.
     position: Position,
+    /// Whether each select item has probes of its own ([`plan_apart`]), and the place of the one now
+    /// walked.
+    apart: bool,
+    place: usize,
 }
 
 /// What reads a value the walk reaches, which decides how a guard around a constructor is read.
@@ -539,6 +604,9 @@ struct Draft {
     /// The WITH the probe starts with ([`carried`]).
     with: String,
     from: Vec<TableWithJoins>,
+    /// The WINDOW clause of the query its values stand in, for those that name a window of it
+    /// ([`window_text`]).
+    windows: Vec<ast::NamedWindowDefinition>,
     /// Every enclosing `FROM`, outermost first, then this one, for a constructor whose `FROM`
     /// reads a correlated column; tried only when the narrow form fails to prepare.
     wider: Option<Vec<TableWithJoins>>,
@@ -547,6 +615,9 @@ struct Draft {
     wrap: Option<Wrap>,
     /// Whether the probe carries its query's GROUP BY ([`Builder::groups`]).
     grouped: bool,
+    /// The place of the select item it was begun for, and whether another's values joined it.
+    place: usize,
+    shared: bool,
     items: Vec<Expr>,
 }
 
@@ -708,7 +779,7 @@ impl Builder<'_> {
                         }
                         let has_a_row = match &f.over {
                             None => self.plain_group(),
-                            Some(_) => self.stack.len() == 1 && crate::mysql_nulls::windowed(e, &self.windows) == Some(crate::mysql_nulls::Windowed::Always),
+                            Some(_) => self.stack.len() == 1 && crate::mysql_nulls::windowed(e, &self.stack[0].windows) == Some(crate::mysql_nulls::Windowed::Always),
                         };
                         // A window's argument reads the grouped rows, super-aggregate rows and all.
                         let window = usize::from(f.over.is_some());
@@ -773,7 +844,7 @@ impl Builder<'_> {
                 if reads_no_table(&select.from) && select.having.is_none() && (self.rollups.contains(&around) || self.folded.contains(&around)) && self.reads_grouped_rows() {
                     self.folded.insert(self.next_ctx);
                 }
-                self.stack.push(Level { ctx: self.next_ctx, from: select.from.clone(), with: q.with.clone() });
+                self.stack.push(Level { ctx: self.next_ctx, from: select.from.clone(), with: q.with.clone(), windows: select.named_window.clone() });
                 // The subquery's select list is outside its own aggregates, wherever it stands.
                 let in_aggregate = std::mem::take(&mut self.in_aggregate);
                 let in_window = std::mem::take(&mut self.in_window);
@@ -993,7 +1064,7 @@ impl Builder<'_> {
     /// where `grouped`: its probe and its place there.
     fn item(&mut self, e: Expr, grouped: bool) -> Option<(usize, usize)> {
         let ctx = self.stack[self.stack.len() - 1].ctx;
-        let probe = match self.drafts.iter().position(|d| d.ctx == ctx && d.grouped == grouped) {
+        let probe = match self.drafts.iter().position(|d| d.ctx == ctx && d.grouped == grouped && (!self.apart || d.place == self.place)) {
             Some(i) => i,
             None => {
                 let i = self.draft()?;
@@ -1001,8 +1072,10 @@ impl Builder<'_> {
                 i
             }
         };
-        self.drafts[probe].items.push(e);
-        Some((probe, self.drafts[probe].items.len() - 1))
+        let draft = &mut self.drafts[probe];
+        draft.shared |= draft.place != self.place;
+        draft.items.push(e);
+        Some((probe, draft.items.len() - 1))
     }
 
     fn draft(&mut self) -> Option<usize> {
@@ -1011,7 +1084,7 @@ impl Builder<'_> {
             return None;
         }
         let depth = self.stack.len() - 1;
-        let Level { ctx, from, .. } = self.stack[depth].clone();
+        let Level { ctx, from, windows, .. } = self.stack[depth].clone();
         // Without a WITH a query reads, the probe would fail to prepare, or read a table where
         // the query reads a WITH query of the table's name.
         let with = carried(&self.stack)?;
@@ -1055,7 +1128,7 @@ impl Builder<'_> {
         };
         let wider = wider.filter(|w| w.len() != from.len());
         let wrap = wrap.filter(|_| wider.is_some());
-        self.drafts.push(Draft { ctx, with, from, wider, wrap, grouped: false, items: Vec::new() });
+        self.drafts.push(Draft { ctx, with, from, windows, wider, wrap, grouped: false, place: self.place, shared: false, items: Vec::new() });
         Some(self.drafts.len() - 1)
     }
 }
@@ -1431,6 +1504,48 @@ mod tests {
         let sub = plan(&query("select (select json_object('n', count(*), 's', (select json_object('c', count(*), 'k', any_value(x.name)) from posts p)) from users x) as o"), &Columns::new());
         let Some((_, Shape::Object { fields, .. })) = sub.columns.first() else { panic!("{:?}", sub.columns) };
         assert!(matches!(fields[1].1, Shape::Object { non_null: false, .. }), "{fields:?}");
+    }
+
+    #[test]
+    fn a_probe_that_names_a_window_carries_the_clause_that_defines_it() {
+        let probes = |sql: &str| plan(&query(sql), &Columns::new()).probes.into_iter().map(|p| p.sql).collect::<Vec<_>>();
+        assert_eq!(
+            probes("select json_object('n', rank() over w, 'm', sum(u.n) over (v rows ? preceding)) as a, json_object('id', u.id) as b from users u window w as (order by u.id), v as (w)"),
+            ["SELECT rank() OVER w, sum(u.n) OVER (v ROWS ? PRECEDING), u.id FROM users u WINDOW w AS (ORDER BY u.id), v AS (w)"]
+        );
+        // A subquery's own clause, and of any clause only what the values name: a call in a CASE, a
+        // window another copies, and no column of a window's name, nor a window of a query inside.
+        assert_eq!(
+            probes("select (select json_object('n', rank() over w) from posts p window w as (order by p.id) limit 1) as a, json_object('n', rank() over (order by u.id)) as b from users u window w as (order by u.id)"),
+            ["SELECT rank() OVER w FROM posts p WINDOW w AS (ORDER BY p.id)", "SELECT rank() OVER (ORDER BY u.id) FROM users u"]
+        );
+        assert_eq!(
+            probes("select json_object('n', case when u.n > 0 then rank() over (W) end) as a from users u window v as (order by count(*)), w as (x), x as (order by ?)"),
+            ["SELECT CASE WHEN u.n > 0 THEN rank() OVER (W) END FROM users u WINDOW w AS (x), x AS (ORDER BY ?)"]
+        );
+        for value in ["w", "`w`", "u.w", "(select max(p.w) from posts p)", "exists (select rank() over w from posts p window w as (order by p.id))"] {
+            let [sql] = &probes(&format!("select json_object('v', {value} = 1) as a from users u window w as (order by u.id)"))[..] else { panic!("{value}") };
+            assert!(sql.ends_with(" FROM users u"), "{sql}");
+        }
+        // In the derived table a subquery's FROM is read in, and beside the GROUP BY.
+        let wider = plan(&query("select (select json_object('n', rank() over w) from comments c join users u on u.id = c.user_id and c.post_id = p.id window w as (order by c.id) limit 1) as a from posts p"), &Columns::new()).probes.remove(0).wider;
+        assert_eq!(wider.as_deref(), Some("SELECT reylo_probe.* FROM posts p, LATERAL (SELECT rank() OVER w AS a0 FROM comments c JOIN users u ON u.id = c.user_id AND c.post_id = p.id WINDOW w AS (ORDER BY c.id)) AS reylo_probe"));
+        assert_eq!(probes("select json_object('n', sum(count(*)) over w) as a from users u group by u.name window w as (order by u.name)"), ["SELECT sum(count(*)) OVER w FROM users u GROUP BY u.name WINDOW w AS (ORDER BY u.name)"]);
+    }
+
+    #[test]
+    fn columns_planned_apart_share_no_probe() {
+        let sql = |plan: Plan| (plan.probes.into_iter().map(|p| p.sql).collect::<Vec<_>>(), plan.shared);
+        let q = query("select u.id as k, json_object('n', count(*)) as a, json_object('id', u.id, 's', u.name) as b, (select json_object('t', p.title) from posts p limit 1) as c from users u group by k");
+        assert_eq!(sql(plan(&q, &Columns::new())), (vec!["SELECT count(*), u.id, u.name FROM users u".to_string(), "SELECT p.title FROM posts p".to_string()], vec![0]));
+        assert_eq!(sql(plan_apart(&q, &Columns::new()).unwrap()), (vec!["SELECT count(*) FROM users u".to_string(), "SELECT u.id, u.name FROM users u".to_string(), "SELECT p.title FROM posts p".to_string()], vec![]));
+        // A column's values under the GROUP BY and without it are two probes, shared or its own.
+        let q = query("select json_object('k', u.n, 'c', count(*)) as a, json_object('id', u.id, 'm', max(u.n)) as b from users u group by u.id, u.n");
+        assert_eq!(sql(plan(&q, &Columns::new())), (vec!["SELECT u.n, u.id FROM users u".to_string(), "SELECT count(*), max(u.n) FROM users u GROUP BY u.id, u.n".to_string()], vec![0, 1]));
+        assert_eq!(plan_apart(&q, &Columns::new()).unwrap().probes.len(), 4);
+        // Past the limit, the statement keeps the plan whose probes are shared.
+        let wide = |n: usize| query(&format!("select {} from users u", (0..n).map(|i| format!("json_object('n', u.n) as c{i}")).collect::<Vec<_>>().join(", ")));
+        assert!(plan_apart(&wide(MAX_PROBES), &Columns::new()).is_some() && plan_apart(&wide(MAX_PROBES + 1), &Columns::new()).is_none());
     }
 
     #[test]
