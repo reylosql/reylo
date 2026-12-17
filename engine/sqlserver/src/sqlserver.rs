@@ -21,11 +21,10 @@ use crate::host::{as_str, Host, Lazy};
 use crate::lex::{self, Lexed, Style, Target};
 use crate::types::Described;
 use reylo_engine_core::analysis::ResultTarget;
-use reylo_engine_core::fresh::Tables;
 use reylo_engine_core::host::as_bool;
 use reylo_engine_core::types::{Cardinality, Slot, StatementKind, Type};
 use serde_json::{json, Value};
-use sqlparser::ast::{Expr, FromTable, ObjectName, OutputClause, Query, SelectItem, SetExpr, Statement, TableFactor, TableObject, TableWithJoins};
+use sqlparser::ast::{Expr, OutputClause, Query, SelectItem, SetExpr, Statement};
 
 /// The parameters' types, deduced from where each stands: one row per parameter, its name in
 /// column 1 and its type in columns 3 to 6 (`suggested_system_type_name`, `suggested_max_length`,
@@ -106,6 +105,9 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         return refuse(vec![whole(sql, message, 10, None)]);
     }
     let all: Vec<&Statement> = statements.as_deref().map(crate::batch::flatten).unwrap_or_default();
+    // What each name in a table's place binds to, as the catalog compares names, which every rule
+    // reads before it reads a key or a write's tables ([`crate::reads`]): asked with the first round.
+    let reading = statements.as_deref().map(|s| crate::identifiers::Identifiers::of(s, host).map(|identifiers| crate::reads::read(s, &identifiers)));
     // The first round: each parameter's type, and the collation one of a character type takes.
     let deduced: Deduced = if rewritten.order.is_empty() {
         Vec::new()
@@ -171,12 +173,19 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     // The JSON its columns build, and the probes that type its values ([`crate::json`]).
     let json_plan = parsed.map(|s| crate::json::plan(s, &levels)).unwrap_or_default();
     let json_probes: Vec<_> = json_plan.probes.iter().map(|p| describe(&format!("{prelude}{p}"))).collect();
-    let keys = parsed.map(|s| crate::cardinality::keys(s, host));
+    let keys = parsed.map(|s| match &reading {
+        Some(Some(reading)) => crate::cardinality::keys(s, host, reading),
+        _ => None,
+    });
     // A written table's columns are read where the engine follows every statement: one it does not,
     // as a `use`, may move the batch to another database's tables.
     let followed = read.as_ref().is_some_and(|r| r.understood);
     let written: Vec<_> = if followed { all.iter().map(|s| crate::params::columns(s, host)).collect() } else { Vec::new() };
     let described = described?;
+    let reading = match reading {
+        Some(r) => Some(r?),
+        None => None,
+    };
     let probe = match probe {
         Some(p) => Some(p?),
         None => None,
@@ -287,9 +296,9 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         structured: Vec::new(),
         errors: None,
         capabilities: None,
-        read_only: statements.as_deref().is_some_and(crate::reads::only_reads),
+        read_only: reading.as_ref().is_some_and(crate::reads::Reading::only_reads),
         notes: Vec::new(),
-        tables: statements.as_ref().map(|_| all_tables(&all)),
+        tables: reading.as_ref().and_then(crate::reads::Reading::tables),
         domains: Default::default(),
         does: None,
         places: Default::default(),
@@ -435,25 +444,6 @@ fn go_line(sql: &str, lexed: &Lexed) -> Option<usize> {
     None
 }
 
-/// The tables every statement of the batch reads and writes.
-fn all_tables(statements: &[&Statement]) -> Tables {
-    let mut out = Tables::default();
-    for statement in statements {
-        let t = tables(statement);
-        for name in t.read {
-            if !out.read.contains(&name) {
-                out.read.push(name);
-            }
-        }
-        for name in t.write {
-            if !out.write.contains(&name) {
-                out.write.push(name);
-            }
-        }
-    }
-    out
-}
-
 /// The kind of statement the tree is: a write's, WITH-led or not ([`write`]).
 fn kind(statement: &Statement) -> Option<StatementKind> {
     Some(match write(statement).unwrap_or(statement) {
@@ -533,91 +523,6 @@ fn result_targets(statement: &Statement) -> Option<Vec<ResultTarget>> {
     )
 }
 
-/// The tables the statement reads and writes, each as it writes it, which the freshness facts
-/// are read for ([`reylo_engine_core::fresh`]); a WITH query's name is none.
-fn tables(statement: &Statement) -> Tables {
-    let mut t = Tables::default();
-    let mut ctes: Vec<String> = Vec::new();
-    // A WITH-led write reads its WITH queries, each with the tables it reads.
-    let mut through: Vec<(String, Vec<String>)> = Vec::new();
-    if let (Statement::Query(q), Some(_)) = (statement, write(statement)) {
-        for cte in q.with.iter().flat_map(|w| &w.cte_tables) {
-            ctes.push(cte.alias.name.value.clone());
-            let mut read = Vec::new();
-            query_tables(&cte.query, &mut read, &mut ctes);
-            t.read.extend(read.iter().cloned());
-            through.push((cte.alias.name.value.clone(), read));
-        }
-    }
-    // A `select … into` fills the table it names, in its first arm, and an `output … into` the one
-    // it names, but a table variable, which is the batch's own.
-    let into = match write(statement).unwrap_or(statement) {
-        Statement::Query(q) => first_select(q).and_then(|s| s.into.as_ref()),
-        w => match output(w) {
-            Some(OutputClause::Output { into_table, .. }) => into_table.as_ref(),
-            _ => None,
-        },
-    };
-    t.write.extend(into.iter().flat_map(|i| &i.targets).filter_map(filled));
-    match write(statement).unwrap_or(statement) {
-        Statement::Query(q) => query_tables(q, &mut t.read, &mut ctes),
-        Statement::Insert(i) => {
-            if let TableObject::TableName(name) = &i.table {
-                t.write.push(name.to_string());
-            }
-            if let Some(source) = &i.source {
-                query_tables(source, &mut t.read, &mut ctes);
-            }
-        }
-        Statement::Update(u) => {
-            factor_tables(&u.table.relation, &mut t.write, &mut t.read, &mut ctes);
-            let mut inner = Vec::new();
-            for j in &u.table.joins {
-                factor_tables(&j.relation, &mut t.read, &mut inner, &mut ctes);
-            }
-            t.read.extend(inner);
-            if let Some(sqlparser::ast::UpdateTableFromKind::AfterSet(from) | sqlparser::ast::UpdateTableFromKind::BeforeSet(from)) = &u.from {
-                twj_tables(from, &mut t.read, &mut ctes);
-            }
-        }
-        Statement::Delete(d) => {
-            let from = match &d.from {
-                FromTable::WithFromKeyword(f) | FromTable::WithoutKeyword(f) => f,
-            };
-            if d.tables.is_empty() {
-                for twj in from.iter().take(1) {
-                    let mut read = Vec::new();
-                    factor_tables(&twj.relation, &mut t.write, &mut read, &mut ctes);
-                    t.read.extend(read);
-                }
-            } else {
-                t.write.extend(d.tables.iter().map(ObjectName::to_string));
-                twj_tables(from, &mut t.read, &mut ctes);
-            }
-        }
-        Statement::Merge(m) => {
-            let mut read = Vec::new();
-            factor_tables(&m.table, &mut t.write, &mut read, &mut ctes);
-            factor_tables(&m.source, &mut t.read, &mut read, &mut ctes);
-            t.read.extend(read);
-        }
-        _ => {}
-    }
-    // A write through a WITH query writes the table under it, one of those the query reads, and
-    // through a WITH query it reads, one of that one's.
-    for _ in 0..through.len() {
-        let under: Vec<String> = t.write.iter().flat_map(|n| through.iter().filter(|(c, _)| names_cte(std::slice::from_ref(c), n)).flat_map(|(_, read)| read.iter().cloned())).collect();
-        t.write.extend(under);
-    }
-    t.read.retain(|n| !names_cte(&ctes, n));
-    t.write.retain(|n| !names_cte(&ctes, n));
-    t.read.sort();
-    t.read.dedup();
-    t.write.sort();
-    t.write.dedup();
-    t
-}
-
 /// The table a `select … into` or an `output … into` fills, as the statement names it; none where
 /// that is a table variable. The parser reads `output … into t (a)` as a call of `t`.
 pub(crate) fn filled(target: &Expr) -> Option<String> {
@@ -628,73 +533,32 @@ pub(crate) fn filled(target: &Expr) -> Option<String> {
     (!name.starts_with('@')).then_some(name)
 }
 
-fn query_tables(q: &Query, out: &mut Vec<String>, ctes: &mut Vec<String>) {
-    if let Some(with) = &q.with {
-        for cte in &with.cte_tables {
-            ctes.push(cte.alias.name.value.clone());
-            query_tables(&cte.query, out, ctes);
-        }
-    }
-    set_tables(&q.body, out, ctes);
-}
-
-fn set_tables(body: &SetExpr, out: &mut Vec<String>, ctes: &mut Vec<String>) {
-    match body {
-        SetExpr::Select(s) => twj_tables(&s.from, out, ctes),
-        SetExpr::Query(q) => query_tables(q, out, ctes),
-        SetExpr::SetOperation { left, right, .. } => {
-            set_tables(left, out, ctes);
-            set_tables(right, out, ctes);
-        }
-        _ => {}
-    }
-}
-
-fn twj_tables(from: &[TableWithJoins], out: &mut Vec<String>, ctes: &mut Vec<String>) {
-    for twj in from {
-        let mut more = Vec::new();
-        factor_tables(&twj.relation, out, &mut more, ctes);
-        for j in &twj.joins {
-            factor_tables(&j.relation, out, &mut more, ctes);
-        }
-        out.extend(more);
-    }
-}
-
-/// A table factor's table into `named`, and what a derived table inside it reads into `inner`.
-/// Whether a table's name, as the statement writes it, is one of the WITH queries `ctes` names: a
-/// name of one part, bare, in brackets or in double quotes, compared without case.
-pub(crate) fn names_cte(ctes: &[String], name: &str) -> bool {
-    let one = match name.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
-        Some(inner) if !inner.contains("].[") => inner.replace("]]", "]"),
-        _ => match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
-            Some(inner) => inner.replace("\"\"", "\""),
-            None if !name.contains('.') => name.to_string(),
-            None => return false,
-        },
-    };
-    ctes.iter().any(|c| c.eq_ignore_ascii_case(&one))
-}
-
-fn factor_tables(f: &TableFactor, named: &mut Vec<String>, inner: &mut Vec<String>, ctes: &mut Vec<String>) {
-    match f {
-        TableFactor::Table { name, args: None, .. } => named.push(name.to_string()),
-        TableFactor::Derived { subquery, .. } => query_tables(subquery, inner, ctes),
-        TableFactor::NestedJoin { table_with_joins, .. } => twj_tables(std::slice::from_ref(table_with_joins.as_ref()), inner, ctes),
-        _ => {}
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlparser::dialect::MsSqlDialect;
-    use sqlparser::parser::Parser;
     use reylo_engine_core::api::Answers;
     use reylo_engine_core::host::Host as CoreHost;
 
-    /// The analysis of `sql` with the answers `answer` gives each need, by its query and params.
+    /// The analysis of `sql` with the answers `answer` gives each need, by its query and params,
+    /// its names compared as a case-insensitive collation compares them.
     fn analyzed(sql: &str, answer: &dyn Fn(&str, &[Value]) -> Result<Vec<Vec<Value>>, crate::api::DbError>) -> Analysis {
+        analyzed_by(sql, &|params| Ok(ranks(params, &crate::identifiers::insensitive)), answer)
+    }
+
+    type Rows = Result<Vec<Vec<Value>>, crate::api::DbError>;
+
+    /// The ranks a collation that compares two spellings equal where `key` does gives them, as
+    /// [`crate::identifiers::ranked`]'s rows.
+    fn ranks(params: &[Value], key: &dyn Fn(&str) -> String) -> Vec<Vec<Value>> {
+        let keys: Vec<String> = params.iter().map(|p| key(p.as_str().unwrap_or_default())).collect();
+        let mut order = keys.clone();
+        order.sort();
+        order.dedup();
+        keys.iter().enumerate().map(|(i, k)| vec![json!(i + 1), json!(order.binary_search(k).unwrap_or(0) + 1)]).collect()
+    }
+
+    /// [`analyzed`], the server's ranking of the batch's names answered by `rank`.
+    fn analyzed_by(sql: &str, rank: &dyn Fn(&[Value]) -> Rows, answer: &dyn Fn(&str, &[Value]) -> Rows) -> Analysis {
         let mut answers: Answers<crate::api::NoDescribe> = Answers::new();
         for _ in 0..4 {
             let host = CoreHost::new(&answers);
@@ -703,7 +567,7 @@ mod tests {
             }
             for need in host.needs() {
                 if let crate::api::Need::Query { id, sql, params, .. } = need {
-                    let a = match answer(&sql, &params) {
+                    let a = match if sql.starts_with("select slot, dense_rank()") { rank(&params) } else { answer(&sql, &params) } {
                         Ok(rows) => crate::api::Answer::Rows { rows },
                         Err(error) => crate::api::Answer::Error { error },
                     };
@@ -776,9 +640,10 @@ mod tests {
         for (sql, kind, written, read) in [
             ("with x as (select 1 as id) update users set name = 'a' where id in (select id from x)", StatementKind::Update, vec!["users"], vec![]),
             ("with x as (select 1 as id) delete from users where id in (select id from x)", StatementKind::Delete, vec!["users"], vec![]),
-            ("with x as (select id from users where id = 1) delete from x", StatementKind::Delete, vec!["users"], vec!["users"]),
-            ("with x as (select id from users), y as (select id from x where id = 1) delete from y", StatementKind::Delete, vec!["users"], vec!["users"]),
-            ("with x as (select id from users where id = 1) delete from [x]", StatementKind::Delete, vec!["users"], vec!["users"]),
+            ("with x as (select id from users where id = 1) delete from x", StatementKind::Delete, vec!["users"], vec![]),
+            ("with x as (select id from users), y as (select id from x where id = 1) delete from y", StatementKind::Delete, vec!["users"], vec![]),
+            ("with x as (select id from users where id = 1) delete from [x]", StatementKind::Delete, vec!["users"], vec![]),
+            ("with x as (select id from users where id = 1) delete from X", StatementKind::Delete, vec!["users"], vec![]),
             ("with x as (select 1 as a) insert into users (id) select a from x", StatementKind::Insert, vec!["users"], vec![]),
             ("with x as (select 1 as id) merge into users using x on users.id = x.id when matched then delete;", StatementKind::Merge, vec!["users"], vec![]),
         ] {
@@ -787,12 +652,8 @@ mod tests {
             assert_eq!(a.kind, Some(kind), "{sql}");
             assert!(!a.read_only, "{sql}");
             let tables = a.tables.unwrap();
-            assert_eq!((tables.write, tables.read), (written.iter().map(|t| t.to_string()).collect(), read.iter().map(|t| t.to_string()).collect()), "{sql}");
+            assert_eq!((tables.write, tables.read), (written.iter().map(|t| t.to_string()).collect(), read.iter().map(|t: &&str| t.to_string()).collect()), "{sql}");
         }
-        // A WITH query's name, bare, in brackets or in quotes, in any case; never a name of two parts.
-        let ctes = ["x".to_string()];
-        assert!(["x", "X", "[x]", "\"X\""].iter().all(|n| names_cte(&ctes, n)));
-        assert!(["dbo.x", "[dbo].[x]", "y"].iter().all(|n| !names_cte(&ctes, n)));
     }
 
     #[test]
@@ -886,23 +747,139 @@ mod tests {
         assert!(!asked.iter().any(|q| q == crate::cardinality::UNIQUE_KEYS || q == crate::params::TABLE_COLUMNS), "{asked:?}");
     }
 
+    /// A case-sensitive collation's key, which pads with spaces.
+    fn sensitive(spelling: &str) -> String {
+        spelling.trim_end_matches(' ').to_string()
+    }
+
+    #[test]
+    fn a_with_query_or_an_alias_the_catalog_compares_equal_shadows_a_table_s_key() {
+        // `customers` is a table keyed on id: a WITH query of its name, as the catalog's collation
+        // compares names, is no table, and its key bounds nothing; the key is never asked.
+        let keyed = |sql: &str, key: &dyn Fn(&str) -> String| {
+            let asked = std::cell::Cell::new(false);
+            let a = analyzed_by(sql, &|params| Ok(ranks(params, key)), &|query, _| {
+                if query == crate::cardinality::UNIQUE_KEYS {
+                    asked.set(true);
+                    return Ok(vec![vec![json!(1), json!("id"), json!("int"), Value::Null]]);
+                }
+                if query == FIRST_RESULT_SET {
+                    return Ok(vec![column("id", false, "int", 4, 10, 0)]);
+                }
+                Ok(vec![])
+            });
+            assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
+            (a.cardinality, asked.get())
+        };
+        for name in ["customers", "[customers]", "[customers ]", "\"customers\"", "CUSTOMERS", "[CUSTOMERS  ]"] {
+            for reference in ["customers", "[customers]", "\"customers\""] {
+                let sql = format!("with {name} (id) as (select 1 union all select 1) select id from {reference} where id = 1");
+                assert_eq!(keyed(&sql, &crate::identifiers::insensitive), (Cardinality::Many, false), "{sql}");
+            }
+        }
+        // Under a case-sensitive collation `CUSTOMERS` is another name, and a name with a schema is
+        // the table's whatever the WITH queries: each is the table, whose key bounds it.
+        assert_eq!(keyed("with CUSTOMERS (id) as (select 1 union all select 1) select id from customers where id = 1", &sensitive), (Cardinality::AtMostOne, true));
+        assert_eq!(keyed("with [customers ] (id) as (select 1 union all select 1) select id from customers where id = 1", &sensitive), (Cardinality::Many, false));
+        assert_eq!(keyed("with customers (id) as (select 1 union all select 1) select id from dbo.customers where id = 1", &crate::identifiers::insensitive), (Cardinality::AtMostOne, true));
+        assert_eq!(keyed("select id from customers where id = 1", &crate::identifiers::insensitive), (Cardinality::AtMostOne, true));
+        // A WITH query sees no later one: `customers` in the first is the table.
+        assert_eq!(keyed("with first (id) as (select id from customers where id = 1), customers (id) as (select 1) select id from first", &crate::identifiers::insensitive).0, Cardinality::Many);
+    }
+
+    #[test]
+    fn a_write_writes_what_its_target_binds_to() {
+        let nothing = |_: &str, _: &[Value]| -> Rows { Ok(vec![]) };
+        let tables = |sql: &str, key: &dyn Fn(&str) -> String| {
+            let t = analyzed_by(sql, &|params| Ok(ranks(params, key)), &nothing).tables.unwrap_or_else(|| panic!("{sql}: no tables"));
+            (t.write, t.read)
+        };
+        let ci = crate::identifiers::insensitive;
+        // `customers` and `bill` are tables alike: a WITH query or an alias that `customers` binds to
+        // writes `bill`.
+        for sql in [
+            "with [customers ] as (select id, marker from dbo.bill) update customers set marker = marker + 1 where id = 1",
+            "with customers as (select id, marker from dbo.bill) update [CUSTOMERS] set marker = marker + 1 output inserted.id where id = 1",
+            "with \"customers\" as (select id, marker from dbo.bill) delete from customers output deleted.marker where id = 1",
+            "update customers set marker = marker + 1 from dbo.bill as [customers ] where id = 1",
+            "delete customers from dbo.bill as [Customers] where id = 1",
+            "with chain as (select id, marker from dbo.bill), [customers ] as (select id, marker from chain) update customers set marker = 2 where id = 1",
+        ] {
+            assert_eq!(tables(sql, &ci), (vec!["dbo.bill".to_string()], vec![]), "{sql}");
+        }
+        // An alias comes before a WITH query of its name.
+        assert_eq!(tables("with c as (select id, marker from dbo.customers) update c set marker = 1 from dbo.bill as [C ] where c.id = 1", &ci).0, ["dbo.bill"]);
+        // A name with a schema, a name the collation tells apart and a later WITH query's name are
+        // the catalog's.
+        assert_eq!(tables("with [customers ] as (select id, marker from dbo.bill) update dbo.customers set marker = 1 where id = 1", &ci), (vec!["dbo.customers".to_string()], vec!["dbo.bill".to_string()]));
+        assert_eq!(tables("with CUSTOMERS as (select id, marker from dbo.bill) update customers set marker = 1 where id = 1", &sensitive), (vec!["customers".to_string()], vec!["dbo.bill".to_string()]));
+        assert_eq!(tables("update customers set marker = 1 from dbo.bill as [Customers] where id = 1", &sensitive).0, ["customers"]);
+        assert_eq!(tables("with first as (select id, marker from customers), customers as (select id, marker from dbo.bill) delete from first", &ci), (vec!["customers".to_string()], vec!["dbo.bill".to_string()]));
+        // A recursive WITH query's own name, in any spelling the collation compares equal, is itself.
+        assert_eq!(tables("with [r ] (n) as (select id from dbo.bill union all select n + 1 from R where n < 3) select n from r", &ci), (vec![], vec!["dbo.bill".to_string()]));
+        // An `output … into` fills the catalog's table, which SQL Server never binds to a WITH query.
+        assert_eq!(tables("with audit as (select id from dbo.bill) delete from dbo.customers output deleted.id into audit where id = 1", &ci).0, ["audit", "dbo.customers"]);
+    }
+
+    #[test]
+    fn a_name_the_server_did_not_compare_binds_nothing() {
+        // The server refused the ranking, or a batch named more than it ranks: no key, and the tables
+        // unknown.
+        let asked = std::cell::Cell::new(false);
+        let a = analyzed_by("with [customers ] (id) as (select 1 union all select 1) select id from customers where id = 1", &|_| Err(crate::api::DbError { message: "no".into(), code: Some("208".into()), position: None }), &|query, _| {
+            asked.set(asked.get() || query == crate::cardinality::UNIQUE_KEYS);
+            Ok(if query == FIRST_RESULT_SET { vec![column("id", false, "int", 4, 10, 0)] } else { vec![] })
+        });
+        assert_eq!((a.cardinality, asked.get(), a.tables.is_none(), a.read_only), (Cardinality::Many, false, true, false));
+        let many: Vec<String> = (0..300).map(|i| format!("t{i}")).collect();
+        let a = analyzed(&format!("with c as (select 1 as id) select 1 as n from {}", many.join(", ")), &|_, _| Ok(vec![]));
+        assert!(a.tables.is_none() && !a.read_only);
+    }
+
+    #[test]
+    fn the_server_compares_names_only_where_a_binding_turns_on_it() {
+        let ranked = |sql: &str| {
+            let asked = std::cell::Cell::new(0);
+            analyzed_by(sql, &|params| {
+                asked.set(asked.get() + 1);
+                Ok(ranks(params, &crate::identifiers::insensitive))
+            }, &|_, _| Ok(vec![]));
+            asked.get()
+        };
+        for sql in [
+            "select id from customers where id = 1",
+            "with c as (select id from users) select id from c",
+            "with c as (select id from dbo.users), d as (select id from c) select d.id from d join dbo.posts p on p.id = d.id",
+            "update j set n = 1 from dbo.jobs as j",
+            "delete from customers output deleted.id into audit where id = 1",
+        ] {
+            assert_eq!(ranked(sql), 0, "{sql}");
+        }
+        for sql in ["with c as (select id from dbo.users) select c.id from c join users u on u.id = c.id", "with [customers ] (id) as (select 1) select id from customers", "update customers set n = 1 from dbo.bill as [customers ]"] {
+            assert_eq!(ranked(sql), 1, "{sql}");
+        }
+    }
+
     #[test]
     fn the_tables_a_statement_reads_and_writes() {
-        let parse = |sql: &str| Parser::parse_sql(&MsSqlDialect {}, sql).unwrap().pop().unwrap();
-        let t = tables(&parse("with c as (select id from a) select x from c join dbo.b on b.id = c.id left join (select id from d) e on e.id = b.id"));
+        let tables = |sql: &str| {
+            let statements = crate::batch::parse(sql).unwrap();
+            crate::reads::read(&statements, &crate::identifiers::compared_by(&statements, crate::identifiers::insensitive)).tables().unwrap()
+        };
+        let t = tables("with c as (select id from a) select x from c join dbo.b on b.id = c.id left join (select id from d) e on e.id = b.id");
         assert_eq!((t.read, t.write), (vec!["a".to_string(), "d".into(), "dbo.b".into()], vec![]));
-        let t = tables(&parse("insert into t (a) output inserted.id select a from s"));
+        let t = tables("insert into t (a) output inserted.id select a from s");
         assert_eq!((t.read, t.write), (vec!["s".to_string()], vec!["t".to_string()]));
         // The table a `select … into` or an `output … into` fills is written; a table variable is no table.
-        let t = tables(&parse("select a into t2 from t union all select a from u union all select a from v"));
+        let t = tables("select a into t2 from t union all select a from u union all select a from v");
         assert_eq!((t.read, t.write), (vec!["t".to_string(), "u".into(), "v".into()], vec!["t2".to_string()]));
-        let t = tables(&parse("delete from t output deleted.id into dbo.log where id = 1"));
+        let t = tables("delete from t output deleted.id into dbo.log where id = 1");
         assert_eq!(t.write, ["dbo.log", "t"]);
-        let t = tables(&parse("delete from t output deleted.id into @log where id = 1"));
+        let t = tables("delete from t output deleted.id into @log where id = 1");
         assert_eq!(t.write, ["t"]);
-        let t = tables(&parse("delete from dbo.jobs output deleted.id into dbo.audit_log (job_id) where id = 1"));
+        let t = tables("delete from dbo.jobs output deleted.id into dbo.audit_log (job_id) where id = 1");
         assert_eq!(t.write, ["dbo.audit_log", "dbo.jobs"]);
-        let t = tables(&parse("delete from dbo.jobs output deleted.id into @log (id) where id = 1"));
+        let t = tables("delete from dbo.jobs output deleted.id into @log (id) where id = 1");
         assert_eq!(t.write, ["dbo.jobs"]);
     }
 }
