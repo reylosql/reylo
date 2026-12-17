@@ -1290,9 +1290,10 @@ mod tests {
                         let moved = both.schema();
                         assert!(moved.fingerprint != read.fingerprint && moved.stamp > read.stamp);
                         both.forget();
-                        // A host's query runs on its own connection, and leaves the lease's as it was.
+                        // A host's query runs on a connection of its own (`Op::Query`), and leaves
+                        // the lease's as it was.
                         both.mark();
-                        both.leased.query("pragma foreign_keys = off").unwrap();
+                        both.leased.connection.file.open().unwrap().execute_batch("pragma foreign_keys = off").unwrap();
                         assert!(both.kept());
                     }
                     3 => assert!(!analysis.diagnostics.is_empty(), "{sql}"),
