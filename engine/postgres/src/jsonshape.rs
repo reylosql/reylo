@@ -167,14 +167,19 @@ pub fn holds_edit(sql: &str) -> bool {
 }
 
 /// An unknown value or JSON with no shape or schema of its own.
-pub fn untyped(ty: &Type) -> bool {
+pub(crate) fn untyped(ty: &Type) -> bool {
     matches!(ty.kind, Kind::Unknown | Kind::Json(JsonType { content: None, schema: None }))
+}
+
+/// An array of at most `len` items: JSON_ARRAY where a NULL item may be left out.
+fn shifting_array(len: usize, items: Value) -> Type {
+    Type::json_schema_of(serde_json::json!({ "type": "array", "items": items, "maxItems": len }))
 }
 
 /// Fill the parts of the first reading that were any JSON (an edit) or unknown. An edit's
 /// probe can lose a type another probe found, so keep the first reading at that place alone,
 /// not throughout the column. Returns whether the second reading added anything.
-pub fn refine(was: &mut Type, now: &Type) -> bool {
+pub(crate) fn refine(was: &mut Type, now: &Type) -> bool {
     fn part(was: &mut Type, nullable: &mut bool, now: &Type, may_null: bool) -> bool {
         if !*nullable && may_null {
             return false;
@@ -193,6 +198,18 @@ pub fn refine(was: &mut Type, now: &Type) -> bool {
     if untyped(was) {
         *was = now.clone();
         return true;
+    }
+    // An edit may establish that every item is present. A tuple then fills an array of
+    // anything of that length, never an arbitrary schema a CHECK gave the column.
+    if let Kind::Json(JsonType { content: None, schema: Some(_) }) = &was.kind {
+        let fixed = match &now.kind {
+            Kind::Json(JsonType { content: Some(c), .. }) if !c.nullable => &c.ty,
+            _ => now,
+        };
+        if matches!(&fixed.kind, Kind::Tuple(t) if was.kind == shifting_array(t.elements.len(), serde_json::json!({})).kind) {
+            *was = now.clone();
+            return true;
+        }
     }
     match (&mut was.kind, &now.kind) {
         (Kind::Json(JsonType { content: Some(was), .. }), Kind::Json(JsonType { content: Some(now), .. })) => slot(was, now),
@@ -367,10 +384,26 @@ fn as_json_holds(ty: Type, registry: &TypeRegistry) -> Type {
 /// not build ([`may_be_json_null`]), which a document holds as a null, whatever `NOT NULL` or
 /// `CHECK` keeps SQL's NULL out of the column the value comes from.
 fn json_null_slots(ty: &mut Type) {
-    fn slot(nullable: &mut bool, ty: &mut Type) {
+    each_slot(ty, |nullable, ty| {
         *nullable |= may_be_json_null(ty);
         json_null_slots(ty);
+    });
+}
+
+/// An edit that leaves a repeated key says nothing of that object. Other objects in the
+/// same document still have their own fields, including the ones beside that object.
+fn hide_repeated(ty: &mut Type) {
+    if crate::analysis::repeated_field(ty).is_none() {
+        return;
     }
+    each_slot(ty, |_, child| hide_repeated(child));
+    if crate::analysis::repeated_field(ty).is_some() {
+        *ty = Type::json();
+    }
+}
+
+/// Each immediate slot of a document a statement built.
+fn each_slot(ty: &mut Type, slot: impl Fn(&mut bool, &mut Type)) {
     match &mut ty.kind {
         Kind::Struct(record) => {
             for field in &mut record.fields {
@@ -2319,9 +2352,14 @@ impl ResolveCtx<'_> {
                         members.push(member);
                     }
                 }
-                let one = if members.len() == 1 { members.remove(0) } else { serde_json::json!({ "anyOf": members }) };
-                let schema = serde_json::json!({ "type": "array", "items": one, "maxItems": items.len() });
-                (Type::json_schema_of(schema), *non_null)
+                let one = if members.iter().any(|m| m.as_object().is_some_and(|o| o.is_empty())) {
+                    serde_json::json!({})
+                } else if members.len() == 1 {
+                    members.remove(0)
+                } else {
+                    serde_json::json!({ "anyOf": members })
+                };
+                (shifting_array(items.len(), one), *non_null)
             }
             Shape::Column { probe, index } => match self.probes.get(*probe).and_then(|o| o.as_ref()).and_then(|o| Some((o.columns.get(*index)?, o.built.get(*index).and_then(Option::as_ref)))) {
                 // JSON a WITH query or a derived table builds, NULL where the item's row has it so
@@ -2419,8 +2457,9 @@ impl ResolveCtx<'_> {
             // is JSON and no error, as it is where the edit is not read.
             Shape::Merge { .. } | Shape::Without { .. } => {
                 let (fields, non_null) = self.object(shape, path, unresolved);
-                let ty = fields.map(Type::structure).filter(|ty| crate::analysis::repeated_field(ty).is_none());
-                (ty.unwrap_or_else(|| self.registry.render(oid::JSONB)), non_null)
+                let mut ty = fields.map(Type::structure).unwrap_or_else(|| self.registry.render(oid::JSONB));
+                hide_repeated(&mut ty);
+                (ty, non_null)
             }
             // A placeholder carries the type the statement's own describe gave it; whether it
             // arrived null is the caller's business, so the field stays nullable.
@@ -3934,6 +3973,13 @@ mod tests {
         let known = record(Slot::non_null(int.clone()));
         assert_eq!(refined(&known, &record(Slot::non_null(text))), known);
         let tuple = |a, b| Type::new(Kind::Tuple(TupleType { elements: vec![Slot::non_null(a), Slot::non_null(b)], ..TupleType::default() }));
+        let fixed = tuple(int.clone(), int.clone());
+        let any = shifting_array(2, serde_json::json!({}));
+        let strings = shifting_array(2, serde_json::json!({ "type": "string" }));
+        assert_eq!(refined(&any, &fixed), fixed);
+        assert_eq!(refined(&any, &built(&fixed)), built(&fixed));
+        assert_eq!(refined(&strings, &fixed), strings);
+        assert_eq!(refined(&fixed, &any), fixed);
         assert_eq!(refined(&tuple(known.clone(), was_values), &tuple(Type::json(), now_values.clone())), tuple(known, now_values));
     }
 
@@ -3959,14 +4005,14 @@ mod tests {
         let value = Shape::Without { object: Box::new(Shape::RowOrValue { row: Some(0), value: Box::new(Shape::Nullable(Box::new(Shape::Column { probe: 1, index: 0 }))) }), key: "a".into() };
         let r = resolve(&value, &[row(false), outcome(vec![column("coalesce", oid::INT4, "int4", true)], false)], &registry, &[]);
         assert!(jsonb(&r) && !r.non_null, "{:?}", r.ty);
-        // A row of two columns of one name is no error of the edit's: where it leaves both, at the
-        // top or inside a field, the whole is the jsonb it is.
+        // A row of two columns of one name is no error of the edit's. Where it leaves both,
+        // only that row is any JSON.
         let joined = || outcome(vec![column("id", oid::INT8, "int8", false), column("name", oid::TEXT, "text", false), column("id", oid::INT4, "int4", false)], false);
         let left = |key: &str| resolve(&Shape::Without { object: Box::new(Shape::Row { probe: 0 }), key: key.into() }, &[joined()], &registry, &[]);
         assert!(jsonb(&left("name")) && left("name").non_null);
         assert_eq!(left("id").ty.short(), "json { name: text(¬NUL) }");
         let inside = Shape::Without { object: Box::new(Shape::Object { fields: vec![("s".into(), Shape::Row { probe: 0 })], non_null: true }), key: "k".into() };
-        assert!(jsonb(&resolve(&inside, &[joined()], &registry, &[])));
+        assert_eq!(resolve(&inside, &[joined()], &registry, &[]).ty.short(), "json { s: json? }");
         let field = |optional: bool| Field { optional, ..Field::new("a", Type::json(), false) };
         let open = Type::new(Kind::Struct(StructType { fields: vec![field(false)], patterns: Vec::new(), extra: Some(Box::new(Slot::non_null(Type::json()))) }));
         assert!(keys(open).is_none() && keys(Type::structure(vec![field(true)])).is_none() && keys(Type::structure(vec![field(false)])).is_some());

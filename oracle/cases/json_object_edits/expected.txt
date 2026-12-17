@@ -28,7 +28,7 @@ in_filtered_aggregate.sql: one () -> { doc: jsonb ({ id: int32, bucket: string, 
 in_grouped_aggregate.sql: many () -> { bucket: varchar(≤20, ¬NUL), docs: jsonb ({ id: int32, tag: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean?, doc: any })[] } key (bucket)
 in_window.sql: many () -> { doc: jsonb ({ id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any })[] }
 inside_lateral.sql: many () -> { doc: jsonb { edited: any }, n: int4? }
-joined_row_inside.sql: many () -> { doc: jsonb }
+joined_row_inside.sql: many () -> { doc: jsonb { s: any } }
 joined_row_name_removed.sql: many () -> { doc: jsonb { tag: string, amount_id: int32, label: string, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? } }
 joined_row_names_twice.sql: many () -> { doc: jsonb? }
 json_operand.sql: many () -> { doc: jsonb }

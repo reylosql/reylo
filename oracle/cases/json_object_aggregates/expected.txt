@@ -29,6 +29,7 @@ outer_join.sql: many () -> { id: int8, costs: jsonb { *: (number(decimal) | 'NaN
 outer_join_rows.sql: many () -> { id: int8, rows: jsonb { *: ({ id: int64, owner_id: int64, tag: string, cost: (number(decimal) | 'NaN')? })? } } key (id)
 over_no_rows.sql: one () -> { totals: jsonb { *: number(decimal) | 'NaN' }?, notes: json { *: string? }? }
 param_value.sql: one (1: int4) -> { marks: jsonb { *: int32? }? }
+repeated_child.sql: one () -> { doc: jsonb { report: { cost: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')?, by_tag: { *: any }?, list: [any] } } }
 right_join.sql: one () -> { names: jsonb { *: string? }? }
 subquery_fallback.sql: many () -> { id: int8, costs: jsonb { *: (number(decimal) | 'NaN')? } } key (id)
 subquery_grouped.sql: many () -> { id: int8, costs: jsonb { *: (number(decimal) | 'NaN')? }? } key (id)
