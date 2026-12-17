@@ -890,7 +890,7 @@ impl Builder<'_> {
                 let own_rows = owner == Some(depth) || (f.over.is_some() && self.reads(depth));
                 let top = &self.stack[depth];
                 self.next_ctx += 1;
-                let frame = Frame { aggregate_filter: Some(filter.clone()), windows: top.windows.clone(), ..Frame::new(self.next_ctx, top.from.clone(), top.filter.clone()) };
+                let frame = Frame { aggregate_filter: Some(filter.clone()), ..Frame::new(self.next_ctx, top.from.clone(), top.filter.clone()) };
                 if !own_rows {
                     self.untested.insert(self.next_ctx);
                 }
@@ -1351,8 +1351,9 @@ impl Builder<'_> {
     /// stays for the columns of queries around it the value names.
     fn drafted(&self, read_over: &[bool], row: Option<String>) -> Draft {
         let depth = self.stack.len() - 1;
-        let Frame { ctx, from, filter, aggregate_filter, .. } = self.stack[depth].clone();
-        let filter = match (filter.filter(|_| read_over[depth]), aggregate_filter) {
+        let Frame { ctx, from, filter, aggregate_filter, .. } = &self.stack[depth];
+        let (ctx, from) = (*ctx, from.clone());
+        let filter = match (filter.clone().filter(|_| read_over[depth]), aggregate_filter.clone()) {
             (Some(filter), Some(aggregate)) => Some(and(filter, aggregate)),
             (filter, aggregate) => filter.or(aggregate),
         };
@@ -1383,18 +1384,23 @@ impl Builder<'_> {
     /// as that one, so that a window named or written out of the call leaves the rest what they had.
     fn push_draft(&mut self, draft: Draft) -> Option<usize> {
         self.drafts.push(draft);
+        if self.counted() > MAX_PROBES {
+            self.drafts.pop();
+            self.overflowed = true;
+            return None;
+        }
+        Some(self.drafts.len() - 1)
+    }
+
+    /// How many probes the drafts count as: one read apart from another counts as that one.
+    fn counted(&self) -> usize {
         let mut counted: Vec<&Draft> = Vec::new();
         for draft in self.drafts.iter().map(|d| d.home.as_deref().unwrap_or(d)) {
             if !counted.iter().any(|d| d.shares(draft)) {
                 counted.push(draft);
             }
         }
-        if counted.len() > MAX_PROBES {
-            self.drafts.pop();
-            self.overflowed = true;
-            return None;
-        }
-        Some(self.drafts.len() - 1)
+        counted.len()
     }
 }
 

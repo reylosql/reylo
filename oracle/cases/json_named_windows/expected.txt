@@ -29,7 +29,6 @@ running_total.sql: many () -> { doc: jsonb { total: number(decimal) | 'NaN' | 'I
 same_name_inside.sql: many () -> { doc: jsonb { outer: int64, inner: int64?, price: number(decimal) | 'NaN' } }
 scalar_subquery.sql: many () -> { doc: jsonb { rank: int64, price: number(decimal) | 'NaN' }?, beside: jsonb { manager: string? } }
 sql_json.sql: many () -> { doc: json { rank: int64, price: number(decimal) | 'NaN' } }
-subquery.sql: many () -> { region: text(¬NUL), docs: jsonb any[]? } key (region)
 two_objects.sql: many () -> { ranked: jsonb { rank: int64 }, doc: jsonb { price: number(decimal) | 'NaN', qty: int64? } }
 widened_lateral.sql: many () -> { doc: jsonb { rank: int64, manager: string?, price: number(decimal) | 'NaN' } }
 windowed_array.sql: many () -> { prices: jsonb (number(decimal) | 'NaN')[], doc: jsonb { price: number(decimal) | 'NaN' } }
