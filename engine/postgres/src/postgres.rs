@@ -6586,7 +6586,7 @@ mod tests {
                 } else {
                     Vec::new()
                 };
-                answers.insert(id, Answer::Rows { rows });
+                answers.insert(id, Answer::Rows { rows: rows.into() });
             }
         }
         panic!("no answer")
