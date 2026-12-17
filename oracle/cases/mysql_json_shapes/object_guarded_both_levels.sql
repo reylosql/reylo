@@ -1,0 +1,1 @@
+select json_object('posts', coalesce((select coalesce(json_arrayagg(p.id), json_array()) from posts p where p.user_id = u.id group by p.user_id), json_array())) as o, coalesce((select cast(coalesce(json_arrayagg(p.id), '[]') as json) from posts p where p.user_id = u.id group by p.user_id), json_array()) as top from users u

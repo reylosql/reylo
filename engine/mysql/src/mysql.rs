@@ -2622,6 +2622,13 @@ impl Flow<'_> {
         self.body(&q.body, carried)
     }
 
+    /// What the WITH queries of `q` and the tables of `from` carry.
+    fn tables(&self, q: &Query, from: &[TableWithJoins]) -> u8 {
+        let any = |items: Vec<Item>| items.iter().fold(0, |all, item| all | match item { Item::One(k) | Item::Star(k) => *k });
+        let with = q.with.iter().flat_map(|w| &w.cte_tables).fold(0, |all, cte| all | any(self.query(&cte.query, all)));
+        from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).fold(with, |all, factor| all | self.factor(factor, all))
+    }
+
     fn body(&self, body: &SetExpr, mut carried: u8) -> Vec<Item> {
         let any = |items: &[Item]| items.iter().fold(0, |all, item| all | match item { Item::One(k) | Item::Star(k) => *k });
         match body {
@@ -2982,11 +2989,21 @@ fn probe_flow(sql: &str, described: &MysqlDescribe, dialect: &SessionDialect) ->
     let (Some(Statement::Query(q)), None) = (statements.pop(), statements.pop()) else { return unread };
     let kinds = HashMap::new();
     let flow = Flow { kinds: &kinds, all };
-    let items = flow.query(&q, 0);
-    // A probe that reads its items through a derived table of their own selects them all as one `*`.
-    match items.as_slice() {
-        [Item::Star(all)] => vec![*all; described.columns.len()],
-        _ => items.iter().map(|item| match item { Item::One(k) | Item::Star(k) => *k }).collect(),
+    let items = match probed_items(&q) {
+        Some((before, inner)) => flow.query(inner, flow.tables(&q, before)),
+        None => flow.query(&q, 0),
+    };
+    items.iter().map(|item| match item { Item::One(k) | Item::Star(k) => *k }).collect()
+}
+
+/// The derived table a probe reads its items through where it needs one ([`crate::mysql_shape`]), whose
+/// select list is the items, with the tables before it.
+fn probed_items(q: &Query) -> Option<(&[TableWithJoins], &Query)> {
+    let SetExpr::Select(select) = q.body.as_ref() else { return None };
+    let (last, before) = select.from.split_last()?;
+    match &last.relation {
+        TableFactor::Derived { subquery, alias: Some(alias), .. } if alias.name.value == crate::mysql_shape::WRAPPED => Some((before, subquery)),
+        _ => None,
     }
 }
 

@@ -301,7 +301,7 @@ fn mentions(text: &str, names: &[String]) -> bool {
 }
 
 /// The alias of the derived table [`wrapped_text`] reads its columns from.
-const WRAPPED: &str = "reylo_probe";
+pub(crate) const WRAPPED: &str = "reylo_probe";
 
 /// `SELECT reylo_probe.* FROM <around>, LATERAL (SELECT <items> FROM <from>) AS reylo_probe`: a
 /// probe whose FROM reads the tables of `around` as a subquery reads a query around it. Each item
@@ -702,8 +702,8 @@ impl Builder<'_> {
                     "coalesce" | "ifnull" => {
                         let Some(first) = args.first().filter(|first| is_constructor(first)) else { return self.leaf(e) };
                         match self.walk(first) {
-                            Shape::Array { items, non_null: false, distinct } if args.len() > 1 && args[1..].iter().all(|a| is_empty_array(a)) => Shape::Array { items, non_null: true, distinct },
                             shape if args.len() == 1 => shape,
+                            shape if is_array(&shape) && args[1..].iter().all(|a| is_empty_array(a)) => filled(shape),
                             shape if !never_null(&shape) => Shape::Unknown,
                             shape if self.position == Position::Column => shape,
                             shape => self.guard(f, &args[1..], shape),
@@ -1034,6 +1034,24 @@ fn force_nullable(shape: Shape) -> Shape {
         Shape::Object { fields, .. } => Shape::Object { fields, non_null: false },
         Shape::Array { items, distinct, .. } => Shape::Array { items, non_null: false, distinct },
         Shape::Guarded { shape, probe, index, parsed } => Shape::Guarded { shape: Box::new(force_nullable(*shape)), probe, index, parsed },
+        other => other,
+    }
+}
+
+/// Whether a shape is an array, through a guard around it too.
+fn is_array(shape: &Shape) -> bool {
+    match shape {
+        Shape::Array { .. } => true,
+        Shape::Guarded { shape, .. } => is_array(shape),
+        _ => false,
+    }
+}
+
+/// An array an empty one stands in for where it is NULL, through a guard around it too.
+fn filled(shape: Shape) -> Shape {
+    match shape {
+        Shape::Array { items, distinct, .. } => Shape::Array { items, non_null: true, distinct },
+        Shape::Guarded { shape, probe, index, parsed } => Shape::Guarded { shape: Box::new(filled(*shape)), probe, index, parsed },
         other => other,
     }
 }
@@ -1469,6 +1487,9 @@ mod tests {
         // A guard inside a guard keeps its own, and an empty array after an array needs none.
         assert!(matches!(shape("coalesce(cast(coalesce(json_object('id', u.id), '{}') as json), json_array())"), Some(Shape::Guarded { parsed: true, .. })));
         assert!(matches!(shape("json_object('l', coalesce(json_arrayagg(u.id), json_array()))"), Some(Shape::Object { fields, .. }) if matches!(fields[0].1, Shape::Array { non_null: true, .. })));
+        // Guarding both levels keeps the array, never NULL.
+        assert!(matches!(shape("coalesce((select coalesce(json_arrayagg(p.id), '[]') from posts p where p.user_id = u.id group by p.user_id), json_array())"), Some(Shape::Array { non_null: true, .. })));
+        assert!(matches!(shape("json_object('k', coalesce((select coalesce(json_arrayagg(p.id), '[]') from posts p where p.user_id = u.id group by p.user_id), json_array()))"), Some(Shape::Object { fields, .. }) if matches!(&fields[0].1, Shape::Guarded { shape, .. } if matches!(**shape, Shape::Array { non_null: true, .. }))));
         // A subquery that may find no row nulls a guard as it does a constructor.
         assert!(matches!(shape("json_object('k', (select coalesce(json_object('id', p.id), '{}') from posts p where p.user_id = u.id))"), Some(Shape::Object { fields, .. }) if matches!(&fields[0].1, Shape::Guarded { shape, .. } if matches!(**shape, Shape::Object { non_null: false, .. }))));
         // A guard over anything else is one value, of the type the server gives the whole call.
