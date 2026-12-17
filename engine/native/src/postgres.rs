@@ -44,12 +44,33 @@ const DISCONNECT_CHECK: &str = "select pg_catalog.set_config('client_connection_
 /// waiter) stops no plan.
 const PLAN_LOCK_WAIT: &str = "select pg_catalog.set_config('lock_timeout', '1s', true) from pg_catalog.pg_settings where name OPERATOR(pg_catalog.=) 'lock_timeout' and (setting::pg_catalog.int8 OPERATOR(pg_catalog.=) 0 or setting::pg_catalog.int8 OPERATOR(pg_catalog.>) 1000); ";
 
-/// What a plan's batch reads first where the command line keeps a window's catalog
+/// What is asked behind a plan where the command line keeps a window's catalog
 /// ([`Connection::scan`]): the snapshot of the server's transactions, which moves as any of them
 /// ends, a schema change's included, with the backend and the server's start, so that a session
 /// opened again, or another server, is not taken for the same. A standby, whose snapshot leaves out
 /// the transactions it replays, gives none.
-const WITNESS: &str = "select case when pg_catalog.pg_is_in_recovery() then null else pg_catalog.concat_ws(' ', pg_catalog.txid_current_snapshot(), pg_catalog.pg_backend_pid(), pg_catalog.pg_postmaster_start_time()) end as reylo_witness; ";
+const WITNESS: &str = "select case when pg_catalog.pg_is_in_recovery() then null else pg_catalog.concat_ws(' ', pg_catalog.txid_current_snapshot(), pg_catalog.pg_backend_pid(), pg_catalog.pg_postmaster_start_time()) end";
+
+/// The outputs of two futures polled together, so that the requests each sends go out together.
+async fn both<A: std::future::Future, B: std::future::Future>(a: A, b: B) -> (A::Output, B::Output) {
+    let (mut a, mut b) = (std::pin::pin!(a), std::pin::pin!(b));
+    let (mut first, mut second) = (None, None);
+    std::future::poll_fn(|cx| {
+        if first.is_none() {
+            if let std::task::Poll::Ready(output) = std::future::Future::poll(a.as_mut(), cx) {
+                first = Some(output);
+            }
+        }
+        if second.is_none() {
+            if let std::task::Poll::Ready(output) = std::future::Future::poll(b.as_mut(), cx) {
+                second = Some(output);
+            }
+        }
+        if first.is_some() && second.is_some() { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }
+    })
+    .await;
+    (first.expect("settled"), second.expect("settled"))
+}
 
 /// The URL parameters tokio-postgres reads itself. libpq's TLS settings are read here (`sslmode`,
 /// `sslrootcert`, `sslcert`, `sslkey`, `sslpassword`), and `ssl`, which node-postgres and
@@ -178,8 +199,9 @@ impl Driven {
     /// took no `lock_timeout` when the session opened (`bounded`, [`bound_lock_wait`]), as Aurora
     /// DSQL, which waits on no lock, plans without one.
     ///
-    /// With `witness`, on a server `bounded`, the batch first reads what shows that the catalog read
-    /// before it still holds ([`WITNESS`]), in the same round trip.
+    /// With `witness`, on a server `bounded`, what shows that a catalog read before the plan still
+    /// holds ([`WITNESS`]) is asked right behind the batch, a request of its own in the same round
+    /// trip: a server that can't give one plans as ever, with none.
     async fn plan(&self, analysis: &Analysis, bounded: bool, witness: bool) -> Result<(Plan, Option<String>), HostError> {
         let client = &self.client;
         let values = if analysis.rewritten.order.is_empty() { String::new() } else { format!("({})", vec!["null"; analysis.rewritten.order.len()].join(", ")) };
@@ -189,9 +211,11 @@ impl Driven {
         static PLANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let name = format!("reylo_scans_{}_{}", std::process::id(), PLANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let bound = if bounded { PLAN_LOCK_WAIT } else { "" };
-        let witness = if bounded && witness { WITNESS } else { "" };
-        let batch = format!("begin; {witness}{bound}set local enable_seqscan = off; set local enable_partition_pruning = off; set local plan_cache_mode = force_generic_plan; prepare {name} as {}\n; explain (verbose, format json, costs off) execute {name}{values}; deallocate {name}; rollback", analysis.rewritten.sql);
-        let rows = match client.simple_query(&batch).await {
+        let batch = format!("begin; {bound}set local enable_seqscan = off; set local enable_partition_pruning = off; set local plan_cache_mode = force_generic_plan; prepare {name} as {}\n; explain (verbose, format json, costs off) execute {name}{values}; deallocate {name}; rollback", analysis.rewritten.sql);
+        let asked = async { if bounded && witness { client.query_typed(WITNESS, &[]).await.ok() } else { None } };
+        let (rows, witness) = both(client.simple_query(&batch), asked).await;
+        let witness = witness.as_ref().and_then(|rows| rows.first()?.try_get::<_, Option<String>>(0).ok().flatten());
+        let rows = match rows {
             Ok(rows) => rows,
             Err(e) => {
                 let failed = self.session_error(&e);
@@ -207,13 +231,11 @@ impl Driven {
                 };
             }
         };
-        let rows: Vec<_> = rows.iter().filter_map(|m| match m {
-            tokio_postgres::SimpleQueryMessage::Row(row) => Some(row),
+        let plan = rows.iter().find_map(|m| match m {
+            // `explain (format json)`'s answer, an array: the setting the batch opens with is a row too.
+            tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0).and_then(|text| serde_json::from_str::<Value>(text).ok()).filter(Value::is_array),
             _ => None,
-        }).collect();
-        let witness = rows.iter().find(|row| row.columns().first().is_some_and(|c| c.name() == "reylo_witness")).and_then(|row| row.get(0)).map(String::from);
-        // `explain (format json)`'s answer, an array: the setting the batch opens with is a row too.
-        let plan = rows.iter().find_map(|row| row.get(0).and_then(|text| serde_json::from_str::<Value>(text).ok()).filter(Value::is_array));
+        });
         Ok((plan.map_or_else(|| Plan::Unread(Default::default()), Plan::Read), witness))
     }
 

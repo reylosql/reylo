@@ -677,8 +677,12 @@ function printedAsAlone(command: "lint" | "analyze", together: Awaited<ReturnTyp
 
 test("Postgres: reylo lint and reylo analyze plan each statement in file order, each in a transaction of its own, read the catalog of a table once a window, and print what each file prints alone", { skip: pgLive, timeout: 300_000 }, async () => {
   const { url, drop } = await postgresDatabase("reylo_cli_plans", PLANNED);
+  // What shows that nothing has committed since a catalog read, as the server reads it: held fixed, so that nothing
+  // another test commits ends what a window keeps; or named as a function the server lacks, which gives none.
+  const snapshot = "pg_catalog.txid_current_snapshot()";
+  let witness = "";
   // A DateStyle other than ISO's, which a statement that returns a date carries the error of once it is analyzed.
-  const proxy = await recording(`${url}?sslmode=disable&options=-c%20datestyle%3DSQL%2CDMY`);
+  const proxy = await recording(`${url}?sslmode=disable&options=-c%20datestyle%3DSQL%2CDMY`, (type, message) => (type === 0x50 && witness && message.includes(snapshot) ? Buffer.from(message.toString("latin1").replace(snapshot, witness), "latin1") : message));
   const statements = [
     "select /* 1 */ id from free where n = :n",
     "select /* 2 */ id from free where at = :at",
@@ -696,26 +700,29 @@ test("Postgres: reylo lint and reylo analyze plan each statement in file order, 
   ];
   const files = (numbers: readonly number[]) => Object.fromEntries(numbers.map((n) => [`q${String(n).padStart(2, "0")}.sql`, `${statements[n - 1]}\n`]));
   try {
-    // Seven files make one of the engine's windows of eight, and ten two. A table's catalog is read by the first plan of a
-    // window that reads it, while nothing commits: free, then the partitions, then held; and in the second window, free and
-    // held together.
-    for (const [numbers, order] of [
-      [[1, 2, 6, 7, 8, 9, 10], [1, 2, 6, 7, 8, 9, 10]],
-      [[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [1, 2, 5, 6, 7, 8, 9, 10]],
-    ] as const) {
-      for (const command of ["lint", "analyze"] as const) {
-        const together = await planned(proxy, command, files(numbers));
-        const alone = await eachAlone(proxy, command, files(numbers));
-        printedAsAlone(command, together, alone);
-        assert.deepEqual(together.order, order);
-        // Fewer where something else on the server commits in the window, which ends what it keeps.
-        assert.equal(alone.reduce((sum, run) => sum + run.catalogs, 0), 6, command);
-        assert.ok(together.catalogs >= 3 && together.catalogs <= 6, `${command}: ${together.catalogs} catalog reads`);
-        assert.equal(together.opened, 1);
-        if (command === "lint" && numbers.length === 10) {
-          assert.match(together.out, /^q03\.sql:1:16: .*missing/m);
-          assert.match(together.out, /^q04\.sql:1:\d+: .*DateStyle/m);
-          assert.match(together.out, /^» Postgres stopped planning q05\.sql with an error: /m);
+    // Seven files make one of the engine's windows of eight, and ten two. While nothing commits, a table's catalog is read
+    // by the first plan of a window that reads it: free, then the partitions, then held; and in the second window, free and
+    // held together. With no witness, each plan reads its own, as alone.
+    for (const [given, catalogs] of [[`'${"fixed".padEnd(snapshot.length - 2, "-")}'`, 3], ["pg_catalog.txid_current_snapshox()", 6]] as const) {
+      assert.equal(given.length, snapshot.length);
+      witness = given;
+      for (const [numbers, order] of [
+        [[1, 2, 6, 7, 8, 9, 10], [1, 2, 6, 7, 8, 9, 10]],
+        [[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [1, 2, 5, 6, 7, 8, 9, 10]],
+      ] as const) {
+        for (const command of ["lint", "analyze"] as const) {
+          const together = await planned(proxy, command, files(numbers));
+          const alone = await eachAlone(proxy, command, files(numbers));
+          printedAsAlone(command, together, alone);
+          assert.deepEqual(together.order, order);
+          assert.equal(alone.reduce((sum, run) => sum + run.catalogs, 0), 6, command);
+          assert.equal(together.catalogs, catalogs, `${command} with ${given}`);
+          assert.equal(together.opened, 1);
+          if (command === "lint" && numbers.length === 10) {
+            assert.match(together.out, /^q03\.sql:1:16: .*missing/m);
+            assert.match(together.out, /^q04\.sql:1:\d+: .*DateStyle/m);
+            assert.match(together.out, /^» Postgres stopped planning q05\.sql with an error: /m);
+          }
         }
       }
     }
