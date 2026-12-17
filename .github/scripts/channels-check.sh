@@ -39,7 +39,8 @@ if [[ "${REYLO_DOWNLOAD_URL:-}" =~ ^http://127\.0\.0\.1:([0-9]+)/?$ ]]; then
 fi
 
 # A step that fetches from the network, tried again after a pause when it fails: a runner's name
-# lookup can fail for a minute, longer than the tries a tool makes of its own.
+# lookup can fail for a minute, or a download time out, longer than the tries a tool makes of its
+# own.
 retry() {
   local try
   for try in 1 2 3 4; do
@@ -79,7 +80,7 @@ homebrew() {
   local gems=formula_test
   [ -n "${REYLO_DOWNLOAD_URL:-}" ] || gems="$gems,audit,ast,style"
   retry brew install-bundler-gems --add-groups="$gems" || true
-  brew install reylocheck/test/reylo
+  retry brew install reylocheck/test/reylo
   brew test reylocheck/test/reylo
   # The audit reads the formula's URLs, so it runs on a release's own.
   if [ -z "${REYLO_DOWNLOAD_URL:-}" ]; then
@@ -91,6 +92,20 @@ homebrew() {
   done_
 }
 
+# Scoop's own installer, and an app by its name and its manifest or bucket name. Each says whether
+# it installed by the shim it leaves, since Scoop's commands exit 0 where one failed; an app that
+# failed is removed, with the 7-Zip it unpacks with, before a retry installs them again.
+scoop_setup() {
+  pwsh -NoProfile -Command "Invoke-RestMethod https://get.scoop.sh -OutFile '$(cygpath -w "$work/scoop.ps1")'; & '$(cygpath -w "$work/scoop.ps1")' -RunAsAdmin" || true
+  [ -e "$HOME/scoop/shims/scoop.cmd" ]
+}
+scoop_install() {
+  "$HOME/scoop/shims/scoop.cmd" install "$2" || true
+  [ -e "$HOME/scoop/shims/$1.exe" ] && return 0
+  "$HOME/scoop/shims/scoop.cmd" uninstall "$1" 7zip > /dev/null 2>&1 || true
+  return 1
+}
+
 # mise, from the release's own assets on GitHub through its github: backend, pinned in a project's
 # mise.toml as a Rust project would pin it. Only on a published release, which mise reads from GitHub.
 mise_check() {
@@ -98,7 +113,7 @@ mise_check() {
   step "mise"
   if ! command -v mise > /dev/null; then
     case "$platform" in
-      win32-*) "$HOME/scoop/shims/scoop.cmd" install mise ;;
+      win32-*) retry scoop_install mise mise ;;
       *)
         retry curl -fsSL -o "$work/mise-install.sh" https://mise.run
         MISE_INSTALL_PATH="$work/bin/mise" sh "$work/mise-install.sh"
@@ -110,7 +125,7 @@ mise_check() {
   [ -x "$mise" ] || mise="$HOME/scoop/shims/mise.exe"
   mkdir -p "$work/mise-project"
   printf '[tools]\n"github:reylosql/reylo" = "%s"\n' "$version" > "$work/mise-project/mise.toml"
-  (cd "$work/mise-project" && "$mise" trust --yes mise.toml && "$mise" install && sh "$smoke" "$("$mise" which reylo)" "$version")
+  (cd "$work/mise-project" && "$mise" trust --yes mise.toml && retry "$mise" install && sh "$smoke" "$("$mise" which reylo)" "$version")
   done_
 }
 
@@ -205,8 +220,8 @@ case "$platform" in
       done_
     done
     step "Scoop"
-    pwsh -NoProfile -Command "Invoke-RestMethod https://get.scoop.sh -OutFile '$(cygpath -w "$work/scoop.ps1")'; & '$(cygpath -w "$work/scoop.ps1")' -RunAsAdmin"
-    "$HOME/scoop/shims/scoop.cmd" install "$(cygpath -w "$assets/bucket/reylo.json")"
+    retry scoop_setup
+    retry scoop_install reylo "$(cygpath -w "$assets/bucket/reylo.json")"
     sh "$smoke" "$HOME/scoop/shims/reylo.exe" "$version"
     done_
     mise_check
