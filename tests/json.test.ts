@@ -375,6 +375,9 @@ test("MySQL: a DECIMAL inside JSON is its exact digits, a string, as a DECIMAL c
   const u = new URL(own.url);
   const mariadb = await driver("mariadb").createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
   const doc = `select id, json_object('amount', amount, 'total', total) as doc, (select json_arrayagg(amount) from prices) as amounts from prices order by id\n`;
+  // Beside a column the server doesn't prepare outside its statement, and over a window the statement names.
+  const beside = `select id as i, json_object('n', count(*)) as o, json_object('amount', amount) as doc from prices where id = 1 group by i\n`;
+  const window = `select json_object('amount', amount, 'total', sum(amount) over w) as doc from prices where id = 1 window w as (order by id)\n`;
   try {
     const declared = await declarations(root, { "doc.sql": doc });
     assert.deepEqual(types(declared["doc.sql"]!).slice(-1), ["export type Row = { id: number; doc: { amount: string; total: string | null }; amounts: string[] | null };"]);
@@ -385,7 +388,13 @@ test("MySQL: a DECIMAL inside JSON is its exact digits, a string, as a DECIMAL c
       { id: 1, doc: { amount: "1.23456789012345678901", total: "12.50" }, amounts },
       { id: 2, doc: { amount: "0.00000000000000000000", total: null }, amounts },
     ];
-    for (const db of [own.db, mariadb]) assert.deepEqual(((await read.run(db)) as object[]).map((row) => ({ ...row })), expected);
+    const alone = await built(root, "beside", beside);
+    const windowed = await built(root, "window", window);
+    for (const db of [own.db, mariadb]) {
+      assert.deepEqual(((await read.run(db)) as object[]).map((row) => ({ ...row })), expected);
+      assert.deepEqual(((await alone.run(db)) as { doc: unknown }).doc, { amount: "1.23456789012345678901" });
+      assert.deepEqual(((await windowed.run(db)) as { doc: unknown }).doc, { amount: "1.23456789012345678901", total: "1.23456789012345678901" });
+    }
   } finally {
     await mariadb.end();
     await closeSessions();

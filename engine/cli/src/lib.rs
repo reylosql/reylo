@@ -812,7 +812,8 @@ pub(crate) fn builtin_command(name: &str, args: &[String]) -> i32 {
 
 /// The database `--url` names, as the generator reads it: a relative SQLite path in it is the
 /// shell's, from the working directory, as `reylo analyze --url` reads one, so it is written out in
-/// full, which no project's root then moves.
+/// full, which no project's root then moves, and as its entries in `reylo/.cache/` are named, so that
+/// it reads those of the project's own URL for the same file.
 pub(crate) fn named_url(url: &str) -> Result<String, String> {
     match project::dialect_of(url) {
         None => return Err(format!("--url names no database Reylo reads: it reads postgres://, postgresql://, mysql://, mariadb://, file: and sqlite: URLs, not {url:?}")),
@@ -820,7 +821,7 @@ pub(crate) fn named_url(url: &str) -> Result<String, String> {
         Some(_) => return Ok(url.to_string()),
     }
     let cwd = std::env::current_dir().map_err(|e| format!("cannot read the working directory: {e}"))?;
-    let path = project::sqlite_path(url, &cwd).map_err(|why| format!("--url {url} is no SQLite file Reylo reads: {why}"))?;
+    let path = project::sqlite_name(url, &cwd).map_err(|why| format!("--url {url} is no SQLite file Reylo reads: {why}"))?;
     Ok(if path == ":memory:" { url.to_string() } else { reylo_engine_core::url::sqlite_url(&path, reylo_engine_core::url::query(url)) })
 }
 
@@ -1055,7 +1056,9 @@ mod tests {
     #[test]
     fn a_named_url_is_checked_and_a_relative_sqlite_path_read_from_the_working_directory() {
         let cwd = std::env::current_dir().unwrap();
-        assert_eq!(super::named_url("file:x.db").unwrap(), format!("sqlite:{}", cwd.join("x.db").display()));
+        for url in ["file:x.db", "file:./x.db", "sqlite:.//./x.db"] {
+            assert_eq!(super::named_url(url).unwrap(), format!("sqlite:{}", cwd.join("x.db").display()), "{url}");
+        }
         // The URL's options go with it, which the type check passes to SQLite.
         assert_eq!(super::named_url("file:x.db?immutable=1").unwrap(), format!("sqlite:{}?immutable=1", cwd.join("x.db").display()));
         assert_eq!(super::named_url("postgres://h/db").unwrap(), "postgres://h/db");
