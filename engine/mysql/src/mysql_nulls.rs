@@ -406,9 +406,9 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
         let holds = |c: &Vec<String>| tracks(c, &s.from, &scope, cx, false, reading.outer, depth);
         // A name in a subquery that no item here has is the subquery's own, or, inside a LATERAL
         // table, one of the query around it; a bare one may be the alias of an item before this
-        // one, whose expression the subquery then computes. A WITH query or a view the subquery
-        // reads may give another value each time it is read.
-        // MySQL drops the characters past print a name it looks up begins with, as it does an alias's.
+        // one, whose expression the subquery then computes, read as `reads` reads a name, and with
+        // the characters past print it begins with dropped, as MySQL may look it up. A WITH query or
+        // a view the subquery reads may give another value each time it is read ([`steady`]).
         let aliased = |c: &[String]| match c {
             [name] => s.projection[..i].iter().all(|item| match item {
                 SelectItem::ExprWithAlias { expr, alias } if [name.as_str(), name.trim_start_matches(|c: char| c.is_ascii() && !c.is_ascii_graphic())].into_iter().any(|name| reads(&alias.value, true, name) != Some(false)) => {
