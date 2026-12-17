@@ -1045,7 +1045,8 @@ pub fn parse(lines: &[&str]) -> Option<Parse> {
         let Some(list) = tree.parent(i).filter(|&p| tree.kind(p) == "LIST") else { return false };
         let Some(call) = tree.parent(list).filter(|&a| text(a) == "ARGUMENTS").and_then(|a| tree.parent(a)) else { return false };
         if tree.kind(call) == "TABLE_FUNCTION" {
-            return named(call, ", table_function_name: ").is_some_and(|name| QUERIED.contains(&name.as_str()));
+            // Its name, without what the server writes of FINAL or SAMPLE after it.
+            return named(call, ", table_function_name: ").is_some_and(|name| QUERIED.iter().any(|queried| name.split(", ").next().is_some_and(|name| queried.eq_ignore_ascii_case(name))));
         }
         match called(call) {
             Some(name) if SETS.contains(&name) => tree.children(list).get(1) == Some(&i),
@@ -1081,21 +1082,20 @@ pub fn parse(lines: &[&str]) -> Option<Parse> {
         match tree.kind(i) {
             "FUNCTION" => {
                 let materialized = tree.listed(i, "ARGUMENTS").is_some_and(|args| args.iter().any(|&a| called(a) == Some("materialize") && !stand_in(a)));
-                let place = at(i);
-                let within: Vec<String> = std::iter::successors(tree.parent(i), |&k| tree.parent(k)).filter(|&k| tree.kind(k) == "FUNCTION").filter_map(|k| called(k).map(str::to_string)).collect();
+                let (place, within) = at(i);
                 // Each name the line writes as a call's: a name of the statement's may write one too.
                 for (from, key) in text(i).match_indices("function_name: ") {
                     let rest = &text(i)[from + key.len()..];
                     out.calls.push(Call { name: rest.split_once(", ").map_or(rest, |(name, _)| name).to_string(), materialized, place, within: within.clone() });
                 }
             }
-            "TABLE_FUNCTION" => out.table_functions.extend(named(i, ", table_function_name: ").map(|name| (name, at(i)))),
+            "TABLE_FUNCTION" => out.table_functions.extend(named(i, ", table_function_name: ").map(|name| (name, at(i).0))),
             _ => {}
         }
     }
     for &j in &tables {
         if let Some(name) = named(j, ", identifier: ").filter(|name| name != "system.one") {
-            out.tables.push((name, at(j)));
+            out.tables.push((name, at(j).0));
         }
     }
     Some(out)
@@ -1109,38 +1109,70 @@ enum Read {
     With(String),
 }
 
-/// Where the node at `i` of a parse stands ([`parse`]), through each query it stands in, `tables`
-/// being the names read as tables. `seen` holds the WITH queries whose readers are being placed,
+/// The alias a node's line gives it, as the server writes one after the node's id: up to the
+/// next of the server's fields.
+fn alias(text: &str) -> Option<&str> {
+    let rest = text.split_once(", alias: ")?.1;
+    let field = |at: usize| rest[at + 2..].split_once(": ").is_some_and(|(key, _)| !key.is_empty() && key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+    Some(rest.match_indices(", ").map(|(at, _)| at).find(|&at| field(at)).map_or(rest, |at| &rest[..at]))
+}
+
+/// Where the node at `i` of a parse stands ([`parse`]), through each query it stands in, with the
+/// functions whose arguments it stands among, the nearest first; `tables` being the names read as
+/// tables. A node a name stands for stands wherever the name is read too: a WITH query read as a
+/// table there and only there, and an expression with an alias wherever the alias is, since the
+/// server puts the expression in its place. `seen` holds the nodes whose readers are being placed,
 /// so that one a name inside it reads adds nothing more.
-fn place(tree: &Tree<'_>, i: usize, seen: &mut Vec<usize>, read: &dyn Fn(usize) -> Read, tables: &[usize]) -> Place {
+fn place(tree: &Tree<'_>, i: usize, seen: &mut Vec<usize>, read: &dyn Fn(usize) -> Read, tables: &[usize]) -> (Place, Vec<String>) {
     let mut out = Place::default();
-    let mut at = tree.parent(i);
+    let mut within: Vec<String> = Vec::new();
+    // Each identifier outside the node at `k` that reads `name`, or a part of what it names.
+    let readers = |k: usize, name: &str| -> Vec<usize> {
+        (0..tree.nodes.len())
+            .filter(|&j| (j < k || j >= tree.end(k)) && tree.kind(j) == "IDENTIFIER")
+            .filter(|&j| tree.nodes[j].1.split_once(", identifier: ").is_some_and(|(_, n)| n == name || n.strip_prefix(name).is_some_and(|rest| rest.starts_with('.'))))
+            .collect()
+    };
+    let mut at = Some(i);
     while let Some(k) = at {
-        match tree.kind(k) {
-            "LAMBDA" => out.lambda = true,
-            "QUERY" | "UNION" => match read(k) {
-                Read::Table => {}
-                Read::Value => out.value = true,
-                Read::With(name) => {
-                    if !seen.contains(&k) {
-                        seen.push(k);
-                        // Each name that reads it outside it: as a table, where that table is
-                        // read; anywhere else, as a value.
-                        let reads = (0..tree.nodes.len()).filter(|&j| (j < k || j >= tree.end(k)) && tree.kind(j) == "IDENTIFIER" && tree.nodes[j].1.split_once(", identifier: ").is_some_and(|(_, n)| n == name));
-                        for j in reads.collect::<Vec<_>>() {
-                            let there = place(tree, j, seen, read, tables);
-                            out = out.or(if tables.contains(&j) { there } else { Place { value: true, ..there } });
+        if k != i {
+            match tree.kind(k) {
+                "LAMBDA" => out.lambda = true,
+                "FUNCTION" => within.extend(function(tree.nodes[k].1).map(|(name, _)| name.to_string())),
+                "QUERY" | "UNION" => match read(k) {
+                    Read::Table => {}
+                    Read::Value => out.value = true,
+                    Read::With(name) => {
+                        if !seen.contains(&k) {
+                            seen.push(k);
+                            // As a table where a name reads it so; anywhere else, as a value.
+                            for j in readers(k, &name) {
+                                let (there, functions) = place(tree, j, seen, read, tables);
+                                out = out.or(if tables.contains(&j) { there } else { Place { value: true, ..there } });
+                                within.extend(functions);
+                            }
+                            seen.pop();
                         }
-                        seen.pop();
+                        return (out, within);
                     }
-                    return out;
-                }
-            },
-            _ => {}
+                },
+                _ => {}
+            }
+        }
+        // An expression's alias, but a table's, whose name reads its rows and not its node.
+        let table = tree.parent(k).is_some_and(|p| TABLE_SECTIONS.contains(&tree.nodes[p].1));
+        if let Some(name) = alias(tree.nodes[k].1).filter(|_| !table && !seen.contains(&k)) {
+            seen.push(k);
+            for j in readers(k, name) {
+                let (there, functions) = place(tree, j, seen, read, tables);
+                out = out.or(there);
+                within.extend(functions);
+            }
+            seen.pop();
         }
         at = tree.parent(k);
     }
-    out
+    (out, within)
 }
 
 /// The lines of one of the engine's stand-ins of a column as the server's tree writes them,
@@ -2335,5 +2367,134 @@ mod tests {
         assert_eq!(side(9), [(true, top)]);
         assert!(functions.calls.iter().any(|call| call.name == "count" && call.place == value));
         assert_eq!(functions.tables, [("t".to_string(), value)]);
+    }
+
+    /// The parse of each statement above it where a name carries what it names elsewhere, as ClickHouse 26.9 writes it.
+    const NAMED: &[(&str, &str)] = &[
+        (
+            "WITH side_effect(materialize('t')) AS a SELECT (SELECT a) AS c",
+            r#"QUERY id: 0
+  WITH
+    LIST id: 1, nodes: 1
+      FUNCTION id: 2, alias: a, function_name: side_effect, function_type: ordinary
+        ARGUMENTS
+          LIST id: 3, nodes: 1
+            FUNCTION id: 4, function_name: materialize, function_type: ordinary
+              ARGUMENTS
+                LIST id: 5, nodes: 1
+                  CONSTANT id: 6, constant_value: 't', constant_value_type: String
+  PROJECTION
+    LIST id: 7, nodes: 1
+      QUERY id: 8, alias: c, is_subquery: 1
+        PROJECTION
+          LIST id: 9, nodes: 1
+            IDENTIFIER id: 10, identifier: a
+        JOIN TREE
+          IDENTIFIER id: 11, identifier: system.one
+  JOIN TREE
+    IDENTIFIER id: 12, identifier: system.one"#,
+        ),
+        (
+            "SELECT side_effect(materialize('t')) AS a, (SELECT a) AS c",
+            r#"QUERY id: 0
+  PROJECTION
+    LIST id: 1, nodes: 2
+      FUNCTION id: 2, alias: a, function_name: side_effect, function_type: ordinary
+        ARGUMENTS
+          LIST id: 3, nodes: 1
+            FUNCTION id: 4, function_name: materialize, function_type: ordinary
+              ARGUMENTS
+                LIST id: 5, nodes: 1
+                  CONSTANT id: 6, constant_value: 't', constant_value_type: String
+      QUERY id: 7, alias: c, is_subquery: 1
+        PROJECTION
+          LIST id: 8, nodes: 1
+            IDENTIFIER id: 9, identifier: a
+        JOIN TREE
+          IDENTIFIER id: 10, identifier: system.one
+  JOIN TREE
+    IDENTIFIER id: 11, identifier: system.one"#,
+        ),
+        (
+            "WITH side_effect(materialize('t')) AS a SELECT h(a) AS r",
+            r#"QUERY id: 0
+  WITH
+    LIST id: 1, nodes: 1
+      FUNCTION id: 2, alias: a, function_name: side_effect, function_type: ordinary
+        ARGUMENTS
+          LIST id: 3, nodes: 1
+            FUNCTION id: 4, function_name: materialize, function_type: ordinary
+              ARGUMENTS
+                LIST id: 5, nodes: 1
+                  CONSTANT id: 6, constant_value: 't', constant_value_type: String
+  PROJECTION
+    LIST id: 7, nodes: 1
+      FUNCTION id: 8, alias: r, function_name: h, function_type: ordinary
+        ARGUMENTS
+          LIST id: 9, nodes: 1
+            IDENTIFIER id: 10, identifier: a
+  JOIN TREE
+    IDENTIFIER id: 11, identifier: system.one"#,
+        ),
+        (
+            "SELECT side_effect(materialize(name)) AS a FROM t AS u WHERE a <> ''",
+            r#"QUERY id: 0
+  PROJECTION
+    LIST id: 1, nodes: 1
+      FUNCTION id: 2, alias: a, function_name: side_effect, function_type: ordinary
+        ARGUMENTS
+          LIST id: 3, nodes: 1
+            FUNCTION id: 4, function_name: materialize, function_type: ordinary
+              ARGUMENTS
+                LIST id: 5, nodes: 1
+                  IDENTIFIER id: 6, identifier: name
+  JOIN TREE
+    IDENTIFIER id: 7, alias: u, identifier: t
+  WHERE
+    FUNCTION id: 8, function_name: notEquals, function_type: ordinary
+      ARGUMENTS
+        LIST id: 9, nodes: 2
+          IDENTIFIER id: 10, identifier: a
+          CONSTANT id: 11, constant_value: '', constant_value_type: String"#,
+        ),
+        (
+            "SELECT r FROM VIEW(SELECT side_effect(materialize('x')) AS r) FINAL",
+            r#"QUERY id: 0
+  PROJECTION
+    LIST id: 1, nodes: 1
+      IDENTIFIER id: 2, identifier: r
+  JOIN TREE
+    TABLE_FUNCTION id: 3, table_function_name: view, final: 1
+      ARGUMENTS
+        LIST id: 4, nodes: 1
+          QUERY id: 5
+            PROJECTION
+              LIST id: 6, nodes: 1
+                FUNCTION id: 7, alias: r, function_name: side_effect, function_type: ordinary
+                  ARGUMENTS
+                    LIST id: 8, nodes: 1
+                      FUNCTION id: 9, function_name: materialize, function_type: ordinary
+                        ARGUMENTS
+                          LIST id: 10, nodes: 1
+                            CONSTANT id: 11, constant_value: 'x', constant_value_type: String
+            JOIN TREE
+              IDENTIFIER id: 12, identifier: system.one"#,
+        ),
+    ];
+
+    #[test]
+    fn a_named_expression_stands_wherever_its_name_is_read() {
+        let parse = |k: usize| super::parse(&NAMED[k].1.lines().collect::<Vec<_>>()).unwrap_or_else(|| panic!("{}", NAMED[k].0));
+        let side = |k: usize| parse(k).calls.into_iter().find(|call| call.name == "side_effect").map(|call| (call.place, call.within)).unwrap();
+        let value = Place { value: true, ..Place::default() };
+        // A WITH clause's expression and a column's, read in a scalar subquery.
+        assert_eq!(side(0).0, value);
+        assert_eq!(side(1).0, value);
+        // Read among a function's arguments.
+        assert_eq!(side(2), (Place::default(), vec!["h".to_string()]));
+        // Read in a WHERE, and a table's alias, which names its rows.
+        assert_eq!(side(3), (Place::default(), vec!["notEquals".to_string()]));
+        // The query of view(…), read as a table whatever modifies it.
+        assert_eq!(side(4).0, Place::default());
     }
 }

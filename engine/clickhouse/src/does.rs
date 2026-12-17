@@ -607,6 +607,13 @@ fn lambda(definition: &str) -> Option<String> {
     None
 }
 
+/// The readings of a name the parse writes for a table or a table function: without what the
+/// server writes of FINAL or SAMPLE after it, first, and as it is, which a quoted name may hold.
+fn readings(name: &str) -> Vec<&str> {
+    let cut = [", final: ", ", sample_size: ", ", sample_offset: "].iter().filter_map(|modifier| name.find(modifier)).min().map_or(name, |at| &name[..at]);
+    if cut == name { vec![name] } else { vec![cut, name] }
+}
+
 /// What a text the check reads is of, which a refusal names.
 #[derive(Clone, PartialEq, Eq)]
 enum Of {
@@ -786,7 +793,8 @@ pub fn runs_while_checked(selects: &[String], also: &str, written: impl FnOnce()
             let mut unasked: BTreeSet<String> = BTreeSet::new();
             let names = parse.calls.iter().map(|call| &call.name).chain(parse.tables.iter().map(|(name, _)| name)).chain(parse.table_functions.iter().map(|(name, _)| name));
             for name in names {
-                for part in [Some(name.as_str()), name.split_once('.').map(|(_, rest)| rest)].into_iter().flatten() {
+                let name = readings(name)[0];
+                for part in [Some(name), name.split_once('.').map(|(_, rest)| rest)].into_iter().flatten() {
                     if !asked.contains(part) {
                         unasked.insert(part.to_string());
                     }
@@ -816,7 +824,7 @@ pub fn runs_while_checked(selects: &[String], also: &str, written: impl FnOnce()
                     }
                 }
             }
-            for (name, at) in &parse.tables {
+            for (name, at) in parse.tables.iter().flat_map(|(name, at)| readings(name).into_iter().map(move |name| (name, at))) {
                 let place = reading.place.or(*at);
                 for r in tables(name) {
                     match r[3] {
@@ -829,7 +837,7 @@ pub fn runs_while_checked(selects: &[String], also: &str, written: impl FnOnce()
                 }
                 // The ALIAS columns of the table, which the server computes as it reads it, by
                 // either reading of its name.
-                for (database, table) in [Some((current, name.as_str())), name.split_once('.')].into_iter().flatten() {
+                for (database, table) in [Some((current, name)), name.split_once('.')].into_iter().flatten() {
                     let computed = columns(database, table, &["ALIAS"]);
                     if !computed.is_empty() {
                         let name = table_name(database, table);
@@ -837,7 +845,7 @@ pub fn runs_while_checked(selects: &[String], also: &str, written: impl FnOnce()
                     }
                 }
             }
-            for (name, at) in &parse.table_functions {
+            for (name, at) in parse.table_functions.iter().flat_map(|(name, at)| readings(name).into_iter().map(move |name| (name, at))) {
                 let place = reading.place.or(*at);
                 if name == "executable" {
                     let (at, _) = reading.of.place();
@@ -1467,6 +1475,7 @@ mod tests {
             ("SELECT r FROM v".into(), reading(name("v"))),
             ("SELECT side_effect('in_view') AS r".into(), statement(call("side_effect", &[constant("in_view")]))),
             ("SELECT r FROM vm".into(), reading(name("vm"))),
+            ("SELECT r FROM v FINAL".into(), reading(vec!["IDENTIFIER id: 8, identifier: v, final: 1".to_string()])),
             ("SELECT side_effect(materialize('in_view')) AS r".into(), statement(call("side_effect", &[materialize(constant("in_view"))]))),
             ("SELECT (SELECT r FROM vm) AS r".into(), statement(tree_of("QUERY id: 11, is_subquery: 1", &[name("r")], name("vm")))),
             ("SELECT r FROM vp(p = 'x')".into(), reading(function("vp", &[call("equals", &[name("p"), constant("x")])]))),
@@ -1519,6 +1528,9 @@ mod tests {
         // A view's query, where the view stands, a parameterized view's with its parameters constants.
         assert!(refused("SELECT r FROM v").contains("in the query of the view app.v"));
         assert_eq!(checked(&server, "SELECT r FROM vm"), None);
+        // A name with what the server writes of FINAL after it.
+        assert!(refused("SELECT r FROM v FINAL").contains("in the query of the view app.v"));
+        assert_eq!(readings("app.t, final: 1, sample_size: 1 / 2"), ["app.t", "app.t, final: 1, sample_size: 1 / 2"]);
         assert!(refused("SELECT (SELECT r FROM vm) AS r").contains("subquery that gives a value"));
         assert!(refused("SELECT r FROM vp(p = 'x')").contains("in the query of the view app.vp"));
         // The ALIAS columns of a table read, which the server computes whether or not it is named.
