@@ -603,6 +603,8 @@ test("Postgres: statements a host sends at once are analyzed together, their pla
     });
     assert.deepEqual(during.answers.map((answer: any) => answer.status), ["analysis", "locked", "analysis"]);
     assert.deepEqual([during.answers[0], during.answers[2]], [alone.answers[0], alone.answers[1]].map((answer, at) => ({ ...answer, id: [1, 3][at] })));
+    // What shows that a command line's window may keep its catalog is never asked here.
+    assert.equal(proxy.count("txid_current_snapshot"), 0);
   } finally {
     proxy.close();
     await drop();
@@ -711,7 +713,10 @@ test("Postgres: reylo lint and reylo analyze plan each statement in file order, 
         [[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [1, 2, 5, 6, 7, 8, 9, 10]],
       ] as const) {
         for (const command of ["lint", "analyze"] as const) {
+          const asked = proxy.count(given);
           const together = await planned(proxy, command, files(numbers));
+          // A server that gives no witness is asked for none after the first plan of each window.
+          if (catalogs === 6) assert.equal(proxy.count(given) - asked, numbers.length > 8 ? 2 : 1, command);
           const alone = await eachAlone(proxy, command, files(numbers));
           printedAsAlone(command, together, alone);
           assert.deepEqual(together.order, order);
@@ -735,10 +740,12 @@ test("Postgres: reylo lint and reylo analyze plan each statement in file order, 
 test("Postgres: a plan another session's lock stops is its file's alone, the plans after it read their catalog again on a new session, and nothing is sent after the last", { skip: pgLive, timeout: 120_000 }, async () => {
   const { url, sql, drop } = await postgresDatabase("reylo_cli_plan_lock", PLANNED);
   let refusing = false;
-  // Once a window's first plan is sent, a connection opened in place of its session is refused.
+  // Once a window's first plan is sent, a connection opened in place of its session is refused. The snapshot is held
+  // fixed, so that only the session opened in place of the one the lock retired ends what the window keeps.
+  const snapshot = "pg_catalog.txid_current_snapshot()";
   const proxy: Recording = await recording(`${url}?sslmode=disable`, (type, message) => {
     if (refusing && type === 0x51 && message.includes(PLAN)) proxy.refuse(true);
-    return message;
+    return type === 0x50 && message.includes(snapshot) ? Buffer.from(message.toString("latin1").replace(snapshot, `'${"fixed".padEnd(snapshot.length - 2, "-")}'`), "latin1") : message;
   });
   // The statement's analysis opens the partitioned table, and passes; its plan opens each partition, and stops.
   const locked = "select /* 2 */ * from part where id = :id\n";

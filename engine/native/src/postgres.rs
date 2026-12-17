@@ -291,6 +291,9 @@ pub struct Known {
     catalog: crate::scans::PgCatalog,
     read: Vec<(String, String)>,
     witness: Option<String>,
+    /// Whether a plan was read with no witness beside it: the server gives none, so the rest of
+    /// the window asks for none.
+    unwitnessed: bool,
 }
 
 impl Connection {
@@ -415,7 +418,9 @@ impl Connection {
     /// statements after it.
     async fn scan(&mut self, sql: &str, analysis: &Analysis, known: &mut Known) -> Result<crate::scans::Planned, Value> {
         let bounded = self.setup.is_some();
-        let (plan, witness) = self.round(async |client, _, _| client.plan(analysis, bounded, true).await.map_err(ReplayError::Host)).await?;
+        // Aurora DSQL's transactions are its own, so its snapshot shows nothing of another's.
+        let asking = !known.unwitnessed && dsql_region_of(&self.url).is_none();
+        let (plan, witness) = self.round(async |client, _, _| client.plan(analysis, bounded, asking).await.map_err(ReplayError::Host)).await?;
         let plan = match plan {
             Plan::Read(plan) => plan,
             Plan::Unread(planned) => return Ok(planned),
@@ -423,7 +428,7 @@ impl Connection {
         // Something committed since the catalog was read, a schema change perhaps, or the session is
         // another's, or the server gives no witness: the plan reads all of its own.
         if witness.is_none() || witness != known.witness {
-            *known = Known { witness, ..Known::default() };
+            *known = Known { unwitnessed: known.unwitnessed || witness.is_none(), witness, ..Known::default() };
         }
         let missing: Vec<_> = crate::scans::postgres_relations(&plan).into_iter().filter(|relation| !known.read.contains(relation)).collect();
         // With no relation to read, no round.
