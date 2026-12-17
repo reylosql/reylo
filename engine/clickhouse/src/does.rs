@@ -517,16 +517,16 @@ fn names_a_run(of: &str, own: &str) -> String {
 
 /// The question of the catalog about what the names `words` may be that may run past the server
 /// as a statement is checked: rows `(kind, …)` of four more texts each. A function [`RUNS`] says
-/// runs past it, by its name, whether a name in other letters calls it, what it does, and of a SQL
-/// function that names one, its definition; a table that runs a command, and a view whose query
+/// runs past it, by its name, whether a name in other letters calls it, and what it does; a SQL
+/// function, with its definition, and whether that names one (`sql`) or not (`pure`); a table that runs a command, and a view whose query
 /// names what may, with its query; a column that computes a call, by its table, its kind and its
 /// expression; and the current database.
 fn runs(words: &BTreeSet<String>) -> String {
     let names = listed(words);
     let lower = listed(&words.iter().map(|word| word.to_lowercase()).collect::<BTreeSet<_>>());
-    let what = "multiIf(name = 'generateSerialID', 'serial', origin = 'SQLUserDefined', 'sql', origin = 'System', 'provider', 'command')";
+    let what = format!("multiIf(name = 'generateSerialID', 'serial', origin = 'SQLUserDefined' AND {}, 'sql', origin = 'SQLUserDefined', 'pure', origin = 'System', 'provider', 'command')", names_a_run("create_query", "name"));
     [
-        format!("SELECT 'function', name, toString(case_insensitive), {what}, if(origin = 'SQLUserDefined', create_query, '') FROM system.functions WHERE (name IN ({names}) OR (case_insensitive AND lower(name) IN ({lower}))) AND ({RUNS} OR (origin = 'SQLUserDefined' AND {}))", names_a_run("create_query", "name")),
+        format!("SELECT 'function', name, toString(case_insensitive), {what}, if(origin = 'SQLUserDefined', create_query, '') FROM system.functions WHERE (name IN ({names}) OR (case_insensitive AND lower(name) IN ({lower}))) AND ({RUNS} OR origin = 'SQLUserDefined')"),
         format!("SELECT 'table', database, name, engine, as_select FROM system.tables WHERE name IN ({names}) AND (engine IN ('Executable', 'ExecutablePool') OR (engine = 'View' AND {}))", names_a_run("as_select", "''")),
         format!("SELECT 'column', database, table, default_kind, default_expression FROM system.columns WHERE table IN ({names}) AND default_kind IN ('ALIAS', 'DEFAULT', 'MATERIALIZED', 'EPHEMERAL') AND {}", names_a_call("default_expression")),
         "SELECT 'database', currentDatabase(), '', '', ''".to_string(),
@@ -534,8 +534,14 @@ fn runs(words: &BTreeSet<String>) -> String {
     .join("\nUNION ALL ")
 }
 
+/// Whether `c` parts two names in a text's code: a name holds letters, digits, `_`, `$` and any
+/// character outside ASCII.
+fn parts(c: char) -> bool {
+    c.is_ascii() && !(c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
 /// Each name a text may write: each word of its code, and each name it writes in quotes, as the
-/// server reads one.
+/// server reads one. The names the server's parse shows are asked too ([`runs_while_checked`]).
 fn words(text: &str, into: &mut BTreeSet<String>) {
     let mut add = |word: &str| {
         if !word.is_empty() {
@@ -544,7 +550,7 @@ fn words(text: &str, into: &mut BTreeSet<String>) {
     };
     let Ok(lexed) = lex::lex(text, Dialect::Clickhouse) else {
         // A text that does not lex: every run of a name's characters in it.
-        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).for_each(add);
+        text.split(parts).for_each(add);
         return;
     };
     let mut at = 0;
@@ -552,7 +558,7 @@ fn words(text: &str, into: &mut BTreeSet<String>) {
         if start < at {
             continue;
         }
-        text[at..start].split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).for_each(&mut add);
+        text[at..start].split(parts).for_each(&mut add);
         let quoted = &text[start..end.min(text.len())];
         let inside = match quoted.chars().next() {
             Some('`' | '"') if quoted.len() >= 2 => Some(&quoted[1..quoted.len() - 1]),
@@ -564,7 +570,7 @@ fn words(text: &str, into: &mut BTreeSet<String>) {
         }
         at = end;
     }
-    text.get(at..).unwrap_or_default().split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).for_each(add);
+    text.get(at..).unwrap_or_default().split(parts).for_each(add);
 }
 
 /// A view's query with each of its parameters (`{name:Type}`), which no statement gives it here,
@@ -623,6 +629,7 @@ impl Of {
 }
 
 /// A text the check reads: of the statement, or of what it reads or calls, by where that stands.
+#[derive(Clone)]
 struct Reading {
     text: String,
     place: Place,
@@ -649,6 +656,10 @@ fn ran(name: &str, kind: &str, place: Place, materialized: bool, of: &Of) -> Opt
     if place.value {
         let fix = if kind == "serial" { String::new() } else { format!(", with {materialize}") };
         return Some(format!("{name}(…) stands{at} in a subquery that gives a value, which ClickHouse runs as it checks the statement, {reason}, so checking it would run it each time: {does}. Call {name} in a query whose rows the statement reads{there}, as a table of its FROM{fix}."));
+    }
+    if place.argument {
+        let fix = if kind == "serial" { String::new() } else { format!(", with {materialize}") };
+        return Some(format!("{name}(…) stands{at} among the arguments of a SQL function, which ClickHouse computes wherever the function's body puts them, in a subquery that gives a value or a lambda too, {reason}, so checking it may run it each time: {does}. Call {name} outside the SQL function's arguments{there}{fix}."));
     }
     if kind == "serial" {
         return None;
@@ -688,6 +699,8 @@ pub fn runs_while_checked(selects: &[String], also: &str, written: impl FnOnce()
     words(also, &mut extra);
     // What has been read, each at the places it was read: one read again only where it stands somewhere new.
     let mut seen: Vec<(String, Place)> = Vec::new();
+    // The table written, until the catalog has been asked of its name.
+    let mut waiting: Option<Written> = None;
     for _ in 0..DEPTH {
         let mut asked = std::mem::take(&mut extra);
         for reading in &pending {
@@ -707,7 +720,7 @@ pub fn runs_while_checked(selects: &[String], also: &str, written: impl FnOnce()
             Some(rows) => rows?,
             None => Ok(Vec::new()),
         };
-        let target = target?;
+        let target = target?.or(waiting.take());
         let rows = match rows {
             Ok(rows) => rows,
             // A session the server does not show its catalog is checked as it was: what its
@@ -733,38 +746,64 @@ pub fn runs_while_checked(selects: &[String], also: &str, written: impl FnOnce()
             next.push(Reading { text, place, of });
         };
         // The defaults of the table written, as the server computes them for the rows it writes.
-        if let Some(target) = target.filter(|target| target.defaults) {
-            let database = target.database.clone().unwrap_or_else(|| current.to_string());
-            let computed = columns(&database, &target.table, &["DEFAULT", "MATERIALIZED", "EPHEMERAL", "ALIAS"]);
-            if !computed.is_empty() {
-                let name = table_name(&database, &target.table);
-                read(format!("written {name}"), format!("SELECT\n{}\nFROM {name}", computed.iter().map(|e| format!("(\n{e}\n)")).collect::<Vec<_>>().join(",\n")), Place::default(), Of::Columns(name));
+        match target.filter(|target| target.defaults) {
+            Some(target) if !asked.contains(&target.table) => {
+                extra.insert(target.table.clone());
+                waiting = Some(target);
             }
+            Some(target) => {
+                let database = target.database.clone().unwrap_or_else(|| current.to_string());
+                let computed = columns(&database, &target.table, &["DEFAULT", "MATERIALIZED", "EPHEMERAL", "ALIAS"]);
+                if !computed.is_empty() {
+                    let name = table_name(&database, &target.table);
+                    read(format!("written {name}"), format!("SELECT\n{}\nFROM {name}", computed.iter().map(|e| format!("(\n{e}\n)")).collect::<Vec<_>>().join(",\n")), Place::default(), Of::Columns(name));
+                }
+            }
+            None => {}
         }
+        let computes = |name: &str| row("column").iter().any(|r| name == r[2] || name == format!("{}.{}", r[1], r[2]));
+        let mut again: Vec<Reading> = Vec::new();
+        let may_run = |name: &str| kind(name).is_some_and(|(kind, _)| kind != "pure") || !tables(name).is_empty() || computes(name) || name.eq_ignore_ascii_case("executable");
         for (reading, answer) in pending.iter().zip(answers) {
-            let lines = answer.as_ref().ok().map(|found| crate::clickhouse::node_lines(found));
-            let parse = lines.as_ref().filter(|_| readable(&reading.text)).and_then(|lines| tree::parse(lines));
-            let Some(parse) = parse else {
-                // What the text names, wherever a line of its parse names it and wherever its
-                // own text does: a name of its own that holds a line break may part a line of the
-                // server's, so where each stands is not read, and a text the server does not
-                // parse alone says nothing of where.
-                let lines = lines.unwrap_or_default();
-                let mut names: Vec<String> = ["function_name: ", "identifier: "].iter().flat_map(|key| lines.iter().flat_map(move |line| line.match_indices(key).map(move |(at, _)| line[at + key.len()..].split(", ").next().unwrap_or_default().to_string()))).collect();
-                names.extend(words_of(&reading.text));
-                let computes = |name: &str| row("column").iter().any(|r| name == r[2] || name == format!("{}.{}", r[1], r[2]));
-                if let Some(name) = names.iter().find(|name| kind(name).is_some() || !tables(name).is_empty() || computes(name) || name.eq_ignore_ascii_case("executable")) {
-                    let (at, _) = reading.of.place();
-                    return Some(Some(match &answer {
-                        Err(e) => format!("Reylo cannot read where{at} the statement calls or reads {name}, which checking may run past the server, since the server does not parse it alone: {}", e.message.trim_end_matches('.')),
-                        Ok(_) => format!("Reylo cannot read where{at} the statement calls or reads {name}, which checking may run past the server, since a name there holds a line break, which the server's parse writes as it is: write the name without it."),
-                    }));
+            let (at, _) = reading.of.place();
+            // A name with a control character or an escape in it is written in the server's parse
+            // as it is, a line break included, so the parse says nothing sure of where anything
+            // stands, and the server may read the name otherwise than its text writes it.
+            if !readable(&reading.text) {
+                return Some(Some(format!("A name{at} holds a control character or an escape, which the server's parse of the statement writes as it is, so Reylo cannot read where the statement calls or reads what checking may run past the server: write the name without it.")));
+            }
+            let Some(parse) = answer.as_ref().ok().and_then(|found| tree::parse(&crate::clickhouse::node_lines(found))) else {
+                // A text the server does not parse alone says nothing of where: its error is the
+                // statement's to give, where it names nothing that may run.
+                if let Some(name) = words_of(&reading.text).iter().find(|name| may_run(name)) {
+                    let why = answer.as_ref().err().map_or_else(String::new, |e| format!(": {}", e.message.trim_end_matches('.')));
+                    return Some(Some(format!("Reylo cannot read where{at} the statement calls or reads {name}, which checking may run past the server, since the server does not parse it alone{why}")));
                 }
                 continue;
             };
+            // Each name the parse shows, as the server reads it, is asked of the catalog: one the
+            // text's words left out, in the next round, which reads the text again.
+            let mut unasked: BTreeSet<String> = BTreeSet::new();
+            let names = parse.calls.iter().map(|call| &call.name).chain(parse.tables.iter().map(|(name, _)| name)).chain(parse.table_functions.iter().map(|(name, _)| name));
+            for name in names {
+                for part in [Some(name.as_str()), name.split_once('.').map(|(_, rest)| rest)].into_iter().flatten() {
+                    if !asked.contains(part) {
+                        unasked.insert(part.to_string());
+                    }
+                }
+            }
+            if !unasked.is_empty() {
+                extra.extend(unasked);
+                again.push(reading.clone());
+                continue;
+            }
+            let sql = |name: &str| matches!(kind(name), Some(("sql" | "pure", _)));
             for call in &parse.calls {
-                let place = reading.place.or(call.place);
+                let mut place = reading.place.or(call.place);
+                // A SQL function's body puts its arguments where this parse does not show.
+                place.argument |= call.within.iter().any(|function| sql(function));
                 match kind(&call.name) {
+                    Some(("pure", _)) | None => {}
                     Some(("sql", definition)) => {
                         if let Some(body) = lambda(definition) {
                             read(format!("function {}", call.name), format!("SELECT {body}"), place, Of::Function(call.name.clone()));
@@ -775,7 +814,6 @@ pub fn runs_while_checked(selects: &[String], also: &str, written: impl FnOnce()
                             return Some(Some(why));
                         }
                     }
-                    None => {}
                 }
             }
             for (name, at) in &parse.tables {
@@ -811,7 +849,8 @@ pub fn runs_while_checked(selects: &[String], also: &str, written: impl FnOnce()
                 }
             }
         }
-        if next.is_empty() {
+        next.extend(again);
+        if next.is_empty() && waiting.is_none() {
             return Some(None);
         }
         pending = next;
@@ -1382,6 +1421,7 @@ mod tests {
             ["function", "generateSerialID", "0", "serial", ""],
             ["function", "wrapped", "0", "sql", "CREATE FUNCTION wrapped AS x -> side_effect(x)"],
             ["function", "kept", "0", "sql", "CREATE FUNCTION kept AS (x) -> side_effect(materialize(x))"],
+            ["function", "h", "0", "pure", "CREATE FUNCTION h AS x -> (SELECT x)"],
             ["table", "app", "ex", "Executable", ""],
             ["table", "app", "v", "View", "SELECT side_effect('in_view') AS r"],
             ["table", "app", "vm", "View", "SELECT side_effect(materialize('in_view')) AS r"],
@@ -1417,6 +1457,10 @@ mod tests {
             ("SELECT side_effect(x)".into(), statement(call("side_effect", &[name("x")]))),
             ("SELECT kept('x') AS r".into(), statement(call("kept", &[constant("x")]))),
             ("SELECT side_effect(materialize(x))".into(), statement(call("side_effect", &[materialize(name("x"))]))),
+            ("SELECT h(side_effect(materialize('x'))) AS r".into(), statement(call("h", &[call("side_effect", &[materialize(constant("x"))])]))),
+            ("SELECT h('x') AS r".into(), statement(call("h", &[constant("x")]))),
+            // A name the server reads otherwise than the text's words write it.
+            ("SELECT odd(1) AS r".into(), statement(call("side_effect", &[constant("x")]))),
             ("SELECT r FROM ex".into(), reading(name("ex"))),
             ("SELECT r FROM app.ex".into(), reading(name("app.ex"))),
             ("SELECT r FROM executable('side.sh', TabSeparated, 'r String')".into(), reading(function("executable", &[constant("side.sh"), name("TabSeparated"), constant("r String")]))),
@@ -1462,6 +1506,11 @@ mod tests {
         // A SQL function's lambda, by the same rule.
         assert!(refused("SELECT wrapped(materialize('x')) AS r").contains("in the SQL function wrapped"));
         assert_eq!(checked(&server, "SELECT kept('x') AS r"), None);
+        // A SQL function's arguments, which its body may put in a subquery.
+        assert!(refused("SELECT h(side_effect(materialize('x'))) AS r").contains("among the arguments of a SQL function"));
+        assert_eq!(checked(&server, "SELECT h('x') AS r"), None);
+        // A name the parse shows is asked of the catalog where the text's words did not ask it.
+        assert!(refused("SELECT odd(1) AS r").contains("side_effect"));
         // An Executable table, by any name, and executable().
         for text in ["SELECT r FROM ex", "SELECT r FROM app.ex"] {
             assert!(refused(text).contains("Executable table app.ex"), "{text}");
@@ -1474,9 +1523,13 @@ mod tests {
         assert!(refused("SELECT r FROM vp(p = 'x')").contains("in the query of the view app.vp"));
         // The ALIAS columns of a table read, which the server computes whether or not it is named.
         assert!(refused("SELECT id FROM t").contains("in a column of app.t"));
-        // A name with a line break in it, where it names what may run, and where nothing does.
-        assert_eq!(checked(&server, "SELECT `a\nb` AS r"), None);
-        assert!(refused("SELECT `a\nb` AS r FROM t").contains("line break"));
+        // A name with a line break in it, which the parse writes as it is.
+        for text in ["SELECT `a\nb` AS r", "SELECT `a\nb` AS r FROM t"] {
+            assert!(refused(text).contains("control character or an escape"), "{text}");
+        }
+        // A name holds what the server reads in one.
+        assert!(words_of("SELECT r FROM ex$d, `odd name`, é").iter().any(|word| word == "ex$d"));
+        assert!(words_of("SELECT r FROM ex$d, `odd name`, é").iter().any(|word| word == "odd name"));
         // A server that does not show the session its catalog leaves it as it was.
         assert_eq!(checked(&Server { hidden: true, ..checking() }, "SELECT side_effect('x') AS r"), None);
     }

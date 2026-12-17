@@ -972,17 +972,20 @@ pub fn items(lines: &[&str]) -> Option<Vec<Item>> {
 
 /// Where a node of a statement's parse stands, as far as what the server computes of it as it
 /// checks the statement, before it reads any row: in a subquery that gives a value, which it runs
-/// then, and in a lambda, which it computes then where the lambda's array is a constant.
+/// then, and in a lambda, which it computes then where the lambda's array is a constant; and among
+/// the arguments of a SQL function, which the server computes wherever the function's body puts
+/// them, as the catalog's reader says ([`parse`] never does).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Place {
     pub value: bool,
     pub lambda: bool,
+    pub argument: bool,
 }
 
 impl Place {
     /// Where a node stands that stands in both places, as a view's query read in two.
     pub fn or(self, other: Place) -> Place {
-        Place { value: self.value || other.value, lambda: self.lambda || other.lambda }
+        Place { value: self.value || other.value, lambda: self.lambda || other.lambda, argument: self.argument || other.argument }
     }
 }
 
@@ -996,6 +999,8 @@ pub struct Call {
     /// only with the rows it reads.
     pub materialized: bool,
     pub place: Place,
+    /// The functions whose arguments it stands among, the nearest first.
+    pub within: Vec<String>,
 }
 
 /// What a statement's parse calls and reads, each with where it stands ([`parse`]).
@@ -1025,16 +1030,17 @@ const QUERIED: [&str; 2] = ["view", "viewIfPermitted"];
 /// ([`Place`]). `None` where the lines are no tree.
 ///
 /// A subquery gives a value but where it is a table: of a FROM or a JOIN, of `view(…)`, the set of
-/// an `IN` or the query of `EXISTS`, or one of a set operation's queries. A WITH query read as a
-/// table (`WITH s AS (…)`) stands wherever a name reads it: the server reads it in that place. A
-/// name a WITH clause gives a subquery (`WITH (…) AS w`) gives its value.
+/// an `IN`, or one of a set operation's queries. The query of `EXISTS` gives one, which the server
+/// computes as a scalar subquery's. A WITH query read as a table (`WITH s AS (…)`) stands wherever a
+/// name reads it: the server reads it in that place. A name a WITH clause gives a subquery
+/// (`WITH (…) AS w`) gives its value.
 pub fn parse(lines: &[&str]) -> Option<Parse> {
     let tree = Tree::read(lines, &[])?;
     let text = |i: usize| tree.nodes[i].1;
     let named = |i: usize, key: &str| text(i).split_once(key).map(|(_, name)| name.to_string());
     let called = |i: usize| function(text(i)).map(|(name, _)| name);
     // Whether the node at `i` is a set read as the statement runs: the second argument of an
-    // `IN`, the query of `EXISTS`, the query `view(…)` reads.
+    // `IN`, the query `view(…)` reads.
     let set = |i: usize| {
         let Some(list) = tree.parent(i).filter(|&p| tree.kind(p) == "LIST") else { return false };
         let Some(call) = tree.parent(list).filter(|&a| text(a) == "ARGUMENTS").and_then(|a| tree.parent(a)) else { return false };
@@ -1043,7 +1049,6 @@ pub fn parse(lines: &[&str]) -> Option<Parse> {
         }
         match called(call) {
             Some(name) if SETS.contains(&name) => tree.children(list).get(1) == Some(&i),
-            Some("exists") => true,
             _ => false,
         }
     };
@@ -1077,10 +1082,11 @@ pub fn parse(lines: &[&str]) -> Option<Parse> {
             "FUNCTION" => {
                 let materialized = tree.listed(i, "ARGUMENTS").is_some_and(|args| args.iter().any(|&a| called(a) == Some("materialize") && !stand_in(a)));
                 let place = at(i);
+                let within: Vec<String> = std::iter::successors(tree.parent(i), |&k| tree.parent(k)).filter(|&k| tree.kind(k) == "FUNCTION").filter_map(|k| called(k).map(str::to_string)).collect();
                 // Each name the line writes as a call's: a name of the statement's may write one too.
                 for (from, key) in text(i).match_indices("function_name: ") {
                     let rest = &text(i)[from + key.len()..];
-                    out.calls.push(Call { name: rest.split_once(", ").map_or(rest, |(name, _)| name).to_string(), materialized, place });
+                    out.calls.push(Call { name: rest.split_once(", ").map_or(rest, |(name, _)| name).to_string(), materialized, place, within: within.clone() });
                 }
             }
             "TABLE_FUNCTION" => out.table_functions.extend(named(i, ", table_function_name: ").map(|name| (name, at(i)))),
@@ -2302,7 +2308,7 @@ mod tests {
         let parse = |k: usize| super::parse(&PARSES[k].1.lines().collect::<Vec<_>>()).unwrap_or_else(|| panic!("{}", PARSES[k].0));
         let side = |k: usize| parse(k).calls.into_iter().filter(|call| call.name == "side_effect").map(|call| (call.materialized, call.place)).collect::<Vec<_>>();
         let top = Place::default();
-        let value = Place { value: true, lambda: false };
+        let value = Place { value: true, ..Place::default() };
         // A constant; the statement's materialize(…); the engine's stand-in for a parameter, and
         // the statement's materialize(…) around one.
         assert_eq!(side(0), [(false, top), (true, top), (false, top), (true, top)]);
@@ -2312,9 +2318,12 @@ mod tests {
         assert_eq!(side(2), [(true, top)]);
         assert_eq!(side(3), [(true, value)]);
         assert_eq!(side(4), [(true, value)]);
-        // An IN's set and the query of EXISTS, which the server reads as the statement runs.
-        assert_eq!(side(5), [(true, top), (true, top)]);
-        assert_eq!(side(6), [(true, Place { value: false, lambda: true })]);
+        // An IN's set, which the server reads as the statement runs, and the query of EXISTS,
+        // which it computes as a value.
+        assert_eq!(side(5), [(true, top), (true, value)]);
+        assert_eq!(side(6), [(true, Place { lambda: true, ..Place::default() })]);
+        // The functions a call stands among the arguments of.
+        assert_eq!(parse(6).calls.iter().find(|call| call.name == "side_effect").map(|call| call.within.clone()), Some(vec!["arrayMap".to_string()]));
         // A set operation's query.
         assert_eq!(side(7), [(true, top)]);
         // The tables of a FROM and a JOIN, and an IN's set.
