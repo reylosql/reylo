@@ -21,6 +21,7 @@ null_input.sql: many () -> { best: decimal?, ids: json int32[] }
 null_test.sql: many () -> { store: int, best: decimal? }
 other_column.sql: many () -> { store: int, total: decimal? }
 parameters.sql: many (a: int32, b: int32) -> { best: bigint? }
+rebound_with.sql: many () -> { id: int, best: bigint | int? }
 rollup.sql: many () -> { store: int | bigint?, total: decimal?, ids: json int32[]? }
 rows_either_arm.sql: many () -> { total: decimal, ids: json int32[] }
 scalar_subquery_outer.sql: many () -> { ids: json? }
@@ -32,6 +33,8 @@ ungrouped_no_match.sql: many () -> { qty: decimal, ids: json int32[] }
 view.sql: many () -> { store: int | bigint, best: decimal }
 volatile_call.sql: many () -> { store: int, best: decimal? }
 volatile_derived.sql: many () -> { best: int | bigint? }
+volatile_folded.sql: many () -> { best: int | bigint? }
+volatile_lateral.sql: many () -> { best: int | bigint? }
 volatile_nested_view.sql: many () -> { store: int, best: decimal? }
 volatile_select_all.sql: many () -> { best: int | bigint? }
 volatile_view.sql: many () -> { store: int | bigint, best: decimal? }
