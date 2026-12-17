@@ -677,11 +677,39 @@ const JSON_INPUT_TYPE: &str = "JsonInput";
 const NO_CODECS: &Value = &Value::Null;
 
 fn or_null(t: &str) -> String {
-    if t == JSON_TYPE || t == JSON_INPUT_TYPE {
+    if t == JSON_TYPE || t == JSON_INPUT_TYPE || members_of(t).contains(&"null") {
         t.into()
     } else {
         format!("{t} | null")
     }
+}
+
+/// The members of a rendered type's outermost union, each as written: the type itself where it is
+/// none. A member's own parts, and a string, hold no member (src/render.ts's `unionMembers`).
+fn members_of(t: &str) -> Vec<&str> {
+    let (mut members, mut depth, mut quote, mut start) = (Vec::new(), 0i32, None, 0);
+    let bytes = t.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        match quote {
+            Some(_) if c == b'\\' => i += 1,
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if matches!(c, b'"' | b'\'' | b'`') => quote = Some(c),
+            None if matches!(c, b'(' | b'[' | b'{' | b'<') => depth += 1,
+            None if matches!(c, b')' | b']' | b'}' | b'>') => depth -= 1,
+            None if depth == 0 && bytes[i..].starts_with(b" | ") => {
+                members.push(&t[start..i]);
+                start = i + 3;
+                i += 2;
+            }
+            None => {}
+        }
+        i += 1;
+    }
+    members.push(&t[start..]);
+    members
 }
 
 static IDENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z_$][A-Za-z0-9_$]*$").unwrap());
@@ -1020,7 +1048,16 @@ fn literal_of(part: &str, primitive: &str) -> bool {
 /// A union of JSON types: `Json` absorbs the rest, a primitive its literals (`string` takes the
 /// `"infinity"` Postgres writes beside a date's text), and `never` adds nothing.
 fn union(parts: Vec<String>) -> String {
-    let kept = dedupe(parts);
+    // Each member once, where a part is a union itself: a member an earlier part has is left out.
+    let mut seen: Vec<&str> = Vec::new();
+    let mut kept: Vec<String> = Vec::new();
+    for part in &parts {
+        let fresh: Vec<&str> = members_of(part).into_iter().filter(|member| !seen.contains(member)).collect();
+        seen.extend(&fresh);
+        if !fresh.is_empty() {
+            kept.push(fresh.join(" | "));
+        }
+    }
     if kept.iter().any(|p| p == JSON_TYPE) {
         return JSON_TYPE.into();
     }
@@ -2371,6 +2408,20 @@ mod tests {
         assert_eq!(result_type("string", "maybeOne"), "string | null");
         assert_eq!(result_type("never", "many"), "void");
         assert_eq!(result_type("string", "none"), "void");
+    }
+
+    #[test]
+    fn a_union_that_admits_null_takes_no_second() {
+        // As src/render.ts's `orNull`: null deeper in a type, or in a string, is no member of it.
+        assert_eq!(or_null("string"), "string | null");
+        assert_eq!(or_null("string | null"), "string | null");
+        assert_eq!(or_null("null"), "null");
+        assert_eq!(or_null("{ a: string | null }"), "{ a: string | null } | null");
+        assert_eq!(or_null("(string | null)[]"), "(string | null)[] | null");
+        assert_eq!(or_null(r#""a | null" | "café""#), r#""a | null" | "café" | null"#);
+        assert_eq!(or_null("Map<string, number | null>"), "Map<string, number | null> | null");
+        assert_eq!(or_null("Json"), "Json");
+        assert_eq!(schema_type(&json!({ "anyOf": [{ "type": ["string", "null"] }, { "type": "null" }] }), false, false, None), "string | null");
     }
 
     #[test]

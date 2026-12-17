@@ -482,6 +482,16 @@ test("a JSON value nothing constrains is any JSON value, Json, and so is a value
   assert.equal(orNull("Json"), "Json");
   assert.equal(orNull("JsonInput"), "JsonInput");
   assert.equal(orNull("string"), "string | null");
+  // A union that admits null already reads the same; null deeper in it, or in a string, is no member
+  // (as `or_null` in engine/cli/src/typescript.rs).
+  assert.equal(orNull("string | null"), "string | null");
+  assert.equal(orNull("null"), "null");
+  assert.equal(orNull("{ a: string | null }"), "{ a: string | null } | null");
+  assert.equal(orNull("(string | null)[]"), "(string | null)[] | null");
+  assert.equal(orNull('"a | null" | "café"'), '"a | null" | "café" | null');
+  assert.equal(orNull("Map<string, number | null>"), "Map<string, number | null> | null");
+  // So does a nullable slot inside a document of a schema that admits null.
+  assert.equal(renderType(checked({ anyOf: [{ type: ["string", "null"] }, { type: "null" }] })), "string | null");
   assert.equal(renderType(array(pg("jsonb"))), "Json[]");
   assert.equal(renderType(checked({ type: "array", items: {} })), "Json[]");
   assert.equal(renderType(checked(object({ k: {}, n: {}, s: { type: ["string", "null"] }, mystery: { $comment: "pg type mystery" } }))), "{ k: Json; n: Json; s: string | null; mystery: Json }");
