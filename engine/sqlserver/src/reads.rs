@@ -82,7 +82,7 @@ pub struct Reading<'a> {
 pub enum Binding {
     /// An object of the catalog's, which the name names: a table, a view, a synonym, a function.
     Object,
-    /// A WITH query or an alias of the statement's own, which is no object.
+    /// A WITH query, an alias or a table variable of the batch's own, which is no object.
     Statement,
     /// One or the other, as a comparison the server did not answer would tell.
     Unknown,
@@ -232,12 +232,21 @@ enum Target {
     Unknown,
 }
 
-/// A name's one part inside its quotes, where it has one and is no variable of the batch's (`@t`),
-/// which no WITH query or alias shadows.
+/// A name's one part inside its quotes, where it has one. A batch's variable (`@t`) is one too: a
+/// WITH query of its name, `[@t]`, is what it names.
 fn one_part(name: &ObjectName) -> Option<&str> {
     match name.0.as_slice() {
-        [part] => part.as_ident().filter(|i| !variable(i)).map(|i| i.value.as_str()),
+        [part] => part.as_ident().map(|i| i.value.as_str()),
         _ => None,
+    }
+}
+
+/// What a name that binds to no WITH query or alias binds to: the batch's own table variable where
+/// it is one, else the catalog's object.
+fn own_or_object(name: &ObjectName) -> Binding {
+    match name.0.as_slice() {
+        [part] if part.as_ident().is_some_and(variable) => Binding::Statement,
+        _ => Binding::Object,
     }
 }
 
@@ -445,7 +454,7 @@ impl<'a> Walk<'a> {
                     self.writes = true;
                     self.touch(name, Access::Write);
                 }
-                Binding::Object
+                own_or_object(target)
             }
             Target::Through(written, known) => {
                 // A target that stands for nothing named still writes a table.
@@ -763,7 +772,7 @@ impl Visitor for Walk<'_> {
                 Bound::Object => {}
             }
         }
-        self.bind(factor, Binding::Object);
+        self.bind(factor, own_or_object(name));
         if let Some(one) = one {
             self.ones.push((name.to_string(), one.to_string()));
         }
@@ -1017,6 +1026,9 @@ mod tests {
             // where it may be recursive.
             ("with a as (select id from b), b as (select id from dbo.t) delete from a", &[("b", Write), ("dbo.t", Read)]),
             ("with [r ] (n) as (select id from dbo.t union all select n + 1 from R where n < 3) delete from dbo.u where id in (select n from r)", &[("dbo.t", Read), ("dbo.u", Write)]),
+            // A WITH query named like a table variable is what the variable's name names.
+            ("declare @q table (id int); with [@q] as (select id from dbo.jobs) delete from @q where id = 1", &[("dbo.jobs", Write)]),
+            ("declare @q table (id int); with [@Q] as (select id from dbo.jobs) select id from @q with (updlock)", &[("dbo.jobs", Readlock)]),
         ];
         for (sql, expected) in cases {
             let r = reading(sql);

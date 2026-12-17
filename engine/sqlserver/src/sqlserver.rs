@@ -842,11 +842,11 @@ mod tests {
             "with c as (select id from dbo.users), d as (select id from c) select d.id from d join dbo.posts p on p.id = d.id",
             "update j set n = 1 from dbo.jobs as j",
             "delete from customers output deleted.id into audit where id = 1",
-            "declare @t table (id int); with c as (select id from dbo.users) select t.id from @t as t join c on c.id = t.id",
         ] {
             assert_eq!(ranked(sql), 0, "{sql}");
         }
-        for sql in ["with c as (select id from dbo.users) select c.id from c join users u on u.id = c.id", "with [customers ] (id) as (select 1) select id from customers", "update customers set n = 1 from dbo.bill as [customers ]"] {
+        // A table variable's name is compared too: a WITH query `[@T]` may be what `@t` names.
+        for sql in ["with c as (select id from dbo.users) select c.id from c join users u on u.id = c.id", "with [customers ] (id) as (select 1) select id from customers", "update customers set n = 1 from dbo.bill as [customers ]", "declare @t table (id int); with c as (select id from dbo.users) select t.id from @t as t join c on c.id = t.id"] {
             assert_eq!(ranked(sql), 1, "{sql}");
         }
     }

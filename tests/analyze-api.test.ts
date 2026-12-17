@@ -13,7 +13,7 @@ import { engine, Unreachable, type Analysis } from "../src/engine.ts";
 import type { Dialect as Database } from "../src/project.ts";
 import { analyze, type TypeDefs } from "../src/index.ts";
 import { nativeBinary } from "../src/native.ts";
-import { clickhouseDatabase, clickhouseLive, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, sqlserverDatabase, sqlserverLive } from "./helpers.ts";
+import { clickhouseDatabase, clickhouseLive, mssqlConfig, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, sqlserverDatabase, sqlserverLive } from "./helpers.ts";
 
 type StatementDescriptor = TypeDefs.StatementDescriptor;
 
@@ -349,6 +349,8 @@ test("analyze says what a SQL Server write writes where its target binds to a WI
     ["delete docs from (dbo.users as [docs ] cross join (values (1)) as v (x)) where id = :id", cascade, ["counted", "posts", "users"]],
     // An alias comes before a WITH query of its name.
     ["with docs as (select id from dbo.posts) delete docs from dbo.users as [DOCS ] where id = :id", cascade, ["counted", "posts", "users"]],
+    // A WITH query named like a table variable is what the variable's name names.
+    ["declare @q table (id int); with [@q] as (select id from dbo.users) delete from @q where id = :id", cascade, ["counted", "posts", "users"]],
     // A name with a schema is the table's, whatever the WITH queries.
     ["with [docs ] as (select id from dbo.users) delete from dbo.docs where id = :id", { tables: tables({ docs: "write", users: "read" }) }, ["docs"]],
   ];
@@ -383,6 +385,39 @@ test("analyze binds a SQL Server lookup's name as a case-sensitive database's co
     assert.notDeepEqual(self!.diagnostics, []);
     for (const [sql, rows] of [["with CUSTOMERS (id) as (select 1 union all select 1) select id from customers where id = 1", 1], ["with [customers ] (id) as (select 1 union all select 1) select id from customers where id = 1", 2]] as const) {
       assert.equal((await db.pool.request().query(sql)).recordset.length, rows, sql);
+    }
+    // A contained database of the same collation and tables compares names under its own catalog's
+    // collation, which ignores case: there `CUSTOMERS` is the WITH query, and the schema it is kept
+    // by in reylo/.cache/ is another.
+    const admin = await new db.mssql.ConnectionPool(mssqlConfig(process.env.REYLO_TEST_SQLSERVER!, "master")).connect();
+    const name = `reylo_analyze_api_binding_contained_${process.pid}`;
+    const drop = `if db_id(N'${name}') is not null begin alter database [${name}] set single_user with rollback immediate; drop database [${name}]; end`;
+    try {
+      await admin.request().batch(`exec sp_configure 'contained database authentication', 1; reconfigure; ${drop}; create database [${name}] containment = partial collate Latin1_General_100_CS_AS`);
+      const pool = await new db.mssql.ConnectionPool(mssqlConfig(process.env.REYLO_TEST_SQLSERVER!, name)).connect();
+      try {
+        await pool.request().batch("create table customers (id int primary key); insert into customers values (1), (2);");
+        const url = new URL(db.url);
+        url.pathname = `/${name}`;
+        const [contained] = await same(url.href, ["with CUSTOMERS (id) as (select 1 union all select 1) select id from customers where id = :id"]);
+        assert.equal(contained!.result.cardinality, "many");
+        assert.equal((await pool.request().query("with CUSTOMERS (id) as (select 1 union all select 1) select id from customers where id = 1")).recordset.length, 2);
+        const sqlserver = await engine("sqlserver");
+        const schemas = await Promise.all([db.url, url.href].map(async (u) => {
+          const c = await sqlserver.open(u);
+          try {
+            return (await c.schema()).fingerprint;
+          } finally {
+            await c.close();
+          }
+        }));
+        assert.notEqual(schemas[0], schemas[1]);
+      } finally {
+        await pool.close();
+      }
+    } finally {
+      await admin.request().batch(drop);
+      await admin.close();
     }
   } finally {
     await db.drop();
