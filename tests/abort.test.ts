@@ -260,6 +260,23 @@ test("pg: on a Pool, a running statement is cancelled on the server, a write too
     } finally {
       await fresh.end();
     }
+    // A client a connect listener closes while it sets it up rejects the statement, and frees its slot.
+    let first = true;
+    const closing = new pg.Pool({ connectionString: own.url, max: 1 });
+    closing.on("connect", (c: Setup & { end(): Promise<void> }) => {
+      if (!first) return;
+      first = false;
+      c.query("select pg_sleep(0.3)").catch(() => {});
+      void running("select pg_sleep(0.3)").then(() => c.end());
+    });
+    try {
+      await assert.rejects(one.run(closing, {}, { signal: new AbortController().signal }));
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(closing.totalCount, 0);
+      assert.equal(await one.run(closing, {}, { signal: new AbortController().signal }), 1);
+    } finally {
+      await closing.end();
+    }
     // A pool whose query() a wrapper replaced runs it, its signal checked before the statement is sent.
     let wrapped = 0;
     const Pool: new (config: object) => { query(...args: unknown[]): unknown; end(): Promise<void> } = pg.Pool;

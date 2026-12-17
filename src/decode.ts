@@ -683,9 +683,11 @@ async function queryPg(c: AnyClient, text: string, values: unknown[], columns: C
   const client = await checkedOut<AnyClient>(c.connect(), signal, releaseIdle);
   let cancel: { end(): void } | undefined;
   let failed = false;
-  // A checked-out client the connection drops emits an error, which pool.query() listens for too.
+  // A checked-out client the connection drops emits an error, which pool.query() listens for too,
+  // and one a `connect` listener closes ends.
   const fail = () => void (failed = true);
   client.on("error", fail);
+  client.on("end", fail);
   let result: PgResult;
   try {
     // A `connect` listener's statements may still run on a new client: Postgres's cancel request
@@ -699,6 +701,7 @@ async function queryPg(c: AnyClient, text: string, values: unknown[], columns: C
   } finally {
     cancel?.end();
     client.off("error", fail);
+    client.off("end", fail);
     // Destroyed after a cancel request, so one that lands late stops nothing of the next
     // borrower's, and after an error, as pool.query() does; else given back once idle.
     if (failed || cancel !== undefined) client.release(true);
