@@ -11,8 +11,8 @@ empty.sql: many () -> { doc: json never[], again: json never[] }
 fallback.sql: many () -> { doc: json [int32, number(decimal)], other: json [string] }
 guard_column_top.sql: at_most_one () -> { doc: json number(decimal)[], pair: text }
 guard_json.sql: many () -> { doc: json [string, int32[], int32[], [int32][]] }
-guard_text.sql: many () -> { doc: json [string, any] }
-guard_text_object.sql: many () -> { doc: json { pair: any, ids: any } }
+guard_text.sql: many () -> { doc: json [string, string] }
+guard_text_object.sql: many () -> { doc: json { pair: string, ids: any } }
 guard_text_top.sql: many () -> { doc: text, obj: text }
 lone_aggregate.sql: one () -> { doc: json [number(decimal)?, int64, string?] }
 nested.sql: many () -> { doc: json { label: string, pair: [int32, number(decimal)] } }
