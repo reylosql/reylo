@@ -847,6 +847,7 @@ pub(crate) fn calls_unvouched(e: &Expr) -> bool {
             let name = builtin(f);
             let vouched = f.over.is_some() || crate::mysql::AGGREGATES.contains(&name.as_str()) || BUILTINS.contains(&name.as_str());
             !vouched
+                || crate::mysql::clause_exprs(f).is_none_or(|exprs| exprs.into_iter().any(calls_unvouched))
                 || match &f.args {
                     ast::FunctionArguments::None => false,
                     ast::FunctionArguments::List(list) => list.args.iter().any(|a| match a {
