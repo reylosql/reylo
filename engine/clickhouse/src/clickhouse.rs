@@ -792,7 +792,7 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
         return write(sql, &lexed, &parameters, body, &asked, typed, host);
     }
     // What checking the statement would set running past the server, refused before anything is described.
-    if let Some(why) = crate::does::runs_while_checked(std::slice::from_ref(&asked.sql), "", || Some(None), host)? {
+    if let Some(why) = crate::does::runs_while_checked(&[(asked.sql.clone(), true)], || Some(None), host)? {
         return refuse(vec![whole(sql, why, 10, None)]);
     }
 
@@ -1551,15 +1551,19 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     });
     let update_settings = update_settings.map(|(at, _)| at).filter(|_| lightweight);
     // What checking the write would set running past the server, refused before anything is
-    // described or built: the SELECT it is checked as, each row of VALUES that reads as one, and
-    // the defaults of the table the parse says it writes.
-    let checks: Vec<String> = match (&written, &select) {
+    // described or built: the SELECT it is checked as, which the check asks of as it is; the rows
+    // of VALUES that read as one, as one SELECT of them all, which it does not; and the defaults of
+    // the table the parse says it writes.
+    let checks: Vec<(String, bool)> = match (&written, &select) {
         (Some(w), _) => match (&w.rows, w.select) {
-            (_, Some(start)) => vec![checked.sql[moved(&checked, start)..].to_string()],
-            (Some((_, rows)), None) => rows.iter().filter(|&&(start, end)| reads_as_select(body, lexed, &code, start, end)).map(|&(start, end)| format!("SELECT\n(\n{}\n)", &checked.sql[moved(&checked, start)..moved(&checked, end)])).collect(),
+            (_, Some(start)) => vec![(checked.sql[moved(&checked, start)..].to_string(), true)],
+            (Some((_, rows)), None) => {
+                let values: Vec<String> = rows.iter().filter(|&&(start, end)| reads_as_select(body, lexed, &code, start, end)).map(|&(start, end)| format!("(\n{}\n)", &checked.sql[moved(&checked, start)..moved(&checked, end)])).collect();
+                if values.is_empty() { Vec::new() } else { vec![(format!("SELECT\n{}", values.join(",\n")), false)] }
+            }
             _ => Vec::new(),
         },
-        (None, Some((edits, _))) => vec![edited(&checked, edits)],
+        (None, Some((edits, _))) => vec![(edited(&checked, edits), true)],
         (None, None) => Vec::new(),
     };
     let written_table = || -> Lazy<Option<crate::does::Written>> {
@@ -1569,7 +1573,7 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
             names => Some(crate::does::Written { database: names.first().filter(|_| names.len() == 2).cloned(), table: names[names.len() - 1].clone(), defaults: typed.kind != Some(StatementKind::Delete), feeds: insert }),
         }))
     };
-    if let Some(why) = crate::does::runs_while_checked(&checks, body, written_table, host)? {
+    if let Some(why) = crate::does::runs_while_checked(&checks, written_table, host)? {
         return refuse(vec![whole(sql, why, 10, None)]);
     }
     // Whether the text reads as the SELECT it is checked as.
@@ -2885,6 +2889,8 @@ mod tests {
         // The catalog, where the function is of `origin`, and the table that is read or written.
         let catalog = |origin: &'static str| {
             move |sent: &str| match sent.split_once("UNION ALL ").map_or(sent, |(first, _)| first) {
+                // Nothing that may run as the statement is checked.
+                part if part.contains("toString(case_insensitive)") => Ok(Vec::new()),
                 part if part.starts_with("SELECT 'function'") => Ok(vec![row(["function", "side_effect", origin, "", "", ""]), row(["table", "app", "t", "MergeTree", "", "0"])]),
                 part if part.starts_with("SELECT 'written'") => Ok(vec![row(["written", "app", "t", "MergeTree", "", "0"])]),
                 _ => server(&[("r", "String")], tree)(sent),
