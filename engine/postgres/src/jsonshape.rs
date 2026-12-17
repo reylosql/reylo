@@ -364,6 +364,7 @@ pub fn oids(shape: &Shape, probes: &[Option<Outcome>], param_oids: &[u32], out: 
             oids(&Shape::Row { probe: *row }, probes, param_oids, out);
             oids(value, probes, param_oids, out);
         }
+        Shape::Guarded { shape, .. } => oids(shape, probes, param_oids, out),
         Shape::Param(n) => out.extend(param_oids.get((*n as usize).saturating_sub(1)).copied()),
         Shape::Unknown => {}
     }
@@ -2075,6 +2076,7 @@ impl ResolveCtx<'_> {
                     (Type::unknown(), false)
                 }
             },
+            Shape::Guarded { shape, .. } => self.node(shape, path, unresolved),
             Shape::RowOrValue { row, value } => match self.whole_value(value).map(|col| (self.is_row(col), self.field_names(col))) {
                 // A row of a named type keeps its type's names, whatever an alias calls its columns;
                 // a `record`'s are the ones its columns go by.

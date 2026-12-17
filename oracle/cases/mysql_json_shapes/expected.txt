@@ -68,11 +68,16 @@ object_group_subquery_limit.sql: one () -> { j: json { name: string, posts: int6
 object_guarded.sql: many () -> { first: json? }
 object_guarded_aggregate_json.sql: many () -> { o: json { k: int32[], l: int32[], o: { id: int32 } } }
 object_guarded_aggregate_text.sql: many () -> { o: json { k: string, o: string } }
+object_guarded_binary.sql: many () -> { o: json { k: any, i: any } }
 object_guarded_cast.sql: many () -> { o: json { posts: int32[], o: { id: int32 } } }
 object_guarded_column_top.sql: many () -> { o: json { id: int32 }, t: text }
+object_guarded_group_alias.sql: many () -> { uid: int, o: json { user: int32, posts: int32[], cast: int32[] } }
 object_guarded_json_fallback.sql: many () -> { o: json { c: { id: int32 }, e: { id: int32 }, n: { id: int32 }, v: { id: int32 } } }
+object_guarded_nested.sql: many () -> { o: json { k: int32[], t: string }, top: json int32[] }
 object_guarded_same_shape.sql: many () -> { first: json? }
 object_guarded_string.sql: many () -> { first: text }
+object_guarded_subquery.sql: many () -> { o: json { posts: int32[]?, author: { id: int32 }? }, top: json { id: int32 }? }
+object_guarded_window.sql: many () -> { o: json { id: int32?, ids: int32[], text: string } }
 object_if.sql: many () -> { o: json? }
 object_in_derived.sql: many () -> { o: json? }
 object_in_union.sql: many () -> { o: json? }

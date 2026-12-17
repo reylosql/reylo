@@ -49,22 +49,10 @@ pub struct Plan {
     /// The leaves whose expression calls one of [`crate::mysql::BIT_DIGITS`], which over BITs alone
     /// writes the digits of the BIT's number as a BIT's bytes.
     pub digits: Vec<(usize, usize)>,
-    /// The leaves that are a guard (`coalesce`, `ifnull`) around a constructor that is never NULL,
-    /// where a document or a cast to JSON reads it. MySQL types a guard by all of its arguments, so
-    /// only the server's type of it says whether it is still JSON.
-    pub guards: HashMap<(usize, usize), Guard>,
     /// The tables whose columns the plan needed and `columns` did not have: with them it may
     /// read a subquery's aggregate over a bare column as the subquery's own. The probes do not
     /// depend on the answer.
     pub wanted: Vec<String>,
-}
-
-/// A guard around a constructor: the constructor's shape, which the guard has where the server types
-/// it JSON, or, where a cast to JSON reads it, text, which the cast parses back.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Guard {
-    pub shape: Shape,
-    pub cast: bool,
 }
 
 /// Read one statement's JSON constructors; the probes come back as text for the build to prepare.
@@ -78,7 +66,7 @@ pub fn plan(q: &Query, columns: &Columns) -> Plan {
     // aggregate's arguments valid under its GROUP BY, which a probe of them carries ([`group_of`]).
     let groups = group_of(select).into_iter().map(|g| (0, g)).collect();
     let rolled = usize::from(crate::mysql_nulls::rolls_up(&select.group_by));
-    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), overflowed: false, booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), guards: HashMap::new(), reads: Reads::Itself, grouped, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), windows: select.named_window.clone(), position: Position::Column };
+    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), overflowed: false, booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), reads: Reads::Itself, grouped, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), windows: select.named_window.clone(), position: Position::Column };
     if b.may_be_rowless(select) {
         b.rowless.insert(0);
     }
@@ -109,7 +97,7 @@ pub fn plan(q: &Query, columns: &Columns) -> Plan {
     let probes = b.drafts.iter().map(|d| Probe { sql: text(&d.with, &hint, &d.items, &d.from, group(d)), wider: d.wider.as_ref().map(|f| wider(d, f)) }).collect();
     b.wanted.sort_unstable();
     b.wanted.dedup();
-    Plan { columns, probes, booleans: b.booleans, either: b.either, digits: b.digits, guards: b.guards, wanted: b.wanted }
+    Plan { columns, probes, booleans: b.booleans, either: b.either, digits: b.digits, wanted: b.wanted }
 }
 
 /// The GROUP BY the probe of a query's own expressions outside an aggregate's arguments carries:
@@ -440,7 +428,6 @@ struct Builder<'a> {
     booleans: Vec<(usize, usize)>,
     either: Vec<(usize, usize)>,
     digits: Vec<(usize, usize)>,
-    guards: HashMap<(usize, usize), Guard>,
     /// How the function that writes the value now walked reads a truth value.
     reads: Reads,
     /// Whether the statement's SELECT has a plain GROUP BY, where no group is empty.
@@ -462,9 +449,10 @@ struct Builder<'a> {
     /// its rows before they are grouped, which its super-aggregate rows null nothing of; a column
     /// of a query around it that rolls up is NULL in that query's super-aggregate row all the same.
     rollups: HashSet<usize>,
-    /// The context ids of the subqueries with no table, WHERE or HAVING that stand where a query that
+    /// The context ids of the subqueries with no table and no HAVING that stand where a query that
     /// groups WITH ROLLUP reads its grouped rows: MySQL folds such a subquery into that query, whose
-    /// keys it then reads as that query's select list does ([`Builder::leaf`]).
+    /// keys it then reads as that query's select list does ([`Builder::leaf`]), and so does one whose
+    /// WHERE is a constant it drops.
     folded: HashSet<usize>,
     /// The context ids of the queries that may aggregate with no GROUP BY ([`Builder::may_be_rowless`]),
     /// which return their one row over no rows too: a value that reads the row outside every
@@ -715,9 +703,9 @@ impl Builder<'_> {
                         match self.walk(first) {
                             Shape::Array { items, non_null: false, distinct } if args.len() > 1 && args[1..].iter().all(|a| is_empty_array(a)) => Shape::Array { items, non_null: true, distinct },
                             shape if args.len() == 1 => shape,
-                            shape @ (Shape::Object { non_null: true, .. } | Shape::Array { non_null: true, .. }) if self.position == Position::Column => shape,
-                            shape @ (Shape::Object { non_null: true, .. } | Shape::Array { non_null: true, .. }) => self.guard(e, shape),
-                            _ => Shape::Unknown,
+                            shape if !never_null(&shape) => Shape::Unknown,
+                            shape if self.position == Position::Column => shape,
+                            shape => self.guard(f, &args[1..], shape),
                         }
                     }
                     _ => self.leaf(e),
@@ -752,8 +740,7 @@ impl Builder<'_> {
                 if rolls_up > 0 {
                     self.rollups.insert(self.next_ctx);
                 }
-                let folds = reads_no_table(&select.from) && select.selection.is_none() && select.having.is_none();
-                if folds && (self.rollups.contains(&around) || self.folded.contains(&around)) && self.reads_grouped_rows() {
+                if reads_no_table(&select.from) && select.having.is_none() && (self.rollups.contains(&around) || self.folded.contains(&around)) && self.reads_grouped_rows() {
                     self.folded.insert(self.next_ctx);
                 }
                 self.stack.push(Level { ctx: self.next_ctx, from: select.from.clone(), with: q.with.clone() });
@@ -902,19 +889,20 @@ impl Builder<'_> {
         shapes
     }
 
-    /// A guard around a constructor that is never NULL, read by a document or a cast to JSON: a column
-    /// of its own in the probe, whose type the server gives, with the constructor's shape beside it
-    /// ([`Plan::guards`]).
-    fn guard(&mut self, e: &Expr, shape: Shape) -> Shape {
-        let leaf = self.leaf(e);
-        let mut at = &leaf;
-        while let Shape::Nullable(inner) = at {
-            at = inner;
+    /// What the guard `f` around a constructor that is never NULL returns, where a document or a cast
+    /// to JSON reads it. MySQL types a guard by its arguments' types alone, and gives every constructor
+    /// the same one, so the probe asks for the guard over an empty `json_object()`, which reads no row.
+    fn guard(&mut self, f: &ast::Function, fallbacks: &[&Expr], shape: Shape) -> Shape {
+        let call = |args: Vec<FunctionArg>| FunctionArguments::List(ast::FunctionArgumentList { duplicate_treatment: None, args, clauses: Vec::new() });
+        let name = ast::ObjectName(vec![ast::ObjectNamePart::Identifier(ast::Ident::new("json_object"))]);
+        let empty = Expr::Function(ast::Function { name, args: call(Vec::new()), ..f.clone() });
+        let args = std::iter::once(&empty).chain(fallbacks.iter().copied()).map(|a| FunctionArg::Unnamed(FunctionArgExpr::Expr(a.clone()))).collect();
+        let guard = Expr::Function(ast::Function { args: call(args), ..f.clone() });
+        let grouped = self.outside_aggregates() && crate::mysql::has_aggregate(&guard);
+        match self.item(guard, grouped) {
+            Some((probe, index)) => Shape::Guarded { shape: Box::new(shape), probe, index, parsed: self.position == Position::Cast },
+            None => Shape::Unknown,
         }
-        if let Shape::Column { probe, index } = at {
-            self.guards.insert((*probe, *index), Guard { shape, cast: self.position == Position::Cast });
-        }
-        leaf
     }
 
     /// Walk a value that the function writing it reads as `reads`.
@@ -935,24 +923,13 @@ impl Builder<'_> {
         let ctx = self.stack[self.stack.len() - 1].ctx;
         let bare = matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_));
         let grouped = self.outside_aggregates() && !(bare && self.groups.get(&ctx).is_some_and(|g| !g.is_empty()));
-        let probe = match self.drafts.iter().position(|d| d.ctx == ctx && d.grouped == grouped) {
-            Some(i) => i,
-            None => match self.draft() {
-                Some(i) => {
-                    self.drafts[i].grouped = grouped;
-                    i
-                }
-                None => return Shape::Unknown,
-            },
-        };
-        let index = self.drafts[probe].items.len();
-        self.drafts[probe].items.push(e.clone());
+        let Some((probe, index)) = self.item(e.clone(), grouped) else { return Shape::Unknown };
         // A query that groups WITH ROLLUP reads each of its keys, where its grouped rows are read
         // (a subquery it folds in among them), through a function of its own, which a document
         // writes as 1 or 0 whatever the key is. One that calls an aggregate or a window function
-        // of its own query can be no key, and neither is a literal.
+        // of its own query can be no key.
         let own = self.rollups.contains(&ctx);
-        let keyed = (own || self.folded.contains(&ctx)) && self.reads_grouped_rows() && !is_boolean_literal(e) && !crate::mysql::has_aggregate(e) && !calls_window(e);
+        let keyed = (own || self.folded.contains(&ctx)) && self.reads_grouped_rows() && !crate::mysql::has_aggregate(e) && !calls_window(e);
         let itself = !keyed
             && match self.reads {
                 Reads::Itself => true,
@@ -978,6 +955,22 @@ impl Builder<'_> {
         } else {
             Shape::Column { probe, index }
         }
+    }
+
+    /// `e` as an item of the probe for where the walk stands, the one that carries its query's GROUP BY
+    /// where `grouped`: its probe and its place there.
+    fn item(&mut self, e: Expr, grouped: bool) -> Option<(usize, usize)> {
+        let ctx = self.stack[self.stack.len() - 1].ctx;
+        let probe = match self.drafts.iter().position(|d| d.ctx == ctx && d.grouped == grouped) {
+            Some(i) => i,
+            None => {
+                let i = self.draft()?;
+                self.drafts[i].grouped = grouped;
+                i
+            }
+        };
+        self.drafts[probe].items.push(e);
+        Some((probe, self.drafts[probe].items.len() - 1))
     }
 
     fn draft(&mut self) -> Option<usize> {
@@ -1039,7 +1032,17 @@ fn force_nullable(shape: Shape) -> Shape {
     match shape {
         Shape::Object { fields, .. } => Shape::Object { fields, non_null: false },
         Shape::Array { items, distinct, .. } => Shape::Array { items, non_null: false, distinct },
+        Shape::Guarded { shape, probe, index, parsed } => Shape::Guarded { shape: Box::new(force_nullable(*shape)), probe, index, parsed },
         other => other,
+    }
+}
+
+/// Whether a shape is a constructor's that is never NULL, through a guard around it too.
+fn never_null(shape: &Shape) -> bool {
+    match shape {
+        Shape::Object { non_null, .. } | Shape::Array { non_null, .. } => *non_null,
+        Shape::Guarded { shape, .. } => never_null(shape),
+        _ => false,
     }
 }
 
@@ -1445,19 +1448,28 @@ mod tests {
         assert_eq!(shape("coalesce((select json_object('id', p.id) from posts p limit 1), json_object())"), None);
         // A constructor that is never NULL is the value whatever follows it, where the guard is JSON
         // still: at the top the statement's column type says so, and elsewhere a probe of the guard
-        // ([`Plan::guards`]).
+        // over an empty constructor, whose type is every constructor's.
         assert!(matches!(shape("coalesce(json_object('id', u.id), ?)"), Some(Shape::Object { non_null: true, .. })));
         assert!(matches!(shape("coalesce(json_object('id', u.id), u.name)"), Some(Shape::Object { non_null: true, .. })));
-        let object = |probe: usize, index: usize| Shape::Object { fields: vec![("id".to_string(), Shape::Column { probe, index })], non_null: true };
+        let object = |index: usize| Shape::Object { fields: vec![("id".to_string(), Shape::Column { probe: 0, index })], non_null: true };
         let planned = |item: &str| super::plan(&query(&format!("select {item} as o from users u")), &Columns::new());
-        for (item, cast) in [("json_object('k', coalesce(json_object('id', u.id), '{}'))", false), ("json_arrayagg(ifnull(json_object('id', u.id), u.name))", false), ("cast(ifnull(json_object('id', u.id), ?) as json)", true), ("json_object('k', cast(coalesce(json_object('id', u.id), u.doc) as json))", true)] {
+        for (item, sql, parsed) in [
+            ("json_object('k', coalesce(json_object('id', u.id), '{}'))", "SELECT u.id, coalesce(json_object(), '{}') FROM users u", false),
+            ("json_object('k', cast(ifnull(json_object('id', u.id), ?) as json))", "SELECT u.id, ifnull(json_object(), ?) FROM users u", true),
+        ] {
             let plan = planned(item);
-            assert_eq!(plan.guards, HashMap::from([((0, 1), Guard { shape: object(0, 0), cast })]), "{item}");
-            assert_eq!(plan.probes.len(), 1, "{item}");
+            assert_eq!(plan.probes.iter().map(|p| p.sql.as_str()).collect::<Vec<_>>(), [sql], "{item}");
+            let Some((_, Shape::Object { fields, .. })) = plan.columns.first() else { panic!("{:?}", plan.columns) };
+            assert_eq!(fields[0].1, Shape::Guarded { shape: Box::new(object(0)), probe: 0, index: 1, parsed }, "{item}");
         }
-        assert_eq!(planned("json_object('k', coalesce(json_object('id', u.id), '{}'))").probes[0].sql, "SELECT u.id, coalesce(json_object('id', u.id), '{}') FROM users u");
-        // A guard of one argument is that argument, and an empty array after an array keeps it JSON.
-        assert!(planned("json_object('k', coalesce(json_object('id', u.id)), 'l', coalesce(json_arrayagg(u.id), json_array()))").guards.is_empty());
+        // The guard's probe reads no row of the constructor's, so it holds whatever the query groups by.
+        let grouped = super::plan(&query("select p.user_id as uid, json_object('user', p.user_id, 'posts', coalesce(json_arrayagg(p.id), p.tag)) as o from posts p group by uid"), &Columns::new());
+        assert_eq!(grouped.probes.iter().map(|p| p.sql.as_str()).collect::<Vec<_>>(), ["SELECT p.user_id, p.id, coalesce(json_object(), p.tag) FROM posts p"]);
+        // A guard inside a guard keeps its own, and an empty array after an array needs none.
+        assert!(matches!(shape("coalesce(cast(coalesce(json_object('id', u.id), '{}') as json), json_array())"), Some(Shape::Guarded { parsed: true, .. })));
+        assert!(matches!(shape("json_object('l', coalesce(json_arrayagg(u.id), json_array()))"), Some(Shape::Object { fields, .. }) if matches!(fields[0].1, Shape::Array { non_null: true, .. })));
+        // A subquery that may find no row nulls a guard as it does a constructor.
+        assert!(matches!(shape("json_object('k', (select coalesce(json_object('id', p.id), '{}') from posts p where p.user_id = u.id))"), Some(Shape::Object { fields, .. }) if matches!(&fields[0].1, Shape::Guarded { shape, .. } if matches!(**shape, Shape::Object { non_null: false, .. }))));
         // A guard over anything else is one value, of the type the server gives the whole call.
         let plan = plan(&query("select json_object('n', coalesce(u.n, 'none'), 'j', cast(u.name as json), 't', cast(u.id = 1 as json)) as o from users u"), &Columns::new());
         assert_eq!(plan.probes[0].sql, "SELECT coalesce(u.n, 'none'), CAST(u.name AS JSON), u.id = 1 FROM users u");

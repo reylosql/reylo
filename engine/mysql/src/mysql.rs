@@ -1053,6 +1053,7 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dia
     let mut outcomes: Vec<Option<MysqlDescribe>> = Vec::with_capacity(plan.probes.len());
     // Per probe, the JSON Schema a CHECK holds each JSON column it reads to.
     let mut documents: Vec<Vec<Option<Value>>> = Vec::with_capacity(plan.probes.len());
+    let mut texts: Vec<&str> = Vec::with_capacity(plan.probes.len());
     for probe in &plan.probes {
         let mut described = &probe.sql;
         let mut outcome = host.describe(&probe.sql);
@@ -1060,6 +1061,7 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dia
             described = wider;
             outcome = host.describe(wider);
         }
+        texts.push(described);
         match outcome {
             Some(Ok(d)) => {
                 let read = parse(dialect, described).ok().and_then(|mut v| if v.len() == 1 { v.pop() } else { None });
@@ -1134,8 +1136,9 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dia
         return None;
     }
     let described = described.expect("a query described when nothing is pending");
-    // What may reach each leaf: a placeholder in a document is the value it is given too.
-    let flows: Vec<Vec<u8>> = plan.probes.iter().zip(&outcomes).map(|(probe, outcome)| outcome.as_ref().map(|d| probe_flow(&probe.sql, d, dialect)).unwrap_or_default()).collect();
+    // What may reach each leaf: a placeholder in a document is the value it is given too. It is read
+    // off the text the server prepared, whose tables a placeholder may reach a leaf through.
+    let flows: Vec<Vec<u8>> = texts.iter().zip(&outcomes).map(|(sql, outcome)| outcome.as_ref().map(|d| probe_flow(sql, d, dialect)).unwrap_or_default()).collect();
     // Each projection item's shape, in the column the item is: a `*` is the columns the others leave.
     let widths: Vec<Option<usize>> = match q.body.as_ref() {
         SetExpr::Select(select) => select.projection.iter().map(|item| (!matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))).then_some(1)).collect(),
@@ -2963,7 +2966,12 @@ fn probe_flow(sql: &str, described: &MysqlDescribe, dialect: &SessionDialect) ->
     let (Some(Statement::Query(q)), None) = (statements.pop(), statements.pop()) else { return unread };
     let kinds = HashMap::new();
     let flow = Flow { kinds: &kinds, all };
-    flow.query(&q, 0).iter().map(|item| match item { Item::One(k) | Item::Star(k) => *k }).collect()
+    let items = flow.query(&q, 0);
+    // A probe that reads its items through a derived table of their own selects them all as one `*`.
+    match items.as_slice() {
+        [Item::Star(all)] => vec![*all; described.columns.len()],
+        _ => items.iter().map(|item| match item { Item::One(k) | Item::Star(k) => *k }).collect(),
+    }
 }
 
 /// The kind of a placeholder the server typed with this protocol type.
@@ -3292,17 +3300,6 @@ fn param_type(code: u32, charset: u32) -> Type {
     }
 }
 
-/// Whether a leaf is a guard around a constructor ([`crate::mysql_shape::Plan::guards`]) a cast to JSON
-/// reads, and whether it is still the constructor's document: the server types it JSON, or text where
-/// the cast parses it, and no `?` reaches it, which a driver may send as text. `None` for any other.
-fn guard(plan: &crate::mysql_shape::Plan, outcomes: &[Option<MysqlDescribe>], flows: &[Vec<u8>], at: (usize, usize)) -> Option<(bool, bool)> {
-    let cast = plan.guards.get(&at)?.cast;
-    let c = outcomes.get(at.0)?.as_ref()?.columns.get(at.1)?;
-    let reached = flows.get(at.0).and_then(|f| f.get(at.1)).copied().unwrap_or(ANY);
-    let text = cast && matches!(crate::mysql_types::of(c.r#type, c.flags, c.charset, c.length).kind, TyKind::String(_));
-    Some((cast, reached & (ANY | PLACEHOLDERS) == 0 && (c.r#type == 245 || text)))
-}
-
 /// One shape plus its probes' prepares as the column's type and whether it is never NULL. A leaf
 /// stored under its definition ([`stored_column`]) takes its narrowing, its `TEXT`'s capacity
 /// counted in code points, since the probe's origin may be a derived column's own name; text
@@ -3325,10 +3322,6 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
             let (ty, nn) = resolve(items, outcomes, plan, flows, documents, views, true);
             (Type::array(Slot::new(ty, !nn)), *non_null)
         }
-        // A guard around a constructor is the document the constructor builds where the server keeps
-        // it JSON, and otherwise a value of the guard's own type, which a cast to JSON makes a string.
-        Shape::Column { probe, index } if matches!(guard(plan, outcomes, flows, (*probe, *index)), Some((_, true))) => resolve(&plan.guards[&(*probe, *index)].shape, outcomes, plan, flows, documents, views, inside),
-        Shape::Column { probe, index } if matches!(guard(plan, outcomes, flows, (*probe, *index)), Some((true, false))) => (Type::unknown(), false),
         Shape::Column { probe, index } => match outcomes.get(*probe).and_then(|o| o.as_ref()).and_then(|o| o.columns.get(*index)) {
             Some(c) if plan.booleans.contains(&(*probe, *index)) => (Type::boolean(), c.flags & 1 != 0),
             // A BIT's digits, written as a BIT's bytes ([`BIT_DIGITS`]).
@@ -3367,6 +3360,24 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
             }
             None => (Type::unknown(), false),
         },
+        // The constructor's document where MySQL keeps the guard JSON, or a cast to JSON parses its
+        // text; a text a document holds is a string. A `?` that reaches the guard may be sent as one,
+        // and bytes are written as a string whose form turns on the server's version.
+        Shape::Guarded { shape, probe, index, parsed } => {
+            let column = outcomes.get(*probe).and_then(|o| o.as_ref()).and_then(|o| o.columns.get(*index));
+            let placed = flows.get(*probe).and_then(|f| f.get(*index)).is_none_or(|reached| reached & (ANY | PLACEHOLDERS) != 0);
+            let (ty, non_null) = resolve(shape, outcomes, plan, flows, documents, views, inside);
+            match column {
+                Some(_) if placed => (Type::unknown(), false),
+                Some(c) if c.r#type == 245 => (ty, non_null),
+                Some(c) if matches!(crate::mysql_types::of(c.r#type, c.flags, c.charset, c.length).kind, TyKind::String(_)) => match crate::mysql_types::unconverted_in_json(c.charset) {
+                    _ if *parsed => (ty, non_null),
+                    Some(encoding) => (crate::mysql_types::in_encoding(Type::string(), encoding), non_null),
+                    None => (Type::string(), non_null),
+                },
+                _ => (Type::unknown(), false),
+            }
+        }
         // A value the query may hand back NULL whatever its probe says ([`crate::mysql_shape`]).
         Shape::Nullable(inner) => (resolve(inner, outcomes, plan, flows, documents, views, inside).0, false),
         _ => (Type::unknown(), false),
