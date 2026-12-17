@@ -2299,10 +2299,13 @@ pub const PG_TABLE_QUERY: &str = concat!(
 /// Every column of a SQLite table: its name and its schema.
 pub const SQLITE_TABLE_QUERY: &str = "select name, type, \"notnull\", dflt_value, pk, hidden, (select count(*) from pragma_table_xinfo(?1, ?2) where pk > 0) from pragma_table_xinfo(?1, ?2)";
 
-/// Every column of a MySQL table: its schema (the session's, when null) and its name.
+/// Every column of a MySQL table: its schema (the session's, when null) and its name. An ENUM or a
+/// SET always has a character set, and the catalog gives NULL where it is `binary`, so the query
+/// names that one.
 pub const MYSQL_TABLE_QUERY: &str = "select column_name, data_type, column_type, is_nullable = 'NO', \
     column_default is not null or extra like '%auto_increment%', extra like '%VIRTUAL GENERATED%' or extra like '%STORED GENERATED%', \
-    character_set_name, collation_name from information_schema.columns where table_schema = coalesce(?, database()) and table_name = ? order by ordinal_position";
+    if(data_type in ('enum', 'set'), coalesce(character_set_name, 'binary'), character_set_name), if(data_type in ('enum', 'set'), coalesce(collation_name, 'binary'), collation_name) \
+    from information_schema.columns where table_schema = coalesce(?, database()) and table_name = ? order by ordinal_position";
 
 /// The same on MariaDB, where a JSON column is LONGTEXT with a `json_valid` CHECK MariaDB adds
 /// itself: such a column reads as `json`, the type it was declared with.
@@ -3196,11 +3199,11 @@ mod tests {
     fn a_mysql_inserts_labels_are_read_in_the_collation_of_the_column_they_are_stored_in() {
         use serde_json::json;
         let column = |name: &str, ty: &str, charset: &str, collation: &str| vec![json!(name), json!(ty.split('(').next()), json!(ty), json!(1), json!(0), json!(0), json!(charset), json!(collation)];
-        let rows = vec![column("e", "enum('m','M')", "utf8mb4", "utf8mb4_bin"), column("S", "set('a','b')", "latin1", "latin1_swedish_ci"), column("q", "enum('a\"b','A\"b')", "utf8mb4", "utf8mb4_bin"), column("v", "varchar(9)", "latin1", "latin1_bin")];
+        let rows = vec![column("e", "enum('m','M')", "utf8mb4", "utf8mb4_bin"), column("S", "set('a','b')", "latin1", "latin1_swedish_ci"), column("q", "enum('a\"b','A\"b')", "utf8mb4", "utf8mb4_bin"), column("b", "enum('m','M')", "binary", "binary"), column("v", "varchar(9)", "latin1", "latin1_bin")];
         let of = |sql: &str| drive(sql, Dialect::Mysql, rows.clone()).1.last().unwrap().clone();
         for kind in ["row", "rows"] {
-            let insert = of(&format!("insert into t :p::{kind}(e enum('m','M') not null, s set('a','b') not null, q enum('a\"b','A\"b') not null, v varchar(9) not null)"));
-            for declared in ["`e` enum('m','M') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PATH", "`s` set('a','b') CHARACTER SET latin1 COLLATE latin1_swedish_ci PATH", "`q` enum('a\"b','A\"b') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PATH", "`v` varchar(9) PATH"] {
+            let insert = of(&format!("insert into t :p::{kind}(e enum('m','M') not null, s set('a','b') not null, q enum('a\"b','A\"b') not null, b enum('m','M') not null, v varchar(9) not null)"));
+            for declared in ["`e` enum('m','M') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PATH", "`s` set('a','b') CHARACTER SET latin1 COLLATE latin1_swedish_ci PATH", "`q` enum('a\"b','A\"b') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PATH", "`b` enum('m','M') CHARACTER SET binary COLLATE binary PATH", "`v` varchar(9) PATH"] {
                 assert!(insert.contains(declared), "{declared} in {insert}");
             }
         }

@@ -24,7 +24,7 @@ gc_order_corr_mid.sql: one () -> { o: json { n: int64, s: { g: string? }? } }
 gc_order_corr_top.sql: one () -> { o: json? }
 gc_order_corr_top_item.sql: one () -> { n: bigint, o: json? }
 gc_sep_corr_top_item.sql: one () -> { n: bigint, o: json?, m: int | bigint? }
-group_by_alias_shared.sql: many () -> { o: json { n: int64, m: int32? }, tag: varchar(≤20) }
+group_by_alias_shared.sql: many () -> { o: json { n: int64, m: int32 }, tag: varchar(≤20) }
 group_by_expr_alias.sql: one () -> { o: json { k: string?, c: int64, a: int32?[] }? }
 having_only_sub.sql: many () -> { o: json { name: string?, x: string? }? }
 having_only_sub_expr.sql: many () -> { id: int, o: json { x: string?, n: int64? }? }

@@ -8,7 +8,7 @@ either_count.sql: many () -> { store: int, total: decimal?, best: int | bigint? 
 empty_table.sql: many () -> { qty: decimal, ids: json int32[] }
 expression_argument.sql: many () -> { best: decimal }
 grouped_count.sql: many () -> { store: int, total: decimal, lo: decimal, hi: decimal, mean: decimal }
-in_object.sql: many () -> { doc: json { qty: number(decimal)?, ids: int32[], amounts: number(decimal)?[] } }
+in_object.sql: many () -> { doc: json { qty: number(decimal), ids: int32[], amounts: number(decimal)?[] } }
 lateral_outer.sql: many () -> { id: int, best: decimal? }
 left_joined.sql: many () -> { id: int, best: decimal, ids: json int32?[] }
 left_joined_rows_only.sql: many () -> { id: int, best: int | bigint? }

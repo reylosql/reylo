@@ -511,7 +511,7 @@ fn sqlite(located: &Located, queries: &Path, url: &str, sql: &str) -> Result<Val
     let statement = statement_key(Dialect::Sqlite, sql).expect("the feature builds the engine");
     let invalid = |_| format!("Cannot read the SQLite URL ({}). Check the host and path.", located.source);
     let path = PathBuf::from(reylo_engine::project::sqlite_path(url, &located.root).map_err(invalid)?);
-    let server = path.to_string_lossy().to_string();
+    let server = reylo_engine::project::sqlite_name(url, &located.root).map_err(invalid)?;
     // A file that is gone is a database that cannot be reached: the entries are used as they are.
     if !path.exists() {
         return offline(located, queries, &statement, &server, !located.given, &located.cannot_connect(url, "it does not exist"));
