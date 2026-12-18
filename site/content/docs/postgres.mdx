@@ -468,7 +468,7 @@ Over no rows, JSON aggregates return SQL null on all Postgres versions. On Postg
 
 **Null-skipping JSON arrays**
 
-Reylo infers typed items for `json_arrayagg(x)` and `json_array(select x …)`, plus `json_agg_strict(x)` and `jsonb_agg_strict(x)`, on Postgres 16+. All four skip SQL null inputs by default, while JSON null stays an item. A plain query of the three aggregates returns one row even on empty input. The subquery form doesn't group rows. Passing NULL ON NULL to the first keeps SQL nulls, and skipping every input returns an empty array:
+Reylo infers typed items for `json_arrayagg(x)` and `json_array(select x …)`, plus `json_agg_strict(x)` and `jsonb_agg_strict(x)`, on Postgres 16+. An ungrouped query of the three aggregates returns one row even on empty input. The subquery form doesn't group rows. All four skip SQL nulls by default, while JSON null stays an item. Skipping every input returns an empty array, and passing NULL ON NULL to the first keeps SQL nulls:
 
 <Pairs>
 

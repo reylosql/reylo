@@ -266,19 +266,19 @@ impl Builder<'_> {
                     // result is text, written as a value.
                     "isnull" | "coalesce" if args.len() == 2 && (top || name == "isnull") => {
                         let (first, empty) = (arg(args[0])?, arg(args[1])?);
-                        // Inside a document a `without_array_wrapper` subquery stays text, and so
-                        // does `isnull` of it.
-                        let mut inner = first;
-                        while let Expr::Nested(e) = inner {
-                            inner = e;
-                        }
-                        if !top && matches!(inner, Expr::Subquery(q) if is_for_json(q) && unwrapped(q)) {
-                            return Some(Json::Text { nullable: text(empty).is_none() });
-                        }
                         let mut s = self.shape(first, level, top)?;
+                        // Inside a document ISNULL preserves the first argument's JSON marker.
+                        // A constructor that never returns NULL never writes its fallback.
+                        if !top && !s.nullable() {
+                            return Some(s);
+                        }
                         match (&mut s, text(empty).as_deref()) {
                             (Json::Array { .. }, Some("[]")) | (Json::Record { .. }, Some("{}")) => {}
                             (Json::Object { keys, .. }, Some("{}")) => keys.iter_mut().for_each(|k| k.absent = true),
+                            (Json::Text { .. }, fallback) => return Some(Json::Text { nullable: fallback.is_none() }),
+                            // Another fallback can change the shape. It's still embedded as JSON,
+                            // but a top-level result could be arbitrary text, not ours to parse.
+                            (_, fallback) if !top => return Some(Json::Any { nullable: fallback.is_none() }),
                             _ => return None,
                         }
                         set_nullable(&mut s, false);
@@ -486,6 +486,16 @@ mod tests {
         assert_eq!(planned("select dbo.json_arrayagg(price) from items").columns, [None]);
         let p = planned("select user_id, json_objectagg(title : score) as by_title, json_arrayagg(id order by id) as ids, json_object('n': count(*)) as summary from posts group by user_id");
         assert_eq!(p.probes, ["SELECT score AS [v0], id AS [v1] FROM posts", "SELECT count(*) AS [v0] FROM posts GROUP BY user_id"]);
+    }
+
+    #[test]
+    fn isnull_keeps_the_embedded_document_not_its_sql_text() {
+        let p = planned("select json_arrayagg(isnull(json_array(price), '[]')), json_object('v': isnull(json_arrayagg(id), '[0]')), isnull(json_arrayagg(id), 'text') from items");
+        let Some(Json::Array { items, .. }) = &p.columns[0] else { panic!() };
+        assert!(matches!(items.as_ref(), Json::Tuple { nullable: false, .. }));
+        let Some(Json::Object { keys, .. }) = &p.columns[1] else { panic!() };
+        assert_eq!(keys[0].value, Json::Any { nullable: false });
+        assert_eq!(p.columns[2], None);
     }
 
     #[test]

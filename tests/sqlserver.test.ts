@@ -393,6 +393,9 @@ test("SQL Server: the JSON for json and json_object build is typed as what they 
       assert.deepEqual(plain(await outerArrays.run(db.pool)), [{ id: 1, prices: ["922337203685477.5807"] }, { id: 2, prices: [] }]);
       const big = await built(root, "big", "select json_arrayagg(big order by id) as ids from t");
       await assert.rejects(big.run(db.pool, {}), /Column "ids" holds, inside its JSON at \/0, the integer .*past 2\^53 - 1/);
+      const arrayDefaults = await built(root, "array_defaults", `select json_arrayagg(isnull(json_array(price), '[]') order by id) as prices,
+        json_arrayagg(coalesce(json_array(id), '[]') order by id) as strings from t`);
+      assert.deepEqual(plain(await arrayDefaults.run(db.pool)), { prices: [["922337203685477.5807"], []], strings: ["[1]", "[2]"] });
       const mixed = await built(root, "mixed", `select g, json_objectagg(id : price) as prices, json_arrayagg(id order by id desc) as ids,
         json_object('n':count(*)) as summary from (select 1 as g, id, price from t) s group by g`);
       assert.deepEqual(plain(await mixed.run(db.pool)), [{ g: 1, prices: { "1": "922337203685477.5807", "2": null }, ids: [2, 1], summary: { n: 2 } }]);

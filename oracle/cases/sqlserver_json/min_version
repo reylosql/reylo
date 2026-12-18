@@ -1,4 +1,5 @@
 arrayagg.sql 17
+arrayagg_defaults.sql 17
 arrayagg_empty.sql 17
 arrayagg_grouped.sql 17
 arrayagg_mixed.sql 17

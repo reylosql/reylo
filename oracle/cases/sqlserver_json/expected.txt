@@ -2,6 +2,7 @@ array.sql: many () -> { a: json [int32, string] }
 array_null_on_null.sql: many () -> { a: json [int32, string?] }
 array_skips_nulls.sql: many () -> { a: json (int32 | string)[] }
 arrayagg.sql: one () -> { present: json string[]?, all_names: json string?[]? }
+arrayagg_defaults.sql: one () -> { doc: json ({ scores?: [number(decimal)][], docs?: any[], objects?: ({ id: int32 })[], strings?: string[] })[]? }
 arrayagg_empty.sql: one () -> { scores: json number(decimal)[]?, fallback: json number(decimal)[] }
 arrayagg_grouped.sql: many () -> { user_id: int, scores: json number(decimal)[], details: json ({ id: int32, title: string })[] }
 arrayagg_mixed.sql: many () -> { user_id: int, by_title: json { *: number(decimal) }, ids: json int32[], summary: json { n: int32? } }
@@ -25,6 +26,7 @@ json_query_promoted.sql: one () -> { doc: json ({ id: int32, first?: { title: st
 nested.sql: many () -> { id: int, posts: json ({ id: int32, title: string, body?: string, score: number(decimal), at: string, tag?: string(/^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$/) })[]? }
 nested_coalesce.sql: one () -> { doc: json ({ id: int32, posts?: string })[]? }
 nested_isnull.sql: one () -> { doc: json ({ id: int32, posts: ({ id: int32 })[] })[]? }
+nested_isnull_constructors.sql: many () -> { doc: json { tuple: [number(decimal)], object: { id: int32 }, part: any, text: string? } }
 nested_isnull_promoted.sql: one () -> { doc: json ({ id: int32, first: { id?: int32 } })[]? }
 nested_isnull_unwrapped.sql: one () -> { doc: json ({ id: int32, first: string })[]? }
 nested_isnull_unwrapped_empty.sql: one () -> { doc: json ({ id: int32, first: string })[]? }
