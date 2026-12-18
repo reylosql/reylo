@@ -100,7 +100,9 @@ pub enum HostErrorKind {
     Ended,
     /// Another session's lock on a table the statement names, waited for until the session's
     /// limit (Postgres's and SQL Server's `lock_timeout`, MySQL's `lock_wait_timeout`, ClickHouse's
-    /// `lock_acquire_timeout`), or for a second by a plan read for its note. The connection may still
+    /// `lock_acquire_timeout`), or for a second by a plan read for its note; on SQLite, a lock on the
+    /// file past the connection's busy timeout, or the write-ahead log's locks moving under every try
+    /// (`clients::rusqlite`). The connection may still
     /// have describes queued behind the same lock.
     Locked,
     /// The server failed what it was asked for a reason of its own, as a cancel, a deadlock, its
@@ -305,7 +307,8 @@ pub enum Failure {
     /// A MySQL URL reached a server that is not MySQL: MariaDB, named as its `version()` names it.
     NotMysql(String),
     /// The analysis waited for another session's lock on a table the statement names until the
-    /// session's limit, which says nothing of the statement: the next analysis asks again.
+    /// session's limit, which says nothing of the statement: the next analysis asks again. A SQLite
+    /// catalog read that met a lock on the file is read again (`sqlite::Session::catalog`).
     Locked(String),
     /// Anything else: a URL that cannot be read, TLS settings, an error from the server.
     Error(String),

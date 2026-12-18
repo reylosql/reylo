@@ -1520,12 +1520,29 @@ pub async fn read_mysql(session: &mut crate::mysql::Session) -> Result<SchemaDes
 
 #[cfg(feature = "sqlite")]
 pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescriptor, crate::Failure> {
-    let table_rows = session
+    let tables = session.catalog(read_sqlite_tables)?;
+    Ok(SchemaDescriptor {
+        dialect: DialectVersion { name: "sqlite".into(), version: session.version.clone() },
+        default_schema: Some("main".into()),
+        schemas: Vec::new(),
+        extensions: Vec::new(),
+        charset: None,
+        collation: None,
+        tables,
+        types: Vec::new(),
+        routines: Vec::new(),
+    })
+}
+
+/// The tables and views of [`read_sqlite`]'s read of the catalog.
+#[cfg(feature = "sqlite")]
+pub(crate) fn read_sqlite_tables(catalog: &mut crate::sqlite::Catalog<'_>) -> Result<Vec<SchemaTable>, crate::Failure> {
+    let table_rows = catalog
         .query("select type, name, sql from sqlite_schema where type in ('table', 'view') and name not like 'sqlite!_%' escape '!' order by name")?;
 
     // strict & without_rowid flags from pragma_table_list.
     let mut table_flags: HashMap<String, (bool, bool)> = HashMap::new();
-    for r in session.query("select name, wr, strict from pragma_table_list where schema = 'main'")? {
+    for r in catalog.query("select name, wr, strict from pragma_table_list where schema = 'main'")? {
         if let Some(name) = text(&r, 0) {
             table_flags.insert(name, (flag(&r, 1), flag(&r, 2)));
         }
@@ -1533,7 +1550,7 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
 
     let trig_rows = optional_rows(
         "SQLite triggers",
-        session.query("select tbl_name, name, sql from sqlite_schema where type = 'trigger' and name not like 'sqlite!_%' escape '!' order by tbl_name, name"),
+        catalog.query("select tbl_name, name, sql from sqlite_schema where type = 'trigger' and name not like 'sqlite!_%' escape '!' order by tbl_name, name"),
     )?;
     let mut triggers_by_table: HashMap<String, Vec<SchemaTrigger>> = HashMap::new();
     for r in trig_rows {
@@ -1559,11 +1576,11 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
         let quoted = quote_double(&name);
         let literal_name = format!("'{}'", name.replace('\'', "''"));
 
-        let analyzed = analyzed_columns(session.analyze(&format!("select * from {quoted}")))?;
+        let analyzed = analyzed_columns(catalog.analyze(&format!("select * from {quoted}")))?;
 
-        let col_rows = session.query(&format!("select cid, name, type, \"notnull\", dflt_value, pk, hidden from pragma_table_xinfo({literal_name}) order by cid"))?;
+        let col_rows = catalog.query(&format!("select cid, name, type, \"notnull\", dflt_value, pk, hidden from pragma_table_xinfo({literal_name}) order by cid"))?;
         let idx_list = if kind == TableKind::Table {
-            session.query(&format!("select name, \"unique\", origin, partial from pragma_index_list({literal_name}) order by seq"))?
+            catalog.query(&format!("select name, \"unique\", origin, partial from pragma_index_list({literal_name}) order by seq"))?
         } else {
             Vec::new()
         };
@@ -1633,7 +1650,7 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
                 let origin = text(&ix, 2).unwrap_or_default();
                 let partial = flag(&ix, 3);
                 let idx_lit = format!("'{}'", idx_name.replace('\'', "''"));
-                let xinfo = session.query(&format!("select seqno, cid, name, desc, key from pragma_index_xinfo({idx_lit}) order by seqno"))?;
+                let xinfo = catalog.query(&format!("select seqno, cid, name, desc, key from pragma_index_xinfo({idx_lit}) order by seqno"))?;
                 let mut cols = Vec::new();
                 for ic in xinfo {
                     if !flag(&ic, 4) {
@@ -1659,7 +1676,7 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
                 if origin == "c" {
                     // Extract WHERE predicate for partial indexes from sqlite_schema if present.
                     let where_clause = if partial {
-                        session
+                        catalog
                             .query(&format!("select sql from sqlite_schema where type = 'index' and name = {idx_lit}"))?
                             .into_iter()
                             .next()
@@ -1675,7 +1692,7 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
         // Foreign keys.
         let mut fk_grouped: BTreeMap<i64, ForeignKey> = BTreeMap::new();
         if kind == TableKind::Table {
-            for fk in session.query(&format!("select id, seq, \"table\", \"from\", \"to\", on_update, on_delete from pragma_foreign_key_list({literal_name}) order by id, seq"))? {
+            for fk in catalog.query(&format!("select id, seq, \"table\", \"from\", \"to\", on_update, on_delete from pragma_foreign_key_list({literal_name}) order by id, seq"))? {
                 let id = int(&fk, 0);
                 let ref_table = text(&fk, 2).unwrap_or_default();
                 let from_col = text(&fk, 3).unwrap_or_default();
@@ -1741,18 +1758,7 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
         }
     }
     tables.sort_by(|a, b| a.name.cmp(&b.name));
-
-    Ok(SchemaDescriptor {
-        dialect: DialectVersion { name: "sqlite".into(), version: session.version.clone() },
-        default_schema: Some("main".into()),
-        schemas: Vec::new(),
-        extensions: Vec::new(),
-        charset: None,
-        collation: None,
-        tables,
-        types: Vec::new(),
-        routines: Vec::new(),
-    })
+    Ok(tables)
 }
 
 // ---------------------------------------------------------------------------------------------

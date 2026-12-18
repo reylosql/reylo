@@ -11,8 +11,10 @@ pub const QUERY: &str = "select type, name, tbl_name, coalesce(sql, '') from sql
 
 /// The count SQLite moves with every change to a file's schema and never moves back: read with
 /// [`QUERY`], in one transaction, and again once an analysis ends, it tells a schema changed and
-/// changed back while a statement was analyzed from one that never changed.
-pub const STAMP_QUERY: &str = "select schema_version from pragma_schema_version";
+/// changed back while a statement was analyzed from one that never changed. It is read by the
+/// statement, which no table of the file's can stand in for, where a table named
+/// `pragma_schema_version` would stand in for the pragma's table.
+pub const STAMP_QUERY: &str = "pragma schema_version";
 
 #[cfg(test)]
 mod tests {
