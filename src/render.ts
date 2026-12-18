@@ -253,7 +253,7 @@ function agreed(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal 
   const read = alternatives.flatMap((s, i) => (plans[i] !== undefined ? [plans[i]] : !admitsNumber(s) || integerOnly(s) || (dialect === "sqlite" && floatOnly(s)) ? [] : [undefined]));
   if (!read.length) return undefined;
   const first = read[0];
-  if (first === undefined || !read.every((at) => at !== undefined && JSON.stringify(at) === JSON.stringify(first))) return decimal === undefined ? undefined : false;
+  if (first === undefined || !read.every((at) => at !== undefined && sameReader(first, at))) return decimal === undefined ? undefined : false;
   let shared = first;
   for (const [i, schema] of alternatives.entries()) {
     if (plans[i] !== undefined) continue;
@@ -263,6 +263,21 @@ function agreed(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal 
     shared = kept;
   }
   return shared;
+}
+
+/** Compare the newly built plans, collecting the shapes allowed to nest from every
+ * alternative. They don't change where a number is read. */
+function sameReader(first: unknown, next: unknown): boolean {
+  if (first === next) return true;
+  if (Array.isArray(first)) return Array.isArray(next) && first.length === next.length && first.every((v, i) => sameReader(v, next[i]));
+  if (!first || !next || typeof first !== "object" || typeof next !== "object" || Array.isArray(next)) return false;
+  const a = first as Record<string, unknown>, b = next as Record<string, unknown>;
+  for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    if (key === "nested") {
+      if (Array.isArray(b.nested)) a.nested = [...(Array.isArray(a.nested) ? a.nested : []), ...b.nested];
+    } else if (!sameReader(a[key], b[key])) return false;
+  }
+  return true;
 }
 
 /** An alternative with no reader can put a float where another puts a 64-bit integer,
@@ -285,7 +300,7 @@ function sharedGuards(at: JsonNumbers, schema: unknown, dialect: Dialect): JsonN
     // An enclosing union compares the plans. Add only exceptions to the default.
     while (elements.length > (at.elements?.length ?? 0) && JSON.stringify(elements.at(-1)) === JSON.stringify(items || null)) elements.pop();
     const kept = { ...at, items, ...(elements.length && { elements }) };
-    if (kept.flat && (admitsArray(m.items) || prefix.some(admitsArray))) delete kept.flat;
+    if (kept.flat && (admitsArray(m.items) || prefix.some(admitsArray))) kept.nested = [...(at.nested ?? []), m];
     return items || elements.some(Boolean) || kept.flat ? kept : undefined;
   }
   const fields = (m.properties ?? {}) as Record<string, unknown>;

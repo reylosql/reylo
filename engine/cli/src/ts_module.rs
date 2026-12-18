@@ -369,11 +369,10 @@ fn agreed(alternatives: &[Value], dialect: Dialect, decimal: Option<&str>, root:
     }
     let Some(first) = read.first() else { return Some(None) };
     let Some(first) = *first else { return if decimal.is_none() { Some(None) } else { None } };
-    let first_text = first.to_string();
-    if !read.iter().all(|at| at.is_some_and(|v| v.to_string() == first_text)) {
+    let mut shared = first.clone();
+    if !read.iter().skip(1).all(|at| at.is_some_and(|v| same_reader(&mut shared, v))) {
         return if decimal.is_none() { Some(None) } else { None };
     }
-    let mut shared = first.clone();
     for (schema, plan) in alternatives.iter().zip(&plans) {
         if plan.is_some() {
             continue;
@@ -386,6 +385,28 @@ fn agreed(alternatives: &[Value], dialect: Dialect, decimal: Option<&str>, root:
         }
     }
     Some(Some(shared))
+}
+
+/// Collect the shapes allowed to nest from every alternative. They don't change
+/// where a number is read (src/render.ts, `sameReader`).
+fn same_reader(first: &mut Value, next: &Value) -> bool {
+    match (first, next) {
+        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter_mut().zip(b).all(|(left, right)| same_reader(left, right)),
+        (Value::Object(a), Value::Object(b)) => {
+            if a.keys().any(|k| k != "nested" && !b.contains_key(k)) {
+                return false;
+            }
+            for (key, value) in b {
+                if key == "nested" {
+                    a.entry(key.clone()).or_insert_with(|| json!([])).as_array_mut().unwrap().extend_from_slice(items(value));
+                } else if !a.get_mut(key).is_some_and(|left| same_reader(left, value)) {
+                    return false;
+                }
+            }
+            true
+        }
+        (left, right) => left == right,
+    }
 }
 
 /// An alternative with no reader can put a float where another puts a 64-bit integer,
@@ -409,7 +430,8 @@ fn shared_guards(at: &mut Value, schema: &Value, dialect: Dialect) -> bool {
         let prefix = items(&schema["prefixItems"]);
         let rest = schema.get("items").unwrap_or(&Value::Bool(true));
         if at["flat"] == true && (admits_array(rest) || prefix.iter().any(admits_array)) {
-            at.as_object_mut().unwrap().remove("flat");
+            let nested = at.as_object_mut().unwrap().entry("nested").or_insert_with(|| json!([]));
+            nested.as_array_mut().unwrap().push(schema.clone());
         }
         let mut elements = items(&at["elements"]).to_vec();
         let original = elements.len();

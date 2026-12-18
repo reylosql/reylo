@@ -535,6 +535,11 @@ test("Postgres: an object aggregate's values are typed as its value is, under an
     jsonb_build_object('v', array[id::bigint]) - 'x',
     case when note is not null then jsonb_build_object('v', jsonb_build_array(jsonb_build_array(tag))) end absent on null
   ) as doc from amounts where id = 1\n`;
+  const invalid = dimensions.replace("array[id::bigint]", "'{{9007199254740993}}'::bigint[]").replace("id = 1", "id = 2");
+  const deep = `select json_array(
+    json_array(array[qty], case when ok then jsonb_build_array(jsonb_build_array(tag)) end absent on null),
+    case when ok then json_array(array[qty], note absent on null) end absent on null
+  ) as doc from amounts where id = 1\n`;
   // Nine JSON columns, the last of which keeps its type whatever the ones before it take.
   const wide = `select ${Array.from({ length: 7 }, (_, i) => `(select jsonb_agg(w.cost) from amounts w where w.id > ${i}) as w${i}`).join(", ")}, (select jsonb_object_agg(k.tag, k.cost) from amounts k) as by_tag, jsonb_build_object('cost', a.cost) as doc from amounts a where a.id = 1\n`;
   const pg = driver("pg");
@@ -557,6 +562,8 @@ test("Postgres: an object aggregate's values are typed as its value is, under an
     const withNested = await built(root, "nested", nested);
     const withContainers = await built(root, "containers", containers);
     const withDimensions = await built(root, "dimensions", dimensions);
+    const invalidArray = await built(root, "invalid", invalid);
+    const deepArray = await built(root, "deep", deep);
     const widest = await built(root, "wide", wide);
     for (const db of [own.sql, client]) {
       const cost = "1234567890123456.123456789012";
@@ -574,6 +581,8 @@ test("Postgres: an object aggregate's values are typed as its value is, under an
       await assert.rejects(withNested.run(db), /at \/0\/0\/alpha, the integer 9007199254740992/);
       assert.deepEqual({ ...((await withContainers.run(db)) as object) }, { doc: [{ v: { alpha: 1 } }, { v: [1e16] }] });
       assert.deepEqual({ ...((await withDimensions.run(db)) as object) }, { doc: [{ v: [1] }, { v: [["alpha"]] }] });
+      await assert.rejects(invalidArray.run(db), /a Postgres array of more than one dimension/);
+      await assert.rejects(deepArray.run(db), /at \/0\/0\/0, the integer 9007199254740992/);
       const rows = ((await byBucket.run(db)) as object[]).map((row) => ({ ...row }));
       assert.deepEqual(rows, [
         { bucket: "busy", totals: { alpha: "1234567890123456.123456789012", beta: "15.000000000001" }, notes: { alpha: { note: "warm", paid: true }, beta: { note: null, paid: false } } },

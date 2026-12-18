@@ -81,13 +81,14 @@ test("a Postgres module with an array column and no hold of its dimensions is re
   definePostgresQuery({ ...def, columns: [["tags", "text[]"], ["tags", "text"]] } as never);
 });
 
-test("the renderer and the emitted module guard only the paths where a JSON union cannot put a float in place of an integer", async () => {
+test("the renderer and the emitted module agree on integer and dimension checks across JSON alternatives", async () => {
   const template = FIXTURES.find((f) => f.name.startsWith("postgres"))!.input;
   const int = { type: "integer", format: "int64" };
   const small = { type: "integer", format: "int32" };
   const float = { type: "number", format: "double" };
   const object = (properties: object) => ({ type: "object", properties, additionalProperties: false });
   const pair = (v: object) => ({ type: "array", prefixItems: [v, int], items: false });
+  const tuple = { type: "array", prefixItems: [{ type: "array", prefixItems: [{ type: "string" }], items: false }], items: false };
   const either = (a: object, b: object) => checked({ anyOf: [a, b] });
   const columns = [
     either(object({ v: int, id: int }), object({ v: float })),
@@ -97,7 +98,8 @@ test("the renderer and the emitted module guard only the paths where a JSON unio
     either({ type: "array", items: int }, { type: "array", prefixItems: [float], items: false }),
     either({ type: "object", additionalProperties: int }, object({ n: small })),
     either({ type: "array", items: int }, { type: "array", prefixItems: [small], items: false }),
-    either(object({ v: { type: "array", items: int } }), object({ v: { type: "array", prefixItems: [{ type: "array", prefixItems: [{ type: "string" }], items: false }], items: false } })),
+    either(object({ v: { type: "array", items: int } }), object({ v: tuple })),
+    either({ type: "array", items: int }, { anyOf: [{ type: "array", items: int }, tuple] }),
   ].map((type, i) => ({ name: `c${i}`, type }));
   const expected = [
     { keys: [["id", "integer"]] },
@@ -107,7 +109,8 @@ test("the renderer and the emitted module guard only the paths where a JSON unio
     { items: "integer", flat: true, elements: [null] },
     { keys: [], others: "integer" },
     { items: "integer", flat: true },
-    { keys: [["v", { items: "integer" }]] },
+    { keys: [["v", { items: "integer", flat: true, nested: [tuple] }]] },
+    { items: "integer", flat: true, nested: [tuple] },
   ];
   assert.deepEqual(columns.map(({ type }) => jsonNumbers(type) ?? null), expected);
   assert.deepEqual(jsonNumbers(columns[0]!.type, "sqlite"), { keys: [["v", "integer"], ["id", "integer"]] });
