@@ -410,7 +410,7 @@ Built JSON read through a subquery's column, a view or `lag` loses SQLite's JSON
 
 **Over no rows**
 
-Over no rows, `json_group_array` returns `[]`, never `null`.
+Over no rows, `json_group_array` returns `[]` and `json_group_object(k, v)` returns `{}`, never null. Its dynamic keys infer typed values.
 
 <Pairs>
 

@@ -63,7 +63,7 @@ sqljson_inner_arrayagg.sql: one () -> { j: jsonb { t: string, a: any }? }
 sqljson_outer_arrayagg.sql: many () -> { j: jsonb { t: string, a: any }? }
 sqljson_outer_arrayagg_expr.sql: many () -> { j: jsonb { a: boolean, c: int64 }? }
 sqljson_outer_arrayagg_max.sql: many () -> { j: jsonb { a: any, m: int64 }? }
-sqljson_outer_objectagg.sql: many () -> { j: jsonb { t: string, a: any }? }
+sqljson_outer_objectagg.sql: many () -> { j: jsonb { t: string, a: { *: int64 }? }? }
 srf_lockstep_grouped.sql: one () -> { j: jsonb { s: int32?, t: int32?, c: int64 }? }
 srf_lockstep_sub.sql: one () -> { j: jsonb { s: int32?, t: int32? }? }
 sub_agg_of_sub.sql: one () -> { j: jsonb { a: int32?[]? }? }

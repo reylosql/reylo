@@ -318,9 +318,19 @@ pub const POSTGRES_GROUPED: &[&str] = &["sum", "avg", "min", "max", "bit_and", "
 /// NULL elements and all.
 pub const POSTGRES_GROUPED_NEVER_NULL: &[&str] = &["array_agg"];
 /// Postgres's JSON aggregates, which answer NULL only over no rows too: a group's `json_agg` is a
-/// JSON array, a NULL input written as a JSON null, and its `json_object_agg` an object, a NULL
-/// value written as a JSON null (a NULL key is an error).
-pub const POSTGRES_GROUPED_JSON: &[&str] = &["json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg"];
+/// JSON array and its `json_object_agg` an object. A NULL value is written as a JSON null unless
+/// the aggregate is strict. A NULL key is an error.
+pub const POSTGRES_GROUPED_JSON: &[&str] = &[
+    "json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg",
+    "json_object_agg_strict", "jsonb_object_agg_strict", "json_object_agg_unique", "jsonb_object_agg_unique",
+    "json_object_agg_unique_strict", "jsonb_object_agg_unique_strict",
+];
+
+/// An object aggregate takes a key and a value, an array aggregate a value alone. A call of
+/// the former with one argument can instead be a row's field of the same name.
+pub(crate) fn json_aggregate_arity(name: &str) -> Option<usize> {
+    POSTGRES_GROUPED_JSON.contains(&name).then_some(if name.contains("object_agg") { 2 } else { 1 })
+}
 
 /// Whether a SELECT may return a row its WHERE never passed: one whose GROUP BY may expand to
 /// the empty grouping set, which returns that set's row whatever it reads, and one with no GROUP BY
@@ -344,12 +354,13 @@ pub(crate) fn untested(s: &SelectStmt, json: Option<&serde_json::Value>, trust: 
             serde_json::Value::Object(map) => map.iter().any(|(key, child)| match key.as_str() {
                 // A sublink's test (`count(*) in (…)`) belongs to this query; only its subquery is nested.
                 "SubLink" => child.as_object().is_some_and(|sub| sub.iter().any(|(k, c)| walk(c, inside || k != "testexpr", trust, level))),
+                "JsonArrayQueryConstructor" => walk(child, true, trust, level),
                 "FuncCall" => {
                     let windowed = child.get("over").is_some_and(|o| !o.is_null());
                     (!windowed && may_aggregate(child, trust) && (!inside || level.is_none_or(|l| l.may_read(child)))) || walk(child, inside, trust, level)
                 }
-                // SQL/JSON's aggregates are nodes of their own.
-                "JsonArrayAgg" | "JsonObjectAgg" => !inside || level.is_none_or(|l| l.may_read(child)) || walk(child, inside, trust, level),
+                // SQL/JSON's aggregates are nodes of their own, a window call no aggregate either.
+                "JsonArrayAgg" | "JsonObjectAgg" => (crate::levels::windowed(key, child) == Some(false) && (!inside || level.is_none_or(|l| l.may_read(child)))) || walk(child, inside, trust, level),
                 _ => walk(child, inside, trust, level),
             }),
             serde_json::Value::Array(items) => items.iter().any(|i| walk(i, inside, trust, level)),
@@ -410,6 +421,9 @@ pub(crate) fn surely_aggregate(f: &serde_json::Value, trust: &Trust) -> bool {
     let names: Vec<&str> = f.get("funcname").and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(|n| n.pointer("/node/String/sval").and_then(serde_json::Value::as_str)).collect();
     let (["pg_catalog", name] | [name]) = names.as_slice() else { return false };
     let arity = f.get("args").and_then(serde_json::Value::as_array).map_or(0, Vec::len);
+    if POSTGRES_GROUPED_JSON.contains(name) {
+        return trust.aggregates(name, arity);
+    }
     (AGGREGATE_NAMES.iter().any(|list| list.contains(name)) && trust.aggregates(name, arity)) || trust.immutable.as_ref().is_some_and(|i| i.aggregates.contains(*name))
 }
 
@@ -432,8 +446,8 @@ fn aggregate(name: &str, arity: usize) -> Option<Aggregate> {
     if !matches!(arity, 1 | 2) {
         return None;
     }
-    if POSTGRES_GROUPED_JSON.contains(&name) {
-        Some(Aggregate::Json)
+    if let Some(expected) = json_aggregate_arity(name) {
+        (arity == expected).then_some(Aggregate::Json)
     } else if POSTGRES_GROUPED_NEVER_NULL.contains(&name) {
         Some(Aggregate::Array)
     } else {
@@ -1028,7 +1042,17 @@ impl Trust {
     /// Whether `name`, an operator or a function a rule reads, can only resolve to a built-in,
     /// whatever its operands.
     pub fn builtin(&self, name: &str) -> bool {
-        self.asked(name) && !self.shadowed.contains(name)
+        self.asked(name) && !self.shadowed.contains(name) && self.available(name)
+    }
+
+    /// Postgres 16 added the SQL/JSON aggregates and the strict aggregates they call. Before
+    /// then the same spelling may be a function of a user's or a field of a row.
+    pub(crate) fn sql_json_aggregates(&self) -> bool {
+        self.asked.is_none() || self.overloads.as_ref().and_then(|o| o.0.server_version).is_some_and(|v| v >= 160000)
+    }
+
+    fn available(&self, name: &str) -> bool {
+        !name.contains("_agg_") || !POSTGRES_GROUPED_JSON.contains(&name) || self.sql_json_aggregates()
     }
 
     /// Whether the host asked the catalog about `name` ([`Trust::asked`]).
@@ -1080,7 +1104,8 @@ impl Trust {
     /// Whether a call of the function `name` with `arity` arguments aggregates, as the built-in
     /// does, whichever overload of it the server picks: none of a user's, or every one an aggregate.
     pub(crate) fn aggregates(&self, name: &str, arity: usize) -> bool {
-        self.asked(name) && (self.builtin(name) || self.overloads.as_ref().and_then(|o| o.0.every_aggregate(name, arity)) == Some(true))
+        self.asked(name) && self.available(name) && json_aggregate_arity(name).is_none_or(|expected| arity == expected)
+            && (!self.shadowed.contains(name) || self.overloads.as_ref().and_then(|o| o.0.every_aggregate(name, arity)) == Some(true))
     }
 
     /// Whether an aggregate `depth` subqueries deep, placed at the query at `owner`, the statement's
@@ -1751,9 +1776,9 @@ fn aggregated(v: &serde_json::Value, trust: &Trust) -> bool {
     let name = call.get("funcname").and_then(|f| f.as_array()).and_then(|f| f.last()).and_then(|n| n.pointer("/node/String/sval")).and_then(|n| n.as_str()).unwrap_or_default();
     let arity = call.get("args").and_then(|a| a.as_array()).map_or(0, Vec::len);
     // The aggregates the rules read ([`Reader::aggregates`]).
-    const READ: &[&str] = &["count", "sum", "avg", "min", "max", "json_agg", "jsonb_agg", "array_agg", "bit_and", "bit_or", "bool_and", "bool_or", "every", "string_agg", "json_object_agg", "jsonb_object_agg"];
+    const READ: &[&str] = &["count", "sum", "avg", "min", "max", "array_agg", "bit_and", "bit_or", "bool_and", "bool_or", "every", "string_agg"];
     let window = call.get("over").is_some_and(|o| !o.is_null());
-    !window && (call.get("agg_star").and_then(|a| a.as_bool()) == Some(true) || (READ.contains(&name) && trust.aggregates(name, arity)))
+    !window && (call.get("agg_star").and_then(|a| a.as_bool()) == Some(true) || ((READ.contains(&name) || POSTGRES_GROUPED_JSON.contains(&name)) && trust.aggregates(name, arity)))
 }
 
 /// The names one node reads: a column reference's column (a whole row's, for its alias alone),
@@ -3983,7 +4008,8 @@ impl Reader<'_> {
                                 "sum" | "avg" | "min" | "max" | "json_agg" | "jsonb_agg" => f.args.len() == 1,
                                 // Postgres's other aggregates the rules read, each at its one arity.
                                 "array_agg" | "bit_and" | "bit_or" | "bool_and" | "bool_or" | "every" => self.dialect == Dialect::Postgres && f.args.len() == 1,
-                                "string_agg" | "json_object_agg" | "jsonb_object_agg" => self.dialect == Dialect::Postgres && f.args.len() == 2,
+                                "string_agg" => self.dialect == Dialect::Postgres && f.args.len() == 2,
+                                name if self.dialect == Dialect::Postgres => json_aggregate_arity(name) == Some(f.args.len()),
                                 "total" | "json_group_array" => self.dialect == Dialect::Sqlite && f.args.len() == 1,
                                 _ => false,
                             };
@@ -3993,6 +4019,17 @@ impl Reader<'_> {
                     return true;
                 }
                 f.args.iter().collect()
+            }
+            // A window call doesn't group rows, but a call inside its key, value or
+            // filter can, as in json_objectagg('n' : count(*)) over ().
+            Some(NodeEnum::JsonObjectAgg(a)) if self.dialect == Dialect::Postgres && self.trust.sql_json_aggregates() => {
+                let Some(c) = a.constructor.as_deref() else { return false };
+                if c.over.is_none() && from.is_none_or(|level| serde_json::to_value(a).is_ok_and(|call| level.owns_call(&call))) {
+                    return true;
+                }
+                let Some(arg) = a.arg.as_deref() else { return false };
+                let value = arg.value.as_deref().and_then(|v| v.raw_expr.as_deref());
+                arg.key.as_deref().into_iter().chain(value).chain(c.agg_filter.as_deref()).collect()
             }
             Some(NodeEnum::AExpr(a)) => a.lexpr.iter().chain(a.rexpr.iter()).map(|b| b.as_ref()).collect(),
             Some(NodeEnum::TypeCast(t)) => t.arg.iter().map(|b| b.as_ref()).collect(),

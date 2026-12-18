@@ -113,6 +113,8 @@ pub struct Overloads {
     /// Function names every built-in overload of which takes each argument as it is, which no
     /// implicit cast runs on.
     through: HashSet<String>,
+    /// The server version that supplies the built-ins, from the same session query.
+    pub(crate) server_version: Option<u32>,
     /// Function names a user's type also has: a call of one argument with no exact match may be a
     /// cast to it.
     typed: HashSet<String>,
@@ -213,6 +215,8 @@ impl Overloads {
                     }
                     "converts items" => out.converts_items.extend(a.zip(b)),
                     "through" => out.through.extend(name.map(str::to_string)),
+                    // Read the setting as text: a user's cast from text to int8 may change it.
+                    "version" => out.server_version = name.and_then(|s| s.parse().ok()),
                     "rows" => out.rows = oids(row.get(2)).map(|o| o.into_iter().collect()),
                     "scalars" => out.scalars.extend(oids(row.get(2)).unwrap_or_default()),
                     "column" => out.attributes.extend(name.map(str::to_string)),

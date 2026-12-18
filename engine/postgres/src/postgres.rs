@@ -413,8 +413,8 @@ pub const RELATION_COLUMNS_QUERY: RelationQuery = RelationQuery::new(concat!(
 /// - `cast from`: a built-in type no user's type has the name of, but a user's cast function
 ///   targets, with its oid and the built-in types that function's source is the base type of: a
 ///   cast to it from any other built-in type is a built-in one.
-/// - `raise`, from a server before 18, whose cast of a JSON null to a number or a boolean raises
-///   an error where 18 answers NULL ([`JSONB_CASTS_RAISE`]).
+/// - `version`, the server version number, which sets the JSON constructors available, what a
+///   cast of JSON null does, and which object aggregates are built in.
 /// - `deterministic`, from a database that holds no nondeterministic collation ([`DETERMINISTIC_ONLY`]).
 /// - `path cast`, from a database where a user's implicit cast, of any method, converts some type
 ///   to `path`, with those types: a `+` over a path and a value of one of them can be `path +
@@ -583,16 +583,13 @@ pub const TRUST_QUERY: &str = "WITH RECURSIVE \
     WHERE t.oid OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid AND t.typnamespace OPERATOR(pg_catalog.=) '11'::pg_catalog.oid \
     AND EXISTS (SELECT 1 FROM pg_catalog.pg_cast c WHERE c.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND c.casttarget OPERATOR(pg_catalog.=) t.oid AND c.castmethod OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\") \
     AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_type u WHERE u.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND u.typname OPERATOR(pg_catalog.=) t.typname) \
-    UNION ALL SELECT 'raise', NULL, NULL, NULL, NULL \
-    WHERE pg_catalog.to_number(pg_catalog.current_setting('server_version_num'::pg_catalog.text), '999999'::pg_catalog.text) OPERATOR(pg_catalog.<) '180000'::pg_catalog.numeric \
+    UNION ALL SELECT 'version', pg_catalog.current_setting('server_version_num'::pg_catalog.text), NULL, NULL, NULL \
     UNION ALL SELECT 'deterministic', NULL, NULL, NULL, NULL \
     WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_collation c WHERE NOT c.collisdeterministic) \
     UNION ALL SELECT 'path cast', NULL, ARRAY(SELECT c.castsource::pg_catalog.int8 FROM pg_catalog.pg_cast c WHERE c.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid \
     AND c.casttarget OPERATOR(pg_catalog.=) '602'::pg_catalog.oid AND c.castcontext OPERATOR(pg_catalog.=) 'i'::pg_catalog.\"char\" ORDER BY 1), NULL, NULL \
     WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_cast c WHERE c.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid \
     AND c.casttarget OPERATOR(pg_catalog.=) '602'::pg_catalog.oid AND c.castcontext OPERATOR(pg_catalog.=) 'i'::pg_catalog.\"char\")";
-/// The tag of [`TRUST_QUERY`]'s row that says the server is one before PostgreSQL 18.
-const JSONB_CASTS_RAISE: &str = "raise";
 /// The tag of [`TRUST_QUERY`]'s row that says the database holds no nondeterministic collation.
 const DETERMINISTIC_ONLY: &str = "deterministic";
 /// The tag of [`TRUST_QUERY`]'s row of the types a user's implicit cast converts to `path`.
@@ -880,13 +877,14 @@ fn trust_of(rows: Result<&[Vec<Value>], &DbError>) -> Trust {
                             }
                         }
                     }
-                    Some(JSONB_CASTS_RAISE) => trust.jsonb_casts_raise = true,
                     Some(DETERMINISTIC_ONLY) => trust.deterministic_only = true,
                     Some(PATHS_CAST_FROM) => trust.paths_cast_from = row.get(2).and_then(Value::as_array).into_iter().flatten().filter_map(as_u32).collect(),
                     _ => {}
                 }
             }
-            trust.overloads = Some(crate::resolution::Shared(std::sync::Arc::new(crate::resolution::Overloads::read(rows, &mut trust.shadowed))));
+            let catalog = crate::resolution::Overloads::read(rows, &mut trust.shadowed);
+            trust.jsonb_casts_raise = catalog.server_version.is_some_and(|v| v < 180000);
+            trust.overloads = Some(crate::resolution::Shared(std::sync::Arc::new(catalog)));
         }
         Err(_) => trust.shadowed.extend(operators.iter().chain(functions).map(|n| n.to_string())),
     }
@@ -7083,6 +7081,22 @@ mod tests {
         assert!(!std::ptr::eq(read, fresh) && fresh.shadowed == read.shadowed);
     }
 
+    fn version_row(version: u32) -> Vec<Value> {
+        vec![json!("version"), json!(version.to_string()), Value::Null, Value::Null, Value::Null]
+    }
+
+    #[test]
+    fn a_strict_object_aggregate_needs_a_server_that_has_it() {
+        let before = trust_of(Ok(&[version_row(150000), vec![json!("opaque f"), json!("jsonb_object_agg_strict"), Value::Null, json!(2), json!(0)]]));
+        let since = trust_of(Ok(&[version_row(160000)]));
+        for name in ["json_object_agg_strict", "jsonb_object_agg_strict"] {
+            assert!(!before.builtin(name) && !before.aggregates(name, 2));
+            assert!(since.builtin(name) && since.aggregates(name, 2));
+        }
+        assert!(before.builtin("jsonb_agg") && !before.sql_json_aggregates());
+        assert!(!since.aggregates("jsonb_object_agg", 1) && since.aggregates("jsonb_object_agg", 2));
+    }
+
     #[test]
     fn the_trust_query_says_whether_the_server_casts_a_jsonb_null() {
         let read = |rows: Result<Vec<Vec<Value>>, DbError>| {
@@ -7100,13 +7114,12 @@ mod tests {
         };
         let row = |tag: &str, name: Value| vec![json!(tag), name, Value::Null, Value::Null, Value::Null];
         let shadow = vec![json!("opaque f"), json!("lower"), Value::Null, json!(1), json!(8)];
-        // A server before 18 answers with one row more: its cast of a JSON null raises an error,
-        // where 18 returns an SQL NULL.
-        let before = read(Ok(vec![shadow.clone(), row("cast", json!("int4")), row("raise", Value::Null)]));
+        // Before 18 a cast of a JSON null raises an error where 18 returns an SQL NULL.
+        let before = read(Ok(vec![shadow.clone(), row("cast", json!("int4")), version_row(170000)]));
         assert!(before.jsonb_casts_raise);
         assert!(before.shadowed.contains("lower") && before.cast_targets.as_ref().unwrap().contains("int4"));
-        assert!(!before.shadowed.contains("raise") && !before.cast_targets.as_ref().unwrap().contains("raise"));
-        let later = read(Ok(vec![shadow, row("cast", json!("int4"))]));
+        assert!(!before.shadowed.contains("version") && !before.cast_targets.as_ref().unwrap().contains("version"));
+        let later = read(Ok(vec![shadow, row("cast", json!("int4")), version_row(180000)]));
         assert!(!later.jsonb_casts_raise && later.overloads.is_some());
         // A database that holds no nondeterministic collation says so with one row.
         assert!(!later.deterministic_only && read(Ok(vec![row("deterministic", Value::Null)])).deterministic_only);

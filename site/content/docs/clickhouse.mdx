@@ -188,6 +188,8 @@ Selecting one of these types raises a type-check error suggesting an alternative
 | `AggregateFunction` | `finalizeAggregation(x)` or an aggregate with `-Merge` |
 | Intervals, `Time`, `Time64` | `toString(x)` or `toInt64(x)` |
 
+ClickHouse has no JSON object aggregate; use native `Map(K, V)` for key-value data instead. Reylo represents `Map(K, V)` as `{ key, value }` pairs because keys can repeat, while `toJSONString()` returns plain text.
+
 ## Nullability
 
 A column can be null only when ClickHouse types it as `Nullable` or `Variant`. ClickHouse uses default values instead of `NULL` in several places where other SQL databases don't:

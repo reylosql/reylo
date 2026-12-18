@@ -805,7 +805,7 @@ impl Builder<'_> {
                         self.in_aggregate -= 1;
                         self.in_window -= window;
                         if keyed {
-                            Shape::Record { values: Box::new(items), non_null: has_a_row }
+                            Shape::Record { values: Box::new(items), non_null: has_a_row, skips_nulls: false }
                         } else {
                             Shape::Array { items: Box::new(items), non_null: has_a_row, distinct: false }
                         }
@@ -1185,7 +1185,7 @@ fn force_nullable(shape: Shape) -> Shape {
     match shape {
         Shape::Object { fields, .. } => Shape::Object { fields, non_null: false },
         Shape::Array { items, distinct, .. } => Shape::Array { items, non_null: false, distinct },
-        Shape::Record { values, .. } => Shape::Record { values, non_null: false },
+        Shape::Record { values, skips_nulls, .. } => Shape::Record { values, non_null: false, skips_nulls },
         Shape::Tuple { items, skips_nulls, .. } => Shape::Tuple { items, non_null: false, skips_nulls },
         Shape::Guarded { shape, probe, index, parsed } => Shape::Guarded { shape: Box::new(force_nullable(*shape)), probe, index, parsed },
         other => other,
@@ -1197,7 +1197,7 @@ fn force_nullable(shape: Shape) -> Shape {
 fn filled(shape: Shape) -> Shape {
     match shape {
         Shape::Array { items, distinct, .. } => Shape::Array { items, non_null: true, distinct },
-        Shape::Record { values, .. } => Shape::Record { values, non_null: true },
+        Shape::Record { values, skips_nulls, .. } => Shape::Record { values, non_null: true, skips_nulls },
         Shape::Guarded { shape, probe, index, parsed } => Shape::Guarded { shape: Box::new(filled(*shape)), probe, index, parsed },
         other => other,
     }
@@ -1744,7 +1744,7 @@ mod tests {
         }
         assert_eq!(shape("coalesce((select json_object('id', p.id) from posts p limit 1), json_object())"), None);
         // An object aggregate under an empty object, as an array aggregate under an empty array.
-        let record = |non_null: bool| Some(Shape::Record { values: Box::new(Shape::Column { probe: 0, index: 0 }), non_null });
+        let record = |non_null: bool| Some(Shape::Record { values: Box::new(Shape::Column { probe: 0, index: 0 }), non_null, skips_nulls: false });
         assert_eq!(shape("json_objectagg(u.name, u.id)"), record(false));
         for guard in ["json_object()", "cast('{}' as json)", "cast(' { } ' as json)", "json_object(), (json_object())"] {
             assert_eq!(shape(&format!("coalesce(json_objectagg(u.name, u.id), {guard})")), record(true), "{guard}");
@@ -1819,7 +1819,7 @@ mod tests {
         let shaped = plan(&q, &Columns::new());
         // The key is text whatever it reads, so only the value is probed.
         assert_eq!(shaped.probes.iter().map(|p| p.sql.as_str()).collect::<Vec<_>>(), ["SELECT u.id, u.id = 1 FROM users u"]);
-        let Some((0, Shape::Record { values, non_null: true })) = shaped.columns.first() else { panic!("{:?}", shaped.columns) };
+        let Some((0, Shape::Record { values, non_null: true, .. })) = shaped.columns.first() else { panic!("{:?}", shaped.columns) };
         // The object in it reads its comparison itself, before the aggregate copies the document.
         assert!(matches!(values.as_ref(), Shape::Object { fields, non_null: true } if fields.len() == 2));
         assert_eq!((shaped.booleans.clone(), shaped.either.clone()), (vec![(0, 1)], vec![]));

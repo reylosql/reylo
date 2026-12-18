@@ -405,6 +405,9 @@ function json_each_text(json) returns setof record  # a row's value is NULL for 
 function json_object(text[]) returns json
 function json_object(text[], text[]) returns json
 function json_object_agg("any", "any") returns json, aggregate, not strict
+function json_object_agg_strict("any", "any") returns json, aggregate, not strict
+function json_object_agg_unique("any", "any") returns json, aggregate, not strict
+function json_object_agg_unique_strict("any", "any") returns json, aggregate, not strict
 function json_object_keys(json) returns setof text
 function json_typeof(json) returns text
 function jsonb_agg(anyelement) returns jsonb, aggregate, not strict
@@ -417,6 +420,9 @@ function jsonb_build_object() returns jsonb, not strict
 function jsonb_each(jsonb) returns setof record
 function jsonb_each_text(jsonb) returns setof record  # a row's value is NULL for a JSON null: its value column is read as nullable
 function jsonb_object_agg("any", "any") returns jsonb, aggregate, not strict
+function jsonb_object_agg_strict("any", "any") returns jsonb, aggregate, not strict
+function jsonb_object_agg_unique("any", "any") returns jsonb, aggregate, not strict
+function jsonb_object_agg_unique_strict("any", "any") returns jsonb, aggregate, not strict
 function jsonb_object_keys(jsonb) returns setof text
 function jsonb_pretty(jsonb) returns text
 function jsonb_strip_nulls(jsonb) returns jsonb

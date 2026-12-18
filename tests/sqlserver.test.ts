@@ -341,6 +341,38 @@ test("SQL Server: the JSON for json and json_object build is typed as what they 
     assert.deepEqual([rows[1]!.rows[0]!.id, rows[1]!.rows[0]!.flag, "label" in rows[1]!.rows[0]!], [2, false, false]);
     assert.deepEqual(rows[0]!.o, { id: 1, title: "héllo 😀" });
     assert.deepEqual(rows[1]!.o, { id: 2, title: null });
+    // SQL Server 2025 adds JSON_OBJECTAGG. As with FOR JSON, the server sends its digits as text.
+    const version = await db.pool.request().query("select cast(serverproperty('ProductMajorVersion') as int) as major");
+    if (version.recordset[0].major >= 17) {
+      const maps = "select json_objectagg(id : amount) as amounts, json_objectagg(id : amount absent on null) as present from t";
+      const mapped = await declarations(root, { "maps.sql": maps });
+      assert.equal(types(mapped["maps.sql"]!).row, "{ amounts: { [key: string]: string | null } | null; present: { [key: string]: string } | null }");
+      const read = await built(root, "maps", maps);
+      assert.deepEqual(plain(await read.run(db.pool)), { amounts: { "1": "12345678.1234", "2": null }, present: { "1": "12345678.1234" } });
+      const nested = await built(root, "nested", "select json_object('by_id':json_objectagg(id :amount)) as doc from t");
+      assert.deepEqual(plain(await nested.run(db.pool)), { doc: { by_id: { "1": "12345678.1234", "2": null } } });
+      const correlated = await built(root, "correlated", "select (select json_objectagg(u.id : u.amount) from t u where u.id = t.id) as amounts from t order by id");
+      assert.deepEqual(plain(await correlated.run(db.pool)), [{ amounts: { "1": "12345678.1234" } }, { amounts: { "2": null } }]);
+      const outer = await built(root, "outer_value", "select (select json_objectagg('cost':amount)) as costs from t where id = 1");
+      assert.deepEqual(plain(await outer.run(db.pool)), { costs: { cost: "12345678.1234" } });
+      const inputs = await built(root, "inputs", "select (select json_objectagg(b.k : b.v) from (values (a.id, a.amount)) b(k, v)) as amounts from t a order by a.id");
+      assert.deepEqual(plain(await inputs.run(db.pool)), [{ amounts: { "1": "12345678.1234" } }, { amounts: { "2": null } }]);
+      const defaults = await built(root, "defaults", `select json_object(
+        'all':(select (json_objectagg(id : amount)) from t),
+        'wrapped':(select isnull(json_objectagg(id : amount), '{}') from t),
+        'empty':isnull((select json_objectagg(id : amount) from t where id < 0), '{}'),
+        'text':(select coalesce(json_objectagg(id : amount), '{}') from t)
+      ) as doc`);
+      const doc = (await defaults.run(db.pool)).doc;
+      assert.deepEqual(plain(doc.all), { "1": "12345678.1234", "2": null });
+      assert.deepEqual(plain(doc.wrapped), plain(doc.all));
+      assert.deepEqual(plain(doc.empty), {});
+      assert.equal(typeof doc.text, "string");
+      const empty = await built(root, "empty", maps + " where id < 0");
+      assert.deepEqual(plain(await empty.run(db.pool)), { amounts: null, present: null });
+      const wide = await built(root, "wide", "select json_objectagg(id : big) as quantities from t");
+      await assert.rejects(wide.run(db.pool), /at \/1, the integer 9007199254740992/);
+    }
   } finally {
     await db.drop();
   }

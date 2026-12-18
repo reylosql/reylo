@@ -1,8 +1,8 @@
 //! The JSON a SQL Server statement builds, typed: a scalar subquery that ends in `for json`, and
-//! SQL Server 2022's `json_object` and `json_array`. Each is read into a shape ([`Json`]) whose
-//! values are typed by a probe: a statement that selects them over their own `FROM`, which the
-//! server describes. What SQL Server writes there (its documentation of `FOR JSON` and of the
-//! constructors):
+//! SQL Server 2022's `json_object` and `json_array`, and 2025's `json_objectagg`. Each is read
+//! into a shape ([`Json`]) whose values are typed by a probe: a statement that selects them
+//! over their own `FROM`, which the server describes. What SQL Server writes there (its
+//! documentation of `FOR JSON` and of the constructors):
 //!
 //! - `for json path` writes an array of one object per row, keyed by each column's name; a name
 //!   with dots (`[author.name]`) nests its last part in objects named by the others. A column
@@ -25,20 +25,18 @@ use crate::sqlserver::Described1;
 use reylo_engine_core::types::{Field, Kind, Slot, TupleType, Type};
 use sqlparser::ast::{Expr, ForClause, ForJson, FunctionArg, FunctionArgExpr, FunctionArgOperator, FunctionArgumentClause, FunctionArguments, GroupByExpr, JsonNullClause, Query, SelectItem, SetExpr, Statement, TableWithJoins, Value};
 
-/// How many probes one statement may cost; past it its JSON is left untyped rather than turning
-/// one describe into dozens.
-const MAX_PROBES: usize = 8;
-
 /// A JSON value a statement builds.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Json {
     /// An object of these keys; `nullable` where the whole may be SQL NULL. `dotted` for one a
     /// dotted name makes, which is left out where every key of it is.
     Object { keys: Vec<Key>, nullable: bool, dotted: bool },
+    /// An object keyed by the rows of an aggregate, its value typed before grouping.
+    Record { values: Box<Json>, absent_on_null: bool, nullable: bool },
     /// An array of these items.
     Array { items: Box<Json>, nullable: bool },
     /// `json_array(…)`: these values, in order, a NULL one left out where `skips_nulls`.
-    Tuple { items: Vec<Json>, skips_nulls: bool },
+    Tuple { items: Vec<Json>, skips_nulls: bool, nullable: bool },
     /// A SQL value written as JSON: column `index` of probe `probe`.
     Value { probe: usize, index: usize },
     /// JSON nothing types, as `json_query` of a text column.
@@ -69,22 +67,37 @@ pub struct Plan {
     pub probes: Vec<String>,
 }
 
-/// One `SELECT`'s scope: its `FROM`, as written and by the names it gives tables, and the
-/// expressions its JSON reads as values.
+/// The rows visible to a SELECT's expressions and correlated subqueries.
 #[derive(Clone)]
-struct Level {
+struct Scope {
     from: String,
     names: Vec<String>,
     group_by: String,
+}
+
+#[derive(Clone)]
+struct Level {
+    scope: Scope,
+    /// A plain group holds an input row. A total or an ungrouped aggregate may have none.
+    nonempty: bool,
+    /// The result expressions share a probe, and an aggregate's inputs share an ungrouped one.
+    probe: Option<usize>,
+    inputs: Option<usize>,
     /// The levels around this one, nearest last, whose names a correlated value may read.
-    outer: Vec<(String, Vec<String>)>,
+    outer: Vec<Scope>,
+}
+
+impl Level {
+    fn nested(&self, select: &sqlparser::ast::Select) -> Level {
+        let mut outer = self.outer.clone();
+        outer.push(self.scope.clone());
+        level(select, outer)
+    }
 }
 
 struct Builder<'a> {
     /// Per probe: its level and its value expressions.
     probes: Vec<(Level, Vec<Expr>)>,
-    /// A value found no probe to go to, past [`MAX_PROBES`].
-    too_many: bool,
     /// Whose each subquery's aggregates are, which says whether it returns one row.
     levels: &'a Levels<'a>,
 }
@@ -94,13 +107,9 @@ pub fn plan(statement: &Statement, levels: &Levels) -> Plan {
     let Statement::Query(q) = statement else { return Plan::default() };
     let SetExpr::Select(select) = q.body.as_ref() else { return Plan::default() };
     let widths = select.projection.iter().map(|item| (!matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))).then_some(1)).collect();
-    let mut b = Builder { probes: Vec::new(), too_many: false, levels };
-    let top = level(&select.from, &select.group_by, Vec::new());
-    let mut top_probe = None;
-    let columns: Vec<Option<Json>> = select.projection.iter().map(|item| item_expr(item).and_then(|e| b.shape(e, &top, &mut top_probe, true))).collect();
-    if b.too_many || columns.iter().all(Option::is_none) {
-        return Plan { columns: vec![None; columns.len()], widths, probes: Vec::new() };
-    }
+    let mut b = Builder { probes: Vec::new(), levels };
+    let mut top = level(select, Vec::new());
+    let columns: Vec<Option<Json>> = select.projection.iter().map(|item| item_expr(item).and_then(|e| b.shape(e, &mut top, true))).collect();
     // A probe reads the statement's `with` queries as the statement does.
     let with = q.with.as_ref().map(|w| format!("{w} ")).unwrap_or_default();
     Plan { columns, widths, probes: b.probes.iter().map(|(l, values)| format!("{with}{}", probe_sql(l, values))).collect() }
@@ -114,55 +123,60 @@ fn item_expr(item: &SelectItem) -> Option<&Expr> {
 }
 
 /// A `SELECT`'s scope, from its `FROM` and `GROUP BY`.
-fn level(from: &[TableWithJoins], group_by: &GroupByExpr, outer: Vec<(String, Vec<String>)>) -> Level {
+fn level(select: &sqlparser::ast::Select, outer: Vec<Scope>) -> Level {
+    let (from, group_by) = (&select.from, &select.group_by);
+    let nonempty = outer.is_empty() && crate::nulls::groups(select).1;
     let names = crate::levels::names(from).iter().map(|n| n.to_ascii_lowercase()).collect();
     let group_by = match group_by {
         GroupByExpr::Expressions(e, m) if e.is_empty() && m.is_empty() => String::new(),
         g => format!(" {g}"),
     };
-    Level { from: from.iter().map(TableWithJoins::to_string).collect::<Vec<_>>().join(", "), names, group_by, outer }
+    let from = from.iter().map(TableWithJoins::to_string).collect::<Vec<_>>().join(", ");
+    Level { scope: Scope { from, names, group_by }, outer, nonempty, probe: None, inputs: None }
 }
 
-/// The probe of a level's values: them, over its `FROM` and grouped as it is, and over the `FROM`s
-/// around it too where one of them reads a table only those name. The `WHERE`, which narrows
-/// nothing the server describes and is where a subquery usually reads the rows around it, is
-/// left out.
+/// Ask SQL Server to bind each name in its own scope. An outer column need not be
+/// qualified, and can be read in the FROM itself, as in `(values (u.cost)) t(v)`.
+/// APPLY exposes the enclosing rows without flattening their names into the inner FROM.
 fn probe_sql(l: &Level, values: &[Expr]) -> String {
-    let items = values.iter().enumerate().map(|(i, e)| format!("{e} AS [v{i}]")).collect::<Vec<_>>().join(", ");
-    let reads = |e: &Expr| -> Vec<String> {
-        let mut out = Vec::new();
-        let _ = sqlparser::ast::visit_expressions(e, |x| {
-            if let Expr::CompoundIdentifier(parts) = x {
-                if parts.len() >= 2 {
-                    out.push(parts[parts.len() - 2].value.to_ascii_lowercase());
-                }
-            }
-            std::ops::ControlFlow::<()>::Continue(())
-        });
-        out
-    };
-    let outer: Vec<&String> = l.outer.iter().filter(|(_, names)| values.iter().flat_map(reads).any(|n| !l.names.contains(&n) && names.contains(&n))).map(|(from, _)| from).collect();
-    let from: Vec<&str> = outer.into_iter().map(String::as_str).chain((!l.from.is_empty()).then_some(l.from.as_str())).collect();
-    if from.is_empty() {
-        format!("SELECT {items}")
-    } else {
-        format!("SELECT {items} FROM {}{}", from.join(", "), l.group_by)
+    let rows = |s: &Scope| if s.from.is_empty() { String::new() } else { format!(" FROM {}{}", s.from, s.group_by) };
+    let own = rows(&l.scope);
+    let outer = l.outer.iter().rev().filter(|s| !s.from.is_empty());
+    // APPLY binds the left's rows before grouping, missing NULLs from a ROLLUP, and
+    // refuses an aggregate on the right that groups the left's rows (4101). Preserve
+    // grouping in both directions with scalar subqueries, one per value.
+    let groups = |expr: &Expr| sqlparser::ast::visit_expressions(expr, |e| match e {
+        Expr::Function(f) if crate::grouping::aggregate(f) => std::ops::ControlFlow::Break(()),
+        _ => std::ops::ControlFlow::Continue(()),
+    }).is_break();
+    let mut scopes = outer.clone();
+    if let Some(first) = scopes.next_back().filter(|_| outer.clone().any(|s| !s.group_by.is_empty()) || values.iter().any(groups)) {
+        let scalar = |e: &Expr| scopes.clone().fold(format!("(SELECT {e}{own})"), |sql, scope| format!("(SELECT {sql}{})", rows(scope)));
+        let items = values.iter().map(scalar).collect::<Vec<_>>().join(", ");
+        return format!("SELECT {items}{}", rows(first));
     }
+    let items = values.iter().enumerate().map(|(i, e)| format!("{e} AS [v{i}]")).collect::<Vec<_>>().join(", ");
+    let mut sql = format!("SELECT {items}{own}");
+    for Scope { from, names, .. } in outer {
+        let mut alias = String::from("__reylo");
+        while names.contains(&alias) {
+            alias.push('_');
+        }
+        sql = format!("SELECT [{alias}].* FROM {from} CROSS APPLY ({sql}) AS [{alias}]");
+    }
+    sql
 }
 
 impl Builder<'_> {
     /// The value `e` adds to `level`'s probe, which this call makes where the level has none yet.
-    fn value(&mut self, e: &Expr, level: &Level, probe: &mut Option<usize>) -> Json {
-        let at = match *probe {
+    fn value(&mut self, e: &Expr, level: &mut Level) -> Json {
+        let at = match level.probe {
             Some(at) => at,
             None => {
-                if self.probes.len() == MAX_PROBES {
-                    self.too_many = true;
-                    return Json::Any { nullable: true };
-                }
+                let at = self.probes.len();
                 self.probes.push((level.clone(), Vec::new()));
-                *probe = Some(self.probes.len() - 1);
-                self.probes.len() - 1
+                level.probe = Some(at);
+                at
             }
         };
         self.probes[at].1.push(e.clone());
@@ -174,9 +188,9 @@ impl Builder<'_> {
     /// subquery, `json_query(…)`, `json_object`, `json_array` and `isnull` of one of them, which
     /// keeps its first argument's type, and every other expression as a value; a
     /// `without_array_wrapper` subquery's result is text there, written as a string.
-    fn shape(&mut self, e: &Expr, level: &Level, probe: &mut Option<usize>, top: bool) -> Option<Json> {
+    fn shape(&mut self, e: &Expr, level: &mut Level, top: bool) -> Option<Json> {
         match e {
-            Expr::Nested(inner) => self.shape(inner, level, probe, top),
+            Expr::Nested(inner) => self.shape(inner, level, top),
             Expr::Subquery(q) if is_for_json(q) => {
                 if !top && unwrapped(q) {
                     return Some(Json::Text { nullable: true });
@@ -187,8 +201,16 @@ impl Builder<'_> {
                     None => Some(Json::Text { nullable: true }),
                 }
             }
+            // The subquery preserves its projection's JSON (or text), but a
+            // scalar subquery that returns no row supplies NULL.
+            Expr::Subquery(q) if q.with.is_none() && q.for_clause.is_none() => {
+                let SetExpr::Select(select) = q.body.as_ref() else { return None };
+                let [item] = select.projection.as_slice() else { return None };
+                let shape = self.shape(item_expr(item)?, &mut level.nested(select), top)?;
+                Some(set_nullable_owned(shape, true))
+            }
             Expr::Function(f) => {
-                let name = f.name.to_string().to_ascii_lowercase();
+                let name = crate::nulls::name_of(f);
                 let args: Vec<&FunctionArg> = match &f.args {
                     FunctionArguments::List(list) => list.args.iter().collect(),
                     _ => Vec::new(),
@@ -198,28 +220,33 @@ impl Builder<'_> {
                     _ => &[],
                 };
                 match name.as_str() {
+                    "json_objectagg" => {
+                        let [FunctionArg::ExprNamed { arg: FunctionArgExpr::Expr(value), operator: FunctionArgOperator::Colon, .. }] = args.as_slice() else { return None };
+                        let absent_on_null = clauses.iter().any(|c| matches!(c, FunctionArgumentClause::JsonNullClause(JsonNullClause::AbsentOnNull)));
+                        Some(Json::Record { values: Box::new(self.aggregate_value(value, level)), absent_on_null, nullable: !level.nonempty })
+                    }
                     "json_object" => {
                         let absent = clauses.iter().any(|c| matches!(c, FunctionArgumentClause::JsonNullClause(JsonNullClause::AbsentOnNull)));
                         let mut keys = Vec::new();
                         for a in &args {
                             let FunctionArg::ExprNamed { name, arg: FunctionArgExpr::Expr(v), operator: FunctionArgOperator::Colon } = a else { return if top { None } else { Some(Json::Any { nullable: false }) } };
                             let Some(key) = text(name) else { return if top { None } else { Some(Json::Any { nullable: false }) } };
-                            let value = self.embedded(v, level, probe);
+                            let value = self.embedded(v, level);
                             keys.push(Key { name: key, value, absent_on_null: absent, absent: false });
                         }
                         Some(Json::Object { keys, nullable: false, dotted: false })
                     }
                     "json_array" => {
                         let skips_nulls = !clauses.iter().any(|c| matches!(c, FunctionArgumentClause::JsonNullClause(JsonNullClause::NullOnNull)));
-                        let items: Option<Vec<Json>> = args.iter().map(|a| arg(a).map(|v| self.embedded(v, level, probe))).collect();
-                        Some(Json::Tuple { items: items?, skips_nulls })
+                        let items: Option<Vec<Json>> = args.iter().map(|a| arg(a).map(|v| self.embedded(v, level))).collect();
+                        Some(Json::Tuple { items: items?, skips_nulls, nullable: false })
                     }
                     // `json_query(x)` is the document `x` holds; a path picks part of it, which may be
                     // missing or no object or array, so NULL.
                     "json_query" => {
                         let inner = args.first().and_then(|a| arg(a))?;
                         let whole = args.len() == 1 || args.get(1).and_then(|a| arg(a)).and_then(text).is_some_and(|p| p.trim() == "$");
-                        match self.shape(inner, level, probe, true) {
+                        match self.shape(inner, level, true) {
                             Some(s) if whole => Some(s),
                             _ => Some(Json::Any { nullable: true }),
                         }
@@ -238,27 +265,35 @@ impl Builder<'_> {
                         if !top && matches!(inner, Expr::Subquery(q) if is_for_json(q) && unwrapped(q)) {
                             return Some(Json::Text { nullable: text(empty).is_none() });
                         }
-                        let mut s = self.shape(first, level, probe, true)?;
+                        let mut s = self.shape(first, level, top)?;
                         match (&mut s, text(empty).as_deref()) {
-                            (Json::Array { .. }, Some("[]")) => {}
+                            (Json::Array { .. }, Some("[]")) | (Json::Record { .. }, Some("{}")) => {}
                             (Json::Object { keys, .. }, Some("{}")) => keys.iter_mut().for_each(|k| k.absent = true),
                             _ => return None,
                         }
                         set_nullable(&mut s, false);
                         Some(s)
                     }
-                    _ if top => None,
-                    _ => Some(self.value(e, level, probe)),
+                    _ => None,
                 }
             }
-            _ if top => None,
-            _ => Some(self.value(e, level, probe)),
+            _ => None,
         }
     }
 
     /// A value inside a document: the JSON it holds, or the SQL value written as JSON.
-    fn embedded(&mut self, e: &Expr, level: &Level, probe: &mut Option<usize>) -> Json {
-        self.shape(e, level, probe, false).unwrap_or_else(|| self.value(e, level, probe))
+    fn embedded(&mut self, e: &Expr, level: &mut Level) -> Json {
+        self.shape(e, level, false).unwrap_or_else(|| self.value(e, level))
+    }
+
+    /// The value of an aggregate is an input row's, before GROUP BY. Keep it apart even
+    /// with no GROUP BY: a probe that also selects an aggregate cannot select its bare columns.
+    fn aggregate_value(&mut self, e: &Expr, level: &mut Level) -> Json {
+        let mut input = Level { probe: level.inputs, ..level.clone() };
+        input.scope.group_by.clear();
+        let value = self.embedded(e, &mut input);
+        level.inputs = input.probe;
+        value
     }
 
     /// A scalar subquery that ends in `for json`; `None` where what it writes may be no JSON
@@ -269,9 +304,7 @@ impl Builder<'_> {
             return None;
         }
         let SetExpr::Select(select) = q.body.as_ref() else { return Some(Json::Any { nullable: true }) };
-        let mut outer = around.outer.clone();
-        outer.push((around.from.clone(), around.names.clone()));
-        let level = level(&select.from, &select.group_by, outer);
+        let mut level = around.nested(select);
         let names: Option<Vec<(Vec<String>, &Expr)>> = select
             .projection
             .iter()
@@ -287,10 +320,9 @@ impl Builder<'_> {
         if matches!(for_json, ForJson::Auto) && (select.from.len() != 1 || !select.from[0].joins.is_empty() || names.iter().any(|(path, _)| path.len() > 1)) {
             return Some(Json::Any { nullable: true });
         }
-        let mut probe = None;
         let mut keys: Vec<Key> = Vec::new();
         for (path, e) in names {
-            let value = self.embedded(e, &level, &mut probe);
+            let value = self.embedded(e, &mut level);
             insert(&mut keys, &path, value, !*include_null_values);
         }
         let row = Json::Object { keys, nullable: false, dotted: false };
@@ -355,7 +387,7 @@ fn text(e: &Expr) -> Option<String> {
 
 fn set_nullable(s: &mut Json, to: bool) {
     match s {
-        Json::Object { nullable, .. } | Json::Array { nullable, .. } | Json::Any { nullable } | Json::Text { nullable } => *nullable = to,
+        Json::Object { nullable, .. } | Json::Record { nullable, .. } | Json::Tuple { nullable, .. } | Json::Array { nullable, .. } | Json::Any { nullable } | Json::Text { nullable } => *nullable = to,
         _ => {}
     }
 }
@@ -369,8 +401,7 @@ impl Json {
     /// Whether the whole may be SQL NULL.
     pub fn nullable(&self) -> bool {
         match self {
-            Json::Object { nullable, .. } | Json::Array { nullable, .. } | Json::Any { nullable } | Json::Text { nullable } => *nullable,
-            Json::Tuple { .. } => false,
+            Json::Object { nullable, .. } | Json::Record { nullable, .. } | Json::Tuple { nullable, .. } | Json::Array { nullable, .. } | Json::Any { nullable } | Json::Text { nullable } => *nullable,
             Json::Value { .. } => true,
         }
     }
@@ -390,21 +421,25 @@ pub fn resolve(shape: &Json, probes: &[Option<Vec<Described1>>]) -> (Type, bool)
                 .collect();
             (Type::structure(fields), *nullable)
         }
+        Json::Record { values, absent_on_null, nullable } => {
+            let (ty, null) = resolve(values, probes);
+            (reylo_engine_core::shape::record(Slot::new(ty, null && !absent_on_null)), *nullable)
+        }
         Json::Array { items, nullable } => {
             let (ty, null) = resolve(items, probes);
             (Type::array(Slot::new(ty, null)), *nullable)
         }
-        Json::Tuple { items, skips_nulls } => {
+        Json::Tuple { items, skips_nulls, nullable } => {
             let elements: Vec<(Type, bool)> = items.iter().map(|i| resolve(i, probes)).collect();
             // A NULL left out moves every value after it, so where one may be, the array is typed
             // by what any of its values may be.
             if *skips_nulls && elements.iter().any(|(_, null)| *null) {
                 let types: Vec<Type> = elements.into_iter().map(|(ty, _)| ty).collect();
                 let element = if types.len() == 1 { types.into_iter().next().unwrap() } else { Type::union(types) };
-                return (Type::array(Slot::new(element, false)), false);
+                return (Type::array(Slot::new(element, false)), *nullable);
             }
             let slots = elements.into_iter().map(|(ty, null)| Slot::new(ty, null && !skips_nulls)).collect();
-            (Kind::Tuple(TupleType { elements: slots, optional_elements: Vec::new(), rest: None }).into(), false)
+            (Kind::Tuple(TupleType { elements: slots, optional_elements: Vec::new(), rest: None }).into(), *nullable)
         }
         Json::Value { probe, index } => match probes.get(*probe).and_then(Option::as_ref).and_then(|columns| columns.get(*index)) {
             Some(c) => (crate::types::of(&c.ty), c.nullable),
@@ -432,6 +467,25 @@ mod tests {
     }
 
     #[test]
+    fn object_aggregates_read_their_values_before_grouping() {
+        let p = planned("select json_objectagg(tag : cost) as a, json_objectagg(tag : json_object('v': qty) absent on null) as b, json_object('sum': sum(cost)) as c from amounts group by bucket");
+        assert!(matches!(p.columns[0], Some(Json::Record { nullable: false, absent_on_null: false, .. })));
+        assert!(matches!(p.columns[1], Some(Json::Record { nullable: false, absent_on_null: true, .. })));
+        assert_eq!(p.probes, ["SELECT cost AS [v0], qty AS [v1] FROM amounts", "SELECT sum(cost) AS [v0] FROM amounts GROUP BY bucket"]);
+        let p = planned("select json_objectagg(tag : cost) as a, coalesce(json_objectagg(tag : cost), '{}') as b from amounts");
+        assert!(p.columns[0].as_ref().unwrap().nullable());
+        assert!(!p.columns[1].as_ref().unwrap().nullable());
+    }
+
+    #[test]
+    fn every_json_subquery_gets_its_own_probe() {
+        let list = (0..12).map(|i| format!("(select id from t{i} for json path) as j{i}")).collect::<Vec<_>>();
+        let p = planned(&format!("select {}", list.join(", ")));
+        assert_eq!(p.probes.len(), 12);
+        assert!(p.columns.iter().all(Option::is_some));
+    }
+
+    #[test]
     fn reads_for_json_path() {
         let p = planned("select u.id, (select p.id, p.title as [info.title], p.body from posts p where p.user_id = u.id order by p.id for json path) as posts from users u");
         assert_eq!(p.columns[0], None);
@@ -441,8 +495,7 @@ mod tests {
         assert!(keys.iter().all(|k| k.absent_on_null));
         let Json::Object { keys: info, .. } = &keys[1].value else { panic!() };
         assert_eq!(info[0].name, "title");
-        // The subquery's values, over its own FROM alone: its WHERE reads the users around it.
-        assert_eq!(p.probes, ["SELECT p.id AS [v0], p.title AS [v1], p.body AS [v2] FROM posts p"]);
+        assert_eq!(p.probes, ["SELECT [__reylo].* FROM users u CROSS APPLY (SELECT p.id AS [v0], p.title AS [v1], p.body AS [v2] FROM posts p) AS [__reylo]"]);
     }
 
     #[test]
@@ -519,6 +572,10 @@ mod tests {
     #[test]
     fn reads_a_correlated_value_over_the_rows_around_it() {
         let p = planned("select u.id, (select p.id, u.name as author from posts p where p.user_id = u.id for json path) as posts from users u");
-        assert_eq!(p.probes, ["SELECT p.id AS [v0], u.name AS [v1] FROM users u, posts p"]);
+        assert_eq!(p.probes, ["SELECT [__reylo].* FROM users u CROSS APPLY (SELECT p.id AS [v0], u.name AS [v1] FROM posts p) AS [__reylo]"]);
+        let p = planned("select (select json_objectagg('cost':cost)) as costs from amounts __reylo");
+        assert_eq!(p.probes, ["SELECT [__reylo_].* FROM amounts __reylo CROSS APPLY (SELECT cost AS [v0]) AS [__reylo_]"]);
+        let p = planned("select (select sum(amount) as s, max(c.id) as m from orders o for json path) as doc from customers c");
+        assert_eq!(p.probes, ["SELECT (SELECT sum(amount) FROM orders o), (SELECT max(c.id) FROM orders o) FROM customers c"]);
     }
 }

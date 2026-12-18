@@ -511,6 +511,8 @@ test("Postgres: an object aggregate's values are typed as its value is, under an
   const totals = `select bucket, jsonb_object_agg(tag, cost) as totals, json_object_agg(tag, jsonb_build_object('note', note, 'paid', ok)) as notes from amounts group by bucket order by bucket\n`;
   const fallback = `select coalesce(jsonb_object_agg(tag, cost), '{}') as totals from amounts where id > :above::int\n`;
   const quantities = `select jsonb_object_agg(tag, qty) as quantities from amounts where id > :above::int\n`;
+  const standard = `select json_objectagg(tag : cost) as costs, json_objectagg(tag : note absent on null returning jsonb) as notes,
+    jsonb_object_agg_unique_strict(tag, note) as present from amounts where id <= 2\n`;
   // Whether or not a NULL item drops out, the edited rows and their total keep their digits.
   const edits = `select jsonb_build_object(
     'by_tag', jsonb_object_agg(tag, jsonb_build_array(to_jsonb(a) - 'qty')),
@@ -554,6 +556,8 @@ test("Postgres: an object aggregate's values are typed as its value is, under an
     const byBucket = await built(root, "totals", totals);
     const guarded = await built(root, "fallback", fallback);
     const counted = await built(root, "quantities", quantities);
+    const standardMaps = await built(root, "standard", standard);
+    const standardInts = await built(root, "standard_ints", quantities.replace("jsonb_object_agg(tag, qty)", "json_objectagg(tag : qty)"));
     const edited = await built(root, "edits", edits);
     const withRepeat = await built(root, "repeated", repeated);
     const withFloat = await built(root, "mixed", mixed);
@@ -569,6 +573,8 @@ test("Postgres: an object aggregate's values are typed as its value is, under an
       const cost = "1234567890123456.123456789012";
       const alpha = { id: 1, bucket: "busy", tag: "alpha", cost, note: "warm", ok: true };
       const beta = { id: 2, bucket: "busy", tag: "beta", cost: "15.000000000001", note: null, ok: false };
+      assert.deepEqual({ ...((await standardMaps.run(db)) as object) }, { costs: { alpha: cost, beta: beta.cost }, notes: { alpha: "warm" }, present: { alpha: "warm" } });
+      await assert.rejects(standardInts.run(db, { above: 0 }), /at \/alpha, the integer 9007199254740992/);
       const { doc } = await edited.run(db) as { doc: { by_tag: object; short: object; present: object; total: object } };
       assert.deepEqual(doc.by_tag, { alpha: [alpha], beta: [beta] });
       assert.deepEqual(doc.short, { alpha: [alpha, "warm"], beta: [beta] });

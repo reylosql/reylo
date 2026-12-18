@@ -465,6 +465,17 @@ Over no rows, `jsonb_agg` and `jsonb_object_agg` return `null`, so their types i
 
 </Pairs>
 
+**Object aggregates**
+
+Postgres 16+ `JSON_OBJECTAGG(tag : cost)` and `json[b]_object_agg_{strict,unique,unique_strict}` infer the same typed map as `json[b]_object_agg(tag, cost)`. Under `ABSENT ON NULL` or a strict variant, SQL nulls drop from the value type. Otherwise the key stays with a null value.
+
+<Pairs>
+
+- `json_objectagg('a' : null::int absent on null)` → `{}`
+- `json_objectagg('a' : null::int null on null)` → `{ a: null }`
+
+</Pairs>
+
 **Where a schema's type applies**
 
 A JSON Schema `CHECK`'s type reaches the column wherever you use it as it is. That includes views, subqueries, built JSON, whole rows and parameters written to it.

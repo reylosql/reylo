@@ -57,7 +57,6 @@ pub fn of(s: &Select, level: Level) -> Grouping {
 /// ([`crate::nulls::name_of`]). An item that holds a subquery is left out: the visit reaches into
 /// it, and an aggregate there may be the subquery's.
 fn aggregates(s: &Select) -> Vec<Function> {
-    const AGGREGATES: &[&str] = &["count", "count_big", "sum", "avg", "min", "max", "string_agg", "stdev", "stdevp", "var", "varp", "checksum_agg", "approx_count_distinct"];
     let mut found = Vec::new();
     for item in &s.projection {
         let (SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }) = item else { continue };
@@ -66,7 +65,7 @@ fn aggregates(s: &Select) -> Vec<Function> {
         }
         let _ = sqlparser::ast::visit_expressions(e, |e| {
             if let Expr::Function(f) = e {
-                if f.over.is_none() && AGGREGATES.contains(&crate::nulls::name_of(f).as_str()) {
+                if aggregate(f) {
                     found.push(f.clone());
                 }
             }
@@ -74,6 +73,12 @@ fn aggregates(s: &Select) -> Vec<Function> {
         });
     }
     found
+}
+
+/// A call that groups rows, not a window call.
+pub(crate) fn aggregate(f: &Function) -> bool {
+    const AGGREGATES: &[&str] = &["count", "count_big", "sum", "avg", "min", "max", "string_agg", "stdev", "stdevp", "var", "varp", "checksum_agg", "approx_count_distinct", "json_objectagg"];
+    f.over.is_none() && AGGREGATES.contains(&crate::nulls::name_of(f).as_str())
 }
 
 fn has_subquery(e: &Expr) -> bool {
