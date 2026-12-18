@@ -1,0 +1,1 @@
+with c as (select o.id, json_array(select h.cost from holdings h where h.owner_id = o.id) as costs from owners o) select jsonb_agg_strict(c.costs) as all_costs, json_arrayagg(c.costs null on null) as with_nulls, coalesce(json_arrayagg(c.costs), '[]') as guarded from c

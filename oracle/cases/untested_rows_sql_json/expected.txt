@@ -1,6 +1,6 @@
 derived_json_const.sql: one () -> { j: jsonb { v: string? } }
 grouped_rollup_tail.sql: many () -> { a: text(¬NUL), c: int8 }
-jsonagg_filter_sublink_const.sql: many () -> { v: text(¬NUL)?, m: json? }
+jsonagg_filter_sublink_const.sql: many () -> { v: text(¬NUL)?, m: json int32[]? }
 jsonagg_filter_sublink_lateral.sql: many () -> { x: text(¬NUL)? }
 jsonagg_order_sublink_lateral.sql: many () -> { x: text(¬NUL)? }
 objectagg_filter_sublink_lateral.sql: many () -> { x: text(¬NUL)? }

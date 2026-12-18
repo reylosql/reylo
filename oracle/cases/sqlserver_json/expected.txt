@@ -1,6 +1,13 @@
 array.sql: many () -> { a: json [int32, string] }
 array_null_on_null.sql: many () -> { a: json [int32, string?] }
 array_skips_nulls.sql: many () -> { a: json (int32 | string)[] }
+arrayagg.sql: one () -> { present: json string[]?, all_names: json string?[]? }
+arrayagg_empty.sql: one () -> { scores: json number(decimal)[]?, fallback: json number(decimal)[] }
+arrayagg_grouped.sql: many () -> { user_id: int, scores: json number(decimal)[], details: json ({ id: int32, title: string })[] }
+arrayagg_mixed.sql: many () -> { user_id: int, by_title: json { *: number(decimal) }, ids: json int32[], summary: json { n: int32? } }
+arrayagg_nested.sql: many () -> { doc: json ({ scores?: number(decimal)[] })[]? }
+arrayagg_returning.sql: one () -> { scores: json number(decimal)[]? }
+arrayagg_scalar.sql: many () -> { id: int, doc: json { scores: number(decimal)[]? } }
 auto_join.sql: one () -> { people: json any? }
 auto_single.sql: one () -> { people: json ({ id: int32, name: string })[]? }
 clr_as_text.sql: many () -> { doc: json { path: string?, spot: string? } }

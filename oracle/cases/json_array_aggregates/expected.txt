@@ -1,0 +1,53 @@
+absent_explicit.sql: one () -> { quantities: json int64[]? }
+bare.sql: one () -> { costs: json (number(decimal) | 'NaN')[]? }
+bare_jsonb.sql: one () -> { notes: jsonb string[]? }
+fallback.sql: one () -> { costs: json (number(decimal) | 'NaN')[], notes: jsonb string[] }
+fallback_other.sql: one () -> { costs: jsonb }
+filter.sql: many () -> { bucket: text(¬NUL), costs: json (number(decimal) | 'NaN')[]?, none: jsonb string[]? } key (bucket)
+filter_outer_join.sql: many () -> { id: int8, costs: json (number(decimal) | 'NaN')[]? } key (id)
+format_json.sql: one () -> { docs: json any[]? }
+grouped.sql: many () -> { bucket: text(¬NUL), costs: json (number(decimal) | 'NaN')[], notes: json string[] } key (bucket)
+grouped_nulls_only.sql: at_most_one () -> { bucket: text(¬NUL), quantities: json int64[], with_nulls: json int64?[] }
+grouping_sets.sql: many () -> { bucket: text(¬NUL)?, costs: json (number(decimal) | 'NaN')[]? }
+grouping_sets_key.sql: many () -> { buckets: json string[]?, tag: text(¬NUL)? }
+having.sql: at_most_one () -> { costs: json (number(decimal) | 'NaN')[] }
+in_object.sql: one () -> { summary: jsonb { rows: (({ cost: number(decimal) | 'NaN', name: string })[])?, n: int64 } }
+in_object_grouped.sql: many () -> { bucket: text(¬NUL), summary: jsonb { notes: string[], costs: (number(decimal) | 'NaN')[] } } key (bucket)
+json_null.sql: many () -> { bucket: text(¬NUL), docs: jsonb any[], sql_json_docs: jsonb any[] } key (bucket)
+json_null_built.sql: one () -> { quantities: jsonb any[]? }
+lateral.sql: many () -> { id: int8, costs: json (number(decimal) | 'NaN')[]? } key (id)
+nested.sql: one () -> { costs: json ((number(decimal) | 'NaN')[])[]? }
+null_on_null.sql: one () -> { notes: json string?[]?, quantities: jsonb int64?[]? }
+objects.sql: one () -> { rows: jsonb ({ tag: string, cost: number(decimal) | 'NaN', note: string?, qty: int64? })[]? }
+outer_join.sql: many () -> { id: int8, costs: json (number(decimal) | 'NaN')[], tags: jsonb string[] } key (id)
+outer_join_rows.sql: many () -> { id: int8, rows: jsonb ({ id: int64, owner_id: int64?, tag: string, cost: (number(decimal) | 'NaN')? })[], sql_json_rows: json ({ id: int64, owner_id: int64?, tag: string, cost: (number(decimal) | 'NaN')? })[] } key (id)
+over_no_rows.sql: one () -> { costs: json (number(decimal) | 'NaN')[]?, notes: jsonb string[]? }
+param_value.sql: one (1: int4, 2: text(¬NUL)) -> { vs: json int32[]?, ws: json string?[]? }
+query.sql: one () -> { costs: json (number(decimal) | 'NaN')[]? }
+query_correlated.sql: many () -> { id: int8, costs: json (number(decimal) | 'NaN')[]? } key (id)
+query_empty.sql: one () -> { costs: json (number(decimal) | 'NaN')[]?, array_costs: json (number(decimal) | 'NaN')[] }
+query_format_json.sql: one () -> { docs: json any[]? }
+query_grouped.sql: one () -> { counts: json int64[]?, notes: jsonb string[][]? }
+query_in_object.sql: many () -> { doc: jsonb { id: int64, tags: string[]? } }
+query_jsonb.sql: one () -> { notes: jsonb string[]? }
+query_limit.sql: one () -> { costs: json (number(decimal) | 'NaN')[]? }
+query_nulls_only.sql: one () -> { quantities: json int64[]? }
+query_objects.sql: one () -> { rows: jsonb ({ id: int64, qty: int64?, doc: any })[]? }
+query_rows.sql: one () -> { rows: json ({ id: int64, owner_id: int64?, tag: string, cost: (number(decimal) | 'NaN')? })[]? }
+query_set_operation.sql: one () -> { names: json? }
+query_values.sql: one () -> { ns: json? }
+query_with.sql: one () -> { tags: json? }
+returning_text.sql: one () -> { costs: text(¬NUL)? }
+right_join.sql: many () -> { tag: text(¬NUL), names: json string[] } key (tag)
+strict.sql: many () -> { bucket: text(¬NUL), quantities: json int64[], notes: jsonb string[] } key (bucket)
+strict_bare.sql: one () -> { notes: json string[]?, costs: jsonb (number(decimal) | 'NaN')[]? }
+strict_distinct.sql: one () -> { notes: jsonb string[]?, quantities: json int64[]? }
+subquery_in_object.sql: many () -> { doc: jsonb { id: int64, costs: ((number(decimal) | 'NaN')[])? } }
+subquery_outer.sql: many () -> { id: int8, doc: jsonb { names: string[] } } key (id)
+subquery_outer_grouped.sql: many () -> { doc: jsonb { t: string, names: string[]? }? }
+subquery_own.sql: many () -> { id: int8, costs: json (number(decimal) | 'NaN')[]? } key (id)
+values_rows.sql: one () -> { ns: json int32[], strict_ns: json int32[] }
+window_filter.sql: many () -> { ids: json int64[]? }
+window_frames.sql: many () -> { id: int8, around: json string?[], next: json string[]?, quantities: jsonb int64[] } key (id)
+window_input.sql: one () -> { counts: json int64[] }
+with_query.sql: many () -> { bucket: text(¬NUL), quantities: jsonb int64[] } key (bucket)

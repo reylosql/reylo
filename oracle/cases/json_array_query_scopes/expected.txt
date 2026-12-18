@@ -1,0 +1,25 @@
+from_neighbour.sql: many () -> { id: int4, n: int8? } key (id)
+grouped_ordinal.sql: many () -> { name: text(¬NUL), doc: jsonb { t: string?, n: int64 } } key (name)
+grouped_query_target.sql: one () -> { totals: json (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')[]? }
+grouped_sibling.sql: many () -> { id: int4, doc: jsonb { total: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')?, kinds: string[]?[]? }? } key (id)
+join_alias.sql: many () -> { id: int4, n: int8? } key (id)
+joined_derived.sql: one () -> { n: int8 }
+local_alias_column.sql: many () -> { id: int4, m: text(¬NUL)?, ms: text(¬NUL)?[]? } key (id)
+local_alias_grouped.sql: many () -> { id: int4, doc: jsonb { n: int64, costs: ((((number(decimal) | 'NaN')[])?)[])? } } key (id)
+local_alias_no_from.sql: one () -> { doc: jsonb { n: int64, costs: ((((number(decimal) | 'NaN')[])?)[])? } }
+local_alias_order.sql: many () -> { id: int4, doc: jsonb { ones: int32[]? } } key (id)
+nested_derived.sql: one () -> { tags: jsonb string[]?[]? }
+nested_grouped.sql: many () -> { region: text(¬NUL), tags: jsonb string[]?[], longest: text(¬NUL)? } key (region)
+nested_scalar.sql: many () -> { id: int4, kinds: jsonb string[]?[]? } key (id)
+nested_twice.sql: one () -> { x: jsonb string[]?[]? }
+nested_with.sql: one () -> { n: int8, tags: jsonb string[]?[]? }
+object_projection.sql: many () -> { id: int4, doc: jsonb { xs: int32[], x: any }? } key (id)
+outer_count.sql: many () -> { id: int4, n: int8? } key (id)
+outer_count_bare.sql: many () -> { id: int4, n: int8? } key (id)
+outer_count_having.sql: many () -> { id: int4, costs: jsonb ((number(decimal) | 'NaN')?)[]? } key (id)
+own_call_beside.sql: many () -> { name: text(¬NUL), doc: jsonb { t: string?, n: int64 } } key (name)
+own_call_lateral.sql: many () -> { j: jsonb { x: string? } }
+shadowed_alias.sql: many () -> { id: int4, names: jsonb string[]?[]? } key (id)
+type_modifier.sql: one () -> { doc: jsonb { a: { xs: string[] }?, b: { xs: string[] }?, c: { xs: string[] }?, d: { xs: { *: string } }? } }
+uncorrelated_bare.sql: one () -> { n: int8 }
+uncorrelated_derived.sql: one () -> { n: int8 }

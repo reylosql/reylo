@@ -77,7 +77,7 @@ fn aggregates(s: &Select) -> Vec<Function> {
 
 /// A call that groups rows, not a window call.
 pub(crate) fn aggregate(f: &Function) -> bool {
-    const AGGREGATES: &[&str] = &["count", "count_big", "sum", "avg", "min", "max", "string_agg", "stdev", "stdevp", "var", "varp", "checksum_agg", "approx_count_distinct", "json_objectagg"];
+    const AGGREGATES: &[&str] = &["count", "count_big", "sum", "avg", "min", "max", "string_agg", "stdev", "stdevp", "var", "varp", "checksum_agg", "approx_count_distinct", "json_objectagg", "json_arrayagg"];
     f.over.is_none() && AGGREGATES.contains(&crate::nulls::name_of(f).as_str())
 }
 
@@ -115,6 +115,8 @@ mod tests {
         let tsql = |sql: &str| grouping(crate::batch::parse(sql).unwrap().pop().unwrap());
         assert_eq!(tsql("select n from t"), Grouping::None);
         assert_eq!(tsql("select count(*) as c from t"), Grouping::Whole);
+        assert_eq!(tsql("select json_arrayagg(n order by n) as ns from t"), Grouping::Whole);
+        assert_eq!(tsql("select json_objectagg(k : n) as ns from t"), Grouping::Whole);
         // A windowed aggregate, a function of the user's own and an aggregate inside a subquery
         // group nothing.
         for sql in ["select count(*) over () as c from t", "select dbo.max(n) as m from t", "select (select max(n) from u) as m from t"] {

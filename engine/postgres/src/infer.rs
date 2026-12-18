@@ -321,7 +321,7 @@ pub const POSTGRES_GROUPED_NEVER_NULL: &[&str] = &["array_agg"];
 /// JSON array and its `json_object_agg` an object. A NULL value is written as a JSON null unless
 /// the aggregate is strict. A NULL key is an error.
 pub const POSTGRES_GROUPED_JSON: &[&str] = &[
-    "json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg",
+    "json_agg", "jsonb_agg", "json_agg_strict", "jsonb_agg_strict", "json_object_agg", "jsonb_object_agg",
     "json_object_agg_strict", "jsonb_object_agg_strict", "json_object_agg_unique", "jsonb_object_agg_unique",
     "json_object_agg_unique_strict", "jsonb_object_agg_unique_strict",
 ];
@@ -1083,6 +1083,11 @@ impl Trust {
 
     fn available(&self, name: &str) -> bool {
         !name.contains("_agg_") || !POSTGRES_GROUPED_JSON.contains(&name) || self.sql_json_aggregates()
+    }
+
+    /// Since Postgres 19, `JSON_ARRAY(query)` coalesces an empty input to `[]`.
+    pub(crate) fn empty_json_array(&self) -> bool {
+        self.overloads.as_ref().and_then(|o| o.0.server_version).is_some_and(|v| v >= 190000)
     }
 
     /// Whether the host asked the catalog about `name` ([`Trust::asked`]).
@@ -4052,16 +4057,13 @@ impl Reader<'_> {
                 }
                 f.args.iter().collect()
             }
-            // A window call doesn't group rows, but a call inside its key, value or
-            // filter can, as in json_objectagg('n' : count(*)) over ().
-            Some(NodeEnum::JsonObjectAgg(a)) if self.dialect == Dialect::Postgres && self.trust.sql_json_aggregates() => {
-                let Some(c) = a.constructor.as_deref() else { return false };
-                if c.over.is_none() && from.is_none_or(|level| serde_json::to_value(a).is_ok_and(|call| level.owns_call(&call))) {
+            // A window call doesn't group rows, but its input can, as in json_arrayagg(count(*)) over ().
+            Some(NodeEnum::JsonObjectAgg(_) | NodeEnum::JsonArrayAgg(_)) if self.dialect == Dialect::Postgres && self.trust.sql_json_aggregates() => {
+                let Some(a) = crate::jsonshape::sql_json_aggregate(expr) else { return false };
+                if a.constructor.over.is_none() && from.is_none_or(|level| a.call().is_some_and(|call| level.owns_call(&call))) {
                     return true;
                 }
-                let Some(arg) = a.arg.as_deref() else { return false };
-                let value = arg.value.as_deref().and_then(|v| v.raw_expr.as_deref());
-                arg.key.as_deref().into_iter().chain(value).chain(c.agg_filter.as_deref()).collect()
+                a.key.into_iter().chain(a.value.raw_expr.as_deref()).chain(a.constructor.agg_filter.as_deref()).collect()
             }
             Some(NodeEnum::AExpr(a)) => a.lexpr.iter().chain(a.rexpr.iter()).map(|b| b.as_ref()).collect(),
             Some(NodeEnum::TypeCast(t)) => t.arg.iter().map(|b| b.as_ref()).collect(),

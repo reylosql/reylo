@@ -1,0 +1,1 @@
+sql_json_query.sql: one () -> { notes: json string[] }
