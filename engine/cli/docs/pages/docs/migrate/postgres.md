@@ -561,7 +561,7 @@ $ reylo migrate deploy --dry-run --url $PROD_URL
     reylo migrate deploy --dry-run
 ```
 
-A dry run checks live rows against every new constraint and prints a `select` query for any violating rows. When an earlier data migration writes rows that a later constraint checks, the dry run warns instead.
+A dry run checks live rows against every new constraint and prints a `select` query for any violating rows. When an earlier data migration writes rows that a later constraint checks, the dry run warns instead. A migration that blocks writes while reading every row fails the dry run unless it includes [`-- blocks writes:`](https://reylo.dev/docs/migrate/usage#table-rewrites).
 
 Type-check and build your app against the post-deploy shadow schema by passing a command after `--`:
 

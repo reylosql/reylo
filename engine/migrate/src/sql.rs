@@ -186,6 +186,30 @@ pub fn tokenize_on(sql: &str, dialect: Dialect, server: u64) -> Vec<Token> {
     lex_on(sql, dialect, Some(server)).0
 }
 
+/// Each line comment of `sql`, from its `--` to its line's end: what [`tokenize`] leaves out, so never
+/// text in a string, a body in dollar quotes or a block comment.
+#[cfg(feature = "cli")]
+pub(crate) fn line_comments(sql: &str, dialect: Dialect) -> Vec<&str> {
+    let (b, rules) = (sql.as_bytes(), dialect.rules());
+    let tokens = tokenize(sql, dialect);
+    let (mut out, mut i) = (Vec::new(), 0);
+    for (start, end) in tokens.iter().map(|t| (t.start, t.end)).chain([(b.len(), b.len())]) {
+        while i < start {
+            if rules.line_comment_at(b, i) {
+                let ends = rules.line_comment_end(b, i);
+                out.push(sql[i..ends].trim_end());
+                i = ends;
+            } else if b[i..].starts_with(b"/*") {
+                i = rules.block_comment_end(b, i).unwrap_or(b.len());
+            } else {
+                i += 1;
+            }
+        }
+        i = end;
+    }
+    out
+}
+
 /// The opening of each of MySQL's executable comments in `sql`, `/*!` with its version as written
 /// (`/*!50001`), in order: the server runs a comment's text only from that version on, so a change
 /// to one changes what runs.
