@@ -13,7 +13,7 @@ import { engine, Unreachable, type Analysis } from "../src/engine.ts";
 import type { Dialect as Database } from "../src/project.ts";
 import { analyze, type TypeDefs } from "../src/index.ts";
 import { nativeBinary } from "../src/native.ts";
-import { clickhouseDatabase, clickhouseLive, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, sqlserverDatabase, sqlserverLive } from "./helpers.ts";
+import { clickhouseDatabase, clickhouseLive, mysqlAccount, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, sqlserverDatabase, sqlserverLive } from "./helpers.ts";
 
 type StatementDescriptor = TypeDefs.StatementDescriptor;
 
@@ -764,12 +764,16 @@ test("analyze reads the fingerprint once for the calls of a batch, and once for 
   }
 });
 
-test("analyze reads the fingerprint once for the calls of a batch, and once for each call after its read is sent: on MySQL", { skip: mysqlLive }, async () => {
+test("analyze reads the fingerprint once for the calls of a batch, and once for each call after its read is sent: on MySQL", { skip: mysqlLive }, async (t) => {
   const db = await mysqlDatabase("reylo_analyze_api_batch", "create table notes (id int primary key, body text)");
+  t.after(() => db.drop());
+  // The fingerprint includes every database the account can see, even those other tests change.
+  const name = new URL(db.url).pathname.slice(1);
+  const account = await mysqlAccount(db.db, `reylo_batch_${process.pid}`, [name]);
   try {
-    await sharesTheRead("mysql", db.url, async (sql) => void (await db.db.query(sql)));
+    await sharesTheRead("mysql", account.url(name), async (sql) => void (await db.db.query(sql)));
   } finally {
-    await db.drop();
+    await account.drop();
   }
 });
 
