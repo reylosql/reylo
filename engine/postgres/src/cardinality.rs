@@ -4589,6 +4589,7 @@ fn walk(v: &Value, calls: &mut Calls) {
                 match key.as_str() {
                     // A subquery answers one value to this level; only the expression it tests
                     // (`x IN (SELECT …)`) and the operator it tests with are evaluated here.
+                    "JsonArrayQueryConstructor" => {}
                     "SubLink" => {
                         let tests = child.get("testexpr").is_some_and(|t| !t.is_null());
                         match last_name(child.get("oper_name")) {
@@ -4840,6 +4841,9 @@ mod tests {
             "select count(id) as n from posts where author_id = u.id",
             "select count(p.id) as n from posts p",
             "select json_arrayagg(p.title order by p.id) from posts p",
+            "select json_object('a': json_array(json_arrayagg(p.id))) from posts p",
+            "select json_object(count(*)::text: 'x') from posts p",
+            "select json_arrayagg(json_array(select unnest(array[p.id])) order by p.id) from posts p",
             "select json_arrayagg(count(*)) over () from posts p",
             "select json_agg_strict(p.id) from posts p",
             "select jsonb_agg_strict(p.title) from posts p",
@@ -4853,6 +4857,8 @@ mod tests {
         for sql in [
             "select count(u.id) as n from posts",
             "select json_arrayagg(u.id) from posts p",
+            "select json_object('a': json_arrayagg(u.id)) from posts p",
+            "select json_arrayagg(json_array(select unnest(array[u.id]))) from posts p",
             "select json_arrayagg(1 order by u.id) from posts p",
             "select json_arrayagg(1) filter (where u.id > 0) from posts p",
             "select json_agg_strict(u.id) from posts p",
@@ -4872,9 +4878,11 @@ mod tests {
             c.nested = false;
             assert!(one(sql, &c) || sql.contains("enclosing"), "{sql}");
         }
-        // A window over the input rows collapses them in neither context.
+        // Neither a window over the input rows nor an aggregate in another SELECT groups them.
         for sql in [
+            "select json_array(select count(*) from comments) from posts p",
             "select json_arrayagg(p.title) over () from posts p",
+            "select json_object('a': json_arrayagg(p.id) over ()) from posts p",
             "select json_arrayagg(1) filter (where p.id > 0) over () from posts p",
         ] {
             assert!(!one(sql, &c), "{sql}");

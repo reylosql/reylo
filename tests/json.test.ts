@@ -633,6 +633,9 @@ test("Postgres: JSON_ARRAYAGG, JSON_ARRAY(SELECT …) and the strict JSON aggreg
     const list = await built(root, "listed", listed);
     const counted = await built(root, "quantities", quantities);
     const strict = await built(root, "strict", "select jsonb_agg_strict(note order by id) as notes from amounts where id > :above::int\n");
+    const wrapped = await built(root, "wrapped", "select json_object('costs': jsonb_agg(cost order by id)) as doc from amounts where id <= :last::int\n");
+    const padded = await built(root, "padded", "select json_array(select json_build_object('n', unnest(array[4, 5]), 'cost', 2.50::numeric) order by unnest(array[3, 2, 1])) as docs\n");
+    const keyed = await built(root, "keyed", "select json_array(select unnest(array[tag, bucket])) as items from amounts where id = :id::int\n");
     for (const db of [own.sql, client]) {
       assert.deepEqual(((await byBucket.run(db)) as object[]).map((row) => ({ ...row })), [
         { bucket: "busy", costs: ["1234567890123456.123456789012", "15.000000000001"], notes: ["warm"], rows: [{ tag: "alpha", paid: true }, { tag: "beta", paid: false }] },
@@ -647,6 +650,11 @@ test("Postgres: JSON_ARRAYAGG, JSON_ARRAY(SELECT …) and the strict JSON aggreg
       assert.deepEqual({ ...((await counted.run(db, { above: 10 })) as object) }, { quantities: null });
       assert.deepEqual({ ...((await strict.run(db, { above: 1 })) as object) }, { notes: ["fine", "steady"] });
       assert.deepEqual({ ...((await strict.run(db, { above: 10 })) as object) }, { notes: null });
+      assert.deepEqual({ ...((await wrapped.run(db, { last: 1 })) as object) }, { doc: { costs: ["1234567890123456.123456789012"] } });
+      assert.deepEqual({ ...((await wrapped.run(db, { last: 0 })) as object) }, { doc: { costs: null } });
+      assert.deepEqual({ ...((await padded.run(db)) as object) }, { docs: [{ n: null, cost: "2.50" }, { n: 5, cost: "2.50" }, { n: 4, cost: "2.50" }] });
+      assert.deepEqual({ ...((await keyed.run(db, { id: 1 })) as object) }, { items: ["alpha", "busy"] });
+      assert.equal(await keyed.run(db, { id: 10 }), null);
       await assert.rejects(counted.run(db, { above: 0 }), /Column "quantities" holds, inside its JSON at \/0, the integer 9007199254740992, which is past 2\^53 - 1/);
     }
   } finally {

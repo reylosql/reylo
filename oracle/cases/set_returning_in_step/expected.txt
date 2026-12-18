@@ -1,4 +1,5 @@
 cast.sql: many () -> { g: text(¬NUL)?, h: int4? }
 shadowed_name.sql: many () -> { l: text(¬NUL)?, g: int4? }
+subquery_padding.sql: one () -> { doc: json { n: int32? }? }
 users_function.sql: many () -> { a: int4?, g: int4? }
 window.sql: many () -> { g: int4?, n: int8 }

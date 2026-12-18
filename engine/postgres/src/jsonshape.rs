@@ -310,7 +310,8 @@ fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edit
         _ => HashSet::new(),
     };
     let nonempty = matches!(top, NodeEnum::SelectStmt(s) if dialect == Dialect::Postgres && crate::infer::statement_nonempty_input(s, trust));
-    let mut builder = Builder { stack: vec![Frame { nonempty, windows, ..Frame::new(0, from, filter) }], dialect, trust, columns, withs, rows: Rows::of(top), edited, ahead, next_ctx: 0, drafts: Vec::new(), groups: group.into_iter().map(|g| (0, g)).collect(), opened: HashMap::new(), in_aggregate: 0, grouping_sets, under_aggregate: false, laterals: 0, fields, lockstep: crate::infer::targets_lockstep(top, targets, statement, dialect, trust), untested };
+    let lockstep = crate::infer::targets_lockstep(top, targets, statement, dialect, trust);
+    let mut builder = Builder { stack: vec![Frame { nonempty, windows, lockstep, ..Frame::new(0, from, filter) }], dialect, trust, columns, withs, rows: Rows::of(top), edited, ahead, next_ctx: 0, drafts: Vec::new(), groups: group.into_iter().map(|g| (0, g)).collect(), opened: HashMap::new(), in_aggregate: 0, grouping_sets, under_aggregate: false, laterals: 0, fields, untested };
     let mut columns: Vec<(usize, Shape)> = Vec::new();
     for (place, target) in targets.iter().enumerate() {
         let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { continue };
@@ -632,10 +633,6 @@ struct Builder<'a> {
     laterals: usize,
     /// The columns the statement's own rows may have ([`crate::infer::row_fields`]).
     fields: HashSet<String>,
-    /// Whether the top statement's select list may call more than one set-returning function,
-    /// which the server runs in step: a shorter one is NULL in the rows a longer one goes on for,
-    /// which a probe of one of them alone never shows ([`crate::infer::targets_lockstep`]).
-    lockstep: bool,
     /// The contexts of a SELECT that may return a row its WHERE never passed
     /// ([`crate::infer::untested`]), which reads its rows only inside its own aggregates
     /// ([`Builder::reads`]).
@@ -664,11 +661,14 @@ struct Frame {
     nonempty: bool,
     /// Its `WINDOW` clause, which `OVER w` names a window of.
     windows: Vec<Node>,
+    /// A shorter set in this query's targets can be padded with NULL by a longer one
+    /// in its ORDER BY, which a probe of the value alone never sees.
+    lockstep: bool,
 }
 
 impl Frame {
     fn new(ctx: usize, from: Vec<Node>, filter: Option<Node>) -> Frame {
-        Frame { ctx, from, filter, aggregate_filter: None, owned: 0, from_item: false, nonempty: false, windows: Vec::new() }
+        Frame { ctx, from, filter, aggregate_filter: None, owned: 0, from_item: false, nonempty: false, windows: Vec::new(), lockstep: false }
     }
 }
 
@@ -1387,7 +1387,7 @@ impl Builder<'_> {
             None => self.push_draft(wanted),
         };
         let index = self.drafts[probe].items.len();
-        let in_step = self.lockstep && self.stack.len() == 1 && crate::infer::set_calls(&expr, self.trust) > 0;
+        let in_step = self.stack[depth].lockstep && crate::infer::set_calls(&expr, self.trust) > 0;
         self.drafts[probe].items.push(expr);
         let shape = Shape::Column { probe, index };
         if missing || in_step || self.nulled_by_grouping() {
@@ -1557,7 +1557,8 @@ impl Builder<'_> {
         }
         let filter = select.where_clause.as_deref().filter(|_| from_item).cloned();
         let nonempty = self.dialect == Dialect::Postgres && crate::infer::nonempty_input(select, self.trust, Some(level));
-        self.stack.push(Frame { from_item, nonempty, windows: select.window_clause.clone(), ..Frame::new(self.next_ctx, select.from_clause.clone(), filter) });
+        let lockstep = crate::infer::select_lockstep(select, self.dialect, self.trust);
+        self.stack.push(Frame { from_item, nonempty, lockstep, windows: select.window_clause.clone(), ..Frame::new(self.next_ctx, select.from_clause.clone(), filter) });
     }
 
     /// The query on the way to where the walk stands that owns an aggregate call, as its JSON

@@ -991,7 +991,7 @@ impl Session {
 /// The operators and field selections that might return a set or vary between calls.
 struct Operators {
     set_returning: HashSet<String>,
-    attributes: HashSet<String>,
+    attributes: Option<std::sync::Arc<HashSet<String>>>,
     acting_attributes: Option<std::sync::Arc<HashSet<String>>>,
     aggregate_attributes: Option<HashSet<String>>,
     mutable: HashSet<String>,
@@ -1009,7 +1009,7 @@ fn set_returning_operators(host: &Host) -> Lazy<Operators> {
     let attributes = attributes?.ok();
     Some(Operators {
         set_returning: operators?.unwrap_or_default().iter().filter_map(|r| r.first().and_then(as_str).map(String::from)).collect(),
-        attributes: attributes.as_deref().unwrap_or_default().iter().filter(|r| r.get(1).and_then(as_bool) == Some(true)).filter_map(|r| r.first().and_then(as_str).map(String::from)).collect(),
+        attributes: attributes.as_deref().map(|rows| rows.iter().filter(|r| r.get(1).and_then(as_bool) == Some(true)).filter_map(|r| r.first().and_then(as_str).map(String::from)).collect()).map(std::sync::Arc::new),
         acting_attributes: attributes.as_deref().map(crate::errors::acting_attributes).map(std::sync::Arc::new),
         aggregate_attributes: attributes.as_deref().map(|rows| rows.iter().filter(|r| r.get(3).and_then(as_bool) != Some(false)).filter_map(|r| r.first().and_then(as_str).map(String::from)).collect()),
         mutable: mutable?,
@@ -1025,7 +1025,7 @@ fn immutable(host: &Host, parsed: Option<&Parsed>, session: &Session) -> Lazy<in
     let functions = parsed.map(|p| p.functions.as_slice()).unwrap_or(&[]);
     let rows = if functions.is_empty() { Some(Ok(Vec::new())) } else { host.query_each(cardinality::FUNCTIONS_QUERY, functions.iter().map(|f| vec![json!([f])]), Scope::Statement) };
     let operators = session.operators(host)?;
-    let mut immutable = infer::Immutable { mutable_operators: operators.mutable.clone(), field_calls: operators.acting_attributes.clone(), aggregate_fields: operators.aggregate_attributes.clone(), ..Default::default() };
+    let mut immutable = infer::Immutable { mutable_operators: operators.mutable.clone(), field_calls: operators.acting_attributes.clone(), set_returning_fields: operators.attributes.clone(), aggregate_fields: operators.aggregate_attributes.clone(), ..Default::default() };
     for row in rows?.unwrap_or_default() {
         let Some(name) = row.first().and_then(as_str) else { continue };
         let flag = |at: usize| row.get(at).and_then(as_bool);
@@ -5562,7 +5562,7 @@ fn merge_keys(into: &mut Catalog, from: Catalog) {
 }
 
 fn build_catalog(operators: &Operators, rows: CatalogRows) -> Catalog {
-    let mut catalog = Catalog { set_returning_operators: operators.set_returning.clone(), set_returning_attributes: operators.attributes.clone(), acting_attributes: operators.acting_attributes.clone(), mutable_operators: operators.mutable.clone(), columns: Columns::from_rows(&rows.columns), ..Catalog::default() };
+    let mut catalog = Catalog { set_returning_operators: operators.set_returning.clone(), set_returning_attributes: operators.attributes.as_deref().cloned().unwrap_or_default(), acting_attributes: operators.acting_attributes.clone(), mutable_operators: operators.mutable.clone(), columns: Columns::from_rows(&rows.columns), ..Catalog::default() };
     for row in rows.columns {
         if let (Some(rel), Some(cols)) = (row.first().and_then(as_str), row.get(1).and_then(as_strings)) {
             let types: Vec<Option<u32>> = row.get(2).and_then(Value::as_array).map(|a| a.iter().map(as_u32).collect()).unwrap_or_default();

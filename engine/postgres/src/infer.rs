@@ -1004,6 +1004,8 @@ pub struct Immutable {
     /// Field selections that may call a volatile function or a user's or extension's function.
     /// The same catalog covers probes of views whose calls the statement itself never names.
     pub field_calls: Option<std::sync::Arc<HashSet<String>>>,
+    /// The same one-argument set-returning functions the row count checks for `(x).f` and `t.f`.
+    pub set_returning_fields: Option<std::sync::Arc<HashSet<String>>>,
     /// Names of one-argument aggregates that field notation can call, unless the query
     /// that lists them was refused.
     pub aggregate_fields: Option<HashSet<String>>,
@@ -2732,53 +2734,7 @@ pub fn one_row(select: &SelectStmt, target: &Node, dialect: Dialect, trust: &Tru
 /// refuses a set-returning call there, and a subquery is a value of its own, one row or none.
 /// SQLite and MySQL take no set-returning call in a select list.
 pub fn one_value(target: &Node, dialect: Dialect, trust: &Trust) -> bool {
-    use serde_json::Value;
-    /// A name of one part, or one in `pg_catalog`, as [`builtin_name`] reads it.
-    fn name(names: Option<&Value>) -> Option<&str> {
-        let parts: Vec<&str> = names?.as_array()?.iter().map(|n| n.pointer("/node/String/sval").and_then(Value::as_str)).collect::<Option<_>>()?;
-        match parts.as_slice() {
-            [name] | ["pg_catalog", name] => Some(name),
-            _ => None,
-        }
-    }
-    fn walk(v: &Value, trust: &Trust) -> bool {
-        match v {
-            Value::Object(map) => {
-                if map.contains_key("SubLink") {
-                    return true;
-                }
-                if let Some(f) = map.get("FuncCall") {
-                    // A user's overload of the name counts where none of them returns a set, and
-                    // an aggregate's arguments only where every one of them aggregates.
-                    let Some(n) = name(f.get("funcname")) else { return false };
-                    let arity = f.get("args").and_then(Value::as_array).map_or(0, Vec::len);
-                    if [FUNCTIONS, POSTGRES_GROUPED, POSTGRES_GROUPED_NEVER_NULL, POSTGRES_GROUPED_JSON].iter().any(|list| list.contains(&n)) && trust.aggregates(n, arity) {
-                        // An inline window's PARTITION BY and ORDER BY run over the rows.
-                        return f.get("over").is_none_or(|o| walk(o, trust));
-                    }
-                    if !trust.returns_no_set(Kind::Function, n) || set_returning(n) || !postgres_function_names().contains(&n) {
-                        return false;
-                    }
-                }
-                if let Some(a) = map.get("AExpr") {
-                    let between = [protobuf::AExprKind::AexprBetween, protobuf::AExprKind::AexprNotBetween, protobuf::AExprKind::AexprBetweenSym, protobuf::AExprKind::AexprNotBetweenSym];
-                    // `BETWEEN` is named for itself and compares with `<=` and `>=` (`<` and `>` negated).
-                    let built_in = if a.get("kind").and_then(Value::as_i64).is_some_and(|k| between.iter().any(|b| *b as i64 == k)) {
-                        ["<", ">", "<=", ">="].iter().all(|o| trust.operator_returns_no_set(o))
-                    } else {
-                        name(a.get("name")).is_some_and(|o| (POSTGRES_OPERATORS.contains(&o) || POSTGRES_STRICT_OPERATORS.contains(&o)) && trust.operator_returns_no_set(o))
-                    };
-                    if !built_in {
-                        return false;
-                    }
-                }
-                map.values().all(|v| walk(v, trust))
-            }
-            Value::Array(items) => items.iter().all(|v| walk(v, trust)),
-            _ => true,
-        }
-    }
-    dialect != Dialect::Postgres || serde_json::to_value(target).is_ok_and(|v| walk(&v, trust))
+    dialect != Dialect::Postgres || set_calls(target, trust) == 0
 }
 
 /// Whether the field `extract` or `date_part` reads is a literal one that grows with time
@@ -2809,7 +2765,7 @@ pub(crate) fn targets_lockstep(top: &NodeEnum, targets: &[Node], json: Option<&s
 const RETURNING_AT: &str = "/returning_clause/exprs";
 
 /// [`targets_lockstep`] of a subquery's SELECT, whose select list is its own.
-fn select_lockstep(s: &SelectStmt, dialect: Dialect, trust: &Trust) -> bool {
+pub(crate) fn select_lockstep(s: &SelectStmt, dialect: Dialect, trust: &Trust) -> bool {
     lockstep(&in_step(s), None, dialect, trust)
 }
 
@@ -2834,8 +2790,8 @@ fn lockstep(lists: &[(&str, &[Node])], json: Option<&serde_json::Value>, dialect
 
 /// How many calls in a target may return a set, as [`one_value`] reads them: every call of a
 /// function the rules do not read for a built-in that returns no set, and every operator but the
-/// built-in ones the rules read. A subquery is a value of its own, and an aggregate's arguments
-/// hold no set-returning call.
+/// built-in ones the rules read. A field selection can be a function call too. A subquery is a
+/// value of its own, and an aggregate's arguments hold no set-returning call.
 pub(crate) fn set_calls(target: &Node, trust: &Trust) -> usize {
     serde_json::to_value(target).map_or(2, |v| set_calls_in(&v, trust))
 }
@@ -2853,8 +2809,11 @@ fn set_calls_in(targets: &serde_json::Value, trust: &Trust) -> usize {
     fn walk(v: &Value, trust: &Trust) -> usize {
         match v {
             Value::Object(map) => {
-                if map.contains_key("SubLink") {
+                if map.contains_key("JsonArrayQueryConstructor") {
                     return 0;
+                }
+                if let Some(link) = map.get("SubLink") {
+                    return link.get("testexpr").map_or(0, |test| walk(test, trust));
                 }
                 let mut own = 0;
                 if let Some(f) = map.get("FuncCall") {
@@ -2877,7 +2836,13 @@ fn set_calls_in(targets: &serde_json::Value, trust: &Trust) -> usize {
                         own = 1;
                     }
                 }
-                own + map.values().map(|v| walk(v, trust)).sum::<usize>()
+                for (key, child) in map {
+                    if matches!(key.as_str(), "ColumnRef" | "AIndirection") && trust.immutable.as_ref().is_some_and(|i| field_call(key, child, i.set_returning_fields.as_deref(), None)) {
+                        own += 1;
+                    }
+                    own += walk(child, trust);
+                }
+                own
             }
             Value::Array(items) => items.iter().map(|v| walk(v, trust)).sum(),
             _ => 0,
@@ -4065,6 +4030,12 @@ impl Reader<'_> {
                 }
                 a.key.into_iter().chain(a.value.raw_expr.as_deref()).chain(a.constructor.agg_filter.as_deref()).collect()
             }
+            // The arguments of SQL/JSON constructors are expressions of this SELECT.
+            // JSON_ARRAY(query) is a different node: its target belongs to the inner SELECT.
+            Some(NodeEnum::JsonObjectConstructor(c)) => c.exprs.iter().collect(),
+            Some(NodeEnum::JsonArrayConstructor(c)) => c.exprs.iter().collect(),
+            Some(NodeEnum::JsonKeyValue(kv)) => kv.key.as_deref().into_iter().chain(kv.value.as_deref().and_then(|v| v.raw_expr.as_deref())).collect(),
+            Some(NodeEnum::JsonValueExpr(v)) => v.raw_expr.as_deref().into_iter().collect(),
             Some(NodeEnum::AExpr(a)) => a.lexpr.iter().chain(a.rexpr.iter()).map(|b| b.as_ref()).collect(),
             Some(NodeEnum::TypeCast(t)) => t.arg.iter().map(|b| b.as_ref()).collect(),
             Some(NodeEnum::CoalesceExpr(c)) => c.args.iter().collect(),
@@ -7680,6 +7651,8 @@ mod tests {
             assert!(!lockstep(&format!("SELECT 1 AS a FROM t {other}")), "{other}");
         }
         assert!(lockstep("SELECT DISTINCT ON (generate_series(1, 2)) generate_series(1, 3) AS a FROM t"));
+        assert!(!lockstep("SELECT unnest(array[1]), json_array(select unnest(array[2]))"));
+        assert!(lockstep("SELECT unnest(array[1]), json_array(unnest(array[2]))"));
     }
 
     #[test]
