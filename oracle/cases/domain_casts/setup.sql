@@ -18,3 +18,11 @@ create domain amounts as numeric[];
 create domain amounts_2 as amounts;
 create domain moments as time[];
 create domain labels as text[];
+-- A domain over an array of a domain casts each element to that domain's base type, and an array
+-- of a domain over an array is an array whose element type is that array.
+create domain amount_item as numeric;
+create domain amount_items as amount_item[];
+create domain amount_items_2 as amount_items;
+-- A chain of 32 domains resolves to its base type; a 33rd is past the depth the catalog follows.
+create domain deep_1 as numeric;
+do $$ begin for i in 2..33 loop execute format('create domain deep_%s as deep_%s', i, i - 1); end loop; end $$;

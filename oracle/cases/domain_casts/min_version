@@ -2,3 +2,5 @@ jsonb_null.sql 180000
 jsonb_null_rows.sql 180000
 array_domain_jsonb_null.sql 180000
 array_type_name.sql 180000
+array_domain_items.sql 180000
+deep_domains.sql 180000

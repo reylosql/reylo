@@ -457,7 +457,7 @@ pub const TRUST_QUERY: &str = "WITH RECURSIVE \
     LEFT JOIN bases x ON x.t OPERATOR(pg_catalog.=) a.u), \
     sources(s, b) AS (SELECT t.oid, coalesce(x.b, t.oid) FROM pg_catalog.pg_type t LEFT JOIN bases x ON x.t OPERATOR(pg_catalog.=) t.oid \
     WHERE t.oid OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid AND (t.typtype OPERATOR(pg_catalog.<>) 'p'::pg_catalog.\"char\" OR t.oid OPERATOR(pg_catalog.=) ANY ('{2249,2287}'::pg_catalog.oid[]))), \
-    arrays(t, e) AS (SELECT t.oid, coalesce(x.b, t.typelem) FROM pg_catalog.pg_type t LEFT JOIN bases x ON x.t OPERATOR(pg_catalog.=) t.typelem \
+    arrays(t, e) AS NOT MATERIALIZED (SELECT t.oid, coalesce(x.b, t.typelem) FROM pg_catalog.pg_type t LEFT JOIN bases x ON x.t OPERATOR(pg_catalog.=) t.typelem \
     WHERE t.typelem OPERATOR(pg_catalog.<>) '0'::pg_catalog.oid AND t.typlen OPERATOR(pg_catalog.=) (-1)), \
     reach(u, s) AS ( \
     SELECT g.u, s.s FROM targets g JOIN sources s ON s.b OPERATOR(pg_catalog.=) g.b \
@@ -557,11 +557,11 @@ pub const TRUST_QUERY: &str = "WITH RECURSIVE \
     UNION ALL SELECT 'type', t.typname::pg_catalog.text, NULL, NULL, NULL FROM pg_catalog.pg_type t \
     WHERE t.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND t.typname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($2::pg_catalog.text[]) \
     UNION ALL SELECT 'cast', t.typname::pg_catalog.text, \
-    CASE WHEN t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" THEN (SELECT CASE WHEN a.t IS NOT NULL THEN ARRAY[a.t::pg_catalog.int8] END FROM bases s LEFT JOIN arrays a ON a.t OPERATOR(pg_catalog.=) s.b WHERE s.t OPERATOR(pg_catalog.=) t.oid) \
-    ELSE (SELECT ARRAY[a.t::pg_catalog.int8] FROM arrays a WHERE a.t OPERATOR(pg_catalog.=) t.oid) END, \
+    CASE WHEN a.t IS NOT NULL THEN ARRAY[a.t::pg_catalog.int8] END, \
     t.oid::pg_catalog.int8, \
-    CASE WHEN t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" THEN (SELECT coalesce(a.e, s.b)::pg_catalog.int8 FROM bases s LEFT JOIN arrays a ON a.t OPERATOR(pg_catalog.=) s.b WHERE s.t OPERATOR(pg_catalog.=) t.oid) \
-    ELSE (SELECT a.e::pg_catalog.int8 FROM arrays a WHERE a.t OPERATOR(pg_catalog.=) t.oid) END FROM pg_catalog.pg_type t \
+    coalesce(a.e, d.b)::pg_catalog.int8 FROM pg_catalog.pg_type t \
+    LEFT JOIN bases d ON d.t OPERATOR(pg_catalog.=) t.oid \
+    LEFT JOIN arrays a ON a.t OPERATOR(pg_catalog.=) CASE WHEN t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" THEN d.b ELSE t.oid END \
     WHERE ((t.oid OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid AND t.typnamespace OPERATOR(pg_catalog.=) '11'::pg_catalog.oid \
     AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_type u WHERE u.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND u.typname OPERATOR(pg_catalog.=) t.typname)) \
     OR (t.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND t.typtype OPERATOR(pg_catalog.=) ANY ('{b,c,e,m,r}'::pg_catalog.\"char\"[]) \
