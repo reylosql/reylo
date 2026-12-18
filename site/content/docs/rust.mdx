@@ -3,7 +3,7 @@ title: Usage with Rust
 description: Typed SQL in Rust. Compile-time macros infer each query's types from your live database and run it on sqlx.
 ---
 
-Reylo types each SQL statement from your live database at compile time and runs it on sqlx. Write a one-shot query inline with `reylo::query!`:
+Reylo types each SQL statement from your live database at compile time and runs it on sqlx.
 
 ```rust
 let id: i32 = 1;
@@ -176,7 +176,8 @@ let other = reylo::query!("select name from users where id = :id", id = id + 1)
 - **One placeholder style.** Use `$1` on Postgres, `?` on MySQL and SQLite, or `?1` on SQLite. All three accept `:name`. Don't mix positional and named parameters or leave gaps in the numbering.
 - **Arguments by value.** Text parameters take `&str`. Owned arguments move into the query.
 - **Results.** Calling `.run()` returns `Row`, `Option<Row>`, `Vec<Row>` or a `u64` affected count. Multi-row queries also support `.stream(&pool)`.
-- **Local row types.** Each `reylo::query!` expansion defines its own row type. Use `#[reylo::sql]` to return a named `Row` from a function, supply custom types or add an `impl` block. Structured `::row(…)` and `::rows(…)` parameters also need `#[reylo::sql]` so you can construct their generated input types.
+- **Local row types.** Each `reylo::query!` expansion defines its own row type. Use `#[reylo::sql]` to return a named `Row` from a function, supply custom types or add an `impl` block.
+- **Constructing inputs from Rust fields.** Structured `::row(…)`/`::rows(…)`, Postgres composite and typed JSON object inputs need `#[reylo::sql]`. A `query!` call site can't name those generated types.
 
 ## Named modules [#macro]
 

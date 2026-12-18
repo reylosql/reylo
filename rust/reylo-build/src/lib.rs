@@ -353,7 +353,10 @@ fn generate_items(dialect: Dialect, options: Options, analysis: &Value, span: Sp
             }
             format_ident!("_{}", i + 1)
         } else {
-            field_ident(&param.name, span)?
+            field_ident(&param.name, span).map_err(|_| {
+                let binding = if expression { "pass `id = user.id`" } else { "set `id: user.id` in `Query`" };
+                syn::Error::new(span, format!("the parameter `{}` is not a Rust identifier: use a simple placeholder such as `:id` and {binding}", param.name))
+            })?
         };
         let (shape, borrowed) = types.param(&param.ty, param.nullable, &param.name)?;
         if expression && matches!(shape.innermost().1, types::Leaf::Structured { .. } | types::Leaf::Composite) {

@@ -120,7 +120,10 @@ fn inline_errors(id: i64) {
     let _ = reylo::query!("select name from users where id = $1 or id = $3", 1, 2, 3);
     let _ = reylo::query!("select name from users where id = $1 or id = $2", 1, other = 2);
     let _ = reylo::query!("update extras set addrs = :addrs where id = 1");
+    let _ = reylo::query!("select name from users where id = :user.id");
 }
+#[reylo::sql("select name from users where id = :user.id")]
+mod dotted {}
 EOF
 refused=0
 report=${RUNNER_TEMP:-/tmp}/inline.jsonl
@@ -133,6 +136,8 @@ jq -es '
   any($errors[]; .message | contains("Named and positional parameters cannot be mixed")) and
   any($errors[]; .message | contains("could not determine data type of parameter $2")) and
   any($errors[]; .message | contains("use `#[reylo::sql]` for the structured parameter `addrs`")) and
+  any($errors[]; .message | contains("use a simple placeholder such as `:id` and pass `id = user.id`")) and
+  any($errors[]; .message | contains("use a simple placeholder such as `:id` and set `id: user.id` in `Query`")) and
   ([$errors[] | select(.code.code == "E0308" or (.message | contains("column \"nme\" does not exist (42703)") or contains("omit the argument") or contains("without a name"))) |
     .spans[] | select(.is_primary) | .text[] | .text[.highlight_start - 1:.highlight_end - 1]] |
    sort == ["\"select nme from users\"", "id", "id + 1", "id + 2", "other = 2"])
