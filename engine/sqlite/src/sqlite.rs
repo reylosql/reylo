@@ -339,7 +339,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     }
     // The parameters cast to `nullable(…)`, by the `?n` the tree names each by.
     let nullable_params: HashSet<String> = lexed.params.iter().enumerate().filter(|(_, name)| marked.contains(name)).map(|(k, _)| format!("?{}", k + 1)).collect();
-    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), unwritable: std::cell::RefCell::new(None), checked: std::cell::RefCell::new(HashSet::new()), recursion: std::cell::RefCell::new(Vec::new()), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()), bound: std::cell::RefCell::new(HashMap::new()), stable_columns: std::cell::RefCell::new(HashMap::new()) };
+    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), unwritable: std::cell::RefCell::new(None), checked: std::cell::RefCell::new(HashSet::new()), recursion: std::cell::RefCell::new(Vec::new()), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()), bound: std::cell::RefCell::new(HashMap::new()), stable_columns: std::cell::RefCell::new(HashMap::new()), groups: groups(&t) };
     let a = Analyzer { nullable_values: a.bare_nullable().into_iter().chain(a.nullable_params.iter().cloned()).collect(), ..a };
     // A command (DDL, a PRAGMA, a transaction's control) has no tree to read: SQLite's prepare
     // says what it takes and returns, and nothing says where a column comes from, so each is of
@@ -1340,6 +1340,9 @@ struct Analyzer<'a> {
     /// by the SELECT's node and `k`, each worked out once: a chain of views whose columns each read
     /// several of the view below is read in time linear in its size.
     stable_columns: std::cell::RefCell<HashMap<(usize, usize), bool>>,
+    /// What each arm's grouping proves of the rows its aggregates read, by its [`Sel::id`]: an
+    /// aggregate reads the rows of the arm SQLite resolved it to ([`Node::owner`]).
+    groups: HashMap<u32, Group>,
 }
 
 /// What one SELECT arm's WHERE and grouping prove of the expressions in its select list.
@@ -1352,11 +1355,9 @@ struct Level {
     /// their columns, which a null-extended row holds NULL in however often it computes it, or the
     /// join never null-extends them ([`Analyzer::paired`]).
     reduced: HashSet<i64>,
-    /// A plain GROUP BY: no group is empty.
-    grouped: bool,
-    /// The cursors of the arm's own FROM items where it aggregates with no GROUP BY: over no rows
-    /// it still returns one row, in which a column outside an aggregate's arguments is NULL,
-    /// whatever its table declares and its WHERE tests.
+    /// The cursors of the arm's own FROM items where it aggregates over a group that may have no
+    /// row ([`filled`]): with no GROUP BY, over no rows it still returns one row, in which a column
+    /// outside an aggregate's arguments is NULL, whatever its table declares and its WHERE tests.
     lone: HashSet<i64>,
     /// How many aggregate calls the expression being typed stands inside: their arguments are
     /// read from the rows aggregated, each a row that is there.
@@ -1365,10 +1366,10 @@ struct Level {
     /// aggregates: a subquery's read of such an arm's column (`(select e.name)`) is NULL in the
     /// row that arm returns over no rows.
     around: HashSet<i64>,
-    /// The cursors of the arm around this one that an aggregate call the expression stands inside
-    /// belongs to ([`Analyzer::owner`]): `(select json_group_array(name) from posts)` over `users`
-    /// aggregates the users, and reads their rows, each one there, though an arm around theirs
-    /// may still be in the row it returns over no rows.
+    /// The cursors of the arm each aggregate call the expression stands inside belongs to
+    /// ([`Node::owner`]), this one or one around it: `(select json_group_array(name) from posts)`
+    /// over `users` aggregates the users, and reads their rows, each one there, though an arm
+    /// around theirs may still be in the row it returns over no rows.
     owned: HashSet<i64>,
     /// Expressions other than columns, as written ([`written`]), that a strict WHERE test of the arm
     /// is strict in and that are one value wherever the row computes them ([`Analyzer::tested`]):
@@ -1380,6 +1381,92 @@ struct Level {
     /// `json_object('a', json_group_array(x))` beside `count(*) over ()` is `{"a":"[1]"}` on
     /// 3.45.1 to 3.54.1.
     windowed: bool,
+}
+
+/// What an arm's grouping proves of the rows each aggregate it owns reads ([`Node::owner`]).
+#[derive(Debug)]
+struct Group {
+    /// The cursors of its FROM items.
+    cursors: HashSet<i64>,
+    /// Every group it returns a row of has a row ([`filled`]). An aggregate that is NULL only over
+    /// no rows or nothing but NULLs then follows its argument.
+    filled: bool,
+    /// Columns (cursor, index) its HAVING holds only where a count of them is positive ([`counted`]):
+    /// every group it returns a row of has a row where the column is not NULL.
+    counted: HashSet<(i64, i64)>,
+}
+
+/// Each arm's [`Group`], by its [`Sel::id`].
+fn groups(t: &Tree) -> HashMap<u32, Group> {
+    let mut out = HashMap::new();
+    t.each_arm(&mut |sel| {
+        let counted = sel.having.as_ref().map(|h| counted(h, sel.id)).unwrap_or_default();
+        out.insert(sel.id, Group { cursors: sel.from.iter().map(|f| f.cursor).collect(), filled: filled(sel), counted });
+    });
+    out
+}
+
+/// Whether every group an arm returns a row of has a row: it groups by something, a HAVING it
+/// filters its groups by holds only where a count of its own is positive, or it reads its one row
+/// from no FROM and no WHERE.
+fn filled(sel: &Sel) -> bool {
+    !sel.group_by.is_empty() || (sel.from.is_empty() && sel.where_.is_none()) || sel.having.as_ref().is_some_and(|h| least_count(h, &|c| own_count(c, sel.id)) >= 1)
+}
+
+/// Whether `n` is a `count` arm `arm` owns ([`Node::owner`]), a FILTER's too: it counts rows of the
+/// arm's groups.
+fn own_count(n: &Node, arm: u32) -> bool {
+    n.op == "function" && n.agg && !n.over && n.owner == Some(arm) && n.name.as_deref() == Some("count")
+}
+
+/// The columns (cursor, index) a HAVING of arm `arm` holds only where a count of them is positive:
+/// `count(x)`, `count(distinct x)` and a FILTER's count of `x` count rows of the group where `x` is
+/// not NULL.
+fn counted(having: &Node, arm: u32) -> HashSet<(i64, i64)> {
+    let mut out = HashSet::new();
+    let mut nodes = vec![having];
+    while let Some(n) = nodes.pop() {
+        if let Some(x) = n.args.first().filter(|x| own_count(n, arm) && x.op == "column") {
+            let of = |c: &Node| own_count(c, arm) && c.args.first().is_some_and(|y| y.op == "column" && (y.cursor, y.index) == (x.cursor, x.index));
+            if least_count(having, &of) >= 1 {
+                out.insert((x.cursor, x.index));
+            }
+        }
+        nodes.extend(n.left.iter().chain(&n.right).map(|x| &**x).chain(&n.list));
+    }
+    out
+}
+
+/// The least number of rows a count `counts` takes finds in a group a HAVING keeps, as on Postgres:
+/// what a comparison of one with an integer literal lets through (`count(*) > 0`, `1 <= count(x)`,
+/// `count(x) != 0`, `count(x) between 1 and 3`, and the count alone, true where it is not 0), the
+/// most either term of an AND asks for, the least either term of an OR does, and 0 for anything else.
+fn least_count(n: &Node, counts: &dyn Fn(&Node) -> bool) -> i64 {
+    if counts(n) {
+        return 1;
+    }
+    let Some(left) = n.left.as_deref() else { return 0 };
+    match (n.op.as_str(), n.right.as_deref()) {
+        ("and", Some(right)) => least_count(left, counts).max(least_count(right, counts)),
+        ("or", Some(right)) => least_count(left, counts).min(least_count(right, counts)),
+        // `x BETWEEN a AND b` is `x >= a AND x <= b`.
+        ("between", _) if counts(left) => n.list.first().and_then(integer).unwrap_or(0),
+        (op, Some(right)) => {
+            // A literal on the left mirrors the comparison.
+            let (mirrored, literal) = match (counts(left), counts(right)) {
+                (true, _) => (false, integer(right)),
+                (_, true) => (true, integer(left)),
+                _ => return 0,
+            };
+            match (op, mirrored, literal) {
+                (">", false, Some(k)) | ("<", true, Some(k)) => k.saturating_add(1),
+                (">=", false, Some(k)) | ("<=", true, Some(k)) | ("=" | "is", _, Some(k)) => k,
+                ("!=" | "is not", _, Some(0)) => 1,
+                _ => 0,
+            }
+        }
+        _ => 0,
+    }
 }
 
 /// The parameter a value is under the conversion a `::type` cast compiles to: `CAST(?n AS type)`,
@@ -1394,7 +1481,7 @@ fn cast_variable<'n>(n: &'n Node, extras: &Extras) -> Option<&'n String> {
 }
 
 /// What a SELECT arm's WHERE proves of its own FROM items, by the strict tests at its top level
-/// (not the ON terms of outer joins SQLite moved there), and whether it groups plainly. A test
+/// (not the ON terms of outer joins SQLite moved there). A test
 /// narrows the columns `stable` holds of ([`Analyzer::stable`]), and reduces the outer-joined items
 /// of all it reads.
 fn level_of(sel: &Sel, extras: &Extras, stable: &dyn Fn(&Node) -> bool) -> Level {
@@ -1414,8 +1501,8 @@ fn level_of(sel: &Sel, extras: &Extras, stable: &dyn Fn(&Node) -> bool) -> Level
         }
     }
     let reduced = strict.into_iter().filter(|c| outer.contains(c)).collect();
-    let lone = if sel.aggregate && sel.group_by.is_empty() { own } else { HashSet::new() };
-    Level { narrowed, reduced, grouped: !sel.group_by.is_empty(), lone, aggregating: 0, around: HashSet::new(), owned: HashSet::new(), tested: HashSet::new(), windowed: sel.window }
+    let lone = if sel.aggregate && !filled(sel) { own } else { HashSet::new() };
+    Level { narrowed, reduced, lone, aggregating: 0, around: HashSet::new(), owned: HashSet::new(), tested: HashSet::new(), windowed: sel.window }
 }
 
 /// Which arguments of a call to a built-in make it NULL where they are NULL.
@@ -2066,7 +2153,7 @@ impl Analyzer<'_> {
             return Fact { ty, non_null: self.built_non_null(n, scope) };
         }
         let args: Vec<Fact> = n.args.iter().map(|a| self.type_of(a, scope)).collect();
-        let fact = self.function(n, &args);
+        let fact = self.function(n, &args, scope);
         // A call NULL for a NULL argument ([`NULL_STRICT`]) is NULL where that argument may be,
         // whatever the function's own row says of it.
         let nullable_strict = strict_args(n, &self.extras).iter().any(|i| args.get(*i).is_some_and(|a| !a.non_null));
@@ -2230,7 +2317,7 @@ impl Analyzer<'_> {
     }
 
     /// The built-in functions: their result type, and when it is NULL.
-    fn function(&self, n: &Node, args: &[Fact]) -> Fact {
+    fn function(&self, n: &Node, args: &[Fact], scope: &ScopeStack) -> Fact {
         let name = n.name.as_deref().unwrap_or("");
         let all_non_null = args.iter().all(|a| a.non_null);
         let first = args.first().cloned().unwrap_or_else(Fact::unknown);
@@ -2249,19 +2336,24 @@ impl Analyzer<'_> {
             }
         }
         let name = sqlean_alias(name);
+        // A column that holds its declared type alone, an INTEGER's, holds no REAL: a `sum` or
+        // `avg` of `1e999` and `-1e999` is NaN, which SQLite stores as NULL.
+        let arg = n.args.first();
+        let integers = arg.is_some_and(|x| is_integral(&first.ty) && self.exact(x, scope));
         if n.window {
             // A frame that always holds the current row has that row, so there `min` and `max`
-            // follow their argument, as under a plain GROUP BY; `sum` and `avg` stay nullable as
-            // they do there. So does a window's `group_concat` or `string_agg`: before 3.47.0
+            // follow their argument, as in a group that has a row, and so do `sum` and `avg` of
+            // integers. A window's `group_concat` or `string_agg` stays nullable: before 3.47.0
             // (libSQL and Turso run 3.45.1) it is NULL over a frame of nothing but `''`.
             let has_a_row = holds_current_row(n);
+            let summed = if has_a_row && first.non_null && integers { Nulls::Never } else { Nulls::Always };
             return match name {
                 "row_number" | "rank" | "dense_rank" | "ntile" => done("integer", Nulls::Never),
                 "percent_rank" | "cume_dist" => done("real", Nulls::Never),
                 "count" => done("integer", Nulls::Never),
                 "total" => done("real", total_nulls(&first)),
-                "sum" => typed(as_number(&first.ty), Nulls::Always),
-                "avg" => done("real", Nulls::Always),
+                "sum" => typed(as_number(&first.ty), summed),
+                "avg" => done("real", summed),
                 // `lag` and `lead` hand back their default where the row they read is missing.
                 "lag" | "lead" if args.len() >= 3 => typed(values_type(&[(&n.args[0], &args[0]), (&n.args[2], &args[2])], &|e| self.typing(e)), Nulls::Always),
                 "min" | "max" => typed(first.ty.clone(), if has_a_row { Nulls::IfArgs } else { Nulls::Always }),
@@ -2271,18 +2363,23 @@ impl Analyzer<'_> {
             };
         }
         if n.agg {
-            // Under a plain GROUP BY every group has a row, so an aggregate that is NULL only
-            // over no rows or only NULLs follows its argument. (A FILTER makes the call a window
-            // call in SQLite's tree, and is read above.) `sum` stays nullable: a sum of `1e999`
-            // and `-1e999` is NaN, which SQLite stores as NULL, and so is a `total` of them.
-            let grouped = self.level.borrow().grouped;
+            // An aggregate reads the rows of the arm SQLite resolved it to, which may be an arm
+            // around the one it is written in. Where that arm's every group has a row, and one of
+            // them a non-null argument (every row has one, or a HAVING counted one where the
+            // column is one value wherever the row reads it), an aggregate that is NULL only over
+            // no rows or nothing but NULLs is not NULL; a `sum` or `avg` only of integers. (A
+            // FILTER makes the call a window call in SQLite's tree, and is read above.)
+            let group = n.owner.and_then(|id| self.groups.get(&id)).filter(|g| g.filled);
+            let present = group.is_some_and(|g| first.non_null || arg.is_some_and(|x| x.op == "column" && g.counted.contains(&(x.cursor, x.index)) && self.stable(x, scope)));
+            let nulls = |when: bool| if when { Nulls::Never } else { Nulls::Always };
             return match name {
                 "count" => done("integer", Nulls::Never),
                 "total" => done("real", total_nulls(&first)),
-                "sum" => typed(as_number(&first.ty), Nulls::Always),
-                "avg" => done("real", Nulls::Always),
-                "min" | "max" => typed(first.ty.clone(), if grouped { Nulls::IfArgs } else { Nulls::Always }),
-                "group_concat" | "string_agg" => done("text", if grouped { Nulls::IfArgs } else { Nulls::Always }),
+                "sum" => typed(as_number(&first.ty), nulls(present && integers)),
+                "avg" => done("real", nulls(present && integers)),
+                "min" | "max" => typed(first.ty.clone(), nulls(present)),
+                // A NULL separator writes nothing between the values.
+                "group_concat" | "string_agg" => done("text", nulls(present)),
                 "json_group_array" | "json_group_object" => done("text", Nulls::Never),
                 "jsonb_group_array" | "jsonb_group_object" => done("blob", Nulls::Never),
                 // A percentile, SQLite's (`SQLITE_ENABLE_PERCENTILE`) or sqlean's, which Turso
@@ -2811,7 +2908,7 @@ impl Analyzer<'_> {
         if !aggregate && filter.is_none() {
             return f();
         }
-        let owned = if aggregate { self.owner(n, scope) } else { None };
+        let owned = n.owner.filter(|_| aggregate).and_then(|id| self.groups.get(&id)).map(|g| g.cursors.clone());
         let (mut narrowed, mut reduced, mut tested) = (Vec::new(), Vec::new(), Vec::new());
         for x in filter.map(|t| strict_all(t, self.extras)).unwrap_or_default() {
             if x.op == "column" {
@@ -2833,16 +2930,6 @@ impl Analyzer<'_> {
         let out = f();
         self.level.replace(outer);
         out
-    }
-
-    /// The cursors of the arm around this one that aggregate call `n` belongs to: SQLite gives an
-    /// aggregate to the innermost query whose items its arguments, its ORDER BY or its FILTER read
-    /// (`sqlite3ReferencesSrcList`), and one that reads none to this one. `None` where that is this
-    /// arm, the last of `scope`, or may be: a subquery among them may read this arm's items.
-    fn owner(&self, n: &Node, scope: &ScopeStack) -> Option<HashSet<i64>> {
-        let read: Vec<i64> = n.args.iter().chain(&n.order_by).chain(n.filter_where.as_deref()).map(cursors).collect::<Option<Vec<_>>>()?.concat();
-        let (at, froms) = scope.iter().enumerate().rev().find(|(_, froms)| froms.iter().any(|f| read.contains(&f.cursor)))?;
-        (at + 1 < scope.len()).then(|| froms.iter().map(|f| f.cursor).collect())
     }
 
     /// Whether `n` is an aggregate call, a FILTER's included, in a query with a window call
@@ -7136,6 +7223,100 @@ mod tests {
 
     fn json_typed(sql: &str) -> String {
         shown(&analyze_ddl(sql, &json_ddl(), &Extras::default()).analysis)
+    }
+
+    #[test]
+    fn each_aggregate_names_the_arm_whose_items_it_reads() {
+        // SQLite gives an aggregate to the innermost query whose FROM items its arguments read, and
+        // one that reads none to the query it is written in: through a compound's arms, each at the
+        // compound's depth, a FROM item's subquery, which reads the queries around the one that
+        // holds it, a WITH query read twice, a HAVING and an ORDER BY.
+        fn walk<'a>(sel: &'a Sel, arms: &mut Vec<&'a Sel>, found: &mut Vec<(Option<u32>, u32, u32)>) {
+            for arm in sel.arms() {
+                arms.push(arm);
+                for item in &arm.from {
+                    if let Some(q) = &item.subquery {
+                        walk(q, arms, found);
+                    }
+                }
+                let mut nodes: Vec<&Node> = arm.columns.iter().map(|c| &c.expr).chain(&arm.having).chain(&arm.order_by).collect();
+                while let Some(n) = nodes.pop() {
+                    if n.op == "function" && n.agg {
+                        let read = cursors(n).expect("no subquery in an aggregate's arguments");
+                        let owner = arms.iter().rev().find(|a| a.from.iter().any(|f| read.contains(&f.cursor))).unwrap_or(&arm);
+                        found.push((n.owner, owner.id, arm.id));
+                    }
+                    if let Some(q) = &n.select {
+                        walk(q, arms, found);
+                    }
+                    nodes.extend(n.left.iter().chain(&n.right).map(|x| &**x).chain(&n.list).chain(&n.args));
+                }
+                arms.pop();
+            }
+        }
+        for sql in [
+            "select (select max(u.id) from posts p group by p.user_id union all select min(p.id) + max(u.id) from posts p) as v from users u",
+            "select (select x from (select max(u.id) as x from posts p group by p.user_id)) as v from users u",
+            "select (select y from (select x as y from (select max(u.id) + count(*) as x from posts p))) as v from users u",
+            "with s as (select user_id, max(id) as top from posts group by user_id) select (select max(a.top) + min(b.top) from s b) as v from s a",
+            "select (select json_object('m', min(p.id)) from posts p group by p.user_id having max(u.id) > 0 order by min(u.id)) as doc, count(*) as n from users u",
+        ] {
+            let t = tree::analyze(&json_ddl(), sql, sql, &[], None).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let mut found = Vec::new();
+            walk(t.statement.as_ref().unwrap(), &mut Vec::new(), &mut found);
+            assert!(found.iter().any(|(_, owner, at)| owner != at), "{sql}: no aggregate of a query around its own");
+            for (got, owner, _) in found {
+                assert_eq!(got, Some(owner), "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_aggregate_reads_the_rows_of_the_query_sqlite_gives_it_to() {
+        // `max(u.id)` reads only the outer query's rows, so it is the outer query's aggregate: over
+        // no users it is NULL in every group the subquery returns, whatever the subquery groups by.
+        assert_eq!(json_typed("select (select json_object('n', max(u.id)) from posts p group by p.user_id) as doc from users u"), "doc: { n: number | null } | null");
+        assert_eq!(json_typed("select (select (select json_object('n', min(u.id)) from posts p group by p.user_id) from posts q) as doc from users u"), "doc: { n: number | null } | null");
+        // So is a query's between them, which it reads alone.
+        assert_eq!(json_typed("select (select (select json_object('n', min(q.id)) from posts p group by p.user_id) from posts q where 0) as doc from users u"), "doc: { n: number | null } | null");
+        // The subquery's own aggregate reads its groups, and the outer query's reads the outer groups.
+        assert_eq!(json_typed("select json_object('n', max(p.id)) as doc from posts p group by p.user_id"), "doc: { n: number }");
+        assert_eq!(json_typed("select u.id, (select json_object('n', max(u.id)) from posts p) as doc from users u group by u.id"), "id: number; doc: { n: number } | null");
+    }
+
+    #[test]
+    fn an_aggregate_has_a_row_where_its_query_fills_every_group() {
+        // A group the HAVING keeps has a row, and one with a non-null value of a column it counts,
+        // a FILTER's count's too; and so does a query's one row read from no FROM and no WHERE.
+        assert_eq!(json_typed("select min(title) as t, max(body) as b from posts having count(*) > 0"), "t: string; b: string | null");
+        assert_eq!(json_typed("select max(body) as b, json_object('b', min(body)) as doc from posts having count(body) > 0"), "b: string; doc: { b: string }");
+        assert_eq!(json_typed("select count(body) as k, min(body) as b from posts having k between 1 and 2"), "k: number; b: string");
+        assert_eq!(json_typed("select min(body) as b from posts group by user_id having 0 < count(body) and count(*) is not 0"), "b: string");
+        assert_eq!(json_typed("select min(body) as b, min(title) as t from posts having count(body) filter (where id > 1) > 0"), "b: string; t: string");
+        assert_eq!(json_typed("select min(1) as m, max('x') as x, group_concat('a', null) as g"), "m: number; x: string; g: string");
+        // Either count may be the positive one, and `count(*) >= 0` holds over no rows.
+        assert_eq!(json_typed("select min(body) as b, min(title) as t from posts having count(body) > 0 or count(title) > 0"), "b: string | null; t: string");
+        assert_eq!(json_typed("select min(title) as t from posts having count(*) >= 0"), "t: string | null");
+        assert_eq!(json_typed("select max(1) as m where 0"), "m: number | null");
+        // A count of the outer query's says nothing of the subquery's rows.
+        assert_eq!(json_typed("select (select json_object('t', min(p.title)) from posts p having count(u.email) > 0) as doc from users u"), "doc: { t: string | null } | null");
+        // Nor does a FILTER keep a row of its own call.
+        assert_eq!(json_typed("select max(title) filter (where id > 1) as t from posts group by user_id"), "t: string | null");
+        // A column beside the aggregates is a row's where the HAVING keeps only groups that have one.
+        assert_eq!(json_typed("select user_id, max(id) as m from posts having count(*) > 0"), "user_id: number; m: number");
+        assert_eq!(json_typed("select user_id, max(id) as m from posts"), "user_id: number | null; m: number | null");
+    }
+
+    #[test]
+    fn a_sum_of_integers_alone_has_a_value_over_a_row() {
+        // A STRICT table's INTEGER column, through a subquery too, and a rowid hold integers alone;
+        // a REAL may be `1e999` beside `-1e999`, whose sum SQLite stores as NULL.
+        assert_eq!(json_typed("select sum(user_id) as s, avg(id) as a, total(id) as t from posts group by title"), "s: number; a: number; t: number");
+        assert_eq!(json_typed("select sum(x.user_id) as s from (select user_id from posts) x group by x.user_id"), "s: number");
+        assert_eq!(json_typed("select sum(score) as s, avg(score) as a from users group by name"), "s: number | null; a: number | null");
+        assert_eq!(json_typed("select sum(user_id) as s from posts"), "s: number | null");
+        // A frame that holds the current row has a row; one that may not, none.
+        assert_eq!(json_typed("select sum(user_id) over (order by id) as s, sum(user_id) over (order by id rows between 1 following and 2 following) as ahead from posts"), "s: number; ahead: number | null");
     }
 
     #[test]

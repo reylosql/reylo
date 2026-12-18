@@ -97,6 +97,15 @@ static int gTooDeep;            /* it reached one nested past a bound selectJson
 static int gTooTall;            /* an expression stands for one deeper than SQLite's bound (exprHeight) */
 static int gInView;             /* how many views' subqueries the walker is inside */
 static int gHeightDepth;        /* how many SELECTs selectHeight is inside */
+/* The arms of SELECTs the walker is inside, the innermost first, each by the id the walker gave it.
+** They nest as an aggregate's op2 counts SELECTs out to its owner (resolve.c): one for each name
+** context it steps out through, and one more for each FROM item's subquery between, whose name
+** context is the one around the arm that holds it (nNestedSelect). So a compound's arms each stand
+** at the compound's depth, and a FROM item's subquery and an expression's one deeper than its arm. */
+typedef struct ArmFrame ArmFrame;
+struct ArmFrame { int iId; ArmFrame *pOuter; };
+static ArmFrame *gArm;
+static int gnArms;              /* the ids handed out to the statement's arms */
 /* SQLite codes each arm of a compound inside the arm after it, so coding the first of 500 arms
 ** recurses 500 levels, and a compound in each of a chain of WITH queries recurses that much per
 ** link: its own build overflows its 8 MiB stack at 35 links of 500 arms, and SQLite's bound of
@@ -336,6 +345,16 @@ static void expr(sqlite3_str *s, Expr *p, Select *pSel){
       ** text, and a join's ON term holds the join's cursor where the offset was. */
       if( gInView==0 && !ExprHasProperty(p, EP_OuterON|EP_InnerON) && p->w.iOfst>0 ) kv_int(s, "at", p->w.iOfst);
       kv_bool(s, "agg", p->op==TK_AGG_FUNCTION);
+      /* The arm whose rows an aggregate reads, as SQLite resolved it: op2 SELECTs out from the one
+      ** it is written in, the innermost whose FROM items its arguments, ORDER BY or FILTER read,
+      ** this one where they read none (resolve.c). */
+      if( p->op==TK_AGG_FUNCTION ){
+        ArmFrame *pOwner = gArm;
+        int nOut;
+        for(nOut=0; pOwner && nOut<p->op2; nOut++) pOwner = pOwner->pOuter;
+        if( pOwner ) kv_int(s, "owner", pOwner->iId);
+        else{ key(s, "owner"); sqlite3_str_appendall(s, "null,"); }
+      }
       kv_bool(s, "window", ExprHasProperty(p, EP_WinFunc));
       /* A FILTER alone is held as a window too; `over` is a call with an OVER clause. */
       kv_bool(s, "over", IsWindowFunc(p));
@@ -514,6 +533,7 @@ static Select *firstRow(Select *p){
 static Select *armJson(sqlite3_str *s, Select *pTop, int *pnFrames){
   Select *p = firstRow(pTop), *q;
   int i, nMore = 0;
+  ArmFrame arm;
   for(q=pTop; q!=p; q=q->pPrior) nMore++;
   /* SQLite codes the rows of a VALUES list it marks SF_MultiValue one after another, and a chain
   ** of them written out as a compound, each row inside the next: those take frames as arms do. */
@@ -522,6 +542,8 @@ static Select *armJson(sqlite3_str *s, Select *pTop, int *pnFrames){
     if( gFrames>=MAX_FRAMES ) gTooDeep = 1;
   }
   sqlite3_str_appendchar(s, 1, '{');
+  arm.iId = ++gnArms; arm.pOuter = gArm; gArm = &arm;
+  kv_int(s, "id", arm.iId);
   key(s, "columns"); sqlite3_str_appendchar(s, 1, '[');
   for(i=0; p->pEList && i<p->pEList->nExpr; i++){
     struct ExprList_item *pItem = &p->pEList->a[i];
@@ -586,6 +608,7 @@ static Select *armJson(sqlite3_str *s, Select *pTop, int *pnFrames){
   kv_bool(s, "window", p->pWin!=0);
   if( p->pPrior ) kv_str(s, "op", p->op==TK_ALL ? "union all" : p->op==TK_UNION ? "union" : p->op==TK_INTERSECT ? "intersect" : "except");
   closeObj(s);
+  gArm = arm.pOuter;
   return p->pPrior;
 }
 
@@ -2131,7 +2154,7 @@ static char *missingSchema(const char *zSql, const char *zMsg, int *piOfst, int 
 /* The version of the tree's format, reylo_sqlite_analyze's first member: TREE_VERSION in
 ** src/sqlite_tree.rs, which refuses a tree of another. A change to what either side reads or writes
 ** moves both. */
-#define REYLO_TREE_VERSION 9
+#define REYLO_TREE_VERSION 10
 
 /*
 ** Analyzes one statement against the schema DDL, with the host's scalar functions (azFn[i] taking
@@ -2165,7 +2188,7 @@ char *reylo_sqlite_analyze(
     return sqlite3_str_finish(out);
   }
   gStmt = sqlite3_str_new(0); gDml = sqlite3_str_new(0); gReturning = sqlite3_str_new(0); gUpdateFrom = sqlite3_str_new(0); gDdlSelect = sqlite3_str_new(0);
-  gCaptured = 0; gInsertSelect = 0; gUpdateFromNext = 0; gTables.n = 0; gVirtual.n = 0; gViews.n = 0; gHostCall = 0; gnUnsafe = 0; gTooDeep = 0; gTooTall = 0; gDepth = 0; gFrames = 0; gInView = 0;
+  gCaptured = 0; gInsertSelect = 0; gUpdateFromNext = 0; gTables.n = 0; gVirtual.n = 0; gViews.n = 0; gHostCall = 0; gnUnsafe = 0; gTooDeep = 0; gTooTall = 0; gDepth = 0; gFrames = 0; gInView = 0; gArm = 0; gnArms = 0;
   gHost = azHost; gnHost = nHost; gExtra = azFn; gnExtra = nFn; gnDenied = 0; gDeniedView = 0; gDeniedFn = 0; gPragma = 0;
   sqlite3_set_authorizer(gDb, statementAuth, 0);
   installHooks(1);
