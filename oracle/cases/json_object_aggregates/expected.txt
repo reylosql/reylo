@@ -5,7 +5,7 @@ derived.sql: one () -> { totals: jsonb { *: number(decimal) | 'NaN' }? }
 derived_fallback.sql: one () -> { totals: jsonb { *: number(decimal) | 'NaN' }, cast_twice: jsonb { *: number(decimal) | 'NaN' } }
 distinct_keys.sql: one () -> { buckets: jsonb { *: string }? }
 duplicates.sql: one () -> { every_key: json { *: string }?, last_key: jsonb { *: string }? }
-edited_tuples.sql: one () -> { doc: jsonb { by_tag: ({ *: [{ id: int64, tag: string, bucket: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any }, number(decimal) | 'NaN'] })?, short: ({ *: ({ id: int64, tag: string, bucket: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any } | string)[] })?, total: { cost: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? } } }
+edited_tuples.sql: one () -> { doc: jsonb { by_tag: ({ *: [{ id: int64, tag: string, bucket: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any }, number(decimal) | 'NaN'] })?, total: { cost: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? } } }
 edited_values.sql: one () -> { m: jsonb { *: { id: int64, tag: string, bucket: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean? } }?, merged: json { *: { id: int64, tag: string, bucket: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean?, doc: any, n: int32 } }? }
 fallback_cast.sql: one () -> { totals: jsonb { *: number(decimal) | 'NaN' }, notes: json { *: string? } }
 fallback_literal.sql: one () -> { totals: jsonb { *: number(decimal) | 'NaN' }, notes: json { *: string? } }
@@ -31,6 +31,7 @@ over_no_rows.sql: one () -> { totals: jsonb { *: number(decimal) | 'NaN' }?, not
 param_value.sql: one (1: int4) -> { marks: jsonb { *: int32? }? }
 repeated_child.sql: one () -> { doc: jsonb { report: { cost: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')?, by_tag: { *: any }?, list: [any] } } }
 right_join.sql: one () -> { names: jsonb { *: string? }? }
+shifting_array.sql: one () -> { doc: json { *: ({ id: int64, tag: string, bucket: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any } | string)[] }? }
 subquery_fallback.sql: many () -> { id: int8, costs: jsonb { *: (number(decimal) | 'NaN')? } } key (id)
 subquery_grouped.sql: many () -> { id: int8, costs: jsonb { *: (number(decimal) | 'NaN')? }? } key (id)
 subquery_in_object.sql: many () -> { j: jsonb { owner: string, costs: ({ *: (number(decimal) | 'NaN')? })? } }
