@@ -281,6 +281,88 @@ test("a ClickHouse result that comes back as a type the type check's keeps gives
   assert.throws(() => internals.rowsOf(Uint8Array.from(out), refused), /query\.sql returned the column "x" as Nullable\(String\) where the type check read String/);
 });
 
+/** A length in a result: seven bits a byte, the low ones first. */
+const varint = (n: number): number[] => {
+  const out: number[] = [];
+  for (; n >= 0x80; n = Math.floor(n / 128)) out.push((n & 0x7f) | 0x80);
+  return [...out, n];
+};
+/** A whole number's `bytes` bytes, the low ones first. */
+const le = (n: number | bigint, bytes: number): number[] => Array.from({ length: bytes }, (_, i) => Number((BigInt(n) >> BigInt(8 * i)) & 0xffn));
+/** A `String`'s bytes: its length, then its UTF-8 or the bytes given. */
+const str = (value: string | number[]): number[] => {
+  const bytes = typeof value === "string" ? [...new TextEncoder().encode(value)] : value;
+  return [...varint(bytes.length), ...bytes];
+};
+/** A result in `RowBinaryWithNamesAndTypes`: the columns' count, names and types, then each row's bytes. */
+const binary = (columns: [name: string, type: string][], rows: number[][]): Uint8Array => Uint8Array.from([...varint(columns.length), ...columns.flatMap(([name]) => str(name)), ...columns.flatMap(([, type]) => str(type)), ...rows.flat()]);
+
+test("a ClickHouse result's dates, instants, UUIDs and strings read as the server writes them, wherever they fall in its bytes", async () => {
+  const rows = (columns: [string, string][], values: number[][]) => internals.rowsOf(binary(columns, values), {} as Parameters<typeof internals.rowsOf>[1]) as Record<string, unknown>[];
+  const read = (type: string, values: number[][]) => rows([["v", type]], values).map((r) => r.v);
+  const isoDay = (day: number) => new Date(day * 86_400_000).toISOString().slice(0, 10);
+  const dayOf = (year: number, month: number, date: number) => new Date(0).setUTCFullYear(year, month, date) / 86_400_000;
+
+  // Every Date, and a Date32 every 97 days of years 0000 to 9999 and each day around the leap
+  // rules' turns, as JavaScript's Date writes them; outside those years, as ISO 8601 extends a year.
+  const dates = Array.from({ length: 65536 }, (_, day) => day);
+  assert.deepEqual(read("Date", dates.map((day) => le(day, 2))), dates.map(isoDay));
+  const days: number[] = [];
+  for (let day = dayOf(0, 0, 1); day <= dayOf(9999, 11, 31); day += 97) days.push(day);
+  for (const year of [0, 1900, 2000, 2100, 9999]) for (let day = dayOf(year, 1, 20); day <= dayOf(year, 2, 2); day++) days.push(day);
+  assert.deepEqual(read("Date32", days.map((day) => le(day, 4))), days.map(isoDay));
+  assert.deepEqual(read("Date32", [dayOf(0, 0, 1), dayOf(9999, 11, 31), -719529, 2932897, -(2 ** 31), 2 ** 31 - 1].map((day) => le(day, 4))), ["0000-01-01", "9999-12-31", "-000001-12-31", "+010000-01-01", "-5877641-06-23", "+5881580-07-11"]);
+
+  // An instant's seconds toward the past, at the ends of years 0000 to 9999 and of each type.
+  assert.deepEqual(read("DateTime('UTC')", [0, 951782400, 2 ** 32 - 1].map((s) => le(s, 4))), ["1970-01-01T00:00:00Z", "2000-02-29T00:00:00Z", "2106-02-07T06:28:15Z"]);
+  assert.deepEqual(read("DateTime64(0, 'UTC')", [-62167219201n, -62167219200n, -1n, 253402300799n, 253402300800n, 2n ** 63n - 1n].map((s) => le(s, 8))), ["-000001-12-31T23:59:59Z", "0000-01-01T00:00:00Z", "1969-12-31T23:59:59Z", "9999-12-31T23:59:59Z", "+010000-01-01T00:00:00Z", "+292277026596-12-04T15:30:07Z"]);
+  assert.deepEqual(read("DateTime64(3, 'UTC')", [-1n, -1000n, -1001n, -(2n ** 63n)].map((t) => le(t, 8))), ["1969-12-31T23:59:59.999Z", "1969-12-31T23:59:59.000Z", "1969-12-31T23:59:58.999Z", "-292275055-05-16T16:47:04.192Z"]);
+  assert.deepEqual(read("DateTime64(9)", [-1n, 1n].map((t) => le(t, 8))), ["1969-12-31T23:59:59.999999999Z", "1970-01-01T00:00:00.000000001Z"]);
+
+  // A UUID is two 64-bit halves, each with its low byte first, here at an odd place in the bytes.
+  let seed = 7;
+  const random = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) & 0xff;
+  const hex = (bytes: number[]) => bytes.map((b) => b.toString(16).padStart(2, "0")).join("");
+  const uuid = (b: number[]) => {
+    const h = hex(b.slice(0, 8).reverse()) + hex(b.slice(8).reverse());
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+  };
+  const uuids = [Array(16).fill(0), Array(16).fill(0xff), Array.from({ length: 16 }, (_, i) => i), [...Array(7).fill(0), 0x80, 1, ...Array(7).fill(0)], ...Array.from({ length: 500 }, () => Array.from({ length: 16 }, random))];
+  assert.deepEqual(rows([["n", "UInt8"], ["id", "UUID"]], uuids.map((u) => [7, ...u])), uuids.map((u) => ({ n: 7, id: uuid(u) })));
+  assert.deepEqual(read("UUID", uuids.slice(0, 4)), ["00000000-0000-0000-0000-000000000000", "ffffffff-ffff-ffff-ffff-ffffffffffff", "07060504-0302-0100-0f0e-0d0c0b0a0908", "80000000-0000-0000-0000-000000000001"]);
+
+  // Text of every kind comes back as it is, and what follows it is read from where it ends.
+  const texts = ["", "a", "\0", "a\0b", "\u007f", "abcdefghijkl", "abcdefghijklm", "x".repeat(64), "abcdefghij\u00e9", "\u00e9abcdefghij", "\ufeffbom", "\u6771\u4eac", "\ud83e\udd16"];
+  assert.deepEqual(rows([["s", "String"], ["after", "UInt8"]], texts.map((t) => [...str(t), 42])), texts.map((s) => ({ s, after: 42 })));
+  assert.deepEqual(read("FixedString(4)", [[0x61, 0x62, 0, 0], [0xc3, 0xa9, 0x61, 0]]), ["ab\0\0", "\u00e9a\0"]);
+  // Bytes that are no UTF-8, short or long, at any place, are refused by their column.
+  for (const bytes of [[0x80], [0xff], [0x61, 0xc3], [0xc0, 0x80], [0xed, 0xa0, 0x80], [0xef, 0xbb], [...Array(11).fill(0x61), 0x80], [...Array(12).fill(0x61), 0xff]]) {
+    assert.throws(() => read("String", [str(bytes)]), /^TypeError: Column "v" holds bytes that are not UTF-8 text/, hex(bytes));
+  }
+  assert.throws(() => read("FixedString(5)", [[0x61, 0x62, 0x63, 0x64, 0xff]]), /^TypeError: Column "v" holds bytes that are not UTF-8 text/);
+
+  // Nested, empty and wide results read the same values.
+  const nested = rows(
+    [["grid", "Array(Array(UUID))"], ["days", "Map(String, Date32)"], ["pair", "Tuple(a Date, b String)"], ["maybe", "Nullable(UUID)"]],
+    [[...varint(1), ...varint(2), ...uuids[2]!, ...uuids[3]!, ...varint(2), ...str("leap"), ...le(11016, 4), ...str("far"), ...le(2932897, 4), ...le(0, 2), ...str("ok"), 1]],
+  );
+  assert.deepEqual(nested, [{ grid: [[uuid(uuids[2]!), uuid(uuids[3]!)]], days: [{ key: "leap", value: "2000-02-29" }, { key: "far", value: "+010000-01-01" }], pair: { a: "1970-01-01", b: "ok" }, maybe: null }]);
+  assert.deepEqual(rows([["id", "UUID"]], []), []);
+  const wide = Array.from({ length: 96 }, (_, i): [string, string] => [`c${i}`, ["UUID", "Date32", "String"][i % 3]!]);
+  const values = wide.flatMap(([, type], i) => (type === "UUID" ? uuids[i]! : type === "Date32" ? le(-719528 + i, 4) : str(`v${i}`)));
+  assert.deepEqual(rows(wide, [values, values]), Array(2).fill(Object.fromEntries(wide.map(([name, type], i) => [name, type === "UUID" ? uuid(uuids[i]!) : type === "Date32" ? isoDay(-719528 + i) : `v${i}`]))));
+
+  // A result that ends inside a value ended early, whichever value it is.
+  const answer = (bytes: Uint8Array) => {
+    const call = async () => ({ stream: (async function* () { yield bytes; })(), response_headers: { "x-clickhouse-exception-tag": "tag" } });
+    return { exec: call, query: call, insert: call, command: call };
+  };
+  const query = defineQuery<Record<string, never>, Record<string, unknown>, "many", "clickhouse">({ dialect: "clickhouse", sql: "SELECT v", params: [] });
+  for (const [type, value] of [["UUID", uuids[2]!.slice(0, 15)], ["String", [...varint(5), 0x61, 0x62]], ["FixedString(4)", [0x61]], ["Date32", [1, 2, 3]], ["DateTime64(3)", le(1, 7)]] as const) {
+    await assert.rejects(query.run(answer(binary([["v", type]], [[...value]])) as never, {}), /^TypeError: The statement's result ended inside a row/, type);
+  }
+});
+
 test("ClickHouse: each value of a type a column keeps comes back as the column's own type gives it", { skip: clickhouseLive, timeout: 120_000 }, async () => {
   // Every pair engine/clickhouse/kept.json lists as kept: random values of the type a result came
   // back as, beside the same values converted to the column's type by the server, each read as
