@@ -214,6 +214,12 @@ impl Session {
         self.connection.run(sql, true)
     }
 
+    /// Runs one catalog query on a new connection to this database file and returns its rows as JSON values.
+    pub fn query(&mut self, sql: &str) -> Result<Vec<Vec<Value>>, crate::Failure> {
+        let db = self.connection.file.open().map_err(|e| Failure::Unreachable(e.to_string()))?;
+        answers::rows(&db, sql, &[]).map_err(|e| Failure::Error(e.message))
+    }
+
     /// The file's catalog, read by `read` through a [`Catalog`]: one connection to the file, opened
     /// as any other is ([`File::open`]), with answers of its own, so that the file is opened and its
     /// schema parsed once rather than for each statement. No transaction outlives a statement, so a
@@ -1210,6 +1216,11 @@ mod tests {
             // The app's writer waits on no lock: one the read held between its statements would fail its DDL at once.
             app.busy_timeout(std::time::Duration::ZERO).unwrap();
             let mut session = Session::open(path.to_str().unwrap(), &dir).unwrap();
+            // Single queries, unlike the statements of one catalog read, share no connection.
+            assert_eq!(session.query("select schema_version from main.pragma_schema_version").unwrap(), vec![vec![json!(7)]], "{journal}");
+            session.query("pragma cache_size = 77").unwrap();
+            assert_ne!(session.query("pragma cache_size").unwrap()[0][0], json!(77), "{journal}");
+            assert!(matches!(session.query("select * from missing"), Err(Failure::Error(_))), "{journal}");
             // The session's answers, given before a column was added, are not the read's: the read
             // types the column.
             assert_eq!(session.analyze("select * from users").unwrap().columns.len(), 2);
