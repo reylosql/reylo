@@ -17,6 +17,8 @@ create function customer_id(payments) returns int language sql immutable as $$ s
 -- The call on that row compares two distinct bigint keys equal as float8.
 create table bigkeys (id bigint primary key);
 insert into bigkeys values (9007199254740992), (9007199254740993);
+create schema amounts;
+create domain amounts.int8 as float8;
 create function customer_id(customers) returns float8 language sql volatile as $$ select 9007199254740992::float8 $$;
 create function label(payments) returns text language sql immutable called on null input as $$ select coalesce($1.label, 'none') $$;
 create function sf(payments) returns int language sql immutable strict as $$ select 1 $$;

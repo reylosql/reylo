@@ -71,7 +71,6 @@ use crate::dialect::Dialect;
 use crate::host::{Host, Lazy};
 use crate::infer::{self, group_keys, Trust};
 use crate::resolution::{Kind, Operand};
-use crate::jsonshape::last_string;
 use crate::levels::{Columns, Level, Withs};
 use crate::pgtypes::oid;
 use syntax::postgres::protobuf::{self, node::Node as NodeEnum, SelectStmt};
@@ -2072,10 +2071,7 @@ impl<'a> From<'a> {
         match n.node.as_ref() {
             Some(NodeEnum::ColumnRef(c)) => self.type_of(c, catalog),
             // A subquery reads the statement's WITH queries ([`Catalog::inside`]).
-            Some(NodeEnum::SubLink(l)) => {
-                let inside = catalog.inside(self.with, None);
-                scalar_type(l, &inside.enclosing_ctes, &inside)
-            }
+            Some(NodeEnum::SubLink(l)) => scalar_type(l, &catalog.inside(self.with, None)),
             _ => None,
         }
     }
@@ -2083,29 +2079,22 @@ impl<'a> From<'a> {
     /// The type of a column a value reads: of an item here, or of an enclosing query's relation.
     fn type_of(&self, c: &protobuf::ColumnRef, catalog: &Catalog) -> Option<u32> {
         if let Some((i, column)) = self.column(c, catalog) {
-            // A range alias's column list renames by position. Looking the new name up
-            // in the underlying statement can find a different column of another type.
-            if !self.items[i].columns.is_empty() {
-                return None;
-            }
-            return match &self.items[i].source {
-                Source::Relation(rv) => catalog.column_types.get(&catalog_name(rv))?.get(&column).copied(),
-                Source::With(cte, _) if cte.aliascolnames.is_empty() => match cte.ctequery.as_deref()?.node.as_ref()? {
-                    NodeEnum::SelectStmt(sub) => output_type(sub, &column, &self.ctes, catalog),
-                    _ => None,
-                },
-                Source::Subquery(sub, _) => output_type(sub, &column, &self.ctes, catalog),
-                // As for a WITH query of the statement's own, a column list may rename a body with
-                // two columns of a name, which the body's names cannot tell apart.
-                Source::Enclosing(name) => enclosing_body(catalog, name, |body, scope, own| if own.is_empty() { output_type(body, &column, &scope.enclosing_ctes, scope) } else { None }).flatten(),
-                _ => None,
-            };
+            return self.item_type(i, &column, catalog);
         }
         let local = matches!(c.fields.first().and_then(field_name), Some(q) if self.items.iter().any(|it| it.alias == q));
         if local {
             None
         } else {
             outer_column_type(c, catalog)
+        }
+    }
+
+    /// Read a derived column's type in the same scope and under the same column lists as
+    /// its keys. A WITH query nearer the projection can hide another of a different type.
+    fn item_type(&self, i: usize, column: &str, catalog: &Catalog) -> Option<u32> {
+        match &self.items[i].source {
+            Source::Relation(rv) if !self.items[i].renamed => catalog.column_types.get(&catalog_name(rv))?.get(column).copied(),
+            _ => self.through(i, catalog, |body, scope, columns| output_type(body, column, columns, scope)).flatten(),
         }
     }
 
@@ -2548,112 +2537,66 @@ fn only_relation<'s>(sub: &'s SelectStmt, ctes: &[String]) -> Option<(String, &'
     Some((catalog_name(rv), rv.alias.as_ref().map_or(rv.relname.as_str(), |a| a.aliasname.as_str())))
 }
 
-/// The type of a column of the one item `sub` reads, named by `c`: bare, or qualified by the
-/// item's name. The item is a relation, a WITH query in scope whose output column it is, or a
-/// subquery whose output column it is, renamed by position where its alias lists names
-/// (`(SELECT r.b FROM (SELECT x, y FROM u) AS r(a, b))`).
-fn projected(sub: &SelectStmt, c: &protobuf::ColumnRef, ctes: &[String], catalog: &Catalog) -> Option<u32> {
-    let parts: Vec<&str> = c.fields.iter().filter_map(field_name).collect();
-    let column = |alias: &str| match parts.as_slice() {
-        [column] => Some(*column),
-        [q, column] if *q == alias => Some(*column),
-        _ => None,
-    };
-    if sub.with_clause.is_none() && sub.larg.is_none() && sub.values_lists.is_empty() {
-        if let [only] = sub.from_clause.as_slice() {
-            if let Some(NodeEnum::RangeVar(rv)) = only.node.as_ref() {
-                if rv.schemaname.is_empty() && ctes.contains(&rv.relname) && rv.alias.as_ref().is_none_or(|a| a.colnames.is_empty()) {
-                    let name = column(rv.alias.as_ref().map_or(rv.relname.as_str(), |a| a.aliasname.as_str()))?;
-                    // A column list may rename a body with two columns of a name, which the body's
-                    // names cannot tell apart.
-                    return enclosing_body(catalog, &rv.relname, |body, scope, own| if own.is_empty() { output_type(body, name, &scope.enclosing_ctes, scope) } else { None }).flatten();
-                }
-            }
+/// The type of one value projected by a scalar subquery, FROM subquery or WITH query.
+/// Follow a plain column through the one item the statement reads, in that item's scope.
+fn projection_type(sub: &SelectStmt, value: &protobuf::Node, catalog: &Catalog) -> Option<u32> {
+    if let Some(NodeEnum::ColumnRef(c)) = value.node.as_ref() {
+        let [only] = sub.from_clause.as_slice() else { return None };
+        if !matches!(only.node, Some(NodeEnum::RangeVar(_) | NodeEnum::RangeSubselect(_))) {
+            return None;
         }
+        let from = From::read(sub, catalog);
+        let column = match c.fields.as_slice() {
+            [name] => field_name(name)?,
+            [q, name] if field_name(q)? == from.items.first()?.alias => field_name(name)?,
+            _ => return None,
+        };
+        return from.item_type(0, column, catalog);
     }
-    if let Some((relation, alias)) = only_relation(sub, ctes) {
-        return catalog.column_types.get(&relation)?.get(column(alias)?).copied();
-    }
-    if sub.with_clause.is_some() || sub.larg.is_some() || !sub.values_lists.is_empty() {
-        return None;
-    }
-    let [only] = sub.from_clause.as_slice() else { return None };
-    let Some(NodeEnum::RangeSubselect(r)) = only.node.as_ref() else { return None };
-    let alias = r.alias.as_ref()?;
-    let Some(NodeEnum::SelectStmt(inner)) = r.subquery.as_deref()?.node.as_ref() else { return None };
-    let name = column(&alias.aliasname)?;
-    if alias.colnames.is_empty() {
-        return output_type(inner, name, ctes, catalog);
-    }
-    // A name the alias lists is the inner value at its place, where each value is one column: a
-    // `*`, `t.*` or `(x).*` is as many as it expands to, which nothing here counts.
-    let values = row_values(inner)?;
-    if values.iter().any(|v| crate::infer::spreads(v)) {
-        return None;
-    }
-    let value = values.get(alias.colnames.iter().position(|n| field_name(n) == Some(name))?)?;
-    match value.node.as_ref() {
-        Some(NodeEnum::ColumnRef(inner_column)) => projected(inner, inner_column, ctes, catalog),
-        _ => match value_type(value, catalog, &|_| None) {
-            ValueType::Is(t) => Some(t),
-            _ => None,
-        },
+    match value_type(value, catalog, &|_| None) {
+        ValueType::Is(t) => Some(t),
+        _ => None,
     }
 }
 
-/// The type of the output column `name` of a subquery or WITH query, where the column is one of
-/// the one relation it reads, passed through (`*`, or a plain column under its own name or an
-/// alias), or a value under an alias whose type the SQL names, as the cast of `with input as
-/// (select :id::int as id)`. A grouping or an aggregate changes no plain column's type.
-fn output_type(sub: &SelectStmt, name: &str, ctes: &[String], catalog: &Catalog) -> Option<u32> {
+/// The type of a derived column by its visible name. A column list overrides names by
+/// position, not by matching names inside the projection, which can even repeat.
+fn output_type(sub: &SelectStmt, name: &str, columns: &[String], catalog: &Catalog) -> Option<u32> {
+    if !columns.is_empty() || !sub.values_lists.is_empty() {
+        let values = row_values(sub)?;
+        let at = column_position(&renamed_names(sub, columns)?, name)?;
+        return projection_type(sub, values.get(at)?, catalog);
+    }
     for target in &sub.target_list {
         let Some(NodeEnum::ResTarget(r)) = target.node.as_ref() else { continue };
-        let Some(value) = r.val.as_deref() else { continue };
-        let Some(NodeEnum::ColumnRef(c)) = value.node.as_ref() else {
-            if r.name == name {
-                return match value_type(value, catalog, &|_| None) {
-                    ValueType::Is(t) => Some(t),
-                    _ => None,
-                };
+        let value = r.val.as_deref()?;
+        match entry_name(r) {
+            EntryName::Named(own) if own == name => return projection_type(sub, value, catalog),
+            EntryName::Expands => {
+                let Some(NodeEnum::ColumnRef(c)) = value.node.as_ref() else { continue };
+                let (relation, alias) = only_relation(sub, &catalog.enclosing_ctes)?;
+                if c.fields.len() != 1 && !(c.fields.len() == 2 && field_name(&c.fields[0])? == alias) {
+                    continue;
+                }
+                if let Some(t) = catalog.column_types.get(&relation).and_then(|types| types.get(name)) {
+                    return Some(*t);
+                }
             }
-            continue;
-        };
-        if c.fields.last().is_some_and(|f| matches!(f.node, Some(NodeEnum::AStar(_)))) {
-            let (relation, _) = only_relation(sub, ctes)?;
-            if let Some(t) = catalog.column_types.get(&relation).and_then(|types| types.get(name)) {
-                return Some(*t);
-            }
-            continue;
-        }
-        let own = c.fields.iter().filter_map(field_name).last();
-        let out = if r.name.is_empty() { own } else { Some(r.name.as_str()) };
-        if out == Some(name) {
-            return projected(sub, c, ctes, catalog);
+            _ => {}
         }
     }
     None
 }
 
-/// The type of a scalar subquery's one column, where it is a column of the one relation the
-/// subquery reads (`(SELECT author_id FROM posts WHERE id = $1)`), or an expression whose type the
-/// build names without the subquery's columns (`(SELECT lower($1))`).
-fn scalar_type(l: &protobuf::SubLink, ctes: &[String], catalog: &Catalog) -> Option<u32> {
+/// The type of a scalar subquery's one column.
+fn scalar_type(l: &protobuf::SubLink, catalog: &Catalog) -> Option<u32> {
     if l.sub_link_type != protobuf::SubLinkType::ExprSublink as i32 {
         return None;
     }
     let Some(NodeEnum::SelectStmt(sub)) = l.subselect.as_deref()?.node.as_ref() else { return None };
     let values = row_values(sub)?;
     let [value] = values.as_slice() else { return None };
-    let value = *value;
-    let Some(NodeEnum::ColumnRef(c)) = value.node.as_ref() else {
-        // An expression's type where the build names it without the subquery's columns
-        // (`(select lower(:e))`).
-        return match value_type(value, catalog, &|_| None) {
-            ValueType::Is(t) => Some(t),
-            _ => None,
-        };
-    };
-    projected(sub, c, ctes, catalog)
+    projection_type(sub, value, catalog)
 }
 
 /// The name of every WITH query anywhere in a statement: what a host puts in
@@ -3602,22 +3545,24 @@ pub fn sort_probe(sql: &str, columns: &[String]) -> Option<(Option<String>, Vec<
     })
 }
 
-/// The names of a SELECT's output columns by position: an alias, or a column's own name, and
+/// The names of a SELECT's output columns by position: an alias, or the server's default, and
 /// `None` for an entry the engine does not name. `None` for the whole where the list holds `*`,
 /// `t.*` or `(composite).*`, whose width the statement does not say. A set operation's are its first arm's.
 fn output_names(s: &SelectStmt) -> Option<Vec<Option<String>>> {
     if let Some(left) = s.larg.as_deref() {
         return output_names(left);
     }
+    if let Some(row) = s.values_lists.first() {
+        return crate::levels::values_names(row);
+    }
     s.target_list
         .iter()
         .map(|t| {
             let Some(NodeEnum::ResTarget(r)) = t.node.as_ref() else { return Some(None) };
-            let column = matches!(r.val.as_deref().and_then(|v| v.node.as_ref()), Some(NodeEnum::ColumnRef(_)));
             match entry_name(r) {
                 EntryName::Expands => None,
-                EntryName::Named(name) if column || !r.name.is_empty() => Some(Some(name)),
-                _ => Some(None),
+                EntryName::Named(name) => Some(Some(name)),
+                EntryName::Unread => Some(None),
             }
         })
         .collect()
@@ -3632,6 +3577,15 @@ fn renamed_names(body: &SelectStmt, columns: &[String]) -> Option<Vec<Option<Str
     Some(names)
 }
 
+/// The position of the only column of this name in an output list.
+fn column_position(names: &[Option<String>], column: &str) -> Option<usize> {
+    let mut found = names.iter().enumerate().filter(|(_, n)| n.as_deref() == Some(column)).map(|(i, _)| i);
+    match (found.next(), found.next()) {
+        (Some(i), None) => Some(i),
+        _ => None,
+    }
+}
+
 /// `keys` of a SELECT's rows, each column by the name a column list gives it. A key whose column
 /// the statement's own names do not tell apart is dropped.
 fn renamed_keys(keys: Vec<Key>, body: &SelectStmt, columns: &[String]) -> Vec<Key> {
@@ -3639,15 +3593,8 @@ fn renamed_keys(keys: Vec<Key>, body: &SelectStmt, columns: &[String]) -> Vec<Ke
         return keys;
     }
     let (Some(names), Some(renamed)) = (output_names(body), renamed_names(body, columns)) else { return Vec::new() };
-    let at = |name: &str| {
-        let mut found = names.iter().enumerate().filter(|(_, n)| n.as_deref() == Some(name)).map(|(i, _)| i);
-        match (found.next(), found.next()) {
-            (Some(i), None) => Some(i),
-            _ => None,
-        }
-    };
     keys.into_iter()
-        .filter_map(|key| key.into_iter().map(|p| Some(Part { name: renamed.get(at(&p.name)?)?.clone()?, ..p })).collect())
+        .filter_map(|key| key.into_iter().map(|p| Some(Part { name: renamed.get(column_position(&names, &p.name)?)?.clone()?, ..p })).collect())
         .collect()
 }
 
@@ -3657,11 +3604,7 @@ fn inner_name(column: &str, body: &SelectStmt, columns: &[String]) -> Option<Str
         return Some(column.to_string());
     }
     let (names, renamed) = (output_names(body)?, renamed_names(body, columns)?);
-    let mut found = renamed.iter().enumerate().filter(|(_, n)| n.as_deref() == Some(column)).map(|(i, _)| i);
-    match (found.next(), found.next()) {
-        (Some(i), None) => names.get(i)?.clone(),
-        _ => None,
-    }
+    names.get(column_position(&renamed, column)?)?.clone()
 }
 
 /// `f` of a view's defining SELECT, as `pg_get_viewdef` prints it; `None` where it does not parse
@@ -4105,7 +4048,11 @@ fn value_type(value: &protobuf::Node, catalog: &Catalog, type_of: &dyn Fn(&proto
             _ => ValueType::Adapts,
         },
         Some(NodeEnum::TypeCast(t)) => {
-            let name = t.type_name.as_ref().filter(|n| n.array_bounds.is_empty() && !n.setof && !n.pct_type).and_then(|n| last_string(&n.names));
+            // A domain in another schema can share a built-in's name but compare as a
+            // different type. Only pg_catalog or an unambiguous short name identifies it.
+            let name = t.type_name.as_ref().filter(|n| n.array_bounds.is_empty() && !n.setof && !n.pct_type).and_then(|n| {
+                infer::builtin_name(&n.names).filter(|name| n.names.len() == 2 || catalog.cast_targets.as_ref().is_none_or(|targets| targets.contains(name)))
+            });
             match name.and_then(|n| CAST_TYPES.iter().find(|(c, _)| *c == n).map(|(_, o)| *o)) {
                 Some(o) => ValueType::Is(o),
                 None => ValueType::Unnamed,
@@ -4459,7 +4406,7 @@ fn scalar_of(sub: &SelectStmt) -> protobuf::Node {
 }
 
 /// The value at place `at` of the one row of `sub`, a row of `count` values, as a scalar subquery
-/// of its own: `(SELECT r.f2 FROM (<sub>) AS r(f1, f2))`, which [`projected`] types by place.
+/// of its own: `(SELECT r.f2 FROM (<sub>) AS r(f1, f2))`, which [`output_type`] types by place.
 fn field_of(sub: &SelectStmt, at: usize, count: usize) -> protobuf::Node {
     let string = |s: String| protobuf::Node { node: Some(NodeEnum::String(protobuf::String { sval: s })) };
     let from = protobuf::RangeSubselect {
@@ -5135,6 +5082,10 @@ mod tests {
         let mut cast = joined();
         cast.cast_targets = Some(HashSet::new());
         assert!(at_most_one("select email from users where id = (1 + 2)::int8", Dialect::Postgres, &Trust::default(), &cast).is_err());
+        assert_eq!(at_most_one("select email from users where id = '7'::pg_catalog.int8", Dialect::Postgres, &Trust::default(), &cast), Ok(()));
+        // The unqualified name may instead be a domain over a different type.
+        assert!(at_most_one("select email from users where id = '7'::int8", Dialect::Postgres, &Trust::default(), &cast).is_err());
+        cast.cast_targets.as_mut().unwrap().insert("int8".into());
         assert_eq!(at_most_one("select email from users where id = '7'::int8", Dialect::Postgres, &Trust::default(), &cast), Ok(()));
     }
 

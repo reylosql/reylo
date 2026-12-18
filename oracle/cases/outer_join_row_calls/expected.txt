@@ -10,6 +10,7 @@ builtin_typeof.sql: many () -> { id: int4, pid: int4? }
 call_beside_an_inner_join.sql: many () -> { id: int4, pid: int4 }
 case_call.sql: many () -> { value: int4? }
 case_column.sql: many () -> { value: text(¬NUL) }
+catalog_type.sql: at_most_one () -> { id: int8 }
 column.sql: many () -> { id: int4, pid: int4 } key (id, pid)
 column_named_like_a_computed_field.sql: many () -> { id: int4, pid: int4 } key (id, pid)
 column_named_like_a_function.sql: many () -> { id: int4, pid: int4 } key (id, pid)
@@ -18,6 +19,7 @@ derived.sql: many () -> { id: int4, pid: int4? }
 derived_cast_named_like_a_function.sql: many () -> { id: int4, pid: int4 } key (id, pid)
 derived_column.sql: many () -> { id: int4, pid: int4 } key (id, pid)
 distinct_call.sql: many () -> { value: int4? } key (value)
+domain_type.sql: many () -> { id: int8 } key (id)
 expression.sql: many () -> { id: int4, pid: int4? }
 function_item_named_like_a_function.sql: many () -> { ordinality: int8? }
 inner_join_on.sql: many () -> { id: int4, pid: int4? }
@@ -38,6 +40,11 @@ nested_count_subscript.sql: many () -> { v: text(¬NUL)? }
 on_inside_an_aliased_join.sql: many () -> { pid: int4? }
 ordered_call.sql: many () -> { id: int4 } key (id)
 ordered_column.sql: many () -> { id: int4 } key (id) ordered
+overlay_type.sql: at_most_one () -> { id: int8 }
+partial_alias_type.sql: at_most_one () -> { id: int8 }
+partial_cte_type.sql: at_most_one () -> { id: int8 }
+partial_implicit_type.sql: at_most_one () -> { id: int8 }
+partial_values_type.sql: at_most_one () -> { id: int8 }
 pinned_column.sql: at_most_one () -> { id: int4 }
 qualified_column_named_like_a_function.sql: many () -> { id: int4, pid: int4 } key (id, pid)
 recursive_field.sql: many () -> { x: text(¬NUL)? }
@@ -56,6 +63,9 @@ repeated_rename.sql: many () -> { label: text(¬NUL) }
 scalar_cast_call.sql: many () -> { id: int4, pid: int4? }
 scalar_column.sql: many () -> { id: int4, pid: int4 } key (id)
 scalar_rollup.sql: many () -> { int4: int8?, n: int8 }
+shadowed_cte_type.sql: many () -> { id: int8 } key (id)
+shadowed_subquery_type.sql: many () -> { id: int8 } key (id)
+spread_values_type.sql: many () -> { id: int8 } key (id)
 strict_call.sql: many () -> { id: int4, pid: int4? }
 subquery_pinned_column.sql: at_most_one () -> { id: int4 }
 unaliased_join_on.sql: many () -> { format: text(¬NUL) }

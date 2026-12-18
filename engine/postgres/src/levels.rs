@@ -630,6 +630,15 @@ fn references(v: &Value, out: &mut Vec<Vec<Option<String>>>) -> bool {
     }
 }
 
+/// The default names of a VALUES row. An expansion can shift any later column.
+pub(crate) fn values_names(row: &Node) -> Option<Vec<Option<String>>> {
+    let NodeEnum::List(list) = row.node.as_ref()? else { return None };
+    if list.items.iter().any(crate::infer::spreads) {
+        return None;
+    }
+    Some((1..=list.items.len()).map(|i| Some(format!("column{i}"))).collect())
+}
+
 /// The columns a query shows, by the names the server gives them: a target's alias, a column
 /// reference's own name, a function call's function name, and a `*` as the columns of the FROM.
 /// Any other target is a column whose name is not read. A set operation shows its leftmost arm's
@@ -648,11 +657,7 @@ fn shown_by(select: &SelectStmt, withs: &Withs, columns: &Columns) -> Shown {
         return shown_by(left, withs, columns);
     }
     if let Some(row) = select.values_lists.first() {
-        let width = match row.node.as_ref() {
-            Some(NodeEnum::List(l)) if !l.items.iter().any(crate::infer::spreads) => l.items.len(),
-            _ => return Shown::unknown(),
-        };
-        return Shown { names: (1..=width).map(|i| Some(format!("column{i}"))).collect(), exact: true };
+        return values_names(row).map_or_else(Shown::unknown, |names| Shown { names, exact: true });
     }
     let level = Level::of(&select.from_clause, withs, columns);
     let mut shown = Shown { names: Vec::new(), exact: true };
