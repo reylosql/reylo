@@ -84,8 +84,8 @@ const INFERS: &str = "cast_string_to_dynamic_use_inference";
 const KEEPS_NULLABLE: &str = "cast_keep_nullable";
 /// The two, as a statement's SETTINGS are read for them.
 const SETTINGS_READ: [&str; 2] = [INFERS, KEEPS_NULLABLE];
-/// Asks what the session has the two set to.
-const CONVERSION_SETTINGS: &str = "SELECT name, value FROM system.settings WHERE name IN ('cast_string_to_dynamic_use_inference', 'cast_keep_nullable')";
+/// Asks what the session has the two set to, and how large a conversion check can be.
+const CONVERSION_SETTINGS: &str = "SELECT name, value FROM system.settings WHERE name IN ('cast_string_to_dynamic_use_inference', 'cast_keep_nullable', 'max_query_size')";
 
 const DESCRIBE: &str = "DESCRIBE (\n";
 pub(crate) const TREE: &str = "EXPLAIN QUERY TREE\n";
@@ -1503,6 +1503,7 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
         word == "settings" && name_length(&body[name..]).is_some_and(|length| body.as_bytes().get(code_after(body, lexed, name + length)) == Some(&b'='))
     }).map(|(at, _)| at);
     let source = written.as_ref().and_then(|w| w.select);
+    let conversions = (source.is_some() || !lexed.placeholders.is_empty()).then(|| host.query(CONVERSION_SETTINGS, Vec::new(), Scope::Session));
     // Settings before the rows apply to the SELECT too, for its description and its tree.
     let before = |text: &Rewritten| written.as_ref().and_then(|w| w.settings).map(|(start, end)| text.sql[moved(text, start)..moved(text, end)].trim().to_string());
     let source_text = |text: &Rewritten, start: usize| {
@@ -1527,24 +1528,44 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
         let tree = tree?;
         let lines = tree.as_ref().ok().map(|rows| node_lines(rows));
         let shown = lines.as_ref().and_then(|lines| Tree::read(lines, &[]));
-        let mut inputs = Vec::new();
         if rows.is_empty() {
             return Some(Err(DbError { message: "ClickHouse described no columns for the SELECT of an INSERT.".into(), code: None, position: None }));
         }
+        let mut inputs = Vec::new();
+        let mut known = Vec::new();
         for (i, row) in rows.iter().enumerate() {
             let Some(ty) = row.get(1).and_then(as_str) else {
                 return Some(Err(DbError { message: "ClickHouse did not describe the type of an INSERT column.".into(), code: None, position: None }));
             };
-            let known = shown.as_ref().and_then(|tree| tree.projected_constant(i)).and_then(|field| types::field(field, ty));
-            let ty = types::quoted(ty);
-            let value = match known {
-                Some(value) => format!("CAST({value}, {ty})"),
-                None => format!("materialize(defaultValueOfTypeName({ty}))"),
-            };
-            inputs.push(format!("{value} AS c{i}"));
+            inputs.push(format!("materialize(defaultValueOfTypeName({})) AS c{i}", types::quoted(ty)));
+            if let Some(field) = shown.as_ref().and_then(|tree| tree.projected_constant(i)) {
+                known.push((i, field, ty));
+            }
         }
         let into = &text.sql[..moved(text, start)];
         let after = settings.filter(|&at| at > start).map(|at| &text.sql[moved(text, at)..]).unwrap_or_default();
+        // A short expression like range(15000) can fold into more SQL than the server
+        // will parse. Reserve the type-only check first, then fit the smallest fields
+        // first so a large array cannot displace a label in another column.
+        let settings = conversions.as_ref()?.as_ref()?.as_ref().ok();
+        let limit = settings.and_then(|rows| rows.iter().find(|r| r.first().and_then(as_str) == Some("max_query_size"))?.get(1).and_then(as_str)?.parse::<usize>().ok());
+        let size = PIPELINE.len() + into.len() + "SELECT \n".len() + after.len() + inputs.iter().map(String::len).sum::<usize>() + 2 * (inputs.len() - 1);
+        // Even a session with no byte limit can refuse a large syntax tree. Bound the
+        // extra SQL across all columns: each numeric field adds a cast and its arguments.
+        let mut left = limit.filter(|&n| n != 0).unwrap_or(256 * 1024).saturating_sub(size).min(64 * 1024);
+        known.sort_unstable_by_key(|(_, field, _)| field.len());
+        for (i, field, ty) in known {
+            let available = left + inputs[i].len();
+            if field.len() > available {
+                continue;
+            }
+            let Some(value) = types::field(field, ty) else { continue };
+            let input = format!("CAST({value}, {}) AS c{i}", types::quoted(ty));
+            if input.len() <= available {
+                left = available - input.len();
+                inputs[i] = input;
+            }
+        }
         ask(format!("{PIPELINE}{into}SELECT {}\n{after}", inputs.join(", ")))
     };
     // What the server is asked of the statement with its parameters written one way: of an
@@ -1602,8 +1623,6 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     let reads = select.as_ref().map(|(edits, _)| ask(format!("{AST}{}", edited(&parameters.text(body, lexed, &columns), edits))));
     // Asked with the rest, where which rows are asked does not wait on the table's columns.
     let early = values.is_none().then(|| asked_as(&columns, &[], false, None));
-    // The session's settings that change what a conversion gives: asked where one may bear on a value.
-    let conversions = (!lexed.placeholders.is_empty()).then(|| host.query(CONVERSION_SETTINGS, Vec::new(), Scope::Session));
     let parsed = match parsed? {
         Ok(rows) => rows,
         Err(e) => return refuse(vec![server_error(sql, lexed, parameters, asked, AST, &e)]),
@@ -1904,8 +1923,8 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     // turns it on, as the tree of each SELECT the statement is checked as says: one the engine
     // cannot ask, or a tree it does not read, may have. A clause that turns it off is none the
     // tree tells from a text another setting is given, so it leaves the session's.
-    let session: Option<Described> = match conversions.filter(|_| infers || converts) {
-        Some(answer) => Some(answer?),
+    let session: Option<&Described> = match conversions.as_ref().filter(|_| infers || converts) {
+        Some(answer) => Some(answer.as_ref()?),
         None => None,
     };
     if (infers || converts) && answers.iter().any(|(_, _, set)| set.is_none()) {
@@ -1913,7 +1932,7 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     }
     let on = |at: usize| {
         let setting = SETTINGS_READ[at];
-        let by_session = session.as_ref().is_some_and(|answer| match answer {
+        let by_session = session.is_some_and(|answer| match answer {
             Ok(rows) => rows.iter().any(|row| text(row, 0) == setting && text(row, 1) != "0"),
             Err(_) => true,
         });

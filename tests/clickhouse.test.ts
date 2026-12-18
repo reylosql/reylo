@@ -752,6 +752,7 @@ test("ClickHouse: a statement whose check would run code past the server is refu
       "cte.sql": `${copy} WITH s AS (${read} LIMIT 1 SETTINGS use_index_for_in_with_subqueries = 1) SELECT id FROM s`,
       "union.sql": `${copy} SELECT 0 SETTINGS max_threads = 1 UNION ALL ${read}`,
       "member.sql": "INSERT INTO users (id, name, role) SELECT id, name, 'member' FROM users",
+      "large.sql": "INSERT INTO users (tags, created) SELECT range(15000), now64(9)",
       "columns.sql": `${copy} SELECT 'abc' UNION ALL SELECT name FROM users`,
       "materialized_number.sql": `${copy} SELECT materialize('abc')`,
     };
@@ -762,6 +763,7 @@ test("ClickHouse: a statement whose check would run code past the server is refu
       "target.sql": `INSERT INTO orders (missing) ${read} LIMIT 1`,
       "number.sql": `${copy} SELECT 'abc'`,
       "role.sql": "INSERT INTO users (id, name, role) SELECT id, name, 'manager' FROM users",
+      "large_role.sql": "INSERT INTO users (tags, role) SELECT range(15000), 'manager'",
       "folded.sql": "INSERT INTO users (role) WITH s AS (SELECT concat('man', 'ager') AS r) SELECT r FROM s",
       "same.sql": `${copy} SELECT 'abc' UNION ALL SELECT 'abc'`,
     });
@@ -770,7 +772,9 @@ test("ClickHouse: a statement whose check would run code past the server is refu
     assert.match(checked["early.sql"]!.diagnostics[0]!.messageText, /NULL/);
     assert.match(checked["target.sql"]!.diagnostics[0]!.messageText, /missing/);
     for (const name of ["number.sql", "same.sql"]) assert.match(checked[name]!.diagnostics[0]!.messageText, /abc/);
-    for (const name of ["role.sql", "folded.sql"]) assert.match(checked[name]!.diagnostics[0]!.messageText, /manager/);
+    for (const name of ["role.sql", "folded.sql", "large_role.sql"]) assert.match(checked[name]!.diagnostics[0]!.messageText, /manager/);
+    const roomy = await transform(project(`${db.url}?ch_max_query_size=1048576&ch_max_ast_elements=50000`), { "large.sql": sets["large.sql"] });
+    assert.deepEqual(roomy["large.sql"]!.diagnostics, []);
     if (ai) {
       assert.match(of("ai.sql"), /aiGenerate calls a model's provider\. Give it an argument written as materialize\(…\), ClickHouse's own function that turns a value into a full column/);
       // Past the check, a server with no provider's credentials refuses the call on its own.

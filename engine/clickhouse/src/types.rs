@@ -125,7 +125,13 @@ impl Parser<'_> {
             "Decimal32" | "Decimal64" | "Decimal128" | "Decimal256" | "UUID" | "IPv4" | "IPv6" if self.peek()? == b'\'' => {
                 let s = self.quoted(b'\'')?;
                 let scale = s.split_once('.').map_or(0, |(_, fraction)| fraction.len());
-                let ty = if kind.starts_with("Decimal") { format!("{kind}({scale})") } else { kind.into() };
+                // A field holds the full range of its storage, one digit more than the
+                // decimal parser takes for that width (a DateTime64(9) now has 19).
+                let ty = match kind {
+                    "Decimal32" | "Decimal64" => format!("Decimal128({scale})"),
+                    "Decimal128" | "Decimal256" => format!("Decimal256({scale})"),
+                    _ => kind.into(),
+                };
                 Some(format!("CAST({}, '{ty}')", quoted(&s)))
             }
             _ => None,
@@ -873,7 +879,7 @@ mod tests {
             ("Array_[UInt64_1, NULL]", "[CAST('1', 'UInt64'), NULL]"),
             ("Map_(Tuple_('x', 'a'))", "[tuple('x', 'a')]"),
             ("Float64_1e-17", "CAST('1e-17', 'Float64')"),
-            ("Decimal64_'12.300'", "CAST('12.300', 'Decimal64(3)')"),
+            ("Decimal64_'1767225600.123456789'", "CAST('1767225600.123456789', 'Decimal128(9)')"),
         ] {
             assert_eq!(field(shown, "String").as_deref(), Some(value), "{shown}");
         }
