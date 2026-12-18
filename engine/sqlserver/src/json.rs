@@ -38,7 +38,7 @@ pub enum Json {
     /// `json_array(…)`: these values, in order, a NULL one left out where `skips_nulls`.
     Tuple { items: Vec<Json>, skips_nulls: bool, nullable: bool },
     /// A SQL value written as JSON: column `index` of probe `probe`.
-    Value { probe: usize, index: usize },
+    Value { probe: usize, index: usize, outer_sets: bool },
     /// JSON nothing types, as `json_query` of a text column.
     Any { nullable: bool },
     /// JSON written as a string inside a document, as a `without_array_wrapper` subquery is.
@@ -72,12 +72,13 @@ pub struct Plan {
 struct Scope {
     from: String,
     names: Vec<String>,
-    group_by: String,
+    sets: bool,
 }
 
 #[derive(Clone)]
 struct Level {
     scope: Scope,
+    group_by: String,
     /// A plain group holds an input row. A total or an ungrouped aggregate may have none.
     nonempty: bool,
     /// The result expressions share a probe, and an aggregate's inputs share an ungrouped one.
@@ -125,35 +126,35 @@ fn item_expr(item: &SelectItem) -> Option<&Expr> {
 /// A `SELECT`'s scope, from its `FROM` and `GROUP BY`.
 fn level(select: &sqlparser::ast::Select, outer: Vec<Scope>) -> Level {
     let (from, group_by) = (&select.from, &select.group_by);
-    let nonempty = outer.is_empty() && crate::nulls::groups(select).1;
+    let (grouping, holds_row) = crate::nulls::groups(select);
+    let nonempty = outer.is_empty() && holds_row;
+    let sets = grouping == crate::grouping::Grouping::Sets;
     let names = crate::levels::names(from).iter().map(|n| n.to_ascii_lowercase()).collect();
     let group_by = match group_by {
         GroupByExpr::Expressions(e, m) if e.is_empty() && m.is_empty() => String::new(),
         g => format!(" {g}"),
     };
     let from = from.iter().map(TableWithJoins::to_string).collect::<Vec<_>>().join(", ");
-    Level { scope: Scope { from, names, group_by }, outer, nonempty, probe: None, inputs: None }
+    Level { scope: Scope { from, names, sets }, group_by, outer, nonempty, probe: None, inputs: None }
 }
 
 /// Ask SQL Server to bind each name in its own scope. An outer column need not be
 /// qualified, and can be read in the FROM itself, as in `(values (u.cost)) t(v)`.
 /// APPLY exposes the enclosing rows without flattening their names into the inner FROM.
 fn probe_sql(l: &Level, values: &[Expr]) -> String {
-    let rows = |s: &Scope| if s.from.is_empty() { String::new() } else { format!(" FROM {}{}", s.from, s.group_by) };
-    let own = rows(&l.scope);
+    let own = if l.scope.from.is_empty() { String::new() } else { format!(" FROM {}{}", l.scope.from, l.group_by) };
     let outer = l.outer.iter().rev().filter(|s| !s.from.is_empty());
-    // APPLY binds the left's rows before grouping, missing NULLs from a ROLLUP, and
-    // refuses an aggregate on the right that groups the left's rows (4101). Preserve
-    // grouping in both directions with scalar subqueries, one per value.
+    // SQL Server refuses an aggregate on the right of APPLY that groups the left's
+    // rows (4101). Keep those projections in scalar subqueries, one per value.
     let groups = |expr: &Expr| sqlparser::ast::visit_expressions(expr, |e| match e {
         Expr::Function(f) if crate::grouping::aggregate(f) => std::ops::ControlFlow::Break(()),
         _ => std::ops::ControlFlow::Continue(()),
     }).is_break();
     let mut scopes = outer.clone();
-    if let Some(first) = scopes.next_back().filter(|_| outer.clone().any(|s| !s.group_by.is_empty()) || values.iter().any(groups)) {
-        let scalar = |e: &Expr| scopes.clone().fold(format!("(SELECT {e}{own})"), |sql, scope| format!("(SELECT {sql}{})", rows(scope)));
+    if let Some(first) = scopes.next_back().filter(|_| values.iter().any(groups)) {
+        let scalar = |e: &Expr| scopes.clone().fold(format!("(SELECT {e}{own})"), |sql, scope| format!("(SELECT {sql} FROM {})", scope.from));
         let items = values.iter().map(scalar).collect::<Vec<_>>().join(", ");
-        return format!("SELECT {items}{}", rows(first));
+        return format!("SELECT {items} FROM {}", first.from);
     }
     let items = values.iter().enumerate().map(|(i, e)| format!("{e} AS [v{i}]")).collect::<Vec<_>>().join(", ");
     let mut sql = format!("SELECT {items}{own}");
@@ -180,7 +181,11 @@ impl Builder<'_> {
             }
         };
         self.probes[at].1.push(e.clone());
-        Json::Value { probe: at, index: self.probes[at].1.len() - 1 }
+        // Outer scopes expose their input rows: an aggregate here can belong to
+        // any of them. A grouping set can also supply a NULL in place of a column
+        // of those rows, so, as in nulls::plan, don't narrow by that probe.
+        let outer_sets = level.outer.iter().any(|s| s.sets);
+        Json::Value { probe: at, index: self.probes[at].1.len() - 1, outer_sets }
     }
 
     /// The JSON `e` builds, read at `level`; at the top, `None` where it builds none, or none a
@@ -290,7 +295,8 @@ impl Builder<'_> {
     /// with no GROUP BY: a probe that also selects an aggregate cannot select its bare columns.
     fn aggregate_value(&mut self, e: &Expr, level: &mut Level) -> Json {
         let mut input = Level { probe: level.inputs, ..level.clone() };
-        input.scope.group_by.clear();
+        input.group_by.clear();
+        input.scope.sets = false;
         let value = self.embedded(e, &mut input);
         level.inputs = input.probe;
         value
@@ -441,8 +447,8 @@ pub fn resolve(shape: &Json, probes: &[Option<Vec<Described1>>]) -> (Type, bool)
             let slots = elements.into_iter().map(|(ty, null)| Slot::new(ty, null && !skips_nulls)).collect();
             (Kind::Tuple(TupleType { elements: slots, optional_elements: Vec::new(), rest: None }).into(), *nullable)
         }
-        Json::Value { probe, index } => match probes.get(*probe).and_then(Option::as_ref).and_then(|columns| columns.get(*index)) {
-            Some(c) => (crate::types::of(&c.ty), c.nullable),
+        Json::Value { probe, index, outer_sets } => match probes.get(*probe).and_then(Option::as_ref).and_then(|columns| columns.get(*index)) {
+            Some(c) => (crate::types::of(&c.ty), *outer_sets || c.nullable),
             None => (Type::unknown(), true),
         },
         Json::Any { nullable } => (Type::json(), *nullable),

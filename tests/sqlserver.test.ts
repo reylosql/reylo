@@ -355,6 +355,8 @@ test("SQL Server: the JSON for json and json_object build is typed as what they 
       assert.deepEqual(plain(await correlated.run(db.pool)), [{ amounts: { "1": "12345678.1234" } }, { amounts: { "2": null } }]);
       const outer = await built(root, "outer_value", "select (select json_objectagg('cost':amount)) as costs from t where id = 1");
       assert.deepEqual(plain(await outer.run(db.pool)), { costs: { cost: "12345678.1234" } });
+      const grouped = await built(root, "outer_group", "select a.id, (select json_objectagg('cost' : a.amount)) as costs from t a group by a.id order by a.id");
+      assert.deepEqual(plain(await grouped.run(db.pool)), [{ id: 1, costs: { cost: "12345678.1234" } }, { id: 2, costs: { cost: null } }]);
       const inputs = await built(root, "inputs", "select (select json_objectagg(b.k : b.v) from (values (a.id, a.amount)) b(k, v)) as amounts from t a order by a.id");
       assert.deepEqual(plain(await inputs.run(db.pool)), [{ amounts: { "1": "12345678.1234" } }, { amounts: { "2": null } }]);
       const defaults = await built(root, "defaults", `select json_object(
