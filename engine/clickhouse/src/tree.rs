@@ -1063,7 +1063,7 @@ pub(crate) fn parse(lines: &[&str]) -> Option<Parse> {
         match tree.parent(parent).filter(|_| tree.kind(parent) == "LIST").map(text) {
             Some("QUERIES") => Read::Table,
             // A WITH query read as a table, which the server writes with no alias before its name.
-            Some("WITH") => match text(q).split_once(", ").and_then(|(_, rest)| rest.strip_prefix("is_subquery: 1, is_cte: 1, cte_name: ")) {
+            Some("WITH") => match cte_name(text(q)) {
                 Some(name) => Read::With(name.to_string()),
                 None => Read::Value,
             },
@@ -1100,10 +1100,7 @@ pub(crate) fn parse(lines: &[&str]) -> Option<Parse> {
     // Whether the name at `j` reads a WITH query a query it stands in gives that name, which
     // shadows any table of the catalog's; a name in the WITH query itself reads the table.
     let with = |j: usize, name: &str| {
-        std::iter::successors(tree.parent(j), |&k| tree.parent(k)).filter(|&k| tree.kind(k) == "QUERY").any(|q| {
-            let given = |w: usize| !(w <= j && j < tree.end(w)) && text(w).split_once(", ").and_then(|(_, rest)| rest.strip_prefix("is_subquery: 1, is_cte: 1, cte_name: ")) == Some(name);
-            tree.listed(q, "WITH").is_some_and(|items| items.iter().any(|&w| given(w)))
-        })
+        std::iter::successors(tree.parent(j), |&k| tree.parent(k)).any(|q| tree.kind(q) == "QUERY" && defines(&tree, q, j, name, true))
     };
     for &j in &tables {
         if let Some(name) = named(j, ", identifier: ").filter(|name| name != "system.one" && !with(j, name)) {
@@ -1119,6 +1116,28 @@ enum Read {
     Table,
     Value,
     With(String),
+}
+
+fn cte_name(text: &str) -> Option<&str> {
+    text.split_once(", ")?.1.strip_prefix("is_subquery: 1, is_cte: 1, cte_name: ")
+}
+
+/// A name given by this query shadows an outer one, except in the definition itself.
+/// Table and expression names are separate: a column alias does not hide a FROM source.
+fn defines(tree: &Tree<'_>, query: usize, reader: usize, name: &str, table: bool) -> bool {
+    let given = |&i: &usize| {
+        if i <= reader && reader < tree.end(i) {
+            return false;
+        }
+        let text = tree.nodes[i].1;
+        if table {
+            cte_name(text) == Some(name)
+        } else {
+            text.split_once(", ").is_some_and(|(_, rest)| rest.starts_with("alias: ")) && alias(text) == Some(name)
+        }
+    };
+    tree.listed(query, "WITH").is_some_and(|items| items.iter().any(given))
+        || (!table && tree.listed(query, "PROJECTION").is_some_and(|items| items.iter().any(given)))
 }
 
 /// The alias a node's line gives it, as the server writes one after the node's id: up to the
@@ -1157,16 +1176,18 @@ fn place(tree: &Tree<'_>, i: usize, seen: &mut Vec<usize>, read: &dyn Fn(usize) 
     // another UNION branch the server writes it in that branch's WITH as well.
     let readers = |k: usize, name: &str, cte: bool| -> Vec<usize> {
         let scope = std::iter::successors(tree.parent(k), |&p| tree.parent(p)).find(|&p| tree.kind(p) == "QUERY").unwrap_or(0);
-        // A lambda parameter shadows an outer expression of the same name.
-        let bound = |j: usize| std::iter::successors(tree.parent(j), |&p| tree.parent(p)).take_while(|&p| p != scope).any(|p| {
-            tree.kind(p) == "LAMBDA" && !(p < k && k < tree.end(p)) && binds(tree, p, name)
+        // Only follow a reference as far as its nearest binding.
+        let bound = |j: usize| std::iter::successors(tree.parent(j), |&p| tree.parent(p)).take_while(|&p| p != scope).any(|p| match tree.kind(p) {
+            "LAMBDA" => !tables.contains(&j) && !(p < k && k < tree.end(p)) && binds(tree, p, name),
+            "QUERY" => defines(tree, p, j, name, cte),
+            _ => false,
         });
         (scope..tree.end(scope))
             .filter(|&j| (j < k || j >= tree.end(k)) && tree.kind(j) == "IDENTIFIER")
             // A field reads an expression's value, but s.r is a column of the rows FROM s,
             // not a second, scalar use of the WITH query s.
             .filter(|&j| tree.nodes[j].1.split_once(", identifier: ").is_some_and(|(_, n)| n == name || (!cte && n.strip_prefix(name).is_some_and(|rest| rest.starts_with('.')))))
-            .filter(|&j| tables.contains(&j) || !bound(j))
+            .filter(|&j| !bound(j))
             .collect()
     };
     let mut at = Some(i);
@@ -2592,6 +2613,10 @@ mod tests {
         // A WITH clause's expression and a column's, read in a scalar subquery.
         assert_eq!(side(0).0, value);
         assert_eq!(side(1).0, value);
+        // An inner WITH rebinds a. Without it the subquery captures the outer call above.
+        let inner = NAMED[1].1.replace("is_subquery: 1", "is_subquery: 1\n        WITH\n          LIST id: 12, nodes: 1\n            CONSTANT id: 13, alias: a, constant_value: 'local', constant_value_type: String");
+        let parsed = super::parse(&inner.lines().collect::<Vec<_>>()).unwrap();
+        assert_eq!(parsed.calls.iter().find(|call| call.name == "side_effect").unwrap().place, Place::default());
         // Read among a function's arguments.
         assert_eq!(side(2), (Place::default(), vec!["h".to_string()]));
         // Read in a WHERE, and a table's alias, which names its rows.
