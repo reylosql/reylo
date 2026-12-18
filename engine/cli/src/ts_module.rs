@@ -373,10 +373,74 @@ fn agreed(alternatives: &[Value], dialect: Dialect, decimal: Option<&str>, root:
     if !read.iter().all(|at| at.is_some_and(|v| v.to_string() == first_text)) {
         return if decimal.is_none() { Some(None) } else { None };
     }
-    if plan_holds_decimal(first) && alternatives.iter().zip(&plans).any(|(s, plan)| plan.is_none() && holds_number(s)) {
-        return None;
+    let mut shared = first.clone();
+    for (schema, plan) in alternatives.iter().zip(&plans) {
+        if plan.is_some() || !holds_number(schema) {
+            continue;
+        }
+        if plan_holds_decimal(first) {
+            return None;
+        }
+        if !shared_guards(&mut shared, schema, dialect) {
+            return Some(None);
+        }
     }
-    Some(Some(first.clone()))
+    Some(Some(shared))
+}
+
+/// An alternative with no reader can still put a float where another puts a 64-bit
+/// integer. Drop only the guards that reach such a number (src/render.ts, `sharedGuards`).
+fn shared_guards(at: &mut Value, schema: &Value, dialect: Dialect) -> bool {
+    if !holds_number(schema) {
+        return true;
+    }
+    if let Some(branches) = schema["anyOf"].as_array() {
+        return branches.iter().all(|branch| shared_guards(at, branch, dialect));
+    }
+    if at.is_string() {
+        return !admits_number(schema) || integer_only(schema) || (dialect == Dialect::Sqlite && float_only(schema));
+    }
+    let array = at.get("items").is_some();
+    let kinds = schema.as_object().map(kinds_of).unwrap_or_default();
+    if !kinds.is_empty() && !kinds.iter().any(|k| k == if array { "array" } else { "object" }) {
+        return true;
+    }
+    if array {
+        let prefix = items(&schema["prefixItems"]);
+        let rest = schema.get("items").unwrap_or(&Value::Bool(true));
+        let mut count = 0;
+        let mut keep = at["flat"] == true;
+        if let Some(elements) = at.get_mut("elements").and_then(Value::as_array_mut) {
+            count = elements.len();
+            for (i, inner) in elements.iter_mut().enumerate() {
+                if !inner.is_null() && shared_guards(inner, prefix.get(i).unwrap_or(rest), dialect) {
+                    keep = true;
+                } else {
+                    *inner = Value::Null;
+                }
+            }
+        }
+        if at["items"] != false && prefix.iter().skip(count).chain([rest]).all(|s| shared_guards(&mut at["items"], s, dialect)) {
+            return true;
+        }
+        at["items"] = Value::Bool(false);
+        return keep;
+    }
+    let fields = &schema["properties"];
+    let rest = schema.get("additionalProperties").unwrap_or(&Value::Bool(true));
+    if let Some(keys) = at["keys"].as_array_mut() {
+        keys.retain_mut(|pair| {
+            let other = fields.get(pair[0].as_str().unwrap()).unwrap_or(rest);
+            shared_guards(&mut pair[1], other, dialect)
+        });
+    }
+    if let Some(extra) = at.get_mut("others") {
+        if fields.as_object().into_iter().flat_map(|m| m.values()).chain([rest]).all(|s| shared_guards(extra, s, dialect)) {
+            return true;
+        }
+        at.as_object_mut().unwrap().remove("others");
+    }
+    !items(&at["keys"]).is_empty()
 }
 
 /// Whether a plan reads a decimal anywhere (src/values.ts, `holdsDecimal`).

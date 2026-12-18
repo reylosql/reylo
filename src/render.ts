@@ -254,8 +254,41 @@ function agreed(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal 
   if (!read.length) return undefined;
   const first = read[0];
   if (first === undefined || !read.every((at) => at !== undefined && JSON.stringify(at) === JSON.stringify(first))) return decimal === undefined ? undefined : false;
-  if (holdsDecimal(first) && alternatives.some((s, i) => plans[i] === undefined && holdsNumber(s))) return false;
-  return first;
+  let shared = first;
+  for (const [i, schema] of alternatives.entries()) {
+    if (plans[i] !== undefined || !holdsNumber(schema)) continue;
+    if (holdsDecimal(first)) return false;
+    const kept = sharedGuards(shared, schema, dialect);
+    if (kept === undefined) return undefined;
+    shared = kept;
+  }
+  return shared;
+}
+
+/** An alternative with no reader can still put a float where another puts a 64-bit
+ * integer. Drop the guard at that path alone, including inside objects and arrays. */
+function sharedGuards(at: JsonNumbers, schema: unknown, dialect: Dialect): JsonNumbers | undefined {
+  if (!holdsNumber(schema)) return at;
+  const m = (schema !== null && typeof schema === "object" ? schema : {}) as Record<string, unknown>;
+  const across = (inner: JsonNumbers, schemas: unknown[]) => schemas.reduce<JsonNumbers | undefined>((guard, s) => guard && sharedGuards(guard, s, dialect), inner);
+  if (Array.isArray(m.anyOf)) return across(at, m.anyOf);
+  if (typeof at === "string") return !admitsNumber(schema) || integerOnly(schema) || (dialect === "sqlite" && floatOnly(schema)) ? at : undefined;
+  const kinds = kindsOf(m);
+  if (kinds.length && !kinds.includes("items" in at ? "array" : "object")) return at;
+  if ("items" in at) {
+    const prefix = Array.isArray(m.prefixItems) ? m.prefixItems : [];
+    const elements = at.elements?.map((inner, i) => inner && (sharedGuards(inner, i < prefix.length ? prefix[i] : m.items, dialect) ?? null));
+    const items = at.items && (across(at.items, [...prefix.slice(elements?.length ?? 0), m.items]) ?? false);
+    if (!items && !elements?.some(Boolean) && !at.flat) return undefined;
+    return { ...at, items, ...(elements && { elements }) };
+  }
+  const fields = (m.properties ?? {}) as Record<string, unknown>;
+  const keys = at.keys.flatMap(([key, inner]) => {
+    const guard = sharedGuards(inner, Object.hasOwn(fields, key) ? fields[key] : m.additionalProperties, dialect);
+    return guard === undefined ? [] : [[key, guard] as const];
+  });
+  const extra = at.others && across(at.others, [...Object.values(fields), m.additionalProperties]);
+  return keys.length || extra ? { keys, ...(extra && { others: extra }) } : undefined;
 }
 
 /** Whether a schema admits a number anywhere in a value: at its top, or in an array's items or an object's values. */

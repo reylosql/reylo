@@ -519,6 +519,8 @@ test("Postgres: an object aggregate's values are typed as its value is, under an
     'total', jsonb_build_object('cost', sum(a.cost)) - 'qty'
   ) as doc from amounts a where id in (1, 2)\n`;
   const repeated = `select jsonb_build_object('cost', sum(cost), 'by_tag', jsonb_object_agg(tag, jsonb_build_object('n', 1, 'n', 2))) - 'unused' as doc from amounts where id = 1\n`;
+  const mixed = `select json_object_agg(tag, json_array(jsonb_build_object('v', id::bigint) - 'x',
+    case when note is not null then jsonb_build_object('v', 1e16::float8) end absent on null)) as doc from amounts where id = 1\n`;
   // Nine JSON columns, the last of which keeps its type whatever the ones before it take.
   const wide = `select ${Array.from({ length: 7 }, (_, i) => `(select jsonb_agg(w.cost) from amounts w where w.id > ${i}) as w${i}`).join(", ")}, (select jsonb_object_agg(k.tag, k.cost) from amounts k) as by_tag, jsonb_build_object('cost', a.cost) as doc from amounts a where a.id = 1\n`;
   const pg = driver("pg");
@@ -535,6 +537,7 @@ test("Postgres: an object aggregate's values are typed as its value is, under an
     const counted = await built(root, "quantities", quantities);
     const edited = await built(root, "edits", edits);
     const withRepeat = await built(root, "repeated", repeated);
+    const withFloat = await built(root, "mixed", mixed);
     const widest = await built(root, "wide", wide);
     for (const db of [own.sql, client]) {
       const cost = "1234567890123456.123456789012";
@@ -546,6 +549,7 @@ test("Postgres: an object aggregate's values are typed as its value is, under an
       assert.deepEqual(doc.present, { alpha: [alpha], beta: [beta] });
       assert.deepEqual(doc.total, { cost: "1234567890123471.123456789013" });
       assert.deepEqual({ ...((await withRepeat.run(db)) as object) }, { doc: { cost, by_tag: { alpha: { n: 2 } } } });
+      assert.deepEqual({ ...((await withFloat.run(db)) as object) }, { doc: { alpha: [{ v: 1 }, { v: 1e16 }] } });
       const rows = ((await byBucket.run(db)) as object[]).map((row) => ({ ...row }));
       assert.deepEqual(rows, [
         { bucket: "busy", totals: { alpha: "1234567890123456.123456789012", beta: "15.000000000001" }, notes: { alpha: { note: "warm", paid: true }, beta: { note: null, paid: false } } },
