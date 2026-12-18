@@ -1933,7 +1933,7 @@ impl<'a> From<'a> {
         let item = &self.items[i];
         match &item.source {
             Source::Relation(rv) => !item.renamed && relation_column_is_deterministic(catalog, &catalog_name(rv), column),
-            _ => self.through(i, catalog, |body, scope, columns| inner_name(column, body, columns).is_some_and(|inner| output_is_deterministic(body, &inner, scope))).unwrap_or(false),
+            _ => self.through(i, catalog, |body, scope, columns| output_is_deterministic(body, column, columns, scope)).unwrap_or(false),
         }
     }
 
@@ -2559,13 +2559,17 @@ fn projection_type(sub: &SelectStmt, value: &protobuf::Node, catalog: &Catalog) 
     }
 }
 
-/// The type of a derived column by its visible name. A column list overrides names by
-/// position, not by matching names inside the projection, which can even repeat.
+/// A column list renames by position. Keep that position through to the expression:
+/// two entries named `lower` can have different collations, or two named `id` different types.
+fn listed_value<'s>(sub: &'s SelectStmt, name: &str, columns: &[String]) -> Option<&'s protobuf::Node> {
+    let at = column_position(&renamed_names(sub, columns)?, name)?;
+    row_values(sub)?.get(at).copied()
+}
+
+/// The type of a derived column by its visible name.
 fn output_type(sub: &SelectStmt, name: &str, columns: &[String], catalog: &Catalog) -> Option<u32> {
     if !columns.is_empty() || !sub.values_lists.is_empty() {
-        let values = row_values(sub)?;
-        let at = column_position(&renamed_names(sub, columns)?, name)?;
-        return projection_type(sub, values.get(at)?, catalog);
+        return projection_type(sub, listed_value(sub, name, columns)?, catalog);
     }
     for target in &sub.target_list {
         let Some(NodeEnum::ResTarget(r)) = target.node.as_ref() else { continue };
@@ -3640,14 +3644,18 @@ fn parsed_statement<T>(definition: &str, f: impl FnOnce(&NodeEnum) -> T) -> Opti
     Some(f(stmt.stmt.as_deref()?.node.as_ref()?))
 }
 
-/// Whether output column `name` of a SELECT certainly carries no nondeterministic collation.
-fn output_is_deterministic(s: &SelectStmt, name: &str, catalog: &Catalog) -> bool {
+/// Whether the column a SELECT exposes as `name` certainly carries no nondeterministic collation.
+fn output_is_deterministic(s: &SelectStmt, name: &str, columns: &[String], catalog: &Catalog) -> bool {
     if s.larg.is_some() || s.rarg.is_some() || !s.values_lists.is_empty() {
         return false;
     }
     let from = From::read(s, catalog);
     if from.refused.is_some() {
         return false;
+    }
+    let deterministic = |value: &protobuf::Node| !mentions(value, "CollateClause") && serde_json::to_value(value).is_ok_and(|tree| !from.may_bring_collation(&tree, catalog));
+    if !columns.is_empty() {
+        return listed_value(s, name, columns).is_some_and(deterministic);
     }
     s.target_list.iter().any(|target| {
         let Some(NodeEnum::ResTarget(r)) = target.node.as_ref() else { return false };
@@ -3662,7 +3670,7 @@ fn output_is_deterministic(s: &SelectStmt, name: &str, catalog: &Catalog) -> boo
                 };
                 i.is_some_and(|i| from.item_column_is_deterministic(i, name, catalog))
             }
-            (EntryName::Named(out), _) => out == name && !mentions(value, "CollateClause") && serde_json::to_value(value).is_ok_and(|tree| !from.may_bring_collation(&tree, catalog)),
+            (EntryName::Named(out), _) => out == name && deterministic(value),
             _ => false,
         }
     })
