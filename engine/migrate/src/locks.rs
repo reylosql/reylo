@@ -3017,7 +3017,7 @@ struct Stored {
 /// note away (a truncate, a validation) needs the name to mean it alone ([`Places::surely`]).
 struct Places {
     /// Each table's own name in the database, and its schemas and names as the server stores them,
-    /// the one it has now last.
+    /// the one it has now last, which is empty once it is dropped.
     tables: Vec<(String, Vec<(String, String)>)>,
     /// The names tables the file makes have, or may: one it renames where the name it had was in doubt.
     made: BTreeSet<String>,
@@ -3070,6 +3070,28 @@ impl Places {
         }
         let table = |kind: i32| is(kind, ObjectType::ObjectTable) || is(kind, ObjectType::ObjectMatview);
         let (relation, schema, name) = match statement {
+            N::RenameStmt(r) if is(r.rename_type, ObjectType::ObjectSchema) => {
+                for (_, names) in &mut self.tables {
+                    if let Some((_, name)) = names.last().filter(|(schema, _)| *schema == r.subname).cloned() {
+                        names.push((r.newname.clone(), name));
+                    }
+                }
+                return;
+            }
+            N::DropStmt(d) if table(d.remove_type) => {
+                for object in &d.objects {
+                    let Some(N::List(parts)) = &object.node else { continue };
+                    let mut parts = parts.items.iter().rev().filter_map(|p| match &p.node {
+                        Some(N::String(s)) => Some(s.sval.clone()),
+                        _ => None,
+                    });
+                    let r = RangeVar { relname: parts.next().unwrap_or_default(), schemaname: parts.next().unwrap_or_default(), ..Default::default() };
+                    if let Some(k) = self.now(&r).filter(|_| self.surely(&r).is_some()) {
+                        self.tables[k].1.push(Default::default());
+                    }
+                }
+                return;
+            }
             N::RenameStmt(r) if table(r.rename_type) => (&r.relation, None, Some(&r.newname)),
             N::AlterObjectSchemaStmt(o) if table(o.object_type) => (&o.relation, Some(&o.newschema), None),
             N::CreateStmt(c) => return self.made.extend(c.relation.as_ref().map(|r| r.relname.clone())),
@@ -3241,6 +3263,8 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
     let mut validated: BTreeSet<(String, String)> = BTreeSet::new();
     // The tables an earlier statement of the file locked against writes, until it commits.
     let mut locked: BTreeSet<String> = BTreeSet::new();
+    // Those an earlier `alter table` changed, which may have copied them.
+    let mut altered: BTreeSet<String> = BTreeSet::new();
     // The indexes the file makes by name, which may be ones it dropped first, and those it builds
     // again concurrently, which blocks no writes; and the tables whose every index it so rebuilds.
     let mut made: BTreeSet<String> = BTreeSet::new();
@@ -3275,10 +3299,11 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
             unknown.push(hazard);
         }
     };
-    // The tables given a partition, in the file's order: the parent as written, the partition as
-    // the catalog names it where it was there before, whether it is made as one (which locks the
-    // parent too) rather than attached, and whether it is the default. A default partition, there
-    // before or attached earlier in the file, is read for rows of the new one's bound.
+    // The tables given a partition, in the file's order: the parent as the catalog names it (or as
+    // written where the file makes it), the partition as the catalog names it where it was there
+    // before, whether it is made as one (which locks the parent too) rather than attached, and
+    // whether it is the default. A default partition, there before or attached earlier in the file,
+    // is read for rows of the new one's bound.
     let mut partitioned: Vec<(String, Option<String>, bool, bool)> = Vec::new();
     // The columns given a new type, which keep their checks and foreign keys, and those given a new
     // expression: (table, column).
@@ -3309,8 +3334,8 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                         }
                         let Some(N::PartitionCmd(pc)) = cmd.def.as_ref().and_then(|d| d.node.as_ref()) else { continue };
                         let Some(part) = pc.name.as_ref() else { continue };
-                        let written = a.relation.as_ref().map(named).unwrap_or_default();
-                        partitioned.push((written, places.table(part), false, pc.bound.as_ref().is_some_and(|b| b.is_default)));
+                        let parent = a.relation.as_ref().map(|r| places.table(r).unwrap_or_else(|| named(r))).unwrap_or_default();
+                        partitioned.push((parent, places.table(part), false, pc.bound.as_ref().is_some_and(|b| b.is_default)));
                     }
                     let Some(table) = a.relation.as_ref().and_then(|r| places.table(r)) else { continue };
                     let sure = a.relation.as_ref().and_then(|r| places.surely(r)).is_some();
@@ -3489,13 +3514,14 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                         }
                     }
                     if locks {
+                        altered.insert(table.clone());
                         locked.insert(table);
                     }
                 }
                 // A partition made of a table that has a default partition: that one is read.
                 Some(N::CreateStmt(c)) if c.partbound.is_some() => {
                     if let Some(Some(N::RangeVar(parent))) = c.inh_relations.first().map(|r| r.node.as_ref()) {
-                        partitioned.push((named(parent), None, true, c.partbound.as_ref().is_some_and(|b| b.is_default)));
+                        partitioned.push((places.table(parent).unwrap_or_else(|| named(parent)), None, true, c.partbound.as_ref().is_some_and(|b| b.is_default)));
                     }
                 }
                 Some(N::IndexStmt(i)) => {
@@ -3533,13 +3559,22 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                     for r in &t.relations {
                         if let Some(N::RangeVar(r)) = &r.node {
                             truncated_at.extend(places.surely(r).map(|t| (t, line)));
-                            truncated.extend(places.surely(r));
+                            // One after a change of the table may empty it once it was copied.
+                            truncated.extend(places.surely(r).filter(|t| !altered.contains(t)));
                         }
                     }
                 }
                 _ => {}
             }
             if let Some(statement) = raw.stmt.as_ref().and_then(|s| s.node.as_ref()) {
+                // A rename, of a table, a column or a constraint, and a move to another schema hold a
+                // lock that blocks reads and writes until the file commits.
+                let renamed = match statement {
+                    N::RenameStmt(r) => r.relation.as_ref(),
+                    N::AlterObjectSchemaStmt(o) => o.relation.as_ref(),
+                    _ => None,
+                };
+                locked.extend(renamed.and_then(|r| places.table(r)));
                 places.follow(statement);
             }
         }

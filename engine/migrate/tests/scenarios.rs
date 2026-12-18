@@ -10014,7 +10014,7 @@ mod adversarial {
     /// table it is on: one there before always has its note. A table the file makes under a name one
     /// there had may have a note too, which is the side to err on.
     pub async fn a_lock_is_said_however_its_table_is_named(mut p: P) {
-        let v1 = r#"create schema app; create table users (id int, n int); create table "Team" (id int, n int); create table app.logs (id int, n int); create table orders (id int, n int); create table gated (id int, n int); alter table gated add constraint gated_n check (n is not null) not valid;"#;
+        let v1 = r#"create schema app; create table users (id int, n int); create table "Team" (id int, n int); create table app.logs (id int, n int); create table orders (id int, n int); create table gated (id int, n int); alter table gated add constraint gated_n check (n is not null) not valid; create table app.events (id int) partition by range (id); create table app.events_rest partition of app.events default;"#;
         p.file("20261027100000_tables.sql", v1);
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         for (sql, says) in [
@@ -10047,7 +10047,9 @@ mod adversarial {
             ("create temp table users (n int);\ndrop table pg_temp.users;\ncreate index i on users (n);", vec!["builds an index on users while it blocks writes to it"]),
             ("create temp table users (n int) on commit drop;\nset local search_path = public, pg_temp;\ncreate index i on users (n);", vec!["builds an index on users while it blocks writes to it"]),
             ("create temp table users (n int) on commit drop;\nalter table users rename to mine;\ncreate index i on users (n);", vec!["builds an index on users while it blocks writes to it"]),
-            // Two there before that trade names.
+            // Two there before that trade names, and two of one name where the path's first is dropped.
+            ("alter table users set schema app;\nalter table app.logs rename to users_logs;\ndrop table app.users;\ncreate index i on app.users_logs (n);", vec!["builds an index on app.logs while it blocks writes to it"]),
+            ("alter table orders rename to logs;\nset local search_path = app, public;\ndrop table app.logs;\ncreate index i on logs (n);", vec!["builds an index on orders while it blocks writes to it"]),
             ("alter table users rename to was;\nalter table orders rename to users;\nalter table was rename to orders;\ncreate index i on users (n);", vec!["builds an index on orders while it blocks writes to it"]),
             // What takes a note away is the table's own: a truncate or a validation of another of its name isn't.
             ("alter table public.users rename to people;\ncreate table public.users (n int);\ntruncate public.users;\nalter table public.people alter column n type bigint;", vec!["rewrites users, copying every row while it blocks reads and writes to it"]),
@@ -10058,7 +10060,16 @@ mod adversarial {
             ("alter table users rename to mine;\ntruncate mine;\nalter table mine alter column n type bigint;", vec![]),
             ("create table app.fresh (n int);\nalter table app.fresh rename to users;\nset local search_path = app, public;\ntruncate users;\nalter table public.users alter column n type bigint;", vec!["rewrites users, copying every row while it blocks reads and writes to it"]),
             ("alter table gated validate constraint gated_n;\nalter table gated alter column n set not null;", vec![]),
-            ("alter table gated rename to held;\ncreate table gated (n int, constraint gated_n check (n is not null));\nalter table gated validate constraint gated_n;\nalter table held alter column n set not null;", vec!["checks every row of gated for a null in n while it blocks reads and writes to it"]),
+            ("alter table gated rename to held;\ncreate table gated (n int, constraint gated_n check (n is not null));\nalter table gated validate constraint gated_n;\nalter table held alter column n set not null;", vec!["checks every row of gated while an earlier statement's lock blocks writes to it", "checks every row of gated for a null in n while it blocks reads and writes to it"]),
+            // A truncate after the copy, and a validation under the lock of a rename or a move.
+            ("alter table public.users alter column n type bigint;\ntruncate public.users;", vec!["rewrites users, copying every row while it blocks reads and writes to it"]),
+            ("alter table gated rename to held;\nalter table held validate constraint gated_n;", vec!["checks every row of gated while an earlier statement's lock blocks writes to it"]),
+            ("alter table gated rename column id to code;\nalter table gated validate constraint gated_n;", vec!["checks every row of gated while an earlier statement's lock blocks writes to it"]),
+            ("alter table gated set schema app;\nalter table app.gated validate constraint gated_n;", vec!["checks every row of gated while an earlier statement's lock blocks writes to it"]),
+            // A schema renamed takes its tables along, and a partition's parent is found as any table is.
+            ("alter schema app rename to archive;\ncreate index i on archive.logs (n);", vec!["builds an index on app.logs while it blocks writes to it"]),
+            ("create table app.events_1 partition of app.events for values from (1) to (10);", vec!["may read every row of app.events_rest, the default partition, for rows of the new bound while it blocks reads and writes to app.events and its partitions"]),
+            ("set local search_path = app, public;\ncreate table events_1 partition of events for values from (1) to (10);", vec!["may read every row of app.events_rest, the default partition, for rows of the new bound while it blocks reads and writes to app.events and its partitions"]),
             // Said on a doubt, though nothing blocks: the statement is on a table the file made, whose
             // name one there before has or had, or on one there before whose name the file gave another.
             ("create table public.logs (n int);\nset local search_path = app, public;\ntruncate logs;", vec!["rewrites app.logs, copying every row while it blocks reads and writes to it"]),
