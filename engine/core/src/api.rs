@@ -45,8 +45,9 @@ pub enum Request<D> {
 /// analysis's other facts turn on: the errors the statement may raise, whether it writes nothing,
 /// its capabilities, and the keys its row count and result keys are read from. It is answered with
 /// [`Columns`], never an analysis. Only a native host's replay asks for it
-/// ([`crate::replay::columns_async`], [`crate::replay::columns_concurrent`]); a request of the
-/// protocol ([`call`]) always asks for the whole analysis.
+/// ([`crate::replay::columns_async`], [`crate::replay::columns_concurrent`],
+/// [`crate::replay::columns_window`]); a request of the protocol ([`call`]) always asks for the
+/// whole analysis.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Asks {
     #[default]

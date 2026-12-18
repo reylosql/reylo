@@ -621,6 +621,36 @@ fn sqlite_index_where(create_sql: &str) -> Option<String> {
 // ---------------------------------------------------------------------------------------------
 // Postgres.
 
+/// The columns of each statement the Postgres schema reader asks them of (a relation's `SELECT *`,
+/// a type's `SELECT NULL::type`), in their order, the statements asked a window at a time as
+/// `reylo analyze` analyzes its inputs ([`crate::postgres::Session::columns_window`]). One the window
+/// left unfinished is asked alone, as `reylo analyze` asks its own: on the same session, or on one
+/// opened again where the window's ended under it. The read ends at the first failure that is the
+/// connection's ([`is_connection_failure`]), as it did statement by statement, without asking again
+/// on another session what the window left unfinished before it.
+#[cfg(feature = "postgres")]
+async fn probed(session: &mut crate::postgres::Session, sql: &[String]) -> Result<Vec<Result<crate::Columns, crate::Failure>>, crate::Failure> {
+    let mut probed = Vec::with_capacity(sql.len());
+    for window in sql.chunks(crate::WINDOW) {
+        let window: Vec<&str> = window.iter().map(String::as_str).collect();
+        // A statement left alone is asked as it always was.
+        let slots = if window.len() > 1 { session.columns_window(&window).await } else { vec![None] };
+        if let Some(Some(Err(failure))) = slots.iter().find(|slot| matches!(slot, Some(Err(failure)) if is_connection_failure(failure))) {
+            return Err(failure.clone());
+        }
+        for (slot, text) in slots.into_iter().zip(window) {
+            match slot {
+                Some(columns) => probed.push(columns),
+                None => match session.columns(text).await {
+                    Err(failure) if is_connection_failure(&failure) => return Err(failure),
+                    columns => probed.push(columns),
+                },
+            }
+        }
+    }
+    Ok(probed)
+}
+
 #[cfg(feature = "postgres")]
 pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<SchemaDescriptor, crate::Failure> {
     let default_schema = session.query("select current_schema()::text").await?.into_iter().next().and_then(|r| text_nonempty(&r, 0));
@@ -862,10 +892,10 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
     }
 
     // Assemble tables, using the Postgres analysis engine (`SELECT * FROM schema.table`) for RTD column types.
+    let probes: Vec<String> = table_metas.iter().map(|meta| format!("select * from {}.{}", quote_double(&meta.schema), quote_double(&meta.name))).collect();
     let mut tables = Vec::with_capacity(table_metas.len());
-    for meta in table_metas {
-        let qualified = format!("{}.{}", quote_double(&meta.schema), quote_double(&meta.name));
-        let analyzed = typed_columns(session.columns(&format!("select * from {qualified}")).await)?;
+    for (meta, columns) in table_metas.into_iter().zip(probed(session, &probes).await?) {
+        let analyzed = typed_columns(columns)?;
         let mut columns = Vec::new();
         for c in cols_by_rel.remove(&meta.oid).unwrap_or_default() {
             let (ty, nullable, comment) = analyzed.get(&c.name).cloned().unwrap_or_else(|| (unknown_type(), !c.notnull, c.comment.clone()));
@@ -953,16 +983,23 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
         )
         .await?;
     let mut types = Vec::new();
-    for r in type_rows {
+    let type_rows: Vec<(NamedTypeKind, Vec<Value>)> = type_rows
+        .into_iter()
+        .filter_map(|r| {
+            let kind = match text(&r, 2).as_deref() {
+                Some("e") => NamedTypeKind::Enum,
+                Some("d") => NamedTypeKind::Domain,
+                Some("c") => NamedTypeKind::Composite,
+                Some("r") => NamedTypeKind::Range,
+                _ => return None,
+            };
+            Some((kind, r))
+        })
+        .collect();
+    let probes: Vec<String> = type_rows.iter().map(|(_, r)| format!("select null::{}.{} as v", quote_double(&text(r, 0).unwrap_or_default()), quote_double(&text(r, 1).unwrap_or_default()))).collect();
+    for ((kind, r), columns) in type_rows.into_iter().zip(probed(session, &probes).await?) {
         let schema = text(&r, 0).unwrap_or_default();
         let name = text(&r, 1).unwrap_or_default();
-        let kind = match text(&r, 2).as_deref() {
-            Some("e") => NamedTypeKind::Enum,
-            Some("d") => NamedTypeKind::Domain,
-            Some("c") => NamedTypeKind::Composite,
-            Some("r") => NamedTypeKind::Range,
-            _ => continue,
-        };
         let comment = text_nonempty(&r, 3);
         let base = if kind == NamedTypeKind::Domain {
             match (text_nonempty(&r, 4), text_nonempty(&r, 5)) {
@@ -972,12 +1009,9 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
         } else {
             None
         };
-        let qualified = format!("{}.{}", quote_double(&schema), quote_double(&name));
-        let ty = match session.columns(&format!("select null::{qualified} as v")).await {
+        let ty = match columns {
             Ok(c) if c.diagnostics.is_empty() => c.columns.into_iter().next().map(|c| c.ty).unwrap_or_else(unknown_type),
-            Ok(_) => unknown_type(),
-            Err(err) if is_connection_failure(&err) => return Err(err),
-            Err(_) => unknown_type(),
+            _ => unknown_type(),
         };
         types.push(SchemaNamedType { schema: Some(schema), name, kind, ty, base, comment });
     }

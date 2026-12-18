@@ -6,13 +6,13 @@ import { promisify } from "node:util";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { connect, createServer, type AddressInfo, type Server, type Socket } from "node:net";
+import { connect, createServer, type AddressInfo, type Server } from "node:net";
 import { Session } from "../src/analyze.ts";
 import { engine, reason, Unreachable } from "../src/engine.ts";
 import { hostUrl } from "../src/host-url.ts";
 import { nativeBinary } from "../src/native.ts";
 import { mysqlStandIn } from "./mysql-stand-in.ts";
-import { PG, PG_TLS, MYSQL, driver, mysqlDatabase, mysqlLive, pgLive, postgresDatabase } from "./helpers.ts";
+import { PG, PG_TLS, MYSQL, driver, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, recording } from "./helpers.ts";
 
 const noPg = !PG && "REYLO_TEST_PG names no server";
 const noPgTls = !PG_TLS && "REYLO_TEST_PG_TLS names no server";
@@ -410,107 +410,6 @@ test("Postgres: a window interrupted by a disconnect finishes on a replacement s
     await drop();
   }
 });
-
-/**
- * Each message of a stream of Postgres's protocol, by its type, with its bytes, as its bytes arrive in pieces of
- * any size. A client's stream opens with its startup message, which has no type: `each` gets 0 for it.
- */
-function postgresMessages(client: boolean, each: (type: number, message: Buffer) => void): (bytes: Buffer) => void {
-  let buffered = Buffer.alloc(0);
-  let startup = client;
-  return (bytes) => {
-    buffered = Buffer.concat([buffered, bytes]);
-    for (;;) {
-      const at = startup ? 0 : 1;
-      if (buffered.length < at + 4) return;
-      const length = buffered.readInt32BE(at);
-      if (buffered.length < at + length) return;
-      each(startup ? 0 : buffered[0]!, buffered.subarray(0, at + length));
-      buffered = buffered.subarray(at + length);
-      startup = false;
-    }
-  };
-}
-
-/**
- * A proxy in front of the TCP server `url` names, which keeps what its clients send, to count the statements in
- * it, and counts the round trips they waited on: each request sent while the connection had none unanswered.
- * Every request is answered with one ReadyForQuery: the startup, a simple query and the extended protocol's Sync.
- * It passes each message on whole and in its order, as `alter` gives it back where there is one, once it has, and keeps the text of each simple
- * query, in the order they were sent, and how many connections were made through it. Once `cut`, it closes every
- * connection, and each later one as it is made, as a server that went away would; while `refuse`d, it closes each
- * connection as it is made, and keeps those made before. Its clients connect with
- * `sslmode=disable`, so that each stream opens with the startup message and nothing on it is encrypted.
- */
-async function recording(url: string, alter?: (type: number, message: Buffer) => Buffer | Promise<Buffer>): Promise<{ url: string; count: (text: string) => number; trips: () => number; queries: () => string[]; opened: () => number; cut: () => void; refuse: (refusing: boolean) => void; close: () => void }> {
-  const { hostname, port } = new URL(url);
-  let sent = "";
-  let trips = 0;
-  let opened = 0;
-  let cut = false;
-  let refusing = false;
-  const queries: string[] = [];
-  const sockets = new Set<Socket>();
-  const server = createServer((client) => {
-    opened++;
-    if (cut || refusing) return void client.destroy();
-    const upstream = connect(Number(port), hostname);
-    for (const socket of [client, upstream]) {
-      sockets.add(socket);
-      socket.on("error", () => {});
-      socket.on("close", () => {
-        client.destroy();
-        upstream.destroy();
-      });
-    }
-    let unanswered = 0;
-    let passing = Promise.resolve();
-    const asked = postgresMessages(true, (type, message) => {
-      passing = passing.then(async () => {
-        const passed = (await alter?.(type, message)) ?? message;
-        if (cut) return;
-        sent += passed.toString("latin1");
-        upstream.write(passed);
-        // A simple query's text, which ends in a zero byte.
-        if (type === 0x51) queries.push(passed.subarray(5, passed.length - 1).toString("utf8"));
-        // The startup, a simple query ('Q') and a Sync ('S') each ask for a ReadyForQuery.
-        if (type !== 0 && type !== 0x51 && type !== 0x53) return;
-        if (unanswered === 0) trips++;
-        unanswered++;
-      });
-    });
-    const answered = postgresMessages(false, (type) => {
-      if (type === 0x5a) unanswered--;
-    });
-    client.on("data", asked);
-    upstream.on("data", (bytes: Buffer) => {
-      answered(bytes);
-      client.write(bytes);
-    });
-  });
-  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
-  const at = new URL(url);
-  at.hostname = "127.0.0.1";
-  at.port = String((server.address() as AddressInfo).port);
-  return {
-    url: at.href,
-    count: (text) => sent.split(text).length - 1,
-    trips: () => trips,
-    queries: () => [...queries],
-    opened: () => opened,
-    cut: () => {
-      cut = true;
-      for (const socket of sockets) socket.destroy();
-    },
-    refuse: (on) => {
-      refusing = on;
-    },
-    close: () => {
-      for (const socket of sockets) socket.destroy();
-      server.close();
-    },
-  };
-}
 
 /** `reylo engine postgres`, driven as a host drives it: `ask` gives the answers to its requests, which it writes in one write, so that the program has every line of them when it reads the first, as it has the requests a type check sends at once whenever they reach it before it reads. */
 function engineProcess(signal: AbortSignal) {

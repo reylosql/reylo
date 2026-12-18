@@ -464,10 +464,35 @@ impl Connection {
     }
 
     /// Statements analyzed over the connection with their needs asked together
-    /// ([`crate::replay::run_window`]), in their order. A slot is `None` where the window stopped
-    /// before the statement's analysis finished, as at a session that ended under it: its caller
-    /// analyzes it on its own ([`Connection::analyze`]), on a session opened again.
+    /// ([`crate::replay::run_window`]), in their order, each slot as [`Connection::window`] says:
+    /// a `None` slot is analyzed on its own ([`Connection::analyze`]).
     async fn analyze_window(&mut self, sql: &[&str]) -> Vec<Option<Result<Analysis, Value>>> {
+        let mut slots = self.window(sql, async |client, prepared, cache| crate::replay::run_window::<crate::engines::postgres::Postgres, _>(sql, &answers::PreparedAnswers(client, prepared), cache).await).await;
+        for (slot, text) in slots.iter_mut().zip(sql) {
+            if let Some(Ok(analysis)) = slot {
+                held_to_iso(&analysis.columns, &mut analysis.diagnostics, text, &self.client.date_style);
+            }
+        }
+        slots
+    }
+
+    /// The columns of statements' results alone over the connection, their needs asked together
+    /// ([`crate::replay::columns_window`]), in their order, each slot as [`Connection::window`]
+    /// says: a `None` slot is asked on its own ([`Connection::columns`]).
+    async fn columns_window(&mut self, sql: &[&str]) -> Vec<Option<Result<Columns, Value>>> {
+        let mut slots = self.window(sql, async |client, prepared, cache| crate::replay::columns_window::<crate::engines::postgres::Postgres, _>(sql, &answers::PreparedAnswers(client, prepared), cache).await).await;
+        for (slot, text) in slots.iter_mut().zip(sql) {
+            if let Some(Ok(columns)) = slot {
+                held_to_iso(&columns.columns, &mut columns.diagnostics, text, &self.client.date_style);
+            }
+        }
+        slots
+    }
+
+    /// A window of statements `replay` reads over the connection, in their order. A slot is `None`
+    /// where the window stopped before the statement finished, as at a session that ended under it:
+    /// its caller asks it on its own, on a session opened again.
+    async fn window<T>(&mut self, sql: &[&str], replay: impl AsyncFnOnce(&Driven, &Prepared, &mut AnswerCache<Describe>) -> Vec<Option<Result<T, ReplayError<HostError>>>>) -> Vec<Option<Result<T, Value>>> {
         let mut window: Vec<_> = sql.iter().map(|_| None).collect();
         // A session that cannot be opened again fails the first statement as it would alone, and
         // each after it tries again on its own.
@@ -477,15 +502,11 @@ impl Connection {
             }
             return window;
         }
+        let results = replay(&self.client, &self.prepared, &mut self.answers).await;
         let client = &self.client;
-        let host = answers::PreparedAnswers(client, &self.prepared);
-        let results = crate::replay::run_window::<crate::engines::postgres::Postgres, _>(sql, &host, &mut self.answers).await;
-        for ((slot, result), text) in window.iter_mut().zip(results).zip(sql) {
+        for (slot, result) in window.iter_mut().zip(results) {
             *slot = match result {
-                Some(Ok(mut analysis)) => {
-                    held_to_iso(&analysis.columns, &mut analysis.diagnostics, text, &client.date_style);
-                    Some(Ok(analysis))
-                }
+                Some(Ok(answered)) => Some(Ok(answered)),
                 // Retry only interrupted statements, never a settled cancellation or refusal.
                 // The next request opens the replacement through Connection::ready.
                 Some(Err(ReplayError::Host(e))) if e.kind == Kind::Ended || (client.is_closed() && e.code.is_none()) => {
@@ -784,6 +805,12 @@ impl Session {
     #[doc(hidden)]
     pub async fn analyze_window(&mut self, sql: &[&str]) -> Vec<Option<Result<Analysis, Failure>>> {
         self.connection.analyze_window(sql).await.into_iter().map(|slot| slot.map(|analyzed| analyzed.map_err(|answer| Failure::of(&answer)))).collect()
+    }
+
+    /// [`Session::analyze_window`] for the columns of each statement's result alone
+    /// ([`Session::columns`]), for the schema reader, which takes any unfinished slot in order on its own.
+    pub(crate) async fn columns_window(&mut self, sql: &[&str]) -> Vec<Option<Result<Columns, Failure>>> {
+        self.connection.columns_window(sql).await.into_iter().map(|slot| slot.map(|columns| columns.map_err(|answer| Failure::of(&answer)))).collect()
     }
 
     /// Runs a catalog query on this session and returns its rows as JSON values.

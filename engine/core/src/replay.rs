@@ -633,7 +633,8 @@ async fn ask<D, A: ConcurrentAnswerer<D>>(answerer: &A, need: &Need) -> Result<A
 }
 
 /// Statements a host analyzes together, a bounded window of them: the inputs of `reylo analyze` and
-/// `reylo lint`, or the `run`s a type check sends the engine's program at once. Each statement
+/// `reylo lint`, the `run`s a type check sends the engine's program at once, or the statements a
+/// reader of the schema asks the columns of ([`columns_window`]). Each statement
 /// keeps its own replay, including its round limit and any refusals. Only the outstanding requests
 /// and successful cache are shared. A statement goes on through every round the cache answers in
 /// full, so one whose answers are kept finishes without waiting on another's. A session-ending
@@ -642,7 +643,19 @@ async fn ask<D, A: ConcurrentAnswerer<D>>(answerer: &A, need: &Need) -> Result<A
 /// another statement's round budget on retries.
 #[doc(hidden)]
 pub async fn run_window<Db: Database, A: ConcurrentAnswerer<Db::Describe>>(sql: &[&str], answerer: &A, cache: &mut AnswerCache<Db::Describe>) -> Vec<Option<Result<Analysis, ReplayError<A::Error>>>> {
-    let mut replays: Vec<Replay<'_, Db::Describe>> = sql.iter().map(|text| Replay::new(text, Asks::Analysis)).collect();
+    replay_window::<Db, A>(sql, Asks::Analysis, answerer, cache).await
+}
+
+/// The columns of each statement's result alone ([`Asks::Columns`]), as [`run_window`] reads their
+/// analyses.
+#[doc(hidden)]
+pub async fn columns_window<Db: Database, A: ConcurrentAnswerer<Db::Describe>>(sql: &[&str], answerer: &A, cache: &mut AnswerCache<Db::Describe>) -> Vec<Option<Result<Columns, ReplayError<A::Error>>>> {
+    replay_window::<Db, A>(sql, Asks::Columns, answerer, cache).await.into_iter().map(|slot| slot.map(|result| result.map(Columns::from))).collect()
+}
+
+/// [`run_window`] for the request `asks` names.
+async fn replay_window<Db: Database, A: ConcurrentAnswerer<Db::Describe>>(sql: &[&str], asks: Asks, answerer: &A, cache: &mut AnswerCache<Db::Describe>) -> Vec<Option<Result<Analysis, ReplayError<A::Error>>>> {
+    let mut replays: Vec<Replay<'_, Db::Describe>> = sql.iter().map(|text| Replay::new(text, asks)).collect();
     let mut results: Vec<_> = sql.iter().map(|_| None).collect();
     let stops = |error: &ReplayError<A::Error>| matches!(error, ReplayError::Host(host) if answerer.ends_session(host));
     loop {
@@ -657,7 +670,7 @@ pub async fn run_window<Db: Database, A: ConcurrentAnswerer<Db::Describe>>(sql: 
                         break;
                     }
                 };
-                let mut asks = false;
+                let mut waits = false;
                 for need in needs {
                     if let Some(known) = cache.get(&need, replay.asker) {
                         replay.give(&need, known.clone());
@@ -667,10 +680,10 @@ pub async fn run_window<Db: Database, A: ConcurrentAnswerer<Db::Describe>>(sql: 
                             pending.push(need);
                         }
                         waiting.push(at);
-                        asks = true;
+                        waits = true;
                     }
                 }
-                if asks {
+                if waits {
                     break;
                 }
             }
@@ -1783,6 +1796,28 @@ mod tests {
             assert_eq!(host.read::<Count>("select version()", vec![], Scope::Session).map(|read| read.0), Some(0));
             assert_eq!(host.read::<Count>("show setting", vec![], Scope::Session).map(|read| read.0), Some(1));
             assert_eq!(host.read::<HasRows>("show setting", vec![], Scope::Session).map(|read| read.0), Some(true));
+        }
+    }
+
+    #[test]
+    fn a_window_of_requests_for_the_columns_alone_reads_none_of_the_facts_and_changes_no_analysis_after_it() {
+        let sql = ["select * from t", "select * from u", "select * from t where id = 1"];
+        // The columns alone: each statement's describe, and none of the facts its analysis reads.
+        let (host, mut cache) = (Pipelined::default(), AnswerCache::until_cleared());
+        let columns = settled(columns_window::<Facts, _>(&sql, &host, &mut cache));
+        let asked = host.0.lock().unwrap();
+        assert_eq!((asked.describes, asked.queries), (3, 0));
+        drop(asked);
+        for (slot, text) in columns.into_iter().zip(sql) {
+            let alone = ready(columns_async::<Facts, _>(text, &mut Counting::default(), &mut AnswerCache::until_cleared())).unwrap();
+            let slot = slot.unwrap().unwrap();
+            assert_eq!((serde_json::to_value(&slot.columns).unwrap(), serde_json::to_value(&slot.diagnostics).unwrap()), (serde_json::to_value(&alone.columns).unwrap(), serde_json::to_value(&alone.diagnostics).unwrap()));
+        }
+        // The analyses whole, after them on the same cache, as each alone on a cache of its own.
+        let analyses = settled(run_window::<Facts, _>(&sql, &host, &mut cache));
+        for (slot, text) in analyses.into_iter().zip(sql) {
+            let alone = ready(run_async::<Facts, _>(text, &mut Counting::default(), &mut AnswerCache::until_cleared())).unwrap();
+            assert_eq!(serde_json::to_value(slot.unwrap().unwrap()).unwrap(), serde_json::to_value(alone).unwrap(), "{text}");
         }
     }
 }
