@@ -60,14 +60,15 @@ export type Columns = readonly (readonly [name: string, kind: Kind, delimiter?: 
  * the codec `js.codecs.decimal` gives one (`decimal:number`, `decimal:decimal.js`, …); for an
  * array, `items` for its elements (`false` where they need nothing), the first of them by place in
  * `elements` where they differ, through nested arrays where `deep`, and `flat` where it is held to
- * one level; and `keys` for an object's fields, `others` for every key they don't name.
+ * one level; and `keys` for an object's fields, `others` for every key they don't name. A null
+ * element or named field skips the reading that applies everywhere else.
  */
 export type JsonNumbers =
   | "integer"
   | "unsigned"
   | JsonDecimal
   | { readonly items: JsonNumbers | false; readonly elements?: readonly (JsonNumbers | null)[]; readonly deep?: true; readonly flat?: true }
-  | { readonly keys: readonly (readonly [key: string, at: JsonNumbers])[]; readonly others?: JsonNumbers };
+  | { readonly keys: readonly (readonly [key: string, at: JsonNumbers | null])[]; readonly others?: JsonNumbers };
 
 /** A decimal inside a JSON value: its digits, or the codec `js.codecs.decimal` gives it (src/codecs.ts). */
 export type JsonDecimal = "decimal" | `decimal:${string}`;
@@ -322,7 +323,7 @@ function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefine
     if (key === "__proto__") Object.defineProperty(o, key, { value, writable: true, enumerable: true, configurable: true });
     else o[key] = value;
   };
-  for (const [key, inner] of at.keys) if (Object.prototype.hasOwnProperty.call(o, key)) each(key, inner);
+  for (const [key, inner] of at.keys) if (inner !== null && Object.prototype.hasOwnProperty.call(o, key)) each(key, inner);
   if (at.others !== undefined) {
     const named = new Set(at.keys.map(([key]) => key));
     for (const key of Object.keys(o)) if (!named.has(key)) each(key, at.others);

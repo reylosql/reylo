@@ -408,39 +408,50 @@ fn shared_guards(at: &mut Value, schema: &Value, dialect: Dialect) -> bool {
     if array {
         let prefix = items(&schema["prefixItems"]);
         let rest = schema.get("items").unwrap_or(&Value::Bool(true));
-        let mut count = 0;
-        let mut keep = at["flat"] == true;
-        if let Some(elements) = at.get_mut("elements").and_then(Value::as_array_mut) {
-            count = elements.len();
-            for (i, inner) in elements.iter_mut().enumerate() {
-                if !inner.is_null() && shared_guards(inner, prefix.get(i).unwrap_or(rest), dialect) {
-                    keep = true;
-                } else {
-                    *inner = Value::Null;
-                }
+        let mut elements = items(&at["elements"]).to_vec();
+        let tail = if at["items"] == false { Value::Null } else { at["items"].clone() };
+        elements.resize(elements.len().max(prefix.len()), tail);
+        for (i, inner) in elements.iter_mut().enumerate() {
+            if !inner.is_null() && !shared_guards(inner, prefix.get(i).unwrap_or(rest), dialect) {
+                *inner = Value::Null;
             }
         }
-        if at["items"] != false && prefix.iter().skip(count).chain([rest]).all(|s| shared_guards(&mut at["items"], s, dialect)) {
-            return true;
+        if at["items"] != false && !shared_guards(&mut at["items"], rest, dialect) {
+            at["items"] = Value::Bool(false);
         }
-        at["items"] = Value::Bool(false);
+        let keep = at["flat"] == true || at["items"] != false || elements.iter().any(|v| !v.is_null());
+        if !elements.is_empty() {
+            at["elements"] = Value::Array(elements);
+        }
         return keep;
     }
     let fields = &schema["properties"];
     let rest = schema.get("additionalProperties").unwrap_or(&Value::Bool(true));
-    if let Some(keys) = at["keys"].as_array_mut() {
-        keys.retain_mut(|pair| {
-            let other = fields.get(pair[0].as_str().unwrap()).unwrap_or(rest);
-            shared_guards(&mut pair[1], other, dialect)
-        });
-    }
+    let mut keys = items(&at["keys"]).to_vec();
     if let Some(extra) = at.get_mut("others") {
-        if fields.as_object().into_iter().flat_map(|m| m.values()).chain([rest]).all(|s| shared_guards(extra, s, dialect)) {
+        if let Some(fields) = fields.as_object() {
+            for (key, _) in js_entries(fields) {
+                if !keys.iter().any(|pair| pair[0] == key.as_str()) {
+                    keys.push(json!([key, extra]));
+                }
+            }
+        }
+        if !shared_guards(extra, rest, dialect) {
+            at.as_object_mut().unwrap().remove("others");
+        }
+    }
+    let extra = at.get("others").is_some();
+    keys.retain_mut(|pair| {
+        let other = fields.get(pair[0].as_str().unwrap()).unwrap_or(rest);
+        if !pair[1].is_null() && shared_guards(&mut pair[1], other, dialect) {
             return true;
         }
-        at.as_object_mut().unwrap().remove("others");
-    }
-    !items(&at["keys"]).is_empty()
+        pair[1] = Value::Null;
+        extra
+    });
+    let keep = extra || !keys.is_empty();
+    at["keys"] = Value::Array(keys);
+    keep
 }
 
 /// Whether a plan reads a decimal anywhere (src/values.ts, `holdsDecimal`).

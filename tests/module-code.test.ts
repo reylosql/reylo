@@ -93,8 +93,15 @@ test("the renderer and the emitted module guard only the paths where a JSON unio
     either({ type: "object", additionalProperties: int }, object({ n: float })),
     either(pair(int), { type: "array", prefixItems: [float, { type: "string" }], items: false }),
     either(object({ v: int }), object({ n: float })),
+    either({ type: "array", items: int }, { type: "array", prefixItems: [float], items: false }),
   ].map((type, i) => ({ name: `c${i}`, type }));
-  const expected = [{ keys: [["id", "integer"]] }, null, { items: false, elements: [null, "integer"] }, { keys: [["v", "integer"]] }];
+  const expected = [
+    { keys: [["id", "integer"]] },
+    { keys: [["n", null]], others: "integer" },
+    { items: false, elements: [null, "integer"] },
+    { keys: [["v", "integer"]] },
+    { items: "integer", flat: true, elements: [null] },
+  ];
   assert.deepEqual(columns.map(({ type }) => jsonNumbers(type) ?? null), expected);
   assert.deepEqual(jsonNumbers(columns[0]!.type, "sqlite"), { keys: [["v", "integer"], ["id", "integer"]] });
   const { code } = await (await engine("postgres")).emit({ ...template, codecs: {}, analysis: { ...template.analysis, columns, params: [] } as ModuleInput["analysis"] });

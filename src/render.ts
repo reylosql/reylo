@@ -270,25 +270,31 @@ function agreed(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal 
 function sharedGuards(at: JsonNumbers, schema: unknown, dialect: Dialect): JsonNumbers | undefined {
   if (!holdsNumber(schema)) return at;
   const m = (schema !== null && typeof schema === "object" ? schema : {}) as Record<string, unknown>;
-  const across = (inner: JsonNumbers, schemas: unknown[]) => schemas.reduce<JsonNumbers | undefined>((guard, s) => guard && sharedGuards(guard, s, dialect), inner);
-  if (Array.isArray(m.anyOf)) return across(at, m.anyOf);
+  if (Array.isArray(m.anyOf)) return m.anyOf.reduce<JsonNumbers | undefined>((guard, s) => guard && sharedGuards(guard, s, dialect), at);
   if (typeof at === "string") return !admitsNumber(schema) || integerOnly(schema) || (dialect === "sqlite" && floatOnly(schema)) ? at : undefined;
   const kinds = kindsOf(m);
   if (kinds.length && !kinds.includes("items" in at ? "array" : "object")) return at;
   if ("items" in at) {
     const prefix = Array.isArray(m.prefixItems) ? m.prefixItems : [];
-    const elements = at.elements?.map((inner, i) => inner && (sharedGuards(inner, i < prefix.length ? prefix[i] : m.items, dialect) ?? null));
-    const items = at.items && (across(at.items, [...prefix.slice(elements?.length ?? 0), m.items]) ?? false);
-    if (!items && !elements?.some(Boolean) && !at.flat) return undefined;
-    return { ...at, items, ...(elements && { elements }) };
+    const elements = [...(at.elements ?? [])];
+    while (elements.length < prefix.length) elements.push(at.items || null);
+    for (const [i, inner] of elements.entries()) {
+      if (inner) elements[i] = sharedGuards(inner, i < prefix.length ? prefix[i] : m.items, dialect) ?? null;
+    }
+    const items = at.items && (sharedGuards(at.items, m.items, dialect) ?? false);
+    if (!items && !elements.some(Boolean) && !at.flat) return undefined;
+    return { ...at, items, ...(elements.length && { elements }) };
   }
   const fields = (m.properties ?? {}) as Record<string, unknown>;
-  const keys = at.keys.flatMap(([key, inner]) => {
-    const guard = sharedGuards(inner, Object.hasOwn(fields, key) ? fields[key] : m.additionalProperties, dialect);
-    return guard === undefined ? [] : [[key, guard] as const];
-  });
-  const extra = at.others && across(at.others, [...Object.values(fields), m.additionalProperties]);
-  return keys.length || extra ? { keys, ...(extra && { others: extra }) } : undefined;
+  const keys = new Map(at.keys);
+  if (at.others) for (const key of Object.keys(fields)) if (!keys.has(key)) keys.set(key, at.others);
+  const extra = at.others && sharedGuards(at.others, m.additionalProperties, dialect);
+  for (const [key, inner] of keys) {
+    const guard = inner && sharedGuards(inner, Object.hasOwn(fields, key) ? fields[key] : m.additionalProperties, dialect);
+    if (guard || extra) keys.set(key, guard ?? null);
+    else keys.delete(key);
+  }
+  return keys.size || extra ? { keys: [...keys], ...(extra && { others: extra }) } : undefined;
 }
 
 /** Whether a schema admits a number anywhere in a value: at its top, or in an array's items or an object's values. */
