@@ -15,6 +15,8 @@ column.sql: many () -> { id: int4, pid: int4 } key (id, pid)
 column_named_like_a_computed_field.sql: many () -> { id: int4, pid: int4 } key (id, pid)
 column_named_like_a_function.sql: many () -> { id: int4, pid: int4 } key (id, pid)
 cte_pinned_column.sql: at_most_one () -> { id: int4 }
+delete_call.sql: many () -> { value: int4? }
+delete_column.sql: many () -> { value: text(¬NUL) }
 derived.sql: many () -> { id: int4, pid: int4? }
 derived_cast_named_like_a_function.sql: many () -> { id: int4, pid: int4 } key (id, pid)
 derived_column.sql: many () -> { id: int4, pid: int4 } key (id, pid)
@@ -69,6 +71,10 @@ spread_values_type.sql: many () -> { id: int8 } key (id)
 strict_call.sql: many () -> { id: int4, pid: int4? }
 subquery_pinned_column.sql: at_most_one () -> { id: int4 }
 unaliased_join_on.sql: many () -> { format: text(¬NUL) }
+update_assigned.sql: many () -> { value: text(¬NUL)? }
+update_case_call.sql: many () -> { customer_id: int4? }
+update_case_column.sql: many () -> { label: text(¬NUL) }
+update_column.sql: many () -> { value: text(¬NUL) }
 user_call.sql: many () -> { id: int4, pid: int4? }
 user_comparison.sql: many () -> { id: int4, pid: int4? }
 using_alias_hides_nothing.sql: many () -> { format: text(¬NUL) }

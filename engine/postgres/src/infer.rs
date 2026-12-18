@@ -5891,7 +5891,7 @@ fn write_narrowing_here(sql: &str, trust: &Trust, columns: &Columns) -> Option<W
     let withs = Withs::default().with(with, columns);
     let level = Level::of(&from, &withs, columns);
     let target = relation.alias.as_ref().map_or_else(|| relation.relname.clone(), |a| a.aliasname.clone());
-    let mut reader = Reader { dialect: Dialect::Postgres, trust, columns, withs, rows: None, leaves: None, sources: Vec::new(), nonempty: Vec::new(), narrowed: Vec::new(), scope: None, windows: &[], fields: None, lockstep: false, operands: Vec::new(), untested: false, aggregating: 0 };
+    let mut reader = Reader { dialect: Dialect::Postgres, trust, columns, withs, rows: None, leaves: None, sources: Vec::new(), nonempty: vec![false], narrowed: Vec::new(), scope: Some(vec![level]), windows: &[], fields: None, lockstep: false, operands: Vec::new(), untested: false, aggregating: 0 };
     let scope = Scope::over(&from, filter, true, &mut reader);
     // The reference's claim, and whose column it reads.
     let mut narrowed = |c: &protobuf::ColumnRef| -> Option<WriteRead> {
@@ -5903,7 +5903,7 @@ fn write_narrowing_here(sql: &str, trust: &Trust, columns: &Columns) -> Option<W
         let fields: Vec<String> = c.fields.iter().map(|f| last_string(std::slice::from_ref(f))).collect::<Option<_>>()?;
         let item = match fields.as_slice() {
             [item, _] => item.clone(),
-            [column] => level.reader_of(column)?,
+            [column] => scope.level.reader_of(column)?,
             _ => return None,
         };
         Some(if item == target { WriteRead::Target(fields.last()?.clone()) } else { WriteRead::Joined })
@@ -5923,7 +5923,7 @@ fn write_narrowing_here(sql: &str, trust: &Trust, columns: &Columns) -> Option<W
         // `old.x` and `new.x` read the target's row before or after the change.
         let (c, missing) = rows.read(c, &|_| false).unwrap_or((c.clone(), false));
         if is_star(val) {
-            let columns = star_columns(&c, &level)?;
+            let columns = star_columns(&c, &scope.level)?;
             for column in columns {
                 let name = column.fields.last().and_then(|f| last_string(std::slice::from_ref(f)))?;
                 out.push(narrowed(&column).filter(|_| !missing).map(|read| (name, read)));
@@ -6118,7 +6118,10 @@ fn written_returning_here(sql: &str, trust: &Trust, columns: &Columns) -> Option
         }
         out.push(c.as_ref().filter(|_| new).and_then(target_column));
     }
-    let mut reader = Reader { dialect: Dialect::Postgres, trust, columns, withs: withs.clone(), rows: None, leaves: Some(Vec::new()), sources: Vec::new(), nonempty: Vec::new(), narrowed: Vec::new(), scope: None, windows: &[], fields: None, lockstep: false, operands: Vec::new(), untested: false, aggregating: 0 };
+    // A CASE in an assignment sees the write's FROM. An INSERT's VALUES cannot see
+    // the target, and ON CONFLICT also sees a separate excluded row.
+    let scope = (!matches!(top, NodeEnum::InsertStmt(_))).then(|| vec![level.clone()]);
+    let mut reader = Reader { dialect: Dialect::Postgres, trust, columns, withs: withs.clone(), rows: None, leaves: Some(Vec::new()), sources: Vec::new(), nonempty: vec![false], narrowed: Vec::new(), scope, windows: &[], fields: None, lockstep: false, operands: Vec::new(), untested: false, aggregating: 0 };
     // One value as the rules read it. `excluded` says whether `excluded.<column>` is the row an
     // upsert proposed, and `own` names the column the value is written to.
     let mut value = |node: &Node, excluded: bool, own: &str| -> Option<WrittenValue> {

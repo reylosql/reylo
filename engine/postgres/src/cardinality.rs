@@ -1885,10 +1885,11 @@ impl<'a> From<'a> {
             Value::Object(map) => map.iter().any(|(key, child)| match key.as_str() {
                 "ColumnRef" => !self.column_is_deterministic(child, catalog),
                 "SubLink" | "SelectStmt" | "AIndirection" => true,
-                "TypeCast" => {
-                    let named = built_in(names(child.pointer("/type_name/names"))).is_some_and(|name| CAST_TYPES.iter().any(|(c, _)| *c == name) && catalog.cast_targets.as_ref().is_none_or(|t| t.contains(&name)));
-                    !named || child.get("arg").is_some_and(|arg| self.may_bring_collation(arg, catalog))
-                }
+                // A type named by the expression can bring a domain's collation, whether
+                // it is a cast target or the RETURNING type of a SQL/JSON expression.
+                "type_name" if !child.is_null() => !built_in(names(child.get("names"))).is_some_and(|name| {
+                    CAST_TYPES.iter().any(|(c, _)| *c == name) && catalog.cast_targets.as_ref().is_none_or(|t| t.contains(&name))
+                }),
                 "FuncCall" => {
                     let known = built_in(names(child.get("funcname"))).is_some_and(|name| infer::postgres_function_names().contains(&name.as_str()) && !catalog.user_operators.contains(&name));
                     !known || self.may_bring_collation(child, catalog)
