@@ -247,7 +247,7 @@ An attribute macro types each statement as your crate compiles, and runs it on s
 <Completion items="id: i32, name: String, post_count: i32" at="7">
 
 ```rust title="main.rs"
-#[reylo::query("
+#[reylo::sql("
     select u.id, u.name, count(p.id)::int as post_count
     from users u
     left join posts p on p.user_id = u.id

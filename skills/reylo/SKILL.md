@@ -60,6 +60,9 @@ On an error the database raised, `.run()` throws the driver's own error and `.tr
 
 ## Writing a query
 
+- In Rust, write one-shot sqlx queries inline with `reylo::query!("select name from users where id = :id").run(&pool).await?`. Bind the local `id` or pass `id = expr`. Positional arguments use `$1` on Postgres, `?` on MySQL and SQLite, or `?1` on SQLite. Use a SQL literal, never interpolation, and don't mix named and positional parameters or skip numbers.
+- For a reusable query, named row type or custom types, attach `#[reylo::sql("…")]` to a module (named parameters only). Both macros share the same compile-time analysis, `reylo/.cache/` offline cache and result shapes: `Row`, `Option<Row>`, `Vec<Row>` or a `u64` affected count. Multi-row queries also support `.stream(&pool)` ([Rust docs](https://reylo.dev/docs/rust)).
+
 - On Postgres, pass a plain value or an ID from the same primary key. TypeScript distinguishes direct integer, text, `varchar`, and UUID keys by schema, table, and column unless the project sets `js.brand_ids` to `false`. A foreign key with one unambiguous target takes its ID type. If two IDs are swapped, correct the arguments rather than widening their types.
 
 - One statement per `.sql` file, imported by a relative path: `import getUser from "./get_user.sql"`. The statement can be any one the database prepares: a query, an insert, an update, a delete. A file of several statements, such as a migration, is an error in the type check and fails a build, and a migration's `create table` fails once the table exists; leave migrations out with `exclude` in `tsconfig.json`, as in `"exclude": ["db/**"]`. On SQL Server a file holds a T-SQL batch, whose one result set is typed (`references/running.md`).

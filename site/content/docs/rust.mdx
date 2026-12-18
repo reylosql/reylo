@@ -1,19 +1,28 @@
 ---
 title: Usage with Rust
-description: Typed SQL in Rust. An attribute macro types each statement from your live database when your crate compiles, and runs it on sqlx.
+description: Typed SQL in Rust. Compile-time macros infer each query's types from your live database and run it on sqlx.
 ---
 
-Reylo types each statement from your database at compile time.
+Reylo types each SQL statement from your live database at compile time and runs it on sqlx. Write a one-shot query inline with `reylo::query!`:
 
 ```rust
-#[reylo::query("select id, name, email from users where id = :id::int")]
+let id: i32 = 1;
+let user = reylo::query!("select name from users where id = $1", id)
+    .run(&pool)
+    .await?;
+```
+
+To name the row type, add methods or reuse a query, attach `#[reylo::sql]` to a module:
+
+```rust
+#[reylo::sql("select id, name, email from users where id = :id::int")]
 pub mod get_user {}
 
 // user: Option<get_user::Row>
 let user = get_user::Query { id: 1 }.run(&pool).await?;
 ```
 
-The attribute fills the module with the statement's types: `Query`, its parameters, and `Row`, one row of its result. The query runs on sqlx, on your own pool, connection or transaction.
+Both macros share the same compile-time analysis, offline cache and sqlx execution. Pass your sqlx pool, connection or transaction to `.run()`.
 
 ## Setup
 
@@ -39,7 +48,7 @@ reylo = { version = "0.12", features = ["chrono", "uuid"] }
 sqlx = { version = "0.9", features = ["runtime-tokio", "postgres"] }
 ```
 
-Reylo's features choose the database and the Rust types the attribute writes:
+Reylo's features choose the database and the Rust types the macros write:
 
 ```toml title="Cargo.toml"
 reylo = { version = "0.12", features = [
@@ -92,7 +101,7 @@ Use the same profile, target and target directory for both commands. Match any `
 cargo clean -p my-app --release && cargo build -p my-app --release
 ```
 
-Edits to `reylo/schema.sql` or `reylo/reylo.lock` recompile crates using `#[reylo::query]`. Standalone `#[reylo::reflect]` doesn't watch those files.
+Edits to `reylo/schema.sql` or `reylo/reylo.lock` recompile crates using `reylo::query!` or `#[reylo::sql]`. Standalone `#[reylo::reflect]` doesn't watch those files.
 
 Builds with Reylo 0.11.1 or earlier may have left credentials in Cargo fingerprints or incremental caches. After upgrading, run a full `cargo clean` once for each affected build and target directory. Invalidate old CI build caches. Rotate credentials if anyone outside the intended audience had access to those artifacts or caches.
 
@@ -148,12 +157,33 @@ column "nme" does not exist (42703)
 
 </div>
 
-## Macro
+## Inline queries
 
-Each statement gets a module of its types.
+Pass positional arguments, or bind a named parameter to a local variable or an explicit expression:
 
 ```rust
-#[reylo::query("select id, name, email from users where id = :id::int")]
+let id: i32 = 1;
+
+let user = reylo::query!("select name from users where id = $1", id)
+    .run(&pool).await?;
+let same = reylo::query!("select name from users where id = :id")
+    .run(&pool).await?;
+let other = reylo::query!("select name from users where id = :id", id = id + 1)
+    .run(&pool).await?;
+```
+
+- **SQL literal only.** The first argument must be a string literal. Values are bound, not interpolated.
+- **One placeholder style.** Use `$1` on Postgres, `?` on MySQL and SQLite, or `?1` on SQLite. All three accept `:name`. Don't mix positional and named parameters or leave gaps in the numbering.
+- **Arguments by value.** Text parameters take `&str`. Owned arguments move into the query.
+- **Results.** Calling `.run()` returns `Row`, `Option<Row>`, `Vec<Row>` or a `u64` affected count. Multi-row queries also support `.stream(&pool)`.
+- **Local row types.** Each `reylo::query!` expansion defines its own row type. Use `#[reylo::sql]` to return a named `Row` from a function, supply custom types or add an `impl` block. Structured `::row(…)` and `::rows(…)` parameters also need `#[reylo::sql]` so you can construct their generated input types.
+
+## Named modules [#macro]
+
+The `#[reylo::sql]` attribute takes named parameters only and fills the module with the statement's types.
+
+```rust
+#[reylo::sql("select id, name, email from users where id = :id::int")]
 pub mod get_user {
     // written by the attribute:
 
@@ -176,7 +206,7 @@ Each `:name` in the statement is a field of `Query`.
 A parameter can appear more than once: Reylo takes the narrowest compatible type across uses, and makes it nullable only when every use allows null. Its type comes from its cast, or from where the statement uses it. A text parameter is a `&str`, and an array a `Vec` with no `Option` elements. To accept null, cast it to `nullable(…)`, which makes its field an `Option`:
 
 ```rust
-#[reylo::query("
+#[reylo::sql("
     select id, title from posts
     where user_id = coalesce(:user_id::nullable(int), user_id)
     order by id
@@ -197,7 +227,7 @@ impl From<UserId> for i32 {
     fn from(id: UserId) -> i32 { id.0 }
 }
 
-#[reylo::query("select id, title from posts where user_id = :user_id::int order by id")]
+#[reylo::sql("select id, title from posts where user_id = :user_id::int order by id")]
 pub mod posts_by {
     pub struct Params { pub user_id: crate::UserId }
 }
@@ -228,7 +258,7 @@ pub enum UserRole {} // filled in: Admin, Member
 
 pub struct Member { pub id: i32, pub name: String, pub role: UserRole }
 
-#[reylo::query("select id, name, role from users where id = :id::int")]
+#[reylo::sql("select id, name, role from users where id = :id::int")]
 pub mod find_member {
     pub use crate::Member as Row;
 }
@@ -237,7 +267,7 @@ pub mod find_member {
 To add a method to the row, implement it inside the module, which sees the items of the one around it:
 
 ```rust
-#[reylo::query("select id, name, email from users where id = :id::int")]
+#[reylo::sql("select id, name, email from users where id = :id::int")]
 pub mod get_contact {
     impl Row {
         pub fn label(&self) -> &str {
@@ -264,7 +294,7 @@ To read the rows one at a time as they arrive, call `.stream()` on a query that 
 ```rust
 use futures_util::TryStreamExt;
 
-#[reylo::query("select id, title from posts where user_id = :user_id::int order by id")]
+#[reylo::sql("select id, title from posts where user_id = :user_id::int order by id")]
 pub mod posts_by_user {}
 
 let mut posts = posts_by_user::Query { user_id: 1 }.stream(&pool);
@@ -280,7 +310,7 @@ Each database enum a statement reads or binds is an enum in its module.
 Its variants are its values in PascalCase, and `.label()` gives a value as the database stores it:
 
 ```rust
-#[reylo::query("select id, name from users where role = :role order by id")]
+#[reylo::sql("select id, name from users where role = :role order by id")]
 pub mod users_by_role {}
 
 let admins = users_by_role::Query { role: users_by_role::UserRole::Admin }.run(&pool).await?;
@@ -291,7 +321,7 @@ A `text` column whose `CHECK` lists its values, and a MySQL `ENUM`, is an enum t
 
 ```rust
 // posts.status text not null check (status in ('draft', 'published'))
-#[reylo::query("select id, status from posts order by id")]
+#[reylo::sql("select id, status from posts order by id")]
 pub mod post_statuses {}
 
 let rows = post_statuses::Query.run(&pool).await?;
@@ -303,7 +333,7 @@ Each module holds its own enum. To pass one query's value to another, `.cast()` 
 ```rust
 use reylo::Enum;
 
-#[reylo::query("select id, role from users where id = :id::int")]
+#[reylo::sql("select id, role from users where id = :id::int")]
 pub mod get_role {}
 
 let ada = get_role::Query { id: 1 }.run(&pool).await?.expect("ada");
@@ -313,10 +343,10 @@ let admins = users_by_role::Query { role: ada.role.cast() }.run(&pool).await?;
 A list of values also casts into any enum that has each of its values:
 
 ```rust
-#[reylo::query("select id, case when published_at is not null then 'published' else 'draft' end as status from posts")]
+#[reylo::sql("select id, case when published_at is not null then 'published' else 'draft' end as status from posts")]
 pub mod derived_statuses {}
 
-#[reylo::query("update posts set status = :status where id = :id::int")]
+#[reylo::sql("update posts set status = :status where id = :id::int")]
 pub mod set_status {}
 
 for post in derived_statuses::Query.run(&pool).await? {
@@ -330,7 +360,7 @@ To read a column into an enum of your own, write `Row` in the module with that f
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Role { Admin, Member }
 
-#[reylo::query("select id, name, role from users where id = :id::int")]
+#[reylo::sql("select id, name, role from users where id = :id::int")]
 pub mod get_member {
     pub struct Row {
         pub role: crate::Role,
@@ -347,7 +377,7 @@ The `#[reylo::reflect]` attribute checks an enum's variants against the database
 A JSON object the statement builds is a struct of its fields, in sqlx's `Json`:
 
 ```rust
-#[reylo::query("
+#[reylo::sql("
     select json_build_object('id', u.id, 'name', u.name) as author
     from users u where u.id = :id::int
 ")]
@@ -375,10 +405,10 @@ A statement the database refuses fails at its string, with the database's own er
 ```text
 error: column "nme" does not exist (42703)
        at src/main.rs:2:16
- --> src/main.rs:1:16
+ --> src/main.rs:1:14
   |
-1 |   #[reylo::query("
-  |  ________________^
+1 |   #[reylo::sql("
+  |  ______________^
 2 | |     select id, nme
 3 | |     from users where id = :id::int
 4 | | ")]
@@ -404,7 +434,7 @@ Each analyzed statement is cached in `reylo/.cache/`.
 When `DATABASE_URL` is unset or unreachable, the macro reads from that cache so rebuilds succeed offline. Because `reylo/.cache/` is ignored by git by default, CI or container builds without a database have two options:
 
 - Commit `reylo/.cache/` after building against your dev database. The `reylo analyze` command only scans `.sql` files, not inline macros.
-- Move inline statements into `.sql` files, replace the `#[reylo::query]` calls with modules from [`reylo generate:rust-sqlx`](#codegen), and commit both the `.sql` files and `src/queries.rs`. The generated file checks each `.sql` file at compile time with `include_str!`.
+- Move inline statements into `.sql` files, replace the `#[reylo::sql]` calls with modules from [`reylo generate:rust-sqlx`](#codegen), and commit both the `.sql` files and `src/queries.rs`. The generated file checks each `.sql` file at compile time with `include_str!`.
 
 ## Codegen
 
@@ -414,7 +444,7 @@ Reylo can write every query's module to one file instead.
 reylo generate:rust-sqlx --out src/queries.rs
 ```
 
-It writes what `#[reylo::query]` would for each `.sql` file of the crate: `Query`, `Row` and `.run()`, in a module named after the file. It needs the [command line](#command-line) installed.
+It writes what `#[reylo::sql]` would for each `.sql` file of the crate: `Query`, `Row` and `.run()`, in a module named after the file. It needs the [command line](#command-line) installed.
 
 ```text
 src/

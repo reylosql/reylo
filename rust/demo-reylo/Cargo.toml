@@ -1,7 +1,7 @@
 [package]
 name = "demo-reylo"
 version = "0.0.0"
-edition = "2021"
+edition = "2024"
 publish = false
 
 # Its statements are typed against the demo's database as it compiles, so a build of the workspace

@@ -2,7 +2,8 @@
 
 Procedural macros for [`reylo`](https://crates.io/crates/reylo). Depend on `reylo` directly rather than adding this crate to `Cargo.toml`:
 
-- `#[reylo::query("…")]` — compile-time typed queries on sqlx
+- `reylo::query!(…)` — inline compile-time typed queries on sqlx (positional or named placeholders)
+- `#[reylo::sql("…")]` — module attribute for named, reusable query types on sqlx (named `:name` parameters)
 - `#[reylo::reflect("…")]` — sync Rust enums with database enums and `CHECK` constraints
 - `reylo::migrate!()` — embedded schema migrations
 

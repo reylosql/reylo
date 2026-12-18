@@ -95,7 +95,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       # your migrations, or a schema file
       - run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f schema.sql
-      # each #[reylo::query] reads the database as the crate compiles
+      # each #[reylo::sql] reads the database as the crate compiles
       - run: cargo build
       - run: cargo test
 ```

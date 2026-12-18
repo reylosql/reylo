@@ -1,4 +1,4 @@
-//! The modules `#[reylo::query]` expands to, written to one file: `reylo generate:rust-sqlx` writes
+//! The modules `#[reylo::sql]` expands to, written to one file: `reylo generate:rust-sqlx` writes
 //! every module to the file `--out` names, and a build script (`reylo_build::rust_sqlx()`) to one
 //! file in Cargo's `OUT_DIR`. Each `.sql` file's module sits at the top of the file, named after the
 //! file in snake_case, whatever directory it is in, so `get_user.sql` and `getUser.sql` are each
@@ -64,7 +64,7 @@ pub struct Written {
     pub changed: bool,
 }
 
-/// The modules of sqlx queries, as `#[reylo::query]` writes them.
+/// The modules of sqlx queries, as `#[reylo::sql]` writes them.
 pub fn rust_sqlx() -> Generator {
     Generator::default()
 }
@@ -248,11 +248,7 @@ pub fn module_name(stem: &str) -> Option<String> {
     if !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
         return None;
     }
-    if name != "gen" && syn::parse_str::<syn::Ident>(&name).is_ok() {
-        return Some(name);
-    }
-    let raw = format!("r#{name}");
-    syn::parse_str::<syn::Ident>(&raw).is_ok().then_some(raw)
+    crate::field_ident(&name, Span::call_site()).ok().map(|ident| ident.to_string())
 }
 
 /// The words of a file's stem, lowercase: ASCII letters and digits, split at `_`, `-`, `.` and

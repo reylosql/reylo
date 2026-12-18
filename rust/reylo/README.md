@@ -1,9 +1,14 @@
 # Reylo
 
-Compile-time SQL type inference for Rust and sqlx.
+Compile-time SQL type inference for Rust and sqlx. Write one-shot queries inline with `reylo::query!`, or attach `#[reylo::sql]` to a module for named, reusable query types:
 
 ```rust
-#[reylo::query("select id, name, email from users where id = :id::int")]
+let id: i32 = 1;
+let user = reylo::query!("select name from users where id = $1", id)
+    .run(&pool)
+    .await?;
+
+#[reylo::sql("select id, name, email from users where id = :id::int")]
 pub mod get_user {}
 
 // user: Option<get_user::Row>
@@ -14,18 +19,17 @@ Reylo reads your SQL alongside your database catalog at compile time. Each query
 
 - **Nested JSON structs:** `json_build_object`, `json_agg`, and JSON Schema `CHECK` constraints become typed Rust structs instead of `serde_json::Value`.
 - **Inferred enums:** Postgres enums, `CHECK` lists, `CASE` expressions, and MySQL `ENUM` columns become Rust enums with type-checked `.cast()`.
-- **Proven cardinality:** `.run()` returns `Row`, `Option<Row>`, `Vec<Row>`, or `u64` based on the query. An extra row fails with `reylo::UnexpectedRow`.
+- **Inferred cardinality:** `.run()` returns `Row`, `Option<Row>`, `Vec<Row>`, or `u64` based on the query. An extra row fails with `reylo::UnexpectedRow`.
 - **SQL nullability:** tracks outer joins, `COALESCE`, `IS NOT NULL` predicates, aggregates, and `nullable(...)` parameters.
 - **Three databases:** supports Postgres, MySQL, and SQLite on sqlx 0.9, plus Postgres and MySQL on sqlx 0.8.
 
 ## Setup
 
-Add `reylo` and `sqlx` to `Cargo.toml`:
+Install `reylo` and `sqlx` 0.9 with Cargo:
 
-```toml
-[dependencies]
-reylo = { version = "0.11", features = ["chrono", "uuid"] }
-sqlx = { version = "0.9", features = ["runtime-tokio", "postgres"] }
+```sh
+cargo add reylo --features chrono,uuid
+cargo add sqlx@0.9 --features runtime-tokio,postgres
 ```
 
 Enable optional features for the databases and types your queries use:

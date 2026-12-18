@@ -83,8 +83,8 @@ mod tests {
 
     #[test]
     fn a_plain_string_counts_from_its_quote() {
-        // `#[reylo::query("select id, nme from users")]`, the quote at column 16.
-        assert_eq!(in_literal(r#""select id, nme from users""#, 1, 16, 11), (1, 28));
+        // `#[reylo::sql("select id, nme from users")]`, the quote at column 14.
+        assert_eq!(in_literal(r#""select id, nme from users""#, 1, 14, 11), (1, 26));
         assert_eq!(in_literal(r#""select""#, 4, 1, 0), (4, 2));
     }
 

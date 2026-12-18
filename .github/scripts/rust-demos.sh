@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The Rust crate's demos (rust/demo-*), built and run on the CI job's databases: each statement typed
-# by #[reylo::query] as the crate compiles, against a database made from the demo's schema, then the
+# by #[reylo::sql] as the crate compiles, against a database made from the demo's schema, then the
 # modules reylo generate and reylo-build write, compiled and run, then a misspelt column in a
 # statement of each, which must fail the build at its file, line and column. A demo builds only with
 # its `live` feature, so the workspace's own build, which has no database, leaves them out.
@@ -76,7 +76,7 @@ echo '::group::a refused statement fails the build where it is written'
 queries=rust/demo-reylo/src/queries.rs
 cp "$queries" "${RUNNER_TEMP:-/tmp}/queries.rs"
 lines=$(wc -l < "$queries")
-printf '\n#[reylo::query("\n    select id,\n        nme from users\n")]\npub mod misspelt {}\n' >> "$queries"
+printf '\n#[reylo::sql("\n    select id,\n        nme from users\n")]\npub mod misspelt {}\n' >> "$queries"
 # A misspelt reflect names what the database said, and one in a form it does not take keeps its enum,
 # so that the enum's uses fail with nothing of their own.
 printf '\n#[reylo::reflect("posts.stauts")]\npub enum Misspelt {}\n\n#[reylo::reflect(column = "posts.status")]\npub enum OldForm {}\n\n#[allow(dead_code)]\nfn uses(_: OldForm) {}\n' >> "$queries"
@@ -112,13 +112,14 @@ echo '::group::inline SQL and argument errors point at the literal and the expre
 cp "$queries" "${RUNNER_TEMP:-/tmp}/queries.rs"
 cat >> "$queries" <<'EOF'
 fn inline_errors(id: i64) {
-    let _ = reylo::sql!("select nme from users");
-    let _ = reylo::sql!("select name from users where id = $1", id + 1);
-    let _ = reylo::sql!("select name from users where id = :id", id = id + 2);
-    let _ = reylo::sql!("select name from users where id = :id", id);
-    let _ = reylo::sql!("select name from users where id = $1 or id = :other", 1, other = 2);
-    let _ = reylo::sql!("select name from users where id = $1 or id = $3", 1, 2, 3);
-    let _ = reylo::sql!("select name from users where id = $1 or id = $2", 1, other = 2);
+    let _ = reylo::query!("select nme from users");
+    let _ = reylo::query!("select name from users where id = $1", id + 1);
+    let _ = reylo::query!("select name from users where id = :id", id = id + 2);
+    let _ = reylo::query!("select name from users where id = :id", id);
+    let _ = reylo::query!("select name from users where id = $1 or id = :other", 1, other = 2);
+    let _ = reylo::query!("select name from users where id = $1 or id = $3", 1, 2, 3);
+    let _ = reylo::query!("select name from users where id = $1 or id = $2", 1, other = 2);
+    let _ = reylo::query!("update extras set addrs = :addrs where id = 1");
 }
 EOF
 refused=0
@@ -131,13 +132,14 @@ jq -es '
   [.[] | select(.reason == "compiler-message") | .message | select(.level == "error")] as $errors |
   any($errors[]; .message | contains("Named and positional parameters cannot be mixed")) and
   any($errors[]; .message | contains("could not determine data type of parameter $2")) and
+  any($errors[]; .message | contains("use `#[reylo::sql]` for the structured parameter `addrs`")) and
   ([$errors[] | select(.code.code == "E0308" or (.message | contains("column \"nme\" does not exist (42703)") or contains("omit the argument") or contains("without a name"))) |
     .spans[] | select(.is_primary) | .text[] | .text[.highlight_start - 1:.highlight_end - 1]] |
    sort == ["\"select nme from users\"", "id", "id + 1", "id + 2", "other = 2"])
 ' "$report"
 # An unresolved local can stop rustc before it checks any argument's type.
 cp "$queries" "${RUNNER_TEMP:-/tmp}/queries.rs"
-printf '\nfn missing() { let _ = reylo::sql!("select name from users where id = :missing_id"); }\n' >> "$queries"
+printf '\nfn missing() { let _ = reylo::query!("select name from users where id = :missing_id"); }\n' >> "$queries"
 refused=0
 DATABASE_URL="$server/rust_demo" cargo check -q -p demo-reylo --features live 2> "${RUNNER_TEMP:-/tmp}/missing.log" || refused=$?
 mv "${RUNNER_TEMP:-/tmp}/queries.rs" "$queries"
@@ -167,7 +169,7 @@ echo '::group::a parameter the crate declares in a type its kind does not take f
 refuses() {
   local name=$1 query=$2 field=$3 expected=$4 refused=0
   cp "$queries" "${RUNNER_TEMP:-/tmp}/queries.rs"
-  printf '\n#[reylo::query("%s")]\npub mod %s {\n    pub struct Params {\n        pub %s,\n    }\n}\n' "$query" "$name" "$field" >> "$queries"
+  printf '\n#[reylo::sql("%s")]\npub mod %s {\n    pub struct Params {\n        pub %s,\n    }\n}\n' "$query" "$name" "$field" >> "$queries"
   DATABASE_URL="$server/rust_demo" cargo check -q -p demo-reylo --features live 2> "${RUNNER_TEMP:-/tmp}/$name.log" || refused=$?
   mv "${RUNNER_TEMP:-/tmp}/queries.rs" "$queries"
   cat "${RUNNER_TEMP:-/tmp}/$name.log"
@@ -186,7 +188,7 @@ refuses halfvec_as_vector 'update halves set half = :near where id = 1' 'near: p
 refuses rows_as_scalar 'insert into users :users::rows(id int4 not null, name text not null)' 'users: crate::queries::CustomUserRow' 'the parameter `users` is a list of rows, and takes a `Vec` of values serde writes, not `((crate::)?queries::)?CustomUserRow`'
 # Postgres multirange columns/parameters are refused at compile time because sqlx rejects pg_type.typtype = 'm'.
 cp "$queries" "${RUNNER_TEMP:-/tmp}/queries.rs"
-printf '\n#[reylo::query("select \x27{}\x27::int4multirange as r")]\npub mod pg_multirange_col {}\n' >> "$queries"
+printf '\n#[reylo::sql("select \x27{}\x27::int4multirange as r")]\npub mod pg_multirange_col {}\n' >> "$queries"
 refused=0
 DATABASE_URL="$server/rust_demo" cargo check -q -p demo-reylo --features live 2> "${RUNNER_TEMP:-/tmp}/pg_mr.log" || refused=$?
 mv "${RUNNER_TEMP:-/tmp}/queries.rs" "$queries"
@@ -196,7 +198,7 @@ grep -q "pg_type.typtype = 'm'" "${RUNNER_TEMP:-/tmp}/pg_mr.log" || { echo '::er
 # On MySQL, `?` optional defaults in `::rows(…)` require per-call SQL rewriting and are refused clearly.
 mysql_main=rust/demo-mysql/src/main.rs
 cp "$mysql_main" "${RUNNER_TEMP:-/tmp}/mysql-main.rs"
-printf '\n#[reylo::query("insert into users :u::rows(id bigint unsigned not null, name varchar(50) not null, status? enum(\x27new\x27, \x27gone\x27) not null)")]\nmod mysql_optional_default {}\n' >> "$mysql_main"
+printf '\n#[reylo::sql("insert into users :u::rows(id bigint unsigned not null, name varchar(50) not null, status? enum(\x27new\x27, \x27gone\x27) not null)")]\nmod mysql_optional_default {}\n' >> "$mysql_main"
 refused=0
 DATABASE_URL="$mysql/rust_demo" cargo check -q -p demo-mysql --features live 2> "${RUNNER_TEMP:-/tmp}/mysql_opt.log" || refused=$?
 mv "${RUNNER_TEMP:-/tmp}/mysql-main.rs" "$mysql_main"

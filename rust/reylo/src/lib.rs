@@ -1,6 +1,9 @@
-//! Reylo for Rust: `#[reylo::query("…")] pub mod get_user {}` types a statement with
-//! Reylo's engine at compile time and fills the module with `Params` and `Row`. The query runs on
-//! sqlx, on the caller's own pool, connection or transaction:
+//! Compile-time SQL type inference for Rust and sqlx on Postgres, MySQL and SQLite.
+//!
+//! Write one-shot queries inline with `reylo::query!("select name from users where id = $1", id)`
+//! or attach `#[reylo::sql("…")] pub mod get_user {}` for named, reusable query types.
+//! Both share the same compile-time analysis, offline cache (`reylo/.cache/`) and sqlx execution
+//! on the caller's own pool, connection or transaction:
 //! `get_user::Params { id: 2 }.run(&pool)` returns what the statement's cardinality says, so a key
 //! lookup is an `Option<get_user::Row>` and a `count(*)` one `Row`, with no fetch method chosen.
 //!
