@@ -4832,12 +4832,17 @@ mod tests {
         // `users u`: `name` and `u.id` are that statement's columns.
         let mut c = joined();
         c.nested = true;
+        c.functions.extend(["json_agg_strict".into(), "jsonb_agg_strict".into()]);
         c.columns = [("posts", vec!["id", "author_id", "title", "score"]), ("comments", vec!["id", "post_id", "body"])].into_iter().collect();
         let one = |sql: &str, c: &Catalog| exactly_one(sql, Dialect::Postgres, &Trust::default(), c).is_ok();
         for sql in [
             "select count(*) as n from posts p where p.author_id = u.id",
             "select count(id) as n from posts where author_id = u.id",
             "select count(p.id) as n from posts p",
+            "select json_arrayagg(p.title order by p.id) from posts p",
+            "select json_arrayagg(count(*)) over () from posts p",
+            "select json_agg_strict(p.id) from posts p",
+            "select jsonb_agg_strict(p.title) from posts p",
             "select count(score) + 1 as n from posts",
             "select count(body) as n from posts join comments c on c.post_id = posts.id",
             "select s.n from (select count(title) as n from posts) s",
@@ -4847,6 +4852,11 @@ mod tests {
         }
         for sql in [
             "select count(u.id) as n from posts",
+            "select json_arrayagg(u.id) from posts p",
+            "select json_arrayagg(1 order by u.id) from posts p",
+            "select json_arrayagg(1) filter (where u.id > 0) from posts p",
+            "select json_agg_strict(u.id) from posts p",
+            "select jsonb_agg_strict(u.id) from posts p",
             "select count(name) as n from posts",
             "select count(*) filter (where name <> '') as n from posts",
             "select s.n from (select count(name) as n from posts) s",
@@ -4861,6 +4871,14 @@ mod tests {
             // A statement of its own has no query around it to give the aggregate to.
             c.nested = false;
             assert!(one(sql, &c) || sql.contains("enclosing"), "{sql}");
+        }
+        // A window over the input rows collapses them in neither context.
+        for sql in [
+            "select json_arrayagg(p.title) over () from posts p",
+            "select json_arrayagg(1) filter (where p.id > 0) over () from posts p",
+        ] {
+            assert!(!one(sql, &c), "{sql}");
+            assert!(!one(sql, &Catalog { nested: false, ..c.clone() }), "{sql}");
         }
         // Without the relation's columns a bare name proves nothing.
         c.columns = Columns::default();

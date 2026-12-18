@@ -455,13 +455,25 @@ group by u.id
 
 **Aggregates over no rows**
 
-Over no rows, `jsonb_agg` and `jsonb_object_agg` return `null`, so their types include `null`. Write `coalesce(jsonb_agg(…), '[]')` for a non-null array or `coalesce(jsonb_object_agg(…), '{}')` for a non-null object (a cast that matches the aggregate, such as `'{}'::jsonb`, works too). With any other default, the column is `Json`.
+Over no rows, JSON aggregates return SQL null on all Postgres versions. On Postgres 16 to 18, `json_array(select …)` returns SQL null too, while Postgres 19+ returns an empty array. Wrap them in `coalesce(…, '[]')` or `coalesce(…, '{}')` for a non-null result (matching casts work too). Any other default infers the column as `Json`.
 
 <Pairs>
 
 - `jsonb_agg(1) filter (where false)` → `null`
 - `coalesce(jsonb_agg(1) filter (where false), '[]')` → `[]`
 - `coalesce(jsonb_object_agg('a', 1) filter (where false), '{}')` → `{}`
+- `coalesce(json_array(select 1 where false), '[]')` → `[]`
+
+</Pairs>
+
+**Null-skipping JSON arrays**
+
+Reylo infers typed items for `json_arrayagg(x)` and `json_array(select x …)`, plus `json_agg_strict(x)` and `jsonb_agg_strict(x)`, on Postgres 16+. An ungrouped query of the three aggregates returns one row even on empty input. The subquery form doesn't group rows. All four skip SQL nulls by default, while JSON null stays an item. Skipping every input returns an empty array, and passing NULL ON NULL to the first keeps SQL nulls:
+
+<Pairs>
+
+- `json_arrayagg(null::int)` → `[]`
+- `json_arrayagg(null::int null on null)` → `[null]`
 
 </Pairs>
 

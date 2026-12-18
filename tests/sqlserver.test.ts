@@ -341,7 +341,12 @@ test("SQL Server: the JSON for json and json_object build is typed as what they 
     assert.deepEqual([rows[1]!.rows[0]!.id, rows[1]!.rows[0]!.flag, "label" in rows[1]!.rows[0]!], [2, false, false]);
     assert.deepEqual(rows[0]!.o, { id: 1, title: "héllo 😀" });
     assert.deepEqual(rows[1]!.o, { id: 2, title: null });
-    // SQL Server 2025 adds JSON_OBJECTAGG. As with FOR JSON, the server sends its digits as text.
+    // ISNULL already preserves an embedded array on SQL Server 2022, without an aggregate.
+    const wrapped = await built(root, "wrapped_prices", "select json_object('prices': isnull(json_array(price), '[]')) as doc from t order by id");
+    assert.deepEqual(plain(await wrapped.run(db.pool)), [{ doc: { prices: ["922337203685477.5807"] } }, { doc: { prices: [] } }]);
+    const unsafe = await built(root, "wrapped_ids", "select json_object('ids': isnull(json_array(big), '[]')) as doc from t order by id");
+    await assert.rejects(unsafe.run(db.pool, {}), /Column "doc" holds, inside its JSON at \/ids\/0, the integer .*past 2\^53 - 1/);
+    // SQL Server 2025 adds JSON_OBJECTAGG and JSON_ARRAYAGG. As with FOR JSON, the server sends its digits as text.
     const version = await db.pool.request().query("select cast(serverproperty('ProductMajorVersion') as int) as major");
     if (version.recordset[0].major >= 17) {
       const maps = "select json_objectagg(id : amount) as amounts, json_objectagg(id : amount absent on null) as present from t";
@@ -374,6 +379,40 @@ test("SQL Server: the JSON for json and json_object build is typed as what they 
       assert.deepEqual(plain(await empty.run(db.pool)), { amounts: null, present: null });
       const wide = await built(root, "wide", "select json_objectagg(id : big) as quantities from t");
       await assert.rejects(wide.run(db.pool), /at \/1, the integer 9007199254740992/);
+      const arrays = "select json_arrayagg(price order by id) as prices, json_arrayagg(label order by id null on null) as labels from t";
+      const groupedArrays = "select flag, json_arrayagg(json_object('id': id, 'price': price) order by id) as items from t group by flag order by flag";
+      const declared = await declarations(root, { "arrays.sql": arrays, "grouped.sql": groupedArrays });
+      assert.equal(types(declared["arrays.sql"]!).row, "{ prices: string[] | null; labels: (string | null)[] | null }");
+      assert.match(types(declared["grouped.sql"]!).row, /items: \{ id: number; price: string \| null \}\[\]/);
+      const list = await built(root, "arrays", arrays);
+      assert.deepEqual(plain(await list.run(db.pool, {})), { prices: ["922337203685477.5807"], labels: ["hello", null] });
+      const buckets = await built(root, "grouped", groupedArrays);
+      assert.deepEqual(plain(await buckets.run(db.pool, {})), [
+        { flag: false, items: [{ id: 2, price: null }] },
+        { flag: true, items: [{ id: 1, price: "922337203685477.5807" }] },
+      ]);
+      const emptyArray = await built(root, "empty_array", "select json_arrayagg(price) as prices from t where id > :above::int");
+      assert.deepEqual(plain(await emptyArray.run(db.pool, { above: 1 })), { prices: [] });
+      assert.deepEqual(plain(await emptyArray.run(db.pool, { above: 2 })), { prices: null });
+      const outerArrays = await built(root, "outer_arrays", "select a.id, (select json_arrayagg(a.price)) as prices from t a group by a.id order by a.id");
+      assert.deepEqual(plain(await outerArrays.run(db.pool)), [{ id: 1, prices: ["922337203685477.5807"] }, { id: 2, prices: [] }]);
+      const big = await built(root, "big", "select json_arrayagg(big order by id) as ids from t");
+      await assert.rejects(big.run(db.pool, {}), /Column "ids" holds, inside its JSON at \/0, the integer .*past 2\^53 - 1/);
+      const arrayDefaults = await built(root, "array_defaults", `select json_arrayagg(isnull(json_array(price), '[]') order by id) as prices,
+        json_arrayagg(coalesce(json_array(id), '[]') order by id) as strings from t`);
+      assert.deepEqual(plain(await arrayDefaults.run(db.pool)), { prices: [["922337203685477.5807"], []], strings: ["[1]", "[2]"] });
+      const mixed = await built(root, "mixed", `select g, json_objectagg(id : price) as prices, json_arrayagg(id order by id desc) as ids,
+        json_object('n':count(*)) as summary from (select 1 as g, id, price from t) s group by g`);
+      assert.deepEqual(plain(await mixed.run(db.pool)), [{ g: 1, prices: { "1": "922337203685477.5807", "2": null }, ids: [2, 1], summary: { n: 2 } }]);
+      const scalar = await built(root, "scalar", `select json_object(
+        'items':(select json_arrayagg(u.price) from t u where u.id < t.id),
+        'empty':isnull((select json_arrayagg(price) from t where id < 0), '[]'),
+        'text':(select coalesce(json_arrayagg(id order by id), '[]') from t)
+      ) as doc from t order by id`);
+      assert.deepEqual(plain(await scalar.run(db.pool)), [
+        { doc: { items: null, empty: [], text: "[1,2]" } },
+        { doc: { items: ["922337203685477.5807"], empty: [], text: "[1,2]" } },
+      ]);
     }
   } finally {
     await db.drop();

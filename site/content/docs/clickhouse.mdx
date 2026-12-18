@@ -207,7 +207,7 @@ Selecting one of these types raises a type-check error suggesting an alternative
 | `AggregateFunction` | `finalizeAggregation(x)` or an aggregate with `-Merge` |
 | Intervals, `Time`, `Time64` | `toString(x)` or `toInt64(x)` |
 
-ClickHouse has no JSON object aggregate; use native `Map(K, V)` for key-value data instead. Reylo represents `Map(K, V)` as `{ key, value }` pairs because keys can repeat, while `toJSONString()` returns plain text.
+ClickHouse has no JSON array or object aggregates. Its `groupArray()` returns a native array, and `Map(K, V)` holds key-value data. Reylo represents maps as `{ key, value }` pairs because keys can repeat, while `toJSONString()` returns plain text.
 
 ## Nullability
 

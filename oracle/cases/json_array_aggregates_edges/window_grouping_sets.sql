@@ -1,0 +1,1 @@
+select i.bucket, json_arrayagg(jsonb_build_object('b', i.bucket) null on null) over () as all_buckets, json_arrayagg(i.bucket) over (partition by i.bucket) as same from items i group by rollup (i.bucket)

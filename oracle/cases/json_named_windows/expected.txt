@@ -1,6 +1,6 @@
 aggregate_beside.sql: many () -> { region: text(¬NUL), doc: jsonb { total: number(decimal) | 'NaN' | 'Infinity' | '-Infinity', rank: any } } key (region)
 another_window.sql: many () -> { region: text(¬NUL), total: numeric, place: int8, doc: jsonb { rank: int64, region: string } } key (region)
-arrayagg.sql: many () -> { prices: json?, doc: json { price: number(decimal) | 'NaN' } }
+arrayagg.sql: many () -> { prices: json (number(decimal) | 'NaN')[], doc: json { price: number(decimal) | 'NaN' } }
 bound_range.sql: many () -> { doc: jsonb { avg: number(decimal) | 'NaN' | 'Infinity' | '-Infinity', price: number(decimal) | 'NaN' } }
 cast_of_lag.sql: many () -> { doc: jsonb { prev: int32 }, prev: int4 }
 chained.sql: many () -> { doc: jsonb { rank: int64, price: number(decimal) | 'NaN' } }

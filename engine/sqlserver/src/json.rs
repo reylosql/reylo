@@ -1,5 +1,5 @@
 //! The JSON a SQL Server statement builds, typed: a scalar subquery that ends in `for json`, and
-//! SQL Server 2022's `json_object` and `json_array`, and 2025's `json_objectagg`. Each is read
+//! SQL Server 2022's `json_object` and `json_array`, and 2025's `json_objectagg` and `json_arrayagg`. Each is read
 //! into a shape ([`Json`]) whose values are typed by a probe: a statement that selects them
 //! over their own `FROM`, which the server describes. What SQL Server writes there (its
 //! documentation of `FOR JSON` and of the constructors):
@@ -33,8 +33,8 @@ pub enum Json {
     Object { keys: Vec<Key>, nullable: bool, dotted: bool },
     /// An object keyed by the rows of an aggregate, its value typed before grouping.
     Record { values: Box<Json>, absent_on_null: bool, nullable: bool },
-    /// An array of these items.
-    Array { items: Box<Json>, nullable: bool },
+    /// A row per item in `for json`, or the values `json_arrayagg` collects, omitting NULL by default.
+    Array { items: Box<Json>, nullable: bool, skips_nulls: bool },
     /// `json_array(…)`: these values, in order, a NULL one left out where `skips_nulls`.
     Tuple { items: Vec<Json>, skips_nulls: bool, nullable: bool },
     /// A SQL value written as JSON: column `index` of probe `probe`.
@@ -241,8 +241,13 @@ impl Builder<'_> {
                         }
                         Some(Json::Object { keys, nullable: false, dotted: false })
                     }
-                    "json_array" => {
+                    "json_array" | "json_arrayagg" => {
                         let skips_nulls = !clauses.iter().any(|c| matches!(c, FunctionArgumentClause::JsonNullClause(JsonNullClause::NullOnNull)));
+                        if name == "json_arrayagg" {
+                            let [item] = args.as_slice() else { return None };
+                            let items = Box::new(self.aggregate_value(arg(item)?, level));
+                            return Some(Json::Array { items, nullable: !level.nonempty, skips_nulls });
+                        }
                         let items: Option<Vec<Json>> = args.iter().map(|a| arg(a).map(|v| self.embedded(v, level))).collect();
                         Some(Json::Tuple { items: items?, skips_nulls, nullable: false })
                     }
@@ -261,19 +266,19 @@ impl Builder<'_> {
                     // result is text, written as a value.
                     "isnull" | "coalesce" if args.len() == 2 && (top || name == "isnull") => {
                         let (first, empty) = (arg(args[0])?, arg(args[1])?);
-                        // Inside a document a `without_array_wrapper` subquery stays text, and so
-                        // does `isnull` of it.
-                        let mut inner = first;
-                        while let Expr::Nested(e) = inner {
-                            inner = e;
-                        }
-                        if !top && matches!(inner, Expr::Subquery(q) if is_for_json(q) && unwrapped(q)) {
-                            return Some(Json::Text { nullable: text(empty).is_none() });
-                        }
                         let mut s = self.shape(first, level, top)?;
+                        // Inside a document ISNULL preserves the first argument's JSON marker.
+                        // A constructor that never returns NULL never writes its fallback.
+                        if !top && !s.nullable() {
+                            return Some(s);
+                        }
                         match (&mut s, text(empty).as_deref()) {
                             (Json::Array { .. }, Some("[]")) | (Json::Record { .. }, Some("{}")) => {}
                             (Json::Object { keys, .. }, Some("{}")) => keys.iter_mut().for_each(|k| k.absent = true),
+                            (Json::Text { .. }, fallback) => return Some(Json::Text { nullable: fallback.is_none() }),
+                            // Another fallback can change the shape. It's still embedded as JSON,
+                            // but a top-level result could be arbitrary text, not ours to parse.
+                            (_, fallback) if !top => return Some(Json::Any { nullable: fallback.is_none() }),
                             _ => return None,
                         }
                         set_nullable(&mut s, false);
@@ -332,7 +337,7 @@ impl Builder<'_> {
             insert(&mut keys, &path, value, !*include_null_values);
         }
         let row = Json::Object { keys, nullable: false, dotted: false };
-        let whole = if *without_array_wrapper { set_nullable_owned(row, true) } else { Json::Array { items: Box::new(row), nullable: true } };
+        let whole = if *without_array_wrapper { set_nullable_owned(row, true) } else { Json::Array { items: Box::new(row), nullable: true, skips_nulls: false } };
         Some(match root {
             Some(r) => Json::Object { keys: vec![Key { name: r.clone(), value: whole, absent_on_null: false, absent: false }], nullable: true, dotted: false },
             None => whole,
@@ -431,9 +436,9 @@ pub fn resolve(shape: &Json, probes: &[Option<Vec<Described1>>]) -> (Type, bool)
             let (ty, null) = resolve(values, probes);
             (reylo_engine_core::shape::record(Slot::new(ty, null && !absent_on_null)), *nullable)
         }
-        Json::Array { items, nullable } => {
+        Json::Array { items, nullable, skips_nulls } => {
             let (ty, null) = resolve(items, probes);
-            (Type::array(Slot::new(ty, null)), *nullable)
+            (Type::array(Slot::new(ty, null && !skips_nulls)), *nullable)
         }
         Json::Tuple { items, skips_nulls, nullable } => {
             let elements: Vec<(Type, bool)> = items.iter().map(|i| resolve(i, probes)).collect();
@@ -473,6 +478,27 @@ mod tests {
     }
 
     #[test]
+    fn array_aggregates_read_the_rows_before_grouping() {
+        let p = planned("select json_object('n': count(*)) as summary, json_arrayagg(price order by id) as prices, json_arrayagg(title null on null returning json) as titles from items group by tag");
+        assert_eq!(p.probes, ["SELECT count(*) AS [v0] FROM items GROUP BY tag", "SELECT price AS [v0], title AS [v1] FROM items"]);
+        assert_eq!(resolve(p.columns[1].as_ref().unwrap(), &[]).0, Type::array(Slot::new(Type::unknown(), false)));
+        assert_eq!(resolve(p.columns[2].as_ref().unwrap(), &[]).0, Type::array(Slot::new(Type::unknown(), true)));
+        assert_eq!(planned("select dbo.json_arrayagg(price) from items").columns, [None]);
+        let p = planned("select user_id, json_objectagg(title : score) as by_title, json_arrayagg(id order by id) as ids, json_object('n': count(*)) as summary from posts group by user_id");
+        assert_eq!(p.probes, ["SELECT score AS [v0], id AS [v1] FROM posts", "SELECT count(*) AS [v0] FROM posts GROUP BY user_id"]);
+    }
+
+    #[test]
+    fn isnull_keeps_the_embedded_document_not_its_sql_text() {
+        let p = planned("select json_arrayagg(isnull(json_array(price), '[]')), json_object('v': isnull(json_arrayagg(id), '[0]')), isnull(json_arrayagg(id), 'text') from items");
+        let Some(Json::Array { items, .. }) = &p.columns[0] else { panic!() };
+        assert!(matches!(items.as_ref(), Json::Tuple { nullable: false, .. }));
+        let Some(Json::Object { keys, .. }) = &p.columns[1] else { panic!() };
+        assert_eq!(keys[0].value, Json::Any { nullable: false });
+        assert_eq!(p.columns[2], None);
+    }
+
+    #[test]
     fn object_aggregates_read_their_values_before_grouping() {
         let p = planned("select json_objectagg(tag : cost) as a, json_objectagg(tag : json_object('v': qty) absent on null) as b, json_object('sum': sum(cost)) as c from amounts group by bucket");
         assert!(matches!(p.columns[0], Some(Json::Record { nullable: false, absent_on_null: false, .. })));
@@ -495,7 +521,7 @@ mod tests {
     fn reads_for_json_path() {
         let p = planned("select u.id, (select p.id, p.title as [info.title], p.body from posts p where p.user_id = u.id order by p.id for json path) as posts from users u");
         assert_eq!(p.columns[0], None);
-        let Some(Json::Array { items, nullable: true }) = &p.columns[1] else { panic!("{:?}", p.columns[1]) };
+        let Some(Json::Array { items, nullable: true, .. }) = &p.columns[1] else { panic!("{:?}", p.columns[1]) };
         let Json::Object { keys, .. } = items.as_ref() else { panic!() };
         assert_eq!(keys.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["id", "info", "body"]);
         assert!(keys.iter().all(|k| k.absent_on_null));
@@ -507,7 +533,7 @@ mod tests {
     #[test]
     fn reads_the_options_and_the_constructors() {
         let p = planned("select isnull((select id from t for json path, include_null_values), '[]') as a, (select top 1 id from t for json path, without_array_wrapper) as o, (select id from t for json path, root('rows')) as r, json_object('id': 1, 'n': @p_1 absent on null) as j, json_array(1, 2) as x, (select id from t for json path, without_array_wrapper) as many from t");
-        let Some(Json::Array { items, nullable: false }) = &p.columns[0] else { panic!("{:?}", p.columns[0]) };
+        let Some(Json::Array { items, nullable: false, .. }) = &p.columns[0] else { panic!("{:?}", p.columns[0]) };
         let Json::Object { keys, .. } = items.as_ref() else { panic!() };
         assert!(!keys[0].absent_on_null);
         assert!(matches!(&p.columns[1], Some(Json::Object { nullable: true, .. })));

@@ -610,6 +610,52 @@ test("Postgres: an object aggregate's values are typed as its value is, under an
   }
 });
 
+test("Postgres: JSON_ARRAYAGG, JSON_ARRAY(SELECT …) and the strict JSON aggregates type their items, leaving NULLs out, a numeric's exact digits among them, on every driver", { skip: pgLive }, async () => {
+  const setup = `create table amounts (id int primary key, bucket text not null, tag text not null, cost numeric(30,12) not null, qty bigint, note text, ok boolean);
+    insert into amounts values (1, 'busy', 'alpha', 1234567890123456.123456789012, 9007199254740993, 'warm', true), (2, 'busy', 'beta', 15.000000000001, null, null, false),
+      (3, 'small', '__proto__', 3.15, 3, 'fine', null), (4, 'small', '36/a~7', 1.225, 9, 'steady', true), (5, 'quiet', 'gamma', 7, null, null, null)`;
+  const own = await postgresDatabase("reylo_json_array_aggregates", setup);
+  const emptyArray = Number((await own.sql.unsafe("show server_version_num"))[0]!.server_version_num) >= 190000;
+  const root = project(own.url, "pg");
+  const grouped = `select bucket, json_arrayagg(cost order by id) as costs, jsonb_agg_strict(note order by id) as notes, json_agg_strict(jsonb_build_object('tag', tag, 'paid', ok) order by id) as rows from amounts group by bucket order by bucket\n`;
+  const listed = `select json_array(select cost from amounts where id > :above::int order by id) as costs\n`;
+  const quantities = `select json_arrayagg(qty order by id) as quantities from amounts where id > :above::int\n`;
+  const pg = driver("pg");
+  const client = new pg.Client({ connectionString: own.url });
+  await client.connect();
+  try {
+    const declared = await declarations(root, { "grouped.sql": grouped, "listed.sql": listed, "quantities.sql": quantities });
+    assert.deepEqual(types(declared["grouped.sql"]!).slice(-1), ["export type Row = { bucket: string; costs: string[]; notes: string[]; rows: { tag: string; paid: boolean | null }[] };"]);
+    assert.deepEqual(types(declared["listed.sql"]!).slice(-1), [emptyArray ? "export type Row = { costs: string[] };" : "export type Row = { costs: string[] | null };"]);
+    assert.deepEqual(types(declared["quantities.sql"]!).slice(-1), ["export type Row = { quantities: number[] | null };"]);
+    await closeSessions();
+    const byBucket = await built(root, "grouped", grouped);
+    const list = await built(root, "listed", listed);
+    const counted = await built(root, "quantities", quantities);
+    const strict = await built(root, "strict", "select jsonb_agg_strict(note order by id) as notes from amounts where id > :above::int\n");
+    for (const db of [own.sql, client]) {
+      assert.deepEqual(((await byBucket.run(db)) as object[]).map((row) => ({ ...row })), [
+        { bucket: "busy", costs: ["1234567890123456.123456789012", "15.000000000001"], notes: ["warm"], rows: [{ tag: "alpha", paid: true }, { tag: "beta", paid: false }] },
+        // A group of NULLs alone is an empty array, never NULL.
+        { bucket: "quiet", costs: ["7.000000000000"], notes: [], rows: [{ tag: "gamma", paid: null }] },
+        { bucket: "small", costs: ["3.150000000000", "1.225000000000"], notes: ["fine", "steady"], rows: [{ tag: "__proto__", paid: null }, { tag: "36/a~7", paid: true }] },
+      ]);
+      assert.deepEqual({ ...((await list.run(db, { above: 2 })) as object) }, { costs: ["3.150000000000", "1.225000000000", "7.000000000000"] });
+      // Postgres 19 coalesces JSON_ARRAY over an empty query to [].
+      assert.deepEqual({ ...((await list.run(db, { above: 10 })) as object) }, { costs: emptyArray ? [] : null });
+      assert.deepEqual({ ...((await counted.run(db, { above: 1 })) as object) }, { quantities: [3, 9] });
+      assert.deepEqual({ ...((await counted.run(db, { above: 10 })) as object) }, { quantities: null });
+      assert.deepEqual({ ...((await strict.run(db, { above: 1 })) as object) }, { notes: ["fine", "steady"] });
+      assert.deepEqual({ ...((await strict.run(db, { above: 10 })) as object) }, { notes: null });
+      await assert.rejects(counted.run(db, { above: 0 }), /Column "quantities" holds, inside its JSON at \/0, the integer 9007199254740992, which is past 2\^53 - 1/);
+    }
+  } finally {
+    await client.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 test("MySQL: an object aggregate's values are typed as its value is, under any key, a DECIMAL's exact digits among them, on mysql2 and mariadb", { skip: mysqlLive }, async () => {
   const setup = `create table amounts (id int primary key, bucket varchar(20) not null, tag varchar(30) not null, cost decimal(30,12) not null, qty bigint, note varchar(30), ok boolean);
     insert into amounts values (1, 'busy', 'alpha', 1234567890123456.123456789012, 9007199254740993, 'warm', true), (2, 'busy', 'beta', 15.000000000001, null, null, false),

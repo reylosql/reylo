@@ -1,0 +1,1 @@
+select i.id, json_arrayagg(i.qty) over (order by i.bucket rows between current row and current row exclude ties) as own, jsonb_agg_strict(i.note) over (order by i.bucket range between current row and current row exclude ties) as own_range from items i

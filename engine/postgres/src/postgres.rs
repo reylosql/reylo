@@ -414,7 +414,7 @@ pub const RELATION_COLUMNS_QUERY: RelationQuery = RelationQuery::new(concat!(
 ///   targets, with its oid and the built-in types that function's source is the base type of: a
 ///   cast to it from any other built-in type is a built-in one.
 /// - `version`, the server version number, which sets the JSON constructors available, what a
-///   cast of JSON null does, and which object aggregates are built in.
+///   cast of JSON null does, which aggregates are built in and what `JSON_ARRAY(query)` returns over no rows.
 /// - `deterministic`, from a database that holds no nondeterministic collation ([`DETERMINISTIC_ONLY`]).
 /// - `path cast`, from a database where a user's implicit cast, of any method, converts some type
 ///   to `path`, with those types: a `+` over a path and a value of one of them can be `path +
@@ -7203,15 +7203,16 @@ mod tests {
     }
 
     #[test]
-    fn a_strict_object_aggregate_needs_a_server_that_has_it() {
-        let before = trust_of(Ok(&[version_row(150000), vec![json!("opaque f"), json!("jsonb_object_agg_strict"), Value::Null, json!(2), json!(0)]]));
+    fn a_strict_json_aggregate_needs_a_server_that_has_it() {
+        let before = trust_of(Ok(&[version_row(150000), vec![json!("opaque f"), json!("jsonb_agg_strict"), Value::Null, json!(1), json!(0)], vec![json!("opaque f"), json!("jsonb_object_agg_strict"), Value::Null, json!(2), json!(0)]]));
         let since = trust_of(Ok(&[version_row(160000)]));
-        for name in ["json_object_agg_strict", "jsonb_object_agg_strict"] {
-            assert!(!before.builtin(name) && !before.aggregates(name, 2));
-            assert!(since.builtin(name) && since.aggregates(name, 2));
+        for (name, arity) in [("json_agg_strict", 1), ("jsonb_agg_strict", 1), ("json_object_agg_strict", 2), ("jsonb_object_agg_strict", 2)] {
+            assert!(!before.builtin(name) && !before.aggregates(name, arity));
+            assert!(since.builtin(name) && since.aggregates(name, arity));
         }
         assert!(before.builtin("jsonb_agg") && !before.sql_json_aggregates());
         assert!(!since.aggregates("jsonb_object_agg", 1) && since.aggregates("jsonb_object_agg", 2));
+        assert!(!since.empty_json_array() && trust_of(Ok(&[version_row(190000)])).empty_json_array());
     }
 
     #[test]

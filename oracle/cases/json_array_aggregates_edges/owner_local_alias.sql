@@ -1,0 +1,1 @@
+select o.id, (select jsonb_build_object('n', count(*), 'costs', json_arrayagg(json_array(select h.cost from holdings h where h.cost is not null))) from holdings x where x.owner_id = o.id) as doc from owners o group by o.id

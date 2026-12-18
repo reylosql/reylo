@@ -1,0 +1,1 @@
+select o.id, (select jsonb_build_object('costs', json_arrayagg(x.cost)) from holdings x where x.owner_id = o.id having count(json_array(select cost from items where id = o.id)) > 0) as doc from owners o group by o.id

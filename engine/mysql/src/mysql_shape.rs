@@ -807,7 +807,7 @@ impl Builder<'_> {
                         if keyed {
                             Shape::Record { values: Box::new(items), non_null: has_a_row, skips_nulls: false }
                         } else {
-                            Shape::Array { items: Box::new(items), non_null: has_a_row, distinct: false }
+                            Shape::Array { items: Box::new(items), non_null: has_a_row, distinct: false, skips_nulls: false }
                         }
                     }
                     // The value is the first argument that is not NULL, of the type MySQL gives all
@@ -1184,7 +1184,7 @@ impl Builder<'_> {
 fn force_nullable(shape: Shape) -> Shape {
     match shape {
         Shape::Object { fields, .. } => Shape::Object { fields, non_null: false },
-        Shape::Array { items, distinct, .. } => Shape::Array { items, non_null: false, distinct },
+        Shape::Array { items, distinct, skips_nulls, .. } => Shape::Array { items, non_null: false, distinct, skips_nulls },
         Shape::Record { values, skips_nulls, .. } => Shape::Record { values, non_null: false, skips_nulls },
         Shape::Tuple { items, skips_nulls, .. } => Shape::Tuple { items, non_null: false, skips_nulls },
         Shape::Guarded { shape, probe, index, parsed } => Shape::Guarded { shape: Box::new(force_nullable(*shape)), probe, index, parsed },
@@ -1196,7 +1196,7 @@ fn force_nullable(shape: Shape) -> Shape {
 /// through a guard around it too.
 fn filled(shape: Shape) -> Shape {
     match shape {
-        Shape::Array { items, distinct, .. } => Shape::Array { items, non_null: true, distinct },
+        Shape::Array { items, distinct, skips_nulls, .. } => Shape::Array { items, non_null: true, distinct, skips_nulls },
         Shape::Record { values, skips_nulls, .. } => Shape::Record { values, non_null: true, skips_nulls },
         Shape::Guarded { shape, probe, index, parsed } => Shape::Guarded { shape: Box::new(filled(*shape)), probe, index, parsed },
         other => other,
@@ -1501,7 +1501,7 @@ mod tests {
         assert_eq!(plan.probes[0].wider.as_deref(), Some("SELECT p.id, p.title FROM users u, posts p"));
         assert_eq!(plan.probes[1].sql, "SELECT u.email, u.id + ? FROM users u");
         assert_eq!(plan.probes[1].wider, None);
-        let posts = Shape::Array { items: Box::new(Shape::Object { fields: vec![("id".into(), Shape::Column { probe: 0, index: 0 }), ("title".into(), Shape::Column { probe: 0, index: 1 })], non_null: true }), non_null: true, distinct: false };
+        let posts = Shape::Array { items: Box::new(Shape::Object { fields: vec![("id".into(), Shape::Column { probe: 0, index: 0 }), ("title".into(), Shape::Column { probe: 0, index: 1 })], non_null: true }), non_null: true, distinct: false, skips_nulls: false };
         let meta = Shape::Object { fields: vec![("email".into(), Shape::Column { probe: 1, index: 0 }), ("n".into(), Shape::Column { probe: 1, index: 1 })], non_null: true };
         assert_eq!(plan.columns, vec![(1, posts), (2, meta)]);
     }
@@ -1519,7 +1519,7 @@ mod tests {
         // Inside an aggregate, the array reads its own comparison.
         let list = super::plan(&query("select json_arrayagg(json_array(u.id = 1)) as list from users u"), &Columns::new());
         assert_eq!(list.booleans, vec![(0, 0)]);
-        assert_eq!(list.columns, vec![(0, Shape::Array { items: Box::new(tuple(vec![column(0, 0)], true)), non_null: false, distinct: false })]);
+        assert_eq!(list.columns, vec![(0, Shape::Array { items: Box::new(tuple(vec![column(0, 0)], true)), non_null: false, distinct: false, skips_nulls: false })]);
         // Beside an aggregate, a comparison is copied, as in an object.
         let split = super::plan(&query("select json_array(u.id = 1, max(u.n)) as a from users u group by u.id"), &Columns::new());
         assert_eq!((split.booleans, split.either), (vec![], vec![(0, 0)]));
@@ -1732,7 +1732,7 @@ mod tests {
     #[test]
     fn a_guard_keeps_the_shape_it_has_itself() {
         let shape = |item: &str| plan(&query(&format!("select {item} as o from users u")), &Columns::new()).columns.pop().map(|(_, shape)| shape);
-        let list = |non_null: bool| Some(Shape::Array { items: Box::new(Shape::Column { probe: 0, index: 0 }), non_null, distinct: false });
+        let list = |non_null: bool| Some(Shape::Array { items: Box::new(Shape::Column { probe: 0, index: 0 }), non_null, distinct: false, skips_nulls: false });
         assert_eq!(shape("json_arrayagg(u.id)"), list(false));
         for guard in ["json_array()", "cast('[]' as json)", "cast(' [ ] ' as json)", "json_array(), (json_array())"] {
             assert_eq!(shape(&format!("coalesce(json_arrayagg(u.id), {guard})")), list(true), "{guard}");

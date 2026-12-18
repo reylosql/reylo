@@ -394,6 +394,7 @@ function int8range(bigint, bigint, text) returns int8range, not strict
 function isempty(anymultirange) returns boolean
 function isempty(anyrange) returns boolean
 function json_agg(anyelement) returns json, aggregate, not strict
+function json_agg_strict(anyelement) returns json, aggregate, not strict
 function json_array_elements(json) returns setof json
 function json_array_elements_text(json) returns setof text  # a NULL row for a JSON null: its column is read as nullable
 function json_build_array("any") returns json, not strict
@@ -411,6 +412,7 @@ function json_object_agg_unique_strict("any", "any") returns json, aggregate, no
 function json_object_keys(json) returns setof text
 function json_typeof(json) returns text
 function jsonb_agg(anyelement) returns jsonb, aggregate, not strict
+function jsonb_agg_strict(anyelement) returns jsonb, aggregate, not strict
 function jsonb_array_elements(jsonb) returns setof jsonb
 function jsonb_array_elements_text(jsonb) returns setof text  # a NULL row for a JSON null: its column is read as nullable
 function jsonb_build_array("any") returns jsonb, not strict

@@ -12,10 +12,12 @@ pub enum Shape {
     /// constructor never returns SQL NULL, so `non_null` is true unless something above it —
     /// a scalar subquery that may match no row — can null the whole value.
     Object { fields: Vec<(String, Shape)>, non_null: bool },
-    /// `json[b]_agg(x)`. An aggregate over no rows is NULL, so `non_null` is true only under a
-    /// `coalesce(…, '[]'::jsonb)`. `distinct` for `json[b]_agg(DISTINCT x)`, which keeps one of
-    /// each set of values its argument's equality finds equal, NULL among them.
-    Array { items: Box<Shape>, non_null: bool, distinct: bool },
+    /// `json[b]_agg(x)` and its kin. An aggregate over no rows is NULL, so `non_null` needs a row
+    /// or a default like `coalesce(…, '[]'::jsonb)`. `distinct` for `json[b]_agg(DISTINCT x)`, which keeps one of
+    /// each set of values its argument's equality finds equal, NULL among them. `skips_nulls` for
+    /// one that leaves a NULL `x` out (`json[b]_agg_strict(x)`, `JSON_ARRAYAGG`'s default `ABSENT
+    /// ON NULL`), so that no item is SQL's NULL, though one may still be JSON's `null`.
+    Array { items: Box<Shape>, non_null: bool, distinct: bool, skips_nulls: bool },
     /// `json[b]_object_agg(k, v)` and `JSON_OBJECTAGG(k, v)`: an object of any keys, each holding
     /// a value of the shape `values`. An aggregate over no rows is NULL, so `non_null` is true only
     /// where it always has a row (a group of a plain GROUP BY, a window frame that holds the current

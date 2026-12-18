@@ -1,0 +1,1 @@
+select o.id, (select max(json_array(select h.tag from holdings h)::text) from holdings x where x.owner_id = o.id) as m, (select array_agg(json_array(select h.tag from holdings h)::text) from holdings x where x.owner_id = o.id) as ms from owners o group by o.id

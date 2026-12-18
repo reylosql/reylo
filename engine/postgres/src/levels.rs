@@ -658,6 +658,11 @@ fn references(v: &Value, out: &mut Vec<Vec<Option<String>>>, inner: &mut Vec<Vec
         Value::Object(map) => {
             let mut subquery = false;
             for (key, child) in map {
+                // A type modifier can look like a column in the raw tree, as "1" in
+                // x::"varchar"("1"), but it names a width, never a value from a row.
+                if key == "typmods" {
+                    continue;
+                }
                 if key == "SubLink" {
                     if let Some(test) = child.get("testexpr") {
                         references(test, out, inner);
@@ -800,6 +805,13 @@ mod tests {
         ] {
             assert!(!owns_within(sql, &c), "{sql}");
         }
+    }
+
+    #[test]
+    fn a_type_modifier_is_not_a_column_read() {
+        let c = catalog();
+        assert!(!owns_within(r#"select (select count(u.name::"varchar"("1")) from (values (0)) v("1")) from users u"#, &c));
+        assert!(owns_within(r#"select (select count("1"::"varchar"("1")) from (values ('x')) v("1")) from users u"#, &c));
     }
 
     #[test]

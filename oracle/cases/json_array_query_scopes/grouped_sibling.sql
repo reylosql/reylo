@@ -1,0 +1,1 @@
+select o.id, (select jsonb_build_object('total', h.id + sum(h.cost), 'kinds', jsonb_agg(json_array(select h.kind from items h where h.id = o.id))) from holdings h where h.id = o.id group by h.id) as doc from owners o group by o.id
