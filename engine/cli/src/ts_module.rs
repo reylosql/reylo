@@ -375,10 +375,10 @@ fn agreed(alternatives: &[Value], dialect: Dialect, decimal: Option<&str>, root:
     }
     let mut shared = first.clone();
     for (schema, plan) in alternatives.iter().zip(&plans) {
-        if plan.is_some() || !holds_number(schema) {
+        if plan.is_some() {
             continue;
         }
-        if plan_holds_decimal(first) {
+        if plan_holds_decimal(first) && holds_number(schema) {
             return None;
         }
         if !shared_guards(&mut shared, schema, dialect) {
@@ -388,10 +388,10 @@ fn agreed(alternatives: &[Value], dialect: Dialect, decimal: Option<&str>, root:
     Some(Some(shared))
 }
 
-/// An alternative with no reader can still put a float where another puts a 64-bit
-/// integer. Drop only the guards that reach such a number (src/render.ts, `sharedGuards`).
+/// An alternative with no reader can put a float where another puts a 64-bit integer,
+/// or a nested tuple where another puts a flat array (src/render.ts, `sharedGuards`).
 fn shared_guards(at: &mut Value, schema: &Value, dialect: Dialect) -> bool {
-    if !holds_number(schema) {
+    if is_false_schema(schema) || ((schema.get("enum").is_some() || schema.get("const").is_some()) && !holds_number(schema)) {
         return true;
     }
     if let Some(branches) = schema["anyOf"].as_array() {
@@ -408,7 +408,11 @@ fn shared_guards(at: &mut Value, schema: &Value, dialect: Dialect) -> bool {
     if array {
         let prefix = items(&schema["prefixItems"]);
         let rest = schema.get("items").unwrap_or(&Value::Bool(true));
+        if at["flat"] == true && (admits_array(rest) || prefix.iter().any(admits_array)) {
+            at.as_object_mut().unwrap().remove("flat");
+        }
         let mut elements = items(&at["elements"]).to_vec();
+        let original = elements.len();
         let tail = if at["items"] == false { Value::Null } else { at["items"].clone() };
         elements.resize(elements.len().max(prefix.len()), tail);
         for (i, inner) in elements.iter_mut().enumerate() {
@@ -418,6 +422,12 @@ fn shared_guards(at: &mut Value, schema: &Value, dialect: Dialect) -> bool {
         }
         if at["items"] != false && !shared_guards(&mut at["items"], rest, dialect) {
             at["items"] = Value::Bool(false);
+        }
+        // An enclosing union compares the plans. Add only exceptions to the default,
+        // not a copy of the default for every position or key the other branch names.
+        let default = if at["items"] == false { &Value::Null } else { &at["items"] };
+        while elements.len() > original && elements.last() == Some(default) {
+            elements.pop();
         }
         let keep = at["flat"] == true || at["items"] != false || elements.iter().any(|v| !v.is_null());
         if !elements.is_empty() {
@@ -440,16 +450,16 @@ fn shared_guards(at: &mut Value, schema: &Value, dialect: Dialect) -> bool {
             at.as_object_mut().unwrap().remove("others");
         }
     }
-    let extra = at.get("others").is_some();
+    let extra = at.get("others");
     keys.retain_mut(|pair| {
         let other = fields.get(pair[0].as_str().unwrap()).unwrap_or(rest);
         if !pair[1].is_null() && shared_guards(&mut pair[1], other, dialect) {
-            return true;
+            return Some(&pair[1]) != extra;
         }
         pair[1] = Value::Null;
-        extra
+        extra.is_some()
     });
-    let keep = extra || !keys.is_empty();
+    let keep = extra.is_some() || !keys.is_empty();
     at["keys"] = Value::Array(keys);
     keep
 }

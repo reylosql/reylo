@@ -310,6 +310,8 @@ function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefine
     }
     return v;
   }
+  // An array in another arm of a union has indexes, not object keys.
+  if (Array.isArray(v)) return v;
   const o = v as Record<string, unknown>;
   const each = (key: string, inner: JsonNumbers) => {
     let value: unknown;

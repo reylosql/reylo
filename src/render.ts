@@ -256,8 +256,8 @@ function agreed(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal 
   if (first === undefined || !read.every((at) => at !== undefined && JSON.stringify(at) === JSON.stringify(first))) return decimal === undefined ? undefined : false;
   let shared = first;
   for (const [i, schema] of alternatives.entries()) {
-    if (plans[i] !== undefined || !holdsNumber(schema)) continue;
-    if (holdsDecimal(first)) return false;
+    if (plans[i] !== undefined) continue;
+    if (holdsDecimal(first) && holdsNumber(schema)) return false;
     const kept = sharedGuards(shared, schema, dialect);
     if (kept === undefined) return undefined;
     shared = kept;
@@ -265,11 +265,11 @@ function agreed(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal 
   return shared;
 }
 
-/** An alternative with no reader can still put a float where another puts a 64-bit
- * integer. Drop the guard at that path alone, including inside objects and arrays. */
+/** An alternative with no reader can put a float where another puts a 64-bit integer,
+ * or a nested tuple where another puts a flat array. Drop only the guards that conflict. */
 function sharedGuards(at: JsonNumbers, schema: unknown, dialect: Dialect): JsonNumbers | undefined {
-  if (!holdsNumber(schema)) return at;
   const m = (schema !== null && typeof schema === "object" ? schema : {}) as Record<string, unknown>;
+  if (isFalseSchema(schema) || (("enum" in m || "const" in m) && !holdsNumber(schema))) return at;
   if (Array.isArray(m.anyOf)) return m.anyOf.reduce<JsonNumbers | undefined>((guard, s) => guard && sharedGuards(guard, s, dialect), at);
   if (typeof at === "string") return !admitsNumber(schema) || integerOnly(schema) || (dialect === "sqlite" && floatOnly(schema)) ? at : undefined;
   const kinds = kindsOf(m);
@@ -282,8 +282,11 @@ function sharedGuards(at: JsonNumbers, schema: unknown, dialect: Dialect): JsonN
       if (inner) elements[i] = sharedGuards(inner, i < prefix.length ? prefix[i] : m.items, dialect) ?? null;
     }
     const items = at.items && (sharedGuards(at.items, m.items, dialect) ?? false);
-    if (!items && !elements.some(Boolean) && !at.flat) return undefined;
-    return { ...at, items, ...(elements.length && { elements }) };
+    // An enclosing union compares the plans. Add only exceptions to the default.
+    while (elements.length > (at.elements?.length ?? 0) && JSON.stringify(elements.at(-1)) === JSON.stringify(items || null)) elements.pop();
+    const kept = { ...at, items, ...(elements.length && { elements }) };
+    if (kept.flat && (admitsArray(m.items) || prefix.some(admitsArray))) delete kept.flat;
+    return items || elements.some(Boolean) || kept.flat ? kept : undefined;
   }
   const fields = (m.properties ?? {}) as Record<string, unknown>;
   const keys = new Map(at.keys);
@@ -291,8 +294,8 @@ function sharedGuards(at: JsonNumbers, schema: unknown, dialect: Dialect): JsonN
   const extra = at.others && sharedGuards(at.others, m.additionalProperties, dialect);
   for (const [key, inner] of keys) {
     const guard = inner && sharedGuards(inner, Object.hasOwn(fields, key) ? fields[key] : m.additionalProperties, dialect);
-    if (guard || extra) keys.set(key, guard ?? null);
-    else keys.delete(key);
+    if (JSON.stringify(guard ?? null) === JSON.stringify(extra ?? null)) keys.delete(key);
+    else keys.set(key, guard ?? null);
   }
   return keys.size || extra ? { keys: [...keys], ...(extra && { others: extra }) } : undefined;
 }

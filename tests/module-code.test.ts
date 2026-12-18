@@ -84,6 +84,7 @@ test("a Postgres module with an array column and no hold of its dimensions is re
 test("the renderer and the emitted module guard only the paths where a JSON union cannot put a float in place of an integer", async () => {
   const template = FIXTURES.find((f) => f.name.startsWith("postgres"))!.input;
   const int = { type: "integer", format: "int64" };
+  const small = { type: "integer", format: "int32" };
   const float = { type: "number", format: "double" };
   const object = (properties: object) => ({ type: "object", properties, additionalProperties: false });
   const pair = (v: object) => ({ type: "array", prefixItems: [v, int], items: false });
@@ -94,6 +95,9 @@ test("the renderer and the emitted module guard only the paths where a JSON unio
     either(pair(int), { type: "array", prefixItems: [float, { type: "string" }], items: false }),
     either(object({ v: int }), object({ n: float })),
     either({ type: "array", items: int }, { type: "array", prefixItems: [float], items: false }),
+    either({ type: "object", additionalProperties: int }, object({ n: small })),
+    either({ type: "array", items: int }, { type: "array", prefixItems: [small], items: false }),
+    either(object({ v: { type: "array", items: int } }), object({ v: { type: "array", prefixItems: [{ type: "array", prefixItems: [{ type: "string" }], items: false }], items: false } })),
   ].map((type, i) => ({ name: `c${i}`, type }));
   const expected = [
     { keys: [["id", "integer"]] },
@@ -101,6 +105,9 @@ test("the renderer and the emitted module guard only the paths where a JSON unio
     { items: false, elements: [null, "integer"] },
     { keys: [["v", "integer"]] },
     { items: "integer", flat: true, elements: [null] },
+    { keys: [], others: "integer" },
+    { items: "integer", flat: true },
+    { keys: [["v", { items: "integer" }]] },
   ];
   assert.deepEqual(columns.map(({ type }) => jsonNumbers(type) ?? null), expected);
   assert.deepEqual(jsonNumbers(columns[0]!.type, "sqlite"), { keys: [["v", "integer"], ["id", "integer"]] });
