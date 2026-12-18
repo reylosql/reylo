@@ -368,6 +368,27 @@ impl Level {
         }
     }
 
+    /// Whether `qualifier.column` reads a column of the one item of this FROM that goes by
+    /// `qualifier`, for certain. Postgres reads it as the call `column(qualifier)` of a function of
+    /// the item's row where the item has no such column, which a function that isn't strict answers
+    /// for a NULL row too.
+    pub(crate) fn has_column(&self, qualifier: &str, column: &str) -> bool {
+        self.qualified(&[qualifier]).is_some_and(|item| item.shown.has(column))
+    }
+
+    /// Whether an ON's references still denote the same rows or columns in a larger FROM.
+    /// A bare whole-row name, unlike a column, can be shadowed by a sibling's column.
+    pub(crate) fn local_reads(&self, expr: &Node) -> bool {
+        let Ok(tree) = serde_json::to_value(expr) else { return false };
+        let mut reads = Vec::new();
+        let mut inner = Vec::new();
+        !references(&tree, &mut reads, &mut inner) && inner.is_empty() && reads.iter().all(|fields| match fields.as_slice() {
+            [Some(column)] => self.shows(column),
+            [Some(item), _] => self.names(item) == Some(true),
+            _ => false,
+        })
+    }
+
     /// Whether an item of this FROM shows a column of this name, for certain.
     pub fn shows(&self, column: &str) -> bool {
         self.items.iter().any(|i| i.shown.has(column))
@@ -489,6 +510,11 @@ impl Level {
     /// certain, or an item's whole row, or anything inside a subquery among its arguments, whose
     /// reads the walk does not place. One that reads none of them is a query's inside this one.
     pub fn may_read(&self, call: &Value) -> bool {
+        // A field written q.f can only be an aggregate of this query if q can name
+        // one of its items. A schema-qualified reference needs more than that test.
+        if let Some(fields) = call.get("fields").and_then(Value::as_array) {
+            return fields.len() != 2 || fields[0].pointer("/node/String/sval").and_then(Value::as_str).is_none_or(|q| self.names(q) != Some(false));
+        }
         let reads = Reads::of(call);
         reads.subquery || reads.direct.iter().chain(&reads.inner).any(|fields| self.may_name(fields))
     }
@@ -592,7 +618,8 @@ pub(crate) fn windowed(key: &str, call: &Value) -> Option<bool> {
 /// and `JSON_OBJECTAGG` as `arg` and their constructor's `agg_order` and `agg_filter`.
 fn aggregate_parts(call: &Value) -> impl Iterator<Item = &Value> {
     let constructor = call.get("constructor");
-    ["args", "agg_order", "agg_filter", "arg"].into_iter().filter_map(|k| call.get(k)).chain(["agg_order", "agg_filter"].into_iter().filter_map(move |k| constructor?.get(k)))
+    // A field aggregate's input includes any subscripts before the field selection.
+    ["args", "agg_order", "agg_filter", "arg", "indirection"].into_iter().filter_map(|k| call.get(k)).chain(["agg_order", "agg_filter"].into_iter().filter_map(move |k| constructor?.get(k)))
 }
 
 /// The column references in a call's arguments, as their fields with `None` for a `*`: those it
@@ -656,6 +683,15 @@ fn references(v: &Value, out: &mut Vec<Vec<Option<String>>>, inner: &mut Vec<Vec
     }
 }
 
+/// The default names of a VALUES row. An expansion can shift any later column.
+pub(crate) fn values_names(row: &Node) -> Option<Vec<Option<String>>> {
+    let NodeEnum::List(list) = row.node.as_ref()? else { return None };
+    if list.items.iter().any(crate::infer::spreads) {
+        return None;
+    }
+    Some((1..=list.items.len()).map(|i| Some(format!("column{i}"))).collect())
+}
+
 /// The columns a query shows, by the names the server gives them: a target's alias, a column
 /// reference's own name, a function call's function name, and a `*` as the columns of the FROM.
 /// Any other target is a column whose name is not read. A set operation shows its leftmost arm's
@@ -674,46 +710,29 @@ fn shown_by(select: &SelectStmt, withs: &Withs, columns: &Columns) -> Shown {
         return shown_by(left, withs, columns);
     }
     if let Some(row) = select.values_lists.first() {
-        let width = match row.node.as_ref() {
-            Some(NodeEnum::List(l)) if !l.items.iter().any(crate::infer::spreads) => l.items.len(),
-            _ => return Shown::unknown(),
-        };
-        return Shown { names: (1..=width).map(|i| Some(format!("column{i}"))).collect(), exact: true };
+        return values_names(row).map_or_else(Shown::unknown, |names| Shown { names, exact: true });
     }
     let level = Level::of(&select.from_clause, withs, columns);
     let mut shown = Shown { names: Vec::new(), exact: true };
     for target in &select.target_list {
         let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { return Shown::unknown() };
-        // A row expression's .* can stand for any number of columns.
-        if rt.val.as_deref().is_some_and(|v| crate::infer::spreads(v) && !crate::jsonshape::is_star(v)) {
-            return Shown::unknown();
-        }
-        if !rt.name.is_empty() {
-            shown.names.push(Some(rt.name.clone()));
+        let Some(value) = rt.val.as_deref() else { return Shown::unknown() };
+        if !crate::infer::spreads(value) {
+            shown.names.push(crate::jsonshape::certain_name(rt));
             continue;
         }
-        match rt.val.as_deref().and_then(|v| v.node.as_ref()) {
-            Some(NodeEnum::ColumnRef(c)) => match c.fields.split_last() {
-                Some((last, before)) if matches!(last.node, Some(NodeEnum::AStar(_))) => {
-                    let all = match before.last() {
-                        None => level.all(),
-                        Some(item) => {
-                            let name = last_string(std::slice::from_ref(item));
-                            match level.items.iter().find(|i| name.is_some() && before.len() == 1 && i.name == name) {
-                                Some(item) => item.shown.clone(),
-                                None => Shown::unknown(),
-                            }
-                        }
-                    };
-                    shown.exact &= all.exact;
-                    shown.names.extend(all.names);
-                }
-                Some((last, _)) => shown.names.push(last_string(std::slice::from_ref(last))),
-                None => shown.names.push(None),
-            },
-            Some(NodeEnum::FuncCall(f)) => shown.names.push(last_string(&f.funcname)),
-            _ => shown.names.push(None),
-        }
+        // An expanding target ignores its alias. A row expression's .* can stand for any
+        // number of columns; a qualified star keeps the item's own names.
+        let Some(NodeEnum::ColumnRef(c)) = value.node.as_ref() else { return Shown::unknown() };
+        let Some((_, before)) = c.fields.split_last() else { return Shown::unknown() };
+        let all = match before {
+            [] => level.all(),
+            [name] => last_string(std::slice::from_ref(name)).and_then(|n| level.qualified(&[&n])).map_or_else(Shown::unknown, |item| item.shown.clone()),
+            // A schema-qualified star can refer past an alias here to an outer query.
+            _ => Shown::unknown(),
+        };
+        shown.exact &= all.exact;
+        shown.names.extend(all.names);
     }
     shown
 }

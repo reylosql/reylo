@@ -21,7 +21,7 @@ The model is [zod.dev](https://zod.dev): one short sentence, then the example.
 
 - **One fact at a time, each with its own example.** A feature with several behaviors gets a sentence and an example for each, in turn, never one sentence that joins them. Not "To override `DATABASE_URL`, set `direct_url` in `.reylo.yaml`. It reads other variables, with a fallback after `:-` as in a shell:" over one example, but "To override `DATABASE_URL`, set `direct_url` in `.reylo.yaml`:", its example; "You can interpolate other environment variables:", its example; "You can define fallbacks with `:-`, as in a shell:", its example.
 - **A link is part of a sentence that says something.** A parenthetical link after a fact is fine: "Prints what Reylo infers for each statement ([Inference](/inference))". A sentence whose only job is to point elsewhere is not (below).
-- **An enumeration leaves the sentence.** Three or more code tokens in a row become a list, a table or a code block.
+- **An enumeration leaves the sentence, and inline code stays light.** Three or more code tokens in a row become a list, a table or a code block, and a single prose paragraph never packs five or more backticked filenames, flags, or identifiers. Break discovery rules and path lists into short bullets or a `<Details>` disclosure.
 - **Imperative and direct.** "Hover over a query to see its types." Not "When you hover over a query, its types are shown."
 - **Never open a sentence with inline code**, or with a lowercase word. Lead with a plain verb phrase, the way a person would say it: "Calling `.run()` on such a row throws.", "The `--watch` flag pushes again on each save." Not a contortion that only moves the code: "Reading such a row, `.run()` throws."
 - **Name a thing by what it is**, not by what a library's examples call its variable. What `drizzle(client)` returns is a Drizzle connection: "a Drizzle database" makes Drizzle sound like a database. A variable's name goes in inline code, as `db`, never as a plain word.
@@ -72,7 +72,7 @@ Cut each of these on sight. None carries a fact.
 
 ## Code blocks and cards
 
-- **A long block scrolls.** A block that would run past a screenful, such as a JSON analysis, takes a max height and scrolls inside itself. A first example is small enough that it never scrolls.
+- **A long block scrolls, and `maxLines` is opt-in.** Code blocks scroll past 600px (about 26 lines); add `full` on the fence to show every line past that. For long outputs a reader skims rather than reads — a generated schema or file, a lockfile, or a terminal dump — cap height with `maxLines` (13 lines before scrolling) or `maxLines=20` (N lines). Never put `maxLines` on the example a section teaches, a quick start, or a block with a pinned `^?` hover card. A first example is small enough that it never scrolls.
 - **Hover, don't link away.** Where a reader may want the definition behind a name, give it a dotted underline and show it on hover, as Twoslash does: a table's `create table` behind its name in a query. A page-level schema sits behind one "View schema" hover, or in a collapsed disclosure.
 - **One card height.** Cards a reader flips between, such as the homepage's examples, are as tall as what sits beside them, and never taller: no card pads to its tallest sibling while the list beside it ends far above.
 

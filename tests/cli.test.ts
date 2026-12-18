@@ -94,12 +94,10 @@ test("the migration commands and reylo run are the binary's, with their output a
   assert.match(dbHelp.out, /^Usage: reylo db <command> \[flags\]\n/);
   assert.match(dbHelp.out, /\n  introspect  /);
   assert.doesNotMatch(dbHelp.out, /\n  (init|new|dev|deploy|status|lock|history)\b/);
-  // The docs show each help as it is, the CLI page's Rust lines where the docs show Rust (site/lib/rust-content.ts).
+  // The migrations page shows each command group's help as it is.
   // A checkout on Windows may write a page with CRLF line endings.
-  for (const page of ["migrate-cli.mdx", "cli.mdx"]) {
-    const text = readFileSync(join(import.meta.dirname, "..", "site", "content", "docs", page), "utf8").replaceAll("\r\n", "\n").replace(/^<\/?Rust>\n/gm, "");
-    for (const block of page === "cli.mdx" ? [help.out, migrate.out, dbHelp.out] : [migrate.out, dbHelp.out]) assert.ok(text.includes(`\`\`\`terminal\n${block}\`\`\``), `${page}: ${block.split("\n")[0]}`);
-  }
+  const page = readFileSync(join(import.meta.dirname, "..", "site", "content", "docs", "migrate-cli.mdx"), "utf8").replaceAll("\r\n", "\n");
+  for (const block of [migrate.out, dbHelp.out]) assert.ok(page.includes(`\`\`\`terminal\n${block}\`\`\``), `migrate-cli.mdx: ${block.split("\n")[0]}`);
   const run = reylo(root, ["run", "insert into users (name) values ('ada')", "insert into users (name) values ('grace')"]);
   assert.equal(run.status, 0, run.err);
   const db = new DatabaseSync(join(root, "app.db"));

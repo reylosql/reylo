@@ -11,6 +11,8 @@ import { HeroActions, HeroDemo } from './hero';
 import { HowItWorksDiagram } from './how-it-works-diagram';
 import { MigrationsDiagram } from './migrations-diagram';
 import { InferenceCard, InferenceCardPlay, InferenceCardRow, InferenceCardTypes, InferenceLanguage, InferenceLanguages, LanguagePanel, LanguagePanels, LanguageSwitch } from './inference-card';
+import { InferenceExplorer } from './inference-explorer';
+import { MigrateCompanionStrip } from './migrate-strip';
 import { Pairs, Rules } from './value-pairs';
 
 /**
@@ -53,6 +55,10 @@ export function getMDXComponents(components?: MDXComponents) {
     // Destination cards for overview pages such as Deployment (components/link-cards.tsx).
     LinkCards,
     LinkCard,
+    // Multi-tab inference showcase on /docs Intro (components/inference-explorer.tsx).
+    InferenceExplorer,
+    // Quiet Reylo Migrate companion strip on /docs Intro (components/migrate-strip.tsx).
+    MigrateCompanionStrip,
     // The inference cards: a statement and the types Reylo infers for it, in labelled
     // rows (components/inference-card.tsx; lib/remark-mapper.ts fills them).
     InferenceCard,

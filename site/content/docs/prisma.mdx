@@ -1,9 +1,21 @@
 ---
-title: Migrating from Prisma
-description: Move a Prisma project's queries, schema, and migrations to Reylo. Covers running alongside Prisma Client, converting queries, SQL schema rules, Reylo Migrate, and deployment.
+title: Reylo vs. Prisma
+description: Compare Reylo with Prisma Client and Prisma Migrate, then adopt Reylo alongside Prisma or move your queries and migrations incrementally.
 ---
 
-Run a database driver alongside Prisma Client to adopt [Reylo](/) incrementally without a full rewrite.
+Prisma generates a client from `schema.prisma`, while [Reylo](/) skips codegen and types `.sql` files directly. See [all comparisons](/docs/compare):
+
+| Capability | Reylo | Prisma |
+| --- | --- | --- |
+| Schema & codegen | Plain SQL + zero codegen (TypeScript 7.1 content mapper) | `schema.prisma` + `prisma generate` after schema edits |
+| Query surface | Full SQL dialect (CTEs, window functions, `LATERAL`, `CHECK` enums, `RETURNING`) | Client query API; raw `$queryRaw` loses inference, TypedSQL requires separate codegen |
+| Nested relations | One SQL round trip with structurally typed `jsonb_agg` / `jsonb_build_object` | Extra round trips or `JOIN` client translation via `include` |
+| JSON Schema columns | Typed and validated directly from `CHECK` JSON Schema constraints | Untyped `JsonValue` unless cast manually |
+| Migrations | [Reylo Migrate](/docs/migrate): diffs views, functions, triggers, RLS, partial/expression indexes, and non-blocking Postgres DDL | Prisma Migrate: tables and basic indexes; manual SQL for views, triggers, RLS, and concurrent indexes |
+
+## Adopting incrementally
+
+Run a database driver alongside Prisma Client to adopt [Reylo](/) without a full rewrite.
 
 Write a query in a `.sql` file, import it, and run it against the same `DATABASE_URL`:
 
@@ -73,7 +85,7 @@ Each Prisma Client call becomes a `.sql` file that runs in one round trip. Reylo
 
 ### Single rows and cardinality
 
-Reylo infers each statement's [cardinality](/docs/inference#unique-keys) from primary keys, unique constraints and `returning` clauses:
+Reylo infers each statement's [cardinality](/docs?example=unique-keys#inference) from primary keys, unique constraints and `returning` clauses:
 
 | Prisma Client | SQL | Reylo `.run()` |
 | --- | --- | --- |
@@ -107,7 +119,7 @@ const author = await prisma.user.findUnique({
 });
 ```
 
-As a Reylo query ([Nested fetching](/docs/inference#nested-fetching)):
+As a Reylo query ([Nested fetching](/docs?example=nested-fetching#inference)):
 
 <InferenceCard>
 
@@ -163,7 +175,7 @@ Cast `count(*)` to `::int` for a `number` instead of a `bigint`. For a display `
 
 ### Dynamic filters and text search
 
-Pass optional `where` filters as one typed JSON parameter ([Dynamic filtering](/docs/inference#dynamic-filtering)). Unlike Prisma's `startsWith`, Postgres's `starts_with()` treats `_` and `%` literally instead of as wildcards:
+Pass optional `where` filters as one typed JSON parameter ([Dynamic filtering](/docs/typescript#dynamic-queries)). Unlike Prisma's `startsWith`, Postgres's `starts_with()` treats `_` and `%` literally instead of as wildcards:
 
 ```ts title="Prisma"
 const users = await prisma.user.findMany({
@@ -223,7 +235,7 @@ returning u.id, u.name, u.email
 
 </InferenceCard>
 
-For one optional field, use [a nullable parameter](/docs/inference#nullable-parameters) with `coalesce(:name::nullable(text), name)`. For `createMany` or batched upserts, unpack a JSON array with `jsonb_to_recordset()` for [bulk inserts](/docs/inference#bulk-inserts).
+For one optional field, use [a nullable parameter](/docs/typescript#nullable-parameters) with `coalesce(:name::nullable(text), name)`. For `createMany` or batched upserts, unpack a JSON array with `jsonb_to_recordset()` for [bulk inserts](/docs?example=bulk-inserts#inference).
 
 ### Quick reference
 
@@ -232,7 +244,7 @@ Other Prisma Client patterns and their SQL equivalents:
 | Prisma Client | Reylo |
 | --- | --- |
 | `mode: "insensitive"` | `lower(email) = lower(:email)` |
-| `in: ids` | `id = any(:ids::text[])` ([Filtering by a list](/docs/inference#filtering-by-a-list)) |
+| `in: ids` | `id = any(:ids::text[])` ([Filtering by a list](/docs?example=filtering-by-a-list#inference)) |
 | Follow-up `findFirst` per row | `left join lateral (… order by … limit 1)` in the same statement |
 | `upsert` | `insert … on conflict (id) do update … returning …` |
 | `updateMany` filling empty columns | `set c = coalesce(c, :new) where c is null` ([Recipes](/docs/postgres#recipes)) |

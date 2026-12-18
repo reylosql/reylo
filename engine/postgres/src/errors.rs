@@ -342,11 +342,16 @@ fn callable_fields(parsed: &analyze::Analysis, host: &Host) -> Lazy<Vec<String>>
     }
     Some(match host.rows(ATTRIBUTE_FUNCTIONS_QUERY, Vec::new(), Scope::Session)? {
         Ok(rows) => {
-            let may_act: std::collections::HashSet<&str> = rows.iter().filter(|row| row.get(2).and_then(reylo_engine_core::host::as_bool) != Some(false)).filter_map(|row| row.first().and_then(Value::as_str)).collect();
+            let may_act = acting_attributes(&rows);
             written.into_iter().filter(|f| may_act.contains(f.as_str())).collect()
         }
         Err(_) => written,
     })
+}
+
+/// The field names with an overload that may act ([`ATTRIBUTE_FUNCTIONS_QUERY`]).
+pub(crate) fn acting_attributes(rows: &[Vec<Value>]) -> std::collections::HashSet<String> {
+    rows.iter().filter(|row| row.get(2).and_then(reylo_engine_core::host::as_bool) != Some(false)).filter_map(|row| row.first().and_then(Value::as_str).map(String::from)).collect()
 }
 
 /// Whether the server's function of this name runs SQL it is given as text.

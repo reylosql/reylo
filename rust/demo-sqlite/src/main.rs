@@ -2,51 +2,58 @@
 //! `schema.sql` makes. Each `let` names the type the macro gave, so building this crate is the
 //! check; running it shows the rows.
 
-#[reylo::query("select u.name, p.title from users u left join posts p on p.author_id = u.id order by u.name, p.id")]
+#[reylo::sql("select u.name, p.title from users u left join posts p on p.author_id = u.id order by u.name, p.id")]
 mod names_and_titles {}
 
-#[reylo::query("select count(*) as n from users")]
+#[reylo::sql("select count(*) as n from users")]
 mod count_users {}
 
-#[reylo::query("select coalesce(nickname, name) as display from users order by id")]
+#[reylo::sql("select coalesce(nickname, name) as display from users order by id")]
 mod display_names {}
 
-#[reylo::query("select title from posts where author_id = :author order by id")]
+#[reylo::sql("select title from posts where author_id = :author order by id")]
 mod titles_by_author {}
 
-#[reylo::query("select id, name, nickname from users where id = :id")]
+#[reylo::sql("select id, name, nickname from users where id = :id")]
 mod get_user {}
 
-#[reylo::query(
+#[reylo::sql(
     "select json_object('id', u.id, 'name', u.name, 'titles', (select json_group_array(p.title) from posts p where p.author_id = u.id)) as profile from users u where u.id = :id"
 )]
 mod get_profile {}
 
-#[reylo::query("select score, active, visits, avatar, nickname is null as anonymous from users order by id")]
+#[reylo::sql("select score, active, visits, avatar, nickname is null as anonymous from users order by id")]
 mod user_details {}
 
-#[reylo::query("insert into posts (author_id, title) values (:author, :title) returning id, title")]
+#[reylo::sql("insert into posts (author_id, title) values (:author, :title) returning id, title")]
 mod add_post {}
 
-#[reylo::query("update users set nickname = :nickname where id = :id")]
+#[reylo::sql("update users set nickname = :nickname where id = :id")]
 mod set_nickname {}
 
 /// A parameter written twice, bound at each `?`.
-#[reylo::query("select p.title from posts p join users u on u.id = p.author_id where p.author_id = :author and u.id = :author order by p.id")]
+#[reylo::sql("select p.title from posts p join users u on u.id = p.author_id where p.author_id = :author and u.id = :author order by p.id")]
 mod author_posts {}
 
 /// Bulk insert via `::rows(…)` with `?` defaults, blob (via `unhex`), bool and real infinities.
-#[reylo::query("insert into users :users::rows(id integer not null, name text not null, nickname text, score? real not null, active? boolean not null, avatar blob) returning id, name, nickname, score, active, avatar")]
+#[reylo::sql("insert into users :users::rows(id integer not null, name text not null, nickname text, score? real not null, active? boolean not null, avatar blob) returning id, name, nickname, score, active, avatar")]
 mod insert_users {}
 
 /// Single-row `::row(…)` in FROM position.
-#[reylo::query("select u.id, u.name from :user::row(id integer not null, name text not null) as u")]
+#[reylo::sql("select u.id, u.name from :user::row(id integer not null, name text not null) as u")]
 mod read_user_row {}
 
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
     // The file the macro read at compile time, wherever the demo is run from.
     let pool = sqlx::SqlitePool::connect(concat!("sqlite:", env!("CARGO_MANIFEST_DIR"), "/demo.db")).await?;
+    let user = reylo::query!("select name from users where id = ?", 1).run(&pool).await?.expect("ada");
+    assert_eq!(user.name, "ada");
+    let rows = reylo::query!("select name from users where id <= ?2 and id > ?1", 1, 2).run(&pool).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, "bob");
+    let r#type = 2;
+    assert_eq!(reylo::query!("select name from users where id = @type").run(&pool).await?.expect("bob").name, "bob");
 
     let rows = names_and_titles::Query.run(&pool).await?;
     let title: &Option<String> = &rows[rows.len() - 1].title;

@@ -26,12 +26,12 @@ Open the example for your setup and read its README's "How Reylo is wired in": e
 
 ```sh
 npm install reylo
-npm install -D typescript@rc
+npm install -D typescript
 ```
 
 Each README's "In your own project" lists anything else that exists only because the example lives in this repository, such as the Turbopack root in Next.js.
 
-The examples pin TypeScript to an exact 7.1 build, `7.1.0-dev.20261118.1`: a range such as `^7.1.1-rc`, which `npm install -D typescript@rc` writes, also takes newer releases.
+The examples pin TypeScript to `7.1.2`: a range such as `^7.1.2`, which `npm install -D typescript` writes, also takes newer releases.
 
 ## Running one here
 

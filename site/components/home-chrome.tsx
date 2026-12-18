@@ -217,7 +217,7 @@ function StarNote() {
 
 const FOOT_LINKS: [label: string, href: string][] = [
   ['Docs', introUrl],
-  ['Inference', '/docs/inference'],
+  ['Inference', '/docs#inference'],
   ['Playground', '/play'],
   ['Migrate', '/migrate'],
   ['Blog', '/blog'],

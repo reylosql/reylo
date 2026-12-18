@@ -314,7 +314,8 @@ fn plain_type_at(sql: &str, i: usize) -> Option<(String, usize)> {
     if b.get(paren) == Some(&b'(') {
         let close = paren + b[paren..].iter().position(|&c| c == b')')?;
         if sql[paren + 1..close].chars().all(|c| c.is_ascii_digit() || c == ',' || c.is_whitespace()) {
-            written.push_str(&format!("({})", sql[paren + 1..close].chars().filter(|c| !c.is_whitespace()).collect::<String>()));
+            // Spaces around each modifier go, and spaces inside one stay, so `float(2 5)` is no `float(25)`.
+            written.push_str(&format!("({})", sql[paren + 1..close].split(',').map(str::trim).collect::<Vec<_>>().join(",")));
             j = close + 1;
         }
     }
@@ -435,6 +436,10 @@ fn cast_around(written: &str, dialect: Dialect, spot: Spot, server: &Server) -> 
     if written.ends_with("[]") {
         return Err(format!("{db} has no arrays: `::{written}` cannot be written as its cast."));
     }
+    // A float's precision is 1 to 53 bits wherever the cast stands, a bare placeholder's included.
+    if let Some(k) = written.find('(').filter(|&k| &written[..k] == "float") {
+        single_float(written, &written[k..])?;
+    }
     // Where MySQL takes only a literal or a bare `?`, the cast is the bare placeholder, and the
     // run time checks the value against the type written.
     if dialect == Dialect::Mysql {
@@ -476,6 +481,7 @@ fn cast_around(written: &str, dialect: Dialect, spot: Spot, server: &Server) -> 
         b if integer_type(b) && b.ends_with("unsigned") => cast("UNSIGNED"),
         b if integer_type(b) => cast("SIGNED"),
         "numeric" | "decimal" | "dec" | "fixed" => cast(&format!("DECIMAL{modifiers}")),
+        "float" if !modifiers.is_empty() => cast(if single_float(written, modifiers)? { "FLOAT" } else { "DOUBLE" }),
         "float4" | "real" | "float" => cast("FLOAT"),
         "float8" | "double" | "double precision" => cast("DOUBLE"),
         // A CAST to CHAR takes the connection's collation with IMPLICIT coercibility
@@ -495,6 +501,22 @@ fn cast_around(written: &str, dialect: Dialect, spot: Spot, server: &Server) -> 
         "bool" | "boolean" => Err(format!("MySQL has no boolean type to cast to: `::{written}` would make the value a number. Compare the parameter instead, or pass 1 or 0 and write `::int`.")),
         _ => Err(format!("MySQL's CAST has no type for `::{written}`: write MySQL's own `CAST(… AS …)`, whose types are SIGNED, UNSIGNED, DECIMAL, FLOAT, DOUBLE, CHAR, DATE, TIME, DATETIME, YEAR, JSON and BINARY.")),
     }
+}
+
+/// Whether a float of `bits` bits of precision is single precision (1 to 24) rather than double
+/// (25 to 53), as SQL and every database that writes `float(n)` read it; `None` past them.
+pub fn single_precision(bits: u64) -> Option<bool> {
+    match bits {
+        1..=24 => Some(true),
+        25..=53 => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether a written `float(n)` is single precision rather than double ([`single_precision`]), so
+/// that each dialect writes the type the author wrote; any other precision is refused.
+fn single_float(written: &str, modifiers: &str) -> Result<bool, String> {
+    modifiers.trim_matches(['(', ')']).trim().parse().ok().and_then(single_precision).ok_or_else(|| format!("A float's precision is 1 to 53 bits, as in `::float(24)` or `::float(53)`, not `::{written}`."))
 }
 
 /// A `::type` cast on SQL Server: its own `CAST(… AS …)`, to the type written where SQL Server has
@@ -523,6 +545,7 @@ fn sqlserver_cast(written: &str) -> Result<Option<(String, String)>, String> {
         "money" | "smallmoney" | "date" | "datetime" | "smalldatetime" | "uniqueidentifier" | "xml" | "sql_variant" => cast(base),
         "uuid" => cast("uniqueidentifier"),
         "real" | "float4" => cast("real"),
+        "float" if !modifiers.is_empty() => cast(if single_float(written, modifiers)? { "real" } else { "float" }),
         "float" | "float8" | "double" | "double precision" => cast("float"),
         "bit" | "bool" | "boolean" => cast("bit"),
         "text" | "ntext" => cast("nvarchar(max)"),
@@ -2657,6 +2680,26 @@ mod tests {
         assert_eq!(f.json.map(|c| c.schema), Some(serde_json::json!({"const": "it's"})));
         assert!(err("select :p::jsonb('{}' || '')", Dialect::Postgres).contains("only thing in the parentheses"));
         assert!(err("select :p::jsonb(x)", Dialect::Postgres).contains("takes one string"));
+    }
+
+    #[test]
+    fn a_float_cast_keeps_the_precision_written() {
+        // `float(n)` is single precision to 24 bits and double to 53, as Postgres reads it, in each
+        // dialect's own spelling; a bare `float` keeps the dialect's own meaning.
+        let expanded = |sql: &str, dialect: Dialect| expand(sql, find(sql, dialect, &Server::default()).unwrap(), dialect, &Server::default()).sql;
+        let sql = "select :a::float(24), :b::float(25), :c::float(53), :d::float, :e::real";
+        assert_eq!(expanded(sql, Dialect::Mysql), "select CAST(:a AS FLOAT), CAST(:b AS DOUBLE), CAST(:c AS DOUBLE), CAST(:d AS FLOAT), CAST(:e AS FLOAT)");
+        assert_eq!(expanded(sql, Dialect::Sqlserver), "select CAST(:a AS real), CAST(:b AS float), CAST(:c AS float), CAST(:d AS float), CAST(:e AS real)");
+        assert_eq!(expanded("select :a::FLOAT ( 24 ), :b::float(053)", Dialect::Sqlserver), "select CAST(:a AS real), CAST(:b AS float)");
+        // SQLite has one floating-point type, REAL, of 53 bits.
+        assert_eq!(expanded("select :a::float(24)", Dialect::Sqlite), "select CAST(:a AS REAL)");
+        for dialect in [Dialect::Mysql, Dialect::Sqlserver, Dialect::Sqlite] {
+            for written in ["float(0)", "float(54)", "float(24,2)", "float()", "float(2 5)"] {
+                assert!(err(&format!("select :p::{written}"), dialect).contains("precision is 1 to 53 bits"), "{written}");
+            }
+        }
+        // As a window frame's bound, where MySQL takes the bare placeholder, too.
+        assert!(err("select sum(x) over (order by x rows :n::float(54) preceding) from t", Dialect::Mysql).contains("precision is 1 to 53 bits"));
     }
 
     #[test]

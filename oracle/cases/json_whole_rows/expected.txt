@@ -19,6 +19,7 @@ renamed_subquery.sql: many () -> { doc: jsonb { a: int64, name: string } }
 renamed_table.sql: many () -> { doc: jsonb { id: int64, name: string, score: (number(double) | 'NaN' | 'Infinity' | '-Infinity')? } }
 renamed_view.sql: many () -> { doc: jsonb { id: int64, name: string } }
 same_name.sql: many () -> { id: int8, id: int8 } !! reylo14: Columns 1 and 2 are both named "id", and a row keeps only the last of them. Give one of them another name with `as`.
+scalar_star.sql: one () -> { doc: json { value: int32 } }
 subquery_row.sql: one () -> { rows: jsonb ({ id: int64, name: string })[]? }
 to_jsonb_star.sql: many () -> { j: jsonb { id: int64, name: string, score: (number(double) | 'NaN' | 'Infinity' | '-Infinity')? } }
 with_row.sql: one () -> { rows: jsonb ({ id: int64, name: string })[]? }

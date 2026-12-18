@@ -71,7 +71,6 @@ use crate::dialect::Dialect;
 use crate::host::{Host, Lazy};
 use crate::infer::{self, group_keys, Trust};
 use crate::resolution::{Kind, Operand};
-use crate::jsonshape::last_string;
 use crate::levels::{Columns, Level, Withs};
 use crate::pgtypes::oid;
 use syntax::postgres::protobuf::{self, node::Node as NodeEnum, SelectStmt};
@@ -97,6 +96,9 @@ pub struct Catalog {
     pub set_returning_operators: HashSet<String>,
     /// Names of set-returning functions one argument can call, in any schema: `(x).f` and `t.f` call `f` where `x` or `t` has no field of the name.
     pub set_returning_attributes: HashSet<String>,
+    /// Field selections that may call a volatile function, or a user's or extension's,
+    /// by name. None where the server refused the catalog question.
+    pub acting_attributes: Option<std::sync::Arc<HashSet<String>>>,
     /// Per relation, the column lists of its unique keys: every unique, valid, non-partial index
     /// over plain columns. This is the fact [`at_most_one`] rests on, and it is a fact about the
     /// database rather than about the statement — adding an index makes a read provably single
@@ -684,17 +686,16 @@ pub const MUTABLE_OPERATORS_QUERY: &str = "SELECT DISTINCT o.oprname::pg_catalog
 
 /// The functions one argument can call, as `(x).f` and `t.f` do where the value has no field `f`
 /// (none that takes `internal`, which no SQL value is),
-/// that return a set, are volatile, or are a user's or an extension's: `(proname, returns a set,
-/// may act)`, the last where an overload is volatile or a user's or an extension's, whose code the
-/// verdicts on what a statement does read. A built-in of any other kind returns one value, reads
-/// alone and raises the server's own errors.
+/// that return a set, may act (volatile or a user's or an extension's), or aggregate:
+/// (name, returns a set, may act, aggregates). Even `p.count` can mean `count(p)`.
 pub const ATTRIBUTE_FUNCTIONS_QUERY: &str = "SELECT p.proname::pg_catalog.text, pg_catalog.bool_or(p.proretset), \
-      pg_catalog.bool_or(p.provolatile OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" OR p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid) \
+      pg_catalog.bool_or(p.provolatile OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" OR p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid), \
+      pg_catalog.bool_or(p.prokind OPERATOR(pg_catalog.=) 'a'::pg_catalog.\"char\") \
     FROM pg_catalog.pg_proc p \
     WHERE p.pronargs OPERATOR(pg_catalog.>=) '1'::pg_catalog.int2 AND p.pronargs OPERATOR(pg_catalog.-) p.pronargdefaults OPERATOR(pg_catalog.<=) '1'::pg_catalog.int2 \
       AND NOT EXISTS (SELECT 1 FROM pg_catalog.generate_series(0, p.pronargs::pg_catalog.int4 OPERATOR(pg_catalog.-) 1) AS i \
         WHERE p.proargtypes[i] OPERATOR(pg_catalog.=) 'pg_catalog.internal'::pg_catalog.regtype::pg_catalog.oid) \
-      AND (p.proretset OR p.provolatile OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" OR p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid) \
+      AND (p.proretset OR p.prokind OPERATOR(pg_catalog.=) 'a'::pg_catalog.\"char\" OR p.provolatile OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" OR p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid) \
     GROUP BY p.proname";
 
 /// The answers the proofs have given while one public proof runs ([`answering`]), by what each was
@@ -1261,6 +1262,10 @@ fn output(s: &SelectStmt, n: i32) -> Option<&protobuf::Node> {
 struct From<'a> {
     items: Vec<Item<'a>>,
     conjuncts: Vec<Conjunct<'a>>,
+    /// The unflattened FROM, for field names shared with functions. Its visible columns
+    /// include renamed and derived outputs, not just the base tables' catalog columns.
+    clause: &'a [protobuf::Node],
+    level: OnceCell<Level>,
     /// The names of the statement's own and enclosing WITH queries, for resolving unqualified
     /// references. Only `with` introduces names when descending into a child statement.
     ctes: Vec<String>,
@@ -1335,7 +1340,7 @@ struct Conjunct<'a> {
 }
 
 /// The conjuncts of a condition's top-level `AND`.
-fn conjuncts_of(node: &protobuf::Node) -> Vec<&protobuf::Node> {
+pub(crate) fn conjuncts_of(node: &protobuf::Node) -> Vec<&protobuf::Node> {
     match node.node.as_ref() {
         Some(NodeEnum::BoolExpr(b)) if b.boolop == protobuf::BoolExprType::AndExpr as i32 => b.args.iter().flat_map(conjuncts_of).collect(),
         _ => vec![node],
@@ -1345,10 +1350,8 @@ fn conjuncts_of(node: &protobuf::Node) -> Vec<&protobuf::Node> {
 impl<'a> From<'a> {
     fn read(s: &'a SelectStmt, catalog: &Catalog) -> From<'a> {
         let ctes = with_names(s.with_clause.as_ref()).chain(catalog.enclosing_ctes.iter()).cloned().collect();
-        let mut from = From { items: Vec::new(), conjuncts: Vec::new(), ctes, using: Vec::new(), natural: false, refused: None, with: s.with_clause.as_ref(), one_row_ins: OnceCell::new() };
-        for item in &s.from_clause {
-            from.flatten(item, s.with_clause.as_ref(), false);
-        }
+        let mut from = From { items: Vec::new(), conjuncts: Vec::new(), clause: &s.from_clause, level: OnceCell::new(), ctes, using: Vec::new(), natural: false, refused: None, with: s.with_clause.as_ref(), one_row_ins: OnceCell::new() };
+        from.joins(&s.from_clause, catalog);
         if let Some(w) = s.where_clause.as_deref() {
             for node in conjuncts_of(w) {
                 from.conjuncts.push(Conjunct { node, may_pin: None, inner: true });
@@ -1365,20 +1368,39 @@ impl<'a> From<'a> {
         let (alias, renamed) = rv.alias.as_ref().map_or_else(|| (rv.relname.clone(), false), |a| (a.aliasname.clone(), !a.colnames.is_empty()));
         let item = Item { alias, source: Source::Relation(rv), nullable: false, proven_one: false, renamed, columns: Vec::new() };
         let conjuncts = where_clause.into_iter().flat_map(conjuncts_of).map(|node| Conjunct { node, may_pin: None, inner: true }).collect();
-        let mut from = From { items: vec![item], conjuncts, ctes, using: Vec::new(), natural: false, refused: None, with, one_row_ins: OnceCell::new() };
-        for item in joined {
-            from.flatten(item, with, false);
-        }
+        let mut from = From { items: vec![item], conjuncts, clause: joined, level: OnceCell::new(), ctes, using: Vec::new(), natural: false, refused: None, with, one_row_ins: OnceCell::new() };
+        from.joins(joined, catalog);
         from
     }
 
-    fn flatten(&mut self, node: &'a protobuf::Node, with: Option<&'a protobuf::WithClause>, nullable: bool) {
+    fn level(&self, catalog: &Catalog) -> &Level {
+        self.level.get_or_init(|| {
+            let withs = Withs::unknown(catalog.enclosing_ctes.iter().cloned()).with(self.with, &catalog.columns);
+            Level::of(self.clause, &withs, &catalog.columns)
+        })
+    }
+
+    /// An ON sees just the two sides of its join. Once the whole FROM is flat, discard
+    /// any conjunct the proof would read against a sibling instead, even by a bare name.
+    fn joins(&mut self, items: &'a [protobuf::Node], catalog: &Catalog) {
+        let mut tests = Vec::new();
+        for item in items {
+            self.flatten(item, false, &mut tests);
+        }
+        for (visible, test) in tests {
+            if visible.len() == self.items.len() || self.reads(test.node, catalog).is_some_and(|reads| reads.iter().all(|(i, _)| visible.contains(i))) {
+                self.conjuncts.push(test);
+            }
+        }
+    }
+
+    fn flatten(&mut self, node: &'a protobuf::Node, nullable: bool, tests: &mut Vec<(std::ops::Range<usize>, Conjunct<'a>)>) {
         let named = |a: &protobuf::Alias| (a.aliasname.clone(), !a.colnames.is_empty());
         let columns = |a: Option<&protobuf::Alias>| a.map(|a| a.colnames.iter().filter_map(field_name).map(String::from).collect()).unwrap_or_default();
         match node.node.as_ref() {
             Some(NodeEnum::RangeVar(rv)) => {
                 let (alias, renamed) = rv.alias.as_ref().map(named).unwrap_or_else(|| (rv.relname.clone(), false));
-                let cte = with.filter(|_| rv.schemaname.is_empty()).and_then(|w| {
+                let cte = self.with.filter(|_| rv.schemaname.is_empty()).and_then(|w| {
                     w.ctes.iter().find_map(|c| match c.node.as_ref() {
                         Some(NodeEnum::CommonTableExpr(c)) if c.ctename == rv.relname => Some((c, w.recursive)),
                         _ => None,
@@ -1419,11 +1441,11 @@ impl<'a> From<'a> {
                 };
                 let start = self.items.len();
                 if let Some(l) = j.larg.as_deref() {
-                    self.flatten(l, with, left);
+                    self.flatten(l, left, tests);
                 }
                 let middle = self.items.len();
                 if let Some(r) = j.rarg.as_deref() {
-                    self.flatten(r, with, right);
+                    self.flatten(r, right, tests);
                 }
                 let end = self.items.len();
                 // USING and NATURAL equate columns the parse tree does not spell out, so they
@@ -1439,7 +1461,7 @@ impl<'a> From<'a> {
                         (Vec::new(), false)
                     };
                     for node in conjuncts_of(quals) {
-                        self.conjuncts.push(Conjunct { node, may_pin: Some(may_pin.clone()), inner });
+                        tests.push((start..end, Conjunct { node, may_pin: Some(may_pin.clone()), inner }));
                     }
                 }
             }
@@ -1863,10 +1885,11 @@ impl<'a> From<'a> {
             Value::Object(map) => map.iter().any(|(key, child)| match key.as_str() {
                 "ColumnRef" => !self.column_is_deterministic(child, catalog),
                 "SubLink" | "SelectStmt" | "AIndirection" => true,
-                "TypeCast" => {
-                    let named = built_in(names(child.pointer("/type_name/names"))).is_some_and(|name| CAST_TYPES.iter().any(|(c, _)| *c == name) && catalog.cast_targets.as_ref().is_none_or(|t| t.contains(&name)));
-                    !named || child.get("arg").is_some_and(|arg| self.may_bring_collation(arg, catalog))
-                }
+                // A type named by the expression can bring a domain's collation, whether
+                // it is a cast target or the RETURNING type of a SQL/JSON expression.
+                "type_name" if !child.is_null() => !built_in(names(child.get("names"))).is_some_and(|name| {
+                    CAST_TYPES.iter().any(|(c, _)| *c == name) && catalog.cast_targets.as_ref().is_none_or(|t| t.contains(&name))
+                }),
                 "FuncCall" => {
                     let known = built_in(names(child.get("funcname"))).is_some_and(|name| infer::postgres_function_names().contains(&name.as_str()) && !catalog.user_operators.contains(&name));
                     !known || self.may_bring_collation(child, catalog)
@@ -1911,7 +1934,7 @@ impl<'a> From<'a> {
         let item = &self.items[i];
         match &item.source {
             Source::Relation(rv) => !item.renamed && relation_column_is_deterministic(catalog, &catalog_name(rv), column),
-            _ => self.through(i, catalog, |body, scope, columns| inner_name(column, body, columns).is_some_and(|inner| output_is_deterministic(body, &inner, scope))).unwrap_or(false),
+            _ => self.through(i, catalog, |body, scope, columns| output_is_deterministic(body, column, columns, scope)).unwrap_or(false),
         }
     }
 
@@ -2005,7 +2028,13 @@ impl<'a> From<'a> {
         }
         match parts.as_slice() {
             // A renamed table's columns are not the catalog's; a renamed subquery's go by their new names.
-            [q, column] => self.items.iter().position(|it| it.alias == *q && !(it.renamed && matches!(it.source, Source::Relation(_)))).map(|i| (i, column.to_string())),
+            [q, column] => {
+                let i = self.items.iter().position(|it| it.alias == *q && !(it.renamed && matches!(it.source, Source::Relation(_))))?;
+                if catalog.acting_attributes.as_ref().is_none_or(|names| names.contains(*column)) && !self.has_column(i, column, catalog) && !self.level(catalog).has_column(q, column) {
+                    return None;
+                }
+                Some((i, column.to_string()))
+            }
             [column] if self.merged(column) => None,
             [column] => {
                 let mut having = (0..self.items.len()).filter(|i| self.has_column(*i, column, catalog));
@@ -2043,10 +2072,7 @@ impl<'a> From<'a> {
         match n.node.as_ref() {
             Some(NodeEnum::ColumnRef(c)) => self.type_of(c, catalog),
             // A subquery reads the statement's WITH queries ([`Catalog::inside`]).
-            Some(NodeEnum::SubLink(l)) => {
-                let inside = catalog.inside(self.with, None);
-                scalar_type(l, &inside.enclosing_ctes, &inside)
-            }
+            Some(NodeEnum::SubLink(l)) => scalar_type(l, &catalog.inside(self.with, None)),
             _ => None,
         }
     }
@@ -2054,24 +2080,22 @@ impl<'a> From<'a> {
     /// The type of a column a value reads: of an item here, or of an enclosing query's relation.
     fn type_of(&self, c: &protobuf::ColumnRef, catalog: &Catalog) -> Option<u32> {
         if let Some((i, column)) = self.column(c, catalog) {
-            return match &self.items[i].source {
-                Source::Relation(rv) => catalog.column_types.get(&catalog_name(rv))?.get(&column).copied(),
-                Source::With(cte, _) if cte.aliascolnames.is_empty() => match cte.ctequery.as_deref()?.node.as_ref()? {
-                    NodeEnum::SelectStmt(sub) => output_type(sub, &column, &self.ctes, catalog),
-                    _ => None,
-                },
-                Source::Subquery(sub, _) => output_type(sub, &column, &self.ctes, catalog),
-                // As for a WITH query of the statement's own, a column list may rename a body with
-                // two columns of a name, which the body's names cannot tell apart.
-                Source::Enclosing(name) if self.items[i].columns.is_empty() => enclosing_body(catalog, name, |body, scope, own| if own.is_empty() { output_type(body, &column, &scope.enclosing_ctes, scope) } else { None }).flatten(),
-                _ => None,
-            };
+            return self.item_type(i, &column, catalog);
         }
         let local = matches!(c.fields.first().and_then(field_name), Some(q) if self.items.iter().any(|it| it.alias == q));
         if local {
             None
         } else {
             outer_column_type(c, catalog)
+        }
+    }
+
+    /// Read a derived column's type in the same scope and under the same column lists as
+    /// its keys. A WITH query nearer the projection can hide another of a different type.
+    fn item_type(&self, i: usize, column: &str, catalog: &Catalog) -> Option<u32> {
+        match &self.items[i].source {
+            Source::Relation(rv) if !self.items[i].renamed => catalog.column_types.get(&catalog_name(rv))?.get(column).copied(),
+            _ => self.through(i, catalog, |body, scope, columns| output_type(body, column, columns, scope)).flatten(),
         }
     }
 
@@ -2342,23 +2366,28 @@ fn with_query_at_most_one(cte: &protobuf::CommonTableExpr, dialect: Dialect, tru
 /// an operator other than a built-in spelling no user defined, which a volatile function may
 /// implement (`id = (0 +? 0)`); or a cast that may call a user's cast function.
 fn calls_volatile(node: &protobuf::Node, catalog: &Catalog) -> bool {
+    calls_volatile_in(node, catalog, None)
+}
+
+fn calls_volatile_in(node: &protobuf::Node, catalog: &Catalog, level: Option<&Level>) -> bool {
     let Ok(tree) = serde_json::to_value(node) else { return true };
-    fn walk(v: &Value, catalog: &Catalog) -> bool {
+    fn walk(v: &Value, catalog: &Catalog, level: Option<&Level>) -> bool {
         match v {
             Value::Object(map) => map.iter().any(|(key, child)| {
                 let volatile = match key.as_str() {
                     "FuncCall" => last_name(child.get("funcname")).is_none_or(|n| !catalog.functions.contains(&n) || catalog.volatile.contains(&n)),
+                    "ColumnRef" | "AIndirection" => infer::field_call(key, child, catalog.acting_attributes.as_deref(), level),
                     "AExpr" => operator_names(child).iter().any(|n| !trusted_operator(n, catalog)),
                     "TypeCast" => user_cast(child, catalog),
                     _ => false,
                 };
-                volatile || walk(child, catalog)
+                volatile || walk(child, catalog, if key == "SelectStmt" { None } else { level })
             }),
-            Value::Array(items) => items.iter().any(|i| walk(i, catalog)),
+            Value::Array(items) => items.iter().any(|i| walk(i, catalog, level)),
             _ => false,
         }
     }
-    walk(&tree, catalog)
+    walk(&tree, catalog, level)
 }
 
 /// The operators an `A_Expr` applies, by name: its own, or `<=` and `>=` for a BETWEEN.
@@ -2509,112 +2538,70 @@ fn only_relation<'s>(sub: &'s SelectStmt, ctes: &[String]) -> Option<(String, &'
     Some((catalog_name(rv), rv.alias.as_ref().map_or(rv.relname.as_str(), |a| a.aliasname.as_str())))
 }
 
-/// The type of a column of the one item `sub` reads, named by `c`: bare, or qualified by the
-/// item's name. The item is a relation, a WITH query in scope whose output column it is, or a
-/// subquery whose output column it is, renamed by position where its alias lists names
-/// (`(SELECT r.b FROM (SELECT x, y FROM u) AS r(a, b))`).
-fn projected(sub: &SelectStmt, c: &protobuf::ColumnRef, ctes: &[String], catalog: &Catalog) -> Option<u32> {
-    let parts: Vec<&str> = c.fields.iter().filter_map(field_name).collect();
-    let column = |alias: &str| match parts.as_slice() {
-        [column] => Some(*column),
-        [q, column] if *q == alias => Some(*column),
-        _ => None,
-    };
-    if sub.with_clause.is_none() && sub.larg.is_none() && sub.values_lists.is_empty() {
-        if let [only] = sub.from_clause.as_slice() {
-            if let Some(NodeEnum::RangeVar(rv)) = only.node.as_ref() {
-                if rv.schemaname.is_empty() && ctes.contains(&rv.relname) && rv.alias.as_ref().is_none_or(|a| a.colnames.is_empty()) {
-                    let name = column(rv.alias.as_ref().map_or(rv.relname.as_str(), |a| a.aliasname.as_str()))?;
-                    // A column list may rename a body with two columns of a name, which the body's
-                    // names cannot tell apart.
-                    return enclosing_body(catalog, &rv.relname, |body, scope, own| if own.is_empty() { output_type(body, name, &scope.enclosing_ctes, scope) } else { None }).flatten();
-                }
-            }
+/// The type of one value projected by a scalar subquery, FROM subquery or WITH query.
+/// Follow a plain column through the one item the statement reads, in that item's scope.
+fn projection_type(sub: &SelectStmt, value: &protobuf::Node, catalog: &Catalog) -> Option<u32> {
+    if let Some(NodeEnum::ColumnRef(c)) = value.node.as_ref() {
+        let [only] = sub.from_clause.as_slice() else { return None };
+        if !matches!(only.node, Some(NodeEnum::RangeVar(_) | NodeEnum::RangeSubselect(_))) {
+            return None;
         }
+        let from = From::read(sub, catalog);
+        let column = match c.fields.as_slice() {
+            [name] => field_name(name)?,
+            [q, name] if field_name(q)? == from.items.first()?.alias => field_name(name)?,
+            _ => return None,
+        };
+        return from.item_type(0, column, catalog);
     }
-    if let Some((relation, alias)) = only_relation(sub, ctes) {
-        return catalog.column_types.get(&relation)?.get(column(alias)?).copied();
-    }
-    if sub.with_clause.is_some() || sub.larg.is_some() || !sub.values_lists.is_empty() {
-        return None;
-    }
-    let [only] = sub.from_clause.as_slice() else { return None };
-    let Some(NodeEnum::RangeSubselect(r)) = only.node.as_ref() else { return None };
-    let alias = r.alias.as_ref()?;
-    let Some(NodeEnum::SelectStmt(inner)) = r.subquery.as_deref()?.node.as_ref() else { return None };
-    let name = column(&alias.aliasname)?;
-    if alias.colnames.is_empty() {
-        return output_type(inner, name, ctes, catalog);
-    }
-    // A name the alias lists is the inner value at its place, where each value is one column: a
-    // `*`, `t.*` or `(x).*` is as many as it expands to, which nothing here counts.
-    let values = row_values(inner)?;
-    if values.iter().any(|v| crate::infer::spreads(v)) {
-        return None;
-    }
-    let value = values.get(alias.colnames.iter().position(|n| field_name(n) == Some(name))?)?;
-    match value.node.as_ref() {
-        Some(NodeEnum::ColumnRef(inner_column)) => projected(inner, inner_column, ctes, catalog),
-        _ => match value_type(value, catalog, &|_| None) {
-            ValueType::Is(t) => Some(t),
-            _ => None,
-        },
+    match value_type(value, catalog, &|_| None) {
+        ValueType::Is(t) => Some(t),
+        _ => None,
     }
 }
 
-/// The type of the output column `name` of a subquery or WITH query, where the column is one of
-/// the one relation it reads, passed through (`*`, or a plain column under its own name or an
-/// alias), or a value under an alias whose type the SQL names, as the cast of `with input as
-/// (select :id::int as id)`. A grouping or an aggregate changes no plain column's type.
-fn output_type(sub: &SelectStmt, name: &str, ctes: &[String], catalog: &Catalog) -> Option<u32> {
+/// A column list renames by position. Keep that position through to the expression:
+/// two entries named `lower` can have different collations, or two named `id` different types.
+fn listed_value<'s>(sub: &'s SelectStmt, name: &str, columns: &[String]) -> Option<&'s protobuf::Node> {
+    let at = column_position(&renamed_names(sub, columns)?, name)?;
+    row_values(sub)?.get(at).copied()
+}
+
+/// The type of a derived column by its visible name.
+fn output_type(sub: &SelectStmt, name: &str, columns: &[String], catalog: &Catalog) -> Option<u32> {
+    if !columns.is_empty() || !sub.values_lists.is_empty() {
+        return projection_type(sub, listed_value(sub, name, columns)?, catalog);
+    }
     for target in &sub.target_list {
         let Some(NodeEnum::ResTarget(r)) = target.node.as_ref() else { continue };
-        let Some(value) = r.val.as_deref() else { continue };
-        let Some(NodeEnum::ColumnRef(c)) = value.node.as_ref() else {
-            if r.name == name {
-                return match value_type(value, catalog, &|_| None) {
-                    ValueType::Is(t) => Some(t),
-                    _ => None,
-                };
+        let value = r.val.as_deref()?;
+        match entry_name(r) {
+            EntryName::Named(own) if own == name => return projection_type(sub, value, catalog),
+            EntryName::Expands => {
+                let Some(NodeEnum::ColumnRef(c)) = value.node.as_ref() else { continue };
+                let (relation, alias) = only_relation(sub, &catalog.enclosing_ctes)?;
+                if c.fields.len() != 1 && !(c.fields.len() == 2 && field_name(&c.fields[0])? == alias) {
+                    continue;
+                }
+                if let Some(t) = catalog.column_types.get(&relation).and_then(|types| types.get(name)) {
+                    return Some(*t);
+                }
             }
-            continue;
-        };
-        if c.fields.last().is_some_and(|f| matches!(f.node, Some(NodeEnum::AStar(_)))) {
-            let (relation, _) = only_relation(sub, ctes)?;
-            if let Some(t) = catalog.column_types.get(&relation).and_then(|types| types.get(name)) {
-                return Some(*t);
-            }
-            continue;
-        }
-        let own = c.fields.iter().filter_map(field_name).last();
-        let out = if r.name.is_empty() { own } else { Some(r.name.as_str()) };
-        if out == Some(name) {
-            return projected(sub, c, ctes, catalog);
+            _ => {}
         }
     }
     None
 }
 
-/// The type of a scalar subquery's one column, where it is a column of the one relation the
-/// subquery reads (`(SELECT author_id FROM posts WHERE id = $1)`), or an expression whose type the
-/// build names without the subquery's columns (`(SELECT lower($1))`).
-fn scalar_type(l: &protobuf::SubLink, ctes: &[String], catalog: &Catalog) -> Option<u32> {
+/// The type of a scalar subquery's one column.
+fn scalar_type(l: &protobuf::SubLink, catalog: &Catalog) -> Option<u32> {
     if l.sub_link_type != protobuf::SubLinkType::ExprSublink as i32 {
         return None;
     }
     let Some(NodeEnum::SelectStmt(sub)) = l.subselect.as_deref()?.node.as_ref() else { return None };
     let values = row_values(sub)?;
     let [value] = values.as_slice() else { return None };
-    let value = *value;
-    let Some(NodeEnum::ColumnRef(c)) = value.node.as_ref() else {
-        // An expression's type where the build names it without the subquery's columns
-        // (`(select lower(:e))`).
-        return match value_type(value, catalog, &|_| None) {
-            ValueType::Is(t) => Some(t),
-            _ => None,
-        };
-    };
-    projected(sub, c, ctes, catalog)
+    projection_type(sub, value, catalog)
 }
 
 /// The name of every WITH query anywhere in a statement: what a host puts in
@@ -3026,46 +3013,12 @@ fn named_entry<'a>(s: &'a SelectStmt, name: &str) -> Named<'a> {
     found
 }
 
-/// The name Postgres gives an entry of a select list that has no alias, with its strength as
-/// Postgres's `FigureColname` ranks it (0 for `?column?`, 1 for a type's or `case`, 2 for a name
-/// of its own); `None` for an expression whose name the engine does not read, which may be any.
-fn implicit_name(node: &protobuf::Node) -> Option<(String, u8)> {
-    let unnamed = || Some(("?column?".to_string(), 0));
-    let last = |nodes: &[protobuf::Node]| nodes.last().and_then(field_name).map(String::from);
-    match node.node.as_ref()? {
-        NodeEnum::ColumnRef(c) => Some((last(&c.fields)?, 2)),
-        NodeEnum::FuncCall(f) => Some((last(&f.funcname)?, 2)),
-        NodeEnum::AExpr(e) if e.kind == protobuf::AExprKind::AexprNullif as i32 => Some(("nullif".into(), 2)),
-        NodeEnum::AExpr(_) | NodeEnum::AConst(_) | NodeEnum::BoolExpr(_) | NodeEnum::ParamRef(_) | NodeEnum::NullTest(_) | NodeEnum::BooleanTest(_) => unnamed(),
-        NodeEnum::TypeCast(t) => match implicit_name(t.arg.as_deref()?)? {
-            (name, 2) => Some((name, 2)),
-            _ => Some((last(&t.type_name.as_ref()?.names)?, 1)),
-        },
-        NodeEnum::CollateClause(c) => implicit_name(c.arg.as_deref()?),
-        NodeEnum::CaseExpr(c) => match c.defresult.as_deref() {
-            None => Some(("case".into(), 1)),
-            Some(d) => match implicit_name(d)? {
-                (name, 2) => Some((name, 2)),
-                _ => Some(("case".into(), 1)),
-            },
-        },
-        NodeEnum::CoalesceExpr(_) => Some(("coalesce".into(), 2)),
-        NodeEnum::AArrayExpr(_) => Some(("array".into(), 2)),
-        NodeEnum::RowExpr(_) => Some(("row".into(), 2)),
-        NodeEnum::GroupingFunc(_) => Some(("grouping".into(), 2)),
-        NodeEnum::MinMaxExpr(m) => Some((if m.op == protobuf::MinMaxOp::IsGreatest as i32 { "greatest" } else { "least" }.into(), 2)),
-        NodeEnum::SubLink(l) if l.sub_link_type == protobuf::SubLinkType::ExistsSublink as i32 => Some(("exists".into(), 2)),
-        NodeEnum::SubLink(l) if l.sub_link_type == protobuf::SubLinkType::ArraySublink as i32 => Some(("array".into(), 2)),
-        _ => None,
-    }
-}
-
 /// The name an entry of a select list gives its output column, as Postgres names it.
 enum EntryName {
     /// A `*`, `t.*` or `(composite).*`, whose columns keep their own names: an alias on one is
     /// ignored (`t.* as x`).
     Expands,
-    /// An alias, or the name Postgres gives an entry without one ([`implicit_name`]).
+    /// An alias, or the name Postgres gives an entry without one ([`crate::jsonshape::certain_name`]).
     Named(String),
     /// An expression whose name the engine does not read, which may be any.
     Unread,
@@ -3075,9 +3028,7 @@ enum EntryName {
 fn entry_name(r: &protobuf::ResTarget) -> EntryName {
     match r.val.as_deref() {
         Some(value) if crate::infer::spreads(value) => EntryName::Expands,
-        _ if !r.name.is_empty() => EntryName::Named(r.name.clone()),
-        Some(value) => implicit_name(value).map_or(EntryName::Unread, |(name, _)| EntryName::Named(name)),
-        None => EntryName::Unread,
+        _ => crate::jsonshape::certain_name(r).map_or(EntryName::Unread, EntryName::Named),
     }
 }
 
@@ -3419,7 +3370,7 @@ fn stable_output(s: &SelectStmt, at: usize, trust: &Trust, catalog: &Catalog) ->
 
 fn stable_expression(from: &From, e: &protobuf::Node, trust: &Trust, catalog: &Catalog) -> bool {
     // `json_array(select …)` is a query of its own before analysis makes it a subquery.
-    if mentions_window(e) || mentions(e, "SubLink") || mentions(e, "JsonArrayQueryConstructor") || mentions(e, "JsonArrayAgg") || mentions(e, "JsonObjectAgg") || calls_volatile(e, catalog) {
+    if mentions_window(e) || mentions(e, "SubLink") || mentions(e, "JsonArrayQueryConstructor") || mentions(e, "JsonArrayAgg") || mentions(e, "JsonObjectAgg") || calls_volatile_in(e, catalog, Some(from.level(catalog))) {
         return false;
     }
     // A user's function of any name may turn on the order too, an aggregate or one whose body
@@ -3599,22 +3550,24 @@ pub fn sort_probe(sql: &str, columns: &[String]) -> Option<(Option<String>, Vec<
     })
 }
 
-/// The names of a SELECT's output columns by position: an alias, or a column's own name, and
+/// The names of a SELECT's output columns by position: an alias, or the server's default, and
 /// `None` for an entry the engine does not name. `None` for the whole where the list holds `*`,
 /// `t.*` or `(composite).*`, whose width the statement does not say. A set operation's are its first arm's.
 fn output_names(s: &SelectStmt) -> Option<Vec<Option<String>>> {
     if let Some(left) = s.larg.as_deref() {
         return output_names(left);
     }
+    if let Some(row) = s.values_lists.first() {
+        return crate::levels::values_names(row);
+    }
     s.target_list
         .iter()
         .map(|t| {
             let Some(NodeEnum::ResTarget(r)) = t.node.as_ref() else { return Some(None) };
-            let column = matches!(r.val.as_deref().and_then(|v| v.node.as_ref()), Some(NodeEnum::ColumnRef(_)));
             match entry_name(r) {
                 EntryName::Expands => None,
-                EntryName::Named(name) if column || !r.name.is_empty() => Some(Some(name)),
-                _ => Some(None),
+                EntryName::Named(name) => Some(Some(name)),
+                EntryName::Unread => Some(None),
             }
         })
         .collect()
@@ -3629,6 +3582,15 @@ fn renamed_names(body: &SelectStmt, columns: &[String]) -> Option<Vec<Option<Str
     Some(names)
 }
 
+/// The position of the only column of this name in an output list.
+fn column_position(names: &[Option<String>], column: &str) -> Option<usize> {
+    let mut found = names.iter().enumerate().filter(|(_, n)| n.as_deref() == Some(column)).map(|(i, _)| i);
+    match (found.next(), found.next()) {
+        (Some(i), None) => Some(i),
+        _ => None,
+    }
+}
+
 /// `keys` of a SELECT's rows, each column by the name a column list gives it. A key whose column
 /// the statement's own names do not tell apart is dropped.
 fn renamed_keys(keys: Vec<Key>, body: &SelectStmt, columns: &[String]) -> Vec<Key> {
@@ -3636,15 +3598,8 @@ fn renamed_keys(keys: Vec<Key>, body: &SelectStmt, columns: &[String]) -> Vec<Ke
         return keys;
     }
     let (Some(names), Some(renamed)) = (output_names(body), renamed_names(body, columns)) else { return Vec::new() };
-    let at = |name: &str| {
-        let mut found = names.iter().enumerate().filter(|(_, n)| n.as_deref() == Some(name)).map(|(i, _)| i);
-        match (found.next(), found.next()) {
-            (Some(i), None) => Some(i),
-            _ => None,
-        }
-    };
     keys.into_iter()
-        .filter_map(|key| key.into_iter().map(|p| Some(Part { name: renamed.get(at(&p.name)?)?.clone()?, ..p })).collect())
+        .filter_map(|key| key.into_iter().map(|p| Some(Part { name: renamed.get(column_position(&names, &p.name)?)?.clone()?, ..p })).collect())
         .collect()
 }
 
@@ -3654,11 +3609,7 @@ fn inner_name(column: &str, body: &SelectStmt, columns: &[String]) -> Option<Str
         return Some(column.to_string());
     }
     let (names, renamed) = (output_names(body)?, renamed_names(body, columns)?);
-    let mut found = renamed.iter().enumerate().filter(|(_, n)| n.as_deref() == Some(column)).map(|(i, _)| i);
-    match (found.next(), found.next()) {
-        (Some(i), None) => names.get(i)?.clone(),
-        _ => None,
-    }
+    names.get(column_position(&renamed, column)?)?.clone()
 }
 
 /// `f` of a view's defining SELECT, as `pg_get_viewdef` prints it; `None` where it does not parse
@@ -3694,14 +3645,18 @@ fn parsed_statement<T>(definition: &str, f: impl FnOnce(&NodeEnum) -> T) -> Opti
     Some(f(stmt.stmt.as_deref()?.node.as_ref()?))
 }
 
-/// Whether output column `name` of a SELECT certainly carries no nondeterministic collation.
-fn output_is_deterministic(s: &SelectStmt, name: &str, catalog: &Catalog) -> bool {
+/// Whether the column a SELECT exposes as `name` certainly carries no nondeterministic collation.
+fn output_is_deterministic(s: &SelectStmt, name: &str, columns: &[String], catalog: &Catalog) -> bool {
     if s.larg.is_some() || s.rarg.is_some() || !s.values_lists.is_empty() {
         return false;
     }
     let from = From::read(s, catalog);
     if from.refused.is_some() {
         return false;
+    }
+    let deterministic = |value: &protobuf::Node| !mentions(value, "CollateClause") && serde_json::to_value(value).is_ok_and(|tree| !from.may_bring_collation(&tree, catalog));
+    if !columns.is_empty() {
+        return listed_value(s, name, columns).is_some_and(deterministic);
     }
     s.target_list.iter().any(|target| {
         let Some(NodeEnum::ResTarget(r)) = target.node.as_ref() else { return false };
@@ -3716,7 +3671,7 @@ fn output_is_deterministic(s: &SelectStmt, name: &str, catalog: &Catalog) -> boo
                 };
                 i.is_some_and(|i| from.item_column_is_deterministic(i, name, catalog))
             }
-            (EntryName::Named(out), _) => out == name && !mentions(value, "CollateClause") && serde_json::to_value(value).is_ok_and(|tree| !from.may_bring_collation(&tree, catalog)),
+            (EntryName::Named(out), _) => out == name && deterministic(value),
             _ => false,
         }
     })
@@ -4035,7 +3990,10 @@ fn catalog_name(rv: &protobuf::RangeVar) -> String {
 /// - A bare NULL is no value where the statement compares one by `=` ([`Catalog::null_equals`]):
 ///   under `transform_null_equals`, `id = NULL` is `id IS NULL`, which every NULL key matches.
 fn equality_bounds(catalog: &Catalog, relation: &str, column: &str, value: &protobuf::Node, type_of: &dyn Fn(&protobuf::Node) -> Option<u32>) -> bool {
-    if mentions(value, "CollateClause") || calls_volatile(value, catalog) || (catalog.null_equals && infer::is_null_constant(value)) {
+    // A reference whose column type the FROM resolved is a column even when a volatile
+    // function goes by the same name.
+    let column_read = matches!(value.node.as_ref(), Some(NodeEnum::ColumnRef(_))) && type_of(value).is_some();
+    if mentions(value, "CollateClause") || (!column_read && calls_volatile(value, catalog)) || (catalog.null_equals && infer::is_null_constant(value)) {
         return false;
     }
     let Some(column_type) = catalog.column_types.get(relation).and_then(|types| types.get(column)).copied() else { return true };
@@ -4099,7 +4057,11 @@ fn value_type(value: &protobuf::Node, catalog: &Catalog, type_of: &dyn Fn(&proto
             _ => ValueType::Adapts,
         },
         Some(NodeEnum::TypeCast(t)) => {
-            let name = t.type_name.as_ref().filter(|n| n.array_bounds.is_empty() && !n.setof && !n.pct_type).and_then(|n| last_string(&n.names));
+            // A domain in another schema can share a built-in's name but compare as a
+            // different type. Only pg_catalog or an unambiguous short name identifies it.
+            let name = t.type_name.as_ref().filter(|n| n.array_bounds.is_empty() && !n.setof && !n.pct_type).and_then(|n| {
+                infer::builtin_name(&n.names).filter(|name| n.names.len() == 2 || catalog.cast_targets.as_ref().is_none_or(|targets| targets.contains(name)))
+            });
             match name.and_then(|n| CAST_TYPES.iter().find(|(c, _)| *c == n).map(|(_, o)| *o)) {
                 Some(o) => ValueType::Is(o),
                 None => ValueType::Unnamed,
@@ -4453,7 +4415,7 @@ fn scalar_of(sub: &SelectStmt) -> protobuf::Node {
 }
 
 /// The value at place `at` of the one row of `sub`, a row of `count` values, as a scalar subquery
-/// of its own: `(SELECT r.f2 FROM (<sub>) AS r(f1, f2))`, which [`projected`] types by place.
+/// of its own: `(SELECT r.f2 FROM (<sub>) AS r(f1, f2))`, which [`output_type`] types by place.
 fn field_of(sub: &SelectStmt, at: usize, count: usize) -> protobuf::Node {
     let string = |s: String| protobuf::Node { node: Some(NodeEnum::String(protobuf::String { sval: s })) };
     let from = protobuf::RangeSubselect {
@@ -4821,7 +4783,7 @@ mod tests {
     use super::*;
 
     fn catalog() -> Catalog {
-        let mut c = Catalog::default();
+        let mut c = Catalog { acting_attributes: Some(Default::default()), ..Catalog::default() };
         c.unique_keys.insert("users".into(), vec![vec!["id".into()], vec!["email".into()]]);
         c.unique_keys.insert("posts".into(), vec![vec!["id".into()]]);
         for f in ["count", "lower", "abs", "floor"] {
@@ -5129,6 +5091,10 @@ mod tests {
         let mut cast = joined();
         cast.cast_targets = Some(HashSet::new());
         assert!(at_most_one("select email from users where id = (1 + 2)::int8", Dialect::Postgres, &Trust::default(), &cast).is_err());
+        assert_eq!(at_most_one("select email from users where id = '7'::pg_catalog.int8", Dialect::Postgres, &Trust::default(), &cast), Ok(()));
+        // The unqualified name may instead be a domain over a different type.
+        assert!(at_most_one("select email from users where id = '7'::int8", Dialect::Postgres, &Trust::default(), &cast).is_err());
+        cast.cast_targets.as_mut().unwrap().insert("int8".into());
         assert_eq!(at_most_one("select email from users where id = '7'::int8", Dialect::Postgres, &Trust::default(), &cast), Ok(()));
     }
 
@@ -5415,6 +5381,7 @@ mod tests {
             functions: set(&["generate_series", "unnest", "count", "sum", "max", "abs", "lower"]),
             set_returning: set(&["generate_series", "unnest"]),
             set_returning_operators: HashSet::new(),
+            acting_attributes: Some(Default::default()),
             unique_keys: [
                 ("todos".to_string(), key(&["id"])),
                 ("org_members".to_string(), key(&["org_id", "user_id"])),

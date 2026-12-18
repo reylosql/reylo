@@ -129,7 +129,7 @@
       }
     },
     {
-      "src": "^/docs/(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|protocol|migrate)/?$",
+      "src": "^/docs/(typescript|rust|configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|prisma-postgres|d1|turso|hyperdrive|aurora-dsql|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|linting|codegen|database-per-tenant|lsp|typedefs|protocol|migrate)/?$",
       "has": [
         {
           "type": "header",
@@ -229,10 +229,66 @@
       }
     },
     {
-      "src": "^/(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs)(?:/|/index\\.html)$",
+      "src": "^/(typescript|rust|configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs)(?:/|/index\\.html)$",
       "status": 308,
       "headers": {
         "Location": "/docs/$1"
+      }
+    },
+    {
+      "src": "^/(?:docs/)?cli(?:/|/index\\.html)?$",
+      "status": 308,
+      "headers": {
+        "Location": "/docs/reylo/cli"
+      }
+    },
+    {
+      "src": "^/(?:docs/)?cli\\.md/?$",
+      "status": 308,
+      "headers": {
+        "Location": "/docs/reylo/cli.md"
+      }
+    },
+    {
+      "src": "^/(?:docs/)?inference(?:/|/index\\.html)?$",
+      "status": 308,
+      "headers": {
+        "Location": "/docs#inference"
+      }
+    },
+    {
+      "src": "^/(?:docs/)?inference\\.md/?$",
+      "status": 308,
+      "headers": {
+        "Location": "/docs.md"
+      }
+    },
+    {
+      "src": "^/(?:docs/)?faq(?:/|/index\\.html)?$",
+      "status": 308,
+      "headers": {
+        "Location": "/docs"
+      }
+    },
+    {
+      "src": "^/(?:docs/)?faq\\.md/?$",
+      "status": 308,
+      "headers": {
+        "Location": "/docs.md"
+      }
+    },
+    {
+      "src": "^/(?:docs/)?custom-lint-rules(?:/|/index\\.html)?$",
+      "status": 308,
+      "headers": {
+        "Location": "/docs/linting#custom-lint-rules"
+      }
+    },
+    {
+      "src": "^/(?:docs/)?custom-lint-rules\\.md/?$",
+      "status": 308,
+      "headers": {
+        "Location": "/docs/linting.md"
       }
     },
     {
@@ -264,7 +320,7 @@
       }
     },
     {
-      "src": "^/(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|migrate)\\.md/$",
+      "src": "^/(typescript|rust|configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|migrate)\\.md/$",
       "status": 308,
       "headers": {
         "Location": "/docs/$1.md"
@@ -284,7 +340,12 @@
     },
     {
       "source": "/inference",
-      "destination": "/docs/inference",
+      "destination": "/docs#inference",
+      "permanent": true
+    },
+    {
+      "source": "/docs/inference",
+      "destination": "/docs#inference",
       "permanent": true
     },
     {
@@ -294,7 +355,17 @@
     },
     {
       "source": "/faq",
-      "destination": "/docs/faq",
+      "destination": "/docs",
+      "permanent": true
+    },
+    {
+      "source": "/docs/faq",
+      "destination": "/docs",
+      "permanent": true
+    },
+    {
+      "source": "/docs/custom-lint-rules",
+      "destination": "/docs/linting#custom-lint-rules",
       "permanent": true
     },
     {
@@ -394,7 +465,12 @@
     },
     {
       "source": "/cli",
-      "destination": "/docs/cli",
+      "destination": "/docs/reylo/cli",
+      "permanent": true
+    },
+    {
+      "source": "/docs/cli",
+      "destination": "/docs/reylo/cli",
       "permanent": true
     },
     {
@@ -443,7 +519,7 @@
       "permanent": true
     },
     {
-      "source": "/:page(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|migrate).md",
+      "source": "/:page(typescript|rust|configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|migrate).md",
       "destination": "/docs/:page.md",
       "permanent": true
     },
@@ -548,7 +624,7 @@
       ]
     },
     {
-      "source": "/docs/:page(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|protocol|migrate)",
+      "source": "/docs/:page(typescript|rust|configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|prisma-postgres|d1|turso|hyperdrive|aurora-dsql|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|linting|codegen|database-per-tenant|lsp|typedefs|protocol|migrate)",
       "headers": [
         {
           "key": "Vary",
@@ -557,7 +633,7 @@
       ]
     },
     {
-      "source": "/docs/:page(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|protocol|migrate)/",
+      "source": "/docs/:page(typescript|rust|configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|prisma-postgres|d1|turso|hyperdrive|aurora-dsql|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|linting|codegen|database-per-tenant|lsp|typedefs|protocol|migrate)/",
       "headers": [
         {
           "key": "Vary",

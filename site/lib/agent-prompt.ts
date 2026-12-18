@@ -11,7 +11,7 @@ export const agentPromptFiles = {
 export const HOME_AGENT_PROMPT = `Set up Reylo in this project. Reylo has two parts — Reylo Engine (SQL query type inference and codegen for TypeScript) and Reylo Migrate (declarative schema.sql migrations) — which can be used together or on their own. Fetch any docs page as Markdown with Accept: text/markdown, or read the full index at https://reylo.dev/llms.txt.
 
 1. Detect the project's database and what the user wants (typed SQL queries, migrations, or both). Ask first if unclear.
-2. For TypeScript typed .sql imports: follow https://reylo.dev/docs/typescript (install reylo and typescript@rc, configure contentMappers and the runtime/bundler plugin, and check matching examples at https://github.com/reylosql/reylo/tree/main/examples).
+2. For TypeScript typed .sql imports: follow https://reylo.dev/docs/typescript (install reylo and typescript, configure contentMappers and the runtime/bundler plugin, and check matching examples at https://github.com/reylosql/reylo/tree/main/examples).
 3. For declarative schema.sql migrations: follow https://reylo.dev/docs/migrate and https://reylo.dev/docs/migrate/usage (install the reylo CLI, configure DATABASE_URL or .reylo.yaml, run reylo migrate init, and ask before dropping any column or table).
 4. Install the matching agent skill(s) for future sessions: npx skills add reylosql/reylo --skill reylo and/or npx skills add reylosql/reylo --skill reylo-migrate.
 `;

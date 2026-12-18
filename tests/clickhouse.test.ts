@@ -718,8 +718,75 @@ test("ClickHouse: what cannot be typed is an error at its place", { skip: clickh
   }
 });
 
+test("ClickHouse: a statement whose check would run code past the server is refused before anything is described", { skip: clickhouseLive, timeout: 120_000 }, async () => {
+  // The script is never there: the check runs it nowhere.
+  const db = await clickhouseDatabase("reylo_clickhouse_runs", `${SCHEMA};\nCREATE TABLE ex (r String) ENGINE = Executable('reylo_missing.sh', TabSeparated);\nCREATE VIEW over_ex AS SELECT r FROM ex`);
+  try {
+    const root = project(db.url);
+    const listed = await db.client.query({ query: "SELECT count() AS n FROM system.functions WHERE name = 'aiGenerate'", format: "JSONEachRow" });
+    const ai = Number(((await listed.json()) as { n: string | number }[])[0]!.n) > 0;
+    const files = {
+      "table.sql": "SELECT r FROM ex",
+      "view.sql": "SELECT r FROM over_ex",
+      "function.sql": "SELECT * FROM executable('reylo_missing.sh', TabSeparated, 'r String')",
+      "serial.sql": "SELECT (SELECT generateSerialID('reylo_runs')) AS n",
+      ...(ai ? { "ai.sql": "SELECT aiGenerate({prompt:String}) AS answer", "materialized.sql": "SELECT aiGenerate(materialize({prompt:String})) AS answer" } : {}),
+    };
+    const found = await transform(root, files);
+    const of = (name: string) => found[name]!.diagnostics.map((d) => d.messageText).join("\n");
+    assert.match(of("table.sql"), /^ClickHouse runs the command of the Executable table [\w.]+\.ex as it checks a statement that reads it/);
+    assert.match(of("view.sql"), /^ClickHouse runs the command of the Executable table [\w.]+\.ex in the query of the view [\w.]+\.over_ex/);
+    // A session's filter and row limit must not hide the view or its source from the guard.
+    const limited = await transform(project(`${db.url}?ch_limit=1&ch_additional_result_filter=0`), { "view.sql": files["view.sql"] });
+    assert.equal(limited["view.sql"]!.diagnostics[0]!.messageText, of("view.sql"));
+    assert.match(of("function.sql"), /^ClickHouse runs the command of executable\(…\)/);
+    assert.match(of("serial.sql"), /^generateSerialID\(…\) stands in a subquery that gives a value/);
+    // The populated MergeTree's key lets the planner build an IN set while checking an
+    // INSERT. Its expression throws only if ClickHouse actually reads the second row.
+    const read = "SELECT id FROM users WHERE id IN (SELECT throwIf(number > 0) FROM numbers(2))";
+    const copy = "INSERT INTO orders (id)";
+    const sets = {
+      "limit.sql": `${copy} ${read} LIMIT 1`,
+      "order.sql": `${copy} ${read} ORDER BY id`,
+      "group.sql": `${copy} ${read} GROUP BY id SETTINGS use_index_for_in_with_subqueries = 1`,
+      "cte.sql": `${copy} WITH s AS (${read} LIMIT 1 SETTINGS use_index_for_in_with_subqueries = 1) SELECT id FROM s`,
+      "union.sql": `${copy} SELECT 0 SETTINGS max_threads = 1 UNION ALL ${read}`,
+      "member.sql": "INSERT INTO users (id, name, role) SELECT id, name, 'member' FROM users",
+      "large.sql": "INSERT INTO users (tags, created) SELECT range(15000), now64(9)",
+      "columns.sql": `${copy} SELECT 'abc' UNION ALL SELECT name FROM users`,
+      "materialized_number.sql": `${copy} SELECT materialize('abc')`,
+    };
+    const checked = await transform(root, {
+      ...sets,
+      "null.sql": `${copy} SELECT CAST(NULL, 'Nullable(UInt64)') SETTINGS insert_null_as_default = 0`,
+      "early.sql": `${copy} SETTINGS insert_null_as_default = 0 SELECT CAST(NULL, 'Nullable(UInt64)') AS id`,
+      "target.sql": `INSERT INTO orders (missing) ${read} LIMIT 1`,
+      "number.sql": `${copy} SELECT 'abc'`,
+      "role.sql": "INSERT INTO users (id, name, role) SELECT id, name, 'manager' FROM users",
+      "large_role.sql": "INSERT INTO users (tags, role) SELECT range(15000), 'manager'",
+      "folded.sql": "INSERT INTO users (role) WITH s AS (SELECT concat('man', 'ager') AS r) SELECT r FROM s",
+      "same.sql": `${copy} SELECT 'abc' UNION ALL SELECT 'abc'`,
+    });
+    for (const name of Object.keys(sets)) assert.deepEqual(checked[name]!.diagnostics, [], name);
+    assert.match(checked["null.sql"]!.diagnostics[0]!.messageText, /NULL/);
+    assert.match(checked["early.sql"]!.diagnostics[0]!.messageText, /NULL/);
+    assert.match(checked["target.sql"]!.diagnostics[0]!.messageText, /missing/);
+    for (const name of ["number.sql", "same.sql"]) assert.match(checked[name]!.diagnostics[0]!.messageText, /abc/);
+    for (const name of ["role.sql", "folded.sql", "large_role.sql"]) assert.match(checked[name]!.diagnostics[0]!.messageText, /manager/);
+    const roomy = await transform(project(`${db.url}?ch_max_query_size=1048576&ch_max_ast_elements=50000`), { "large.sql": sets["large.sql"] });
+    assert.deepEqual(roomy["large.sql"]!.diagnostics, []);
+    if (ai) {
+      assert.match(of("ai.sql"), /aiGenerate calls a model's provider\. Give it an argument written as materialize\(…\), ClickHouse's own function that turns a value into a full column/);
+      // Past the check, a server with no provider's credentials refuses the call on its own.
+      assert.doesNotMatch(of("materialized.sql"), /materialize\(…\), ClickHouse's own function/);
+    }
+  } finally {
+    await db.drop();
+  }
+});
+
 test("ClickHouse: a write returns no rows, and is checked against its table", { skip: clickhouseLive, timeout: 120_000 }, async () => {
-  const db = await clickhouseDatabase("reylo_clickhouse_writes", `${SCHEMA};\nCREATE TABLE things (id UInt64, format String, d Dynamic, v Variant(UInt64, String), tags Array(UInt8), items Nested(sku String, quantity UInt32)) ENGINE = MergeTree ORDER BY id`);
+  const db = await clickhouseDatabase("reylo_clickhouse_writes", `${SCHEMA};\nCREATE TABLE things (id UInt64, format String, d Dynamic, v Variant(UInt64, String), tags Array(UInt8), items Nested(sku String, quantity UInt32)) ENGINE = MergeTree ORDER BY id;\nCREATE TABLE opaque (v Variant(UInt8, String), j JSON) ENGINE = Memory`);
   // What the type check says of a parameter written as it is to a column that keeps another type.
   const unkept = (written: string, column: string, type: string, fix: string) => `${written} is written as it is to the column ${column}, of the type ${type}. ClickHouse converts a value of another type to the column's, and changes one the column cannot hold without an error. ${fix}`;
   // And of a value the statement computes with a parameter, which has the type the server describes it with: at the
@@ -732,6 +799,8 @@ test("ClickHouse: a write returns no rows, and is checked against its table", { 
     const files = {
       "add.sql": "INSERT INTO orders (id, user_id, total, note) VALUES ({id:UInt64}, {user:UInt64}, {total:Decimal(18, 2)}, {note:Nullable(String)})",
       "copy.sql": "INSERT INTO orders SELECT id + {offset:UInt64}, user_id, total, note FROM orders",
+      // A Variant's field says no member type and a JSON field is not a literal.
+      "opaque.sql": `INSERT INTO opaque SELECT CAST(toUInt8(7), 'Variant(UInt8, String)'), CAST('{"a":1}', 'JSON')`,
       "remove.sql": "DELETE FROM orders WHERE id = {id:UInt64}",
       "bad_column.sql": "INSERT INTO orders (id, nope) VALUES ({id:UInt64}, 1)",
       "bad_where.sql": "DELETE FROM orders WHERE nope = {id:UInt64}",
@@ -834,6 +903,7 @@ test("ClickHouse: a write returns no rows, and is checked against its table", { 
       "null_computed.sql": "INSERT INTO users (id, name, age) VALUES ({id:UInt64}, 'n', nullIf({age:UInt8}, 0))",
     };
     const found = await transform(root, files);
+    assert.deepEqual(found["opaque.sql"]!.diagnostics, []);
     for (const name of ["add.sql", "copy.sql", "remove.sql", "set.sql", "alter_set.sql", "copy_one.sql", "remove_in.sql", "converted.sql", "mapped.sql", "placed.sql", "variant_literal.sql", "cast_dynamic.sql", "wrapped.sql", "starred.sql", "computed_cast.sql", "kept_rows.sql", "kept_wider.sql", "dynamic.sql", "settings_first.sql", "zoned_cast.sql", "sum.sql", "sum_values.sql", "label.sql", "label_set.sql", "label_case.sql", "label_same.sql", "null_named.sql", "sum_folded.sql", "label_filled_source.sql"] as const) assert.deepEqual(found[name]!.diagnostics, [], name);
     assert.deepEqual(marked(files["sum_wide.sql"], found["sum_wide.sql"]!.diagnostics), [["This value of the type UInt32 depends on a parameter and is written to the column age, of the type UInt8. ClickHouse converts a value of another type to the column's, and changes one the column cannot hold without an error. Give each parameter the value is computed from a type the column keeps, or convert the value in the statement, as CAST(… AS UInt8) does.", "{a:UInt8} + {b:UInt16}"]]);
     const converted = (value: string, to: string) => `This value of the type ${value} depends on a parameter and is written to the column age, of the type UInt8. ClickHouse converts a value of another type to the column's, and changes one the column cannot hold without an error. Convert the value in the statement, as CAST(… AS ${to}) does.`;

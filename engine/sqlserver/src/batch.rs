@@ -251,8 +251,9 @@ pub struct Found<'a> {
     /// The batch's `declare`s before the statement, each with its `;`, which a probe of its
     /// columns starts with.
     pub prelude: String,
-    /// The variables declared before the statement, each with its type's name (`nvarchar`), but
-    /// table variables.
+    /// The variables declared before the statement, each with its type's name as SQL Server's
+    /// catalog writes it ([`crate::cardinality::system_type`]: `real` of `float(24)`), but table
+    /// variables.
     pub variables: Vec<(String, String)>,
 }
 
@@ -317,8 +318,7 @@ fn visit<'a>(statements: &'a [Statement], conditional: bool, w: &mut Walk<'a>) -
                     w.prelude.push_str(&format!("DECLARE {declare};\n"));
                     if let (Some(name), Some(ty)) = (declare.names.first(), &declare.data_type) {
                         if !matches!(ty, DataType::Table(_) | DataType::NamedTable { .. }) {
-                            let ty = ty.to_string();
-                            w.variables.push((name.value.clone(), ty.split('(').next().unwrap_or_default().trim().to_ascii_lowercase()));
+                            w.variables.push((name.value.clone(), crate::cardinality::system_type(ty)));
                         }
                     }
                 }
@@ -465,6 +465,10 @@ mod tests {
         let statements = parse("declare @a int = 1, @b nvarchar(10) = N'x'\ndeclare @t table (id int)\nselect @a as a, @b as b").unwrap();
         assert_eq!(read_prelude(&statements), "DECLARE @a INT = 1;\nDECLARE @b NVARCHAR(10) = N'x';\nDECLARE @t TABLE(id INT);\n");
         assert_eq!(read(&statements).results[0].variables, [("@a".to_string(), "int".to_string()), ("@b".to_string(), "nvarchar".to_string())]);
+        // A `float` of at most 24 bits is declared a `real`, and any wider a `float`.
+        let statements = parse("declare @r float(24) = 1, @f float(25) = 1, @q [real] = 1, @d double precision = 1\nselect @r as r").unwrap();
+        let types: Vec<String> = read(&statements).results[0].variables.iter().map(|(_, ty)| ty.clone()).collect();
+        assert_eq!(types, ["real", "float", "real", "float"]);
         // A word that only looks like `return`, and a `case … end` in a block.
         assert!(parse("select [return] from t").is_some());
         assert_eq!(per_run_of("while @i < 3 begin set @i = case when @i > 1 then 3 else @i + 1 end select @i as i end"), 2);

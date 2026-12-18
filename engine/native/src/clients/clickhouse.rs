@@ -303,7 +303,9 @@ impl Answerer<Describe> for Answers<'_> {
             // Another session's lock on a table the statement names ([`lock`]).
             Ok(Outcome::Refused { code, .. }) if lock(code.as_deref()).is_some() => Err(lock(code.as_deref()).expect("matched")),
             // The statement's error, or one a catalog query is refused with, which the engine reads.
-            Ok(Outcome::Refused { message, code: Some(code), .. }) if code.parse().is_ok_and(server_errors::clickhouse) => Ok(Err(DbError { message, code: Some(code), position: None })),
+            // On 25.11 a short input to parseDateTime raises NOT_ENOUGH_SPACE, the same code
+            // as a full disk. Only the parser's answer lets the engine try another input.
+            Ok(Outcome::Refused { message, code: Some(code), .. }) if code.parse().is_ok_and(server_errors::clickhouse) || (code == "243" && plain(&message).starts_with("Unable to parse fragment ")) => Ok(Err(DbError { message, code: Some(code), position: None })),
             // Any other, as a query cancelled, a timeout, the server's memory or its limit on
             // queries, or a remote source `s3()` reads unreachable: not the statement's, so nothing
             // is kept as its error, and the next analysis asks again.
@@ -462,6 +464,8 @@ mod tests {
             // A query cancelled, as by `KILL QUERY`, and a timeout: the server's, before its answer began.
             (error(500, Some(394), "Code: 394. DB::Exception: Query was cancelled. (QUERY_WAS_CANCELLED)"), None),
             (error(500, Some(159), "Code: 159. DB::Exception: Timeout exceeded: elapsed 1 seconds. (TIMEOUT_EXCEEDED)"), None),
+            (error(500, Some(243), "Code: 243. DB::Exception: Cannot reserve space on disk. (NOT_ENOUGH_SPACE)"), None),
+            (error(500, Some(243), "Code: 243. DB::Exception: Unable to parse fragment %d from a: input too short. (NOT_ENOUGH_SPACE)"), Some("243")),
             // The server's memory, once its answer had begun: no header, the code in the answer, as
             // `output_format_json_valid_output_on_exception` writes it.
             (error(200, None, r#"{"exception": "Code: 241. DB::Exception: Memory limit (total) exceeded. (MEMORY_LIMIT_EXCEEDED)"}"#), None),

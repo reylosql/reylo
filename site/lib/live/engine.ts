@@ -7,7 +7,7 @@ import { EngineCore, type Analysis, type Instantiate } from '../../../src/engine
 // jco's output carries no declarations: src/engine-core.ts types it.
 import * as component from '../../.playground/engine.js';
 
-/** A statement's Rust types as the docs show them (`Query { … }` and what `.run()` returns), or why `#[reylo::query]` types none. */
+/** A statement's Rust types as the docs show them (`Query { … }` and what `.run()` returns), or why `#[reylo::sql]` types none. */
 export type RustTypes = { params: string; returns: string } | { error: string };
 
 /** The engine, and where its component has one (a release built before it has none), its printer of an analysis's Rust types. */

@@ -1,8 +1,20 @@
-# Migrating from Drizzle
+# Reylo vs. Drizzle
 
-> Move a Drizzle project's queries, schema, and migrations to Reylo. Covers sharing your Drizzle connection, converting queries, SQL schema rules, Reylo Migrate, and deployment.
+> Compare Reylo with Drizzle ORM and Drizzle Kit, then adopt Reylo incrementally on your existing Drizzle connection or move migrations to Reylo Migrate.
 
-Pass your Drizzle `db`, `tx`, or nested savepoint straight to `.run()` to adopt [Reylo](https://reylo.dev/) incrementally without replacing your database client:
+Drizzle types queries from a TypeScript schema, while [Reylo](https://reylo.dev/) infers types from your live database. See [all comparisons](https://reylo.dev/docs/compare):
+
+| Capability | Reylo | Drizzle |
+| --- | --- | --- |
+| Source of truth | Live dev database + `schema.sql` | TypeScript schema files (`pgTable`, `mysqlTable`, `sqliteTable`) |
+| Complex SQL | Full dialect SQL (CTEs, window functions, `LATERAL`, `RETURNING`, set ops) typed automatically | Raw `sql` fragments lose inference and require manual generics |
+| Nested JSON & JSON Schema | Structurally typed `json_agg` / `json_build_object` trees and JSON Schema `CHECK` columns | `.$type<T>()` manual type assertions |
+| Cardinality | Inferred from primary keys, unique constraints, and `returning` (`Row`, `Row \| null`, `Row[]`) | Always `Row[]` from `select()` and `.returning()` |
+| Migrations | [Reylo Migrate](https://reylo.dev/docs/migrate): diffs views, triggers, functions, RLS, expression/partial indexes, non-blocking Postgres DDL | Drizzle Kit: covers core tables/indexes; manual SQL for views, triggers, functions, and concurrent indexes |
+
+## Adopting incrementally
+
+Pass your Drizzle `db`, `tx`, or nested savepoint straight to `.run()` to adopt [Reylo](https://reylo.dev/) without replacing your database client:
 
 `main.ts`:
 
@@ -17,7 +29,7 @@ const db = drizzle(process.env.DATABASE_URL!);
 await db.transaction(async (tx) => {
   const user = await renameUser.run(tx, { id: "u_1", name: "Bob" });
   //    ^? const user: {
-  //           id: string;
+  //           id: Id<string, "public.users.id">;
   //           name: string | null;
   //           updatedAt: string;
   //       } | null
@@ -160,7 +172,7 @@ Each Drizzle query becomes a `.sql` file whose parameters, columns and cardinali
 
 ### Single rows and cardinality
 
-Drizzle returns arrays from `select()` and `.returning()`, and `T | undefined` from `findFirst()`. Reylo infers each statement's [cardinality](https://reylo.dev/docs/inference#unique-keys) directly:
+Drizzle returns arrays from `select()` and `.returning()`, and `T | undefined` from `findFirst()`. Reylo infers each statement's [cardinality](https://reylo.dev/docs?example=unique-keys#inference) directly:
 
 **Drizzle**:
 
@@ -182,10 +194,10 @@ where id = :id
 
 ```ts
 // Params
-{ id: string }
+{ id: Id<string, "public.users.id"> }
 // Returns
 {
-  id: string;
+  id: Id<string, "public.users.id">;
   email: string;
   name: string | null;
   role: "admin" | "member";
@@ -219,7 +231,7 @@ const user = await db.query.users.findFirst({
 });
 ```
 
-As a Reylo query ([Nested fetching](https://reylo.dev/docs/inference#nested-fetching)):
+As a Reylo query ([Nested fetching](https://reylo.dev/docs?example=nested-fetching#inference)):
 
 Postgres:
 
@@ -242,10 +254,10 @@ where u.id = :id
 
 ```ts
 // Params
-{ id: string }
+{ id: Id<string, "public.users.id"> }
 // Returns
 {
-  id: string;
+  id: Id<string, "public.users.id">;
   name: string | null;
   posts: { id: string; title: string; createdAt: string }[];
 } | null
@@ -287,7 +299,7 @@ void
 
 ### Dynamic filters
 
-Replace conditional `and()` filter chains with one typed JSON parameter ([Dynamic filtering](https://reylo.dev/docs/inference#dynamic-filtering)):
+Replace conditional `and()` filter chains with one typed JSON parameter ([Dynamic filtering](https://reylo.dev/docs/typescript#dynamic-queries)):
 
 **Drizzle**:
 
@@ -327,7 +339,11 @@ where (input.email is null or starts_with(u.email, input.email))
 // Params
 { filters: { email?: string; role?: "admin" | "member" } }
 // Returns
-{ id: string; email: string; role: "admin" | "member" }[]
+{
+  id: Id<string, "public.users.id">;
+  email: string;
+  role: "admin" | "member";
+}[]
 ```
 
 SQLite reads every row for this query, so add optional filters there with `.extend()` instead ([Dynamic queries](https://reylo.dev/docs/typescript#dynamic-queries)). Over postgres.js or Bun.sql, create the client with `connection: { plan_cache_mode: "force_custom_plan" }` to keep the index ([postgres.js](https://reylo.dev/docs/postgres#postgresjs)).
@@ -349,7 +365,7 @@ returning id
 // Params
 { email: string; name?: string | null }
 // Returns
-{ id: string } | null
+{ id: Id<string, "public.users.id"> } | null
 ```
 
 For bulk inserts like `db.insert(posts).values(rows).returning({ id })`, unpack a typed JSON array with `jsonb_to_recordset()`:
@@ -381,10 +397,10 @@ returning id
 // Params
 { posts: { authorId: string; title: string }[] }
 // Returns
-{ id: string }[]
+{ id: Id<string, "public.posts.id"> }[]
 ```
 
-MySQL unpacks [bulk inserts](https://reylo.dev/docs/inference#bulk-inserts) with `json_table()` and SQLite uses `json_each()`.
+MySQL unpacks [bulk inserts](https://reylo.dev/docs?example=bulk-inserts#inference) with `json_table()` and SQLite uses `json_each()`.
 
 ### Quick reference
 
@@ -393,7 +409,7 @@ Other Drizzle patterns and their SQL equivalents:
 | Drizzle | Reylo |
 | --- | --- |
 | `.leftJoin(users, eq(posts.authorId, users.id))` | `left join users u on u.id = p."authorId"` |
-| `inArray(posts.id, ids)` | `id = any(:ids::uuid[])` on Postgres; pass a JSON array to `json_table()` on MySQL or `json_each()` on SQLite ([Filtering by a list](https://reylo.dev/docs/inference#filtering-by-a-list)) |
+| `inArray(posts.id, ids)` | `id = any(:ids::uuid[])` on Postgres; pass a JSON array to `json_table()` on MySQL or `json_each()` on SQLite ([Filtering by a list](https://reylo.dev/docs?example=filtering-by-a-list#inference)) |
 | `db.insert(users).values({ … }).returning()` | `insert into users (…) values (…) returning …` |
 | `.onConflictDoUpdate({ target, set }).returning()` | `insert … on conflict (email) do update … returning …` |
 | `db.update(users).set({ name }).where(eq(users.id, id)).returning()` | `update users set name = :name where id = :id returning …` |

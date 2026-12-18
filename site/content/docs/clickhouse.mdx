@@ -93,6 +93,25 @@ How Reylo uses your client:
 
 Reylo asks your live ClickHouse server to [`DESCRIBE`](https://clickhouse.com/docs/sql-reference/statements/describe-table) each query and reads every column's exact type without executing it. ClickHouse evaluates scalar subqueries during `DESCRIBE`, so Reylo also describes queries with every table treated as empty. Each column takes whichever type holds both results, or `unknown` if neither does.
 
+ClickHouse folds constant calls during type checking. Reylo types executable, WebAssembly and AI functions only when an argument cannot fold to a constant. In a statement, use ClickHouse's built-in `materialize(…)`:
+
+```sql dialect="clickhouse"
+-- refused: requires materialize(...)
+select summarize(name) from users
+select summarize({text:String})
+
+-- accepted: materialize defers the call to query execution
+select summarize(materialize(name)) from users
+select summarize(materialize({text:String}))
+```
+
+Where the rule relaxes or stays strict:
+
+- **Table column expressions.** Inside a `DEFAULT`, `MATERIALIZED` or `ALIAS` expression, a stored column of that table already counts. So `MATERIALIZED aiEmbed(body)` needs no `materialize(…)`, while constant arguments there are still refused. Stored means a regular, `DEFAULT` or `MATERIALIZED` column, not `ALIAS` or `EPHEMERAL`.
+- **Always refused.** Scalar subqueries, `EXISTS`, lambdas and SQL function arguments refuse those calls even with `materialize(…)`. Reylo also refuses `generateSerialID()` in a scalar subquery, `Executable` or `ExecutablePool` tables, and `executable()` or `eval()`.
+- **Indirect definitions.** The same checks reach views, SQL functions, `ALIAS` columns and write defaults.
+- **Metadata errors.** A failed, denied or incomplete metadata query stops the type check instead of passing unchecked. That differs from a successful response omitting objects the account can't list.
+
 ClickHouse's type system determines nullability directly: a column can be null only when typed `Nullable` or `Variant`. Reylo infers row cardinality separately using [`EXPLAIN QUERY TREE`](https://clickhouse.com/docs/sql-reference/statements/explain).
 
 ## Data types
@@ -563,3 +582,12 @@ These server settings, TLS setups and versions are not supported:
 | `clickhouse+https://` servers with self-signed or private certificates | None: type checking verifies certificates against Mozilla's roots |
 | Servers before 25.11, or proxies stripping `X-ClickHouse-Exception-Tag` | None: type checking stops on older servers and `.run()` refuses the response |
 | A proxy that drops the `X-ClickHouse-Server-Display-Name` header, which tells replicas apart | None: the type check keeps no analysis in `reylo/.cache/` |
+
+### Executable code
+
+Type checking can still run executable code in four indirect setups Reylo cannot see:
+
+- **Indirect table wrappers.** Scalar subqueries can reach an `Executable` table through wrapper engines like `Merge`, `Buffer` or `Alias`. Table functions like `merge()` and `loop()`, or `remote()` and `cluster()`, do the same. A plain `FROM` runs nothing, so keep `Executable` tables out of wrapped scalar subqueries.
+- **Queries in text.** SQL inside `additional_result_filter` in `SETTINGS` isn't inspected. Neither is a `url()` call hitting ClickHouse's own HTTP interface with a query. Avoid embedded queries in settings or loopback URLs, or check without executable code behind them.
+- **Direct dictionaries.** A `DIRECT`-layout dictionary backed by an `Executable` table runs on check for a constant or parameter key. Wrap the key in `materialize(key)`, or avoid `Executable` sources on `DIRECT` dictionaries.
+- **Unseen views.** A `SQL SECURITY DEFINER` view can hide tables the type-check user can't list. A newly created view can also stay unseen while Reylo's ~5-second schema cache is fresh. Grant metadata access to the type-check user, or wait a few seconds after creating a view.

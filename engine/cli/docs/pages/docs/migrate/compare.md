@@ -1,8 +1,8 @@
-# Comparison
+# Comparisons
 
-> How Reylo Migrate compares with Prisma, Drizzle Kit, Atlas, pg-delta, Flyway and Liquibase.
+> How Reylo Migrate compares with Prisma, Drizzle Kit, Atlas, pg-delta, Flyway, and Liquibase.
 
-Hover a cross or half circle to see why, or a row's name to see what it asks.
+Hover any mark or row name for details (see [Comparisons](https://reylo.dev/docs/compare) for ORM and SQL tool tables):
 
 | | Reylo Migrate | [Prisma 7](https://www.prisma.io/orm) | [Prisma 8](https://docs.prisma.io/docs/orm/v8) | [Atlas Pro](https://atlasgo.io) | [Drizzle Kit](https://orm.drizzle.team/docs/kit-overview) | [Flyway](https://github.com/flyway/flyway) | [pg-delta](https://github.com/supabase/pg-toolbelt/tree/main/packages/pg-delta) | [Liquibase](https://www.liquibase.com) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -24,3 +24,10 @@ Hover a cross or half circle to see why, or a row's name to see what it asks.
 | Drift detection | yes | no | partly | partly | no | partly | partly | no |
 | Out-of-order migrations | yes | no | yes | yes | no | yes | no | no |
 | Free and open source | yes | yes | yes | no | yes | partly | yes | no |
+
+## Comparison guides
+
+Side-by-side differences and migration steps from existing ORM toolkits:
+
+  - **[Drizzle](https://reylo.dev/docs/drizzle)**: Compare Reylo Migrate against Drizzle Kit and move your schema and queries incrementally.
+  - **[Prisma](https://reylo.dev/docs/prisma)**: Compare Reylo Migrate against Prisma Migrate and adopt Reylo alongside Prisma Client.

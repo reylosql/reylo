@@ -153,16 +153,16 @@ fn main() {
 EOF
 migrations "$project" text
 cat > "$project/src/main.rs" <<EOF
-#[reylo::query("select id, name, nickname from users where id = :id")]
+#[reylo::sql("select id, name, nickname from users where id = :id")]
 mod get_user {}
 
-#[reylo::query("select count(*) as n from users")]
+#[reylo::sql("select count(*) as n from users")]
 mod count_users {}
 
-#[reylo::query("select id, embedding from users where embedding = :embedding")]
+#[reylo::sql("select id, embedding from users where embedding = :embedding")]
 mod by_embedding {}
 
-#[reylo::query("select addr from hosts where addr <<= :net::cidr")]
+#[reylo::sql("select addr from hosts where addr <<= :net::cidr")]
 mod within {}
 
 mod queries {
@@ -234,40 +234,40 @@ migrations "$project" text
 cat > "$project/src/main.rs" <<EOF
 use futures_util::StreamExt;
 
-#[reylo::query("select id, status from items where name <> :name order by id")]
+#[reylo::sql("select id, status from items where name <> :name order by id")]
 mod other_items {}
 
-#[reylo::query("select id from items where status = :status")]
+#[reylo::sql("select id from items where status = :status")]
 mod items_by_status {}
 
-#[reylo::query("select price from items where id = :id")]
+#[reylo::sql("select price from items where id = :id")]
 mod price {}
 
-#[reylo::query("select due from items where id = :id")]
+#[reylo::sql("select due from items where id = :id")]
 mod due {}
 
-#[reylo::query("select id, embedding from items where embedding = :embedding")]
+#[reylo::sql("select id, embedding from items where embedding = :embedding")]
 mod item_by_embedding {}
 
-#[reylo::query("select addr, net, mac, flags, half from hosts where net = :net::cidr and mac = :mac and flags = :flags and half = :half")]
+#[reylo::sql("select addr, net, mac, flags, half from hosts where net = :net::cidr and mac = :mac and flags = :flags and half = :half")]
 mod host {}
 
-#[reylo::query("select addrs, nets, macs, flags, halves, embeddings from domain_arrays where id = 1")]
+#[reylo::sql("select addrs, nets, macs, flags, halves, embeddings from domain_arrays where id = 1")]
 mod domain_arrays {}
 
-#[reylo::query("update domain_arrays set addrs = :addrs, nets = :nets, macs = :macs, flags = :flags, halves = :halves, embeddings = :embeddings where id = 1")]
+#[reylo::sql("update domain_arrays set addrs = :addrs, nets = :nets, macs = :macs, flags = :flags, halves = :halves, embeddings = :embeddings where id = 1")]
 mod set_domain_arrays {}
 
-#[reylo::query("insert into items :items::rows(id int4 not null, name text not null, status text not null, price numeric) returning id, name, price")]
+#[reylo::sql("insert into items :items::rows(id int4 not null, name text not null, status text not null, price numeric) returning id, name, price")]
 mod insert_items {}
 
-#[reylo::query("select clock, span, pair, tsv, doc from extra_types where id = 1")]
+#[reylo::sql("select clock, span, pair, tsv, doc from extra_types where id = 1")]
 mod get_extra_types {}
 
-#[reylo::query("update extra_types set clock = :clock, span = :span, pair = :pair, tsv = :tsv, doc = :doc where id = 1")]
+#[reylo::sql("update extra_types set clock = :clock, span = :span, pair = :pair, tsv = :tsv, doc = :doc where id = 1")]
 mod set_extra_types {}
 
-#[reylo::query("select '24:00:00+00'::timetz as t")]
+#[reylo::sql("select '24:00:00+00'::timetz as t")]
 mod midnight_timetz {}
 
 #[tokio::main]
@@ -275,6 +275,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 $(migrate_main PgPool)
     let pool = sqlx::PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL")).await?;
     // A text parameter the rows' stream borrows.
+    let name = String::from("a");
+    let mut inline = reylo::query!("select id from items where name <> \$1", &name).stream(&pool);
+    assert_eq!(inline.next().await.expect("one row")?.id, 2);
+    drop(inline);
     let rows: Vec<other_items::Row> = other_items::Query { name: "a" }.stream(&pool).map(|row| row.expect("a row")).collect().await;
     assert_eq!(rows.len(), 1);
     // A value of the enum the CHECK lists, whose encoder writes into the buffer each sqlx version
@@ -358,16 +362,16 @@ insert into spots values (1, ST_GeomFromText('POINT(1 2)'));
 EOF
 migrations "$project" 'varchar(20)'
 cat > "$project/src/main.rs" <<EOF
-#[reylo::query("select word from words where id = :id")]
+#[reylo::sql("select word from words where id = :id")]
 mod word {}
 
-#[reylo::query("insert into words :words::rows(id int not null, word varchar(20) not null)")]
+#[reylo::sql("insert into words :words::rows(id int not null, word varchar(20) not null)")]
 mod insert_words {}
 
-#[reylo::query("select pin from spots where id = 1")]
+#[reylo::sql("select pin from spots where id = 1")]
 mod get_spot {}
 
-#[reylo::query("update spots set pin = :pin where id = 1")]
+#[reylo::sql("update spots set pin = :pin where id = 1")]
 mod set_spot {}
 
 #[tokio::main]
@@ -375,6 +379,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 $(migrate_main MySqlPool)
     let pool = sqlx::MySqlPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL")).await?;
     // sqlx 0.8 reads no text of a binary collation into a String; Reylo's decoder does.
+    assert_eq!(reylo::query!("select word from words where id = ?", 1).run(&pool).await?.expect("hello").word, "Hello");
     let word: String = word::Query { id: 1 }.run(&pool).await?.expect("hello").word;
     assert_eq!(word, "Hello");
     let mut tx = pool.begin().await?;

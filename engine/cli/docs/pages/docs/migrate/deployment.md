@@ -23,6 +23,7 @@ These managed databases have platform-specific migration connections, shadow set
   - **[Cloudflare D1](https://reylo.dev/docs/d1#migrations)**: Running Reylo migrations locally and applying them to D1 with Wrangler.
   - **[Durable Objects](https://reylo.dev/docs/durable-objects#migrations)**: Bundling locked SQL migrations to run inside your Durable Object constructor.
   - **[Turso](https://reylo.dev/docs/turso#migrations)**: Migrating Turso Cloud over libsql URLs and freeing interrupted locks.
+  - **[Database per tenant](https://reylo.dev/docs/database-per-tenant)**: Keep each tenant's SQLite file on the latest schema programmatically on open.
 
 ## General deploy sequence
 

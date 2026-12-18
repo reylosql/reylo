@@ -9,7 +9,7 @@ homepage.workspace = true
 readme = "README.md"
 keywords = ["sql", "sqlx", "postgres", "mysql", "sqlite"]
 categories = ["database"]
-description = "SQL typed by Reylo's engine at compile time, run on sqlx: #[reylo::query(\"…\")] mod name {} on Postgres, MySQL and SQLite."
+description = "Compile-time typed SQL for Rust and sqlx on Postgres, MySQL, and SQLite, with inline reylo::query! and #[reylo::sql] modules."
 
 [dependencies]
 reylo-macros.workspace = true

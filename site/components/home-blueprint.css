@@ -71,8 +71,8 @@
   width: 100%;
   border-bottom: 1px solid var(--color-fd-border);
   background: color-mix(in oklab, var(--color-fd-card) 86%, var(--color-fd-background));
-  backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
 }
 
 .dark .rh-top-banner {
@@ -320,8 +320,8 @@
     linear-gradient(to bottom, color-mix(in oklab, var(--color-fd-foreground) 6%, transparent) 1px, transparent 1px);
   background-size: 64px 64px;
   background-position: -1px -1px;
-  mask-image: radial-gradient(ellipse 80% 80% at 50% 48%, #000 40%, transparent 100%);
   -webkit-mask-image: radial-gradient(ellipse 80% 80% at 50% 48%, #000 40%, transparent 100%);
+  mask-image: radial-gradient(ellipse 80% 80% at 50% 48%, #000 40%, transparent 100%);
 }
 
 .rh-bp-aura {
