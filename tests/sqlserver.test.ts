@@ -341,6 +341,11 @@ test("SQL Server: the JSON for json and json_object build is typed as what they 
     assert.deepEqual([rows[1]!.rows[0]!.id, rows[1]!.rows[0]!.flag, "label" in rows[1]!.rows[0]!], [2, false, false]);
     assert.deepEqual(rows[0]!.o, { id: 1, title: "héllo 😀" });
     assert.deepEqual(rows[1]!.o, { id: 2, title: null });
+    // ISNULL already preserves an embedded array on SQL Server 2022, without an aggregate.
+    const wrapped = await built(root, "wrapped_prices", "select json_object('prices': isnull(json_array(price), '[]')) as doc from t order by id");
+    assert.deepEqual(plain(await wrapped.run(db.pool)), [{ doc: { prices: ["922337203685477.5807"] } }, { doc: { prices: [] } }]);
+    const unsafe = await built(root, "wrapped_ids", "select json_object('ids': isnull(json_array(big), '[]')) as doc from t order by id");
+    await assert.rejects(unsafe.run(db.pool, {}), /Column "doc" holds, inside its JSON at \/ids\/0, the integer .*past 2\^53 - 1/);
     // SQL Server 2025 adds JSON_OBJECTAGG and JSON_ARRAYAGG. As with FOR JSON, the server sends its digits as text.
     const version = await db.pool.request().query("select cast(serverproperty('ProductMajorVersion') as int) as major");
     if (version.recordset[0].major >= 17) {
