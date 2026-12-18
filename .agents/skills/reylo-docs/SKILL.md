@@ -72,7 +72,7 @@ Cut each of these on sight. None carries a fact.
 
 ## Code blocks and cards
 
-- **A long block scrolls.** A block that would run past a screenful, such as a JSON analysis, takes a max height and scrolls inside itself. A first example is small enough that it never scrolls.
+- **A long block scrolls, and `maxLines` is opt-in.** Code blocks scroll past 600px (about 26 lines); add `full` on the fence to show every line past that. For long outputs a reader skims rather than reads — a generated schema or file, a lockfile, or a terminal dump — cap height with `maxLines` (13 lines before scrolling) or `maxLines=20` (N lines). Never put `maxLines` on the example a section teaches, a quick start, or a block with a pinned `^?` hover card. A first example is small enough that it never scrolls.
 - **Hover, don't link away.** Where a reader may want the definition behind a name, give it a dotted underline and show it on hover, as Twoslash does: a table's `create table` behind its name in a query. A page-level schema sits behind one "View schema" hover, or in a collapsed disclosure.
 - **One card height.** Cards a reader flips between, such as the homepage's examples, are as tall as what sits beside them, and never taller: no card pads to its tallest sibling while the list beside it ends far above.
 

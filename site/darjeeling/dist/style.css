@@ -27,6 +27,10 @@
    collapsibles, code that never scrolls sideways and one cursor per kind of thing. */
 
 @source './';
+/* The dev-mode comments overlay and its CLI never reach a built page, so no word in them may become a
+   class in a site's production CSS. */
+@source not './comments';
+@source not './comments-cli.js';
 
 :root {
   /* The brand colour, used for washes and rules; `--color-fd-primary` is the accent where it
@@ -446,10 +450,14 @@ html .prose {
 
 /* A quick fade: Fumadocs' 300ms one trails the popup. Every name that has a popup keeps its dotted
    rule, not only while the pointer is over the block, so a reader sees which names can be hovered
-   (Motherload's docs do the same). Its cursor is the code's text cursor (Cursors, at the end). */
+   (Motherload's docs do the same). Its cursor is the code's text cursor (Cursors, at the end).
+   The token is a button, which lays out as an inline block whatever its `display`, so its 1px rule
+   made every line holding one 1px taller than the rest (23.1px against 22.1px), so a block given
+   `maxLines` scrolled early; the negative margin takes the rule back out of the line's height. */
 .twoslash .twoslash-hover {
   transition: border-color 80ms;
   border-bottom-color: color-mix(in oklab, currentColor var(--dk-hover-rule), transparent);
+  margin-bottom: -1px;
 }
 
 /* The open token's rule is 2px, drawn as its 1px border plus a 1px shadow under it: a thicker
@@ -2725,7 +2733,7 @@ html:has(.dk-search[open]) {
   background-color: var(--dk-accent);
 }
 
-/* ── Blueprint Rails default chrome (`DocsShell` with `pages` + `topbar = true`) ── */
+/* ── Blueprint Rails default chrome (`DocsShell` with `topbar = true`) ── */
 .dk-topbar {
   display: none;
 }
@@ -2736,6 +2744,10 @@ html:has(.dk-search[open]) {
     --dk-bp-sidebar: 232px;
     --dk-bp-toc: 0px;
     --dk-bp-col: var(--dk-column, 40rem);
+  }
+
+  .dk-shell-bp[data-dk-single] {
+    --dk-bp-sidebar: 268px;
   }
 
   .dk-topbar {
@@ -2791,11 +2803,13 @@ html:has(.dk-search[open]) {
     transition: filter 180ms ease, opacity 160ms ease;
   }
 
-  .dk-topbar-brand:hover svg {
+  .dk-topbar-brand:hover svg,
+  .dk-topbar-brand:hover img {
     filter: drop-shadow(0 0 8px color-mix(in oklab, var(--dk-accent) 55%, transparent));
   }
 
-  .dark .dk-topbar-brand:hover svg {
+  .dark .dk-topbar-brand:hover svg,
+  .dark .dk-topbar-brand:hover img {
     filter: drop-shadow(0 0 12px color-mix(in oklab, var(--dk-accent) 85%, transparent));
   }
 
@@ -2904,6 +2918,52 @@ html:has(.dk-search[open]) {
   #nd-docs-layout[data-dk-topbar] .dk-sidebar-reopen {
     top: 4.5rem;
   }
+
+  /* Single-page Blueprint Rails (`!pages`): left TOC column framed by rails, right rail on `#nd-page`. */
+  #nd-docs-layout[data-dk-topbar]:not([data-dk-pages]) #nd-toc {
+    top: 3.5rem;
+    height: calc(100dvh - 3.5rem);
+    border-inline-start: 1px solid var(--color-fd-border);
+    border-inline-end: 1px solid var(--color-fd-border);
+    padding-top: 1.5rem;
+    padding-inline: 1.125rem;
+    position: sticky;
+    overflow: hidden;
+  }
+
+  #nd-docs-layout[data-dk-topbar]:not([data-dk-pages]) #nd-toc > h3 {
+    height: 1.5rem;
+    padding-inline-start: 0;
+    font-variant-caps: all-petite-caps;
+    font-size: 0.8125rem;
+    font-weight: 500;
+    letter-spacing: 0.07em;
+    color: var(--color-fd-muted-foreground);
+  }
+
+  #nd-docs-layout[data-dk-topbar]:not([data-dk-pages]) #nd-toc > h3 > svg {
+    display: none;
+  }
+
+  #nd-docs-layout[data-dk-topbar]:not([data-dk-pages]) #nd-toc > .overflow-auto {
+    flex: 0 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    scrollbar-width: none;
+    margin-top: 0.25rem;
+    padding-block: 0.75rem 1.25rem;
+    mask-image: linear-gradient(to bottom, transparent, white 12px, white calc(100% - 12px), transparent);
+    -webkit-mask-image: linear-gradient(to bottom, transparent, white 12px, white calc(100% - 12px), transparent);
+  }
+
+  #nd-docs-layout[data-dk-topbar]:not([data-dk-pages]) #nd-toc .overflow-auto a {
+    font-size: 0.8125rem;
+    line-height: 1.38;
+  }
+
+  #nd-docs-layout[data-dk-topbar]:not([data-dk-pages]) #nd-page {
+    border-inline-end: 1px solid var(--color-fd-border);
+  }
 }
 
 @media (min-width: 64rem) and (max-width: 73.49rem) {
@@ -2913,7 +2973,7 @@ html:has(.dk-search[open]) {
 }
 
 @media (min-width: 73.5rem) {
-  .dk-shell-bp:not(:has(#nd-docs-layout[data-dk-wide])) {
+  .dk-shell-bp:not([data-dk-single]):not(:has(#nd-docs-layout[data-dk-wide])) {
     --dk-bp-toc: 208px;
   }
 
@@ -2977,11 +3037,11 @@ html:has(.dk-search[open]) {
 }
 
 @media (min-width: 80rem) {
-  .dk-shell-bp {
+  .dk-shell-bp:not([data-dk-single]) {
     --dk-bp-sidebar: 268px;
   }
 
-  .dk-shell-bp:not(:has(#nd-docs-layout[data-dk-wide])) {
+  .dk-shell-bp:not([data-dk-single]):not(:has(#nd-docs-layout[data-dk-wide])) {
     --dk-bp-toc: 240px;
   }
 
