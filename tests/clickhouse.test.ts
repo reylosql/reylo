@@ -741,6 +741,27 @@ test("ClickHouse: a statement whose check would run code past the server is refu
     assert.equal(limited["view.sql"]!.diagnostics[0]!.messageText, of("view.sql"));
     assert.match(of("function.sql"), /^ClickHouse runs the command of executable\(…\)/);
     assert.match(of("serial.sql"), /^generateSerialID\(…\) stands in a subquery that gives a value/);
+    // The populated MergeTree's key lets the planner build an IN set while checking an
+    // INSERT. Its expression throws only if ClickHouse actually reads the second row.
+    const read = "SELECT id FROM users WHERE id IN (SELECT throwIf(number > 0) FROM numbers(2))";
+    const copy = "INSERT INTO orders (id)";
+    const sets = {
+      "limit.sql": `${copy} ${read} LIMIT 1`,
+      "order.sql": `${copy} ${read} ORDER BY id`,
+      "group.sql": `${copy} ${read} GROUP BY id SETTINGS use_index_for_in_with_subqueries = 1`,
+      "cte.sql": `${copy} WITH s AS (${read} LIMIT 1 SETTINGS use_index_for_in_with_subqueries = 1) SELECT id FROM s`,
+      "union.sql": `${copy} SELECT 0 SETTINGS max_threads = 1 UNION ALL ${read}`,
+    };
+    const checked = await transform(root, {
+      ...sets,
+      "null.sql": `${copy} SELECT CAST(NULL, 'Nullable(UInt64)') SETTINGS insert_null_as_default = 0`,
+      "early.sql": `${copy} SETTINGS insert_null_as_default = 0 SELECT CAST(NULL, 'Nullable(UInt64)') AS id`,
+      "target.sql": `INSERT INTO orders (missing) ${read} LIMIT 1`,
+    });
+    for (const name of Object.keys(sets)) assert.deepEqual(checked[name]!.diagnostics, [], name);
+    assert.match(checked["null.sql"]!.diagnostics[0]!.messageText, /NULL/);
+    assert.match(checked["early.sql"]!.diagnostics[0]!.messageText, /NULL/);
+    assert.match(checked["target.sql"]!.diagnostics[0]!.messageText, /missing/);
     if (ai) {
       assert.match(of("ai.sql"), /aiGenerate calls a model's provider\. Give it an argument written as materialize\(…\), ClickHouse's own function that turns a value into a full column/);
       // Past the check, a server with no provider's credentials refuses the call on its own.

@@ -775,6 +775,15 @@ impl<'a> Tree<'a> {
         (0..self.nodes.len()).filter(|&i| !self.names[i] && self.kind(i) == "SETTINGS" && top(i)).count()
     }
 
+    /// A constant NULL in the resolved projection, as opposed to a nullable column.
+    /// Look through the SELECT * layer added for settings before an INSERT's source.
+    pub(crate) fn constant_null(&self, column: usize, wrapped: bool) -> bool {
+        let direct = if wrapped { self.section(0, "JOIN TREE").and_then(|join| self.children(join).first().copied()) } else { Some(0) };
+        direct.and_then(|q| self.listed(q, "PROJECTION")).and_then(|items| items.get(column)).is_some_and(|&i| {
+            self.kind(i) == "CONSTANT" && self.nodes[i].1.split_once("constant_value: ").is_some_and(|(_, value)| value.starts_with("NULL, constant_value_type: "))
+        })
+    }
+
     /// What each item of the SELECT's list is, of the tree the server builds as it parses it ([`items`]).
     pub(crate) fn items(&self) -> Option<Vec<Item>> {
         let mut query = 0;
