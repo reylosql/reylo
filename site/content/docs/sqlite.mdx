@@ -611,7 +611,7 @@ SQLite has no `::` casts, so Reylo turns `:p::type` into SQLite's `CAST`. It als
 | You write | SQLite runs |
 | --- | --- |
 | `::int`, `::integer`, `::bigint` | `CAST(? AS INTEGER)` |
-| `::real`, `::float`, `::double precision` | `CAST(? AS REAL)` |
+| `::real`, `::float`, `::float(1)`–`::float(53)`, `::double precision` | `CAST(? AS REAL)` (SQLite has only 64-bit `REAL`; precisions outside 1–53 are refused) |
 | `::text`, `::varchar(20)` | `CAST(? AS TEXT)` |
 | `::numeric`, `::decimal` | `CAST(? AS NUMERIC)` |
 | `::date`, `::time`, `::timestamp`, `::uuid` | `CAST(? AS TEXT)`, since SQLite's `CAST` to a date reads `'2026-10-12'` as 2026 |

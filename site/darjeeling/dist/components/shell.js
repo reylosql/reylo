@@ -50,7 +50,7 @@ function Pager({ list }) {
     return (_jsxs("nav", { className: "dk-pager", "aria-label": "Previous and next pages", children: [prev ? (_jsxs(Link, { href: prev.href, className: "dk-pager-prev", rel: "prev", children: [_jsxs("span", { className: "dk-pager-label", children: [_jsx("svg", { viewBox: "0 0 16 16", "aria-hidden": "true", children: _jsx("path", { d: "M13.5 8h-11M7 3.5 2.5 8 7 12.5" }) }), "Previous"] }), _jsx("span", { className: "dk-pager-title", children: name(prev) })] })) : null, next ? (_jsxs(Link, { href: next.href, className: "dk-pager-next", rel: "next", children: [_jsxs("span", { className: "dk-pager-label", children: ["Next", _jsx("svg", { viewBox: "0 0 16 16", "aria-hidden": "true", children: _jsx("path", { d: "M2.5 8h11M9 3.5 13.5 8 9 12.5" }) })] }), _jsx("span", { className: "dk-pager-title", children: name(next) })] })) : null] }));
 }
 export function DocsShell({ tree, eyebrow, title, description, headerAfter, toc, hideToc = false, fold, centered, pages, pageTitle, brand, github, topbar = true, nav, editUrl, variadic, stars, star, before, titleAside, footer, children, }) {
-    const showTopbar = Boolean(pages && topbar);
+    const showTopbar = Boolean(topbar && (pages || !centered));
     const showTocStar = star ?? !showTopbar;
     const resolvedFooter = showTopbar && (typeof footer === 'string' || footer === undefined) && (footer || github || editUrl || variadic) ? (_jsx(MinimalFooter, { legal: footer, github: github, editUrl: editUrl, variadic: variadic, stars: stars })) : (footer);
     const renderedEyebrow = Array.isArray(eyebrow) && eyebrow.every((seg) => typeof seg === 'string')
@@ -69,11 +69,15 @@ export function DocsShell({ tree, eyebrow, title, description, headerAfter, toc,
                                 }
                                 : undefined, popover: listed.length > 0, children: body })] })] }));
     }
-    return (_jsxs(DocsLayout, { tree: tree, style: centered ? { '--dk-column': centered, '--fd-layout-width': 'calc(var(--dk-column) + 4rem)' } : LEFT_TOC, children: [_jsx(TopRow, { brand: brand, github: github, centered: centered !== undefined }), _jsx(DocsPage, { toc: listed, column: centered
+    const singleLayout = (_jsxs(DocsLayout, { tree: tree, "data-dk-topbar": showTopbar ? '' : undefined, style: centered ? { '--dk-column': centered, '--fd-layout-width': 'calc(var(--dk-column) + 4rem)' } : LEFT_TOC, children: [_jsx(TopRow, { brand: brand, github: github, centered: centered !== undefined }), _jsx(DocsPage, { toc: listed, column: centered
                     ? undefined
                     : {
-                        header: _jsx(TocHeader, { brand: brand }),
-                        footer: (_jsxs(_Fragment, { children: [_jsx(TocFollow, {}), _jsx(TocFooter, { github: github })] })),
-                        className: 'justify-self-end ps-4 pt-8',
+                        header: showTopbar ? undefined : _jsx(TocHeader, { brand: brand }),
+                        footer: (_jsxs(_Fragment, { children: [_jsx(TocFollow, {}), showTopbar ? null : _jsx(TocFooter, { github: github })] })),
+                        className: showTopbar ? 'justify-self-end' : 'justify-self-end ps-4 pt-8',
                     }, popover: !centered && listed.length > 0, children: body })] }));
+    if (showTopbar) {
+        return (_jsxs("div", { className: "dk-shell-bp", "data-dk-single": "", children: [_jsx(DocsTopbar, { brand: brand, github: github, nav: nav }), singleLayout] }));
+    }
+    return singleLayout;
 }
