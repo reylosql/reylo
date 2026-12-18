@@ -7,11 +7,13 @@
 //! table.
 
 use crate::sqlite_tree::Tree;
-use reylo_engine_core::api::{Analysis, Scope};
+use reylo_engine_core::api::{Analysis, DbError, Reading, Scope};
 use crate::host::Host;
 use reylo_engine_core::host::Lazy;
 use reylo_engine_core::types::{Access, Capabilities, CapabilityTables, StatementKind};
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// One row `('trigger', table)` for each trigger, and `('key', child, parent, on update, on
 /// delete)` for each foreign key.
@@ -226,72 +228,173 @@ pub fn refine(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilities>> {
     if written.is_empty() || all {
         return Some(Some(capabilities));
     }
-    let Ok(rows) = host.rows(SCHEMA_QUERY, Vec::new(), Scope::Session)? else {
-        unread(&mut capabilities);
-        return Some(Some(capabilities));
-    };
-    let text = |row: &Vec<Value>, k: usize| row.get(k).and_then(Value::as_str).map(str::to_ascii_lowercase);
-    let tagged = |tag: &'static str| rows.iter().filter(move |row| row.first().and_then(Value::as_str) == Some(tag));
-    let is = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
-    // An INSERT changes no key a foreign key refers to but as a REPLACE, which deletes the row it
-    // conflicts with (`INSERT OR REPLACE`, `REPLACE`, or a key the table declares ON CONFLICT
-    // REPLACE, as SQLite parsed it), or an upsert's UPDATE; a delete and an update may, and a key's
-    // action may set off another's.
-    let insert = analysis.kind == Some(StatementKind::Insert);
-    let cascades = !insert || crate::sqlite::may_cascade(analysis, host)?;
-    let acts = |action: Option<String>| action.is_some_and(|a| matches!(a.as_str(), "cascade" | "set null" | "set default"));
-    // How a table is reached: by the statement, whose own table [`of_statement`] judged, or by a
-    // key's action, which deletes its rows (ON DELETE CASCADE) or updates them.
-    #[derive(Clone, Copy, PartialEq)]
-    enum By {
-        Statement,
-        Deleting,
-        Updating,
-    }
-    let mut reached: Vec<String> = Vec::new();
+    // Where the host cannot say the schema's keys, any table may have a trigger ([`Keys`]).
+    let (keys, cascades) = (key_graph(host), changes_key(analysis, host));
+    let (keys, cascades) = (keys?, cascades?);
     let mut host_tables = None;
-    let mut queue: Vec<(String, By)> = written.into_iter().map(|t| (t, By::Statement)).collect();
-    while let Some((table, by)) = queue.pop() {
+    for Arrival { table, by, first } in keys.reach(&written, cascades) {
         // A row an action writes runs what its table's schema calls, as the statement's own do,
         // and a table the statement writes may be reached again by an action of another kind.
         if by != By::Statement {
             if host_tables.is_none() {
                 host_tables = Some(crate::sqlite::host_tables(host)?);
             }
-            if host_tables.iter().flatten().any(|(t, host)| is(t, &table) && host.runs(by == By::Deleting)) {
+            if host_tables.iter().flatten().any(|(t, host)| t.eq_ignore_ascii_case(&table) && host.runs(by == By::Deleting)) {
                 unread(&mut capabilities);
                 return Some(Some(capabilities));
             }
         }
-        if reached.iter().any(|t| is(t, &table)) {
+        if !first {
             continue;
         }
-        reached.push(table.clone());
         capabilities.touch(table.clone(), Access::Write);
-        if tagged("trigger").any(|row| text(row, 1).is_some_and(|t| is(&t, &table))) {
+        if keys.triggered(&table) {
             unread(&mut capabilities);
             return Some(Some(capabilities));
         }
-        for row in tagged("key") {
-            let (Some(child), Some(parent)) = (text(row, 1), text(row, 2)) else { continue };
-            // The check of a key the written table holds reads the table it refers to.
-            if is(&child, &table) {
-                capabilities.touch(parent.clone(), Access::Read);
-            }
-            // A change to a key the table holds sets off the key's action in the tables that refer
-            // to it, or its check, which reads them.
-            if cascades && is(&parent, &table) {
-                let (on_update, on_delete) = (text(row, 3), text(row, 4));
-                if acts(on_update.clone()) || acts(on_delete.clone()) {
-                    let by = if !acts(on_update) && on_delete.as_deref() == Some("cascade") { By::Deleting } else { By::Updating };
-                    queue.push((child.clone(), by));
-                } else {
-                    capabilities.touch(child.clone(), Access::Read);
-                }
+        // The check of a key the written table holds reads the table it refers to.
+        for parent in keys.refers(&table) {
+            capabilities.touch(parent.clone(), Access::Read);
+        }
+        // A change to a key the table holds sets off the key's action in the tables that refer to
+        // it, which [`Keys::reach`] reaches, or its check, which reads them.
+        if cascades {
+            for (child, _) in keys.referred(&table).iter().filter(|(_, action)| action.is_none()) {
+                capabilities.touch(child.clone(), Access::Read);
             }
         }
     }
     Some(Some(capabilities))
+}
+
+/// Whether a row the statement writes may change a key a foreign key refers to. An INSERT changes
+/// none but as a REPLACE, which deletes the row it conflicts with (`INSERT OR REPLACE`, `REPLACE`,
+/// or a key the table declares ON CONFLICT REPLACE, as SQLite parsed it), or an upsert's UPDATE
+/// ([`crate::sqlite::may_cascade`]); a delete and an update may.
+pub(crate) fn changes_key(analysis: &Analysis, host: &Host) -> Lazy<bool> {
+    if analysis.kind != Some(StatementKind::Insert) {
+        return Some(true);
+    }
+    crate::sqlite::may_cascade(analysis, host)
+}
+
+/// How a write reaches a table: by the statement, whose own table [`of_statement`] judged, or by a
+/// key's action, which deletes its rows (ON DELETE CASCADE) or updates them (ON UPDATE CASCADE, SET
+/// NULL, SET DEFAULT).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum By {
+    Statement,
+    Deleting,
+    Updating,
+}
+
+/// One time a write reaches a table ([`Keys::reach`]): the table, as the statement names it or, for
+/// one a key's action reaches, in ASCII lowercase; how; and whether the write reaches it for the
+/// first time, by any name SQLite reads as the same.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Arrival {
+    pub table: String,
+    pub by: By,
+    pub first: bool,
+}
+
+/// What the schema says of one table: the tables its keys refer to, once for each of a key's
+/// columns; the tables whose keys refer to it, each with how a change to the key reaches that
+/// table: through the key's action, which writes it, or with none, through its check, which reads
+/// it; and whether a trigger is on it.
+#[derive(Debug, Default)]
+struct Table {
+    refers: Vec<String>,
+    referred: Vec<(String, Option<By>)>,
+    triggered: bool,
+}
+
+/// The schema's triggers and foreign keys, read once from the host's answer to [`SCHEMA_QUERY`] for
+/// every round and statement that shares it ([`Host::read`]).
+pub(crate) fn key_graph(host: &Host) -> Lazy<Arc<Keys>> {
+    host.read(SCHEMA_QUERY, Vec::new(), Scope::Session)
+}
+
+/// The schema's triggers and foreign keys, from [`SCHEMA_QUERY`]'s rows, by table, each name in
+/// ASCII lowercase, as SQLite matches a name whatever its case: a trigger and a foreign key spell a
+/// table as they please. A host that refuses the query says nothing of them, so any table may have
+/// a trigger.
+#[derive(Debug)]
+pub(crate) struct Keys {
+    tables: HashMap<String, Table>,
+    /// Whether the host said what they are.
+    said: bool,
+}
+
+impl Reading for Keys {
+    fn read(rows: Result<&[Vec<Value>], &DbError>) -> Keys {
+        rows.map_or_else(|_| Keys { tables: HashMap::new(), said: false }, Keys::of)
+    }
+}
+
+impl Keys {
+    fn of(rows: &[Vec<Value>]) -> Keys {
+        #[cfg(test)]
+        tests::GRAPHS.set(tests::GRAPHS.get() + 1);
+        fn text(row: &[Value], k: usize) -> Option<&str> {
+            row.get(k).and_then(Value::as_str)
+        }
+        let acts = |action: Option<&str>| action.is_some_and(|a| ["cascade", "set null", "set default"].iter().any(|act| a.eq_ignore_ascii_case(act)));
+        let mut tables: HashMap<String, Table> = HashMap::with_capacity(rows.len());
+        for row in rows {
+            match (text(row, 0), text(row, 1), text(row, 2)) {
+                (Some("trigger"), Some(table), _) => tables.entry(table.to_ascii_lowercase()).or_default().triggered = true,
+                (Some("key"), Some(child), Some(parent)) => {
+                    let (child, parent) = (child.to_ascii_lowercase(), parent.to_ascii_lowercase());
+                    let (on_update, on_delete) = (text(row, 3), text(row, 4));
+                    let deletes = !acts(on_update) && on_delete.is_some_and(|d| d.eq_ignore_ascii_case("cascade"));
+                    let action = (acts(on_update) || acts(on_delete)).then_some(if deletes { By::Deleting } else { By::Updating });
+                    tables.entry(child.clone()).or_default().refers.push(parent.clone());
+                    tables.entry(parent).or_default().referred.push((child, action));
+                }
+                _ => {}
+            }
+        }
+        Keys { tables, said: true }
+    }
+
+    fn table(&self, table: &str) -> Option<&Table> {
+        self.tables.get(&table.to_ascii_lowercase())
+    }
+
+    /// Whether a trigger may be on `table`.
+    pub(crate) fn triggered(&self, table: &str) -> bool {
+        !self.said || self.table(table).is_some_and(|t| t.triggered)
+    }
+
+    /// The tables the keys `table` holds refer to.
+    fn refers(&self, table: &str) -> &[String] {
+        self.table(table).map_or(&[], |t| &t.refers)
+    }
+
+    /// The tables whose keys refer to `table`, each with how a change to the key reaches it.
+    fn referred(&self, table: &str) -> &[(String, Option<By>)] {
+        self.table(table).map_or(&[], |t| &t.referred)
+    }
+
+    /// Each time a write to `written` reaches a table, in turn: the statement's own tables, and,
+    /// where `cascades`, the tables each key's action writes when the write first reaches the table
+    /// the key refers to, depth first, the last found first. A table reached again is reached by
+    /// each action that reaches it, so that each is judged, and its keys are not followed again,
+    /// which ends a cycle of keys.
+    pub(crate) fn reach(&self, written: &[String], cascades: bool) -> Vec<Arrival> {
+        let mut arrivals = Vec::new();
+        let mut seen = HashSet::new();
+        let mut todo: Vec<(String, By)> = written.iter().map(|table| (table.clone(), By::Statement)).collect();
+        while let Some((table, by)) = todo.pop() {
+            let first = seen.insert(table.to_ascii_lowercase());
+            if first && cascades {
+                todo.extend(self.referred(&table).iter().filter_map(|(child, action)| action.map(|by| (child.clone(), by))));
+            }
+            arrivals.push(Arrival { table, by, first });
+        }
+        arrivals
+    }
 }
 
 /// Code the engine does not read, which may touch any table, change what the database defines or
@@ -301,4 +404,223 @@ fn unread(capabilities: &mut Capabilities) {
     capabilities.ddl = true;
     capabilities.session = true;
     capabilities.external = true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reylo_engine_core::api::NoDescribe;
+    use reylo_engine_core::replay::{self, AnswerCache, Answerer};
+    use serde_json::json;
+
+    std::thread_local! {
+        /// How many times [`Keys::of`] built a graph.
+        pub(super) static GRAPHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// A database's answers, as the host's SQLite gives them, with each query the engine asked, and
+    /// an error for each that names `refused`.
+    struct File {
+        db: rusqlite::Connection,
+        asked: Vec<String>,
+        refused: Option<&'static str>,
+    }
+
+    impl Answerer<NoDescribe> for File {
+        type Error = std::convert::Infallible;
+
+        fn describe(&mut self, _: &str) -> Result<Result<NoDescribe, DbError>, Self::Error> {
+            unreachable!("SQLite prepares inside the engine")
+        }
+
+        fn query(&mut self, sql: &str, params: &[Value]) -> Result<Result<Vec<Vec<Value>>, DbError>, Self::Error> {
+            assert!(params.is_empty(), "{sql}");
+            self.asked.push(sql.to_string());
+            if self.refused.is_some_and(|refused| sql.contains(refused)) {
+                return Ok(Err(DbError { message: "no such table".into(), code: None, position: None }));
+            }
+            let value = |v: rusqlite::types::ValueRef| match v {
+                rusqlite::types::ValueRef::Integer(i) => json!(i),
+                rusqlite::types::ValueRef::Real(f) => json!(f),
+                rusqlite::types::ValueRef::Text(t) => json!(String::from_utf8_lossy(t)),
+                rusqlite::types::ValueRef::Null | rusqlite::types::ValueRef::Blob(_) => Value::Null,
+            };
+            let rows = self.db.prepare(sql).and_then(|mut stmt| {
+                let n = stmt.column_count();
+                stmt.query_map([], |row| (0..n).map(|i| row.get_ref(i).map(value)).collect::<rusqlite::Result<Vec<_>>>())?.collect::<rusqlite::Result<Vec<_>>>()
+            });
+            Ok(rows.map_err(|e| DbError { message: e.to_string(), code: None, position: None }))
+        }
+    }
+
+    impl File {
+        fn of(schema: &str) -> File {
+            let db = rusqlite::Connection::open_in_memory().unwrap();
+            db.execute_batch(schema).unwrap();
+            File { db, asked: Vec::new(), refused: None }
+        }
+
+        /// The statement's analysis, the answers kept from the statements before it.
+        fn analyze(&mut self, sql: &str, cache: &mut AnswerCache<NoDescribe>) -> Analysis {
+            let analysis = replay::run::<crate::Sqlite, _>(sql, self, cache).unwrap();
+            assert!(analysis.diagnostics.is_empty(), "{sql}: {:?}", analysis.diagnostics);
+            analysis
+        }
+    }
+
+    /// The tables capabilities name, each with what the statement may do to it, or `None` where they
+    /// can't name them; and the tables its errors may name, or `None` where any error may be raised.
+    fn facts(analysis: &Analysis) -> (Option<Vec<(String, Access)>>, Option<Vec<String>>) {
+        let tables = match &analysis.capabilities.as_ref().expect("capabilities").tables {
+            CapabilityTables::Named(tables) => Some(tables.iter().map(|(t, a)| (t.clone(), *a)).collect()),
+            CapabilityTables::Unknown(_) => None,
+        };
+        let errors = analysis.errors.as_ref().map(|errors| errors.0.get("SQLITE_CONSTRAINT_NOTNULL").and_then(|fields| fields.get("table")).cloned().unwrap_or_default());
+        (tables, errors)
+    }
+
+    const ACTIONS: [&str; 5] = ["cascade", "set null", "set default", "restrict", "no action"];
+
+    #[test]
+    fn a_write_reaches_what_each_action_writes_and_reads_what_each_check_reads() {
+        // A child of `Root` for each pair of actions, and below each a table its delete cascades to.
+        let mut schema = "create table Root (id integer primary key, k text unique);".to_string();
+        let name = |d: &str, u: &str| format!("c_{}_{}", d.replace(' ', "_"), u.replace(' ', "_"));
+        for d in ACTIONS {
+            for u in ACTIONS {
+                let c = name(d, u);
+                schema += &format!("create table {c} (id integer primary key, p integer not null references ROOT (id) on delete {d} on update {u}); create table g_{c} (id integer primary key, q integer references {} on delete cascade);", c.to_uppercase());
+            }
+        }
+        let mut file = File::of(&schema);
+        let mut cache = AnswerCache::until_cleared();
+        let acting = |action: &str| matches!(action, "cascade" | "set null" | "set default");
+        // What a write to Root that may change its key reaches: the children an action writes, and
+        // what their keys reach in turn; it reads every child its key's check reads, and each table
+        // a table it writes refers to. A table a key reaches is named in ASCII lowercase.
+        let mut tables = vec![("Root".to_string(), Access::Write), ("root".to_string(), Access::Read)];
+        let mut written = vec!["Root".to_string()];
+        for d in ACTIONS {
+            for u in ACTIONS {
+                let c = name(d, u);
+                if acting(d) || acting(u) {
+                    tables.extend([(c.clone(), Access::Write), (format!("g_{c}"), Access::Write)]);
+                    written.extend([c.clone(), format!("g_{c}")]);
+                } else {
+                    tables.push((c, Access::Read));
+                }
+            }
+        }
+        tables.sort();
+        written.sort();
+        for sql in ["delete from root where id = :id", "update Root set id = :new where id = :id", "insert or replace into root (k) values (:k)", "insert into root (k) values (:k) on conflict (k) do update set id = excluded.id"] {
+            assert_eq!(facts(&file.analyze(sql, &mut cache)), (Some(tables.clone()), Some(written.clone())), "{sql}");
+        }
+        // A plain insert changes no key.
+        assert_eq!(facts(&file.analyze("insert into root (k) values (:k)", &mut cache)), (Some(vec![("Root".to_string(), Access::Write)]), Some(vec!["Root".to_string()])));
+        // A grandchild's delete reads the child its key refers to.
+        let g = format!("g_{}", name("cascade", "cascade"));
+        assert_eq!(facts(&file.analyze(&format!("delete from {g}"), &mut cache)), (Some(vec![(name("cascade", "cascade"), Access::Read), (g.clone(), Access::Write)]), Some(vec![g])));
+    }
+
+    #[test]
+    fn a_write_reached_through_a_cycle_of_keys_or_a_spelling_of_its_own_ends() {
+        let mut file = File::of(
+            "create table A (id integer primary key, b_id integer references b on delete cascade);
+             create table B (id integer primary key, a_id integer references \"a\" on update set null);
+             create table \"O'Guest\" (id integer primary key, a_id integer references a on delete cascade);
+             create table node (id integer primary key, parent integer references NODE on delete cascade);",
+        );
+        let mut cache = AnswerCache::until_cleared();
+        let tables = |names: &[(&str, Access)]| Some(names.iter().map(|(t, a)| (t.to_string(), *a)).collect::<Vec<_>>());
+        let named = |names: &[&str]| Some(names.iter().map(|t| t.to_string()).collect::<Vec<_>>());
+        // A cycle: B's delete deletes the rows of A that refer to it, and theirs the rows of O'Guest;
+        // a change to A's rows sets B's key to null. Its errors name each table it reaches, as the
+        // schema spells it, the quoted name a key reached in lowercase too.
+        assert_eq!(facts(&file.analyze("delete from b", &mut cache)), (tables(&[("B", Access::Write), ("a", Access::Write), ("b", Access::Read), ("o'guest", Access::Write)]), named(&["A", "B", "O'Guest"])));
+        // A key to its own table.
+        assert_eq!(facts(&file.analyze("delete from node where id = :id", &mut cache)), (tables(&[("node", Access::Write)]), named(&["node"])));
+        // The name the statement writes keeps its spelling, and the table its key refers to is read.
+        assert_eq!(facts(&file.analyze("update \"o'guest\" set id = :id", &mut cache)), (tables(&[("O'Guest", Access::Write), ("a", Access::Read)]), named(&["O'Guest"])));
+        // SQLite's message names a column of `part.no` as `part.no.g`, which the run time reads as
+        // table `part`: nothing is narrowed where a write reaches it.
+        let mut dotted = File::of("create table p (id integer primary key); create table \"part.no\" (id integer primary key, p integer references P on delete set default);");
+        assert_eq!(facts(&dotted.analyze("delete from p", &mut AnswerCache::until_cleared())), (tables(&[("p", Access::Write), ("part.no", Access::Write)]), None));
+    }
+
+    #[test]
+    fn a_trigger_a_write_reaches_opens_its_errors_and_its_tables() {
+        let mut file = File::of(
+            "create table parent (id integer primary key);
+             create table child (id integer primary key, p integer references parent on delete cascade, n integer);
+             create table other (id integer primary key, p integer references parent);
+             create trigger child_gone after delete on CHILD begin update child set n = 1; end;
+             create view v as select * from parent;
+             create trigger v_moved instead of update on v begin update parent set id = new.id where id = old.id; end;",
+        );
+        let mut cache = AnswerCache::until_cleared();
+        assert_eq!(facts(&file.analyze("delete from parent", &mut cache)), (None, None));
+        // An insert sets off no action, so reaches no trigger.
+        assert_eq!(facts(&file.analyze("insert into parent (id) values (:id)", &mut cache)), (Some(vec![("parent".to_string(), Access::Write)]), Some(vec!["parent".to_string()])));
+        assert_eq!(facts(&file.analyze("delete from other", &mut cache)), (Some(vec![("other".to_string(), Access::Write), ("parent".to_string(), Access::Read)]), Some(vec!["other".to_string()])));
+        // A view's INSTEAD OF trigger.
+        assert_eq!(facts(&file.analyze("update v set id = :id", &mut cache)), (None, None));
+        // A host that cannot say the schema's keys says nothing of what a write reaches.
+        file.refused = Some("pragma_foreign_key_list");
+        assert_eq!(facts(&file.analyze("delete from other", &mut AnswerCache::until_cleared())), (None, None));
+    }
+
+    #[test]
+    fn the_keys_are_read_once_and_what_a_write_reaches_is_named_once() {
+        // 200 children, each the parent of the next: a write to the first reaches every one.
+        let schema: String = (0..200).map(|i| format!("create table t{i} (id integer primary key, p integer{});", if i == 0 { String::new() } else { format!(" references t{} on delete cascade", i - 1) })).collect();
+        let mut file = File::of(&schema);
+        let keys = |asked: &[String]| asked.iter().filter(|q| q.contains("pragma_foreign_key_list")).count();
+        // The analyses run on the engine's thread, whose counter is its own: read it there.
+        crate::stack::run(|| {
+            GRAPHS.set(0);
+            let mut cache = AnswerCache::until_cleared();
+            // A SELECT writes nothing: its errors and capabilities ask nothing of the schema.
+            let analysis = file.analyze("select id from t0", &mut cache);
+            assert_eq!(analysis.errors, Some(reylo_engine_core::errors::Errors::default()));
+            assert!(!file.asked.iter().any(|q| q == SCHEMA_QUERY || q.contains("pragma_index_list")), "{:?}", file.asked);
+            // A write reads the keys once, for its errors and its capabilities alike, and asks for
+            // the names of each table it reaches once, by name.
+            file.asked.clear();
+            let analysis = file.analyze("delete from t0", &mut cache);
+            assert_eq!(facts(&analysis).1.map(|t| t.len()), Some(200));
+            assert_eq!(keys(&file.asked), 1, "{:?}", file.asked);
+            let names: Vec<&String> = file.asked.iter().filter(|q| q.contains("pragma_index_list")).collect();
+            assert_eq!(names.len(), 1);
+            assert!(!names[0].contains("recursive") && (0..200).all(|i| names[0].matches(&format!("'t{i}'")).count() == 1), "{}", names[0]);
+            // The next write takes the keys the first read, which stay true until the schema
+            // changes, and the graph made of them: one for every round and statement.
+            file.asked.clear();
+            file.analyze("delete from t100", &mut cache);
+            assert_eq!(keys(&file.asked), 0, "{:?}", file.asked);
+            assert_eq!(GRAPHS.get(), 1);
+        });
+    }
+
+    #[test]
+    fn each_arrival_is_judged_and_only_the_first_is_followed() {
+        let row = |values: &[Option<&str>]| values.iter().map(|v| v.map_or(Value::Null, |v| json!(v))).collect::<Vec<Value>>();
+        let rows = [
+            row(&[Some("key"), Some("Child"), Some("PARENT"), Some("NO ACTION"), Some("CASCADE")]),
+            row(&[Some("key"), Some("child"), Some("Parent"), Some("SET NULL"), Some("RESTRICT")]),
+            row(&[Some("key"), Some("parent"), Some("child"), Some("NO ACTION"), Some("SET DEFAULT")]),
+            row(&[Some("key"), Some("Reader"), Some("parent"), Some("RESTRICT"), Some("NO ACTION")]),
+            row(&[Some("trigger"), Some("Reader"), None, None, None]),
+        ];
+        let keys = Keys::of(&rows);
+        // Each key's action is judged, the second to reach the child too, and each table's keys are
+        // followed once, which ends the cycle back to the parent.
+        let reach = keys.reach(&["Parent".to_string()], true);
+        let mut judged: Vec<String> = reach.iter().map(|a| format!("{} {:?}", a.table, a.by)).collect();
+        judged.sort();
+        assert_eq!(judged, ["Parent Statement", "child Deleting", "child Updating", "parent Updating"]);
+        assert_eq!(reach.iter().filter(|a| a.first).map(|a| a.table.as_str()).collect::<Vec<_>>(), ["Parent", "child"]);
+        assert_eq!(keys.reach(&["Parent".to_string()], false), [Arrival { table: "Parent".to_string(), by: By::Statement, first: true }]);
+        assert!(keys.triggered("READER") && !keys.triggered("parent"));
+    }
 }
