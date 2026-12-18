@@ -3263,8 +3263,6 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
     let mut validated: BTreeSet<(String, String)> = BTreeSet::new();
     // The tables an earlier statement of the file locked against writes, until it commits.
     let mut locked: BTreeSet<String> = BTreeSet::new();
-    // Those an earlier `alter table` changed, which may have copied them.
-    let mut altered: BTreeSet<String> = BTreeSet::new();
     // The indexes the file makes by name, which may be ones it dropped first, and those it builds
     // again concurrently, which blocks no writes; and the tables whose every index it so rebuilds.
     let mut made: BTreeSet<String> = BTreeSet::new();
@@ -3514,7 +3512,6 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                         }
                     }
                     if locks {
-                        altered.insert(table.clone());
                         locked.insert(table);
                     }
                 }
@@ -3559,8 +3556,8 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                     for r in &t.relations {
                         if let Some(N::RangeVar(r)) = &r.node {
                             truncated_at.extend(places.surely(r).map(|t| (t, line)));
-                            // One after a change of the table may empty it once it was copied.
-                            truncated.extend(places.surely(r).filter(|t| !altered.contains(t)));
+                            // One whose column the file retyped first was copied with its rows.
+                            truncated.extend(places.surely(r).filter(|t| !retyped.iter().chain(&expressed).any(|(table, _)| table == t)));
                         }
                     }
                 }
@@ -3568,9 +3565,9 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
             }
             if let Some(statement) = raw.stmt.as_ref().and_then(|s| s.node.as_ref()) {
                 // A rename, of a table, a column or a constraint, and a move to another schema hold a
-                // lock that blocks reads and writes until the file commits.
+                // lock that blocks reads and writes until the file commits; an index's rename doesn't.
                 let renamed = match statement {
-                    N::RenameStmt(r) => r.relation.as_ref(),
+                    N::RenameStmt(r) if !is(r.rename_type, ObjectType::ObjectIndex) => r.relation.as_ref(),
                     N::AlterObjectSchemaStmt(o) => o.relation.as_ref(),
                     _ => None,
                 };

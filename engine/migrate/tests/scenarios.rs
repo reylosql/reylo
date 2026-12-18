@@ -10014,7 +10014,7 @@ mod adversarial {
     /// table it is on: one there before always has its note. A table the file makes under a name one
     /// there had may have a note too, which is the side to err on.
     pub async fn a_lock_is_said_however_its_table_is_named(mut p: P) {
-        let v1 = r#"create schema app; create table users (id int, n int); create table "Team" (id int, n int); create table app.logs (id int, n int); create table orders (id int, n int); create table gated (id int, n int); alter table gated add constraint gated_n check (n is not null) not valid; create table app.events (id int) partition by range (id); create table app.events_rest partition of app.events default;"#;
+        let v1 = r#"create schema app; create table users (id int, n int); create table "Team" (id int, n int); create table app.logs (id int, n int); create table orders (id int, n int); create table gated (id int, n int); alter table gated add constraint gated_n check (n is not null) not valid; create table app.events (id int) partition by range (id); create table app.events_rest partition of app.events default; create table tagged (id int, n int); alter table tagged add constraint tagged_n check (n is not null) not valid; create table app.tags (id int); create index tagged on app.tags (id);"#;
         p.file("20261027100000_tables.sql", v1);
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         for (sql, says) in [
@@ -10061,8 +10061,11 @@ mod adversarial {
             ("create table app.fresh (n int);\nalter table app.fresh rename to users;\nset local search_path = app, public;\ntruncate users;\nalter table public.users alter column n type bigint;", vec!["rewrites users, copying every row while it blocks reads and writes to it"]),
             ("alter table gated validate constraint gated_n;\nalter table gated alter column n set not null;", vec![]),
             ("alter table gated rename to held;\ncreate table gated (n int, constraint gated_n check (n is not null));\nalter table gated validate constraint gated_n;\nalter table held alter column n set not null;", vec!["checks every row of gated while an earlier statement's lock blocks writes to it", "checks every row of gated for a null in n while it blocks reads and writes to it"]),
-            // A truncate after the copy, and a validation under the lock of a rename or a move.
+            ("alter table public.users alter column n set default 0;\ntruncate public.users;", vec![]),
             ("alter table public.users alter column n type bigint;\ntruncate public.users;", vec!["rewrites users, copying every row while it blocks reads and writes to it"]),
+            ("truncate public.users;\nalter table public.users alter column n type bigint;", vec![]),
+            // A validation under the lock of a rename or a move, which an index's rename doesn't hold.
+            ("set local search_path = app, public;\nalter index tagged rename to tags_id;\nalter table public.tagged validate constraint tagged_n;", vec![]),
             ("alter table gated rename to held;\nalter table held validate constraint gated_n;", vec!["checks every row of gated while an earlier statement's lock blocks writes to it"]),
             ("alter table gated rename column id to code;\nalter table gated validate constraint gated_n;", vec!["checks every row of gated while an earlier statement's lock blocks writes to it"]),
             ("alter table gated set schema app;\nalter table app.gated validate constraint gated_n;", vec!["checks every row of gated while an earlier statement's lock blocks writes to it"]),
@@ -10077,25 +10080,34 @@ mod adversarial {
             ("create table public.logs (n int);\nset local search_path = public, app;\ncreate index i on logs (n);", vec!["builds an index on app.logs while it blocks writes to it"]),
             ("create temp table users (n int) on commit drop;\ncreate index i on users (n);", vec!["builds an index on users while it blocks writes to it"]),
         ] {
-            // Postgres's own account of the file, run and rolled back: the table the index `i` is on, and
-            // whether a table there before has new storage.
+            // Postgres's own account of the file, run a statement at a time and rolled back: the table
+            // the index `i` is on, and each table there before that gets new storage while it has rows
+            // to copy, as one truncated first hasn't.
             let mut db = Db::open(&p.opts()).await.unwrap();
             let stored = "select c.oid::text as oid, c.relfilenode::text as file from pg_class c where c.relkind = 'r'";
             let files = |rows: Vec<Row>| -> BTreeMap<String, String> { rows.iter().map(|r| (r.text("oid").to_string(), r.text("file").to_string())).collect() };
             let before = files(db.rows(stored).await.unwrap());
+            let (mut held, mut emptied, mut copied) = (before.clone(), Vec::new(), false);
             db.exec("begin").await.unwrap();
             for s in sql.split(";\n") {
                 db.exec(s.trim_end_matches(';')).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+                let now = files(db.rows(stored).await.unwrap());
+                let moved: Vec<String> = before.keys().filter(|oid| now.get(*oid).is_some_and(|f| held.get(*oid) != Some(f))).cloned().collect();
+                if s.starts_with("truncate") {
+                    emptied.extend(moved);
+                } else {
+                    copied |= moved.iter().any(|oid| !emptied.contains(oid));
+                }
+                held = now;
             }
             let on = db.rows("select x.indrelid::text as oid from pg_index x join pg_class c on c.oid = x.indexrelid where c.relname in ('i', 'people_pkey')").await.unwrap();
-            let after = files(db.rows(stored).await.unwrap());
             db.exec("rollback").await.unwrap();
             db.close().await;
             if on.iter().any(|r| before.contains_key(r.text("oid"))) {
                 assert!(says.iter().any(|w| w.starts_with("builds an index on")), "Postgres put the index on a table there before: {sql}");
             }
-            if sql.contains("type bigint") {
-                assert!(before.iter().any(|(oid, file)| after.get(oid).is_some_and(|f| f != file)), "a table there before has new storage: {sql}");
+            if copied {
+                assert!(says.iter().any(|w| w.starts_with("rewrites ")), "Postgres copied a table there before: {sql}");
             }
             p.file("20261027110000_hand.sql", sql);
             p.output();
