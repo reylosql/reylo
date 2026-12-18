@@ -775,13 +775,40 @@ impl<'a> Tree<'a> {
         (0..self.nodes.len()).filter(|&i| !self.names[i] && self.kind(i) == "SETTINGS" && top(i)).count()
     }
 
-    /// A constant NULL in the resolved projection, as opposed to a nullable column.
-    /// Look through the SELECT * layer added for settings before an INSERT's source.
-    pub(crate) fn constant_null(&self, column: usize, wrapped: bool) -> bool {
-        let direct = if wrapped { self.section(0, "JOIN TREE").and_then(|join| self.children(join).first().copied()) } else { Some(0) };
-        direct.and_then(|q| self.listed(q, "PROJECTION")).and_then(|items| items.get(column)).is_some_and(|&i| {
-            self.kind(i) == "CONSTANT" && self.nodes[i].1.split_once("constant_value: ").is_some_and(|(_, value)| value.starts_with("NULL, constant_value_type: "))
-        })
+    /// The value ClickHouse checks against an INSERT column when the planner knows it.
+    /// A subquery passes on a constant (including through the SELECT * added for settings),
+    /// a join no longer does, and a union does only for the same field in every branch.
+    pub(crate) fn projected_constant(&self, index: usize) -> Option<&'a str> {
+        let mut pending = vec![(0, index)];
+        let mut value = None;
+        while let Some((q, c)) = pending.pop() {
+            if self.kind(q) == "UNION" {
+                let branches = self.listed(q, "QUERIES")?;
+                if branches.is_empty() {
+                    return None;
+                }
+                pending.extend(branches.iter().map(|&branch| (branch, c)));
+                continue;
+            }
+            let item = *self.listed(q, "PROJECTION")?.get(c)?;
+            let text = self.nodes[item].1;
+            if self.kind(item) == "CONSTANT" {
+                let field = text.split_once("constant_value: ")?.1.rsplit_once(", constant_value_type: ")?.0;
+                if value.replace(field).is_some_and(|previous| previous != field) {
+                    return None;
+                }
+                continue;
+            }
+            let (name, ty, source) = column(text)?;
+            let from = *self.ids.get(source)?;
+            if self.children(self.section(q, "JOIN TREE")?) != [from] {
+                return None;
+            }
+            let own = format!("{name} {ty}");
+            let place = self.columns(from)?.iter().position(|&i| self.nodes[i].1 == own)?;
+            pending.push((from, place));
+        }
+        value
     }
 
     /// What each item of the SELECT's list is, of the tree the server builds as it parses it ([`items`]).

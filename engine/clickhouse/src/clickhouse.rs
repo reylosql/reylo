@@ -1513,9 +1513,9 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
         }
     };
     // Building the source's pipeline can read rows, even under WHERE 0: MergeTree can build
-    // an IN set for its index before applying the filter. Only its description goes into the
-    // INSERT pipeline. ClickHouse checks columns by position, including the settings after
-    // the SELECT. A constant NULL can fail where a column of its nullable type would pass.
+    // an IN set for its index before applying the filter. Only the described types and the
+    // values the server has already folded go into the INSERT pipeline. ClickHouse checks
+    // columns by position, converting a known constant (a label to an enum, for example).
     let check_source = |text: &Rewritten, start: usize| -> Lazy<Described> {
         let select = source_text(text, start);
         let described = own_columns(ask(format!("{DESCRIBE}{select}\n)")));
@@ -1527,7 +1527,6 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
         let tree = tree?;
         let lines = tree.as_ref().ok().map(|rows| node_lines(rows));
         let shown = lines.as_ref().and_then(|lines| Tree::read(lines, &[]));
-        let wrapped = written.as_ref().is_some_and(|w| w.settings.is_some());
         let mut inputs = Vec::new();
         if rows.is_empty() {
             return Some(Err(DbError { message: "ClickHouse described no columns for the SELECT of an INSERT.".into(), code: None, position: None }));
@@ -1536,11 +1535,11 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
             let Some(ty) = row.get(1).and_then(as_str) else {
                 return Some(Err(DbError { message: "ClickHouse did not describe the type of an INSERT column.".into(), code: None, position: None }));
             };
+            let known = shown.as_ref().and_then(|tree| tree.projected_constant(i)).and_then(|field| types::field(field, ty));
             let ty = types::quoted(ty);
-            let value = if shown.as_ref().is_some_and(|tree| tree.constant_null(i, wrapped)) {
-                format!("CAST(NULL, {ty})")
-            } else {
-                format!("materialize(defaultValueOfTypeName({ty}))")
+            let value = match known {
+                Some(value) => format!("CAST({value}, {ty})"),
+                None => format!("materialize(defaultValueOfTypeName({ty}))"),
             };
             inputs.push(format!("{value} AS c{i}"));
         }
