@@ -65,6 +65,7 @@ jobs:
       shards: ${{ steps.scope.outputs.shards }}
       playground: ${{ steps.scope.outputs.playground }}
       postgres19: ${{ steps.scope.outputs.postgres19 }}
+      extension: ${{ steps.scope.outputs.extension }}
     steps:
       # A pull request's run checks out the merge of it into main: its first parent is main, so the
       # files between the two are the ones the pull request changes, without a token that reads pull requests.
@@ -89,6 +90,7 @@ jobs:
             echo "shards=[\"postgres-1\",\"postgres-2\",\"sqlite\",\"mysql-1\",\"mysql-2\",\"mysql-slow\",\"clickhouse\",\"sqlserver\"${1-}]"
             echo playground=true
             echo postgres19=true
+            echo extension=true
           }
           if [ "$SCOPE" = changed ]; then
             base=$(git merge-base origin/main HEAD)
@@ -111,10 +113,11 @@ jobs:
             everything >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          postgres=false mysql=false sqlite=false clickhouse=false sqlserver=false binary=false rust=false migrate=false playground=false
+          extension=false postgres=false mysql=false sqlite=false clickhouse=false sqlserver=false binary=false rust=false migrate=false playground=false
           while read -r file; do
             case "$file" in
-              engine/postgres/*) postgres=true ;;
+              engine/postgres/*) postgres=true extension=true ;;
+              pgreylo/*) extension=true ;;
               engine/mysql/* | oracle/cases/mysql_*) mysql=true ;;
               engine/sqlite/* | oracle/cases/sqlite_*) sqlite=true ;;
               engine/sqlserver/* | oracle/cases/sqlserver_*) sqlserver=true ;;
@@ -149,6 +152,7 @@ jobs:
           # The playground's engine is Postgres's alone, with the Rust crate's types, and the Postgres 19 job runs Postgres's engine and the migrations.
           if $postgres || $playground; then echo playground=true; else echo playground=false; fi >> "$GITHUB_OUTPUT"
           if $postgres || $migrate; then echo postgres19=true; else echo postgres19=false; fi >> "$GITHUB_OUTPUT"
+          echo "extension=$extension" >> "$GITHUB_OUTPUT"
 
   # The `reylo` binary the loader's tests run (REYLO_ENGINE_PATH), built once per run from this commit's
   # sources, on every pull request: the loader has no engine of its own. It is the release build
@@ -881,6 +885,54 @@ jobs:
       - name: Print Postgres 19's logs
         if: failure()
         run: tail -n 200 "$RUNNER_TEMP/postgres.log"
+      - if: always()
+        run: sccache --show-stats
+
+  # The Postgres extension (pgreylo/) on the oldest and the newest server it is built for: its regression
+  # suite, a session with capped memory, and its analyses against the binary's.
+  extension:
+    needs: [scope, binary]
+    if: ${{ !github.event.repository.private && needs.scope.outputs.extension == 'true' }}
+    name: Postgres extension (${{ matrix.postgres }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["14", "19"]
+    env:
+      PG_CONFIG: /usr/lib/postgresql/${{ matrix.postgres }}/bin/pg_config
+      # A quicker link than a release's, of the same code.
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/sccache
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: pgreylo
+      - uses: nubjs/setup-nub@c7b970ec04655a2f0a111cd436cc182a3b660e7a # v0.6.0
+        with:
+          nub-version: "0.9.6"
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: reylo-test-linux-x64
+          path: ${{ runner.temp }}/engine
+      - run: nub install --frozen-lockfile
+      - name: Install Postgres ${{ matrix.postgres }}
+        run: |
+          .github/scripts/pgdg.sh
+          sudo apt-get install -y --no-install-recommends "postgresql-${{ matrix.postgres }}" "postgresql-server-dev-${{ matrix.postgres }}"
+      - run: make -C pgreylo PG_CONFIG="$PG_CONFIG"
+      - run: sudo make -C pgreylo install PG_CONFIG="$PG_CONFIG" CARGO=true
+      - name: Test it, against the binary too
+        run: |
+          chmod +x "$RUNNER_TEMP/engine/reylo"
+          REYLO_ENGINE_PATH="$RUNNER_TEMP/engine/reylo" pgreylo/test/server.sh "$PG_CONFIG"
+      - run: cargo test --manifest-path pgreylo/Cargo.toml --locked
       - if: always()
         run: sccache --show-stats
 
