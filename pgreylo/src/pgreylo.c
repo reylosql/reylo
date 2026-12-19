@@ -744,14 +744,14 @@ engine_gone(void)
 				 errdetail("The analysis of the statement needed more than this session may have.")));
 	/*
 	 * SIGKILL is what the kernel sends a process it ends for want of memory, the machine's or its cgroup's, and it
-	 * chooses the largest: an engine past its session's share. This module sends one only from end_engine, which reaps
-	 * the process itself.
+	 * chooses the largest: an engine past its session's share. A hard CPU time limit ends one the same way, which the
+	 * detail names. This module sends one only from end_engine, which reaps the process itself.
 	 */
 	if (WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL)
 		ereport(ERROR,
 				(errcode(ERRCODE_OUT_OF_MEMORY),
 				 errmsg("out of memory"),
-				 errdetail("The analysis engine's process was killed, as the kernel kills one when memory runs out.")));
+				 errdetail("The analysis engine's process was killed by SIGKILL, as the kernel kills one when memory runs out, or at a hard CPU time limit.")));
 	if (WIFSIGNALED(status))
 		ereport(ERROR,
 				(errcode(ERRCODE_INTERNAL_ERROR),
