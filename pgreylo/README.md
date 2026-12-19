@@ -1,6 +1,6 @@
 # The `reylo` Postgres extension
 
-Reylo's analysis of a statement, in SQL. Nothing is executed.
+Run Reylo's SQL type analysis inside Postgres without executing the statement:
 
 ```sql
 CREATE EXTENSION reylo;
@@ -11,18 +11,20 @@ SELECT reylo.analyze('select id, email from users where id = :id');
 --  "columns": [{"name": "id", …}, {"name": "email", "nullable": true, …}], …}
 ```
 
+The extension exposes six functions. Every function runs with the caller's rights, and `reylo.analyze` and `reylo.describe` only read the catalog:
+
 | Function | Returns |
 | --- | --- |
-| `reylo.analyze(query text)` | The type and nullability of each parameter and column, the shape of any JSON the statement builds, how many rows it returns, and what it may read, write or call |
-| `reylo.describe(query text)` | What the server's own Parse and Describe report: parameter types, and each column's name, type and table column |
-| `reylo.relation(rel regclass)` | A table's or view's columns and unique keys |
+| `reylo.analyze(query text)` | Parameter and column types and nullability, built JSON shapes, cardinality, and what the statement may read, write or call |
+| `reylo.describe(query text)` | Server Parse and Describe metadata: parameter types, plus each column's name, type and table column |
+| `reylo.relation(rel regclass)` | Columns and unique keys for a table or view |
 | `reylo.function(fn regprocedure)` | A function's arguments and declared result |
-| `reylo.type(t regtype)` | One type |
-| `reylo.version()` | The extension's version and Reylo's |
+| `reylo.type(t regtype)` | A single type descriptor |
+| `reylo.version()` | The extension and Reylo versions |
 
-Types are in [Reylo's type format](../spec/README.md). Every function runs with the caller's rights.
+Types follow [Reylo's type format](../spec/README.md).
 
-A call to a `language sql` function is typed from the function's body. For any other language it is typed from the declared result:
+Calls to a `language sql` function are typed from its body. Other languages use the declared result:
 
 ```sql
 CREATE FUNCTION post_json(int) RETURNS json LANGUAGE sql STABLE
@@ -34,20 +36,28 @@ SELECT reylo.analyze('select post_json(:id) as post') #> '{columns,0,type,schema
 
 ## Install
 
-Postgres 14 or later, its server headers, and Rust:
+Build and install with Postgres 14 or later, its server headers, and Rust:
 
 ```sh
 make PG_CONFIG=/path/to/pg_config
 sudo make install PG_CONFIG=/path/to/pg_config
 ```
 
-A database's owner can then run `CREATE EXTENSION reylo`. It needs no preload and no superuser.
+A database owner can then run `CREATE EXTENSION reylo`. The extension is trusted, so it needs no preload and no superuser.
 
 ## Limits
 
-- A statement may be 1 MB long.
-- Each analysis runs in a process of its own, which the session starts for it and which ends with it, under the session's limits. Where they leave it too little memory, the call fails with `53200`, and the session goes on.
+- Statements may be at most 1 MB.
+- Each `reylo.analyze` call runs the engine in a dedicated process under the session's limits. That process starts with the call and ends with it.
+- If memory runs short, the call fails with SQLSTATE `53200` and the session continues.
+- A query cancel or `statement_timeout` ends the analysis immediately.
 
 ## Development
 
-`src/pgreylo.c` is the Postgres side. It forks a process for each analysis, which runs the engine (`src/lib.rs`, over `../engine`) and asks the backend over a socket for each statement to describe and each catalog query to run. `test/server.sh <pg_config>` tests an installed build against a throwaway cluster.
+The Postgres side lives in `src/pgreylo.c`, and the Rust wrapper lives in `src/lib.rs` over `../engine`. For each analysis, the extension forks a process to run the engine. That process asks the backend over a socket to describe statements and run catalog queries.
+
+Test an installed build against a throwaway cluster:
+
+```sh
+test/server.sh <pg_config>
+```
