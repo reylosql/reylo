@@ -24,7 +24,9 @@ if [ -n "${REYLO_ENGINE_PATH:-}" ]; then
   sql -c 'CREATE DATABASE parity'
   for setup in "$HERE"/parity/statements/*/setup.sql; do sql -d parity -v ON_ERROR_STOP=1 -f "$setup" >/dev/null; done
   sql -d parity -c 'CREATE EXTENSION reylo'
-  DATABASE_URL="postgres://postgres@127.0.0.1:$PORT/parity" node "$HERE/parity/parity.ts"
+  # As a role that owns nothing, as a client connects: it must reach reylo.version() too.
+  sql -d parity -c 'CREATE ROLE pgreylo_reader LOGIN' -c 'GRANT pg_read_all_data TO pgreylo_reader'
+  DATABASE_URL="postgres://pgreylo_reader@127.0.0.1:$PORT/parity" node "$HERE/parity/parity.ts"
 fi
 
 # The engine's process ending, of an abort or of a refused allocation, ends only its statement: where
