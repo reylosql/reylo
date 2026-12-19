@@ -27,7 +27,7 @@ AS $$
     ELSE @extschema@.analyze(pg_catalog.format('SELECT NULL::%s AS v', pg_catalog.format_type(t, NULL))) -> 'columns' -> 0 -> 'type'
   END
 $$;
-COMMENT ON FUNCTION @extschema@.type(regtype) IS 'A type as a type descriptor (spec/type-descriptor.ts in the reylo repository): an integer, a decimal, text with an enum''s labels, an array of its element, a record of its fields, and unknown for a pseudo-type';
+COMMENT ON FUNCTION @extschema@.type(regtype) IS 'A type as a descriptor in Reylo''s type format: an integer, a decimal, text with an enum''s labels, an array of its element, a record of its fields, and unknown for a pseudo-type';
 
 CREATE FUNCTION @extschema@.relation(rel regclass) RETURNS jsonb
 LANGUAGE sql STABLE STRICT
