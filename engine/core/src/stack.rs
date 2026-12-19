@@ -96,6 +96,20 @@ fn on_stack<T: Send>(block_signals: bool, f: impl FnOnce() -> T + Send) -> T {
     }
 }
 
+/// Start `f` on a thread of the engine's own with `bytes` of stack, where the engine's calls it makes
+/// run too, for a host whose memory is capped: all of a thread's stack counts against a limit on a
+/// process's data, used or not, so a host that knows what its build needs asks for that and not
+/// [`STACK_BYTES`]. Every signal is the host's to take, as under [`run`]. An error where the system
+/// gives no such thread.
+#[cfg(not(target_family = "wasm"))]
+pub fn spawn<T: Send + 'static>(bytes: usize, f: impl FnOnce() -> T + Send + 'static) -> std::io::Result<std::thread::JoinHandle<T>> {
+    let _blocked = Signals::block();
+    std::thread::Builder::new().name("reylo-engine".into()).stack_size(bytes).spawn(|| {
+        ON_ENGINE_STACK.with(|on| on.set(true));
+        f()
+    })
+}
+
 /// The WebAssembly build has one thread, and its stack is the size it was linked with.
 #[cfg(target_family = "wasm")]
 pub fn run<T: Send>(f: impl FnOnce() -> T + Send) -> T {

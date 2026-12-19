@@ -1,0 +1,92 @@
+-- reylo.describe: what Parse/Describe reports, from SQL.
+CREATE EXTENSION reylo;
+SELECT reylo.version() ->> 'extension' AS extension;
+ extension 
+-----------
+ 0.1.0
+(1 row)
+
+CREATE TYPE lt_role AS ENUM ('admin', 'member');
+CREATE TABLE lt_users (id int PRIMARY KEY, name text NOT NULL, email text, role lt_role NOT NULL DEFAULT 'member', score numeric(10, 2));
+CREATE TABLE lt_posts (id int PRIMARY KEY, author_id int NOT NULL REFERENCES lt_users, title varchar(80) NOT NULL, body text);
+CREATE VIEW lt_authors AS SELECT u.id, u.name, count(p.id) AS posts FROM lt_users u LEFT JOIN lt_posts p ON p.author_id = u.id GROUP BY u.id;
+-- Parameter types are inferred the way Parse infers them.
+SELECT p ->> 'type' AS param
+FROM jsonb_array_elements(reylo.describe('select 1 from lt_users where id = $1 and name = $2 and role = $3 and score > $4') -> 'params') p;
+  param  
+---------
+ integer
+ text
+ lt_role
+ numeric
+(4 rows)
+
+-- A column carries its type with its modifier, and the table column it comes from.
+SELECT c ->> 'name' AS name, c ->> 'type' AS type, c ->> 'relation' AS relation, c ->> 'column' AS origin, c ->> 'not_null' AS not_null
+FROM jsonb_array_elements(reylo.describe('select u.id, u.score, p.title as headline, upper(u.name) as shout, p.body from lt_users u join lt_posts p on p.author_id = u.id') -> 'columns') c;
+   name   |         type          |    relation     | origin | not_null 
+----------+-----------------------+-----------------+--------+----------
+ id       | integer               | public.lt_users | id     | true
+ score    | numeric(10,2)         | public.lt_users | score  | false
+ headline | character varying(80) | public.lt_posts | title  | true
+ shout    | text                  |                 |        | 
+ body     | text                  | public.lt_posts | body   | false
+(5 rows)
+
+-- A view's column comes from the view; RETURNING describes like a SELECT; a plain write has no columns.
+SELECT c ->> 'name' AS name, c ->> 'relation' AS relation, c ->> 'not_null' AS not_null
+FROM jsonb_array_elements(reylo.describe('select id, posts from lt_authors') -> 'columns') c;
+ name  |     relation      | not_null 
+-------+-------------------+----------
+ id    | public.lt_authors | false
+ posts | public.lt_authors | false
+(2 rows)
+
+SELECT c ->> 'name' AS name, c ->> 'type' AS type
+FROM jsonb_array_elements(reylo.describe('insert into lt_users (id, name) values ($1, $2) returning id, role') -> 'columns') c;
+ name |  type   
+------+---------
+ id   | integer
+ role | lt_role
+(2 rows)
+
+SELECT reylo.describe('delete from lt_posts where id = $1') -> 'columns' AS columns;
+ columns 
+---------
+ []
+(1 row)
+
+SELECT reylo.describe('') AS nothing;
+            nothing            
+-------------------------------
+ {"params": [], "columns": []}
+(1 row)
+
+-- Nothing is executed.
+SELECT reylo.describe('delete from lt_users') -> 'params' AS params;
+ params 
+--------
+ []
+(1 row)
+
+SELECT count(*) AS still_there FROM lt_users;
+ still_there 
+-------------
+           0
+(1 row)
+
+-- A parameter nothing types is text, as it is for Parse.
+SELECT reylo.describe('select $1 as untyped') -> 'params' AS params;
+            params             
+-------------------------------
+ [{"oid": 25, "type": "text"}]
+(1 row)
+
+-- An error points into the text that was described.
+SELECT reylo.describe('select id from lt_missing');
+ERROR:  relation "lt_missing" does not exist
+LINE 1: select id from lt_missing
+                       ^
+QUERY:  select id from lt_missing
+SELECT reylo.describe('select 1; select 2');
+ERROR:  cannot insert multiple commands into a prepared statement
