@@ -165,7 +165,7 @@ test("reylo analyze opens a Postgres Unix socket itself, without TLS, and reads 
   }
 });
 
-test("a json or jsonb column of a Postgres query reads as its value, as the server-side extension's answers do", { skip: noPg }, async () => {
+test("a json or jsonb column of a Postgres query reads as its value", { skip: noPg }, async () => {
   const c = await (await engine("postgres")).open(PG!);
   try {
     const rows = await c.query(`select '{"a": [1, null]}'::pg_catalog.jsonb as b, '[true]'::pg_catalog.json as j, null::pg_catalog.jsonb as n`, []);

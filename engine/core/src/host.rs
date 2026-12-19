@@ -51,11 +51,6 @@ impl<'a, D: Describe> Host<'a, D> {
         Host { answers, held: held.map(|(held, _)| held), needs: RefCell::new(Vec::new()), taken: Cell::new(0), room: Cell::new(held.map_or(0, |(_, room)| room)), asks }
     }
 
-    /// A host of the same answers that reads nothing it holds beside them, for the same request.
-    pub fn answers_alone(&self) -> Host<'a, D> {
-        Host::holding(self.answers, None, self.asks)
-    }
-
     /// What the request asks of its statement: its whole analysis, or the columns of its result
     /// alone, which a read that only the rest of the analysis turns on is left out of ([`Asks`]).
     pub fn asks(&self) -> Asks {

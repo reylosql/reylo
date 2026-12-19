@@ -5,7 +5,7 @@
 //! operator or a function untyped. What the server does with them is the loader's test of hostile
 //! objects (`tests/catalog-queries.test.ts`).
 
-use crate::{bodies, capabilities, cardinality, errors, extension, pgtypes, postgres, schema_fingerprint};
+use crate::{bodies, capabilities, cardinality, errors, pgtypes, postgres, schema_fingerprint};
 use std::collections::BTreeSet;
 use syntax::postgres::protobuf::{AExprKind, SubLinkType};
 use serde_json::{Map, Value};
@@ -40,7 +40,6 @@ fn queries() -> Vec<(&'static str, String)> {
         ("ERRORS_QUERY", errors::ERRORS_QUERY.into()),
         ("OPERATORS_QUERY", errors::OPERATORS_QUERY.into()),
         ("USER_OPERATORS_QUERY", errors::USER_OPERATORS_QUERY.into()),
-        ("PROBE_QUERY", extension::PROBE_QUERY.into()),
         ("PG_TABLE_QUERY", structured::PG_TABLE_QUERY.into()),
         ("TABLES_QUERY", capabilities::TABLES_QUERY.into()),
         ("IMMUTABLE_QUERY", capabilities::IMMUTABLE_QUERY.into()),
@@ -49,10 +48,6 @@ fn queries() -> Vec<(&'static str, String)> {
         ("UNUSABLE_SCHEMAS_QUERY", schema_fingerprint::UNUSABLE_SCHEMAS_QUERY.into()),
     ]
 }
-
-/// The queries the engine sends that are no catalog query: they call the server-side extension's
-/// own functions, in its schema, which [`queries`] checks the probe for first.
-const EXTENSION_CALLS: [&str; 3] = ["VERSION_QUERY", "ANALYZE_QUERY", "ANSWER_QUERY"];
 
 /// The functions the queries call, each in a form that is an exact match of a built-in taking no
 /// polymorphic argument. A query that needs another adds it here once it is checked to be so:
@@ -345,7 +340,7 @@ fn the_schema_fingerprint_reads_everything_the_engine_reads() {
     let fingerprint = reads(&schema_fingerprint::QUERY);
     let mut missing = Vec::new();
     for (name, sql) in queries() {
-        if name == "schema_fingerprint::QUERY" || name == "PROBE_QUERY" {
+        if name == "schema_fingerprint::QUERY" {
             continue;
         }
         let engine = reads(&sql);
@@ -379,8 +374,8 @@ fn the_schema_fingerprint_reads_everything_the_engine_reads() {
     }
 }
 
-/// Every query the engine's sources define is one [`queries`] holds, or a call of the server-side
-/// extension's, so that a new catalog query is held to the rules and to the fingerprint.
+/// Every query the engine's sources define is one [`queries`] holds, so that a new catalog query is
+/// held to the rules and to the fingerprint.
 #[test]
 fn every_query_the_engine_defines_is_checked() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -396,6 +391,6 @@ fn every_query_the_engine_defines_is_checked() {
             }
         }
     }
-    let unchecked: Vec<&String> = defined.iter().filter(|n| !checked.contains(&n.as_str()) && !EXTENSION_CALLS.contains(&n.as_str())).collect();
+    let unchecked: Vec<&String> = defined.iter().filter(|n| !checked.contains(&n.as_str())).collect();
     assert!(unchecked.is_empty(), "add each to queries(): {unchecked:?}");
 }

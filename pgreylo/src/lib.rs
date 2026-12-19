@@ -20,7 +20,6 @@ use reylo_engine_core::api::DbError;
 use reylo_engine_core::replay::{self, AnswerCache, Answerer, ReplayError};
 use reylo_engine_core::stack;
 use reylo_engine_postgres::api::{Postgres, RawDescribe};
-use reylo_engine_postgres::extension::PROBE_QUERY;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -118,10 +117,6 @@ impl Answerer<RawDescribe> for Server {
 
     /// `Q`, the query and a NUL, then each parameter: `n` for NULL, or `v`, its text and a NUL.
     fn query(&mut self, sql: &str, params: &[Value]) -> Result<Result<Vec<Vec<Value>>, DbError>, Stop> {
-        // A client's engine asks this of the server. This one is in it.
-        if sql == PROBE_QUERY {
-            return Ok(Ok(Vec::new()));
-        }
         if sql.contains('\0') {
             return Ok(Err(holds_nul()));
         }

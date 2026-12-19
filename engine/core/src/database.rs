@@ -3,7 +3,7 @@
 //! each artifact instantiates `call::<D>` for exactly one `D`, and a native host that links several
 //! databases picks one per request ([`crate::api::dialect_of`]).
 
-use crate::api::{Analysis, Answers, Asks, Describe, Response};
+use crate::api::{Analysis, Asks, Describe, Response};
 use crate::dialect::Dialect;
 use crate::errors::Errors;
 use crate::host::{Host, Lazy};
@@ -42,17 +42,13 @@ pub trait Database {
     }
 
     /// One request's round over what `host` answers: the analysis, and then what it reads once the
-    /// rest is settled. Postgres overrides it to settle what a server-side extension offers first.
+    /// rest is settled.
     fn round(sql: &str, host: &Host<'_, Self::Describe>) -> Response {
         match Self::analyze(sql, host) {
             Some(analysis) => with_facts::<Self>(analysis, host),
             None => Response::Need { needs: host.needs() },
         }
     }
-
-    /// Answers that came back in a form of the database's own, put where the analysis looks for
-    /// them. By default nothing; Postgres unpacks a `reylo.answer` bundle.
-    fn unbundle(_answers: &mut Answers<Self::Describe>) {}
 }
 
 /// Whether a statement writes nothing, from its database's own rule and its capabilities.

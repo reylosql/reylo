@@ -426,7 +426,6 @@ impl<'s, D: crate::api::Describe> Replay<'s, D> {
                 return Round::Ended(Err(ReplayError::Unsettled));
             }
             self.rounds += 1;
-            Db::unbundle(&mut self.answers);
             let room = if self.given.is_some() { 0 } else { TAKES.saturating_sub(self.bound + 1) };
             let (response, taken) = from_cache::<Db>(self.sql, self.asks, &mut self.answers, cache, self.asker, room);
             self.bound += 1 + taken;

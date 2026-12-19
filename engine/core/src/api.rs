@@ -642,10 +642,7 @@ fn call_here<D: Database>(request: &str) -> String {
                 Ok(lexed) => Response::Lexed { lexed },
                 Err(e) => Response::Error { message: e.message },
             },
-            Ok(Request::Analyze { sql, mut answers, .. }) => {
-                D::unbundle(&mut answers);
-                round::<D>(&sql, &answers, None, Asks::Analysis).0
-            }
+            Ok(Request::Analyze { sql, answers, .. }) => round::<D>(&sql, &answers, None, Asks::Analysis).0,
             Err(e) => Response::Error { message: format!("bad request: {e}") },
         },
     };
