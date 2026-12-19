@@ -742,6 +742,16 @@ engine_gone(void)
 				(errcode(ERRCODE_OUT_OF_MEMORY),
 				 errmsg("out of memory"),
 				 errdetail("The analysis of the statement needed more than this session may have.")));
+	/*
+	 * SIGKILL is what the kernel sends a process it ends for want of memory, the machine's or its cgroup's, and it
+	 * chooses the largest: an engine past its session's share. This module sends one only from end_engine, which reaps
+	 * the process itself.
+	 */
+	if (WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL)
+		ereport(ERROR,
+				(errcode(ERRCODE_OUT_OF_MEMORY),
+				 errmsg("out of memory"),
+				 errdetail("The analysis engine's process was killed, as the kernel kills one when memory runs out.")));
 	if (WIFSIGNALED(status))
 		ereport(ERROR,
 				(errcode(ERRCODE_INTERNAL_ERROR),

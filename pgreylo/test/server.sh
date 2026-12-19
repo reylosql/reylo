@@ -30,26 +30,33 @@ if [ -n "${REYLO_ENGINE_PATH:-}" ]; then
   DATABASE_URL="postgres://pgreylo_reader@127.0.0.1:$PORT/parity" node "$HERE/parity/parity.ts"
 fi
 
-# The engine's process ending, of an abort or of a refused allocation, ends only its statement: where
+# The engine's process ending, of an abort, a kill or a refused allocation, ends only its statement: where
 # Rust in the backend would abort the backend and restart the server. And what the session may hold
 # is its own again after it. Only Linux holds a process to a limit on its data.
 if [ "$(uname)" = Linux ]; then
   sql -c 'CREATE EXTENSION IF NOT EXISTS reylo'
   analyze() { echo "SELECT reylo.analyze('select 1 where ' || (SELECT string_agg('1 = ' || i, ' or ') FROM generate_series(1, $1) i)) ->> 'cardinality'"; }
-  PGAPPNAME=pgreylo_aborted sql -c "$(analyze 20000)" > "$WORK/aborted" 2>&1 &
-  aborted=$!
-  engine=
-  for _ in $(seq 200); do
-    backend=$(sql -c "SELECT pid FROM pg_stat_activity WHERE application_name = 'pgreylo_aborted' AND state = 'active'")
-    [ -z "$backend" ] || engine=$(grep -l "^PPid:[[:space:]]*$backend\$" /proc/[0-9]*/status 2>/dev/null | head -n 1 | cut -d/ -f3)
-    [ -z "$engine" ] || break
-    sleep 0.05
-  done
-  [ -n "$engine" ] || { echo "no engine process to end"; exit 1; }
-  kill -ABRT "$engine"
-  wait "$aborted" || true
-  grep -q 'the analysis engine was ended by signal 6' "$WORK/aborted" || { cat "$WORK/aborted"; exit 1; }
+  # An engine ended mid-analysis by signal $1 ends its statement with the error $2 names.
+  ended() {
+    PGAPPNAME=pgreylo_ended sql -c '\set VERBOSITY verbose' -c "$(analyze 20000)" > "$WORK/ended" 2>&1 &
+    job=$!
+    engine=
+    for _ in $(seq 200); do
+      backend=$(sql -c "SELECT pid FROM pg_stat_activity WHERE application_name = 'pgreylo_ended' AND state = 'active'")
+      [ -z "$backend" ] || engine=$(grep -l "^PPid:[[:space:]]*$backend\$" /proc/[0-9]*/status 2>/dev/null | head -n 1 | cut -d/ -f3)
+      [ -z "$engine" ] || break
+      sleep 0.05
+    done
+    [ -n "$engine" ] || { echo "no engine process to end"; exit 1; }
+    kill "-$1" "$engine"
+    wait "$job" || true
+    grep -q "$2" "$WORK/ended" || { cat "$WORK/ended"; exit 1; }
+  }
+  ended ABRT 'XX000: reylo: the analysis engine was ended by signal 6'
   echo "an engine that aborts ends its statement alone"
+  # As the kernel ends the largest process when memory runs out.
+  ended KILL '53200: out of memory'
+  echo "an engine the kernel kills is out of memory, and ends its statement alone"
 
   "$BIN/pg_ctl" -D "$WORK/data" -w stop >/dev/null
   (ulimit -S -d 150000 && start)
