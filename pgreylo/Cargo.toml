@@ -11,7 +11,8 @@ license = "MIT"
 crate-type = ["staticlib"]
 
 [dependencies]
-reylo-engine-core = { path = "../engine/core" }
+# `reading`: where the statement writes each column's name, which the binary's analysis carries too.
+reylo-engine-core = { path = "../engine/core", features = ["reading"] }
 reylo-engine-postgres = { path = "../engine/postgres" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
