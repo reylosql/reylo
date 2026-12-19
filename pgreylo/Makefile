@@ -30,7 +30,10 @@ endif
 
 CARGO ?= cargo
 pgreylo$(DLSUFFIX): $(ENGINE)
-# cargo decides what is stale.
-.PHONY: FORCE
-$(ENGINE): FORCE
+# Every file of the crates it builds from, so that an install after a build finds it current and
+# needs no Rust (a root's PATH has none). Touched, since cargo leaves it alone where nothing it
+# compiles changed.
+ENGINE_SOURCES := Cargo.toml Cargo.lock build.rs ../Cargo.toml $(wildcard src/*.rs) $(shell find ../engine/core ../engine/postgres ../engine/syntax ../engine/build-support -name target -prune -o -type f -print)
+$(ENGINE): $(ENGINE_SOURCES)
 	$(CARGO) build --release --locked
+	touch $@

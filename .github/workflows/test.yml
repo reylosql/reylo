@@ -927,7 +927,8 @@ jobs:
           .github/scripts/pgdg.sh
           sudo apt-get install -y --no-install-recommends "postgresql-${{ matrix.postgres }}" "postgresql-server-dev-${{ matrix.postgres }}"
       - run: make -C pgreylo PG_CONFIG="$PG_CONFIG"
-      - run: sudo make -C pgreylo install PG_CONFIG="$PG_CONFIG" CARGO=true
+      # As the README has it: the build before it leaves nothing for cargo, which root's PATH lacks.
+      - run: sudo make -C pgreylo install PG_CONFIG="$PG_CONFIG"
       - name: Test it, against the binary too
         run: |
           chmod +x "$RUNNER_TEMP/engine/reylo"
