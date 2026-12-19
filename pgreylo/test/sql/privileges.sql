@@ -1,4 +1,4 @@
--- A role granted nothing reaches every function: a client's handshake, as any role, reads reylo.version().
+-- A role granted nothing reaches every function, each of which runs with the caller's rights.
 CREATE EXTENSION reylo;
 CREATE ROLE regress_reylo_nobody;
 SET ROLE regress_reylo_nobody;

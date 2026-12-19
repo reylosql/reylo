@@ -2,7 +2,7 @@
 
 -- Every function analyses; none executes the statement it is given. Each runs with the caller's
 -- rights and sees what the caller's own PREPARE and catalog reads would see, so every role may call
--- every one: a client's handshake, as any role, reads reylo.version().
+-- every one.
 GRANT USAGE ON SCHEMA @extschema@ TO PUBLIC;
 
 CREATE FUNCTION @extschema@.version() RETURNS jsonb
