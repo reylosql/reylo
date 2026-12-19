@@ -1,5 +1,5 @@
 -- reylo.analyze on statements as deeply nested as the engine reads, and one level deeper: the
--- engine runs on a thread of its own with the stack that takes (engine/core/src/stack.rs), so a
+-- engine runs in a process of its own, on a stack with the room that takes (src/lib.rs), so a
 -- backend's stack bears none of it, and past the bound the analysis falls back to the describe.
 CREATE EXTENSION reylo;
 CREATE TABLE lt_deep (id int PRIMARY KEY, name text NOT NULL, nick text);
