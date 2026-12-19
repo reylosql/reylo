@@ -9,7 +9,7 @@ EXTENSION = reylo
 MODULE_big = pgreylo
 OBJS = src/pgreylo.o
 DATA = sql/reylo--0.1.0.sql
-REGRESS = describe analyze catalog limits depth
+REGRESS = describe analyze catalog limits depth privileges
 REGRESS_OPTS = --inputdir=test --outputdir=test
 
 # Bitcode for the JIT buys nothing here, and needs the clang the server was built with.

@@ -24,7 +24,8 @@ if [ -n "${REYLO_ENGINE_PATH:-}" ]; then
   sql -c 'CREATE DATABASE parity'
   for setup in "$HERE"/parity/statements/*/setup.sql; do sql -d parity -v ON_ERROR_STOP=1 -f "$setup" >/dev/null; done
   sql -d parity -c 'CREATE EXTENSION reylo'
-  # As a role that owns nothing, as a client connects: it must reach reylo.version() too.
+  # As a role that owns nothing, as a client connects. pg_read_all_data reaches every schema, so
+  # test/sql/privileges.sql holds the extension's own grant to a role granted nothing.
   sql -d parity -c 'CREATE ROLE pgreylo_reader LOGIN' -c 'GRANT pg_read_all_data TO pgreylo_reader'
   DATABASE_URL="postgres://pgreylo_reader@127.0.0.1:$PORT/parity" node "$HERE/parity/parity.ts"
 fi
