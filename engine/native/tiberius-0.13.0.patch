@@ -455,20 +455,25 @@ diff -ruN a/src/client/connection.rs b/src/client/connection.rs
          event!(Level::DEBUG, "Handshake stage: login complete");
  
          // The handshake is done; arm the per-response command timeout now so it
-@@ -235,6 +242,12 @@
+@@ -235,6 +242,17 @@
          TokenStream::new(self).flush_sspi().await
      }
  
 +    #[cfg(all(windows, feature = "negotiate"))]
 +    /// Flush the incoming token stream until an `SSPI` token, or the login's `DONE`.
 +    async fn flush_sspi_or_done(&mut self) -> crate::Result<Option<TokenSspi>> {
++        // The final SSPI token may end a message of its own. With no reply to send,
++        // send() won't start the next read. Keep the end marker if DONE is buffered.
++        if self.is_eof() {
++            self.flushed = false;
++        }
 +        TokenStream::new(self).flush_sspi_or_done().await
 +    }
 +
      #[cfg(any(
          feature = "rustls",
          feature = "native-tls",
-@@ -560,8 +573,11 @@
+@@ -560,8 +578,11 @@
          readonly: bool,
          packet_size: Option<u32>,
          prelogin: PreloginMessage,
@@ -481,7 +486,7 @@ diff -ruN a/src/client/connection.rs b/src/client/connection.rs
  
          if let Some(db) = db {
              login_message.db_name(db);
-@@ -586,37 +602,32 @@
+@@ -586,37 +607,32 @@
          }
  
          match auth {
@@ -535,7 +540,7 @@ diff -ruN a/src/client/connection.rs b/src/client/connection.rs
              }
              #[cfg(all(unix, feature = "integrated-auth-gssapi"))]
              AuthMethod::Integrated => {
-@@ -836,7 +847,7 @@
+@@ -836,7 +852,7 @@
              }
          }
  
@@ -544,7 +549,7 @@ diff -ruN a/src/client/connection.rs b/src/client/connection.rs
      }
  
      /// Implements the TLS handshake with the SQL Server.
-@@ -878,6 +889,20 @@
+@@ -878,6 +894,20 @@
                      command_desync,
                      ..
                  } = self;
