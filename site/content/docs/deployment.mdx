@@ -258,7 +258,7 @@ To validate migrations in [CI](#github-actions), point the job at a migrated dat
 REYLO_REQUIRE_LIVE=1 tsc --noEmit --runExternalCode
 ```
 
-Export this variable in the process environment instead of `.env` or `.reylo.yaml`. Only 0 and 1 are valid, with 0 as the default. It covers TypeScript checks and builds, Rust macros and build scripts, and both generators. You can still keep `reylo/.cache/` across runs when the schema matches.
+Export this variable in the process environment instead of `.env` or `.reylo.yaml`. Only 0 and 1 are valid, with 0 as the default. It covers TypeScript <Rust>checks and builds, Rust macros and build scripts, and both generators</Rust><NoRust>checks, builds, and codegen</NoRust>. You can still keep `reylo/.cache/` across runs when the schema matches.
 
 Running `reylo analyze` checks `.sql` files (or `--sql` and stdin) against a live database.
 
