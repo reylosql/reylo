@@ -682,6 +682,16 @@ pub fn without_children(lines: &[String]) -> Vec<String> {
     lines.iter().filter(|l| !l.starts_with(DEFAULT_PRIVILEGES) && !l.starts_with(EXTENSION_GRANT) && !kids.iter().any(|name| of_table(l, name))).cloned().collect()
 }
 
+/// The form of every name Postgres 18 gives a not null it makes, as a pattern: its table's name and
+/// its column's, each cut short where the whole is past 63 bytes, then `not_null`, numbered where the
+/// name was taken (`users_email_not_null`, `users_email_not_null1`). Each is the name the table and
+/// the column had when it was made, which their renames leave behind, so a name of this form is
+/// Postgres's and no part of the schema: neither the catalog nor a plan reads or writes it. One of
+/// another form (`a_required`, `email_not_null`, with no table's name before its column's) can only
+/// have been declared, and is the schema's. Postgres 17 and older keep no not null by name, so a plan
+/// made on a newer server that renamed one of Postgres's would fail on theirs.
+pub const MADE_NOT_NULL: &str = "^.+_.+_not_null[0-9]*$";
+
 /// How a default privilege's line begins: the statement that makes it, without its `alter`.
 pub(crate) const DEFAULT_PRIVILEGES: &str = "default privileges ";
 /// How a line of the privileges on what an extension made begins.
@@ -1591,8 +1601,7 @@ fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<Str
               exists (select 1 from pg_constraint nn where nn.conrelid = c.oid and nn.contype = 'n' and nn.connoinherit and nn.conkey = array[a.attnum]) as noinherit,
               exists (select 1 from pg_constraint nn where nn.conrelid = c.oid and nn.contype = 'n' and not nn.convalidated and nn.conkey = array[a.attnum]) as nn_invalid,
               (select nn.conname from pg_constraint nn where nn.conrelid = c.oid and nn.contype = 'n' and nn.conislocal and nn.coninhcount = 0 and nn.conkey = array[a.attnum]
-                and not (left(nn.conname, length(left(c.relname || '_' || a.attname || '_not_null', 63))) = left(c.relname || '_' || a.attname || '_not_null', 63)
-                  and substr(nn.conname, length(left(c.relname || '_' || a.attname || '_not_null', 63)) + 1) ~ '^[0-9]*$')) as nn_named,
+                and nn.conname !~ '{MADE_NOT_NULL}') as nn_named,
               (select string_agg(distinct format('%s:%s%s', case when x.grantee = 0 then 'PUBLIC' else pg_get_userbyid(x.grantee) end, x.privilege_type, case when x.is_grantable then '*' else '' end), ',')
                  from aclexplode(a.attacl) x where x.grantee <> c.relowner) as acl
             from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace join pg_type t on t.oid = a.atttypid
@@ -1609,8 +1618,8 @@ fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<Str
         let mut parts = vec![format!("column {column} {}", r.text("type"))];
         if r.flag("notnull") {
             parts.push(if r.flag("noinherit") { "not null no inherit".into() } else { "not null".into() });
-            // Postgres 18's not null left unvalidated against the rows, and one named otherwise than
-            // Postgres would name it.
+            // Postgres 18's not null left unvalidated against the rows, and one the schema names,
+            // of no form Postgres gives one.
             if r.flag("nn_invalid") {
                 parts.push("not valid".into());
             }

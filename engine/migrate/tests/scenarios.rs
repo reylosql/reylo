@@ -4013,8 +4013,8 @@ async fn create_renames_a_not_null_column_with_its_table(mut p: P) {
         }
     };
     // With the table's rename stated, its not null column replaced by one just like it is renamed
-    // too, as in a table that kept its name: on Postgres its not null, named after the table, takes
-    // the new table's name with it.
+    // too, as in a table that kept its name: on Postgres its not null keeps the name Postgres made it
+    // under, which no migration names.
     let choices = reylo_migrate::Choices { rename: vec![("accounts".into(), "members".into())], ..Default::default() };
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "members", &choices, log).await).await, 0, "{}", p.peek());
     assert_has!(p.output(), r"  ~ renamed column members\.email → address(?:\n|$)");
@@ -4026,7 +4026,7 @@ async fn create_renames_a_not_null_column_with_its_table(mut p: P) {
         let out = p.output();
         assert!(!out.contains("doesn't reach"), "{out}");
         let sql = made(&p).iter().map(|f| std::fs::read_to_string(p.dir.join("migrations").join(f)).unwrap()).collect::<String>();
-        assert!(sql.matches("_not_null to members_address_not_null").count() <= 1, "the not null is renamed once: {sql}");
+        assert!(!sql.contains("_not_null"), "no not null Postgres named is renamed: {sql}");
         if old == "members.email" {
             take_back(&p);
         }
@@ -4973,6 +4973,7 @@ on!(
     a_table_renamed_keeps_the_counter_its_column_draws_from,
     a_suggested_command_says_blocking_where_its_migration_needs_it,
     a_column_renamed_with_its_declared_not_null_renames_it_once,
+    not_nulls_named_before_a_rename_are_left_as_postgres_named_them,
     a_suggested_blocking_names_the_rewrite_it_accepts,
     a_not_null_renamed_with_its_table_leaves_a_held_name_alone,
     a_database_search_path_resolves_names_as_the_target_does,
@@ -7269,6 +7270,40 @@ mod adversarial {
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         assert_eq!(p.rows("select conname from pg_constraint where conrelid = 'users'::regclass and contype = 'n'").await.iter().filter(|r| r.text("conname") == "address_required").count(), 1);
         assert_eq!(p.rows("select address from users").await[0].text("address"), "a");
+    }
+
+    /// Not nulls Postgres 18 named after a table and a column that migrations since renamed, which
+    /// keep those names where a table made from schema.sql has them under the new ones: a migration
+    /// written from schema.sql leaves them, and their columns' defaults, as they are, and so does one
+    /// that renames a table or a column itself. A not null of that form is Postgres's, and Postgres
+    /// 17 and older keep none by name, so a migration that named one would fail on theirs.
+    pub async fn not_nulls_named_before_a_rename_are_left_as_postgres_named_them(mut p: P) {
+        p.file("20261027100000_t.sql", r#"create table t_old (id integer primary key, "createdAt" timestamptz not null default now(), note text not null default '', kept integer not null);"#);
+        p.file("20261027100001_t.sql", "alter table t_old rename to t_new; alter index t_old_pkey rename to t_new_pkey; alter table t_new rename column kept to held;");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("insert into t_new (id, held) values (1, 7)").await;
+        assert_eq!(p.rows("select count(*)::text as n from pg_constraint where conrelid = 't_new'::regclass and contype = 'n' and conname like 't_old_%'").await[0].text("n"), "4");
+        p.output();
+        let written = |p: &P, name: &str| p.files().into_iter().filter(|f| f.contains(name)).map(|f| std::fs::read_to_string(p.dir.join("migrations").join(f)).unwrap()).collect::<String>();
+        let tags = "create table tags (id integer primary key, name text not null);";
+        p.schema(&format!(r#"create table t_new (id integer primary key, "createdAt" timestamptz not null default now(), note text not null default '', held integer not null); {tags}"#));
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "tags", &Default::default(), log).await).await, 0, "{}", p.peek());
+        let out = p.output();
+        assert!(!out.contains("changed column") && !out.contains("doesn't reach"), "{out}");
+        let sql = written(&p, "_tags");
+        assert!(sql.contains("create table tags") && !sql.contains("t_new"), "only the new table is made: {sql}");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.output();
+        // A table and a column the plan renames itself.
+        p.schema(&format!(r#"create table t_newest (id integer primary key, "createdAt" timestamptz not null default now(), note text not null default '', grip integer not null); {tags}"#));
+        let choices = reylo_migrate::Choices { rename: vec![("t_new".into(), "t_newest".into()), ("t_new.held".into(), "grip".into())], ..Default::default() };
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "newest", &choices, log).await).await, 0, "{}", p.peek());
+        let out = p.output();
+        assert!(!out.contains("doesn't reach"), "{out}");
+        let sql = written(&p, "_newest");
+        assert!(sql.contains("rename to t_newest") && sql.contains("rename column held to grip") && !sql.contains("_not_null") && !sql.contains("set default"), "{sql}");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select grip::text as g from t_newest").await[0].text("g"), "7");
     }
 
     /// The role a hosted Postgres gives (Neon's, Supabase's): it may create databases and is no
@@ -10686,13 +10721,15 @@ mod adversarial {
             assert!(sql.contains(part), "{part} in:\n{sql}");
         }
         assert!(!sql.lines().any(|l| !l.starts_with("--") && (l.contains("create") || l.contains("drop"))), "{sql}");
+        // But not its columns' not nulls, which Postgres 18 names after the table too: those names are
+        // Postgres's, and Postgres 17 and older keep none, so a rename of one would fail there.
+        assert!(!sql.contains("_not_null"), "{sql}");
         p.output();
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         p.exec("insert into accounts (email) values ('d')").await;
         assert_eq!(p.rows("select id from accounts where email = 'd'").await[0].text("id"), "4");
-        // And its columns' not nulls, which Postgres 18 names after the table too.
         for r in p.rows("select conname from pg_constraint where conrelid = 'accounts'::regclass and contype = 'n'").await {
-            assert!(r.text("conname").starts_with("accounts_"), "{} kept the old table's name", r.text("conname"));
+            assert!(r.text("conname").starts_with("users_"), "{} was renamed", r.text("conname"));
         }
         p.output();
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());

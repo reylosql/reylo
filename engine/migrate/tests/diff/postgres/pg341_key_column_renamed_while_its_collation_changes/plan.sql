@@ -6,7 +6,6 @@ alter table children alter column parent_id type text collate ci;
 --   alter table parents drop column old_id;
 --   alter table parents add column id text collate ci not null;
 alter table parents rename column old_id to id;
-alter table parents rename constraint parents_old_id_not_null to parents_id_not_null;
 alter table parents alter column id type text collate ci;
 alter table parents add constraint parents_pkey primary key (id);
 alter table children add constraint children_parent_id_fkey foreign key (parent_id) references parents(id) not valid;
