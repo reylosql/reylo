@@ -179,6 +179,7 @@ let other = reylo::query!("select name from users where id = :id", id = id + 1)
 - **SQL literal only.** The first argument must be a string literal. Values are bound, not interpolated.
 - **One placeholder style.** Use `$1` on Postgres, `?` on MySQL and SQLite, or `?1` on SQLite. All three accept `:name`. Don't mix positional and named parameters or leave gaps in the numbering.
 - **Arguments by value.** Text parameters take `&str`. Owned arguments move into the query.
+- **Enum parameters.** Pass a Reylo enum with `.cast()`, since a `query!` call site can't name the query's own enum: `reylo::query!("insert into notifications (kind) values ($1)", kind.cast())`. For a text parameter, pass `.label()`.
 - **Results.** Calling `.run()` returns `Row`, `Option<Row>`, `Vec<Row>` or a `u64` affected count. Multi-row queries also support `.stream(&pool)`.
 - **Local row types.** Each `reylo::query!` expansion defines its own row type. Use `#[reylo::sql]` to return a named `Row` from a function, supply custom types or add an `impl` block.
 - **Constructing inputs from Rust fields.** Structured `::row(…)`/`::rows(…)`, Postgres composite and typed JSON object inputs need `#[reylo::sql]`. A `query!` call site can't name those generated types.
@@ -240,6 +241,20 @@ pub mod posts_by {
 let ada_s = posts_by::Query { user_id: UserId(1) }.run(&pool).await?;
 ```
 
+For a text parameter, a field typed as a `#[reylo::reflect]` enum or another query's enum binds its database label:
+
+```rust
+#[reylo::reflect("posts.status")]
+pub enum Publication {} // filled in: Draft, Published
+
+#[reylo::sql("select id from posts where status = :status order by id")]
+pub mod posts_by_publication {
+    pub struct Params { pub status: crate::Publication }
+}
+
+let published = posts_by_publication::Query { status: Publication::Published }.run(&pool).await?;
+```
+
 A type that doesn't convert fails to compile, and the error names the parameter. A JSON parameter takes any value serde writes.
 
 ### Results
@@ -268,6 +283,8 @@ pub mod find_member {
     pub use crate::Member as Row;
 }
 ```
+
+A field whose column doesn't convert fails to compile and names the column. For a nullable column, use an `Option` field or make it non-null in SQL with `coalesce` or `where … is not null`.
 
 To add a method to the row, implement it inside the module, which sees the items of the one around it:
 
@@ -439,6 +456,16 @@ Offline, the macro matches exact SQL against [cached analyses](https://reylo.dev
 - **Reachable database:** The macro reuses cached entries whose live schema fingerprint matches and re-analyzes otherwise. Rejected SQL, bad config, or login errors fail instead of falling back.
 - **No URL set:** The macro tries Postgres, then SQLite, then MySQL. It skips dialects that are not enabled. It reads the newest compatible entry per statement in the first matching dialect.
 - **Unreachable database:** With an unreachable server URL, the macro reads only that database's entries. If a SQLite file is missing, the macro checks its entry first, then the newest compatible entry.
+
+Set `REYLO_OFFLINE=1` or `SQLX_OFFLINE=true` to read only `reylo/.cache/`, even when `DATABASE_URL` is reachable. Both accept 1 or true in any case, so test jobs with an empty database compile offline:
+
+```sh
+SQLX_OFFLINE=true DATABASE_URL=postgres://postgres@localhost/test cargo test
+```
+
+- **Precedence and sources:** Both variables load from the environment or `.env` files. If `REYLO_OFFLINE` is set, it wins, so `REYLO_OFFLINE=false` keeps Reylo online beside `SQLX_OFFLINE=true`.
+- **Behavior across tools:** The macro, `reylo-build`, and `reylo generate:rust-sqlx` read each statement's newest cached entry from any database. They never resolve `direct_url` or run its command, fail on missing entries, and recompile when either variable changes.
+- **Deploy dry runs:** Commands inside `reylo migrate deploy --dry-run` always analyze the dry run's shadow database.
 
 Query macros watch existing `reylo/schema.sql` and `reylo/reylo.lock`. Manual schema edits or URL changes can require cleaning the package ([Database](https://reylo.dev/docs/rust#database)).
 
