@@ -45,6 +45,7 @@ create domain email_addr as text check (position('@' in value) > 1);
 create domain pos_range as int4range check (lower(value) >= 0);
 create type floatrange as range (subtype = float8, multirange_type_name = floatmultirange);
 create type mailing_address as (street varchar(80), zip int4, meta json, email email_addr, mood mood);
+create type event_data as (at timestamp, label text);
 create domain verified_address as mailing_address;
 create table extras (
   id int primary key,

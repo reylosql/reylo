@@ -564,6 +564,15 @@ async fn main() -> Result<(), sqlx::Error> {
     assert_eq!(ups[0].posts[0].title.as_str(), "hello");
     assert!(ups[1].posts.is_empty());
 
+    // A composite field uses Postgres microseconds only on the wire, not in the result's JSON.
+    let at: sqlx::types::chrono::NaiveDateTime = "2026-12-31T23:59:59.999999999".parse().unwrap();
+    let data = event_times::EventData { at: Some(at), label: Some("new year".into()) };
+    assert_eq!(serde_json::to_value(&data).unwrap()["at"], "2026-12-31T23:59:59.999999999");
+    let times = event_times::Query { events: vec![event_times::Event { data }] }.run(&pool).await?;
+    let bound: sqlx::types::chrono::NaiveDateTime = sqlx::query_scalar("select $1::timestamp").bind(at).fetch_one(&pool).await?;
+    assert_eq!(times.len(), 1);
+    assert_eq!(times[0].at, Some(bound));
+
     // Extra types inside `::rows(…)`, including a multirange bound via JSON text.
     let ex_rows = read_extra_rows::Query {
         rows: vec![read_extra_rows::RowInput {

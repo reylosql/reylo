@@ -966,10 +966,14 @@ impl Types {
         reference
     }
 
+    fn composite_key(t: &Type, s: &reylo_engine_core::types::StructType) -> String {
+        format!("{:?}\0{}", t.label, serde_json::to_string(s).unwrap_or_default())
+    }
+
     /// A Postgres composite type, table row, or anonymous `ROW(…)` record as a generated Rust
     /// struct implementing sqlx's `Type`, `PgHasArrayType`, `Decode`, `Encode`, and `PgBinary`.
     fn pg_composite(&mut self, t: &Type, s: &reylo_engine_core::types::StructType, label: &str) -> syn::Result<Ident> {
-        let key = format!("{:?}\0{}", t.label, serde_json::to_string(s).unwrap_or_default());
+        let key = Self::composite_key(t, s);
         if let Some((ident, ser)) = self.composites.get(&key) {
             self.serialize &= *ser;
             return Ok(ident.clone());
@@ -1451,6 +1455,51 @@ impl Types {
         Ok(ident)
     }
 
+    /// A composite can double as a result column. Keep its ordinary Serialize intact, but
+    /// send temporal attributes through the same wire codec as top-level row members.
+    fn pg_temporal_wire(&mut self, t: &Type) -> bool {
+        let t = &*self.based(t);
+        match &t.kind {
+            Kind::Date(_) | Kind::Time(_) | Kind::DateTime(_) | Kind::Instant(_) => true,
+            Kind::Array(a) if self.plain_array(t) => self.pg_temporal_wire(&a.element.ty),
+            Kind::Range(r) => self.pg_temporal_wire(&r.subtype),
+            Kind::Enum(e) | Kind::Literal(e) => self.pg_temporal_wire(&e.ty),
+            Kind::Struct(s) => {
+                let key = Self::composite_key(t, s);
+                let Some((ident, _)) = self.composites.get(&key).cloned() else { return false };
+                if self.codec_wrappers.contains_key(&key) { return true; }
+                let mut temporal = false;
+                let mut entries = Vec::new();
+                for f in &s.fields {
+                    let key = &f.name;
+                    let field = json_key_ident(key).expect("a generated composite field");
+                    let value = if self.pg_temporal_wire(&f.ty) {
+                        temporal = true;
+                        quote!(&::reylo::__private::pg_field(&self.#field))
+                    } else {
+                        quote!(&self.#field)
+                    };
+                    entries.push(quote!(map.serialize_entry(#key, #value)?;));
+                }
+                if !temporal { return false; }
+                let count = entries.len();
+                self.items.push(quote! {
+                    impl ::reylo::__private::Wire<::reylo::__private::PgWire> for #ident {
+                        fn serialize_wire<S: ::reylo::serde::Serializer>(&self, serializer: S) -> ::core::result::Result<S::Ok, S::Error> {
+                            use ::reylo::serde::ser::SerializeMap as _;
+                            let mut map = serializer.serialize_map(::core::option::Option::Some(#count))?;
+                            #(#entries)*
+                            map.end()
+                        }
+                    }
+                });
+                self.codec_wrappers.insert(key, ident);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// The `serialize_with` function a field of a `::row`/`::rows` struct needs so its JSON matches
     /// what the database's JSON reader expects, or `None` where default `serde::Serialize` matches.
     fn field_wire(&mut self, t: &Type) -> Option<&'static str> {
@@ -1506,6 +1555,7 @@ impl Types {
                     }
                 }
                 let needs = match &t.kind {
+                    Kind::Struct(_) => self.pg_temporal_wire(t),
                     Kind::Bytes(_) => name.is_empty() || name == "bytea",
                     Kind::Float(_) | Kind::Decimal(_) | Kind::Date(_) | Kind::Time(_) | Kind::DateTime(_) | Kind::Instant(_) | Kind::Duration(_) | Kind::Range(_) => true,
                     Kind::Integer(i) => i.bits == Some(32) && i.unsigned && name == "oid",

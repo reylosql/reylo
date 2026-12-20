@@ -449,6 +449,9 @@ pub mod user_post_records {}
 #[reylo::sql("select r.span, array(select unnest(r.spans)) as spans, r.clock, r.i2v, r.oidv, r.path, r.cb from :rows::rows(span int4range not null, spans int4multirange not null, clock timetz not null, i2v int2vector not null, oidv oidvector not null, path ltree not null, cb cube not null) as r")]
 pub mod read_extra_rows {}
 
+#[reylo::sql("select (r.data).at as at from :events::rows(data event_data not null) as r")]
+pub mod event_times {}
+
 /// Case-insensitive `citext` equality: binds via its schema-qualified wrapper so Postgres selects
 /// `citext_eq` rather than case-sensitive `texteq`.
 #[reylo::sql("select id from extras where ci = :ci")]
