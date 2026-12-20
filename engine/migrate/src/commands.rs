@@ -10534,6 +10534,8 @@ async fn read_target(db: &mut Db, declared: Option<&str>) -> Result<Target, Erro
     if db.dialect() == Dialect::Postgres {
         if let Some(sql) = declared {
             crate::diff::postgres::declare(db, &mut schema, sql).await?;
+        } else {
+            crate::diff::postgres::replay_names(&mut schema);
         }
         indexes = crate::diff::postgres::index_names(db).await?;
     }
@@ -13943,6 +13945,10 @@ async fn dev_without_shadows(db: &mut Db, opts: &Options, files: &[Migration], a
     let d = db.dialect();
     let Some(stored) = applied.last().and_then(|r| r.fingerprint.clone()) else { return Ok(None) };
     let pending: Vec<&Migration> = files.iter().filter(|f| !applied.iter().any(|r| r.name == f.name)).collect();
+    // A push may already have made a name-only change that the fingerprint doesn't see.
+    if d == Dialect::Postgres && pending.iter().any(|m| mentions_not_null_name(&m.sql)) {
+        return Ok(None);
+    }
     if lock_free(opts) {
         let last = applied.iter().map(|r| name_order(&r.name)).max();
         let in_order = applied.windows(2).all(|w| name_order(&w[0].name) <= name_order(&w[1].name));
@@ -14122,6 +14128,35 @@ fn within(fewer: &[String], more: &[String]) -> bool {
     fewer.len() < more.len() && fewer.iter().all(|v| rest.any(|m| m == v))
 }
 
+fn mentions_not_null_name(sql: &str) -> bool {
+    sql.to_ascii_lowercase().contains("_not_null")
+}
+
+/// The fingerprint alone cannot certify an explicit name of the form Postgres generates.
+/// Only reopen cached replays when the schema could be asking for such a name.
+#[cfg(feature = "cli")]
+async fn requested_names(shadows: &mut Shadows<'_>, lane: usize, d: Dialect, sql: &str) -> Result<BTreeMap<String, String>, Error> {
+    if d != Dialect::Postgres || !mentions_not_null_name(sql) {
+        return Ok(BTreeMap::new());
+    }
+    if let Err((_, error)) = shadows.open(lane).await? {
+        return Err(Error::new(error));
+    }
+    let target = read_target(shadows.db(lane), Some(sql)).await?;
+    Ok(crate::diff::postgres::requested_names(&target.schema))
+}
+
+#[cfg(feature = "cli")]
+async fn replay_has_names(shadows: &mut Shadows<'_>, lane: usize, names: &BTreeMap<String, String>) -> Result<bool, Error> {
+    if names.is_empty() {
+        return Ok(true);
+    }
+    if shadows.open(lane).await?.is_err() {
+        return Ok(false);
+    }
+    crate::diff::postgres::has_names(shadows.db(lane), names).await
+}
+
 /// The lock as the database's history makes it: the migrations it ran, in its order, with
 /// schema.sql's checksum where their replay reaches schema.sql. None where the lock already is that.
 #[cfg(feature = "cli")]
@@ -14145,7 +14180,10 @@ async fn locked(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, files: &
         let theirs = shadows.lane();
         shadows.push(theirs, [Step::script(&opts.schema_shown(), sql)]);
         let reach = match (shadows.lines(ours).await?, shadows.lines(theirs).await?) {
-            (Ok(a), Ok(b)) if a == b => Reach::Same,
+            (Ok(a), Ok(b)) if a == b => {
+                let names = requested_names(shadows, theirs, db.dialect(), sql).await?;
+                if replay_has_names(shadows, ours, &names).await? { Reach::Same } else { Reach::SchemaAhead }
+            }
             // A database that has schema.sql and not what its migrations make (db push made it) has
             // what the next migration writes, whatever changed. What it doesn't compare (a comment)
             // can match both.
@@ -14401,7 +14439,7 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
         if let Err((_, e)) = shadows.open(k_lane).await? {
             return fail("This database's history fails when it runs from scratch", e, log);
         }
-        let k_target = read_target(shadows.db(k_lane), None).await?;
+        let mut k_target = read_target(shadows.db(k_lane), None).await?;
         // What the rewound migrations made, as this database recorded them, is undone, and nothing
         // else: the plan from their replay to the history kept, so that changes no migration made
         // stay, with their rows, and a table one renamed is renamed back.
@@ -14411,7 +14449,11 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
         if let Ok(Ok(at_applied)) = shadows.lines(h_lane).await {
             if let Ok(()) = shadows.open(h_lane).await? {
                 shadows.taint(h_lane);
+                // Only those two replays have a common history. A live database that was pushed
+                // independently need not have the same column numbers.
+                crate::diff::postgres::common_history(&mut k_target.schema, true);
                 let (renames, plan) = plan_to(shadows.db(h_lane), &k_target, false).await?;
+                crate::diff::postgres::common_history(&mut k_target.schema, false);
                 let (only_h, only_k) = difference(&crate::catalog::without_comments(&at_applied), &at_kept);
                 let expect: Vec<String> = live.iter().filter(|l| !only_h.contains(l)).cloned().chain(only_k).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
                 let statements: Vec<String> = renames.iter().cloned().chain(plan.runnable().cloned()).collect();
@@ -14462,7 +14504,18 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
     }
     // Changes no migration made, which schema.sql or the next migrations explain (`unexplained`
     // refused the rest), are kept, unless a migration still to run cannot run on top of them.
-    if base != at_kept && !pending.is_empty() {
+    let mut pushed_names = None;
+    if d == Dialect::Postgres && pending.iter().any(|m| mentions_not_null_name(&m.sql)) {
+        if let Err((_, e)) = shadows.open(k_lane).await? {
+            return fail("This database's history fails when it runs from scratch", e, log);
+        }
+        let before = crate::diff::postgres::column_names(shadows.db(k_lane)).await?;
+        let now = crate::diff::postgres::column_names(db).await?;
+        if before != now || base != at_kept {
+            pushed_names = Some((before, now));
+        }
+    }
+    if (base != at_kept || pushed_names.is_some()) && !pending.is_empty() {
         // The next migrations, none of which changes data, whose change this database already has
         // (sync, then create, then sync) are recorded rather than run again: each line they add is
         // in the database, and none they remove.
@@ -14474,7 +14527,41 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
             shadows.push(lane, kept.iter().chain(&pending[..j]).map(Step::of));
             if let Ok(Ok(lines)) = shadows.lines(lane).await {
                 let (added, removed) = difference(&crate::catalog::without_comments(&lines), &at_kept);
-                if (!added.is_empty() || !removed.is_empty()) && added.iter().all(|l| base.contains(l) || extensions.contains(l)) && !removed.iter().any(|l| base.contains(l)) {
+                if !added.iter().all(|l| base.contains(l) || extensions.contains(l)) || removed.iter().any(|l| base.contains(l)) {
+                    continue;
+                }
+                let mut changed = !added.is_empty() || !removed.is_empty();
+                if let Some((before, now)) = &pushed_names {
+                    let sql = pending[..j].iter().map(|m| m.sql.as_str()).collect::<Vec<_>>().join("\n;\n");
+                    // A name alone cannot show that a row rewrite in the same file ran.
+                    if !changed && !order_sensitive(&sql, d).is_empty() {
+                        continue;
+                    }
+                    let mut requested = requested_names(shadows, lane, d, &sql).await?;
+                    requested.retain(|id, name| before.get(id) != Some(name));
+                    // The structure is already in place. Undoing and rerunning an ADD COLUMN
+                    // just to correct its constraint's name would throw away the column's rows.
+                    let mut fix = Vec::new();
+                    for (id, name) in &requested {
+                        let Some(old) = now.get(id) else {
+                            return refused("A pushed column is missing its not null", vec![id.clone()], log);
+                        };
+                        if old != name {
+                            let column = id.strip_prefix("column ").unwrap_or(id);
+                            let (table, _) = crate::diff::postgres::split_last(column);
+                            fix.push(format!("alter table {table} rename constraint {old} to {name}"));
+                        }
+                    }
+                    if !fix.is_empty() {
+                        match run_to(db, &fix, &[], &base).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(lines)) => return refused("Renaming a pushed not null changed the schema", lines, log),
+                            Err(e) => return fail("Renaming a pushed not null failed", e.message, log),
+                        }
+                    }
+                    changed |= !requested.is_empty();
+                }
+                if changed {
                     records = pending.drain(..j).collect();
                     break;
                 }
@@ -14816,7 +14903,8 @@ async fn db_push_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Optio
     let wanted = catalog(shadows.db(s_lane)).await?;
     let now = crate::catalog::without_extra_children(&catalog(db).await?, &wanted);
     unmodeled_note("Reylo doesn't fully compare these in schema.sql, so a push can leave them, or a change to them, out: check them by hand", &crate::catalog::unmodeled(shadows.db(s_lane), true).await?, log);
-    if now != wanted {
+    let names = requested_names(shadows, s_lane, db.dialect(), schema_sql).await?;
+    if now != wanted || !crate::diff::postgres::has_names(db, &names).await? {
         let target = read_target(shadows.db(s_lane), Some(schema_sql)).await?;
         let counts = table_rows(db).await?;
         let (renames, plan) = match take_to(db, &target, &[], &[], &wanted, Some((push, asked))).await {
@@ -14842,7 +14930,7 @@ async fn db_push_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Optio
     let m_lane = shadows.lane();
     shadows.push(m_lane, applied.iter().map(Step::of));
     let made = match shadows.lines(m_lane).await? {
-        Ok(lines) => lines == wanted,
+        Ok(lines) => lines == wanted && replay_has_names(shadows, m_lane, &names).await?,
         Err(_) => false,
     };
     // The lock certifies that its migrations reach this schema.sql.

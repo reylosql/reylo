@@ -985,11 +985,7 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
             // whichever table and column it was made for, and is left out.
             let declared = c.get("nn_name").filter(|n| matches!(kind, "r" | "p") && !c.flag("inherited") && !made_not_null(n)).map(String::from);
             // One left unvalidated is added after, by its name, as below.
-            let named = match declared.as_deref().filter(|_| !unvalidated) {
-                Some(n) if named.ends_with(" not null") => format!("{} constraint {n} not null", named.trim_end_matches(" not null")),
-                Some(n) if named.ends_with(" not null no inherit") => format!("{} constraint {n} not null no inherit", named.trim_end_matches(" not null no inherit")),
-                _ => named,
-            };
+            let named = name_not_null(named, declared.as_deref().filter(|_| !unvalidated));
             let made = if unvalidated { named.trim_end_matches(" not null").to_string() } else { named.clone() };
             // Under its name where the schema names it; one of Postgres's form Postgres names again.
             let add_not_null = match c.get("nn_name").filter(|n| !made_not_null(n)) {
@@ -1036,7 +1032,7 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
                     create: [c.get("def").filter(|_| c.text("generated").is_empty() && c.text("identity").is_empty()).map(|d| format!("{at} set default {d}")), c.flag("notnull").then(|| format!("{at} set not null"))].into_iter().flatten().collect(),
                     inline: true,
                     change: Change::Alter { blocks: false },
-                    extra: vec![TYPED.to_string()],
+                    extra: std::iter::once(TYPED.to_string()).chain(c.get("nn_name").map(|n| format!("not null name {n}"))).collect(),
                     deps: [format!("column {ty}.{}", c.text("name"))].into_iter().collect(),
                     ..Object::default()
                 });
@@ -1089,6 +1085,7 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
                         .get("nn_name")
                         .map(|n| format!("not null name {n}"))
                         .into_iter()
+                        .chain(c.get("nn_name").map(|_| format!("attribute {}", c.text("num"))))
                         .chain(identity_name.map(|n| format!("{IDENTITY_SEQUENCE}{n}")))
                         .chain(c.get("identity_name").map(|n| format!("{IDENTITY_SEQUENCE_IS}{n}")))
                         .chain((kind == "p").then(|| "partitioned".to_string()))
@@ -2268,6 +2265,12 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
             _ => None,
         };
         if let (Some((id, owner, on)), Some(text)) = (special, r.get("description")) {
+            // A comment names the constraint. A column rename alone leaves its old name behind.
+            if on.starts_with("constraint ") {
+                if let Some(column) = s.objects.get_mut(&owner).filter(|c| c.kind == Some(Kind::Column)) {
+                    column.extra.push(REQUESTED_NOT_NULL.into());
+                }
+            }
             let def = format!("{text}{}", again(&on, &owner, &s));
             s.add(Object {
                 id,
@@ -3197,6 +3200,80 @@ fn not_null_name(o: &Object) -> Option<String> {
     o.extra.iter().find_map(|l| l.strip_prefix("not null name ")).map(String::from)
 }
 
+fn name_not_null(def: String, name: Option<&str>) -> String {
+    if let Some(name) = name {
+        for suffix in [" not null", " not null no inherit"] {
+            if let Some(head) = def.strip_suffix(suffix) {
+                return format!("{head} constraint {name}{suffix}");
+            }
+        }
+    }
+    def
+}
+
+/// A name of Postgres's form that the target SQL explicitly asks for.
+const REQUESTED_NOT_NULL: &str = "declared not null";
+
+/// A rewind is local to this server. Restore the exact names on the retained history:
+/// the next migration may refer to any of them, even one that looks generated.
+#[cfg(feature = "cli")]
+pub(crate) fn replay_names(schema: &mut Schema) {
+    let not_nulls = schema.objects.values().filter_map(|o| {
+        let nn = not_null_name(o).filter(|n| made_not_null(n))?;
+        Some((o.owner.clone()?, unquoted(&nn)))
+    }).collect();
+    declared::apply(schema, &declared::Declared { not_nulls, ..Default::default() });
+}
+
+#[cfg(feature = "cli")]
+pub(crate) fn common_history(schema: &mut Schema, common: bool) {
+    for o in schema.objects.values_mut().filter(|o| o.extra.iter().any(|s| s.starts_with("attribute "))) {
+        if common {
+            o.extra.push("rewind".into());
+        } else {
+            o.extra.retain(|s| s != "rewind");
+        }
+    }
+}
+
+/// The names that the portable fingerprint omits but this target requires.
+#[cfg(feature = "cli")]
+pub(crate) fn requested_names(schema: &Schema) -> BTreeMap<String, String> {
+    schema.objects.values().filter(|o| o.extra.iter().any(|s| s == REQUESTED_NOT_NULL))
+        .filter_map(|o| Some((o.id.clone(), not_null_name(o)?))).collect()
+}
+
+#[cfg(feature = "cli")]
+pub(crate) async fn column_names(db: &mut Db) -> Result<BTreeMap<String, String>, Error> {
+    let rows = db.rows(&format!("select format('column %I.%I.%I', n.nspname, c.relname, a.attname) as id, format('%I', nn.conname) as name
+        from pg_constraint nn join pg_class c on c.oid = nn.conrelid join pg_namespace n on n.oid = c.relnamespace
+        join pg_attribute a on a.attrelid = c.oid and a.attnum = nn.conkey[1] where nn.contype = 'n' and {} and {} and {}",
+        crate::catalog::pg_user_ns("n.nspname"), pg_not_history("c"), project_relation("c", "n"))).await?;
+    Ok(rows.iter().map(|r| (r.text("id").to_string(), r.text("name").to_string())).collect())
+}
+
+#[cfg(feature = "cli")]
+pub(crate) async fn has_names(db: &mut Db, names: &BTreeMap<String, String>) -> Result<bool, Error> {
+    if names.is_empty() {
+        return Ok(true);
+    }
+    let current = column_names(db).await?;
+    Ok(names.iter().all(|(id, name)| current.get(id) == Some(name)))
+}
+
+/// A typed or inherited column can own a not null without owning its type.
+fn local_not_null(from: &Object, to: &Object, table: &str, column: &str) -> Option<String> {
+    if !to.extra.iter().any(|s| s == REQUESTED_NOT_NULL) {
+        return None;
+    }
+    let wanted = not_null_name(to)?;
+    match not_null_name(from) {
+        None => Some(format!("alter table {table} add constraint {wanted} not null {column}")),
+        Some(was) if was != wanted => Some(format!("alter table {table} rename constraint {was} to {wanted}")),
+        _ => None,
+    }
+}
+
 /// Each table's indexes by name, each table as `schema.table` (quoted where it must be), the ones a
 /// constraint or a partition's parent made included: what no object of the schema shows.
 pub async fn index_names(db: &mut Db) -> Result<BTreeMap<String, BTreeSet<String>>, Error> {
@@ -3468,7 +3545,7 @@ fn options_change(from: &[(String, String)], to: &[(String, String)]) -> Option<
 
 /// A name as written (`public."t.x"`) split before its last part: what qualifies it (empty where
 /// nothing does) and the last part, each as written. A dot inside quotes separates nothing.
-fn split_last(name: &str) -> (&str, &str) {
+pub(crate) fn split_last(name: &str) -> (&str, &str) {
     let at = name.len() - crate::sql::last_written(name).len();
     (name[..at].strip_suffix('.').unwrap_or(&name[..at]), &name[at..])
 }
@@ -3676,7 +3753,7 @@ fn moved_to_start(sequence: &str, start: &str, increment: &str, low: &str, high:
 /// Whether `name`, a not null's as a line of the catalog writes it, has the form Postgres gives
 /// the not nulls it makes ([`crate::catalog::MADE_NOT_NULL`]), which is no part of the schema.
 fn made_not_null(name: &str) -> bool {
-    static MADE: LazyLock<Regex> = LazyLock::new(|| Regex::new(crate::catalog::MADE_NOT_NULL).expect("a valid pattern"));
+    static MADE: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!("(?s){}", crate::catalog::MADE_NOT_NULL)).expect("a valid pattern"));
     MADE.is_match(&unquoted(name))
 }
 
@@ -4547,6 +4624,8 @@ pub struct PostgresAlterer {
     pub explicit: BTreeSet<(String, String)>,
     /// The enums and domains of the schema a plan starts from and of the one it reaches.
     pub types: std::cell::RefCell<[BTreeMap<String, TypeOf>; 2]>,
+    /// Names in the target that must be free for a new constraint.
+    pub constraints: std::cell::RefCell<BTreeSet<String>>,
     /// Whether the server is Aurora DSQL, which moves a sequence to its start in a form of its own
     /// ([`moved_to_start`]).
     pub dsql: bool,
@@ -4574,6 +4653,15 @@ enum Conversion {
 }
 
 impl PostgresAlterer {
+    fn taken_not_null(&self, from: &Object, to: &Object) -> bool {
+        let Some(name) = not_null_name(from).filter(|n| made_not_null(n)) else { return false };
+        if not_null_name(to).as_ref() == Some(&name) {
+            return false;
+        }
+        let Some(table) = to.owner.as_deref().and_then(|s| s.strip_prefix("table ")) else { return false };
+        self.constraints.borrow().contains(&format!("constraint {table}.{name}"))
+    }
+
     /// The casts the server behind `db` makes in assignment, named as the schema's columns name
     /// their types: read under an empty search_path, which qualifies every type outside pg_catalog.
     pub async fn read(db: &mut Db, version: i64) -> Result<PostgresAlterer, Error> {
@@ -4589,7 +4677,7 @@ impl PostgresAlterer {
         let assignment = rows.iter().filter(|r| r.text("c") != "e").map(|r| (r.text("s").to_string(), r.text("t").to_string())).collect();
         let explicit = rows.iter().filter(|r| r.text("c") == "e").map(|r| (r.text("s").to_string(), r.text("t").to_string())).collect();
         let strings = strings.iter().map(|r| r.text("t").to_string()).collect();
-        Ok(PostgresAlterer { version, assignment, strings, explicit, types: Default::default(), dsql: db.is_dsql() })
+        Ok(PostgresAlterer { version, assignment, strings, explicit, types: Default::default(), constraints: Default::default(), dsql: db.is_dsql() })
     }
 
     /// A type as its values are, with whether it is an enum: a domain as the type under it, as far
@@ -4921,6 +5009,11 @@ impl Alterer for PostgresAlterer {
                 .collect()
         };
         *self.types.borrow_mut() = [types(from), types(to)];
+        *self.constraints.borrow_mut() = to.objects.values().filter(|o| o.kind == Some(Kind::Constraint)).map(|o| o.id.clone()).collect();
+        self.constraints.borrow_mut().extend(to.objects.values().filter_map(|o| {
+            let name = not_null_name(o).filter(|n| made_not_null(n))?;
+            Some(format!("constraint {}.{name}", o.owner.as_deref()?.strip_prefix("table ")?))
+        }));
     }
 
     fn remakes(&self, from: &Object, to: &Object) -> bool {
@@ -5189,6 +5282,24 @@ impl Alterer for PostgresAlterer {
         from.kind == Some(Kind::Column) && values(&from.def) == values(&to.def)
     }
 
+    fn changes(&self, from: &Object, to: &Object) -> bool {
+        from.def != to.def || (to.kind == Some(Kind::Column) && not_null_name(from) != not_null_name(to)
+            && (to.extra.iter().any(|s| s == REQUESTED_NOT_NULL) || self.taken_not_null(from, to)))
+    }
+
+    fn same_column(&self, from: &Object, to: &Object) -> bool {
+        // A retained prefix and its continuation are replays of the same history. The attribute
+        // number survives even if the table, both columns and their constraints were all renamed.
+        if to.extra.iter().any(|s| s == "rewind") {
+            if let Some(num) = to.extra.iter().find(|s| s.starts_with("attribute ")) {
+                return from.extra.contains(num);
+            }
+        }
+        // Constraint names are unique within a table and survive a column rename. On a rewind
+        // they can be all that distinguishes two columns with the same type and default.
+        not_null_name(from).is_some_and(|name| not_null_name(to).as_ref() == Some(&name))
+    }
+
     fn keeps(&self, from: &Object, to: &Object) -> bool {
         // A foreign key, alike but for stored expressions its columns lose, which keep their values.
         let parts = |def: &str| -> (String, Vec<String>) {
@@ -5265,7 +5376,9 @@ impl Alterer for PostgresAlterer {
                 // A not null a parent gave, on a table that leaves its parents, goes with the table's
                 // change, once it leaves.
                 let left = from.extra.iter().any(|l| l == "inherited") && !to.extra.iter().any(|l| l.starts_with(TABLE_PARENTS));
-                if a.not_null != b.not_null && !(left && !b.not_null) {
+                if let Some(sql) = local_not_null(from, to, &table, &name) {
+                    out.push(sql);
+                } else if a.not_null != b.not_null && !(left && !b.not_null) {
                     out.push(format!("{at} {} not null", if b.not_null { "set" } else { "drop" }));
                 }
                 Some(out)
@@ -5296,6 +5409,8 @@ impl Alterer for PostgresAlterer {
                         }
                         let named = to.extra.iter().find_map(|l| l.strip_prefix("not null name ")).map(|n| format!("constraint {n} ")).unwrap_or_default();
                         out.push(format!("alter table {table} add {named}not null {name} not valid"));
+                    } else if let Some(sql) = local_not_null(from, to, &table, &name) {
+                        out.push(sql);
                     } else if a.not_null != b.not_null || (a.not_valid && !b.not_valid) {
                         out.push(format!("{at} {} not null", if b.not_null { "set" } else { "drop" }));
                     }
@@ -5407,7 +5522,7 @@ impl Alterer for PostgresAlterer {
                 // An identity needs its column not null first.
                 let mut not_null_done = false;
                 // A not null the target names itself, made under that name.
-                let declared = |o: &Object| not_null_declared(&o.def);
+                let declared = |o: &Object| if o.extra.iter().any(|s| s == REQUESTED_NOT_NULL) { not_null_name(o) } else { not_null_declared(&o.def) };
                 if a.identity.is_none() && b.identity.is_some() && b.not_null && !a.not_null && !b.no_inherit {
                     out.push(match declared(to) {
                         Some(n) => format!("alter table {table} add constraint {n} not null {name}"),
@@ -5513,16 +5628,17 @@ impl Alterer for PostgresAlterer {
                 if a.not_null && (!b.not_null || a.no_inherit != b.no_inherit || (b.not_valid && !a.not_valid)) && !(left && !b.not_null) {
                     out.push(format!("{at} drop not null"));
                 }
+                // Inherited columns need not have a name in their definition, even where the
+                // child adds a locally named not null of its own.
+                let added_name = || declared(to).or_else(|| not_null_name(to).filter(|n| !made_not_null(n)));
                 if b.not_null && b.not_valid && (!a.not_null || !a.not_valid) {
-                    out.push(match to.extra.iter().find_map(|l| l.strip_prefix("not null name ")).filter(|n| !made_not_null(n)) {
+                    out.push(match added_name() {
                         Some(nn) => format!("alter table {table} add constraint {nn} not null {name} not valid"),
                         None => format!("alter table {table} add not null {name} not valid"),
                     });
                 } else if b.not_null && (!a.not_null || a.no_inherit != b.no_inherit || (a.not_valid && !b.not_valid)) && !not_null_done {
                     // A not null the target names otherwise than Postgres would is added under its name.
-                    let named = declared(to)
-                        .or_else(|| to.extra.iter().find_map(|l| l.strip_prefix("not null name ")).filter(|n| !made_not_null(n)).map(String::from))
-                        .filter(|_| !a.not_null || a.no_inherit != b.no_inherit);
+                    let named = added_name().filter(|_| !a.not_null || a.no_inherit != b.no_inherit);
                     out.push(match named {
                         Some(n) if b.no_inherit => format!("alter table {table} add constraint {n} not null {name} no inherit"),
                         _ if b.no_inherit => format!("alter table {table} add not null {name} no inherit"),
@@ -5534,7 +5650,14 @@ impl Alterer for PostgresAlterer {
                 // (`constraint a_required not null`); one made above is made under that name. A
                 // column's rename and a table's joining rename theirs.
                 let dropped = out.iter().any(|s| s.ends_with(" drop not null"));
-                if a.not_null && b.not_null && !dropped && (declared(from).is_some() || declared(to).is_some()) {
+                if a.not_null && b.not_null && !dropped && self.taken_not_null(from, to) {
+                    // A new constraint needs the old name. Only a server that has the conflicting
+                    // not null needs this rename; Postgres 17 has no such constraint.
+                    let (now, want) = (not_null_name(from)?, not_null_name(to)?);
+                    let guard = format!("select from pg_constraint where conrelid = {}::regclass and contype = 'n' and conname = {}", literal(&table), literal(&unquoted(&now)));
+                    let body = format!("begin if exists ({guard}) then alter table {table} rename constraint {now} to {want}; end if; end");
+                    out.push(format!("do {}", literal(&body)));
+                } else if a.not_null && b.not_null && !dropped && (declared(from).is_some() || declared(to).is_some()) {
                     let made = default_not_null(&table, &unquoted(&name));
                     let made = if made.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') { made } else { crate::db::ident(&made) };
                     let want = declared(to).unwrap_or(made);
@@ -6277,7 +6400,7 @@ mod tests {
 
     #[test]
     fn a_value_made_an_array_narrows_as_its_element_does() {
-        let alterer = PostgresAlterer { version: 180000, assignment: BTreeSet::new(), strings: BTreeSet::new(), explicit: BTreeSet::new(), types: Default::default(), dsql: false };
+        let alterer = PostgresAlterer { version: 180000, assignment: BTreeSet::new(), strings: BTreeSet::new(), explicit: BTreeSet::new(), types: Default::default(), constraints: Default::default(), dsql: false };
         let column = |def: &str| Object { id: "column public.t.c".into(), kind: Some(Kind::Column), def: def.into(), ..Object::default() };
         let narrows = |a: &str, b: &str| alterer.narrows(&column(a), &column(b));
         assert!(narrows("timestamp without time zone", "date[]").is_some_and(|w| w.contains("keeps only the date")));
@@ -6300,7 +6423,7 @@ mod tests {
 
     #[test]
     fn dsql_validates_an_existing_constraint_without_dropping_it() {
-        let alterer = PostgresAlterer { version: 160000, assignment: BTreeSet::new(), strings: BTreeSet::new(), explicit: BTreeSet::new(), types: Default::default(), dsql: true };
+        let alterer = PostgresAlterer { version: 160000, assignment: BTreeSet::new(), strings: BTreeSet::new(), explicit: BTreeSet::new(), types: Default::default(), constraints: Default::default(), dsql: true };
         let constraint = |def: &str| Object {
             id: r#"constraint public.t."c.name""#.into(),
             owner: Some("table public.t".into()),
@@ -6340,6 +6463,7 @@ mod tests {
             strings: ["text".to_string(), "character varying".to_string()].into_iter().collect(),
             explicit: [pair("integer", "bytea")].into_iter().collect(),
             types: Default::default(),
+            constraints: Default::default(),
             dsql: false,
         };
         let typed = |id: &str, def: &str, extra: &[&str]| Object { id: id.into(), kind: Some(Kind::Type), def: def.into(), extra: extra.iter().map(|l| l.to_string()).collect(), ..Object::default() };

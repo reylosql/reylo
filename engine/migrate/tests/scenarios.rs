@@ -4974,6 +4974,7 @@ on!(
     a_suggested_command_says_blocking_where_its_migration_needs_it,
     a_column_renamed_with_its_declared_not_null_renames_it_once,
     not_nulls_named_before_a_rename_are_left_as_postgres_named_them,
+    not_null_names_disambiguate_rewinds_and_are_checked_on_push,
     a_suggested_blocking_names_the_rewrite_it_accepts,
     a_not_null_renamed_with_its_table_leaves_a_held_name_alone,
     a_database_search_path_resolves_names_as_the_target_does,
@@ -7304,6 +7305,53 @@ mod adversarial {
         assert!(sql.contains("rename to t_newest") && sql.contains("rename column held to grip") && !sql.contains("_not_null") && !sql.contains("set default"), "{sql}");
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         assert_eq!(p.rows("select grip::text as g from t_newest").await[0].text("g"), "7");
+    }
+
+    pub async fn not_null_names_disambiguate_rewinds_and_are_checked_on_push(mut p: P) {
+        let base = "create table users (id int primary key, f text default '' constraint first_name_not_null not null, l text default '' not null, email text, bio text, status text);";
+        let edit = "20261027110000_names.sql";
+        p.file("20261027100000_users.sql", base);
+        p.file(edit, "alter table users rename column f to given; alter table users rename column l to family;");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.exec("insert into users values (1, 'one', 'two')").await;
+        std::fs::remove_file(p.dir.join("migrations").join(edit)).unwrap();
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        let rows = p.rows("select f, l from users").await;
+        assert_eq!((rows[0].text("f"), rows[0].text("l")), ("one", "two"));
+
+        // Even the two names change. The recorded column renames still leave both values intact.
+        p.file(edit, "alter table users rename to members; alter table members rename column f to given; alter table members rename column l to family; alter table members rename constraint first_name_not_null to given_name_not_null; alter table members rename constraint users_l_not_null to members_family_not_null;");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        std::fs::remove_file(p.dir.join("migrations").join(edit)).unwrap();
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        let rows = p.rows("select f, l from users").await;
+        assert_eq!((rows[0].text("f"), rows[0].text("l")), ("one", "two"));
+
+        p.file(edit, "alter table users rename constraint first_name_not_null to given_name_not_null;");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.file(edit, "alter table users rename constraint first_name_not_null to full_name_not_null;");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.schema(&base.replace("first_name_not_null", "display_name_not_null"));
+        p.output();
+        assert_eq!(p.dev_then_push().await, 0, "{}", p.peek());
+        let out = p.output();
+        assert!(out.contains("rename constraint full_name_not_null to display_name_not_null") && !out.contains("and its migrations"), "{out}");
+        p.exec("comment on constraint display_name_not_null on users is null").await;
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "display", &Default::default(), log).await).await, 0, "{}", p.peek());
+        p.output();
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        assert_has!(p.output(), "recorded: already in place");
+
+        // A pushed column may already hold data before its migration gives the not null a name.
+        let pushed = base.replace("first_name_not_null", "display_name_not_null").replace("status text", "status text, note text default '' not null");
+        p.schema(&pushed);
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.exec("update users set note = 'keep'").await;
+        p.schema(&pushed.replace("note text default '' not null", "note text default '' constraint note_text_not_null not null"));
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "note", &Default::default(), log).await).await, 0, "{}", p.peek());
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.exec("comment on constraint note_text_not_null on users is null").await;
+        assert_eq!(p.rows("select note from users").await[0].text("note"), "keep");
     }
 
     /// The role a hosted Postgres gives (Neon's, Supabase's): it may create databases and is no

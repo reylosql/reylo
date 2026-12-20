@@ -686,7 +686,7 @@ pub fn without_children(lines: &[String]) -> Vec<String> {
 /// its column's, each cut short where the whole is past 63 bytes, then `not_null`, numbered where the
 /// name was taken (`users_email_not_null`, `users_email_not_null1`). Each is the name the table and
 /// the column had when it was made, which their renames leave behind, so a name of this form is
-/// Postgres's and no part of the schema: neither the catalog nor a plan reads or writes it. One of
+/// left out of the fingerprint. A target can still explicitly ask for that name. One of
 /// another form (`a_required`, `email_not_null`, with no table's name before its column's) can only
 /// have been declared, and is the schema's. Postgres 17 and older keep no not null by name, so a plan
 /// made on a newer server that renamed one of Postgres's would fail on theirs.

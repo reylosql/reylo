@@ -179,6 +179,15 @@ impl Schema {
 /// cannot be and is replaced.
 pub trait Alterer: Send {
     fn alter(&self, from: &Object, to: &Object) -> Option<Vec<String>>;
+    /// A target can explicitly request a name the server otherwise chooses, which isn't part
+    /// of the definition used to pair up columns for a rename.
+    fn changes(&self, from: &Object, to: &Object) -> bool {
+        from.def != to.def
+    }
+    /// Evidence that distinguishes one pair among several otherwise identical columns.
+    fn same_column(&self, _from: &Object, _to: &Object) -> bool {
+        false
+    }
     /// Whether changing `from` to `to` in place has the server read its stored expressions again
     /// from their text, as a default set again does, where a cast may now read them another way.
     fn reads_again(&self, from: &Object, to: &Object) -> bool {
@@ -1115,6 +1124,8 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
         let rivals = gone.iter().filter(|(id, (t, d))| t == table && d == def && !dropped.contains(id) && !stated.contains(id)).count();
         if same.len() == 1 && rivals == 1 {
             decided.insert(same[0].clone(), (old_id.clone(), false));
+        } else if let [new_id] = same.into_iter().filter(|id| alterer.same_column(&from.objects[old_id], &to.objects[*id])).collect::<Vec<_>>().as_slice() {
+            decided.insert((*new_id).clone(), (old_id.clone(), false));
         }
     }
     // Then a table where one column goes and one comes, of one family of types (numbers, strings,
@@ -1223,7 +1234,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
             None => {
                 drops.insert(id.clone());
             }
-            Some(b) if a.def != b.def => match (&b.change, alterer.alter(a, b)) {
+            Some(b) if alterer.changes(a, b) => match (&b.change, alterer.alter(a, b)) {
                 (Change::Alter { blocks }, Some(statements)) => {
                     let remakes = alterer.remakes(a, b);
                     if (*blocks && alterer.blocks(a, b)) || remakes {
@@ -1289,13 +1300,13 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
         }
         if followers.contains(new_id) {
             // Renamed with its parent's, it changes as itself after.
-            let statements = if from.objects[old_id].def != to.objects[new_id].def { alterer.alter(&from.objects[old_id], &to.objects[new_id]).unwrap_or_default() } else { vec![] };
+            let statements = if alterer.changes(&from.objects[old_id], &to.objects[new_id]) { alterer.alter(&from.objects[old_id], &to.objects[new_id]).unwrap_or_default() } else { vec![] };
             renames.insert(new_id.clone(), (old_id.clone(), statements));
             continue;
         }
         let Some(mut statements) = alterer.rename(&from.objects[old_id], &to.objects[new_id]) else { continue };
         let _ = was_stated;
-        if from.objects[old_id].def != to.objects[new_id].def {
+        if alterer.changes(&from.objects[old_id], &to.objects[new_id]) {
             // What the rename already did, such as a Postgres not null renamed with its column, the
             // change would do again, on a name no longer there.
             match alterer.alter(&from.objects[old_id], &to.objects[new_id]) {
