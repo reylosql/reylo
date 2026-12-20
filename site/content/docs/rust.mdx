@@ -444,7 +444,13 @@ Because `reylo/.cache/` is git-ignored, offline CI or container builds have two 
 - Commit `reylo/.cache/` after building against your dev database. The `reylo analyze` command does not discover inline Rust macros.
 - Move inline queries into `.sql` files and generate `src/queries.rs` with [`reylo generate:rust-sqlx`](#codegen), then commit both.
 
-To validate migrations in CI with inline macros, compile fresh against a migrated database without restoring `reylo/.cache/`. Compiling committed `src/queries.rs` alone checks only the existing `.sql` files with `include_str!`, so regenerate it against the migrated database instead.
+In CI, export [`REYLO_REQUIRE_LIVE=1`](/docs/deployment#offline-builds) to fail when Reylo cannot check the database:
+
+```sh
+REYLO_REQUIRE_LIVE=1 cargo check
+```
+
+Changing `REYLO_REQUIRE_LIVE` reruns Cargo macros and build scripts, while leaving it unchanged does not force re-analysis. Validate migrations by compiling fresh against a migrated database or regenerating committed `src/queries.rs`. Compiling checked-in output alone checks only existing `.sql` files with `include_str!`.
 
 ## Codegen
 
