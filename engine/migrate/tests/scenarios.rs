@@ -516,6 +516,58 @@ async fn with_no_shadows(p: &mut P) {
 }
 
 /// `url` connecting as `role`, with no password: the test servers trust their local connections.
+/// template0 holding what `sql` makes for as long as this lives, as a server that puts objects of its
+/// own in every database it makes has it; `undo` gives it back, before (a run that died mid-way may
+/// have left it otherwise) and when this goes, a scenario that fails included. Each runs as `admin`,
+/// a superuser, on a thread of its own, so that it runs from `Drop` too.
+struct Template0 {
+    admin: String,
+    undo: &'static str,
+}
+
+impl Template0 {
+    fn holding(admin: &str, sql: &'static str, undo: &'static str) -> Template0 {
+        let template0 = Template0 { admin: admin.to_string(), undo };
+        template0.run(undo).unwrap();
+        template0.run(sql).unwrap();
+        template0
+    }
+
+    fn run(&self, sql: &'static str) -> Result<(), String> {
+        let admin = self.admin.clone();
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
+                let dir = std::env::temp_dir();
+                let allow = async |on: bool| -> Result<(), String> {
+                    let mut db = Db::connect(&admin, &dir).await.map_err(|e| e.message)?;
+                    let done = db.exec(&format!("alter database template0 allow_connections {on}")).await.map_err(|e| e.message);
+                    db.close().await;
+                    done
+                };
+                allow(true).await?;
+                let done = async {
+                    let mut t0 = Db::connect(&with_database(&admin, "template0"), &dir).await.map_err(|e| e.message)?;
+                    let done = t0.script(sql).await.map_err(|e| e.message);
+                    t0.close().await;
+                    done
+                }
+                .await;
+                allow(false).await.and(done)
+            })
+        })
+        .join()
+        .unwrap_or_else(|_| Err("panicked".to_string()))
+    }
+}
+
+impl Drop for Template0 {
+    fn drop(&mut self) {
+        if let Err(e) = self.run(self.undo) {
+            eprintln!("couldn't give template0 back: {e}");
+        }
+    }
+}
+
 fn as_role(url: &str, role: &str) -> String {
     regex::Regex::new(r"^([a-z]+://)(?:[^@/]*@)?").unwrap().replace(url, format!("${{1}}{role}@").as_str()).into_owned()
 }
@@ -5026,6 +5078,7 @@ on!(
     tables_a_superuser_out_of_reach_made_are_the_projects,
     the_platforms_objects_are_in_every_shadow_as_a_role_of_its_own,
     a_run_never_makes_a_role,
+    what_every_new_database_holds_is_left_out_of_no_shadow,
     a_projects_extension_in_pg_catalog_is_written,
     a_hypertable_is_said_to_be_unread,
     a_dump_makes_a_schema_its_extensions_share_once,
@@ -7977,7 +8030,8 @@ mod adversarial {
         p.output();
         assert_eq!(p.dev().await, 0, "{}", p.peek());
         let said = p.output();
-        assert_eq!(regex::Regex::new(r"Shadow databases leave out what \S+ owns here, the platform's").unwrap().find_iter(&said).count(), 1, "{said}");
+        let left_out = r"Shadow databases leave out the schema timescale_functions and public\.create_playground\(regclass, boolean\), which \S+ owns here and madv_tiger can't act as\. This matters only to a migration that uses one of them, which fails in them\.";
+        assert_eq!(regex::Regex::new(left_out).unwrap().find_iter(&said).count(), 1, "{said}");
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         assert_eq!(p.status().await, 0, "{}", p.peek());
@@ -7993,11 +8047,15 @@ mod adversarial {
     /// platform's objects out and say how a role made by hand lets them in.
     pub async fn a_run_never_makes_a_role(mut p: P) {
         p.changes_server().await;
+        // Made by another scenario, which a role of the server's outlives: gone, the fix creates it.
+        p.exec("do $$ begin drop role if exists reylo_platform; exception when dependent_objects_still_exist then null; end $$").await;
+        let made = !p.rows("select 1 from pg_roles where rolname = 'reylo_platform'").await.is_empty();
         p.exec("do $$ begin create role madv_rolemaker login createdb createrole; exception when duplicate_object or unique_violation then null; end $$").await;
         // The role the shadows are made as below, made here by the server's superuser: one made by
         // madv_rolemaker, which may create roles, would make it that role's member, a change of this
         // role's memberships the run never made.
         p.exec("do $$ begin create role madv_hosted login createdb; exception when duplicate_object or unique_violation then null; end $$").await;
+        p.exec("do $$ begin create role madv_nocreatedb login; exception when duplicate_object or unique_violation then null; end $$").await;
         p.exec(&format!("alter database {} owner to madv_rolemaker", p.name)).await;
         p.exec("create schema timescale_functions; create function timescale_functions.helper() returns int language sql security definer as 'select 1'; create function public.create_playground() returns int language sql as 'select 1';").await;
         p.url = as_role(&p.url, "madv_rolemaker");
@@ -8021,13 +8079,54 @@ mod adversarial {
         p.output();
         assert_eq!(p.dev().await, 0, "{}", p.peek());
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
-        assert_has!(p.output(), r"Shadow databases leave out what \S+ owns here, the platform's, so a migration that uses it fails in them. To let them make it, create a role reylo_platform on their server and grant it to madv_rolemaker, the role they are made as");
-        // Shadows made on shadow_url's server, as its role: that role is the one named.
+        // What they leave out, by name; that it matters only to a migration that uses it; and the
+        // command that lets them make it, which this role, which may create roles, may run itself.
+        let said = p.output();
+        assert_has!(said.clone(), r"(?m)^» Shadow databases leave out the schema timescale_functions and public\.create_playground\(\), which \S+ owns here and madv_rolemaker can't act as\. This matters only to a migration that uses one of them, which fails in them\.$");
+        if made {
+            assert_has!(said, r"(?m)^    reylo run (--url <url> )?'grant reylo_platform to madv_rolemaker'$");
+        } else {
+            assert_has!(said, r"(?m)^  To let them make them as a role of their own:\n    reylo run 'create role reylo_platform nologin' 'grant reylo_platform to madv_rolemaker'$");
+        }
+        // Shadows made on shadow_url's server, as its role, which may create no role: that role is the
+        // one named, and the command runs there as a role that may.
         let shadowed = Options { shadow_url: Some(as_role(&p.url, "madv_hosted")), ..p.opts() };
         let mut out = Vec::new();
         let _ = reylo_migrate::dry_run(&shadowed, &mut |l: &str| out.push(l.to_string())).await.unwrap_or_else(|e| panic!("dry run: {e}"));
-        assert_has!(out.join("\n"), r"create a role reylo_platform on their server and grant it to madv_hosted, the role they are made as");
+        assert_has!(out.join("\n"), r"madv_hosted can't act as\.");
+        let create = if made { "" } else { "'create role reylo_platform nologin' " };
+        assert_has!(out.join("\n"), &format!(r"(?m)^    reylo run --url <url> {create}'grant reylo_platform to madv_hosted'$"));
+        // Shadows on a server where no new database can be made to see what one holds: the note says
+        // so, and why, rather than that they leave everything out.
+        let unknown = Options { shadow_url: Some(as_role(&p.url, "madv_nocreatedb")), ..p.opts() };
+        let mut out = Vec::new();
+        let _ = reylo_migrate::dry_run(&unknown, &mut |l: &str| out.push(l.to_string())).await;
+        assert_has!(out.join("\n"), r"madv_nocreatedb can't act as, unless a new database on their server has them: none could be made and read to check \(.*permission denied to create database.*\)");
         assert_eq!(roles(&p).await, before, "a run made or granted a role");
+    }
+
+    /// A hosted Postgres whose superuser owns objects in every database it makes, its shadows
+    /// included (here an extension in `pg_catalog` and a schema of its functions, which the server's
+    /// template0 holds), and an extension a migration creates that the superuser owns here, as a
+    /// platform that creates an extension for the role that asked makes it its own: every shadow holds
+    /// all of them, so no command says a shadow leaves anything out.
+    pub async fn what_every_new_database_holds_is_left_out_of_no_shadow(mut p: P) {
+        p.changes_server().await;
+        let platform = "create extension fuzzystrmatch with schema pg_catalog; create schema host_schema; create function host_schema.generation() returns int language sql as 'select 1'";
+        let admin = p.url.clone();
+        let template0 = Template0::holding(&admin, platform, "drop extension if exists fuzzystrmatch; drop schema if exists host_schema cascade");
+        p.exec("do $$ begin create role madv_hostapp login createdb createrole; exception when duplicate_object or unique_violation then null; end $$").await;
+        p.exec(&format!("alter database {} owner to madv_hostapp", p.name)).await;
+        p.exec(platform).await;
+        p.exec("grant usage on schema host_schema to madv_hostapp; create extension hstore").await;
+        p.url = as_role(&admin, "madv_hostapp");
+        p.file("20261220100000_tags.sql", "create extension if not exists hstore;\n\ncreate table tags (id int primary key, tags hstore);");
+        p.strict = true;
+        let runs = [p.migrate().await, p.dev().await, p.dry_run().await, p.status().await];
+        drop(template0);
+        let said = p.output();
+        assert_eq!(runs, [0; 4], "{said}");
+        assert!(!said.contains("Shadow databases"), "{said}");
     }
 
     /// The application's tables, made by a superuser on a database that a role that is no superuser
