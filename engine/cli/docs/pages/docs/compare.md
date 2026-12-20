@@ -6,6 +6,7 @@ Every mark comes from real runs; hover a mark or row name for details:
 
   - **[Drizzle](https://reylo.dev/docs/drizzle)**: Live database SQL inference vs Drizzle's TypeScript schema, sharing connections, and migrating.
   - **[Prisma](https://reylo.dev/docs/prisma)**: Zero-codegen SQL files vs Prisma Client, nested JSON fetching, and moving off Prisma Migrate.
+  - **[sqlx](https://reylo.dev/docs/sqlx)**: Full SQL inference, cardinality, and JSON shapes on your existing sqlx pool, plus migration steps.
 
 ## ORMs and query builders
 

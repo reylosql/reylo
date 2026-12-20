@@ -41,6 +41,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # Test and check the same drivers. The sqlx 0.8 compatibility build can't be combined with 0.9.
+  REYLO_RUST_TEST_FEATURES: reylo/mysql,reylo/sqlite,reylo-build/mysql,reylo-build/sqlite
+
 # A pull request's new commit cancels the run of its last one, which checked code that is gone. Main's runs
 # queue: one runs at a time, and a newer push takes the place of the one waiting, whose commit it contains, so
 # a batch of merges is checked once, at its last commit.
@@ -67,6 +71,7 @@ jobs:
       postgres19: ${{ steps.scope.outputs.postgres19 }}
       extension: ${{ steps.scope.outputs.extension }}
       go: ${{ steps.scope.outputs.go }}
+      advisories: ${{ steps.scope.outputs.advisories }}
     steps:
       # A pull request's run checks out the merge of it into main: its first parent is main, so the
       # files between the two are the ones the pull request changes, without a token that reads pull requests.
@@ -86,13 +91,14 @@ jobs:
           # the docs claim.
           everything() {
             echo engine=true
-            echo 'tests=-p reylo-engine-core -p reylo-sql -p reylo-engine-postgres -p reylo-engine-sqlite -p reylo-engine-mysql -p reylo-engine-clickhouse -p reylo-engine-sqlserver -p reylo-engine -p reylo-cli -p reylo-oracle -p reylo-build -p reylo-macros -p reylo --features reylo/mysql,reylo/sqlite,reylo-build/mysql,reylo-build/sqlite'
+            echo "tests=-p reylo-engine-core -p reylo-sql -p reylo-engine-postgres -p reylo-engine-sqlite -p reylo-engine-mysql -p reylo-engine-clickhouse -p reylo-engine-sqlserver -p reylo-engine -p reylo-cli -p reylo-oracle -p reylo-build -p reylo-macros -p reylo --features $REYLO_RUST_TEST_FEATURES"
             echo 'engine_parts=["crates","migrate","scenarios-1","scenarios-2","diff-1","diff-2"]'
             echo "shards=[\"postgres-1\",\"postgres-2\",\"sqlite\",\"mysql-1\",\"mysql-2\",\"mysql-slow\",\"clickhouse\",\"sqlserver\"${1-}]"
             echo playground=true
             echo postgres19=true
             echo extension=true
             echo go=true
+            echo advisories=true
           }
           if [ "$SCOPE" = changed ]; then
             base=$(git merge-base origin/main HEAD)
@@ -146,17 +152,21 @@ jobs:
           parts='["crates"]'
           $binary && { tests="$tests -p reylo-cli"; parts='["crates","migrate","scenarios-1","scenarios-2","diff-1","diff-2"]'; }
           # The Rust crate on each of its databases, whose own tests (tests/migrate.rs) run on all three.
-          $rust && tests="$tests -p reylo-build -p reylo-macros -p reylo --features reylo/mysql,reylo/sqlite,reylo-build/mysql,reylo-build/sqlite"
+          $rust && tests="$tests -p reylo-build -p reylo-macros -p reylo --features $REYLO_RUST_TEST_FEATURES"
           if [ -z "$tests" ]; then
             { echo engine=false; echo tests=; echo 'engine_parts=[]'; echo 'shards=[]'; } >> "$GITHUB_OUTPUT"
           else
             { echo engine=true; echo "tests=$tests"; echo "engine_parts=$parts"; echo "shards=[${shards#,}]"; } >> "$GITHUB_OUTPUT"
           fi
-          # The playground's engine is Postgres's alone, with the Rust crate's types, and the Postgres 19 job runs Postgres's engine and the migrations.
-          if $postgres || $playground; then echo playground=true; else echo playground=false; fi >> "$GITHUB_OUTPUT"
-          if $postgres || $migrate; then echo postgres19=true; else echo postgres19=false; fi >> "$GITHUB_OUTPUT"
-          echo "extension=$extension" >> "$GITHUB_OUTPUT"
-          echo "go=$go" >> "$GITHUB_OUTPUT"
+          {
+            # The playground's engine is Postgres's alone, with the Rust crate's types, and the Postgres 19 job runs Postgres's engine and the migrations.
+            if $postgres || $playground; then echo playground=true; else echo playground=false; fi
+            if $postgres || $migrate; then echo postgres19=true; else echo postgres19=false; fi
+            echo "extension=$extension"
+            echo "go=$go"
+            # Any crate's manifest or lock can bring a crate in, so each runs the advisories check.
+            if grep -qE '(^|/)Cargo\.(toml|lock)$|^deny\.toml$' <<<"$files"; then echo advisories=true; else echo advisories=false; fi
+          } >> "$GITHUB_OUTPUT"
 
   # The `reylo` binary the loader's tests run (REYLO_ENGINE_PATH), built once per run from this commit's
   # sources, on every pull request: the loader has no engine of its own. It is the release build
@@ -524,6 +534,38 @@ jobs:
             404) echo "::notice::reylo v$version is not released yet, so there is no engine to download" ;;
             *) echo "::error::the release v$version answered $code"; exit 1 ;;
           esac
+
+  # Check the three workspaces against RustSec on a change to a dependency, and on main and releases
+  # for advisories filed since a dependency came in.
+  advisories:
+    needs: scope
+    if: ${{ !github.event.repository.private && needs.scope.outputs.advisories == 'true' }}
+    name: Check the crates against RustSec's advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_DENY_VERSION: 0.22.3
+      CARGO_DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The vendored crates the workspace patches in, without which cargo cannot read it.
+      - run: engine/build.sh --prepare
+      - name: Install cargo-deny
+        run: |
+          name="cargo-deny-$CARGO_DENY_VERSION-x86_64-unknown-linux-musl"
+          curl -fsSL -o "$RUNNER_TEMP/$name.tar.gz" "https://github.com/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY_VERSION/$name.tar.gz"
+          echo "$CARGO_DENY_SHA256  $RUNNER_TEMP/$name.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+      - name: Check the workspace's crates
+        run: cargo deny --locked --features "$REYLO_RUST_TEST_FEATURES" check advisories
+      # These workspaces don't use chrono, so the exception in deny.toml goes unused.
+      - name: Check the playground component's crates
+        run: cargo deny --locked --manifest-path engine/wasip2/Cargo.toml --features postgres --config deny.toml check --allow advisory-not-detected advisories
+      - name: Check the Postgres extension's crates
+        run: cargo deny --locked --manifest-path pgreylo/Cargo.toml --config deny.toml check --allow advisory-not-detected advisories
 
   # The type check on Windows (windows.yml): on each push to main, within each release and on a dispatch
   # of everything, never on a pull request, which does not wait on it.

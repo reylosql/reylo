@@ -1,7 +1,6 @@
-import { AgentPrompt, CodeBlockTabsTrigger, docsMdxComponents } from 'darjeeling/components';
+import { AgentPrompt, docsMdxComponents } from 'darjeeling/components';
 import type { MDXComponents } from 'mdx/types';
-import type { ComponentProps, ReactNode } from 'react';
-import { DIALECT_BADGES, type DialectName } from '@/lib/dialects';
+import type { ReactNode } from 'react';
 import type { LanguageName } from '@/lib/languages';
 import { CompareTable } from './compare-table';
 import { Completion } from './completion';
@@ -36,16 +35,6 @@ export function getMDXComponents(components?: MDXComponents) {
     HeroActions,
     // The looping editor recording under them (components/hero.tsx).
     HeroDemo,
-    // Inline dialect code-tab strips carry the same preview pill as <DialectTabs>.
-    CodeBlockTabsTrigger: ({ value, children, ...props }: ComponentProps<typeof CodeBlockTabsTrigger>) => {
-      const badge = DIALECT_BADGES[value as DialectName];
-      return (
-        <CodeBlockTabsTrigger value={value} {...props}>
-          {children}
-          {badge ? <span className="dk-tab-badge">{badge}</span> : null}
-        </CodeBlockTabsTrigger>
-      );
-    },
     // One dialect choice for the page: <DialectTabs> with a strip, <DialectTabs follow> without,
     // each holding <Dialect value="Postgres|MySQL|SQLite"> panels, in step with the code tabs
     // marked tab-group="dialect" (components/dialect-tabs.tsx).

@@ -180,48 +180,6 @@ html #nd-page .prose blockquote > p:last-child:not(:first-child) a:hover {
   color: var(--color-fd-foreground);
 }
 
-/* Subordinate callouts: quiet single-surface 0px hairline frame, no corner brackets and no side bar. */
-html #nd-page .dk-callout {
-  margin-block: 1.25rem;
-  border: 1px solid color-mix(in oklab, var(--color-fd-border) 68%, transparent);
-  border-radius: 0;
-  background: color-mix(in oklab, var(--color-fd-foreground) 2%, transparent);
-}
-
-html #nd-page .dk-callout-head {
-  gap: 0.4375rem;
-  min-height: 0;
-  padding: 0.6875rem 0.9375rem 0.25rem;
-  border-bottom: 0;
-  background: transparent;
-  font-size: 0.8125rem;
-  font-weight: 500;
-  line-height: 1.4;
-  color: color-mix(in oklab, var(--color-fd-foreground) 72%, var(--color-fd-muted-foreground));
-}
-
-html #nd-page .dk-callout-head svg {
-  width: 14px;
-  height: 14px;
-  /* Measured with ink-align.mjs: -0.5px lifts the 14px lightbulb into ±0.1px of the 13px cap band. */
-  transform: translateY(-0.5px);
-  color: var(--color-fd-muted-foreground);
-}
-
-html #nd-page .dk-callout[data-type='warning'] .dk-callout-head svg {
-  color: color-mix(in oklab, var(--dk-accent) 75%, var(--color-fd-muted-foreground));
-}
-
-html #nd-page .dk-callout-body {
-  --dk-callout-text: var(--color-fd-muted-foreground);
-  --tw-prose-links: color-mix(in oklab, var(--color-fd-foreground) 78%, var(--color-fd-muted-foreground));
-  --dk-code-size: 11.5px;
-  padding: 0 0.9375rem 0.6875rem;
-  font-size: 0.8125rem;
-  line-height: 1.6;
-  color: var(--dk-callout-text);
-}
-
 /* The main page's heading, centred, as at the top of Zod's README (components/hero.tsx): the mark
    over the name, the name in Orbitron, the wordmark's face, then the subheader, then the badges and
    "Copy agent prompt", then the editor recording (`.hero-demo`, below) before the opening
@@ -1036,15 +994,16 @@ html #nd-page .dk-callout-body {
   content: 'Optional';
   display: inline-block;
   margin-left: 0.6rem;
-  /* Whole-pixel line + +1px top padding keeps IBM Plex Sans optically centred inside the pill. */
+  /* Even 20px box (13px line + 3px/2px pad + 2px border) centres 0.7rem IBM Plex Sans at 0px;
+     subpixel translate avoids vertical-align rounding jumps between headings at different y offsets. */
   padding: 3px 8px 2px;
-  /* Centred on the heading's capitals: at 0.15em it sat 1.2 to 1.7px low (ink-align.mjs, 2026-11-20). */
-  vertical-align: calc(0.15em + 1.45px);
+  vertical-align: middle;
+  translate: 0 -2px;
   border: 1px solid var(--color-fd-border);
   border-radius: 999px;
   font-size: 0.7rem;
   font-weight: 500;
-  line-height: 14px;
+  line-height: 13px;
   letter-spacing: 0.01em;
   color: var(--color-fd-muted-foreground);
 }
@@ -1064,31 +1023,28 @@ html #nd-page .dk-callout-body {
   user-select: none;
 }
 
-/* At `middle` the pill sat 2.63px below a name's capitals and 1.7px below a code name's box, which is
-   what the eye levels it with there (ink-align.mjs, 2026-12-09). A name's text lands on a whole pixel,
-   so across the pages it reads up to a pixel apart; each lift centres the pill on that range. */
+/* Centred on the heading's capitals (2px/3px lifts IBM Plex Sans inside the pill). */
 #nd-page .prose h2 .reylo-heading-badge {
   margin-left: 0.75rem;
-  padding: 4px 9px 3px;
+  padding: 3px 9px 4px;
   font-size: 0.75rem;
-  line-height: 14px;
+  line-height: 13px;
   vertical-align: middle;
-  translate: 0 -2.125px;
+  translate: 0 -2px;
 }
 
 #nd-page .prose h2 code + .reylo-heading-badge {
-  translate: 0 -1.75px;
+  translate: 0 -1.5px;
 }
 
-/* Under an h2, the pill of Setup's optional steps. At `middle` it sat 1.06 to 2.19px below an h3's
-   capitals across the pages, and 1.13px below an h4's. */
+/* Under an h2, the pill of preview subsections (even 20px height centres 0.7rem capitals at 0px). */
 #nd-page .prose :is(h3, h4) .reylo-heading-badge {
   margin-left: 0.6rem;
   padding: 3px 8px 2px;
   font-size: 0.7rem;
-  line-height: 14px;
+  line-height: 13px;
   vertical-align: middle;
-  translate: 0 -1.625px;
+  translate: 0 -2px;
 }
 
 #nd-page .prose h4 .reylo-heading-badge {

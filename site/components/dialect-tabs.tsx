@@ -21,7 +21,7 @@ export function DialectTabs({ follow = false, dialects, children }: { follow?: b
   // `dialects` names the strip's, comma-separated, where a panel exists for fewer than all of them.
   const values = dialects ? DIALECTS.filter((d) => dialects.split(',').includes(d)) : DIALECTS;
   return (
-    <VariantTabs group="dialect" values={values} badges={DIALECT_BADGES} follow={follow}>
+    <VariantTabs group="dialect" values={values} follow={follow}>
       {children}
     </VariantTabs>
   );

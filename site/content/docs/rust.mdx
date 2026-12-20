@@ -24,6 +24,8 @@ let user = get_user::Query { id: 1 }.run(&pool).await?;
 
 Both macros share the same compile-time analysis, offline cache and sqlx execution. Pass your sqlx pool, connection or transaction to `.run()`.
 
+If you already use sqlx's macros, see [Reylo vs. sqlx](/docs/sqlx) for side-by-side comparisons and migration steps.
+
 ## Setup
 
 To use Reylo in Rust, you'll need:

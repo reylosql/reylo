@@ -96,6 +96,7 @@ const engineItems: PageListEntry[] = [
 const comparisonItems: PageListEntry[] = [
   { title: 'Drizzle', href: '/docs/drizzle' },
   { title: 'Prisma', href: '/docs/prisma' },
+  ...(SHOW_RUST ? [{ title: 'sqlx', href: '/docs/sqlx' }] : []),
 ];
 
 const typescriptItems: PageListEntry[] = [

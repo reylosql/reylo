@@ -13,9 +13,18 @@ Drizzle types queries from a TypeScript schema, while [Reylo](/) infers types fr
 | Cardinality | Inferred from primary keys, unique constraints, and `returning` (`Row`, `Row \| null`, `Row[]`) | Always `Row[]` from `select()` and `.returning()` |
 | Migrations | [Reylo Migrate](/docs/migrate): diffs views, triggers, functions, RLS, expression/partial indexes, non-blocking Postgres DDL | Drizzle Kit: covers core tables/indexes; manual SQL for views, triggers, functions, and concurrent indexes |
 
-## Adopting incrementally
+## Migrating from Drizzle
 
-Pass your Drizzle `db`, `tx`, or nested savepoint straight to `.run()` to adopt [Reylo](/) without replacing your database client:
+Pass your Drizzle `db`, `tx`, or nested savepoint straight to `.run()` to migrate incrementally without replacing your database client. Follow these steps in order:
+
+1. **Install Reylo alongside Drizzle.** Keep your existing Drizzle `db` connection and driver ([Setup](#setup)).
+2. **Convert queries into `.sql` files incrementally.** Pass `db` or `tx` to `.run()` so Drizzle and Reylo queries share transactions ([Queries](#queries)).
+3. **Move TypeScript-only schema rules into SQL.** Enforce defaults and `CHECK` constraints in SQL before deleting Drizzle writes ([Schema](#schema)).
+4. **Choose your migration workflow.** Keep Drizzle Kit, generate from `drizzle-kit export`, or baseline [Reylo Migrate](#migrations) with `reylo migrate init` and `reylo migrate history push`.
+5. **Update CI and production builds.** Point every type check and build environment at a migrated database ([Deployment](#deployment)).
+6. **Remove Drizzle once no files import it.** Switch to the underlying driver and audit [Subtle differences](#subtle-differences). Then delete `drizzle-orm`, `schema.ts`, and `__drizzle_migrations`.
+
+Converted queries run inside your existing Drizzle transactions:
 
 ```ts twoslash tab="main.ts"
 // @filename: schema.ts

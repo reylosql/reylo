@@ -1,0 +1,8 @@
+[advisories]
+# A transitive dependency reaches an app's own checks just as a direct dependency does.
+unmaintained = "all"
+
+[[advisories.ignore]]
+id = "RUSTSEC-2026-0543"
+reason = "The Rust demos opt into reylo's chrono feature for apps using sqlx's chrono types."
+allow = ["reylo", "sqlx-core", "sqlx-mysql", "sqlx-postgres", "sqlx-sqlite"]

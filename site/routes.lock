@@ -87,6 +87,7 @@
 /docs/rust
 /docs/sqlite
 /docs/sqlserver
+/docs/sqlx
 /docs/supabase
 /docs/turso
 /docs/typedefs
