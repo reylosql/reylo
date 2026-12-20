@@ -75,7 +75,17 @@ A value that may be null is a pointer; a slice or raw JSON is nil for null, and 
 | JSON the statement builds, or a JSON column with a JSON Schema `CHECK` | the Go type of its schema, read with `encoding/json`: a struct per object that holds no keys but those it names |
 | JSON with no schema, and every JSON parameter | `json.RawMessage` |
 
-Inside a JSON document a value is the JSON its database writes there: a Postgres `timestamptz` or a SQL Server `datetimeoffset` as a `time.Time`, read from its RFC 3339 text (so a value Postgres writes past it, such as `infinity`, a BC date or a year past 9999, fails the read, as `infinity` does in a column), the text of a date, a time, a timestamp without a time zone, an interval, or a network address as a `string`, a decimal on `database/sql` or a number that may be an integer or a float (such as a SQLite `INTEGER` column, which may hold a `REAL`) as a `json.Number`, a float that may be NaN or infinite as `JSONFloat` (which reads Postgres's `"NaN"` and `"Infinity"`), Postgres's bytea as `JSONBytes` (its `\x` hex), and an enum (including a Postgres enum column) as a `string` type declared beside its statement and named after its key (such as `UserWithPostsRole`). A `::row(…)` or `::rows(…)` parameter's fields are typed the same way, since it is bound as JSON: a member that may be null is nil for NULL, and a `?` member is nil to leave its key out, so that its column's default applies. On MySQL, where leaving a key out takes a statement written for each call, `go-sql` stops at a `?` member.
+Inside a JSON document, a value uses the JSON representation its database writes:
+
+- **Postgres `timestamptz` and SQL Server `datetimeoffset`** use `time.Time`, decoded from RFC 3339 text. Postgres values outside RFC 3339 fail the read, just as `infinity` does in a column. That covers `infinity`/`-infinity`, BC dates, years past 9999 and offsets with seconds.
+- **Dates, times and timestamps without a zone** stay `string` because their text has no offset. Postgres `timestamp`, SQL Server `datetime2` and MySQL `DATETIME` or `TIMESTAMP` all fall here.
+- **Intervals and network addresses** stay `string`.
+- **Decimals on `database/sql`** and numbers that may be an integer or a float use `json.Number`. For example, a SQLite `INTEGER` column may hold a `REAL`.
+- **Floats that may be NaN or infinite** use `JSONFloat`, which reads and writes Postgres's `"NaN"` and `"Infinity"`.
+- **Postgres `bytea`** uses `JSONBytes`, which reads and writes its `\x` hex.
+- **Enums**, including Postgres enum columns, use a `string` type declared beside the statement. Each type is named after its key, such as `UserWithPostsRole`.
+
+Structured `::row(…)` and `::rows(…)` parameters bind as JSON with these types. A nil value sends NULL when nullable, or omits `?` keys for column defaults. On MySQL, `go-sql` stops at a `?` member, since omitting keys needs per-call statements.
 
 pgx reads an array of an enum type, a composite type, a bit string, a geometric type, `money` and an array of JSON documents only once the program registers them, so `go-pgx` stops at them and says to cast them in the statement.
 
