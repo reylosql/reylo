@@ -14,7 +14,8 @@ pub mod sqlserver;
 
 use crate::db::Db;
 use crate::{Dialect, Error};
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 /// The schema of the database `db` is connected to, as its database's reader reads it.
 pub async fn read(db: &mut Db) -> Result<Schema, Error> {
@@ -2267,23 +2268,38 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
 
     // Kahn's order, taking the ready op of the earliest kind (drops first, then changes, then
     // creates), so the plan reads in the order a person would write it.
-    let rank = |op: &Op| -> (u8, i32, String) {
-        match op {
-            Op::Drop(id) => (0, -(from.objects[id].kind.map_or(0, |k| k as i32)), id.clone()),
-            Op::Alter(id) => (1, to.objects[id].kind.map_or(0, |k| k as i32), id.clone()),
-            Op::Create(id) => (1, to.objects[id].kind.map_or(0, |k| k as i32), id.clone()),
-            Op::Unhook(id) => (0, -(Kind::Column as i32), id.clone()),
-            Op::Rehook(id) => (1, Kind::ColumnSetting as i32, id.clone()),
+    let rank = |k: usize| -> (u8, i32, &str, usize) {
+        match &ops[k] {
+            Op::Drop(id) => (0, -(from.objects[id].kind.map_or(0, |k| k as i32)), id, k),
+            Op::Alter(id) | Op::Create(id) => (1, to.objects[id].kind.map_or(0, |k| k as i32), id, k),
+            Op::Unhook(id) => (0, -(Kind::Column as i32), id, k),
+            Op::Rehook(id) => (1, Kind::ColumnSetting as i32, id, k),
         }
     };
+    let mut waiting: Vec<usize> = after.iter().map(BTreeSet::len).collect();
+    let mut unblocks: Vec<Vec<usize>> = vec![Vec::new(); ops.len()];
+    for (k, deps) in after.iter().enumerate() {
+        for &j in deps {
+            unblocks[j].push(k);
+        }
+    }
+    let mut ready: BinaryHeap<_> = (0..ops.len()).filter(|&k| waiting[k] == 0).map(|k| Reverse(rank(k))).collect();
     let mut done = vec![false; ops.len()];
-    let mut order: Vec<usize> = Vec::new();
+    let mut order: Vec<usize> = Vec::with_capacity(ops.len());
     while order.len() < ops.len() {
-        let ready = (0..ops.len()).filter(|k| !done[*k] && after[*k].iter().all(|j| done[*j])).min_by_key(|k| rank(&ops[*k]));
         // A cycle: the op of the earliest kind goes first, and the shadow check says whether that held.
-        let next = ready.unwrap_or_else(|| (0..ops.len()).filter(|k| !done[*k]).min_by_key(|k| rank(&ops[*k])).expect("an op left"));
+        let next = match ready.pop() {
+            Some(Reverse((.., k))) => k,
+            None => (0..ops.len()).filter(|&k| !done[k]).min_by_key(|&k| rank(k)).expect("an op left"),
+        };
         done[next] = true;
         order.push(next);
+        for &k in &unblocks[next] {
+            waiting[k] -= 1;
+            if waiting[k] == 0 && !done[k] {
+                ready.push(Reverse(rank(k)));
+            }
+        }
     }
 
     let mut plan = Plan::default();
