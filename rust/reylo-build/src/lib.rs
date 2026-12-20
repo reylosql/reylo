@@ -263,6 +263,7 @@ fn generate_items(dialect: Dialect, options: Options, analysis: &Value, span: Sp
     let doc = analysis["comment"].as_str().map(|c| format!(" {}", c.replace('\n', "\n "))).map(|c| quote!(#[doc = #c]));
     let mut types = Types::new(dialect, options, domains, span, matches!(target, Target::Shared));
     let mut conversions = Conversions::default();
+    let mut column_traits = Vec::new();
 
     // The row: one field per column, typed by its descriptor or by the crate's own type for it.
     let row_partial = match &overrides.row {
@@ -303,7 +304,11 @@ fn generate_items(dialect: Dialect, options: Options, analysis: &Value, span: Sp
             // The crate's struct: an enum through `reylo::Enum::cast`, whose type the field gives.
             let value = match shape.enumeration() {
                 Some(_) => shape.map_leaves(quote!(#local), &|v| quote!(::reylo::Enum::cast(#v))),
-                None => quote!(::core::convert::Into::into(#local)),
+                None => {
+                    column_traits.push(column_into(i, column, &shape.ty()));
+                    let ident = format_ident!("__ReyloColumn{}", i);
+                    quote!(#ident::__reylo_from(#local))
+                }
             };
             (shape.ty(), value)
         } else if let Some(own) = own {
@@ -313,7 +318,12 @@ fn generate_items(dialect: Dialect, options: Options, analysis: &Value, span: Sp
                     let into = conversions.between(e, &shape.leaf_of(written, &column.name)?)?.0;
                     shape.map_leaves(quote!(#local), &|v| quote!(#into(#v)))
                 }
-                None => quote!(::core::convert::Into::into(#local)),
+                None => {
+                    column_traits.push(column_into(i, column, &shape.ty()));
+                    // At the field's type as the crate wrote it, where a mismatch is reported.
+                    let ident = Ident::new(&format!("__ReyloColumn{i}"), syn::spanned::Spanned::span(written));
+                    quote_spanned!(syn::spanned::Spanned::span(written)=> #ident::__reylo_from(#local))
+                }
             };
             (quote!(#written), value)
         } else {
@@ -397,7 +407,7 @@ fn generate_items(dialect: Dialect, options: Options, analysis: &Value, span: Sp
                             halfvec_binds |= codec == types::Codec::HalfVector;
                         }
                         declared.push(item);
-                        bind_declared(index, &param.name, &shape, this, 0, &mut declared)
+                        bind_declared(index, &param.name, &shape, this, 0, &mut declared, borrowed)
                     }
                 };
                 (quote!(#written), encode)
@@ -519,12 +529,14 @@ fn generate_items(dialect: Dialect, options: Options, analysis: &Value, span: Sp
     let finished = types.finish(&overrides.taken)?;
     let nested = &finished.items;
     let converts = &conversions.tokens;
+    let column_traits = &column_traits;
     let vector_binds = vector_binds.then(|| vector_bind_items(halfvec_binds));
     let vector_wire = finished.vector_wire.then(|| vector_wire_items(finished.halfvec_wire));
     let declared_items = (!declared.is_empty()).then(declared_items);
     let tokens = quote! {
         #(#nested)*
         #(#converts)*
+        #(#column_traits)*
         #vector_binds
         #vector_wire
         #declared_items
@@ -734,6 +746,38 @@ fn vector_wire_items(halfvec: bool) -> TokenStream {
     }
 }
 
+/// The trait a field of the crate's own row takes `column` through, from `ty`, the column's own Rust
+/// type: implemented for each type `ty` converts into with `Into`, and refusing any other with one
+/// message naming the column, its type and the field's, where Rust's own would name neither.
+fn column_into(index: usize, column: &Column, ty: &TokenStream) -> TokenStream {
+    let ident = format_ident!("__ReyloColumn{}", index);
+    let shown = ty.to_string().replace(' ', "").replace("::reylo::sqlx::types::", "").replace("::std::string::", "").replace("::std::vec::", "").replace("::core::option::", "");
+    let (message, note) = if column.nullable {
+        (
+            format!("the column `{}` may be null, so it reads as `{shown}`, which doesn't convert into `{{Self}}`", column.name),
+            "make the field an `Option`, or make the column non-null in the statement, as with `coalesce` or a `where … is not null` filter",
+        )
+    } else {
+        (format!("the column `{}` reads as `{shown}`, which doesn't convert into `{{Self}}`", column.name), "a field of the crate's own `Row` takes its column through `Into`")
+    };
+    quote! {
+        #[doc(hidden)]
+        #[diagnostic::on_unimplemented(message = #message, note = #note)]
+        trait #ident {
+            fn __reylo_from(value: #ty) -> Self;
+        }
+        #[diagnostic::do_not_recommend]
+        impl<T> #ident for T
+        where
+            #ty: ::core::convert::Into<T>,
+        {
+            fn __reylo_from(value: #ty) -> T {
+                ::core::convert::Into::into(value)
+            }
+        }
+    }
+}
+
 /// The trait a field the crate declares for `param` is bound through: implemented for each type whose
 /// value converts into the parameter's own type, leaf by leaf (`bind_declared`), and refusing any
 /// other with one message naming the parameter, its type and the field's. An integer, a date or
@@ -842,7 +886,9 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
             (format!("a `Clone` type that converts into `{shown}`"), None, body)
         }
     };
+    let accepts = if borrowed { format!("{accepts}, or a Reylo enum") } else { accepts };
     let message = format!("the parameter `{}` is {sql}, and takes {accepts}, not `{{Self}}`", param.name);
+    let text = borrowed.then(|| text_param(index));
     let item = quote! {
         #[doc(hidden)]
         #[diagnostic::on_unimplemented(message = #message)]
@@ -852,8 +898,44 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
         }
         #[diagnostic::do_not_recommend]
         #body
+        #text
     };
     (item, codec)
+}
+
+/// What binds a text parameter's field the crate declares: a Reylo enum, a `#[reylo::reflect]` one
+/// above all, as its label, else whatever the parameter's trait takes (`declared_param`). No one trait
+/// can take both, since a type may be both an enum and `Into<String>`, so the label is chosen by
+/// method resolution, which tries the impl for `&__ReyloTextN` before the inherent method of
+/// `__ReyloTextN`; that method's bound reports any other type with the parameter's own message.
+fn text_param(index: usize) -> TokenStream {
+    let text = format_ident!("__ReyloText{}", index);
+    let label = format_ident!("__ReyloTextLabel{}", index);
+    let param = format_ident!("__ReyloParam{}", index);
+    quote! {
+        #[doc(hidden)]
+        #[allow(dead_code)]
+        struct #text<'v, T>(&'v T);
+        #[doc(hidden)]
+        #[allow(dead_code)]
+        trait #label {
+            fn reylo_text(&self) -> ::std::string::String;
+        }
+        impl<T: ::reylo::Enum> #label for &#text<'_, T> {
+            fn reylo_text(&self) -> ::std::string::String {
+                ::std::string::String::from(::reylo::Enum::label(*self.0))
+            }
+        }
+        impl<T> #text<'_, T> {
+            #[allow(dead_code)]
+            fn reylo_text(&self) -> ::std::string::String
+            where
+                T: #param<Bound = ::std::string::String>,
+            {
+                #param::bound(self.0)
+            }
+        }
+    }
 }
 
 /// `v`, a reference to the value of a field the crate declares for the parameter `name` of `shape`,
@@ -862,19 +944,24 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
 /// that is no `Vec` fails; each value the parameter may hold as NULL, and each array's element, takes
 /// an `Option` or a value alone (`__ReyloAt`, which tells them apart by the type the compiler
 /// resolved); each value at the bottom converts through the parameter's trait (`declared_param`).
-fn bind_declared(index: usize, name: &str, shape: &types::Shape, v: TokenStream, depth: usize, items: &mut Vec<TokenStream>) -> TokenStream {
+fn bind_declared(index: usize, name: &str, shape: &types::Shape, v: TokenStream, depth: usize, items: &mut Vec<TokenStream>, text: bool) -> TokenStream {
     let maybe = |inner: TokenStream| quote!((&&__ReyloAt(#v)).reylo_at().map(|v| #inner));
     match shape {
-        types::Shape::Option(s) => maybe(bind_declared(index, name, s, quote!(v), depth, items)),
+        types::Shape::Option(s) => maybe(bind_declared(index, name, s, quote!(v), depth, items, text)),
         types::Shape::Vec(element) => {
             let array = format_ident!("__ReyloArray{}_{}", index, depth);
             items.push(nesting(index, name, depth, true));
-            let inner = bind_declared(index, name, element, quote!(v), depth + 1, items);
+            let inner = bind_declared(index, name, element, quote!(v), depth + 1, items, text);
             let element = match &**element {
                 types::Shape::Option(_) => inner,
                 _ => quote!((&&__ReyloAt(v)).reylo_at().map(|v| #inner)),
             };
             quote!(#array::items(#v).iter().map(|v| #element).collect::<::std::vec::Vec<_>>())
+        }
+        // Text takes a Reylo enum's label first (`text_param`), else what the parameter's trait takes.
+        types::Shape::Leaf { .. } if text => {
+            let ident = format_ident!("__ReyloText{}", index);
+            quote!((&&#ident(#v)).reylo_text())
         }
         types::Shape::Leaf { .. } => {
             let ident = format_ident!("__ReyloParam{}", index);

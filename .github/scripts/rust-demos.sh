@@ -33,6 +33,22 @@ echo '::group::demo-reylo, on Postgres'
 DATABASE_URL="$server/rust_demo" cargo run -q -p demo-reylo --features live
 # Force another expansion, this time without the URL: the cache must cover both macros.
 env -u DATABASE_URL REYLO_ANALYSIS_KEY=offline cargo build -q -p demo-reylo --features live
+# An offline build reads the cache with a URL set too, as a CI that sets SQLX_OFFLINE for sqlx's own
+# macros keeps DATABASE_URL for its tests: here a database that can be reached and holds none of the
+# demo's tables, whose own answer would refuse every statement. Each variable is watched, so turning
+# one on or off analyzes again.
+psql "$pg" -v ON_ERROR_STOP=1 -q -c 'drop database if exists rust_demo_empty' -c 'create database rust_demo_empty'
+demo_fresh() {
+  cargo build -q -p demo-reylo --features live --message-format=json |
+    jq -es --argjson fresh "$1" '[.[] | select(.reason == "compiler-artifact" and .target.name == "demo-reylo") | .fresh] == [$fresh]'
+}
+SQLX_OFFLINE=true DATABASE_URL="$server/rust_demo_empty" REYLO_ANALYSIS_KEY=offline demo_fresh false
+REYLO_OFFLINE=1 DATABASE_URL="$server/rust_demo_empty" REYLO_ANALYSIS_KEY=offline demo_fresh false
+# Reylo's own variable decides over sqlx's: with it off, the empty database answers, and refuses.
+if REYLO_OFFLINE=false SQLX_OFFLINE=true DATABASE_URL="$server/rust_demo_empty" REYLO_ANALYSIS_KEY=offline cargo build -q -p demo-reylo --features live 2>/dev/null; then
+  echo "REYLO_OFFLINE=false built from the cache, where the database must answer" >&2
+  exit 1
+fi
 echo '::endgroup::'
 echo '::group::demo-docs, the docs site'"'"'s snippets'
 DATABASE_URL="$server/rust_docs" MIGRATE_URL="$server/rust_docs_migrate" cargo run -q -p demo-docs --features live
@@ -190,6 +206,8 @@ refuses vector_as_integers 'update items set embedding = :near where id = 1' 'ne
 refuses vector_as_halfvec 'update items set embedding = :near where id = 1' 'near: pgvector::HalfVector' 'the parameter `near` is [a-z_."]*vector, and takes .*, not `(pgvector::)?HalfVector`'
 refuses halfvec_as_values 'update halves set half = :near where id = 1' 'near: Vec<f32>' 'the parameter `near` is [a-z_."]*halfvec, and takes a `pgvector::HalfVector` or its text, not `(std::vec::)?Vec<f32>`'
 refuses halfvec_as_vector 'update halves set half = :near where id = 1' 'near: pgvector::Vector' 'the parameter `near` is [a-z_."]*halfvec, and takes .*, not `(pgvector::)?Vector`'
+# Text takes a Reylo enum as its label, and refuses anything else with the parameter's own message.
+refuses number_as_text 'select id from users where name = :name' 'name: i32' 'the parameter `name` is text, and takes a `Clone` type that converts into `String`, or a Reylo enum, not `i32`'
 refuses rows_as_scalar 'insert into users :users::rows(id int4 not null, name text not null)' 'users: crate::queries::CustomUserRow' 'the parameter `users` is a list of rows, and takes a `Vec` of values serde writes, not `((crate::)?queries::)?CustomUserRow`'
 # Postgres multirange columns/parameters are refused at compile time because sqlx rejects pg_type.typtype = 'm'.
 cp "$queries" "${RUNNER_TEMP:-/tmp}/queries.rs"
@@ -210,4 +228,35 @@ mv "${RUNNER_TEMP:-/tmp}/mysql-main.rs" "$mysql_main"
 cat "${RUNNER_TEMP:-/tmp}/mysql_opt.log"
 [ "$refused" -ne 0 ] || { echo '::error::demo-mysql compiled with ? optional default in ::rows'; exit 1; }
 grep -q 'on MySQL needs the statement written again for each call' "${RUNNER_TEMP:-/tmp}/mysql_opt.log" || { echo '::error::mysql_optional_default failed for another reason'; exit 1; }
+echo '::endgroup::'
+
+echo '::group::a field of the crate'"'"'s own row in a type its column does not convert into fails to compile'
+# A partial row whose field takes a column that may be null without an Option, and a whole row of
+# the crate's own whose field is narrower than its column: each a type error naming the column.
+row_refuses() {
+  local name=$1 items=$2 expected=$3 refused=0
+  cp "$queries" "${RUNNER_TEMP:-/tmp}/queries.rs"
+  printf '\n%s\n' "$items" >> "$queries"
+  DATABASE_URL="$server/rust_demo" cargo check -q -p demo-reylo --features live 2> "${RUNNER_TEMP:-/tmp}/$name.log" || refused=$?
+  mv "${RUNNER_TEMP:-/tmp}/queries.rs" "$queries"
+  cat "${RUNNER_TEMP:-/tmp}/$name.log"
+  [ "$refused" -ne 0 ] || { echo "::error::demo-reylo compiled with $name"; exit 1; }
+  grep -qE "$expected" "${RUNNER_TEMP:-/tmp}/$name.log" || { echo "::error::$name failed to compile for another reason"; exit 1; }
+}
+row_refuses nullable_into_plain '#[reylo::sql("select id, nickname from users where id = :id::int")]
+pub mod plain_nickname {
+    pub struct Row {
+        pub nickname: String,
+    }
+}' 'the column `nickname` may be null, so it reads as `Option<String>`, which doesn'"'"'t convert into `(std::string::)?String`'
+row_refuses whole_row_narrower '#[allow(dead_code)]
+pub struct NarrowUser {
+    pub id: i16,
+    pub name: String,
+}
+
+#[reylo::sql("select id, name from users where id = :id::int")]
+pub mod narrow_user {
+    pub use super::NarrowUser as Row;
+}' 'the column `id` reads as `i32`, which doesn'"'"'t convert into `i16`'
 echo '::endgroup::'

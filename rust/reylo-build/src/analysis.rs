@@ -188,11 +188,14 @@ fn recorded(dir: &Path, cwd: &Path, sql: &str, url: Option<&str>) -> Result<(Dia
     let located = locate(dir, cwd, url)?;
     let queries = located.cache.join("queries");
     let Some(url) = located.url.clone() else {
-        // No URL: whichever database the cache holds an analysis of the statement for.
+        // No URL, or an offline build: whichever database the cache holds an analysis of the
+        // statement for, since the database a build elsewhere names (CI's, a container's) is never
+        // the one the entries were recorded on.
         for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
             let Some(key) = statement_key(dialect, sql) else { continue };
             if let Some(entry) = newest_entry(&queries, &key) {
-                unverified(&located, "no database URL is set", &entry);
+                let found = located.offline.as_ref().map_or_else(|| "no database URL is set".to_string(), |source| format!("offline ({source})"));
+                unverified(&located, &found, &entry);
                 return Ok((dialect, entry["analysis"].clone()));
             }
         }
@@ -233,8 +236,11 @@ struct Located {
     url: Option<String>,
     /// Where the URL came from, for a message: `"direct_url" in .reylo.yaml, DB_PASSWORD in .env`.
     source: String,
-    /// What to say where no URL is set.
+    /// What to say where no URL is set, or an offline build finds no entry.
     missing: String,
+    /// Where an offline build was asked for (`SQLX_OFFLINE in the environment`), whose analyses
+    /// read the cache alone, with no URL resolved ([`reylo_engine::project::Project::offline`]).
+    offline: Option<String>,
     /// Whether the caller named the URL (`--url`), whose database alone answers: never another's entries.
     /// Only SQLite's analysis falls back on entries recorded for another database.
     #[cfg(feature = "sqlite")]
@@ -251,23 +257,34 @@ fn locate(dir: &Path, cwd: &Path, given: Option<&str>) -> Result<Located, String
     // per project, so every directory of one project shares it.
     let project = reylo_engine::project::Project::resolve_from(dir, cwd, std::env::vars().collect())?;
     let key = project.root.clone();
+    // Whether the build is offline is read each time, from the environment and the env files as they
+    // stand, and a project kept from before is reused only in the same mode, so that a process that
+    // analyzes again after an env file changed (a language server's macro expander, the CLI) neither
+    // reads a URL in an offline build nor keeps building from the cache once back online.
+    let offline = given.is_none().then(|| project.offline()).flatten();
     let mut held = LOCATED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((_, _, located)) = held.iter().find(|(m, at, _)| *m == key && at.elapsed() < URL_TTL).filter(|_| given.is_none()) {
+    if let Some((_, _, located)) = held.iter().find(|(m, at, l)| *m == key && at.elapsed() < URL_TTL && l.offline == offline).filter(|_| given.is_none()) {
         return Ok(located.clone());
     }
     // A URL the caller names stands in for the project's, which is left unread, so that neither a
-    // command in `direct_url` nor a variable it names can fail.
-    let (url, source) = match given {
-        Some(url) => (Some(url.to_string()), "--url".to_string()),
-        None => project.analysis_url()?.map_or((None, String::new()), |(url, source)| (Some(url), source)),
+    // command in `direct_url` nor a variable it names can fail. An offline build leaves it unread too.
+    let (url, source) = match (given, &offline) {
+        (Some(url), _) => (Some(url.to_string()), "--url".to_string()),
+        (None, Some(_)) => (None, String::new()),
+        (None, None) => project.analysis_url()?.map_or((None, String::new()), |(url, source)| (Some(url), source)),
     };
     let cache = project.home()?.join(".cache");
+    let missing = match &offline {
+        Some(source) => format!("Offline ({source}), and {} has no analysis of this statement: build once where the database can be reached, with offline builds off", cache_shown(&project.root, &cache)),
+        None => project.missing_url(),
+    };
     let located = Located {
         root: project.root.clone(),
         cache,
         url,
         source,
-        missing: project.missing_url(),
+        missing,
+        offline,
         #[cfg(feature = "sqlite")]
         given: given.is_some(),
     };
@@ -281,6 +298,9 @@ fn locate(dir: &Path, cwd: &Path, given: Option<&str>) -> Result<Located, String
 
 // The migration macro needs the same project files without depending on statement analysis.
 pub use reylo_engine::project::embedded::{declares_schema, exclude, home, old_lock};
+/// The variables an offline build is asked for by, which a build that reads them names to Cargo, so
+/// that turning one on or off analyzes again.
+pub use reylo_engine::project::OFFLINE;
 
 /// The files a statement's analysis depends on beside the statement, which a build script names
 /// to Cargo so that a change to one runs it again: the project file, the `.env` files, and the
@@ -524,10 +544,15 @@ fn offline_entry(queries: &Path, statement: &str, server: &str, others: bool) ->
     }
 }
 
+/// The cache as a message names it, from the project's root: `reylo/.cache`.
+fn cache_shown(root: &Path, cache: &Path) -> String {
+    cache.strip_prefix(root).map_or_else(|_| cache.display().to_string(), |p| p.to_string_lossy().replace('\\', "/"))
+}
+
 impl Located {
     /// The cache as a message names it, from the project's root: `reylo/.cache`.
     fn cache_name(&self) -> String {
-        self.cache.strip_prefix(&self.root).map_or_else(|_| self.cache.display().to_string(), |p| p.to_string_lossy().replace('\\', "/"))
+        cache_shown(&self.root, &self.cache)
     }
 
     /// Where the database was looked for, and where its URL came from; never the credentials.

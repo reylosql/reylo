@@ -110,6 +110,14 @@ pub enum Mood {}
 #[derive(Debug, PartialEq)]
 pub enum Publication {}
 
+/// The crate's reflected enum for a text parameter a WHERE compares with the column, bound as its label.
+#[reylo::sql("select id from posts where status = :status order by id")]
+pub mod posts_by_publication {
+    pub struct Params {
+        pub status: crate::queries::Publication,
+    }
+}
+
 /// The crate's own struct as the whole row: the mood cast to the crate's enum.
 #[derive(Debug)]
 pub struct UserMood {

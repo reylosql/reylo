@@ -135,9 +135,11 @@ async fn main() -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     let changed = set_post_status::Query { status: PostStatus::Published, id: 1 }.run(&mut *tx).await?;
     let published = get_post::Query { id: 1 }.run(&mut *tx).await?.expect("hello").status;
+    let by_label = posts_by_publication::Query { status: Publication::Published }.run(&mut *tx).await?;
     tx.rollback().await?;
     assert_eq!(published, PostStatus::Published);
-    println!("14. own param   {changed} changed, now {published:?}");
+    assert_eq!(by_label.iter().map(|p| p.id).collect::<Vec<_>>(), [1]);
+    println!("14. own param   {changed} changed, now {published:?}, found by its label");
 
     let moods = user_moods::Query.run(&pool).await?;
     let mood: Option<Mood> = moods[1].mood;
