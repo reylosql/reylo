@@ -569,16 +569,77 @@ fn owners<'a>(schema: &'a Schema, id: &str) -> Vec<&'a str> {
     out
 }
 
-/// `id` and every object it owns, at any depth.
-fn with_owned<'a>(schema: &'a Schema, id: &'a str) -> Vec<&'a str> {
-    let mut out = vec![id];
-    let mut k = 0;
-    while k < out.len() {
-        let at = out[k];
-        out.extend(schema.objects.values().filter(|o| o.owner.as_deref() == Some(at)).map(|o| o.id.as_str()));
-        k += 1;
+/// How the objects of a schema point at each other, read once: a plan asks it of thousands of
+/// objects, and a search of every object for each would make its time grow with the square of the
+/// schema's size.
+struct Links<'a> {
+    schema: &'a Schema,
+    /// Each object's own objects (a table's columns), in id order.
+    owned: BTreeMap<&'a str, Vec<&'a Object>>,
+    /// Each table's partitions and inheriting children, in id order.
+    children: BTreeMap<String, Vec<&'a Object>>,
+    /// The objects that depend on each, in id order.
+    depending: BTreeMap<&'a str, Vec<&'a Object>>,
+    /// The objects that hold a value of each relation's row ([`HOLDS_ROW`]), in id order.
+    holding_row: BTreeMap<&'a str, Vec<&'a Object>>,
+}
+
+impl<'a> Links<'a> {
+    fn of(schema: &'a Schema) -> Self {
+        let mut links = Links { schema, owned: BTreeMap::new(), children: BTreeMap::new(), depending: BTreeMap::new(), holding_row: BTreeMap::new() };
+        for o in schema.objects.values() {
+            if let Some(owner) = o.owner.as_deref() {
+                links.owned.entry(owner).or_default().push(o);
+            }
+            if let Some(parent) = parent_of(o).filter(|_| o.kind == Some(Kind::Table)) {
+                links.children.entry(parent).or_default().push(o);
+            }
+            for d in &o.deps {
+                links.depending.entry(d).or_default().push(o);
+            }
+            let rels: BTreeSet<&str> = o.extra.iter().filter_map(|l| l.strip_prefix(HOLDS_ROW)).collect();
+            for rel in rels {
+                links.holding_row.entry(rel).or_default().push(o);
+            }
+        }
+        links
     }
-    out
+
+    fn list<'b>(map: &'b BTreeMap<impl std::borrow::Borrow<str> + Ord, Vec<&'a Object>>, id: &str) -> impl Iterator<Item = &'a Object> + 'b {
+        map.get(id).into_iter().flatten().copied()
+    }
+
+    /// The objects `id` owns itself.
+    fn owned_by(&self, id: &str) -> impl Iterator<Item = &'a Object> + '_ {
+        Self::list(&self.owned, id)
+    }
+
+    /// The tables whose parent is `id`.
+    fn children(&self, id: &str) -> impl Iterator<Item = &'a Object> + '_ {
+        Self::list(&self.children, id)
+    }
+
+    /// The objects that depend on `id`.
+    fn depending_on(&self, id: &str) -> impl Iterator<Item = &'a Object> + '_ {
+        Self::list(&self.depending, id)
+    }
+
+    /// The objects that hold a value of the row of the relation `rel`.
+    fn holding_row_of(&self, rel: &str) -> impl Iterator<Item = &'a Object> + '_ {
+        Self::list(&self.holding_row, rel)
+    }
+
+    /// `id` and every object it owns, at any depth.
+    fn with_owned<'b>(&'b self, id: &'b str) -> Vec<&'b str> {
+        let mut out = vec![id];
+        let mut k = 0;
+        while k < out.len() {
+            let at = out[k];
+            out.extend(self.owned_by(at).map(|o| o.id.as_str()));
+            k += 1;
+        }
+        out
+    }
 }
 
 pub use crate::sql::last_written;
@@ -741,8 +802,9 @@ pub fn with_children_of(schema: &Schema, other: &Schema) -> Schema {
         }
         came.extend(more);
     }
+    let links = Links::of(other);
     for id in &came {
-        for o in with_owned(other, id) {
+        for o in links.with_owned(id) {
             out.objects.insert(o.to_string(), other.objects[o].clone());
         }
     }
@@ -762,11 +824,12 @@ pub fn without_extra_children(schema: &mut Schema, reference: &Schema) {
         }
         extra.extend(more);
     }
-    for id in extra {
-        let owned: Vec<String> = with_owned(schema, &id).into_iter().map(String::from).collect();
-        for o in owned {
-            schema.objects.remove(&o);
-        }
+    let gone: Vec<String> = {
+        let links = Links::of(schema);
+        extra.iter().flat_map(|id| links.with_owned(id).into_iter().map(String::from).collect::<Vec<_>>()).collect()
+    };
+    for o in gone {
+        schema.objects.remove(&o);
     }
 }
 
@@ -803,11 +866,12 @@ pub fn table_renames(from: &Schema, to: &Schema, stated: &[(String, String)], dr
     let stays: Vec<String> = from.objects.values().filter(|o| o.kind == Some(Kind::Table) && to.objects.contains_key(&o.id)).map(|o| o.id.clone()).collect();
     let mut out: Vec<(String, String, bool)> = stated.iter().filter(|(o, n)| gone.contains(o) && come.contains(n)).map(|(o, n)| (o.clone(), n.clone(), true)).collect();
     let bare = |id: &str| table_parts(id).pop().unwrap_or_default();
-    let shape = |schema: &Schema, id: &str, swaps: &[(String, String)]| -> (String, Vec<(String, String)>) {
+    let (links_from, links_to) = (Links::of(from), Links::of(to));
+    let shape = |links: &Links, id: &str, swaps: &[(String, String)]| -> (String, Vec<(String, String)>) {
         let swapped = |text: &str| swaps.iter().fold(text.to_string(), |t, (old, new)| swap_name(&t, old, new));
-        let mut columns: Vec<(String, String)> = schema.objects.values().filter(|o| o.kind == Some(Kind::Column) && o.owner.as_deref() == Some(id)).map(|o| (table_parts(&o.id).pop().unwrap_or_default(), swapped(&o.def))).collect();
+        let mut columns: Vec<(String, String)> = links.owned_by(id).filter(|o| o.kind == Some(Kind::Column)).map(|o| (table_parts(&o.id).pop().unwrap_or_default(), swapped(&o.def))).collect();
         columns.sort();
-        (swapped(&schema.objects[id].def), columns)
+        (swapped(&links.schema.objects[id].def), columns)
     };
     let same_schema = |a: &str, b: &str| {
         let (a, b) = (table_parts(a), table_parts(b));
@@ -818,8 +882,8 @@ pub fn table_renames(from: &Schema, to: &Schema, stated: &[(String, String)], dr
         let known: Vec<(String, String)> = out.iter().map(|(o, n, _)| (bare(o), bare(n))).collect();
         let alike = |old: &String, new: &String| -> bool {
             let swaps: Vec<(String, String)> = std::iter::once((bare(old), bare(new))).chain(known.iter().cloned()).collect();
-            let ours = shape(from, old, &swaps);
-            same_schema(old, new) && !ours.1.is_empty() && ours == shape(to, new, &[])
+            let ours = shape(&links_from, old, &swaps);
+            same_schema(old, new) && !ours.1.is_empty() && ours == shape(&links_to, new, &[])
         };
         let free_gone: Vec<&String> = gone.iter().filter(|g| !dropped.contains(*g) && !out.iter().any(|(o, _, _)| o == *g)).collect();
         let free_come: Vec<&String> = come.iter().filter(|c| !out.iter().any(|(_, n, _)| n == *c)).collect();
@@ -830,7 +894,7 @@ pub fn table_renames(from: &Schema, to: &Schema, stated: &[(String, String)], dr
                 continue;
             }
             // A table that stays as the one that comes is: which of them is the old one is anyone's guess.
-            if stays.iter().any(|t| same_schema(t, same[0]) && shape(to, t, &[(bare(t), bare(same[0]))]) == shape(to, same[0], &[])) {
+            if stays.iter().any(|t| same_schema(t, same[0]) && shape(&links_to, t, &[(bare(t), bare(same[0]))]) == shape(&links_to, same[0], &[])) {
                 continue;
             }
             found.push(((*old).clone(), (*same[0]).clone(), false));
@@ -840,14 +904,14 @@ pub fn table_renames(from: &Schema, to: &Schema, stated: &[(String, String)], dr
             // the new one's columns by name: renamed, its columns then changed as any table's.
             // Columns most tables have (a key, timestamps) say nothing of which table it is.
             const COMMON: [&str; 5] = ["id", "created_at", "updated_at", "inserted_at", "deleted_at"];
-            let names = |schema: &Schema, id: &str| -> BTreeSet<String> { schema.objects.values().filter(|o| o.kind == Some(Kind::Column) && o.owner.as_deref() == Some(id)).map(|o| table_parts(&o.id).pop().unwrap_or_default().to_lowercase()).filter(|n| !COMMON.contains(&n.as_str())).collect() };
+            let names = |links: &Links, id: &str| -> BTreeSet<String> { links.owned_by(id).filter(|o| o.kind == Some(Kind::Column)).map(|o| table_parts(&o.id).pop().unwrap_or_default().to_lowercase()).filter(|n| !COMMON.contains(&n.as_str())).collect() };
             for old in &free_gone {
                 let peers: Vec<&&String> = free_gone.iter().filter(|g| same_schema(g, old)).collect();
-                let candidates: Vec<&&String> = free_come.iter().filter(|c| same_schema(c, old) && !stays.iter().any(|t| same_schema(t, c) && shape(to, t, &[(bare(t), bare(c))]) == shape(to, c, &[]))).collect();
+                let candidates: Vec<&&String> = free_come.iter().filter(|c| same_schema(c, old) && !stays.iter().any(|t| same_schema(t, c) && shape(&links_to, t, &[(bare(t), bare(c))]) == shape(&links_to, c, &[]))).collect();
                 if peers.len() != 1 || candidates.len() != 1 {
                     continue;
                 }
-                let (theirs, ours) = (names(to, candidates[0]), names(from, old));
+                let (theirs, ours) = (names(&links_to, candidates[0]), names(&links_from, old));
                 let shared = theirs.intersection(&ours).count();
                 if shared > 0 && shared * 2 > theirs.len() && shared * 2 > ours.len() {
                     found.push(((*old).clone(), (*candidates[0]).clone(), false));
@@ -1050,6 +1114,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
         return plan_with(&without(from), &without(to), alterer, renames_stated, dropped);
     }
     alterer.know(from, to);
+    let (links_from, links_to) = (Links::of(from), Links::of(to));
     // The renames are decided first, once, for this planner and for the alterer, whose table
     // statements (MySQL's alter table, SQLite's rebuild) write them. A column that goes while one of
     // the same definition comes, alone in its table with that definition, is renamed, keeping its
@@ -1076,7 +1141,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
         for (new_id, (old_id, was_stated)) in decided.iter() {
             let Some(parent) = from.objects[old_id].owner.as_deref() else { continue };
             let (old_name, new_name) = (last_written(old_id), last_written(new_id));
-            for child in from.objects.values().filter(|o| o.kind == Some(Kind::Table) && parent_of(o).as_deref() == Some(parent)) {
+            for child in links_from.children(parent) {
                 let table = child.id.strip_prefix("table ").unwrap_or(&child.id);
                 let (old, new) = (format!("column {table}.{old_name}"), format!("column {table}.{new_name}"));
                 if !followers.contains(&new) && from.objects.contains_key(&old) && to.objects.contains_key(&new) && !from.objects.contains_key(&new) && !to.objects.contains_key(&old) {
@@ -1099,13 +1164,13 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
     // none is guessed renamed, or the rename of one.
     let held = |s: &Schema, id: &str| s.objects.get(id).is_some_and(|c| c.deps.iter().any(|d| s.objects.get(d).is_some_and(|x| x.kind == Some(Kind::Column) && x.owner != c.owner)));
     // Nor one a child declares as well, which the server renames with it.
-    let declared_below = |id: &str| from.objects.values().any(|c| c.kind == Some(Kind::Column) && c.deps.contains(id) && c.owner != from.objects[id].owner && !c.create.is_empty() && to.objects.contains_key(&c.id));
+    let declared_below = |id: &str| links_from.depending_on(id).any(|c| c.kind == Some(Kind::Column) && c.owner != from.objects[id].owner && !c.create.is_empty() && to.objects.contains_key(&c.id));
     let gone: Vec<(String, (String, String))> = gone.into_iter().filter(|(id, _)| stated.contains(id) || (!held(from, id) && !declared_below(id))).collect();
     // Nor is one renamed onto a name a child of its table has already: the child's merges with it.
     let child_has = |id: &str| -> bool {
         let Some(table) = to.objects.get(id).and_then(|c| c.owner.as_deref()) else { return false };
         let name = last_written(id.strip_prefix("column ").unwrap_or(id));
-        from.objects.values().filter(|o| o.kind == Some(Kind::Table) && parent_of(o).as_deref() == Some(table)).any(|c| from.objects.contains_key(&format!("column {}.{name}", c.id.strip_prefix("table ").unwrap_or(&c.id))))
+        links_from.children(table).any(|c| from.objects.contains_key(&format!("column {}.{name}", c.id.strip_prefix("table ").unwrap_or(&c.id))))
     };
     let come: Vec<(String, (String, String))> = come.into_iter().filter(|(id, _)| decided.contains_key(id) || (!held(to, id) && !child_has(id))).collect();
     for (old_id, (table, def)) in gone.iter().filter(|(id, _)| !stated.contains(id) && !dropped.contains(id)) {
@@ -1150,7 +1215,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
             break;
         }
         for o in more {
-            left.extend(with_owned(from, &o.id).into_iter().map(String::from));
+            left.extend(links_from.with_owned(&o.id).into_iter().map(String::from));
         }
     }
     // A default privilege of the live database the target doesn't name is its environment's (a
@@ -1167,7 +1232,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
         left.insert(o.id.clone());
         let schema = format!("schema {}", o.def);
         if from.objects.contains_key(&schema) && !to.objects.contains_key(&schema) {
-            left.extend(with_owned(from, &schema).into_iter().map(String::from));
+            left.extend(links_from.with_owned(&schema).into_iter().map(String::from));
         }
     }
     let mut drops: BTreeSet<String> = BTreeSet::new();
@@ -1185,7 +1250,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
             let under: Vec<String> = a.deps.iter().filter(|d| renamed_columns.contains_key(*d)).cloned().collect();
             // Not on a table with partitions or children, whose copies of it keep names made from
             // the old column's, nor on a column renamed with its parent's.
-            let parented = a.owner.as_deref().is_some_and(|t| [from, to].iter().any(|s| s.objects.values().any(|o| o.kind == Some(Kind::Table) && parent_of(o).as_deref() == Some(t))));
+            let parented = a.owner.as_deref().is_some_and(|t| [&links_from, &links_to].iter().any(|s| s.children(t).next().is_some()));
             let follows = under.iter().any(|old| followers.contains(&renamed_columns[old]));
             // Nor where a column it holds changes its values (its type, its collation, a stored
             // expression), which the server may refuse under it.
@@ -1213,7 +1278,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
             let in_key = |old: &str| renamed_identifier(key, old, "\u{1}") != key;
             let keeps = own.iter().filter(|(old, _)| in_key(&old[prefix.len()..])).all(|(old, new)| to.objects.get(*new).is_some_and(|n| alterer.keeps_values(&from.objects[*old], n)));
             // A partition made at run time, which the target doesn't declare, stays attached too.
-            let attached = from.objects.iter().filter(|(_, o)| o.kind == Some(Kind::Table) && parent_of(o).as_deref() == Some(id.as_str())).all(|(p, _)| left.contains(p) || to.objects.get(p).is_some_and(|o| parent_of(o).as_deref() == Some(id.as_str())));
+            let attached = links_from.children(id).all(|p| left.contains(&p.id) || to.objects.get(&p.id).is_some_and(|o| parent_of(o).as_deref() == Some(id.as_str())));
             if !own.is_empty() && swapped == b.def && keeps && attached {
                 kept_through.insert(id.clone(), own.iter().map(|(old, _)| (*old).clone()).collect());
                 continue;
@@ -1328,13 +1393,16 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
     // An index of a table that goes while one alike but for its name comes is renamed, which builds
     // nothing: where each is the other's only match, nothing hangs on either (a comment, a setting,
     // a key that references it), and the new name is no relation's in the schema the plan starts from.
-    let held_by = |s: &Schema, id: &str| s.objects.values().any(|o| o.owner.as_deref() == Some(id) || o.deps.contains(id) || o.goes_with.as_deref() == Some(id));
-    let plain_index = |s: &Schema, id: &str| s.objects.get(id).is_some_and(|o| o.kind == Some(Kind::Index) && o.goes_with.is_none() && o.after.is_empty() && !o.def.contains('\n') && !held_by(s, id));
+    fn held_anywhere(s: &Schema) -> BTreeSet<&str> {
+        s.objects.values().flat_map(|o| o.owner.as_deref().into_iter().chain(o.deps.iter().map(String::as_str)).chain(o.goes_with.as_deref())).collect()
+    }
+    let (held_in_from, held_in_to) = (held_anywhere(from), held_anywhere(to));
+    let plain_index = |s: &Schema, held: &BTreeSet<&str>, id: &str| s.objects.get(id).is_some_and(|o| o.kind == Some(Kind::Index) && o.goes_with.is_none() && o.after.is_empty() && !o.def.contains('\n') && !held.contains(id));
     // A constraint's name is its index's too.
     let names_in = |s: &Schema, but: &str| -> BTreeSet<String> { s.objects.values().filter(|o| o.id != but && matches!(o.kind, Some(Kind::Table | Kind::View | Kind::Sequence | Kind::Index | Kind::Constraint))).filter_map(|o| o.id.split_once(' ').map(|(_, n)| last_written(n))).collect() };
     let named_relations = names_in(from, "");
-    let gone_indexes: Vec<String> = drops.iter().filter(|id| !to.objects.contains_key(id.as_str()) && plain_index(from, id.as_str()) && !renames.values().any(|(old, _)| old == *id)).cloned().collect();
-    let come_indexes: Vec<String> = creates.iter().filter(|id| !from.objects.contains_key(id.as_str()) && plain_index(to, id.as_str()) && !renames.contains_key(id.as_str())).cloned().collect();
+    let gone_indexes: Vec<String> = drops.iter().filter(|id| !to.objects.contains_key(id.as_str()) && plain_index(from, &held_in_from, id.as_str()) && !renames.values().any(|(old, _)| old == *id)).cloned().collect();
+    let come_indexes: Vec<String> = creates.iter().filter(|id| !from.objects.contains_key(id.as_str()) && plain_index(to, &held_in_to, id.as_str()) && !renames.contains_key(id.as_str())).cloned().collect();
     let alike = |old: &str, new: &str| from.objects[old].owner == to.objects[new].owner && alterer.renames_as(&from.objects[old], &to.objects[new]);
     let mut index_renames = Vec::new();
     for old_id in &gone_indexes {
@@ -1543,7 +1611,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
         // type and back, which takes it off itself.
         let mut held: Vec<String> = Vec::new();
         for rel in rewrites(from, to, alterer, &alters, &creates, &renames, &converted, &remade, &taken_by).keys() {
-            for h in from.objects.values().filter(|h| holds_row(h, rel)) {
+            for h in links_from.holding_row_of(rel) {
                 if h.kind != Some(Kind::Column) {
                     if to.objects.contains_key(&h.id) && !(drops.contains(&h.id) && creates.contains(&h.id)) {
                         held.push(h.id.clone());
@@ -1621,7 +1689,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
     // An object the target keeps that would go with one it drops (a sequence a dropped table's
     // column owns) is cut loose first: what ties it there goes on its own, before that drop.
     for kept in from.objects.values().filter(|o| o.goes_with.is_some() && !drops.contains(&o.id) && owners(from, &o.id).iter().any(|w| drops.contains(*w))) {
-        apart.extend(from.objects.values().filter(|o| o.owner.as_deref() == Some(kept.id.as_str()) && drops.contains(&o.id)).map(|o| o.id.clone()));
+        apart.extend(links_from.owned_by(&kept.id).filter(|o| drops.contains(&o.id)).map(|o| o.id.clone()));
     }
     let dropped_with_owner = |id: &str| !apart.contains(id) && owners(from, id).iter().any(|o| drops.contains(*o));
     // What goes with another object is made with its owner only where that one is there already:
@@ -1934,8 +2002,8 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
                         }
                     }
                 }
-                for c in to.objects.values() {
-                    if c.inline && c.owner.as_deref() == Some(id.as_str()) && matches!(op, Op::Create(_)) && created_with_owner(&c.id) {
+                for c in links_to.owned_by(id) {
+                    if c.inline && matches!(op, Op::Create(_)) && created_with_owner(&c.id) {
                         needs.extend(c.deps.iter().chain(&c.casts).filter(|d| *d != id));
                     }
                 }
@@ -2008,7 +2076,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
                 }
                 // A type's change after the drops of its own attributes, which it is made without.
                 if from.objects.get(id.as_str()).is_some_and(|t| t.kind == Some(Kind::Type)) {
-                    for a in from.objects.values().filter(|a| a.owner.as_deref() == Some(id.as_str()) && a.kind == Some(Kind::Column)) {
+                    for a in links_from.owned_by(id).filter(|a| a.kind == Some(Kind::Column)) {
                         if let Some(j) = find(Op::Drop(a.id.clone())) {
                             after[k].insert(j);
                         }
@@ -2052,7 +2120,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
             Op::Unhook(id) => {
                 // A table taken off its parents around their change, after the columns they gain
                 // that it is to hold: added while it is off them, they would never reach it.
-                for c in to.objects.values().filter(|c| c.kind == Some(Kind::Column) && c.owner.as_deref() == Some(id.as_str())) {
+                for c in links_to.owned_by(id).filter(|c| c.kind == Some(Kind::Column)) {
                     for d in c.deps.iter().filter(|d| to.objects.get(*d).is_some_and(|p| p.kind == Some(Kind::Column) && p.owner != c.owner)) {
                         if let Some(j) = find(Op::Create(d.clone())) {
                             after[k].insert(j);
@@ -2063,7 +2131,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
             Op::Rehook(id) => {
                 // A table kept around its parents' changes takes them again after its columns'
                 // changes and the parents' that went.
-                for c in from.objects.values().filter(|c| c.kind == Some(Kind::Column) && c.owner.as_deref() == Some(id.as_str())) {
+                for c in links_from.owned_by(id).filter(|c| c.kind == Some(Kind::Column)) {
                     if let Some(j) = find(Op::Alter(c.id.clone())) {
                         after[k].insert(j);
                     }
@@ -2108,7 +2176,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
                     after[k].insert(*j);
                 }
                 // After the drops of what it owns that go on their own, before it.
-                for owned in with_owned(from, id).into_iter().filter(|o| *o != id.as_str()) {
+                for owned in links_from.with_owned(id).into_iter().filter(|o| *o != id.as_str()) {
                     if let Some(j) = find(Op::Drop(owned.to_string())) {
                         after[k].insert(j);
                     }
@@ -2117,8 +2185,10 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
                 // another table's foreign key depends on this table's column.
                 // What it owns, and what goes with that (a sequence a column of it owns), which the
                 // server drops with it.
-                let mut gone_with: Vec<&str> = with_owned(from, id);
-                gone_with.extend(from.objects.values().filter(|o| o.goes_with.as_deref().is_some_and(|g| gone_with.contains(&g))).map(|o| o.id.as_str()).collect::<Vec<_>>());
+                let mut gone_with: Vec<&str> = links_from.with_owned(id);
+                let mut going: Vec<&str> = gone_with.iter().flat_map(|g| goers.get(g).into_iter().flatten().copied()).collect();
+                going.sort();
+                gone_with.extend(going);
                 let reach: Vec<&str> = gone_with.iter().flat_map(|o| dependents.get(o).into_iter().flatten().copied()).filter(|d| !gone_with.contains(d)).collect();
                 // What the drop takes with it down a table's children (a child's inherited column, and
                 // its children's) is kept before it, where the target keeps it.
@@ -2153,7 +2223,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
                 }
                 // A column another table takes from this one (a child's), on a table that keeps it,
                 // goes with this one: its own drop is after, for what is left.
-                let owned: Vec<&str> = with_owned(from, id);
+                let owned: Vec<&str> = links_from.with_owned(id);
                 let goes_along = |d: &str| {
                     from.objects.get(d).is_some_and(|c| c.kind == Some(Kind::Column) && c.deps.iter().any(|x| owned.contains(&x.as_str()) && from.objects.get(x).is_some_and(|p| p.kind == Some(Kind::Column))))
                         && held_by_another(d)
@@ -2197,7 +2267,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
     // which then leaves a function made after such a rewrite alone.
     for (rel, steps) in rewrites(from, to, alterer, &alters, &creates, &renames, &converted, &remade, &taken_by) {
         for k in steps.into_iter().filter_map(|step| find(step)) {
-            for h in from.objects.values().filter(|h| holds_row(h, &rel)) {
+            for h in links_from.holding_row_of(&rel) {
                 // A column renamed takes its default off before its rename.
                 let now = renamed_as.get(h.id.as_str()).copied().unwrap_or(h.id.as_str());
                 let unhook = find(Op::Unhook(now.to_string()));
@@ -2208,7 +2278,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
                     after[k].insert(j);
                 }
             }
-            for h in to.objects.values().filter(|h| holds_row(h, &rel)) {
+            for h in links_to.holding_row_of(&rel) {
                 // A column made with its table, by the table's create. A column's own change waits
                 // for nothing here where its default is set apart, which does.
                 let made = find(Op::Create(h.id.clone())).or_else(|| h.owner.clone().and_then(|w| find(Op::Create(w))));
@@ -2344,7 +2414,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
         let read_again = made || from.objects.get(id).zip(to.objects.get(id)).is_none_or(|(a, b)| alterer.reads_again(a, b));
         let own = to.objects.get(id).and_then(|o| o.unmakeable.clone()).filter(|_| read_again).map(|why| (id.to_string(), why));
         own.or_else(|| {
-            made.then(|| to.objects.values().find(|c| c.inline && c.owner.as_deref() == Some(id) && created_with_owner(&c.id) && c.unmakeable.is_some())).flatten().map(|c| (c.id.clone(), c.unmakeable.clone().unwrap_or_default()))
+            made.then(|| links_to.owned_by(id).find(|c| c.inline && created_with_owner(&c.id) && c.unmakeable.is_some())).flatten().map(|c| (c.id.clone(), c.unmakeable.clone().unwrap_or_default()))
         })
     };
     // What the order has written before each op, which a change written where it runs reads.
