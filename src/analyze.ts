@@ -410,6 +410,7 @@ export class Session {
     // With no URL, `reylo/.cache/` answers as it does where the database cannot be reached (the dialect
     // is the one its entries record, src/project.ts), and a statement it lacks needs a URL.
     if (!this.project.url) {
+      if (project.requireLive) return { ok: false, message: `REYLO_REQUIRE_LIVE=1: ${project.missingUrl}`, code: DIAGNOSTIC.noDatabase };
       const hit = canRead && !(this.#engine instanceof MissingEngine) ? this.#offlineEntry(sql) : undefined;
       return hit ? { ok: true, analysis: hit.entry.analysis, source: "cache", entry: hit.file, unverified: this.#unverified(hit.entry, undefined, project) } : { ok: false, message: project.missingUrl, code: DIAGNOSTIC.noDatabase };
     }
@@ -434,6 +435,7 @@ export class Session {
     }
     if (schema.fatal) return { ok: false, message: schema.notMysql ? this.notMysql(schema.notMysql, project) : schema.error!, code: DIAGNOSTIC.unreachable };
     if (schema.value === null) {
+      if (project.requireLive) return { ok: false, message: `REYLO_REQUIRE_LIVE=1: ${this.cannotConnect(schema.error, project)}`, code: DIAGNOSTIC.unreachable };
       if (options.store === false) return { ok: false, message: this.cannotConnect(schema.error, project), code: DIAGNOSTIC.unreachable };
       const hit = canRead ? this.#offlineEntry(sql) : undefined;
       if (hit) return { ok: true, analysis: hit.entry.analysis, source: "cache", entry: hit.file, unverified: this.#unverified(hit.entry, schema.error, project) };

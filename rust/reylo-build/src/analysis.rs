@@ -188,6 +188,9 @@ fn recorded(dir: &Path, cwd: &Path, sql: &str, url: Option<&str>) -> Result<(Dia
     let located = locate(dir, cwd, url)?;
     let queries = located.cache.join("queries");
     let Some(url) = located.url.clone() else {
+        if located.require_live {
+            return Err(format!("REYLO_REQUIRE_LIVE=1: {}", located.missing));
+        }
         // No URL: whichever database the cache holds an analysis of the statement for.
         for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
             let Some(key) = statement_key(dialect, sql) else { continue };
@@ -235,6 +238,7 @@ struct Located {
     source: String,
     /// What to say where no URL is set.
     missing: String,
+    require_live: bool,
     /// Whether the caller named the URL (`--url`), whose database alone answers: never another's entries.
     /// Only SQLite's analysis falls back on entries recorded for another database.
     #[cfg(feature = "sqlite")]
@@ -250,9 +254,10 @@ fn locate(dir: &Path, cwd: &Path, given: Option<&str>) -> Result<Located, String
     // Resolving the project reads files and runs nothing; its URL, which may run a command, is kept
     // per project, so every directory of one project shares it.
     let project = reylo_engine::project::Project::resolve_from(dir, cwd, std::env::vars().collect())?;
+    let require_live = project.require_live()?;
     let key = project.root.clone();
     let mut held = LOCATED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((_, _, located)) = held.iter().find(|(m, at, _)| *m == key && at.elapsed() < URL_TTL).filter(|_| given.is_none()) {
+    if let Some((_, _, located)) = held.iter().find(|(m, at, l)| *m == key && l.require_live == require_live && at.elapsed() < URL_TTL).filter(|_| given.is_none()) {
         return Ok(located.clone());
     }
     // A URL the caller names stands in for the project's, which is left unread, so that neither a
@@ -268,6 +273,7 @@ fn locate(dir: &Path, cwd: &Path, given: Option<&str>) -> Result<Located, String
         url,
         source,
         missing: project.missing_url(),
+        require_live,
         #[cfg(feature = "sqlite")]
         given: given.is_some(),
     };
@@ -506,6 +512,9 @@ fn sqlite_schema(conn: &rusqlite::Connection) -> Result<reylo_engine::Schema, St
 /// that is a file has no server to mistake: its project built elsewhere, as in a container, names
 /// the same file at another path (`#offlineEntry` in `src/analyze.ts`).
 fn offline(located: &Located, queries: &Path, statement: &str, server: &str, others: bool, found: &str) -> Result<Value, String> {
+    if located.require_live {
+        return Err(format!("REYLO_REQUIRE_LIVE=1: {found}"));
+    }
     let entry = offline_entry(queries, statement, server, others).map_err(|next| format!("{}{}; {} {next}.", found[..1].to_uppercase(), &found[1..], located.cache_name()))?;
     unverified(located, found, &entry);
     Ok(entry["analysis"].clone())

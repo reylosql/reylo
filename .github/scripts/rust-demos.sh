@@ -33,6 +33,12 @@ echo '::group::demo-reylo, on Postgres'
 DATABASE_URL="$server/rust_demo" cargo run -q -p demo-reylo --features live
 # Force another expansion, this time without the URL: the cache must cover both macros.
 env -u DATABASE_URL REYLO_ANALYSIS_KEY=offline cargo build -q -p demo-reylo --features live
+# Only the live requirement changes. Cargo must expand the macros again, not reuse the offline build.
+if env -u DATABASE_URL REYLO_ANALYSIS_KEY=offline REYLO_REQUIRE_LIVE=1 cargo build -q -p demo-reylo --features live 2> "${RUNNER_TEMP:-/tmp}/require-live.log"; then
+  echo 'cargo reused an offline macro expansion with REYLO_REQUIRE_LIVE=1' >&2
+  exit 1
+fi
+grep -q 'REYLO_REQUIRE_LIVE=1' "${RUNNER_TEMP:-/tmp}/require-live.log" || { cat "${RUNNER_TEMP:-/tmp}/require-live.log"; exit 1; }
 echo '::endgroup::'
 echo '::group::demo-docs, the docs site'"'"'s snippets'
 DATABASE_URL="$server/rust_docs" MIGRATE_URL="$server/rust_docs_migrate" cargo run -q -p demo-docs --features live
@@ -54,6 +60,8 @@ codegen_fresh() {
     jq -es --argjson fresh "$1" '[.[] | select(.reason == "compiler-artifact" and .target.name == "demo-codegen") | .fresh] == [$fresh]'
 }
 DATABASE_URL="$server/rust_demo?application_name=other" codegen_fresh true
+REYLO_REQUIRE_LIVE=1 DATABASE_URL="$server/rust_demo" codegen_fresh false
+DATABASE_URL="$server/rust_demo" codegen_fresh false
 REYLO_ANALYSIS_KEY=shadow DATABASE_URL="$server/rust_demo" codegen_fresh false
 query=rust/demo-codegen/src/queries/get_user.sql
 cp "$query" "${RUNNER_TEMP:-/tmp}/get_user.sql"

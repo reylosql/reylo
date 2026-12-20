@@ -415,6 +415,16 @@ impl Project {
         }
     }
 
+    /// A build may reuse an analysis checked against a live fingerprint, but not an offline one.
+    #[doc(hidden)]
+    pub fn require_live(&self) -> Result<bool, String> {
+        match self.env.get("REYLO_REQUIRE_LIVE").map(String::as_str) {
+            None | Some("0") => Ok(false),
+            Some("1") => Ok(true),
+            _ => Err("REYLO_REQUIRE_LIVE must be 0 or 1.".into()),
+        }
+    }
+
     /// Whether `direct_url` runs a command, which [`Project::type_check_url`] runs again when the
     /// database refuses the login, as a short-lived token's command must; never where an analysis reads
     /// a dry run's shadow.
