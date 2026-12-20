@@ -106,12 +106,6 @@ pub fn pg_wire<T: Wire<PgWire>, S: Serializer>(value: &T, serializer: S) -> Resu
     value.serialize_wire(serializer)
 }
 
-/// A member of a generated composite inside a structured parameter, not its ordinary JSON form.
-#[doc(hidden)]
-pub fn pg_field<T: Wire<PgWire>>(value: &T) -> impl Serialize + '_ {
-    WireRef(value, PhantomData::<PgWire>)
-}
-
 #[doc(hidden)]
 pub fn mysql_wire<T: Wire<MysqlWire>, S: Serializer>(value: &T, serializer: S) -> Result<S::Ok, S::Error> {
     value.serialize_wire(serializer)
@@ -404,9 +398,15 @@ mod pg_time {
         pg_datetime_text(d.year(), d.month() as u8, d.day(), t.hour(), t.minute(), t.second(), t.nanosecond(), utc)
     }
 
-    pub(super) fn utc(v: &OffsetDateTime) -> PrimitiveDateTime {
-        let u = v.to_offset(UtcOffset::UTC);
-        PrimitiveDateTime::new(u.date(), u.time())
+    pub(super) fn utc(v: &OffsetDateTime) -> Result<PrimitiveDateTime, &'static str> {
+        let u = v.checked_to_offset(UtcOffset::UTC).ok_or("the timestamp is outside time's range in UTC")?;
+        Ok(PrimitiveDateTime::new(u.date(), u.time()))
+    }
+
+    pub(super) fn pg_clock(v: Time) -> String {
+        let mut out = String::with_capacity(18);
+        push_time(&mut out, v.hour(), v.minute(), v.second(), v.nanosecond());
+        out
     }
 
     impl Wire<PgWire> for Date {
@@ -417,9 +417,7 @@ mod pg_time {
 
     impl Wire<PgWire> for Time {
         fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let mut out = String::with_capacity(18);
-            push_time(&mut out, self.hour(), self.minute(), self.second(), self.nanosecond());
-            serializer.serialize_str(&out)
+            serializer.serialize_str(&pg_clock(*self))
         }
     }
 
@@ -431,7 +429,7 @@ mod pg_time {
 
     impl Wire<PgWire> for OffsetDateTime {
         fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            serializer.serialize_str(&pg_datetime(utc(self), true))
+            serializer.serialize_str(&pg_datetime(utc(self).map_err(serde::ser::Error::custom)?, true))
         }
     }
 }
@@ -439,6 +437,7 @@ mod pg_time {
 #[cfg(feature = "postgres")]
 mod pg_types {
     use super::*;
+    use crate::sqlx::error::BoxDynError;
     use crate::sqlx::postgres::types::{Oid, PgBox, PgCircle, PgCube, PgHstore, PgInterval, PgLQuery, PgLSeg, PgLTree, PgLine, PgMoney, PgPath, PgPoint, PgPolygon, PgRange};
     use std::ops::Bound;
 
@@ -688,19 +687,14 @@ mod pg_types {
     #[cfg(feature = "chrono")]
     impl Wire<PgWire> for crate::sqlx::postgres::types::PgTimeTz<::chrono::NaiveTime, ::chrono::FixedOffset> {
         fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let mut out = super::pg_chrono::pg_clock(self.time);
-            push_pg_offset(&mut out, self.offset.local_minus_utc());
-            serializer.serialize_str(&out)
+            serializer.serialize_str(&self.pg_range_text().map_err(serde::ser::Error::custom)?)
         }
     }
 
     #[cfg(feature = "time")]
     impl Wire<PgWire> for crate::sqlx::postgres::types::PgTimeTz<::time::Time, ::time::UtcOffset> {
         fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let mut out = String::with_capacity(24);
-            push_time(&mut out, self.time.hour(), self.time.minute(), self.time.second(), self.time.nanosecond());
-            push_pg_offset(&mut out, self.offset.whole_seconds());
-            serializer.serialize_str(&out)
+            serializer.serialize_str(&self.pg_range_text().map_err(serde::ser::Error::custom)?)
         }
     }
 
@@ -708,106 +702,117 @@ mod pg_types {
     /// multirange literal (`{[1,3),[5,8)}`), or composite literal.
     #[doc(hidden)]
     pub trait PgRangeText {
-        fn pg_range_text(&self) -> String;
+        fn pg_range_text(&self) -> Result<String, BoxDynError>;
     }
 
-    impl PgRangeText for bool { fn pg_range_text(&self) -> String { self.to_string() } }
-    impl PgRangeText for i8 { fn pg_range_text(&self) -> String { self.to_string() } }
-    impl PgRangeText for i16 { fn pg_range_text(&self) -> String { self.to_string() } }
-    impl PgRangeText for i32 { fn pg_range_text(&self) -> String { self.to_string() } }
-    impl PgRangeText for i64 { fn pg_range_text(&self) -> String { self.to_string() } }
+    impl PgRangeText for bool { fn pg_range_text(&self) -> Result<String, BoxDynError> { Ok(self.to_string()) } }
+    impl PgRangeText for i8 { fn pg_range_text(&self) -> Result<String, BoxDynError> { Ok(self.to_string()) } }
+    impl PgRangeText for i16 { fn pg_range_text(&self) -> Result<String, BoxDynError> { Ok(self.to_string()) } }
+    impl PgRangeText for i32 { fn pg_range_text(&self) -> Result<String, BoxDynError> { Ok(self.to_string()) } }
+    impl PgRangeText for i64 { fn pg_range_text(&self) -> Result<String, BoxDynError> { Ok(self.to_string()) } }
     impl PgRangeText for f32 {
-        fn pg_range_text(&self) -> String {
+        fn pg_range_text(&self) -> Result<String, BoxDynError> {
             let mut out = String::new();
             push_pg_f64(&mut out, f64::from(*self));
-            out
+            Ok(out)
         }
     }
     impl PgRangeText for f64 {
-        fn pg_range_text(&self) -> String {
+        fn pg_range_text(&self) -> Result<String, BoxDynError> {
             let mut out = String::new();
             push_pg_f64(&mut out, *self);
-            out
+            Ok(out)
         }
     }
-    impl PgRangeText for String { fn pg_range_text(&self) -> String { self.clone() } }
-    impl PgRangeText for Oid { fn pg_range_text(&self) -> String { self.0.to_string() } }
+    impl PgRangeText for String { fn pg_range_text(&self) -> Result<String, BoxDynError> { Ok(self.clone()) } }
+    impl PgRangeText for Oid { fn pg_range_text(&self) -> Result<String, BoxDynError> { Ok(self.0.to_string()) } }
     impl PgRangeText for PgMoney {
-        fn pg_range_text(&self) -> String {
+        fn pg_range_text(&self) -> Result<String, BoxDynError> {
             let abs = self.0.unsigned_abs();
             let sign = if self.0 < 0 { "-" } else { "" };
-            format!("{sign}{}.{:02}", abs / 100, abs % 100)
+            Ok(format!("{sign}{}.{:02}", abs / 100, abs % 100))
         }
     }
     #[cfg(feature = "uuid")]
-    impl PgRangeText for ::uuid::Uuid { fn pg_range_text(&self) -> String { self.to_string() } }
+    impl PgRangeText for ::uuid::Uuid { fn pg_range_text(&self) -> Result<String, BoxDynError> { Ok(self.to_string()) } }
     #[cfg(feature = "ipnetwork")]
-    impl PgRangeText for crate::sqlx::types::ipnetwork::IpNetwork { fn pg_range_text(&self) -> String { self.to_string() } }
+    impl PgRangeText for crate::sqlx::types::ipnetwork::IpNetwork { fn pg_range_text(&self) -> Result<String, BoxDynError> { Ok(self.to_string()) } }
     #[cfg(feature = "ipnet")]
-    impl PgRangeText for crate::sqlx::types::ipnet::IpNet { fn pg_range_text(&self) -> String { self.to_string() } }
+    impl PgRangeText for crate::sqlx::types::ipnet::IpNet { fn pg_range_text(&self) -> Result<String, BoxDynError> { Ok(self.to_string()) } }
     #[cfg(feature = "mac_address")]
-    impl PgRangeText for crate::sqlx::types::mac_address::MacAddress { fn pg_range_text(&self) -> String { self.to_string() } }
+    impl PgRangeText for crate::sqlx::types::mac_address::MacAddress { fn pg_range_text(&self) -> Result<String, BoxDynError> { Ok(self.to_string()) } }
     #[cfg(feature = "chrono")]
     impl PgRangeText for crate::sqlx::postgres::types::PgTimeTz<::chrono::NaiveTime, ::chrono::FixedOffset> {
-        fn pg_range_text(&self) -> String {
+        fn pg_range_text(&self) -> Result<String, BoxDynError> {
             let mut out = super::pg_chrono::pg_clock(self.time);
             push_pg_offset(&mut out, self.offset.local_minus_utc());
-            out
+            Ok(out)
         }
     }
     #[cfg(feature = "time")]
     impl PgRangeText for crate::sqlx::postgres::types::PgTimeTz<::time::Time, ::time::UtcOffset> {
-        fn pg_range_text(&self) -> String {
-            let mut out = String::with_capacity(24);
-            push_time(&mut out, self.time.hour(), self.time.minute(), self.time.second(), self.time.nanosecond());
+        fn pg_range_text(&self) -> Result<String, BoxDynError> {
+            let mut out = super::pg_time::pg_clock(self.time);
             push_pg_offset(&mut out, self.offset.whole_seconds());
-            out
+            Ok(out)
         }
     }
     #[cfg(feature = "rust_decimal")]
-    impl PgRangeText for rust_decimal::Decimal { fn pg_range_text(&self) -> String { self.to_string() } }
+    impl PgRangeText for rust_decimal::Decimal { fn pg_range_text(&self) -> Result<String, BoxDynError> { Ok(self.to_string()) } }
     #[cfg(feature = "bigdecimal")]
-    impl PgRangeText for bigdecimal::BigDecimal { fn pg_range_text(&self) -> String { self.to_string() } }
+    impl PgRangeText for bigdecimal::BigDecimal { fn pg_range_text(&self) -> Result<String, BoxDynError> { Ok(self.to_string()) } }
+    #[cfg(feature = "chrono")]
+    impl PgRangeText for ::chrono::NaiveTime {
+        fn pg_range_text(&self) -> Result<String, BoxDynError> {
+            Ok(super::pg_chrono::pg_clock(*self))
+        }
+    }
     #[cfg(feature = "chrono")]
     impl PgRangeText for ::chrono::NaiveDate {
-        fn pg_range_text(&self) -> String {
+        fn pg_range_text(&self) -> Result<String, BoxDynError> {
             use ::chrono::Datelike;
-            pg_date_text(self.year(), self.month() as u8, self.day() as u8)
+            Ok(pg_date_text(self.year(), self.month() as u8, self.day() as u8))
         }
     }
     #[cfg(feature = "chrono")]
     impl PgRangeText for ::chrono::NaiveDateTime {
-        fn pg_range_text(&self) -> String {
-            super::pg_chrono::pg_datetime(*self, false)
+        fn pg_range_text(&self) -> Result<String, BoxDynError> {
+            Ok(super::pg_chrono::pg_datetime(*self, false))
         }
     }
     #[cfg(feature = "chrono")]
     impl PgRangeText for ::chrono::DateTime<::chrono::Utc> {
-        fn pg_range_text(&self) -> String {
-            super::pg_chrono::pg_datetime(self.naive_utc(), true)
+        fn pg_range_text(&self) -> Result<String, BoxDynError> {
+            Ok(super::pg_chrono::pg_datetime(self.naive_utc(), true))
+        }
+    }
+    #[cfg(feature = "time")]
+    impl PgRangeText for ::time::Time {
+        fn pg_range_text(&self) -> Result<String, BoxDynError> {
+            Ok(super::pg_time::pg_clock(*self))
         }
     }
     #[cfg(feature = "time")]
     impl PgRangeText for ::time::Date {
-        fn pg_range_text(&self) -> String {
-            pg_date_text(self.year(), self.month() as u8, self.day())
+        fn pg_range_text(&self) -> Result<String, BoxDynError> {
+            Ok(pg_date_text(self.year(), self.month() as u8, self.day()))
         }
     }
     #[cfg(feature = "time")]
     impl PgRangeText for ::time::PrimitiveDateTime {
-        fn pg_range_text(&self) -> String {
-            super::pg_time::pg_datetime(*self, false)
+        fn pg_range_text(&self) -> Result<String, BoxDynError> {
+            Ok(super::pg_time::pg_datetime(*self, false))
         }
     }
     #[cfg(feature = "time")]
     impl PgRangeText for ::time::OffsetDateTime {
-        fn pg_range_text(&self) -> String {
-            super::pg_time::pg_datetime(super::pg_time::utc(self), true)
+        fn pg_range_text(&self) -> Result<String, BoxDynError> {
+            Ok(super::pg_time::pg_datetime(super::pg_time::utc(self)?, true))
         }
     }
     impl<T: crate::Enum> PgRangeText for T {
-        fn pg_range_text(&self) -> String {
-            T::label(*self).to_string()
+        fn pg_range_text(&self) -> Result<String, BoxDynError> {
+            Ok(T::label(*self).to_string())
         }
     }
 
@@ -827,37 +832,37 @@ mod pg_types {
         }
     }
 
-    pub(crate) fn format_pg_range<T: PgRangeText>(range: &PgRange<T>) -> String {
+    pub(crate) fn format_pg_range<T: PgRangeText>(range: &PgRange<T>) -> Result<String, BoxDynError> {
         let mut out = String::new();
         match &range.start {
             Bound::Included(v) => {
                 out.push('[');
-                push_pg_range_bound(&mut out, &v.pg_range_text());
+                push_pg_range_bound(&mut out, &v.pg_range_text()?);
             }
             Bound::Excluded(v) => {
                 out.push('(');
-                push_pg_range_bound(&mut out, &v.pg_range_text());
+                push_pg_range_bound(&mut out, &v.pg_range_text()?);
             }
             Bound::Unbounded => out.push('('),
         }
         out.push(',');
         match &range.end {
             Bound::Included(v) => {
-                push_pg_range_bound(&mut out, &v.pg_range_text());
+                push_pg_range_bound(&mut out, &v.pg_range_text()?);
                 out.push(']');
             }
             Bound::Excluded(v) => {
-                push_pg_range_bound(&mut out, &v.pg_range_text());
+                push_pg_range_bound(&mut out, &v.pg_range_text()?);
                 out.push(')');
             }
             Bound::Unbounded => out.push(')'),
         }
-        out
+        Ok(out)
     }
 
     impl<T: PgRangeText> Wire<PgWire> for PgRange<T> {
         fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            serializer.serialize_str(&format_pg_range(self))
+            serializer.serialize_str(&format_pg_range(self).map_err(serde::ser::Error::custom)?)
         }
     }
 
@@ -874,7 +879,7 @@ mod pg_types {
                 if i > 0 {
                     out.push(',');
                 }
-                out.push_str(&format_pg_range(r));
+                out.push_str(&format_pg_range(r).map_err(serde::ser::Error::custom)?);
             }
             out.push('}');
             serializer.serialize_str(&out)
@@ -1043,7 +1048,7 @@ mod mysql_chrono {
 #[cfg(feature = "time")]
 mod mysql_time {
     use super::*;
-    use ::time::{Date, OffsetDateTime, PrimitiveDateTime, UtcOffset};
+    use ::time::{Date, OffsetDateTime, PrimitiveDateTime};
 
     impl Wire<MysqlWire> for Date {
         fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -1060,7 +1065,7 @@ mod mysql_time {
 
     impl Wire<MysqlWire> for OffsetDateTime {
         fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let u = self.to_offset(UtcOffset::UTC);
+            let u = super::pg_time::utc(self).map_err(serde::ser::Error::custom)?;
             let (d, t) = (u.date(), u.time());
             serializer.serialize_str(&mysql_datetime_text(d.year(), d.month() as u8, d.day(), t.hour(), t.minute(), t.second(), t.nanosecond(), true))
         }
@@ -1404,6 +1409,8 @@ mod tests {
         assert_eq!(serde_json::to_value(WireRef(&clock, PhantomData::<PgWire>)).unwrap(), "23:59:59.999999");
         let leap = NaiveTime::from_hms_nano_opt(23, 59, 59, 1_000_000_000).unwrap();
         assert_eq!(serde_json::to_value(WireRef(&leap, PhantomData::<PgWire>)).unwrap(), "24:00:00");
+        let span = PgRange { start: Bound::Included(clock), end: Bound::Excluded(leap) };
+        assert_eq!(serde_json::to_value(WireRef(&span, PhantomData::<PgWire>)).unwrap(), "[23:59:59.999999,24:00:00)");
         let leap_day = NaiveDate::from_ymd_opt(2016, 12, 31).unwrap().and_time(leap);
         assert!(serde_json::to_value(WireRef(&leap_day, PhantomData::<MysqlWire>)).unwrap_err().to_string().contains("leap second"));
         assert!(serde_json::to_value(WireRef(&leap_day.and_utc(), PhantomData::<MysqlWire>)).unwrap_err().to_string().contains("leap second"));
@@ -1436,6 +1443,28 @@ mod tests {
         assert_eq!(serde_json::to_value(WireRef(&clock, PhantomData::<PgWire>)).unwrap(), "23:59:59.999999");
         let range = PgRange { start: Bound::Included(edge.assume_utc()), end: Bound::Unbounded };
         assert_eq!(serde_json::to_value(WireRef(&range, PhantomData::<PgWire>)).unwrap(), "[\"2000-01-01 00:00:00+00\",)");
+        let span = PgRange::from(clock..);
+        assert_eq!(serde_json::to_value(WireRef(&span, PhantomData::<PgWire>)).unwrap(), "[23:59:59.999999,)");
+    }
+
+    #[cfg(all(feature = "time", feature = "postgres"))]
+    #[test]
+    fn utc_overflow_is_a_serialization_error_in_standalone_and_range_fields() {
+        use crate::sqlx::postgres::types::PgRange;
+        use ::time::{PrimitiveDateTime, UtcOffset};
+
+        for (local, hour) in [(PrimitiveDateTime::MAX, -1), (PrimitiveDateTime::MIN, 1)] {
+            let instant = local.assume_offset(UtcOffset::from_hms(hour, 0, 0).unwrap());
+            let range = PgRange::from(instant..);
+            for result in [
+                serde_json::to_value(WireRef(&instant, PhantomData::<PgWire>)),
+                serde_json::to_value(WireRef(&instant, PhantomData::<MysqlWire>)),
+                serde_json::to_value(WireRef(&range, PhantomData::<PgWire>)),
+                serde_json::to_value(WireRef(&vec![range], PhantomData::<PgMultirangeWire>)),
+            ] {
+                assert!(result.unwrap_err().to_string().contains("outside time's range in UTC"));
+            }
+        }
     }
 
     #[cfg(feature = "time")]

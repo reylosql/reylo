@@ -566,12 +566,32 @@ async fn main() -> Result<(), sqlx::Error> {
 
     // A composite field uses Postgres microseconds only on the wire, not in the result's JSON.
     let at: sqlx::types::chrono::NaiveDateTime = "2026-12-31T23:59:59.999999999".parse().unwrap();
-    let data = event_times::EventData { at: Some(at), label: Some("new year".into()) };
+    let data = event_times::S { at: Some(at), label: Some("new year".into()) };
     assert_eq!(serde_json::to_value(&data).unwrap()["at"], "2026-12-31T23:59:59.999999999");
     let times = event_times::Query { events: vec![event_times::Event { data }] }.run(&pool).await?;
     let bound: sqlx::types::chrono::NaiveDateTime = sqlx::query_scalar("select $1::timestamp").bind(at).fetch_one(&pool).await?;
     assert_eq!(times.len(), 1);
     assert_eq!(times[0].at, Some(bound));
+
+    // Every member of a composite uses its row codec, even beside a range without Serialize.
+    let mut item = mixed_events::EventSlot {
+        details: Some(mixed_events::S { at: Some(at), label: None }),
+        span: Some(sqlx::postgres::types::PgRange::from(at..)),
+        hours: Some(sqlx::postgres::types::PgRange::from(at.time()..)),
+        raw: Some(vec![0, 255]),
+        score: Some(f64::INFINITY),
+        docs: Some(vec![Some(serde_json::json!({"id": 1}))]),
+    };
+    let entries = vec![mixed_events::Entry { item: item.clone() }];
+    let mixed = mixed_events::Query { entries }.run(&pool).await?;
+    assert_eq!(mixed.len(), 1);
+    assert_eq!(mixed[0].details.as_ref().unwrap().at, Some(bound));
+    assert_eq!(mixed[0].span, Some(sqlx::postgres::types::PgRange::from(bound..)));
+    assert_eq!(mixed[0].hours, Some(sqlx::postgres::types::PgRange::from(bound.time()..)));
+    assert_eq!(mixed[0].raw, item.raw);
+    assert_eq!(mixed[0].score, item.score);
+    item.docs = Some(vec![Some(serde_json::json!([1, 2]))]);
+    assert!(serde_json::to_string(&mixed_events::Entry { item }).unwrap_err().to_string().contains("array dimension"));
 
     // Extra types inside `::rows(…)`, including a multirange bound via JSON text.
     let ex_rows = read_extra_rows::Query {
