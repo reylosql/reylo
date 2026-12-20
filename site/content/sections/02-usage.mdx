@@ -1024,7 +1024,7 @@ How cancellation behaves:
 
 ### `stream()`
 
-Stream finite rows from one Postgres query on demand. It reads a single result set, not a live subscription like [`.watch()`](#watch). Pass a `pg.Pool` with `pg-cursor`, or a postgres.js 4.1+ or compatible `kybersql` pool with no extra package:
+Stream finite rows from one Postgres query on demand:
 
 ```ts twoslash tab="pg" dialect="postgres"
 import pg from "pg";
@@ -1047,6 +1047,8 @@ for await (const post of stream(sql, userPosts, { user_id: 1 })) {
   console.log(post);
 }
 ```
+
+Pass a `pg.Pool` with `pg-cursor`, or a postgres.js 4.1+ or compatible `kybersql` pool with no extra package. Streaming reads one result set, not a live subscription like [`.watch()`](#watch).
 
 By default, postgres.js fetches 128 rows per page. On `pg`, Reylo fetches 128 rows first and then aims for 4 MiB per page. Pass options after the parameters to set a fixed page size or timeout:
 
