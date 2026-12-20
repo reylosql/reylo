@@ -11,7 +11,7 @@ coverage/
 .claude/
 .frizz/
 
-# Cargo workspace build output (engine/, framework/engine/ and pg-extension/)
+# Cargo's build output
 target/
 
 # Lab emit output
@@ -29,15 +29,13 @@ lab/sqlite/lab.db*
 # Example projects: mapper cache and local env
 examples/**/reylo/.cache/
 
-# The Postgres extension's build outputs: the shim, its objects, and pg_regress's own files.
-pg-extension/*.so
-pg-extension/*.dylib
-pg-extension/src/*.o
-pg-extension/src/*.bc
-pg-extension/test/results/
-pg-extension/test/regression.diffs
-pg-extension/test/regression.out
-pg-extension/test/log/
+# The Postgres extension's build outputs: the module, its object, and pg_regress's own files.
+pgreylo/*.so
+pgreylo/*.dylib
+pgreylo/src/*.o
+pgreylo/test/results/
+pgreylo/test/regression.*
+pgreylo/test/log/
 
 # Python bytecode
 __pycache__/

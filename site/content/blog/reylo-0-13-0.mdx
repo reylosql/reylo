@@ -1,0 +1,215 @@
+---
+title: "Reylo v0.13.0 — Reylo for Rust, Postgres streaming, and savepoints"
+description: "Reylo for Rust on crates.io, typed Postgres streaming, Postgres savepoints, and environment interpolation across .reylo.yaml."
+date: 2026-12-20
+release: v0.13.0
+---
+
+Reylo v0.13.0 launches Reylo for Rust on crates.io, adds typed Postgres streaming with `stream()`, adds Postgres savepoints and shared-database migration deploys, and expands environment variable interpolation across `.reylo.yaml` ([Upgrading from v0.12.0](#upgrading-from-v0120)).
+
+- [Reylo for Rust](#reylo-for-rust) — compile-time SQL type inference for Rust and `sqlx` on Postgres, MySQL, and SQLite
+- [Typed Postgres streaming with `stream()`](#typed-postgres-streaming-with-stream) over `pg.Pool` and `pg-cursor`
+- [Postgres savepoints and shared-database migrations](#postgres-savepoints-and-shared-database-migrations) with `{ savepoint: true }` and `deploy --no-drift-check`
+
+## Reylo for Rust
+
+Reylo now ships for Rust on crates.io with inline `reylo::query!(...)` macros, named `#[reylo::sql("...")]` query modules, and full support for `sqlx` 0.8 and 0.9 across Postgres, MySQL, and SQLite ([#835](https://github.com/reylosql/reylo/pull/835), [#932](https://github.com/reylosql/reylo/pull/932), [#940](https://github.com/reylosql/reylo/pull/940), [#1072](https://github.com/reylosql/reylo/pull/1072)). See [the Reylo for Rust announcement](https://reylo.dev/blog/reylo-for-rust), [reylo.dev/rust](https://reylo.dev/rust), and the [Rust docs](https://reylo.dev/docs/rust) for the full walkthrough and setup guide.
+
+```toml title="Cargo.toml"
+[dependencies]
+reylo = { version = "0.13", features = ["chrono", "uuid"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "postgres", "chrono", "uuid"] }
+
+[build-dependencies]
+reylo-build = "0.13"
+```
+
+This release rounds out Rust type coverage across Postgres and MySQL:
+
+- **Postgres:** `timetz` (`PgTimeTz`), built-in and custom ranges (`PgRange<T>`), named composites, table whole-rows, anonymous subquery records, scalar and array domains, `inet`/`cidr`/`macaddr`/`macaddr8`, `bit`/`varbit`, `citext`, `ltree`/`lquery`/`ltxtquery`, `cube`/`earth`, `tsvector`/`tsquery`, PostGIS `geometry`/`geography`, and pgvector `halfvec`/`sparsevec` ([#835](https://github.com/reylosql/reylo/pull/835), [#940](https://github.com/reylosql/reylo/pull/940)).
+- **MySQL:** `GEOMETRY` (`Vec<u8>`) and MySQL 9 `VECTOR` on `sqlx` 0.9 ([#940](https://github.com/reylosql/reylo/pull/940)).
+
+## Typed Postgres streaming with `stream()`
+
+Stream read-only `many`-row Postgres queries from a `pg.Pool` through an app-installed `pg-cursor`, pulling pages on demand through Standard Query encoders and decoders ([#930](https://github.com/reylosql/reylo/pull/930)):
+
+```ts title="export_posts.ts"
+import pg from "pg";
+import { stream } from "reylo";
+import userPosts from "./user_posts.sql";
+
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
+
+for await (const post of stream(pool, userPosts, { user_id: 1 }, { pageSize: 512, signal: AbortSignal.timeout(5000) })) {
+  console.log(post.title);
+}
+```
+
+Breaking or throwing out of the loop closes the cursor and releases the connection, while aborting the `signal` discards the active checkout. Queries with no parameters omit the parameter argument (`stream(pool, allPosts, options)`), and unsupported queries reject rather than silently buffering.
+
+## Postgres savepoints and shared-database migrations
+
+Pass `{ savepoint: true }` to `.run()` or `.try()` inside a Postgres transaction so a failed statement rolls back only itself and leaves the surrounding transaction usable across every Postgres driver ([#963](https://github.com/reylosql/reylo/pull/963), [#983](https://github.com/reylosql/reylo/pull/983), closes [#951](https://github.com/reylosql/reylo/issues/951)):
+
+```ts title="add_member.ts"
+await sql.begin(async (tx) => {
+  const added = await addMember.try(tx, { teamId, userId }, { savepoint: true });
+  await recordActivity.run(tx, { teamId, userId });
+  return { alreadyMember: added.error?.code === "23505" };
+});
+```
+
+When deploying into a database shared with another application, pass `--no-drift-check` to `reylo migrate deploy` (or `{ driftCheck: false }` to `migrate()`) to skip the schema-drift check and schema-without-history refusal while keeping migration lock and history verification intact ([#929](https://github.com/reylosql/reylo/pull/929)).
+
+## Other improvements
+
+- Stable TypeScript 7.1 (`typescript@7.1.2`) support across the package, examples, and docs — no `@rc` or `@next` prerelease tag needed ([#1068](https://github.com/reylosql/reylo/pull/1068)).
+- Direct Postgres single-column integer, UUID, text, and `varchar` primary keys and unambiguous foreign keys now carry distinct TypeScript ID types by default so swapping IDs across tables fails the type check without changing runtime values; plain primitives still bind, and `js.brand_ids: false` opts a project out ([#922](https://github.com/reylosql/reylo/pull/922)).
+- Every key in `.reylo.yaml` now expands `${VAR}` and `${VAR:-fallback}` after YAML parsing using that key's type, including `env`, booleans, lists, codecs, and generator arguments ([#938](https://github.com/reylosql/reylo/pull/938)).
+- Built-in code generators become standalone commands (`reylo generate:typescript` and `reylo generate:rust-sqlx`, closes [#954](https://github.com/reylosql/reylo/issues/954)), `reylo agent docs` and `reylo agent skill` serve version-matched offline docs and skills directly from the `reylo` CLI ([#1047](https://github.com/reylosql/reylo/pull/1047)), generated TypeScript modules gain `/* @__PURE__ */` annotations and deterministic JSDoc without advisory scan drift, and bundler adapters accept `{ project }` to choose which project's migrations are embedded ([#984](https://github.com/reylosql/reylo/pull/984), [#979](https://github.com/reylosql/reylo/pull/979), [#978](https://github.com/reylosql/reylo/pull/978), closes [#958](https://github.com/reylosql/reylo/issues/958)).
+- Dynamic `.extend()` filters and sorts on Postgres and MySQL now accept `js.codecs` class instances (`Temporal`, `decimal.js`, `bignumber.js`, `big.js`, `Float32Array`/`Float16Array`, `ip-address`) directly without manual `.toString()` casts, and dynamic counts move to `count(query)` ([#972](https://github.com/reylosql/reylo/pull/972), closes [#956](https://github.com/reylosql/reylo/issues/956); [#959](https://github.com/reylosql/reylo/pull/959)).
+- Broad analysis and runtime speedups: `analyze()` keeps warm connections with fingerprint-gated schema caching, reads the schema once per batch, and skips unused scan plans (1.8×–2.4× faster remotely), the CLI shares answers across editor bursts and skips unchanged schema reads, Postgres batches buffered host requests and catalog walks and shares parse trees across passes, SQLite shares read-only connections across analyses and `generate` cache misses and reads `node:sqlite` rows positionally, MySQL uses generated row builders and skips redundant catalog reads, and structured parameter binding, JSON Schema validation, and exact JSON decimal parsing cut per-call overhead ([#947](https://github.com/reylosql/reylo/pull/947), closes [#943](https://github.com/reylosql/reylo/issues/943); [#970](https://github.com/reylosql/reylo/pull/970), [#991](https://github.com/reylosql/reylo/pull/991), [#992](https://github.com/reylosql/reylo/pull/992), [#995](https://github.com/reylosql/reylo/pull/995), [#1001](https://github.com/reylosql/reylo/pull/1001), [#1003](https://github.com/reylosql/reylo/pull/1003), [#1004](https://github.com/reylosql/reylo/pull/1004), [#1007](https://github.com/reylosql/reylo/pull/1007), [#1011](https://github.com/reylosql/reylo/pull/1011), [#1014](https://github.com/reylosql/reylo/pull/1014), [#1015](https://github.com/reylosql/reylo/pull/1015), [#1044](https://github.com/reylosql/reylo/pull/1044), [#1048](https://github.com/reylosql/reylo/pull/1048), [#1050](https://github.com/reylosql/reylo/pull/1050), [#1052](https://github.com/reylosql/reylo/pull/1052), [#1053](https://github.com/reylosql/reylo/pull/1053), [#1054](https://github.com/reylosql/reylo/pull/1054), [#1055](https://github.com/reylosql/reylo/pull/1055), [#1056](https://github.com/reylosql/reylo/pull/1056), [#1057](https://github.com/reylosql/reylo/pull/1057), [#1058](https://github.com/reylosql/reylo/pull/1058), [#1059](https://github.com/reylosql/reylo/pull/1059), [#1063](https://github.com/reylosql/reylo/pull/1063)).
+- Richer JSON typing across Postgres, MySQL, and SQL Server: `json[b]_object_agg` and `JSON_OBJECTAGG` now infer `{ [key: string]: T }` across Postgres (including 16+ SQL/JSON `JSON_OBJECTAGG`), MySQL, and SQL Server 2025 while lifting the 8-probe cutoff on wide JSON statements ([#998](https://github.com/reylosql/reylo/pull/998)), Postgres 16+ `JSON_ARRAYAGG`, `JSON_ARRAY(SELECT …)`, `json_agg_strict`, and `jsonb_agg_strict` plus SQL Server 2025 `JSON_ARRAYAGG` and SQL Server 2022+ `ISNULL(JSON_ARRAY(…), '[]')` infer typed array items ([#1006](https://github.com/reylosql/reylo/pull/1006)), Postgres `jsonb` objects edited with `||` or `- 'key'` infer their resulting object shape ([#1009](https://github.com/reylosql/reylo/pull/1009)), MySQL `json_array(...)` infers a typed tuple and grouped JSON objects and arrays under `GROUP BY` positions, select aliases, or `WITH ROLLUP` infer their full types ([#986](https://github.com/reylosql/reylo/pull/986), [#1045](https://github.com/reylosql/reylo/pull/1045)), and aborting `{ signal }` cancels an in-flight Postgres query on a `pg` pool ([#1043](https://github.com/reylosql/reylo/pull/1043)).
+- Fixed Next.js 16 Turbopack builds failing on out-of-root watches and `reylo/migrations` directories ([#939](https://github.com/reylosql/reylo/pull/939)), Postgres `count()` returning a string when no module selected a `float` column ([#937](https://github.com/reylosql/reylo/pull/937)), and `postgres.js` pool queries with `{ signal }` sharing a connection during cancellation ([#945](https://github.com/reylosql/reylo/pull/945)).
+
+## Upgrading from v0.12.0
+
+These are the breaking changes upgrading projects can hit. Smaller typing refinements and fixes are listed in [Changelog](#changelog).
+
+### Reylo Engine
+
+- [`#1072`](https://github.com/reylosql/reylo/pull/1072) In Rust, `reylo::query!` is now an inline expression macro and the module attribute is renamed to `#[reylo::sql("…")]`. Projects using `v0.12.0` query modules only need to rename `#[reylo::query("…")]` to `#[reylo::sql("…")]` (no inline rewrite needed; `#[reylo::reflect]` on enums is unchanged).
+- [`#922`](https://github.com/reylosql/reylo/pull/922) On Postgres, TypeScript now distinguishes direct single-column integer, UUID, text, and `varchar` primary keys and unambiguous foreign keys by schema, table, and column by default. Plain primitives and matching IDs still pass, while passing an ID from a different primary key now fails the type check (no runtime change). Set `js.brand_ids: false` in `.reylo.yaml` to opt out.
+- [`#984`](https://github.com/reylosql/reylo/pull/984) Built-in generators are now standalone commands: replace `reylo generate -g typescript --out <file>` with `reylo generate:typescript <paths> --out <file>`, and `reylo generate -g rust-sqlx --out <file>` with `reylo generate:rust-sqlx --out <file>`. `reylo generate` now runs `.reylo.yaml` `generators:` entries or `-- <command>` (and refuses `--out`).
+- [`#959`](https://github.com/reylosql/reylo/pull/959) Dynamic row counts (preview) now wrap the query with `count(query)` instead of passing `count()` as an `.extend()` clause (`count(posts.extend(where\`…\`)).run(db)`). Passing `count()` to `.extend()` is now a type error and throws at runtime.
+- [`#938`](https://github.com/reylosql/reylo/pull/938) Every key in `.reylo.yaml` now expands `${VAR}` and `${VAR:-fallback}`, including command lists under `generators:`. A generator argument containing an unset `${VAR}` with no fallback is now refused when that generator runs instead of being passed verbatim.
+- [`#925`](https://github.com/reylosql/reylo/pull/925) On SQL Server (preview), `.run()` now rejects oversized string or binary arguments when widening past `nvarchar(4000)`, `varchar(8000)`, or `varbinary(8000)` would change the result type (cast the parameter to `nvarchar(max)`, `varchar(max)`, or `varbinary(max)` in SQL to accept longer inputs). Standard Query's `query["~standard"].query.encode()` refuses declaration-dependent SQL Server queries altogether.
+- [`#998`](https://github.com/reylosql/reylo/pull/998) [`#986`](https://github.com/reylosql/reylo/pull/986) [`#1045`](https://github.com/reylosql/reylo/pull/1045) [`#1009`](https://github.com/reylosql/reylo/pull/1009) Built JSON shapes are now inferred in more places instead of falling back to `Json` — `json[b]_object_agg` and `JSON_OBJECTAGG` across Postgres (16+ SQL/JSON included), MySQL, and SQL Server 2025 (with the 8-probe cutoff lifted on wide JSON statements), MySQL `json_array(...)` and grouped JSON under `GROUP BY` positions, select aliases, or `WITH ROLLUP`, and Postgres `jsonb_build_object(...)` / `to_jsonb(row)` objects edited with `||` or `- 'key'`. In those columns, `DECIMAL`/`numeric` values (plus MySQL `SUM`, `AVG`, and integer `/`) now decode as exact strings (or via `js.codecs.decimal`) instead of rounded numbers, `bigint` values past `2^53 - 1` throw with their JSON path instead of rounding silently, and `Bun.sql` rejects `DECIMAL` there on MySQL just as inside `json_object(...)`. On SQL Server 2025 (preview), `JSON_OBJECTAGG` now parses into objects instead of `nvarchar` text, and a standalone `SELECT JSON_OBJECTAGG(id : amount) AS amounts FROM t` (with no other clauses) now returns a single row (`row.amounts`) instead of a row array (`rows[0].amounts`).
+- [`#1006`](https://github.com/reylosql/reylo/pull/1006) Postgres 16+ `JSON_ARRAYAGG`, `JSON_ARRAY(SELECT …)`, `json_agg_strict`, and `jsonb_agg_strict`, plus SQL Server 2025 (preview) `JSON_ARRAYAGG` and SQL Server 2022+ nested `ISNULL(JSON_ARRAY(…), '[]')` inside `JSON_OBJECT`, now infer typed array items (preserving exact `numeric`/`DECIMAL` strings, rejecting unsafe `bigint` values past `2^53 - 1`, rejecting excess Postgres SQL array dimensions, and parsing SQL Server 2025 `JSON_ARRAYAGG` into arrays instead of text). Plain ungrouped queries of those aggregates, ungrouped aggregates inside Postgres `JSON_OBJECT(…)` or value-list `JSON_ARRAY(…)`, and outer queries whose only set-returning call sits inside `JSON_ARRAY(SELECT …)` now return a single row (`Row`) or `Row | null` when the outer query can miss (for example via `OFFSET`, `WHERE`, `HAVING`, or a key lookup) instead of an array — update callers from `const [row] = await q.run(db)` to `const row = await q.run(db)` (guarding `null` on possible misses) and move any list-only `.extend()`, `count(query)`, or `stream()` usage into SQL.
+
+### Reylo Migrate
+
+- [`#977`](https://github.com/reylosql/reylo/pull/977) On Postgres, `reylo migrate new` now rebuilds a unique index, unique constraint, or primary key inside the same transaction whenever a schema change forces dropping it first, instead of rebuilding it `concurrently` in the following migration file (preventing a window where duplicate rows could be inserted between files; closes [#953](https://github.com/reylosql/reylo/issues/953)).
+
+## Changelog
+
+Every substantive change since v0.12.0, grouped by area.
+
+### Core and runtime
+
+- [`#1068`](https://github.com/reylosql/reylo/pull/1068) Update package dependencies, examples, error hints, and setup docs from TypeScript 7.1 prereleases to stable TypeScript `7.1.2` (`npm install -D typescript`).
+- [`#998`](https://github.com/reylosql/reylo/pull/998) Type `json[b]_object_agg` and `JSON_OBJECTAGG` values as `{ [key: string]: T }` across Postgres (including 16+ SQL/JSON and strict/unique forms), MySQL, and SQL Server 2025 (now parsed instead of `nvarchar`), lift the 8-probe cutoff on wide JSON statements, decode nested decimals as exact strings, and throw with the JSON path on integers outside the safe range.
+- [`#1006`](https://github.com/reylosql/reylo/pull/1006) Type items of Postgres 16+ `JSON_ARRAYAGG`, `JSON_ARRAY(SELECT …)`, `json_agg_strict`, and `jsonb_agg_strict`, SQL Server 2025 (preview) `JSON_ARRAYAGG` (now parsed instead of JSON text), and SQL Server 2022+ nested `ISNULL(JSON_ARRAY(…), '[]')` inside `JSON_OBJECT`; decode exact decimals, reject unsafe `bigint` values and excess Postgres array dimensions, recognize aggregates inside Postgres `JSON_OBJECT`/`JSON_ARRAY`, keep inner set-returning calls from multiplying outer rows, and include unequal-set padding `null` in nested subquery fields.
+- [`#1047`](https://github.com/reylosql/reylo/pull/1047) [`#1064`](https://github.com/reylosql/reylo/pull/1064) Bundle version-synced offline documentation and agent skills inside the `reylo` CLI under `reylo agent docs` and `reylo agent skill`, including a workflow in the `reylo` skill for reviewing SQL in existing applications.
+- [`#984`](https://github.com/reylosql/reylo/pull/984) Promote built-in generators to `reylo generate:typescript` and `reylo generate:rust-sqlx` commands and allow built-in entries alongside custom generators in `.reylo.yaml` (closes [#954](https://github.com/reylosql/reylo/issues/954)).
+- [`#979`](https://github.com/reylosql/reylo/pull/979) Export `reylo/clauses`, add `/* @__PURE__ */` annotations for tree-shaking generated modules, reuse namespace types on `Query<...>`, and filter advisory `EXPLAIN` scan notes out of generated `.ts` comments.
+- [`#978`](https://github.com/reylosql/reylo/pull/978) Add `{ project }` option to `reylo/vite`, `reylo/rollup`, `reylo/rolldown`, `reylo/esbuild`, webpack/Rspack `rule()`, and Next.js `withReylo()` to choose which project's migrations are embedded (closes [#958](https://github.com/reylosql/reylo/issues/958)).
+- [`#930`](https://github.com/reylosql/reylo/pull/930) Add root `stream(pool, query, params?, options?)` export for typed Postgres cursor streaming over `pg.Pool` via `pg-cursor`.
+- [`#963`](https://github.com/reylosql/reylo/pull/963) [`#983`](https://github.com/reylosql/reylo/pull/983) Add `{ savepoint: true }` to `.run()` and `.try()` inside Postgres transactions across every Postgres driver (closes [#951](https://github.com/reylosql/reylo/issues/951)).
+- [`#938`](https://github.com/reylosql/reylo/pull/938) Expand `${VAR}` and `${VAR:-fallback}` in every `.reylo.yaml` key after YAML parsing using each key's type, and refuse directory/glob analysis when a project's `dir` names an unset variable.
+- [`#959`](https://github.com/reylosql/reylo/pull/959) Replace the `.extend(count())` clause with the `count(query)` wrapper function.
+- [`#972`](https://github.com/reylosql/reylo/pull/972) Bind `js.codecs` class instances (`Temporal`, decimal libraries, `Float32Array`/`Float16Array`, `ip-address`) directly in `.extend()` filters and sorts on Postgres and MySQL (closes [#956](https://github.com/reylosql/reylo/issues/956)).
+- [`#939`](https://github.com/reylosql/reylo/pull/939) Scope Next.js Turbopack watches to the build root and register existing directories such as `reylo/migrations` as contexts instead of files.
+- [`#937`](https://github.com/reylosql/reylo/pull/937) Install the `float` column reader for Postgres dynamic row counts so `count()` always decodes as a `number`.
+- [`#947`](https://github.com/reylosql/reylo/pull/947) [`#970`](https://github.com/reylosql/reylo/pull/970) [`#1044`](https://github.com/reylosql/reylo/pull/1044) Keep `analyze()`'s database connection open for 60 s with fingerprint-gated schema caching, read the schema once per batch of `analyze()` calls, and skip unused table-scan planning, speeding up remote calls 1.8×–2.4× (closes [#943](https://github.com/reylosql/reylo/issues/943)).
+- [`#974`](https://github.com/reylosql/reylo/pull/974) [`#1019`](https://github.com/reylosql/reylo/pull/1019) [`#1048`](https://github.com/reylosql/reylo/pull/1048) [`#1050`](https://github.com/reylosql/reylo/pull/1050) [`#1053`](https://github.com/reylosql/reylo/pull/1053) [`#1054`](https://github.com/reylosql/reylo/pull/1054) [`#1057`](https://github.com/reylosql/reylo/pull/1057) Bound long-lived engine connection memory with a two-pool LRU cache (4 MiB statement answers, 32 MiB shared schema facts), share catalog and analysis answers across batched editor statements and replays, read plan catalogs once per window, skip `generate`'s schema read when nothing has committed, and read only needed columns for generator schema probes.
+- [`#967`](https://github.com/reylosql/reylo/pull/967) Prevent any dialect engine from marking a statement `readOnly` when its definite capabilities record writes, locks, DDL, transactions, session mutations, or external calls.
+- [`#1071`](https://github.com/reylosql/reylo/pull/1071) Preserve explicit `::float(n)` parameter cast precision across dialects (bare `::float` unchanged): MySQL now emits `DOUBLE` for `::float(25)` through `::float(53)` (preventing `FLOAT` rounding past `2^24`), SQL Server (preview) emits `real` for `::float(1)` through `::float(24)` (so adjacent `int` keys can match after rounding and lookups infer `many` rows / return an array), SQLite keeps `REAL`, and all three reject precisions outside `1`–`53`.
+- [`#1021`](https://github.com/reylosql/reylo/pull/1021) Type structured-parameter (`:p::row(…)`/`:p::rows(…)`) members like columns declared the same way: MySQL `ENUM` members type as their exact label union and refuse other strings at runtime, MySQL `BOOL`/`TINYINT(1)` members type as `boolean | number`, and SQLite `BOOLEAN` members accept booleans or numbers and refuse text or bytes.
+- [`#992`](https://github.com/reylosql/reylo/pull/992) [`#1004`](https://github.com/reylosql/reylo/pull/1004) [`#1012`](https://github.com/reylosql/reylo/pull/1012) [`#1013`](https://github.com/reylosql/reylo/pull/1013) [`#1014`](https://github.com/reylosql/reylo/pull/1014) Speed up structured row binding, exact JSON decimal parsing, JSON Schema validation on passing values, placeholder lookup, and Postgres colon lexing.
+- [`#928`](https://github.com/reylosql/reylo/pull/928) [`#935`](https://github.com/reylosql/reylo/pull/935) [`#948`](https://github.com/reylosql/reylo/pull/948) [`#950`](https://github.com/reylosql/reylo/pull/950) [`#957`](https://github.com/reylosql/reylo/pull/957) Bound incremental mapper watch signal files to a 16-slot bank, verify bundler build input consistency, resolve Windows 8.3/subst signal paths via `realpathSync.native`, and avoid duplicate watch triggers.
+
+### Rust
+
+- [`#1072`](https://github.com/reylosql/reylo/pull/1072) Add the inline `reylo::query!("…", args…)` expression macro (supporting positional and `format!`-style named parameters) and rename the module attribute from `#[reylo::query("…")]` to `#[reylo::sql("…")]`.
+- [`#932`](https://github.com/reylosql/reylo/pull/932) Add crates.io READMEs and package metadata for `reylo`, `reylo-build`, `reylo-macros`, and `reylo-cli`.
+- [`#940`](https://github.com/reylosql/reylo/pull/940) [`#835`](https://github.com/reylosql/reylo/pull/835) Support remaining Postgres and MySQL RTD types across `sqlx` 0.8 and 0.9, including `timetz`, ranges, composites/records, domains, network/bit types, `ltree`/`cube`/`citext`, PostGIS, pgvector `halfvec`/`sparsevec`, MySQL `GEOMETRY`, and MySQL 9 `VECTOR`.
+- [`#1031`](https://github.com/reylosql/reylo/pull/1031) Refuse a `DECIMAL` inside JSON that Rust reads whole as `serde_json::Value` (inside a tuple, a multi-kind union, or under a key that isn't a Rust identifier) at compile time instead of returning a rounded number.
+
+### Postgres
+
+- [`#922`](https://github.com/reylosql/reylo/pull/922) Distinguish direct single-column integer, UUID, text, and `varchar` Postgres primary keys and unambiguous foreign keys in TypeScript by schema, table, and column (with no runtime wrapping; opt out via `js.brand_ids: false` in `.reylo.yaml`).
+- [`#1065`](https://github.com/reylosql/reylo/pull/1065) Keep Postgres left-joined columns nullable when `p.f` can invoke a row function on a missing row, and stop using potentially volatile field calls to narrow repeated reads or collapse `DISTINCT` rows.
+- [`#1009`](https://github.com/reylosql/reylo/pull/1009) Type Postgres `jsonb` objects from `jsonb_build_object(...)` or `to_jsonb(row)` edited with `||` or `- 'key'` as their resulting object shape instead of `Json` (decoding `numeric` fields as exact strings and rejecting `bigint` values past `2^53 - 1`), and type `to_jsonb` of a `TABLESAMPLE` table with renamed column aliases using the table's actual column names.
+- [`#1046`](https://github.com/reylosql/reylo/pull/1046) Report per-table read filter conditions (`capabilities.reads`) from the `reylo analyze` CLI on Postgres for custom lint rules (closes [#952](https://github.com/reylosql/reylo/issues/952)).
+- [`#1043`](https://github.com/reylosql/reylo/pull/1043) Cancel an in-flight Postgres query on a `pg` pool when `{ signal }` aborts instead of only checking before sending (closes [#1016](https://github.com/reylosql/reylo/issues/1016)).
+- [`#1037`](https://github.com/reylosql/reylo/pull/1037) Read rows returned by Postgres writes through a view, `INSTEAD` rule, or `INSTEAD OF` trigger without applying the underlying table's `NOT NULL` or `CHECK` constraints in expressions or `RETURNING` JSON.
+- [`#1036`](https://github.com/reylosql/reylo/pull/1036) Keep Postgres built JSON values that reference a window named in a `WINDOW` clause (`rank() over w`) and sibling values typed like inline windows, so `DECIMAL` values decode as exact strings, integers past `2^53 - 1` throw, and `js.codecs.decimal: number` rejects inexact decimals.
+- [`#1035`](https://github.com/reylosql/reylo/pull/1035) Keep Postgres JSON aggregate window calls over grouped rows (such as `jsonb_agg(count(*) + t.id) over ()`) typed alongside their sibling columns so `DECIMAL` values decode as exact strings instead of rounded numbers and integers past `2^53 - 1` throw.
+- [`#1033`](https://github.com/reylosql/reylo/pull/1033) Expand qualified wildcards (`s.*`) inside Postgres subqueries as their individual columns rather than a composite row value, while keeping grouping-set nullability sound.
+- [`#945`](https://github.com/reylosql/reylo/pull/945) Reserve a dedicated connection on `postgres.js` pools (4.2+) for queries carrying `{ signal }` so cancellation cannot interrupt another caller's query.
+- [`#969`](https://github.com/reylosql/reylo/pull/969) Type aggregates over groups that always hold a row as non-null when their argument is non-null across both scalar columns and built JSON shapes.
+- [`#982`](https://github.com/reylosql/reylo/pull/982) Inspect every relation and function call behind Postgres `readOnly` and `capabilities` verdicts so writes, row locks, and external effects are never reported read-only.
+- [`#999`](https://github.com/reylosql/reylo/pull/999) Preserve table column provenance (`NOT NULL`, `CHECK` constraints, comments) through derived tables and `LATERAL` subqueries even when a `UNION ALL` CTE or outer join appears elsewhere in the query (closes [#985](https://github.com/reylosql/reylo/issues/985)).
+- [`#964`](https://github.com/reylosql/reylo/pull/964) [`#991`](https://github.com/reylosql/reylo/pull/991) [`#995`](https://github.com/reylosql/reylo/pull/995) [`#1015`](https://github.com/reylosql/reylo/pull/1015) [`#1055`](https://github.com/reylosql/reylo/pull/1055) [`#1059`](https://github.com/reylosql/reylo/pull/1059) [`#1063`](https://github.com/reylosql/reylo/pull/1063) [`#1074`](https://github.com/reylosql/reylo/pull/1074) [`#1078`](https://github.com/reylosql/reylo/pull/1078) Batch buffered Postgres host analysis requests (up to 8 per replay window), drop the unused extension handshake probe on each session's first statement, join array and domain lookups in the trust query, window generator column reads, reach read and written relations in one catalog walk, batch per-relation catalog lookups by name, read only a relation's own and its domains' `CHECK` constraints, share parse trees, JSON representations, and session facts across passes, and traverse set-operation arms without cloning.
+
+### MySQL
+
+- [`#986`](https://github.com/reylosql/reylo/pull/986) [`#1045`](https://github.com/reylosql/reylo/pull/1045) Type MySQL `json_array(...)` as a tuple of its element types (`[number, string, string]`) and type JSON objects and arrays that mix group keys with aggregates under `GROUP BY` positions, select aliases, or `WITH ROLLUP` instead of falling back to `Json`, decoding `DECIMAL` as exact strings and rejecting `BIGINT` values past `2^53 - 1`.
+- [`#1038`](https://github.com/reylosql/reylo/pull/1038) Stop narrowing MySQL outer-join nullability through merged derived-table columns whose subqueries can vary, read session variables, or match outer aliases differently.
+- [`#1034`](https://github.com/reylosql/reylo/pull/1034) Type values inside a MySQL window function's JSON argument (such as `json_arrayagg(any_value(name)) over ()` beside `count(*)`) as nullable when the query aggregates with no `GROUP BY`, matching the `[null]` row MySQL returns over empty input.
+- [`#1032`](https://github.com/reylosql/reylo/pull/1032) Keep `JSON_OBJECT` and `JSON_ARRAYAGG` values typed when they use a named `WINDOW` clause or sit beside a column aggregating under an aliased `GROUP BY` or `WITH ROLLUP` (so `DECIMAL` values decode as exact strings instead of rounded numbers and integers past `2^53 - 1` throw, matching other built JSON).
+- [`#1027`](https://github.com/reylosql/reylo/pull/1027) [`#1029`](https://github.com/reylosql/reylo/pull/1029) Declare structured `INSERT` `ENUM` and `SET` members in their destination column's character set and collation (including `CHARACTER SET binary`) so labels differing only in case or accents store accurately and `ON DUPLICATE KEY UPDATE` comparisons against the target column work; upsert expressions against `new.<col>` now match native MySQL upserts (cross-collation expressions can error, case-sensitive columns compare case-sensitively, and `CHARACTER SET binary` columns compare by bytes and base64-encode in `JSON_OBJECT`).
+- [`#1025`](https://github.com/reylosql/reylo/pull/1025) Type `WITH ROLLUP` keys compared inside MySQL JSON (`boolean | number`) and `COALESCE`/`IFNULL` with a text fallback (`string`) as MySQL actually writes them, keeping a nested JSON shape only when MySQL preserves its JSON type.
+- [`#1024`](https://github.com/reylosql/reylo/pull/1024) [`#1030`](https://github.com/reylosql/reylo/pull/1030) Type MySQL aggregates (both top-level and inside JSON constructors) using `HAVING` and group guarantees, and stop trusting outer-join non-null narrowing through merged derived-table columns or `WITH` bindings that MySQL evaluates differently.
+- [`#1022`](https://github.com/reylosql/reylo/pull/1022) Format parameter values directly into SQL on the `mariadb` driver's `query()` path (`mariadb` 2 and Cloudflare Hyperdrive) so no parameter value can run as SQL, backslash values on `mariadb` 3.5.6 store cleanly instead of failing, and `-0` floats keep their sign.
+- [`#1020`](https://github.com/reylosql/reylo/pull/1020) Prevent MySQL analysis from leaving session state or locks behind during `EXPLAIN` or `PREPARE` (skipping side-effecting plans, closing tainted sessions, and running with autocommit on and bounded lock waits) and qualify cross-schema views and foreign keys when deriving capabilities.
+- [`#1018`](https://github.com/reylosql/reylo/pull/1018) Bind whole-integer `number` parameters on `mysql2` as `BigInt` so `LIMIT` works on `mysql2` before 3.24 and `BIGINT` values past `2^53` stay exact after smaller whole integers on the same prepared statement (passing a fractional number first still switches that statement to `DOUBLE`), and type `YEAR` parameters as `YEAR` (`u16` in Rust, `number` in TypeScript) so `0` matches and stores `0000` instead of `2000`.
+- [`#1008`](https://github.com/reylosql/reylo/pull/1008) Bind `BIT(n)` (`n > 1`) parameters as integers across drivers so comparisons match on `mysql2`, `mariadb`, `Bun.sql`, and Hyperdrive, refuse `BIT` values at or above `2^53` on `mysql2`'s `execute()` instead of storing corrupted bits, and type `bit`/`bit(n)` structured parameter members.
+- [`#973`](https://github.com/reylosql/reylo/pull/973) [`#987`](https://github.com/reylosql/reylo/pull/987) Handle `NULL` and non-`utf8mb4` session `character_set_results` without aborting the MySQL engine and reuse the session value between analyses.
+- [`#994`](https://github.com/reylosql/reylo/pull/994) [`#996`](https://github.com/reylosql/reylo/pull/996) Match MySQL views by schema so base tables are never typed as views when another database (such as `sys`) holds a view with the same name, and stop narrowing outer-joined constants that MySQL folds during derived-table merging.
+- [`#1002`](https://github.com/reylosql/reylo/pull/1002) Infer `many` rows (returning an array instead of `Row | null`) when a MySQL `BIGINT`, wide `DECIMAL` (> 15 digits), wide `BIT` (> 53 bits), computed subquery key, or `DATETIME(2)`–`DATETIME(6)` key is compared in a way MySQL evaluates as floating-point doubles or on an outer join's nullable side.
+- [`#1010`](https://github.com/reylosql/reylo/pull/1010) Report full-table scans on MySQL 9.5+ (`explain_json_format_version=2`), under case-insensitive `lower_case_table_names`, and across `UNION` branches reusing table names or aliases.
+- [`#946`](https://github.com/reylosql/reylo/pull/946) Describe `WITH`-led `UPDATE` and `DELETE` statements as writes rather than read-only `SELECT` queries, typing parameters inside their CTEs (closes [#944](https://github.com/reylosql/reylo/issues/944)).
+- [`#961`](https://github.com/reylosql/reylo/pull/961) Resolve `GROUP BY` numeric positions after `*` expansion and match MySQL's parser on parentheses, unary `+`, and ODBC escapes so grouped queries no longer mis-infer a single row (`at_most_one`) when the referenced column isn't a key.
+- [`#949`](https://github.com/reylosql/reylo/pull/949) Retry transient MySQL lock acquisition failures during migrations.
+- [`#1001`](https://github.com/reylosql/reylo/pull/1001) [`#1007`](https://github.com/reylosql/reylo/pull/1007) Skip redundant `SHOW WARNINGS` and index-catalog reads during MySQL scan planning and build `mysql2`, `mariadb`, and `@planetscale/database` rows with each module's generated row builder.
+
+### SQLite and Turso
+
+- [`#1074`](https://github.com/reylosql/reylo/pull/1074) Resolve SQLite aggregates to their owning query across nested subqueries: unfiltered `min`/`max` (and grouped `group_concat`) infer non-null over a non-empty group or an unfiltered window frame guaranteed to include the current row when their argument is non-null (or witnessed by a positive `HAVING` count on that stable column), and unfiltered `sum`/`avg` additionally require a non-null, non-generated `STRICT` integer column or `rowid` in both grouped and window forms; window `group_concat`, filtered `min`/`max`/`sum`/`avg`/`group_concat` calls, and bare columns beside an aggregate over possibly empty input stay nullable. Also reuses one connection for generator catalog reads and shares foreign-key cascade walks.
+- [`#1060`](https://github.com/reylosql/reylo/pull/1060) Bind integer and boolean parameters on SQLite as `INTEGER` during `.run()` while keeping JSON boolean parameters as JSON booleans (closes [#1039](https://github.com/reylosql/reylo/issues/1039)).
+- [`#1049`](https://github.com/reylosql/reylo/pull/1049) Stop narrowing SQLite view, subquery, or `WITH` columns that SQLite can re-evaluate across reads (such as `random()`), and narrow aggregate arguments and built JSON shapes from `FILTER (WHERE …)`.
+- [`#1026`](https://github.com/reylosql/reylo/pull/1026) Share one statement cache entry in `reylo/.cache/queries/` when the type check, bundlers, and generators reach the same project root under different spellings (symlinks, Windows short names, or drive-letter casing) with the same relative SQLite URL; on macOS and Linux, the TypeScript type check now leaves `..` traversal after a symlink to the OS (matching migrations, generators, and drivers, so a relative `../shared.db` from a symlinked project root or `link/../shared.db` reads the file beside the symlink's target rather than beside the link itself), while Windows keeps collapsing `..` before following links.
+- [`#962`](https://github.com/reylosql/reylo/pull/962) Replay virtual tables cleanly when `VACUUM` orders shadow tables ahead of their `CREATE VIRTUAL TABLE` rows in `sqlite_schema`.
+- [`#976`](https://github.com/reylosql/reylo/pull/976) Stop marking SQLite `SELECT` queries as `readOnly` when they call `pragma_optimize`, FTS `optimize()`, `load_extension()`, or host-registered functions.
+- [`#931`](https://github.com/reylosql/reylo/pull/931) Analyze each SQLite `EXPLAIN` trigger and foreign-key sub-program separately to prevent false missing-index warnings.
+- [`#968`](https://github.com/reylosql/reylo/pull/968) [`#1003`](https://github.com/reylosql/reylo/pull/1003) [`#1011`](https://github.com/reylosql/reylo/pull/1011) [`#1058`](https://github.com/reylosql/reylo/pull/1058) Cache up to four in-memory SQLite schema replays (LRU), share one read-only connection across up to 8 statements and across `generate` cache misses, and read `node:sqlite` rows positionally as arrays.
+
+### SQL Server (preview)
+
+- [`#1051`](https://github.com/reylosql/reylo/pull/1051) Infer `many` rows (returning an array instead of `Row | null`) when a SQL Server `INT` primary or unique key is compared against a `REAL` (whose 24-bit significand collapses distinct integers past 16,777,216).
+- [`#1061`](https://github.com/reylosql/reylo/pull/1061) Type SQL Server aggregates over groups and window frames guaranteed to hold a row as non-null when their argument is non-null, and stop narrowing after `SET ANSI_DEFAULTS OFF`.
+- [`#925`](https://github.com/reylosql/reylo/pull/925) Preserve SQL Server result types when binding string and binary parameters and improve the `OPENJSON(@doc)` untyped parameter hint.
+- [`#946`](https://github.com/reylosql/reylo/pull/946) Describe `WITH`-led `INSERT`, `UPDATE`, `DELETE`, and `MERGE` statements as writes instead of read-only `SELECT` queries.
+- [`#960`](https://github.com/reylosql/reylo/pull/960) Infer `many` rows (returning an array instead of `Row | null`) for `GROUP BY ROLLUP` and `CUBE` over primary/unique key lookups and shadowed CTE tables.
+- [`#965`](https://github.com/reylosql/reylo/pull/965) Attribute subquery aggregates referencing only outer columns to the outer query instead of inferring a single row for the subquery.
+- [`#966`](https://github.com/reylosql/reylo/pull/966) [`#989`](https://github.com/reylosql/reylo/pull/989) [`#1056`](https://github.com/reylosql/reylo/pull/1056) Report `capabilities` for SQL Server batches from both the AST and catalog, derive `readOnly` from them, and describe column probes only when they can narrow types.
+
+### ClickHouse (preview)
+
+- [`#1067`](https://github.com/reylosql/reylo/pull/1067) Guard ClickHouse type-checking against `Executable` and `ExecutablePool` tables (including visible views over them), `executable()`/`eval()`, and direct executable, WebAssembly, or AI UDF calls unless deferred with ClickHouse's built-in `materialize(…)` in ordinary expressions or a stored column in table expressions (scalar subqueries, `EXISTS`, lambdas, and SQL function arguments remain refused; see [ClickHouse executable code limits](https://reylo.dev/docs/clickhouse#executable-code)), and stop planning source reads during `INSERT … SELECT` analysis.
+- [`#988`](https://github.com/reylosql/reylo/pull/988) [`#996`](https://github.com/reylosql/reylo/pull/996) Report ClickHouse `capabilities` from `EXPLAIN QUERY TREE` and system catalogs so queries with side effects or external reads are no longer marked `readOnly`, and close empty-table inference soundness holes.
+- [`#981`](https://github.com/reylosql/reylo/pull/981) [`#997`](https://github.com/reylosql/reylo/pull/997) [`#1052`](https://github.com/reylosql/reylo/pull/1052) [`#1074`](https://github.com/reylosql/reylo/pull/1074) Classify ClickHouse placeholders in one forward pass, parse each `EXPLAIN QUERY TREE` once, send `INSERT … VALUES` row shapes once before falling back to constant stand-ins, type generator schema columns directly from the catalog, and read dates and UUIDs directly from RowBinary bytes.
+
+### Reylo Migrate
+
+- [`#1076`](https://github.com/reylosql/reylo/pull/1076) Match locked tables in migration lock analysis regardless of how a statement qualifies or quotes the table name, preserve lock notes past renames, drops, and truncates, and classify `TRUNCATE` and index renames accurately.
+- [`#929`](https://github.com/reylosql/reylo/pull/929) Add `reylo migrate deploy --no-drift-check` and `migrate(client, { driftCheck: false })` for deploying migrations into a database shared with another application.
+- [`#977`](https://github.com/reylosql/reylo/pull/977) Rebuild dropped Postgres unique indexes, unique constraints, and primary keys atomically in the same migration transaction (closes [#953](https://github.com/reylosql/reylo/issues/953)).
+- [`#971`](https://github.com/reylosql/reylo/pull/971) Advise redeploying rather than editing the migration file when a rolled-back migration stops on `statement_timeout`, a cancel request, or a lock timeout.
+
+## Contributors
+
+Thanks to everyone outside the core repository who filed issue reports that shipped in v0.13.0.
+
+Issue reports:
+
+- [@cr101](https://github.com/cr101) — [#1039](https://github.com/reylosql/reylo/issues/1039), [#1040](https://github.com/reylosql/reylo/issues/1040)
+- [@Eric162](https://github.com/Eric162) — [#1016](https://github.com/reylosql/reylo/issues/1016)
+- [@kieranm](https://github.com/kieranm) — [#951](https://github.com/reylosql/reylo/issues/951), [#952](https://github.com/reylosql/reylo/issues/952), [#953](https://github.com/reylosql/reylo/issues/953), [#954](https://github.com/reylosql/reylo/issues/954), [#956](https://github.com/reylosql/reylo/issues/956)
+- [@marina-ki](https://github.com/marina-ki) — [#985](https://github.com/reylosql/reylo/issues/985)
+- [@mktbsh](https://github.com/mktbsh) — [#943](https://github.com/reylosql/reylo/issues/943), [#944](https://github.com/reylosql/reylo/issues/944)
+- [@wujekbogdan](https://github.com/wujekbogdan) — [#958](https://github.com/reylosql/reylo/issues/958)
+
+**Full Changelog:** [v0.12.0...v0.13.0](https://github.com/reylosql/reylo/compare/v0.12.0...v0.13.0)

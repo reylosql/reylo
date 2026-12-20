@@ -5,7 +5,7 @@
 //! operator or a function untyped. What the server does with them is the loader's test of hostile
 //! objects (`tests/catalog-queries.test.ts`).
 
-use crate::{bodies, capabilities, cardinality, errors, extension, pgtypes, postgres, schema_fingerprint};
+use crate::{bodies, capabilities, cardinality, errors, pgtypes, postgres, schema_fingerprint};
 use std::collections::BTreeSet;
 use syntax::postgres::protobuf::{AExprKind, SubLinkType};
 use serde_json::{Map, Value};
@@ -16,29 +16,30 @@ fn queries() -> Vec<(&'static str, String)> {
     vec![
         ("ATTNOTNULL_QUERY", postgres::ATTNOTNULL_QUERY.into()),
         ("CHECKS_QUERY", postgres::CHECKS_QUERY.into()),
-        ("REFUSES_NULL_QUERY", postgres::REFUSES_NULL_QUERY.into()),
-        ("REFUSES_NULL_QUERY_BEFORE_18", postgres::REFUSES_NULL_QUERY_BEFORE_18.into()),
+        ("REFUSES_NULL_QUERY", postgres::REFUSES_NULL_QUERY.sql().into()),
+        ("REFUSES_NULL_QUERY_BEFORE_18", postgres::REFUSES_NULL_QUERY_BEFORE_18.sql().into()),
+        ("PART_REFUSALS_QUERY", postgres::PART_REFUSALS_QUERY.sql().into()),
+        ("PART_REFUSALS_QUERY_BEFORE_18", postgres::PART_REFUSALS_QUERY_BEFORE_18.sql().into()),
         ("COMMENTS_QUERY", postgres::COMMENTS_QUERY.into()),
         ("RELNAMES_QUERY", postgres::RELNAMES_QUERY.into()),
         ("REQUIRED_COLUMNS_QUERY", postgres::REQUIRED_COLUMNS_QUERY.into()),
-        ("RELATION_COLUMNS_QUERY", postgres::RELATION_COLUMNS_QUERY.into()),
+        ("RELATION_COLUMNS_QUERY", postgres::RELATION_COLUMNS_QUERY.sql().into()),
         ("TRUST_QUERY", postgres::TRUST_QUERY.into()),
-        ("ARBITERS_QUERY", postgres::ARBITERS_QUERY.into()),
-        ("TRIGGERS_QUERY", cardinality::TRIGGERS_QUERY.into()),
-        ("UNIQUE_KEYS_QUERY", cardinality::UNIQUE_KEYS_QUERY.into()),
-        ("COLUMNS_QUERY", cardinality::COLUMNS_QUERY.into()),
+        ("ARBITERS_QUERY", postgres::ARBITERS_QUERY.sql().into()),
+        ("TRIGGERS_QUERY", cardinality::TRIGGERS_QUERY.sql().into()),
+        ("UNIQUE_KEYS_QUERY", cardinality::UNIQUE_KEYS_QUERY.sql().into()),
+        ("COLUMNS_QUERY", cardinality::COLUMNS_QUERY.sql().into()),
         ("FUNCTIONS_QUERY", cardinality::FUNCTIONS_QUERY.into()),
         ("SET_RETURNING_OPERATORS_QUERY", cardinality::SET_RETURNING_OPERATORS_QUERY.into()),
-        ("SET_RETURNING_ATTRIBUTES_QUERY", cardinality::SET_RETURNING_ATTRIBUTES_QUERY.into()),
+        ("ATTRIBUTE_FUNCTIONS_QUERY", cardinality::ATTRIBUTE_FUNCTIONS_QUERY.into()),
         ("MUTABLE_OPERATORS_QUERY", cardinality::MUTABLE_OPERATORS_QUERY.into()),
         ("BODIES_QUERY", bodies::BODIES_QUERY.into()),
         ("OPERATOR_FUNCTIONS_QUERY", bodies::OPERATOR_FUNCTIONS_QUERY.into()),
         ("TYPE_QUERY", pgtypes::TYPE_QUERY.into()),
-        ("RELATION_TYPES_QUERY", pgtypes::RELATION_TYPES_QUERY.into()),
+        ("RELATION_TYPES_QUERY", pgtypes::RELATION_TYPES_QUERY.sql().into()),
         ("ERRORS_QUERY", errors::ERRORS_QUERY.into()),
         ("OPERATORS_QUERY", errors::OPERATORS_QUERY.into()),
         ("USER_OPERATORS_QUERY", errors::USER_OPERATORS_QUERY.into()),
-        ("PROBE_QUERY", extension::PROBE_QUERY.into()),
         ("PG_TABLE_QUERY", structured::PG_TABLE_QUERY.into()),
         ("TABLES_QUERY", capabilities::TABLES_QUERY.into()),
         ("IMMUTABLE_QUERY", capabilities::IMMUTABLE_QUERY.into()),
@@ -47,10 +48,6 @@ fn queries() -> Vec<(&'static str, String)> {
         ("UNUSABLE_SCHEMAS_QUERY", schema_fingerprint::UNUSABLE_SCHEMAS_QUERY.into()),
     ]
 }
-
-/// The queries the engine sends that are no catalog query: they call the server-side extension's
-/// own functions, in its schema, which [`queries`] checks the probe for first.
-const EXTENSION_CALLS: [&str; 3] = ["VERSION_QUERY", "ANALYZE_QUERY", "ANSWER_QUERY"];
 
 /// The functions the queries call, each in a form that is an exact match of a built-in taking no
 /// polymorphic argument. A query that needs another adds it here once it is checked to be so:
@@ -276,9 +273,13 @@ const UNFINGERPRINTED_COLUMNS: &[(&str, &str)] = &[
     ("convalidated", "whether a constraint is validated, which pg_get_constraintdef writes as NOT VALID"),
     ("conenforced", "whether a constraint is enforced, which pg_get_constraintdef writes as NOT ENFORCED"),
     ("connoinherit", "whether a constraint is inherited, which pg_get_constraintdef writes as NO INHERIT"),
+    ("conparentid", "whether a constraint is a partition's copy, covered by the partition links and constraint definitions"),
     ("confrelid", "the table a foreign key refers to, which pg_get_constraintdef writes"),
+    ("confkey", "the columns a foreign key refers to, which pg_get_constraintdef writes"),
     ("confdeltype", "a foreign key's ON DELETE, which pg_get_constraintdef writes"),
     ("confupdtype", "a foreign key's ON UPDATE, which pg_get_constraintdef writes"),
+    ("confkey", "the columns a foreign key refers to, which pg_get_constraintdef writes"),
+    ("conparentid", "a partition's copy of its table's constraint, which the table's own constraint and pg_inherits say"),
     ("indkey", "an index's columns, which pg_get_indexdef writes"),
     ("indnkeyatts", "how many of an index's columns are its key, which pg_get_indexdef writes as INCLUDE"),
     ("indisunique", "whether an index is unique, which pg_get_indexdef writes"),
@@ -339,7 +340,7 @@ fn the_schema_fingerprint_reads_everything_the_engine_reads() {
     let fingerprint = reads(&schema_fingerprint::QUERY);
     let mut missing = Vec::new();
     for (name, sql) in queries() {
-        if name == "schema_fingerprint::QUERY" || name == "PROBE_QUERY" {
+        if name == "schema_fingerprint::QUERY" {
             continue;
         }
         let engine = reads(&sql);
@@ -373,8 +374,8 @@ fn the_schema_fingerprint_reads_everything_the_engine_reads() {
     }
 }
 
-/// Every query the engine's sources define is one [`queries`] holds, or a call of the server-side
-/// extension's, so that a new catalog query is held to the rules and to the fingerprint.
+/// Every query the engine's sources define is one [`queries`] holds, so that a new catalog query is
+/// held to the rules and to the fingerprint.
 #[test]
 fn every_query_the_engine_defines_is_checked() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -390,6 +391,6 @@ fn every_query_the_engine_defines_is_checked() {
             }
         }
     }
-    let unchecked: Vec<&String> = defined.iter().filter(|n| !checked.contains(&n.as_str()) && !EXTENSION_CALLS.contains(&n.as_str())).collect();
+    let unchecked: Vec<&String> = defined.iter().filter(|n| !checked.contains(&n.as_str())).collect();
     assert!(unchecked.is_empty(), "add each to queries(): {unchecked:?}");
 }

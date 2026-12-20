@@ -15,14 +15,14 @@ use reylo_engine_core::literal::Literal;
 /// Each result column's literals, in order, where the statement's columns are its targets one
 /// for one (no `*`); `None` where it is no statement that returns rows of its own targets.
 pub fn columns(sql: &str) -> Option<Vec<Option<Vec<Literal>>>> {
-    let parsed = crate::stack::parse(sql).ok()?;
+    let parsed = crate::stack::view(sql).ok()?;
     let [stmt] = parsed.protobuf.stmts.as_slice() else { return None };
     match stmt.stmt.as_deref()?.node.as_ref()? {
         N::SelectStmt(s) => select(s),
-        N::InsertStmt(s) => targets(&crate::jsonshape::returning(&s.returning_clause)),
-        N::UpdateStmt(s) => targets(&crate::jsonshape::returning(&s.returning_clause)),
-        N::DeleteStmt(s) => targets(&crate::jsonshape::returning(&s.returning_clause)),
-        N::MergeStmt(s) => targets(&crate::jsonshape::returning(&s.returning_clause)),
+        N::InsertStmt(s) => targets(crate::jsonshape::returning(&s.returning_clause)),
+        N::UpdateStmt(s) => targets(crate::jsonshape::returning(&s.returning_clause)),
+        N::DeleteStmt(s) => targets(crate::jsonshape::returning(&s.returning_clause)),
+        N::MergeStmt(s) => targets(crate::jsonshape::returning(&s.returning_clause)),
         _ => None,
     }
 }
@@ -74,6 +74,12 @@ fn targets(list: &[Node]) -> Option<Vec<Option<Vec<Literal>>>> {
     Some(out)
 }
 
+/// Whether every server reads a string constant as the parser does: one with no backslash in it,
+/// which `standard_conforming_strings = off` reads otherwise (`'a\\b'` as `a\b`).
+pub(crate) fn as_written(text: &str) -> bool {
+    !text.contains('\\')
+}
+
 /// The values an expression is one of, where it writes them all; NULL is none.
 fn expr(node: &Node) -> Option<Vec<Literal>> {
     match node.node.as_ref()? {
@@ -82,7 +88,7 @@ fn expr(node: &Node) -> Option<Vec<Literal>> {
             Val::Ival(i) => Literal::Number(i.ival.to_string()),
             Val::Fval(f) => Literal::Number(f.fval.clone()),
             Val::Boolval(b) => Literal::Boolean(b.boolval),
-            Val::Sval(s) if !s.sval.contains('\\') => Literal::Text(s.sval.clone()),
+            Val::Sval(s) if as_written(&s.sval) => Literal::Text(s.sval.clone()),
             _ => return None,
         }]),
         N::TypeCast(cast) => {

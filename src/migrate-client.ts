@@ -116,8 +116,13 @@ export function rustFloat(n: number): string {
   return `${sign}${digits.slice(0, point)}.${digits.slice(point)}`;
 }
 
-/** A SQLite value as text, as the command line reads one: an integer exactly, a real as Rust writes it, a blob's bytes as UTF-8. */
-const sqliteText = (v: unknown): string | null => (typeof v === "number" ? rustFloat(v) : text(v));
+/** A SQLite value as text, as the command line reads one: an integer exactly, a real as Rust writes it, a blob's bytes in hexadecimal after `\x`. */
+const sqliteText = (v: unknown): string | null => {
+  if (typeof v === "number") return rustFloat(v);
+  // A driver hands a blob back as bytes, or, as libSQL's does, as their ArrayBuffer.
+  const bytes = v instanceof ArrayBuffer ? new Uint8Array(v) : v instanceof Uint8Array ? v : null;
+  return bytes ? `\\x${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}` : text(v);
+};
 
 /** A SQLite driver's failure, with `SQLITE_BUSY` where another connection holds the database, which the deploy waits on as on a lock. */
 function sqliteFailure(e: unknown): HostFailure {

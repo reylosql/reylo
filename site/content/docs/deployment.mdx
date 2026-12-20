@@ -3,8 +3,6 @@ title: Deployment
 description: Type-check and build Reylo queries in CI, frameworks, and hosted databases. GitHub Actions workflows for Postgres, MySQL, SQLite, and D1, plus build-before-migrate hosts.
 ---
 
-<p className="dk-subheader">CI workflows, frameworks, and hosted databases</p>
-
 Reylo's type check and build read your schema from a live database. Pick a framework or database host below, or start with the [GitHub Actions workflow](#github-actions).
 
 ## Frameworks and runtimes
@@ -42,6 +40,7 @@ Reylo's type check runs in CI as it does on your machine, against a database the
 | Connection | `DATABASE_URL` in the job's environment, or [`direct_url`](/docs/configuration#direct_url) |
 | Commands | The type check, then your build and your tests |
 | Build-before-migrate hosts | A shadow of the schema the deploy leaves ([below](#build-before-migrate)) |
+| Cache | Keep `reylo/.cache/` in your CI cache to skip re-analyzing unchanged queries |
 
 ## GitHub Actions
 
@@ -96,7 +95,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       # your migrations, or a schema file
       - run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f schema.sql
-      # each #[reylo::query] reads the database as the crate compiles
+      # each #[reylo::sql] reads the database as the crate compiles
       - run: cargo build
       - run: cargo test
 ```
@@ -107,7 +106,7 @@ About this workflow:
 - The build reads the database too. Reylo's plugins read each query's types from it as they bundle the query, and `next build` runs the type check itself.<Rust> In Rust, `cargo build` is the type check.</Rust>
 - A `DATABASE_URL` in the environment wins over your `.env` files. A `direct_url` in `.reylo.yaml` wins over both. If yours names a database, point it at a variable the job sets.
 - Reylo's engine is an optional dependency, installed for the runner's platform, so don't install with `--omit=optional`.
-- Reylo keeps a cache of each query's analysis in `reylo/.cache/`, which git ignores. A fresh checkout has none, so the type check analyzes every query on the database.
+- Reylo caches each query's analysis in `reylo/.cache/`, which git ignores. If you revert a migration, Reylo can reuse the previous analysis once the schema matches again. A fresh checkout has no cache.
 
 ## Schema
 
@@ -232,6 +231,28 @@ With another migration tool, build against a database of your own:
 [Vercel](/docs/vercel), [Render](/docs/render), [Railway](/docs/railway) and [Fly.io](/docs/fly) all build first.
 
 Pages the build prerenders still query production, before it's migrated. Render a page that reads a new column on each request.
+
+## Offline builds and cache [#offline-builds]
+
+Reylo caches each query's database analysis in `reylo/.cache/`, never rows or query results. Offline, Reylo checks exact SQL against that cache and warns you, but it cannot tell if your schema changed:
+
+```text
+reylo: cannot connect to the database at localhost:5432/app (DATABASE_URL in .env): connection refused; building from reylo/.cache/, analyzed 2026-11-07
+```
+
+Suppose `select email from users` is cached while `email` is `NOT NULL`, and a later migration allows `NULL`. A live check catches that change, while an offline build of the same SQL still compiles with non-nullable types. Offline fallback also appears in query hovers.
+
+Reylo chooses cache entries from your resolved URL (`direct_url` precedes `DATABASE_URL` and `.env`):
+
+- **Exact entry match:** Reylo matches offline reads on SQL text and dialect, plus the engine fingerprint and format. If no entry matches, the build fails.
+- **Reachable database:** Reylo reuses a cached analysis when the live schema fingerprint matches, including after a reverted migration. Otherwise Reylo re-analyzes. Rejected SQL, bad config, or login errors fail instead of falling back.
+- **No URL set:** Reylo reads the newest compatible entry per statement, which may come from different databases.
+- **Unreachable server:** When a server URL is unreachable, Reylo reads only entries cached for that same database.
+- **Missing SQLite file:** If a SQLite file is missing, Reylo checks its entry first, then the newest compatible entry from another path. Passing `--url` to the CLI disables cross-path fallback.
+
+Fresh hosts have no git-ignored `reylo/.cache/`, so [run the build on a deploy dry run](#build-before-migrate) instead.
+
+To validate migrations in [CI](#github-actions), point the job at a migrated database without restoring `reylo/.cache/`. Running `reylo analyze` checks `.sql` files (or `--sql` and stdin) against a live database.
 
 ## Errors
 

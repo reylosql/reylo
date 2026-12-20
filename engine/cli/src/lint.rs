@@ -3,7 +3,7 @@
 //! of each statement ([`reylo_engine::scans`]), with an exit of 1 when there is one, for CI; and
 //! with `--watch`, again on each save.
 
-use crate::analyze::{check, failed, reported, Input, Sessions, Target};
+use crate::analyze::{failed, reported, Input, Sessions, Target, Window};
 use reylo_engine::Failure;
 use reylo_engine_core::api::utf16_offset;
 use reylo_engine_core::dialect::Dialect;
@@ -124,13 +124,14 @@ async fn lint_all(target: &Target, sessions: &mut Sessions, out: &mut dyn FnMut(
     // errors says it checked the indexes of.
     let every_plan = target.inputs.iter().all(|input| unplanned(target.database(input).dialect).is_none());
     let (mut scanning, mut erring, mut partial) = (0, 0, 0);
-    for input in &target.inputs {
+    let mut window = Window::default();
+    for (at, input) in target.inputs.iter().enumerate() {
         let database = target.database(input);
         let dialect = database.dialect;
         let plans = unplanned(dialect).is_none();
         let session = sessions.of(target, input.database).await?;
         let version = DialectVersion { name: dialect.name().to_string(), version: session.version().to_string() };
-        let (descriptor, analysis) = check(session, &input.sql, &version, dialect, &database.project).await.map_err(|failure| failed(input, &failure))?;
+        let (descriptor, analysis) = window.check(session, target, at, &version).await.map_err(|failure| failed(input, &failure))?;
         // A statement the database refuses has no plan to read.
         if !descriptor.diagnostics.is_empty() {
             erring += 1;
@@ -143,7 +144,7 @@ async fn lint_all(target: &Target, sessions: &mut Sessions, out: &mut dyn FnMut(
         };
         // A plan stopped at another session's lock on a table the statement names checked nothing:
         // its line says so, and the run goes on, as for an analysis that met the lock.
-        let planned = match session.scans(&input.sql, &analysis).await {
+        let planned = match window.scans(session, &input.sql, &analysis).await {
             Ok(planned) => planned,
             Err(Failure::Locked(message) | Failure::Error(message)) => {
                 erring += 1;

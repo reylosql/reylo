@@ -1,0 +1,69 @@
+array_star_table.sql: one () -> { vs: json any[] }
+cardinality_having_empty.sql: at_most_one () -> { qs: json int64[], notes: jsonb string[] }
+cardinality_query_count.sql: many () -> { counts: json int64[]? }
+cardinality_query_in_where.sql: many () -> { id: int8 } key (id)
+cardinality_window_strict.sql: many () -> { qs: jsonb int64[], notes: json string[] }
+composite_column_nulls.sql: one () -> { ps: json ({ a: int32?, b: string? })[]?, strict_ps: jsonb ({ a: int32?, b: string? })[]?, with_nulls: json ({ a: int32?, b: string? }?)[]? }
+edited_items.sql: one () -> { costs: jsonb ({ cost: number(decimal) | 'NaN' })[]?, tags: jsonb ({ tag: string, note: string? })[]? }
+fallback_null_array.sql: one () -> { qs: json, notes: jsonb }
+field_empty_set.sql: one () -> { doc: json { ids: int64[]? }? }
+field_padding.sql: one () -> { docs: json ({ n: int32? })[]? }
+format_json_bytea.sql: one () -> { parsed: json any[] }
+grouping_sets_plain_and_window.sql: many () -> { tag: text(¬NUL)?, plain: json string[]?, windowed: json string?[]? }
+having_count_negative.sql: at_most_one () -> { qs: json int64[]? }
+having_filtered_count.sql: at_most_one () -> { qs: json int64[], notes: jsonb string[] }
+having_outer_count.sql: many () -> { id: int8, doc: jsonb { costs: ((number(decimal) | 'NaN')[])? }? } key (id)
+having_outer_count_bare.sql: many () -> { id: int8, doc: jsonb { costs: ((number(decimal) | 'NaN')[])? }? } key (id)
+json_null_built_cte_array.sql: one () -> { all_docs: jsonb any[][]?, sql_json_docs: jsonb any[][]? }
+json_null_cast.sql: one () -> { moods: json any[]?, strict_moods: jsonb any[]? }
+json_null_cte.sql: one () -> { bodies: jsonb any[]? }
+json_null_derived_to_jsonb.sql: one () -> { js: jsonb any[]? }
+json_null_domain.sql: one () -> { bodies: json any[]?, objects: jsonb ({ b: any })[]? }
+json_null_json_type.sql: one () -> { raws: json any[]?, query_raws: json any[]? }
+json_null_path.sql: one () -> { a_values: jsonb any[]?, firsts: jsonb any[]? }
+json_null_text_cast.sql: one () -> { parsed: json any[], parsed_b: jsonb any[] }
+order_by_inner.sql: many () -> { id: int8, doc: jsonb { n: int64, names: string[]? } } key (id)
+outer_join_cte_rows.sql: many () -> { id: int8, rows: jsonb ({ id: int64, owner_id: int64, tag: string })[] } key (id)
+outer_join_derived_rows.sql: many () -> { id: int8, rows: jsonb ({ id: int64, owner_id: int64, tag: string })[], sql_json_rows: json ({ id: int64, owner_id: int64, tag: string })[] } key (id)
+outer_join_full_rows.sql: one () -> { owners: json ({ id: int64, name: string })[]?, holdings: jsonb ({ id: int64, owner_id: int64?, tag: string, cost: (number(decimal) | 'NaN')?, doc: any? })[]? }
+outer_join_row_constructor.sql: many () -> { id: int8, rows: jsonb object[], with_nulls: json object[] } key (id)
+outer_join_to_jsonb.sql: many () -> { id: int8, rows: jsonb ({ id: int64, owner_id: int64, tag: string, cost: (number(decimal) | 'NaN')?, doc: any })[], wrapped: jsonb ({ h: ({ id: int64, owner_id: int64?, tag: string, cost: (number(decimal) | 'NaN')?, doc: any? })? })[] } key (id)
+owner_local_alias.sql: many () -> { id: int8, doc: jsonb { n: int64, costs: (((number(decimal) | 'NaN')[])[])? } } key (id)
+owner_local_alias_json_agg.sql: many () -> { id: int8, doc: jsonb { n: int64, costs: ((((number(decimal) | 'NaN')[])?)[])? } } key (id)
+owner_local_alias_no_from.sql: one () -> { doc: jsonb { n: int64, costs: (((number(decimal) | 'NaN')[])[])? } }
+owner_local_alias_order.sql: many () -> { id: int8, doc: jsonb { n: int64, ones: int32[]? } } key (id)
+owner_local_alias_strict.sql: many () -> { id: int8, doc: jsonb { n: int64, tags: string[][]? } } key (id)
+owner_shadowed_alias.sql: many () -> { id: int8, doc: jsonb { n: int64, names: string[][]? } } key (id)
+pg_catalog_qualified.sql: many () -> { bucket: text(¬NUL), qs: jsonb int64[], notes: json string[] } key (bucket)
+query_aggregate_no_rows.sql: one () -> { docs: jsonb ({ m: string?, n: int64 })[]? }
+query_aggregate_set.sql: one () -> { tags: json string[][]? }
+query_bare_star.sql: one () -> { vs: json any[]? }
+query_cte_reaggregate.sql: one () -> { all_costs: jsonb ((number(decimal) | 'NaN')[])[]?, with_nulls: json (((number(decimal) | 'NaN')[])?)[]?, guarded: json ((number(decimal) | 'NaN')[])[] }
+query_grouping_sets_outer.sql: many () -> { bucket: text(¬NUL)?, docs: jsonb ({ b: string? })[]? }
+query_in_aggregate_grouped.sql: many () -> { id: int8, tags: json string[][] } key (id)
+query_independent_sets.sql: many () -> { doc: json { outside: int32, inside: ({ n: int32 })[]? } }
+query_json_null_items.sql: one () -> { bodies: json any[]?, raws: jsonb any[]? }
+query_outer_join_correlated.sql: many () -> { id: int8, docs: jsonb ({ tag: string?, n: string })[]? }
+query_outer_join_value.sql: many () -> { id: int8, docs: jsonb ({ tag: string?, cost: (number(decimal) | 'NaN')? })[]? }
+query_outer_set.sql: many () -> { ids: json int64[]?, n: int4 }
+query_own_outer_join.sql: one () -> { docs: jsonb ({ owner: string, tag: string? })[]? }
+query_padding.sql: one () -> { docs: json ({ n: int32?, cost: number(decimal) | 'NaN' | 'Infinity' | '-Infinity' })[]? }
+query_row_constructor.sql: one () -> { rows: json object[]? }
+query_star_function.sql: one () -> { ns: json int32[]? }
+query_star_table.sql: one () -> { vs: json any[]? }
+query_star_values.sql: one () -> { ns: json any[]? }
+query_table.sql: one () -> { vs: json any[]? }
+returning_bytea.sql: one () -> { qs: bytea? }
+scalar_objects.sql: one () -> { strict_doc: jsonb { xs: int64[]? }, sql_doc: jsonb { xs: int64[]? } }
+scalar_outer_count.sql: many () -> { id: int8, n: int8? } key (id)
+scalar_star_table.sql: one () -> { doc: jsonb { v: any } }
+strict_distinct_numbers.sql: one () -> { bigs: jsonb int64[]?, ns: json (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')[]?, fs: jsonb (number(double) | 'NaN' | 'Infinity' | '-Infinity')[]? }
+subquery_outer_from.sql: many () -> { id: int8, doc: jsonb { names: string[] }? } key (id)
+values_full_join.sql: one () -> { ids: json int64[], ns: json int32[] }
+values_offset.sql: one () -> { ns: json int32[]? }
+window_exclude_ties.sql: many () -> { id: int8, own: json int64[], own_range: jsonb string[] } key (id)
+window_grouping_sets.sql: many () -> { bucket: text(¬NUL)?, all_buckets: jsonb ({ b: string? }?)[]?, same: json string[]? }
+window_named_frames.sql: many () -> { id: int8, earlier: json string[]?, peers: jsonb int64[]?, next: json int64[]? } key (id)
+window_over_aggregate.sql: many () -> { bucket: text(¬NUL), maxes: json int64[], with_nulls: json int64?[] } key (bucket)
+wrapped_aggregates.sql: one () -> { doc: json { items: int64[]? }, lists: jsonb ((number(decimal) | 'NaN')[] | string[])[] }
+wrapped_window.sql: many () -> { doc: json { ids: int64[] } }

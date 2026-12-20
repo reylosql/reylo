@@ -1,0 +1,1 @@
+text_default.sql: one () -> { text_default: varchar, json_default: json { *: number(decimal) } }

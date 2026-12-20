@@ -10,7 +10,8 @@
 //! - the result always comes where its statement is at the batch's top level, after no `return`;
 //!   elsewhere, in a branch or a loop, it may not come, so a row count of one is at most one;
 //! - its rules read it where no `set` before it turns off an option they rest on (`ansi_warnings`,
-//!   `arithabort`, `concat_null_yields_null`, `ansi_nulls`), and no statement the engine does not
+//!   `arithabort`, `concat_null_yields_null`, `ansi_nulls`, or `ansi_defaults`, which turns the
+//!   first and the last off with it), and no statement the engine does not
 //!   follow comes before it, as a `use` that moves the batch to another database, whose tables the
 //!   rules would not be reading; with every `declare` before it, which the probe of its columns
 //!   needs ([`crate::nulls`]).
@@ -20,14 +21,15 @@
 
 use std::any::TypeId;
 
-use sqlparser::ast::{ConditionalStatements, DataType, GranteesType, OutputClause, Query, SelectItem, SetExpr, Statement};
+use sqlparser::ast::{ConditionalStatements, DataType, GranteesType, OutputClause, Query, SelectItem, Set, SetSessionParamKind, Statement};
 use sqlparser::dialect::{Dialect, MsSqlDialect};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError, ParserOptions};
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
-/// The options whose `set … off` makes an expression NULL where the rules say it is not.
-const NARROWING_OPTIONS: &[&str] = &["ansi_warnings", "arithabort", "concat_null_yields_null", "ansi_nulls"];
+/// The options whose `set … off` makes an expression NULL where the rules say it is not:
+/// `ansi_defaults off` turns `ansi_warnings` and `ansi_nulls` off.
+const NARROWING_OPTIONS: &[&str] = &["ansi_warnings", "arithabort", "concat_null_yields_null", "ansi_nulls", "ansi_defaults"];
 
 /// The words a T-SQL statement starts with, where one follows a `return`.
 const STATEMENT_WORDS: &[Keyword] = &[
@@ -36,18 +38,36 @@ const STATEMENT_WORDS: &[Keyword] = &[
     Keyword::RETURN, Keyword::COMMIT, Keyword::ROLLBACK, Keyword::TRUNCATE, Keyword::WAITFOR,
 ];
 
-/// T-SQL's reserved words that start a statement and that sqlparser's SQL Server dialect still
-/// takes as an alias with no `as`, so that a statement after a select item or a table on its own
-/// line (`select @n = 1` then `set @m = 2`) reads as the alias of what precedes it. T-SQL takes no
-/// reserved word as an alias unless it is bracketed.
-const RESERVED_STATEMENT_WORDS: &[Keyword] = &[
-    Keyword::SET, Keyword::BEGIN, Keyword::OPEN, Keyword::CLOSE, Keyword::DEALLOCATE, Keyword::FETCH, Keyword::USE, Keyword::GRANT, Keyword::DENY,
-    Keyword::REVOKE, Keyword::WAITFOR, Keyword::KILL, Keyword::COMMIT, Keyword::ROLLBACK, Keyword::CONTINUE, Keyword::BACKUP,
+/// T-SQL's reserved keywords, in byte order, which T-SQL takes as no identifier unless it is
+/// bracketed or quoted (https://learn.microsoft.com/en-us/sql/t-sql/language-elements/reserved-keywords-transact-sql),
+/// so never as an alias written without `as`. Where sqlparser's SQL Server dialect would take one as
+/// such an alias, a statement on its own line after a select item or a table (`select @n = 1` then
+/// `set @m = 2`, `select 1 as a` then `checkpoint`) would read as that alias, where the server runs
+/// it as a statement of its own.
+const RESERVED: &[&str] = &[
+    "ADD", "ALL", "ALTER", "AND", "ANY", "AS", "ASC", "AUTHORIZATION", "BACKUP", "BEGIN", "BETWEEN", "BREAK", "BROWSE", "BULK", "BY", "CASCADE", "CASE",
+    "CHECK", "CHECKPOINT", "CLOSE", "CLUSTERED", "COALESCE", "COLLATE", "COLUMN", "COMMIT", "COMPUTE", "CONSTRAINT", "CONTAINS", "CONTAINSTABLE", "CONTINUE",
+    "CONVERT", "CREATE", "CROSS", "CURRENT", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP", "CURRENT_USER", "CURSOR", "DATABASE", "DBCC", "DEALLOCATE",
+    "DECLARE", "DEFAULT", "DELETE", "DENY", "DESC", "DISK", "DISTINCT", "DISTRIBUTED", "DOUBLE", "DROP", "DUMP", "ELSE", "END", "ERRLVL", "ESCAPE", "EXCEPT",
+    "EXEC", "EXECUTE", "EXISTS", "EXIT", "EXTERNAL", "FETCH", "FILE", "FILLFACTOR", "FOR", "FOREIGN", "FREETEXT", "FREETEXTTABLE", "FROM", "FULL", "FUNCTION",
+    "GOTO", "GRANT", "GROUP", "HAVING", "HOLDLOCK", "IDENTITY", "IDENTITYCOL", "IDENTITY_INSERT", "IF", "IN", "INDEX", "INNER", "INSERT", "INTERSECT", "INTO",
+    "IS", "JOIN", "KEY", "KILL", "LEFT", "LIKE", "LINENO", "LOAD", "MERGE", "NATIONAL", "NOCHECK", "NONCLUSTERED", "NOT", "NULL", "NULLIF", "OF", "OFF",
+    "OFFSETS", "ON", "OPEN", "OPENDATASOURCE", "OPENQUERY", "OPENROWSET", "OPENXML", "OPTION", "OR", "ORDER", "OUTER", "OVER", "PERCENT", "PIVOT", "PLAN",
+    "PRECISION", "PRIMARY", "PRINT", "PROC", "PROCEDURE", "PUBLIC", "RAISERROR", "READ", "READTEXT", "RECONFIGURE", "REFERENCES", "REPLICATION", "RESTORE",
+    "RESTRICT", "RETURN", "REVERT", "REVOKE", "RIGHT", "ROLLBACK", "ROWCOUNT", "ROWGUIDCOL", "RULE", "SAVE", "SCHEMA", "SECURITYAUDIT", "SELECT",
+    "SEMANTICKEYPHRASETABLE", "SEMANTICSIMILARITYDETAILSTABLE", "SEMANTICSIMILARITYTABLE", "SESSION_USER", "SET", "SETUSER", "SHUTDOWN", "SOME", "STATISTICS",
+    "SYSTEM_USER", "TABLE", "TABLESAMPLE", "TEXTSIZE", "THEN", "TO", "TOP", "TRAN", "TRANSACTION", "TRIGGER", "TRUNCATE", "TRY_CONVERT", "TSEQUAL", "UNION",
+    "UNIQUE", "UNPIVOT", "UPDATE", "UPDATETEXT", "USE", "USER", "VALUES", "VARYING", "VIEW", "WAITFOR", "WHEN", "WHERE", "WHILE", "WITH", "WRITETEXT",
 ];
 
-/// sqlparser's SQL Server dialect, with T-SQL's reserved statement words never an alias
-/// ([`RESERVED_STATEMENT_WORDS`]). It reports the SQL Server dialect's type, so every check the
-/// parser makes for that dialect holds, and answers every other question as that dialect does.
+/// Whether the word the parser just read is a reserved keyword, written bare.
+fn reserved(parser: &Parser) -> bool {
+    matches!(&parser.get_current_token().token, Token::Word(w) if w.quote_style.is_none() && RESERVED.binary_search(&w.value.to_ascii_uppercase().as_str()).is_ok())
+}
+
+/// sqlparser's SQL Server dialect, with T-SQL's reserved keywords never an alias written without
+/// `as` ([`RESERVED`]). It reports the SQL Server dialect's type, so every check the parser makes for
+/// that dialect holds, and answers every other question as that dialect does.
 #[derive(Debug)]
 struct TSql;
 
@@ -56,10 +76,10 @@ impl Dialect for TSql {
         TypeId::of::<MsSqlDialect>()
     }
     fn is_select_item_alias(&self, explicit: bool, kw: &Keyword, parser: &mut Parser) -> bool {
-        !RESERVED_STATEMENT_WORDS.contains(kw) && MsSqlDialect {}.is_select_item_alias(explicit, kw, parser)
+        (explicit || !reserved(parser)) && MsSqlDialect {}.is_select_item_alias(explicit, kw, parser)
     }
     fn is_table_factor_alias(&self, explicit: bool, kw: &Keyword, parser: &mut Parser) -> bool {
-        !RESERVED_STATEMENT_WORDS.contains(kw) && MsSqlDialect {}.is_table_factor_alias(explicit, kw, parser)
+        (explicit || !reserved(parser)) && MsSqlDialect {}.is_table_factor_alias(explicit, kw, parser)
     }
     // Every other method the SQL Server dialect has of its own, as it answers it.
     fn is_delimited_identifier_start(&self, ch: char) -> bool {
@@ -140,7 +160,8 @@ impl Dialect for TSql {
 /// parser stops for one after a statement it has read whole.
 pub fn parse(sql: &str) -> Option<Vec<Statement>> {
     let dialect = TSql;
-    let mut tokens = Tokenizer::new(&dialect, sql).tokenize_with_location().ok()?;
+    let mut tokens = Tokenizer::new(&dialect, &text(sql)).tokenize_with_location().ok()?;
+    openjson_paths(&mut tokens);
     end_bare_returns(&mut tokens);
     // Each try that stops for a `;` adds one, before a token that had none, so the tries are bounded.
     for _ in 0..=tokens.len() {
@@ -159,6 +180,48 @@ pub fn parse(sql: &str) -> Option<Vec<Statement>> {
         tokens.insert(at, TokenWithSpan::wrap(Token::SemiColon));
     }
     None
+}
+
+/// The batch as the parser is handed it. SQL Server ends a `--` comment at a carriage return as at a
+/// line feed (the lexical rules' `carriage_return_ends_comment`), where sqlparser runs it on to the
+/// line feed, so that the statement after a lone carriage return would be read as part of the
+/// comment: each comment that ends at one, as the engine's lexer reads the batch, ends at a line
+/// feed in its place, which keeps every offset.
+pub fn text(sql: &str) -> std::borrow::Cow<'_, str> {
+    let Ok(lexed) = crate::lex::lex(sql, crate::dialect::Dialect::Sqlserver) else { return sql.into() };
+    let b = sql.as_bytes();
+    let ends: Vec<usize> = lexed.opaque.iter().filter(|&&(start, end)| b[start..].starts_with(b"--") && b.get(end) == Some(&b'\r') && b.get(end + 1) != Some(&b'\n')).map(|&(_, end)| end).collect();
+    if ends.is_empty() {
+        return sql.into();
+    }
+    let mut out = b.to_vec();
+    for end in ends {
+        out[end] = b'\n';
+    }
+    String::from_utf8(out).map_or(sql.into(), Into::into)
+}
+
+/// sqlparser takes OPENJSON's second argument as a value, but tokenizes a path variable
+/// as an identifier. A placeholder keeps its spelling and span, including in a probe.
+fn openjson_paths(tokens: &mut [TokenWithSpan]) {
+    let mut parens = Vec::new();
+    let mut previous: Option<&Token> = None;
+    let mut openjson = false;
+    for t in tokens {
+        match &t.token {
+            Token::Whitespace(_) => continue,
+            Token::LParen => parens.push(openjson),
+            Token::RParen => {
+                parens.pop();
+            }
+            Token::Word(w) if w.quote_style.is_none() && w.value.starts_with('@') && matches!(previous, Some(Token::Comma)) && parens.last() == Some(&true) => {
+                t.token = Token::Placeholder(w.value.clone());
+            }
+            _ => {}
+        }
+        openjson = matches!(&t.token, Token::Word(w) if w.keyword == Keyword::OPENJSON && w.quote_style.is_none()) && !matches!(previous, Some(Token::Period));
+        previous = Some(&t.token);
+    }
 }
 
 /// A `;` after each `return` that a statement follows, which returns no value.
@@ -188,8 +251,9 @@ pub struct Found<'a> {
     /// The batch's `declare`s before the statement, each with its `;`, which a probe of its
     /// columns starts with.
     pub prelude: String,
-    /// The variables declared before the statement, each with its type's name (`nvarchar`), but
-    /// table variables.
+    /// The variables declared before the statement, each with its type's name as SQL Server's
+    /// catalog writes it ([`crate::cardinality::system_type`]: `real` of `float(24)`), but table
+    /// variables.
     pub variables: Vec<(String, String)>,
 }
 
@@ -254,30 +318,33 @@ fn visit<'a>(statements: &'a [Statement], conditional: bool, w: &mut Walk<'a>) -
                     w.prelude.push_str(&format!("DECLARE {declare};\n"));
                     if let (Some(name), Some(ty)) = (declare.names.first(), &declare.data_type) {
                         if !matches!(ty, DataType::Table(_) | DataType::NamedTable { .. }) {
-                            let ty = ty.to_string();
-                            w.variables.push((name.value.clone(), ty.split('(').next().unwrap_or_default().trim().to_ascii_lowercase()));
+                            w.variables.push((name.value.clone(), crate::cardinality::system_type(ty)));
                         }
                     }
                 }
             }
-            Statement::Set(_) => {
-                let text = statement.to_string().to_ascii_lowercase();
-                if NARROWING_OPTIONS.iter().any(|o| text.contains(o)) && text.contains("off") {
+            // An option's `set`, read as its names and its value: a variable's `set` changes none,
+            // whatever text it assigns.
+            Statement::Set(Set::SetSessionParam(SetSessionParamKind::Generic(option))) => {
+                let named = |n: &String| NARROWING_OPTIONS.contains(&n.trim_matches(['[', ']', '"']).to_ascii_lowercase().as_str());
+                if option.value.eq_ignore_ascii_case("off") && option.names.iter().any(named) {
                     w.options_off = true;
                 }
             }
+            Statement::Set(_) => {}
             Statement::Return(_) => w.returned = true,
             Statement::Print(_) | Statement::Throw(_) | Statement::RaisError { .. } => {}
+            // A write, WITH-led or not, sends rows where its OUTPUT does.
+            _ if crate::sqlserver::write(statement).is_some() => {
+                if crate::sqlserver::write(statement).is_some_and(outputs) {
+                    found(statement, conditional, true, w);
+                }
+            }
             Statement::Query(q) => {
                 if makes_rows(q) {
                     found(statement, conditional, true, w);
                 }
             }
-            Statement::Insert(i) if returns(&i.output) => found(statement, conditional, true, w),
-            Statement::Update(u) if returns(&u.output) => found(statement, conditional, true, w),
-            Statement::Delete(d) if returns(&d.output) => found(statement, conditional, true, w),
-            Statement::Merge(m) if returns(&m.output) => found(statement, conditional, true, w),
-            Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => {}
             Statement::Execute { .. } => found(statement, conditional, false, w),
             _ => w.unknown = true,
         }
@@ -328,19 +395,16 @@ fn loop_body(c: &ConditionalStatements) -> (&[Statement], &[Statement]) {
     }
 }
 
-/// Whether a write's `output` sends rows, rather than filling a table.
-fn returns(o: &Option<OutputClause>) -> bool {
-    matches!(o, Some(OutputClause::Output { into_table: None, .. }))
+/// Whether a write sends the rows of its OUTPUT, rather than filling a table with them.
+fn outputs(write: &Statement) -> bool {
+    matches!(crate::sqlserver::output(write), Some(OutputClause::Output { into_table: None, .. }))
 }
 
-/// Whether a `select` sends rows: one that fills a table (`into`) or assigns variables does not. The
-/// parser reads `select @n = count(*)` as a column named `@n`.
+/// Whether a `select` sends rows: one that fills a table (`into`) or assigns variables does not,
+/// which its first arm says for a UNION's every arm. The parser reads `select @n = count(*)` as a
+/// column named `@n`.
 fn makes_rows(q: &Query) -> bool {
-    match q.body.as_ref() {
-        SetExpr::Select(s) => s.into.is_none() && !s.projection.iter().any(|item| matches!(item, SelectItem::ExprWithAlias { alias, .. } if alias.value.starts_with('@'))),
-        SetExpr::Query(q) => makes_rows(q),
-        _ => true,
-    }
+    crate::sqlserver::first_select(q).is_none_or(|s| s.into.is_none() && !s.projection.iter().any(|item| matches!(item, SelectItem::ExprWithAlias { alias, .. } if crate::reads::variable(alias))))
 }
 
 #[cfg(test)]
@@ -364,6 +428,11 @@ mod tests {
         assert_eq!(results("if @f = 1 return; select id from orders")[0].1, false);
         // An option the rules rest on, turned off, stops them reading the statement.
         assert_eq!(results("set ansi_warnings off; select n + 1 as m from t")[0].2, false);
+        assert_eq!(results("set ansi_defaults off; select max(n) as m from t where n = @p having count(*) > 0")[0].2, false);
+        assert_eq!(results("set nocount on; set ansi_padding, ANSI_NULLS off; select n from t where n = @p")[0].2, false);
+        // A variable's text names no option, nor does an option turned on.
+        assert_eq!(results("declare @msg nvarchar(100); set @msg = N'set ansi_defaults off'; select n + 1 as m from t")[0].2, true);
+        assert_eq!(results("set ansi_warnings on; set statistics io on; select n + 1 as m from t")[0].2, true);
         // So does a statement the engine does not follow, as a `use` of another database.
         assert_eq!(results("use otherdb; select n + 1 as m from dbo.t where id = @id")[0].2, false);
         assert_eq!(results("select n + 1 as m from dbo.t where id = @id; use otherdb")[0].2, true);
@@ -377,6 +446,9 @@ mod tests {
         assert_eq!(per_run("if @f = 1 select 1 as a else select 2 as a"), 1);
         assert_eq!(per_run("declare @i int = 0; while @i < 3 begin set @i = @i + 1; select @i as i end"), 2);
         assert_eq!(per_run("insert into t (a) values (1); update t set a = 2"), 0);
+        // `select @n = 1` assigns a variable, where `[@n]` is an alias like any other.
+        assert_eq!(per_run("select @n = 1; select 3 as other"), 1);
+        assert_eq!(per_run("select 1 as [@result] union all select 2; select 3 as other"), 2);
     }
 
     #[test]
@@ -393,9 +465,21 @@ mod tests {
         let statements = parse("declare @a int = 1, @b nvarchar(10) = N'x'\ndeclare @t table (id int)\nselect @a as a, @b as b").unwrap();
         assert_eq!(read_prelude(&statements), "DECLARE @a INT = 1;\nDECLARE @b NVARCHAR(10) = N'x';\nDECLARE @t TABLE(id INT);\n");
         assert_eq!(read(&statements).results[0].variables, [("@a".to_string(), "int".to_string()), ("@b".to_string(), "nvarchar".to_string())]);
+        // A `float` of at most 24 bits is declared a `real`, and any wider a `float`.
+        let statements = parse("declare @r float(24) = 1, @f float(25) = 1, @q [real] = 1, @d double precision = 1\nselect @r as r").unwrap();
+        let types: Vec<String> = read(&statements).results[0].variables.iter().map(|(_, ty)| ty.clone()).collect();
+        assert_eq!(types, ["real", "float", "real", "float"]);
         // A word that only looks like `return`, and a `case … end` in a block.
         assert!(parse("select [return] from t").is_some());
         assert_eq!(per_run_of("while @i < 3 begin set @i = case when @i > 1 then 3 else @i + 1 end select @i as i end"), 2);
+    }
+
+    #[test]
+    fn openjson_keeps_a_variable_path_in_the_probe() {
+        let sql = "select j.value from openjson(concat(@a, @b), /* path */ @path) j";
+        let printed = parse(sql).unwrap()[0].to_string();
+        assert!(printed.to_ascii_lowercase().contains("openjson(concat(@a, @b), @path)"), "{printed}");
+        assert_eq!(parse(&printed).unwrap()[0].to_string(), printed);
     }
 
     #[test]
@@ -406,9 +490,16 @@ mod tests {
         assert_eq!(kinds("select * from t\nbegin transaction\nrollback"), ["SELECT", "BEGIN", "ROLLBACK"]);
         // An UPDATE's SET on its own line is still its own.
         assert_eq!(kinds("update t\nset a = 1"), ["UPDATE"]);
+        // A one-word statement on its own line, as the server reads it.
+        assert_eq!(kinds("select 1 as a\nreturn"), ["SELECT", "RETURN"]);
+        assert_eq!(kinds("select * from t\nreturn"), ["SELECT", "RETURN"]);
         // Everything else reads as the SQL Server dialect reads it.
         for sql in [
             "select top (5) [id], t.[name] n from dbo.t with (nolock) where x = N'a' and y = $5 order by id offset 1 rows",
+            "select top 10 percent with ties name collate Latin1_General_BIN2 as n, row_number() over (order by id) as r from t a cross apply string_split(a.tags, ',') s outer apply (select 1 as one) o option (recompile)",
+            "select p.[1] from (select k, v from t) s pivot (max(v) for k in ([1], [2])) p",
+            "select id from t for system_time as of '2024-01-01' h where id = 1",
+            "select [key], [user], [file] from t [order]",
             "if @f = 1 begin select 1 as a; end else select 2 as b",
             "declare @t table (id int not null primary key); insert into @t (id) output inserted.id select id from t",
             "merge t using s on t.id = s.id when matched then update set a = s.a output inserted.id;",
@@ -419,6 +510,30 @@ mod tests {
             options.require_semicolon_stmt_delimiter = false;
             let theirs = format!("{:?}", Parser::new(&MsSqlDialect {}).with_options(options).try_with_sql(sql).unwrap().parse_statements().ok());
             assert_eq!(ours, theirs, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_carriage_return_ends_a_line_comment() {
+        // As SQL Server reads it: the statement after a lone carriage return is one of its own.
+        let kinds = |sql: &str| parse(sql).unwrap().iter().map(|s| s.to_string().split(' ').next().unwrap_or_default().to_string()).collect::<Vec<_>>();
+        assert_eq!(kinds("select id from t -- one row\rdelete from t where id = 1"), ["SELECT", "DELETE"]);
+        assert_eq!(text("select 1 as a -- x\r\nselect 2 as b"), "select 1 as a -- x\r\nselect 2 as b");
+        // In a string, a name or a block comment, a carriage return is the text's own.
+        for sql in ["select 'a\rb' as x", "select 1 as [a\rb]", "select 1 as a /* x\r */"] {
+            assert_eq!(text(sql), sql);
+        }
+    }
+
+    #[test]
+    fn a_reserved_word_without_as_is_never_an_alias() {
+        // After a select item or a table, a reserved word starts a statement of its own, or the batch
+        // is one the parser does not read: never one statement that takes it as an alias.
+        assert!(RESERVED.windows(2).all(|w| w[0] < w[1]));
+        for word in RESERVED.iter().flat_map(|w| [w.to_string(), w.to_ascii_lowercase()]) {
+            for sql in [format!("select 1 {word}"), format!("select * from t {word}"), format!("select 1 as a\n{word}")] {
+                assert!(parse(&sql).is_none_or(|s| s.len() > 1), "{sql}: {:?}", parse(&sql));
+            }
         }
     }
 

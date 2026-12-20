@@ -59,6 +59,7 @@ const STATEMENTS = [
   "insert into users (id, email, kind, n) values (:id, :email, :kind, :n) on conflict (id) do nothing returning id, kind",
   "insert into audit (note, d) values (:note, :d) returning id, at, d",
   "update users set name = :name where id = :id returning email, c",
+  "update users set tags[1] = :tag where id = :id",
   "select (x).a, x.b from pairs() x",
   "select id, x from parent",
   "insert into accounts :a::rows(name text not null, role? text not null) returning id, role",
@@ -92,6 +93,7 @@ const KINDS: [string, RegExp][] = [
   ["EXTENSION_TABLES_QUERY", /d\.deptype OPERATOR\(pg_catalog\.=\) 'e'::pg_catalog\."char"/],
   ["OPERATORS_QUERY", /'operator'::pg_catalog\.text/],
   ["USER_OPERATORS_QUERY", /SELECT DISTINCT o\.oprname::pg_catalog\.text FROM pg_catalog\.pg_operator o WHERE/],
+  ["PART_REFUSALS_QUERY", /UNION ALL SELECT DISTINCT r\.name, NULL::pg_catalog\.int4, a\.attname/],
   ["REFUSES_NULL_QUERY", /domains\(attrelid, attnum, oid\)/],
   ["CHECKS_QUERY", /standard_conforming_strings/],
   ["COMMENTS_QUERY", /d\.description FROM/],
@@ -100,16 +102,16 @@ const KINDS: [string, RegExp][] = [
   ["UNIQUE_KEYS_QUERY", /indimmediate/],
   ["ARBITERS_QUERY", /NOT i\.indisexclusion/],
   ["COLUMNS_QUERY", /'S'::pg_catalog/],
+  // Before FUNCTIONS_QUERY, whose first columns it shares.
+  ["ATTRIBUTE_FUNCTIONS_QUERY", /p\.pronargs OPERATOR\(pg_catalog\.-\) p\.pronargdefaults/],
   ["FUNCTIONS_QUERY", /bool_or\(p\.proretset\)/],
   ["BODIES_QUERY", /pg_function_is_visible/],
   ["SET_RETURNING_OPERATORS_QUERY", /JOIN pg_catalog\.pg_proc p ON .* WHERE p\.proretset/],
-  ["SET_RETURNING_ATTRIBUTES_QUERY", /WHERE p\.proretset AND p\.pronargs/],
   ["MUTABLE_OPERATORS_QUERY", /JOIN pg_catalog\.pg_proc p ON .* WHERE p\.provolatile/],
   ["TRIGGERS_QUERY", /AS skipping/],
   ["RELATION_TYPES_QUERY", /wanted AS/],
   ["TYPE_QUERY", /^SELECT t\.oid::pg_catalog\.int8.* WHERE t\.oid OPERATOR\(pg_catalog\.=\) ANY \(\$1/s],
   ["PG_TABLE_QUERY", /^SELECT a\.attname::pg_catalog\.text, b\.typname/],
-  ["PROBE_QUERY", /pg_extension/],
   ["RELNAMES_QUERY", /^SELECT c\.oid::pg_catalog\.int8, c\.relname::pg_catalog\.text FROM pg_catalog\.pg_class c WHERE/],
   ["ATTNOTNULL_QUERY", /^SELECT a\.attrelid::pg_catalog\.int8, a\.attnum::pg_catalog\.int4 FROM pg_catalog\.pg_attribute a JOIN/],
 ];
@@ -269,6 +271,14 @@ test("every catalog query answers the same rows under a search path that puts a 
           const ownRows = (rs: unknown[][]) => rs.filter((r) => r[1] === "pg_catalog").map((r) => [...r.slice(0, 2), ...r.slice(3)]);
           again = ownRows(again);
           expected = ownRows(expected);
+        }
+        // The attribute query lists the functions of a user's one argument can call, as the hostile
+        // ones are: the server's rows hold, but for their names.
+        if (kind === "ATTRIBUTE_FUNCTIONS_QUERY") {
+          const defined = new Set([...hostile().matchAll(/create (?:function|aggregate) \w+\.(\w+)\(/g)].map((m) => m[1]));
+          const servers = (rs: unknown[][]) => rs.filter((r) => !defined.has(r[0] as string));
+          again = servers(again);
+          expected = servers(expected);
         }
         // The functions query says which names have a function of a user's, as the hostile ones are,
         // and so which are aggregates alone.

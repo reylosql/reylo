@@ -21,7 +21,7 @@ The model is [zod.dev](https://zod.dev): one short sentence, then the example.
 
 - **One fact at a time, each with its own example.** A feature with several behaviors gets a sentence and an example for each, in turn, never one sentence that joins them. Not "To override `DATABASE_URL`, set `direct_url` in `.reylo.yaml`. It reads other variables, with a fallback after `:-` as in a shell:" over one example, but "To override `DATABASE_URL`, set `direct_url` in `.reylo.yaml`:", its example; "You can interpolate other environment variables:", its example; "You can define fallbacks with `:-`, as in a shell:", its example.
 - **A link is part of a sentence that says something.** A parenthetical link after a fact is fine: "Prints what Reylo infers for each statement ([Inference](/inference))". A sentence whose only job is to point elsewhere is not (below).
-- **An enumeration leaves the sentence.** Three or more code tokens in a row become a list, a table or a code block.
+- **An enumeration leaves the sentence, and inline code stays light.** Three or more code tokens in a row become a list, a table or a code block, and a single prose paragraph never packs five or more backticked filenames, flags, or identifiers. Break discovery rules and path lists into short bullets or a `<Details>` disclosure.
 - **Imperative and direct.** "Hover over a query to see its types." Not "When you hover over a query, its types are shown."
 - **Never open a sentence with inline code**, or with a lowercase word. Lead with a plain verb phrase, the way a person would say it: "Calling `.run()` on such a row throws.", "The `--watch` flag pushes again on each save." Not a contortion that only moves the code: "Reading such a row, `.run()` throws."
 - **Name a thing by what it is**, not by what a library's examples call its variable. What `drizzle(client)` returns is a Drizzle connection: "a Drizzle database" makes Drizzle sound like a database. A variable's name goes in inline code, as `db`, never as a plain word.
@@ -45,7 +45,7 @@ Cut each of these on sight. None carries a fact.
 - **A page opens with one short sentence**, alone. Never go from the title straight into an h2: something of the page's own goes between.
 - **A section opens with one short sentence.** The first paragraph is two sentences at most; what more it needs follows the example.
 - **Never one h3 under an h2**, or one h4 under an h3. Two subsections or none: promote the one, or fold it into the parent.
-- **Sibling headings share one form.** At one level of one section, all gerunds ("Trying a change", "Dropping and renaming", "Keeping a change made by hand") or all noun phrases, never a mix.
+- **Sibling headings share one form.** At one level of one section, all gerunds ("Trying a change", "Dropping and renaming", "Keeping a change made by hand") or all noun phrases, never a mix. Guide titles always start with a gerund ("Migrating from Drizzle", "Running a database per tenant", "Writing custom lint rules").
 - **A command, flag or file is its own heading** where a section is its reference: `### reylo migrate new`. A file a prose heading is about sits at the heading's right as an aside chip: `## Schema <code className="dk-aside">schema.sql</code>`.
 - **A preview is marked by its chip, never a callout.** A section on a feature that may still change ends its heading with `[preview]`, before any `[#id]`: `## Batches [preview]`. That draws a Preview chip on the heading and its entry in the table of contents, and writes "(preview)" in the page's Markdown. A whole page in preview takes `badge: 'Preview'` on its entry in `site/lib/layout.shared.tsx`, which puts the chip in the sidebar and on its title.
 - **Order by the reader's task.** What they need first (get it working), then each capability with its example, then the alternatives, then internals. On a landing page, follow the workflow: model the schema, iterate, generate a migration, ship it.
@@ -72,7 +72,7 @@ Cut each of these on sight. None carries a fact.
 
 ## Code blocks and cards
 
-- **A long block scrolls.** A block that would run past a screenful, such as a JSON analysis, takes a max height and scrolls inside itself. A first example is small enough that it never scrolls.
+- **A long block scrolls, and `maxLines` is opt-in.** Code blocks scroll past 600px (about 26 lines); add `full` on the fence to show every line past that. For long outputs a reader skims rather than reads — a generated schema or file, a lockfile, or a terminal dump — cap height with `maxLines` (13 lines before scrolling) or `maxLines=20` (N lines). Never put `maxLines` on the example a section teaches, a quick start, or a block with a pinned `^?` hover card. A first example is small enough that it never scrolls.
 - **Hover, don't link away.** Where a reader may want the definition behind a name, give it a dotted underline and show it on hover, as Twoslash does: a table's `create table` behind its name in a query. A page-level schema sits behind one "View schema" hover, or in a collapsed disclosure.
 - **One card height.** Cards a reader flips between, such as the homepage's examples, are as tall as what sits beside them, and never taller: no card pads to its tallest sibling while the list beside it ends far above.
 
@@ -80,7 +80,7 @@ Cut each of these on sight. None carries a fact.
 
 - **What the reader picks never changes by itself.** No tab, dialect or example turns on a timer: it shows Postgres, or the first, until the reader picks another. No script reads the scroll position to move, hide or restyle anything; an element that should travel with the page and stay is `position: sticky`.
 - **Every new or changed UI gets an optical pass** before anyone sees it: icons against their labels, labels against their buttons, measured from the ink, not the boxes. A chip, a code token or a badge looks the same wherever it appears: the table of contents, the page list, the pager and the prose.
-- **A design that doesn't exist yet is a page, not a screenshot.** Mock it as one self-contained HTML file, every image inside it as a `data:` URI.
+- **Show screenshots in every UI review, not just a live link.** Capture clean 2× screenshots (dark and light, desktop and phone, with any prototype chrome hidden) and include them directly when handing off a visual change or variant set — paired with a self-contained HTML gallery (all images inlined as `data:` URIs) when comparing multiple variants or states. Live dev servers stop across restarts and cannot be opened away from the machine.
 - **Light and dark both**, and a phone.
 
 ## Copy someone hands you
@@ -102,4 +102,4 @@ reylo.dev serves the `release` branch, which each release moves to its tag, so t
 
   It prints every sentence over 20 words or with three or more joints (commas, colons, semicolons, a parenthesis), with its line.
 - Read the rendered page, not the source: a component such as `<Analyzed>` or a tab group can put two blocks side by side that the source doesn't show.
-- Screenshot every section you changed, desktop and phone, dark and light, and look at it.
+- Screenshot every section you changed, desktop and phone, dark and light, look at it, and include the decisive screenshots in the handoff.

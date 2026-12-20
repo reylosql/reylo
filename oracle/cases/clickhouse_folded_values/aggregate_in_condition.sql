@@ -1,0 +1,1 @@
+SELECT CASE WHEN count() > 0 THEN max(c0) ELSE 0 END AS c FROM t1_3

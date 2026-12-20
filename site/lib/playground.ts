@@ -16,7 +16,7 @@ import mysql from 'mysql2/promise';
 import postgres from 'postgres';
 import { Session } from '../../src/analyze.ts';
 import { analysisWithBases } from '../../src/engine-type.ts';
-import { ident, orNull, renderParamType, renderType } from '../../src/render.ts';
+import { moduleTypes } from '../../src/module-types.ts';
 import { mdxOptions } from './mdx-options.ts';
 import { pageFiles } from './page-files.ts';
 import { collectFiles, DIALECT_NAME, INFERENCE_CARD_LAYOUT, SCHEMA_FILE, type Dialect as PageDialect } from './remark-mapper.ts';
@@ -145,12 +145,9 @@ async function typesOf(dialect: Dialect, schema: string, written: string): Promi
   if (analysis.diagnostics.length) return { error: analysis.diagnostics.map((d) => d.message).join('\n') };
   const untyped = analysis.params.filter((q) => q.type.kind === 'unknown');
   if (untyped.length && s.project.strictParams) return { error: `Nothing in the statement types ${untyped.map((q) => `:${q.name}`).join(', ')}; give it a cast.` };
-  const params = analysis.params.map((q) => {
-    const rendered = (q.type.kind === 'unknown' ? 'unknown' : (q.nullable ? orNull(renderParamType(q.type, dialect, false, q.members)) : renderParamType(q.type, dialect, false, q.members)));
-    return `${ident(q.name)}: ${rendered}`;
-  });
-  const columns = analysis.columns.map((c) => `${ident(c.name)}: ${c.nullable ? orNull(renderType(c.type, dialect)) : renderType(c.type, dialect)}`);
-  return { params: params.length ? `{ ${params.join('; ')} }` : undefined, row: columns.length ? `{ ${columns.join('; ')} }` : 'never', cardinality: analysis.cardinality === 'at_most_one' ? 'maybeOne' : analysis.cardinality };
+  const { params, row, cardinality } = moduleTypes(written, outcome.analysis, dialect, undefined, { strictParams: false });
+  if (!cardinality) return { error: 'The statement has no type.' };
+  return { params: analysis.params.length ? params : undefined, row, cardinality };
 }
 
 /** A fenced block that no line of its text can close. */

@@ -1,0 +1,1266 @@
+/* ── Homepage blueprint layout (components/home-landing.tsx) ──────────────────
+   Full-page architectural blueprint layout over a centered sentence-and-visual scroll and closing
+   CTA: sticky announcement banner above the nav, continuous 1024px (16 × 64px exact) vertical rails
+   with `+` crosshairs, glowing yellow beat indices, and an open glowing emblem hero over a 64px
+   drafting grid. Whole-pixel line heights throughout; zero scroll listeners. */
+
+/* Smooth anchor scrolling for Explore inference / Explore migrations when motion is allowed. */
+@media (prefers-reduced-motion: no-preference) {
+  html:has(.rh-bp-page) {
+    scroll-behavior: smooth;
+  }
+}
+
+/* Keep the nav's "Leave a star!" note above the hero grid beneath it, yet below the sticky top bar. */
+.rh-bp-page .ml-nav {
+  position: relative;
+  z-index: 10;
+}
+
+/* Inline code inside sentence headings and commentary notes. */
+.rh-beat-h code {
+  font-family: var(--font-code);
+  font-size: 0.85em;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  padding: 0.08em 0.32em;
+  border-radius: 0.4375rem;
+  background: color-mix(in oklab, var(--color-fd-foreground) 10%, transparent);
+  color: var(--color-fd-headings);
+}
+
+.rh-beat-note code {
+  font-family: var(--font-code);
+  font-size: 0.88em;
+  padding: 0.14em 0.38em;
+  border-radius: 0.375rem;
+  background: color-mix(in oklab, var(--color-fd-foreground) 10%, transparent);
+  color: var(--color-fd-foreground);
+}
+
+/* ── Optically balanced NEW chip ──
+   Whole-pixel 20px pill on an 11px/12px Geist Mono line; symmetric flex centering puts the capitals
+   dead-centre vertically rather than sinking toward the bottom rim (measured at 6x: 0.00px offset). */
+.rh-new-chip {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 20px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: var(--dk-accent);
+  font-family: var(--font-code);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 12px;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: #160c08;
+}
+
+.rh-new-chip > span {
+  display: block;
+}
+
+/* ── Sticky top announcement banner (above the main navigation bar) ── */
+.rh-top-banner {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  width: 100%;
+  border-bottom: 1px solid var(--color-fd-border);
+  background: color-mix(in oklab, var(--color-fd-card) 86%, var(--color-fd-background));
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+
+.dark .rh-top-banner {
+  background: rgb(18 18 18 / 0.86);
+}
+
+.rh-top-banner-link {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.625rem;
+  max-width: 1026px;
+  min-height: 2.5rem;
+  margin: 0 auto;
+  padding: 0.5rem 1.5rem;
+  font-size: 0.8125rem;
+  line-height: 1.25rem;
+  color: var(--color-fd-muted-foreground);
+  text-decoration: none;
+}
+
+.rh-top-banner-title {
+  color: var(--color-fd-foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rh-top-banner-arrow {
+  flex: none;
+  color: var(--color-fd-muted-foreground);
+  /* Unicode arrow sat +0.92px low against the 13px title cap band (6x ink measurement); lift to level. */
+  translate: 0 -0.75px;
+  transition: transform 150ms, color 150ms;
+}
+
+.rh-top-banner-link:hover .rh-top-banner-title,
+.rh-top-banner-link:hover .rh-top-banner-arrow {
+  color: var(--color-fd-headings);
+}
+
+.rh-top-banner-link:hover .rh-top-banner-arrow {
+  transform: translateX(3px);
+}
+
+/* ── Hero actions (scoped to the hero so .ml-end keeps the original 4rem CTA sizing) ── */
+.rh-hero-actions .ml-big {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 0.875rem;
+}
+
+.rh-hero-actions .ml-install.ml-centered {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.rh-hero-actions .ml-centered .ml-agent {
+  display: inline-flex;
+  margin-inline: auto;
+}
+
+.rh-hero-actions .ml-cmd {
+  height: 3.25rem;
+  padding: 0 0.5rem 0 1.25rem;
+  font-size: 1rem;
+  border-radius: 0;
+}
+
+.rh-hero-actions .ml-copybtn {
+  width: 2.375rem;
+  height: 2.375rem;
+  margin-left: auto;
+}
+
+.rh-hero-actions .ml-docs {
+  height: 3.25rem;
+  padding: 0 1.375rem;
+  font-size: 0.9375rem;
+  line-height: 1.25rem;
+  border-radius: 0;
+}
+
+.rh-hero-actions .ml-docs-primary {
+  height: calc(3.25rem - 1px);
+}
+
+/* Override global.css's -0.94px (sized for a 4rem button) for the 3.25rem hero button. */
+.rh-hero-actions .ml-docs-primary svg {
+  translate: 0 -0.3125px;
+}
+
+.rh-agent-primary {
+  cursor: pointer;
+}
+
+.rh-agent-primary svg {
+  width: 1rem;
+  height: 1rem;
+  flex: none;
+}
+
+.rh-agent-primary .ml-agent-label {
+  display: inline-grid;
+  justify-items: center;
+  text-decoration: none;
+}
+
+.rh-agent-primary .ml-agent-label > span {
+  grid-area: 1 / 1;
+  visibility: hidden;
+}
+
+.rh-agent-primary .ml-agent-label > span[data-shown] {
+  visibility: visible;
+}
+
+/* ── Open glowing emblem, wordmark & tagline ── */
+.rh-bp-mark {
+  display: block;
+  width: auto;
+  height: 4.5rem;
+  color: var(--dk-accent);
+  overflow: visible;
+}
+
+.rh-bp-mark-migrate {
+  height: 5rem;
+}
+
+.rh-bp-word {
+  margin: 1.375rem 0 0;
+  font-family: 'Orbitron', var(--font-text);
+  font-size: clamp(3rem, 6.5vw, 4.5rem);
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  color: var(--color-fd-headings);
+}
+
+.rh-bp-word-migrate {
+  font-size: clamp(2.125rem, 5.5vw, 4rem);
+}
+
+.rh-bp-tagline {
+  margin: 1rem auto 0;
+  max-width: 44rem;
+  font-size: clamp(1.0625rem, 1.9vw, 1.25rem);
+  font-weight: 450;
+  line-height: 1.75rem;
+  letter-spacing: -0.015em;
+  color: color-mix(in oklab, var(--color-fd-foreground) 72%, var(--color-fd-muted-foreground));
+  text-wrap: balance;
+}
+
+/* ── Full-page blueprint architectural system ────────────────────────────────
+   Two continuous 1px vertical rails at 1024px (16 × 64px exact) running from nav to footer, with
+   full-width horizontal hairline seams and precision `+` drafting crosshairs at every intersection.
+   The hero grid cell is 64px × 64px anchored at (0, 0) so every vertical line hits both rails exact. */
+.rh-bp-nav-wrap {
+  position: relative;
+  z-index: 10;
+  border-bottom: 1px solid var(--color-fd-border);
+}
+
+/* Align nav and footer flush with the exact 1026px vertical blueprint rails. */
+.rh-bp-page .ml-nav,
+.rh-bp-page .ml-foot {
+  max-width: 1026px;
+  padding-inline: 0;
+}
+
+.rh-bp-rails {
+  /* 1024px inner width + 2px borders = 1026px box so 16 × 64px grid lines meet both rails exact. */
+  width: min(1026px, calc(100% - 3rem));
+  margin: 0 auto;
+  border-left: 1px solid var(--color-fd-border);
+  border-right: 1px solid var(--color-fd-border);
+}
+
+.rh-bp-band {
+  position: relative;
+  border-bottom: 1px solid var(--color-fd-border);
+}
+
+/* Precision `+` crosshairs centred on the 1px vertical/horizontal intersections. */
+.rh-xhair {
+  position: absolute;
+  width: 11px;
+  height: 11px;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.rh-xhair::before,
+.rh-xhair::after {
+  content: '';
+  position: absolute;
+  background: var(--color-fd-muted-foreground);
+  opacity: 0.65;
+}
+
+.rh-xhair::before {
+  top: 5px;
+  left: 0;
+  width: 11px;
+  height: 1px;
+}
+
+.rh-xhair::after {
+  left: 5px;
+  top: 0;
+  width: 1px;
+  height: 11px;
+}
+
+.rh-xhair-tl { top: -6px; left: -6px; }
+.rh-xhair-tr { top: -6px; right: -6px; }
+.rh-xhair-bl { bottom: -6px; left: -6px; }
+.rh-xhair-br { bottom: -6px; right: -6px; }
+.rh-xhair-tc { top: -6px; left: calc(50% - 6px); }
+.rh-xhair-bc { bottom: -6px; left: calc(50% - 6px); }
+
+/* Blueprint hero cell — background layers clip inside .rh-bp-bg so the top `+` crosshairs sit
+   cleanly on the nav-to-rail intersection without clipping. */
+.rh-bp-hero {
+  position: relative;
+  padding: 4.75rem 2.5rem 4.25rem;
+  text-align: center;
+}
+
+.rh-bp-bg {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.rh-bp-grid {
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(to right, color-mix(in oklab, var(--color-fd-foreground) 6%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in oklab, var(--color-fd-foreground) 6%, transparent) 1px, transparent 1px);
+  background-size: 64px 64px;
+  background-position: -1px -1px;
+  -webkit-mask-image: radial-gradient(ellipse 80% 80% at 50% 48%, #000 40%, transparent 100%);
+  mask-image: radial-gradient(ellipse 80% 80% at 50% 48%, #000 40%, transparent 100%);
+}
+
+.rh-bp-aura {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(ellipse 46% 48% at 50% 34%, color-mix(in oklab, var(--dk-accent) 11%, transparent), transparent 72%);
+}
+
+.dark .rh-bp-aura {
+  background: radial-gradient(ellipse 46% 48% at 50% 34%, rgb(251 196 14 / 0.12), transparent 72%);
+}
+
+.rh-bp-hero-inner {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.rh-bp-hero .rh-hero-actions {
+  margin-top: 2rem;
+}
+
+/* ── Database logo strip directly under the hero ── */
+.rh-bp-dbs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.875rem 2rem;
+  padding: 1.375rem 2rem;
+}
+
+.rh-bp-dbs-label {
+  font: 600 0.75rem/1rem var(--font-code);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--color-fd-muted-foreground);
+  opacity: 0.78;
+}
+
+.rh-bp-dbs-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.875rem 1.75rem;
+}
+
+.rh-bp-db {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font: 500 0.875rem/1.25rem var(--font-text);
+  color: var(--color-fd-muted-foreground);
+  text-decoration: none;
+  transition: color 120ms;
+}
+
+.rh-bp-db:hover {
+  color: var(--color-fd-headings);
+}
+
+.rh-bp-db svg {
+  width: auto;
+  max-width: 2rem;
+  height: 1.125rem;
+  flex: none;
+  /* Lifts the 18px logo onto the 14px name's cap band (matched to .rh-logos optical offset). */
+  translate: 0 -0.75px;
+}
+
+.rh-bp-db-preview {
+  padding: 2.5px 6px 2px;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 999px;
+  font: 500 0.625rem/10px var(--font-code);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--color-fd-muted-foreground);
+}
+
+/* ── Blueprint beat cells (unboxed centered sentence-and-visual rhythm) ── */
+.rh-bp-beat {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 5.25rem 3rem;
+  scroll-margin-top: 2.75rem;
+}
+
+/* Upper-left beat index (`01`–`13`): signature Reylo lightsaber yellow with warm glow. */
+.rh-bp-index {
+  position: absolute;
+  top: 1.25rem;
+  left: 1.5rem;
+  font: 600 0.8125rem/1rem var(--font-code);
+  letter-spacing: 0.08em;
+  color: hsl(39 94% 36%);
+  text-shadow: 0 0 10px rgb(251 196 14 / 0.34);
+  user-select: none;
+}
+
+.dark .rh-bp-index {
+  color: #ffd43b;
+  text-shadow:
+    0 0 6px rgb(255 212 59 / 0.72),
+    0 0 16px rgb(255 184 0 / 0.5),
+    0 0 28px rgb(255 184 0 / 0.24);
+}
+
+/* Prominent TypeScript | Rust section switcher centered above Beat 02's H2. */
+.rh-beat-lang {
+  margin-bottom: 1.5rem;
+}
+
+.rh-beat-lang .dk-variant-switch [role='tablist'] {
+  gap: 2px;
+  padding: 3px;
+  border-radius: 0;
+  background: var(--reylo-plate-bar);
+}
+
+.rh-beat-lang .dk-variant-switch [role='tab'] {
+  /* 5px/6px lifts Geist Mono 0.5px inside the 0px tab (ink-align.mjs: 0.00px). */
+  padding: 5px 14px 6px;
+  border-radius: 0;
+  font: 500 0.8125rem/1rem var(--font-code);
+}
+
+.dark .rh-beat-lang .dk-variant-switch [role='tablist'] {
+  background: var(--reylo-plate-bar);
+}
+
+.dark .rh-beat-lang .dk-variant-switch [role='tab'][data-state='active'],
+.dark .rh-beat-lang .dk-variant-switch:not(:has([role='tab'][data-state='active'])) [role='tab']:first-child {
+  color: var(--reylo-tab-on-fg);
+  background: var(--reylo-tab-on-bg);
+}
+
+.rh-beat-head {
+  max-width: 44rem;
+  text-align: center;
+}
+
+.rh-beat-h {
+  margin: 0;
+  font-size: clamp(1.625rem, 3vw, 2.375rem);
+  font-weight: 560;
+  line-height: 2.875rem;
+  letter-spacing: -0.028em;
+  color: var(--color-fd-headings);
+  text-wrap: balance;
+}
+
+.rh-beat-note {
+  margin: 1rem auto 0;
+  max-width: 39rem;
+  font-size: 1.0625rem;
+  line-height: 1.75rem;
+  color: var(--color-fd-muted-foreground);
+  text-wrap: balance;
+}
+
+.rh-bp-beat .rh-visual {
+  width: 100%;
+  margin-top: 2.75rem;
+}
+
+.rh-bp-beat.rh-beat-code .rh-visual {
+  max-width: 44rem;
+}
+
+.rh-bp-beat.rh-beat-medium .rh-visual {
+  max-width: 48rem;
+}
+
+.rh-bp-beat.rh-beat-wide .rh-visual {
+  max-width: 100%;
+}
+
+.rh-bp-beat.rh-beat-flush {
+  padding: 4.25rem 0 0;
+}
+
+.rh-bp-beat.rh-beat-flush .rh-beat-head {
+  padding: 0 3rem;
+}
+
+.rh-bp-beat.rh-beat-flush .rh-visual {
+  margin-top: 3rem;
+}
+
+.rh-bp-page .rh-bp-end.ml-end {
+  max-width: none;
+  margin: 0;
+  padding: 5.5rem 2.5rem 6.5rem;
+  border-top: 0;
+}
+
+/* Luminous accent seam along the CTA band's top border, meeting both blueprint rails cleanly,
+   paired with a downward ambient bloom clipped inside `.rh-bp-end-glow` so `<Crosshairs />` stay
+   unclipped at the rail intersections. */
+.rh-bp-cta-sep {
+  position: absolute;
+  top: -1px;
+  left: 0;
+  right: 0;
+  height: 1px;
+  z-index: 2;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    var(--color-fd-border) 0%,
+    var(--color-fd-border) 18%,
+    color-mix(in oklab, hsl(41 96% 48%) 82%, var(--color-fd-border)) 50%,
+    var(--color-fd-border) 82%,
+    var(--color-fd-border) 100%
+  );
+}
+
+.dark .rh-bp-cta-sep {
+  background: linear-gradient(
+    90deg,
+    var(--color-fd-border) 0%,
+    var(--color-fd-border) 18%,
+    color-mix(in oklab, var(--dk-accent) 70%, hsl(0 0% 25%)) 50%,
+    var(--color-fd-border) 82%,
+    var(--color-fd-border) 100%
+  );
+}
+
+.rh-bp-end-glow {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.dark .rh-bp-end-glow::before {
+  content: '';
+  position: absolute;
+  top: -6rem;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(44rem, 90%);
+  height: 14rem;
+  background: radial-gradient(ellipse at 50% 0%, rgb(251 196 14 / 0.18), transparent 72%);
+}
+
+.rh-bp-end-inner {
+  position: relative;
+  z-index: 1;
+}
+
+.rh-bp-page .ml-foot {
+  border-top: 0;
+}
+
+/* Keep Beat 01's 13-word overview sentence on two balanced lines above the split blueprint cells. */
+#overview .rh-beat-head {
+  max-width: 50rem;
+}
+
+/* ── Beat 01: Corner-ticked blueprint split cells (Reylo Engine + Reylo Migrate) ── */
+.rh-ov-grid {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: 100%;
+  border-top: 1px solid var(--color-fd-border);
+  text-align: left;
+}
+
+.rh-ov-card {
+  position: relative;
+  display: grid;
+  grid-template-rows: subgrid;
+  grid-row: span 4;
+  min-width: 0;
+  max-width: 100%;
+  text-decoration: none;
+  color: inherit;
+  transition: background-color 160ms;
+}
+
+.rh-ov-card:first-of-type {
+  border-right: 1px solid var(--color-fd-border);
+}
+
+/* Luminous yellow top drafting seam on hover. */
+.rh-ov-card::before {
+  content: '';
+  position: absolute;
+  top: -1px;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--dk-accent), transparent);
+  opacity: 0;
+  transition: opacity 180ms;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.rh-ov-card:hover {
+  background: color-mix(in oklab, var(--color-fd-card) 55%, transparent);
+}
+
+.rh-ov-card:hover::before {
+  opacity: 1;
+}
+
+.rh-ov-card:focus-visible,
+.rh-ov-card:has(.rh-ov-stretched:focus-visible) {
+  outline: 2px solid var(--dk-accent);
+  outline-offset: -2px;
+}
+
+.rh-ov-card:hover .rh-ov-arrow {
+  transform: translateY(2px);
+}
+
+.rh-ov-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 1.875rem 2rem 0;
+}
+
+.rh-ov-lang {
+  position: relative;
+  z-index: 2;
+  margin-left: auto;
+  flex: none;
+}
+
+.rh-ov-title {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6875rem;
+  font-size: 1.25rem;
+  font-weight: 600;
+  line-height: 1.625rem;
+  letter-spacing: -0.02em;
+  color: var(--color-fd-headings);
+}
+
+.rh-ov-title svg {
+  flex: none;
+  color: hsl(38 86% 34%);
+  translate: 0 -0.5px;
+}
+
+.dark .rh-ov-title svg {
+  color: #fbc40e;
+  filter: drop-shadow(0 0 6px rgb(255 200 31 / 0.45));
+}
+
+.rh-prod-svg-reylo {
+  width: 1.375rem;
+  height: 0.8125rem;
+}
+
+.rh-prod-svg-migrate {
+  width: 1.1875rem;
+  height: 1.1875rem;
+}
+
+.rh-ov-tag {
+  font-family: var(--font-code);
+  font-size: 0.6875rem;
+  font-weight: 500;
+  line-height: 1rem;
+  letter-spacing: 0.08em;
+  color: var(--color-fd-muted-foreground);
+  opacity: 0.7;
+  user-select: none;
+}
+
+.rh-ov-body {
+  margin: 0;
+  padding: 0.75rem 2rem 1.5rem;
+  font-size: 0.9375rem;
+  line-height: 1.5rem;
+  color: var(--color-fd-muted-foreground);
+}
+
+.rh-ov-body code {
+  font-family: var(--font-code);
+  font-size: 0.88em;
+  padding: 0.1em 0.34em;
+  border-radius: 0.1875rem;
+  background: color-mix(in oklab, var(--color-fd-foreground) 8%, transparent);
+  color: var(--color-fd-foreground);
+  white-space: nowrap;
+}
+
+/* Inset 0px drafting code plate accented with 6px L-corner brackets that light up yellow on hover. */
+.rh-ov-code-wrap {
+  min-width: 0;
+  padding: 0 2rem;
+}
+
+.rh-ov-code-box {
+  position: relative;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0;
+  background: hsl(0 0% 97%);
+  transition: border-color 160ms;
+}
+
+.dark .rh-ov-code-box {
+  background: #09090c;
+}
+
+.rh-ov-tick {
+  position: absolute;
+  width: 6px;
+  height: 6px;
+  pointer-events: none;
+  border-color: var(--color-fd-muted-foreground);
+  opacity: 0.72;
+  transition: border-color 160ms, opacity 160ms;
+}
+
+.rh-ov-card:hover .rh-ov-tick {
+  border-color: hsl(39 94% 40%);
+  opacity: 1;
+}
+
+.dark .rh-ov-card:hover .rh-ov-tick {
+  border-color: var(--dk-accent);
+}
+
+.rh-ov-tick-tl { top: -1px; left: -1px; border-top: 1.5px solid; border-left: 1.5px solid; }
+.rh-ov-tick-tr { top: -1px; right: -1px; border-top: 1.5px solid; border-right: 1.5px solid; }
+.rh-ov-tick-bl { bottom: -1px; left: -1px; border-bottom: 1.5px solid; border-left: 1.5px solid; }
+.rh-ov-tick-br { bottom: -1px; right: -1px; border-bottom: 1.5px solid; border-right: 1.5px solid; }
+
+/* Follows light/dark theme with Shiki's github-light / github-dark token palette. */
+.rh-ov-code {
+  margin: 0;
+  padding: 0.9375rem 1.125rem;
+  font: 400 0.765625rem/1.375rem var(--font-code);
+  color: #24292e;
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.rh-ov-code .rh-pk-kw { color: #d73a49; }
+.rh-ov-code .rh-pk-fn { color: #6f42c1; }
+.rh-ov-code .rh-pk-str { color: #032f62; }
+.rh-ov-code .rh-pk-num { color: #005cc5; }
+.rh-ov-code .rh-pk-ok { color: #22863a; }
+.rh-ov-code .rh-pk-mu { color: #6a737d; }
+
+.dark .rh-ov-code {
+  color: #e6edf3;
+}
+
+.dark .rh-ov-code .rh-pk-kw { color: #f97583; }
+.dark .rh-ov-code .rh-pk-fn { color: #79b8ff; }
+.dark .rh-ov-code .rh-pk-str { color: #9ecbff; }
+.dark .rh-ov-code .rh-pk-num { color: #79b8ff; }
+.dark .rh-ov-code .rh-pk-ok { color: #85e89d; }
+.dark .rh-ov-code .rh-pk-mu { color: #8b949e; }
+
+.rh-ov-line {
+  display: block;
+  white-space: pre;
+}
+
+.rh-ov-foot {
+  display: flex;
+  align-items: center;
+  padding: 1.25rem 2rem 1.75rem;
+}
+
+.rh-ov-cta {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4375rem;
+  font: 500 0.84375rem/1.25rem var(--font-text);
+  color: hsl(0 0% 8%);
+  text-decoration: none;
+}
+
+.rh-ov-stretched::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+}
+
+.dark .rh-ov-cta {
+  color: #ffd43b;
+}
+
+.rh-ov-arrow {
+  flex: none;
+  width: 0.875rem;
+  height: 0.875rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  translate: 0 0.25px;
+  transition: transform 140ms;
+}
+
+/* ── Unboxed visual adaptations inside single-column beats ── */
+.rh-bp-page .rh-examples {
+  padding: 0;
+  max-width: none;
+}
+
+.rh-bp-page .rh-logos {
+  padding: 0.5rem 0;
+  max-width: none;
+}
+
+.rh-diagram-plain {
+  max-width: 42rem;
+  margin: 0 auto;
+}
+
+.rh-diagram-plain figure {
+  margin: 0;
+}
+
+.rh-workflow {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.rh-workflow-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.375rem;
+}
+
+.rh-workflow-tabs button {
+  position: relative;
+  /* 8px/7px centres IBM Plex Sans inside the 0px tab (ink-align.mjs: -0.13px). */
+  padding: 8px 12px 7px;
+  border: 1px solid color-mix(in oklab, var(--color-fd-border) 70%, transparent);
+  border-radius: 0;
+  background: transparent;
+  font: 500 0.8125rem/18px var(--font-text);
+  color: var(--color-fd-muted-foreground);
+  transition: color 120ms, background-color 120ms, border-color 120ms;
+}
+
+.rh-workflow-tabs button:hover {
+  border-color: var(--color-fd-border);
+  background: color-mix(in oklab, var(--color-fd-foreground) 3.5%, transparent);
+  color: var(--color-fd-foreground);
+}
+
+.rh-workflow-tabs button.on {
+  border-color: var(--reylo-tab-on-border);
+  background: var(--reylo-tab-on-bg);
+  color: var(--reylo-tab-on-fg);
+}
+
+.rh-workflow-panel {
+  text-align: left;
+}
+
+.rh-bp-page .rh-import .ml-editor {
+  width: 78%;
+}
+
+.rh-bp-page .rh-import .ml-under {
+  margin-left: 10%;
+}
+
+.rh-bp-page .rh-agent .ml-editor {
+  width: 86%;
+}
+
+/* ── Window title bar with right-aligned TypeScript | Rust switch ── */
+.rh-bar-split {
+  justify-content: space-between;
+}
+
+.rh-bar-name {
+  min-width: 0;
+}
+
+.rh-bar-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.rh-bar-lang {
+  margin-left: auto;
+  flex: none;
+}
+
+.ml-win .rh-bar-lang .dk-variant-switch [role='tablist'] {
+  border-color: var(--color-fd-border);
+  background: var(--color-fd-background);
+}
+
+.ml-win .rh-bar-lang .dk-variant-switch [role='tab'] {
+  padding: 3.5px 7px 2.5px;
+  color: var(--color-fd-muted-foreground);
+}
+
+.ml-win .rh-bar-lang .dk-variant-switch [role='tab']:hover {
+  color: var(--color-fd-foreground);
+}
+
+.ml-win .rh-bar-lang .dk-variant-switch [role='tab'][data-state='active'],
+.ml-win .rh-bar-lang .dk-variant-switch:not(:has([role='tab'][data-state='active'])) [role='tab']:first-child {
+  color: var(--color-fd-primary);
+  background: var(--dk-switch-on);
+}
+
+.dark .ml-win .rh-bar-lang .dk-variant-switch [role='tablist'] {
+  border-color: hsl(0 0% 22%);
+  background: hsl(0 0% 6.5%);
+}
+
+.dark .ml-win .rh-bar-lang .dk-variant-switch [role='tab'] {
+  color: hsl(0 0% 58%);
+}
+
+.dark .ml-win .rh-bar-lang .dk-variant-switch [role='tab']:hover {
+  color: hsl(0 0% 90%);
+}
+
+.dark .ml-win .rh-bar-lang .dk-variant-switch [role='tab'][data-state='active'],
+.dark .ml-win .rh-bar-lang .dk-variant-switch:not(:has([role='tab'][data-state='active'])) [role='tab']:first-child {
+  color: var(--reylo-tab-on-fg);
+  background: var(--reylo-tab-on-bg);
+}
+
+/* ── Language-switched code windows (ImportVisual, AgentEdit, ErrorWindow) ── */
+.rh-lang-win-body {
+  position: relative;
+}
+
+.rh-lang-win-body > .rh-code {
+  padding: 1.25rem 1.5rem 9.5rem;
+  color: var(--ml-win-fg);
+}
+
+.rh-agent .rh-lang-win-body > .rh-code {
+  padding-bottom: calc(9.5rem + var(--rh-lh));
+}
+
+/* Inside .rh-lang-win-body (below .ml-bar), .rh-hover positions from the top of the body, not the bar. */
+.rh-lang-win-body .rh-hover {
+  top: calc(1.25rem + 5 * var(--rh-lh) + 4px);
+}
+
+.rh-lang-win-body.rh-rs-body > .rh-rs-code,
+.rh-agent .rh-lang-win-body.rh-rs-body > .rh-rs-code {
+  padding-bottom: calc(var(--rh-type-lines) * var(--rh-lh) + 3.25rem);
+}
+
+.rh-rs-body .rh-rs-hover {
+  top: calc(1.25rem + var(--rh-line) * var(--rh-lh) + 4px);
+  left: calc(1.5rem + var(--rh-col) * 1ch - 0.875rem - 1px);
+}
+
+/* Beat 05: TypeScript diagnostic body and Rust cargo build terminal error. */
+.rh-error-ts {
+  position: relative;
+}
+
+.rh-error-ts > .rh-code {
+  padding: 1.25rem 1.5rem 5.5rem;
+  color: var(--ml-win-fg);
+}
+
+.rh-error-ts .rh-diag {
+  top: calc(1.25rem + (var(--rh-at) + 1) * var(--rh-lh) + 6px);
+}
+
+.rh-rs-term {
+  padding: 1.25rem 1.5rem;
+  font-size: 0.78125rem;
+  line-height: 1.375rem;
+  color: var(--ml-win-fg);
+}
+
+.rh-rt-er {
+  color: #cf222e;
+  font-weight: 700;
+}
+
+.rh-rt-b {
+  color: #1f2328;
+  font-weight: 700;
+}
+
+.rh-rt-bl {
+  color: #0550ae;
+  font-weight: 700;
+}
+
+.rh-rt-ps {
+  color: var(--ml-win-dim);
+}
+
+.rh-rt-c {
+  color: #1f2328;
+}
+
+.dark .rh-rt-er {
+  color: hsl(2 78% 66%);
+}
+
+.dark .rh-rt-b {
+  color: hsl(0 0% 98%);
+}
+
+.dark .rh-rt-bl {
+  color: hsl(212 92% 68%);
+}
+
+.dark .rh-rt-c {
+  color: hsl(0 0% 98%);
+}
+/* ── Medium & narrow screens ── */
+@media (max-width: 1074px) {
+  .rh-bp-page .ml-nav,
+  .rh-bp-page .ml-foot {
+    padding-inline: 1.5rem;
+  }
+}
+
+@media (max-width: 799px) {
+  .rh-ov-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .rh-ov-card {
+    display: flex;
+    flex-direction: column;
+    grid-row: auto;
+  }
+
+  .rh-ov-card:first-of-type {
+    border-right: 0;
+    border-bottom: 1px solid var(--color-fd-border);
+  }
+
+  .rh-xhair-tc,
+  .rh-xhair-bc {
+    display: none;
+  }
+}
+
+@media (max-width: 699px) {
+  .rh-top-banner-link {
+    padding: 0.4375rem 0.875rem;
+  }
+
+  .rh-bp-page .ml-nav,
+  .rh-bp-page .ml-foot {
+    padding-inline: 0.75rem;
+  }
+
+  .rh-bp-rails {
+    width: calc(100% - 1.5rem);
+  }
+
+  .rh-bp-hero {
+    padding: 3.25rem 1.25rem 3rem;
+  }
+
+  .rh-bp-dbs {
+    gap: 0.625rem 1.125rem;
+    padding: 1.125rem 1rem;
+  }
+
+  .rh-bp-dbs-list {
+    gap: 0.625rem 1.125rem;
+  }
+
+  .rh-bp-db {
+    font-size: 0.8125rem;
+  }
+
+  .rh-bp-mark {
+    height: 3.75rem;
+  }
+
+  .rh-bp-mark-migrate {
+    height: 4rem;
+  }
+
+  .rh-bp-beat {
+    padding: 3.5rem 1.125rem 3.25rem;
+  }
+
+  .rh-bp-beat.rh-beat-flush {
+    padding: 3.5rem 0 0;
+  }
+
+  .rh-bp-beat.rh-beat-flush .rh-beat-head {
+    padding-inline: 1.125rem;
+  }
+
+  .rh-bp-beat.rh-beat-flush .rh-visual {
+    margin-top: 2.25rem;
+  }
+
+  .rh-bp-page .rh-bp-end.ml-end {
+    padding: 4.5rem 1.25rem 5rem;
+  }
+
+  .rh-bp-index {
+    top: 0.75rem;
+    left: 1rem;
+  }
+
+  .rh-ov-top,
+  .rh-ov-body,
+  .rh-ov-code-wrap,
+  .rh-ov-foot {
+    padding-inline: 1.25rem;
+  }
+
+  .rh-ov-title {
+    font-size: 1.0625rem;
+    line-height: 1.375rem;
+    white-space: nowrap;
+  }
+
+  .rh-ov-lang .dk-variant-switch [role='tab'] {
+    padding: 4px 6px 3px;
+  }
+
+  .rh-ov-code {
+    padding: 0.8125rem 0.75rem;
+    font-size: clamp(0.625rem, 2.65vw, 0.75rem);
+    line-height: 1.25rem;
+  }
+
+  .rh-lang-win-body > .rh-code {
+    padding: 0.875rem 0.75rem 8.5rem;
+  }
+
+  .rh-agent .rh-lang-win-body > .rh-code {
+    padding-bottom: calc(8.5rem + var(--rh-lh));
+  }
+
+  /* .rh-bp-page outranks home-landing.css's phone `.rh-import .rh-hover`, whose top counts the bar. */
+  .rh-bp-page .rh-lang-win-body .rh-hover {
+    top: calc(0.875rem + 5 * var(--rh-lh) + 4px);
+    left: 0.75rem;
+  }
+
+  .rh-lang-win-body.rh-rs-body > .rh-rs-code,
+  .rh-agent .rh-lang-win-body.rh-rs-body > .rh-rs-code {
+    padding-bottom: calc(var(--rh-type-lines) * var(--rh-lh) + 2.75rem);
+  }
+
+  .rh-bp-page .rh-rs-body .rh-rs-hover {
+    top: calc(0.875rem + var(--rh-line) * var(--rh-lh) + 4px);
+    left: 0.75rem;
+  }
+
+  .rh-error-ts > .rh-code {
+    padding: 0.875rem 0.75rem 5.5rem;
+  }
+
+  .rh-error-ts .rh-diag {
+    top: calc(0.875rem + (var(--rh-at) + 1) * var(--rh-lh) + 6px);
+    left: 0.75rem;
+    max-width: calc(100% - 1.5rem);
+  }
+
+  .rh-rs-term {
+    padding: 0.875rem 0.75rem;
+    font-size: 0.6875rem;
+    line-height: 1.125rem;
+  }
+
+  .rh-hero-actions {
+    width: 100%;
+  }
+
+  .rh-hero-actions .ml-big {
+    flex-direction: column;
+    align-items: stretch;
+    width: 100%;
+  }
+
+  .rh-hero-actions .ml-box,
+  .rh-hero-actions .ml-cmd,
+  .rh-hero-actions .ml-docs {
+    width: 100%;
+    max-width: 100%;
+  }
+
+  .rh-hero-actions .ml-cmd,
+  .rh-bp-end .ml-cmd {
+    gap: 0.625rem;
+    padding: 0 0.375rem 0 0.875rem;
+    font-size: 0.75rem;
+  }
+
+  .rh-hero-actions .ml-docs {
+    justify-content: center;
+  }
+
+  .rh-beat-h {
+    font-size: 1.5rem;
+    line-height: 2rem;
+  }
+
+  .rh-beat-note {
+    font-size: 0.9375rem;
+    line-height: 1.5rem;
+  }
+
+  .rh-bp-page .rh-import .ml-editor,
+  .rh-bp-page .rh-agent .ml-editor {
+    width: auto;
+  }
+
+  .rh-bp-page .rh-import .ml-under {
+    margin-left: 0;
+  }
+}

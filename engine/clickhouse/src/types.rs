@@ -52,6 +52,20 @@ pub fn parse(text: &str) -> Option<Named> {
     (p.i == p.b.len()).then_some(named)
 }
 
+/// A constant as the query tree prints it, written as a value for the INSERT planner.
+/// The tree holds fields, not SQL: take only a whole value, quote its data anew and give
+/// numbers their storage type before converting the field to its column's logical type.
+pub(crate) fn field(text: &str, ty: &str) -> Option<String> {
+    // A Variant or Dynamic prints the field, not which member held it: a UInt8 and
+    // a UInt64 both print as UInt64. There is no faithful value to cast back.
+    if text != "NULL" && parse(ty).is_some_and(|t| t.holds("Variant") || t.holds("Dynamic")) {
+        return None;
+    }
+    let mut p = Parser { text, b: text.as_bytes(), i: 0 };
+    let value = p.field(0)?;
+    (p.i == p.b.len()).then_some(value)
+}
+
 struct Parser<'a> {
     text: &'a str,
     b: &'a [u8],
@@ -59,6 +73,71 @@ struct Parser<'a> {
 }
 
 impl Parser<'_> {
+    fn field(&mut self, depth: usize) -> Option<String> {
+        if depth > 100 {
+            return None;
+        }
+        if self.peek()? == b'\'' {
+            return self.quoted(b'\'').map(|s| quoted(&s));
+        }
+        let start = self.i;
+        while self.b.get(self.i).is_some_and(u8::is_ascii_alphanumeric) {
+            self.i += 1;
+        }
+        let kind = &self.text[start..self.i];
+        if kind == "NULL" {
+            return Some("NULL".into());
+        }
+        if self.b.get(self.i) != Some(&b'_') {
+            return None;
+        }
+        self.i += 1;
+        match kind {
+            "Array" | "Map" | "Tuple" => {
+                let (open, close) = if kind == "Array" { (b'[', b']') } else { (b'(', b')') };
+                if self.peek()? != open {
+                    return None;
+                }
+                self.i += 1;
+                let mut items = Vec::new();
+                while self.peek()? != close {
+                    if !items.is_empty() {
+                        if self.peek()? != b',' {
+                            return None;
+                        }
+                        self.i += 1;
+                    }
+                    items.push(self.field(depth + 1)?);
+                }
+                self.i += 1;
+                // A Map field is a list of key-value tuples.
+                let items = items.join(", ");
+                Some(if kind == "Tuple" { format!("tuple({items})") } else { format!("[{items}]") })
+            }
+            "UInt64" | "Int64" | "UInt128" | "Int128" | "UInt256" | "Int256" | "Float64" | "Bool" => {
+                let start = self.i;
+                while self.b.get(self.i).is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'+' | b'-')) {
+                    self.i += 1;
+                }
+                let n = self.text.get(start..self.i).filter(|s| !s.is_empty())?;
+                Some(format!("CAST({}, '{kind}')", quoted(n)))
+            }
+            "Decimal32" | "Decimal64" | "Decimal128" | "Decimal256" | "UUID" | "IPv4" | "IPv6" if self.peek()? == b'\'' => {
+                let s = self.quoted(b'\'')?;
+                let scale = s.split_once('.').map_or(0, |(_, fraction)| fraction.len());
+                // A field holds the full range of its storage, one digit more than the
+                // decimal parser takes for that width (a DateTime64(9) now has 19).
+                let ty = match kind {
+                    "Decimal32" | "Decimal64" => format!("Decimal128({scale})"),
+                    "Decimal128" | "Decimal256" => format!("Decimal256({scale})"),
+                    _ => kind.into(),
+                };
+                Some(format!("CAST({}, '{ty}')", quoted(&s)))
+            }
+            _ => None,
+        }
+    }
+
     fn space(&mut self) {
         while self.b.get(self.i).is_some_and(u8::is_ascii_whitespace) {
             self.i += 1;
@@ -789,6 +868,26 @@ mod tests {
 
     fn typed(name: &str) -> serde_json::Value {
         serde_json::to_value(slot(&parse(name).expect(name)).expect(name)).unwrap()
+    }
+
+    #[test]
+    fn a_tree_field_is_data_and_never_an_expression_to_run() {
+        for (shown, value) in [
+            ("NULL", "NULL"),
+            (r"'a\'b\\z\n'", r"'a\'b\\z\n'"),
+            ("Tuple_('abc', Int64_-1)", "tuple('abc', CAST('-1', 'Int64'))"),
+            ("Array_[UInt64_1, NULL]", "[CAST('1', 'UInt64'), NULL]"),
+            ("Map_(Tuple_('x', 'a'))", "[tuple('x', 'a')]"),
+            ("Float64_1e-17", "CAST('1e-17', 'Float64')"),
+            ("Decimal64_'1767225600.123456789'", "CAST('1767225600.123456789', 'Decimal128(9)')"),
+        ] {
+            assert_eq!(field(shown, "String").as_deref(), Some(value), "{shown}");
+        }
+        for shown in ["'x' OR f()", "'x", "UInt64_1, f()", "Tuple_(NULL, f())", "Array_[NULL", "Unknown_'v'"] {
+            assert!(field(shown, "String").is_none(), "{shown}");
+        }
+        assert!(field("UInt64_7", "Variant(UInt8, String)").is_none());
+        assert!(field("Array_[UInt64_7]", "Array(Dynamic)").is_none());
     }
 
     #[test]

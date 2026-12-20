@@ -110,14 +110,26 @@ impl Connection {
             let hashed: Vec<Vec<Value>> = rows.into_iter().map(|row| row.into_iter().take(2).collect()).collect();
             (crate::Schema::of(&hashed, None), uuid)
         };
+        // The question is written for the version the connection opened on; a replica of another
+        // version may answer it, during an upgrade, and where that one names a materialized view's
+        // target and the question does not, or the other way about, it is asked again as written
+        // for the version that answered.
+        let ask = |signatures: bool| -> Result<Vec<Vec<Value>>, Value> {
+            let first = rows(&fingerprint::query(signatures, &self.version))?;
+            let answered = first.first().and_then(|row| row.first()).and_then(Value::as_str).and_then(|text| text.split(' ').next()).unwrap_or_default().to_string();
+            if fingerprint::names_targets(&answered) == fingerprint::names_targets(&self.version) {
+                return Ok(first);
+            }
+            rows(&fingerprint::query(signatures, &answered))
+        };
         // Where the signatures were read before and can't be now, the base query says whether any is left to read.
         if self.executables.get() {
-            match rows(&fingerprint::query(true)) {
+            match ask(true) {
                 Ok(signed) => return Ok(of(signed)),
                 Err(_) => self.executables.set(false),
             }
         }
-        let base = rows(&fingerprint::query(false))?;
+        let base = ask(false)?;
         let executable = base.first().and_then(|row| row.get(1)).and_then(|n| n.as_u64().or_else(|| n.as_str()?.parse().ok())).unwrap_or(0) > 0;
         if !executable {
             return Ok(of(base));
@@ -125,7 +137,7 @@ impl Connection {
         if !fingerprint::lists_signatures(&self.version) {
             return Err(json!({ "status": "error", "message": format!("ClickHouse {} lists no executable function's arguments and result, which 26.2 and later do", self.version) }));
         }
-        let signed = rows(&fingerprint::query(true))?;
+        let signed = ask(true)?;
         self.executables.set(true);
         Ok(of(signed))
     }
@@ -267,6 +279,10 @@ impl Program for Clickhouse {
         crate::cache_fingerprint(crate::engines::clickhouse::FINGERPRINT, &[])
     }
 
+    async fn serve_runs(&mut self, _: &[Value]) -> Option<Vec<Value>> {
+        None
+    }
+
     async fn serve(&mut self, request: &Value) -> Option<Value> {
         let op = crate::Op::of(request)?;
         let id = request["conn"].as_u64().unwrap_or(0);
@@ -275,7 +291,7 @@ impl Program for Clickhouse {
             crate::Op::Open => match connect(request["url"].as_str().unwrap_or_default()) {
                 Ok((server, version)) => {
                     self.next += 1;
-                    self.connections.insert(self.next, Connection::new(server, version.clone()));
+                    self.connections.insert(self.next, Connection { answers: crate::lasting(), ..Connection::new(server, version.clone()) });
                     json!({ "status": "opened", "conn": self.next, "version": version })
                 }
                 Err(failure) => failure,
@@ -432,9 +448,29 @@ mod tests {
         (url, serving)
     }
 
-    /// The fingerprint query's answer: the fingerprint, the executable functions, the server's UUID.
+    /// The fingerprint query's answer from a server of 26.8: the fingerprint, the executable functions, the server's UUID.
     fn row(fingerprint: &str, executables: u32, uuid: &str) -> String {
-        format!(r#"{{"meta": [], "data": [["{fingerprint}", {executables}, "{uuid}"]]}}"#)
+        answered("26.8.1.1", fingerprint, executables, uuid)
+    }
+
+    /// The same, from a server of `version`, which the fingerprint opens with.
+    fn answered(version: &str, fingerprint: &str, executables: u32, uuid: &str) -> String {
+        format!(r#"{{"meta": [], "data": [["{version} {fingerprint}", {executables}, "{uuid}"]]}}"#)
+    }
+
+    #[test]
+    fn a_fingerprint_a_replica_of_another_version_answers_is_asked_again_as_written_for_it() {
+        // Opened on 26.5, which names no materialized view's target, and answered by 26.6, which does.
+        let (url, serving) = stand_in(vec![("r", 200, answered("26.6.8.7", "without", 0, "u")), ("r", 200, answered("26.6.8.7", "with", 0, "u"))]);
+        let c = Connection::new(Server::of(&url).unwrap(), "26.5.7.64".to_string());
+        let asked_again = c.fingerprint().unwrap().0;
+        // Answered by the version the question was written for: asked once. Compared before either
+        // stand-in is joined, which waits for every answer to be asked for.
+        let (once_url, once) = stand_in(vec![("r", 200, answered("26.6.8.7", "with", 0, "u"))]);
+        let c = Connection::new(Server::of(&once_url).unwrap(), "26.6.8.7".to_string());
+        assert_eq!(c.fingerprint().unwrap().0, asked_again);
+        serving.join().unwrap();
+        once.join().unwrap();
     }
 
     #[test]

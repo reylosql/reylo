@@ -98,11 +98,43 @@ pub(crate) fn sqlserver_error(e: tiberius::error::Error) -> Error {
     }
 }
 
-/// A SQL Server value as text: a `bit` as `1` or `0`, a number in its decimal digits, binary data in
-/// hexadecimal, and a date or a time as tiberius prints it.
+/// A binary value as text: its bytes in hexadecimal after `\x`, as Postgres writes a `bytea`, so
+/// that no byte of it is lost to the text's encoding. A host that reads a SQLite database for
+/// Reylo writes a blob with it too, so that it reads one as the command line does.
+#[doc(hidden)]
+pub fn binary_text(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut text = String::with_capacity(2 + bytes.len() * 2);
+    text.push_str("\\x");
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+/// A SQL Server value as text: a `bit` as `1` or `0`, a number in its decimal digits, binary data as
+/// [`binary_text`] writes it, and a date or a time as ISO 8601 writes it, with a space for its `T`.
 #[cfg(feature = "cli")]
 fn sqlserver_text(value: &tiberius::ColumnData<'_>) -> Option<String> {
     use tiberius::ColumnData::*;
+    // A `date` counts days from 0001-01-01, and a `datetime` from 1900-01-01.
+    const YEAR_ONE: i64 = -719_162;
+    const YEAR_1900: i64 = -25_567;
+    let date = |days: i64| {
+        let (y, m, d) = crate::time::civil_from_days(days);
+        format!("{y:04}-{m:02}-{d:02}")
+    };
+    // A time of `scale` decimal places, as a count of the smallest of them since midnight.
+    let clock = |increments: u64, scale: u8| {
+        let second = 10u64.pow(u32::from(scale));
+        let (seconds, part) = (increments / second, increments % second);
+        let whole = format!("{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60);
+        if scale == 0 {
+            whole
+        } else {
+            format!("{whole}.{part:0width$}", width = usize::from(scale))
+        }
+    };
     match value {
         U8(v) => v.map(|v| v.to_string()),
         I16(v) => v.map(|v| v.to_string()),
@@ -113,10 +145,29 @@ fn sqlserver_text(value: &tiberius::ColumnData<'_>) -> Option<String> {
         Bit(v) => v.map(|v| if v { "1".into() } else { "0".into() }),
         String(v) => v.as_deref().map(str::to_string),
         Guid(v) => v.map(|v| v.to_string()),
-        Binary(v) => v.as_deref().map(|b| b.iter().map(|byte| format!("{byte:02x}")).collect()),
-        Numeric(v) => v.map(|v| v.to_string()),
+        Binary(v) => v.as_deref().map(binary_text),
+        // tiberius writes a number of no decimal places with `.0` after it.
+        Numeric(v) => v.map(|v| if v.scale() == 0 { v.value().to_string() } else { v.to_string() }),
         Xml(v) => v.as_deref().map(|x| x.to_string()),
-        other => Some(format!("{other:?}")),
+        // `datetime` counts three hundredths of a second, which SQL Server writes to the millisecond.
+        DateTime(v) => v.map(|v| {
+            let millis = (u64::from(v.seconds_fragments()) * 1000 + 150) / 300;
+            format!("{} {}", date(YEAR_1900 + i64::from(v.days())), clock(millis, 3))
+        }),
+        SmallDateTime(v) => v.map(|v| format!("{} {}", date(YEAR_1900 + i64::from(v.days())), clock(u64::from(v.seconds_fragments()) * 60, 0))),
+        Time(v) => v.map(|v| clock(v.increments(), v.scale())),
+        Date(v) => v.map(|v| date(YEAR_ONE + i64::from(v.days()))),
+        DateTime2(v) => v.map(|v| format!("{} {}", date(YEAR_ONE + i64::from(v.date().days())), clock(v.time().increments(), v.time().scale()))),
+        // Its date and time are UTC's: its own are those its offset, in minutes, moves them to.
+        DateTimeOffset(v) => v.map(|v| {
+            let (utc, offset) = (v.datetime2(), i64::from(v.offset()));
+            let second = 10i64.pow(u32::from(utc.time().scale()));
+            let day = 86_400 * second;
+            let local = utc.time().increments() as i64 + offset * 60 * second;
+            let days = YEAR_ONE + i64::from(utc.date().days()) + local.div_euclid(day);
+            let sign = if offset < 0 { '-' } else { '+' };
+            format!("{} {} {sign}{:02}:{:02}", date(days), clock(local.rem_euclid(day) as u64, utc.time().scale()), offset.abs() / 60, offset.abs() % 60)
+        }),
     }
 }
 
@@ -236,6 +287,26 @@ pub(crate) enum Ran {
     /// Failed as `Failed` does, on a row the table already held that breaks a constraint or a
     /// unique index the statement checked the rows against.
     Broke(Error, Breach),
+}
+
+/// How far a MySQL script has gone, which every failure in it is told by: one with the session as the
+/// script found it is [`Ran::Failed`]; one once a statement of it has run, a check after it included,
+/// or while a change's mode is still the session's, is [`Ran::Partly`].
+#[derive(Default)]
+struct Progress {
+    /// Whether a statement of the script has run.
+    ran: bool,
+    /// The session's own mode, while a change's is set in its place.
+    mode: Option<String>,
+}
+
+impl Progress {
+    fn failed(&self, e: Error) -> Ran {
+        match self.ran || self.mode.is_some() {
+            true => Ran::Partly(e),
+            false => Ran::Failed(e),
+        }
+    }
 }
 
 /// What a statement found a row breaking: a constraint or a unique index, by the name the server
@@ -476,12 +547,13 @@ pub(crate) fn sqlite_error(e: rusqlite::Error) -> Error {
 pub(crate) fn sqlite_statements(sql: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut start = 0;
-    for (at, _) in sql.match_indices(';') {
-        let Ok(text) = std::ffi::CString::new(&sql[start..=at]) else { continue };
+    for token in syntax::sqlite::scan::lexemes(sql).0.into_iter().filter(crate::sql::sqlite_separator()) {
+        let end = token.end as usize;
+        let Ok(text) = std::ffi::CString::new(&sql[start..end]) else { continue };
         // SAFETY: a NUL-terminated text that outlives the call, which only reads it.
         if unsafe { rusqlite::ffi::sqlite3_complete(text.as_ptr()) } != 0 {
-            out.push(sql[start..=at].to_string());
-            start = at + 1;
+            out.push(sql[start..end].to_string());
+            start = end;
         }
     }
     out.push(sql[start..].to_string());
@@ -489,7 +561,8 @@ pub(crate) fn sqlite_statements(sql: &str) -> Vec<String> {
     out
 }
 
-/// A SQLite value as text: an integer and a real as Rust writes them, a blob's bytes read as UTF-8.
+/// A SQLite value as text: an integer and a real as Rust writes them, a blob as [`binary_text`]
+/// writes it.
 #[cfg(feature = "cli")]
 fn sqlite_text(value: rusqlite::types::ValueRef<'_>) -> Option<String> {
     use rusqlite::types::ValueRef::*;
@@ -497,8 +570,19 @@ fn sqlite_text(value: rusqlite::types::ValueRef<'_>) -> Option<String> {
         Null => None,
         Integer(v) => Some(v.to_string()),
         Real(v) => Some(v.to_string()),
-        Text(t) | Blob(t) => Some(String::from_utf8_lossy(t).into_owned()),
+        Text(t) => Some(String::from_utf8_lossy(t).into_owned()),
+        Blob(b) => Some(binary_text(b)),
     }
+}
+
+/// Whether a MySQL column holds bytes rather than text: a `binary`, `varbinary`, `blob`, `bit` or
+/// geometry column, which the server says is of the binary character set, as `mysql`'s own
+/// `--binary-as-hex` reads it.
+#[cfg(feature = "cli")]
+fn mysql_binary(column: &mysql_async::Column) -> bool {
+    use mysql_async::consts::ColumnType::*;
+    const BINARY: u16 = 63;
+    column.character_set() == BINARY && matches!(column.column_type(), MYSQL_TYPE_STRING | MYSQL_TYPE_VAR_STRING | MYSQL_TYPE_VARCHAR | MYSQL_TYPE_TINY_BLOB | MYSQL_TYPE_BLOB | MYSQL_TYPE_MEDIUM_BLOB | MYSQL_TYPE_LONG_BLOB | MYSQL_TYPE_BIT | MYSQL_TYPE_GEOMETRY)
 }
 
 #[cfg(feature = "cli")]
@@ -688,7 +772,36 @@ fn unmarked(sql: &str) -> &str {
     sql.strip_prefix('\u{feff}').unwrap_or(sql)
 }
 
+/// A script must be checked with the same grammar before a replay or reset as when it runs.
+/// SQLite and Turso share a dialect, but don't read the same expressions inside brackets.
+#[derive(Clone, Copy)]
+pub(crate) struct Scripts {
+    pub dialect: Dialect,
+    turso: bool,
+}
+
+impl Scripts {
+    /// Also used by `migrate new`, which checks the files before opening a connection.
+    #[cfg(feature = "cli")]
+    pub fn for_project(opts: &crate::Options) -> Result<Self, Error> {
+        let dialect = Dialect::of_url(&opts.url)?;
+        let turso = dialect == Dialect::Sqlite && !crate::libsql::is_url(&opts.url)
+            && (opts.turso_engine() || crate::turso::holds_own_sql(&sqlite_path(&opts.url, &opts.root)?));
+        Ok(Self { dialect, turso })
+    }
+
+    pub fn check(self, sql: &str) -> Result<&str, Error> {
+        let sql = unmarked(sql);
+        crate::sql::check_script(sql, self.dialect, self.turso)?;
+        Ok(sql)
+    }
+}
+
 impl Db {
+    pub(crate) fn scripts(&self) -> Scripts {
+        Scripts { dialect: self.dialect(), turso: self.is_turso() }
+    }
+
     #[cfg(feature = "cli")]
     pub async fn connect(url: &str, base: &Path) -> Result<Db, Error> {
         match Dialect::of_url(url)? {
@@ -724,11 +837,12 @@ impl Db {
     /// ([`crate::Options::libsql_engine`]).
     #[cfg(feature = "cli")]
     pub async fn open(opts: &crate::Options) -> Result<Db, Error> {
-        if Dialect::of_url(&opts.url)? == Dialect::Sqlite && !crate::libsql::is_url(&opts.url) {
+        let scripts = Scripts::for_project(opts)?;
+        if scripts.dialect == Dialect::Sqlite && !crate::libsql::is_url(&opts.url) {
             let path = sqlite_path(&opts.url, &opts.root)?;
             // A project whose SQL holds Turso's own, or whose file does, reaches its file through
             // Turso's engine alone, whether the file holds such SQL yet or not.
-            if opts.turso_engine() || crate::turso::holds_own_sql(&path) {
+            if scripts.turso {
                 return Ok(Db::Host(Box::new(crate::turso::Host::open(&path, &opts.root, None).await?)));
             }
             if opts.libsql_engine() || libsql_file(&path) {
@@ -884,7 +998,7 @@ impl Db {
 
     /// Runs `sql` as written: one statement or several.
     pub async fn exec(&mut self, sql: &str) -> Result<(), Error> {
-        let sql = unmarked(sql);
+        let sql = self.scripts().check(sql)?;
         match self {
             Db::Host(session) => session.exec(sql).await,
             #[cfg(feature = "cli")]
@@ -925,18 +1039,50 @@ impl Db {
         if self.dialect() != Dialect::Mysql {
             return self.exec(sql).await;
         }
-        let mut locked = false;
+        self.mysql_script(sql).await.map_err(|ran| match ran {
+            Ran::Waited(e) | Ran::Failed(e) | Ran::Partly(e) | Ran::Broke(e, _) => e,
+        })
+    }
+
+    /// Runs a script as [`Db::script`] does, telling how a failure leaves the session on MySQL: as the
+    /// script found it ([`Ran::Failed`]), or not, since an earlier statement of it ran or the session's
+    /// mode couldn't be set back after a statement, whether that ran or not ([`Ran::Partly`]). Elsewhere
+    /// a failure is `Failed`.
+    pub(crate) async fn script_ran(&mut self, sql: &str) -> Result<(), Ran> {
+        match self.dialect() {
+            Dialect::Mysql => self.mysql_script(unmarked(sql)).await,
+            _ => self.script(sql).await.map_err(Ran::Failed),
+        }
+    }
+
+    async fn mysql_script(&mut self, sql: &str) -> Result<(), Ran> {
+        let (mut locked, mut at) = (false, Progress::default());
         for statement in crate::sql::split_statements(sql, Dialect::Mysql) {
-            let restore = if crate::sql::alters_table(&statement) { self.make_strict().await? } else { None };
-            let ran = self.exec_each(&statement.text).await;
+            let ran = async {
+                if crate::sql::alters_table(&statement) {
+                    at.mode = self.make_strict().await?;
+                }
+                self.exec_each(&statement.text, &mut at).await
+            }
+            .await;
             // The session's own mode is set back whether the change ran or failed.
-            let back = match restore {
-                Some(mode) => self.restore_mode(&mode).await,
+            let back = match at.mode.take() {
+                Some(mode) => {
+                    let back = self.restore_mode(&mode).await;
+                    if back.is_err() {
+                        at.mode = Some(mode);
+                    }
+                    back
+                }
                 None => Ok(()),
             };
-            if let Err(e) = ran.and(back) {
+            let failure = match (ran, back) {
+                (Ok(()), Ok(())) => None,
+                (Err(e), _) | (Ok(()), Err(e)) => Some(at.failed(e)),
+            };
+            if let Some(failure) = failure {
                 self.unlock(locked).await;
-                return Err(e);
+                return Err(failure);
             }
             locked = (locked || crate::sql::locks_tables(&statement)) && !crate::sql::unlocks_tables(&statement);
         }
@@ -944,21 +1090,26 @@ impl Db {
     }
 
     /// Runs a text of a MySQL script, whole, or where it is the project's and this is a shadow, one
-    /// statement at a time as the server reads it ([`crate::held`]).
-    async fn exec_each(&mut self, text: &str) -> Result<(), Error> {
+    /// statement at a time as the server reads it ([`crate::held`]); `at` records each that runs.
+    async fn exec_each(&mut self, text: &str, at: &mut Progress) -> Result<(), Error> {
         #[cfg(feature = "cli")]
         {
             let mut text = text;
             while !text.is_empty() {
                 let (one, rest) = crate::held::next(self, text).await?;
                 self.exec(one).await?;
+                at.ran = true;
                 crate::held::sent(self, one).await?;
                 text = rest;
             }
             Ok(())
         }
         #[cfg(not(feature = "cli"))]
-        self.exec(text).await
+        {
+            self.exec(text).await?;
+            at.ran = true;
+            Ok(())
+        }
     }
 
     /// Releases the tables a MySQL script locked (`lock tables`) and failed before it unlocked them,
@@ -992,7 +1143,7 @@ impl Db {
     /// own reading ends each statement.
     #[cfg(feature = "cli")]
     pub async fn script_tables(&mut self, sql: &str, keep: usize) -> Result<Vec<Table>, Error> {
-        let sql = unmarked(sql);
+        let sql = self.scripts().check(sql)?;
         if let Db::Host(session) = self {
             // Each statement in turn, where the host says what each returns, as Turso's engine does.
             let mut tables = Vec::new();
@@ -1031,11 +1182,20 @@ impl Db {
                     let mut result = conn.query_iter(statement.text.as_str()).await.map_err(mysql_error)?;
                     // A statement may return several result sets, as a procedure's `call` does.
                     loop {
-                        let mut table = result.columns().filter(|c| !c.is_empty()).map(|columns| Table::new(columns.iter().map(|c| c.name_str().into_owned()).collect()));
+                        let columns = result.columns().filter(|c| !c.is_empty());
+                        let binary: Vec<bool> = columns.iter().flat_map(|c| c.iter()).map(mysql_binary).collect();
+                        let mut table = columns.map(|columns| Table::new(columns.iter().map(|c| c.name_str().into_owned()).collect()));
                         result
                             .for_each(|row| {
                                 if let Some(table) = table.as_mut() {
-                                    table.add(keep, || (0..row.len()).map(|i| row.as_ref(i).and_then(mysql_text)).collect());
+                                    table.add(keep, || {
+                                        (0..row.len())
+                                            .map(|i| match row.as_ref(i) {
+                                                Some(mysql_async::Value::Bytes(bytes)) if binary[i] => Some(binary_text(bytes)),
+                                                value => value.and_then(mysql_text),
+                                            })
+                                            .collect()
+                                    });
                                 }
                             })
                             .await
@@ -1080,19 +1240,18 @@ impl Db {
                     tables.push(local.query(&statement, keep)?);
                 }
             }
-            // Batch by batch, as its `GO` lines part them, each batch's result sets in order; a set
-            // with no row says nothing of its columns, and is left out.
+            // Batch by batch, as its `GO` lines part them, each batch's result sets in order, one
+            // with no row under its columns too.
             Db::Sqlserver(client) => {
+                use futures_util::TryStreamExt;
                 for (batch, count) in crate::sql::batch_runs(sql) {
                     for _ in 0..count {
-                        let sets = client.simple_query(batch.as_str()).await.map_err(sqlserver_error)?.into_results().await.map_err(sqlserver_error)?;
-                        for set in sets {
-                            let Some(first) = set.first() else { continue };
-                            let mut table = Table::new(first.columns().iter().map(|c| c.name().to_string()).collect());
-                            for row in set {
-                                table.add(keep, || row.into_iter().map(|v| sqlserver_text(&v)).collect());
+                        let mut items = client.simple_query(batch.as_str()).await.map_err(sqlserver_error)?;
+                        while let Some(item) = items.try_next().await.map_err(sqlserver_error)? {
+                            match item {
+                                tiberius::QueryItem::Metadata(set) => tables.push(Table::new(set.columns().iter().map(|c| c.name().to_string()).collect())),
+                                tiberius::QueryItem::Row(row) => tables.last_mut().expect("a row follows its columns").add(keep, || row.into_iter().map(|v| sqlserver_text(&v)).collect()),
                             }
-                            tables.push(table);
                         }
                     }
                 }
@@ -1762,6 +1921,10 @@ fn platform_dump(url: &str, major: i64, schemas: &[String]) -> Result<Vec<String
 /// How the note opens that says what every shadow leaves out of the target.
 pub const LEFT_OUT: &str = "Shadow databases leave out";
 
+/// How the note opens that says what every shadow may leave out of the target, where what a new
+/// shadow holds couldn't be read.
+pub const MAY_LEAVE_OUT: &str = "Shadow databases may leave out";
+
 /// Runs `statements` in the new shadow `name` as `bare`, a role the connection may become, which may
 /// create schemas in it and has `privileges` on every schema for the while it makes them, given back
 /// after. A statement it can't run is left out.
@@ -1812,6 +1975,9 @@ pub struct Owned {
     /// where the connection may become it.
     pub(crate) role: Option<String>,
     pub(crate) note: Option<String>,
+    /// What lets the shadows make what [`Owned::note`] says they leave out: a lead, and the commands
+    /// under it.
+    pub(crate) fix: Option<(String, Vec<String>)>,
 }
 
 #[cfg(feature = "cli")]
@@ -1824,9 +1990,11 @@ impl Owned {
 }
 
 /// What [`Owned`] the target has, with the role the shadows' server (`admin`'s) makes it as, where
-/// that server has it and the connection may become it; else the note that says it is left out.
-/// Reylo makes no role itself: a role is the whole server's, and outlives every run, so the shadows'
-/// server, often the target's own, is given one only by whoever runs it.
+/// that server has it and the connection may become it; and the note that says what the shadows
+/// leave out: what no role but a superuser gives them, and, where they have no role of their own,
+/// the rest, with the command that gives them one. Reylo makes no role itself: a role is the whole
+/// server's, and outlives every run, so the shadows' server, often the target's own, is given one
+/// only by whoever runs it.
 #[cfg(feature = "cli")]
 async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url: &str, server_url: &str, create: &str, version: i64) -> Result<Owned, Error> {
     use crate::catalog::{beyond_reach, in_project_schema, not_extension, not_platform_schema, user_ns, PLATFORM_ROLES, SHADOW_PLATFORM_ROLE};
@@ -1835,15 +2003,16 @@ async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url:
     let theirs = |owner: &str| format!("{} and pg_get_userbyid({owner}) <> all (array[{named}])", beyond_reach(owner));
     let rows = target
         .rows(&format!(
-            "select 's' as k, n.nspname::text as a, null::text as b, pg_get_userbyid(n.nspowner)::text as owner, 0::int8 as o, {} as v from pg_namespace n
+            "select 's' as k, n.nspname::text as a, null::text as b, pg_get_userbyid(n.nspowner)::text as owner, 0::int8 as o, {} as v, n.nspname::text as name, n.nspname::text as shown,
+                has_schema_privilege(n.oid, 'USAGE')::text as usage from pg_namespace n
               where {} and n.nspname <> 'public' and n.nspname not like 'pg\\_%' and n.nspname <> 'information_schema' and {}
             union all
-            select 'x', x.extname, n.nspname, pg_get_userbyid(x.extowner), 0, x.extversion from pg_extension x join pg_namespace n on n.oid = x.extnamespace where x.extname <> 'plpgsql' and {}
+            select 'x', x.extname, n.nspname, pg_get_userbyid(x.extowner), 0, x.extversion, x.extname, x.extname, null from pg_extension x join pg_namespace n on n.oid = x.extnamespace where x.extname <> 'plpgsql' and {}
             union all
-            select 'f', pg_get_functiondef(p.oid), null, pg_get_userbyid(p.proowner), p.oid::int8, null from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+            select 'f', pg_get_functiondef(p.oid), null, pg_get_userbyid(p.proowner), p.oid::int8, null, {ROUTINE_KEY}, {ROUTINE_SHOWN}, null from pg_proc p join pg_namespace n on n.oid = p.pronamespace
               where p.prokind in ('f', 'p') and {user_ns} and {} and {} and {}
             order by 1, 5, 2",
-            schema_contents("n"),
+            schema_contents("n", true),
             theirs("n.nspowner"),
             not_extension("pg_namespace", "n"),
             // One in a schema of the project's is the project's, whoever owns it.
@@ -1858,95 +2027,292 @@ async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url:
     }
     let of = |k: &'static str| rows.iter().filter(move |r| r.text("k") == k);
     let role = SHADOW_PLATFORM_ROLE;
-    let may = format!("select pg_has_role(current_user, oid, case when current_setting('server_version_num')::int >= 160000 then 'SET' else 'MEMBER' end)::text as may from pg_roles where rolname = {}", literal(role));
-    if pg_rows(admin, &may).await?.first().is_some_and(|r| r.text("may") == "true") {
+    // What a new shadow holds before Reylo makes anything in it, it doesn't leave out: a server may
+    // put extensions of its own in every database it makes, a shadow included.
+    let fresh = fresh_database(admin, server_url, create).await;
+    let new = fresh.as_deref().unwrap_or_default();
+    // The role the shadows are made as (`shadow_url`'s, else the target's), and what it may do on
+    // their server: take on the role that makes the platform's objects, or give itself that role;
+    // and which of the platform's extensions the server lets a role that is no superuser create.
+    let facts = format!(
+        "select current_user::text as u, r.rolsuper::text as super, r.rolcreaterole::text as createrole, current_setting('server_version_num')::int as version,
+           exists (select 1 from pg_roles where rolname = {0})::text as made,
+           coalesce((select pg_has_role(current_user, p.oid, 'MEMBER WITH ADMIN OPTION') from pg_roles p where p.rolname = {0}), false)::text as admin,
+           coalesce((select pg_has_role(current_user, p.oid, case when current_setting('server_version_num')::int >= 160000 then 'SET' else 'MEMBER' end) from pg_roles p where p.rolname = {0}), false)::text as may,
+           coalesce((select string_agg(a.name, ' ') from pg_available_extensions a join pg_available_extension_versions v on v.name = a.name and v.version = a.default_version
+             where a.name = any (array[{1}]::text[]) and (v.trusted or not v.superuser)), '') as creatable
+         from pg_roles r where r.rolname = current_user",
+        literal(role),
+        of("x").map(|r| literal(r.text("a"))).collect::<Vec<_>>().join(", ")
+    );
+    let facts = pg_rows(admin, &facts).await?;
+    let fact = |key: &str| facts.first().map(|r| r.text(key).to_string()).unwrap_or_default();
+    let superuser = fact("super") == "true";
+    let creatable = fact("creatable");
+    let in_new = |k: &str, name: &str| new.iter().any(|f| f.text("k") == k && f.text("name") == name);
+    // What no role but a superuser gives a shadow, a role of its own or none: what a schema of the
+    // platform's that every new database has holds, and who may use it, since only its owner may make
+    // an object in it or grant on it; an extension a new database has in another schema, which stays
+    // there; and one the server lets no role but a superuser create. Where no new database could be
+    // read, none of it is known.
+    let only_superuser = |r: &&Row| {
+        fresh.is_ok()
+            && match r.text("k") {
+                "s" => !superuser && in_new("s", r.text("name")),
+                "x" => in_new("x", r.text("name")) || (!superuser && !creatable.split(' ').any(|e| e == r.text("name"))),
+                _ => false,
+            }
+    };
+    let held = lacking(rows.iter().filter(only_superuser), new);
+    // The target's role, which may not act as the owner there.
+    let actor = target.rows("select current_user::text as u").await?.first().map(|r| r.text("u").to_string()).unwrap_or_default();
+    let owned_by = |lacks: &Lacks| {
+        let roles = if lacks.owners.len() == 1 { "a role" } else { "roles" };
+        format!("owned here by {} ({roles} {actor} can't act as)", and_list(&lacks.owners))
+    };
+    let opening = |lacks: &Lacks| format!("{LEFT_OUT} {}, {}", lacks.names(), owned_by(lacks));
+    let pronouns = |lacks: &Lacks| if lacks.count() == 1 { ("it", "it") } else { ("them", "one of them") };
+    let held_note = (!held.is_empty())
+        .then(|| format!("{}. This matters only to a migration that uses {}, which fails in a shadow database, and only a superuser of the shadow server can change that.", opening(&held), pronouns(&held).1));
+    if fact("may") == "true" {
         let schemas: Vec<String> = of("s").map(|r| r.text("a").to_string()).collect();
         let extensions = of("x").map(|r| (r.text("a").to_string(), r.text("b").to_string())).collect();
         let (mut statements, note) = if schemas.is_empty() { (vec![], None) } else { platform_ddl(target, url, version, &schemas).await? };
         statements.extend(schema_grants(target, &schemas).await?);
         statements.extend(of("f").map(|r| r.text("a").to_string()));
-        return Ok(Owned { statements, extensions, role: Some(role.to_string()), note });
+        // Where no new database could be read, what a shadow lacks of what no role of theirs makes is
+        // unknown, and the note says so, with why.
+        let unknown = fresh.as_ref().err().and_then(|why| {
+            let maybe = lacking(rows.iter().filter(|r| r.text("k") == "x" || (r.text("k") == "s" && !superuser)), &[]);
+            let it = if maybe.count() == 1 { "it" } else { "them" };
+            (!maybe.is_empty()).then(|| {
+                format!("{MAY_LEAVE_OUT} {} or what is in {it}, {}, that only a superuser can give them. Reylo couldn't check: no new database could be made and read on the shadow server ({why}).", maybe.names(), owned_by(&maybe))
+            })
+        });
+        let note = note.into_iter().chain(held_note).chain(unknown).reduce(|a, b| format!("{a}\n{b}"));
+        return Ok(Owned { statements, extensions, role: Some(role.to_string()), note, fix: None });
     }
-    // What a new shadow holds before Reylo makes anything in it, it doesn't leave out: a server may
-    // put extensions of its own in every database it makes, a shadow included.
-    let rows = not_in_fresh(rows, &fresh_database(admin, server_url, create).await);
-    if rows.is_empty() {
-        return Ok(Owned::default());
+    let lacks = lacking(rows.iter().filter(|r| !only_superuser(r)), new);
+    let extensions = held.extensions.iter().chain(&lacks.extensions).cloned().collect();
+    if lacks.is_empty() {
+        return Ok(Owned { extensions, note: held_note, ..Owned::default() });
     }
-    let mut owners: Vec<String> = rows.iter().map(|r| r.text("owner").to_string()).collect();
-    owners.sort();
-    owners.dedup();
-    let extensions = rows.iter().filter(|r| r.text("k") == "x").map(|r| (r.text("a").to_string(), r.text("b").to_string())).collect();
-    // The role the shadows are made as, which takes on the role to make it: `shadow_url`'s, else
-    // the target's.
-    let user = pg_rows(admin, "select current_user as u").await?.first().map(|r| r.text("u").to_string()).unwrap_or_default();
-    let note = format!(
-        "{LEFT_OUT} what {} {} here, the platform's, so a migration that uses it fails in them. To let them make it, create a role {role} on their server and grant it to {user}, the role they are made as",
-        owners.join(", "),
-        if owners.len() == 1 { "owns" } else { "own" }
-    );
-    Ok(Owned { statements: vec![], extensions, role: None, note: Some(note) })
+    // Where no new database could be read, what a shadow holds is unknown, and the note says so,
+    // with why, rather than that everything is left out.
+    if let Err(why) = &fresh {
+        let note = format!("{}, unless every new database on the shadow server has {}: none could be made and read to check ({why})", opening(&lacks), pronouns(&lacks).0);
+        return Ok(Owned { statements: vec![], extensions, role: None, note: Some(note), fix: None });
+    }
+    let (it, them) = pronouns(&lacks);
+    let note = format!("{}. This matters only to a migration that uses {them}, which fails in a shadow database.", opening(&lacks));
+    let note = held_note.into_iter().chain([note]).collect::<Vec<_>>().join("\n");
+    // Postgres 16 grants a role only with its admin option, which a role that may create roles holds
+    // on each one it creates; before it, creating roles was enough to grant any. From 16 a grant also
+    // says the role may be taken on, which a membership granted without it keeps until it does.
+    let user = fact("u");
+    let made = fact("made") == "true";
+    let old = fact("version").parse::<i64>().unwrap_or(0) < 160000;
+    let may_grant = superuser || fact("admin") == "true" || (fact("createrole") == "true" && (!made || old));
+    let set = if old { "" } else { " with set true" };
+    let statements: Vec<String> = (!made).then(|| format!("create role {role} nologin")).into_iter().chain([format!("grant {role} to {}{set}", crate::diff::postgres::quote_ident(&user))]).collect();
+    let (on, at) = if server_url == url { ("", "<url>") } else { (" --url <shadow_url>", "<shadow_url>") };
+    let words = statements.iter().map(|s| crate::commands::shell_word(s)).collect::<Vec<_>>().join(" ");
+    let fix = match (may_grant, made) {
+        (true, _) => (format!("To let shadow databases make {it} as a role of their own"), vec![format!("reylo run{on} {words}")]),
+        (false, false) => (format!("To let shadow databases make {it}, connected to the shadow server as a role that may create roles"), vec![format!("reylo run --url {at} {words}")]),
+        (false, true) => (format!("To let shadow databases make {it}, connected to the shadow server as a role that may grant {role}"), vec![format!("reylo run --url {at} {words}")]),
+    };
+    Ok(Owned { statements: vec![], extensions, role: None, note: Some(note), fix: Some(fix) })
+}
+
+/// A routine `p` (a `pg_proc` row in the schema `n`) as a migration names it: schema-qualified, with
+/// its argument types, which tell it apart from another of its name, each named with its schema, as
+/// no session's `search_path` changes them.
+#[cfg(feature = "cli")]
+const ROUTINE_KEY: &str = "format('%I.%I(%s)', n.nspname, p.proname, coalesce((select string_agg(quote_ident(tn.nspname) || '.' || quote_ident(t.typname), ', ' order by a.i)
+    from unnest(p.proargtypes::oid[]) with ordinality a(t, i) join pg_type t on t.oid = a.t join pg_namespace tn on tn.oid = t.typnamespace), ''))";
+
+/// The same routine as a person reads it.
+#[cfg(feature = "cli")]
+const ROUTINE_SHOWN: &str = "format('%I.%I(%s)', n.nspname, p.proname, pg_get_function_identity_arguments(p.oid))";
+
+/// "a", "a and b", "a, b and c".
+#[cfg(feature = "cli")]
+fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
 }
 
 /// What a new shadow holds before Reylo makes anything in it, as [`owned_by_platform`] reads the
-/// target: its schemas (`s`, with what each holds), extensions (`x`, with their schema and version) and the routines outside
-/// the system's schemas that no extension made (`f`). Read from a database made on the shadows' server as a shadow is, then dropped;
-/// none where none can be made.
+/// target: its schemas (`s`, with what each holds, and whether the shadows' role may use it), its
+/// extensions (`x`, with their schema and version) and its routines outside the system's schemas
+/// (`f`, each named as [`ROUTINE_KEY`] names it), an extension's included, as a migration calls one
+/// whoever made it. Read from a database made on the shadows' server as a shadow is, as that role,
+/// then dropped; where none can be made and read, why.
 #[cfg(feature = "cli")]
-async fn fresh_database(admin: &tokio_postgres::Client, server_url: &str, create: &str) -> Vec<Row> {
+async fn fresh_database(admin: &tokio_postgres::Client, server_url: &str, create: &str) -> Result<Vec<Row>, String> {
     let name = random_name();
     // Held as a shadow's is, so that another run's sweep leaves it until it is dropped.
     let lock = format!("hashtextextended('{name}', 0)");
-    if admin.batch_execute(&format!("select pg_advisory_lock({lock})")).await.is_err() {
-        return vec![];
-    }
-    let mut rows = vec![];
-    if admin.batch_execute(&format!("create database \"{name}\"{create}")).await.is_ok() {
-        if let Ok(client) = crate::db::open_postgres(&with_database(server_url, &name)).await {
-            rows = pg_rows(
+    admin.batch_execute(&format!("select pg_advisory_lock({lock})")).await.map_err(|e| pg_error(e).message)?;
+    let read = async {
+        admin.batch_execute(&format!("create database \"{name}\"{create}")).await.map_err(|e| pg_error(e).message)?;
+        let rows = async {
+            let client = crate::db::open_postgres(&with_database(server_url, &name)).await.map_err(|e| e.message)?;
+            pg_rows(
                 &client,
                 &format!(
-                "select 's' as k, n.nspname::text as a, null::text as b, {} as v from pg_namespace n
-                union all
-                select 'x', x.extname, n.nspname, x.extversion from pg_extension x join pg_namespace n on n.oid = x.extnamespace
-                union all
-                select 'f', pg_get_functiondef(p.oid), null, null from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-                  where p.prokind in ('f', 'p') and n.nspname <> 'pg_catalog' and n.nspname <> 'information_schema' and {}",
-                schema_contents("n"),
-                crate::catalog::not_extension("pg_proc", "p")
+                    "select 's' as k, n.nspname::text as a, null::text as b, {} as v, n.nspname::text as name, has_schema_privilege(n.oid, 'USAGE')::text as usage from pg_namespace n
+                    union all
+                    select 'x', x.extname, n.nspname, x.extversion, x.extname, null from pg_extension x join pg_namespace n on n.oid = x.extnamespace
+                    union all
+                    select 'f', null, null, null, {ROUTINE_KEY}, null from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+                      where p.prokind in ('f', 'p') and n.nspname <> 'pg_catalog' and n.nspname <> 'information_schema'",
+                    schema_contents("n", false)
                 ),
             )
             .await
-            .unwrap_or_default();
+            .map_err(|e| e.message)
         }
+        .await;
         let _ = admin.batch_execute(&format!("drop database if exists \"{name}\" with (force)")).await;
+        rows
     }
+    .await;
     let _ = admin.batch_execute(&format!("select pg_advisory_unlock({lock})")).await;
-    rows
+    read
 }
 
-/// What the schema `n` (a `pg_namespace` row) holds, as one text to compare with another database's:
-/// the name and kind of each relation, routine and type in it, so that a schema of the same name
-/// with other contents is no copy of it. A routine's argument types are named with their schemas,
-/// as no session's `search_path` changes them.
+/// What the schema `n` (a `pg_namespace` row) holds, one line each, to compare with another
+/// database's: the kind and name of each relation, routine and type in it that a migration may name.
+/// A relation's indexes and row type and a type's array go with what they belong to. `of_platform`
+/// keeps only what the platform owns there, since what the project made there its migrations make,
+/// and none of an extension's objects, which go with its own row; the other side keeps all of it, as
+/// a migration names an object whoever made it. A routine's argument types are named with their
+/// schemas, as no session's `search_path` changes them.
 #[cfg(feature = "cli")]
-fn schema_contents(n: &str) -> String {
+fn schema_contents(n: &str, of_platform: bool) -> String {
+    use crate::catalog::{not_extension, not_platform};
+    let theirs = |table: &str, alias: &str, owner: &str| if of_platform { format!(" and {} and not ({})", not_extension(table, alias), not_platform(owner)) } else { String::new() };
     format!(
-        "(select coalesce(string_agg(o, ',' order by o), '') from (
-            select c.relkind::text || ' ' || c.relname as o from pg_class c where c.relnamespace = {n}.oid
+        "(select coalesce(string_agg(o, chr(10) order by o), '') from (
+            select c.relkind::text || ' ' || c.relname as o from pg_class c where c.relnamespace = {n}.oid and c.relkind not in ('i', 'I'){}
             union all select 'f ' || p.proname || '(' || coalesce((select string_agg(quote_ident(tn.nspname) || '.' || quote_ident(t.typname), ',' order by a.i)
-                from unnest(p.proargtypes::oid[]) with ordinality a(t, i) join pg_type t on t.oid = a.t join pg_namespace tn on tn.oid = t.typnamespace), '') || ')' from pg_proc p where p.pronamespace = {n}.oid
-            union all select 't ' || t.typname from pg_type t where t.typnamespace = {n}.oid) m)"
+                from unnest(p.proargtypes::oid[]) with ordinality a(t, i) join pg_type t on t.oid = a.t join pg_namespace tn on tn.oid = t.typnamespace), '') || ')' from pg_proc p where p.pronamespace = {n}.oid{}
+            union all select 't ' || t.typname from pg_type t where t.typnamespace = {n}.oid and t.typrelid = 0 and not exists (select 1 from pg_type e where e.typarray = t.oid){}) m)",
+        theirs("pg_class", "c", "c.relowner"),
+        theirs("pg_proc", "p", "p.proowner"),
+        theirs("pg_type", "t", "t.typowner")
     )
 }
 
-/// The rows of what the target's platform owns (`k`, `a`, `b`, `v`, as [`owned_by_platform`] reads them)
-/// that a new shadow doesn't already hold (`fresh`): an extension at the same version in the same
-/// schema, a schema of the same name holding the same objects, or a routine of the same definition is
-/// there already.
+/// What of the platform's objects on the target a new shadow lacks ([`lacking`]), each as a person
+/// names it, and the roles that own them there.
 #[cfg(feature = "cli")]
-fn not_in_fresh(owned: Vec<Row>, fresh: &[Row]) -> Vec<Row> {
-    owned.into_iter().filter(|r| !fresh.iter().any(|f| f.text("k") == r.text("k") && f.text("a") == r.text("a") && f.get("b") == r.get("b") && f.get("v") == r.get("v"))).collect()
+#[derive(Debug, Default, PartialEq)]
+struct Lacks {
+    /// Each `(name, schema)`.
+    extensions: Vec<(String, String)>,
+    schemas: Vec<String>,
+    /// Relations, routines and types, each schema-qualified.
+    objects: Vec<String>,
+    /// Schemas the shadows' role may not use there, where the target's role may here.
+    usage: Vec<String>,
+    owners: Vec<String>,
+}
+
+#[cfg(feature = "cli")]
+impl Lacks {
+    fn is_empty(&self) -> bool {
+        self.count() == 0
+    }
+
+    fn count(&self) -> usize {
+        self.extensions.len() + self.schemas.len() + self.objects.len() + self.usage.len()
+    }
+
+    /// What it lacks, as a sentence names it: "the extensions a and b, the schema s and public.f()",
+    /// each kind's first few, and how many more.
+    fn names(&self) -> String {
+        const SHOWN: usize = 6;
+        let kind = |one: &str, many: &str, names: &[String]| -> Option<String> {
+            match names {
+                [] => None,
+                [name] => Some(format!("the {one} {name}")),
+                _ if names.len() > SHOWN => Some(format!("the {many} {} and {} more", names[..SHOWN].join(", "), names.len() - SHOWN)),
+                _ => Some(format!("the {many} {}", and_list(names))),
+            }
+        };
+        let extensions: Vec<String> = self.extensions.iter().map(|(e, _)| e.clone()).collect();
+        let mut parts: Vec<String> = [kind("extension", "extensions", &extensions), kind("schema", "schemas", &self.schemas)].into_iter().flatten().collect();
+        parts.extend(kind("schema", "schemas", &self.usage).map(|schemas| format!("USAGE on {schemas}")));
+        match self.objects.as_slice() {
+            [] => {}
+            objects if objects.len() > SHOWN => parts.push(format!("{} and {} more", objects[..SHOWN].join(", "), objects.len() - SHOWN)),
+            objects => parts.extend(objects.iter().cloned()),
+        }
+        and_list(&parts)
+    }
+}
+
+/// What of the platform's objects on the target (`owned`, the rows [`owned_by_platform`] reads) a new
+/// shadow lacks (`fresh`, the rows [`fresh_database`] reads): what a migration names. An extension is
+/// there where the shadow has it in the same schema, at whatever version its server makes new
+/// databases with, as a platform upgrading its extensions makes no drift; a routine where the shadow
+/// has one of the same name and arguments; and a schema where the shadow has it, less each object of
+/// it the shadow's lacks, and USAGE on it where the target's role has it and the shadows' role there
+/// doesn't.
+#[cfg(feature = "cli")]
+fn lacking<'a>(owned: impl IntoIterator<Item = &'a Row>, fresh: &[Row]) -> Lacks {
+    let mut lacks = Lacks::default();
+    let theirs = |k: &str, name: &str| fresh.iter().find(|f| f.text("k") == k && f.text("name") == name);
+    for r in owned {
+        let name = r.text("name").to_string();
+        let lacked = match r.text("k") {
+            "x" => {
+                let lacked = !fresh.iter().any(|f| f.text("k") == "x" && f.text("name") == name && f.get("b") == r.get("b"));
+                if lacked {
+                    lacks.extensions.push((name, r.text("b").to_string()));
+                }
+                lacked
+            }
+            "s" => match theirs("s", &name) {
+                None => {
+                    lacks.schemas.push(name);
+                    true
+                }
+                Some(f) => {
+                    let has: std::collections::HashSet<&str> = f.text("v").lines().collect();
+                    let before = lacks.objects.len() + lacks.usage.len();
+                    if r.text("usage") == "true" && f.text("usage") != "true" {
+                        lacks.usage.push(name.clone());
+                    }
+                    for object in r.text("v").lines().filter(|o| !has.contains(o)) {
+                        let shown = format!("{name}.{}", object.split_once(' ').map_or(object, |(_, o)| o).replace("pg_catalog.", ""));
+                        if !lacks.objects.contains(&shown) {
+                            lacks.objects.push(shown);
+                        }
+                    }
+                    lacks.objects.len() + lacks.usage.len() > before
+                }
+            },
+            _ => {
+                let lacked = theirs("f", &name).is_none();
+                if lacked {
+                    lacks.objects.push(r.text("shown").to_string());
+                }
+                lacked
+            }
+        };
+        if lacked && !lacks.owners.iter().any(|o| o == r.text("owner")) {
+            lacks.owners.push(r.text("owner").to_string());
+        }
+    }
+    lacks.owners.sort();
+    lacks
 }
 
 /// A privilege one of Supabase's Data API roles may have by default on what `postgres` makes in
@@ -2693,10 +3059,11 @@ impl Server {
         Ok(Shadow { db, name })
     }
 
-    /// What every shadow leaves out of the target, and why, for the command to say once.
-    pub fn note(&self) -> Option<&str> {
+    /// What every shadow leaves out of the target, and why, for the command to say once, with what
+    /// lets them make it, where something can.
+    pub fn note(&self) -> Option<(&str, Option<&(String, Vec<String>)>)> {
         match self {
-            Server::Postgres { owned, .. } => owned.note.as_deref(),
+            Server::Postgres { owned, .. } => owned.note.as_deref().map(|note| (note, owned.fix.as_ref())),
             _ => None,
         }
     }
@@ -3296,33 +3663,59 @@ mod url_tests {
         assert_eq!(shown_url(url), "postgres://postgres@localhost:5432/app");
     }
 
-    /// What a server puts in every database it makes, a new shadow has: no shadow leaves it out.
+    /// What a server puts in every database it makes, a new shadow has: no shadow leaves it out. What a
+    /// migration names is what counts: an extension's name and schema, a routine's name and
+    /// arguments, and each object of a schema.
     #[cfg(feature = "cli")]
     #[test]
     fn what_a_new_shadow_holds_is_not_left_out() {
-        let row = |k: &str, a: &str, b: Option<&str>, v: Option<&str>| Row::new(["k", "a", "b", "owner", "v"].map(String::from).to_vec(), vec![Some(k.into()), Some(a.into()), b.map(String::from), Some("postgres".into()), v.map(String::from)]);
+        let row = |k: &str, name: &str, b: Option<&str>, v: Option<&str>| {
+            let columns = ["k", "a", "b", "owner", "v", "name", "shown", "usage"].map(String::from).to_vec();
+            Row::new(columns, vec![Some(k.into()), Some(format!("{name} as made")), b.map(String::from), Some("host_admin".into()), v.map(String::from), Some(name.into()), Some(format!("{name} shown")), Some("true".into())])
+        };
         let owned = vec![
-            row("x", "kyber", Some("kyber"), Some("1.0")),
-            row("s", "kyber", None, Some("f kyber.mint(text)")),
-            row("s", "platform", None, Some("r jobs")),
+            row("x", "host_ext", Some("pg_catalog"), Some("1.3")),
+            row("x", "example_ext", Some("example_ext"), Some("1.0")),
+            row("s", "example_ext", None, Some("f label(pg_catalog.text)")),
+            row("s", "platform", None, Some("r jobs\nt job_state")),
             row("x", "timescaledb", Some("public"), Some("2.18")),
             row("x", "pgaadauth", Some("public"), Some("1.9")),
-            row("s", "timescale_functions", None, None),
-            row("f", "create function public.f() …", None, None),
+            row("s", "timescale_functions", None, Some("")),
+            row("f", "public.f()", None, None),
+            row("f", "public.g(pg_catalog.int4)", None, None),
         ];
+        let usable = |r: Row, usage: &str| {
+            let (columns, mut values): (Vec<String>, Vec<Option<String>>) = ["k", "a", "b", "owner", "v", "name", "shown", "usage"].iter().map(|c| (c.to_string(), r.get(c).map(String::from))).unzip();
+            values[7] = Some(usage.into());
+            Row::new(columns, values)
+        };
         let fresh = vec![
-            row("x", "kyber", Some("kyber"), Some("1.0")),
-            row("s", "kyber", None, Some("f kyber.mint(text)")),
-            row("s", "platform", None, Some("")),
-            row("s", "public", None, None),
+            row("x", "host_ext", Some("pg_catalog"), Some("1.3")),
+            row("x", "example_ext", Some("example_ext"), Some("1.0")),
+            row("s", "example_ext", None, Some("f label(pg_catalog.text)")),
+            row("s", "platform", None, Some("t job_state")),
+            row("s", "public", None, Some("")),
             row("x", "timescaledb", Some("other"), Some("2.18")),
             row("x", "pgaadauth", Some("public"), Some("2.0")),
-            row("f", "create function public.g() …", None, None),
+            row("f", "public.g(pg_catalog.int4)", None, None),
         ];
-        let left: Vec<(String, String)> = not_in_fresh(owned, &fresh).iter().map(|r| (r.text("k").to_string(), r.text("a").to_string())).collect();
-        // The same extension in another schema, or at another version, is no copy of it, nor is a
-        // schema of the same name that holds other objects.
-        assert_eq!(left, [("s", "platform"), ("x", "timescaledb"), ("x", "pgaadauth"), ("s", "timescale_functions"), ("f", "create function public.f() …")].map(|(k, a)| (k.to_string(), a.to_string())));
+        assert!(lacking(&owned[..3], &fresh).is_empty());
+        // A schema the shadows' role may not use there, where the target's may here.
+        let unusable: Vec<Row> = fresh.into_iter().map(|r| if r.text("name") == "example_ext" && r.text("k") == "s" { usable(r, "false") } else { r }).collect();
+        assert_eq!(lacking(&owned[..3], &unusable).names(), "USAGE on the schema example_ext");
+        let fresh = unusable.into_iter().map(|r| usable(r, "true")).collect::<Vec<_>>();
+        let lacks = lacking(&owned, &fresh);
+        // The same extension at another version is there, as its server makes it; in another schema
+        // it isn't. A schema of the same name lacks only what it doesn't hold.
+        assert_eq!(lacks.extensions, [("timescaledb".to_string(), "public".to_string())]);
+        assert_eq!(lacks.schemas, ["timescale_functions"]);
+        assert_eq!(lacks.objects, ["platform.jobs", "public.f() shown"]);
+        assert_eq!(lacks.owners, ["host_admin"]);
+        assert_eq!(lacks.names(), "the extension timescaledb, the schema timescale_functions, platform.jobs and public.f() shown");
+        // None read: every one may be left out.
+        assert_eq!(lacking(&owned[..3], &[]).names(), "the extensions host_ext and example_ext and the schema example_ext");
+        let many = Lacks { objects: (1..=8).map(|i| format!("public.f{i}()")).collect(), ..Default::default() };
+        assert_eq!(many.names(), "public.f1(), public.f2(), public.f3(), public.f4(), public.f5(), public.f6() and 2 more");
     }
 
     #[test]
@@ -3333,10 +3726,10 @@ mod url_tests {
         assert_eq!(shown_url("libsql://app-acme.turso.io?authToken=secret"), "libsql://app-acme.turso.io");
         assert_eq!(shown_url("sqlserver://sa:secret@h:1433/app?trustServerCertificate=true"), "sqlserver://sa@h:1433/app");
         // Two targets on one host and database, told apart by what the query routes by, are shown apart.
-        let main = shown_url("postgres://app:secret@34.24.111.16/kirby?sslmode=require");
-        let preview = shown_url("postgres://app:secret@34.24.111.16/kirby?sslmode=require&options=branch:preview/note,data:true");
-        assert_eq!(main, "postgres://app@34.24.111.16/kirby");
-        assert_eq!(preview, "postgres://app@34.24.111.16/kirby?options=branch:preview/note,data:true");
+        let main = shown_url("postgres://u:secret@192.0.2.42/app?sslmode=require");
+        let preview = shown_url("postgres://u:secret@192.0.2.42/app?sslmode=require&options=branch:preview/note,data:true");
+        assert_eq!(main, "postgres://u@192.0.2.42/app");
+        assert_eq!(preview, "postgres://u@192.0.2.42/app?options=branch:preview/note,data:true");
         assert_eq!(shown_url("postgres://h/app?dbname=other&application_name=x"), "postgres://h/app?dbname=other");
         // A setting the options hand the server shows by its name alone; what routes shows whole.
         assert_eq!(shown_url("postgres://h/app?options=-c%20app.key%3Ds3cret%20--search_path%3Dx%20-cwork_mem%3D1MB"), "postgres://h/app?options=-c app.key=… --search_path=… -cwork_mem=…");
@@ -3382,15 +3775,15 @@ mod url_tests {
 
     #[test]
     fn a_transaction_pooler_is_refused_with_the_direct_connection() {
-        let neon = transaction_pooler("postgresql://neondb_owner:secret@ep-late-darkness-bb241gty-pooler.c-15.us-east-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require", "direct_url").expect("Neon's pooled host");
-        assert!(neon.ends_with("host ep-late-darkness-bb241gty.c-15.us-east-1.aws.neon.tech, in direct_url in .reylo.yaml or with --url"), "{neon}");
-        assert!(neon.starts_with("postgresql://neondb_owner@ep-late-darkness-bb241gty-pooler.c-15.us-east-1.aws.neon.tech/neondb is Neon's"), "{neon}");
+        let neon = transaction_pooler("postgresql://neondb_owner:secret@ep-cool-darkness-a1b2c3d4-pooler.c-15.us-east-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require", "direct_url").expect("Neon's pooled host");
+        assert!(neon.ends_with("host ep-cool-darkness-a1b2c3d4.c-15.us-east-1.aws.neon.tech, in direct_url in .reylo.yaml or with --url"), "{neon}");
+        assert!(neon.starts_with("postgresql://neondb_owner@ep-cool-darkness-a1b2c3d4-pooler.c-15.us-east-1.aws.neon.tech/neondb is Neon's"), "{neon}");
         assert!(!neon.contains("secret"), "{neon}");
         let supabase = transaction_pooler("postgres://postgres.abc:secret@aws-1-us-east-1.pooler.supabase.com:6543/postgres", "shadow_url").expect("Supabase's transaction pooler");
         assert!(supabase.contains("port 5432") && supabase.ends_with("in shadow_url in .reylo.yaml") && !supabase.contains("secret"), "{supabase}");
         // The query's port and host replace the URL's own.
         assert!(transaction_pooler("postgres://postgres.abc@aws-1-us-east-1.pooler.supabase.com/postgres?port=6543", "").is_some());
-        assert!(transaction_pooler("postgres://u@/neondb?host=ep-late-darkness-bb241gty-pooler.c-15.us-east-1.aws.neon.tech", "").is_some());
+        assert!(transaction_pooler("postgres://u@/neondb?host=ep-cool-darkness-a1b2c3d4-pooler.c-15.us-east-1.aws.neon.tech", "").is_some());
         assert_eq!(transaction_pooler("postgres://postgres.abc@aws-1-us-east-1.pooler.supabase.com:6543/postgres?port=5432", ""), None);
         // Each host the driver may try, with its own port or the one port.
         assert!(transaction_pooler("postgres://u@/postgres?host=direct.example,aws-1-us-east-1.pooler.supabase.com&port=5432,6543", "").is_some());
@@ -3398,8 +3791,8 @@ mod url_tests {
         assert!(transaction_pooler("postgres://u@direct.example:5432,aws-1-us-east-1.pooler.supabase.com:6543/postgres", "").is_some());
         assert!(transaction_pooler("postgres://u@,aws-1-us-east-1.pooler.supabase.com/postgres?port=5432,6543", "").is_some());
         // An app's own pool has no project file's key to name.
-        let pool = transaction_pooler("postgres://neondb_owner@ep-late-darkness-bb241gty-pooler.c-15.us-east-1.aws.neon.tech:5432/neondb", "").expect("Neon's pooled host");
-        assert!(pool.ends_with("host ep-late-darkness-bb241gty.c-15.us-east-1.aws.neon.tech"), "{pool}");
+        let pool = transaction_pooler("postgres://neondb_owner@ep-cool-darkness-a1b2c3d4-pooler.c-15.us-east-1.aws.neon.tech:5432/neondb", "").expect("Neon's pooled host");
+        assert!(pool.ends_with("host ep-cool-darkness-a1b2c3d4.c-15.us-east-1.aws.neon.tech"), "{pool}");
         let dedicated = transaction_pooler("postgres://postgres:secret@db.abc.supabase.co:6543/postgres", "direct_url").expect("Supabase's dedicated pooler");
         assert!(dedicated.contains("dedicated") && dedicated.contains("direct connection, port 5432") && !dedicated.contains("secret"), "{dedicated}");
         assert!(transaction_pooler("postgres://postgres@DB.abc.supabase.co.:6543/postgres", "").is_some(), "the host's absolute form");
@@ -3411,7 +3804,7 @@ mod url_tests {
         assert!(transaction_pooler("postgres://u@abc123-pooler.us-east-1.xata.sh:5432/app", "").is_some(), "Xata's pooled host");
         // The direct connections, Supabase's session pooler and any other host are no transaction pooler.
         for url in [
-            "postgresql://neondb_owner:secret@ep-late-darkness-bb241gty.c-15.us-east-1.aws.neon.tech/neondb?sslmode=require",
+            "postgresql://neondb_owner:secret@ep-cool-darkness-a1b2c3d4.c-15.us-east-1.aws.neon.tech/neondb?sslmode=require",
             "postgres://postgres.abc:secret@aws-1-us-east-1.pooler.supabase.com:5432/postgres",
             "postgres://postgres:secret@db.abc.supabase.co:5432/postgres",
             "postgres://u@db.a.b.supabase.co:6543/app",

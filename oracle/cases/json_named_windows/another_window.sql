@@ -1,0 +1,1 @@
+select s.region, sum(s.price) as total, rank() over by_total as place, jsonb_build_object('rank', rank() over by_region, 'region', s.region) as doc from sales s group by 1 window by_region as (order by s.region), by_total as (order by sum(s.price) desc)

@@ -1,54 +1,319 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { CompareTable } from './compare-table';
-import { DATABASES, HOSTS, type Logo } from './host-logos';
-import { Foot, Install, Nav } from './home-chrome';
+import { DIALECT_LOGOS } from './dialect-logos';
+import { HOSTS } from './host-logos';
+import { Crosshairs, Foot, Install, Nav, StickyAnnouncementBar, type InstallMethod } from './home-chrome';
+import { MIGRATE_MARK_DARK, MIGRATE_MARK_LIGHT } from './product-switcher';
 import { VARIADIC_SQUARE, VARIADIC_SQUARES } from './variadic-mark';
 import { githubUrl, migrateCompareUrl, migrateDocsUrl } from '@/lib/layout.shared';
+import './home-blueprint.css';
+
+const MIGRATE_INSTALLS: readonly InstallMethod[] = [
+  { label: 'curl', command: 'curl -fsSL https://reylo.dev/install.sh | sh' },
+  { label: 'Homebrew', command: 'brew install reylosql/tap/reylo' },
+  { label: 'PowerShell', command: 'irm https://reylo.dev/install.ps1 | iex', prompt: '>' },
+  { label: 'npm', command: 'npm i -g reylo' },
+];
+
+const MIGRATE_TAGLINE = 'Declarative schema modeling and migrations in plain SQL';
+
+const MIGRATE_DATABASES: readonly { name: keyof typeof DIALECT_LOGOS; href: string; preview?: boolean }[] = [
+  { name: 'Postgres', href: '/docs/migrate/postgres' },
+  { name: 'MySQL', href: '/docs/migrate/mysql' },
+  { name: 'SQLite', href: '/docs/migrate/sqlite' },
+  { name: 'SQL Server', href: '/docs/migrate/dialects', preview: true },
+];
+
+const MIGRATE_HOST_ROWS = [HOSTS.slice(0, 4), HOSTS.slice(4)];
+
+type MigrateBeat = {
+  id: string;
+  heading: ReactNode;
+  note?: ReactNode;
+  width?: 'code' | 'medium' | 'wide';
+  visual: ReactNode;
+};
+
+/** Glowing stacked-hexagon Migrate mark with near gold and far amber bloom matched to the homepage hero's optical radius. */
+function GlowingMigrateMark() {
+  return (
+    <svg viewBox="0 0 100 100" fill="currentColor" aria-hidden="true" className="rh-bp-mark rh-bp-mark-migrate">
+      <defs>
+        <filter id="rh-migrate-hero-bloom" x="-45%" y="-45%" width="190%" height="190%" colorInterpolationFilters="sRGB">
+          <feGaussianBlur in="SourceAlpha" stdDeviation="3.5" result="near" />
+          <feFlood className="hero-bloom-near" />
+          <feComposite in2="near" operator="in" result="nearLight" />
+          <feGaussianBlur in="SourceAlpha" stdDeviation="9.2" result="far" />
+          <feFlood className="hero-bloom-far" />
+          <feComposite in2="far" operator="in" result="farLight" />
+          <feMerge>
+            <feMergeNode in="farLight" />
+            <feMergeNode in="nearLight" />
+            <feMergeNode in="SourceGraphic" />
+          </feMerge>
+        </filter>
+      </defs>
+      <g filter="url(#rh-migrate-hero-bloom)">
+        <path className="reylo-migrate-mark-light" d={MIGRATE_MARK_LIGHT} />
+        <path className="reylo-migrate-mark-dark" d={MIGRATE_MARK_DARK} />
+      </g>
+    </svg>
+  );
+}
+
+function MigrateHero({ agentPrompt }: { agentPrompt?: string }) {
+  return (
+    <header className="rh-bp-band rh-bp-hero">
+      <Crosshairs />
+      <div className="rh-bp-bg" aria-hidden="true">
+        <div className="rh-bp-grid" />
+        <div className="rh-bp-aura" />
+      </div>
+      <div className="rh-bp-hero-inner">
+        <GlowingMigrateMark />
+        <h1 className="rh-bp-word rh-bp-word-migrate">Reylo Migrate</h1>
+        <p className="rh-bp-tagline">{MIGRATE_TAGLINE}</p>
+        <div className="rh-hero-actions">
+          <Install methods={MIGRATE_INSTALLS} centered docs={migrateDocsUrl} agentPrompt={agentPrompt} primaryAgentPrompt />
+        </div>
+      </div>
+    </header>
+  );
+}
+
+function MigrateDatabaseStrip() {
+  return (
+    <div className="rh-bp-band rh-bp-dbs" role="region" aria-label="Supported databases">
+      <Crosshairs />
+      <span className="rh-bp-dbs-label">Works with</span>
+      <div className="rh-bp-dbs-list">
+        {MIGRATE_DATABASES.map(({ name, href, preview }) => {
+          const logo = DIALECT_LOGOS[name];
+          return (
+            <a key={name} href={href} className="rh-bp-db">
+              <svg viewBox={logo.viewBox} fill="currentColor" aria-hidden="true">
+                {logo.paths.map((d) => (
+                  <path key={d} d={d} />
+                ))}
+              </svg>
+              <span>{name}</span>
+              {preview && <span className="rh-bp-db-preview">Preview</span>}
+            </a>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function MigrateHostLogos() {
+  return (
+    <section className="rh-logos" aria-label="Supported database hosts">
+      <div className="rh-logos-rows">
+        {MIGRATE_HOST_ROWS.map((row, i) => (
+          <div key={i} className="rh-logos-row">
+            {row.map((t) => (
+              <span key={t.name} className="rh-logo-host" title={t.name}>
+                <svg viewBox={t.viewBox} fill="currentColor" aria-hidden="true">
+                  {t.paths.map((d) => (
+                    <path key={d} d={d} />
+                  ))}
+                </svg>
+                {t.name.replace(/ and Aurora$/, '')}
+              </span>
+            ))}
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
 
 /**
- * Reylo Migrate's landing page, at /migrate (app/routes/migrate.tsx): a hero split in half, the
- * words on the left and the first edit playing on the right, then one row per feature, its words on one side and a terminal or an editor playing it
- * on the other, the sides alternating. Every line a terminal prints is the docs' own
- * (content/docs/migrate.mdx), and the docs are a page of their own, at /docs/migrate. The players
- * run on timers from the moment the page loads; nothing here reads the scroll position.
+ * Reylo Migrate's landing page, at /migrate (app/routes/migrate.tsx), matching the homepage's
+ * full-page architectural blueprint sentence layout: sticky release bar, continuous 1024px vertical
+ * rails with `+` crosshairs, centered Migrate emblem hero, database strip, thirteen unboxed
+ * sentence-and-visual beats, and the closing install CTA. Every line a terminal prints is the docs'
+ * own (content/docs/migrate.mdx). The players run on timers from the moment the page loads; nothing
+ * here reads the scroll position.
  */
 export function MigrateLanding({ stars, agentPrompt }: { stars?: number; agentPrompt?: string }) {
+  const beats: MigrateBeat[] = [
+    {
+      id: 'start',
+      heading: (
+        <>
+          Edit <code>schema.sql</code> to generate and apply SQL migrations.
+        </>
+      ),
+      note: 'Diff your schema against a shadow database, generate editable SQL, and apply it in one step.',
+      width: 'code',
+      visual: <SchemaToMigration />,
+    },
+    {
+      id: 'schema',
+      heading: 'Your entire schema lives in plain SQL.',
+      note: 'No TypeScript DSL and no schema split across tools. Use every feature your database ships with.',
+      width: 'code',
+      visual: <SchemaKinds />,
+    },
+    {
+      id: 'push',
+      heading: 'Push schema changes to your dev database on save.',
+      note: (
+        <>
+          Iterate directly with <code>reylo db push</code>, then generate one clean migration when the schema settles.
+        </>
+      ),
+      width: 'code',
+      visual: <Term lines={PUSH} />,
+    },
+    {
+      id: 'migrations',
+      heading: 'Generate dialect-native migrations that stay safe in production.',
+      note: 'Postgres constraints split into non-blocking files, dependent views rebuild in order, and SQLite tables rebuild automatically.',
+      width: 'code',
+      visual: <DialectMigrations />,
+    },
+    {
+      id: 'renames',
+      heading: 'Ambiguous drops and renames stop and ask before touching data.',
+      note: (
+        <>
+          Pass <code>--rename</code> to preserve rows or <code>--drop</code> to confirm a destructive change. Nothing runs until you choose.
+        </>
+      ),
+      width: 'code',
+      visual: <Term lines={RENAMES} />,
+    },
+    {
+      id: 'lock',
+      heading: (
+        <>
+          Keep migration history linear in Git with <code>reylo.lock</code>.
+        </>
+      ),
+      note: (
+        <>
+          When two branches add migrations at once, Git flags the conflict in <code>reylo.lock</code> before anything deploys.
+        </>
+      ),
+      width: 'code',
+      visual: <LockFile />,
+    },
+    {
+      id: 'drift',
+      heading: 'Catch manual edits and schema drift before deploys run.',
+      note: 'Lockfile checksums reject edited or reordered migrations, and deploys halt when the live database was changed out of band.',
+      width: 'code',
+      visual: <Term lines={HAND_CHANGE} />,
+    },
+    {
+      id: 'introspect',
+      heading: 'Introspect any live database into readable SQL.',
+      note: (
+        <>
+          Inspect your current tables, constraints, and indexes at any time with <code>reylo db introspect</code>.
+        </>
+      ),
+      width: 'code',
+      visual: <Term lines={INTROSPECT} sql />,
+    },
+    {
+      id: 'schemaless',
+      heading: (
+        <>
+          Write raw SQL migrations without a <code>schema.sql</code> file.
+        </>
+      ),
+      note: (
+        <>
+          Delete <code>schema.sql</code> to work in DDL-first mode. Run changes directly or let a coding agent write migrations by hand.
+        </>
+      ),
+      width: 'code',
+      visual: <Schemaless />,
+    },
+    {
+      id: 'lock-free',
+      heading: 'Drop the lockfile when your team prefers lock-free deploys.',
+      note: 'Unapplied migrations run in filename order, while Reylo still checks for ordering-dependent drift.',
+      width: 'code',
+      visual: <Term lines={LOCK_FREE} />,
+    },
+    {
+      id: 'init',
+      heading: 'Adopt Reylo Migrate on an existing database in one command.',
+      note: (
+        <>
+          Running <code>reylo migrate init</code> introspects your current schema, writes <code>schema.sql</code>, and records <code>migrations/init.sql</code> as already applied.
+        </>
+      ),
+      width: 'code',
+      visual: <Term lines={INIT} />,
+    },
+    {
+      id: 'hosts',
+      heading: 'Run on any database host.',
+      note: 'Connect to Postgres, MySQL, SQLite, or SQL Server wherever you run it — self-hosted or managed.',
+      width: 'wide',
+      visual: <MigrateHostLogos />,
+    },
+    {
+      id: 'compare',
+      heading: 'See how Reylo Migrate compares across SQL features and safety checks.',
+      note: 'Hover any cross to see the exact limitation.',
+      width: 'wide',
+      visual: <CompareTable set="migrate" />,
+    },
+  ];
+
   return (
-    <div className="ml rh">
-      <Nav
-        stars={stars}
-        links={[
-          ['Docs', migrateDocsUrl],
-          ['Comparison', migrateCompareUrl],
-          ['Blog', '/blog'],
-        ]}
-      />
+    <div className="ml rh rh-bp-page">
+      <StickyAnnouncementBar />
 
-      <header className="ml-hero rh-hero-split">
-        <div className="ml-hero-words">
-          <h1 className="ml-h1 rh-h1 ml-h1-migrate">
-            <span>SQL-first</span> <em>schema and migrations.</em>
-          </h1>
-          <p className="ml-lede">Model your schema in <code>schema.sql</code>. Generate migrations, or write your own. Works on Postgres, MySQL, SQLite, and SQL Server (preview).</p>
-          <Install docs={migrateDocsUrl} agentPrompt={agentPrompt} />
-        </div>
-        <div className="ml-hero-visual">
-          <SchemaToMigration />
-        </div>
-      </header>
+      <div className="rh-bp-nav-wrap">
+        <Nav
+          stars={stars}
+          links={[
+            ['Docs', migrateDocsUrl],
+            ['Comparison', migrateCompareUrl],
+            ['Blog', '/blog'],
+          ]}
+        />
+      </div>
 
-      <MigrateRows />
+      {/* Continuous full-page architectural rails (1024px = 16 × 64px exact). */}
+      <div className="rh-bp-rails">
+        <MigrateHero agentPrompt={agentPrompt} />
+        <MigrateDatabaseStrip />
 
-      <section className="ml-table">
-        <h2>Compared with other migration tools</h2>
-        <p>Hover a cross to see why.</p>
-        <CompareTable set="migrate" />
-      </section>
+        <main className="rh-bp-flow">
+          {beats.map((beat, idx) => (
+            <section key={beat.id} id={beat.id} className={`rh-bp-band rh-bp-beat rh-beat-${beat.width ?? 'code'}`}>
+              <Crosshairs />
+              <span className="rh-bp-index" aria-hidden="true">
+                {String(idx + 1).padStart(2, '0')}
+              </span>
+              <div className="rh-beat-head">
+                <h2 className="rh-beat-h">{beat.heading}</h2>
+                {beat.note && <p className="rh-beat-note">{beat.note}</p>}
+              </div>
+              <div className="rh-visual">{beat.visual}</div>
+            </section>
+          ))}
+        </main>
 
-      <section className="ml-end">
-        <h2>Ship faster with Reylo</h2>
-        <Install centered docs={migrateDocsUrl} />
-      </section>
+        <section className="rh-bp-band rh-bp-end ml-end rh-end">
+          <Crosshairs bottom />
+          <span className="rh-bp-cta-sep" aria-hidden="true" />
+          <span className="rh-bp-end-glow" aria-hidden="true" />
+          <div className="rh-bp-end-inner">
+            <h2>Ship faster with Reylo</h2>
+            <Install centered methods={MIGRATE_INSTALLS} docs={migrateDocsUrl} />
+          </div>
+        </section>
+      </div>
 
       <Foot
         links={[
@@ -62,107 +327,6 @@ export function MigrateLanding({ stars, agentPrompt }: { stars?: number; agentPr
       />
     </div>
   );
-}
-
-/**
- * One row per feature, numbered in order, the sides alternating. `hosts: false` leaves out the row of
- * databases and hosts, for a page that shows them once already (components/home-landing.tsx).
- */
-export function MigrateRows({ hosts = true }: { hosts?: boolean }) {
-  const rows: { title: ReactNode; visual: ReactNode; body: ReactNode }[] = [
-    {
-      title: 'Use the full power of your database',
-      visual: <SchemaKinds />,
-      body: <p>No lossy or limited DSLs. Declare views, functions, triggers, policies, checks, generated columns, and more.</p>,
-    },
-    {
-      title: 'Fast iteration loops',
-      visual: <Term lines={PUSH} />,
-      body: (
-        <p>
-          Push <code>schema.sql</code> to your development database on every save. Then generate a migration once you're done iterating on schema.
-        </p>
-      ),
-    },
-    {
-      title: 'The most advanced cross-dialect diff engine',
-      visual: <DialectMigrations />,
-      body: (
-        <p>
-          Edit <code>schema.sql</code>, then generate a migration with one command. Editable as needed.
-        </p>
-      ),
-    },
-    {
-      title: 'Explicit disambiguation',
-      visual: <Term lines={RENAMES} />,
-      body: (
-        <p>
-          When schema changes are ambiguous, Reylo asks you for clarification. Use <code>--drop</code> or <code>--rename</code> to disambiguate.
-        </p>
-      ),
-    },
-    {
-      title: (
-        <>
-          Linear history <span className="ml-keep">via <code>reylo.lock</code></span>
-        </>
-      ),
-      visual: <LockFile />,
-      body: (
-        <p>
-          Enforce linear migration history in Git with the <code>reylo.lock</code> lockfile.
-        </p>
-      ),
-    },
-    {
-      title: 'Soundness guaranteed',
-      visual: <Term lines={HAND_CHANGE} />,
-      body: <p>Checksums in the lockfile prevent edited or reordered migrations. Untracked schema changes are detected and flagged.</p>,
-    },
-    {
-      title: 'Introspect anytime',
-      visual: <Term lines={INTROSPECT} sql />,
-      body: <p>Introspect the current database schema anytime in readable SQL.</p>,
-    },
-    {
-      title: 'Schemaless mode',
-      visual: <Schemaless />,
-      body: (
-        <p>
-          For a DDL-first experience, just delete <code>schema.sql</code>. You (or your agents) can write raw DDL migrations.
-        </p>
-      ),
-    },
-    {
-      title: 'Lock-free mode',
-      visual: <Term lines={LOCK_FREE} />,
-      body: <p>For faster iteration, delete the lockfile. Unapplied migrations are run in lexicographic order. Reylo automatically prevents any ordering-dependent schema drift.</p>,
-    },
-    ...(hosts
-      ? [
-          {
-            title: 'Works with your database',
-            visual: <Hosts />,
-            body: <p>Works with Postgres, MySQL, SQLite, and SQL Server (preview)—and all major database hosts and backends.</p>,
-          },
-        ]
-      : []),
-    {
-      title: 'Switch easily',
-      visual: <Term lines={INIT} />,
-      body: (
-        <p>
-          One command introspects your current schema, generates <code>schema.sql</code>, and creates your initial <code>migrations/init.sql</code>.
-        </p>
-      ),
-    },
-  ];
-  return rows.map((r, i) => (
-    <Row key={i} n={i + 1} title={r.title} visual={r.visual} flip={i % 2 === 1}>
-      {r.body}
-    </Row>
-  ));
 }
 
 /** Variadic's mark: its squares, in their own colours. */
@@ -216,7 +380,7 @@ type Line = { prompt: boolean; text: string; cursor?: boolean };
 const directive = (l: string) => l === '#edit' || l.startsWith('#spin ');
 
 /** Every line of a session at once: what the page renders first, and what a reader who asked for less motion keeps. */
-const finished = (script: Script): Line[] => script.filter((l) => !directive(l)).map((l) => (l.startsWith('$ ') ? { prompt: true, text: l.slice(2) } : { prompt: false, text: l }));
+export const finished = (script: Script): Line[] => script.filter((l) => !directive(l)).map((l) => (l.startsWith('$ ') ? { prompt: true, text: l.slice(2) } : { prompt: false, text: l }));
 
 const SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
 
@@ -345,7 +509,7 @@ const paintSpin = (line: string): ReactNode => (
   </>
 );
 
-function TermWindow({ lines, script, className, sql }: { lines: Line[]; script: Script; className?: string; sql?: boolean }) {
+export function TermWindow({ lines, script, className, sql }: { lines: Line[]; script: Script; className?: string; sql?: boolean }) {
   const out = (text: string) => (SPINNER.includes(text[0] ?? ' ') ? paintSpin(text) : sql ? paintSql(text) : paint(text));
   // A line too long for the window wraps under its own text, past its indent and its mark, as the
   // CLI's lines read: a command's continuation under the command, a refusal's under its title.
@@ -361,11 +525,7 @@ function TermWindow({ lines, script, className, sql }: { lines: Line[]; script: 
   return (
     <div className={className ? `ml-win ml-terminal ${className}` : 'ml-win ml-terminal'} aria-hidden="true">
       <div className="ml-bar">
-        <span className="ml-dots">
-          <i />
-          <i />
-          <i />
-        </span>
+        <TermIcon />
         ~/app
       </div>
       <pre className="ml-term">
@@ -382,7 +542,7 @@ function Term({ lines, sql }: { lines: Script; sql?: boolean }) {
 }
 
 /** A column replaced by one of another type, asked about with no flag, then again with `--rename`, as the docs show it (content/docs/migrate-usage.mdx). */
-const RENAMES: Script = [
+export const RENAMES: Script = [
   '$ reylo migrate new rename_title',
   "✗ This migration can't tell a rename from a new column",
   '',
@@ -414,7 +574,7 @@ const SCHEMALESS: Script = [
 ];
 
 /** What reylo printed for one Postgres table, after the spinner an interactive terminal shows while it reads (reylosql/reylo#309). */
-const INTROSPECT: Script = [
+export const INTROSPECT: Script = [
   '$ reylo db introspect',
   '#spin Introspecting postgres://localhost:5432/app',
   'create table users (',
@@ -446,7 +606,7 @@ const LOCK_FREE: Script = [
   '✓ Applied 1 migration',
 ];
 
-const PUSH: Script = [
+export const PUSH: Script = [
   '$ reylo db push',
   'Pushing reylo/schema.sql to postgres://localhost:5432/app',
   '  + alter table users add column nick text;',
@@ -456,7 +616,7 @@ const PUSH: Script = [
   '  + added column users.nick',
 ];
 
-const HAND_CHANGE: Script = [
+export const HAND_CHANGE: Script = [
   '$ reylo migrate deploy',
   '✗ This database was changed outside its migrations',
   '',
@@ -472,7 +632,7 @@ const HAND_CHANGE: Script = [
   'Nothing was changed.',
 ];
 
-const INIT: Script = [
+export const INIT: Script = [
   '$ reylo migrate init',
   '✓ Initialized reylo/ from postgres://localhost:5432/app',
   '  reylo/',
@@ -497,14 +657,23 @@ const ty = (s: string) => <span className="ml-ty">{s}</span>;
 
 export function FileIcon() {
   return (
-    <svg viewBox="0 0 16 16">
+    <svg viewBox="0 0 16 16" aria-hidden="true">
       <path d="M4.5 1.75h4.75l3.25 3.25v8.5a.75.75 0 0 1-.75.75h-7.25a.75.75 0 0 1-.75-.75v-11a.75.75 0 0 1 .75-.75z M9.25 1.75v3.25h3.25" />
     </svg>
   );
 }
 
+export function TermIcon() {
+  return (
+    <svg className="ml-term-icon" viewBox="0 0 16 16" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="m3.5 4.75 3.5 3.25-3.5 3.25" />
+      <path d="M8.5 11.25h4" />
+    </svg>
+  );
+}
+
 /** schema.sql gains a column, and the terminal under it writes and runs its migration. */
-function SchemaToMigration() {
+export function SchemaToMigration() {
   const [edited, setEdited] = useState(true);
   const lines = usePlayer(MIGRATE, setEdited);
   return (
@@ -702,7 +871,7 @@ const KINDS: { name: string; sql: ReactNode }[] = [
 ];
 
 /** The kinds as tabs over an editor; none turns by itself. */
-function SchemaKinds() {
+export function SchemaKinds() {
   const [at, setAt] = useState(0);
   return (
     <div className="ml-win ml-kinds">
@@ -805,7 +974,7 @@ const MIGRATIONS: { name: string; files: [file: string, sql: string][] }[] = [
 ];
 
 /** The edit over the migration each database gets for it, as tabs: Postgres's first, another only when the reader picks it. */
-function DialectMigrations() {
+export function DialectMigrations() {
   const [at, setAt] = useState(0);
   return (
     <div className="ml-pair">
@@ -865,25 +1034,8 @@ function Schemaless() {
   return <TermWindow lines={lines} script={SCHEMALESS} />;
 }
 
-/** Where Reylo Migrate runs, as each host's logo over its name. */
-function Hosts() {
-  const tile = (t: Logo) => (
-    <span key={t.name}>
-      <svg viewBox={t.viewBox} fill="currentColor" aria-hidden="true">
-        {t.paths.map((d) => (
-          <path key={d} d={d} />
-        ))}
-      </svg>
-      {t.name}
-    </span>
-  );
-  return (
-    <div className="ml-hosts">{[...DATABASES, ...HOSTS].map(tile)}</div>
-  );
-}
-
 /** reylo/reylo.lock after two branches each added a migration: git stops the merge on the lock, before anything deploys. */
-function LockFile() {
+export function LockFile() {
   const line = (name: string, sum: string) => (
     <>
       {'  - '}

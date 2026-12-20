@@ -19,6 +19,6 @@ preceding_end.sql: many () -> { before_row: int64? }
 range_offsets.sql: many () -> { by_score: int64, by_rank: int64, by_text: int64 }
 running_max.sql: many () -> { running: string(UTF-8, ill-formed) }
 subquery_window.sql: many () -> { name: TEXT(string(UTF-8, ill-formed) | bytes), own: int64? }
-sums.sql: many () -> { total: int64?, mean: float(11,52)? }
+sums.sql: many () -> { total: int64, mean: float(11,52) }
 where_tested.sql: many () -> { last_note: string(UTF-8, ill-formed) }
 whole_min.sql: many () -> { least: int64 }

@@ -5,7 +5,8 @@
 //! transaction (validation blocks no writes), a `not null` proven by a validated check first, an
 //! index built `concurrently` in a file of its own. An index the plan replaces is dropped only once
 //! its replacement is built, in one transaction with what takes the new one in its place, so that
-//! the table is never without it. `lock_safe` writes a plan in those shapes, as several files;
+//! the table is never without it; a unique one that must go first is built again in the drop's own
+//! transaction, which blocks writes. `lock_safe` writes a plan in those shapes, as several files;
 //! `run_watched` runs a file on a shadow and says which of its statements still hold such a lock,
 //! reading the parse tree for the scans and the tables' storage for the rewrites, so that whether a
 //! statement copies a table is Postgres's own answer, not a list of rules.
@@ -26,7 +27,7 @@ pub struct Existing {
     /// name a statement on the search path writes it with and under its qualified name, to its
     /// qualified name.
     pub tables: BTreeMap<String, String>,
-    /// Each index of those, under both names.
+    /// Each index of those and of partitioned tables, under both names.
     pub indexes: BTreeMap<String, Index>,
     /// The name of every relation, as the server stores it: a temporary name is one none holds.
     pub names: BTreeSet<String>,
@@ -64,6 +65,9 @@ pub struct Index {
     pub name: String,
     /// The kind of constraint it is the index of: `p`, `u` or `x`, or a space for none.
     pub key: char,
+    /// Whether it refuses a second row of the same key: a primary key's, a unique constraint's or
+    /// a unique index.
+    pub unique: bool,
 }
 
 /// What waits for a table's last build, each a statement of the plan.
@@ -97,8 +101,17 @@ impl Existing {
     /// kind `key` (`p`, `u` or `x`) or a space for none.
     pub fn with_index(mut self, index: &str, table: &str, key: char) -> Existing {
         let name = crate::sql::last_written(index);
-        self.indexes.insert(index.to_string(), Index { table: table.to_string(), name: name.clone(), key });
+        self.indexes.insert(index.to_string(), Index { table: table.to_string(), name: name.clone(), key, unique: matches!(key, 'p' | 'u') });
         self.names.insert(name);
+        self
+    }
+
+    /// With a unique index named `index` on `table`, of no constraint.
+    pub fn with_unique_index(mut self, index: &str, table: &str) -> Existing {
+        self = self.with_index(index, table, ' ');
+        if let Some(i) = self.indexes.get_mut(index) {
+            i.unique = true;
+        }
         self
     }
 }
@@ -115,11 +128,11 @@ pub async fn existing(db: &mut Db) -> Result<Existing, Error> {
         .await?;
     let indexes = db
         .rows(&format!(
-            "select i.indexrelid::regclass::text as shown, format('%I.%I', n.nspname, c.relname) as qualified, c.relname as stored, format('%I.%I', tn.nspname, t.relname) as table_name,
+            "select i.indexrelid::regclass::text as shown, format('%I.%I', n.nspname, c.relname) as qualified, c.relname as stored, format('%I.%I', tn.nspname, t.relname) as table_name, i.indisunique as is_unique,
               coalesce((select co.contype::text from pg_constraint co where co.conindid = i.indexrelid and co.conrelid = i.indrelid and co.contype in ('p', 'u', 'x')), ' ') as key
             from pg_index i join pg_class c on c.oid = i.indexrelid join pg_namespace n on n.oid = c.relnamespace
               join pg_class t on t.oid = i.indrelid join pg_namespace tn on tn.oid = t.relnamespace
-            where t.relkind in ('r', 'm') and {OWN}"
+            where t.relkind in ('r', 'm', 'p') and {OWN}"
         ))
         .await?;
     let names = db.rows(&format!("select c.relname as stored, c.oid::regclass::text as shown, format('%I.%I', n.nspname, c.relname) as qualified, c.relkind in ('r', 'm', 'p') as table from pg_class c join pg_namespace n on n.oid = c.relnamespace where {OWN}")).await?;
@@ -175,7 +188,7 @@ pub async fn existing(db: &mut Db) -> Result<Existing, Error> {
     }
     for r in &indexes {
         for name in [r.text("shown"), r.text("qualified")] {
-            out.indexes.insert(name.to_string(), Index { table: r.text("table_name").to_string(), name: r.text("stored").to_string(), key: r.text("key").chars().next().unwrap_or(' ') });
+            out.indexes.insert(name.to_string(), Index { table: r.text("table_name").to_string(), name: r.text("stored").to_string(), key: r.text("key").chars().next().unwrap_or(' '), unique: r.flag("is_unique") });
         }
     }
     Ok(out)
@@ -718,6 +731,24 @@ fn shape(k: usize, statement: &str, tree: Option<&N>, tables: &BTreeMap<String, 
     }
 }
 
+/// The table, as the statement names it, on which a statement makes a unique index, a unique
+/// constraint or a primary key.
+fn unique_made(tree: Option<&N>) -> Option<String> {
+    match tree? {
+        N::IndexStmt(i) if i.unique => i.relation.as_ref().map(named),
+        N::AlterTableStmt(a) => {
+            let key = |c: &syntax::postgres::protobuf::Node| match &c.node {
+                Some(N::AlterTableCmd(c)) if is(c.subtype, At::AtAddConstraint) => {
+                    matches!(c.def.as_ref().and_then(|d| d.node.as_ref()), Some(N::Constraint(k)) if is(k.contype, ConstrType::ConstrUnique) || is(k.contype, ConstrType::ConstrPrimary))
+                }
+                _ => false,
+            };
+            a.cmds.iter().any(key).then(|| a.relation.as_ref().map(named)).flatten()
+        }
+        _ => None,
+    }
+}
+
 /// The index a statement drops on a table in `tables`: `drop index`, or a constraint dropped whose
 /// index is named for it (a unique constraint, a primary key or an exclusion constraint).
 fn dropped_index(tree: Option<&N>, existing: &Existing, tables: &BTreeMap<String, String>) -> Option<Index> {
@@ -1155,87 +1186,125 @@ fn plan_lock_safe(plan: &Plan, existing: &Existing, build_first: bool, strict_ch
     // the place of one dropped (renamed from a temporary name, or a key added over it), what names
     // those, then the foreign keys back. A build that takes a dropped one's name is built under a
     // temporary one; an exclusion constraint is never built concurrently, so its drop stays.
-    let mut waits: BTreeMap<usize, Waits> = BTreeMap::new();
+    //
+    // A unique index or key whose drop can't wait so (a statement between needs it gone) is built
+    // again in its drop's transaction, as the plan writes it, and so is every build between the
+    // two, which would end that file: built concurrently in a later file, it would leave the table
+    // taking rows it refuses, and `on conflict` with no index to name, until that file ran. Its
+    // build then blocks writes, which `--blocking` accepts. Each such build leaves the others'
+    // waits, which are worked out again without it.
+    let drops: Vec<(usize, Index)> = trees.iter().enumerate().filter_map(|(k, t)| dropped_index(t.as_ref(), existing, &tables).map(|i| (k, i))).collect();
+    // Every table's, a partitioned one's included, whose indexes the plan builds partition by
+    // partition before the parent's.
+    let relations: BTreeMap<String, String> = existing.relations.iter().filter(|(_, t)| !made.contains(*t)).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let unique_drops: Vec<(usize, Index)> = trees.iter().enumerate().filter_map(|(k, t)| dropped_index(t.as_ref(), existing, &relations).filter(|i| i.unique).map(|i| (k, i))).collect();
+    let mut in_place: BTreeSet<usize> = BTreeSet::new();
+    let mut waits: BTreeMap<usize, Waits>;
     // The statements that wait for a build, emitted there and not where the plan has them.
-    let mut deferred: BTreeSet<usize> = BTreeSet::new();
+    let mut deferred: BTreeSet<usize>;
     // The builds whose finish waits for their table's last build, by that build.
-    let mut held: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut temporary_names: BTreeMap<usize, String> = BTreeMap::new();
-    if build_first {
-        let builds: Vec<(usize, &Build)> = shapes.iter().enumerate().filter_map(|(k, s)| match s {
-            Some(Shape::Built(b)) => Some((k, b)),
-            _ => None,
-        }).collect();
-        let mut taken = existing.names.clone();
-        taken.extend(trees.iter().flat_map(|t| names_made(t.as_ref())));
-        let drops: Vec<(usize, Index)> = trees.iter().enumerate().filter_map(|(k, t)| dropped_index(t.as_ref(), existing, &tables).map(|i| (k, i))).collect();
-        for (k, index) in drops.iter().filter(|(_, i)| i.key != 'x') {
-            let Some(at) = builds.iter().filter(|(j, b)| j > k && b.table == index.table).map(|(j, _)| *j).last() else { continue };
-            let on: Vec<&(usize, &Build)> = builds.iter().filter(|(j, b)| j > k && *j <= at && b.table == index.table).collect();
-            let renamed: Vec<usize> = on.iter().filter(|(_, b)| b.name == index.name).map(|(j, _)| *j).collect();
-            if on.iter().any(|(j, b)| renamed.contains(j) && (!b.renamable() || temporary_names.contains_key(j))) {
-                continue;
+    let mut held: BTreeMap<usize, usize>;
+    let mut temporary_names: BTreeMap<usize, String>;
+    loop {
+        waits = BTreeMap::new();
+        deferred = BTreeSet::new();
+        held = BTreeMap::new();
+        temporary_names = BTreeMap::new();
+        if build_first {
+            let builds: Vec<(usize, &Build)> = shapes.iter().enumerate().filter_map(|(k, s)| match s {
+                Some(Shape::Built(b)) if !in_place.contains(&k) => Some((k, b)),
+                _ => None,
+            }).collect();
+            let mut taken = existing.names.clone();
+            taken.extend(trees.iter().flat_map(|t| names_made(t.as_ref())));
+            for (k, index) in drops.iter().filter(|(_, i)| i.key != 'x') {
+                let Some(at) = builds.iter().filter(|(j, b)| j > k && b.table == index.table).map(|(j, _)| *j).last() else { continue };
+                let on: Vec<&(usize, &Build)> = builds.iter().filter(|(j, b)| j > k && *j <= at && b.table == index.table).collect();
+                let renamed: Vec<usize> = on.iter().filter(|(_, b)| b.name == index.name).map(|(j, _)| *j).collect();
+                if on.iter().any(|(j, b)| renamed.contains(j) && (!b.renamable() || temporary_names.contains_key(j))) {
+                    continue;
+                }
+                // Nothing between may need it gone: a column it covers dropped, its name taken. What
+                // names the new one after it is built follows the swap.
+                let follows = |m: usize| renamed.first().is_some_and(|j| m > *j) && names_index(trees[m].as_ref(), &index.name);
+                if (k + 1..at).any(|m| !follows(m) && disturbs(trees[m].as_ref(), &index.table, &index.name, &tables)) || (k + 1..=at).any(|m| !renamed.contains(&m) && names_made(trees[m].as_ref()).contains(&index.name)) {
+                    continue;
+                }
+                deferred.insert(*k);
+                waits.entry(at).or_default().drops.push(*k);
+                for j in renamed {
+                    temporary_names.insert(j, temporary(&index.name, &mut taken));
+                    held.insert(j, at);
+                }
+                // A primary key is added once the old one is gone.
+                if index.key == 'p' {
+                    held.extend(on.iter().filter(|(_, b)| b.primary()).map(|(j, _)| (*j, at)));
+                }
             }
-            // Nothing between may need it gone: a column it covers dropped, its name taken. What
-            // names the new one after it is built follows the swap.
-            let follows = |m: usize| renamed.first().is_some_and(|j| m > *j) && names_index(trees[m].as_ref(), &index.name);
-            if (k + 1..at).any(|m| !follows(m) && disturbs(trees[m].as_ref(), &index.table, &index.name, &tables)) || (k + 1..=at).any(|m| !renamed.contains(&m) && names_made(trees[m].as_ref()).contains(&index.name)) {
-                continue;
+            // What names an index whose finish waits, between its build and that wait, follows it.
+            for (&j, &at) in &held {
+                let Some(name) = builds.iter().find(|(b, _)| *b == j).map(|(_, b)| b.name.clone()) else { continue };
+                for m in j + 1..at {
+                    if !deferred.contains(&m) && names_index(trees[m].as_ref(), &name) {
+                        deferred.insert(m);
+                        waits.entry(at).or_default().named.push(m);
+                    }
+                }
             }
-            deferred.insert(*k);
-            waits.entry(at).or_default().drops.push(*k);
-            for j in renamed {
-                temporary_names.insert(j, temporary(&index.name, &mut taken));
-                held.insert(j, at);
-            }
-            // A primary key is added once the old one is gone.
-            if index.key == 'p' {
-                held.extend(on.iter().filter(|(_, b)| b.primary()).map(|(j, _)| (*j, at)));
-            }
-        }
-        // What names an index whose finish waits, between its build and that wait, follows it.
-        for (&j, &at) in &held {
-            let Some(name) = builds.iter().find(|(b, _)| *b == j).map(|(_, b)| b.name.clone()) else { continue };
-            for m in j + 1..at {
-                if !deferred.contains(&m) && names_index(trees[m].as_ref(), &name) {
-                    deferred.insert(m);
-                    waits.entry(at).or_default().named.push(m);
+            // A foreign key on a key the plan drops goes in the same transaction, where every drop on
+            // the key's table waits, and comes back there once its key is in place.
+            for k in 0..trees.len() {
+                let Some((table, name, referenced, adds)) = dropped_foreign_key(&trees, k, existing) else { continue };
+                let on: Vec<&(usize, Index)> = drops.iter().filter(|(d, i)| i.table == referenced && *d > k).collect();
+                let Some(at) = waits.iter().find(|(_, w)| on.iter().any(|(d, _)| w.drops.contains(d))).map(|(at, _)| *at) else { continue };
+                let relations = &existing.relations;
+                if on.iter().any(|(d, _)| !deferred.contains(d)) || (k + 1..at).any(|m| disturbs(trees[m].as_ref(), &table, &name, relations)) {
+                    continue;
+                }
+                // Back in that transaction, under whatever name, but where a statement between them
+                // changes either table.
+                let moving: Vec<usize> = adds
+                    .into_iter()
+                    .filter(|added| !deferred.contains(added))
+                    .filter(|&added| {
+                        let between = if added < at { added + 1..at } else { at + 1..added };
+                        !between.into_iter().any(|m| disturbs(trees[m].as_ref(), &table, &name, relations) || disturbs(trees[m].as_ref(), &referenced, &name, relations))
+                    })
+                    .collect();
+                // Nor where a statement before the swap that stays where it is gives its table a
+                // constraint of its name.
+                if (k + 1..=at).any(|m| !moving.contains(&m) && takes_constraint_name(trees[m].as_ref(), &table, &name, relations)) {
+                    continue;
+                }
+                deferred.insert(k);
+                let w = waits.entry(at).or_default();
+                w.keys.push(k);
+                for added in moving {
+                    deferred.insert(added);
+                    w.back.push(added);
                 }
             }
         }
-        // A foreign key on a key the plan drops goes in the same transaction, where every drop on
-        // the key's table waits, and comes back there once its key is in place.
-        for k in 0..trees.len() {
-            let Some((table, name, referenced, adds)) = dropped_foreign_key(&trees, k, existing) else { continue };
-            let on: Vec<&(usize, Index)> = drops.iter().filter(|(d, i)| i.table == referenced && *d > k).collect();
-            let Some(at) = waits.iter().find(|(_, w)| on.iter().any(|(d, _)| w.drops.contains(d))).map(|(at, _)| *at) else { continue };
-            let relations = &existing.relations;
-            if on.iter().any(|(d, _)| !deferred.contains(d)) || (k + 1..at).any(|m| disturbs(trees[m].as_ref(), &table, &name, relations)) {
-                continue;
-            }
-            // Back in that transaction, under whatever name, but where a statement between them
-            // changes either table.
-            let moving: Vec<usize> = adds
-                .into_iter()
-                .filter(|added| !deferred.contains(added))
-                .filter(|&added| {
-                    let between = if added < at { added + 1..at } else { at + 1..added };
-                    !between.into_iter().any(|m| disturbs(trees[m].as_ref(), &table, &name, relations) || disturbs(trees[m].as_ref(), &referenced, &name, relations))
-                })
-                .collect();
-            // Nor where a statement before the swap that stays where it is gives its table a
-            // constraint of its name.
-            if (k + 1..=at).any(|m| !moving.contains(&m) && takes_constraint_name(trees[m].as_ref(), &table, &name, relations)) {
-                continue;
-            }
-            deferred.insert(k);
-            let w = waits.entry(at).or_default();
-            w.keys.push(k);
-            for added in moving {
-                deferred.insert(added);
-                w.back.push(added);
-            }
+        let mut more = BTreeSet::new();
+        for (k, index) in unique_drops.iter().filter(|(k, _)| !deferred.contains(k)) {
+            // Up to the last statement that makes a unique index or key on its table again, under
+            // whatever name (a key renamed with its column) and in whatever shape (a deferrable key
+            // the plan keeps as written): a build between would end the file before it. A parent's
+            // index made `on only` holds nothing until its partitions' are attached, at any depth,
+            // so after one nothing is built concurrently at all.
+            let again = |m: usize| unique_made(trees[m].as_ref()).and_then(|t| relations.get(&t)) == Some(&index.table);
+            let Some(j) = (k + 1..shapes.len()).rfind(|&m| again(m)) else { continue };
+            let only = (k + 1..=j).any(|m| again(m) && matches!(&trees[m], Some(N::IndexStmt(i)) if i.relation.as_ref().is_some_and(|r| !r.inh)));
+            let end = if only { shapes.len() - 1 } else { j };
+            more.extend((k + 1..=end).filter(|m| matches!(&shapes[*m], Some(Shape::Built(_))) && !in_place.contains(m)));
         }
+        if more.is_empty() {
+            break;
+        }
+        in_place.extend(more);
+    }
+    for k in in_place {
+        shapes[k] = Some(Shape::Kept);
     }
 
     // A not null that anything but a primary key built concurrently needs first stays where it is.
@@ -1609,24 +1678,79 @@ impl From<Vec<Hazard>> for Watched {
 /// which reads no row, but for `enable keys` on a MyISAM table whose keys are disabled, which rebuilds
 /// them from every row while it blocks reads and writes. MySQL answers those alike, so
 /// the table's keys and the statement's own clauses tell them apart ([`rebuilds_keys`]). A file that holds its changes under `lock tables`
-/// blocks reads and writes for as long as each runs, however MySQL makes it ([`locked_watched`]).
+/// blocks reads and writes for as long as each runs, however MySQL makes it ([`locked_tries`]).
 /// The file then runs as written. A try is refused by MySQL's number for a change it can't make with
 /// that algorithm or lock (`MYSQL_ONLINE_REFUSED`); one that fails for another reason says nothing of
-/// how the statement runs.
+/// how the statement runs, and one MySQL fails for the moment is asked again ([`Tries`]). Where the
+/// tries end unchecked ([`Ended`]), the file still runs as written, and its locks are said to be
+/// unchecked beside what the tries found before: a check left unanswered fails nothing.
 async fn mysql_watched(db: &mut Db, m: &Migration) -> Result<Watched, Error> {
     let statements = crate::sql::split_statements(&m.sql, Dialect::Mysql);
-    let there = mysql_tables(db).await?;
-    if statements.len() > 2 && crate::sql::locks_tables(&statements[0]) {
-        return locked_watched(db, m, &statements, &there).await;
+    let mut found = Watched::default();
+    let tried = match statements.len() > 2 && crate::sql::locks_tables(&statements[0]) {
+        true => locked_tries(&mut Tries(db), &statements, &mut found).await,
+        false => single_try(&mut Tries(db), &statements, &mut found).await,
+    };
+    match tried {
+        Ok(Runs::Already) => {}
+        Ok(Runs::AsWritten) => run(db, m).await?,
+        Ok(Runs::ReadingKeys(options)) => run_reading_keys(db, &statements, options, &mut found).await?,
+        // The file runs as written, with what the tries found before they ended, and its locks unchecked.
+        Err(Ended::Unchecked(e)) => {
+            run(db, m).await?;
+            found.unknown.push(unchecked_locks(&e));
+        }
+        Err(Ended::Unknown(e)) => return Err(e),
     }
-    let tried = match statements.as_slice() {
+    Ok(found)
+}
+
+/// How a file runs after its tries.
+enum Runs {
+    /// They ran it themselves: a statement tried with the lock it was given, which MySQL took.
+    Already,
+    /// It runs as written.
+    AsWritten,
+    /// It runs a statement at a time, each `enable keys` read first ([`run_reading_keys`]).
+    ReadingKeys(syntax::mysql::Options),
+}
+
+/// Why a file's tries ended before each statement had its answer, by the one fact the file's run turns
+/// on: whether the shadow is as the tries found it.
+#[derive(Debug)]
+enum Ended {
+    /// It is: MySQL left a step unanswered ([`unanswered`]), or refused a read the tries need. The file
+    /// runs as written, its locks unchecked ([`unchecked_locks`]).
+    Unchecked(Error),
+    /// It may not be: a statement after which MySQL couldn't set the session back, the statement in
+    /// place or not, or a copy it wouldn't drop. Nothing more runs on it.
+    Unknown(Error),
+}
+
+impl From<Refusal> for Ended {
+    fn from(refusal: Refusal) -> Ended {
+        Ended::Unchecked(refusal.0)
+    }
+}
+
+/// What a dry run and `migrate new` say of a file whose tries ended unchecked, beside what they found
+/// before, as a risk under the migration.
+fn unchecked_locks(e: &Error) -> Hazard {
+    Hazard { table: String::new(), what: format!("couldn't be checked for what it blocks: {}", e.message.lines().next().unwrap_or_default()) }
+}
+
+/// [`mysql_watched`]'s try of a file of one `alter table`, on its table, with `lock=none`, then
+/// `lock=shared`: one MySQL takes runs the statement itself.
+async fn single_try(db: &mut Tries<'_>, statements: &[crate::sql::Statement], found: &mut Watched) -> Result<Runs, Ended> {
+    let tried = match statements {
         [one] if crate::sql::alters_table(one) => with_option(&one.text, "lock=none"),
         _ => None,
     };
-    let Some((table, _)) = tried.filter(|(table, _)| there.contains(&table.to_lowercase())) else {
-        run(db, m).await?;
-        return Ok(Watched::default());
-    };
+    let Some((table, _)) = tried else { return Ok(Runs::AsWritten) };
+    // A table it makes or renames has no rows.
+    if !mysql_tables(db).await?.contains(&table.to_lowercase()) {
+        return Ok(Runs::AsWritten);
+    }
     let written = &statements[0].text;
     // A statement that names its own lock takes the last it names: a lock that blocks writes is
     // the author's, said as it is, and so is `lock=none`, which runs as written; `lock=default` is
@@ -1635,15 +1759,15 @@ async fn mysql_watched(db: &mut Db, m: &Migration) -> Result<Watched, Error> {
     let quoted = statements[0].tokens[2].text.starts_with('"');
     match &named {
         Some((lock, ..)) if lock == "SHARED" || lock == "EXCLUSIVE" => {
-            run(db, m).await?;
             let exclusive = lock == "EXCLUSIVE";
             // Nothing is asked of whether it reads a row, so a name in double quotes is given as one that may.
-            return Ok(match quoted {
-                false => vec![Hazard { what: mysql_hazard(written, &table, exclusive), table }].into(),
-                true => Watched { hazards: vec![], unknown: vec![Hazard { what: format!("may block {} to {table} while it reads every row: it names its own lock", if exclusive { "reads and writes" } else { "writes" }), table }] },
-            });
+            match quoted {
+                false => found.hazards.push(Hazard { what: mysql_hazard(written, &table, exclusive), table }),
+                true => found.unknown.push(Hazard { what: format!("may block {} to {table} while it reads every row: it names its own lock", if exclusive { "reads and writes" } else { "writes" }), table }),
+            }
+            return Ok(Runs::AsWritten);
         }
-        Some((lock, ..)) if lock != "DEFAULT" => return run(db, m).await.map(|()| Watched::default()),
+        Some((lock, ..)) if lock != "DEFAULT" => return Ok(Runs::AsWritten),
         _ => {}
     }
     let with_lock = |lock: &str| match &named {
@@ -1652,23 +1776,57 @@ async fn mysql_watched(db: &mut Db, m: &Migration) -> Result<Watched, Error> {
     };
     // A table in double quotes isn't known to be copied where its engine keeps no rows of its own.
     let sure = !quoted || mysql_engines(db).await?.get(&table.to_lowercase()).is_some_and(|e| holds_rows(e));
-    match db.script(&with_lock("none")).await {
-        Ok(()) => return Ok(Watched::default()),
-        Err(e) if online_refused(&e) => {}
+    match db.script(&with_lock("none")).await? {
+        Ok(()) => return Ok(Runs::Already),
+        Err(Refusal(e)) if online_refused(&e) => {}
         // A statement that fails for its own reasons fails the same way as written.
-        Err(_) => return run(db, m).await.map(|()| Watched::default()),
+        Err(Refusal(_)) => return Ok(Runs::AsWritten),
     }
-    match db.script(&with_lock("shared")).await {
-        Ok(()) if !sure => Ok(Watched { hazards: vec![], unknown: vec![Hazard { what: format!("may block writes to {table} while it reads every row: its engine may keep no rows of its own"), table }] }),
-        Ok(()) => Ok(vec![Hazard { what: mysql_hazard(written, &table, false), table }].into()),
-        Err(e) if online_refused(&e) => {
-            let options = mysql_reading(db).await?;
-            let rebuilds = rebuilds_keys(db, &table, written, options).await?;
-            run(db, m).await?;
-            Ok(if !rebuilds { vec![] } else { vec![Hazard { what: mysql_hazard(written, &table, true), table }] }.into())
+    match db.script(&with_lock("shared")).await? {
+        Ok(()) if !sure => {
+            found.unknown.push(Hazard { what: format!("may block writes to {table} while it reads every row: its engine may keep no rows of its own"), table });
+            Ok(Runs::Already)
         }
-        Err(_) => run(db, m).await.map(|()| Watched::default()),
+        Ok(()) => {
+            found.hazards.push(Hazard { what: mysql_hazard(written, &table, false), table });
+            Ok(Runs::Already)
+        }
+        Err(Refusal(e)) if online_refused(&e) => {
+            let options = mysql_reading(db).await?;
+            if rebuilds_keys(db, &table, written, options).await? {
+                found.hazards.push(Hazard { what: mysql_hazard(written, &table, true), table });
+            }
+            Ok(Runs::AsWritten)
+        }
+        Err(Refusal(_)) => Ok(Runs::AsWritten),
     }
+}
+
+/// Runs a file under `lock tables` a statement at a time, reading before each `enable keys` whether it
+/// rebuilds the table's keys ([`rebuilds_keys`]); one whose read MySQL leaves unanswered, or refuses,
+/// leaves its locks unchecked, and the file runs on.
+async fn run_reading_keys(db: &mut Db, statements: &[crate::sql::Statement], options: syntax::mysql::Options, found: &mut Watched) -> Result<(), Error> {
+    for s in statements {
+        let read = read_alter(&s.text, "", options, |_| None);
+        if let Some(table) = read.table.filter(|_| crate::sql::alters_table(s)) {
+            match rebuilds_keys(&mut Tries(db), &table, &s.text, options).await {
+                Ok(true) => {
+                    let rebuild = Hazard { what: mysql_hazard(&read.text, &table, true), table };
+                    if !found.hazards.contains(&rebuild) {
+                        found.hazards.push(rebuild);
+                    }
+                }
+                Ok(false) => {}
+                Err(Ended::Unchecked(e)) => found.unknown.push(unchecked_locks(&e)),
+                Err(Ended::Unknown(e)) => return Err(e),
+            }
+        }
+        if let Err(e) = db.script(&s.text).await {
+            let _ = db.exec("unlock tables").await;
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// [`mysql_watched`] for a file that holds its changes under `lock tables`. Each is tried with
@@ -1678,19 +1836,21 @@ async fn mysql_watched(db: &mut Db, m: &Migration) -> Result<Watched, Error> {
 /// grammar says of how it runs ([`Asks`]). One whose answer isn't had, as of a column an earlier
 /// statement of the file adds, which the copy lacks, or whose table the file may have made another by
 /// then, is given as one that may block. A table's disabled keys are read as each `enable keys` is about
-/// to run.
-async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::Statement], there: &BTreeSet<String>) -> Result<Watched, Error> {
+/// to run. A statement's tries that end unchecked end the file's, its copy dropped first, so that the
+/// shadow is the one the file runs on.
+async fn locked_tries(db: &mut Tries<'_>, statements: &[crate::sql::Statement], found: &mut Watched) -> Result<Runs, Ended> {
     let options = mysql_reading(db).await?;
     let engines = mysql_engines(db).await?;
-    // With `old_alter_table` on, MySQL copies the table for a change that names no algorithm of its own.
-    let old_alter = db.rows("select cast(@@session.old_alter_table as char) as o").await.ok().and_then(|rows| rows.first().map(|r| matches!(r.text("o"), "1" | "ON"))).unwrap_or(false);
+    let there = mysql_tables(db).await?;
+    // With `old_alter_table` on, MySQL copies the table for a change that names no algorithm of its own:
+    // read once, for the first statement it decides.
+    let mut old_alter: Option<bool> = None;
     // A name no table or view of the database has.
     let copy = (0..).map(|n| format!("__reylo_lock_probe_{n}")).find(|c| !engines.contains_key(c)).expect("a free name");
     // Each table's engine, and whether it has a primary key of its own: without one, InnoDB takes its
     // first unique index on columns that are never null as the table's, which it can't drop in place.
-    let keyed: BTreeSet<String> = db.rows("select table_name as t from information_schema.table_constraints where table_schema = database() and constraint_type = 'PRIMARY KEY'").await?.iter().map(|r| r.text("t").to_lowercase()).collect();
+    let keyed: BTreeSet<String> = db.rows("select table_name as t from information_schema.table_constraints where table_schema = database() and constraint_type = 'PRIMARY KEY'").await??.iter().map(|r| r.text("t").to_lowercase()).collect();
     let engine_of = |key: &str| engines.get(key).map(|e| (e.as_str(), keyed.contains(key)));
-    let mut found = Watched::default();
     // The tables an earlier statement may have made another of, or given the name to another, or taken
     // a check from that the copies keep; and whether one may have of any table.
     let (mut changed, mut renamed, mut unchecked) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
@@ -1747,46 +1907,64 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
         let indexed = !any_unknown_indexes && !unknown_indexes.contains(&key);
         // Whether the copy has the indexes as the earlier statements left them.
         let mut faithful = true;
-        let answer = match &read.asks {
-            _ if old_alter && read.old_copies && known => copies_rows.then_some(true),
-            Some(Asks::Nothing) => Some(false),
-            _ if !known => None,
-            Some(Asks::Unknown) => None,
-            Some(Asks::Copy) => copies_rows.then_some(true),
-            Some(Asks::Try(t)) => match make_copy(db, &copy, &table, indexes.get(&key), indexed).await {
-                Ok(copied) => {
-                    faithful = copied.faithful;
-                    let refused = copies || t.assumed && engines.get(&key).is_some_and(|e| holds_rows(e)) && !unchecked.contains(&key) || t.guessed && guessable;
-                    let (mut answer, failed) = probe(db, &copy, t, refused, copied.stricter).await?;
-                    // A copy that took the earlier statements may not take this one where the table would,
-                    // as a foreign key to a column the copy alone has changed: the table as it was before
-                    // the file is tried instead, and only what MySQL copies it for is taken.
-                    if failed && indexes.get(&key).is_some_and(|changes| !changes.is_empty()) {
-                        db.exec(&copy_of(&copy, &table)).await?;
-                        answer = probe(db, &copy, t, refused, false).await?.0.filter(|blocks| *blocks);
-                    }
-                    answer
-                }
-                // Where no copy can be made to try it on, it is taken to block.
-                Err(_) => t.own.is_none().then_some(true),
-            },
-            // One the grammar doesn't read is tried as its text.
-            None => match read_text(&s.text, &copy, options) {
-                None => None,
-                Some(Text::Copy) => copies_rows.then_some(true),
-                Some(Text::Try(tried, own)) => match make_copy(db, &copy, &table, indexes.get(&key), indexed).await {
+        let tried = async {
+            if read.old_copies && known && old_alter.is_none() {
+                old_alter = Some(db.rows("select cast(@@session.old_alter_table as char) as o").await?.is_ok_and(|rows| rows.first().is_some_and(|r| matches!(r.text("o"), "1" | "ON"))));
+            }
+            let old = read.old_copies && known && old_alter == Some(true);
+            Ok::<_, Ended>(match &read.asks {
+                _ if old => copies_rows.then_some(true),
+                Some(Asks::Nothing) => Some(false),
+                _ if !known => None,
+                Some(Asks::Unknown) => None,
+                Some(Asks::Copy) => copies_rows.then_some(true),
+                Some(Asks::Try(t)) => match make_copy(db, &copy, &table, indexes.get(&key), indexed).await? {
                     Ok(copied) => {
                         faithful = copied.faithful;
-                        let answer = match db.script(&tried).await {
-                            Ok(()) => (!own).then_some(false),
-                            Err(e) => (online_refused(&e) && !copied.stricter).then_some(true),
-                        };
-                        db.exec(&format!("drop table {copy}")).await?;
+                        let refused = copies || t.assumed && engines.get(&key).is_some_and(|e| holds_rows(e)) && !unchecked.contains(&key) || t.guessed && guessable;
+                        let (mut answer, failed) = probe(db, &copy, t, refused, copied.stricter).await?;
+                        // A copy that took the earlier statements may not take this one where the table would,
+                        // as a foreign key to a column the copy alone has changed: the table as it was before
+                        // the file is tried instead, and only what MySQL copies it for is taken.
+                        if failed && indexes.get(&key).is_some_and(|changes| !changes.is_empty()) {
+                            db.exec(&copy_of(&copy, &table)).await??;
+                            answer = probe(db, &copy, t, refused, false).await?.0.filter(|blocks| *blocks);
+                        }
                         answer
                     }
-                    Err(_) => Some(true),
+                    // Where MySQL refuses a copy to try it on, it is taken to block.
+                    Err(Refusal(_)) => t.own.is_none().then_some(true),
                 },
-            },
+                // One the grammar doesn't read is tried as its text.
+                None => match read_text(&s.text, &copy, options) {
+                    None => None,
+                    Some(Text::Copy) => copies_rows.then_some(true),
+                    Some(Text::Try(tried, own)) => match make_copy(db, &copy, &table, indexes.get(&key), indexed).await? {
+                        Ok(copied) => {
+                            faithful = copied.faithful;
+                            let answer = match db.script(&tried).await? {
+                                Ok(()) => (!own).then_some(false),
+                                Err(Refusal(e)) => (online_refused(&e) && !copied.stricter).then_some(true),
+                            };
+                            db.exec(&format!("drop table {copy}")).await??;
+                            answer
+                        }
+                        Err(Refusal(_)) => Some(true),
+                    },
+                },
+            })
+        }
+        .await;
+        let answer = match tried {
+            Ok(answer) => answer,
+            // The tries end here, the copy dropped first where MySQL lets it.
+            Err(Ended::Unchecked(e)) => {
+                return Err(match db.exec(&format!("drop table if exists {copy}")).await {
+                    Ok(Ok(())) => Ended::Unchecked(e),
+                    Ok(Err(Refusal(dropped))) | Err(Ended::Unchecked(dropped) | Ended::Unknown(dropped)) => Ended::Unknown(dropped),
+                })
+            }
+            Err(Ended::Unknown(e)) => return Err(Ended::Unknown(e)),
         };
         // What the copy makes instantly, the table may not once it is another, nor where the copy hasn't
         // its indexes as the earlier statements left them.
@@ -1819,31 +1997,10 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
             list.push(hazard);
         }
     }
-    if !statements.iter().any(|s| switches_keys(&s.text, options) == Some(true)) {
-        run(db, m).await?;
-        return Ok(found);
-    }
-    for s in statements {
-        let read = read_alter(&s.text, &copy, options, engine_of);
-        let ran = match read.table.filter(|_| crate::sql::alters_table(s)) {
-            Some(table) => match rebuilds_keys(db, &table, &s.text, options).await {
-                Ok(rebuilds) => {
-                    let rebuild = Hazard { what: mysql_hazard(&read.text, &table, true), table };
-                    if rebuilds && !found.hazards.contains(&rebuild) {
-                        found.hazards.push(rebuild);
-                    }
-                    db.script(&s.text).await
-                }
-                Err(e) => Err(e),
-            },
-            None => db.script(&s.text).await,
-        };
-        if let Err(e) = ran {
-            let _ = db.exec("unlock tables").await;
-            return Err(e);
-        }
-    }
-    Ok(found)
+    Ok(match statements.iter().any(|s| switches_keys(&s.text, options) == Some(true)) {
+        true => Runs::ReadingKeys(options),
+        false => Runs::AsWritten,
+    })
 }
 
 /// The `alter table` a `create index` or `drop index` statement's tokens (as the server reads them) say,
@@ -1913,15 +2070,20 @@ fn index_as_alter(tokens: &[crate::sql::Token]) -> Option<crate::sql::Statement>
 /// change for another reason than how it would run it. Refused it in place too, MySQL is taken to copy
 /// the table where `refused` says so. A copy `stricter` than the table says only what reads every row
 /// whatever else the table has: an index built.
-async fn probe(db: &mut Db, copy: &str, t: &Try, refused: bool, stricter: bool) -> Result<(Option<bool>, bool), Error> {
+async fn probe(db: &mut Tries<'_>, copy: &str, t: &Try, refused: bool, stricter: bool) -> Result<(Option<bool>, bool), Ended> {
     let copies = |blocks: bool| (blocks && !stricter).then_some(true);
-    let answer = match db.script(&t.instant).await {
+    let answer = match db.script(&t.instant).await? {
         Ok(()) => ((!t.in_place).then_some(false), false),
-        Err(e) if online_refused(&e) => match &t.own {
+        Err(Refusal(e)) if online_refused(&e) => match &t.own {
             Some(in_place) => {
-                let before = innodb_ids(db, copy).await;
-                match db.script(in_place).await {
-                    Err(e) if online_refused(&e) => (copies(refused), false),
+                // The ids are read before the change only where whether it rebuilt the table is the
+                // answer, and a read MySQL left unanswered ends the tries only where it is.
+                let before = match t.beside {
+                    Some(false) => innodb_ids(db, copy).await,
+                    _ => Ok(None),
+                };
+                match db.script(in_place).await? {
+                    Err(Refusal(e)) if online_refused(&e) => (copies(refused), false),
                     Ok(()) => match t.beside {
                         None => (None, false),
                         Some(true) => (Some(true), false),
@@ -1929,7 +2091,7 @@ async fn probe(db: &mut Db, copy: &str, t: &Try, refused: bool, stricter: bool) 
                         // id of its own, in each partition there before: a partition only added or
                         // dropped reads no other's row. Where the ids can't be read, it is taken to read
                         // every row; another engine makes in place only what reads no row.
-                        Some(false) => match (before, innodb_ids(db, copy).await) {
+                        Some(false) => match (before?, innodb_ids(db, copy).await?) {
                             (Some(before), Some(after)) => {
                                 // An index dropped takes its id away; one built, or built again, brings one. Where
                                 // InnoDB doesn't list a partition's indexes, the table's id says only whether it
@@ -1942,29 +2104,31 @@ async fn probe(db: &mut Db, copy: &str, t: &Try, refused: bool, stricter: bool) 
                                     _ => (copies(true), false),
                                 }
                             }
-                            _ if !innodb(db, copy).await => (Some(false), false),
+                            _ if !innodb(db, copy).await? => (Some(false), false),
                             _ => (copies(true), false),
                         },
                     },
-                    Err(_) => (None, false),
+                    Err(Refusal(_)) => (None, false),
                 }
             }
             None => (copies(true), false),
         },
         // The copy has none of the table's foreign keys, nor what an earlier statement made.
-        Err(_) => (None, true),
+        Err(Refusal(_)) => (None, true),
     };
-    db.exec(&format!("drop table {copy}")).await?;
+    db.exec(&format!("drop table {copy}")).await??;
     Ok(answer)
 }
 
 /// The ids InnoDB gives `table` of the database and each of its indexes, by each of its partitions (or
 /// the table where it has none): an index MySQL builds, builds again or rebuilds with the table has a
 /// new one. A partition's indexes InnoDB doesn't list, which are then none. None where they can't be
-/// read, as without the PROCESS privilege, or of another engine.
-async fn innodb_ids(db: &mut Db, table: &str) -> Option<BTreeMap<String, (String, BTreeSet<String>)>> {
+/// read: refused, as without the PROCESS privilege, or of another engine.
+async fn innodb_ids(db: &mut Tries<'_>, table: &str) -> Result<Option<BTreeMap<String, (String, BTreeSet<String>)>>, Ended> {
     let name = format!("concat(database(), '/', '{table}')");
-    let rows = db.rows(&format!("select t.name as p, cast(t.table_id as char) as t, coalesce(cast(i.index_id as char), '') as i from information_schema.innodb_tables t left join information_schema.innodb_indexes i on i.table_id = t.table_id where t.name = {name} or left(t.name, char_length({name}) + 3) = concat({name}, '#p#')")).await.ok()?;
+    let Ok(rows) = db.rows(&format!("select t.name as p, cast(t.table_id as char) as t, coalesce(cast(i.index_id as char), '') as i from information_schema.innodb_tables t left join information_schema.innodb_indexes i on i.table_id = t.table_id where t.name = {name} or left(t.name, char_length({name}) + 3) = concat({name}, '#p#')")).await? else {
+        return Ok(None);
+    };
     let mut ids: BTreeMap<String, (String, BTreeSet<String>)> = BTreeMap::new();
     for r in &rows {
         let entry = ids.entry(r.text("p").to_string()).or_insert_with(|| (r.text("t").to_string(), BTreeSet::new()));
@@ -1972,12 +2136,12 @@ async fn innodb_ids(db: &mut Db, table: &str) -> Option<BTreeMap<String, (String
             entry.1.insert(r.text("i").to_string());
         }
     }
-    (!ids.is_empty()).then_some(ids)
+    Ok((!ids.is_empty()).then_some(ids))
 }
 
-/// Whether `table` of the database is InnoDB's.
-async fn innodb(db: &mut Db, table: &str) -> bool {
-    db.rows(&format!("select engine as e from information_schema.tables where table_schema = database() and table_name = '{table}'")).await.ok().is_some_and(|rows| rows.first().is_some_and(|r| r.text("e").eq_ignore_ascii_case("InnoDB")))
+/// Whether `table` of the database is InnoDB's: not where MySQL refuses the read.
+async fn innodb(db: &mut Tries<'_>, table: &str) -> Result<bool, Ended> {
+    Ok(db.rows(&format!("select engine as e from information_schema.tables where table_schema = database() and table_name = '{table}'")).await?.is_ok_and(|rows| rows.first().is_some_and(|r| r.text("e").eq_ignore_ascii_case("InnoDB"))))
 }
 
 /// What a copy took of the earlier statements of the file.
@@ -1996,13 +2160,21 @@ struct Copied {
 /// one, the copy keeps only its primary key and the indexes MySQL won't drop, as an AUTO_INCREMENT
 /// column's, since an index only adds to what MySQL copies a table for, and the table may no longer
 /// have one the copy has. A check is the copy's under a name of its own, matched by what it checks.
-async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Vec<Replay>>>, known: bool) -> Result<Copied, Error> {
-    db.exec(&copy_of(copy, table)).await?;
+/// MySQL's refusal to make the copy is the table's own answer; a failure after it ends the file's tries,
+/// which drop the copy ([`locked_tries`]).
+async fn make_copy(db: &mut Tries<'_>, copy: &str, table: &str, changes: Option<&Vec<Vec<Replay>>>, known: bool) -> Result<Result<Copied, Refusal>, Ended> {
+    if let Err(refusal) = db.exec(&copy_of(copy, table)).await? {
+        return Ok(Err(refusal));
+    }
     let mut copied = Copied { faithful: known, stricter: false };
     // Each index's columns whose drops the copy was left without, by every statement so far.
     let mut gone: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    // Each of the table's checks by the copy's name for it, and the checks an earlier statement added.
-    let mut checks = check_names(db, copy, table).await;
+    // Each of the table's checks by the copy's name for it, read where an earlier statement changes one;
+    // and the checks an earlier statement added.
+    let mut checks = match known && changes.into_iter().flatten().flatten().any(|r| r.check.is_some()) {
+        true => check_names(db, copy, table).await?,
+        false => None,
+    };
     let mut added: BTreeSet<String> = BTreeSet::new();
     for change in changes.into_iter().flatten().filter(|_| known) {
         let mut clauses: Vec<Replay> = Vec::new();
@@ -2040,7 +2212,7 @@ async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Ve
                 }
             }
             let has = match &replay.only_if {
-                Some(index) if !index.contains('\\') => !db.rows(&format!("select 1 as i from information_schema.statistics where table_schema = database() and table_name = '{copy}' and non_unique = 0 and lower(index_name) = lower('{}') limit 1", index.replace('\'', "''"))).await?.is_empty(),
+                Some(index) if !index.contains('\\') => !db.rows(&format!("select 1 as i from information_schema.statistics where table_schema = database() and table_name = '{copy}' and non_unique = 0 and lower(index_name) = lower('{}') limit 1", index.replace('\'', "''"))).await??.is_empty(),
                 _ => true,
             };
             if has {
@@ -2067,7 +2239,7 @@ async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Ve
             }
         };
         let all: Vec<&Replay> = clauses.iter().collect();
-        if !all.is_empty() && db.exec(&alter(&all)).await.is_ok() {
+        if !all.is_empty() && db.exec(&alter(&all)).await?.is_ok() {
             follow(&mut gone, &all);
         } else if !all.is_empty() {
             // An index added on what the copy lacks, as a column the statement adds, is left off it: a
@@ -2082,7 +2254,7 @@ async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Ve
                     continue;
                 }
                 last = kept.len();
-                if kept.is_empty() || db.exec(&alter(&kept)).await.is_ok() {
+                if kept.is_empty() || db.exec(&alter(&kept)).await?.is_ok() {
                     took = true;
                     follow(&mut gone, &kept);
                     copied.stricter |= all.iter().any(|r| !keep(r) && r.keeps);
@@ -2091,14 +2263,15 @@ async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Ve
                     let dropped: Vec<String> = all.iter().filter(|r| !keep(r)).filter_map(|r| r.drops.as_deref()).map(str::to_lowercase).collect();
                     if !dropped.is_empty() {
                         let mut parts: BTreeMap<String, Vec<String>> = BTreeMap::new();
-                        for r in db.rows(&format!("select index_name as i, coalesce(column_name, '') as c from information_schema.statistics where table_schema = database() and table_name = '{copy}' and index_name <> 'PRIMARY'")).await? {
+                        for r in db.rows(&format!("select index_name as i, coalesce(column_name, '') as c from information_schema.statistics where table_schema = database() and table_name = '{copy}' and index_name <> 'PRIMARY'")).await?? {
                             parts.entry(r.text("i").to_lowercase()).or_default().push(r.text("c").to_lowercase());
                         }
                         for (index, columns) in parts {
                             let without = gone.entry(index.clone()).or_default();
                             without.extend(columns.iter().filter(|c| dropped.contains(c)).cloned());
                             if columns.iter().all(|c| without.contains(c)) {
-                                let _ = db.exec(&format!("alter table {copy} drop index `{}`", index.replace('`', "``"))).await;
+                                // One MySQL refuses to drop stays on the copy.
+                                let _ = db.exec(&format!("alter table {copy} drop index `{}`", index.replace('`', "``"))).await?;
                                 gone.remove(&index);
                             }
                         }
@@ -2109,25 +2282,27 @@ async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Ve
             if !took {
                 copied.stricter |= all.iter().any(|r| r.keeps);
                 strip(db, copy).await?;
-                return Ok(Copied { faithful: false, ..copied });
+                return Ok(Ok(Copied { faithful: false, ..copied }));
             }
             copied.faithful = false;
         }
     }
     if !known {
         strip(db, copy).await?;
-        return Ok(Copied { faithful: false, stricter: true });
+        return Ok(Ok(Copied { faithful: false, stricter: true }));
     }
-    Ok(copied)
+    Ok(Ok(copied))
 }
 
 /// Each check of `table` by its name in lowercase, with the name the copy `copy` has for it, matched by
 /// what it checks and whether it is enforced; None where they can't be read.
-async fn check_names(db: &mut Db, copy: &str, table: &str) -> Option<BTreeMap<String, String>> {
+async fn check_names(db: &mut Tries<'_>, copy: &str, table: &str) -> Result<Option<BTreeMap<String, String>>, Ended> {
     if table.contains('\\') {
-        return None;
+        return Ok(None);
     }
-    let rows = db.rows(&format!("select tc.table_name as t, tc.constraint_name as n, concat(tc.enforced, ' ', cc.check_clause) as c from information_schema.table_constraints tc join information_schema.check_constraints cc on cc.constraint_schema = tc.constraint_schema and cc.constraint_name = tc.constraint_name where tc.table_schema = database() and tc.constraint_type = 'CHECK' and tc.table_name in ('{}', '{copy}') order by tc.constraint_name", table.replace('\'', "''"))).await.ok()?;
+    let Ok(rows) = db.rows(&format!("select tc.table_name as t, tc.constraint_name as n, concat(tc.enforced, ' ', cc.check_clause) as c from information_schema.table_constraints tc join information_schema.check_constraints cc on cc.constraint_schema = tc.constraint_schema and cc.constraint_name = tc.constraint_name where tc.table_schema = database() and tc.constraint_type = 'CHECK' and tc.table_name in ('{}', '{copy}') order by tc.constraint_name", table.replace('\'', "''"))).await? else {
+        return Ok(None);
+    };
     let (mut theirs, mut ours) = (Vec::new(), Vec::new());
     for r in &rows {
         let entry = (r.text("n").to_string(), r.text("c").to_string());
@@ -2135,24 +2310,18 @@ async fn check_names(db: &mut Db, copy: &str, table: &str) -> Option<BTreeMap<St
     }
     let mut names = BTreeMap::new();
     for (name, clause) in theirs {
-        let at = ours.iter().position(|(_, c)| *c == clause)?;
+        let Some(at) = ours.iter().position(|(_, c)| *c == clause) else { return Ok(None) };
         names.insert(name.to_lowercase(), ours.remove(at).0);
     }
-    Some(names)
+    Ok(Some(names))
 }
 
 /// Drops each index of `copy` but its primary key that MySQL lets it.
-async fn strip(db: &mut Db, copy: &str) -> Result<(), Error> {
-    let names = db.rows(&format!("select distinct index_name as i from information_schema.statistics where table_schema = database() and table_name = '{copy}' and index_name <> 'PRIMARY'")).await;
-    let names = match names {
-        Ok(names) => names,
-        Err(e) => {
-            db.exec(&format!("drop table {copy}")).await?;
-            return Err(e);
-        }
-    };
+async fn strip(db: &mut Tries<'_>, copy: &str) -> Result<(), Ended> {
+    let names = db.rows(&format!("select distinct index_name as i from information_schema.statistics where table_schema = database() and table_name = '{copy}' and index_name <> 'PRIMARY'")).await??;
     for r in names {
-        let _ = db.exec(&format!("alter table {copy} drop index `{}`", r.text("i").replace('`', "``"))).await;
+        // One MySQL refuses to drop, as an AUTO_INCREMENT column's, stays.
+        let _ = db.exec(&format!("alter table {copy} drop index `{}`", r.text("i").replace('`', "``"))).await?;
     }
     Ok(())
 }
@@ -2163,8 +2332,8 @@ fn copy_of(copy: &str, table: &str) -> String {
 }
 
 /// The tables and views of a MySQL database, each name in lowercase, with its engine.
-async fn mysql_engines(db: &mut Db) -> Result<BTreeMap<String, String>, Error> {
-    Ok(db.rows("select table_name as t, coalesce(engine, '') as e from information_schema.tables where table_schema = database()").await?.iter().map(|r| (r.text("t").to_lowercase(), r.text("e").to_string())).collect())
+async fn mysql_engines(db: &mut Tries<'_>) -> Result<BTreeMap<String, String>, Ended> {
+    Ok(db.rows("select table_name as t, coalesce(engine, '') as e from information_schema.tables where table_schema = database()").await??.iter().map(|r| (r.text("t").to_lowercase(), r.text("e").to_string())).collect())
 }
 
 /// Whether a MySQL engine keeps a table's rows itself, so that a table made again has each copied: a
@@ -2571,8 +2740,8 @@ fn read_text(statement: &str, copy: &str, options: syntax::mysql::Options) -> Op
 
 /// How the session reads a statement: its `sql_mode`, and the server's version, which says what of an
 /// executable comment is read.
-async fn mysql_reading(db: &mut Db) -> Result<syntax::mysql::Options, Error> {
-    let rows = db.rows("select @@session.sql_mode as m, version() as v").await?;
+async fn mysql_reading(db: &mut Tries<'_>) -> Result<syntax::mysql::Options, Ended> {
+    let rows = db.rows("select @@session.sql_mode as m, version() as v").await??;
     let Some(r) = rows.first() else { return Ok(syntax::mysql::Options::default()) };
     let mode = |name: &str| r.text("m").split(',').any(|m| m == name);
     let mut version = r.text("v").split(|c: char| !c.is_ascii_digit()).map(|n| n.parse().unwrap_or(0));
@@ -2583,14 +2752,14 @@ async fn mysql_reading(db: &mut Db) -> Result<syntax::mysql::Options, Error> {
 /// Whether an `alter table` enables the keys of a table that has disabled ones, which MySQL then rebuilds
 /// from every row: with every key active it has nothing to do, and only MyISAM can disable one. Asked as
 /// the statement is about to run, of the keys as they then are.
-async fn rebuilds_keys(db: &mut Db, table: &str, statement: &str, options: syntax::mysql::Options) -> Result<bool, Error> {
+async fn rebuilds_keys(db: &mut Tries<'_>, table: &str, statement: &str, options: syntax::mysql::Options) -> Result<bool, Ended> {
     if switches_keys(statement, options) != Some(true) {
         return Ok(false);
     }
     // The table as the server resolves the name, by its own rules for a name's case; the name as
     // hex, which every `sql_mode` reads alike, compared by the column's own collation.
     let hex: String = table.bytes().map(|b| format!("{b:02x}")).collect();
-    let rows = db.rows(&format!("select (select count(*) from information_schema.statistics s where s.table_schema = t.table_schema and s.table_name = t.table_name and s.comment = 'disabled') as d from information_schema.tables t where table_schema = database() and table_name = _utf8mb4 x'{hex}'")).await?;
+    let rows = db.rows(&format!("select (select count(*) from information_schema.statistics s where s.table_schema = t.table_schema and s.table_name = t.table_name and s.comment = 'disabled') as d from information_schema.tables t where table_schema = database() and table_name = _utf8mb4 x'{hex}'")).await??;
     Ok(rows.first().is_some_and(|r| r.text("d") != "0"))
 }
 
@@ -2608,6 +2777,91 @@ fn switches_keys(statement: &str, options: syntax::mysql::Options) -> Option<boo
 /// Whether MySQL refused an `alter table` for the algorithm or the lock it names.
 fn online_refused(e: &Error) -> bool {
     e.code.as_deref().and_then(|code| code.parse().ok()).is_some_and(|n: u16| reylo_engine::server_errors::MYSQL_ONLINE_REFUSED.iter().any(|&(refused, _)| refused == n))
+}
+
+/// How many times [`Tries`] asks a statement that MySQL fails for the moment.
+const ASKS: u32 = 8;
+
+/// A MySQL shadow's session as the tries of a file's statements use it ([`mysql_watched`]): a statement
+/// MySQL fails for the moment rather than for what it says ([`of_the_moment`]) is asked again, after a
+/// wait that doubles, up to [`ASKS`] times. Another session's DDL anywhere on the server can fail one:
+/// InnoDB fills its `information_schema` tables by opening every table it keeps ([`innodb_ids`]), so a
+/// read of them can lose a deadlock to another session's DDL, or find the tablespace missing of a
+/// FULLTEXT index another session drops meanwhile. MySQL's DDL is atomic, so a statement it fails
+/// changed nothing, and what the tries read and change is the shadow's own: asking again gets the
+/// statement's own answer, not the moment's.
+///
+/// What a statement gets is typed by who answered it ([`Asked`]): its result or MySQL's [`Refusal`],
+/// which is all a try reads, or the end of the file's tries ([`Ended`]), which says whether the shadow
+/// is still as the tries found it. Every try takes the outer result with `?`, so no fallback and no
+/// verdict can meet an unanswered statement, and only a shadow as the tries found it runs anything
+/// after them; a read is made only where its answer decides one. The file's own run takes the session
+/// itself, as `deploy` runs it.
+struct Tries<'a>(&'a mut Db);
+
+/// MySQL's refusal of a try's statement for what it says: its own answer, which a try reads.
+#[derive(Debug)]
+struct Refusal(Error);
+
+/// What a try's statement got from MySQL: once it answered with the session as the statement found
+/// it, the statement's result or its refusal; else the end of the tries.
+type Asked<T> = Result<Result<T, Refusal>, Ended>;
+
+impl Tries<'_> {
+    async fn rows(&mut self, sql: &str) -> Asked<Vec<crate::db::Row>> {
+        self.asked(async |db: &mut Db| db.rows(sql).await.map_err(crate::db::Ran::Failed)).await
+    }
+
+    async fn exec(&mut self, sql: &str) -> Asked<()> {
+        self.asked(async |db: &mut Db| db.exec(sql).await.map_err(crate::db::Ran::Failed)).await
+    }
+
+    async fn script(&mut self, sql: &str) -> Asked<()> {
+        self.asked(async |db: &mut Db| db.script_ran(sql).await).await
+    }
+
+    async fn asked<T>(&mut self, mut step: impl AsyncFnMut(&mut Db) -> Result<T, crate::db::Ran>) -> Asked<T> {
+        use crate::db::Ran;
+        let (mut asks, mut wait) = (1, std::time::Duration::from_millis(20));
+        loop {
+            let e = match step(&mut *self.0).await {
+                Ok(answer) => return Ok(Ok(answer)),
+                // The session isn't as the statement found it: never asked again.
+                Err(Ran::Partly(e)) => return Err(Ended::Unknown(e)),
+                Err(Ran::Waited(e) | Ran::Failed(e) | Ran::Broke(e, _)) => e,
+            };
+            if !unanswered(&e) {
+                return Ok(Err(Refusal(e)));
+            }
+            if !of_the_moment(&e) || asks == ASKS {
+                return Err(Ended::Unchecked(e));
+            }
+            self.0.sleep(wait).await.map_err(Ended::Unchecked)?;
+            wait *= 2;
+            asks += 1;
+        }
+    }
+}
+
+/// Whether MySQL failed a statement for its own state rather than for what the statement says: a
+/// number it lists as the server's state ([`MYSQL_SERVER`](reylo_engine::server_errors::MYSQL_SERVER)),
+/// as a lock waited for, a deadlock, a tablespace missing, or the statement stopped. A number it
+/// doesn't list, as a newer server's, is the statement's answer, and so is an error with no number,
+/// the client's own.
+fn unanswered(e: &Error) -> bool {
+    e.code.as_deref().and_then(|code| code.parse().ok()).is_some_and(|n: u16| reylo_engine::server_errors::MYSQL_SERVER.binary_search_by_key(&n, |&(n, _)| n).is_ok())
+}
+
+/// The numbers MySQL fails a statement with because it was stopped, on someone's word or by a limit:
+/// a query or a session killed, the server shutting down or taken offline, a connection it aborts, the
+/// time a statement may take (`max_execution_time`) or a session may idle. Asking again would start
+/// what was stopped, or meet the limit again.
+const STOPPED: &[u16] = &[1053, 1079, 1152, 1184, 1317, 3024, 3032, 3169, 3782, 4031];
+
+/// Whether MySQL failed a statement for the moment, so that [`Tries`] asks it again: unanswered, and
+/// not stopped.
+fn of_the_moment(e: &Error) -> bool {
+    unanswered(e) && !e.code.as_deref().and_then(|code| code.parse().ok()).is_some_and(|n: u16| STOPPED.contains(&n))
 }
 
 /// The last `lock` clause an `alter table` names itself, uppercase, and where its value is written.
@@ -2684,8 +2938,8 @@ fn unquote(name: &str) -> String {
 }
 
 /// The base tables of a MySQL database, each name in lowercase.
-pub(crate) async fn mysql_tables(db: &mut Db) -> Result<BTreeSet<String>, Error> {
-    Ok(db.rows("select table_name as t from information_schema.tables where table_schema = database() and table_type = 'BASE TABLE'").await?.iter().map(|r| r.text("t").to_lowercase()).collect())
+async fn mysql_tables(db: &mut Tries<'_>) -> Result<BTreeSet<String>, Ended> {
+    Ok(db.rows("select table_name as t from information_schema.tables where table_schema = database() and table_type = 'BASE TABLE'").await??.iter().map(|r| r.text("t").to_lowercase()).collect())
 }
 
 /// What a MySQL `alter table` that blocks writes does to `table`, as a sentence's predicate; under
@@ -2751,6 +3005,110 @@ struct Stored {
     kind: String,
     /// An index's table; a table's own name.
     table: String,
+    /// Its schema and its name, unquoted.
+    schema: String,
+    name: String,
+}
+
+/// The tables there before a file runs, as its statements name them: with a schema or without,
+/// whichever the database prints, and as the file renames one, moves it or sets another search_path.
+/// Each answers to every name it has had, so a name may mean one ([`Places::table`]) where the file
+/// made another under it: enough to say a lock, whose note is never lost to a doubt. What takes a
+/// note away (a truncate, a validation) needs the name to mean it alone ([`Places::surely`]).
+struct Places {
+    /// Each table's own name in the database, and its schemas and names as the server stores them,
+    /// the one it has now last, which is empty once it is dropped.
+    tables: Vec<(String, Vec<(String, String)>)>,
+    /// The names tables the file makes have, or may: one it renames where the name it had was in doubt.
+    made: BTreeSet<String>,
+    /// The schemas a name without one is looked for in, in order, and those the session had.
+    path: Vec<String>,
+    base: Vec<String>,
+}
+
+impl Places {
+    /// The tables of `before`, under the search_path `db` has.
+    async fn read(db: &mut Db, before: &BTreeMap<String, Stored>) -> Result<Places, Error> {
+        let rows = db.rows("select format('%s', array_to_json(current_schemas(false))) as path").await?;
+        let path: Vec<String> = rows.first().and_then(|r| serde_json::from_str(r.text("path")).ok()).unwrap_or_default();
+        let tables = before.iter().filter(|(_, s)| s.kind != "i").map(|(table, s)| (table.clone(), vec![(s.schema.clone(), s.name.clone())])).collect();
+        Ok(Places { tables, made: BTreeSet::new(), base: path.clone(), path })
+    }
+
+    /// The schemas `r` may mean, in order: its own, or the path's.
+    fn schemas<'a>(&'a self, r: &'a RangeVar) -> &'a [String] {
+        if r.schemaname.is_empty() { &self.path } else { std::slice::from_ref(&r.schemaname) }
+    }
+
+    /// The one that has the name `r` gives now, by its schema or the path's order.
+    fn now(&self, r: &RangeVar) -> Option<usize> {
+        self.schemas(r).iter().find_map(|s| self.tables.iter().position(|(_, names)| names.last().is_some_and(|(schema, name)| schema == s && *name == r.relname)))
+    }
+
+    /// The one `r` may name: the one that has the name now, else one that had it, else one of that
+    /// name in a schema the path doesn't have.
+    fn find(&self, r: &RangeVar) -> Option<usize> {
+        let had = |is: &dyn Fn(&String) -> bool| self.tables.iter().position(|(_, names)| names.iter().any(|(schema, name)| is(schema) && *name == r.relname));
+        self.now(r).or_else(|| self.schemas(r).iter().find_map(|s| had(&|schema| schema == s))).or_else(|| had(&|_| r.schemaname.is_empty()))
+    }
+
+    /// The database's own name for the table `r` may name.
+    fn table(&self, r: &RangeVar) -> Option<String> {
+        self.find(r).map(|k| self.tables[k].0.clone())
+    }
+
+    /// The same where `r` can name no other: the table has the name now, and the file makes none of it.
+    fn surely(&self, r: &RangeVar) -> Option<String> {
+        self.now(r).filter(|_| !self.made.contains(&r.relname)).map(|k| self.tables[k].0.clone())
+    }
+
+    /// Takes the name, the schema or the search_path a statement gives, and the name of a table it makes.
+    fn follow(&mut self, statement: &N) {
+        if let Some(path) = crate::diff::postgres::path_set(statement, &self.base) {
+            self.path = path;
+            return;
+        }
+        let table = |kind: i32| is(kind, ObjectType::ObjectTable) || is(kind, ObjectType::ObjectMatview);
+        let (relation, schema, name) = match statement {
+            N::RenameStmt(r) if is(r.rename_type, ObjectType::ObjectSchema) => {
+                for (_, names) in &mut self.tables {
+                    if let Some((_, name)) = names.last().filter(|(schema, _)| *schema == r.subname).cloned() {
+                        names.push((r.newname.clone(), name));
+                    }
+                }
+                return;
+            }
+            N::DropStmt(d) if table(d.remove_type) => {
+                for object in &d.objects {
+                    let Some(N::List(parts)) = &object.node else { continue };
+                    let mut parts = parts.items.iter().rev().filter_map(|p| match &p.node {
+                        Some(N::String(s)) => Some(s.sval.clone()),
+                        _ => None,
+                    });
+                    let r = RangeVar { relname: parts.next().unwrap_or_default(), schemaname: parts.next().unwrap_or_default(), ..Default::default() };
+                    if let Some(k) = self.now(&r).filter(|_| self.surely(&r).is_some()) {
+                        self.tables[k].1.push(Default::default());
+                    }
+                }
+                return;
+            }
+            N::RenameStmt(r) if table(r.rename_type) => (&r.relation, None, Some(&r.newname)),
+            N::AlterObjectSchemaStmt(o) if table(o.object_type) => (&o.relation, Some(&o.newschema), None),
+            N::CreateStmt(c) => return self.made.extend(c.relation.as_ref().map(|r| r.relname.clone())),
+            N::CreateTableAsStmt(c) => return self.made.extend(c.into.iter().filter_map(|i| i.rel.as_ref()).map(|r| r.relname.clone())),
+            N::SelectStmt(s) => return self.made.extend(s.into_clause.iter().filter_map(|i| i.rel.as_ref()).map(|r| r.relname.clone())),
+            _ => return,
+        };
+        let Some(r) = relation else { return };
+        if self.surely(r).is_none() {
+            self.made.insert(name.unwrap_or(&r.relname).clone());
+        }
+        let Some(k) = self.find(r) else { return };
+        let names = &mut self.tables[k].1;
+        if let Some((had, was)) = names.last().cloned() {
+            names.push((schema.cloned().unwrap_or(had), name.cloned().unwrap_or(was)));
+        }
+    }
 }
 
 /// The storage of each table, materialized view, partitioned table and index of those, by the name
@@ -2762,12 +3120,13 @@ async fn storage(db: &mut Db) -> Result<BTreeMap<String, Stored>, Error> {
     let rows = db
         .rows(
             r"select c.oid::regclass::text as t, c.oid::text as oid, c.relfilenode::text as file, c.relkind::text as kind,
+              n.nspname as schema, c.relname as name,
               coalesce((select x.indrelid::regclass::text from pg_index x where x.indexrelid = c.oid), c.oid::regclass::text) as owner
             from pg_class c join pg_namespace n on n.oid = c.relnamespace
             where c.relkind in ('r', 'm', 'p', 'i') and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\_%'",
         )
         .await?;
-    Ok(rows.iter().map(|r| (r.text("t").to_string(), Stored { oid: r.text("oid").to_string(), file: r.text("file").to_string(), kind: r.text("kind").to_string(), table: r.text("owner").to_string() })).collect())
+    Ok(rows.iter().map(|r| (r.text("t").to_string(), Stored { oid: r.text("oid").to_string(), file: r.text("file").to_string(), kind: r.text("kind").to_string(), table: r.text("owner").to_string(), schema: r.text("schema").to_string(), name: r.text("name").to_string() })).collect())
 }
 
 /// What the statements of a file ahead of each block that reads for a sequence's move change, as
@@ -2894,10 +3253,8 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
     }
     let before = storage(db).await?;
     let proofs = not_null_proofs(db).await?;
-    // A statement names a table as the search path finds it; the database's own name for it is
-    // what the hazard gives.
-    let tables: BTreeSet<String> = before.iter().filter(|(_, s)| s.kind != "i").map(|(name, _)| name.clone()).collect();
-    let resolve = |name: &str| -> Option<String> { tables.contains(name).then(|| name.to_string()).or_else(|| tables.iter().find(|k| k.rsplit_once('.').is_some_and(|(_, t)| t == name)).cloned()) };
+    // The database's own name for a table is what the hazard gives.
+    let mut places = Places::read(db, &before).await?;
     let mut hazards: Vec<Hazard> = Vec::new();
     let mut truncated: BTreeSet<String> = BTreeSet::new();
     // Each table truncated, with the line of the file the truncate starts on: a read after it
@@ -2920,14 +3277,15 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
     let mut dropped: BTreeSet<(String, String)> = BTreeSet::new();
     // What the file does to index names, in order, read against the catalog once it is parsed.
     enum Named {
-        /// An index it makes: its table as written, its name, its key columns.
+        /// An index it makes: its table (as the catalog names it, or as written where the file makes
+        /// it), its name, its key columns.
         Made(String, String, Vec<String>),
         /// One it renames: as written, its name as stored, and the name it takes.
         Renamed(String, String, String),
-        /// A primary key added over one: its table as written and as the catalog names it, the
-        /// index's name, and the columns then made not null, the checks then validated and the
-        /// constraints then dropped.
-        Keyed(String, String, String, BTreeSet<String>, BTreeSet<(String, String)>, BTreeSet<(String, String)>),
+        /// A primary key added over one: its table as the catalog names it, the index's name, and
+        /// the columns then made not null, the checks then validated and the constraints then
+        /// dropped.
+        Keyed(String, String, BTreeSet<String>, BTreeSet<(String, String)>, BTreeSet<(String, String)>),
     }
     let mut named_events: Vec<Named> = Vec::new();
     // What reads every row with writes blocked but that a refusal would newly stop, said rather than
@@ -2939,10 +3297,11 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
             unknown.push(hazard);
         }
     };
-    // The tables given a partition, in the file's order: the parent as written, the partition as
-    // the catalog names it where it was there before, whether it is made as one (which locks the
-    // parent too) rather than attached, and whether it is the default. A default partition, there
-    // before or attached earlier in the file, is read for rows of the new one's bound.
+    // The tables given a partition, in the file's order: the parent as the catalog names it (or as
+    // written where the file makes it), the partition as the catalog names it where it was there
+    // before, whether it is made as one (which locks the parent too) rather than attached, and
+    // whether it is the default. A default partition, there before or attached earlier in the file,
+    // is read for rows of the new one's bound.
     let mut partitioned: Vec<(String, Option<String>, bool, bool)> = Vec::new();
     // The columns given a new type, which keep their checks and foreign keys, and those given a new
     // expression: (table, column).
@@ -2973,10 +3332,11 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                         }
                         let Some(N::PartitionCmd(pc)) = cmd.def.as_ref().and_then(|d| d.node.as_ref()) else { continue };
                         let Some(part) = pc.name.as_ref() else { continue };
-                        let written = a.relation.as_ref().map(named).unwrap_or_default();
-                        partitioned.push((written, resolve(&named(part)), false, pc.bound.as_ref().is_some_and(|b| b.is_default)));
+                        let parent = a.relation.as_ref().map(|r| places.table(r).unwrap_or_else(|| named(r))).unwrap_or_default();
+                        partitioned.push((parent, places.table(part), false, pc.bound.as_ref().is_some_and(|b| b.is_default)));
                     }
-                    let Some(table) = a.relation.as_ref().and_then(|r| resolve(&named(r))) else { continue };
+                    let Some(table) = a.relation.as_ref().and_then(|r| places.table(r)) else { continue };
+                    let sure = a.relation.as_ref().and_then(|r| places.surely(r)).is_some();
                     let mut locks = false;
                     for cmd in &a.cmds {
                         let Some(N::AlterTableCmd(cmd)) = &cmd.node else { continue };
@@ -2994,7 +3354,9 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                                 if locked.contains(&table) {
                                     add(&table, format!("checks every row of {table} while an earlier statement's lock blocks writes to it"));
                                 }
-                                validated.insert((table.clone(), cmd.name.clone()));
+                                if sure {
+                                    validated.insert((table.clone(), cmd.name.clone()));
+                                }
                             }
                             At::AtAddConstraint => {
                                 let Some(N::Constraint(c)) = cmd.def.as_ref().and_then(|d| d.node.as_ref()) else { continue };
@@ -3013,7 +3375,9 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                                         _ => continue,
                                     };
                                     let proven = nulled.contains(&(table.clone(), column.clone())) || proofs.get(&(table.clone(), column.clone())).is_some_and(|(name, valid)| !dropped.contains(&(table.clone(), name.clone())) && (*valid || validated.contains(&(table.clone(), name.clone()))));
-                                    nulled.insert((table.clone(), column.clone()));
+                                    if sure {
+                                        nulled.insert((table.clone(), column.clone()));
+                                    }
                                     if !proven {
                                         named_unproven.push((table.clone(), column));
                                     }
@@ -3024,8 +3388,7 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                                     made.insert(c.conname.clone());
                                     if is(c.contype, ConstrType::ConstrPrimary) {
                                         let set = nulled.iter().filter(|(t, _)| *t == table).map(|(_, column)| column.clone()).collect();
-                                        let written = a.relation.as_ref().map(named).unwrap_or_default();
-                                        named_events.push(Named::Keyed(written, table.clone(), c.indexname.clone(), set, validated.clone(), dropped.clone()));
+                                        named_events.push(Named::Keyed(table.clone(), c.indexname.clone(), set, validated.clone(), dropped.clone()));
                                     }
                                 }
                             }
@@ -3039,7 +3402,9 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                                 nulled.remove(&(table.clone(), cmd.name.clone()));
                             }
                             At::AtSetNotNull => {
-                                nulled.insert((table.clone(), cmd.name.clone()));
+                                if sure {
+                                    nulled.insert((table.clone(), cmd.name.clone()));
+                                }
                                 let proven = proofs.get(&(table.clone(), cmd.name.clone())).is_some_and(|(name, valid)| *valid || validated.contains(&(table.clone(), name.clone())));
                                 if !proven {
                                     add(&table, format!("checks every row of {table} for a null in {} while it blocks reads and writes to it", quote_ident(&cmd.name)));
@@ -3153,7 +3518,7 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                 // A partition made of a table that has a default partition: that one is read.
                 Some(N::CreateStmt(c)) if c.partbound.is_some() => {
                     if let Some(Some(N::RangeVar(parent))) = c.inh_relations.first().map(|r| r.node.as_ref()) {
-                        partitioned.push((named(parent), None, true, c.partbound.as_ref().is_some_and(|b| b.is_default)));
+                        partitioned.push((places.table(parent).unwrap_or_else(|| named(parent)), None, true, c.partbound.as_ref().is_some_and(|b| b.is_default)));
                     }
                 }
                 Some(N::IndexStmt(i)) => {
@@ -3162,11 +3527,11 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                         _ => None,
                     }).collect();
                     if let (Some(columns), Some(table)) = (columns, i.relation.as_ref()) {
-                        named_events.push(Named::Made(named(table), i.idxname.clone(), columns));
+                        named_events.push(Named::Made(places.table(table).unwrap_or_else(|| named(table)), i.idxname.clone(), columns));
                     }
                     if !i.concurrent {
                         made.insert(i.idxname.clone());
-                        if let Some(table) = i.relation.as_ref().and_then(|r| resolve(&named(r))) {
+                        if let Some(table) = i.relation.as_ref().and_then(|r| places.table(r)) {
                             add(&table, format!("builds an index on {table} while it blocks writes to it"));
                             locked.insert(table);
                         }
@@ -3177,7 +3542,7 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                     if is(r.kind, syntax::postgres::protobuf::ReindexObjectType::ReindexObjectIndex) {
                         made.insert(rel.relname.clone());
                     } else if is(r.kind, syntax::postgres::protobuf::ReindexObjectType::ReindexObjectTable) {
-                        reindexed.extend(resolve(&named(rel)));
+                        reindexed.extend(places.surely(rel));
                     }
                 }
                 Some(N::RenameStmt(r)) if is(r.rename_type, ObjectType::ObjectIndex) => {
@@ -3190,12 +3555,24 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                     let line = m.sql.get(..raw.stmt_location.max(0) as usize).map_or(0, |s| s.matches('\n').count());
                     for r in &t.relations {
                         if let Some(N::RangeVar(r)) = &r.node {
-                            truncated_at.extend(resolve(&named(r)).map(|t| (t, line)));
-                            truncated.extend(resolve(&named(r)));
+                            truncated_at.extend(places.surely(r).map(|t| (t, line)));
+                            // One whose column the file retyped first was copied with its rows.
+                            truncated.extend(places.surely(r).filter(|t| !retyped.iter().chain(&expressed).any(|(table, _)| table == t)));
                         }
                     }
                 }
                 _ => {}
+            }
+            if let Some(statement) = raw.stmt.as_ref().and_then(|s| s.node.as_ref()) {
+                // A rename, of a table, a column or a constraint, and a move to another schema hold a
+                // lock that blocks reads and writes until the file commits; an index's rename doesn't.
+                let renamed = match statement {
+                    N::RenameStmt(r) if !is(r.rename_type, ObjectType::ObjectIndex) => r.relation.as_ref(),
+                    N::AlterObjectSchemaStmt(o) => o.relation.as_ref(),
+                    _ => None,
+                };
+                locked.extend(renamed.and_then(|r| places.table(r)));
+                places.follow(statement);
             }
         }
         }
@@ -3217,7 +3594,7 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
             .await
             .ok()
             .and_then(|r| r.first().map(|r| r.text("d").to_string()))
-            .and_then(|d| resolve(&d));
+            .filter(|d| before.contains_key(d));
         let default = attached_defaults.get(parent).cloned().or(catalogs);
         if *is_default {
             if let Some(part) = attached {
@@ -3315,8 +3692,8 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                 bound.insert((ns.clone(), new), index);
                 bound.insert((ns, old), Err(vec![]));
             }
-            Named::Keyed(written, table, index, set, validated, dropped) => {
-                let ns = namespace_of(db, &written).await;
+            Named::Keyed(table, index, set, validated, dropped) => {
+                let ns = namespace_of(db, &table).await;
                 let index = ns.and_then(|ns| bound.get(&(ns, index.clone())).cloned()).unwrap_or(Ok(index));
                 keyed.push((table, index, set, validated, dropped));
             }
@@ -3466,8 +3843,7 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
     // name: there with other storage, where the file didn't make one of that name itself.
     let rebuilt = |name: &str, s: &Stored| after.get(name).is_some_and(|a| a.kind == "i" && (a.oid != s.oid || a.file != s.file));
     for (index, s) in before.iter().filter(|(_, s)| s.kind == "i") {
-        let bare = index.rsplit_once('.').map_or(index.as_str(), |(_, n)| n).trim_matches('"');
-        if !truncated.contains(&s.table) && !copied.contains(&s.table) && !reindexed.contains(&s.table) && !made.contains(bare) && rebuilt(index, s) {
+        if !truncated.contains(&s.table) && !copied.contains(&s.table) && !reindexed.contains(&s.table) && !made.contains(&s.name) && rebuilt(index, s) {
             let hazard = Hazard { table: s.table.clone(), what: format!("builds {index} again, reading every row of {} while it blocks reads and writes to it", s.table) };
             if !hazards.contains(&hazard) {
                 hazards.push(hazard);
@@ -3728,6 +4104,216 @@ mod tests {
         assert_eq!(named_lock("alter table p add column lock int"), None);
     }
 
+    /// A statement of a try that MySQL fails for the moment is asked again until it answers, as a read of
+    /// InnoDB's tables that finds a tablespace missing or loses a deadlock. One MySQL refuses for what it
+    /// says, one with a number MySQL 8.4 doesn't list, or the client's own, is its refusal at once; one
+    /// someone stopped is never started again; and one that fails for the moment every time is left
+    /// unanswered. One after which the session isn't as the statement found it ends the tries at once,
+    /// with the shadow unknown, whatever its number.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_try_asks_again_what_mysql_failed_for_the_moment() {
+        use crate::db::Ran;
+        let mut db = Db::Sqlite(rusqlite::Connection::open_in_memory().unwrap());
+        let failed = |code: Option<&str>| Error { code: code.map(String::from), ..Error::new(String::new()) };
+        let cases = [(2, Some("1812"), false, 3, "answered"), (1, Some("1213"), false, 2, "answered"), (1, Some("1845"), false, 1, "refused"), (1, Some("3959"), false, 1, "refused"), (1, Some("6999"), false, 1, "refused"), (1, None, false, 1, "refused"), (1, Some("1317"), false, 1, "unanswered"), (1, Some("1053"), false, 1, "unanswered"), (ASKS, Some("1205"), false, ASKS, "unanswered"), (1, Some("1317"), true, 1, "unknown"), (1, Some("1213"), true, 1, "unknown")];
+        for (fails, code, changed, asks, says) in cases {
+            let mut asked = 0;
+            let answer = Tries(&mut db)
+                .asked(async |_: &mut Db| {
+                    asked += 1;
+                    match asked <= fails {
+                        true if changed => Err(Ran::Partly(failed(code))),
+                        true => Err(Ran::Failed(failed(code))),
+                        false => Ok(()),
+                    }
+                })
+                .await;
+            let got = match answer {
+                Ok(Ok(())) => "answered",
+                Ok(Err(Refusal(_))) => "refused",
+                Err(Ended::Unchecked(_)) => "unanswered",
+                Err(Ended::Unknown(_)) => "unknown",
+            };
+            assert_eq!((asked, got), (asks, says), "{code:?} {changed}");
+        }
+        // What is stopped is the server's state, MySQL lists it so.
+        assert!(STOPPED.iter().all(|n| reylo_engine::server_errors::MYSQL_SERVER.iter().any(|&(listed, _)| listed == *n)));
+    }
+
+    /// A MySQL session that answers each statement as `answer` says, with no server, and keeps every
+    /// statement it was sent; a wait between asks takes no time.
+    struct Scripted {
+        sent: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        answer: fn(&str) -> Result<Vec<crate::db::Row>, Error>,
+    }
+
+    impl crate::db::Session for Scripted {
+        fn dialect(&self) -> Dialect {
+            Dialect::Mysql
+        }
+
+        fn rows<'a>(&'a mut self, sql: &'a str) -> crate::db::Answer<'a, Vec<crate::db::Row>> {
+            self.sent.lock().unwrap().push(sql.to_string());
+            let answer = (self.answer)(sql);
+            Box::pin(async move { answer })
+        }
+
+        fn exec<'a>(&'a mut self, sql: &'a str) -> crate::db::Answer<'a, ()> {
+            let ran = self.rows(sql);
+            Box::pin(async move { ran.await.map(drop) })
+        }
+
+        fn exec_with<'a>(&'a mut self, sql: &'a str, _: &'a [&'a str]) -> crate::db::Answer<'a, ()> {
+            self.exec(sql)
+        }
+
+        fn sleep<'a>(&'a mut self, _: u64) -> crate::db::Answer<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// The catalog of a database with one InnoDB table, `users`, with a primary key, as the tries read
+    /// it, and the server's lock wait, as a run reads it; every other statement runs.
+    fn users_only(sql: &str) -> Option<Result<Vec<crate::db::Row>, Error>> {
+        let row = |pairs: &[(&str, &str)]| crate::db::Row::new(pairs.iter().map(|(c, _)| c.to_string()).collect(), pairs.iter().map(|(_, v)| Some(v.to_string())).collect());
+        let rows = if sql.contains("@@global.lock_wait_timeout") {
+            vec![row(&[("w", "31536000")])]
+        } else if sql.contains("table_type = 'BASE TABLE'") || sql.contains("constraint_type = 'PRIMARY KEY'") {
+            vec![row(&[("t", "users")])]
+        } else if sql.contains("coalesce(engine, '') as e") {
+            vec![row(&[("t", "users"), ("e", "InnoDB")])]
+        } else {
+            return None;
+        };
+        Some(Ok(rows))
+    }
+
+    /// The file `sql`, watched on a session that answers as `answer` says: its result, how many copies
+    /// its tries made, and every statement sent.
+    async fn watched_on(sql: &str, answer: fn(&str) -> Result<Vec<crate::db::Row>, Error>) -> (Result<Watched, Error>, usize, Vec<String>) {
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut db = Db::Host(Box::new(Scripted { sent: sent.clone(), answer }));
+        let file = Migration { name: "locked".into(), time: String::new(), path: Default::default(), sql: sql.into() };
+        let watched = run_watched(&mut db, &file).await;
+        let sent = sent.lock().unwrap().clone();
+        let copies = sent.iter().filter(|s| s.starts_with("create table __reylo_lock_probe_0 like")).count();
+        (watched, copies, sent)
+    }
+
+    /// What a watched run says, each line as the dry run and `migrate new` print it under the migration.
+    fn said(watched: &Watched) -> Vec<String> {
+        watched.hazards.iter().chain(&watched.unknown).map(|h| h.what.clone()).collect()
+    }
+
+    /// A try MySQL stops ends the file's tries, never a verdict: an instant try killed on a copy that took
+    /// an earlier statement's change is never tried again on a copy of the table as it was, which may
+    /// answer otherwise (`row_format`, compressed there and dynamic on the copy). The file then runs as
+    /// written, and its locks are said to be unchecked.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stopped_try_leaves_the_file_s_locks_unchecked() {
+        fn answer(sql: &str) -> Result<Vec<crate::db::Row>, Error> {
+            if sql.contains("algorithm=instant") {
+                return Err(Error { code: Some("1317".into()), ..Error::new("Query execution was interrupted".into()) });
+            }
+            users_only(sql).unwrap_or(Ok(vec![]))
+        }
+        let (watched, copies, sent) = watched_on("lock tables users write; alter table users rename index a to b; alter table users add column n int; unlock tables", answer).await;
+        assert_eq!(said(&watched.unwrap()), ["couldn't be checked for what it blocks: Query execution was interrupted"]);
+        assert_eq!(copies, 1);
+        assert!(sent.iter().any(|s| s == "alter table users add column n int"), "the file ran: {sent:?}");
+    }
+
+    /// A single change whose `lock=none` try MySQL stops runs as written, its locks unchecked: what
+    /// `migrate new` writes for it is the plan, with that line under it, never a plan that failed.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stopped_lock_none_try_runs_the_change_as_written() {
+        fn answer(sql: &str) -> Result<Vec<crate::db::Row>, Error> {
+            if sql.contains("lock=none") {
+                return Err(Error { code: Some("1317".into()), ..Error::new("Query execution was interrupted".into()) });
+            }
+            users_only(sql).unwrap_or(Ok(vec![]))
+        }
+        let (watched, _, sent) = watched_on("alter table users add column n int", answer).await;
+        assert_eq!(said(&watched.unwrap()), ["couldn't be checked for what it blocks: Query execution was interrupted"]);
+        assert!(sent.iter().any(|s| s == "alter table users add column n int"), "the change ran: {sent:?}");
+    }
+
+    /// A `lock=none` try that MySQL ran, but after which it couldn't set the session's mode back, ends the
+    /// tries with the shadow unknown: the change is in place, so it never runs again as written.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_try_whose_session_isn_t_set_back_runs_nothing_more() {
+        fn answer(sql: &str) -> Result<Vec<crate::db::Row>, Error> {
+            // The session's mode as it was, set back after the change.
+            if sql == "set session sql_mode = ''" {
+                return Err(Error { code: Some("1317".into()), ..Error::new("Query execution was interrupted".into()) });
+            }
+            users_only(sql).unwrap_or(Ok(vec![]))
+        }
+        let (watched, _, sent) = watched_on("alter table users add column n int", answer).await;
+        assert_eq!(watched.err().and_then(|e| e.code).as_deref(), Some("1317"));
+        assert_eq!(sent.iter().filter(|s| s.starts_with("alter table users")).collect::<Vec<_>>(), ["alter table users lock=none, add column n int"], "{sent:?}");
+    }
+
+    /// A failure in a MySQL script once one of its statements has run leaves the session another, whatever
+    /// failed after it (a later statement here; on a shadow's own connection, the read of the session
+    /// that follows a statement as well); one before, with the session set back, leaves it as it was.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_script_s_failure_after_a_statement_ran_leaves_it_changed() {
+        use crate::db::Ran;
+        fn answer(sql: &str) -> Result<Vec<crate::db::Row>, Error> {
+            if sql.starts_with("alter table b") {
+                return Err(Error { code: Some("1060".into()), ..Error::new("Duplicate column name 'y'".into()) });
+            }
+            Ok(vec![])
+        }
+        let mut db = Db::Host(Box::new(Scripted { sent: Default::default(), answer }));
+        let kind = |ran: Result<(), Ran>| match ran {
+            Ok(()) => "ran",
+            Err(Ran::Partly(_)) => "changed",
+            Err(Ran::Failed(_)) => "as it was",
+            Err(Ran::Waited(_) | Ran::Broke(..)) => "other",
+        };
+        assert_eq!(kind(db.script_ran("alter table a add column x int; alter table b add column y int").await), "changed");
+        assert_eq!(kind(db.script_ran("alter table b add column y int").await), "as it was");
+        assert_eq!(kind(db.script_ran("alter table a add column x int").await), "ran");
+    }
+
+    /// An index built beside the rest is the answer itself: InnoDB's ids, which MySQL leaves unanswered
+    /// here, are never read for it, and so never end the tries.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_index_built_beside_reads_no_ids() {
+        fn answer(sql: &str) -> Result<Vec<crate::db::Row>, Error> {
+            if sql.contains("algorithm=instant") {
+                return Err(Error { code: Some("1846".into()), ..Error::new("ALGORITHM=INSTANT is not supported. Try ALGORITHM=COPY/INPLACE.".into()) });
+            }
+            if sql.contains("information_schema.innodb_tables") {
+                return Err(Error { code: Some("1812".into()), ..Error::new("Tablespace is missing for table other/fts_1_index_1.".into()) });
+            }
+            users_only(sql).unwrap_or(Ok(vec![]))
+        }
+        let (watched, copies, sent) = watched_on("lock tables users write; alter table users add column n int, add index kn (n); unlock tables", answer).await;
+        assert_eq!(said(&watched.unwrap()), ["blocks reads and writes to users while it reads every row"]);
+        assert_eq!(copies, 1);
+        assert!(!sent.iter().any(|s| s.contains("information_schema.innodb_tables")), "{sent:?}");
+    }
+
+    /// A copy whose cleanup MySQL leaves unanswered fails the watched run: the shadow is no longer the one
+    /// the file runs on, and a later try never meets the copy left behind, which MySQL would refuse to make
+    /// again, read as one that can't be copied.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_copy_left_behind_ends_the_file_s_tries() {
+        fn answer(sql: &str) -> Result<Vec<crate::db::Row>, Error> {
+            let waited = || Err(Error { code: Some("1205".into()), ..Error::new("Lock wait timeout exceeded; try restarting transaction".into()) });
+            if sql.starts_with("alter table __reylo_lock_probe_0 rename index") || sql.starts_with("drop table if exists __reylo_lock_probe_0") {
+                return waited();
+            }
+            users_only(sql).unwrap_or(Ok(vec![]))
+        }
+        let (watched, copies, _) = watched_on("lock tables users write; alter table users rename index a to b; alter table users add column n int; alter table users add column m int; unlock tables", answer).await;
+        assert_eq!(watched.err().and_then(|e| e.code).as_deref(), Some("1205"));
+        assert_eq!(copies, 1);
+    }
+
     /// A table named in double quotes, as `ANSI_QUOTES` reads them, on the server `REYLO_TEST_MYSQL`
     /// names and skipped without it.
     #[cfg(feature = "cli")]
@@ -3754,16 +4340,16 @@ mod tests {
         db.exec("alter table keyed disable keys").await.unwrap();
         db.exec("create table ck (id int not null, v int, primary key (id), constraint ck_v check (v < 100))").await.unwrap();
         // A table InnoDB keeps has an id, which a table of another engine hasn't, nor one a user can't read.
-        assert!(innodb_ids(&mut db, "spare").await.is_some());
-        assert_eq!(innodb_ids(&mut db, "keyed").await, None);
+        assert!(innodb_ids(&mut Tries(&mut db), "spare").await.unwrap().is_some());
+        assert_eq!(innodb_ids(&mut Tries(&mut db), "keyed").await.unwrap(), None);
         let user = format!("reylo_np_{}", std::process::id());
         db.exec(&format!("create user '{user}'@'%'")).await.unwrap();
         db.exec(&format!("grant all on {name}.* to '{user}'@'%'")).await.unwrap();
         let at = url.find('@').expect("a user in the URL");
         let mut plain = Db::Mysql(crate::db::open_mysql(&format!("mysql://{user}{}/{name}", url[at..].trim_end_matches('/'))).await.unwrap());
-        let unread = innodb_ids(&mut plain, "spare").await;
+        let unread = innodb_ids(&mut Tries(&mut plain), "spare").await;
         db.exec(&format!("drop user '{user}'@'%'")).await.unwrap();
-        assert_eq!(unread, None);
+        assert!(matches!(unread, Ok(None)));
         for (sql, says) in [
             ("alter table \"t\"\"t\" add column n int", ""),
             ("alter table \"t\"\"t\" modify column v bigint", "rewrites t\"t, copying every row while it blocks writes to it"),
@@ -3796,9 +4382,9 @@ mod tests {
             assert_eq!(found.hazards.iter().chain(&found.unknown).map(|h| h.what.as_str()).collect::<Vec<_>>().join(" / "), says, "{sql}");
         }
         db.exec("set session old_alter_table = off").await.unwrap();
-        assert!(mysql_reading(&mut db).await.unwrap().backslash_escapes);
+        assert!(mysql_reading(&mut Tries(&mut db)).await.unwrap().backslash_escapes);
         db.exec("set session sql_mode = concat(@@session.sql_mode, ',NO_BACKSLASH_ESCAPES')").await.unwrap();
-        assert!(!mysql_reading(&mut db).await.unwrap().backslash_escapes);
+        assert!(!mysql_reading(&mut Tries(&mut db)).await.unwrap().backslash_escapes);
         // `without` leaves out a table's lines, whether they are known.
         let line = |table: &str| Hazard { table: table.into(), what: String::new() };
         let of = || Watched { hazards: vec![line("a"), line("B")], unknown: vec![line("B"), line("c")] };
@@ -4332,6 +4918,62 @@ mod tests {
         // As the shape that drops first writes it.
         let files = lock_safe_dropping_first(&plan(&["drop index t_a", "create index t_a on t (m)"]), &at).unwrap();
         assert_eq!(files, vec![strings(&["drop index t_a"]), strings(&["create index concurrently t_a on t (m)"])]);
+    }
+
+    #[test]
+    fn builds_a_unique_index_again_where_its_drop_cannot_wait() {
+        // A partial unique index dropped around its column's change of type comes back in the same
+        // transaction, so the table never takes a row it refuses.
+        let at = existing(&["jobs"]).with_unique_index("jobs_one_queued", "jobs");
+        let statements = ["drop index jobs_one_queued", "alter table jobs alter column status type text", "drop type job_status", "create unique index jobs_one_queued on jobs (user_id) where (status = 'queued')"];
+        assert_eq!(lock_safe(&plan(&statements), &at), None);
+        assert_eq!(lock_safe_dropping_first(&plan(&statements), &at), None);
+        // A unique constraint, and a primary key, the same way.
+        let at = existing(&["t"]).with_index("t_code_key", "t", 'u').with_index("t_pkey", "t", 'p');
+        for (drop, add) in [("alter table t drop constraint t_code_key", "alter table t add constraint t_code_key unique (code)"), ("alter table t drop constraint t_pkey", "alter table t add constraint t_pkey primary key (code)")] {
+            assert_eq!(lock_safe(&plan(&[drop, "alter table t alter column code type bigint", add]), &at), None, "{add}");
+        }
+        // Built first where nothing between needs it gone, as before.
+        let files = lock_safe(&plan(&["drop index jobs_one_queued", "create unique index jobs_one_queued on jobs (user_id)"]), &existing(&["jobs"]).with_unique_index("jobs_one_queued", "jobs")).unwrap();
+        assert_eq!(files[0], strings(&["create unique index concurrently jobs_one_queued_new on jobs (user_id)"]));
+    }
+
+    #[test]
+    fn builds_what_lies_between_a_unique_index_and_its_drop_in_place() {
+        // A build between would end the file before the unique index comes back: it is built in the
+        // same transaction too, and what comes after is still built concurrently.
+        let at = existing(&["t", "u"]).with_unique_index("t_a", "t").with_index("t_b", "t", ' ');
+        let statements = ["drop index t_a", "drop index t_b", "alter table t alter column n type text", "create index t_b on t (m) where (n = 'x')", "create unique index t_a on t (m) where (n = 'y')", "create index u_x on u (x)"];
+        assert_eq!(lock_safe(&plan(&statements), &at).unwrap(), vec![strings(&statements[..5]), strings(&["create index concurrently u_x on u (x)"])]);
+        // A key the plan keeps as it writes it, built after another table's index, the same way.
+        let at = existing(&["t", "u"]).with_index("t_k", "t", 'u');
+        let statements = ["alter table t drop constraint t_k", "alter table t alter column code type bigint", "create index u_x on u (x)", "alter table t add constraint t_k unique (code) deferrable"];
+        assert_eq!(lock_safe(&plan(&statements), &at), None);
+        assert_eq!(lock_safe_dropping_first(&plan(&statements), &at), None);
+        // A key renamed with its column, as Postgres names an unnamed one; a comment on it after is
+        // no rebuild.
+        let at = existing(&["t", "u"]).with_index("t_a_key", "t", 'u');
+        let statements = ["alter table t drop constraint t_a_key", "alter table t rename column a to x", "alter table t alter column x type bigint", "create index u_x on u (x)", "alter table t add constraint t_x_key unique (x)", "comment on index t_x_key is 'x'", "create index u_y on u (y)"];
+        for files in [lock_safe(&plan(&statements), &at), lock_safe_dropping_first(&plan(&statements), &at)] {
+            assert_eq!(files.unwrap(), vec![strings(&statements[..6]), strings(&["create index concurrently u_y on u (y)"])]);
+        }
+        // An index of one name in two schemas, each matched on its own table.
+        let at = existing(&["a.jobs", "b.jobs"]).with_unique_index("a.jobs_q", "a.jobs").with_unique_index("b.jobs_q", "b.jobs");
+        let statements = ["drop index a.jobs_q", "drop index b.jobs_q", "alter table a.jobs alter column s type text", "alter table b.jobs alter column s type text", "create unique index jobs_q on a.jobs (u) where (s = 'q')", "create unique index jobs_q on b.jobs (u) where (s = 'q')"];
+        assert_eq!(lock_safe(&plan(&statements), &at), None);
+        // A partitioned table's, built on each partition before the parent's.
+        let mut at = existing(&["p_1"]);
+        at.relations.insert("p".to_string(), "p".to_string());
+        let at = at.with_unique_index("p_k", "p");
+        let statements = ["drop index p_k", "alter table p alter column s type text", "create unique index p_1_k on p_1 (u, s)", "create unique index p_k on p (u, s)"];
+        assert_eq!(lock_safe(&plan(&statements), &at), None);
+        // Made `on only`: nothing after it is built concurrently, through every partition's attach.
+        let statements = ["drop index p_k", "alter table p alter column s type text", "create unique index p_k on only p (u, s)", "create unique index q_k on p (u, w)", "create unique index p_1_k on p_1 (u, s)", "alter index p_k attach partition p_1_k"];
+        assert_eq!(lock_safe(&plan(&statements), &at), None);
+        let at = existing(&["t", "u"]).with_unique_index("t_a", "t").with_index("t_b", "t", ' ');
+        // A unique index replacing one that refused nothing is built concurrently, as a new one is.
+        let files = lock_safe(&plan(&["drop index t_b", "alter table t alter column n type text", "create unique index t_b on t (m)"]), &at).unwrap();
+        assert_eq!(files, vec![strings(&["drop index t_b", "alter table t alter column n type text"]), strings(&["create unique index concurrently t_b on t (m)"])]);
     }
 
     #[test]

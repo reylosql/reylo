@@ -2,8 +2,11 @@
 // over one-shot NDJSON JSON-RPC 2.0 on stdio, and the `reylo/generator` helper (`src/generator.ts`).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { createServer, request } from "node:http";
+import type { AddressInfo } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +14,8 @@ import { Readable, Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { build as esbuild } from "esbuild";
 import { isCompatibleVersion, REYLO_VERSION, runGenerator, type GenerateParams } from "../src/generator.ts";
-import { mysqlDatabase, mysqlLive, postgresDatabase, pgLive, sqlserverDatabase, sqlserverLive } from "./helpers.ts";
+import { nativeBinary } from "../src/native.ts";
+import { clickhouseDatabase, clickhouseLive, driver, mysqlDatabase, mysqlLive, postgresDatabase, pgLive, recording, sqlserverDatabase, sqlserverLive } from "./helpers.ts";
 
 const CLI = join(import.meta.dirname, "..", "src", "cli.ts");
 const GENERATOR_MOD = pathToFileURL(join(import.meta.dirname, "..", "src", "generator.ts")).href;
@@ -383,16 +387,13 @@ test("reylo generate runs configured SQLite generators with schema, queries, -g 
   const cross = reylo(root, ["generate", "other-pkg/q.sql", "-g", "gen-a"]);
   assert.equal(cross.status, 2);
   assert.match(cross.err, /belongs to a different project/);
-  // So does one whose package is its own project through an .env alone, while a package with neither takes this project.
-  unlinkSync(join(root, "other-pkg", ".reylo.yaml"));
-  writeFileSync(join(root, "other-pkg", ".env"), "DATABASE_URL=file:./other.db\n");
-  assert.match(reylo(root, ["generate", "other-pkg/q.sql", "-g", "gen-a"]).err, /belongs to a different project \(other-pkg\)/);
   // A search leaves another project's files out, and takes those of a package that takes this project.
   const files = () => (JSON.parse(readFileSync(join(root, "out-a.json"), "utf8")) as GenerateParams).queries.map((q) => q.file);
   const apart = reylo(root, ["generate", "-g", "gen-a"]);
   assert.equal(apart.status, 0, apart.err + apart.out);
   assert.ok(!files().includes("other-pkg/q.sql"), files().join(" "));
-  unlinkSync(join(root, "other-pkg", ".env"));
+  unlinkSync(join(root, "other-pkg", ".reylo.yaml"));
+  writeFileSync(join(root, "other-pkg", ".env"), "DATABASE_URL=file:./other.db\n");
   const taken = reylo(root, ["generate", "other-pkg/q.sql", "-g", "gen-a"]);
   assert.doesNotMatch(taken.err, /belongs to a different project/);
   const together = reylo(root, ["generate", "-g", "gen-a"]);
@@ -540,6 +541,144 @@ test("Postgres: reylo generate exposes enums, domains, keys, FKs, partial indexe
   }
 });
 
+test("Postgres: reylo generate reads its relations' columns a window at a time, each as alone, stopping where alone stops", { skip: pgLive, timeout: 120_000 }, async () => {
+  const { url, sql, drop } = await postgresDatabase(
+    "reylo_gen_window",
+    `
+    create schema other;
+    create schema private;
+    create type mood as enum ('calm', 'busy');
+    create domain cents as bigint check (value >= 0);
+    create type pair as (a int, b text);
+    create table accounts (id int generated always as identity primary key, email text not null, mood mood not null default 'calm', balance cents, spot pair, note text);
+    comment on table accounts is 'Who pays';
+    comment on column accounts.email is 'Where receipts go';
+    create table other.accounts (id bigint primary key, nick text);
+    create table "Accounts" (id int, "Name" text not null);
+    create view accounts_view as select id, email, mood from accounts;
+    create table "日本" (id int primary key, "名前" text not null);
+    create table events (id int not null, at int not null) partition by range (at);
+    create table events_2026 partition of events for values from (2026) to (2027);
+    create table hollow (a int, b text, c int not null);
+    alter table hollow drop column a;
+    alter table hollow drop column b;
+    create table ledger (id int primary key, amount cents not null, doubled bigint generated always as (amount * 2) stored, check (amount < 1000000));
+    create table private.secret (id int primary key, code text not null);
+    create materialized view totals as select mood, count(*) as n from accounts group by mood;
+    create table with_fk (id int primary key, account int references accounts (id));
+    create table items_0 (a int, b text);
+    create table items_1 (a int, b text);
+    create table items_2 (a int, b text);
+    create table items_3 (a int, b text);
+    create table items_4 (a int, b text);
+    `,
+  );
+  // A role that may read every relation, but not use the schema of one, whose statement it may not
+  // describe: the second of the first window.
+  const role = `reylo_gen_window_${process.pid}`;
+  const reader = new URL(url);
+  reader.username = role;
+  const proxies: { close: () => void }[] = [];
+  const root = mkdtempSync(join(tmpdir(), "reylo-gen-window-"));
+  writeFileSync(join(root, "package.json"), "{}");
+  writeDumpGenerator(root, "gen.ts", "out.json");
+  const generate = async (target: string) => {
+    writeFileSync(join(root, ".reylo.yaml"), `direct_url: ${JSON.stringify(target)}\ngenerators:\n  dump: [${JSON.stringify(process.execPath)}, "gen.ts"]\n`);
+    if (existsSync(join(root, "out.json"))) unlinkSync(join(root, "out.json"));
+    const child = spawn(process.execPath, [CLI, "generate"], { cwd: root, env: ENV });
+    let out = "";
+    let err = "";
+    child.stdout.setEncoding("utf8").on("data", (text: string) => (out += text));
+    child.stderr.setEncoding("utf8").on("data", (text: string) => (err += text));
+    const [status] = await once(child, "close");
+    return { status, out, err, payload: existsSync(join(root, "out.json")) ? (JSON.parse(readFileSync(join(root, "out.json"), "utf8")) as GenerateParams) : undefined };
+  };
+  try {
+    await sql.unsafe(`drop role if exists ${role}; create role ${role} login; grant usage on schema other to ${role}; grant select on all tables in schema public, other, private to ${role}`);
+    // Without TLS, so that the proxy reads the protocol from the first message.
+    const proxy = await recording(`${reader.href}${reader.search ? "&" : "?"}sslmode=disable`);
+    proxies.push(proxy);
+    const run = await generate(proxy.url);
+    assert.equal(run.status, 0, run.err + run.out);
+    const { tables, types } = run.payload!.schema;
+    assert.equal(tables.length, 17);
+    // The relation the role may not describe reads second, and the one locked below in the middle
+    // of the second window, a window holding eight.
+    assert.equal(`${tables[1]!.schema}.${tables[1]!.name}`, "private.secret");
+    assert.equal(tables.findIndex((t) => t.name === "items_2"), 10);
+    // Each relation's `select *`, and each type's `select null::type`, was analyzed in a window with
+    // others: their describes waited on the server together, where alone each waits for the one
+    // before it.
+    for (const probes of [/^select \* from "[^"]*"\."[^"]*"$/, /^select null::"[^"]*"\."[^"]*" as v$/]) {
+      const most = proxy.most(probes);
+      assert.ok(most > 1, `${most} of the schema reader's statements matching ${probes} waited on the server at once at most`);
+    }
+    const quoted = (name: string) => `"${name.replaceAll('"', '""')}"`;
+    const alone = (sql: string) => JSON.parse(spawnSync(nativeBinary(), ["analyze", "--url", reader.href, "--sql", sql, "--format", "json"], { cwd: root, env: ENV, encoding: "utf8" }).stdout.trim().split("\n")[0]!);
+    // Each type is what its statement analyzed alone gives.
+    assert.deepEqual(types?.map((t) => t.name), ["cents", "mood", "pair"]);
+    for (const type of types!) {
+      const descriptor = alone(`select null::${quoted(type.schema!)}.${quoted(type.name)} as v`);
+      assert.deepEqual(descriptor.diagnostics, [], type.name);
+      assert.deepEqual(type.type, descriptor.result.columns[0].type, type.name);
+    }
+    // Each relation's columns are what its statement analyzed alone gives, and the one the role may
+    // not describe keeps the catalog's word on each column, as it did when read alone.
+    for (const table of tables) {
+      const descriptor = alone(`select * from ${quoted(table.schema!)}.${quoted(table.name)}`);
+      const columns = table.columns.map((c) => ({ name: c.name, type: c.type, nullable: c.nullable ?? false, comment: c.comment }));
+      if (table.schema === "private") {
+        assert.match(descriptor.diagnostics[0].message, /permission denied for schema private/);
+        assert.deepEqual(columns, [
+          { name: "id", type: { kind: "unknown" }, nullable: false, comment: undefined },
+          { name: "code", type: { kind: "unknown" }, nullable: false, comment: undefined },
+        ]);
+        continue;
+      }
+      assert.deepEqual(descriptor.diagnostics, [], `${table.schema}.${table.name}`);
+      assert.deepEqual(columns, descriptor.result.columns.map((f: any) => ({ name: f.name, type: f.type, nullable: f.nullable ?? false, comment: f.comment })), `${table.schema}.${table.name}`);
+    }
+    // A lock on a relation in the middle of a window stops the read there, on its one session, as it
+    // stopped alone.
+    const holder = driver("postgres")(url, { max: 1, onnotice: () => {} });
+    try {
+      await holder.begin(async (tx: any) => {
+        await tx.unsafe("lock table items_2 in access exclusive mode");
+        const bounded = await recording(`${reader.href}${reader.search ? "&" : "?"}sslmode=disable&options=-c%20lock_timeout%3D1s`);
+        proxies.push(bounded);
+        const stopped = await generate(bounded.url);
+        assert.equal(stopped.status, 2, stopped.err);
+        assert.match(stopped.err, /cannot read database schema: A table this statement names is locked by another session/);
+        assert.equal(bounded.opened(), 1);
+      });
+      // A window's session ended while a describe waits on that lock goes on, on a replacement
+      // session, to the same schema.
+      const again = await holder.begin(async (tx: any) => {
+        await tx.unsafe("lock table items_2 in access exclusive mode");
+        const reading = generate(reader.href);
+        for (let tries = 0; ; tries++) {
+          await tx.unsafe("select pg_catalog.pg_stat_clear_snapshot()");
+          const [ended] = await tx.unsafe("select pg_catalog.pg_terminate_backend(pid) as ended from pg_catalog.pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and pid <> pg_catalog.pg_backend_pid()");
+          if (ended?.ended) break;
+          assert.ok(tries < 400, "the schema read never waited for the lock");
+          await new Promise((done) => setTimeout(done, 25));
+        }
+        // The lock is released as the transaction ends, before the replacement's describe waits out its bound.
+        return { reading };
+      });
+      const replaced = await again.reading;
+      assert.equal(replaced.status, 0, replaced.err);
+      assert.deepEqual(replaced.payload!.schema, run.payload!.schema);
+    } finally {
+      await holder.end();
+    }
+  } finally {
+    for (const proxy of proxies) proxy.close();
+    await sql.unsafe(`drop owned by ${role}; drop role ${role}`).catch(() => {});
+    await drop();
+  }
+});
+
 test("MySQL: reylo generate exposes auto_increment, enums, FKs, checks and queries", { skip: mysqlLive }, async () => {
   const { url, drop } = await mysqlDatabase(
     "reylo_gen",
@@ -654,6 +793,100 @@ test("SQL Server: reylo generate marks identity and rowversion columns as defaul
     });
     assert.deepEqual(payload.queries[0]!.bind, { by: "name" });
   } finally {
+    await drop();
+  }
+});
+
+test("ClickHouse: reylo generate types each column as the catalog declares it, in one read however many tables", { skip: clickhouseLive, timeout: 120_000 }, async () => {
+  const { address, client, drop } = await clickhouseDatabase(
+    "reylo_gen",
+    `
+    create table events (id UInt64 comment 'the key', nick Nullable(String), tag LowCardinality(Nullable(String)), price Decimal(18, 2), net Decimal(18, 2) alias price / 2, total Decimal(18, 2) materialized price * 2, raw String ephemeral, upper String default upper(raw), xs Nested(a UInt8, b Nullable(String))) engine = MergeTree order by id comment 'what happened';
+    create table documents (id UInt64, doc JSON, anything Dynamic, hits AggregateFunction(count)) engine = MergeTree order by id;
+    create table source (id UInt32, n Nullable(UInt64)) engine = MergeTree order by id;
+    create view latest as select * from source;
+    alter table source modify column n Nullable(String);
+    `,
+  );
+  // Each request the generator's run makes passes through here, counted as HTTP parses it, and
+  // sent on to the server with its body, its answer streamed back with its status and headers.
+  let requests = 0;
+  const server = new URL(address);
+  const relay = createServer((incoming, answer) => {
+    requests++;
+    const upstream = request({ host: server.hostname, port: server.port, method: incoming.method, path: incoming.url, headers: incoming.headers }, (response) => {
+      answer.writeHead(response.statusCode!, response.rawHeaders);
+      response.pipe(answer);
+    });
+    upstream.on("error", () => answer.destroy());
+    incoming.pipe(upstream);
+  });
+  await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
+  const through = new URL(address);
+  through.hostname = "127.0.0.1";
+  through.port = String((relay.address() as AddressInfo).port);
+  const root = mkdtempSync(join(tmpdir(), "reylo-gen-clickhouse-"));
+  const generate = async () => {
+    requests = 0;
+    const child = spawn(process.execPath, [CLI, "generate"], { cwd: root, env: ENV });
+    let err = "";
+    child.stderr.on("data", (chunk) => (err += chunk));
+    const [status] = await once(child, "close");
+    assert.equal(status, 0, err);
+    return { payload: JSON.parse(readFileSync(join(root, "clickhouse-out.json"), "utf8")) as GenerateParams, requests };
+  };
+  try {
+    writeFileSync(join(root, "package.json"), "{}");
+    writeFileSync(join(root, ".reylo.yaml"), `direct_url: ${JSON.stringify(`clickhouse+${through.href}`)}\ngenerators:\n  dump: [${JSON.stringify(process.execPath)}, "gen.ts"]\n`);
+    writeDumpGenerator(root, "gen.ts", "clickhouse-out.json");
+
+    const { payload, requests: few } = await generate();
+    assert.equal(payload.dialect.name, "clickhouse");
+    assert.deepEqual(payload.queries, []);
+    const events = payload.schema.tables.find((t) => t.name === "events")!;
+    assert.deepEqual([events.kind, events.engine, events.comment, events.sorting_key], ["table", "MergeTree", "what happened", "id"]);
+    const facts = (c: (typeof events.columns)[number]) => [c.name, c.type.kind, c.nullable ?? false, c.has_default ?? false, c.generated ?? null, c.readonly ?? false, c.ephemeral ?? false, c.comment ?? null];
+    assert.deepEqual(events.columns.map(facts), [
+      ["id", "integer", false, false, null, false, false, "the key"],
+      ["nick", "string", true, false, null, false, false, null],
+      ["tag", "string", true, false, null, false, false, null],
+      ["price", "decimal", false, false, null, false, false, null],
+      ["net", "decimal", false, true, "virtual", true, false, null],
+      ["total", "decimal", false, true, "stored", true, false, null],
+      ["raw", "string", false, true, null, false, true, null],
+      ["upper", "string", false, true, null, false, false, null],
+      ["xs.a", "array", false, false, null, false, false, null],
+      ["xs.b", "array", false, false, null, false, false, null],
+    ]);
+    // Types the run time does not read yet are unknown, null where the type holds one.
+    const documents = payload.schema.tables.find((t) => t.name === "documents")!;
+    assert.deepEqual(documents.columns.map((c) => [c.name, c.type.kind, c.nullable ?? false]), [["id", "integer", false], ["doc", "unknown", false], ["anything", "unknown", true], ["hits", "unknown", false]]);
+    assert.deepEqual(
+      events.columns.filter((c) => c.generated_expression || c.default_sql).map((c) => [c.name, c.generated_expression ?? c.default_sql]),
+      [["net", "price / 2"], ["total", "price * 2"], ["raw", "defaultValueOfTypeName('String')"], ["upper", "upper(raw)"]],
+    );
+    // A view's columns are the ones it stores, which a SELECT of it is converted to, though its
+    // source has changed since.
+    const latest = payload.schema.tables.find((t) => t.name === "latest")!;
+    assert.deepEqual(latest.columns.map((c) => [c.name, c.declared_type, c.type.kind, c.nullable ?? false]), [["id", "UInt32", "integer", false], ["n", "Nullable(UInt64)", "integer", true]]);
+
+    // The schema is read with the same requests whatever the number of tables and views.
+    for (let i = 0; i < 6; i++) {
+      await client.command({ query: `create table more_${i} (id UInt64, label String alias toString(id)) engine = Memory` });
+      await client.command({ query: `create view more_view_${i} as select id from more_${i}` });
+    }
+    assert.ok(few >= 3, `the relay counted ${few} requests`);
+    const more = await generate();
+    assert.equal(more.payload.schema.tables.length, payload.schema.tables.length + 12);
+    assert.equal(more.requests, few);
+
+    // A statement's own analysis still runs in full.
+    writeFileSync(join(root, "event.sql"), "select id, net from events where id = {id:UInt64}\n");
+    const queried = (await generate()).payload;
+    assert.equal(queried.queries.length, 1);
+    assert.deepEqual(queried.queries[0]!.descriptor.result.columns.map((c) => [c.name, c.type.kind]), [["id", "integer"], ["net", "decimal"]]);
+  } finally {
+    relay.close();
     await drop();
   }
 });

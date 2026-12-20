@@ -3,8 +3,6 @@ title: CLI
 description: The reylo migrate and reylo db commands, each with its flags, what it prints and what it refuses.
 ---
 
-<p className="dk-subheader">The commands of Reylo Migrate</p>
-
 Reylo Migrate is two groups of commands, one for migrations and one for a development database.
 
 Some commands only run in development:
@@ -40,6 +38,8 @@ Commands:
     --dry-run              Try it on a shadow database, without running it here
       -- <command>         Then run the command, such as your build, typed
                            against that shadow
+    --no-drift-check       Don't check the database for changes outside its
+                           migrations, for one shared with another app
   status                   Check that this database and the files are in step
   lock                     Write the lock from this database's history
   release                  Free this database from an interrupted run (Aurora
@@ -350,6 +350,17 @@ $ reylo migrate deploy
 Nothing was changed.
 ```
 
+To deploy into a database shared with another app, pass `--no-drift-check` to skip schema-drift checks. Edited, missing, or reordered migrations are still refused:
+
+```terminal
+$ reylo migrate deploy --no-drift-check
+Applying to postgres://db.example.com/app
+  ✓ 20261104140347_add_bio.sql  applied · 12 ms
+✓ Applied 1 migration
+```
+
+With `--dry-run`, pending migrations still run on a shadow without comparing the database. Both apps need distinct object names, since the shadow never holds the other app's objects. Your schema must stand alone, and a database holding another Reylo project's history is refused. On MySQL, `--no-drift-check` refuses a multi-statement `init.sql` because DDL commits per statement. Write the starting schema as one-statement migrations; to replace an `init.sql` that databases already ran, lock the new files with `reylo migrate dev --url <empty-db>`, then run `reylo migrate history push --url <db>` on each of those databases. To settle an interrupted MySQL deploy, follow the recovery steps the refusal prints. Since `history push` compares the whole database, list the other app's objects under `migrate.exclude` before running it on a shared MySQL database.
+
 If the database ran every migration in your files plus newer ones after them, `deploy` warns and runs nothing:
 
 ```terminal
@@ -441,7 +452,7 @@ To type your build against the schema the deploy leaves, put it after `--`. It r
 reylo migrate deploy --dry-run -- next build
 ```
 
-A failed migration rolls back and records nothing. Fix the file, run `reylo migrate dev`, and deploy again. Where a database already ran the old version, write a new migration instead.
+A failed migration rolls back and records nothing. Fix the file, run `reylo migrate dev`, and deploy again. Where a database already ran the old version, write a new migration instead. If a lock, time limit, or cancel stopped it, resolve what stopped it, including a limit the file sets itself, and deploy again.
 
 A migration can also fail on rows the database already holds. The refusal gives a query that lists them, to fix before you deploy again:
 
@@ -788,6 +799,7 @@ How shadow databases are created depends on your database:
 - **Creation and caching:** Created on your server with `create database`, so your role needs `CREATEDB`. Local superusers, Neon, and Supabase roles have it. Reylo caches up to 32 shadows, so runs replay only new migrations.
 - **Template and grants:** Each shadow copies `template0` with your target's encoding, locale, and extensions, along with its settings and grants. Objects added to `template1` by hand aren't copied; list them under [`migrate.exclude`](/docs/configuration#migrateexclude) if commands flag them.
 - **Hosted servers and extensions:** Point `shadow_url` at another server if a non-trusted extension needs a superuser. Do the same where your host refuses `create database`, such as Timescale Cloud with `timescale/timescaledb-ha`. On Azure, add each extension to `azure.extensions`. On [Aurora DSQL](/docs/aurora-dsql#shadow-clusters), each shadow is an ephemeral cluster in your region.
+- **Platform objects:** A hosted superuser your role can't act as may own platform objects like Timescale Cloud's `timescale_functions`. Reylo compares against a fresh database and reports only schemas, extensions, or routines a shadow database actually lacks. When a `reylo_platform` role can recreate them, the notice prints the `reylo run` command and which role can run it. Reylo never creates roles; create and grant `reylo_platform` once on the shadow server to the role creating shadow databases. Superuser-only extensions, or objects in, and `USAGE` on, schemas every new database already has, get no command. For those, point `shadow_url` at a server where a superuser can provide them.
 - **Supabase and `pg_cron`:** Supabase shadows include platform schemas (so migrations can reference `auth.users`) and defaults like `supabase_realtime`. Creating `pg_cron` briefly names the shadow `contrib_regression`, which needs a direct connection with no pooler.
 
 </Dialect>

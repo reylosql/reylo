@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { SHOW_RUST } from '@/lib/languages';
 
 // The site's theme variables, so the figure follows the light and dark themes as the text does.
 const color = {
@@ -6,26 +7,52 @@ const color = {
   muted: 'var(--color-fd-muted-foreground)',
   headings: 'var(--color-fd-headings)',
   border: 'var(--color-fd-border)',
-  card: 'var(--color-fd-card)',
+  card: 'var(--reylo-plate, var(--color-fd-card))',
+  tick: 'var(--reylo-tick, var(--color-fd-muted-foreground))',
   accent: 'var(--color-fd-primary)',
 };
 const mono = 'var(--font-code), ui-monospace, monospace';
 const sans = 'var(--font-text), ui-sans-serif, system-ui, sans-serif';
 
-const label =
-  'How Reylo types a .sql import. TypeScript 7.1 hands the .sql file to Reylo, its content mapper. Reylo has your database (Postgres, MySQL, SQLite, ClickHouse, or SQL Server) prepare the statement without running it, reads the catalog, and gives TypeScript the types of its parameters and result.';
+type DiagramNode = { title: string; note: string; accent?: boolean };
+type DiagramLeg = { request: string; code: boolean; answer: string };
 
-const nodes = [
-  { title: 'TypeScript 7.1', note: 'tsc and the editor' },
-  { title: 'Reylo', note: 'content mapper', accent: true },
-  { title: 'your database', note: 'Postgres, MySQL, SQLite, and more' },
-];
+type DiagramCopy = {
+  label: string;
+  nodes: readonly [DiagramNode, DiagramNode, DiagramNode];
+  legs: readonly [DiagramLeg, DiagramLeg];
+  rowWidths: readonly [number, number, number];
+};
 
-// What goes along each leg between two nodes: the request, then the answer.
-const legs = [
-  { request: 'a .sql file', code: false, answer: 'its types' },
-  { request: 'prepare, not run', code: false, answer: 'catalog' },
-];
+const TS_COPY: DiagramCopy = {
+  label:
+    'How Reylo types a .sql import. TypeScript 7.1 hands the .sql file to Reylo, its content mapper. Reylo has your database (Postgres, MySQL, SQLite, ClickHouse, or SQL Server) prepare the statement without running it, reads the catalog, and gives TypeScript the types of its parameters and result.',
+  nodes: [
+    { title: 'TypeScript 7.1', note: 'tsc and the editor' },
+    { title: 'Reylo', note: 'content mapper', accent: true },
+    { title: 'your database', note: 'Postgres, MySQL, SQLite, and more' },
+  ],
+  legs: [
+    { request: 'a .sql file', code: false, answer: 'its types' },
+    { request: 'prepare, not run', code: false, answer: 'catalog' },
+  ],
+  rowWidths: [128, 116, 236],
+};
+
+const BOTH_COPY: DiagramCopy = {
+  label:
+    'How Reylo types a SQL query. Your SQL queries go through the Reylo inference engine. Reylo has your database (Postgres, MySQL, SQLite, ClickHouse, or SQL Server) prepare each statement without running it, reads the catalog, and returns the types of its parameters and result.',
+  nodes: [
+    { title: 'Your SQL queries', note: 'editors, compilers, CLI' },
+    { title: 'Reylo', note: 'inference engine', accent: true },
+    { title: 'Your database', note: 'Postgres, MySQL, SQLite, and more' },
+  ],
+  legs: [
+    { request: 'a query', code: false, answer: 'its types' },
+    { request: 'prepare, not run', code: false, answer: 'catalog' },
+  ],
+  rowWidths: [148, 112, 214],
+};
 
 type TextProps = { x: number; y: number; children: ReactNode; size?: number; fill?: string; weight?: number; anchor?: 'start' | 'middle' | 'end'; code?: boolean };
 
@@ -38,9 +65,19 @@ function Text({ x, y, children, size = 12, fill = color.muted, weight = 400, anc
   );
 }
 
-/** A box with the code blocks' thin border and rounded corners; Reylo's in the accent. */
+/** A sharp 0px drafting plate with 6px L-corner brackets matching Beat 01; Reylo's framed in the accent. */
 function Box({ x, y, w, h, accent = false }: { x: number; y: number; w: number; h: number; accent?: boolean }) {
-  return <rect x={x} y={y} width={w} height={h} rx={12} style={{ fill: color.card, stroke: accent ? color.accent : color.border, strokeWidth: 1 }} />;
+  const t = 6;
+  const x2 = x + w;
+  const y2 = y + h;
+  const tickStroke = accent ? color.accent : color.tick;
+  const tickPath = `M${x} ${y + t}V${y}H${x + t}M${x2 - t} ${y}H${x2}V${y + t}M${x} ${y2 - t}V${y2}H${x + t}M${x2 - t} ${y2}H${x2}V${y2 - t}`;
+  return (
+    <g>
+      <rect x={x} y={y} width={w} height={h} rx={0} style={{ fill: color.card, stroke: accent ? color.accent : color.border, strokeWidth: 1 }} />
+      <path d={tickPath} style={{ fill: 'none', stroke: tickStroke, strokeWidth: 1.5, opacity: accent ? 1 : 0.72 }} />
+    </g>
+  );
 }
 
 /** A straight arrow from (x1, y1) to (x2, y2) with an open head, drawn thin and muted. */
@@ -60,7 +97,7 @@ function Arrow({ x1, y1, x2, y2 }: { x1: number; y1: number; x2: number; y2: num
  * of components/mark.tsx), as tall as the name's capitals, so that the mark's flat top and bottom
  * sit on the cap line and the baseline; 10.9 is Inter's cap height at 15px.
  */
-function NodeTitle({ x, y, node }: { x: number; y: number; node: (typeof nodes)[number] }) {
+function NodeTitle({ x, y, node }: { x: number; y: number; node: DiagramNode }) {
   if (!node.accent) {
     return <Text x={x} y={y} anchor="middle" size={15} weight={600} fill={color.headings}>{node.title}</Text>;
   }
@@ -80,7 +117,7 @@ function NodeTitle({ x, y, node }: { x: number; y: number; node: (typeof nodes)[
   );
 }
 
-function Figure({ w, h, children }: { w: number; h: number; children: ReactNode }) {
+function Figure({ w, h, label, children }: { w: number; h: number; label: string; children: ReactNode }) {
   return (
     <svg viewBox={`0 0 ${w} ${h}`} role="img" aria-label={label} style={{ display: 'block', width: '100%', height: 'auto' }}>
       <title>{label}</title>
@@ -91,23 +128,23 @@ function Figure({ w, h, children }: { w: number; h: number; children: ReactNode 
 
 /** The three nodes stacked in a column `w` wide, each leg's request on the left of its arrows and
  * the answer on the right. 336px tall. */
-function Stack({ w }: { w: number }) {
+function Stack({ w, copy }: { w: number; copy: DiagramCopy }) {
   const boxHeight = 64;
   const gap = 72;
   const ys = [0.5, 0.5 + boxHeight + gap, 0.5 + 2 * (boxHeight + gap)];
   const middle = w / 2;
   return (
     <g>
-      {nodes.map((node, i) => (
+      {copy.nodes.map((node, i) => (
         <g key={node.title}>
-          <Box x={0.5} y={ys[i]} w={w - 1} h={boxHeight} accent={node.accent} />
-          <NodeTitle x={middle} y={ys[i] + 28} node={node} />
-          <Text x={middle} y={ys[i] + 48} anchor="middle" size={12.5}>{node.note}</Text>
+          <Box x={0.5} y={ys[i]!} w={w - 1} h={boxHeight} accent={node.accent} />
+          <NodeTitle x={middle} y={ys[i]! + 28} node={node} />
+          <Text x={middle} y={ys[i]! + 48} anchor="middle" size={12.5}>{node.note}</Text>
         </g>
       ))}
-      {legs.map((leg, i) => {
-        const from = ys[i] + boxHeight + 10;
-        const to = ys[i + 1] - 10;
+      {copy.legs.map((leg, i) => {
+        const from = ys[i]! + boxHeight + 10;
+        const to = ys[i + 1]! - 10;
         const baseline = (from + to) / 2 + 4;
         return (
           <g key={leg.request}>
@@ -123,9 +160,6 @@ function Stack({ w }: { w: number }) {
 }
 
 const stackHeight = 3 * 64 + 2 * 72;
-
-/** The widths of the three nodes in the row, each wide enough for its note. */
-const rowWidths = [128, 116, 236];
 const rowHeight = 72;
 
 /**
@@ -133,22 +167,23 @@ const rowHeight = 72;
  * window), drawn at that size so its text is the size it was drawn at: each leg's request above its
  * arrows and the answer under them, so the figure meets both edges of the column.
  */
-function Wide() {
+function Wide({ copy }: { copy: DiagramCopy }) {
   const w = 672;
+  const { rowWidths } = copy;
   const gap = (w - 1 - rowWidths.reduce((a, b) => a + b, 0)) / 2;
-  const xs = [0.5, 0.5 + rowWidths[0]! + gap, 0.5 + rowWidths[0]! + rowWidths[1]! + 2 * gap];
+  const xs = [0.5, 0.5 + rowWidths[0] + gap, 0.5 + rowWidths[0] + rowWidths[1] + 2 * gap];
   const y = 0.5;
   const middle = y + rowHeight / 2;
   return (
-    <Figure w={w} h={rowHeight + 1}>
-      {nodes.map((node, i) => (
+    <Figure w={w} h={rowHeight + 1} label={copy.label}>
+      {copy.nodes.map((node, i) => (
         <g key={node.title}>
           <Box x={xs[i]!} y={y} w={rowWidths[i]!} h={rowHeight} accent={node.accent} />
           <NodeTitle x={xs[i]! + rowWidths[i]! / 2} y={y + 32} node={node} />
           <Text x={xs[i]! + rowWidths[i]! / 2} y={y + 52} anchor="middle" size={12.5}>{node.note}</Text>
         </g>
       ))}
-      {legs.map((leg, i) => {
+      {copy.legs.map((leg, i) => {
         const from = xs[i]! + rowWidths[i]! + 10;
         const to = xs[i + 1]! - 10;
         const center = (from + to) / 2;
@@ -166,38 +201,40 @@ function Wide() {
 }
 
 /** The same figure for a phone's column (328px on a 360px screen): the nodes stacked. */
-function Narrow() {
+function Narrow({ copy }: { copy: DiagramCopy }) {
   const w = 328;
   return (
-    <Figure w={w} h={stackHeight + 1}>
-      <Stack w={w} />
+    <Figure w={w} h={stackHeight + 1} label={copy.label}>
+      <Stack w={w} copy={copy} />
     </Figure>
   );
 }
 
 /**
- * The diagram that opens Inference: a `.sql` import through TypeScript, Reylo and the database,
+ * The diagram that opens Inference: a query through the compiler/editor, Reylo, and the database,
  * and the types that come back. A container query picks the form: the wide one from a 588px column
  * (drawn for the page's 672px, where its text is the size it was drawn at, and no smaller than
  * 10.5px at 588px), and the stacked one below that, kept to 400px so that it does not grow larger
  * than the page's text on a small tablet. `stacked` draws the stacked one at any width, centred, for
- * a column beside other content (components/home-landing.tsx).
+ * a column beside other content; `typescriptOnly` keeps the TypeScript 7.1 content mapper wording
+ * for `/typescript`.
  */
-export function HowItWorksDiagram({ stacked }: { stacked?: boolean }) {
+export function HowItWorksDiagram({ stacked, typescriptOnly = false }: { stacked?: boolean; typescriptOnly?: boolean }) {
+  const copy = !SHOW_RUST || typescriptOnly ? TS_COPY : BOTH_COPY;
   if (stacked) {
     return (
       <figure className="mx-auto my-0 max-w-[400px]">
-        <Narrow />
+        <Narrow copy={copy} />
       </figure>
     );
   }
   return (
     <figure className="@container my-8">
       <div className="hidden @min-[588px]:block">
-        <Wide />
+        <Wide copy={copy} />
       </div>
       <div className="max-w-[400px] @min-[588px]:hidden">
-        <Narrow />
+        <Narrow copy={copy} />
       </div>
     </figure>
   );

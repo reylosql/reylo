@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { sqlModule } from "../src/loader.ts";
 import { defineQuery } from "../src/index.ts";
+import { nativeBinary } from "../src/native.ts";
 import { declarations, DRIVERS, handWritten, pgLive, mysqlLive, INDEX, MODULE, plain, postgresDatabase, closeSessions, mysqlDatabase, ROOT } from "./helpers.ts";
 
 // A query's `sql` is the statement as Reylo sends it to the database, the engine's compiled text,
@@ -148,6 +149,282 @@ test("SQLite: a statement that fires no trigger declares its QueryError narrowed
     assert.equal(queryError("insert_audited.sql"), `import("reylo").QueryError<"sqlite">`);
   } finally {
     await closeSessions();
+  }
+});
+
+test("Postgres: direct inputs and outputs share a primary key identity, never a column's spelling", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_ids", `
+    create table authors(id integer primary key);
+    create table posts(id integer primary key, writer integer references authors);
+    create table changes(removed integer, change_id integer primary key, who integer not null references authors);
+    alter table changes drop column removed;
+    create table links(x integer references authors references posts);
+    create table pending(x integer);
+    alter table pending add foreign key(x) references authors not valid;
+    create table members(author integer references authors, post integer references posts, primary key(author, post));
+    create table shared(id integer primary key references authors);
+    create table activity(n int, author integer references authors, post integer references posts);
+    create view names as select id from authors;
+    create table redirected(id integer primary key);
+    create table copies(n integer);
+    create rule redirect as on insert to redirected do instead insert into copies values (new.id + 1) returning n + 1;
+    create table events(id integer primary key) partition by range(id);
+    create table recent partition of events default;
+    create table follows(id smallint not null references authors);
+    create rule keep_follow as on delete to follows do instead nothing;
+    create table handles(id text primary key);
+    create table tags(id varchar(20) primary key);
+    create table subscriptions(handle varchar(8) not null references handles, tag text not null references tags);
+    create table codes(id char(8) primary key);
+    create table attendees(id integer not null references events);
+    create table inherited(id integer primary key);
+    create table child() inherits (inherited);
+    create schema archive;
+    create table archive.posts(id integer primary key);
+  `);
+  try {
+    const root = project(own.url, "postgres");
+    const version = Number((await own.sql.unsafe("show server_version_num"))[0]!.server_version_num);
+    const files = await declarations(root, {
+      "read.sql": "select p.writer as id, p.id as writer from posts p where :author = p.writer and p.id = :post",
+      "write.sql": "insert into posts(writer,id) values (:author,:post) returning *",
+      "mixed.sql": "select id::int as cast_id, writer + 0 as expr from posts where id=:x or writer=:x",
+      "cast.sql": "select 1 as n from posts where id=:x::int",
+      "view.sql": "select id from names where id=:x",
+      "through_view.sql": "insert into names(id) values (:id) returning id",
+      "redirect.sql": "insert into redirected(id) values (:id) returning *",
+      "not_redirected.sql": "delete from redirected where id=:id returning id",
+      "redirect_inner.sql": "with sent as (insert into redirected values (:sent)) update redirected set id=:kept returning id",
+      "redirect_outer.sql": "with edited as (update only redirected set id=:kept) insert into redirected select :sent returning id",
+      "redirect_shared.sql": "with sent as (insert into redirected values (:id)) update redirected set id=:id",
+      "follow_cte.sql": "with logged as (insert into copies values (5)) update follows set id=:id returning id",
+      "multiple.sql": "select x from links where x=:x",
+      "pending.sql": "select x from pending where x=:x",
+      "shared.sql": "select id from shared where id=:x",
+      "members.sql": "insert into members values (:a,:p) returning *",
+      "members_union.sql": "with added as (insert into members values (:a,:p) on conflict do nothing returning author) select author from added union all select id from posts",
+      "members_except.sql": "with edited as (update members set author=:a, post=:p returning author) select author from edited except select id from posts where id=:a",
+      "update.sql": "update posts set writer=:a where id=:p returning writer",
+      "same.sql": "select id from authors where id=:x or id=:x",
+      "derived.sql": "select id from (select id::int from authors) t where id=:x",
+      "expand.sql": "insert into activity select t.*, :post from (values (1, 2)) t",
+      "qualified.sql": "select public.posts.id from public.posts where public.posts.id = :id",
+      "star.sql": "select public.authors.* from authors where public.authors.id = :id",
+      "renamed.sql": "select c.entry, who from changes c(entry) where c.entry = :change and who = :author",
+      "switched.sql": "select c.* from changes c(who, change_id) where who = :change and c.change_id = :author",
+      "renamed_cte.sql": "with changes as (select change_id::int from public.changes) select c.* from changes c(entry) where c.entry = :id",
+      "after.sql": "select *, p.id as post_id from posts p join authors a using (id) where p.id = :id",
+      "with.sql": "with unused as (select 1) select id from posts where id = :id",
+      "beside.sql": "select p.id from posts p cross join (select 1 as id) q where p.id = :id",
+      "using.sql": "select p.id from posts p join authors a using (id) where p.id = :id",
+      "on.sql": "select p.id from posts p join authors a on p.writer = a.id and :id = p.id",
+      "nested.sql": "select p.id from authors a, posts p join (select 1 as n) q on id = :id",
+      "schemas.sql": "select public.posts.id from public.posts, archive.posts where public.posts.id = :id",
+      "archive.sql": "select archive.posts.id from posts, archive.posts where archive.posts.id = :id",
+      "path.sql": "select public.posts.id from posts, archive.posts where public.posts.id = :id",
+      "values.sql": "select v.*, p.id::int as cast_id, p.id, q.* from posts p cross join (values ((row(1,2)).*)) v cross join generate_series(1,1) q(n)",
+      "target.sql": "with posts as (select 1 as id) delete from posts where posts.id = :id returning posts.id",
+      "returning.sql": "with members as (select 1 as n) update members m set post = :post from posts p where m.post = p.id returning m.*, p.id::int as cast_id, p.id as post_id, p.*",
+      "returning_cte.sql": "with members as (select id::int as n from authors) delete from members m using members q where m.author = :author returning m.*, m.post as post_id, q.*",
+      ...(version >= 170000 ? {
+        "merge_actions.sql": "merge into posts p using changes c on p.id = :id when matched then update set writer = :writer when not matched then insert (writer, id) values (:author, :post) returning *",
+        "merge_position.sql": "merge into posts p using changes c(k) on p.writer = c.who and c.k = :change when not matched then insert values (:post, :author) returning c.*, p.*",
+        "merge_mixed.sql": "merge into posts p using changes c on p.writer = c.who when matched then update set writer = :both when not matched then insert values (:both, :cast_id::int) returning p.id::int as n",
+      } : {}),
+      ...(version >= 180000 ? {
+        "aliases.sql": "update posts set writer = :writer returning with (old as o, new as n) o.writer as was, n.writer as now, o.writer::int as cast_id, n.*",
+        "defaults.sql": "update posts set writer = null returning old.*, new.id as current_id",
+        "shadowed.sql": "update posts p set writer = null from authors as old returning old.id as author, new.id as post",
+        "insert_rows.sql": "insert into posts(id) values (:id) returning old.id as was, new.id as now",
+        "delete_rows.sql": "delete from posts returning old.id as was, new.id as now",
+        "merge_rows.sql": "with authors as (select id::int as id from public.authors) merge into posts p using authors a on p.writer = a.id and p.id = :id when matched then update set writer = a.id when not matched by source then delete returning old.id as was, new.id as now, a.id as source_id",
+      } : {}),
+      "source.sql": "with posts as (select 1 as id) update posts p set writer = null from posts q where q.id = :id returning q.id",
+      "separate.sql": "with changed as (update activity set (n, author) = (1, null)) insert into members(author, post) values (1, :id) returning post as id",
+      "prefix.sql": "insert into members select :author, t.* from (values (1)) t",
+      "conflict.sql": "select 1 as n from posts p join authors a on p.id = :id where a.id = :id",
+      "shadow.sql": "with posts as (select id::int from public.posts) select id from posts where id = :id",
+      "merged.sql": "select id from posts p join authors a using (id) where id = :id",
+      "hidden.sql": "select p.id from (posts join (select 1 as n) q on true) p where p.id = :id",
+      "shift.sql": "with added as (insert into activity select t.*, :post from (values (1, 2)) t) select 1 as n",
+      "events.sql": "select id from events where id = :id",
+      "recent.sql": "select id from recent where id = :id",
+      "inherited.sql": "select id from inherited where id = :id",
+      "attendees.sql": "select id from attendees where id = :id",
+      "follows.sql": "select id from follows where id = :id",
+      "varchar.sql": "select handle as id from subscriptions where handle = :id",
+      "text.sql": "select tag as id from subscriptions where :id = tag",
+      "tags.sql": "select id from tags where :id = id",
+      "subscribe.sql": "insert into subscriptions(handle, tag) values (:handle, :tag) returning *",
+      "converted.sql": "select handle::text as id from subscriptions where handle = :id::text",
+      "codes.sql": "select id from codes where id = :id",
+    });
+    const author = 'Id<number, "public.authors.id">';
+    const post = 'Id<number, "public.posts.id">';
+    const handle = 'Id<string, "public.handles.id">';
+    const tag = 'Id<string, "public.tags.id">';
+    for (const type of ["Params", "Row"]) assert.ok(files["subscribe.sql"]!.includes(`export type ${type} = { handle: ${handle}; tag: ${tag} };`), files["subscribe.sql"]!);
+    const change = 'Id<number, "public.changes.change_id">';
+    for (const file of ["renamed", "switched"]) {
+      const text = files[file + ".sql"]!;
+      assert.ok(text.includes(`export type Params = { change: ${change}; author: ${author} };`), text);
+    }
+    assert.ok(files["renamed.sql"]!.includes(`export type Row = { entry: ${change}; who: ${author} };`), files["renamed.sql"]!);
+    assert.ok(files["switched.sql"]!.includes(`export type Row = { who: ${change}; change_id: ${author} };`), files["switched.sql"]!);
+    assert.doesNotMatch(files["renamed_cte.sql"]!, /Id</);
+    if (version >= 170000) {
+      const actions = files["merge_actions.sql"]!;
+      const position = files["merge_position.sql"]!;
+      assert.ok(actions.includes(`export type Params = { id: ${post}; writer?: ${author} | null; author?: ${author} | null; post: ${post} };`), actions);
+      assert.ok(actions.includes(`export type Row = { change_id: ${change} | null; who: ${author} | null; id: ${post} | null; writer: ${author} | null };`), actions);
+      assert.ok(position.includes(`export type Params = { change: ${change}; post: ${post}; author?: ${author} | null };`), position);
+      assert.ok(position.includes(`export type Row = { k: ${change} | null; who: ${author} | null; id: ${post} | null; writer: ${author} | null };`), position);
+      assert.doesNotMatch(files["merge_mixed.sql"]!, /Id</);
+    }
+    if (version >= 180000) {
+      assert.ok(files["aliases.sql"]!.includes(`export type Row = { was: ${author} | null; now: ${author} | null; cast_id: number | null; id: ${post}; writer: ${author} | null };`), files["aliases.sql"]!);
+      assert.ok(files["defaults.sql"]!.includes(`export type Row = { id: ${post}; writer: ${author} | null; current_id: ${post} };`), files["defaults.sql"]!);
+      assert.ok(files["shadowed.sql"]!.includes(`export type Row = { author: ${author}; post: ${post} };`), files["shadowed.sql"]!);
+      assert.ok(files["insert_rows.sql"]!.includes(`export type Row = { was: ${post} | null; now: ${post} };`), files["insert_rows.sql"]!);
+      assert.ok(files["delete_rows.sql"]!.includes(`export type Row = { was: ${post}; now: ${post} | null };`), files["delete_rows.sql"]!);
+      assert.ok(files["merge_rows.sql"]!.includes(`export type Params = { id: ${post} };`), files["merge_rows.sql"]!);
+      assert.ok(files["merge_rows.sql"]!.includes(`export type Row = { was: ${post}; now: ${post} | null; source_id: number | null };`), files["merge_rows.sql"]!);
+    }
+    assert.ok(files["read.sql"]!.includes(`export type Row = { id: ${author}; writer: ${post} };`), files["read.sql"]!);
+    assert.ok(files["read.sql"]!.includes(`export type Params = { author: ${author}; post: ${post} };`), files["read.sql"]!);
+    assert.ok(files["write.sql"]!.includes(`export type Row = { id: ${post}; writer: ${author} | null };`), files["write.sql"]!);
+    assert.ok(files["write.sql"]!.includes(`export type Params = { author?: ${author} | null; post: ${post} };`), files["write.sql"]!);
+    for (const file of ["members.sql", "members_union.sql"]) {
+      assert.ok(files[file]!.includes(`export type Params = { a: ${author}; p: ${post} };`), files[file]!);
+    }
+    assert.doesNotMatch(files["members_union.sql"]!, /export type Row = .*Id</);
+    assert.ok(files["members_except.sql"]!.includes(`export type Params = { a: number; p: ${post} };`), files["members_except.sql"]!);
+    assert.ok(files["update.sql"]!.includes(`export type Params = { a?: ${author} | null; p: ${post} };`), files["update.sql"]!);
+    assert.ok(files["same.sql"]!.includes(`export type Params = { x: ${author} };`), files["same.sql"]!);
+    assert.ok(files["after.sql"]!.includes(`post_id: ${post}`), files["after.sql"]!);
+    assert.ok(files["values.sql"]!.includes(`cast_id: number; id: ${post}`), files["values.sql"]!);
+    assert.ok(files["returning.sql"]!.includes(`export type Params = { post: ${post} };`), files["returning.sql"]!);
+    assert.ok(files["returning.sql"]!.includes(`export type Row = { author: ${author}; post: ${post}; cast_id: number; post_id: ${post}; id: ${post}; writer: ${author} | null };`), files["returning.sql"]!);
+    assert.ok(files["returning_cte.sql"]!.includes(`export type Params = { author: ${author} };`), files["returning_cte.sql"]!);
+    assert.ok(files["returning_cte.sql"]!.includes(`export type Row = { author: ${author} | null; post: ${post} | null; post_id: ${post} | null; n: number | null };`), files["returning_cte.sql"]!);
+    assert.ok(files["prefix.sql"]!.includes(`export type Params = { author: ${author} };`), files["prefix.sql"]!);
+    for (const file of ["through_view.sql", "redirect.sql"]) {
+      const text = files[file]!;
+      assert.ok(text.includes("export type Params = { id: number };"), text);
+      assert.ok(text.includes("export type Row = { id: number | null };"), text);
+    }
+    const redirected = 'Id<number, "public.redirected.id">';
+    assert.ok(files["redirect_inner.sql"]!.includes(`export type Params = { sent: number; kept: ${redirected} };`), files["redirect_inner.sql"]!);
+    assert.ok(files["redirect_outer.sql"]!.includes(`export type Params = { kept: ${redirected}; sent: number };`), files["redirect_outer.sql"]!);
+    assert.ok(files["redirect_shared.sql"]!.includes("export type Params = { id: number };"), files["redirect_shared.sql"]!);
+    assert.ok(files["follow_cte.sql"]!.includes(`export type Params = { id: ${author} };`), files["follow_cte.sql"]!);
+    for (const file of ["mixed", "cast", "view", "multiple", "pending", "shared", "derived", "expand", "conflict", "shadow", "merged", "hidden", "shift", "recent", "inherited", "source", "converted", "codes"]) {
+      assert.doesNotMatch(files[file + ".sql"]!, /Id</, file);
+    }
+    const event = 'Id<number, "public.events.id">';
+    for (const [file, id] of Object.entries({
+      qualified: post, with: post, beside: post, using: post, on: post, nested: post, schemas: post,
+      archive: 'Id<number, "archive.posts.id">', path: post, target: post, separate: post,
+      not_redirected: redirected,
+      events: event, attendees: event, follows: author, star: author,
+      varchar: handle, text: tag, tags: tag,
+    })) {
+      const text = files[file + ".sql"]!;
+      for (const type of ["Params", "Row"]) assert.ok(text.includes(`export type ${type} = { id: ${id} };`), file + ": " + text);
+    }
+    const lookup = "select id from authors where id = :id";
+    const printed = spawnSync(nativeBinary(), ["analyze", "--format", "typescript", "--url", own.url, "--sql", lookup], { cwd: root, encoding: "utf8" });
+    assert.equal(printed.status, 0, printed.stderr);
+    const { tsc } = tscProject(undefined, {
+      "author.sql": lookup,
+      "printed.ts": `${printed.stdout}
+declare const row: NonNullable<Returns>;
+declare const post: import("./post.sql").Row;
+const ok: Params = { id: row.id };
+// @ts-expect-error the CLI's parameter must reject the mapper's post ID
+const wrong: Params = { id: post.id };`,
+      "post.sql": "select id from posts where id = :id",
+      "add.sql": "insert into posts(id,writer) values (:post,:author) returning id",
+      "main.ts": `import author from "./author.sql";
+import post from "./post.sql";
+import add from "./add.sql";
+declare const db: Parameters<typeof post.run>[0];
+const a = await author.run(db, { id: 1 });
+const p = await post.run(db, { id: Number("1") });
+if (a && p) {
+  add.bindParams({ post: p.id, author: a.id });
+  // @ts-expect-error the two rows' ID types disagree even outside a query call
+  const wrong: typeof a.id = p.id;
+  const widened: number = p.id;
+  const accepted: typeof a.id = widened;
+  // @ts-expect-error an author is not a post
+  await post.run(db, { id: a.id });
+  // @ts-expect-error the two inputs are swapped
+  add.bindParams({ post: a.id, author: p.id });
+  author.bindParams({ id: accepted });
+}`,
+    }, own.url);
+    assert.deepEqual(tsc(), []);
+    assert.deepEqual(tsc("--exactOptionalPropertyTypes"), []);
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("Postgres: js.brand_ids changes an incremental type check without changing the queries", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_brand_ids", "create table users(id uuid primary key); create table posts(id uuid primary key, author uuid not null references users)");
+  try {
+    const queries = {
+      "user.sql": "select id from users where id = :id",
+      "post.sql": "select id, author from posts where id = :id",
+    };
+    const { root, tsc } = tscProject(undefined, {
+      ...queries,
+      ".reylo.yaml": "js: {}\n",
+      "main.ts": `import user from "./user.sql";
+import type { Row } from "./post.sql";
+declare const post: Row;
+user.bindParams({ id: post.author });
+user.bindParams({ id: post.id });`,
+    }, own.url);
+    const check = () => tsc("--incremental", "--tsBuildInfoFile", "app.tsbuildinfo");
+    const branded = check();
+    assert.equal(branded.filter((line) => line.includes("error TS")).length, 1);
+    assert.match(branded.join("\n"), /main\.ts\(5,\d+\): error TS2322: .*public\.posts\.id.*public\.users\.id/);
+    writeFileSync(join(root, ".reylo.yaml"), "js:\n  brand_ids: false\n");
+    assert.deepEqual(check(), []);
+    const files = await declarations(root, queries);
+    for (const text of Object.values(files)) {
+      assert.doesNotMatch(text, /~reylo:id|Id</);
+      assert.match(text, /export type Params = \{ id: string \}/);
+      assert.match(text, /decode\(value: string\): string/);
+    }
+    assert.match(files["post.sql"]!, /export type Row = \{ id: string; author: string \}/);
+    writeFileSync(join(root, ".reylo.yaml"), "js:\n  brand_ids: true\n");
+    assert.deepEqual(check(), branded);
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("Postgres: a custom equality operator does not identify its parameter with a key", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_id_operator", `
+    create table tags(id varchar(20) primary key);
+    create function prefix(text, varchar) returns boolean language sql as 'select starts_with($2, $1)';
+    create operator = (leftarg = text, rightarg = varchar, function = prefix);
+  `);
+  try {
+    const files = await declarations(project(own.url, "postgres"), {
+      "prefix.sql": "select id from tags where :prefix = id",
+    });
+    const text = files["prefix.sql"]!;
+    assert.ok(text.includes("export type Params = { prefix: string };"), text);
+    assert.ok(text.includes('export type Row = { id: Id<string, "public.tags.id"> };'), text);
+  } finally {
+    await closeSessions();
+    await own.drop();
   }
 });
 
@@ -363,13 +640,13 @@ test("the comment naming the file is sent and left out of sql, sqlcommenter: fal
   }
 });
 
-// `tsc` as a project runs it, with runExternalCode, over a SQLite project whose files are `files`:
+// `tsc` as a project runs it, with runExternalCode, over a project whose files are `files`:
 // what it prints, a line per error, sorted. TypeScript's own launcher, run by this Node:
 // node_modules/.bin holds a shell script, which Windows cannot start.
-function tscProject(setup: string, files: Record<string, string>) {
+function tscProject(setup: string | undefined, files: Record<string, string>, url = "file:./app.db") {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "reylo-tsc-")));
   writeFileSync(join(root, "package.json"), `{ "type": "module" }`);
-  writeFileSync(join(root, ".env"), "DATABASE_URL=file:./app.db\n");
+  writeFileSync(join(root, ".env"), `DATABASE_URL=${url}\n`);
   mkdirSync(join(root, "node_modules"));
   symlinkSync(ROOT, join(root, "node_modules", "reylo"));
   const compilerOptions = { target: "esnext", module: "nodenext", lib: ["esnext"], types: [], strict: true, noEmit: true, skipLibCheck: true, allowImportingTsExtensions: true };
@@ -380,12 +657,12 @@ function tscProject(setup: string, files: Record<string, string>) {
     handle.exec(sql);
     handle.close();
   };
-  db(setup);
+  if (setup !== undefined) db(setup);
   const tsc = (...flags: string[]) => {
     const r = spawnSync(process.execPath, [join(ROOT, "node_modules", "typescript", "bin", "tsc"), "-p", "tsconfig.json", "--runExternalCode", "--pretty", "false", ...flags], { cwd: root, encoding: "utf8" });
     return (r.stdout + r.stderr).trim().split("\n").filter(Boolean).sort();
   };
-  return { db, tsc };
+  return { root, db, tsc };
 }
 
 test("SQLite: an error in a .sql file leaves the project's type errors in tsc's output", () => {

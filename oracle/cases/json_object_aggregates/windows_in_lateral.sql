@@ -1,0 +1,1 @@
+select o.id, s.doc from owners o cross join lateral (select jsonb_build_object('costs', jsonb_agg(max(i.cost)) over (), 'counts', jsonb_object_agg(i.tag, count(*) + i.id) over ()) as doc from items i where i.id = o.id group by id, tag) s

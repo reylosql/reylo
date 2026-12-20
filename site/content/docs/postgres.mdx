@@ -3,8 +3,6 @@ title: Postgres
 description: How Reylo infers types from SQL queries on Postgres. Each column's type in TypeScript<Rust> and Rust</Rust>, null values, row counts, parameters, drivers and limits.
 ---
 
-<p className="dk-subheader">How Reylo types queries on Postgres</p>
-
 [Reylo](/) is an engine that infers the types of SQL queries from your live database, for TypeScript<Rust> and Rust</Rust>.
 
 | | |
@@ -64,7 +62,7 @@ create table events (
 
 Reylo types each query from Postgres's own analysis of it.
 
-Reylo sends each query to your live database [prepared](https://www.postgresql.org/docs/current/sql-prepare.html) to read Postgres's parameter and column types. It then reads constraints, keys and nullability from the catalog. If a later migration retypes a column, Reylo warns at run time and flags it on [`reylo:query`](/docs/typescript#schema-drift).
+Reylo sends each query to your live database [prepared](https://www.postgresql.org/docs/current/sql-prepare.html) to read Postgres's parameter and column types. It then reads constraints, keys and nullability from the catalog. If a later migration retypes a column, Reylo warns at run time and flags it on [`reylo:query`](/docs/typescript/observability#schema-drift).
 
 ## Search path [#search-path]
 
@@ -109,7 +107,7 @@ In TypeScript, `.run()` returns the same value for a type on every driver. The e
 | `interval` | `string` | `"P1DT2H3M4S"` |
 | `json`, `jsonb` | `Json` | `{ a: 1 }` |
 | `json`, `jsonb` a JSON Schema `CHECK` holds | what the schema admits | `{ x: 10, y: 20 }` |
-| JSON the statement builds (`jsonb_build_object`, `jsonb_agg`) | the object or array it builds | `{ total: 12.5 }` |
+| JSON the statement builds (`jsonb_build_object`, `jsonb_agg`, `jsonb_object_agg`) | the object or array it builds | `{ total: 12.5 }` |
 | `bytea` | `Uint8Array` | `Uint8Array.of(1, 2, 255)` |
 | An array | an array of its element type | `["math", "poetry"]` |
 | An enum | the union of its labels | `"admin"` |
@@ -126,40 +124,43 @@ In TypeScript, `.run()` returns the same value for a type on every driver. The e
 </LanguagePanel>
 <LanguagePanel value="Rust">
 
-In Rust, `#[reylo::query]` writes these types:
+In Rust, `#[reylo::sql]` writes these types:
 
 | SQL type | Rust |
 | --- | --- |
-| `smallint`, `integer`, `oid` | `i16`, `i32`, sqlx's `Oid` |
+| `smallint`, `integer`, `oid`, `reg*` | `i16`, `i32`, sqlx's `Oid` |
 | `bigint`, `bigserial`, `count(*)` | `i64` |
+| `xid`, `cid`, `xid8` | `u32`, `u64` |
 | `real`, `double precision` | `f32`, `f64` |
 | `numeric`, `money` | `rust_decimal::Decimal` or `bigdecimal::BigDecimal`; sqlx's `PgMoney` |
-| `text`, `varchar`, `char`, `uuid` | `String`; `uuid::Uuid` |
+| `text`, `varchar`, `char`, `citext`, `uuid` | `String`; `uuid::Uuid` |
 | `boolean` | `bool` |
 | `date` | `chrono::NaiveDate`, or `time::Date` |
 | `timestamp` | `chrono::NaiveDateTime`, or `time::PrimitiveDateTime` |
 | `timestamptz` | `chrono::DateTime<Utc>`, or `time::OffsetDateTime` |
-| `time`, `timetz` | `chrono::NaiveTime`, or `time::Time`; `timetz` not yet |
+| `time`, `timetz` | `chrono::NaiveTime` or `time::Time`; sqlx's `PgTimeTz` |
 | `interval` | sqlx's `PgInterval` |
 | `json`, `jsonb` | `serde_json::Value` |
 | `json`, `jsonb` a JSON Schema `CHECK` holds | sqlx's `Json` of what the schema admits |
-| JSON the statement builds (`jsonb_build_object`, `jsonb_agg`) | sqlx's `Json` of what it builds |
-| `bytea` | `Vec<u8>` |
+| JSON the statement builds (`jsonb_build_object`, `jsonb_agg`, `jsonb_object_agg`) | sqlx's `Json` of what it builds (`BTreeMap<String, V>` for `jsonb_object_agg`) |
+| `bytea`, PostGIS `geometry`, `geography` | `Vec<u8>` |
 | `inet`, `cidr` | `ipnetwork::IpNetwork`, or `ipnet::IpNet` |
-| `macaddr` | `mac_address::MacAddress` |
+| `macaddr`, `macaddr8` | `mac_address::MacAddress`; `String` |
 | `bit`, `varbit` | `bit_vec::BitVec` |
 | An array | a `Vec` of its element type; in a column, each element an `Option` where it may be `NULL` |
+| `int2vector`, `oidvector` | `Vec<i16>`, `Vec<Oid>` |
 | An enum, or `text` a `CHECK` lists values for | an enum the module holds |
 | A domain | its base type |
-| A row value of a table, a subquery or a composite type | not yet |
+| A row value of a table, a subquery or a composite type | a struct the module holds |
 | `point`, `box`, `circle` and the other geometric types | sqlx's `PgPoint`, `PgBox`, `PgCircle` and the rest |
-| A range or a multirange | not yet |
-| pgvector's `vector`, `halfvec` | `pgvector::Vector`, `pgvector::HalfVector` |
-| `hstore` | sqlx's `PgHstore` |
+| A range | sqlx's `PgRange` |
+| A multirange | fails to compile, since sqlx rejects Postgres multiranges (`typtype = 'm'`) when preparing a statement: cast it to `text`, or `array(select unnest(col))` |
+| pgvector's `vector`, `halfvec`, `sparsevec` | `pgvector::Vector`, `pgvector::HalfVector`, `String` |
+| `hstore`, `ltree`, `lquery`, `cube`, `earth` | sqlx's `PgHstore`, `PgLTree`, `PgLQuery`, `PgCube` |
+| `xml`, `jsonpath`, `tsvector`, `tsquery`, `pg_lsn`, `tid`, `refcursor`, `pg_snapshot`, `ltxtquery` | `String` |
 | `void`, as `pg_sleep` returns | `()` |
-| Every other type (`macaddr8`, `tsvector`, `xml`, …) | not yet |
 
-A type that is not yet written fails to compile and says to cast it to `text`. A type from a crate other than sqlx comes from the [features you turn on](/docs/rust#install). A value its Rust type can't hold, such as `infinity` in a `date`, is an error when the row is read. A parameter of `hstore`, `vector` or `halfvec` needs the extension's schema on the connection's `search_path`.
+A type from a crate other than sqlx comes from the [features you turn on](/docs/rust#install). Values a Rust type can't represent, like `infinity` in a `date` or an empty range, fail when the row is read. A parameter of an extension type (`hstore`, `vector`, `ltree`, `cube`, `geometry`, …) needs that extension's schema on the connection's `search_path`. Custom types without a Postgres binary format, such as `seg` or `isbn`, fail to compile and ask you to cast them to `text`.
 
 </LanguagePanel>
 </LanguagePanels>
@@ -191,6 +192,25 @@ Postgres types a `sum()` by what it adds up. An `integer` column sums to a `bigi
 - `sum(2.5::numeric)` → `"2.5"`
 
 </Pairs>
+
+### IDs
+
+In TypeScript, an unambiguous foreign key takes the ID type of its primary key:
+
+```ts twoslash tab="main.ts"
+import orders from "./pg_orders_by_user.sql";
+
+const rows = await orders.run(db, { user: 42 });
+//    ^?
+```
+
+```sql tab="pg_orders_by_user.sql"
+select id, user_id from orders where user_id = :user
+```
+
+Reylo distinguishes single-column primary keys of type integer, text, `varchar`, or UUID. The schema, table, and column names identify the key across databases.
+
+You can pass a plain value or an ID of the right type. Casts, expressions, and views keep the underlying type. Widening an ID to a plain `string`, `number`, or `bigint` loses the distinction. To turn off the check for a project, set [`js.brand_ids`](/docs/configuration#jsbrand_ids) to `false`.
 
 ### Decimals
 
@@ -308,7 +328,7 @@ const rows = await events.run(db);
 select kind, payload from events
 ```
 
-JSON your query builds is typed from what you put in it. That covers the `build_object`, `build_array` and `agg` functions, and `to_jsonb` of a whole row:
+JSON your query builds is typed from what you put in it. That covers the `build_object`, `build_array`, `agg`, and `object_agg` functions, `to_jsonb` of a whole row, and built `jsonb` objects edited with `||` or `- 'key'`:
 
 ```ts twoslash tab="main.ts"
 import orderSummaries from "./pg_order_summaries.sql";
@@ -328,7 +348,7 @@ from orders o
 join users u on u.id = o.user_id
 ```
 
-A key given twice is an error. A JSON value inside built JSON may be `null`, even from a `not null` column, since it can hold JSON's `null`. A JSON Schema `CHECK` that refuses null rules that out.
+A key given twice in one object is an error, or `Json` under an edit that keeps it. With `||`, a shared key takes the right side's value. A JSON value inside built JSON may be `null`, even from a `not null` column, since it can hold JSON's `null`. A JSON Schema `CHECK` that refuses null rules that out.
 
 A schema's type carries through an aggregate, and `to_jsonb` of a row is typed column by column, enums included:
 
@@ -435,12 +455,36 @@ group by u.id
 
 **Aggregates over no rows**
 
-Over no rows, `jsonb_agg` returns `null`, and its type includes `null`. Write `coalesce(jsonb_agg(…), '[]')` to always get an array. With any other default, the column is `Json`.
+Over no rows, JSON aggregates return SQL null on all Postgres versions. On Postgres 16 to 18, `json_array(select …)` returns SQL null too, while Postgres 19+ returns an empty array. Wrap them in `coalesce(…, '[]')` or `coalesce(…, '{}')` for a non-null result (matching casts work too). Any other default infers the column as `Json`.
 
 <Pairs>
 
 - `jsonb_agg(1) filter (where false)` → `null`
 - `coalesce(jsonb_agg(1) filter (where false), '[]')` → `[]`
+- `coalesce(jsonb_object_agg('a', 1) filter (where false), '{}')` → `{}`
+- `coalesce(json_array(select 1 where false), '[]')` → `[]`
+
+</Pairs>
+
+**Null-skipping JSON arrays**
+
+Reylo infers typed items for `json_arrayagg(x)` and `json_array(select x …)`, plus `json_agg_strict(x)` and `jsonb_agg_strict(x)`, on Postgres 16+. An ungrouped query of the three aggregates returns one row even on empty input. The subquery form doesn't group rows. All four skip SQL nulls by default, while JSON null stays an item. Skipping every input returns an empty array, and passing NULL ON NULL to the first keeps SQL nulls:
+
+<Pairs>
+
+- `json_arrayagg(null::int)` → `[]`
+- `json_arrayagg(null::int null on null)` → `[null]`
+
+</Pairs>
+
+**Object aggregates**
+
+Postgres 16+ `JSON_OBJECTAGG(tag : cost)` and `json[b]_object_agg_{strict,unique,unique_strict}` infer the same typed map as `json[b]_object_agg(tag, cost)`. Under `ABSENT ON NULL` or a strict variant, SQL nulls drop from the value type. Otherwise the key stays with a null value.
+
+<Pairs>
+
+- `json_objectagg('a' : null::int absent on null)` → `{}`
+- `json_objectagg('a' : null::int null on null)` → `{ a: null }`
 
 </Pairs>
 
@@ -724,21 +768,25 @@ Postgres writes a range of integers or dates as `[)`, whatever the query wrote, 
 
 ## Nullability
 
-Each column can be null unless Reylo can tell it [never is](/docs/inference#left-joins). On Postgres:
+Each column can be null unless Reylo can tell it [never is](/docs?example=left-joins#inference). On Postgres:
 
 - **Inherited tables.** A `NOT NULL` constraint holds in every table that inherits from its table.
 - **Whole rows.** Postgres types a subquery's whole row only as `record`. Reylo types it field by field.
 - **SQL functions.** A function in `language sql` is read as the query it is, so its body decides which columns are null. Mark it `stable` if it only reads: Postgres then plans its body into your query.
+- **Aggregates over non-empty groups.** Aggregates such as `sum`, `avg`, `min`, `max`, `array_agg` and `json_agg` stay non-null when their argument is non-null (with no `filter (where …)`) and every group holds a row. That holds under a plain `group by` (not `rollup`, `cube`, or `()`), a `having` such as `having count(*) > 0`, or no `where` over no `from`, `values`, or a non-empty subquery or `with` query. For example, `select max(id) as top from users having count(*) > 0` infers a non-null `top` (returning a row or `null`), and `select sum(1), json_agg(1)` is non-null in both columns.
 - **Adding two paths** can return null. Postgres returns `null` for `path + path` when either path is closed.
 - **Casting a timestamp to `time` or `timetz`** can return null. An infinite timestamp has no time of day.
+- **Computed fields on a left join.** Testing `p.f` in `where` when `p` has no column `f` calls the function `f(p)`. A function can still return a value for a missing row, so the joined table's columns stay nullable.
 - **Your own operators, casts and functions** tell Reylo nothing, and neither do an extension's. Their results may be null. To say a value is never null, write `coalesce(x, …)` or `where x is not null`.
 
 ## Cardinality
 
-Reylo infers [how many rows](/docs/inference#unique-keys) a query returns. On Postgres:
+Reylo infers [how many rows](/docs?example=unique-keys#inference) a query returns. On Postgres:
 
 - **Unique indexes on an expression** count when the query compares the same expression, cast included.
 - **Partial unique indexes** count only when the `where` includes the index's condition.
+- **A single group** returns one row even on empty input with `group by ()`. With no `group by` or with `group by ()`, `having` filters that group. For example, `select count(*) as n from orders having count(*) > 1` returns a row or `null`. A set-returning expression can still produce several rows.
+- **SQL/JSON constructors.** Ungrouped aggregates inside `json_object` or value-list `json_array` group rows, while window calls do not. Inner set calls in `json_array(select …)` don't multiply outer rows, unlike direct outer calls. Unequal sets across that inner `select` list and `order by` can make nested fields nullable.
 - **Writes that join** still return a row or `null` when their key is matched. That includes `from`, `using` and a one-row `with` query.
 - **`BEFORE` row triggers** can return `NULL` to skip a row, making the write return a row or `null`. A PL/pgSQL trigger that always returns `new` skips nothing.
 - **Nondeterministic collations** bound nothing. Under one, `'a'` can equal `'A'`, so a unique key can match several rows. One unique index still counts: one on just a string column cast to a domain with that collation, such as `((email::ci_text))`. A query that compares the same cast with a literal, under that collation, matches at most one row. A partial index of that shape doesn't count.
@@ -875,7 +923,7 @@ Any other cast sets the parameter's whole type, so `:email::text` never accepts 
 
 ## Database errors
 
-With [`.try()`](/docs/typescript#try), a Postgres error comes back as `{ error }`. Its fields have the same names on every driver:
+With [`.try()`](/docs/typescript/api#try), a Postgres error comes back as `{ error }`. Its fields have the same names on every driver:
 
 | Field | What it holds |
 | --- | --- |
@@ -889,21 +937,23 @@ With [`.try()`](/docs/typescript#try), a Postgres error comes back as `{ error }
 Since a function may raise any code, TypeScript takes any string for `code`. A code's condition name is `postgresErrors[code]`, imported from `reylo`.
 
 - When the query sets off no code a user or an extension wrote, its error type is narrowed. Its `code` is one Postgres defines. A constraint violation names only the constraints, tables and columns the query writes. A trigger, rule, policy or user function anywhere in its path turns this off.
-- An error inside a transaction aborts it, even when `.try()` returns the error. Every later statement fails, and a commit rolls back without an error. With postgres.js, `sql.begin()` rejects with that error too. To carry on after an error, run the statement in a savepoint and roll back to it:
+- An error inside a transaction aborts it, even when `.try()` returns the error. Every later statement fails, and a commit rolls back without an error. With postgres.js, `sql.begin()` rejects with that error too. To carry on after an error, pass `{ savepoint: true }`. The query then runs in a savepoint, which is rolled back when it fails:
 
-  ```sql
-  savepoint s;
-  -- the statement
-  rollback to savepoint s; -- when it fails
+  ```ts
+  await sql.begin(async (tx) => {
+    const added = await addMember.try(tx, { teamId, userId }, { savepoint: true });
+    await recordActivity.run(tx, { teamId, userId });
+    return added.error?.constraint === "team_members_pkey";
+  });
   ```
 
-  With postgres.js, run it inside `tx.savepoint()` and catch the rejection.
+  It works with `.run()` too, on every driver's transactions. A pool, or a connection outside a transaction, is refused. Calls with the option on one transaction take turns, but a rollback undoes anything else sent on that transaction since the savepoint, so await the call before sending more. On postgres.js, the query runs in the transaction's own `savepoint()`, which postgres.js keeps until the transaction ends.
 
 ## Drivers
 
 Reylo decodes its query results itself, so your client's type parsers don't affect Reylo's queries, or the reverse. Type checking reads your schema over its own connection, whatever driver your app uses.
 
-Bundled queries and generated files keep only drivers from `package.json` and Bun, or every driver when none are listed. Name the drivers yourself with [`js.drivers`](/docs/configuration#jsdrivers). Every driver checks an [`AbortSignal`](/docs/typescript#cancellation) before sending; drivers that also cancel a running query say so below.
+Bundled queries and generated files keep only drivers from `package.json` and Bun, or every driver when none are listed. Name the drivers yourself with [`js.drivers`](/docs/configuration#jsdrivers). Every driver checks an [`AbortSignal`](/docs/typescript/api#cancellation) before sending; drivers that also cancel a running query say so below.
 
 Each example below runs this query:
 
@@ -929,9 +979,11 @@ await client.query("commit");
 client.release();
 ```
 
-A client created with `binary: true` isn't supported, and neither is `pg.native`. A retry wrapper around a `Pool` must stay a `Pool`, as a subclass or a proxy. On any other object, `.run()` throws before it runs the query.
+How `pg` runs queries:
 
-Queries on `pg` run unnamed, so Postgres plans each call. Wrappers that add a `name` aren't supported. Use [postgres.js](#postgresjs) or [`Bun.sql`](#bunsql) if you want statements prepared once per connection.
+- **Options and wrappers.** A client created with `binary: true` isn't supported, and neither is `pg.native`. A retry wrapper around a `Pool` must stay a `Pool`, as a subclass or a proxy; on any other object, `.run()` throws before it runs the query.
+- **Unnamed queries.** Queries on `pg` run unnamed, so Postgres plans each call. Wrappers that add a `name` aren't supported. Use [postgres.js](#postgresjs) or [`Bun.sql`](#bunsql) if you want statements prepared once per connection.
+- **Cancellation.** On a `Pool`, [`{ signal }`](/docs/typescript/api#cancellation) cancels a running query, writes included, and stops waiting for a free connection. A statement that finishes before the cancel lands resolves. Reylo checks out a connection for the query and closes it after a cancel, so a late cancel can't stop another caller's query. A `Client` or a client taken from the pool checks the signal before sending only. So does a `Pool` with `pipeline: true` or a custom `query()` or `connect()`, without ending the wait for a connection.
 
 ### postgres.js
 
@@ -960,9 +1012,9 @@ reserved.release();
 How postgres.js runs queries:
 
 - **Prepared statements.** Reylo prepares queries on each connection, as postgres.js prepares its own. Behind a transaction pooler like PgBouncer, pass `prepare: false` and Reylo runs unprepared too.
-- **Custom plans.** Setting `plan_cache_mode` plans each run with its values. Without it, Postgres can switch to a generic plan after five runs, slowing [optional filters](/docs/inference#dynamic-filtering).
+- **Custom plans.** Setting `plan_cache_mode` plans each run with its values. Without it, Postgres can switch to a generic plan after five runs, slowing [optional filters](/docs/typescript/dynamic-queries).
 - **Row transforms.** Using `transform.row` needs postgres.js 4.2, and isn't supported on a hand-written query without `columns`.
-- **Cancellation.** On postgres.js 4.2 and later, `{ signal }` cancels queued and running queries on Postgres, writes included. A statement that finishes before the cancel lands resolves; older versions check the signal before sending only. Use postgres.js 4.3.0 or later; on 4.2, a late cancel can stop the connection's next query with `57014`. A cancel can still stop another query already sent on that connection: one the pool queues behind it at `max`, or one run alongside it in a transaction or reserved connection.
+- **Cancellation.** On postgres.js 4.2 and later, `{ signal }` cancels queued and running queries on Postgres, writes included. A statement that finishes before the cancel lands resolves; older versions check the signal before sending only. On a pool, Reylo reserves a connection for the query so no other caller's query queues behind it. Waiting for that connection is bounded by the signal and `queue_timeout`, not `query_timeout` (which starts only when the query is sent). Use postgres.js 4.3.0 or later; on 4.2, a late cancel can still stop the connection's next query with `57014`. Inside a transaction or reserved connection, a late cancel can still stop another concurrent query on that connection.
 
 ### `pg-promise`
 
@@ -1029,7 +1081,7 @@ await getUser.run(reserved, { id: 1 });
 reserved.release();
 ```
 
-Bun.sql prepares each statement once per connection. Setting `plan_cache_mode` keeps a query with [optional filters](/docs/inference#dynamic-filtering) using its indexes.
+Bun.sql prepares each statement once per connection. Setting `plan_cache_mode` keeps a query with [optional filters](/docs/typescript/dynamic-queries) using its indexes.
 
 From Bun 1.4.4, Reylo decodes the bytes Bun receives itself, so each type comes back as on the other drivers. Before 1.4.4, Bun loses a timestamp's microseconds and dates before 1 AD. It also fails on some arrays, such as a `NULL` in an `int4[]`, and parses JSON itself, so a `numeric` inside JSON throws unless cast to `text`.
 
@@ -1255,6 +1307,7 @@ What Reylo can't type on Postgres, and what to do instead:
 | Limit | Instead |
 | --- | --- |
 | A `rows(…)` or `row(…)` member whose name is longer than 63 bytes, which Postgres cuts and then reads from another key: it's an error | Rename the member, and for an insert its column |
+| A `rows(…)` or `row(…)` member whose name starts with `reylo.` (in any case), reserved for Reylo's own columns and tables: it's an error | Rename the member, and for an insert its column |
 | A function whose body Reylo can't read, such as PL/pgSQL, a body of several statements or a name with several overloads: it's typed from its declared `returns`, every column nullable, and returns `Row[]` | Write it as one statement in `language sql` |
 | An array's dimensions, which Postgres doesn't track: Reylo types one, and `.run()` throws on a value of more, in a column, a row value's field or JSON your query builds | Select `to_jsonb(column)`, or `to_jsonb((column).field)` for a field, to read it as JSON, or set [`allow_nested_arrays: true`](/docs/configuration#allow_nested_arrays) |
 | Whether an array's elements are `null` | Give an array column `check (array_position(tags, null) is null)`, and remove `null` elements from any other array before passing it back in |

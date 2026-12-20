@@ -32,7 +32,7 @@
 // error (300 as a `UInt8` is 44), so each is held to its range first, and so is every other value
 // the server would change and say nothing: a decimal's digits, a float past a `Float32`, a date
 // that is none of the calendar's, a string that is no text.
-import { DecodeError, describe, ParameterError, type Columns, type Kind } from "./values.ts";
+import { civilFromDays, DecodeError, describe, isoYear, ParameterError, type Columns, type Kind } from "./values.ts";
 import { canonical, decimalOf, integerOf, kept, parseType, plain, typeName, type Named } from "./clickhouse-types.ts";
 import { rowOf } from "./row.ts";
 import { readClickhouseError } from "./query-error.ts";
@@ -160,12 +160,6 @@ function decimalText(units: bigint, scale: number): string {
   return negative && digits !== "0" ? `-${digits}` : digits;
 }
 
-const hex = (bytes: Uint8Array, from: number, to: number, step: 1 | -1): string => {
-  let out = "";
-  for (let i = from; i !== to; i += step) out += bytes[i]!.toString(16).padStart(2, "0");
-  return out;
-};
-
 /**
  * An IPv6 address as ClickHouse writes it: its first longest run of zero groups as `::`, and its
  * last four bytes in dots where it holds an IPv4 address, mapped (`::ffff:1.2.3.4`) or with
@@ -204,25 +198,10 @@ function ipv6Text(bytes: Uint8Array, start: number): string {
 
 const two = (n: number): string => (n < 10 ? `0${n}` : String(n));
 
-/**
- * The date `days` after 1970-01-01, by the calendar's own arithmetic where JavaScript's Date holds
- * no such day or writes its year otherwise: a year outside 0000 to 9999 takes its sign and six
- * digits or more, as ISO 8601 extends a year.
- */
+/** The date `days` after 1970-01-01, its year as ISO 8601 writes one (`isoYear`): a year outside 0000 to 9999 takes its sign and six digits or more. */
 function dateText(days: number): string {
-  // 0000-01-01 to 9999-12-31, which a Date writes as four digits.
-  if (days >= -719528 && days <= 2932896) return new Date(days * 86_400_000).toISOString().slice(0, 10);
-  // The day's place in its 400 years, which begin on a 1 March.
-  const z = days + 719468;
-  const era = Math.floor(z / 146097);
-  const dayOfEra = z - era * 146097;
-  const yearOfEra = Math.floor((dayOfEra - Math.floor(dayOfEra / 1460) + Math.floor(dayOfEra / 36524) - Math.floor(dayOfEra / 146096)) / 365);
-  const dayOfYear = dayOfEra - (365 * yearOfEra + Math.floor(yearOfEra / 4) - Math.floor(yearOfEra / 100));
-  const fromMarch = Math.floor((5 * dayOfYear + 2) / 153);
-  const day = dayOfYear - Math.floor((153 * fromMarch + 2) / 5) + 1;
-  const month = fromMarch < 10 ? fromMarch + 3 : fromMarch - 9;
-  const year = yearOfEra + era * 400 + (month <= 2 ? 1 : 0);
-  return `${year < 0 ? "-" : "+"}${String(Math.abs(year)).padStart(6, "0")}-${two(month)}-${two(day)}`;
+  const [year, month, day] = civilFromDays(days);
+  return `${isoYear(year)}-${two(month)}-${two(day)}`;
 }
 
 /** The instant `seconds` after 1970-01-01T00:00:00Z, to the second: any a 64-bit count of seconds holds. */
@@ -287,7 +266,7 @@ function readerOf(type: Named, column: string): Read {
     case "UUID":
       return (r) => {
         const start = r.take(16);
-        const h = hex(r.bytes, start + 7, start - 1, -1) + hex(r.bytes, start + 15, start + 7, -1);
+        const h = r.view.getBigUint64(start, true).toString(16).padStart(16, "0") + r.view.getBigUint64(start + 8, true).toString(16).padStart(16, "0");
         return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
       };
     case "IPv4":

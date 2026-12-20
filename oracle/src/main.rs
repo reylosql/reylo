@@ -1442,9 +1442,10 @@ fn schema_comments(schema: &Value, path: &str, out: &mut Vec<String>) {
         }
         schema_comments(s, &at(name), out);
     }
-    for key in ["items", "additionalProperties"] {
+    // An array's items at `[]`, an object's values under any key at `*`.
+    for (key, place) in [("items", "[]"), ("additionalProperties", "*")] {
         if schema[key].is_object() {
-            schema_comments(&schema[key], &at("[]"), out);
+            schema_comments(&schema[key], &at(place), out);
         }
     }
     for s in schema["anyOf"].as_array().into_iter().flatten() {

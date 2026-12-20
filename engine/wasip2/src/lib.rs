@@ -44,7 +44,7 @@ wit_bindgen::generate!({
             /// The answer to one request line, with the request's id, as the native program writes it.
             export serve: func(request: string) -> string;
             /// The Rust types of the engine's analysis of a statement (its `Analysis`, as JSON), or
-            /// the message `#[reylo::query]` fails with.
+            /// the message `#[reylo::sql]` fails with.
             export rust: func(analysis: string) -> result<rust-types, string>;
         }
     "#,

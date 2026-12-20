@@ -10,14 +10,25 @@ use reylo_engine_core::types::{BytesType, Bounds, DateTimeType, DecimalType, Kin
 
 /// What a describe says of a type: the name with its arguments as the server writes it
 /// (`decimal(10,2)`, `nvarchar(max)`), its length in bytes (-1 for `max`), precision, scale, and
-/// collation for text.
+/// collation's code page for text (zero if unknown).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Described {
     pub name: String,
     pub max_length: i64,
     pub precision: u32,
     pub scale: u32,
-    pub collation: Option<String>,
+    pub code_page: i64,
+}
+
+/// The declared length and widest binding, even if the descriptor cannot name the code page.
+pub fn binding(d: &Described) -> Option<(u32, &'static str)> {
+    let bytes = u32::try_from(d.max_length).ok().filter(|n| *n > 0)?;
+    match base_name(&d.name).as_str() {
+        "nchar" | "nvarchar" | "sysname" => Some((bytes / 2, "nvarchar(max)")),
+        "char" | "varchar" => Some((bytes, "varchar(max)")),
+        "binary" | "varbinary" => Some((bytes, "varbinary(max)")),
+        _ => None,
+    }
 }
 
 /// The type a describe reports, labelled with its name without arguments (`decimal`).
@@ -94,25 +105,17 @@ fn utf16_text(d: &Described, fixed: bool) -> Type {
 /// U+10FFFF), which a client reads as U+FFFD. A collation whose code page is not one the format
 /// names leaves the encoding out.
 fn code_page_text(d: &Described, fixed: bool) -> Type {
-    let encoding = d.collation.as_deref().and_then(code_page);
+    let encoding = match d.code_page {
+        65001 => Some("UTF-8".to_string()),
+        874 | 1250..=1258 => Some(format!("windows-{}", d.code_page)),
+        437 | 850 | 852 | 866 => Some(format!("IBM{}", d.code_page)),
+        _ => None,
+    };
     let size = (d.max_length > 0 && encoding.is_some()).then(|| {
         let n = d.max_length as u64;
         Size { unit: Some(SizeUnit::Byte), exact: fixed.then_some(n), max: (!fixed).then_some(n), min: None }
     });
-    Type::new(Kind::String(StringType { encoding: encoding.map(String::from), ill_formed: encoding == Some("UTF-8"), size, ..StringType::default() }))
-}
-
-/// The character set of a collation's code page, by the collation's name: a `_UTF8` collation is
-/// UTF-8, and the Latin1 collations (Windows' and the SQL ones of code page 1252) windows-1252.
-fn code_page(collation: &str) -> Option<&'static str> {
-    let c = collation.to_ascii_lowercase();
-    if c.contains("_utf8") {
-        Some("UTF-8")
-    } else if c.starts_with("latin1_general") || c.starts_with("sql_latin1_general_cp1_") {
-        Some("windows-1252")
-    } else {
-        None
-    }
+    Type::new(Kind::String(StringType { ill_formed: d.code_page == 65001, encoding, size, ..StringType::default() }))
 }
 
 #[cfg(test)]
@@ -120,26 +123,29 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn typed(name: &str, max_length: i64, precision: u32, scale: u32, collation: Option<&str>) -> serde_json::Value {
-        serde_json::to_value(of(&Described { name: name.into(), max_length, precision, scale, collation: collation.map(String::from) })).unwrap()
+    fn typed(name: &str, max_length: i64, precision: u32, scale: u32, code_page: i64) -> serde_json::Value {
+        serde_json::to_value(of(&Described { name: name.into(), max_length, precision, scale, code_page })).unwrap()
     }
 
     #[test]
     fn the_types_as_the_format_writes_them() {
-        assert_eq!(typed("int", 4, 10, 0, None), json!({"kind": "integer", "bits": 32, "label": "int"}));
-        assert_eq!(typed("tinyint", 1, 3, 0, None), json!({"kind": "integer", "bits": 8, "unsigned": true, "label": "tinyint"}));
-        assert_eq!(typed("decimal(10,2)", 9, 10, 2, None), json!({"kind": "decimal", "precision": 10, "min_scale": 2, "max_scale": 2, "label": "decimal"}));
-        assert_eq!(typed("money", 8, 19, 4, None), json!({"kind": "decimal", "precision": 19, "min_scale": 4, "max_scale": 4, "min": "-922337203685477.5808", "max": "922337203685477.5807", "label": "money"}));
-        assert_eq!(typed("nvarchar(10)", 20, 0, 0, Some("SQL_Latin1_General_CP1_CI_AS")), json!({"kind": "string", "encoding": "UTF-16", "ill_formed": true, "size": {"unit": "code_unit", "max": 10}, "label": "nvarchar"}));
-        assert_eq!(typed("nvarchar(max)", -1, 0, 0, None), json!({"kind": "string", "encoding": "UTF-16", "ill_formed": true, "label": "nvarchar"}));
-        assert_eq!(typed("varchar(20)", 20, 0, 0, Some("Latin1_General_100_CI_AS_SC_UTF8")), json!({"kind": "string", "encoding": "UTF-8", "ill_formed": true, "size": {"unit": "byte", "max": 20}, "label": "varchar"}));
-        assert_eq!(typed("varchar(20)", 20, 0, 0, Some("Japanese_CI_AS")), json!({"kind": "string", "label": "varchar"}));
-        assert_eq!(typed("datetime2(3)", 7, 23, 3, None), json!({"kind": "datetime", "tick": "1/1000", "label": "datetime2"}));
-        assert_eq!(typed("datetimeoffset(7)", 10, 34, 7, None), json!({"kind": "zoned_datetime", "tick": "1/10000000", "offset_only": true, "label": "datetimeoffset"}));
-        assert_eq!(typed("time(0)", 3, 8, 0, None), json!({"kind": "time", "tick": "1", "label": "time"}));
-        assert_eq!(typed("binary(8)", 8, 0, 0, None), json!({"kind": "bytes", "size": {"exact": 8}, "label": "binary"}));
-        assert_eq!(typed("uniqueidentifier", 16, 0, 0, None), json!({"kind": "uuid", "label": "uniqueidentifier"}));
-        assert_eq!(typed("hierarchyid", 892, 0, 0, None), json!({"kind": "opaque", "label": "hierarchyid"}));
-        assert_eq!(typed("float", 8, 53, 0, None)["mantissa_bits"], json!(52));
+        assert_eq!(typed("int", 4, 10, 0, 0), json!({"kind": "integer", "bits": 32, "label": "int"}));
+        assert_eq!(typed("tinyint", 1, 3, 0, 0), json!({"kind": "integer", "bits": 8, "unsigned": true, "label": "tinyint"}));
+        assert_eq!(typed("decimal(10,2)", 9, 10, 2, 0), json!({"kind": "decimal", "precision": 10, "min_scale": 2, "max_scale": 2, "label": "decimal"}));
+        assert_eq!(typed("money", 8, 19, 4, 0), json!({"kind": "decimal", "precision": 19, "min_scale": 4, "max_scale": 4, "min": "-922337203685477.5808", "max": "922337203685477.5807", "label": "money"}));
+        assert_eq!(typed("nvarchar(10)", 20, 0, 0, 1252), json!({"kind": "string", "encoding": "UTF-16", "ill_formed": true, "size": {"unit": "code_unit", "max": 10}, "label": "nvarchar"}));
+        assert_eq!(typed("nvarchar(max)", -1, 0, 0, 0), json!({"kind": "string", "encoding": "UTF-16", "ill_formed": true, "label": "nvarchar"}));
+        assert_eq!(typed("varchar(20)", 20, 0, 0, 1252)["encoding"], json!("windows-1252"));
+        assert_eq!(typed("varchar(20)", 20, 0, 0, 1251)["encoding"], json!("windows-1251"));
+        assert_eq!(typed("char(8)", 8, 0, 0, 850)["encoding"], json!("IBM850"));
+        assert_eq!(typed("varchar(20)", 20, 0, 0, 65001), json!({"kind": "string", "encoding": "UTF-8", "ill_formed": true, "size": {"unit": "byte", "max": 20}, "label": "varchar"}));
+        assert_eq!(typed("varchar(20)", 20, 0, 0, 932), json!({"kind": "string", "label": "varchar"}));
+        assert_eq!(typed("datetime2(3)", 7, 23, 3, 0), json!({"kind": "datetime", "tick": "1/1000", "label": "datetime2"}));
+        assert_eq!(typed("datetimeoffset(7)", 10, 34, 7, 0), json!({"kind": "zoned_datetime", "tick": "1/10000000", "offset_only": true, "label": "datetimeoffset"}));
+        assert_eq!(typed("time(0)", 3, 8, 0, 0), json!({"kind": "time", "tick": "1", "label": "time"}));
+        assert_eq!(typed("binary(8)", 8, 0, 0, 0), json!({"kind": "bytes", "size": {"exact": 8}, "label": "binary"}));
+        assert_eq!(typed("uniqueidentifier", 16, 0, 0, 0), json!({"kind": "uuid", "label": "uniqueidentifier"}));
+        assert_eq!(typed("hierarchyid", 892, 0, 0, 0), json!({"kind": "opaque", "label": "hierarchyid"}));
+        assert_eq!(typed("float", 8, 53, 0, 0)["mantissa_bits"], json!(52));
     }
 }

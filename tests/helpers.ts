@@ -1,8 +1,10 @@
 // What the loader's tests share: the test databases `REYLO_TEST_PG`, `REYLO_TEST_MYSQL`, `REYLO_TEST_CLICKHOUSE` and `REYLO_TEST_SQLSERVER` name and a database of a test's own on each, the drivers `lab/drivers` installs, a statement written by hand compiled by the engine's lexer, and the content mapper run over its JSON-RPC protocol, as the type check runs it.
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { join } from "node:path";
+import { connect, createServer, type AddressInfo, type Socket } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { reportedDiagnostics } from "../src/mapper-diagnostics.ts";
@@ -43,6 +45,15 @@ export const retypedWarnings = { expected: false };
 process.on("warning", (w: Error & { code?: string }) => {
   if (w.code === "REYLO_COLUMN_RETYPED" && !retypedWarnings.expected) throw new Error(`a module warned of a retyped column on a schema no migration changed: ${w.message}`);
 });
+
+/**
+ * Removes a fixture a compiler or the engine ran in. Windows lets go of a process's files only
+ * once it is gone, a moment after a stopped compiler's pipes close, so a removal right after one
+ * can meet EPERM; Node tries a removal again on that error.
+ */
+export function removeFixture(path: string): void {
+  rmSync(path, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+}
 
 export function driver(name: string): any {
   const pkg = name.startsWith("@") ? name.split("/").slice(0, 2).join("/") : name.split("/")[0]!;
@@ -169,6 +180,142 @@ export async function postgresDatabase(prefix: string, setup?: string) {
   return { url: url.href, sql, drop };
 }
 
+/**
+ * Each message of a stream of Postgres's protocol, by its type, with its bytes, as its bytes arrive in pieces of
+ * any size. A client's stream opens with its startup message, which has no type: `each` gets 0 for it.
+ */
+function postgresMessages(client: boolean, each: (type: number, message: Buffer) => void): (bytes: Buffer) => void {
+  let buffered = Buffer.alloc(0);
+  let startup = client;
+  return (bytes) => {
+    buffered = Buffer.concat([buffered, bytes]);
+    for (;;) {
+      const at = startup ? 0 : 1;
+      if (buffered.length < at + 4) return;
+      const length = buffered.readInt32BE(at);
+      if (buffered.length < at + length) return;
+      each(startup ? 0 : buffered[0]!, buffered.subarray(0, at + length));
+      buffered = buffered.subarray(at + length);
+      startup = false;
+    }
+  };
+}
+
+/**
+ * A proxy in front of the TCP server `url` names, which keeps what its clients send, to count the statements in
+ * it, and counts the round trips they waited on: each request sent while the connection had none unanswered.
+ * Every request is answered with one ReadyForQuery: the startup, a simple query and the extended protocol's Sync.
+ * It passes each message on whole and in its order, as `alter` gives it back where there is one, once it has, and keeps the text of each simple
+ * query, in the order they were sent, and how many connections were made through it. Once `cut`, it closes every
+ * connection, and each later one as it is made, as a server that went away would; while `refuse`d, it closes each
+ * connection as it is made, and keeps those made before. Its clients connect with
+ * `sslmode=disable`, so that each stream opens with the startup message and nothing on it is encrypted. `most`
+ * says how many statements matching a pattern waited on the server at once at most: each parsed in a request sent
+ * and not yet answered, a statement's Parse going with the request that ends it.
+ */
+export async function recording(url: string, alter?: (type: number, message: Buffer) => Buffer | Promise<Buffer>): Promise<{ url: string; count: (text: string) => number; trips: () => number; queries: () => string[]; opened: () => number; most: (pattern: RegExp) => number; cut: () => void; refuse: (refusing: boolean) => void; close: () => void }> {
+  const { hostname, port } = new URL(url);
+  let sent = "";
+  let trips = 0;
+  let opened = 0;
+  let cut = false;
+  let refusing = false;
+  const queries: string[] = [];
+  // Each connection's requests, by the statements each parsed, and a null for each answer.
+  const events: (string[] | null)[][] = [];
+  const sockets = new Set<Socket>();
+  const server = createServer((client) => {
+    opened++;
+    if (cut || refusing) return void client.destroy();
+    const upstream = connect(Number(port), hostname);
+    for (const socket of [client, upstream]) {
+      sockets.add(socket);
+      socket.on("error", () => {});
+      socket.on("close", () => {
+        client.destroy();
+        upstream.destroy();
+      });
+    }
+    let unanswered = 0;
+    let parsed: string[] = [];
+    const asks: (string[] | null)[] = [];
+    events.push(asks);
+    let passing = Promise.resolve();
+    const asked = postgresMessages(true, (type, message) => {
+      passing = passing.then(async () => {
+        const passed = (await alter?.(type, message)) ?? message;
+        if (cut) return;
+        sent += passed.toString("latin1");
+        upstream.write(passed);
+        // A simple query's text, which ends in a zero byte.
+        if (type === 0x51) queries.push(passed.subarray(5, passed.length - 1).toString("utf8"));
+        // A Parse ('P'): the statement's name, then its text, each ending in a zero byte.
+        if (type === 0x50) {
+          const name = passed.indexOf(0, 5);
+          parsed.push(passed.subarray(name + 1, passed.indexOf(0, name + 1)).toString("utf8"));
+        }
+        // The startup, a simple query ('Q') and a Sync ('S') each ask for a ReadyForQuery.
+        if (type !== 0 && type !== 0x51 && type !== 0x53) return;
+        if (unanswered === 0) trips++;
+        unanswered++;
+        asks.push(parsed);
+        parsed = [];
+      });
+    });
+    const answered = postgresMessages(false, (type) => {
+      if (type !== 0x5a) return;
+      unanswered--;
+      asks.push(null);
+    });
+    client.on("data", asked);
+    upstream.on("data", (bytes: Buffer) => {
+      answered(bytes);
+      client.write(bytes);
+    });
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  const at = new URL(url);
+  at.hostname = "127.0.0.1";
+  at.port = String((server.address() as AddressInfo).port);
+  return {
+    url: at.href,
+    count: (text) => sent.split(text).length - 1,
+    trips: () => trips,
+    queries: () => [...queries],
+    opened: () => opened,
+    most: (pattern) => {
+      let most = 0;
+      for (const asked of events) {
+        // Postgres answers a connection's requests in order.
+        const waiting: number[] = [];
+        let now = 0;
+        for (const statements of asked) {
+          if (statements === null) {
+            now -= waiting.shift() ?? 0;
+            continue;
+          }
+          const matching = statements.filter((text) => pattern.test(text)).length;
+          waiting.push(matching);
+          now += matching;
+          most = Math.max(most, now);
+        }
+      }
+      return most;
+    },
+    cut: () => {
+      cut = true;
+      for (const socket of sockets) socket.destroy();
+    },
+    refuse: (on) => {
+      refusing = on;
+    },
+    close: () => {
+      for (const socket of sockets) socket.destroy();
+      server.close();
+    },
+  };
+}
+
 /** A database of a test's own on the test MySQL, its URL, and a mysql2 connection to it as the driver connects by default, with `setup` run first. */
 export async function mysqlDatabase(prefix: string, setup?: string) {
   const mysql = driver("mysql2/promise");
@@ -220,13 +367,13 @@ export function mssqlConfig(url: string, database: string, options: Record<strin
 }
 
 /** A database of a test's own on the test SQL Server, its URL, and an `mssql` pool of it with `options` (the driver's, such as `decimalAsString`), with `setup` run first, batch by batch as its `GO` lines part it. */
-export async function sqlserverDatabase(prefix: string, setup?: string, options: Record<string, unknown> = {}) {
+export async function sqlserverDatabase(prefix: string, setup?: string, options: Record<string, unknown> = {}, collation?: string) {
   const mssql = driver("mssql");
   const admin = await new mssql.ConnectionPool(mssqlConfig(SQLSERVER!, "master")).connect();
   const name = `${prefix}_${process.pid}`;
   const drop = `if db_id(N'${name}') is not null begin alter database [${name}] set single_user with rollback immediate; drop database [${name}]; end`;
   await admin.request().batch(drop);
-  await admin.request().batch(`create database [${name}]`);
+  await admin.request().batch(`create database [${name}]${collation ? ` collate ${collation}` : ""}`);
   const pool = await new mssql.ConnectionPool(mssqlConfig(SQLSERVER!, name, options)).connect();
   for (const batch of (setup ?? "").split(/^\s*go\s*$/im)) if (batch.trim()) await pool.request().batch(batch);
   const url = new URL(SQLSERVER!);
@@ -374,9 +521,15 @@ export function languageServer(root: string, settings: object | null = null) {
   const child = spawn(process.execPath, [join(ROOT, "node_modules", "typescript", "bin", "tsc"), "--lsp", "--stdio"], { cwd: root, stdio: ["pipe", "pipe", "pipe"] });
   // The methods the server has registered with the client: `workspace/didChangeWatchedFiles` for the files it watches.
   const registered = new Set<string>();
+  // The file watchers it has asked the client for, by registration, as an editor holds them.
+  const watchers = new Map<string, { globPattern: string | { baseUri: string | { uri: string }; pattern: string } }[]>();
   // A request from the server (registerCapability, workspace/configuration) is answered as a client that has nothing to add but `settings`.
   const answer = (method: string, params: any) => {
-    if (method === "client/registerCapability") for (const registration of params.registrations) registered.add(registration.method);
+    if (method === "client/registerCapability") for (const registration of params.registrations) {
+      registered.add(registration.method);
+      if (registration.method === "workspace/didChangeWatchedFiles") watchers.set(registration.id, registration.registerOptions?.watchers ?? []);
+    }
+    if (method === "client/unregisterCapability") for (const registration of params.unregisterations ?? params.unregistrations ?? []) watchers.delete(registration.id);
     return method === "workspace/configuration" ? params.items.map(() => settings) : null;
   };
   const server = rpc("the language server", child, { answer, errors: "result" });
@@ -397,7 +550,7 @@ export function languageServer(root: string, settings: object | null = null) {
       await server.end();
     }
   };
-  return { request, notify: server.notify, close, watchesThroughClient: () => registered.has("workspace/didChangeWatchedFiles") };
+  return { request, notify: server.notify, close, watchesThroughClient: () => registered.has("workspace/didChangeWatchedFiles"), watchers: () => [...watchers.values()].flat() };
 }
 
 /**
@@ -474,4 +627,19 @@ export function rpc(
     clearTimeout(kill);
   };
   return { request, notify, end, failed: () => failed };
+}
+
+/** A workspace whose database package, packages/db, owns the migrations, beside an app, apps/migrator, that runs them. */
+export function workspace() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "reylo-workspace-migrations-")));
+  const db = join(root, "packages", "db");
+  const app = join(root, "apps", "migrator");
+  mkdirSync(join(db, "reylo", "migrations"), { recursive: true });
+  mkdirSync(app, { recursive: true });
+  writeFileSync(join(root, "package.json"), `{ "private": true }`);
+  writeFileSync(join(db, "package.json"), `{ "name": "@acme/db", "type": "module" }`);
+  writeFileSync(join(db, ".reylo.yaml"), "direct_url: file:./dev.sqlite\n");
+  writeFileSync(join(db, "reylo", "migrations", "init.sql"), "create table users (id integer primary key);\n");
+  writeFileSync(join(app, "package.json"), `{ "name": "@acme/migrator", "type": "module" }`);
+  return { root, db, app };
 }

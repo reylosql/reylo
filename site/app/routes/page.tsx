@@ -1,20 +1,21 @@
 import { readFile } from 'node:fs/promises';
 import { use, useMemo } from 'react';
-import { ogImage } from 'darjeeling/page.server';
+import { fetchGitHubStars, ogImage } from 'darjeeling/page.server';
 import type { Route } from 'darjeeling/route';
 import { DocsShell, type PageTree } from 'darjeeling/shell';
+import site from '@/docs.config';
 import { Brand } from '@/components/brand';
 import { ProductSwitcher } from '@/components/product-switcher';
-import site from '@/docs.config';
 import { HeroTitle } from '@/components/hero';
 import { getMDXComponents } from '@/components/mdx';
 import { HeroActions } from '@/components/hero';
 import { migratePage } from '@/components/og-logo';
 import { loadPage } from '@/lib/content';
 import { agentPromptFiles, readAgentPrompt } from '@/lib/agent-prompt';
-import { migrateMovedAnchorsScript } from '@/lib/moved-anchors';
-import { allPageItems, docsTitle, docsUrl, githubUrl, introUrl, markdownPath, pageLinks, productOf, siteUrl, visiblePageGroups } from '@/lib/layout.shared';
+import { migrateMovedAnchorsScript, typescriptMovedAnchorsScript } from '@/lib/moved-anchors';
+import { allPageItems, breadcrumbsFor, contentSlugOf, docsTitle, docsUrl, githubUrl, introUrl, isNestedDocSlug, markdownPath, pageLinks, productOf, siteUrl, visiblePageGroups } from '@/lib/layout.shared';
 import { ogAlt, ogSize } from '@/lib/og';
+import { PAGE_SECTIONS } from '@/lib/page-sections';
 import { unlistedPage } from '@/lib/rust-content';
 import { source } from '@/lib/source';
 import { fetchStars } from '@/lib/stars';
@@ -27,8 +28,8 @@ const FOLD: Record<string, readonly string[]> = {};
 
 /** The pages with no table of contents, by slug, each with the width of its column, which takes the right column's room: a page whose whole point is one wide table. */
 const CENTERED: Record<string, string> = {
-  compare: '56rem',
-  'migrate-compare': '56rem',
+  compare: '57rem',
+  'migrate-compare': '57rem',
 };
 
 /**
@@ -39,19 +40,11 @@ const CENTERED: Record<string, string> = {
  * the card changes the URL and the caches of X and Slack fetch the new card.
  */
 export async function loader({ params, request }: Route.LoaderArgs) {
-  // All docs live under /docs (vite.config.ts): /docs is index.mdx, /docs/reylo/<name> is
-  // reylo-<name>.mdx, /docs/migrate/<name> is migrate-<name>.mdx, and /docs/<slug> is <slug>.mdx.
-  if (params.slug?.startsWith('migrate-') || params.slug?.startsWith('reylo-')) throw new Response('Not found', { status: 404 });
+  // All docs live under /docs (vite.config.ts): /docs is index.mdx, /docs/<prefix>/<name> is
+  // <prefix>-<name>.mdx for nested prefixes, and /docs/<slug> is <slug>.mdx.
+  if (params.slug && isNestedDocSlug(params.slug)) throw new Response('Not found', { status: 404 });
   const pathname = new URL(request.url).pathname.replace(/\/$/, '');
-  const slug =
-    params.slug ??
-    (pathname.startsWith('/docs/reylo/')
-      ? `reylo-${pathname.slice('/docs/reylo/'.length)}`
-      : pathname.startsWith('/docs/migrate/')
-        ? `migrate-${pathname.slice('/docs/migrate/'.length)}`
-        : pathname === introUrl
-          ? ''
-          : undefined);
+  const slug = params.slug ?? (pathname === introUrl || pathname.startsWith('/docs/') ? contentSlugOf(pathname) : undefined);
   if (slug === undefined) throw new Response('Not found', { status: 404 });
   const page = source.getPage(slug ? [slug] : []);
   if (!page) throw new Response('Not found', { status: 404 });
@@ -66,8 +59,9 @@ export async function loader({ params, request }: Route.LoaderArgs) {
     tree: source.getPageTree(),
     image: await ogImage(slug),
     agentPrompt,
-    // The intro's star pill shows the count.
+    // The intro's star pill shows the numeric count; every docs footer carries Darjeeling's build-time label.
     stars: slug ? undefined : await fetchStars(),
+    starLabel: await fetchGitHubStars(githubUrl),
     // The type format's page shows its version, or that it is a preview, at the right of its title.
     typedefs: slug === 'typedefs' ? await typedefsVersion() : undefined,
   };
@@ -143,7 +137,7 @@ export default function Page({ loaderData }: Route.ComponentProps<typeof loader>
 }
 
 function PageContent({ loaderData }: Pick<Route.ComponentProps<typeof loader>, 'loaderData'>) {
-  const { slug, path, title, tree, url, agentPrompt, stars, typedefs } = loaderData;
+  const { slug, path, title, tree, url, agentPrompt, stars, starLabel, typedefs } = loaderData;
   const files = use(loadPage(path));
   const components = getMDXComponents(slug === '' ? { HeroActions: () => <HeroActions agentPrompt={agentPrompt} stars={stars} /> } : undefined);
   const main = slug === '';
@@ -151,20 +145,19 @@ function PageContent({ loaderData }: Pick<Route.ComponentProps<typeof loader>, '
   const entry = allPageItems().find((item) => item.href === url);
   const code = Boolean(entry && 'code' in entry && entry.code);
   const badge = entry && 'badge' in entry ? entry.badge : undefined;
+  const crumbs = breadcrumbsFor(url, title);
 
-  // Darjeeling's page (`darjeeling/shell`): the pages on the left, under the brand (a
-  // link to the main page), with the links away from the docs, the repository and the theme switch
-  // at their foot, and the table of contents on the right. A page is its own file, then the
-  // sections it holds (lib/page-sections.ts). The subheader under the title is the page's first
-  // element (`.dk-subheader`), since it may set code; the frontmatter's description, in plain text,
-  // is the page's metadata (above). On the main page only, the title is centred, the mark over the
-  // name (components/hero.tsx), and "Copy agent prompt" sits under the subheader with the badges.
-  // Every page's column ends on the licence.
+  const sectionFiles = PAGE_SECTIONS[path];
+  const editPath = sectionFiles?.length === 1 ? `sections/${sectionFiles[0]}` : `docs/${path}`;
+  const editUrl = site.editBase ? `${site.editBase.replace(/\/docs\/?$/, '')}/${editPath}` : undefined;
+  const nav = site.nav?.map((item) => ({ ...item, active: item.href === introUrl }));
+
   return (
     <DocsShell
       // The tree's names are the pages' titles, plain strings, so it reaches the browser as it is
       // (Fumadocs' serializer would wrap each name in a span of its own).
       tree={tree as PageTree}
+      eyebrow={!main ? crumbs : undefined}
       title={
         main ? (
           <HeroTitle>{title}</HeroTitle>
@@ -176,17 +169,26 @@ function PageContent({ loaderData }: Pick<Route.ComponentProps<typeof loader>, '
         )
       }
       // An h4 (Usage's database under `.run()`) stays on the page but out of the table.
-      // A page with one heading or none has no table of contents: a column listing one entry tells the
-      // reader nothing.
+      // Intro omits the right TOC via `hideToc`; any other page with fewer than two headings omits it too.
       toc={((toc) => (toc.length < 2 ? [] : toc))(files.flatMap((file) => file.toc).filter((item) => item.depth <= 3))}
+      hideToc={main}
       fold={FOLD[slug] ?? []}
       centered={CENTERED[slug]}
       pages={{ header: <ProductSwitcher active={productOf(url)} />, groups: visiblePageGroups(url), links: pageLinks, linksLabel: 'Links', current: url }}
       pageTitle={pageName(slug, title)}
       brand={<Brand />}
       github={githubUrl}
-      // A link to a section of the one page the Migrate docs were goes to that section's page now.
-      before={slug === 'migrate' ? <script dangerouslySetInnerHTML={{ __html: migrateMovedAnchorsScript }} /> : undefined}
+      nav={nav}
+      editUrl={editUrl}
+      variadic={site.variadic}
+      stars={starLabel}
+      before={
+        slug === 'migrate' ? (
+          <script dangerouslySetInnerHTML={{ __html: migrateMovedAnchorsScript }} />
+        ) : slug === 'typescript' ? (
+          <script dangerouslySetInnerHTML={{ __html: typescriptMovedAnchorsScript }} />
+        ) : undefined
+      }
       titleAside={
         typedefs ? (
           <p className="typedef-version not-prose">
@@ -197,8 +199,6 @@ function PageContent({ loaderData }: Pick<Route.ComponentProps<typeof loader>, '
           </p>
         ) : undefined
       }
-      // The intro asks for a star beside "Copy agent prompt" (components/hero.tsx), so its table of contents doesn't.
-      star={!main}
       footer={site.footer}
     >
       {files.map((file, i) => (

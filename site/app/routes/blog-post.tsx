@@ -6,6 +6,7 @@ import { getMDXComponents } from '@/components/mdx';
 import { blogUrl, posts } from '@/lib/blog';
 import { loadPost } from '@/lib/blog-content';
 import { blogMeta } from '@/lib/blog-meta';
+import { stripInlineCode } from '@/lib/inline-code';
 import { docsTitle, siteUrl } from '@/lib/layout.shared';
 import { fetchStars } from '@/lib/stars';
 
@@ -15,7 +16,7 @@ export async function loader({ params }: Route.LoaderArgs) {
   if (!post) throw new Response('Not found', { status: 404 });
   return {
     post,
-    image: `${siteUrl}/og/blog/${post.slug}.png?${await ogCardHash(post.title)}`,
+    image: `${siteUrl}/og/blog/${post.slug}.png?${await ogCardHash(stripInlineCode(post.title))}`,
     stars: await fetchStars(),
   };
 }
@@ -23,7 +24,8 @@ export async function loader({ params }: Route.LoaderArgs) {
 export function meta({ loaderData }: Route.MetaArgs<typeof loader>): Route.MetaDescriptors {
   if (!loaderData) return [];
   const { post, image } = loaderData;
-  return blogMeta({ title: docsTitle(post.title), description: post.description, path: `${blogUrl}/${post.slug}`, image, alt: `Reylo: ${post.title}`, type: 'article', noindex: post.draft });
+  const plainTitle = stripInlineCode(post.title);
+  return blogMeta({ title: docsTitle(plainTitle), description: post.description, path: `${blogUrl}/${post.slug}`, image, alt: `Reylo: ${plainTitle}`, type: 'article', noindex: post.draft });
 }
 
 /** A post is the same tree on every render of its route, as a docs page is (app/routes/page.tsx), so a jump to one of its headings is the browser's own. */

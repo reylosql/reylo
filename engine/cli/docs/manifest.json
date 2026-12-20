@@ -1,0 +1,295 @@
+{
+  "version": "0.13.0",
+  "groups": [
+    {
+      "label": "Reylo",
+      "pages": [
+        {
+          "slug": "/docs",
+          "title": "Intro",
+          "file": "pages/docs.md"
+        },
+        {
+          "slug": "/docs/typescript",
+          "title": "Usage with TypeScript",
+          "file": "pages/docs/typescript.md"
+        },
+        {
+          "slug": "/docs/typescript/api",
+          "title": "API",
+          "file": "pages/docs/typescript/api.md"
+        },
+        {
+          "slug": "/docs/typescript/primitives",
+          "title": "Primitives",
+          "file": "pages/docs/typescript/primitives.md"
+        },
+        {
+          "slug": "/docs/typescript/inference",
+          "title": "Inference",
+          "file": "pages/docs/typescript/inference.md"
+        },
+        {
+          "slug": "/docs/typescript/dynamic-queries",
+          "title": "Dynamic queries (preview)",
+          "file": "pages/docs/typescript/dynamic-queries.md"
+        },
+        {
+          "slug": "/docs/typescript/observability",
+          "title": "Observability",
+          "file": "pages/docs/typescript/observability.md"
+        },
+        {
+          "slug": "/docs/rust",
+          "title": "Usage with Rust",
+          "file": "pages/docs/rust.md"
+        },
+        {
+          "slug": "/docs/lsp",
+          "title": "LSP",
+          "file": "pages/docs/lsp.md"
+        },
+        {
+          "slug": "/docs/linting",
+          "title": "Linting",
+          "file": "pages/docs/linting.md"
+        },
+        {
+          "slug": "/docs/codegen",
+          "title": "Codegen",
+          "file": "pages/docs/codegen.md"
+        },
+        {
+          "slug": "/docs/reylo/cli",
+          "title": "CLI",
+          "file": "pages/docs/reylo/cli.md"
+        },
+        {
+          "slug": "/docs/configuration",
+          "title": "Configuration",
+          "file": "pages/docs/configuration.md"
+        },
+        {
+          "slug": "/docs/dialects",
+          "title": "Dialects",
+          "file": "pages/docs/dialects.md"
+        },
+        {
+          "slug": "/docs/postgres",
+          "title": "Postgres",
+          "file": "pages/docs/postgres.md"
+        },
+        {
+          "slug": "/docs/mysql",
+          "title": "MySQL",
+          "file": "pages/docs/mysql.md"
+        },
+        {
+          "slug": "/docs/sqlite",
+          "title": "SQLite",
+          "file": "pages/docs/sqlite.md"
+        },
+        {
+          "slug": "/docs/clickhouse",
+          "title": "ClickHouse (preview)",
+          "file": "pages/docs/clickhouse.md"
+        },
+        {
+          "slug": "/docs/sqlserver",
+          "title": "SQL Server (preview)",
+          "file": "pages/docs/sqlserver.md"
+        },
+        {
+          "slug": "/docs/deployment",
+          "title": "Deployment",
+          "file": "pages/docs/deployment.md"
+        },
+        {
+          "slug": "/docs/nextjs",
+          "title": "Next.js",
+          "file": "pages/docs/nextjs.md"
+        },
+        {
+          "slug": "/docs/hyperdrive",
+          "title": "Cloudflare Hyperdrive",
+          "file": "pages/docs/hyperdrive.md"
+        },
+        {
+          "slug": "/docs/neon",
+          "title": "Neon",
+          "file": "pages/docs/neon.md"
+        },
+        {
+          "slug": "/docs/supabase",
+          "title": "Supabase",
+          "file": "pages/docs/supabase.md"
+        },
+        {
+          "slug": "/docs/durable-objects",
+          "title": "Durable Objects",
+          "file": "pages/docs/durable-objects.md"
+        },
+        {
+          "slug": "/docs/planetscale",
+          "title": "PlanetScale",
+          "file": "pages/docs/planetscale.md"
+        },
+        {
+          "slug": "/docs/prisma-postgres",
+          "title": "Prisma Postgres",
+          "file": "pages/docs/prisma-postgres.md"
+        },
+        {
+          "slug": "/docs/d1",
+          "title": "Cloudflare D1",
+          "file": "pages/docs/d1.md"
+        },
+        {
+          "slug": "/docs/turso",
+          "title": "Turso",
+          "file": "pages/docs/turso.md"
+        },
+        {
+          "slug": "/docs/aurora-dsql",
+          "title": "Aurora DSQL (preview)",
+          "file": "pages/docs/aurora-dsql.md"
+        },
+        {
+          "slug": "/docs/typedefs",
+          "title": "Type Defs (preview)",
+          "file": "pages/docs/typedefs.md"
+        },
+        {
+          "slug": "/docs/protocol",
+          "title": "Protocol (preview)",
+          "file": "pages/docs/protocol.md"
+        },
+        {
+          "slug": "/docs/compare",
+          "title": "Comparisons",
+          "file": "pages/docs/compare.md"
+        },
+        {
+          "slug": "/docs/drizzle",
+          "title": "Drizzle",
+          "file": "pages/docs/drizzle.md"
+        },
+        {
+          "slug": "/docs/prisma",
+          "title": "Prisma",
+          "file": "pages/docs/prisma.md"
+        },
+        {
+          "slug": "/docs/sqlx",
+          "title": "sqlx",
+          "file": "pages/docs/sqlx.md"
+        }
+      ]
+    },
+    {
+      "label": "Reylo Migrate",
+      "pages": [
+        {
+          "slug": "/docs/migrate",
+          "title": "Intro",
+          "file": "pages/docs/migrate.md"
+        },
+        {
+          "slug": "/docs/migrate/usage",
+          "title": "Usage",
+          "file": "pages/docs/migrate/usage.md"
+        },
+        {
+          "slug": "/docs/migrate/cli",
+          "title": "CLI",
+          "file": "pages/docs/migrate/cli.md"
+        },
+        {
+          "slug": "/docs/migrate/dialects",
+          "title": "Dialects",
+          "file": "pages/docs/migrate/dialects.md"
+        },
+        {
+          "slug": "/docs/migrate/postgres",
+          "title": "Postgres",
+          "file": "pages/docs/migrate/postgres.md"
+        },
+        {
+          "slug": "/docs/migrate/mysql",
+          "title": "MySQL",
+          "file": "pages/docs/migrate/mysql.md"
+        },
+        {
+          "slug": "/docs/migrate/sqlite",
+          "title": "SQLite",
+          "file": "pages/docs/migrate/sqlite.md"
+        },
+        {
+          "slug": "/docs/migrate/deployment",
+          "title": "Deployment",
+          "file": "pages/docs/migrate/deployment.md"
+        },
+        {
+          "slug": "/docs/vercel",
+          "title": "Vercel",
+          "file": "pages/docs/vercel.md"
+        },
+        {
+          "slug": "/docs/render",
+          "title": "Render",
+          "file": "pages/docs/render.md"
+        },
+        {
+          "slug": "/docs/kubernetes",
+          "title": "Kubernetes",
+          "file": "pages/docs/kubernetes.md"
+        },
+        {
+          "slug": "/docs/railway",
+          "title": "Railway",
+          "file": "pages/docs/railway.md"
+        },
+        {
+          "slug": "/docs/fly",
+          "title": "Fly.io",
+          "file": "pages/docs/fly.md"
+        },
+        {
+          "slug": "/docs/database-per-tenant",
+          "title": "Database per tenant",
+          "file": "pages/docs/database-per-tenant.md"
+        },
+        {
+          "slug": "/docs/migrate/compare",
+          "title": "Comparisons",
+          "file": "pages/docs/migrate/compare.md"
+        }
+      ]
+    }
+  ],
+  "skills": [
+    {
+      "name": "reylo",
+      "file": "skills/reylo/SKILL.md",
+      "references": [
+        {
+          "path": "references/prisma.md",
+          "file": "skills/reylo/references/prisma.md"
+        },
+        {
+          "path": "references/running.md",
+          "file": "skills/reylo/references/running.md"
+        },
+        {
+          "path": "references/writing.md",
+          "file": "skills/reylo/references/writing.md"
+        }
+      ]
+    },
+    {
+      "name": "reylo-migrate",
+      "file": "skills/reylo-migrate/SKILL.md",
+      "references": []
+    }
+  ]
+}

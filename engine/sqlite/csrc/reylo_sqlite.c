@@ -40,15 +40,40 @@ static reylo_trigger_fn reylo_trigger_hook;
 
 #include "sqlite3-patched.c"
 
+/* ---- the schema replays -------------------------------------------------------------------- */
+
+/* A schema's replay: an in-memory database openSchema builds from the schema's DDL, with the host's
+** functions on it, and what building it reported. Every statement is prepared on one. */
+typedef struct Replay Replay;
+struct Replay {
+  sqlite3 *db;
+  char *zKey;        /* everything it was built from (replayKey) */
+  int nKey;
+  char *zErrors;     /* what building it reported, as openSchema's errors list them; 0 for nothing */
+  char *zTriggers;   /* the headers of the schema's triggers as SQLite parsed them, as JSON (triggerHook) */
+  int bChanged;      /* a statement prepared on it changed it (statementAuth) */
+  Replay *pNext;     /* the one used before it */
+};
+
+/* A host that analyzes statements against several schemas in one process (the language server over
+** several projects, a Rust build over several databases) goes back and forth between them, and
+** building a large schema's replay is most of a statement's analysis. So the replays of the last
+** MAX_REPLAYS schemas are kept, the most recently used first, and the one used longest ago is
+** closed to make room for another. */
+#define MAX_REPLAYS 4
+static Replay *gReplays;
+static int gnReplays;
+static int gnOpen;              /* replay connections open, which the tests hold to gnReplays */
+static int gnBuilt;             /* replays built, which the tests count */
+
 /* ---- capture state: one statement at a time ------------------------------------------------ */
 
-static sqlite3 *gDb;            /* the in-memory schema replay */
-static char *gDdlKey;           /* the DDL it was built from */
-static char *gReplayErrors;     /* what its replay reported, as openSchema's errors list them */
-static char *gTriggers;          /* the headers of the schema's triggers as SQLite parsed them, as JSON (triggerHook) */
-static sqlite3_str *gHeaders;    /* those, while the schema replays */
+static Replay *gReplay;         /* the replay the statement is prepared on, one of gReplays */
+static sqlite3 *gDb;            /* its database */
+static sqlite3_str *gHeaders;    /* the trigger headers, while a schema replays */
 static sqlite3_str *gStandIns;   /* an empty trigger for each INSTEAD OF one among them */
 static int gnHeaders;
+static char *gModuleTable;       /* the last table a virtual table's module asked to make in this replay step (replayAuth) */
 static char *gPragma;            /* the statement's PRAGMA as SQLite read it, as statementAuth records it */
 static char *gDeniedFn;          /* the first function functionAuth refused while this statement was prepared */
 static sqlite3_str *gStmt;      /* the top-level SELECT, or a DML's SELECT source */
@@ -59,16 +84,28 @@ static sqlite3_str *gDdlSelect;  /* a CREATE TABLE ... AS's SELECT, which runs a
 static int gCaptured;           /* the first top-level hook has fired */
 static Select *gInsertSelect;   /* the SELECT or VALUES that feeds the INSERT, about to be coded */
 static int gUpdateFromNext;     /* the statement is an UPDATE ... FROM whose SELECT is not coded yet */
-static Table *gTables[128];
-static int gnTables;
-static Table *gVirtual[128];    /* the virtual tables it reads or writes, which gTables leaves out */
-static int gnVirtual;
+typedef struct Seen { Table **a; int n, nAlloc; } Seen;
+static Seen gTables;            /* the tables it reads or writes */
+static Seen gVirtual;           /* the virtual tables it reads or writes, which gTables leaves out */
+static Seen gViews;             /* the views it reads, which gTables leaves out too */
+static int gHostCall;           /* it calls a function the replay stubs for the host (callSeen) */
+static char *gUnsafe[32];       /* the others it calls that SQLite does not mark innocuous (callSeen) */
+static int gnUnsafe;
 static int gDepth;              /* how many SELECTs the walker is inside */
 static int gFrames;             /* and how deep SQLite's code generator recurses to code the one it is in */
 static int gTooDeep;            /* it reached one nested past a bound selectJson holds them to */
 static int gTooTall;            /* an expression stands for one deeper than SQLite's bound (exprHeight) */
 static int gInView;             /* how many views' subqueries the walker is inside */
 static int gHeightDepth;        /* how many SELECTs selectHeight is inside */
+/* The arms of SELECTs the walker is inside, the innermost first, each by the id the walker gave it.
+** They nest as an aggregate's op2 counts SELECTs out to its owner (resolve.c): one for each name
+** context it steps out through, and one more for each FROM item's subquery between, whose name
+** context is the one around the arm that holds it (nNestedSelect). So a compound's arms each stand
+** at the compound's depth, and a FROM item's subquery and an expression's one deeper than its arm. */
+typedef struct ArmFrame ArmFrame;
+struct ArmFrame { int iId; ArmFrame *pOuter; };
+static ArmFrame *gArm;
+static int gnArms;              /* the ids handed out to the statement's arms */
 /* SQLite codes each arm of a compound inside the arm after it, so coding the first of 500 arms
 ** recurses 500 levels, and a compound in each of a chain of WITH queries recurses that much per
 ** link: its own build overflows its 8 MiB stack at 35 links of 500 arms, and SQLite's bound of
@@ -76,21 +113,24 @@ static int gHeightDepth;        /* how many SELECTs selectHeight is inside */
 ** 20 compounds of 500 arms, one inside another, which the engine's stack takes many times over. */
 #define MAX_FRAMES 10000
 
-/* A table of the schema the statement reads. A WITH query's table is ephemeral, as a subquery's
-** is: the statement owns it and frees it as the prepare ends, before tables() reads the list. */
+/* A table of the schema the statement reads or writes, as SQLite resolved its name: a plain one, a
+** virtual one, a module's own (json_each, pragma_table_info, dbstat), which the statement calls by
+** the module's name, with or without arguments, or a view. A WITH query's table is ephemeral, as a
+** subquery's is: the statement owns it and frees it as the prepare ends, before tables() reads the
+** list. */
 static void tableSeen(Table *pTab){
+  Seen *pSeen;
   int i;
-  if( pTab && IsVirtual(pTab) ){
-    /* An eponymous one (json_each, pragma_table_info) is a table-valued function, which the
-    ** statement calls by its name. */
-    if( pTab->tabFlags & TF_Eponymous ) return;
-    for(i=0; i<gnVirtual; i++) if( gVirtual[i]==pTab ) return;
-    if( gnVirtual<128 ) gVirtual[gnVirtual++] = pTab;
-    return;
+  if( pTab==0 || (pTab->tabFlags & TF_Ephemeral) ) return;
+  pSeen = IsVirtual(pTab) ? &gVirtual : IsView(pTab) ? &gViews : &gTables;
+  for(i=0; i<pSeen->n; i++) if( pSeen->a[i]==pTab ) return;
+  if( pSeen->n==pSeen->nAlloc ){
+    int nAlloc = pSeen->nAlloc ? 2*pSeen->nAlloc : 64;
+    Table **a = (Table**)sqlite3_realloc64(pSeen->a, sizeof(Table*)*(sqlite3_uint64)nAlloc);
+    if( a==0 ){ gHostCall = 1; return; }
+    pSeen->a = a; pSeen->nAlloc = nAlloc;
   }
-  if( pTab==0 || IsView(pTab) || (pTab->tabFlags & TF_Ephemeral) ) return;
-  for(i=0; i<gnTables; i++) if( gTables[i]==pTab ) return;
-  if( gnTables<128 ) gTables[gnTables++] = pTab;
+  pSeen->a[pSeen->n++] = pTab;
 }
 
 /* ---- JSON helpers -------------------------------------------------------------------------- */
@@ -305,6 +345,16 @@ static void expr(sqlite3_str *s, Expr *p, Select *pSel){
       ** text, and a join's ON term holds the join's cursor where the offset was. */
       if( gInView==0 && !ExprHasProperty(p, EP_OuterON|EP_InnerON) && p->w.iOfst>0 ) kv_int(s, "at", p->w.iOfst);
       kv_bool(s, "agg", p->op==TK_AGG_FUNCTION);
+      /* The arm whose rows an aggregate reads, as SQLite resolved it: op2 SELECTs out from the one
+      ** it is written in, the innermost whose FROM items its arguments, ORDER BY or FILTER read,
+      ** this one where they read none (resolve.c). */
+      if( p->op==TK_AGG_FUNCTION ){
+        ArmFrame *pOwner = gArm;
+        int nOut;
+        for(nOut=0; pOwner && nOut<p->op2; nOut++) pOwner = pOwner->pOuter;
+        if( pOwner ) kv_int(s, "owner", pOwner->iId);
+        else{ key(s, "owner"); sqlite3_str_appendall(s, "null,"); }
+      }
       kv_bool(s, "window", ExprHasProperty(p, EP_WinFunc));
       /* A FILTER alone is held as a window too; `over` is a call with an OVER clause. */
       kv_bool(s, "over", IsWindowFunc(p));
@@ -483,6 +533,7 @@ static Select *firstRow(Select *p){
 static Select *armJson(sqlite3_str *s, Select *pTop, int *pnFrames){
   Select *p = firstRow(pTop), *q;
   int i, nMore = 0;
+  ArmFrame arm;
   for(q=pTop; q!=p; q=q->pPrior) nMore++;
   /* SQLite codes the rows of a VALUES list it marks SF_MultiValue one after another, and a chain
   ** of them written out as a compound, each row inside the next: those take frames as arms do. */
@@ -491,6 +542,8 @@ static Select *armJson(sqlite3_str *s, Select *pTop, int *pnFrames){
     if( gFrames>=MAX_FRAMES ) gTooDeep = 1;
   }
   sqlite3_str_appendchar(s, 1, '{');
+  arm.iId = ++gnArms; arm.pOuter = gArm; gArm = &arm;
+  kv_int(s, "id", arm.iId);
   key(s, "columns"); sqlite3_str_appendchar(s, 1, '[');
   for(i=0; p->pEList && i<p->pEList->nExpr; i++){
     struct ExprList_item *pItem = &p->pEList->a[i];
@@ -555,6 +608,7 @@ static Select *armJson(sqlite3_str *s, Select *pTop, int *pnFrames){
   kv_bool(s, "window", p->pWin!=0);
   if( p->pPrior ) kv_str(s, "op", p->op==TK_ALL ? "union all" : p->op==TK_UNION ? "union" : p->op==TK_INTERSECT ? "intersect" : "except");
   closeObj(s);
+  gArm = arm.pOuter;
   return p->pPrior;
 }
 
@@ -592,7 +646,10 @@ static void selectJson(sqlite3_str *s, Select *pTop){
 
 /* ---- the hooks ------------------------------------------------------------------------------- */
 
-static int skipHook(Parse *pParse){ return pParse->nErr || pParse->db->init.busy; }
+/* A virtual table's module, as SQLite connects or creates one (pVtabCtx), prepares statements of its
+** own on this connection, which are no part of the one being prepared: FTS5 reads its
+** configuration, an R*Tree its root node. */
+static int skipHook(Parse *pParse){ return pParse->nErr || pParse->db->init.busy || pParse->db->pVtabCtx!=0; }
 
 /* After a hook has written its part: a SELECT nested past selectJson's bounds, or an expression
 ** taller than SQLite's through the subqueries it reads, refuses the statement. */
@@ -647,6 +704,39 @@ static const char *onErrorName(int onError){
     case OE_Rollback: return "rollback"; case OE_Fail: return "fail"; default: return "default";
   }
 }
+/* The tables of the schema an upsert's DO UPDATE reads, which SQLite resolves as the UPDATE it
+** runs, after the INSERT's hook has written its expressions unresolved: a column's, and each FROM
+** item's of a subquery in it, through views too; and whether a VIRTUAL generated column it reads
+** calls a function of the host's (virtualCalls). */
+static u8 *virtualCalls(Table *pTab);
+static int seenColumn(Walker *pWalker, Expr *p){
+  (void)pWalker;
+  if( p->op==TK_COLUMN && ExprUseYTab(p) && p->y.pTab ){
+    Table *pTab = p->y.pTab;
+    tableSeen(pTab);
+    if( IsOrdinaryTable(pTab) && p->iColumn>=0 && p->iColumn<pTab->nCol && (pTab->aCol[p->iColumn].colFlags & COLFLAG_VIRTUAL) ){
+      u8 *aCalls = virtualCalls(pTab);
+      if( aCalls && aCalls[p->iColumn] ) gHostCall = 1;
+      sqlite3_free(aCalls);
+    }
+  }
+  return WRC_Continue;
+}
+static int seenFrom(Walker *pWalker, Select *p){
+  int i;
+  (void)pWalker;
+  for(i=0; p->pSrc && i<p->pSrc->nSrc; i++) tableSeen(p->pSrc->a[i].pSTab);
+  return WRC_Continue;
+}
+static void tablesIn(ExprList *pList, Expr *pExpr){
+  Walker w;
+  memset(&w, 0, sizeof(w));
+  w.xExprCallback = seenColumn;
+  w.xSelectCallback = seenFrom;
+  sqlite3WalkExprList(&w, pList);
+  sqlite3WalkExpr(&w, pExpr);
+}
+
 /* Every ON CONFLICT clause of an upsert, in order: SQLite tries each against the conflict. */
 static void upsert(sqlite3_str *s, Upsert *pUpsert){
   int i;
@@ -704,7 +794,7 @@ static void updateHook(Parse *pParse, Table *pTab, ExprList *pChanges, Expr *pWh
   if( skipHook(pParse) ) return;
   /* An upsert's DO UPDATE, resolved as the UPDATE it runs once the INSERT's hook has written it. */
   if( gCaptured ){
-    if( pUpsert ){ exprListHeight(pChanges, 0); exprHeight(pWhere, 0); refuseTooDeep(pParse); }
+    if( pUpsert ){ exprListHeight(pChanges, 0); exprHeight(pWhere, 0); refuseTooDeep(pParse); tablesIn(pChanges, pWhere); }
     return;
   }
   gCaptured = 1;
@@ -933,6 +1023,7 @@ static int replacesConflict(Table *pTab){
   return 0;
 }
 
+
 /* Whether an INSERT that leaves the column out writes something other than NULL to it: a DEFAULT
 ** that is not the bare NULL. A generated column keeps its expression where a default would be. */
 static int hasDefault(Table *pTab, Column *pCol){
@@ -947,8 +1038,8 @@ static int hasDefault(Table *pTab, Column *pCol){
 static void tables(sqlite3_str *s){
   int t, i, k;
   sqlite3_str_appendchar(s, 1, '{');
-  for(t=0; t<gnTables; t++){
-    Table *pTab = gTables[t];
+  for(t=0; t<gTables.n; t++){
+    Table *pTab = gTables.a[t];
     Index *pIdx;
     u8 *aRefused;
     key(s, pTab->zName); sqlite3_str_appendchar(s, 1, '{');
@@ -1005,16 +1096,28 @@ static void tables(sqlite3_str *s){
   closeObj(s);
 }
 
-/* Each virtual table the statement reads or writes, by its name, with its module's, whose code
-** reads and writes it. */
+/* Each virtual table the statement reads or writes, by its name: its module's, whose code reads and
+** writes it, and whether it is the module's own, which SQLite makes for a module that a statement
+** calls by its name, no table of the schema. */
 static void virtualTables(sqlite3_str *s){
   int t;
   sqlite3_str_appendchar(s, 1, '{');
-  for(t=0; t<gnVirtual; t++){
-    Table *pTab = gVirtual[t];
-    kv_str(s, pTab->zName, pTab->u.vtab.nArg>0 ? pTab->u.vtab.azArg[0] : "");
+  for(t=0; t<gVirtual.n; t++){
+    Table *pTab = gVirtual.a[t];
+    key(s, pTab->zName); sqlite3_str_appendchar(s, 1, '{');
+    kv_str(s, "module", pTab->u.vtab.nArg>0 ? pTab->u.vtab.azArg[0] : "");
+    kv_bool(s, "eponymous", (pTab->tabFlags & TF_Eponymous)!=0);
+    closeObj(s); sqlite3_str_appendchar(s, 1, ',');
   }
   closeObj(s);
+}
+
+/* Each view the statement reads, by its name as its DDL spells it. */
+static void views(sqlite3_str *s){
+  int t;
+  sqlite3_str_appendchar(s, 1, '[');
+  for(t=0; t<gViews.n; t++){ js(s, gViews.a[t]->zName); sqlite3_str_appendchar(s, 1, ','); }
+  closeArr(s);
 }
 
 /* ---- the schema replay and the entry point ------------------------------------------------- */
@@ -1028,12 +1131,174 @@ static void installHooks(int on){
   reylo_insert_select_hook = on ? insertSelectHook : 0;
 }
 
-/* A host function's stand-in: the replay only prepares, so it is never called. */
+/* A host function's stand-in: the replay only prepares, so it is never called. Its code is the
+** host's, which the engine does not read (callSeen). */
 static void hostFunctionStub(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   (void)argc; (void)argv;
   sqlite3_result_null(ctx);
 }
 static void hostFinalStub(sqlite3_context *ctx){ sqlite3_result_null(ctx); }
+
+/* The stand-in for a function of an extension whose code the engine knows (libSQL's, sqlean's,
+** Turso's own engine's: openLibsql), which computes a value and reaches nothing else. */
+static void knownFunctionStub(sqlite3_context *ctx, int argc, sqlite3_value **argv){
+  (void)argc; (void)argv;
+  sqlite3_result_null(ctx);
+}
+static void knownFinalStub(sqlite3_context *ctx){ sqlite3_result_null(ctx); }
+
+/* Whether this build has a function of this name only as one SQLite builds in. */
+static int builtinOnly(const char *zName){
+  int n = sqlite3Strlen30(zName);
+  if( n==0 || sqlite3HashFind(&gDb->aFunc, zName)!=0 ) return 0;
+  return sqlite3FunctionSearch(SQLITE_FUNC_HASH(sqlite3UpperToLower[(u8)zName[0]], n), zName)!=0;
+}
+
+/* Whether a function of this name is the host's: a stub the replay makes for one the host's
+** connection registers, its SQLite lists and this build lacks, or its schema calls, whose code may
+** reach anything. */
+static int hostDefines(const char *zName){
+  FuncDef *p;
+  for(p=(FuncDef*)sqlite3HashFind(&gDb->aFunc, zName); p; p=p->pNext){
+    if( p->xSFunc==hostFunctionStub ) return 1;
+  }
+  return 0;
+}
+
+/* Whether an expression of a table's schema calls a function of the host's (hostDefines), or one no
+** SQLite here has, which its DEFAULT names (stubDefaults); or, for a generated column's, reads a
+** generated column of the table marked in gColumnCalls, whose value calls one. */
+static u8 *gColumnCalls;
+static int hostCallIn(Walker *pWalker, Expr *p){
+  if( p->op==TK_FUNCTION && !ExprHasProperty(p, EP_IntValue) && hostDefines(p->u.zToken) ){ pWalker->eCode = 1; return WRC_Abort; }
+  if( p->op==TK_COLUMN && gColumnCalls && p->iColumn>=0 && gColumnCalls[p->iColumn] ){ pWalker->eCode = 1; return WRC_Abort; }
+  return WRC_Continue;
+}
+static int callsHost(ExprList *pList, Expr *pExpr){
+  Walker w;
+  memset(&w, 0, sizeof(w));
+  w.xExprCallback = hostCallIn;
+  sqlite3WalkExprList(&w, pList);
+  if( !w.eCode ) sqlite3WalkExpr(&w, pExpr);
+  return w.eCode;
+}
+
+/* The VIRTUAL generated columns of an ordinary table whose value calls a function of the host's,
+** itself or through another VIRTUAL one, each flagged among its nCol: SQLite computes one wherever
+** a statement reads it, and a STORED one only as it writes a row. 0 for none, and where memory
+** fails, which takes the statement's calls as the host's. To free. */
+static u8 *virtualCalls(Table *pTab){
+  u8 *aCalls;
+  int i, changed = 1, any = 0;
+  if( !IsOrdinaryTable(pTab) || (pTab->tabFlags & TF_HasVirtual)==0 ) return 0;
+  aCalls = (u8*)sqlite3_malloc64((sqlite3_uint64)pTab->nCol + 1);
+  if( aCalls==0 ){ gHostCall = 1; return 0; }
+  memset(aCalls, 0, (size_t)pTab->nCol + 1);
+  gColumnCalls = aCalls;
+  while( changed ){
+    changed = 0;
+    for(i=0; i<pTab->nCol; i++){
+      Column *pCol = &pTab->aCol[i];
+      if( aCalls[i] || !(pCol->colFlags & COLFLAG_VIRTUAL) ) continue;
+      if( callsHost(0, sqlite3ColumnExpr(pTab, pCol)) ){ aCalls[i] = 1; changed = any = 1; }
+    }
+  }
+  gColumnCalls = 0;
+  if( !any ){ sqlite3_free(aCalls); return 0; }
+  return aCalls;
+}
+
+/* Each table of the schema whose schema calls a function of the host's, which SQLite runs as it
+** writes a row of the table, with no authorizer to ask (statementAuth): in a default, a CHECK or a
+** generated column, or in an index's key or its WHERE, which it runs as it deletes a row too; and
+** whether a check of the tables runs one, which evaluates CHECKs and indexes. */
+static void hostTables(sqlite3_str *s){
+  int iDb, i;
+  sqlite3_str_appendchar(s, 1, '{');
+  for(iDb=0; iDb<gDb->nDb; iDb++){
+    Schema *pSchema = gDb->aDb[iDb].pSchema;
+    HashElem *e;
+    for(e=pSchema ? sqliteHashFirst(&pSchema->tblHash) : 0; e; e=sqliteHashNext(e)){
+      Table *pTab = (Table*)sqliteHashData(e);
+      Index *pIdx;
+      int bWrite, bCheck, bDelete = 0;
+      if( !IsOrdinaryTable(pTab) ) continue;
+      for(pIdx=pTab->pIndex; pIdx && !bDelete; pIdx=pIdx->pNext) bDelete = callsHost(pIdx->aColExpr, pIdx->pPartIdxWhere);
+      for(i=0; i<pTab->nCol && !bDelete; i++){
+        Column *pCol = &pTab->aCol[i];
+        if( pCol->colFlags & COLFLAG_GENERATED ) bDelete = callsHost(0, sqlite3ColumnExpr(pTab, pCol));
+      }
+      bCheck = bDelete || callsHost(pTab->pCheck, 0);
+      bWrite = bCheck;
+      for(i=0; i<pTab->nCol && !bWrite; i++) bWrite = callsHost(0, sqlite3ColumnExpr(pTab, &pTab->aCol[i]));
+      if( !bWrite ) continue;
+      key(s, pTab->zName); sqlite3_str_appendchar(s, 1, '{');
+      kv_bool(s, "deletes", bDelete);
+      kv_bool(s, "checks", bCheck);
+      key(s, "columns"); sqlite3_str_appendchar(s, 1, '[');
+      {
+        u8 *aCalls = virtualCalls(pTab);
+        for(i=0; aCalls && i<pTab->nCol; i++){
+          if( aCalls[i] ){ js(s, pTab->aCol[i].zCnName); sqlite3_str_appendchar(s, 1, ','); }
+        }
+        sqlite3_free(aCalls);
+      }
+      closeArr(s); sqlite3_str_appendchar(s, 1, ',');
+      closeObj(s); sqlite3_str_appendchar(s, 1, ',');
+    }
+  }
+  closeObj(s);
+}
+
+/* A DEFAULT names its functions unresolved: SQLite checks none as it makes the table, and refuses
+** an INSERT that takes the default where the function is missing. Each one this build lacks is the
+** application's, so the replay stubs it, as the retry above stubs one a CHECK or an index calls. */
+static int stubMissing(Walker *pWalker, Expr *p){
+  (void)pWalker;
+  if( p->op==TK_FUNCTION && !ExprHasProperty(p, EP_IntValue) && sqlite3FindFunction(gDb, p->u.zToken, -2, SQLITE_UTF8, 0)==0 ){
+    sqlite3_create_function_v2(gDb, p->u.zToken, -1, SQLITE_UTF8|SQLITE_DETERMINISTIC|SQLITE_INNOCUOUS, 0, hostFunctionStub, 0, 0, 0);
+  }
+  return WRC_Continue;
+}
+static void stubDefaults(void){
+  Walker w;
+  int iDb, i;
+  memset(&w, 0, sizeof(w));
+  w.xExprCallback = stubMissing;
+  for(iDb=0; iDb<gDb->nDb; iDb++){
+    Schema *pSchema = gDb->aDb[iDb].pSchema;
+    HashElem *e;
+    for(e=pSchema ? sqliteHashFirst(&pSchema->tblHash) : 0; e; e=sqliteHashNext(e)){
+      Table *pTab = (Table*)sqliteHashData(e);
+      if( !IsOrdinaryTable(pTab) ) continue;
+      for(i=0; i<pTab->nCol; i++) if( !(pTab->aCol[i].colFlags & COLFLAG_GENERATED) ) sqlite3WalkExpr(&w, sqlite3ColumnExpr(pTab, &pTab->aCol[i]));
+    }
+  }
+}
+
+/* A function the statement calls, by its name, as SQLite's authorizer is asked of each, in a view
+** it reads too (statementAuth): whether it is the host's (hostDefines); or else, where SQLite does not mark it innocuous, which it does of a
+** function with side effects, its name. Every other is this build's, SQLite's own (which leaves
+** out load_extension), or a known extension's stand-in, and computes a value from its arguments.
+** One definition of the name for any argument count decides for every count. A call past the
+** last place for a name is taken as the host's, whose code may reach anything. */
+static void callSeen(const char *zName){
+  FuncDef *p;
+  int unsafe = 0, i, n = sqlite3Strlen30(zName);
+  if( hostDefines(zName) ){ gHostCall = 1; return; }
+  for(p=(FuncDef*)sqlite3HashFind(&gDb->aFunc, zName); p; p=p->pNext){
+    if( p->xSFunc!=knownFunctionStub && (p->funcFlags & SQLITE_FUNC_UNSAFE)!=0 ) unsafe = 1;
+  }
+  for(p=n ? sqlite3FunctionSearch(SQLITE_FUNC_HASH(sqlite3UpperToLower[(u8)zName[0]], n), zName) : 0; p; p=p->pNext){
+    if( (p->funcFlags & SQLITE_FUNC_UNSAFE)!=0 ) unsafe = 1;
+  }
+  if( !unsafe ) return;
+  for(i=0; i<gnUnsafe; i++) if( sqlite3StrICmp(gUnsafe[i], zName)==0 ) return;
+  if( gnUnsafe==(int)(sizeof(gUnsafe)/sizeof(gUnsafe[0])) ){ gHostCall = 1; return; }
+  gUnsafe[gnUnsafe] = sqlite3_mprintf("%s", zName);
+  for(i=0; gUnsafe[gnUnsafe] && gUnsafe[gnUnsafe][i]; i++) gUnsafe[gnUnsafe][i] = (char)sqlite3Tolower(gUnsafe[gnUnsafe][i]);
+  gnUnsafe++;
+}
 
 /* ---- libSQL's own SQL ------------------------------------------------------------------------ */
 
@@ -1271,8 +1536,8 @@ static void openLibsql(sqlite3_str *errors, int turso){
   for(i=0; i<N; i++){
     const struct TursoFunction *f = &aTurso[i];
     if( aHas[i] ) continue;
-    if( f->cKind=='a' ) rc = sqlite3_create_function_v2(gDb, f->zName, f->nArg, f->flags, 0, 0, hostFunctionStub, hostFinalStub, 0);
-    else rc = sqlite3_create_function_v2(gDb, f->zName, f->nArg, f->flags, 0, hostFunctionStub, 0, 0, 0);
+    if( f->cKind=='a' ) rc = sqlite3_create_function_v2(gDb, f->zName, f->nArg, f->flags, 0, 0, knownFunctionStub, knownFinalStub, 0);
+    else rc = sqlite3_create_function_v2(gDb, f->zName, f->nArg, f->flags, 0, knownFunctionStub, 0, 0, 0);
     if( rc!=SQLITE_OK ) functionError(errors, f->zName);
   }
   /* This build has none of Turso's own, which are all scalar. One with a minimum count takes any
@@ -1282,9 +1547,9 @@ static void openLibsql(sqlite3_str *errors, int turso){
   for(i=0; turso && i<(int)(sizeof(aTursoEngine)/sizeof(aTursoEngine[0])); i++){
     const struct TursoFunction *f = &aTursoEngine[i];
     int n;
-    if( sqlite3_create_function_v2(gDb, f->zName, f->nArg < -1 ? -1 : f->nArg, f->flags, 0, hostFunctionStub, 0, 0, 0)!=SQLITE_OK ){ functionError(errors, f->zName); continue; }
+    if( sqlite3_create_function_v2(gDb, f->zName, f->nArg < -1 ? -1 : f->nArg, f->flags, 0, knownFunctionStub, 0, 0, 0)!=SQLITE_OK ){ functionError(errors, f->zName); continue; }
     for(n=0; n<-f->nArg && f->nArg<-1; n++){
-      if( sqlite3_create_function_v2(gDb, f->zName, n, f->flags, 0, hostFunctionStub, 0, 0, 0)!=SQLITE_OK
+      if( sqlite3_create_function_v2(gDb, f->zName, n, f->flags, 0, knownFunctionStub, 0, 0, 0)!=SQLITE_OK
        || sqlite3_create_function_v2(gDb, f->zName, n, f->flags, 0, 0, 0, 0, 0)!=SQLITE_OK ){ functionError(errors, f->zName); break; }
     }
   }
@@ -1315,6 +1580,28 @@ static void functionError(sqlite3_str *errors, const char *zName){
   closeObj(errors); sqlite3_str_appendchar(errors, 1, ',');
 }
 
+/* Runs a replay step, its error in *pzErr. A CHECK, an index's expression or a generated column
+** that calls a function the host's connection does not have (an extension the application loads,
+** such as sqlite-jsonschema's jsonschema_matches) stops CREATE TABLE and CREATE INDEX, though reading
+** the table never calls it: SQLite resolves those expressions when it creates them. The function is
+** the application's, so the replay stubs it, as it stubs the host's own, and runs the step again. A
+** statement that calls it itself is still refused by functionAuth. */
+/* SQLite's own message, with SQLITE_ERROR, which other failures share: the test of a CHECK that
+** calls jsonschema_matches in src/sqlite.rs fails if a release rewords it. */
+static int replayStep(const char *zDdl, char **pzErr){
+  static const char zNoFunction[] = "no such function: ";
+  const int flags = SQLITE_UTF8|SQLITE_DETERMINISTIC|SQLITE_INNOCUOUS;
+  int nTry, rc = SQLITE_OK;
+  for(nTry=0; nTry<16; nTry++){
+    rc = sqlite3_exec(gDb, zDdl, 0, 0, pzErr);
+    if( rc==SQLITE_OK || *pzErr==0 || strncmp(*pzErr, zNoFunction, sizeof(zNoFunction)-1)!=0 ) break;
+    if( sqlite3FindFunction(gDb, &(*pzErr)[sizeof(zNoFunction)-1], -2, SQLITE_UTF8, 0)!=0
+     || sqlite3_create_function_v2(gDb, &(*pzErr)[sizeof(zNoFunction)-1], -1, flags, 0, hostFunctionStub, 0, 0, 0)!=SQLITE_OK ) break;
+    sqlite3_free(*pzErr); *pzErr = 0;
+  }
+  return rc;
+}
+
 /* Whether a replay step that failed is no failure: the statement creates one of SQLite's own
 ** tables, which sqlite_schema lists like any other. The replay has made sqlite_sequence itself
 ** with the first AUTOINCREMENT table, and a virtual table's shadow tables with the virtual table;
@@ -1333,7 +1620,7 @@ static int internalTable(const char *zDdl, const char *zErr){
     /* Defensive mode makes the schema read-only whatever this says; replayAuth stays on. */
     sqlite3_db_config(gDb, SQLITE_DBCONFIG_DEFENSIVE, 0, (int*)0);
     sqlite3_db_config(gDb, SQLITE_DBCONFIG_WRITABLE_SCHEMA, 1, (int*)0);
-    ok = sqlite3_exec(gDb, zDdl, 0, 0, &zErr2)==SQLITE_OK;
+    ok = replayStep(zDdl, &zErr2)==SQLITE_OK;
     sqlite3_db_config(gDb, SQLITE_DBCONFIG_WRITABLE_SCHEMA, 0, (int*)0);
     sqlite3_db_config(gDb, SQLITE_DBCONFIG_DEFENSIVE, 1, (int*)0);
     if( !ok && zErr2 ){
@@ -1360,12 +1647,70 @@ static int internalTable(const char *zDdl, const char *zErr){
 /* What the schema replay may run: anything but an ATTACH, a DETACH (VACUUM INTO attaches the file
 ** it writes) or a PRAGMA given a value, none of which a schema needs, and which may reach past the
 ** connection (hard_heap_limit sets the whole process's, temp_store_directory names a directory). A
-** PRAGMA that only reads is let through: FTS3 and R*Tree read page_size as they create a table. */
+** PRAGMA that only reads is let through: FTS3 and R*Tree read page_size as they create a table. It
+** also notes each table a virtual table's module makes as it is created, which SQLite asks about
+** before it checks whether a table of that name exists (shadowsReplaced). */
 static int replayAuth(void *pArg, int code, const char *z1, const char *z2, const char *z3, const char *zInside){
-  (void)pArg; (void)z1; (void)z3; (void)zInside;
+  (void)pArg; (void)z3; (void)zInside;
   if( code==SQLITE_ATTACH || code==SQLITE_DETACH ) return SQLITE_DENY;
   if( code==SQLITE_PRAGMA && z2!=0 ) return SQLITE_DENY;
+  if( code==SQLITE_CREATE_TABLE && gDb->pVtabCtx ){
+    sqlite3_free(gModuleTable);
+    gModuleTable = sqlite3_mprintf("%s", z1);
+  }
   return SQLITE_OK;
+}
+
+/* Statements, as rows of one column add them (statementRow). */
+typedef struct Statements Statements;
+struct Statements {
+  char **azSql;
+  int n;
+};
+static int statementRow(void *pArg, int nCol, char **azVal, char **azCol){
+  Statements *p = (Statements*)pArg;
+  char **azSql = sqlite3_realloc64(p->azSql, sizeof(char*)*(sqlite3_uint64)(p->n+1));
+  (void)nCol; (void)azCol;
+  if( azSql==0 ) return 1;
+  p->azSql = azSql;
+  p->azSql[p->n++] = sqlite3_mprintf("%s", azVal[0]);
+  return 0;
+}
+
+/* Whether a virtual table's step that failed is made after all, in place of tables its module makes
+** that were there already. SQLite writes a virtual table's shadow tables after it, but VACUUM writes
+** the ordinary tables first and the virtual tables last, with the views and triggers, so in its order
+** the replay has made the shadow tables from their own rows. The module stops at the first one it
+** finds, gModuleTable: it is dropped, empty as every table of the replay is, and the step runs again,
+** until the module has made its own. The indexes that were on them are then made again. A step that
+** fails for another reason leaves the replay as it was, with the error it last failed with in *pzErr. */
+static int shadowsReplaced(const char *zDdl, char **pzErr){
+  Statements indexes = {0, 0};
+  int i, made = 0, dropped;
+  if( gModuleTable==0 ) return 0;
+  sqlite3_exec(gDb, "SAVEPOINT reylo_shadows", 0, 0, 0);
+  while( !made && gModuleTable ){
+    char *zIndex = sqlite3_mprintf("SELECT sql FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL AND tbl_name=%Q COLLATE nocase", gModuleTable);
+    char *zDrop = sqlite3_mprintf("DROP TABLE main.\"%w\"", gModuleTable);
+    sqlite3_exec(gDb, zIndex, statementRow, &indexes, 0);
+    dropped = sqlite3_exec(gDb, zDrop, 0, 0, 0)==SQLITE_OK;
+    sqlite3_free(zIndex); sqlite3_free(zDrop);
+    if( !dropped ) break;
+    sqlite3_free(*pzErr); *pzErr = 0;
+    sqlite3_exec(gDb, "SAVEPOINT reylo_step", 0, 0, 0);
+    made = replayStep(zDdl, pzErr)==SQLITE_OK;
+    if( !made ) sqlite3_exec(gDb, "ROLLBACK TO reylo_step", 0, 0, 0);
+    sqlite3_exec(gDb, "RELEASE reylo_step", 0, 0, 0);
+  }
+  for(i=0; i<indexes.n; i++){
+    char *zErr = 0;
+    if( made ) replayStep(indexes.azSql[i], &zErr);
+    sqlite3_free(zErr); sqlite3_free(indexes.azSql[i]);
+  }
+  sqlite3_free(indexes.azSql);
+  if( !made ) sqlite3_exec(gDb, "ROLLBACK TO reylo_shadows", 0, 0, 0);
+  sqlite3_exec(gDb, "RELEASE reylo_shadows", 0, 0, 0);
+  return made;
 }
 
 /* Whether a replay step is an index of an access method SQLite does not have, as Turso's own
@@ -1395,6 +1740,17 @@ static int methodIndex(const char *zDdl){
     return 0;
   }
   return 0;
+}
+
+/* Runs a replay step, and whatever makes one that failed no failure: SQLITE_OK where it is made,
+** else its error in *pzErr. A trigger is wanted for its header alone, which it has given where
+** it fails. */
+static int replayMade(const char *zDdl, char **pzErr){
+  const int nHeaders = gnHeaders;
+  sqlite3_free(gModuleTable); gModuleTable = 0;
+  if( replayStep(zDdl, pzErr)==SQLITE_OK || gnHeaders!=nHeaders ) return SQLITE_OK;
+  if( shadowsReplaced(zDdl, pzErr) || internalTable(zDdl, *pzErr) || methodIndex(zDdl) ) return SQLITE_OK;
+  return SQLITE_ERROR;
 }
 
 /* A CREATE TRIGGER's header as SQLite's grammar read it: its table, its timing (`before`, which an
@@ -1456,42 +1812,101 @@ static void settleTriggers(void){
   }
   sqlite3_free(zDrop); sqlite3_free(zMake);
   closeArr(gHeaders);
-  gTriggers = sqlite3_str_finish(gHeaders); gHeaders = 0;
+  gReplay->zTriggers = sqlite3_str_finish(gHeaders); gHeaders = 0;
 }
 
-/* Replays the DDL into a fresh in-memory database; errors are reported, not fatal. The host's
-** functions are registered first, so a view, an index or a CHECK that calls one replays too: the
-** ones it registers on its connection (azFn), and of the ones its SQLite lists (azHost, with the
-** argument count and 's', 'a' or 'w' for a scalar, an aggregate or a window function; nHost is
-** negative when it lists none), every one this build has no function of that name for. */
-static int openSchema(
+/* Connects every virtual table of the replay. SQLite connects one when a statement first reads
+** it, and FTS5's and R*Tree's connections run SQL of their own on the connection, which a
+** statement's prepare would capture as the statement's own (FTS5's read of its config table where
+** an INSERT was written). Creating one connects it, but a step that fails after it changed the
+** schema (a virtual table of a module the replay lacks) resets every table, so they are all
+** connected here, once the DDL has replayed and before any statement is prepared. */
+static void connectVirtualTables(void){
+  sqlite3_str *s = sqlite3_str_new(0);
+  char *zRead;
+  const char *z;
+  int iDb;
+  for(iDb=0; iDb<gDb->nDb; iDb++){
+    Schema *pSchema = gDb->aDb[iDb].pSchema;
+    HashElem *e;
+    for(e=pSchema ? sqliteHashFirst(&pSchema->tblHash) : 0; e; e=sqliteHashNext(e)){
+      Table *pTab = (Table*)sqliteHashData(e);
+      if( IsVirtual(pTab) ) sqlite3_str_appendf(s, "SELECT 1 FROM \"%w\".\"%w\";", gDb->aDb[iDb].zDbSName, pTab->zName);
+    }
+  }
+  zRead = sqlite3_str_finish(s);
+  for(z=zRead; z && *z; ){
+    sqlite3_stmt *pRead = 0;
+    const char *zTail = 0;
+    sqlite3_prepare_v2(gDb, z, -1, &pRead, &zTail);
+    sqlite3_finalize(pRead);
+    if( zTail==0 || zTail==z ) break;
+    z = zTail;
+  }
+  sqlite3_free(zRead);
+}
+
+/* Everything openSchema builds a replay from, written so that no two inputs write the same key: the
+** counts, then each field followed by a NUL byte, which no field can hold. A host that lists no
+** functions (nHost negative) builds the replay one that lists none does. */
+static char *replayKey(
   const char *const *azDdl, int nDdl, const char *const *azFn, const int *aFnArg, int nFn,
-  const char *const *azHost, const int *aHostArg, const char *zHostType, int nHost, sqlite3_str *errors
+  const char *const *azHost, const int *aHostArg, const char *zHostType, int nHost, int *pnKey
 ){
   sqlite3_str *k = sqlite3_str_new(0);
-  char *zKey;
+  int i;
+  if( nHost<0 ) nHost = 0;
+  sqlite3_str_appendf(k, "%d %d %d", nFn, nHost, nDdl);
+  sqlite3_str_appendchar(k, 1, 0);
+  for(i=0; i<nFn; i++){
+    sqlite3_str_appendall(k, azFn[i]); sqlite3_str_appendchar(k, 1, 0);
+    sqlite3_str_appendf(k, "%d", aFnArg[i]); sqlite3_str_appendchar(k, 1, 0);
+  }
+  for(i=0; i<nHost; i++){
+    sqlite3_str_appendall(k, azHost[i]); sqlite3_str_appendchar(k, 1, 0);
+    sqlite3_str_appendf(k, "%d %c", aHostArg[i], zHostType[i]); sqlite3_str_appendchar(k, 1, 0);
+  }
+  for(i=0; i<nDdl; i++){ sqlite3_str_appendall(k, azDdl[i]); sqlite3_str_appendchar(k, 1, 0); }
+  *pnKey = sqlite3_str_length(k);
+  if( sqlite3_str_errcode(k)!=SQLITE_OK ){ sqlite3_free(sqlite3_str_finish(k)); return 0; }
+  return sqlite3_str_finish(k);
+}
+
+/* Closes a replay that is no longer kept, and frees what it holds. Its virtual tables are
+** disconnected as it closes, and no statement of the analysis outlives it, so it closes at once:
+** one that could not would stay counted open. */
+static void replayFree(Replay *p){
+  if( p->db && sqlite3_close(p->db)==SQLITE_OK ) gnOpen--;
+  sqlite3_free(p->zKey);
+  sqlite3_free(p->zErrors);
+  sqlite3_free(p->zTriggers);
+  sqlite3_free(p);
+}
+
+/* Takes a replay out of those kept and closes it. */
+static void replayDrop(Replay *p){
+  Replay **pp;
+  for(pp=&gReplays; *pp; pp=&(*pp)->pNext){
+    if( *pp==p ){ *pp = p->pNext; gnReplays--; break; }
+  }
+  replayFree(p);
+}
+
+/* Replays the DDL into the replay's fresh in-memory database; errors are reported, not fatal. The
+** host's functions are registered first, so a view, an index or a CHECK that calls one replays too:
+** the ones it registers on its connection (azFn), and of the ones its SQLite lists (azHost, with the
+** argument count and 's', 'a' or 'w' for a scalar, an aggregate or a window function; nHost is
+** negative when it lists none), every one this build has no function of that name for. */
+static void replayBuild(
+  Replay *p, const char *const *azDdl, int nDdl, const char *const *azFn, const int *aFnArg, int nFn,
+  const char *const *azHost, const int *aHostArg, const char *zHostType, int nHost, sqlite3_str *errors
+){
   char *aMissing = 0;
-  int i, rc;
+  int *aFailed;           /* the steps that failed, and their errors */
+  char **azFailed;
+  int i, j, rc, made, nFailed = 0;
   const int flags = SQLITE_UTF8|SQLITE_DETERMINISTIC|SQLITE_INNOCUOUS;
   const int nBefore = sqlite3_str_length(errors);
-  for(i=0; i<nFn; i++){ sqlite3_str_appendf(k, "%s/%d", azFn[i], aFnArg[i]); sqlite3_str_appendchar(k, 1, '\2'); }
-  for(i=0; i<nHost; i++){ sqlite3_str_appendf(k, "%s/%d/%c", azHost[i], aHostArg[i], zHostType[i]); sqlite3_str_appendchar(k, 1, '\3'); }
-  for(i=0; i<nDdl; i++){ sqlite3_str_appendall(k, azDdl[i]); sqlite3_str_appendchar(k, 1, '\1'); }
-  zKey = sqlite3_str_finish(k);
-  if( zKey==0 ) zKey = sqlite3_mprintf("");
-  /* A replay kept from an earlier statement reports what it reported then, so every statement
-  ** analyzed against the schema can say which of its steps failed. */
-  if( gDb && gDdlKey && strcmp(gDdlKey, zKey)==0 ){
-    sqlite3_free(zKey);
-    if( gReplayErrors ) sqlite3_str_appendall(errors, gReplayErrors);
-    return SQLITE_OK;
-  }
-  if( gDb ){ sqlite3_close(gDb); gDb = 0; }
-  sqlite3_free(gTriggers); gTriggers = 0;
-  sqlite3_free(gDdlKey); gDdlKey = zKey;
-  sqlite3_free(gReplayErrors); gReplayErrors = 0;
-  rc = sqlite3_open(":memory:", &gDb);
-  if( rc!=SQLITE_OK ) return rc;
   /* The replay runs whatever text the database's sqlite_schema holds, more than one statement to a
   ** row included, and a database file is anyone's to commit, opened by the type check in an editor
   ** and in CI: nothing it runs may reach past this in-memory connection. The connection attaches no
@@ -1508,14 +1923,20 @@ static int openSchema(
     if( sqlite3_create_function_v2(gDb, azFn[i], aFnArg[i], flags, 0, hostFunctionStub, 0, 0, 0)!=SQLITE_OK ) functionError(errors, azFn[i]);
   }
   /* Which of the host SQLite's functions this build lacks is settled before any stub is made: a
-  ** stub for one argument count must not hide that the next row's count is missing too. */
+  ** stub for one argument count must not hide that the next row's count is missing too. So is
+  ** each the host lists as none SQLite builds in (its kind in capitals) under a name this build has
+  ** only as one SQLite builds in: the host's connection registers it, or an extension loads it, in
+  ** the built-in's place (an application's own `lower()`), and its code is the host's. */
   if( nHost>0 ) aMissing = sqlite3_malloc64((sqlite3_uint64)nHost);
-  for(i=0; aMissing && i<nHost; i++) aMissing[i] = sqlite3FindFunction(gDb, azHost[i], -2, SQLITE_UTF8, 0)==0;
+  for(i=0; aMissing && i<nHost; i++){
+    aMissing[i] = sqlite3FindFunction(gDb, azHost[i], -2, SQLITE_UTF8, 0)==0 || (zHostType[i]>='A' && zHostType[i]<='Z' && builtinOnly(azHost[i]));
+  }
   for(i=0; aMissing && i<nHost; i++){
     int nArg = aHostArg[i]<0 ? -1 : aHostArg[i];
+    const char cKind = (char)sqlite3Tolower(zHostType[i]);
     if( !aMissing[i] ) continue;
-    if( zHostType[i]=='w' ) rc = sqlite3_create_window_function(gDb, azHost[i], nArg, flags, 0, hostFunctionStub, hostFinalStub, hostFinalStub, hostFunctionStub, 0);
-    else if( zHostType[i]=='a' ) rc = sqlite3_create_function_v2(gDb, azHost[i], nArg, flags, 0, 0, hostFunctionStub, hostFinalStub, 0);
+    if( cKind=='w' ) rc = sqlite3_create_window_function(gDb, azHost[i], nArg, flags, 0, hostFunctionStub, hostFinalStub, hostFinalStub, hostFunctionStub, 0);
+    else if( cKind=='a' ) rc = sqlite3_create_function_v2(gDb, azHost[i], nArg, flags, 0, 0, hostFunctionStub, hostFinalStub, 0);
     else rc = sqlite3_create_function_v2(gDb, azHost[i], nArg, flags, 0, hostFunctionStub, 0, 0, 0);
     if( rc!=SQLITE_OK ) functionError(errors, azHost[i]);
   }
@@ -1525,37 +1946,50 @@ static int openSchema(
   gHeaders = sqlite3_str_new(0); gStandIns = sqlite3_str_new(0); gnHeaders = 0;
   sqlite3_str_appendchar(gHeaders, 1, '[');
   reylo_trigger_hook = triggerHook;
+  /* A step may read what a later one makes, where sqlite_schema lists it first: an FTS4 table takes
+  ** its columns from its content view as it is made, and a view made again after it comes after it.
+  ** So the steps that fail run again once the rest have, until a round makes no more of them, and
+  ** only those that still fail are reported, with the error they first failed with: a row of more
+  ** than one statement fails again on what its first run made. */
+  aFailed = sqlite3_malloc64(sizeof(int)*(sqlite3_uint64)(nDdl>0 ? nDdl : 1));
+  azFailed = sqlite3_malloc64(sizeof(char*)*(sqlite3_uint64)(nDdl>0 ? nDdl : 1));
   for(i=0; i<nDdl; i++){
     char *zErr = 0;
-    int nTry, rcExec = SQLITE_OK;
-    const int nHeaders = gnHeaders;
-    /* A CHECK, an index's expression or a generated column that calls a function the host's
-    ** connection does not have (an extension the application loads, such as sqlite-jsonschema's
-    ** jsonschema_matches) stops CREATE TABLE and CREATE INDEX, though reading the table never
-    ** calls it: SQLite resolves those expressions when it creates them. The function is the
-    ** application's, so the replay stubs it, as it stubs the host's own, and runs the statement
-    ** again. A statement that calls it itself is still refused by functionAuth. */
-    /* SQLite's own message, with SQLITE_ERROR, which other failures share: the test of a CHECK
-    ** that calls jsonschema_matches in src/sqlite.rs fails if a release rewords it. */
-    static const char zNoFunction[] = "no such function: ";
-    for(nTry=0; nTry<16; nTry++){
-      rcExec = sqlite3_exec(gDb, azDdl[i], 0, 0, &zErr);
-      if( rcExec==SQLITE_OK || zErr==0 || strncmp(zErr, zNoFunction, sizeof(zNoFunction)-1)!=0 ) break;
-      if( sqlite3FindFunction(gDb, &zErr[sizeof(zNoFunction)-1], -2, SQLITE_UTF8, 0)!=0
-       || sqlite3_create_function_v2(gDb, &zErr[sizeof(zNoFunction)-1], -1, flags, 0, hostFunctionStub, 0, 0, 0)!=SQLITE_OK ) break;
-      sqlite3_free(zErr); zErr = 0;
-    }
-    /* A trigger is wanted for its header alone, which it has given. */
-    if( rcExec!=SQLITE_OK && gnHeaders==nHeaders && !internalTable(azDdl[i], zErr) && !methodIndex(azDdl[i]) ){
-      sqlite3_str_appendchar(errors, 1, '{');
-      kv_int(errors, "index", i);
-      kv_str(errors, "message", zErr);
-      closeObj(errors); sqlite3_str_appendchar(errors, 1, ',');
+    if( replayMade(azDdl[i], &zErr)!=SQLITE_OK ){
+      if( aFailed && azFailed ){ aFailed[nFailed] = i; azFailed[nFailed++] = zErr; zErr = 0; }
+      else{
+        sqlite3_str_appendchar(errors, 1, '{');
+        kv_int(errors, "index", i);
+        kv_str(errors, "message", zErr);
+        closeObj(errors); sqlite3_str_appendchar(errors, 1, ',');
+      }
     }
     sqlite3_free(zErr);
   }
+  for(made=nFailed>0; made; ){
+    made = 0;
+    for(j=0; j<nFailed; j++){
+      char *zErr = 0;
+      if( aFailed[j]<0 ) continue;
+      if( replayMade(azDdl[aFailed[j]], &zErr)==SQLITE_OK ){ aFailed[j] = -1; made = 1; }
+      sqlite3_free(zErr);
+    }
+  }
+  for(j=0; j<nFailed; j++){
+    if( aFailed[j]>=0 ){
+      sqlite3_str_appendchar(errors, 1, '{');
+      kv_int(errors, "index", aFailed[j]);
+      kv_str(errors, "message", azFailed[j]);
+      closeObj(errors); sqlite3_str_appendchar(errors, 1, ',');
+    }
+    sqlite3_free(azFailed[j]);
+  }
+  sqlite3_free(aFailed); sqlite3_free(azFailed);
+  sqlite3_free(gModuleTable); gModuleTable = 0;
   reylo_trigger_hook = 0;
   settleTriggers();
+  connectVirtualTables();
+  stubDefaults();
   /* The statement is prepared as the application's SQLite prepares it, which writes a virtual
   ** table's shadow table directly unless the application turns defensive mode on itself. */
   sqlite3_set_authorizer(gDb, 0, 0);
@@ -1566,7 +2000,45 @@ static int openSchema(
   ** SQLite always reads a schema it loads from a file that way, whatever the build. */
   sqlite3_db_config(gDb, SQLITE_DBCONFIG_DQS_DML, 0, (int*)0);
   sqlite3_db_config(gDb, SQLITE_DBCONFIG_DQS_DDL, 0, (int*)0);
-  if( sqlite3_str_length(errors)>nBefore ) gReplayErrors = sqlite3_mprintf("%s", sqlite3_str_value(errors)+nBefore);
+  if( sqlite3_str_length(errors)>nBefore ) p->zErrors = sqlite3_mprintf("%s", sqlite3_str_value(errors)+nBefore);
+}
+
+/* Opens the replay of the schema the DDL and the host's functions make, which the statement is
+** prepared on: one kept from an earlier statement, built from exactly the same, or a new one. */
+static int openSchema(
+  const char *const *azDdl, int nDdl, const char *const *azFn, const int *aFnArg, int nFn,
+  const char *const *azHost, const int *aHostArg, const char *zHostType, int nHost, sqlite3_str *errors
+){
+  Replay **pp, *p;
+  int nKey = 0, rc;
+  char *zKey = replayKey(azDdl, nDdl, azFn, aFnArg, nFn, azHost, aHostArg, zHostType, nHost, &nKey);
+  if( zKey==0 ) return SQLITE_NOMEM;
+  /* A replay kept from an earlier statement reports what it reported then, so every statement
+  ** analyzed against the schema can say which of its steps failed. */
+  for(pp=&gReplays; (p = *pp)!=0; pp=&p->pNext){
+    if( p->nKey!=nKey || memcmp(p->zKey, zKey, nKey)!=0 ) continue;
+    sqlite3_free(zKey);
+    *pp = p->pNext; p->pNext = gReplays; gReplays = p;
+    if( p->zErrors ) sqlite3_str_appendall(errors, p->zErrors);
+    gReplay = p; gDb = p->db;
+    return SQLITE_OK;
+  }
+  /* Room is made before the new one is built, so no more than MAX_REPLAYS are ever open. */
+  if( gnReplays>=MAX_REPLAYS ){
+    for(p=gReplays; p->pNext; p=p->pNext){}
+    replayDrop(p);
+  }
+  p = sqlite3_malloc(sizeof(*p));
+  if( p==0 ){ sqlite3_free(zKey); return SQLITE_NOMEM; }
+  memset(p, 0, sizeof(*p));
+  p->zKey = zKey; p->nKey = nKey;
+  rc = sqlite3_open(":memory:", &p->db);
+  if( p->db ) gnOpen++;
+  if( rc!=SQLITE_OK ){ replayFree(p); return rc; }
+  gnBuilt++;
+  gReplay = p; gDb = p->db;
+  replayBuild(p, azDdl, nDdl, azFn, aFnArg, nFn, azHost, aHostArg, zHostType, nHost, errors);
+  p->pNext = gReplays; gReplays = p; gnReplays++;
   return SQLITE_OK;
 }
 
@@ -1606,9 +2078,19 @@ static int functionAuth(void *pArg, int code, const char *z1, const char *zFn, c
 
 /* SQLite asks this of everything the statement does as it is prepared: a PRAGMA's name, with its
 ** schema left off and its quotes, and whether it is given a value, `PRAGMA x = v` or `PRAGMA x(v)`,
-** are recorded as SQLite read them; every function call is functionAuth's to answer, where the host
-** listed its SQLite's functions. */
+** are recorded as SQLite read them, and so is each function it calls, in a view it reads too
+** (callSeen); every function call is functionAuth's to answer, where the host listed its SQLite's
+** functions. A PRAGMA given a value acts as SQLite prepares it, on the replay
+** (`full_column_names` would name the columns of every later statement on it), so the replay is
+** closed once the statement is analyzed, and the next statement gets one built afresh; but for one
+** whose value SQLite reads as what to describe or check (PragFlg_Result1: `table_info(t)`). */
 static int statementAuth(void *pArg, int code, const char *z1, const char *z2, const char *z3, const char *zInside){
+  if( gDb->pVtabCtx!=0 ) return SQLITE_OK; /* a module's own statement (skipHook) */
+  if( code==SQLITE_PRAGMA && z1 && z2 ){
+    const PragmaName *pPragma = pragmaLocate(z1);
+    if( pPragma && (pPragma->mPragFlg & PragFlg_Result1)==0 ) gReplay->bChanged = 1;
+  }
+  if( code==SQLITE_FUNCTION && z2 ) callSeen(z2);
   if( code==SQLITE_PRAGMA && gPragma==0 && z1 ){
     sqlite3_str *s = sqlite3_str_new(0);
     char *z, *c;
@@ -1672,16 +2154,18 @@ static char *missingSchema(const char *zSql, const char *zMsg, int *piOfst, int 
 /* The version of the tree's format, reylo_sqlite_analyze's first member: TREE_VERSION in
 ** src/sqlite_tree.rs, which refuses a tree of another. A change to what either side reads or writes
 ** moves both. */
-#define REYLO_TREE_VERSION 8
+#define REYLO_TREE_VERSION 10
 
 /*
 ** Analyzes one statement against the schema DDL, with the host's scalar functions (azFn[i] taking
 ** aFnArg[i] arguments, -1 for any number) registered on the replay, its columns named as zSent,
 ** the same statement as the application runs it, names them (zSql when it is null), and the functions of the
-** host's SQLite (azHost[i] taking aHostArg[i] arguments, of type zHostType[i]; nHost is negative
+** host's SQLite (azHost[i] taking aHostArg[i] arguments, of type zHostType[i], in capitals for one
+** it does not build in; nHost is negative
 ** when the host did not list them, and every function this build has is then taken to exist).
 ** Returns a JSON document (free with reylo_sqlite_free): { version, statement, dml, updateFrom,
-** returning, ddlSelect, tables, virtualTables, triggers, pragma, columns, params, readonly, error, schemaErrors }.
+** returning, ddlSelect, tables, virtualTables, hostTables, views, hostCalls, unsafeCalls, triggers, pragma, columns, params,
+** readonly, error, schemaErrors }.
 */
 char *reylo_sqlite_analyze(
   const char *const *azDdl, int nDdl, const char *zSql, const char *zSent, const char *const *azFn, const int *aFnArg, int nFn,
@@ -1704,7 +2188,7 @@ char *reylo_sqlite_analyze(
     return sqlite3_str_finish(out);
   }
   gStmt = sqlite3_str_new(0); gDml = sqlite3_str_new(0); gReturning = sqlite3_str_new(0); gUpdateFrom = sqlite3_str_new(0); gDdlSelect = sqlite3_str_new(0);
-  gCaptured = 0; gInsertSelect = 0; gUpdateFromNext = 0; gnTables = 0; gnVirtual = 0; gTooDeep = 0; gTooTall = 0; gDepth = 0; gFrames = 0; gInView = 0;
+  gCaptured = 0; gInsertSelect = 0; gUpdateFromNext = 0; gTables.n = 0; gVirtual.n = 0; gViews.n = 0; gHostCall = 0; gnUnsafe = 0; gTooDeep = 0; gTooTall = 0; gDepth = 0; gFrames = 0; gInView = 0; gArm = 0; gnArms = 0;
   gHost = azHost; gnHost = nHost; gExtra = azFn; gnExtra = nFn; gnDenied = 0; gDeniedView = 0; gDeniedFn = 0; gPragma = 0;
   sqlite3_set_authorizer(gDb, statementAuth, 0);
   installHooks(1);
@@ -1770,7 +2254,13 @@ char *reylo_sqlite_analyze(
     kv_bool(out, "readonly", sqlite3_stmt_readonly(pStmt));
     key(out, "tables"); tables(out); sqlite3_str_appendchar(out, 1, ',');
     key(out, "virtualTables"); virtualTables(out); sqlite3_str_appendchar(out, 1, ',');
-    key(out, "triggers"); sqlite3_str_appendall(out, gTriggers ? gTriggers : "[]"); sqlite3_str_appendchar(out, 1, ',');
+    key(out, "hostTables"); hostTables(out); sqlite3_str_appendchar(out, 1, ',');
+    key(out, "views"); views(out); sqlite3_str_appendchar(out, 1, ',');
+    kv_bool(out, "hostCalls", gHostCall);
+    key(out, "unsafeCalls"); sqlite3_str_appendchar(out, 1, '[');
+    for(i=0; i<gnUnsafe; i++){ js(out, gUnsafe[i]); sqlite3_str_appendchar(out, 1, ','); }
+    closeArr(out); sqlite3_str_appendchar(out, 1, ',');
+    key(out, "triggers"); sqlite3_str_appendall(out, gReplay->zTriggers ? gReplay->zTriggers : "[]"); sqlite3_str_appendchar(out, 1, ',');
     key(out, "pragma"); sqlite3_str_appendall(out, gPragma ? gPragma : "null"); sqlite3_str_appendchar(out, 1, ',');
   }
   key(out, "schemaErrors"); sqlite3_str_appendall(out, sqlite3_str_value(schemaErrors) ? sqlite3_str_value(schemaErrors) : "[]");
@@ -1784,11 +2274,22 @@ char *reylo_sqlite_analyze(
   sqlite3_free(gDeniedView); gDeniedView = 0;
   sqlite3_free(gDeniedFn); gDeniedFn = 0;
   sqlite3_free(gPragma); gPragma = 0;
+  for(i=0; i<gnUnsafe; i++) sqlite3_free(gUnsafe[i]);
+  gnUnsafe = 0;
   gHost = gExtra = 0; gnHost = gnExtra = 0;
+  if( gReplay->bChanged ) replayDrop(gReplay);
+  gReplay = 0; gDb = 0;
   return sqlite3_str_finish(out);
 }
 
 void reylo_sqlite_free(char *p){ sqlite3_free(p); }
+
+/* How many replays are kept, how many replay connections are open and how many replays were ever
+** built, and how many may be kept: for the tests of their upkeep (src/sqlite_tree.rs). */
+int reylo_sqlite_replays(int *pnKept, int *pnOpen, int *pnBuilt){
+  *pnKept = gnReplays; *pnOpen = gnOpen; *pnBuilt = gnBuilt;
+  return MAX_REPLAYS;
+}
 
 /* The version of this SQLite, as "3.53.4": the one that prepares every statement the engine types. */
 const char *reylo_sqlite_version(void){ return sqlite3_libversion(); }

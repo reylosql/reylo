@@ -104,6 +104,13 @@ test("a Postgres row value is an object of its fields, each decoded and bound as
   refuse("(x,1)", /^TypeError: public\.address, an object of its fields \(street, zip, tags, at, spot, boxes\); got "\(x,1\)"\.$/);
   refuse({ stret: "x" }, /^TypeError: public\.address, which has no field "stret"; its fields are street, zip, tags, at, spot, boxes\.$/);
   refuse({ spot: "(1,2)" }, /^TypeError: public\.address, whose field "spot" is a point, \{ x: number; y: number \}; got "\(1,2\)"\.$/);
+  // A composite with a `never` field refuses explicit null and any value; omission follows `optional`.
+  const optNever = record([field("a", pg("int4")), field("b", { kind: "never" }, false, true)], "public.opt_never");
+  assert.equal(postgresLiteral(optNever, { a: 1 }, (m) => assert.fail(m)), '("1",)');
+  assert.throws(() => postgresLiteral(optNever, { a: 1, b: null }, (m) => { throw new TypeError(m); }), /whose field "b" is never, which holds no value; got null/);
+  assert.throws(() => postgresLiteral(optNever, { a: 1, b: "x" }, (m) => { throw new TypeError(m); }), /whose field "b" is never, which holds no value; got "x"/);
+  const reqNever = record([field("a", pg("int4")), field("b", { kind: "never" })], "public.req_never");
+  assert.throws(() => postgresLiteral(reqNever, { a: 1 }, (m) => { throw new TypeError(m); }), /whose field "b" is never, which holds no value; got undefined/);
 });
 
 test("a range is an object of its bounds and their brackets, each bound in its subtype's form, and goes back as the text it came from", () => {
@@ -835,10 +842,10 @@ test("MySQL: a VECTOR is an array of its floats on every driver that reads one, 
   const w: QueryModule<"mysql"> = { dialect: "mysql", sql: "insert into items (v) values (to_vector(:v))", params: ["v"], inputs: { v: { type: vector } } };
   const seen: unknown[][] = [];
   await execute({ query: async () => [[], []] as [unknown, unknown], execute: async (_: unknown, v?: unknown[]) => (seen.push(v!), [[], []] as [unknown, unknown]) } as never, w, { v: floats });
-  await execute({ query: async (_: string, v: unknown) => (seen.push(v as unknown[]), []), batch: async () => [] } as never, w, { v: floats });
+  await execute({ query: async () => [], execute: async (_: string, v: unknown) => (seen.push(v as unknown[]), []), batch: async () => [] } as never, w, { v: floats });
   await execute({ unsafe: async (_: string, v?: unknown[]) => (seen.push(v!), []), commitDistributed: async () => {} } as never, w, { v: floats });
   await execute({ execute: async (_: string, v: unknown[]) => (seen.push(v), { rows: [] }) } as never, w, { v: floats });
-  await execute({ batch: async () => ({}), query: async (_: string, v: unknown) => (seen.push(v as unknown[]), []) } as never, w, { v: null });
+  await execute({ batch: async () => ({}), query: async () => [], execute: async (_: string, v: unknown) => (seen.push(v as unknown[]), []) } as never, w, { v: null });
   assert.deepEqual(seen, [...Array(4).fill(["[1,2.5,-3,0.10000000149011612]"]), [null]]);
   // A VECTOR keeps -0, which JSON.stringify writes as 0.
   await execute({ query: async () => [[], []] as [unknown, unknown], execute: async (_: unknown, v?: unknown[]) => (seen.push(v!), [[], []] as [unknown, unknown]) } as never, w, { v: [-0, 1] });
@@ -929,6 +936,21 @@ test("a value goes into a document as JSON.stringify writes it, but for NaN, the
   // A value written as it is, and a BigInt, which JSON.stringify throws on, as its digits.
   assert.equal(writeJson({ big: new RawJson("12345678901234567890") }, "sqlite", fail), `{"big":12345678901234567890}`);
   assert.equal(writeJson({ z: -0, big: 1n }, "postgres", fail), `{"z":-0,"big":1}`);
+  // A document written as it is keeps every number and string as its text says, a key that names
+  // an index first as in any object.
+  const documents = { plain: new RawJson(`{"1":1,"b":[true,null,"x",2.5e-7]}`), kept: new RawJson(String.raw`{"z":-0e0,"n":123456789012345678901,"s":"a","1":2,"a":[1.0,9e999]}`) };
+  assert.equal(writeJson(documents, "sqlite", fail), String.raw`{"plain":{"1":1,"b":[true,null,"x",2.5e-7]},"kept":{"1":2,"z":-0e0,"n":123456789012345678901,"s":"a","a":[1.0,9e999]}}`);
+});
+
+test("a value refused inside a document is named by its JSON Pointer, however deep, past a shared object or a toJSON()", () => {
+  const fail = (message: string): never => {
+    throw new TypeError(message);
+  };
+  assert.throws(() => writeJson({ x: [{ "a/b": { "~": NaN } }] }, "mysql", fail, "/root"), /^TypeError: at \/root\/x\/0\/a~1b\/~0 is NaN, which MySQL holds no value for/);
+  assert.throws(() => writeJson({ list: [1, { n: 2n ** 63n }] }, "sqlite", fail), /^TypeError: at \/list\/1\/n is the BigInt 9223372036854775808, which SQLite reads from JSON as a float/);
+  const shared = { ok: 1 };
+  assert.throws(() => writeJson({ a: shared, b: [shared, { c: shared, bad: [Infinity] }] }, "postgres", fail), /^TypeError: at \/b\/1\/bad\/0 is Infinity, which JSON holds no number for/);
+  assert.throws(() => writeJson({ doc: { toJSON: () => ({ inner: [1, { "x~y": -Infinity }] }) } }, "mysql", fail), /^TypeError: at \/doc\/inner\/1\/x~0y is -Infinity, which MySQL holds no value for/);
 });
 
 test("a row converts each name's last column by that column's own mask, by position beside the columns", () => {

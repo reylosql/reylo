@@ -1,0 +1,1 @@
+select i.id, (select jsonb_build_object('cost', max(j.cost), 'costs', jsonb_agg(max(j.cost)) over (), 'sums', jsonb_object_agg(j.tag, max(j.id) + i.id) over ()) from items j group by j.id, j.tag order by j.id limit 1) as doc from items i

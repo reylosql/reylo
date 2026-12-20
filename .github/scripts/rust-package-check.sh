@@ -5,11 +5,9 @@
 # 1. `cargo package` packs every published crate and builds each one from its own tarball, against
 #    the tarballs of the others, so a crate that reads a file its package doesn't carry, or names
 #    a dependency crates.io can't resolve, fails here rather than for whoever installs it.
-# 2. New projects, each in a directory of its own, depend on `reylo` (and one on `reylo-build`) by
-#    version alone, each of Reylo's crates resolved to its packed copy, and their statements are
-#    typed at compile time against a database made from their schema, then run: one on sqlx 0.9,
-#    the default, and one on sqlx 0.8 for each of Postgres and MySQL, which no workspace member can
-#    be, since a workspace builds `reylo` once with every member's features.
+# 2. New projects depend on the packed crates by version alone: queries typed as the crate builds
+#    on sqlx 0.9 and 0.8, then modules generated separately, with and without migrations. Each
+#    builds outside the workspace so no other member's features can affect it.
 #
 # REYLO_TEST_PG names the Postgres server, and REYLO_TEST_MYSQL the MySQL one, whose schema is loaded
 # with the client in MYSQL_CONTAINER, else the mysql on the PATH. Run it after
@@ -21,12 +19,18 @@ server=${pg%/*}
 root=$(pwd)
 
 # The published crates, each with its version, from the workspace's own manifests.
-crates=$(cargo metadata --no-deps --format-version 1 --locked | python3 -c '
+metadata=$(cargo metadata --no-deps --format-version 1 --locked)
+crates=$(python3 -c '
 import json, sys
 for p in json.load(sys.stdin)["packages"]:
     if p["publish"] is None:
         print(p["name"], p["version"])
-')
+' <<<"$metadata")
+runtime_features=$(python3 -c '
+import json, sys
+features = next(p["features"] for p in json.load(sys.stdin)["packages"] if p["name"] == "reylo")
+print(",".join("reylo/" + name for name in features if name not in ("default", "macros", "migrate", "sqlx_0_8")))
+' <<<"$metadata")
 echo "$crates"
 flags=$(awk '{ printf "-p %s ", $1 }' <<<"$crates")
 
@@ -153,16 +157,16 @@ fn main() {
 EOF
 migrations "$project" text
 cat > "$project/src/main.rs" <<EOF
-#[reylo::query("select id, name, nickname from users where id = :id")]
+#[reylo::sql("select id, name, nickname from users where id = :id")]
 mod get_user {}
 
-#[reylo::query("select count(*) as n from users")]
+#[reylo::sql("select count(*) as n from users")]
 mod count_users {}
 
-#[reylo::query("select id, embedding from users where embedding = :embedding")]
+#[reylo::sql("select id, embedding from users where embedding = :embedding")]
 mod by_embedding {}
 
-#[reylo::query("select addr from hosts where addr <<= :net::cidr")]
+#[reylo::sql("select addr from hosts where addr <<= :net::cidr")]
 mod within {}
 
 mod queries {
@@ -205,7 +209,7 @@ echo '::endgroup::'
 project="$projects/fresh-sqlx08"
 mkdir -p "$project/src"
 manifest fresh-sqlx08 '[dependencies]
-reylo = { version = "='"$version"'", default-features = false, features = ["sqlx_0_8", "postgres", "migrate", "rust_decimal", "chrono", "pgvector", "ipnet", "mac_address", "bit-vec"] }
+reylo = { version = "='"$version"'", default-features = false, features = ["sqlx_0_8", "postgres", "macros", "migrate", "rust_decimal", "chrono", "pgvector", "ipnet", "mac_address", "bit-vec"] }
 sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "rust_decimal", "chrono"] }
 # The pgvector of the project, whose Vector and HalfVector the queries take, with its sqlx support on,
 # which Cargo resolves to sqlx 0.9: the vectors go through the codec of reylo on sqlx 0.8 all the same.
@@ -226,40 +230,59 @@ create domain half_embedding as halfvec(2);
 create domain embedding as vector(2);
 create table domain_arrays (id int primary key, addrs address[] not null, nets network[] not null, macs hardware[] not null, flags flag_bits[] not null, halves half_embedding[] not null, embeddings embedding[] not null);
 insert into domain_arrays values (1, '{10.0.0.5/8}', '{10.0.0.0/8}', '{08:00:2b:01:02:03}', '{101}', '{"[1,2.5]"}', '{"[1,2]"}');
+create type tag_pair as (label varchar(30), rank int4);
+create table extra_types (id int primary key, clock timetz not null, span int4range not null, pair tag_pair not null, tsv tsvector not null, doc xml not null);
+insert into extra_types values (1, '09:30:00+02', '[1,5)', row('alpha', 7)::tag_pair, 'cat:1 dog:2'::tsvector, '<a/>');
 EOF
 migrations "$project" text
 cat > "$project/src/main.rs" <<EOF
 use futures_util::StreamExt;
 
-#[reylo::query("select id, status from items where name <> :name order by id")]
+#[reylo::sql("select id, status from items where name <> :name order by id")]
 mod other_items {}
 
-#[reylo::query("select id from items where status = :status")]
+#[reylo::sql("select id from items where status = :status")]
 mod items_by_status {}
 
-#[reylo::query("select price from items where id = :id")]
+#[reylo::sql("select price from items where id = :id")]
 mod price {}
 
-#[reylo::query("select due from items where id = :id")]
+#[reylo::sql("select due from items where id = :id")]
 mod due {}
 
-#[reylo::query("select id, embedding from items where embedding = :embedding")]
+#[reylo::sql("select id, embedding from items where embedding = :embedding")]
 mod item_by_embedding {}
 
-#[reylo::query("select addr, net, mac, flags, half from hosts where net = :net::cidr and mac = :mac and flags = :flags and half = :half")]
+#[reylo::sql("select addr, net, mac, flags, half from hosts where net = :net::cidr and mac = :mac and flags = :flags and half = :half")]
 mod host {}
 
-#[reylo::query("select addrs, nets, macs, flags, halves, embeddings from domain_arrays where id = 1")]
+#[reylo::sql("select addrs, nets, macs, flags, halves, embeddings from domain_arrays where id = 1")]
 mod domain_arrays {}
 
-#[reylo::query("update domain_arrays set addrs = :addrs, nets = :nets, macs = :macs, flags = :flags, halves = :halves, embeddings = :embeddings where id = 1")]
+#[reylo::sql("update domain_arrays set addrs = :addrs, nets = :nets, macs = :macs, flags = :flags, halves = :halves, embeddings = :embeddings where id = 1")]
 mod set_domain_arrays {}
+
+#[reylo::sql("insert into items :items::rows(id int4 not null, name text not null, status text not null, price numeric) returning id, name, price")]
+mod insert_items {}
+
+#[reylo::sql("select clock, span, pair, tsv, doc from extra_types where id = 1")]
+mod get_extra_types {}
+
+#[reylo::sql("update extra_types set clock = :clock, span = :span, pair = :pair, tsv = :tsv, doc = :doc where id = 1")]
+mod set_extra_types {}
+
+#[reylo::sql("select '24:00:00+00'::timetz as t")]
+mod midnight_timetz {}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
 $(migrate_main PgPool)
     let pool = sqlx::PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL")).await?;
     // A text parameter the rows' stream borrows.
+    let name = String::from("a");
+    let mut inline = reylo::query!("select id from items where name <> \$1", &name).stream(&pool);
+    assert_eq!(inline.next().await.expect("one row")?.id, 2);
+    drop(inline);
     let rows: Vec<other_items::Row> = other_items::Query { name: "a" }.stream(&pool).map(|row| row.expect("a row")).collect().await;
     assert_eq!(rows.len(), 1);
     // A value of the enum the CHECK lists, whose encoder writes into the buffer each sqlx version
@@ -304,6 +327,18 @@ $(migrate_main PgPool)
     .await?;
     assert_eq!(changed, 1);
     assert_eq!(domain_arrays::Query.run(&mut *tx).await?.expect("a row"), a);
+    // Structured parameters (`::rows`) work on sqlx 0.8 even without sqlx's `json` feature enabled.
+    let added = insert_items::Query {
+        items: vec![insert_items::Item { id: 10, name: "c".into(), status: "draft".into(), price: Some("9.99".parse()?) }],
+    }
+    .run(&mut *tx)
+    .await?;
+    assert_eq!((added[0].id, added[0].name.as_str(), added[0].price.map(|d| d.to_string()).as_deref()), (10, "c", Some("9.99")));
+    // timetz, ranges, composites, tsvector and xml on sqlx 0.8 (plus 24:00:00 refusal).
+    let ex = get_extra_types::Query.run(&mut *tx).await?.expect("extra");
+    assert_eq!((ex.clock.time.to_string().as_str(), ex.pair.label.as_deref(), ex.pair.rank, ex.tsv.as_str(), ex.doc.as_str()), ("09:30:00", Some("alpha"), Some(7), "'cat':1 'dog':2", "<a/>"));
+    assert_eq!(set_extra_types::Query { clock: ex.clock.clone(), span: ex.span.clone(), pair: set_extra_types::TagPair { label: ex.pair.label.clone(), rank: ex.pair.rank }, tsv: ex.tsv.clone(), doc: ex.doc.clone() }.run(&mut *tx).await?, 1);
+    assert!(midnight_timetz::Query.run(&mut *tx).await.is_err());
     tx.rollback().await?;
     println!("a project on sqlx 0.8 built Reylo from its packages, ran its Postgres queries and migrated a database");
     Ok(())
@@ -320,25 +355,46 @@ echo '::endgroup::'
 project="$projects/fresh-sqlx08-mysql"
 mkdir -p "$project/src"
 manifest fresh-sqlx08-mysql '[dependencies]
-reylo = { version = "='"$version"'", default-features = false, features = ["sqlx_0_8", "mysql", "migrate"] }
+reylo = { version = "='"$version"'", default-features = false, features = ["sqlx_0_8", "mysql", "macros", "migrate"] }
 sqlx = { version = "0.8", default-features = false, features = ["mysql", "runtime-tokio"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }' > "$project/Cargo.toml"
 cat > "$project/schema.sql" <<'EOF'
 create table words (id int primary key, word varchar(20) collate utf8mb4_bin not null);
 insert into words values (1, 'Hello');
+create table spots (id int primary key, pin point not null);
+insert into spots values (1, ST_GeomFromText('POINT(1 2)'));
 EOF
 migrations "$project" 'varchar(20)'
 cat > "$project/src/main.rs" <<EOF
-#[reylo::query("select word from words where id = :id")]
+#[reylo::sql("select word from words where id = :id")]
 mod word {}
+
+#[reylo::sql("insert into words :words::rows(id int not null, word varchar(20) not null)")]
+mod insert_words {}
+
+#[reylo::sql("select pin from spots where id = 1")]
+mod get_spot {}
+
+#[reylo::sql("update spots set pin = :pin where id = 1")]
+mod set_spot {}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
 $(migrate_main MySqlPool)
     let pool = sqlx::MySqlPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL")).await?;
     // sqlx 0.8 reads no text of a binary collation into a String; Reylo's decoder does.
+    assert_eq!(reylo::query!("select word from words where id = ?", 1).run(&pool).await?.expect("hello").word, "Hello");
     let word: String = word::Query { id: 1 }.run(&pool).await?.expect("hello").word;
     assert_eq!(word, "Hello");
+    let mut tx = pool.begin().await?;
+    let added = insert_words::Query { words: vec![insert_words::Word { id: 2, word: "World".into() }] }.run(&mut *tx).await?;
+    let stored: String = word::Query { id: 2 }.run(&mut *tx).await?.expect("world").word;
+    let pin: Vec<u8> = get_spot::Query.run(&mut *tx).await?.expect("spot").pin;
+    assert_eq!(pin.len(), 25);
+    assert_eq!(set_spot::Query { pin: pin.clone() }.run(&mut *tx).await?, 1);
+    assert_eq!(get_spot::Query.run(&mut *tx).await?.expect("spot").pin, pin);
+    tx.rollback().await?;
+    assert_eq!((added, stored.as_str()), (1, "World"));
     println!("a project on sqlx 0.8 built Reylo from its packages, ran its MySQL queries and migrated a database");
     Ok(())
 }
@@ -347,4 +403,86 @@ mysql_client -e 'drop database if exists reylo_fresh_sqlx08; create database rey
 mysql_client reylo_fresh_sqlx08 < "$project/schema.sql"
 echo '::group::a new project on sqlx 0.8 and MySQL'
 (cd "$project" && DATABASE_URL="$mysql/reylo_fresh_sqlx08" MIGRATE_URL="$mysql/reylo_fresh_sqlx08_migrate" cargo run -q)
+echo '::endgroup::'
+
+# --- Modules a generator wrote, with the macros off: no statement analyzed as the crate compiles ----
+# Generate outside the app so the generator's own dependencies can never mask a leak.
+project="$projects/fresh-codegen"
+generator="$projects/fresh-codegen-generator"
+mkdir -p "$project/src" "$project/queries" "$generator/src"
+manifest fresh-codegen '[dependencies]
+reylo = { version = "='"$version"'", default-features = false, features = ["sqlx_0_9", "postgres"] }
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+[features]
+migrate = ["reylo/migrate"]' > "$project/Cargo.toml"
+# What `reylo generate:rust-sqlx --out src/queries.rs` runs, from the crate's directory.
+manifest fresh-codegen-generator '[dependencies]
+reylo-build = "='"$version"'"' > "$generator/Cargo.toml"
+cat > "$generator/src/main.rs" <<'EOF'
+fn main() {
+    reylo_build::generate::rust_sqlx().input("queries").out("src/queries.rs").run().expect("the modules");
+}
+EOF
+cat > "$project/schema.sql" <<'EOF'
+create table users (id int primary key, name text not null, nickname text);
+insert into users values (1, 'ada', 'countess'), (2, 'bob', null);
+EOF
+cat > "$project/queries/get_user.sql" <<'EOF'
+select id, name, nickname from users where id = :id
+EOF
+migrations "$project" text
+cat > "$project/src/main.rs" <<EOF
+mod queries;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(feature = "migrate")]
+    {
+$(migrate_main PgPool)
+    }
+    let pool = sqlx::PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL")).await?;
+    let bob: Option<queries::get_user::Row> = queries::get_user::Query { id: 2 }.run(&pool).await?;
+    assert_eq!(bob.expect("bob").nickname, None);
+    Ok(())
+}
+EOF
+psql "$pg" -v ON_ERROR_STOP=1 -q -c 'drop database if exists reylo_fresh_codegen' -c 'create database reylo_fresh_codegen' -c 'drop database if exists reylo_fresh_codegen_migrate' -c 'create database reylo_fresh_codegen_migrate'
+psql "$server/reylo_fresh_codegen" -v ON_ERROR_STOP=1 -q -f "$project/schema.sql"
+echo '::group::a new project on the modules a generator wrote, with the macros off'
+(cd "$project" && DATABASE_URL="$server/reylo_fresh_codegen" cargo run -q --manifest-path "$generator/Cargo.toml")
+# A reverse lookup can succeed with no output for a disabled optional dependency. Check the
+# complete locked build graph instead, and require packages we know should be there.
+(
+  cd "$project"
+  cargo generate-lockfile -q
+  graph() {
+    cargo tree -q --locked -e normal,build --target all --prefix none --format '{p}' "$@" | awk '{print $1}' | sort -u
+  }
+  require() { grep -Fxq "$1" <<<"$packages" || { echo "missing dependency: $1" >&2; exit 1; }; }
+  forbid() { if grep -Fxq "$1" <<<"$packages"; then echo "unexpected dependency: $1" >&2; exit 1; fi; }
+  for features in '' migrate; do
+    packages=$(graph --features "$features")
+    require reylo
+    require sqlx-postgres
+    if [ "$features" = migrate ]; then
+      require reylo-macros
+      require reylo-migrate
+    else
+      for dep in reylo-macros reylo-migrate reylo-engine reylo-engine-core reylo-sql; do forbid "$dep"; done
+    fi
+    for dep in reylo-build reylo-engine-postgres tokio-postgres ring rustls; do forbid "$dep"; done
+    env -u DATABASE_URL cargo build -q --locked --features "$features"
+    DATABASE_URL="$server/reylo_fresh_codegen" MIGRATE_URL="$server/reylo_fresh_codegen_migrate" "$CARGO_TARGET_DIR/debug/fresh-codegen"
+  done
+  # No database or type feature may silently turn the query macros back on.
+  packages=$(graph --features "$runtime_features")
+  require sqlx-mysql
+  require sqlx-sqlite
+  for dep in reylo-macros reylo-migrate reylo-build reylo-engine reylo-engine-core reylo-sql; do forbid "$dep"; done
+  packages=$(graph --features "$runtime_features,migrate")
+  require reylo-macros
+  forbid reylo-build
+  for dep in reylo-engine-postgres reylo-engine-mysql reylo-engine-sqlite; do forbid "$dep"; done
+)
 echo '::endgroup::'

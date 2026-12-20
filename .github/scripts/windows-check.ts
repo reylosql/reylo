@@ -8,7 +8,7 @@
 // the TLS files a URL or the environment names. With REYLO_WINDOWS_SQLSERVER set, it checks SQL Server
 // alone, as Windows reaches one: a named instance whose port SQL Server Browser gives, a named pipe,
 // and a LocalDB instance, each signed in to as the Windows user, in either spelling of the connection.
-import { spawnSync } from "node:child_process";
+import { execSync, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
@@ -20,7 +20,9 @@ const work = process.env.RUNNER_TEMP ?? tmpdir();
 const project = join(work, "reylo-windows");
 const failures: string[] = [];
 
-const posixRelative = (from: string, to: string) => relative(from, to).replace(/\\/g, "/");
+// This fresh project has no lockfile. Link the compiler and Node types the frozen install
+// already chose, so a new compiler release need not clear a second resolution's age check.
+const link = (...path: string[]) => `link:${relative(project, join(repo, ...path)).replace(/\\/g, "/")}`;
 rmSync(project, { recursive: true, force: true });
 mkdirSync(join(project, "queries"), { recursive: true });
 mkdirSync(join(project, "src"));
@@ -28,10 +30,10 @@ writeFileSync(join(project, "package.json"), JSON.stringify({
   name: "reylo-windows",
   private: true,
   type: "module",
-  dependencies: { reylo: `link:${posixRelative(project, join(repo, "dist", "reylo"))}` },
+  dependencies: { reylo: link("dist", "reylo") },
   devDependencies: {
-    "@types/node": "^26.6.1",
-    typescript: "7.1.0-dev.20261118.1",
+    "@types/node": link("node_modules", "@types", "node"),
+    typescript: link("node_modules", "typescript"),
   },
 }, null, 2));
 writeFileSync(join(project, "tsconfig.json"), JSON.stringify({
@@ -57,10 +59,17 @@ writeFileSync(join(project, "src", "main.ts"), [
 // that dist/reylo finds the engine as an install does.
 const environment = { ...process.env };
 delete environment.REYLO_ENGINE_PATH;
-run("nub", ["install"], project, true);
+execSync("nub install --offline", { cwd: project, env: environment, stdio: "inherit" });
+const modules = join(project, "node_modules");
+const session = join(modules, "reylo", "src", "analyze.js");
+const cli = join(modules, "reylo", "src", "cli.js");
+const tscPath = join(modules, "typescript", "bin", "tsc");
+for (const file of [session, cli, tscPath, join(modules, "@types", "node", "index.d.ts")]) {
+  if (!existsSync(file)) throw new Error(`nub install succeeded but ${file} is missing`);
+}
 
-function run(command: string, args: string[], cwd: string, shell = false, env: Record<string, string> = {}) {
-  const r = spawnSync(command, args, { cwd, encoding: "utf8", shell, env: { ...environment, ...env } });
+function run(command: string, args: string[], env: Record<string, string> = {}) {
+  const r = spawnSync(command, args, { cwd: project, encoding: "utf8", env: { ...environment, ...env } });
   return { status: r.status, out: `${r.stdout ?? ""}${r.stderr ?? ""}${r.error ? String(r.error) : ""}` };
 }
 
@@ -87,7 +96,7 @@ const loaderAnalysis = [
   `console.log(errors.length ? errors.join("\\n") : "typed");`,
   `process.exit(errors.length ? 1 : 0);`,
 ].join("\n");
-const sessionModule = pathToFileURL(join(project, "node_modules", "reylo", "src", "analyze.js")).href;
+const sessionModule = pathToFileURL(session).href;
 
 /**
  * One way to name the database: the loader must type the query, and so must `reylo analyze`, the
@@ -97,7 +106,7 @@ const sessionModule = pathToFileURL(join(project, "node_modules", "reylo", "src"
 function check(name: string, url: string, { env = {}, tsc = true, analyze = true, refused }: { env?: Record<string, string>; tsc?: boolean; analyze?: boolean; refused?: RegExp } = {}) {
   writeFileSync(join(project, ".reylo.yaml"), `direct_url: ${JSON.stringify(url)}\n`);
   rmSync(join(project, "reylo", ".cache"), { recursive: true, force: true });
-  const loader = run(process.execPath, ["--input-type=module", "-e", loaderAnalysis, sessionModule], project, false, env);
+  const loader = run(process.execPath, ["--input-type=module", "-e", loaderAnalysis, sessionModule], env);
   console.log(`\n== ${name}: ${url}\n${loader.out.trim()}`);
   if (refused) {
     if (loader.status !== 1 || !refused.test(loader.out)) failures.push(`${name}: the loader did not refuse it with ${refused}`);
@@ -105,13 +114,13 @@ function check(name: string, url: string, { env = {}, tsc = true, analyze = true
   }
   if (loader.status !== 0) failures.push(`${name}: the loader's analysis exited ${loader.status}`);
   if (analyze) {
-    const analyzed = run(process.execPath, [join(project, "node_modules", "reylo", "src", "cli.js"), "analyze", "queries/get_user.sql", "--format", "json"], project, false, env);
+    const analyzed = run(process.execPath, [cli, "analyze", "queries/get_user.sql", "--format", "json"], env);
     console.log(`reylo analyze: ${analyzed.status}\n${analyzed.out.trim()}`);
     if (analyzed.status !== 0 || !analyzed.out.includes(`"sql":"select id, name from users where id = `)) failures.push(`${name}: reylo analyze exited ${analyzed.status}`);
   }
   if (!tsc) return;
   rmSync(join(project, "reylo", ".cache"), { recursive: true, force: true });
-  const check = run(process.execPath, [join(project, "node_modules", "typescript", "bin", "tsc"), "--noEmit", "--runExternalCode"], project, false, env);
+  const check = run(process.execPath, [tscPath, "--noEmit", "--runExternalCode"], env);
   console.log(`tsc: ${check.status}${check.out.trim() ? `\n${check.out.trim()}` : ""}`);
   if (check.status !== 0) failures.push(`${name}: tsc exited ${check.status}`);
 }
@@ -133,7 +142,7 @@ const other = join(tmpdir(), "reylo db é");
 sqliteDb(join(other, "app.db"));
 console.log(`\nproject on ${project.slice(0, 2)}, temporary directory ${tmpdir()}`);
 check("another directory, a space and an accent in its name", `file:${join(other, "app.db")}`);
-subst = run("subst", ["R:", other], project);
+subst = run("subst", ["R:", other]);
 if (subst.status === 0) check("a subst drive", "file:R:\\app.db");
 else failures.push(`subst: ${subst.out}`);
 const unc = `\\\\localhost\\${other.slice(0, 1)}$${other.slice(2)}\\app.db`;
@@ -185,6 +194,6 @@ if (sqlserverOnly) {
   check("SQL Server, a named instance with no Browser to ask", String.raw`Server=127.0.0.2\NOPE;Database=reylo_windows;Integrated Security=true;Connect Timeout=5`, { tsc: false, analyze: false, refused: /SQL Server Browser on 127\.0\.0\.2 \(UDP port 1434\) gave no port for the instance NOPE/ });
 }
 
-if (subst?.status === 0) run("subst", ["R:", "/D"], project);
+if (subst?.status === 0) run("subst", ["R:", "/D"]);
 console.log(failures.length ? `\n${failures.length} failed:\n${failures.map((f) => `- ${f}`).join("\n")}` : "\nevery case passed");
 process.exit(failures.length ? 1 : 0);

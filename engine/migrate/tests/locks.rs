@@ -2,10 +2,11 @@
 //! builds `v1.sql` with `seed.sql`'s rows (a few million, so that reading them all takes time),
 //! plans to `v2.sql`, and runs the plan's lock-safe files (`reylo_migrate::locks`) while another
 //! connection runs `writer.sql` over and over. The writer's longest wait for a lock, read off
-//! `pg_stat_activity` by a third connection, must stay short, and the
-//! files must reach `v2.sql`. The same plan, run as one file the way it was written before the
-//! lock-safe shape, must make the writer wait several times longer: that is what shows the case
-//! measures a lock at all. Run against the server `REYLO_TEST_PG` names, skipped where it is not set.
+//! `pg_locks` by a third connection and timed by the server from the wait's own start, must stay
+//! short, and the files must reach `v2.sql`. The same plan, run as one file the way it was written
+//! before the lock-safe shape, must make the writer wait several times longer: that is what shows
+//! the case measures a lock at all. Run against the server `REYLO_TEST_PG` names, skipped where it
+//! is not set.
 
 use reylo_migrate::catalog::{catalog, difference};
 use reylo_migrate::db::{with_database, Db};
@@ -36,6 +37,31 @@ fn read(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
+/// How long the session `pid` names has been waiting for a lock, as the server times it: from the
+/// start of the wait it is in (`pg_locks.waitstart`) to now, or zero when it waits for none. Each
+/// wait is timed from its own start, so two waits with a stretch of running between them never
+/// count as one, however long a reading of them is held up.
+async fn waiting(db: &mut Db, pid: i32) -> Duration {
+    let rows = db.rows(&format!("select coalesce(max(extract(epoch from clock_timestamp() - waitstart)), 0)::text as s from pg_locks where pid = {pid} and not granted")).await.unwrap();
+    Duration::from_secs_f64(rows[0].text("s").parse::<f64>().unwrap().max(0.0))
+}
+
+/// The same readings for the continuous watch and for the control that misses the gap between waits.
+struct Monitor {
+    db: Db,
+    longest: Duration,
+}
+
+impl Monitor {
+    async fn connect(url: &str) -> Self {
+        Self { db: Db::connect(url, &std::env::temp_dir()).await.unwrap(), longest: Duration::ZERO }
+    }
+
+    async fn sample(&mut self, pid: i32) {
+        self.longest = self.longest.max(waiting(&mut self.db, pid).await);
+    }
+}
+
 /// Runs `files` in order, each as `deploy` runs a file, while a second connection runs `writer`
 /// over and over: the writer's longest wait, and how many times it ran.
 async fn with_writer(url: &str, db: &mut Db, files: &[String], writer: &str) -> Result<(Duration, usize), String> {
@@ -60,25 +86,19 @@ async fn with_writer(url: &str, db: &mut Db, files: &[String], writer: &str) -> 
         db.close().await;
         runs
     });
-    // What the writer waits for is read off the server, every few milliseconds: only time spent
-    // waiting for a lock counts, never a write made slow by a scan sharing the machine.
     let (monitor_url, flag, watched, monitor_ready) = (url.to_string(), stop.clone(), pid.clone(), ready.clone());
     let monitor = tokio::spawn(async move {
-        let mut db = Db::connect(&monitor_url, &std::env::temp_dir()).await.unwrap();
+        let mut monitor = Monitor::connect(&monitor_url).await;
         monitor_ready.fetch_add(1, Ordering::Relaxed);
-        let (mut longest, mut since): (Duration, Option<Instant>) = (Duration::ZERO, None);
         while !flag.load(Ordering::Relaxed) {
             let p = watched.load(Ordering::Relaxed);
-            let waiting = p != 0 && db.rows(&format!("select wait_event_type = 'Lock' as w from pg_stat_activity where pid = {p}")).await.unwrap().first().is_some_and(|r| r.flag("w"));
-            match (waiting, since) {
-                (true, None) => since = Some(Instant::now()),
-                (true, Some(at)) => longest = longest.max(at.elapsed()),
-                (false, _) => since = None,
+            if p != 0 {
+                monitor.sample(p).await;
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        db.close().await;
-        longest
+        monitor.db.close().await;
+        monitor.longest
     });
     // The writer is running, and the monitor reading it, before the first file is: a fixed pause
     // let a slow connection miss a file's whole lock, which then measured as no wait at all.
@@ -187,4 +207,59 @@ async fn postgres_locks() {
     }
     admin.close().await;
     assert!(failures.is_empty(), "{} cases failed:\n\n{}", failures.len(), failures.join("\n\n"));
+}
+
+/// Sample two lock waits but miss the one-second gap between them. A monitor that joins
+/// consecutive sightings of a blocked writer counts that gap as time spent waiting.
+#[tokio::test(flavor = "current_thread")]
+async fn waits_read_apart_stay_apart() {
+    let Ok(base) = std::env::var("REYLO_TEST_PG") else {
+        eprintln!("skipped: REYLO_TEST_PG is not set");
+        return;
+    };
+    let here = std::env::temp_dir();
+    let name = format!("locks_apart_{}", std::process::id());
+    let mut admin = Db::connect(&base, &here).await.unwrap();
+    admin.exec(&format!("drop database if exists {name} with (force)")).await.unwrap();
+    admin.exec(&format!("create database {name}")).await.unwrap();
+    let url = with_database(&base, &name);
+    let control = tokio::time::timeout(Duration::from_secs(60), async move {
+        let mut holder = Db::connect(&url, &here).await.unwrap();
+        holder.exec("create table t (id int primary key, n int); insert into t values (1, 1)").await.unwrap();
+        let mut writer = Db::connect(&url, &here).await.unwrap();
+        let pid: i32 = writer.rows("select pg_backend_pid() as p").await.unwrap()[0].text("p").parse().unwrap();
+        let mut monitor = Monitor::connect(&url).await;
+        let mut upper = Duration::ZERO;
+        for (gap_ms, hold_ms) in [(0, 100), (1000, 200)] {
+            tokio::time::sleep(Duration::from_millis(gap_ms)).await;
+            holder.exec("begin; lock table t in access exclusive mode").await.unwrap();
+            let hold = Duration::from_millis(hold_ms);
+            let update = writer.exec("update t set n = n where id = 1");
+            tokio::pin!(update);
+            tokio::select! {
+                result = &mut update => panic!("the writer finished before its lock wait was sampled: {result:?}"),
+                _ = async {
+                    while waiting(&mut holder, pid).await.is_zero() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    monitor.sample(pid).await;
+                    tokio::time::sleep(hold).await;
+                    monitor.sample(pid).await;
+                } => {}
+            }
+            // The wait is still going. Bound the reading by its actual age, not the speed of the runner.
+            upper = upper.max(waiting(&mut holder, pid).await);
+            assert!((hold..=upper).contains(&monitor.longest), "longest wait {:?}, expected {hold:?} to {upper:?}", monitor.longest);
+            holder.exec("commit").await.unwrap();
+            update.await.unwrap();
+        }
+        monitor.db.close().await;
+        writer.close().await;
+        holder.close().await;
+    });
+    // A failed assertion or query must not leave the test database behind.
+    let result = tokio::spawn(control).await;
+    admin.exec(&format!("drop database if exists {name} with (force)")).await.unwrap();
+    admin.close().await;
+    result.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic())).expect("the two lock waits did not finish within a minute");
 }

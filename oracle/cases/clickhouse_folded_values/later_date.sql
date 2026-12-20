@@ -1,0 +1,1 @@
+SELECT CASE WHEN EXISTS (SELECT 1 FROM t2_996) THEN [1] WHEN {p:String} < '2004-01-01' THEN [CAST('a' AS Int64)] END AS a, toDate({p:String}) AS n

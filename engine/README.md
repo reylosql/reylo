@@ -6,7 +6,7 @@ The engine is the SQL analysis: parsing, placeholders, types, nullability, neste
 | --- | --- | --- |
 | `reylo-engine-core` | `core/` | The request protocol (`api`) and its host (`host`), the `Database` trait each database implements (`database`), the placeholder lexer (`lex`), the project file (`config`), Reylo Type Defs, the type descriptor format of `spec/index.ts` (`types`) and its JSON Schema (`schema`, `schema_type`), structured parameters (`structured`), the tables a statement reads and writes (`fresh`), the shape vocabulary (`shape`), the engine's stack (`stack`), the replay loop (`replay`) and the fingerprint (`fingerprint`) |
 | `reylo-sql` | `syntax/` | Lossless syntax trees for every dialect: Postgres's and SQLite's parsers, generated from each database's own grammar, and a lexer and structural reader for MySQL, ClickHouse and SQL Server ([README](./syntax/README.md)) |
-| `reylo-engine-postgres` | `postgres/` | The type registry (`pgtypes`), the analysis (`postgres`, `analyze`, `infer`, `cardinality`, `jsonshape`, `levels`, `returning`, and `bodies` for the SQL functions a statement calls) and the server-side handshake (`extension`) |
+| `reylo-engine-postgres` | `postgres/` | The type registry (`pgtypes`), the analysis (`postgres`, `analyze`, `infer`, `cardinality`, `jsonshape`, `levels`, `returning`, and `bodies` for the SQL functions a statement calls) |
 | `reylo-engine-sqlite` | `sqlite/` | SQLite's amalgamation patched with the engine's hooks (`csrc/`, compiled by `build.rs`), its resolved tree (`sqlite_tree`) and the analysis over it (`sqlite`) |
 | `reylo-engine-mysql` | `mysql/` | The analysis over the server's prepare metadata (`mysql`, `mysql_shape`, `mysql_params`) and the statement's tree, which `reylo-sql` reads with TiDB's grammar |
 | `reylo-engine-clickhouse` | `clickhouse/` | The analysis over ClickHouse's own description of a statement (`clickhouse`), its types' names read into type descriptors (`types`), and the row count its query tree proves (`tree`); it parses no SQL |
@@ -15,6 +15,15 @@ The engine is the SQL analysis: parsing, placeholders, types, nullability, neste
 | `reylo-migrate` | `migrate/` | The migrations: their files and statements (`sql`), the databases they run on and the shadow databases they are checked on (`db`), the schema comparator (`catalog`), the replays and the cache of what they reached (`replay`, `cache`), the diff engine that plans a change from one schema to another (`diff/`), the lock that orders a locked project's migrations (`lock`), and the commands (`commands`) |
 | `reylo` | `cli/` | The binary: `reylo engine <database> [call]`, which serves the engine's program over stdin and stdout, the long-lived form and a one-shot one, and `reylo analyze`, which prints each statement's type descriptor from the project's database (`analyze`, `project`), and the commands of `migrate/` |
 | `reylo-engine-wasip2` | `wasip2/` | Postgres's program built to a `wasm32-wasip2` component for the docs site's playground, exporting `call` (the pure requests) and `serve` (the connection's). A Cargo workspace of its own, for its release profile (small code, no LTO), built with tokio's `--cfg tokio_unstable` for WASI's sockets |
+
+For Rust hosts, `reylo_engine_core::config::Project` holds `Option<yaml_serde::Value>` instead of `Option<serde_yaml::Value>` for its `schema, rest, api` fields.
+
+Existing calls such as `serde_yaml::from_value` keep compiling if you rename the dependency in `Cargo.toml`:
+
+```toml
+[dependencies]
+serde_yaml = { package = "yaml_serde", version = "0.10.7" }
+```
 
 The `.sql` loader hosts it: [src/engine.ts](../src/engine.ts) runs the `reylo` binary as `reylo engine <database>`, one child for the database and one for each connection, speaking JSON lines, and [src/native.ts](../src/native.ts) finds the binary: `REYLO_ENGINE_PATH`, else the platform package `@reylosql/engine-<platform>` the install holds, else the newer of a checkout's `target/release/reylo` and `target/debug/reylo`. The docs site's playground runs the WebAssembly component in the reader's tab and answers its needs from PGlite.
 

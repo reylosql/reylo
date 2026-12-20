@@ -1,0 +1,6 @@
+builtin_overload.sql: one () -> { quantities: json? }
+sql_json.sql: one () -> { notes: json string[]?, quantities: jsonb int64[]? }
+sql_json_query.sql: one () -> { notes: json string[]? }
+user_aggregate.sql: one () -> { notes: jsonb?, more: jsonb? }
+user_aggregate_in_object.sql: one () -> { doc: jsonb { notes: any } }
+user_scalar.sql: many () -> { doc: jsonb? }

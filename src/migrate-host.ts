@@ -88,7 +88,7 @@ type Exports = {
 };
 
 /** The version of the module's calls this host makes. */
-const ABI = 1;
+const ABI = 2;
 
 let compiled: Promise<object> | undefined;
 
@@ -138,22 +138,22 @@ async function instance() {
 
 /**
  * The project file's reader where no engine is installed: the deploy's module answers the engine's
- * `config` request with the same code (`reylo_engine_core::config`), so that the migrations are read
- * from the directory the file names.
+ * `config`, `envFiles` and `connection` requests with the same code (`reylo_engine_core::api::project_file`),
+ * so that the migrations are read from the directory the file names.
  */
 export async function projectFileReader(): Promise<{ call(request: object): unknown }> {
   const { x, put, read } = await instance();
   return {
     call: (request: object) => {
-      const { op, text } = request as { op?: string; text?: string };
-      if (op !== "config" || typeof text !== "string") return { status: "error", message: `the deploy's module answers no ${op} request` };
-      return JSON.parse(read(x.reylo_config(...put(text)))) as unknown;
+      const { op } = request as { op?: string };
+      if (op !== "config" && op !== "envFiles" && op !== "connection") return { status: "error", message: `the deploy's module answers no ${op} request` };
+      return JSON.parse(read(x.reylo_config(...put(JSON.stringify(request))))) as unknown;
     },
   };
 }
 
 /** Runs `reylo migrate deploy`, or `status`, on `connection` with the project's `files`, and answers as the command does; `release` puts back a session a run that stopped partway left, out of any transaction, without the run's lock. */
-export async function runOnHost(connection: HostConnection, files: DeployFiles, command: "deploy" | "status" | "release" = "deploy"): Promise<DeployRun> {
+export async function runOnHost(connection: HostConnection, files: DeployFiles, command: "deploy" | "status" | "release" = "deploy", driftCheck = true): Promise<DeployRun> {
   const { x, put, read } = await instance();
   const { setTimeout } = runtime();
   // A call that traps has stopped the module, whose message it kept: nothing else of it is called after.
@@ -170,7 +170,7 @@ export async function runOnHost(connection: HostConnection, files: DeployFiles, 
       throw new Error(`reylo: the deploy stopped${message ? `: ${message}` : ""}`);
     }
   };
-  const handle = call(() => x.reylo_start(...put(JSON.stringify({ command, dialect: connection.dialect, url: connection.url, turso: connection.turso === true, ...files }))));
+  const handle = call(() => x.reylo_start(...put(JSON.stringify({ command, dialect: connection.dialect, url: connection.url, turso: connection.turso === true, driftCheck, ...files }))));
   try {
     while (call(() => x.reylo_poll(handle)) === 0) {
       const request = JSON.parse(read(call(() => x.reylo_request(handle)))) as { op: string; sql: string; params: string[]; ms: number };

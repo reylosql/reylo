@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-const insertUsersSQL = `insert into users ("email", "name", "bio", "avatar", "role", "tags") SELECT "users"."email", "users"."name", "users"."bio", "users"."avatar", CASE WHEN ("reylo.e"."reylo.v" -> 'role') IS NOT NULL THEN "users"."role" ELSE ('member'::user_role)::user_role END, CASE WHEN ("reylo.e"."reylo.v" -> 'tags') IS NOT NULL THEN "users"."tags" ELSE ('{new}'::text[])::text[] END FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS "reylo.e"("reylo.v", "reylo.n"), jsonb_to_record("reylo.e"."reylo.v") AS "users"("email" text, "name" text, "bio" text, "avatar" bytea, "role" user_role, "tags" text[]) ORDER BY "reylo.e"."reylo.n"
+const insertUsersSQL = `insert into users ("email", "name", "bio", "avatar", "role", "tags", "created_at") SELECT "users"."email", "users"."name", "users"."bio", "users"."avatar", CASE WHEN ("reylo.e"."reylo.v" -> 'role') IS NOT NULL THEN "users"."role" ELSE ('member'::user_role)::user_role END, CASE WHEN ("reylo.e"."reylo.v" -> 'tags') IS NOT NULL THEN "users"."tags" ELSE ('{new}'::text[])::text[] END, CASE WHEN ("reylo.e"."reylo.v" -> 'created_at') IS NOT NULL THEN "users"."created_at" ELSE (now())::timestamp with time zone END FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS "reylo.e"("reylo.v", "reylo.n"), jsonb_to_record("reylo.e"."reylo.v") AS "users"("email" text, "name" text, "bio" text, "avatar" bytea, "role" user_role, "tags" text[], "created_at" timestamptz) ORDER BY "reylo.e"."reylo.n"
 returning id`
 
 // InsertUsersQuery is the statement in insert_users.sql, with its parameters.
@@ -24,12 +24,13 @@ type InsertUsersRow struct {
 
 // InsertUsersUser is each element of the parameter :users.
 type InsertUsersUser struct {
-	Email  string     `json:"email"`
-	Name   string     `json:"name"`
-	Bio    *string    `json:"bio"`
-	Avatar *JSONBytes `json:"avatar"`
-	Role   *UserRole  `json:"role,omitempty"`
-	Tags   *[]string  `json:"tags,omitempty"`
+	Email     string     `json:"email"`
+	Name      string     `json:"name"`
+	Bio       *string    `json:"bio"`
+	Avatar    *JSONBytes `json:"avatar"`
+	Role      *UserRole  `json:"role,omitempty"`
+	Tags      *[]string  `json:"tags,omitempty"`
+	CreatedAt *JSONTime  `json:"created_at,omitempty"`
 }
 
 // Run runs the statement and returns every row.

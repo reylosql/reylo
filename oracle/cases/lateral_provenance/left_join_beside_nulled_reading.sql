@@ -1,0 +1,1 @@
+with a as (select id from nodes), b as (select id from nodes), j as (select b.id from a left join b on a.id = b.id) select c.id from nodes s left join lateral (select x.id from nodes x where x.parent_id = s.id) c on true

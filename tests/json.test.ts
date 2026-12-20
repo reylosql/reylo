@@ -149,7 +149,7 @@ test("Postgres: a jsonb value nothing constrains is Json, and its parameter's nu
   try {
     const declared = await declarations(root, { "stage.sql": stage, "insert.sql": insert, "keep.sql": keep });
     assert.deepEqual(types(declared["stage.sql"]!), [WITH_BOTH, "export type Params = { stage: JsonInput };", "export type Row = { stage: Json; a: Json };"]);
-    assert.deepEqual(types(declared["insert.sql"]!), [WITH_INPUT, "export type Params = { payload: JsonInput; meta?: JsonInput };", "export type Row = { id: number };"]);
+    assert.deepEqual(types(declared["insert.sql"]!), [WITH_INPUT, "export type Params = { payload: JsonInput; meta?: JsonInput };", "export type Row = { id: Id<number, \"public.events.id\"> };"]);
     assert.deepEqual(types(declared["keep.sql"]!), [WITH_BOTH, "export type Params = { doc: JsonInput; keep?: JsonInput };", "export type Row = { doc: Json; keep: Json };"]);
     await closeSessions();
     const write = await built(root, "insert", insert);
@@ -190,7 +190,7 @@ test("Postgres: a float inside JSON is the number Postgres writes there, a numer
   try {
     const declared = await declarations(root, { "built.sql": built_, "whole.sql": whole });
     const nonFinite = `number | "NaN" | "Infinity" | "-Infinity" | null`;
-    assert.deepEqual(types(declared["built.sql"]!).slice(-1), [`export type Row = { id: number; doc: { rate: ${nonFinite}; amount: string | null; total: string | null; ratio: number | null; score: number | null; pair: (${nonFinite})[] } };`]);
+    assert.deepEqual(types(declared["built.sql"]!).slice(-1), [`export type Row = { id: Id<number, "public.prices.id">; doc: { rate: ${nonFinite}; amount: string | null; total: string | null; ratio: number | null; score: number | null; pair: (${nonFinite})[] } };`]);
     assert.deepEqual(types(declared["whole.sql"]!).slice(-1), [`export type Row = { rows: { id: number; rate: ${nonFinite}; amount: string | null; total: string | null; ratio: number | null; score: number | null }[] | null };`]);
     await closeSessions();
     // The module reads each numeric's digits, and holds the Postgres array inside the document to one level.
@@ -235,7 +235,7 @@ test("Postgres: a numeric inside JSON is its exact digits, a string, as a numeri
   await client.connect();
   try {
     const declared = await declarations(root, { "doc.sql": doc });
-    assert.deepEqual(types(declared["doc.sql"]!).slice(-1), ["export type Row = { id: number; amount: string; doc: { amount: string; total: string | null }; b: { amounts: string[] } };"]);
+    assert.deepEqual(types(declared["doc.sql"]!).slice(-1), ["export type Row = { id: Id<number, \"public.prices.id\">; amount: string; doc: { amount: string; total: string | null }; b: { amounts: string[] } };"]);
     await closeSessions();
     const read = await built(root, "doc", doc);
     const expected = [
@@ -243,6 +243,103 @@ test("Postgres: a numeric inside JSON is its exact digits, a string, as a numeri
       { id: 2, amount: "NaN", doc: { amount: "NaN", total: null }, b: { amounts: ["NaN"] } },
     ];
     for (const db of [own.sql, client]) assert.deepEqual(((await read.run(db)) as object[]).map((row) => ({ ...row })), expected);
+  } finally {
+    await client.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("Postgres: jsonb's || and - on objects its constructors build are the object they leave, a numeric in it its exact digits and an integer JSON.parse would round refused, on every driver", { skip: pgLive }, async () => {
+  const setup = `create table amounts (id int primary key, tag text not null, cost numeric(30,12) not null, qty bigint, ok boolean);
+    insert into amounts values (1, 'alpha', 1234567890123456.123456789012, 2, true), (2, 'beta', 0.1, 9007199254740993, null)`;
+  const own = await postgresDatabase("reylo_json_edits", setup);
+  const root = project(own.url, "pg");
+  const edited = `select (to_jsonb(a) - 'qty') || jsonb_build_object('tag', a.id, '__proto__', a.tag) as doc from amounts a order by a.id\n`;
+  const kept = `select to_jsonb(a) - 'cost' as doc from amounts a where a.id <= :upto::int order by a.id\n`;
+  const pg = driver("pg");
+  const client = new pg.Client({ connectionString: own.url });
+  await client.connect();
+  try {
+    const declared = await declarations(root, { "edited.sql": edited, "kept.sql": kept });
+    assert.deepEqual(types(declared["edited.sql"]!).slice(-1), ["export type Row = { doc: { id: number; cost: string; ok: boolean | null; tag: number; __proto__: string } };"]);
+    assert.deepEqual(types(declared["kept.sql"]!).slice(-1), ["export type Row = { doc: { id: number; tag: string; qty: number | null; ok: boolean | null } };"]);
+    await closeSessions();
+    const read = await built(root, "edited", edited);
+    const within = await built(root, "kept", kept);
+    // `__proto__` is a key of the object like any other, which an object literal cannot write.
+    const expected = [
+      JSON.parse(`{ "doc": { "id": 1, "cost": "1234567890123456.123456789012", "ok": true, "tag": 1, "__proto__": "alpha" } }`),
+      JSON.parse(`{ "doc": { "id": 2, "cost": "0.100000000000", "ok": null, "tag": 2, "__proto__": "beta" } }`),
+    ];
+    for (const db of [own.sql, client]) {
+      assert.deepEqual(((await read.run(db)) as object[]).map((row) => ({ ...row })), expected);
+      assert.deepEqual(((await within.run(db, { upto: 1 })) as object[]).map((row) => ({ ...row })), [{ doc: { id: 1, tag: "alpha", qty: 2, ok: true } }]);
+      await assert.rejects(within.run(db, { upto: 2 }), /Column "doc" holds, inside its JSON at \/qty, the integer 9007199254740992, which is past 2\^53 - 1/);
+    }
+  } finally {
+    await client.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("Postgres: JSON a statement builds keeps its types and its numbers' digits beside jsonb edits, however many and whatever they read, on every driver", { skip: pgLive }, async () => {
+  const setup = "create table amounts (id int primary key, cost numeric(30,12) not null); insert into amounts values (1, 1234567890123456.123456789012)";
+  const own = await postgresDatabase("reylo_json_beside_edits", setup);
+  const root = project(own.url, "pg");
+  // However many edited rows there are, each of them and the edit after them keep their types.
+  const rows = Array.from({ length: 12 }, (_, i) => `a${i}`);
+  const edits = [...rows.map((a) => `to_jsonb(${a}) - 'cost' as ${a}`), `jsonb_build_object('rank', row_number() over w) - 'none' as ranked`];
+  const beside = `select ${edits.join(", ")}, jsonb_build_object('a\\b', 1, 'price', a0.cost) as plain from ${rows.map((a) => `amounts ${a}`).join(", ")} window w as (order by a0.id)\n`;
+  const pg = driver("pg");
+  const client = new pg.Client({ connectionString: own.url });
+  await client.connect();
+  try {
+    const row = types((await declarations(root, { "beside.sql": beside }))["beside.sql"]!).at(-1)!;
+    assert.match(row, /; plain: \{ "a\\\\b": number; price: string \} \};$/);
+    assert.match(row, /\{ a0: \{ id: number \}; .*; a11: \{ id: number \}; ranked: \{ rank: number \}; /);
+    await closeSessions();
+    const read = await built(root, "beside", beside);
+    for (const db of [own.sql, client]) {
+      const [found] = (await read.run(db)) as { a11: unknown; ranked: unknown; plain: unknown }[];
+      assert.deepEqual([found!.a11, found!.ranked, found!.plain], [{ id: 1 }, { rank: 1 }, { "a\\b": 1, price: "1234567890123456.123456789012" }]);
+    }
+  } finally {
+    await client.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("Postgres: JSON beside or around a window function reads by its types, a numeric its exact digits and an integer JSON.parse would round refused, whether the window is named or written inline, on every driver", { skip: pgLive }, async () => {
+  const setup = `create table sales (id int primary key, region text not null, price numeric(30,12) not null, qty bigint not null);
+    insert into sales values (1, 'east', 1234567890123456.123456789012, 2), (2, 'east', 0.1, 9007199254740993)`;
+  const own = await postgresDatabase("reylo_json_windows", setup);
+  const root = project(own.url, "pg");
+  const select = (by: string, totalled: string) => `select jsonb_build_object('rank', rank() over ${by}, 'total', sum(s.price) over ${totalled}) as doc, jsonb_build_object('price', s.price) as beside from sales s`;
+  const statements = {
+    named: `${select("w", "(v rows 1 preceding)")} window v as (partition by s.region order by s.id), w as (v) order by s.id\n`,
+    inline: `${select("(partition by s.region order by s.id)", "(partition by s.region order by s.id rows 1 preceding)")} order by s.id\n`,
+  };
+  const refused = "select jsonb_build_object('qty', max(s.qty) over w) as doc from sales s window w as (order by s.id) order by s.id\n";
+  const pg = driver("pg");
+  const client = new pg.Client({ connectionString: own.url });
+  await client.connect();
+  try {
+    const declared = await declarations(root, { "named.sql": statements.named, "inline.sql": statements.inline });
+    for (const name of ["named.sql", "inline.sql"]) assert.deepEqual(types(declared[name]!).slice(-1), ["export type Row = { doc: { rank: number; total: string }; beside: { price: string } };"], name);
+    await closeSessions();
+    for (const [name, sql] of Object.entries(statements)) {
+      const read = await built(root, name, sql);
+      const expected = [
+        { doc: { rank: 1, total: "1234567890123456.123456789012" }, beside: { price: "1234567890123456.123456789012" } },
+        { doc: { rank: 2, total: "1234567890123456.223456789012" }, beside: { price: "0.100000000000" } },
+      ];
+      for (const db of [own.sql, client]) assert.deepEqual(((await read.run(db)) as object[]).map((row) => ({ ...row })), expected, name);
+    }
+    const past = await built(root, "refused", refused);
+    for (const db of [own.sql, client]) await assert.rejects(past.run(db), /Column "doc" holds, inside its JSON at \/qty, the integer 9007199254740992, which is past 2\^53 - 1/);
   } finally {
     await client.end();
     await closeSessions();
@@ -375,6 +472,10 @@ test("MySQL: a DECIMAL inside JSON is its exact digits, a string, as a DECIMAL c
   const u = new URL(own.url);
   const mariadb = await driver("mariadb").createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
   const doc = `select id, json_object('amount', amount, 'total', total) as doc, (select json_arrayagg(amount) from prices) as amounts from prices order by id\n`;
+  // Beside a column the server doesn't prepare outside its statement, and over a window the statement names.
+  const beside = `select id as i, json_object('n', count(*)) as o, json_object('amount', amount) as doc from prices where id = 1 group by i\n`;
+  const grouped = `select id as i, json_object('amount', amount, 'top', max(total), 'n', count(*)) as doc from prices where id = 1 group by 1, amount\n`;
+  const window = `select json_object('amount', amount, 'total', sum(amount) over w) as doc from prices where id = 1 window w as (order by id)\n`;
   try {
     const declared = await declarations(root, { "doc.sql": doc });
     assert.deepEqual(types(declared["doc.sql"]!).slice(-1), ["export type Row = { id: number; doc: { amount: string; total: string | null }; amounts: string[] | null };"]);
@@ -385,7 +486,262 @@ test("MySQL: a DECIMAL inside JSON is its exact digits, a string, as a DECIMAL c
       { id: 1, doc: { amount: "1.23456789012345678901", total: "12.50" }, amounts },
       { id: 2, doc: { amount: "0.00000000000000000000", total: null }, amounts },
     ];
-    for (const db of [own.db, mariadb]) assert.deepEqual(((await read.run(db)) as object[]).map((row) => ({ ...row })), expected);
+    const alone = await built(root, "beside", beside);
+    const windowed = await built(root, "window", window);
+    const mixed = await built(root, "grouped", grouped);
+    for (const db of [own.db, mariadb]) {
+      assert.deepEqual(((await read.run(db)) as object[]).map((row) => ({ ...row })), expected);
+      assert.deepEqual(((await alone.run(db)) as { doc: unknown }).doc, { amount: "1.23456789012345678901" });
+      assert.deepEqual(((await mixed.run(db)) as { doc: unknown }).doc, { amount: "1.23456789012345678901", top: "12.50", n: 1 });
+      assert.deepEqual(((await windowed.run(db)) as { doc: unknown }).doc, { amount: "1.23456789012345678901", total: "1.23456789012345678901" });
+    }
+  } finally {
+    await mariadb.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("Postgres: an object aggregate's values are typed as its value is, under any key, a numeric's exact digits among them, on every driver", { skip: pgLive }, async () => {
+  const setup = `create table amounts (id int primary key, bucket text not null, tag text not null, cost numeric(30,12) not null, qty bigint, note text, ok boolean);
+    insert into amounts values (1, 'busy', 'alpha', 1234567890123456.123456789012, 9007199254740993, 'warm', true), (2, 'busy', 'beta', 15.000000000001, null, null, false),
+      (3, 'small', '__proto__', 3.15, 3, 'fine', null), (4, 'small', '36/a~7', 1.225, 9, 'steady', true)`;
+  const own = await postgresDatabase("reylo_json_object_aggregates", setup);
+  const root = project(own.url, "pg");
+  const totals = `select bucket, jsonb_object_agg(tag, cost) as totals, json_object_agg(tag, jsonb_build_object('note', note, 'paid', ok)) as notes from amounts group by bucket order by bucket\n`;
+  const fallback = `select coalesce(jsonb_object_agg(tag, cost), '{}') as totals from amounts where id > :above::int\n`;
+  const quantities = `select jsonb_object_agg(tag, qty) as quantities from amounts where id > :above::int\n`;
+  const standard = `select json_objectagg(tag : cost) as costs, json_objectagg(tag : note absent on null returning jsonb) as notes,
+    jsonb_object_agg_unique_strict(tag, note) as present from amounts where id <= 2\n`;
+  // Whether or not a NULL item drops out, the edited rows and their total keep their digits.
+  const edits = `select jsonb_build_object(
+    'by_tag', jsonb_object_agg(tag, jsonb_build_array(to_jsonb(a) - 'qty')),
+    'short', json_object_agg(tag, json_array(to_jsonb(a) - 'qty', a.note absent on null)),
+    'present', json_object_agg(tag, json_array(to_jsonb(a) - 'qty' absent on null)),
+    'total', jsonb_build_object('cost', sum(a.cost)) - 'qty'
+  ) as doc from amounts a where id in (1, 2)\n`;
+  const repeated = `select jsonb_build_object('cost', sum(cost), 'by_tag', jsonb_object_agg(tag, jsonb_build_object('n', 1, 'n', 2))) - 'unused' as doc from amounts where id = 1\n`;
+  const mixed = `select json_object_agg(tag, json_array(jsonb_build_object('v', id::bigint) - 'x',
+    case when note is not null then jsonb_build_object('v', 1e16::float8) end absent on null)) as doc from amounts where id = 1\n`;
+  const otherKeys = `select json_array(jsonb_object_agg(tag, qty), case when bool_or(ok) then jsonb_build_object('n', 1e16::float8) end absent on null) as doc from amounts where id = 1\n`;
+  const otherItems = `select json_array(array[1::bigint, qty], case when note is not null then jsonb_build_array(1e16::float8) end absent on null) as doc from amounts where id = 1\n`;
+  const nested = `select json_array(
+    json_array(jsonb_object_agg(tag, qty), case when bool_or(ok) then jsonb_build_object('n', 1) end absent on null),
+    case when bool_or(ok) then json_array(jsonb_object_agg(tag, qty) absent on null) end absent on null
+  ) as doc from amounts where id = 1\n`;
+  const containers = `select json_array(
+    jsonb_build_object('v', jsonb_object_agg(tag, id::bigint)) - 'x',
+    case when bool_or(ok) then jsonb_build_object('v', jsonb_build_array(1e16::float8)) end absent on null
+  ) as doc from amounts where id = 1\n`;
+  const dimensions = `select json_array(
+    jsonb_build_object('v', array[id::bigint]) - 'x',
+    case when note is not null then jsonb_build_object('v', jsonb_build_array(jsonb_build_array(tag))) end absent on null
+  ) as doc from amounts where id = 1\n`;
+  const invalid = dimensions.replace("array[id::bigint]", "'{{9007199254740993}}'::bigint[]").replace("id = 1", "id = 2");
+  const deep = `select json_array(
+    json_array(array[qty], case when ok then jsonb_build_array(jsonb_build_array(tag)) end absent on null),
+    case when ok then json_array(array[qty], note absent on null) end absent on null
+  ) as doc from amounts where id = 1\n`;
+  // Nine JSON columns, the last of which keeps its type whatever the ones before it take.
+  const wide = `select ${Array.from({ length: 7 }, (_, i) => `(select jsonb_agg(w.cost) from amounts w where w.id > ${i}) as w${i}`).join(", ")}, (select jsonb_object_agg(k.tag, k.cost) from amounts k) as by_tag, jsonb_build_object('cost', a.cost) as doc from amounts a where a.id = 1\n`;
+  const pg = driver("pg");
+  const client = new pg.Client({ connectionString: own.url });
+  await client.connect();
+  try {
+    const declared = await declarations(root, { "totals.sql": totals, "fallback.sql": fallback, "quantities.sql": quantities });
+    assert.deepEqual(types(declared["totals.sql"]!).slice(-1), ["export type Row = { bucket: string; totals: { [key: string]: string }; notes: { [key: string]: { note: string | null; paid: boolean | null } } };"]);
+    assert.deepEqual(types(declared["fallback.sql"]!).slice(-1), ["export type Row = { totals: { [key: string]: string } };"]);
+    assert.deepEqual(types(declared["quantities.sql"]!).slice(-1), ["export type Row = { quantities: { [key: string]: number | null } | null };"]);
+    await closeSessions();
+    const byBucket = await built(root, "totals", totals);
+    const guarded = await built(root, "fallback", fallback);
+    const counted = await built(root, "quantities", quantities);
+    const standardMaps = await built(root, "standard", standard);
+    const standardInts = await built(root, "standard_ints", quantities.replace("jsonb_object_agg(tag, qty)", "json_objectagg(tag : qty)"));
+    const edited = await built(root, "edits", edits);
+    const withRepeat = await built(root, "repeated", repeated);
+    const withFloat = await built(root, "mixed", mixed);
+    const withMap = await built(root, "other_keys", otherKeys);
+    const withList = await built(root, "other_items", otherItems);
+    const withNested = await built(root, "nested", nested);
+    const withContainers = await built(root, "containers", containers);
+    const withDimensions = await built(root, "dimensions", dimensions);
+    const invalidArray = await built(root, "invalid", invalid);
+    const deepArray = await built(root, "deep", deep);
+    const widest = await built(root, "wide", wide);
+    for (const db of [own.sql, client]) {
+      const cost = "1234567890123456.123456789012";
+      const alpha = { id: 1, bucket: "busy", tag: "alpha", cost, note: "warm", ok: true };
+      const beta = { id: 2, bucket: "busy", tag: "beta", cost: "15.000000000001", note: null, ok: false };
+      assert.deepEqual({ ...((await standardMaps.run(db)) as object) }, { costs: { alpha: cost, beta: beta.cost }, notes: { alpha: "warm" }, present: { alpha: "warm" } });
+      await assert.rejects(standardInts.run(db, { above: 0 }), /at \/alpha, the integer 9007199254740992/);
+      const { doc } = await edited.run(db) as { doc: { by_tag: object; short: object; present: object; total: object } };
+      assert.deepEqual(doc.by_tag, { alpha: [alpha], beta: [beta] });
+      assert.deepEqual(doc.short, { alpha: [alpha, "warm"], beta: [beta] });
+      assert.deepEqual(doc.present, { alpha: [alpha], beta: [beta] });
+      assert.deepEqual(doc.total, { cost: "1234567890123471.123456789013" });
+      assert.deepEqual({ ...((await withRepeat.run(db)) as object) }, { doc: { cost, by_tag: { alpha: { n: 2 } } } });
+      assert.deepEqual({ ...((await withFloat.run(db)) as object) }, { doc: { alpha: [{ v: 1 }, { v: 1e16 }] } });
+      await assert.rejects(withMap.run(db), /at \/0\/alpha, the integer 9007199254740992/);
+      await assert.rejects(withList.run(db), /at \/0\/1, the integer 9007199254740992/);
+      await assert.rejects(withNested.run(db), /at \/0\/0\/alpha, the integer 9007199254740992/);
+      assert.deepEqual({ ...((await withContainers.run(db)) as object) }, { doc: [{ v: { alpha: 1 } }, { v: [1e16] }] });
+      assert.deepEqual({ ...((await withDimensions.run(db)) as object) }, { doc: [{ v: [1] }, { v: [["alpha"]] }] });
+      await assert.rejects(invalidArray.run(db), /a Postgres array of more than one dimension/);
+      await assert.rejects(deepArray.run(db), /at \/0\/0\/0, the integer 9007199254740992/);
+      const rows = ((await byBucket.run(db)) as object[]).map((row) => ({ ...row }));
+      assert.deepEqual(rows, [
+        { bucket: "busy", totals: { alpha: "1234567890123456.123456789012", beta: "15.000000000001" }, notes: { alpha: { note: "warm", paid: true }, beta: { note: null, paid: false } } },
+        { bucket: "small", totals: { ["__proto__"]: "3.150000000000", "36/a~7": "1.225000000000" }, notes: { ["__proto__"]: { note: "fine", paid: null }, "36/a~7": { note: "steady", paid: true } } },
+      ]);
+      // A key named `__proto__` is a key like any other, never the object's prototype.
+      assert.ok(Object.hasOwn((rows[1] as { totals: object }).totals, "__proto__"));
+      assert.deepEqual({ ...((await guarded.run(db, { above: 10 })) as object) }, { totals: {} });
+      assert.deepEqual({ ...((await guarded.run(db, { above: 3 })) as object) }, { totals: { "36/a~7": "1.225000000000" } });
+      assert.deepEqual({ ...((await counted.run(db, { above: 2 })) as object) }, { quantities: { ["__proto__"]: 3, "36/a~7": 9 } });
+      assert.deepEqual({ ...((await counted.run(db, { above: 10 })) as object) }, { quantities: null });
+      assert.deepEqual(([await widest.run(db)].flat()[0] as { doc: object }).doc, { cost: "1234567890123456.123456789012" });
+      await assert.rejects(counted.run(db, { above: 0 }), /Column "quantities" holds, inside its JSON at \/alpha, the integer 9007199254740992, which is past 2\^53 - 1/);
+    }
+  } finally {
+    await client.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("Postgres: JSON_ARRAYAGG, JSON_ARRAY(SELECT …) and the strict JSON aggregates type their items, leaving NULLs out, a numeric's exact digits among them, on every driver", { skip: pgLive }, async () => {
+  const setup = `create table amounts (id int primary key, bucket text not null, tag text not null, cost numeric(30,12) not null, qty bigint, note text, ok boolean);
+    insert into amounts values (1, 'busy', 'alpha', 1234567890123456.123456789012, 9007199254740993, 'warm', true), (2, 'busy', 'beta', 15.000000000001, null, null, false),
+      (3, 'small', '__proto__', 3.15, 3, 'fine', null), (4, 'small', '36/a~7', 1.225, 9, 'steady', true), (5, 'quiet', 'gamma', 7, null, null, null)`;
+  const own = await postgresDatabase("reylo_json_array_aggregates", setup);
+  const emptyArray = Number((await own.sql.unsafe("show server_version_num"))[0]!.server_version_num) >= 190000;
+  const root = project(own.url, "pg");
+  const grouped = `select bucket, json_arrayagg(cost order by id) as costs, jsonb_agg_strict(note order by id) as notes, json_agg_strict(jsonb_build_object('tag', tag, 'paid', ok) order by id) as rows from amounts group by bucket order by bucket\n`;
+  const listed = `select json_array(select cost from amounts where id > :above::int order by id) as costs\n`;
+  const quantities = `select json_arrayagg(qty order by id) as quantities from amounts where id > :above::int\n`;
+  const pg = driver("pg");
+  const client = new pg.Client({ connectionString: own.url });
+  await client.connect();
+  try {
+    const declared = await declarations(root, { "grouped.sql": grouped, "listed.sql": listed, "quantities.sql": quantities });
+    assert.deepEqual(types(declared["grouped.sql"]!).slice(-1), ["export type Row = { bucket: string; costs: string[]; notes: string[]; rows: { tag: string; paid: boolean | null }[] };"]);
+    assert.deepEqual(types(declared["listed.sql"]!).slice(-1), [emptyArray ? "export type Row = { costs: string[] };" : "export type Row = { costs: string[] | null };"]);
+    assert.deepEqual(types(declared["quantities.sql"]!).slice(-1), ["export type Row = { quantities: number[] | null };"]);
+    await closeSessions();
+    const byBucket = await built(root, "grouped", grouped);
+    const list = await built(root, "listed", listed);
+    const counted = await built(root, "quantities", quantities);
+    const strict = await built(root, "strict", "select jsonb_agg_strict(note order by id) as notes from amounts where id > :above::int\n");
+    const wrapped = await built(root, "wrapped", "select json_object('costs': jsonb_agg(cost order by id)) as doc from amounts where id <= :last::int\n");
+    const padded = await built(root, "padded", "select json_array(select json_build_object('n', unnest(array[4, 5]), 'cost', 2.50::numeric) order by unnest(array[3, 2, 1])) as docs\n");
+    const keyed = await built(root, "keyed", "select json_array(select unnest(array[tag, bucket])) as items from amounts where id = :id::int\n");
+    for (const db of [own.sql, client]) {
+      assert.deepEqual(((await byBucket.run(db)) as object[]).map((row) => ({ ...row })), [
+        { bucket: "busy", costs: ["1234567890123456.123456789012", "15.000000000001"], notes: ["warm"], rows: [{ tag: "alpha", paid: true }, { tag: "beta", paid: false }] },
+        // A group of NULLs alone is an empty array, never NULL.
+        { bucket: "quiet", costs: ["7.000000000000"], notes: [], rows: [{ tag: "gamma", paid: null }] },
+        { bucket: "small", costs: ["3.150000000000", "1.225000000000"], notes: ["fine", "steady"], rows: [{ tag: "__proto__", paid: null }, { tag: "36/a~7", paid: true }] },
+      ]);
+      assert.deepEqual({ ...((await list.run(db, { above: 2 })) as object) }, { costs: ["3.150000000000", "1.225000000000", "7.000000000000"] });
+      // Postgres 19 coalesces JSON_ARRAY over an empty query to [].
+      assert.deepEqual({ ...((await list.run(db, { above: 10 })) as object) }, { costs: emptyArray ? [] : null });
+      assert.deepEqual({ ...((await counted.run(db, { above: 1 })) as object) }, { quantities: [3, 9] });
+      assert.deepEqual({ ...((await counted.run(db, { above: 10 })) as object) }, { quantities: null });
+      assert.deepEqual({ ...((await strict.run(db, { above: 1 })) as object) }, { notes: ["fine", "steady"] });
+      assert.deepEqual({ ...((await strict.run(db, { above: 10 })) as object) }, { notes: null });
+      assert.deepEqual({ ...((await wrapped.run(db, { last: 1 })) as object) }, { doc: { costs: ["1234567890123456.123456789012"] } });
+      assert.deepEqual({ ...((await wrapped.run(db, { last: 0 })) as object) }, { doc: { costs: null } });
+      assert.deepEqual({ ...((await padded.run(db)) as object) }, { docs: [{ n: null, cost: "2.50" }, { n: 5, cost: "2.50" }, { n: 4, cost: "2.50" }] });
+      assert.deepEqual({ ...((await keyed.run(db, { id: 1 })) as object) }, { items: ["alpha", "busy"] });
+      assert.equal(await keyed.run(db, { id: 10 }), null);
+      await assert.rejects(counted.run(db, { above: 0 }), /Column "quantities" holds, inside its JSON at \/0, the integer 9007199254740992, which is past 2\^53 - 1/);
+    }
+  } finally {
+    await client.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("MySQL: an object aggregate's values are typed as its value is, under any key, a DECIMAL's exact digits among them, on mysql2 and mariadb", { skip: mysqlLive }, async () => {
+  const setup = `create table amounts (id int primary key, bucket varchar(20) not null, tag varchar(30) not null, cost decimal(30,12) not null, qty bigint, note varchar(30), ok boolean);
+    insert into amounts values (1, 'busy', 'alpha', 1234567890123456.123456789012, 9007199254740993, 'warm', true), (2, 'busy', 'beta', 15.000000000001, null, null, false),
+      (3, 'small', '__proto__', 3.15, 3, 'fine', null), (4, 'small', '36/a~7', 1.225, 9, 'steady', true)`;
+  const own = await mysqlDatabase("reylo_json_object_aggregates", setup);
+  const root = project(own.url, "mysql2");
+  const u = new URL(own.url);
+  const mariadb = await driver("mariadb").createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
+  const totals = `select bucket, json_objectagg(tag, cost) as totals, json_objectagg(tag, json_object('note', note, 'paid', ok)) as notes from amounts group by bucket order by bucket\n`;
+  const fallback = `select coalesce(json_objectagg(tag, cost), json_object()) as totals from amounts where id > :above\n`;
+  const quantities = `select json_objectagg(tag, qty) as quantities from amounts where id > :above\n`;
+  const wide = `select ${Array.from({ length: 7 }, (_, i) => `(select json_arrayagg(w.cost) from amounts w where w.id > ${i}) as w${i}`).join(", ")}, (select json_objectagg(k.tag, k.cost) from amounts k) as by_tag, json_object('cost', a.cost) as doc from amounts a where a.id = 1\n`;
+  try {
+    const declared = await declarations(root, { "totals.sql": totals, "fallback.sql": fallback, "quantities.sql": quantities });
+    assert.deepEqual(types(declared["totals.sql"]!).slice(-1), ["export type Row = { bucket: string; totals: { [key: string]: string }; notes: { [key: string]: { note: string | null; paid: number | null } } };"]);
+    assert.deepEqual(types(declared["fallback.sql"]!).slice(-1), ["export type Row = { totals: { [key: string]: string } };"]);
+    assert.deepEqual(types(declared["quantities.sql"]!).slice(-1), ["export type Row = { quantities: { [key: string]: number | null } | null };"]);
+    await closeSessions();
+    const byBucket = await built(root, "totals", totals);
+    const guarded = await built(root, "fallback", fallback);
+    const counted = await built(root, "quantities", quantities);
+    const widest = await built(root, "wide", wide);
+    for (const db of [own.db, mariadb]) {
+      const rows = ((await byBucket.run(db)) as object[]).map((row) => ({ ...row }));
+      assert.deepEqual(rows, [
+        { bucket: "busy", totals: { alpha: "1234567890123456.123456789012", beta: "15.000000000001" }, notes: { alpha: { note: "warm", paid: 1 }, beta: { note: null, paid: 0 } } },
+        { bucket: "small", totals: { ["__proto__"]: "3.150000000000", "36/a~7": "1.225000000000" }, notes: { ["__proto__"]: { note: "fine", paid: null }, "36/a~7": { note: "steady", paid: 1 } } },
+      ]);
+      assert.ok(Object.hasOwn((rows[1] as { totals: object }).totals, "__proto__"));
+      assert.deepEqual({ ...((await guarded.run(db, { above: 10 })) as object) }, { totals: {} });
+      assert.deepEqual({ ...((await guarded.run(db, { above: 3 })) as object) }, { totals: { "36/a~7": "1.225000000000" } });
+      assert.deepEqual({ ...((await counted.run(db, { above: 2 })) as object) }, { quantities: { ["__proto__"]: 3, "36/a~7": 9 } });
+      assert.deepEqual({ ...((await counted.run(db, { above: 10 })) as object) }, { quantities: null });
+      assert.deepEqual(([await widest.run(db)].flat()[0] as { doc: object }).doc, { cost: "1234567890123456.123456789012" });
+      await assert.rejects(counted.run(db, { above: 0 }), /Column "quantities" holds, inside its JSON at \/alpha, the integer 9007199254740992, which is past 2\^53 - 1/);
+    }
+  } finally {
+    await mariadb.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("MySQL: json_array is a tuple of its values, each as inside json_object: a DECIMAL its exact digits and a BIGINT past 2^53 - 1 refused, on mysql2 and mariadb", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_json_tuples", "create table entries (id int primary key, tag varchar(20) not null, price decimal(30,12) not null, quantity bigint); insert into entries values (1, 'bravo', 1234567890123456.123456789012, 9007199254740993), (2, 'delta', -100.000000000001, null), (3, 'echo', 12.34, 7)");
+  const root = project(own.url, "mysql2");
+  const u = new URL(own.url);
+  const mariadb = await driver("mariadb").createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
+  const docs = `select json_array(id, tag, price) as doc, json_object('pair', json_array(id = 1, price)) as nested, json_array() as none from entries order by id\n`;
+  const lists = `select json_arrayagg(json_array(tag, price)) as list from entries where id > 1\n`;
+  const counts = `select json_array(quantity) as doc from entries where id = :id\n`;
+  // A tuple costs no other document its types: beside a value no probe can prepare alone, and beside many other documents.
+  const beside = `select price as p, json_array(count(*)) as pair, json_object('price', price) as doc from entries where id = 1 group by p\n`;
+  const many = `select ${Array.from({ length: 7 }, (_, i) => `(select json_object('tag', e${i}.tag) from entries e${i} where e${i}.id = 1 limit 1) as s${i}`).join(", ")}, json_array((select f.price from entries f where f.id = 1 limit 1)) as pair, json_object('price', price) as doc from entries where id = 1\n`;
+  try {
+    const declared = await declarations(root, { "docs.sql": docs, "lists.sql": lists, "counts.sql": counts });
+    assert.deepEqual(types(declared["docs.sql"]!).slice(-1), ["export type Row = { doc: [number, string, string]; nested: { pair: [boolean, string] }; none: [] };"]);
+    assert.deepEqual(types(declared["lists.sql"]!).slice(-1), ["export type Row = { list: [string, string][] | null };"]);
+    assert.deepEqual(types(declared["counts.sql"]!).slice(-1), ["export type Row = { doc: [number | null] };"]);
+    await closeSessions();
+    const read = await built(root, "docs", docs);
+    const list = await built(root, "lists", lists);
+    const count = await built(root, "counts", counts);
+    const siblings = [await built(root, "beside", beside), await built(root, "many", many)];
+    for (const db of [own.db, mariadb]) {
+      assert.deepEqual(((await read.run(db)) as object[]).map((row) => ({ ...row })), [
+        { doc: [1, "bravo", "1234567890123456.123456789012"], nested: { pair: [true, "1234567890123456.123456789012"] }, none: [] },
+        { doc: [2, "delta", "-100.000000000001"], nested: { pair: [false, "-100.000000000001"] }, none: [] },
+        { doc: [3, "echo", "12.340000000000"], nested: { pair: [false, "12.340000000000"] }, none: [] },
+      ]);
+      // json_arrayagg's order is the server's.
+      const { list: items } = (await list.run(db)) as { list: [string, string][] };
+      assert.deepEqual(items.toSorted(([a], [b]) => a.localeCompare(b)), [["delta", "-100.000000000001"], ["echo", "12.340000000000"]]);
+      await assert.rejects(count.run(db, { id: 1 }), /Column "doc" holds, inside its JSON at \/0, the integer 9007199254740992, which is past 2\^53 - 1/);
+      assert.deepEqual({ ...((await count.run(db, { id: 2 })) as object) }, { doc: [null] });
+      assert.deepEqual({ ...((await count.run(db, { id: 3 })) as object) }, { doc: [7] });
+      for (const sibling of siblings) assert.deepEqual(((await sibling.run(db)) as { doc: unknown }).doc, { price: "1234567890123456.123456789012" });
+    }
   } finally {
     await mariadb.end();
     await closeSessions();
@@ -526,15 +882,17 @@ test("MySQL: an insert's text member compares in the database's collation, from 
   }
 });
 
-test("MySQL: an insert's enum member matches its labels as the connection's collation does, in a database of any collation", { skip: mysqlLive }, async () => {
+test("MySQL: an insert's enum member takes exactly its labels, in a database of any collation, and other text is refused before it is sent", { skip: mysqlLive }, async () => {
   const own = await mysqlDatabase("reylo_enum_labels", "create table e (id int primary key, s enum('ready','done') not null)");
   const root = project(own.url, "mysql2");
   try {
     await own.db.query(`alter database ${new URL(own.url).pathname.slice(1)} collate utf8mb4_bin`);
     const one = await built(root, "one", "insert into e :n::row(id int not null, s enum('ready','done') not null)\n");
     const many = await built(root, "many", "insert into e :n::rows(id int not null, s enum('ready','done') not null)\n");
-    await one.run(own.db, { n: { id: 1, s: "READY" } });
-    await many.run(own.db, { n: [{ id: 2, s: "Done" }] });
+    await one.run(own.db, { n: { id: 1, s: "ready" } });
+    await many.run(own.db, { n: [{ id: 2, s: "done" }] });
+    // MySQL would store "2" as the second label and "READY" as the first: the run time refuses each.
+    for (const s of ["READY", "2"]) await assert.rejects(one.run(own.db, { n: { id: 3, s } }), new RegExp(`one of "ready", "done"; got "${s}"`));
     assert.deepEqual(await own.rows("select id, s from e order by id"), [{ id: 1, s: "ready" }, { id: 2, s: "done" }]);
   } finally {
     await closeSessions();

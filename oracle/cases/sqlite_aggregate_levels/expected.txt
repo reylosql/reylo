@@ -21,4 +21,11 @@ bare_own_total.sql: many () -> { n: float(11,52) }
 bare_own_using.sql: many () -> { n: int64 }
 bare_own_with.sql: many () -> { n: int64 }
 no_column.sql: many () -> { n: int64 }
+owner_grouped.sql: many () -> { name: TEXT(string(UTF-8, ill-formed) | bytes), doc: json { n: int64 }? }
+owner_having_other.sql: many () -> { doc: json { t: string? }? }
+owner_middle.sql: many () -> { doc: json { n: int64? }? }
+owner_over_grouped.sql: many () -> { doc: json { n: int64? }? }
+owner_own_grouped.sql: many () -> { doc: json { n: int64, t: string } }
+owner_through_from.sql: many () -> { doc: json { n: int64? }? }
+owner_two_levels.sql: many () -> { doc: json { n: int64? }? }
 qualified_outer_json.sql: many () -> { names: json string[]? }

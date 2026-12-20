@@ -103,6 +103,9 @@
         },
         {
           "$ref": "#/$defs/RefType"
+        },
+        {
+          "$ref": "#/$defs/NeverType"
         }
       ]
     },
@@ -271,6 +274,9 @@
         "nan": {
           "description": "Also holds NaN.",
           "const": true
+        },
+        "multiple_of": {
+          "type": "string"
         }
       },
       "required": [
@@ -368,7 +374,7 @@
           "$ref": "#/$defs/TextSize"
         },
         "pattern": {
-          "description": "An I-Regexp (RFC 9485) every value matches whole: `[^@]+@[^@]+`. Matched against ill-formed text as decoded, each ill-formed sequence read as U+FFFD.",
+          "description": "An ECMAScript (ECMA-262) regular expression in Unicode mode (`/u`) that matches somewhere in every value, as JSON Schema's `pattern` does; write `^` and `$` to match whole (`^[^@]+@[^@]+$`). Matched against ill-formed text as decoded, each ill-formed sequence read as U+FFFD.",
           "type": "string"
         },
         "media_type": {
@@ -1370,12 +1376,33 @@
       ],
       "unevaluatedProperties": false
     },
+    "NeverType": {
+      "description": "The empty type, which holds no value, in a non-nullable slot: a field that cannot appear, an array that must be empty, or a schema no value satisfies (JSON Schema's `false`).",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "never"
+        },
+        "ext": {
+          "description": "A tool's own facts, by its namespace: `{ \"heyapi\": { … } }`. None of them changes which values the type holds, and a consumer ignores a namespace it doesn't know.",
+          "type": "object",
+          "propertyNames": {
+            "title": "namespace"
+          },
+          "additionalProperties": {}
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false
+    },
     "StatementDescriptor": {
       "description": "What introspecting one statement returns. A tool may write keys of its own beside these, as `reylo analyze` writes the file a statement was read from.",
       "type": "object",
       "properties": {
         "$schema": {
-          "description": "The format the descriptor is written in, as the URL of its JSON Schema, which a validator or an editor reads. Until 1.0.0 the format is a preview, which changes in place and has no version number; from 1.0.0 the URL names the version.",
+          "description": "The JSON Schema URL for this descriptor's format, read by validators and editors. Reylo Type Defs is an internal draft, so fields may change between releases.",
           "const": "https://reylo.dev/typedefs/preview.json"
         },
         "dialect": {
@@ -1418,12 +1445,19 @@
           "$ref": "#/$defs/TableType"
         },
         "types": {
-          "description": "The named types its `ref`s point to, each by a name of letters, digits, `.`, `-` and `_`, as OpenAPI's component names are, which a ref writes as it is. A named type is never the `null` kind, which stands only in a nullable slot.",
+          "description": "The named types its `ref`s point to, each by a name of letters, digits, `.`, `-` and `_`, as OpenAPI's component names are, which a ref writes as it is. A named type is never the `null` or `never` kind, each of which stands only in its own slot.",
           "type": "object",
           "additionalProperties": {
             "$ref": "#/$defs/Type",
             "not": {
-              "$ref": "#/$defs/NullType"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/NullType"
+                },
+                {
+                  "$ref": "#/$defs/NeverType"
+                }
+              ]
             }
           },
           "propertyNames": {
@@ -1553,7 +1587,7 @@
       ],
       "properties": {
         "pattern": {
-          "description": "The keys this field covers: every key the pattern matches whole, in the dialect of a string's `pattern`.",
+          "description": "The keys this field covers: every key the pattern matches, in the dialect of a string's `pattern`.",
           "type": "string"
         },
         "title": {
@@ -1658,6 +1692,13 @@
         "external": {
           "description": "Reaches past the connection and the data: the server's settings (`ALTER SYSTEM`, `SET GLOBAL`), another session (`NOTIFY`, ending a backend), a file or the network.",
           "const": true
+        },
+        "reads": {
+          "description": "Each read of a table in the database's own plan of the statement, with conditions every row it reads meets. Where present, every row the statement reads or changes in a table comes through one of these reads, but for a row it inserts, one a foreign key or a unique constraint checks, and a sequence's value: a table of `tables` no read names is touched only so, or not at all. Empty where the plan reads no table. Absent where no plan was read, where `tables` is `unknown`, where a foreign key's action may change rows, and where the plan reads tables it doesn't name (an extension's custom scan, a foreign join), so nothing is known of the reads. Postgres only, in what `reylo analyze` prints.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TableRead"
+          }
         }
       },
       "required": [
@@ -1672,6 +1713,78 @@
         "readlock",
         "write"
       ]
+    },
+    "TableRead": {
+      "description": "One read of a table in a statement's plan.",
+      "type": "object",
+      "properties": {
+        "table": {
+          "description": "The table, qualified as in `tables`. A partition's read names its partitioned table, which `tables` may not name where the statement names the partition itself.",
+          "type": "string",
+          "minLength": 1
+        },
+        "conditions": {
+          "description": "Conditions every row read here meets, one conjunct each. Not every one the statement applies: one the plan states in no single table's terms, or in doubt, is left out. A partial index's predicate the read relies on is one too, and so is a row-level security policy's where the role that analyzes is held to it.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Condition"
+          }
+        }
+      },
+      "required": [
+        "table",
+        "conditions"
+      ],
+      "unevaluatedProperties": false
+    },
+    "Condition": {
+      "description": "A condition every row of a read meets. Where it compares one of the table's columns, `column`, `op` and `param` or `value` say how: `org_id = :org_id` is `org_id`, `=` and the parameter `org_id`.",
+      "type": "object",
+      "properties": {
+        "sql": {
+          "description": "The condition as the database writes it, the table's own columns unqualified and each parameter as the statement names it: `deleted_at IS NULL`, `(org_id = :org_id) OR (cents = 0)`.",
+          "type": "string",
+          "minLength": 1
+        },
+        "column": {
+          "description": "The table's column the condition compares.",
+          "type": "string",
+          "minLength": 1
+        },
+        "op": {
+          "description": "The operator, with `column` on its left, as the database names it: `=`, `<>`, `>`, `~~` for `LIKE`, `= ANY` against an array's elements, `IS NULL`, `IS NOT NULL`.",
+          "type": "string",
+          "minLength": 1
+        },
+        "param": {
+          "description": "The parameter `column` is compared with, by its name.",
+          "type": "string",
+          "minLength": 1
+        },
+        "value": {
+          "description": "Anything else `column` is compared with, as the database writes it: `now()`, `'paid'::text`, another table's column (`o.id`).",
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "sql"
+      ],
+      "dependentRequired": {
+        "column": [
+          "op"
+        ],
+        "op": [
+          "column"
+        ],
+        "param": [
+          "column"
+        ],
+        "value": [
+          "column"
+        ]
+      },
+      "unevaluatedProperties": false
     }
   }
 }

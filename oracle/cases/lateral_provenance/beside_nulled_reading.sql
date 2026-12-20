@@ -1,0 +1,1 @@
+with a as (select id from nodes), b as (select id from nodes), j as (select case when b.id is null then 0 else 1 end as k from a left join b on a.id = b.id) select c.id, c.name from nodes s, lateral (select x.id, x.name from nodes x where x.parent_id = s.id) c

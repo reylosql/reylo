@@ -65,22 +65,22 @@ Dates and times are ISO 8601 strings, never a `Date`, so they keep [full precisi
 | `date` | `chrono::NaiveDate`, or `time::Date` |
 | `timestamp` | `chrono::NaiveDateTime`, or `time::PrimitiveDateTime` |
 | `timestamptz` | `chrono::DateTime<Utc>`, or `time::OffsetDateTime` |
-| `time`, `timetz` | `chrono::NaiveTime`, or `time::Time`; `timetz` not yet |
+| `time`, `timetz` | `chrono::NaiveTime` or `time::Time`; sqlx's `PgTimeTz` |
 | `interval` | sqlx's `PgInterval` |
 | `json`, `jsonb` | `serde_json::Value`, or sqlx's `Json` of a struct |
 | `bytea` | `Vec<u8>` |
 | `inet`, `cidr` | `ipnetwork::IpNetwork`, or `ipnet::IpNet` |
-| `macaddr` | `mac_address::MacAddress` |
+| `macaddr`, `macaddr8` | `mac_address::MacAddress`; `String` |
 | `bit`, `varbit` | `bit_vec::BitVec` |
 | An array | a `Vec` of its element type, each an `Option` where an element can be NULL |
 | An enum | an enum the module holds |
 | A domain | its base type |
-| A row value of a table, a subquery or a composite type | not yet: cast it to `text` |
+| A row value of a table, a subquery, or a composite type | a struct the module holds |
 | `point`, `box`, `circle` and the other geometric types | sqlx's `PgPoint`, `PgBox`, `PgCircle` and the rest |
-| A range | not yet: cast it to `text` |
+| A range | sqlx's `PgRange`; a multirange fails to compile, so cast it to `text` or `array(select unnest(col))` |
 | pgvector's `vector`, `halfvec` | `pgvector::Vector`, `pgvector::HalfVector`, with Reylo's `pgvector` feature |
-| `hstore` | sqlx's `PgHstore` |
-| Every other type (`macaddr8`, `tsvector`, `xml`, …) | not yet: cast it to `text` |
+| `hstore`, `ltree`, `lquery`, `cube` | sqlx's `PgHstore`, `PgLTree`, `PgLQuery`, `PgCube` |
+| `tsvector`, `xml`, `jsonpath`, `pg_lsn`, and other built-in text types | `String` (unsupported custom types fail to compile: cast to `text`) |
 
 </LanguagePanel>
 </LanguagePanels>
@@ -129,7 +129,7 @@ Dates and times are ISO 8601 strings, never a `Date`, so they keep [full precisi
 | `JSON` | `serde_json::Value`, or sqlx's `Json` of a struct |
 | `BINARY`, `VARBINARY`, `BLOB` | `Vec<u8>` |
 | `BIT` wider than 1 | `u64` |
-| `VECTOR` | not yet |
+| `VECTOR` | `Vec<f32>` (sqlx 0.9; on sqlx 0.8, cast to `binary`) |
 
 </LanguagePanel>
 </LanguagePanels>
@@ -513,7 +513,7 @@ order by
 
 ## Dynamic filtering
 
-To filter a list by a form's values, pass them as one [JSON parameter](#typed-json). Reylo checks it against its schema before the query runs:
+To filter a list by a form's values, pass them as one [JSON parameter](/docs/typescript/inference#json-parameters). Reylo checks it against its schema before the query runs:
 
 <InferenceCard>
 
@@ -653,7 +653,7 @@ Each filter read with `->>` is a value the database can plan with. On Postgres a
 
 <Callout type="warning" title="Indexes">
 
-A given filter can use an index on Postgres only when each run is planned with its values. Every Postgres driver plans each run, except postgres.js and Bun.sql, and Drizzle over them. Create those clients with `connection: { plan_cache_mode: "force_custom_plan" }` ([postgres.js](/docs/postgres#postgresjs)). Without it, Postgres can switch to a full-table scan after five runs. MySQL plans each run. SQLite reads every row for this query. To keep one filter's index there, write a `select` for each case and join them with `union all`. SQL Server keeps one plan whatever the values, so it reads every row too, unless the statement ends with `option (recompile)`, which plans each run with its values.
+A given filter can use an index on Postgres only when each run is planned with its values. Every Postgres driver plans each run, except postgres.js and Bun.sql, and Drizzle over them. Create those clients with `connection: { plan_cache_mode: "force_custom_plan" }` ([postgres.js](/docs/postgres#postgresjs)). Without it, Postgres can switch to a full-table scan after five runs. MySQL plans each run. SQLite reads every row for this query. Add optional filters with `.extend()` instead to keep the index ([Dynamic queries](/docs/typescript/dynamic-queries)). Turso's engine doesn't merge `.extend()` subqueries yet, so join a `select` per case with `union all` there. SQL Server keeps one plan whatever the values, so it reads every row too, unless the statement ends with `option (recompile)`, which plans each run with its values.
 
 </Callout>
 
@@ -1506,7 +1506,7 @@ where id in (
 
 ## Bulk inserts
 
-Pass the rows as one [JSON parameter](#typed-json). The schema in its cast types them, and Reylo checks every row before the statement runs:
+Use [structured parameters](/docs/typescript/inference#structured-parameters) for shorter bulk inserts on Postgres, MySQL, and SQLite. For JSON Schema validation or SQL Server, pass the rows as one [JSON parameter](/docs/typescript/inference#json-parameters):
 
 <InferenceCard>
 

@@ -1,17 +1,121 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unwatchFile, watchFile, writeFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import reylo from "../src/vite.ts";
+import { tooling } from "../src/tooling-loader.ts";
 import { DatabaseSync } from "node:sqlite";
-import { closeSessions } from "./helpers.ts";
+import { closeSessions, workspace } from "./helpers.ts";
+
+test("a plugin instance refuses concurrent bounded builds", async () => {
+  const plugin = reylo();
+  const first = { getModuleIds: () => [] };
+  const second = { getModuleIds: () => [] };
+  plugin.buildStart.call(first);
+  let refused: Error | undefined;
+  try { plugin.buildStart.call(second); } catch (error) { refused = error as Error; }
+  assert.match(refused?.message ?? "", /cannot run concurrent builds/);
+  await plugin.buildEnd.handler.call(second, refused);
+  plugin.closeBundle.call(second, refused);
+  assert.throws(() => plugin.buildStart.call(second), /already ended/);
+  const third = { getModuleIds: () => [] };
+  assert.throws(() => plugin.buildStart.call(third), /cannot run concurrent builds/);
+  await plugin.buildEnd.handler.call(first);
+  plugin.buildStart.call(third);
+  await plugin.buildEnd.handler.call(third);
+});
+
+test("a Rolldown watcher starts a fresh build after interrupted hooks", async t => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-watch-restart-"));
+  const id = join(root, "q.sql");
+  writeFileSync(id, "select 1");
+  const builds: unknown[] = [];
+  t.mock.method(await tooling(), "bundledModule", async (...args: Parameters<typeof import("../src/loader.ts").bundledModule>) => {
+    builds.push(args[3]);
+    return { code: "", entry: id, watched: [], missing: [], directories: [] };
+  });
+  const plugin = reylo();
+  const context = { data: {}, meta: { watchMode: true, rolldownVersion: "1" }, addWatchFile() {}, warn: assert.fail, getModuleIds: () => [id] };
+  try {
+    plugin.buildStart.call(context);
+    await plugin.load.handler.call(context, id);
+    // A preceding hook failed, so neither buildEnd nor watchChange reached this plugin.
+    plugin.closeBundle.call(context);
+    plugin.buildStart.call(context);
+    await plugin.load.handler.call(context, id);
+    assert.notEqual(builds[0], builds[1]);
+    plugin.closeWatcher.call(context);
+    const next = { ...context, data: {} };
+    plugin.buildStart.call(next);
+    await plugin.buildEnd.handler.call(next);
+  } finally {
+    plugin.closeWatcher.call(context);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a closed Rollup watcher cannot start a late graph", () => {
+  const plugin = reylo();
+  const context = { getModuleIds: () => [] };
+  plugin.closeWatcher.call(context);
+  assert.throws(() => plugin.buildStart.call(context), /already ended/);
+});
+
+test("Rolldown observes the first directory change but not ordinary files in the workspace", async t => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-members-"));
+  const id = join(root, "q.sql");
+  const dir = join(root, "packages");
+  const member = join(dir, "db");
+  mkdirSync(dir);
+  writeFileSync(id, "select 1");
+  const info = statSync(dir, { bigint: true });
+  t.mock.method(await tooling(), "bundledModule", async () => ({
+    code: "", entry: id, watched: [], missing: [], directories: [dir],
+    listings: new Map([[dir, { identity: `${info.dev}:${info.ino}`, children: "[]" }]]),
+  }));
+  const plugin = reylo();
+  const files = new Set<string>();
+  const slow = () => {};
+  watchFile(dir, { persistent: false, interval: 60_000 }, slow);
+  try {
+    await plugin.load.handler.call({ meta: { watchMode: true, rolldownVersion: "1" }, addWatchFile: (file) => files.add(file), warn: assert.fail }, id);
+    files.delete(id);
+    assert.equal(files.size, 2);
+    assert.ok([...files].some((file) => basename(file).startsWith("build-")));
+    const signal = [...files].find((file) => !basename(file).startsWith("build-"))!;
+    const read = () => readFileSync(signal, "utf8");
+    const change = async (update: () => void) => {
+      const before = read();
+      update();
+      for (const deadline = Date.now() + 5000; read() === before; await sleep(50)) {
+        if (Date.now() > deadline) assert.fail("no rebuild for workspace membership");
+      }
+      plugin.watchChange(signal);
+    };
+    await change(() => mkdirSync(member));
+    const after = read();
+    writeFileSync(join(dir, "other.txt"), "unrelated");
+    await sleep(600);
+    assert.equal(read(), after);
+    await change(() => rmSync(member, { recursive: true }));
+    await change(() => mkdirSync(member));
+  } finally {
+    unwatchFile(dir, slow);
+    plugin.closeWatcher();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("Rolldown's missing input watches stay local to the package that reads them", async () => {
   const root = mkdtempSync(join(tmpdir(), "reylo-rolldown-"));
   const plugin = reylo();
   plugin.configResolved({ root });
+  let files = new Set<string>();
+  let live = [join(root, "a", "q.sql"), join(root, "b", "q.sql")];
+  const context = { meta: { watchMode: true, rolldownVersion: "1" }, addWatchFile: (file: string) => files.add(file), warn: assert.fail, getModuleIds: () => live };
+  plugin.buildStart.call(context);
   const load = async (name: string) => {
     const dir = join(root, name);
     mkdirSync(dir);
@@ -20,8 +124,8 @@ test("Rolldown's missing input watches stay local to the package that reads them
     new DatabaseSync(join(dir, "db.sqlite")).close();
     const id = join(dir, "q.sql");
     writeFileSync(id, "select 1 as one");
-    const files = new Set<string>();
-    await plugin.load.handler.call({ meta: { watchMode: true, rolldownVersion: "1" }, addWatchFile: (file) => files.add(file), warn: assert.fail }, id);
+    files = new Set<string>();
+    await plugin.load.handler.call(context, id);
     return files;
   };
   try {
@@ -29,13 +133,17 @@ test("Rolldown's missing input watches stay local to the package that reads them
     const b = await load("b");
     const size = (file: string) => statSync(file, { throwIfNoEntry: false })?.size;
     const before = new Map([...a, ...b].map((file) => [file, size(file)]));
+    await plugin.buildEnd.handler.call(context);
     writeFileSync(join(root, "a", ".env.local"), "DATABASE_URL=file:./other.db\n");
     const changed = (file: string) => size(file) !== before.get(file);
     for (const deadline = Date.now() + 5000; ![...a].some(changed); await sleep(50)) {
       if (Date.now() > deadline) assert.fail("no rebuild in a");
     }
     assert.deepEqual([...b].filter(changed), []);
-    await plugin.buildEnd.call({ getModuleIds: () => [join(root, "b", "q.sql")] });
+    plugin.buildStart.call(context);
+    live = [join(root, "b", "q.sql")];
+    await plugin.buildEnd.handler.call(context);
+    plugin.buildStart.call(context);
     assert.ok([...a].some((file) => size(file) === undefined));
     assert.deepEqual([...b].filter(changed), []);
   } finally {
@@ -46,10 +154,11 @@ test("Rolldown's missing input watches stay local to the package that reads them
 });
 
 test("Vite reports selector events by real path only to the queries that still read them", async () => {
-  const root = mkdtempSync(join(tmpdir(), "reylo-vite-project-"));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "reylo-vite-project-")));
   const app = join(root, "app");
   mkdirSync(app);
   for (const dir of [root, app]) writeFileSync(join(dir, "package.json"), "{}");
+  writeFileSync(join(root, ".reylo.yaml"), "{}\n");
   writeFileSync(join(root, ".env"), "DATABASE_URL=file:./db.sqlite\n");
   new DatabaseSync(join(root, "db.sqlite")).close();
   const id = join(app, "q.sql");
@@ -62,11 +171,16 @@ test("Vite reports selector events by real path only to the queries that still r
   const changed: string[] = [];
   plugin.configureServer({ watcher: { on: (event, listener) => (listeners[event] = listener), emit: (_, file) => changed.push(file) > 0 } });
   const load = () => plugin.load.handler.call({ addWatchFile() {}, warn: assert.fail }, id);
+  // Node shares a path's first watchFile interval across callers. As when the first stat
+  // sees an already-created file, there will be no change callback during this test.
+  const local = join(root, ".env.local");
+  const slow = () => {};
+  watchFile(local, { persistent: false, interval: 60_000 }, slow);
   try {
     await load();
     listeners.add!(join(alias, "unrelated"));
-    writeFileSync(join(root, ".env.local"), "DATABASE_URL=file:./db.sqlite\n");
-    listeners.add!(join(root, ".env.local"));
+    writeFileSync(local, "DATABASE_URL=file:./db.sqlite\n");
+    listeners.add!(local);
     assert.deepEqual(changed, []);
     for (const deadline = Date.now() + 5000; !changed.length; await sleep(50)) {
       if (Date.now() > deadline) assert.fail("no rebuild for parent .env.local");
@@ -85,6 +199,7 @@ test("Vite reports selector events by real path only to the queries that still r
     listeners.add!(join(alias, ".reylo.yaml"));
     assert.deepEqual(changed, [id, id, id, id]);
   } finally {
+    unwatchFile(local, slow);
     plugin.closeBundle();
     await closeSessions();
     rmSync(root, { recursive: true, force: true });
@@ -150,6 +265,48 @@ test("reylo/vite fills reylo's migrations placeholder with the project's, and ke
   // A project's own file by that name is the project's.
   writeFileSync(join(root, "embedded-migrations.ts"), "export const mine = 1;\n");
   assert.equal(await load(join(root, "embedded-migrations.ts")), null);
+});
+
+// An app or test package of a workspace runs the migrations another package owns, which the
+// plugin's `project` option names, relative to Vite's root; a project there with no migrations
+// fails the build.
+test("reylo/vite takes the migrations of the project its project option names, and fails the build where it names none", async (t) => {
+  const { db, app } = workspace();
+  const placeholder = join(import.meta.dirname, "..", "src", "embedded-migrations.ts");
+  const load = (plugin: ReturnType<typeof reylo>) => plugin.load.handler.call({ addWatchFile: () => {}, warn: (message: string) => assert.fail(message) }, placeholder) as Promise<{ code: string } | null>;
+  const named = reylo({ project: "../../packages/db" });
+  named.configResolved({ root: app });
+  assert.match((await load(named))?.code ?? "", /^export const embedded = \[\{"name":"init\.sql"/);
+  const own = reylo();
+  own.configResolved({ root: app });
+  assert.equal((await load(own))?.code, "export const embedded = undefined;\nexport const files = undefined;\n");
+  // Rolldown run outside Vite reads the path from its own working directory, which a workspace
+  // build sets to the package it builds; Vite's root, where there is one, wins over it.
+  const rolldown = reylo({ project: "../../packages/db" });
+  rolldown.options({ cwd: app });
+  assert.match((await load(rolldown))?.code ?? "", /^export const embedded = \[\{"name":"init\.sql"/);
+  // The next build of the same plugin, with no working directory of its own, reads the process's,
+  // here a directory of the fixture's from which the relative path names none.
+  t.mock.method(process, "cwd", () => join(db, "reylo"), { times: 1 });
+  rolldown.options({});
+  await assert.rejects(load(rolldown), /which is not a directory/);
+  const vite = reylo({ project: "../../packages/db" });
+  vite.configResolved({ root: app });
+  vite.options({ cwd: join(db, "reylo") });
+  assert.match((await load(vite))?.code ?? "", /^export const embedded = \[\{"name":"init\.sql"/);
+  const none = reylo({ project: "." });
+  none.configResolved({ root: app });
+  await assert.rejects(load(none), /^Error: reylo: The project option names .*migrator, and its project has no migrations directory/);
+  // A key it doesn't take, or a value that isn't a path, is refused where the plugin is made.
+  assert.throws(() => reylo({ migrations: db } as never), /takes no "migrations" option/);
+  assert.throws(() => reylo({ project: 1 } as never), /the project option is a directory/);
+});
+
+// Vitest loads a package from node_modules with Node's own loader, which no plugin sees: the
+// plugin has it run reylo through the plugins, so tests fill the placeholder as a build does.
+test("reylo/vite has Vitest run reylo through the plugins, unless the config already inlines every dependency", () => {
+  assert.deepEqual(reylo().config().test, { server: { deps: { inline: ["reylo"] } } });
+  assert.equal(reylo().config({ test: { server: { deps: { inline: true } } } }).test, undefined);
 });
 
 // Rollup and Rolldown run Vite's plugin as it is: their entry points name the same function.

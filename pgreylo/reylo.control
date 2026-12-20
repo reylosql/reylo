@@ -1,0 +1,6 @@
+comment = 'Reylo: the type of a statement, its parameters, columns, nullability and row count, from inside the server'
+default_version = '0.1.0'
+module_pathname = '$libdir/pgreylo'
+relocatable = false
+schema = reylo
+trusted = true

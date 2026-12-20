@@ -1,5 +1,5 @@
-//! The TypeScript query module emitter: the single implementation shared by `reylo generate -g
-//! typescript` and every JavaScript bundler (`reylo/vite`, `reylo/esbuild`, `reylo/webpack`,
+//! The TypeScript query module emitter: the single implementation shared by `reylo generate:typescript`
+//! and every JavaScript bundler (`reylo/vite`, `reylo/esbuild`, `reylo/webpack`,
 //! `reylo/turbopack`, `reylo/next`, `reylo/jest`, `reylo/register`) through `reylo engine <db>`'s
 //! `emit` op.
 //!
@@ -8,7 +8,7 @@
 //! character against `tests/module-code.json`.
 
 use crate::typescript::{
-    admits_array, column_kind, holds_whole_arrays, is_decimal_schema, is_row_kind, is_true, items, js_entries, js_string, json_decimal, kind, kinds_of,
+    admits_array, column_kind, holds_whole_arrays, is_decimal_schema, is_false_schema, is_row_kind, is_true, items, js_entries, js_string, json_decimal, kind, kinds_of,
     last_of_each_name, leaf_codec, nests_any_deep, schema_nests, schema_of, analysis_with_nested_arrays,
 };
 use regex::Regex;
@@ -223,6 +223,9 @@ fn plan_libraries(plan: &Value, into: &mut Vec<String>) {
 // JSON numbers plan (src/render.ts, `jsonNumbers`).
 
 fn admits_number(schema: &Value) -> bool {
+    if is_false_schema(schema) {
+        return false;
+    }
     match schema {
         Value::Bool(b) => *b,
         Value::Object(m) => {
@@ -366,14 +369,121 @@ fn agreed(alternatives: &[Value], dialect: Dialect, decimal: Option<&str>, root:
     }
     let Some(first) = read.first() else { return Some(None) };
     let Some(first) = *first else { return if decimal.is_none() { Some(None) } else { None } };
-    let first_text = first.to_string();
-    if !read.iter().all(|at| at.is_some_and(|v| v.to_string() == first_text)) {
+    let mut shared = first.clone();
+    if !read.iter().skip(1).all(|at| at.is_some_and(|v| same_reader(&mut shared, v))) {
         return if decimal.is_none() { Some(None) } else { None };
     }
-    if plan_holds_decimal(first) && alternatives.iter().zip(&plans).any(|(s, plan)| plan.is_none() && holds_number(s)) {
-        return None;
+    for (schema, plan) in alternatives.iter().zip(&plans) {
+        if plan.is_some() {
+            continue;
+        }
+        if plan_holds_decimal(first) && holds_number(schema) {
+            return None;
+        }
+        if !shared_guards(&mut shared, schema, dialect) {
+            return Some(None);
+        }
     }
-    Some(Some(first.clone()))
+    Some(Some(shared))
+}
+
+/// Collect the shapes allowed to nest from every alternative. They don't change
+/// where a number is read (src/render.ts, `sameReader`).
+fn same_reader(first: &mut Value, next: &Value) -> bool {
+    match (first, next) {
+        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter_mut().zip(b).all(|(left, right)| same_reader(left, right)),
+        (Value::Object(a), Value::Object(b)) => {
+            if a.keys().any(|k| k != "nested" && !b.contains_key(k)) {
+                return false;
+            }
+            for (key, value) in b {
+                if key == "nested" {
+                    a.entry(key.clone()).or_insert_with(|| json!([])).as_array_mut().unwrap().extend_from_slice(items(value));
+                } else if !a.get_mut(key).is_some_and(|left| same_reader(left, value)) {
+                    return false;
+                }
+            }
+            true
+        }
+        (left, right) => left == right,
+    }
+}
+
+/// An alternative with no reader can put a float where another puts a 64-bit integer,
+/// or a nested tuple where another puts a flat array (src/render.ts, `sharedGuards`).
+fn shared_guards(at: &mut Value, schema: &Value, dialect: Dialect) -> bool {
+    if is_false_schema(schema) || ((schema.get("enum").is_some() || schema.get("const").is_some()) && !holds_number(schema)) {
+        return true;
+    }
+    if let Some(branches) = schema["anyOf"].as_array() {
+        return branches.iter().all(|branch| shared_guards(at, branch, dialect));
+    }
+    if at.is_string() {
+        return !admits_number(schema) || integer_only(schema) || (dialect == Dialect::Sqlite && float_only(schema));
+    }
+    let array = at.get("items").is_some();
+    let kinds = schema.as_object().map(kinds_of).unwrap_or_default();
+    if !kinds.is_empty() && !kinds.iter().any(|k| k == if array { "array" } else { "object" }) {
+        return true;
+    }
+    if array {
+        let prefix = items(&schema["prefixItems"]);
+        let rest = schema.get("items").unwrap_or(&Value::Bool(true));
+        if at["flat"] == true && (admits_array(rest) || prefix.iter().any(admits_array)) {
+            let nested = at.as_object_mut().unwrap().entry("nested").or_insert_with(|| json!([]));
+            nested.as_array_mut().unwrap().push(schema.clone());
+        }
+        let mut elements = items(&at["elements"]).to_vec();
+        let original = elements.len();
+        let tail = if at["items"] == false { Value::Null } else { at["items"].clone() };
+        elements.resize(elements.len().max(prefix.len()), tail);
+        for (i, inner) in elements.iter_mut().enumerate() {
+            if !inner.is_null() && !shared_guards(inner, prefix.get(i).unwrap_or(rest), dialect) {
+                *inner = Value::Null;
+            }
+        }
+        if at["items"] != false && !shared_guards(&mut at["items"], rest, dialect) {
+            at["items"] = Value::Bool(false);
+        }
+        // An enclosing union compares the plans. Add only exceptions to the default,
+        // not a copy of the default for every position or key the other branch names.
+        let default = if at["items"] == false { &Value::Null } else { &at["items"] };
+        while elements.len() > original && elements.last() == Some(default) {
+            elements.pop();
+        }
+        let keep = at["flat"] == true || at["items"] != false || elements.iter().any(|v| !v.is_null());
+        if !elements.is_empty() {
+            at["elements"] = Value::Array(elements);
+        }
+        return keep;
+    }
+    let fields = &schema["properties"];
+    let rest = schema.get("additionalProperties").unwrap_or(&Value::Bool(true));
+    let mut keys = items(&at["keys"]).to_vec();
+    if let Some(extra) = at.get_mut("others") {
+        if let Some(fields) = fields.as_object() {
+            for (key, _) in js_entries(fields) {
+                if !keys.iter().any(|pair| pair[0] == key.as_str()) {
+                    keys.push(json!([key, extra]));
+                }
+            }
+        }
+        if !shared_guards(extra, rest, dialect) {
+            at.as_object_mut().unwrap().remove("others");
+        }
+    }
+    let extra = at.get("others");
+    keys.retain_mut(|pair| {
+        let other = fields.get(pair[0].as_str().unwrap()).unwrap_or(rest);
+        if !pair[1].is_null() && shared_guards(&mut pair[1], other, dialect) {
+            return Some(&pair[1]) != extra;
+        }
+        pair[1] = Value::Null;
+        extra.is_some()
+    });
+    let keep = extra.is_some() || !keys.is_empty();
+    at["keys"] = Value::Array(keys);
+    keep
 }
 
 /// Whether a plan reads a decimal anywhere (src/values.ts, `holdsDecimal`).
@@ -398,6 +508,9 @@ fn holds_number(schema: &Value) -> bool {
             Value::Object(o) => o.values().any(literal),
             _ => false,
         }
+    }
+    if is_false_schema(schema) {
+        return false;
     }
     let Some(m) = schema.as_object() else { return schema != &Value::Bool(false) };
     if let Some(any_of) = m.get("anyOf").and_then(Value::as_array) {
@@ -576,6 +689,9 @@ fn module_inputs(m: &ModuleInput<'_>) -> Map<String, Value> {
             }
             if let Some(cast) = p.get("cast").filter(|v| !v.is_null()) {
                 obj.insert("cast".into(), cast.clone());
+            }
+            if let Some(length) = p.get("bind_length").filter(|v| !v.is_null()) {
+                obj.insert("bindLength".into(), length.clone());
             }
             if let Some(members) = p.get("members").filter(|v| !v.is_null()) {
                 obj.insert("members".into(), members.clone());
@@ -836,7 +952,9 @@ pub(crate) fn module_definition(m: &ModuleInput<'_>, names: &DefinitionNames<'_>
         handed.push("inet: ReyloIpAddress");
     }
     if m.dialect == Dialect::Sqlserver && !items(&m.analysis["params"]).is_empty() {
-        handed.push("mssql: ReyloMssql.TYPES");
+        // Defer reading `ReyloMssql.TYPES` until execution so bundlers treat the call as pure and
+        // can tree-shake unused SQL Server queries when `mssql` is external.
+        handed.push("get mssql() { return ReyloMssql.TYPES; }");
     }
     let text = compiled_text(m.analysis);
     let structured: Vec<Value> = items(&m.analysis["structured"])
@@ -938,7 +1056,7 @@ pub(crate) fn module_code(m: &ModuleInput<'_>) -> String {
     lines.push(format!("export const raw = {};", js_string(m.raw)));
     lines.push(format!("export const params = {};", json!(m.params)));
     let names = DefinitionNames { raw: "raw".into(), sql: "sql".into(), params: "params".into(), piece_prefix: "" };
-    lines.push(format!("export default {define}({});", module_definition(m, &names, false)));
+    lines.push(format!("export default /* @__PURE__ */ {define}({});", module_definition(m, &names, false)));
     lines.push(String::new());
     lines.join("\n")
 }

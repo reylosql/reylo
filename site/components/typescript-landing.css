@@ -1,0 +1,55 @@
+/* Reylo for TypeScript's landing page (components/typescript-landing.tsx), over the homepage's
+   styles (home-landing.css): only what this page needs of its own. */
+
+/* The headline, "Reylo for" over "TypeScript", each line kept whole. */
+.ts-landing .ts-h1 span,
+.ts-landing .ts-h1 em {
+  display: block;
+  white-space: nowrap;
+}
+
+/* Below 1280px a row's words column is too narrow for its heading on one line, and a two-line
+   heading of three words leaves one alone, so each row stacks its words over what it does. */
+@media (max-width: 1279px) {
+  .ts-landing .ml-row,
+  .ts-landing .ml-flip {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2.5rem;
+    padding-block: 3.5rem;
+  }
+
+  .ts-landing .ml-flip .ml-row-text {
+    order: 0;
+  }
+
+  .ts-landing .ml-row-text {
+    max-width: 40rem;
+  }
+}
+
+/* The page has one part, which follows the logos directly: less room above its head than the
+   homepage leaves to mark entering a new part. */
+.ts-landing .rh-part-head {
+  padding-top: 7rem;
+}
+
+@media (max-width: 1023px) {
+  .ts-landing .rh-part-head {
+    padding-top: 5rem;
+  }
+}
+
+/* ── Whole-pixel blocks ──
+   Text snaps to whole pixels and an icon does not, so a block of fractional height lifts every label
+   under it against its icon (home-landing.css, "Whole-pixel lines"). The examples' caption sat on a
+   19.5px line and the stacked diagram drew 410.97px tall, which left the call to action's arrow
+   0.94px high under them (ink-align.mjs, 2026-12-08). */
+.ts-landing .rh-ex-caption {
+  line-height: 20px;
+}
+
+@media (min-width: 480px) {
+  .ts-landing .ts-diagram {
+    height: 411px;
+  }
+}

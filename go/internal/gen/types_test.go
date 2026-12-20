@@ -44,6 +44,27 @@ func TestPostgresTextInJSON(t *testing.T) {
 	}
 }
 
+// TestPostgresInstantText holds postgresInstantText to the pattern engine/core/src/schema.rs writes
+// for a timestamptz inside a document Postgres builds.
+func TestPostgresInstantText(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join("..", "..", "..", "engine", "core", "src", "schema.rs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rust := func(re string) string {
+		m := regexp.MustCompile(re).FindStringSubmatch(string(src))
+		if m == nil {
+			t.Fatalf("schema.rs has no match for %s", re)
+		}
+		return strings.NewReplacer(`\\`, `\`, "{{", "{", "}}", "}").Replace(m[1])
+	}
+	date, clock := rust(`const PG_DATE: &str = "([^"]+)";`), rust(`const PG_TIME: &str = "([^"]+)";`)
+	want := strings.NewReplacer("{PG_DATE}", date, "{PG_TIME}", clock).Replace(rust(`Kind::Instant\(i\) => Written\(beside_infinity\(postgres_text\(&format!\("([^"]+)"\)`))
+	if postgresInstantText != want {
+		t.Errorf("postgresInstantText is\n%s\nschema.rs writes\n%s", postgresInstantText, want)
+	}
+}
+
 // TestInDocument types a value inside a JSON document as the JSON its database writes there, and
 // refuses on pgx a type pgx reads only once the program registers it.
 func TestInDocument(t *testing.T) {
@@ -65,7 +86,8 @@ func TestInDocument(t *testing.T) {
 		{pgx, "postgres", &Type{Kind: "bytes"}, true, "JSONBytes"},
 		{sqlLib, "mysql", &Type{Kind: "bytes"}, true, "string"},
 		{pgx, "postgres", &Type{Kind: "duration"}, true, "string"},
-		{pgx, "postgres", &Type{Kind: "instant"}, true, "string"},
+		{pgx, "postgres", &Type{Kind: "instant"}, true, "JSONTime"},
+		{pgx, "postgres", &Type{Kind: "datetime"}, true, "string"},
 		{pgx, "postgres", &Type{Kind: "instant"}, false, "time.Time"},
 		{sqlLib, "sqlite", &Type{Kind: "enum", Of: &Type{Kind: "integer", Bits: 64}, Values: []EnumValue{{Value: "1"}}}, false, "int64"},
 		{sqlLib, "mysql", &Type{Kind: "enum", Of: &Type{Kind: "boolean"}, Values: []EnumValue{{Value: "true"}}}, true, "bool"},
@@ -90,6 +112,9 @@ func TestInDocument(t *testing.T) {
 		{sqlLib, "sqlserver", &Type{Kind: "uuid"}, true, "uuid.UUID"},
 		{sqlLib, "mysql", &Type{Kind: "integer", Bits: 128}, false, "column \"c\" is integer, which has no Go type"},
 		{sqlLib, "mysql", &Type{Kind: "unknown"}, true, "json.RawMessage"},
+		{sqlLib, "mysql", &Type{Kind: "never"}, false, "column \"c\" is never, which holds no value and has no Go type"},
+		{sqlLib, "mysql", &Type{Kind: "never"}, true, "column \"c\" is never, which holds no value and has no Go type"},
+		{sqlLib, "sqlite", &Type{Kind: "never"}, true, "column \"c\" is never, which holds no value and has no Go type"},
 		{sqlLib, "mysql", &Type{Kind: "struct", Fields: []Slot{{Name: "role", Type: &Type{Kind: "string"}, Optional: true}}}, false, "column \"c\"'s member role? takes its column's default"},
 	} {
 		p := newPkg("db", c.target)
@@ -101,6 +126,28 @@ func TestInDocument(t *testing.T) {
 		}
 		if !strings.HasPrefix(got, c.want) {
 			t.Errorf("%s %s %+v (in JSON %v): got %q, want %q", c.target, c.dialect, *c.typ, c.inJSON, got, c.want)
+		}
+	}
+}
+
+// TestRowParameterBitMember types a MySQL row parameter's BIT member as the integer its bits
+// make, which MySQL reads into the BIT from JSON, a BIT(1) as a truth value; a BIT a document holds
+// is the base64 text MySQL writes there.
+func TestRowParameterBitMember(t *testing.T) {
+	bit := func(width int64) *Type {
+		return &Type{Kind: "array", Label: "bit", Size: &Size{Exact: &width}, Element: &Slot{Type: &Type{Kind: "boolean"}}}
+	}
+	for _, c := range []struct {
+		typ   *Type
+		param bool
+		want  string
+	}{{bit(8), true, "uint64"}, {bit(64), true, "uint64"}, {bit(1), true, "bool"}, {bit(8), false, "string"}} {
+		p := newPkg("db", sqlLib)
+		p.dialect = "mysql"
+		m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
+		got, err := m.goType(c.typ, place{name: "flags", where: `key "flags"`, param: c.param, inJSON: true})
+		if err != nil || got != c.want {
+			t.Errorf("%d bits, param %v: got %q, %v, want %q", *c.typ.Size.Exact, c.param, got, err, c.want)
 		}
 	}
 }
@@ -118,6 +165,7 @@ func TestSchemaType(t *testing.T) {
 		{sqlLib, `{"type": "number", "format": "decimal"}`, "json.Number"},
 		{sqlLib, `{"type": "number", "format": "double"}`, "float64"},
 		{sqlLib, `{"type": "number"}`, "JSONFloat"},
+		{pgx, `{"anyOf": [{"type": "string"}, {"not": {}}]}`, "string"},
 		{sqlLib, `{"anyOf": [{"type": "integer", "format": "int64"}, {"type": "number"}]}`, "json.Number"},
 		{sqlLib, `{"type": "integer", "format": "uint64", "minimum": 0}`, "uint64"},
 		{sqlLib, `{"type": "integer", "minimum": -8388608, "maximum": 8388607}`, "int64"},
@@ -125,6 +173,13 @@ func TestSchemaType(t *testing.T) {
 		{pgx, `{"type": "string", "format": "bytea"}`, "JSONBytes"},
 		{sqlLib, `{"type": "string", "format": "uuid", "pattern": "^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$"}`, "uuid.UUID"},
 		{pgx, `{"anyOf": [{"type": "string", "pattern": "^[0-9]{4,}-[0-9]{2}-[0-9]{2}( BC)?$"}, {"enum": ["infinity", "-infinity"]}]}`, "string"},
+		{pgx, `{"anyOf": [{"type": "string", "pattern": "^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$"}, {"enum": ["infinity", "-infinity"]}]}`, "JSONTime"},
+		{pgx, `{"type": "string", "pattern": "^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?( BC)?$"}`, "string"},
+		{sqlLib, `{"type": "string", "format": "date-time"}`, "time.Time"},
+		// A typed text beside other text, as a timestamptz and a text enum in one array: plain text.
+		{pgx, `{"anyOf": [{"type": "string", "pattern": "^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$"}, {"enum": ["infinity", "-infinity"]}, {"enum": ["draft", "published"]}]}`, "string"},
+		{sqlLib, `{"anyOf": [{"type": "string", "format": "uuid"}, {"enum": ["none"]}]}`, "string"},
+		{sqlLib, `{"type": "string", "format": "date"}`, "string"},
 		{pgx, `{"anyOf": [{"type": "string"}, {"enum": ["auto", 1]}]}`, "json.RawMessage"},
 		{pgx, `{"type": "string", "enum": ["admin", "member"]}`, "QC"},
 		{pgx, `{"type": "array", "items": {"type": ["string", "null"]}}`, "[]*string"},

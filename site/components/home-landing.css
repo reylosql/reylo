@@ -73,110 +73,10 @@
   filter: var(--saber-glow);
 }
 
-/* ── Code ── */
-.rh-code {
-  margin: 0;
-  font: 400 var(--rh-code) / var(--rh-lh) var(--font-code);
-  font-variant-ligatures: none;
-  white-space: pre;
-  overflow-x: auto;
-}
-
-/* Each token in its colour by day and by night, as the docs' code; a window is dark on either theme. */
-.rh-tok {
-  color: var(--l);
-}
-
-.dark .rh-tok,
-.ml-win .rh-tok {
-  color: var(--d);
-}
-
+/* ── Code windows ── (card, token, and example tab styles live in components/inference-examples.css) */
 .ml-win > .rh-code {
   padding: 1.25rem 1.5rem;
-  color: #e1e4e8;
-}
-
-/* ── The docs' inference card ──
-   As `.reylo-inference-card` in app/global.css, which is scoped to the docs' page: a row's label on a
-   line of its own over its code, the database switch at the right of the Query row's label line, and
-   Params and Returns in a band under a rule. */
-.rh-card {
-  border: 1px solid var(--color-fd-border);
-  border-radius: 0.75rem;
-  background: var(--color-fd-secondary);
-  overflow: hidden;
-  text-align: left;
-}
-
-.rh-card-row {
-  position: relative;
-}
-
-.rh-card-label {
-  padding: 0.75rem 1.25rem 0;
-  font: 500 0.6875rem/1.25rem var(--font-text);
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--color-fd-muted-foreground);
-}
-
-.rh-card .rh-code {
-  padding: 0.375rem 1.25rem 0.875rem;
-}
-
-.rh-card-types {
-  border-top: 1px solid var(--color-fd-border);
-  background: var(--color-fd-muted);
-}
-
-.rh-card-types .rh-card-row:first-child .rh-code {
-  padding-bottom: 0.25rem;
-}
-
-/* The docs' database switch (components/database-menu.tsx, `.reylo-db-*` in app/global.css), on the
-   Query label's line, the ink of its name ending where the code's padding does. */
-.rh-card .rh-switch {
-  position: absolute;
-  top: 0.75rem;
-  right: 1.25rem;
-  z-index: 1;
-}
-
-/* A table's name in a statement: a dotted underline, as Twoslash marks what it can show; on hover or
-   focus, its declaration in a popover under it (`TableHover`), on the page's body, following the
-   theme as the cards do. */
-.rh-ref {
-  cursor: help;
-  text-decoration: underline dotted color-mix(in oklab, currentColor 55%, transparent);
-  text-decoration-thickness: 1px;
-  text-underline-offset: 0.25em;
-  border-radius: 0.1875rem;
-  outline-offset: 1px;
-}
-
-.rh-ref:hover,
-.rh-ref:focus-visible {
-  text-decoration-color: currentColor;
-}
-
-.rh-decl {
-  position: absolute;
-  z-index: 50;
-  max-width: min(36rem, calc(100vw - 2rem));
-  max-height: min(28rem, 60vh);
-  overflow: auto;
-  border: 1px solid var(--color-fd-border);
-  border-radius: 0.625rem;
-  background: var(--color-fd-popover, var(--color-fd-card));
-  box-shadow: 0 16px 40px -12px rgb(0 0 0 / 0.45);
-}
-
-.rh-decl .rh-code {
-  --rh-code: 0.75rem;
-  --rh-lh: 1.25rem;
-  padding: 0.75rem 1rem;
-  overflow: visible;
+  color: var(--ml-win-fg);
 }
 
 /* ── Heroes ── */
@@ -202,15 +102,20 @@
   border-color: color-mix(in oklab, var(--dk-accent) 50%, transparent);
 }
 
-/* The badge's capitals sat 1.1px high in it, measured by their ink, so its text sits a pixel lower: 5px over it, 3px under. */
+/* Whole-pixel 20px pill (4px top/bottom on an 11px/12px Geist Mono line) so NEW never sits low
+   toward the bottom rim; symmetric padding centres Geist Mono capitals cleanly (ink-align.mjs). */
 .rh-news-badge {
   flex: none;
-  padding: 0.3125rem 0.625rem 0.1875rem;
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 0.625rem;
   border-radius: 999px;
   background: var(--dk-accent);
   font-family: var(--font-code);
-  font-size: 0.7rem;
+  font-size: 0.6875rem;
   font-weight: 500;
+  line-height: 12px;
   letter-spacing: 0.05em;
   text-transform: uppercase;
   color: #160c08;
@@ -446,17 +351,137 @@
   }
 }
 
-/* The install and "Read the docs" side by side, and the button under the command only where the
-   column is too narrow for both. */
+/* The install and "Read the docs" side by side, aligned along their bottom edge so inline method
+   labels above the command box keep "Read the docs" level with the command box itself. */
 .rh .ml-hero .ml-big {
   flex-direction: row;
   flex-wrap: wrap;
-  align-items: center;
+  align-items: flex-end;
 }
 
 .rh .ml-hero .ml-box,
 .rh .ml-hero .ml-cmd {
   align-self: auto;
+  max-width: 100%;
+}
+
+/* Quiet inline method labels to the upper-left of the install command with sharp 0px drafting tabs. */
+.rh-install-labels {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  padding-left: 0;
+}
+
+.rh-install-labels button {
+  /* 3px/4px centres Geist Mono labels inside the sharp 0px tab (verified via ink-align.mjs). */
+  padding: 3px 9px 4px;
+  border: 1px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  font: 500 0.75rem/1rem var(--font-code);
+  color: var(--color-fd-muted-foreground);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 120ms, background-color 120ms, border-color 120ms;
+}
+
+.rh-install-labels button:hover:not(.on) {
+  background: hsl(0 0% 95%);
+  color: var(--color-fd-foreground);
+}
+
+.rh-install-labels button.on {
+  border-color: transparent;
+  background: var(--reylo-tab-on-bg);
+  color: var(--reylo-tab-on-fg);
+}
+
+.dark .rh-install-labels button:hover:not(.on) {
+  background: hsl(0 0% 11%);
+  color: var(--color-fd-foreground);
+}
+
+.dark .rh-install-labels button.on {
+  border-color: transparent;
+  background: var(--reylo-tab-on-bg);
+  color: var(--reylo-tab-on-fg);
+}
+
+.rh-install-labels button:focus-visible {
+  outline: 2px solid var(--color-fd-ring);
+  outline-offset: 2px;
+}
+
+/* Grid stack holds the widest command's width on desktop so switching methods never shifts "Read the docs". */
+.rh-cmd-stack {
+  display: inline-grid;
+  text-align: left;
+  min-width: 0;
+}
+
+.rh-cmd-item {
+  grid-area: 1 / 1;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.rh-cmd-item[data-on] {
+  visibility: visible;
+  pointer-events: auto;
+}
+
+/* Multi-method CLI installs (`curl` one-liner) size comfortably beside "Read the docs" in split heroes and CTAs. */
+.ml-hero .rh-install-multi .ml-cmd {
+  font-size: 0.9375rem;
+}
+
+.ml-end .rh-install-multi .ml-cmd {
+  font-size: 1.0625rem;
+}
+
+@media (max-width: 699px) {
+  .rh-install-multi .ml-box,
+  .rh-install-multi .ml-cmd {
+    width: 100%;
+    max-width: 100%;
+  }
+
+  .rh-install-multi .ml-cmd {
+    gap: 0.625rem;
+    padding: 0 0.375rem 0 0.875rem;
+    font-size: 0.75rem;
+  }
+
+  .rh-install-labels {
+    gap: 2px;
+  }
+
+  .rh-install-labels button {
+    padding: 4px 7px 3px;
+    font-size: 0.6875rem;
+  }
+
+  .rh-cmd-stack {
+    display: block;
+    flex: 1 1 0%;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .rh-cmd-stack::-webkit-scrollbar {
+    display: none;
+  }
+
+  .rh-cmd-item {
+    display: none;
+  }
+
+  .rh-cmd-item[data-on] {
+    display: inline;
+  }
 }
 
 /* get_author.sql, and under it, indented, the main.ts that imports it (the Migrate hero's pair), with
@@ -474,16 +499,16 @@
   padding-bottom: 9.5rem;
 }
 
-/* Under `author`, on the last line: the bar, the code's top padding and five lines down, six characters in. */
+/* Under `author`, on the last line: clean neutral 0px hover popover matching the 0px editor frame. */
 .rh-hover {
   position: absolute;
   top: calc(2.375rem + 1.25rem + 5 * var(--rh-lh) + 4px);
   left: calc(1.5rem + 6ch - 0.875rem - 1px);
   font: 400 var(--rh-code) / var(--rh-lh) var(--font-code);
-  border: 1px solid hsl(0 0% 22%);
-  border-radius: 0.5rem;
-  background: hsl(0 0% 11%);
-  box-shadow: 0 12px 30px -8px rgb(0 0 0 / 0.6);
+  border: 1px solid var(--ml-win-pop-border);
+  border-radius: 0;
+  background: var(--ml-win-pop);
+  box-shadow: var(--ml-win-pop-shadow);
 }
 
 .rh-hover .rh-code {
@@ -569,9 +594,13 @@
 }
 
 .rh-squiggle {
-  text-decoration: underline wavy hsl(2 80% 62%);
+  text-decoration: underline wavy #cf222e;
   text-decoration-thickness: 1px;
   text-underline-offset: 0.3em;
+}
+
+.dark .rh-squiggle {
+  text-decoration-color: hsl(2 80% 62%);
 }
 
 /* Under the error's line, a character in from where the misspelling starts. */
@@ -581,12 +610,12 @@
   left: calc(1.5rem + var(--rh-col) * 1ch - 0.875rem);
   max-width: calc(100% - 2rem);
   padding: 0.5rem 0.875rem;
-  border: 1px solid hsl(0 0% 22%);
-  border-radius: 0.5rem;
-  background: hsl(0 0% 11%);
-  box-shadow: 0 12px 30px -8px rgb(0 0 0 / 0.6);
+  border: 1px solid var(--ml-win-pop-border);
+  border-radius: 0;
+  background: var(--ml-win-pop);
+  box-shadow: var(--ml-win-pop-shadow);
   font: 400 var(--rh-code) / var(--rh-lh) var(--font-code);
-  color: #e1e4e8;
+  color: var(--ml-win-fg);
 }
 
 .rh-diag-src {
@@ -615,6 +644,10 @@
 .rh-added {
   margin-inline: -0.875rem;
   padding-inline: 0.875rem;
+  background: rgb(46 160 67 / 0.14);
+}
+
+.dark .rh-added {
   background: rgb(46 160 67 / 0.2);
 }
 
@@ -653,6 +686,49 @@
   text-wrap: balance;
 }
 
+/* End CTA separator & ambient glow (open-canvas landings like /migrate): a 1px hairline fading
+   from the edges into Reylo yellow at the center, casting a downward amber bloom in dark mode. */
+.rh-cta-sep {
+  height: 1px;
+  margin-top: 5rem;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--color-fd-border) 22%,
+    color-mix(in oklab, hsl(41 96% 48%) 82%, var(--color-fd-border)) 50%,
+    var(--color-fd-border) 78%,
+    transparent 100%
+  );
+}
+
+.dark .rh-cta-sep {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    hsl(0 0% 18%) 22%,
+    color-mix(in oklab, var(--dk-accent) 70%, hsl(0 0% 25%)) 50%,
+    hsl(0 0% 18%) 78%,
+    transparent 100%
+  );
+}
+
+.rh .rh-cta-sep + .ml-end {
+  padding-block: 5.5rem 6.5rem;
+  overflow: hidden;
+}
+
+.dark .rh-cta-sep + .ml-end::before {
+  content: '';
+  position: absolute;
+  top: -6rem;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(44rem, 90%);
+  height: 14rem;
+  background: radial-gradient(ellipse at 50% 0%, rgb(251 196 14 / 0.18), transparent 72%);
+  pointer-events: none;
+}
+
 /* Before the call to action, a short blade, about a lightsaber's proportions, in the yellow, lit by
    night with the strongest of the saber glows (app/global.css): the one place a rule parts the page. */
 .rh-blade {
@@ -680,56 +756,6 @@
 
 .rh-sqlfirst .ml-editor > .rh-code {
   padding-bottom: 2.25rem;
-}
-
-/* One card, centred, as wide as the docs' column: the examples' names as tabs across its top, in
-   rows the browser balances so no name sits alone on one, the picked one raised on a lighter pill;
-   the example's lede as a caption under the card. */
-.rh-ex {
-  max-width: 47rem;
-  margin: 0 auto;
-}
-
-.rh-tabs {
-  padding: 0.5625rem 0.75rem 0.5rem;
-  border-bottom: 1px solid var(--color-fd-border);
-  background: var(--color-fd-muted);
-  text-align: center;
-  text-wrap: balance;
-  line-height: 1.875rem;
-}
-
-.rh-tabs button {
-  display: inline-block;
-  margin: 0 0.0625rem;
-  padding: 0.375rem 0.5625rem;
-  border-radius: 0.4375rem;
-  font-size: 0.8125rem;
-  line-height: 1;
-  white-space: nowrap;
-  color: var(--color-fd-muted-foreground);
-  transition: color 120ms, background-color 120ms;
-}
-
-.rh-tabs button:hover {
-  color: var(--color-fd-foreground);
-}
-
-.rh-tabs button.on {
-  background: color-mix(in oklab, var(--color-fd-foreground) 9%, transparent);
-  color: var(--color-fd-foreground);
-}
-
-.rh-ex-caption {
-  margin: 0.75rem 0 0;
-  text-align: center;
-  font-size: 0.8125rem;
-  color: var(--color-fd-muted-foreground);
-  text-wrap: balance;
-}
-
-.rh-ex-caption code {
-  font-size: 0.9em;
 }
 
 /* Under the hero, the databases and hosts in two rows, each centred, under a small title in petite caps. */
@@ -867,6 +893,14 @@
 
   .rh .ml-end {
     padding-block: 8rem 7rem;
+  }
+
+  .rh-cta-sep {
+    margin-top: 4rem;
+  }
+
+  .rh .rh-cta-sep + .ml-end {
+    padding-block: 4.5rem 5.5rem;
   }
 
   .rh-blade {

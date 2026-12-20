@@ -55,6 +55,8 @@ use tokio_postgres::Client;
 /// What the seeding of one case found.
 #[derive(Default)]
 pub struct Report {
+    /// How many statements the analysis calls read-only a run held to the database's refusal of a write.
+    pub held: usize,
     /// The values and row counts that contradict the analyses.
     pub problems: Vec<String>,
     pub notes: Vec<String>,
@@ -129,6 +131,9 @@ pub(crate) struct Tally {
     pub(crate) refused: Option<String>,
     /// Whether some of its runs over seeded rows were skipped ([`Tally::skips_seeded`]).
     pub(crate) cut_off: bool,
+    /// Whether a run where the database refuses a write ended, with rows or with that refusal: the
+    /// read-only verdict was held to the database's own word ([`read_only`]).
+    pub(crate) held: bool,
 }
 
 /// How many of one statement's runs over a seeded state the timeout may stop before its other runs
@@ -183,9 +188,18 @@ pub(crate) fn report(statements: &[(String, String, Value)], tallies: &[Tally], 
             notes.push(format!("{file}: {} of {runs} run(s) timed out ({timeout_ms} ms) and count for nothing; {} ran", tally.timed_out, tally.ran));
         }
     }
+    let held = tallies.iter().filter(|tally| tally.held).count();
+    if held > 0 {
+        notes.push(format!("{held} of {} statement(s) read-only by the analysis ran where the database refuses a write", statements.len()));
+    }
+    // A statement no run of which ended where the database refuses a write was not held to it.
+    let unheld: Vec<&str> = statements.iter().zip(tallies).filter(|((_, _, analysis), tally)| read_only(analysis) && tally.refused.is_none() && !tally.held).map(|((file, _, _), _)| file.as_str()).collect();
+    if !unheld.is_empty() {
+        notes.push(format!("read-only by the analysis, and no run where the database refuses a write ended to say so: {}", unheld.join(", ")));
+    }
     problems.sort();
     problems.dedup();
-    Report { problems, notes, unchecked, empty_only, ran_whole, cut_off }
+    Report { held, problems, notes, unchecked, empty_only, ran_whole, cut_off }
 }
 
 /// Whether a run's row count breaks its analysis's cardinality: `one` is exactly one row,
@@ -555,7 +569,11 @@ async fn parameters(client: &Client, statements: &[(String, String, Value)]) -> 
     client.batch_execute("BEGIN").await.map_err(|e| message(&e))?;
     let outcome = async {
         for (_, sql, analysis) in statements {
-            out.push(bind(client, sql, analysis, &mut known).await?);
+            // A statement run for nothing binds nothing, whose probes cast values on the server.
+            out.push(match unwritten(analysis) {
+                Some(why) => Err(why),
+                None => bind(client, sql, analysis, &mut known).await?,
+            });
         }
         Ok::<(), String>(())
     }
@@ -708,6 +726,80 @@ fn message(e: &tokio_postgres::Error) -> String {
 }
 
 /// Run the statements over seeded rows and report every contradiction, as lines.
+/// Why a statement is not run: the engine refused it for a value inside a document its database
+/// writes no JSON for ([`reylo_engine_core::schema::UNWRITTEN`]), as SQLite writes a BLOB it reads
+/// as JSONB (`x'00'` as `null`, `x'01'` as `true`) or text that isn't JSON. The document's type
+/// stands for no value there, so it holds nothing to check, as MySQL's, ClickHouse's and SQL
+/// Server's checks take any statement the engine refused.
+pub(crate) fn unwritten(analysis: &Value) -> Option<String> {
+    let code = u64::from(reylo_engine_core::schema::UNWRITTEN);
+    analysis["diagnostics"].as_array()?.iter().find(|d| d["code"].as_u64() == Some(code)).map(|d| format!("the engine refused it: reylo{code}: {}", d["message"].as_str().unwrap_or("")))
+}
+
+/// Whether the analysis says the statement writes nothing (`readOnly`). Each database then judges
+/// it: the statement runs where the server itself refuses a write, so a verdict is held to what the
+/// server lets through rather than to the rule that gave it.
+pub(crate) fn read_only(analysis: &Value) -> bool {
+    analysis["readOnly"].as_bool() == Some(true)
+}
+
+/// Why a server refused a run in a read-only transaction, where that contradicts a read-only
+/// verdict. The verdict takes a function at its label, as the planner does, so a write inside one
+/// labelled `stable` or `immutable` is the label's: the error's context names each function it ran
+/// in. A label that could not be read excuses nothing.
+pub(crate) async fn refused_write(client: &Client, e: &tokio_postgres::Error) -> Option<String> {
+    let db = e.as_db_error().filter(|db| *db.code() == SqlState::READ_ONLY_SQL_TRANSACTION)?;
+    let (names, identifiers) = frames(db.where_().unwrap_or_default());
+    if names.is_empty() && identifiers.is_empty() {
+        return Some(message(e));
+    }
+    // A frame names its function by a name its own search_path resolves, and not always with its
+    // arguments, so a name excuses the write only where every function of that name, in every
+    // schema, is labelled: never a write missed, at the cost of a name whose overloads differ.
+    // PL/pgSQL's identifier is read by the server's own parser, which keeps the catalog's spelling.
+    let labelled = client
+        .query_one(
+            "SELECT EXISTS (SELECT FROM pg_catalog.pg_proc WHERE proname::text = ANY ($1::text[] || ARRAY(SELECT parts[cardinality(parts)] FROM unnest($2::text[]) f, LATERAL pg_catalog.parse_ident(f, false) AS i(parts))) GROUP BY proname HAVING bool_and(provolatile <> 'v'))",
+            &[&names, &identifiers],
+        )
+        .await;
+    match labelled {
+        Ok(row) if row.get::<_, bool>(0) => None,
+        Ok(_) => Some(message(e)),
+        Err(lookup) => Some(format!("{} (the labels of the functions it ran in were not read: {})", message(e), message(&lookup))),
+    }
+}
+
+/// The functions an error's context ran in, as its lines name them. A line quoting the name, as SQL
+/// functions and the other procedural languages' do (`SQL function "a.b" statement 1`, `PL/Python
+/// function "turn"`), holds it as the catalog spells it. PL/pgSQL's names it as an identifier, with its
+/// schema where its search_path does not see it, its arguments and the rest of the line
+/// (`PL/pgSQL function app."getId"(integer) line 1 at RETURN`), which goes to the server's own
+/// `parse_ident`. No other line names a function, the text of a statement included.
+fn frames(context: &str) -> (Vec<&str>, Vec<&str>) {
+    let mut names = Vec::new();
+    let mut identifiers = Vec::new();
+    for line in context.lines() {
+        if let Some(rest) = line.strip_prefix("PL/pgSQL function ") {
+            // `parse_ident` refuses text that doesn't begin with an identifier, as an anonymous block's
+            // frame never does; a refusal would abort the transaction it runs in.
+            if rest.starts_with(|c: char| c == '"' || c == '_' || c.is_alphabetic()) {
+                identifiers.push(rest);
+            }
+        } else if let Some(rest) = line.strip_prefix("SQL function \"").or_else(|| line.strip_prefix("PL/").and_then(|l| l.split_once(" function \"")).map(|(_, rest)| rest)) {
+            if let Some(end) = rest.rfind('"') {
+                names.push(&rest[..end]);
+            }
+        }
+    }
+    (names, identifiers)
+}
+
+/// The problem of a statement the analysis calls read-only that its database refused as a write.
+pub(crate) fn not_read_only(file: &str, why: &str, shown: &str) -> String {
+    format!("{file}: read-only by the analysis, and the database says otherwise: {why} with ({shown})")
+}
+
 pub async fn check(client: &Client, statements: &[(String, String, Value)], timeout_ms: u64) -> Result<Report, String> {
     let mut problems = Vec::new();
     let mut notes = Vec::new();
@@ -785,9 +877,30 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                     let text = text_of(&values);
                     // The savepoint goes first on its own: a statement that does not parse fails
                     // the whole query text it is sent in, a savepoint written before it included.
-                    client.batch_execute("SAVEPOINT q").await.map_err(|e| message(&e))?;
+                    // A statement called read-only runs with the transaction read-only, which the
+                    // rollback to the savepoint undoes.
+                    client.batch_execute(if read_only(analysis) { "SAVEPOINT q; SET LOCAL transaction_read_only = on" } else { "SAVEPOINT q" }).await.map_err(|e| message(&e))?;
                     let before = if named.is_some() { table_activity(client).await? } else { HashMap::new() };
-                    let messages = match client.simple_query(&text).await {
+                    let mut outcome = client.simple_query(&text).await;
+                    let mut held = read_only(analysis);
+                    // A refusal the verdict owns is a problem. One a function's label owns is not,
+                    // and the statement runs again as written, for the checks of its rows.
+                    if let Err(e) = &outcome {
+                        if read_only(analysis) && e.code() == Some(&SqlState::READ_ONLY_SQL_TRANSACTION) {
+                            client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
+                            match refused_write(client, e).await {
+                                Some(why) => {
+                                    problems.push(not_read_only(file, &why, &shown));
+                                    tally.held = true;
+                                }
+                                None => {
+                                    held = false;
+                                    outcome = client.simple_query(&text).await;
+                                }
+                            }
+                        }
+                    }
+                    let messages = match outcome {
                         Ok(m) => m,
                         Err(e) => {
                             client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
@@ -902,6 +1015,7 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                     }
                     client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
                     tally.ran += 1;
+                    tally.held |= held;
                     tally.ran_empty += usize::from(scenario == Scenario::Empty);
                     let rows: Vec<&tokio_postgres::SimpleQueryRow> = if reaches_a_driver(bound.described) {
                         messages.iter().filter_map(|m| match m {
@@ -1272,7 +1386,7 @@ pub(crate) fn fact_contradiction(ty: &Type, text: &str) -> Option<String> {
     let divides = |divisor: &Option<String>| divisor.as_deref().filter(|d| !is_multiple(text, d).unwrap_or(true)).map(|d| format!("typed as a multiple of {d} holds {text}"));
     match &ty.kind {
         Kind::Integer(i) => width_contradiction(i, text).or_else(|| breaks(&i.bounds)).or_else(|| divides(&i.multiple_of)),
-        Kind::Float(f) => breaks(&f.bounds),
+        Kind::Float(f) => breaks(&f.bounds).or_else(|| divides(&f.multiple_of)),
         Kind::Decimal(d) => breaks(&d.bounds).or_else(|| divides(&d.multiple_of)),
         // RFC 9562's text form: the version is the 13th hex digit, and the variant the 17th, from
         // 8 to b.
@@ -1281,11 +1395,9 @@ pub(crate) fn fact_contradiction(ty: &Type, text: &str) -> Option<String> {
             let holds = digits.len() == 32 && versions.iter().any(|v| digits[12] == u32::from(*v)) && (8..=11).contains(&digits[16]);
             (!holds).then(|| format!("typed as a UUID of version {versions:?} holds {text}"))
         }
-        // An I-Regexp, which matches the whole value, as the expression it maps to.
-        Kind::String(StringType { pattern: Some(pattern), .. }) => {
-            let compiled = regex::Regex::new(&reylo_engine_core::schema::ecma_pattern(pattern)).ok()?;
-            (!compiled.is_match(text)).then(|| format!("typed as /{pattern}/ holds {text:?}"))
-        }
+        // An ECMAScript regular expression, which matches anywhere unless anchored.
+        Kind::String(StringType { pattern: Some(pattern), .. }) => (!matches_pattern(pattern, text)).then(|| format!("typed as /{pattern}/ holds {text:?}")),
+        Kind::Never => Some(format!("typed as never holds {text:?}")),
         _ => None,
     }
 }
@@ -1330,21 +1442,46 @@ fn decimal_cmp(a: &str, b: &str) -> Option<std::cmp::Ordering> {
     Some(if a_minus && !a_zero { magnitude.reverse() } else { magnitude })
 }
 
-/// Whether a plain decimal is a whole multiple of another; `None` where either does not fit.
+/// Whether a decimal number (plain or scientific notation) is a whole multiple of another;
+/// `None` where either is not a finite decimal or exceeds `i128` once aligned.
 fn is_multiple(value: &str, divisor: &str) -> Option<bool> {
-    let scaled = |text: &str, digits: usize| -> Option<i128> {
+    fn parts(text: &str) -> Option<(String, i32)> {
         let body = text.trim_start_matches(['-', '+']);
-        let (whole, fraction) = body.split_once('.').unwrap_or((body, ""));
-        if fraction.len() > digits {
+        let (mantissa, exp) = match body.split_once(['e', 'E']) {
+            Some((m, e)) => (m, e.parse::<i32>().ok()?),
+            None => (body, 0),
+        };
+        let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        if (whole.is_empty() && fraction.is_empty()) || !whole.bytes().chain(fraction.bytes()).all(|b| b.is_ascii_digit()) {
             return None;
         }
-        format!("{whole}{fraction}{}", "0".repeat(digits - fraction.len())).parse().ok()
+        let all = format!("{whole}{fraction}");
+        let trimmed = all.trim_start_matches('0');
+        if trimmed.is_empty() {
+            return Some((String::new(), 0));
+        }
+        let sig = trimmed.trim_end_matches('0');
+        let trailing = trimmed.len() - sig.len();
+        let shift = i32::try_from(trailing).ok()?.checked_sub(i32::try_from(fraction.len()).ok()?)?;
+        Some((sig.to_string(), exp.checked_add(shift)?))
+    }
+    let ((v_sig, v_exp), (d_sig, d_exp)) = (parts(value)?, parts(divisor)?);
+    if d_sig.is_empty() {
+        return None;
+    }
+    if v_sig.is_empty() {
+        return Some(true);
+    }
+    let base = v_exp.min(d_exp);
+    let scale = |sig: &str, exp: i32| -> Option<i128> {
+        let zeros = usize::try_from(exp.checked_sub(base)?).ok()?;
+        if sig.len().checked_add(zeros)? > 38 {
+            return None;
+        }
+        format!("{sig}{}", "0".repeat(zeros)).parse().ok()
     };
-    let fraction = |text: &str| text.split_once('.').map_or(0, |(_, f)| f.trim_end_matches('0').len());
-    let digits = fraction(value).max(fraction(divisor));
-    let trimmed = |text: &str| if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_string() } else { text.to_string() };
-    let (value, divisor) = (scaled(&trimmed(value), digits)?, scaled(&trimmed(divisor), digits)?);
-    (divisor != 0).then(|| value % divisor == 0)
+    let (v, d) = (scale(&v_sig, v_exp)?, scale(&d_sig, d_exp)?);
+    Some(v % d == 0)
 }
 
 /// Why a length breaks a size, if it does.
@@ -1589,7 +1726,7 @@ pub(crate) fn schema_contradiction(schema: &Value, json: &Value, path: &str, dee
             ("array", Value::Array(items)) => {
                 let prefix = m.get("prefixItems").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
                 let rest = m.get("items").unwrap_or(&Value::Bool(true));
-                if deeper_arrays && prefix.is_empty() && !admits_array(rest) && items.iter().any(Value::is_array) {
+                if deeper_arrays && prefix.is_empty() && !is_false_schema(rest) && !admits_array(rest) && items.iter().any(Value::is_array) {
                     return None;
                 }
                 let count = items.len() as u64;
@@ -1629,8 +1766,23 @@ fn below(a: &serde_json::Number, b: &serde_json::Number) -> bool {
     }
 }
 
+/// Whether a JSON Schema admits no value (`false`, `{"not": {}}`, `{"not": true}`, or an `anyOf` of them).
+fn is_false_schema(schema: &Value) -> bool {
+    match schema {
+        Value::Bool(false) => true,
+        Value::Object(m) => {
+            m.get("not").is_some_and(|n| *n == Value::Bool(true) || n.as_object().is_some_and(serde_json::Map::is_empty))
+                || m.get("anyOf").and_then(Value::as_array).is_some_and(|xs| xs.iter().all(is_false_schema))
+        }
+        _ => false,
+    }
+}
+
 /// Whether a JSON Schema admits an array at its top, which an array of its items may then hold.
 fn admits_array(schema: &Value) -> bool {
+    if is_false_schema(schema) {
+        return false;
+    }
     match schema {
         Value::Bool(b) => *b,
         Value::Object(m) => {
@@ -1887,6 +2039,9 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
             }
         }
     }
+    for ((_, _, analysis), tally) in statements.iter().zip(tallies.iter_mut()) {
+        tally.refused = unwritten(analysis);
+    }
     for scenario in SCENARIOS {
         let mut refused = HashSet::new();
         let seeded = begin_seeded(db, &tables, scenario, timeout_ms, &mut refused)?;
@@ -1894,6 +2049,9 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
         let mut again = 0;
         let outcome = (|| -> Result<(), String> {
             for ((file, sql, analysis), tally) in statements.iter().zip(tallies.iter_mut()) {
+                if tally.refused.is_some() {
+                    continue;
+                }
                 let text = analysis["rewritten"]["sql"].as_str().unwrap_or(sql).to_string();
                 let params = analysis["params"].as_array().cloned().unwrap_or_default();
                 let order: Vec<String> = analysis["rewritten"]["order"].as_array().map(|o| o.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
@@ -1935,6 +2093,10 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                     // end holds none of them. A row returned before an error or the timeout was
                     // returned all the same, and a value in it that contradicts a type is reported.
                     let mut found = Vec::new();
+                    // SQLite refuses every write of a statement called read-only.
+                    if read_only(analysis) {
+                        db.run_batch("PRAGMA query_only = on").map_err(|e| e.to_string())?;
+                    }
                     let (returned, outcome) = run_sqlite_statement(db, &text, &bound, timeout_ms, |row| {
                         for (i, col) in columns.iter().enumerate() {
                             let name = col["name"].as_str().unwrap_or("?");
@@ -2004,6 +2166,15 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                             }
                         }
                     });
+                    if read_only(analysis) {
+                        db.run_batch("PRAGMA query_only = off").map_err(|e| e.to_string())?;
+                        if let Err(e) = &outcome {
+                            if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ReadOnly) {
+                                found.push(not_read_only(file, &e.to_string(), &shown));
+                                tally.held = true;
+                            }
+                        }
+                    }
                     if db.in_autocommit() {
                         // The error ended the transaction, and the seeded rows went with it.
                         begin_seeded(db, &tables, scenario, timeout_ms, &mut refused)?;
@@ -2017,6 +2188,7 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                     match outcome {
                         Ok(()) => {
                             tally.ran += 1;
+                            tally.held |= read_only(analysis);
                             tally.ran_empty += usize::from(scenario == Scenario::Empty);
                             if beyond(cardinality, returned) {
                                 problems.push(format!("{file}: proven {cardinality}, returned {returned} rows with ({shown})"));
@@ -2753,6 +2925,36 @@ mod tests {
     }
 
     #[test]
+    fn an_error_s_context_names_the_functions_it_ran_in() {
+        let context = "SQL statement \"select nextval('turns'), 'SQL function \"x\"'\"\nPL/pgSQL function app.\"getId\"(integer) line 1 at PERFORM\nSQL function \"app.turn\" statement 1\nSQL function \"bump\" during inlining\nPL/Python function \"pyturn\"\nPL/pgSQL function \"position\".bump(integer) line 1 at RETURN\nPL/pgSQL function inline_code_block line 1 at RETURN\nPL/pgSQL function 1x line 1\nwhile scanning block 0";
+        let (names, identifiers) = frames(context);
+        assert_eq!(names, ["app.turn", "bump", "pyturn"]);
+        assert_eq!(identifiers, ["app.\"getId\"(integer) line 1 at PERFORM", "\"position\".bump(integer) line 1 at RETURN", "inline_code_block line 1 at RETURN"]);
+    }
+
+    /// A statement counts as held where a run held it, whatever its other runs did: never for a run
+    /// that ended outside the read-only mode alone.
+    #[test]
+    fn a_read_only_verdict_counts_as_held_by_the_run_that_held_it() {
+        let analyzed = |file: &str| (file.to_string(), String::new(), json!({ "readOnly": true }));
+        let statements = vec![analyzed("ran_unheld.sql"), analyzed("failed_held.sql")];
+        let tallies = vec![Tally { ran: 3, ..Tally::default() }, Tally { failed: 3, held: true, ..Tally::default() }];
+        let notes = report(&statements, &tallies, 1000, Vec::new(), Vec::new()).notes;
+        assert!(notes.iter().any(|n| n.starts_with("1 of 2 statement(s) read-only")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.ends_with("to say so: ran_unheld.sql")), "{notes:?}");
+    }
+
+    /// The verdict is read by the name the engine writes it under: by another, no statement would
+    /// be read-only, and the check would pass on nothing.
+    #[test]
+    fn the_read_only_verdict_is_read_by_the_engine_s_own_name() {
+        let mut analysis = reylo_engine_core::analysis::bare_of("select 1", reylo_engine_core::dialect::Dialect::Postgres, Vec::new());
+        assert!(!read_only(&serde_json::to_value(&analysis).unwrap()));
+        analysis.read_only = true;
+        assert!(read_only(&serde_json::to_value(&analysis).unwrap()));
+    }
+
+    #[test]
     fn a_statement_with_no_run_that_succeeded_is_unchecked() {
         let statements: Vec<(String, String, Value)> = ["ran.sql", "failed.sql", "timed_out.sql", "refused.sql", "mixed.sql"].iter().map(|f| (f.to_string(), String::new(), json!({}))).collect();
         let mut failed = Tally::default();
@@ -2801,6 +3003,22 @@ mod tests {
     }
 
     #[test]
+    fn a_statement_refused_for_a_value_its_database_writes_no_json_for_is_not_run() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        // SQLite reads the BLOB as JSONB: `x'00'` is `null` in a column that is never NULL.
+        db.execute_batch("create table t (b blob not null)").unwrap();
+        let never = json!({"kind": "json", "schema": {"type": "array", "prefixItems": [{"not": {}}], "items": false, "minItems": 1, "maxItems": 1}});
+        let refused = json!({"code": 25, "message": "SQLite reads a blob inside a JSON document as JSONB", "start": 0, "length": 1});
+        let statement = |diagnostics: Value| ("s.sql".to_string(), String::new(), json!({"rewritten": {"sql": "select json_array(b) as v from t", "order": []}, "params": [], "columns": [{"name": "v", "type": never, "nullable": false}], "cardinality": "many", "diagnostics": diagnostics}));
+        let report = check_sqlite(&db, &[statement(json!([refused]))], 1000).unwrap();
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        assert_eq!(report.unchecked, [("s.sql".to_string(), "the engine refused it: reylo25: SQLite reads a blob inside a JSON document as JSONB".to_string())]);
+        // The same types with no refusal are held as any statement's.
+        let report = check_sqlite(&db, &[statement(json!([]))], 1000).unwrap();
+        assert!(report.problems.iter().any(|p| p.contains("has a null at [0], typed non-null")), "{:?}", report.problems);
+    }
+
+    #[test]
     fn a_result_the_describe_gives_no_columns_returns_no_row_to_a_driver() {
         assert!(!reaches_a_driver(Some(0)));
         assert!(reaches_a_driver(Some(2)) && reaches_a_driver(None));
@@ -2826,5 +3044,28 @@ mod tests {
         assert_eq!(assignments(&[int4.clone()], &null), [["NULL"], ["1"], ["2"], ["3"]]);
         // The empty state's one assignment holds no NULL a pool can do without.
         assert_eq!(first_values(&[int4, pool(&["NULL"])], &null), ["1", "NULL"]);
+    }
+
+    #[test]
+    fn float_multiple_of_and_never_catch_contradictions() {
+        assert_eq!(is_multiple("1.5", "0.5"), Some(true));
+        assert_eq!(is_multiple("-1.50", "0.5"), Some(true));
+        assert_eq!(is_multiple("0", "0.5"), Some(true));
+        assert_eq!(is_multiple("1.5e2", "5"), Some(true));
+        assert_eq!(is_multiple("1e-05", "0.5"), Some(false));
+        assert_eq!(is_multiple("1e+20", "3"), Some(false));
+        assert_eq!(is_multiple("1e50", "3"), None);
+        assert_eq!(is_multiple("NaN", "0.5"), None);
+        let float_half = Type::new(Kind::Float(FloatType { exponent_bits: 11, mantissa_bits: 52, multiple_of: Some("0.5".into()), ..FloatType::default() }));
+        assert_eq!(fact_contradiction(&float_half, "1.5"), None);
+        assert!(fact_contradiction(&float_half, "1e-05").is_some());
+        assert!(fact_contradiction(&Type::never(), "anything").is_some());
+        assert!(!admits_array(&serde_json::json!({"not": {}})));
+        // Nested-array mode never widens an empty array (`items: {"not": {}}` or `items: false`) to accept `[[]]`.
+        for items in [serde_json::json!({"not": {}}), serde_json::json!(false)] {
+            let schema = serde_json::json!({"type": "array", "items": items});
+            assert_eq!(schema_contradiction(&schema, &serde_json::json!([]), "$", true), None);
+            assert!(schema_contradiction(&schema, &serde_json::json!([[]]), "$", true).is_some());
+        }
     }
 }

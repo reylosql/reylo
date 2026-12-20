@@ -11,8 +11,8 @@
 
 import { readingRetyped, retypedOf } from "./trace.ts";
 import type { QueryError } from "./query-error.ts";
-import { given, isLevel, ParameterError, stale, type numbersInJson, type withinDimensions, type writeJson, rowMasks, vectorText, type Columns, type JsonNumbers, type Kind } from "./values.ts";
-import { schemaOf, type EngineType } from "./engine-type.ts";
+import { describe, given, isLevel, ParameterError, stale, type numbersInJson, type withinDimensions, type writeJson, rowMasks, vectorText, type Columns, type JsonNumbers, type Kind } from "./values.ts";
+import { namedFields, schemaOf, type EngineType } from "./engine-type.ts";
 import { withSqlcommenter } from "./sqlcommenter.ts";
 import type { JsonSchema } from "./engine-type.ts";
 import type { SqlMode } from "./engine-core.ts";
@@ -326,12 +326,12 @@ export function driversOf<D extends Dialect>(query: QueryModule<D>): readonly Dr
  * module unwraps one, whether or not the build found drizzle-orm: one taken for its driver's client
  * would be run by another driver's way (a Drizzle MySQL database has PlanetScale's execute()).
  */
-function unwrapped(query: QueryModule, c: AnyClient): AnyClient {
+export function unwrapped(query: QueryModule, c: AnyClient): AnyClient {
   return query.drivers ? underneath(c) : (query.runtime.wrappers?.underneath(c) ?? c);
 }
 
 /** The rows of `run` on a connection a wrapper lends (a Knex instance), by the drivers that know one, or undefined where `c` is no such wrapper. */
-function lent(query: QueryModule, c: AnyClient, run: (connection: AnyClient) => unknown[] | Promise<unknown[]>, signal: AbortSignal | undefined): Promise<unknown[]> | undefined {
+export function lent(query: QueryModule, c: AnyClient, run: (connection: AnyClient) => unknown[] | Promise<unknown[]>, signal: AbortSignal | undefined): Promise<unknown[]> | undefined {
   if (!query.drivers) return query.runtime.wrappers?.knex(c, query.dialect, run, signal);
   for (const d of query.drivers) {
     const rows = d.lend?.(c, query.dialect, run, signal);
@@ -376,6 +376,8 @@ export type Runtime<D extends Dialect = Dialect> = {
   readonly clients?: string;
   /** The database's error `error` is, or undefined where it is another (`.try()`). */
   readError(error: unknown): QueryError<D> | undefined | Promise<QueryError<D> | undefined>;
+  /** `run`, the statement, inside a savepoint on `c` (`{ savepoint: true }`): Postgres's alone, where an error aborts its transaction (src/savepoint.ts). */
+  savepoint?(query: QueryModule<D>, c: AnyClient, run: (c: AnyClient) => Promise<unknown[]>, signal: AbortSignal | undefined): Promise<unknown[]>;
   /** The same at once, for the synchronous clients (`.trySync()`). */
   readErrorSync?(error: unknown): QueryError<D> | undefined;
   /** A column's raw value as `.run()` gives it, as a Standard Query's `decode` maps it (src/standard-query.ts). */
@@ -399,8 +401,21 @@ export type AbortSignal = {
   removeEventListener(type: "abort", listener: () => void): void;
 };
 
-/** What `.run()` and `.try()` take after the parameters. */
-export type RunOptions = {
+/** What `.run()` and `.try()` take after the parameters: `savepoint` on Postgres alone. */
+export type RunOptions<D extends Dialect = Dialect> = SignalOption & ([D] extends ["postgres"] ? SavepointOption : { readonly savepoint?: never });
+
+/** Postgres's option: an error there aborts its transaction, where every other database's undoes only its own statement. */
+export type SavepointOption = {
+  /**
+   * Runs the statement in a savepoint of the transaction it is given, and rolls back to it where the
+   * statement fails, so the transaction carries on after an error `.try()` returns or `.run()`
+   * throws. A client outside a transaction, as a pool, is refused.
+   */
+  readonly savepoint?: boolean | undefined;
+};
+
+/** The option every database takes. */
+export type SignalOption = {
   /**
    * Cancels the statement. Already aborted, the call rejects with `signal.reason` and sends nothing;
    * aborted while the statement runs, the driver cancels it where it takes the signal, and a statement
@@ -481,12 +496,31 @@ function cancellation(error: unknown, signal: AbortSignal): boolean {
 
 /** The signal of a call's options (`RunOptions`), refused where the options are anything else, so that a mistyped one never runs a statement that cannot be cancelled. */
 export function signalOf(options: unknown): AbortSignal | undefined {
-  if (options === undefined) return undefined;
+  return optionsOf(options, undefined).signal;
+}
+
+/** A call's options (`RunOptions`) for a statement of `dialect`, refused where they are anything else; `savepoint` is Postgres's alone. */
+export function optionsOf(options: unknown, dialect: Dialect | undefined): { signal: AbortSignal | undefined; savepoint: boolean } {
+  if (options === undefined) return { signal: undefined, savepoint: false };
   if (options === null || typeof options !== "object" || isSignal(options)) throw new TypeError(`The options after the parameters are an object, { signal }; got ${isSignal(options) ? "an AbortSignal itself: pass { signal }" : String(options)}.`);
-  for (const key of Object.keys(options)) if (key !== "signal") throw new TypeError(`The options after the parameters take signal alone; got ${JSON.stringify(key)}.`);
-  const { signal } = options as RunOptions;
-  if (signal === undefined || isSignal(signal)) return signal;
-  throw new TypeError(`The option signal takes an AbortSignal; got ${signal === null ? "null" : typeof signal}.`);
+  for (const key of Object.keys(options)) {
+    if (key === "signal" || (key === "savepoint" && dialect === "postgres")) continue;
+    if (key === "savepoint" && dialect !== undefined) throw new TypeError(`The option savepoint is Postgres's alone, and this is a ${dialect} statement.`);
+    throw new TypeError(`The options after the parameters take ${dialect === "postgres" ? "signal and savepoint" : "signal alone"}; got ${JSON.stringify(key)}.`);
+  }
+  const { signal, savepoint } = options as SignalOption & SavepointOption;
+  if (signal !== undefined && !isSignal(signal)) throw new TypeError(`The option signal takes an AbortSignal; got ${signal === null ? "null" : typeof signal}.`);
+  if (savepoint !== undefined && typeof savepoint !== "boolean") throw new TypeError(`The option savepoint takes a boolean; got ${savepoint === null ? "null" : typeof savepoint}.`);
+  return { signal, savepoint: savepoint === true };
+}
+
+/**
+ * An error about the savepoint `{ savepoint: true }` runs a statement in, never the statement's own:
+ * `.try()` throws it, and reads no database's error from it. Where the statement failed and the
+ * rollback to its savepoint failed too, the statement's error is its `cause`.
+ */
+export class SavepointError extends Error {
+  override name = "SavepointError";
 }
 
 export const isSignal = (s: unknown): s is AbortSignal => s !== null && typeof s === "object" && typeof (s as AbortSignal).aborted === "boolean" && typeof (s as AbortSignal).addEventListener === "function" && typeof (s as AbortSignal).removeEventListener === "function";
@@ -531,7 +565,7 @@ export function whileRunning<T>(running: Promise<T>, signal: AbortSignal | undef
  * then refuses, given or left out, except that a JSON parameter's null there is JSON's null; a
  * query defined by hand without it binds what it is given.
  */
-export type Inputs = Readonly<Record<string, { readonly type: EngineType; readonly kind?: Kind; readonly schema?: JsonSchema; readonly cast?: string; readonly members?: Members; readonly delimiter?: string; readonly nullable?: boolean; readonly codec?: Plan }>>;
+export type Inputs = Readonly<Record<string, { readonly type: EngineType; readonly kind?: Kind; readonly schema?: JsonSchema; readonly cast?: string; readonly bindLength?: number; readonly members?: Members; readonly delimiter?: string; readonly nullable?: boolean; readonly codec?: Plan }>>;
 
 export type AnyClient = Record<string, any> & ((...args: any[]) => any);
 
@@ -927,6 +961,12 @@ function statement(query: QueryModule, params: ParamsInput, run = true) {
       if (structured) ({ text: bound.text, marks: bound.marks } = variant(bound.text, bound.marks, structured, rows.fields, prepared.present));
       return;
     }
+    // A parameter whose descriptor holds a `never` slot refuses any value in that slot before the
+    // driver sees it; an empty array of `never` still binds.
+    if (type !== undefined && containsNever(type)) {
+      const raw = bound.values[i] === null && !(fixed !== undefined && Object.hasOwn(fixed, name)) ? given(params, name) : bound.values[i];
+      rejectNever(type, raw, name);
+    }
     // A parameter the statement takes no null for, which its types rely on (a column it alone
     // fills, an expression of it typed non-null), refuses null and refuses to be left out, which
     // would bind NULL: exactly where its declared type takes no null (src/render.ts,
@@ -1068,6 +1108,130 @@ function refusesNull(query: QueryModule, type: EngineType | undefined): boolean 
 /** A parameter the statement takes no null for, given null or left out. */
 function refuseNull(name: string, v: unknown): never {
   throw new ParameterError(`Parameter "${name}" ${v === undefined ? "is missing" : "is null"}, and the statement takes no null for it: pass a value.`);
+}
+
+/** Whether a descriptor holds a `never` slot anywhere inside it, so ordinary binding checks only those parameters. */
+function containsNever(t: EngineType): boolean {
+  switch (t.kind) {
+    case "never":
+      return true;
+    case "array":
+      return containsNever(t.element.type);
+    case "struct":
+      return t.fields.some((f) => containsNever(f.type)) || (t.extra !== undefined && containsNever(t.extra.type));
+    case "tuple":
+      return t.elements.some((s) => containsNever(s.type)) || (t.optional_elements?.some((s) => containsNever(s.type)) ?? false) || (t.rest !== undefined && containsNever(t.rest.type));
+    case "map":
+      return containsNever(t.key.type) || containsNever(t.value.type);
+    case "tagged_union":
+      return t.alternatives.some((a) => containsNever(a.type));
+    default:
+      return false;
+  }
+}
+
+/** Refuses any value bound into a `never` slot before the driver sees it; an empty array of `never` still binds. */
+function rejectNever(t: EngineType, v: unknown, name: string, path = ""): void {
+  if (t.kind === "never") throw new ParameterError(`Parameter "${name}"${path} is never, which holds no value; got ${describe(v)}.`);
+  if (v == null) return;
+  switch (t.kind) {
+    case "array":
+      if (!Array.isArray(v)) {
+        if (t.element.type.kind === "never") throw new ParameterError(`Parameter "${name}"${path} is an empty array; got ${describe(v)}.`);
+        return;
+      }
+      for (let i = 0; i < v.length; i++) {
+        const e = v[i];
+        if (e == null && t.element.nullable) continue;
+        if (Array.isArray(e) && t.element.type.kind !== "array" && t.element.type.kind !== "never" && t.element.type.kind !== "tuple") {
+          rejectNever(t, e, name, `${path}[${i}]`);
+        } else {
+          rejectNever(t.element.type, e, name, `${path}[${i}]`);
+        }
+      }
+      return;
+    case "struct":
+      if (typeof v !== "object" || Array.isArray(v)) return;
+      {
+        const o = v as Record<string, unknown>;
+        const named = new Set<string>();
+        for (const f of namedFields(t)) {
+          named.add(f.name);
+          const field = given(o, f.name);
+          if (field === undefined) {
+            if (f.type.kind === "never" && !f.optional) rejectNever(f.type, field, name, `${path}.${f.name}`);
+            continue;
+          }
+          if (field === null && f.nullable) continue;
+          rejectNever(f.type, field, name, `${path}.${f.name}`);
+        }
+        const patternFields = t.fields.filter((f): f is Extract<typeof f, { pattern: string }> => "pattern" in f);
+        if (patternFields.length || t.extra !== undefined) {
+          const patterns = patternFields.map((pf) => [new RegExp(pf.pattern, "u"), pf] as const);
+          for (const key of Object.keys(o)) {
+            const field = o[key];
+            if (field === undefined) continue;
+            let matched = false;
+            for (const [re, pf] of patterns) {
+              if (!re.test(key)) continue;
+              matched = true;
+              if (!(field === null && pf.nullable)) rejectNever(pf.type, field, name, `${path}.${key}`);
+            }
+            if (!named.has(key) && !matched && t.extra !== undefined && !(field === null && t.extra.nullable)) rejectNever(t.extra.type, field, name, `${path}.${key}`);
+          }
+        }
+      }
+      return;
+    case "tuple":
+      if (!Array.isArray(v)) return;
+      for (let i = 0; i < t.elements.length; i++) {
+        const s = t.elements[i]!;
+        if (i >= v.length) {
+          if (s.type.kind === "never") rejectNever(s.type, undefined, name, `${path}[${i}]`);
+          continue;
+        }
+        if (!(v[i] == null && s.nullable)) rejectNever(s.type, v[i], name, `${path}[${i}]`);
+      }
+      if (t.optional_elements) {
+        const base = t.elements.length;
+        for (let j = 0; j < t.optional_elements.length && base + j < v.length; j++) {
+          const s = t.optional_elements[j]!;
+          const e = v[base + j];
+          if (e !== undefined && !(e === null && s.nullable)) rejectNever(s.type, e, name, `${path}[${base + j}]`);
+        }
+      }
+      if (t.rest !== undefined) {
+        const start = t.elements.length + (t.optional_elements?.length ?? 0);
+        for (let k = start; k < v.length; k++) {
+          if (!(v[k] == null && t.rest.nullable)) rejectNever(t.rest.type, v[k], name, `${path}[${k}]`);
+        }
+      }
+      return;
+    case "map":
+      if (v instanceof Map) {
+        for (const [k, val] of v) {
+          if (!(k == null && t.key.nullable)) rejectNever(t.key.type, k, name, `${path}[key]`);
+          if (val !== undefined && !(val === null && t.value.nullable)) rejectNever(t.value.type, val, name, `${path}[${String(k)}]`);
+        }
+      } else if (typeof v === "object" && !Array.isArray(v)) {
+        for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+          rejectNever(t.key.type, k, name, `${path}.${k}`);
+          if (val !== undefined && !(val === null && t.value.nullable)) rejectNever(t.value.type, val, name, `${path}.${k}`);
+        }
+      }
+      return;
+    case "tagged_union":
+      if (typeof v !== "object" || Array.isArray(v)) return;
+      {
+        const o = v as Record<string, unknown>;
+        const alt = t.alternatives.find((a) => a.tag === given(o, "tag"));
+        if (alt === undefined) return;
+        const val = given(o, "value");
+        if (val == null && alt.nullable) return;
+        rejectNever(alt.type, val, name, `${path}.value`);
+      }
+      return;
+  }
 }
 
 function value(params: Record<string, unknown>, name: string) {
@@ -1231,6 +1395,6 @@ function unsupported(c: unknown, { dialect, runtime, drivers }: QueryModule): Ty
               : "";
   // The drivers' own clients first, then the wrappers over them.
   const labels = drivers && [...drivers.filter((d) => d.run || d.atOnce), ...drivers.filter((d) => !d.run && !d.atOnce)].map((d) => d.label).concat("a Drizzle database over one of them");
-  const takes = labels ? `It takes ${labels.join("; ")}. A module a bundler builds, or reylo generate typescript writes, takes the drivers its app declares: add your client's driver to the app's package.json, or to a package of its workspace it depends on, or name it in js.drivers in the project file, then build or generate again.` : `It takes a client with ${runtime.clients}.`;
+  const takes = labels ? `It takes ${labels.join("; ")}. A module a bundler builds, or reylo generate:typescript writes, takes the drivers its app declares: add your client's driver to the app's package.json, or to a package of its workspace it depends on, or name it in js.drivers in the project file, then build or generate again.` : `It takes a client with ${runtime.clients}.`;
   return new TypeError(`reylo cannot run a ${dialect} statement on ${seen}. ${takes}${hint}`);
 }

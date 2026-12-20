@@ -334,7 +334,7 @@ pub fn chain<'a>(migrations: impl IntoIterator<Item = (&'a str, &'a str)>) -> Ve
 }
 
 fn parse(text: &str) -> Result<Lock, String> {
-    let file: LockFile = serde_yaml::from_str(text).map_err(|e| e.to_string())?;
+    let file: LockFile = yaml_serde::from_str(text).map_err(|e| e.to_string())?;
     Ok(Lock { schema: file.schema, entries: file.migrations.into_iter().map(|e| e.0).collect() })
 }
 
@@ -353,7 +353,7 @@ pub fn of_text(text: &str) -> State {
     if conflicted(text) {
         return State::Conflicted;
     }
-    match serde_yaml::from_str::<Versioned>(text).map(|v| v.version) {
+    match yaml_serde::from_str::<Versioned>(text).map(|v| v.version) {
         Err(e) => return State::Invalid(e.to_string()),
         Ok(Some(v)) if !VERSION_TEXT.is_match(&v) => return State::Invalid(format!("`version: {v}` isn't a lock's version")),
         Ok(Some(v)) if v.parse::<u64>().is_ok_and(|v| v > READS) => return State::Newer(v.parse().unwrap_or_default()),
@@ -388,7 +388,7 @@ fn scalar(value: &str) -> String {
     if NUMERIC.is_match(value) {
         return format!("'{value}'");
     }
-    serde_yaml::to_string(value).map_or_else(|_| value.to_string(), |text| text.trim_end().to_string())
+    yaml_serde::to_string(value).map_or_else(|_| value.to_string(), |text| text.trim_end().to_string())
 }
 
 pub fn write(path: &Path, lock: &Lock) -> std::io::Result<()> {

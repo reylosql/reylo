@@ -3,8 +3,6 @@ title: SQLite
 description: How Reylo infers types from SQL queries on SQLite. Each column's type in TypeScript<Rust> and Rust</Rust>, null values, row counts, parameters, drivers and limits.
 ---
 
-<p className="dk-subheader">How Reylo types queries on SQLite</p>
-
 [Reylo](/) is an engine that infers the types of SQL queries from your live database, for TypeScript<Rust> and Rust</Rust>.
 
 | | |
@@ -84,7 +82,7 @@ In TypeScript, `.run()` returns the same value for a type on every driver. It th
 </LanguagePanel>
 <LanguagePanel value="Rust">
 
-In Rust, `#[reylo::query]` writes these types. A value of another kind than the declared type is an error when the row is read:
+In Rust, `#[reylo::sql]` writes these types. A value of another kind than the declared type is an error when the row is read:
 
 | Declared type, or expression | Rust |
 | --- | --- |
@@ -412,7 +410,7 @@ Built JSON read through a subquery's column, a view or `lag` loses SQLite's JSON
 
 **Over no rows**
 
-Over no rows, `json_group_array` returns `[]`, never `null`.
+Over no rows, `json_group_array` returns `[]` and `json_group_object(k, v)` returns `{}`, never null. Its dynamic keys infer typed values.
 
 <Pairs>
 
@@ -496,18 +494,21 @@ That includes `sql.js` and SQLite Wasm, plus packages like Prisma's adapters, As
 
 ## Nullability
 
-Each column can be null unless Reylo can tell it [never is](/docs/inference#left-joins). SQLite reports nothing about nulls, so Reylo reads the schema and its own table of functions. On SQLite:
+Each column can be null unless Reylo can tell it [never is](/docs?example=left-joins#inference). SQLite reports nothing about nulls, so Reylo reads the schema and its own table of functions. On SQLite:
 
 - **Division** by a column is nullable, since dividing by zero returns `NULL`. So is a remainder by a fraction under 1, such as `x % 0.5`. The one exception is arithmetic on a `REAL` with [no answer](#limits).
-- **A column beside an aggregate** with no `group by` is nullable. The query returns its one row over no rows too.
-- **Over a window**, `sum`, `avg` and `group_concat` are nullable.
+- **Aggregates and bare columns.** SQLite assigns each aggregate to a specific query, even inside a nested subquery. That query has a non-empty group under `group by`, or with no `from` and no `where`. A `having` requiring a positive count of its own, like `having count(*) > 0`, ensures a non-empty group. A bare column beside an aggregate over possibly empty input is nullable, even if `not null`.
+- **Non-null aggregates.** Over a non-empty group, unfiltered `min`, `max` and `group_concat` infer non-null for a non-null argument. A positive `having` count like `having count(note) > 0` also covers an unfiltered call on that stable column. That holds even when the `having` count has a `filter`. Unfiltered `sum` and `avg` additionally need a non-generated integer column of a `STRICT` table or `rowid`. Adding a `filter` to one of those calls leaves it nullable, even beside a matching `having` filter. That `filter` narrows arguments inside the call without guaranteeing a matching row.
+- **Window aggregates.** In a frame guaranteed to include the current row with no `filter`, `min` and `max` follow a non-null argument. Under that same unfiltered frame, `sum` and `avg` follow a non-null, non-generated integer column of a `STRICT` table or `rowid`. Window `group_concat` stays nullable.
 - **What a write returns.** A column a write sets to a non-null value isn't null in `returning`. A `before` trigger on the write turns this off.
+- **An aggregate's `filter (where …)`** narrows its own arguments the same way `where` narrows the select list.
+- **Testing a view, subquery, or non-recursive `with` query column** narrows it only when every read returns the same value. SQLite may evaluate it again, so a test won't narrow columns calling `random()` or date/time functions. Nor does it narrow columns with a scalar subquery or a function outside Reylo's table.
 
-To say a value is never null, write `coalesce(x, …)` or `where x is not null`.
+To say a value is never null, write `coalesce(x, …)`. Outside the cases above, `where x is not null` works too.
 
 ## Cardinality
 
-Reylo infers [how many rows](/docs/inference#unique-keys) a query returns. On SQLite:
+Reylo infers [how many rows](/docs?example=unique-keys#inference) a query returns. On SQLite:
 
 - **`integer primary key`** is a key, and so is a unique index. A partial index or one on an expression isn't.
 - **An insert with `returning`** returns a row per row it inserts. An `insert … select` inserts a row per row of its `select`. It returns `null` where something can skip the row, such as `on conflict do nothing`.
@@ -536,6 +537,8 @@ A parameter accepts the same values `.run()` returns for its type. You can pass 
 | `BLOB` | `Uint8Array` |
 | `NUMERIC`, a `BOOLEAN` or `DATE` column's included | `number`, `string` or `boolean` |
 | A typed JSON parameter | what its schema admits |
+
+For an `INTEGER` parameter, `.run()` binds whole numbers below 2^53 as SQLite `INTEGER`. Outside JSON parameters, `true` and `false` bind as `INTEGER` `1` and `0`. Integer division (`total_cents / :d`) and FTS5 `rowid` lookups then match a literal. Fractions like `2.5` stay `REAL`, and parameters that may be `REAL` keep the driver's binding. D1 and Durable Objects bind every number as `REAL`, and `sqlite3` binds one outside the 32-bit range as `REAL`.
 
 A `BLOB` parameter takes only a `Uint8Array`. It rejects base64 or hex text, which SQLite would store as `TEXT`. Decode the text into a `Uint8Array` first.
 
@@ -609,7 +612,7 @@ SQLite has no `::` casts, so Reylo turns `:p::type` into SQLite's `CAST`. It als
 | You write | SQLite runs |
 | --- | --- |
 | `::int`, `::integer`, `::bigint` | `CAST(? AS INTEGER)` |
-| `::real`, `::float`, `::double precision` | `CAST(? AS REAL)` |
+| `::real`, `::float`, `::float(1)`–`::float(53)`, `::double precision` | `CAST(? AS REAL)` (SQLite has only 64-bit `REAL`; precisions outside 1–53 are refused) |
 | `::text`, `::varchar(20)` | `CAST(? AS TEXT)` |
 | `::numeric`, `::decimal` | `CAST(? AS NUMERIC)` |
 | `::date`, `::time`, `::timestamp`, `::uuid` | `CAST(? AS TEXT)`, since SQLite's `CAST` to a date reads `'2026-10-12'` as 2026 |
@@ -622,7 +625,7 @@ The check rejects a non-integer for `::int`, and any value outside SQLite's 64-b
 
 ## Database errors
 
-With [`.try()`](/docs/typescript#try), an error SQLite raised comes back as `{ error }`, with the same fields on every driver:
+With [`.try()`](/docs/typescript/api#try), an error SQLite raised comes back as `{ error }`, with the same fields on every driver:
 
 | Field | What it holds |
 | --- | --- |
@@ -640,7 +643,7 @@ When the query fires no trigger, its error type is narrowed. A unique, not-null 
 
 Reylo decodes its query results itself, so your connection's settings don't affect Reylo's queries, or the reverse. Type checking needs no driver. It reads your schema from the database file.
 
-Bundled queries and generated files keep only drivers from `package.json` and Bun, or every driver when none are listed. They also keep `node:sqlite`, D1, and Durable Objects unless `js.drivers` leaves them out. Name the drivers yourself with [`js.drivers`](/docs/configuration#jsdrivers). SQLite drivers check an [`AbortSignal`](/docs/typescript#cancellation) before sending on `.run()` and `.try()`; `.runSync()` and `.trySync()` take no signal.
+Bundled queries and generated files keep only drivers from `package.json` and Bun, or every driver when none are listed. They also keep `node:sqlite`, D1, and Durable Objects unless `js.drivers` leaves them out. Name the drivers yourself with [`js.drivers`](/docs/configuration#jsdrivers). SQLite drivers check an [`AbortSignal`](/docs/typescript/api#cancellation) before sending on `.run()` and `.try()`; `.runSync()` and `.trySync()` take no signal.
 
 Each example below runs this query:
 
@@ -967,6 +970,7 @@ What Reylo can't type on SQLite, and what to do instead:
 | --- | --- |
 | Declared types outside a `STRICT` table, which SQLite doesn't enforce, so Reylo's types there are optimistic. A value of another kind makes `.run()` throw where a query returns it as it is, but it's returned as it is inside JSON a query builds, and a function of it, such as `ceil()` or `substr()`, can return `NULL` where Reylo types a value | Make tables `strict` where you can |
 | A `rows(…)` or `row(…)` member whose name holds a backslash or a double quote: it's an error, since SQLite before 3.47, as in libSQL, reads a double quote's member from another key, and MySQL can misread either character | Rename the member, and for an insert its column |
+| A `rows(…)` or `row(…)` member whose name starts with `reylo.` (in any case), reserved for Reylo's own columns and tables: it's an error | Rename the member, and for an insert its column |
 | Functions your app registers, or an extension's, which Reylo's SQLite doesn't have: the type check fails with "no such function" | Call the function in TypeScript on what `.run()` returns |
 | A function your app registers under a built-in's name, such as `lower`, which your connection then calls: Reylo types it as SQLite's built-in | Register it under a name of its own |
 | Attached databases and `TEMP` tables, since the type check reads one database file | None: a query on one is an error in the type check |

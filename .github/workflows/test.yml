@@ -6,7 +6,7 @@ on:
   push:
     branches:
       - main
-  # A pull request that changes only Markdown, the docs site or the examples runs none of this: Vercel's build of the site checks the site (its type check, links, headings and routes, and that the captured types are current), play.yml builds reylo play's page from it, and no job here reads an example. The site's files that the loader's tests or the package build read otherwise still run it: its install, the published type descriptor schema and the CLI pages the CLI's help is held to, and the notice the engine's packages carry, engine/syntax/NOTICE.md.
+  # A pull request that changes only Markdown, the docs site or the examples runs none of this: Vercel's build of the site checks the site (its type check, links, headings and routes, and that the captured types are current), play.yml builds reylo play's page from it, and no job here reads an example. The site's files that the loader's tests or the package build read otherwise still run it: its install, the published type descriptor schema and the CLI pages the CLI's help is held to, the notice the engine's packages carry, engine/syntax/NOTICE.md, and the bundled CLI docs snapshot under engine/cli/docs/.
   pull_request:
     branches:
       - main
@@ -16,6 +16,7 @@ on:
       - ".github/**"
       - "!**/*.md"
       - engine/syntax/NOTICE.md
+      - engine/cli/docs/**
       - "!examples/**"
       - "!site/**"
       - site/package.json
@@ -23,7 +24,6 @@ on:
       - site/play-page/**
       - site/vite.play.config.ts
       - site/public/typedefs/**
-      - site/content/docs/cli.mdx
       - site/content/docs/migrate-cli.mdx
   # release.yml runs the whole of this before it stages anything, so a release passes every check
   workflow_call:
@@ -40,6 +40,10 @@ on:
 
 permissions:
   contents: read
+
+env:
+  # Test and check the same drivers. The sqlx 0.8 compatibility build can't be combined with 0.9.
+  REYLO_RUST_TEST_FEATURES: reylo/mysql,reylo/sqlite,reylo-build/mysql,reylo-build/sqlite
 
 # A pull request's new commit cancels the run of its last one, which checked code that is gone. Main's runs
 # queue: one runs at a time, and a newer push takes the place of the one waiting, whose commit it contains, so
@@ -65,6 +69,9 @@ jobs:
       shards: ${{ steps.scope.outputs.shards }}
       playground: ${{ steps.scope.outputs.playground }}
       postgres19: ${{ steps.scope.outputs.postgres19 }}
+      extension: ${{ steps.scope.outputs.extension }}
+      go: ${{ steps.scope.outputs.go }}
+      advisories: ${{ steps.scope.outputs.advisories }}
     steps:
       # A pull request's run checks out the merge of it into main: its first parent is main, so the
       # files between the two are the ones the pull request changes, without a token that reads pull requests.
@@ -84,11 +91,14 @@ jobs:
           # the docs claim.
           everything() {
             echo engine=true
-            echo 'tests=-p reylo-engine-core -p reylo-sql -p reylo-engine-postgres -p reylo-engine-sqlite -p reylo-engine-mysql -p reylo-engine-clickhouse -p reylo-engine-sqlserver -p reylo-engine -p reylo-cli -p reylo-oracle -p reylo-build -p reylo --features reylo/mysql,reylo/sqlite,reylo-build/mysql,reylo-build/sqlite'
+            echo "tests=-p reylo-engine-core -p reylo-sql -p reylo-engine-postgres -p reylo-engine-sqlite -p reylo-engine-mysql -p reylo-engine-clickhouse -p reylo-engine-sqlserver -p reylo-engine -p reylo-cli -p reylo-oracle -p reylo-build -p reylo-macros -p reylo --features $REYLO_RUST_TEST_FEATURES"
             echo 'engine_parts=["crates","migrate","scenarios-1","scenarios-2","diff-1","diff-2"]'
             echo "shards=[\"postgres-1\",\"postgres-2\",\"sqlite\",\"mysql-1\",\"mysql-2\",\"mysql-slow\",\"clickhouse\",\"sqlserver\"${1-}]"
             echo playground=true
             echo postgres19=true
+            echo extension=true
+            echo go=true
+            echo advisories=true
           }
           if [ "$SCOPE" = changed ]; then
             base=$(git merge-base origin/main HEAD)
@@ -100,21 +110,22 @@ jobs:
             exit 0
           fi
           # A renamed file counts at both paths, so a file moved out of a path that runs everything still does.
-          # Markdown reaches no build or test of the engine.
-          files=$(git diff --name-only --no-renames "$base" HEAD | grep -v '\.md$' || true)
+          # Markdown outside engine/cli/docs/ reaches no build or test of the engine.
+          files=$(git diff --name-only --no-renames "$base" HEAD | awk '!/\.md$/ || /^engine\/cli\/docs\//' || true)
           echo "$files"
           # Core, the syntax crate, the crate the oracle answers through, the oracle's own code and its mutations, the build, the code lists the
           # oracle reads, the format's schema and examples the engine's tests and the oracle read, the validators'
           # measurements the engine's tests read, and this workflow and the scripts its jobs run reach every database.
           # The other workflows and their scripts run none of these jobs, so they reach none.
-          if grep -qE '^(\.cargo/|engine/(core|syntax|build-support|native|wasip2)/|engine/build\.sh$|oracle/src/|oracle/Cargo\.toml$|oracle/mutations\.json$|Cargo\.(toml|lock)$|rust-toolchain|src/error-codes-|spec/typedefs\.schema\.json$|spec/examples\.json$|wiki/json-schema-checks/|\.github/workflows/test\.yml$|\.github/actions/|\.github/scripts/(build-playground|json-schema-validators|oracle-shard|postgres-19-extensions|rust-demos|rust-package-check|test-shard)\.sh$)' <<<"$files"; then
+          if grep -qE '^(\.cargo/|engine/(core|syntax|build-support|native|wasip2)/|engine/build\.sh$|oracle/src/|oracle/Cargo\.toml$|oracle/mutations\.json$|Cargo\.(toml|lock)$|rust-toolchain|src/error-codes-|spec/typedefs\.schema\.json$|spec/examples\.json$|wiki/json-schema-checks/|\.github/workflows/test\.yml$|\.github/actions/|\.github/scripts/(build-playground|json-schema-validators|oracle-shard|pgdg|postgres-19-extensions|rust-demos|rust-package-check|test-shard)\.sh$)' <<<"$files"; then
             everything >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          postgres=false mysql=false sqlite=false clickhouse=false sqlserver=false binary=false rust=false migrate=false playground=false
+          extension=false postgres=false mysql=false sqlite=false clickhouse=false sqlserver=false binary=false rust=false migrate=false playground=false go=false
           while read -r file; do
             case "$file" in
-              engine/postgres/*) postgres=true ;;
+              engine/postgres/*) postgres=true extension=true ;;
+              pgreylo/*) extension=true ;;
               engine/mysql/* | oracle/cases/mysql_*) mysql=true ;;
               engine/sqlite/* | oracle/cases/sqlite_*) sqlite=true ;;
               engine/sqlserver/* | oracle/cases/sqlserver_*) sqlserver=true ;;
@@ -127,6 +138,7 @@ jobs:
               # The Rust crate, whose generator the binary's reylo generate runs.
               rust/*) rust=true binary=true ;;
               oracle/cases/* | oracle/overloads.txt) postgres=true ;;
+              go/*) go=true ;;
             esac
           done <<<"$files"
           tests='' shards=''
@@ -140,15 +152,21 @@ jobs:
           parts='["crates"]'
           $binary && { tests="$tests -p reylo-cli"; parts='["crates","migrate","scenarios-1","scenarios-2","diff-1","diff-2"]'; }
           # The Rust crate on each of its databases, whose own tests (tests/migrate.rs) run on all three.
-          $rust && tests="$tests -p reylo-build -p reylo --features reylo/mysql,reylo/sqlite,reylo-build/mysql,reylo-build/sqlite"
+          $rust && tests="$tests -p reylo-build -p reylo-macros -p reylo --features $REYLO_RUST_TEST_FEATURES"
           if [ -z "$tests" ]; then
             { echo engine=false; echo tests=; echo 'engine_parts=[]'; echo 'shards=[]'; } >> "$GITHUB_OUTPUT"
           else
             { echo engine=true; echo "tests=$tests"; echo "engine_parts=$parts"; echo "shards=[${shards#,}]"; } >> "$GITHUB_OUTPUT"
           fi
-          # The playground's engine is Postgres's alone, with the Rust crate's types, and the Postgres 19 job runs Postgres's engine and the migrations.
-          if $postgres || $playground; then echo playground=true; else echo playground=false; fi >> "$GITHUB_OUTPUT"
-          if $postgres || $migrate; then echo postgres19=true; else echo postgres19=false; fi >> "$GITHUB_OUTPUT"
+          {
+            # The playground's engine is Postgres's alone, with the Rust crate's types, and the Postgres 19 job runs Postgres's engine and the migrations.
+            if $postgres || $playground; then echo playground=true; else echo playground=false; fi
+            if $postgres || $migrate; then echo postgres19=true; else echo postgres19=false; fi
+            echo "extension=$extension"
+            echo "go=$go"
+            # Any crate's manifest or lock can bring a crate in, so each runs the advisories check.
+            if grep -qE '(^|/)Cargo\.(toml|lock)$|^deny\.toml$' <<<"$files"; then echo advisories=true; else echo advisories=false; fi
+          } >> "$GITHUB_OUTPUT"
 
   # The `reylo` binary the loader's tests run (REYLO_ENGINE_PATH), built once per run from this commit's
   # sources, on every pull request: the loader has no engine of its own. It is the release build
@@ -333,6 +351,45 @@ jobs:
       - run: nub scripts/build.ts --binary "$REYLO_ENGINE_PATH"
         if: matrix.half == 1
 
+  # The packaged loader under real Next.js 16 and Turbopack, which a fake loader context can't stand in
+  # for: only Turbopack says what it does with each path the loader asks it to watch (it reads one
+  # given as a file as a file, a directory included). lab/nextjs/standalone.mjs builds an app with a
+  # reylo/migrations directory, and serves one with next dev, which must take a migration added, a
+  # .sql file edited and a migrations directory made while it runs.
+  nextjs:
+    if: ${{ !github.event.repository.private }}
+    name: Build and serve a Next.js app with Turbopack
+    needs: binary
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: nubjs/setup-nub@c7b970ec04655a2f0a111cd436cc182a3b660e7a # v0.6.0
+        with:
+          nub-version: "0.9.6"
+          node-version: "24"
+          cache-key-prefix: ${{ github.job }}
+          cache-dependency-path: |
+            **/pnpm-lock.yaml
+            **/package-lock.json
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: reylo-test-linux-x64
+          path: ${{ runner.temp }}/engine
+      - name: Name the binary for the build
+        run: |
+          chmod +x "$RUNNER_TEMP/engine/reylo"
+          echo "REYLO_ENGINE_PATH=$RUNNER_TEMP/engine/reylo" >> "$GITHUB_ENV"
+      - run: nub install --frozen-lockfile
+      # The docs site's toolchain, which builds reylo play's page into the reylo package.
+      - run: nub install --frozen-lockfile
+        working-directory: site
+      # dist/reylo, which the app installs as the registry's package would hold it.
+      - run: nub scripts/build.ts --binary "$REYLO_ENGINE_PATH"
+      - run: node --test lab/nextjs/standalone.mjs
+
   # Reylo for Go (go/): the generator's tests, then go/e2e/run.sh, which writes each dialect's statements
   # with the binary above, on a database made from its schema, and runs them on the drivers Go programs use,
   # none skipped. Every pull request runs it, since what the binary infers is what the code it writes reads.
@@ -418,6 +475,97 @@ jobs:
             404) echo "::notice::reylo v$version is not released yet, so there is no engine to download" ;;
             *) echo "::error::the release v$version answered $code"; exit 1 ;;
           esac
+
+  # The same download on every other platform the engine is released for, each on a machine of its
+  # own (Linux on musl in Alpine, where the launcher picks the musl build), so `go tool reylo` runs
+  # wherever Go does: on a pull request that changes go/, and wherever every check runs.
+  go-launcher:
+    needs: scope
+    if: ${{ !github.event.repository.private && needs.scope.outputs.go == 'true' }}
+    name: Run the Go launcher (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS on Apple silicon
+            runner: macos-15
+          - name: macOS on Intel
+            runner: macos-15-intel
+          - name: Linux on arm64
+            runner: ubuntu-24.04-arm
+          - name: Linux on x64, musl
+            runner: ubuntu-24.04
+            image: golang:1.27.5-alpine3.25@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa
+          - name: Linux on arm64, musl
+            runner: ubuntu-24.04-arm
+            image: golang:1.27.5-alpine3.25@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa
+          - name: Windows on x64
+            runner: windows-2025
+          - name: Windows on arm64
+            runner: windows-11-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: ${{ !matrix.image }}
+        with:
+          go-version: stable
+          # The module depends on nothing, so there is nothing to cache.
+          cache: false
+      - name: Download the module's engine
+        shell: bash
+        working-directory: go
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          version=$(sed -n 's/^const Version = "\(.*\)"$/\1/p' internal/engine/engine.go)
+          code=$(curl -sSL -o /dev/null -w '%{http_code}' "https://github.com/reylosql/reylo/releases/download/v$version/SHA256SUMS")
+          case $code in
+            200)
+              if [ -n "$IMAGE" ]; then
+                got=$(docker run --rm -v "$GITHUB_WORKSPACE:/w" -w /w/go "$IMAGE" go run ./cmd/reylo --version)
+              else
+                got=$(go run ./cmd/reylo --version)
+              fi
+              [ "$got" = "reylo $version" ] || { echo "::error::the launcher ran '$got', not reylo $version"; exit 1; } ;;
+            404) echo "::notice::reylo v$version is not released yet, so there is no engine to download" ;;
+            *) echo "::error::the release v$version answered $code"; exit 1 ;;
+          esac
+
+  # Check the three workspaces against RustSec on a change to a dependency, and on main and releases
+  # for advisories filed since a dependency came in.
+  advisories:
+    needs: scope
+    if: ${{ !github.event.repository.private && needs.scope.outputs.advisories == 'true' }}
+    name: Check the crates against RustSec's advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_DENY_VERSION: 0.22.3
+      CARGO_DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The vendored crates the workspace patches in, without which cargo cannot read it.
+      - run: engine/build.sh --prepare
+      - name: Install cargo-deny
+        run: |
+          name="cargo-deny-$CARGO_DENY_VERSION-x86_64-unknown-linux-musl"
+          curl -fsSL -o "$RUNNER_TEMP/$name.tar.gz" "https://github.com/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY_VERSION/$name.tar.gz"
+          echo "$CARGO_DENY_SHA256  $RUNNER_TEMP/$name.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+      - name: Check the workspace's crates
+        run: cargo deny --locked --features "$REYLO_RUST_TEST_FEATURES" check advisories
+      # These workspaces don't use chrono, so the exception in deny.toml goes unused.
+      - name: Check the playground component's crates
+        run: cargo deny --locked --manifest-path engine/wasip2/Cargo.toml --features postgres --config deny.toml check --allow advisory-not-detected advisories
+      - name: Check the Postgres extension's crates
+        run: cargo deny --locked --manifest-path pgreylo/Cargo.toml --config deny.toml check --allow advisory-not-detected advisories
 
   # The type check on Windows (windows.yml): on each push to main, within each release and on a dispatch
   # of everything, never on a pull request, which does not wait on it.
@@ -524,13 +672,16 @@ jobs:
           cargo build --workspace --all-targets 2>&1 | tee "$RUNNER_TEMP/build.log"
           # The migrations as an app's reylo::migrate!() builds them, without the command line's clients.
           cargo check -p reylo-migrate --no-default-features 2>&1 | tee -a "$RUNNER_TEMP/build.log"
+          # Generated queries, with and without the migration macro.
+          cargo check -p reylo --no-default-features --features sqlx_0_9,postgres,migrate 2>&1 | tee -a "$RUNNER_TEMP/build.log"
+          cargo check -p reylo --no-default-features --features sqlx_0_9,postgres 2>&1 | tee -a "$RUNNER_TEMP/build.log"
           ! grep -E '^warning' "$RUNNER_TEMP/build.log"
       # The migrations' init writes its baseline with pg_dump, which refuses a server newer than itself, and
       # the runner's own is older than the service's Postgres 18. Its directory goes first on the PATH, since
       # the runner's pg_dump wrapper picks the version of the runner's own Postgres cluster.
       - name: Install pg_dump 18
         run: |
-          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          .github/scripts/pgdg.sh
           sudo apt-get install -y --no-install-recommends postgresql-client-18
           /usr/lib/postgresql/18/bin/pg_dump --version
           echo /usr/lib/postgresql/18/bin >> "$GITHUB_PATH"
@@ -751,7 +902,7 @@ jobs:
       - name: Download Postgres ${{ env.PG_MAJOR }}, pgvector and PostGIS
         if: startsWith(matrix.shard, 'postgres') && steps.debs-cache.outputs.cache-hit != 'true'
         run: |
-          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          .github/scripts/pgdg.sh
           mkdir -p ~/postgres-debs/partial
           sudo apt-get install -y --no-install-recommends --download-only -o Dir::Cache::archives="$HOME/postgres-debs" "postgresql-$PG_MAJOR" "postgresql-$PG_MAJOR-pgvector" "postgresql-$PG_MAJOR-postgis-3"
           sudo rm -rf ~/postgres-debs/partial ~/postgres-debs/lock
@@ -782,7 +933,7 @@ jobs:
       - name: Build the JSON Schema validators
         if: startsWith(matrix.shard, 'postgres') && steps.validators.outputs.cache-hit != 'true'
         run: |
-          [ -f /etc/apt/sources.list.d/pgdg.sources ] || [ -f /etc/apt/sources.list.d/pgdg.list ] || sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          .github/scripts/pgdg.sh
           sudo apt-get install -y --no-install-recommends "postgresql-server-dev-$PG_MAJOR"
           sh .github/scripts/json-schema-validators.sh ~/json-schema-validators "$RUNNER_TEMP/validators" "$PG_BIN/pg_config"
       - if: startsWith(matrix.shard, 'postgres') && steps.validators.outputs.cache-hit != 'true'
@@ -881,6 +1032,55 @@ jobs:
       - name: Print Postgres 19's logs
         if: failure()
         run: tail -n 200 "$RUNNER_TEMP/postgres.log"
+      - if: always()
+        run: sccache --show-stats
+
+  # The Postgres extension (pgreylo/) on the oldest and the newest server it is built for: its regression
+  # suite, a session with capped memory, and its analyses against the binary's.
+  extension:
+    needs: [scope, binary]
+    if: ${{ !github.event.repository.private && needs.scope.outputs.extension == 'true' }}
+    name: Postgres extension (${{ matrix.postgres }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["14", "19"]
+    env:
+      PG_CONFIG: /usr/lib/postgresql/${{ matrix.postgres }}/bin/pg_config
+      # A quicker link than a release's, of the same code.
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/sccache
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: pgreylo
+      - uses: nubjs/setup-nub@c7b970ec04655a2f0a111cd436cc182a3b660e7a # v0.6.0
+        with:
+          nub-version: "0.9.6"
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: reylo-test-linux-x64
+          path: ${{ runner.temp }}/engine
+      - run: nub install --frozen-lockfile
+      - name: Install Postgres ${{ matrix.postgres }}
+        run: |
+          .github/scripts/pgdg.sh
+          sudo apt-get install -y --no-install-recommends "postgresql-${{ matrix.postgres }}" "postgresql-server-dev-${{ matrix.postgres }}"
+      - run: make -C pgreylo PG_CONFIG="$PG_CONFIG"
+      # As the README has it: the build before it leaves nothing for cargo, which root's PATH lacks.
+      - run: sudo make -C pgreylo install PG_CONFIG="$PG_CONFIG"
+      - name: Test it, against the binary too
+        run: |
+          chmod +x "$RUNNER_TEMP/engine/reylo"
+          REYLO_ENGINE_PATH="$RUNNER_TEMP/engine/reylo" pgreylo/test/server.sh "$PG_CONFIG"
+      - run: cargo test --manifest-path pgreylo/Cargo.toml --locked
       - if: always()
         run: sccache --show-stats
 

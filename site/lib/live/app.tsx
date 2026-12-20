@@ -1,6 +1,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import type { Catalog } from '../../../src/play-catalog.ts';
 import { Wordmark } from '../../components/wordmark.tsx';
+import { SHOW_RUST } from '../languages.ts';
 import { AboutDialog, type About } from './about-dialog.tsx';
 import { ApiDialog, type ApiDocs } from './api-dialog.tsx';
 import { descriptorJson } from './descriptor-view.ts';
@@ -707,8 +708,8 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
   const inStrip = featured.some((e) => e.slug === current);
   // The JSON view where the answers carry a descriptor: the docs' worker and build, never `reylo play`'s server.
   const hasJson = data.examples.some((e) => e.result.descriptor !== undefined) || shown.descriptor !== undefined;
-  // The Rust view where the answers carry Rust types: the same, with an engine that prints them (a release's from before it does not).
-  const hasRust = data.examples.some((e) => e.result.rust !== undefined) || shown.rust !== undefined;
+  // The Rust view where the docs show Rust and the answers carry Rust types (a release's engine from before it does not).
+  const hasRust = SHOW_RUST && (data.examples.some((e) => e.result.rust !== undefined) || shown.rust !== undefined);
 
   return (
     <div id="nd-page" className="play">
@@ -812,7 +813,7 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
             ) : view === 'rust' ? (
               shown.rust && 'error' in shown.rust && !blank ? (
                 <div className="play-row">
-                  {/* Why `#[reylo::query]` types none of it, as the attribute says it, its code in backticks. */}
+                  {/* Why `#[reylo::sql]` types none of it, as the attribute says it, its code in backticks. */}
                   <p className="play-rust-error">{shown.rust.error.split('`').map((part, i) => (i % 2 ? <code key={i}>{part}</code> : part))}</p>
                 </div>
               ) : (

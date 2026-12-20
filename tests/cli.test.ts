@@ -46,6 +46,37 @@ test("the reylo command runs the binary with its arguments, standard input and e
   assert.match(unknown.err, /^reylo: unknown command frobnicate\n\nUsage: reylo <command>/);
 });
 
+test("reylo run refuses SQLite parameters before running any inline SQL or file", () => {
+  const root = project();
+  const db = new DatabaseSync(join(root, "app.db"));
+  try {
+    db.exec("insert into users values (1, 'ada')");
+    const inline = reylo(root, ["run", "delete from users where id = :id or :id is null"]);
+    assert.equal(inline.status, 1);
+    assert.match(inline.out + inline.err, /parameter ':id'/);
+    writeFileSync(join(root, "seed.sql"), "delete from users; select :a, $b;");
+    const file = reylo(root, ["run", "update users set name = 'changed'", "--file", "seed.sql"]);
+    assert.equal(file.status, 1);
+    assert.match(file.out + file.err, /seed\.sql[\s\S]*parameter ':a'/);
+    for (const where of ["where id = :id", "where id = 2"]) {
+      writeFileSync(join(root, "seed.sql"), `delete from users\0 ${where};`);
+      const nul = reylo(root, ["run", "--file", "seed.sql"]);
+      assert.equal(nul.status, 1);
+      assert.match(nul.out + nul.err, /seed\.sql[\s\S]*NUL character/);
+    }
+    for (const format of ["json", "jsonl"]) {
+      const result = reylo(root, ["run", "--format", format, "select 1", "delete from users where ? is null returning id"]);
+      assert.deepEqual([result.status, result.out], [1, ""]);
+      assert.match(result.err, /parameter '\?'/);
+    }
+    assert.deepEqual(db.prepare("select name from users").all().map((r) => r.name), ["ada"]);
+    const quoted = reylo(root, ["run", "select '?1' as [@a], ':x' as a$b /* $x */ -- ?"]);
+    assert.equal(quoted.status, 0, quoted.out + quoted.err);
+  } finally {
+    db.close();
+  }
+});
+
 test("the migration commands and reylo run are the binary's, with their output and exit codes", () => {
   const root = project();
   const help = reylo(root, ["--help"]);
@@ -63,12 +94,10 @@ test("the migration commands and reylo run are the binary's, with their output a
   assert.match(dbHelp.out, /^Usage: reylo db <command> \[flags\]\n/);
   assert.match(dbHelp.out, /\n  introspect  /);
   assert.doesNotMatch(dbHelp.out, /\n  (init|new|dev|deploy|status|lock|history)\b/);
-  // The docs show each help as it is, the CLI page's Rust lines where the docs show Rust (site/lib/rust-content.ts).
+  // The migrations page shows each command group's help as it is.
   // A checkout on Windows may write a page with CRLF line endings.
-  for (const page of ["migrate-cli.mdx", "cli.mdx"]) {
-    const text = readFileSync(join(import.meta.dirname, "..", "site", "content", "docs", page), "utf8").replaceAll("\r\n", "\n").replace(/^<\/?Rust>\n/gm, "");
-    for (const block of page === "cli.mdx" ? [help.out, migrate.out, dbHelp.out] : [migrate.out, dbHelp.out]) assert.ok(text.includes(`\`\`\`terminal\n${block}\`\`\``), `${page}: ${block.split("\n")[0]}`);
-  }
+  const page = readFileSync(join(import.meta.dirname, "..", "site", "content", "docs", "migrate-cli.mdx"), "utf8").replaceAll("\r\n", "\n");
+  for (const block of [migrate.out, dbHelp.out]) assert.ok(page.includes(`\`\`\`terminal\n${block}\`\`\``), `migrate-cli.mdx: ${block.split("\n")[0]}`);
   const run = reylo(root, ["run", "insert into users (name) values ('ada')", "insert into users (name) values ('grace')"]);
   assert.equal(run.status, 0, run.err);
   const db = new DatabaseSync(join(root, "app.db"));
@@ -90,6 +119,29 @@ test("the migration commands and reylo run are the binary's, with their output a
   const elsewhere = new DatabaseSync(other);
   assert.deepEqual({ ...elsewhere.prepare("select count(*) as n from sqlite_schema where name = 'here'").get() }, { n: 1 });
   elsewhere.close();
+  // With --format json or jsonl, standard output holds every row and nothing else, each value
+  // the database's own text.
+  assert.equal(reylo(root, ["run", "delete from users", "insert into users (name) values ('a,b'), ('say \"hi\"')"]).status, 0);
+  const query = "select id, name, null as bio from users order by id";
+  assert.deepEqual(reylo(root, ["run", "--format", "json", query]), { status: 0, out: '[{"id":"1","name":"a,b","bio":null},{"id":"2","name":"say \\"hi\\"","bio":null}]\n', err: "" });
+  assert.equal(reylo(root, ["run", "--format=jsonl", query]).out, '{"id":"1","name":"a,b","bio":null}\n{"id":"2","name":"say \\"hi\\"","bio":null}\n');
+  assert.equal(reylo(root, ["run", "--format", "json", "select x'00ff' as b"]).out, '[{"b":"\\\\x00ff"}]\n');
+  // Each statement's rows are one JSON value, a statement that returns none prints nothing, and no row is left out.
+  assert.equal(reylo(root, ["run", "--format", "json", "select 1 as a", "update users set name = name", "select id from users where false"]).out, '[{"a":"1"}]\n[]\n');
+  const many = reylo(root, ["run", "--format", "jsonl", "with recursive n(x) as (select 1 union all select x + 1 from n where x < 60) select x from n"]);
+  assert.equal(many.out, Array.from({ length: 60 }, (_, k) => `{"x":"${k + 1}"}\n`).join(""));
+  // What goes wrong is said on standard error.
+  const failed = reylo(root, ["run", "--format", "json", "select nope from users"]);
+  assert.deepEqual([failed.status, failed.out], [1, ""]);
+  assert.match(failed.err, /^✗ select nope from users\n  no such column: nope/);
+  // Two columns of one name are no JSON object; the SQL runs as it does for a table, to its end.
+  const twice = reylo(root, ["run", "--format", "json", "select 1 as id, 2 as id", "insert into users (name) values ('grace')"]);
+  assert.deepEqual([twice.status, twice.out], [1, ""]);
+  assert.equal(twice.err, "✗ select 1 as id, 2 as id\n  It ran, but two columns are named id, and a JSON object holds one. Give one an alias.\n");
+  assert.equal(reylo(root, ["run", "--format", "jsonl", "select count(*) as n from users"]).out, '{"n":"3"}\n');
+  const format = reylo(root, ["run", "--format", "xml", "select 1"]);
+  assert.deepEqual([format.status, format.err], [2, "reylo run: --format takes table, json or jsonl, not xml (reylo run --help)\n"]);
+  assert.match(reylo(root, ["migrate", "status", "--format", "json"]).err, /^reylo migrate status doesn't take --format/);
   const missing = reylo(root, ["run", "--file", "nope.sql"]);
   assert.equal(missing.status, 1);
   assert.match(missing.err, /^reylo run: no file nope\.sql\n/);
@@ -284,42 +336,58 @@ test("reylo migrate init starts no project in the home directory, and passes ove
   assert.equal(existsSync(join(home, "reylo")), false);
 });
 
-test("reylo generate names its generators via -g, and needs the file to write", () => {
+test("reylo generate runs the generators .reylo.yaml configures, and each built-in is a command of its own", () => {
   const help = reylo(project(), ["generate", "--help"]);
   assert.equal(help.status, 0, help.err);
-  assert.match(help.out, /^Usage: reylo generate \[<file\.sql \| directory \| 'glob'> \.\.\.\]\n {22}\[-g <name>\]\.\.\. \[--url <url>\]\n {7}reylo generate \[<file\.sql \| directory \| 'glob'> \.\.\.\]\n {22}-g <typescript \| rust-sqlx> --out <file> \[--url <url>\]\n {7}reylo generate \[<file\.sql \| directory \| 'glob'> \.\.\.\]/);
-  assert.match(help.out, /\n  -g typescript {2,}/);
-  assert.match(help.out, /\n  -g rust-sqlx {2,}/);
+  assert.match(help.out, /^Usage: reylo generate \[<file\.sql \| directory \| 'glob'> \.\.\.\]\n {22}\[-g <name>\]\.\.\. \[--url <url>\]\n {7}reylo generate \[<file\.sql \| directory \| 'glob'> \.\.\.\] \[--url <url>\]\n {22}-- <command>/);
+  assert.match(help.out, /\n {4}queries: \[reylo, generate:typescript, src\/queries, --out, src\/queries\.ts\]\n/);
   const bare = reylo(project(), ["generate"]);
   assert.equal(bare.status, 2);
-  assert.match(bare.err, /^reylo generate: no generators configured under `generators:` in /);
+  assert.match(bare.err, /^reylo generate: no generators configured under `generators:` in .*; run reylo generate:typescript or reylo generate:rust-sqlx, or pass -- <command>/);
   const unknown = reylo(project(), ["generate", "-g", "kotlin"]);
   assert.equal(unknown.status, 2);
-  assert.equal(unknown.err, "reylo generate: no generator kotlin: use typescript or rust-sqlx (reylo generate --help)\n");
-  // Pre-`-g` positional generator spelling gives a migration hint.
+  assert.equal(unknown.err, "reylo generate: no generator kotlin: use a name configured under `generators:` in .reylo.yaml (reylo generate --help)\n");
+  // The spellings before each built-in was its own command say what replaced them.
   const oldTs = reylo(project(), ["generate", "typescript", ".", "--out", "q.ts"]);
   assert.equal(oldTs.status, 2);
-  assert.match(oldTs.err, /`reylo generate typescript` is now `reylo generate -g typescript`/);
-  const out = reylo(project(), ["generate", ".", "-g", "rust-sqlx"]);
-  assert.equal(out.status, 2);
-  assert.equal(out.err, "reylo generate: name the file to write with --out, as --out src/queries.rs (reylo generate --help)\n");
-  // Combining -g with -- <command> or combining a built-in with another -g is refused.
+  assert.match(oldTs.err, /--out is a flag of reylo generate:typescript and reylo generate:rust-sqlx/);
+  const positional = reylo(project(), ["generate", "typescript", "."]);
+  assert.equal(positional.status, 2);
+  assert.match(positional.err, /`reylo generate typescript` is now `reylo generate:typescript`/);
+  const flagged = reylo(project(), ["generate", ".", "-g", "rust-sqlx"]);
+  assert.equal(flagged.status, 2);
+  assert.match(flagged.err, /^reylo generate: -g rust-sqlx is now its own command, reylo generate:rust-sqlx, or a `generators:` entry whose command is \[reylo, generate:rust-sqlx, \.\.\.\]/);
   const mixed = reylo(project(), ["generate", "-g", "zod", "--", "node", "gen.ts"]);
   assert.equal(mixed.status, 2);
   assert.match(mixed.err, /cannot be combined with -g/);
-  const multiBuiltin = reylo(project(), ["generate", "-g", "typescript", "-g", "zod", "--out", "q.ts"]);
-  assert.equal(multiBuiltin.status, 2);
-  assert.match(multiBuiltin.err, /built-in generator `typescript` cannot be combined/);
-  // The TypeScript generator runs natively inside the reylo binary (engine/cli/src/ts_generate.rs).
-  const typescript = reylo(project(), ["generate", "-g", "typescript", "--help"]);
+  // Each built-in is its own command, with its own help.
+  const typescript = reylo(project(), ["generate:typescript", "--help"]);
   assert.equal(typescript.status, 0, typescript.err);
-  assert.match(typescript.out, /^Usage: reylo generate <file\.sql \| directory \| 'glob'> \.\.\. -g typescript/);
+  assert.match(typescript.out, /^Usage: reylo generate:typescript <file\.sql \| directory \| 'glob'> \.\.\.\n {22}--out <file\.ts>/);
+  const rust = reylo(project(), ["generate:rust-sqlx", "."]);
+  assert.equal(rust.status, 2);
+  assert.equal(rust.err, "reylo generate:rust-sqlx: name the file to write with --out, as --out src/queries.rs (reylo generate:rust-sqlx --help)\n");
+  const kotlin = reylo(project(), ["generate:kotlin"]);
+  assert.equal(kotlin.status, 2);
+  assert.equal(kotlin.err, "reylo: unknown command reylo generate:kotlin: the built-in generators are reylo generate:typescript and reylo generate:rust-sqlx\n");
 });
 
 test("reylo play is the playground's server, in JavaScript", () => {
   const help = reylo(project(), ["play", "--help"]);
   assert.equal(help.status, 0, help.err);
   assert.match(help.out, /^Usage: reylo play \[--port <n>\] \[--no-open\]/);
+});
+
+test("reylo agent serves bundled docs and skills offline", () => {
+  const list = reylo(project(), ["agent", "docs", "--list"]);
+  assert.equal(list.status, 0, list.err);
+  assert.match(list.out, /\/docs\/postgres — Postgres/);
+  const page = reylo(project(), ["agent", "docs", "--page", "/docs/reylo/cli"]);
+  assert.equal(page.status, 0, page.err);
+  assert.match(page.out, /## `reylo agent`/);
+  const skill = reylo(project(), ["agent", "skill", "reylo"]);
+  assert.equal(skill.status, 0, skill.err);
+  assert.match(skill.out, /^---\nname: reylo\n/);
 });
 
 test("the reylo command names a binary it cannot find", () => {

@@ -199,6 +199,10 @@ impl Program for Sqlserver {
         cache_fingerprint()
     }
 
+    async fn serve_runs(&mut self, _: &[Value]) -> Option<Vec<Value>> {
+        None
+    }
+
     async fn serve(&mut self, request: &Value) -> Option<Value> {
         let op = crate::Op::of(request)?;
         let id = request["conn"].as_u64().unwrap_or(0);
@@ -210,7 +214,7 @@ impl Program for Sqlserver {
                     Ok((mut client, version)) => {
                         let setup = lock_wait(&mut client).await;
                         self.next += 1;
-                        self.connections.insert(self.next, Connection { client, url: url.to_string(), answers: AnswerCache::until_cleared(), setup });
+                        self.connections.insert(self.next, Connection { client, url: url.to_string(), answers: crate::lasting(), setup });
                         json!({ "status": "opened", "conn": self.next, "version": version })
                     }
                     Err(failure) => failure,

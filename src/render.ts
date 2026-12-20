@@ -7,7 +7,7 @@
 // or `jsonb` value nothing constrains is any JSON value: `Json`, which the generated module imports
 // from `reylo`.
 import { CODEC_TYPE, leafCodec, type Codec, type Codecs } from "./codecs.ts";
-import { admitsArray, asList, bareName, isMysqlSet, namedFields, nestsAnyDeep, schemaNests, schemaOf, type EngineType } from "./engine-type.ts";
+import { admitsArray, asList, bareName, isFalseSchema, isMysqlSet, namedFields, nestsAnyDeep, schemaNests, schemaOf, type EngineType } from "./engine-type.ts";
 import { columnKind, holdsDecimal, isRowKind, kindType as typeOfKind, NON_FINITE_TEXT, RANGE_BOUNDS, type Dialect, type JsonDecimal, type JsonNumbers } from "./values.ts";
 
 /** GeoJSON's type of each geometry subtype the type descriptor names (@types/geojson). */
@@ -86,7 +86,7 @@ export function renderType(t: EngineType, dialect: Dialect = "postgres", codecs:
       // (`renderParamType`).
       const item = renderType(t.element.type, dialect, codecs);
       const inner = t.element.nullable ? orNull(item) : item;
-      if (nestsAnyDeep(t)) return `NestedArray<${inner}>`;
+      if (nestsAnyDeep(t) && inner !== "never") return `NestedArray<${inner}>`;
       // An array of arrays reads `(number | null)[][]`: an inner array takes no more parentheses.
       return /[|&]/.test(inner) && !/^(?:\(.*\)\[\]|NestedArray<.*>)(?:\[\])*$/.test(inner) ? `(${inner})[]` : `${inner}[]`;
     }
@@ -121,6 +121,8 @@ export function renderType(t: EngineType, dialect: Dialect = "postgres", codecs:
         return t.kind === "range" ? range : `(${range})[]`;
       }
       break;
+    case "never":
+      return "never";
     // A value nothing types (SQLite's `json_extract`, a column of no declared type) may be any value.
     case "unknown":
       return "unknown";
@@ -157,6 +159,7 @@ function admitsNumber(schema: unknown): boolean {
   if (schema === false) return false;
   if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return true;
   const m = schema as Record<string, unknown>;
+  if (isFalseSchema(m)) return false;
   if (Array.isArray(m.anyOf)) return m.anyOf.some(admitsNumber);
   if (Array.isArray(m.enum)) return m.enum.some((v) => typeof v === "number");
   if ("const" in m) return typeof m.const === "number";
@@ -250,9 +253,66 @@ function agreed(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal 
   const read = alternatives.flatMap((s, i) => (plans[i] !== undefined ? [plans[i]] : !admitsNumber(s) || integerOnly(s) || (dialect === "sqlite" && floatOnly(s)) ? [] : [undefined]));
   if (!read.length) return undefined;
   const first = read[0];
-  if (first === undefined || !read.every((at) => at !== undefined && JSON.stringify(at) === JSON.stringify(first))) return decimal === undefined ? undefined : false;
-  if (holdsDecimal(first) && alternatives.some((s, i) => plans[i] === undefined && holdsNumber(s))) return false;
-  return first;
+  if (first === undefined || !read.every((at) => at !== undefined && sameReader(first, at))) return decimal === undefined ? undefined : false;
+  let shared = first;
+  for (const [i, schema] of alternatives.entries()) {
+    if (plans[i] !== undefined) continue;
+    if (holdsDecimal(first) && holdsNumber(schema)) return false;
+    const kept = sharedGuards(shared, schema, dialect);
+    if (kept === undefined) return undefined;
+    shared = kept;
+  }
+  return shared;
+}
+
+/** Compare the newly built plans, collecting the shapes allowed to nest from every
+ * alternative. They don't change where a number is read. */
+function sameReader(first: unknown, next: unknown): boolean {
+  if (first === next) return true;
+  if (Array.isArray(first)) return Array.isArray(next) && first.length === next.length && first.every((v, i) => sameReader(v, next[i]));
+  if (!first || !next || typeof first !== "object" || typeof next !== "object" || Array.isArray(next)) return false;
+  const a = first as Record<string, unknown>, b = next as Record<string, unknown>;
+  for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    if (key === "nested") {
+      if (Array.isArray(b.nested)) a.nested = [...(Array.isArray(a.nested) ? a.nested : []), ...b.nested];
+    } else if (!sameReader(a[key], b[key])) return false;
+  }
+  return true;
+}
+
+/** An alternative with no reader can put a float where another puts a 64-bit integer,
+ * or a nested tuple where another puts a flat array. Drop only the guards that conflict. */
+function sharedGuards(at: JsonNumbers, schema: unknown, dialect: Dialect): JsonNumbers | undefined {
+  const m = (schema !== null && typeof schema === "object" ? schema : {}) as Record<string, unknown>;
+  if (isFalseSchema(schema) || (("enum" in m || "const" in m) && !holdsNumber(schema))) return at;
+  if (Array.isArray(m.anyOf)) return m.anyOf.reduce<JsonNumbers | undefined>((guard, s) => guard && sharedGuards(guard, s, dialect), at);
+  if (typeof at === "string") return !admitsNumber(schema) || integerOnly(schema) || (dialect === "sqlite" && floatOnly(schema)) ? at : undefined;
+  const kinds = kindsOf(m);
+  if (kinds.length && !kinds.includes("items" in at ? "array" : "object")) return at;
+  if ("items" in at) {
+    const prefix = Array.isArray(m.prefixItems) ? m.prefixItems : [];
+    const elements = [...(at.elements ?? [])];
+    while (elements.length < prefix.length) elements.push(at.items || null);
+    for (const [i, inner] of elements.entries()) {
+      if (inner) elements[i] = sharedGuards(inner, i < prefix.length ? prefix[i] : m.items, dialect) ?? null;
+    }
+    const items = at.items && (sharedGuards(at.items, m.items, dialect) ?? false);
+    // An enclosing union compares the plans. Add only exceptions to the default.
+    while (elements.length > (at.elements?.length ?? 0) && JSON.stringify(elements.at(-1)) === JSON.stringify(items || null)) elements.pop();
+    const kept = { ...at, items, ...(elements.length && { elements }) };
+    if (kept.flat && (admitsArray(m.items) || prefix.some(admitsArray))) kept.nested = [...(at.nested ?? []), m];
+    return items || elements.some(Boolean) || kept.flat ? kept : undefined;
+  }
+  const fields = (m.properties ?? {}) as Record<string, unknown>;
+  const keys = new Map(at.keys);
+  if (at.others) for (const key of Object.keys(fields)) if (!keys.has(key)) keys.set(key, at.others);
+  const extra = at.others && sharedGuards(at.others, m.additionalProperties, dialect);
+  for (const [key, inner] of keys) {
+    const guard = inner && sharedGuards(inner, Object.hasOwn(fields, key) ? fields[key] : m.additionalProperties, dialect);
+    if (JSON.stringify(guard ?? null) === JSON.stringify(extra ?? null)) keys.delete(key);
+    else keys.set(key, guard ?? null);
+  }
+  return keys.size || extra ? { keys: [...keys], ...(extra && { others: extra }) } : undefined;
 }
 
 /** Whether a schema admits a number anywhere in a value: at its top, or in an array's items or an object's values. */
@@ -260,6 +320,7 @@ function holdsNumber(schema: unknown): boolean {
   if (schema === false) return false;
   if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return true;
   const m = schema as Record<string, unknown>;
+  if (isFalseSchema(m)) return false;
   if (Array.isArray(m.anyOf)) return m.anyOf.some(holdsNumber);
   const literal = (v: unknown): boolean => typeof v === "number" || (v !== null && typeof v === "object" && Object.values(v as object).some(literal));
   if (Array.isArray(m.enum)) return m.enum.some(literal);
@@ -350,8 +411,9 @@ function kindType(kind: string, m: Record<string, unknown>, besideObjects: boole
     case "array": {
       const prefix = Array.isArray(m.prefixItems) ? m.prefixItems.map((s) => schemaType(s, false, input, decimal)) : [];
       const rest = m.items === undefined ? JSON_TYPE : schemaType(m.items, false, input, decimal);
+      if (!prefix.length && rest === "never") return "[]";
       if (schemaNests(m) && !prefix.length) return `NestedArray<${rest}>`;
-      if (!prefix.length) return rest === "never" ? "[]" : `${grouped(rest)}[]`;
+      if (!prefix.length) return `${grouped(rest)}[]`;
       const min = typeof m.minItems === "number" ? m.minItems : 0;
       const items = prefix.map((item, i) => (i < min ? item : `${grouped(item)}?`));
       if (rest !== "never") items.push(`...${grouped(rest)}[]`);
@@ -534,7 +596,7 @@ export function renderParamType(t: EngineType, dialect: Dialect = "postgres", in
   // takes it, null where the field may be; a geometric type the object it returns.
   if (dialect === "postgres" && t.kind === "struct" && members === undefined && kind !== "text") {
     if (!isRowKind(kind)) return renderType(t, dialect, codecs);
-    return namedFields(t).length ? `{ ${lastOfEachName(namedFields(t)).map((f) => `${ident(f.name)}: ${(f.nullable ? orNull : (x: string) => x)(renderParamType(f.type, dialect, true, undefined, codecs))}`).join("; ")} }` : "Record<never, never>";
+    return namedFields(t).length ? `{ ${lastOfEachName(namedFields(t)).map((f) => `${ident(f.name)}${f.optional ? "?" : ""}: ${(f.nullable ? orNull : (x: string) => x)(renderParamType(f.type, dialect, true, undefined, codecs))}`).join("; ")} }` : "Record<never, never>";
   }
   if (dialect !== "sqlite") {
     if (kind === "int8") return "number | bigint | string";
@@ -561,8 +623,8 @@ export function renderParamType(t: EngineType, dialect: Dialect = "postgres", in
     // which the parameter takes back beside an array of each row's own text.
     if (dialect === "postgres" && kind === "text" && bareName(t.element.type) === "record") return "string | string[]";
     if (kind.endsWith("[]")) {
-      const inner = inRow ? orNull(renderParamType(t.element.type, dialect, inRow, undefined, codecs)) : renderParamType(t.element.type, dialect, false, undefined, codecs);
-      if (nestsAnyDeep(t)) return `NestedArray<${inner}>`;
+      const inner = inRow && t.element.type.kind !== "never" ? orNull(renderParamType(t.element.type, dialect, inRow, undefined, codecs)) : renderParamType(t.element.type, dialect, false, undefined, codecs);
+      if (nestsAnyDeep(t) && inner !== "never") return `NestedArray<${inner}>`;
       return /[|&]/.test(inner) ? `(${inner})[]` : `${inner}[]`;
     }
   }

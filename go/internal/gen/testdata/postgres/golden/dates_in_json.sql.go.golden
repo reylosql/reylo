@@ -8,7 +8,8 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-const datesInJSONSQL = `select json_build_object('d', date '2026-12-09', 'ts', timestamp '2026-12-09 06:05:12.5', 'tz', timestamptz '2026-12-09 06:05:12.5+00') as doc`
+const datesInJSONSQL = `select json_build_object('d', date '2026-12-09', 'ts', timestamp '2026-12-09 06:05:12.5', 'tz', timestamptz '2026-12-09 06:05:12.5+00',
+                         'old', timestamptz '1850-06-01 00:00:00+00', 'bc', timestamptz '0044-03-15 12:00:00+00 BC', 'far', timestamptz '12026-01-01 00:00:00+00') as doc`
 
 // DatesInJSONQuery is the statement in dates_in_json.sql, with its parameters.
 type DatesInJSONQuery struct{}
@@ -20,9 +21,12 @@ type DatesInJSONRow struct {
 
 // DatesInJSONDoc is the object in the column doc.
 type DatesInJSONDoc struct {
-	D  string `json:"d"`
-	Ts string `json:"ts"`
-	Tz string `json:"tz"`
+	D   string   `json:"d"`
+	Ts  string   `json:"ts"`
+	Tz  JSONTime `json:"tz"`
+	Old JSONTime `json:"old"`
+	Bc  JSONTime `json:"bc"`
+	Far JSONTime `json:"far"`
 }
 
 // Run runs the statement and returns its one row.

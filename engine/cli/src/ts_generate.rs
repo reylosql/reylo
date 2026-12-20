@@ -1,8 +1,8 @@
-//! `reylo generate -g typescript`: every `.sql` file the paths name, written into one TypeScript
+//! `reylo generate:typescript`: every `.sql` file the paths name, written into one TypeScript
 //! module of an export each, using the same module emitter (`crate::ts_module`) as every JS
 //! bundler and the same TypeScript type renderer (`crate::typescript`) as `reylo analyze`.
 
-use crate::analyze::Session;
+use crate::analyze::{Lease, Session};
 use crate::ts_drivers::{
     drivers_problem, geojson_types_problem, installed_drivers, library_problem, normalize_path, package_dir_or_self,
     relative_posix,
@@ -13,8 +13,9 @@ use crate::ts_module::{
 };
 use crate::typescript::{
     analysis_with_bases, cardinality_type, export_name, full_doc_comment, full_module_types, items, js_string,
-    leading_comment, reylo_import, standard_query, statement_after, strip_comments, without_mark, RESERVED, UNTYPED,
+    leading_comment, reylo_import, standard_query, statement_after, strip_comments, without_mark, TypeOptions, RESERVED, UNTYPED,
 };
+use reylo_build::generate::{cacheable, forget_entry, matching, needs_recheck, newest_entry, read_entry, write_entry};
 use reylo_engine::project::{self, Project};
 use reylo_engine::{Failure, Program};
 use reylo_engine_core::dialect::Dialect;
@@ -23,13 +24,14 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 const ANALYSES: u32 = 3;
-const ENTRIES_KEPT: usize = 4;
+/// The checks running at which a database's witness may move before it is no longer read.
+const WITNESS_MOVES: u32 = 3;
 const SCHEMA_TTL: Duration = Duration::from_secs(5);
 
-pub(crate) const USAGE: &str = "Usage: reylo generate <file.sql | directory | 'glob'> ... -g typescript
+pub(crate) const USAGE: &str = "Usage: reylo generate:typescript <file.sql | directory | 'glob'> ...
                       --out <file.ts> [--url <url>]
 
 Writes every .sql file's query into one TypeScript module, typed by the
@@ -48,9 +50,11 @@ workspace, declares, or those js.drivers names in the project file. Exits with 1
 when any statement fails, writing nothing.";
 
 /// The first line of the file the generator writes, checked before overwriting an existing file.
-const MARK: &str = "// Written by `reylo generate typescript`";
+const MARK: &str = "// Written by `reylo generate:typescript`";
+/// The headers earlier versions wrote, still accepted when overwriting an existing file.
+const OLD_MARKS: [&str; 2] = ["// Written by `reylo generate -g typescript`", "// Written by `reylo generate typescript`"];
 
-/// `reylo generate -g typescript` entrypoint from `engine/cli/src/lib.rs`.
+/// `reylo generate:typescript`, from `engine/cli/src/lib.rs`.
 pub(crate) fn run(paths: &[String], out: Option<&str>, url: Option<&str>) -> i32 {
     if paths.is_empty() {
         return usage("name the .sql files, the directories or a glob to read, as 'src/**/*.sql'");
@@ -92,7 +96,7 @@ pub(crate) fn run(paths: &[String], out: Option<&str>, url: Option<&str>) -> i32
 }
 
 fn usage(message: &str) -> i32 {
-    eprintln!("reylo generate: {message} (reylo generate -g typescript --help)");
+    eprintln!("reylo generate:typescript: {message} (reylo generate:typescript --help)");
     2
 }
 
@@ -103,7 +107,8 @@ fn named_url(url: &str, cwd: &Path) -> Result<String, String> {
     if dialect != Dialect::Sqlite {
         return Ok(url.to_string());
     }
-    let path = project::sqlite_path(url, cwd).map_err(|why| format!("--url {url} is no SQLite file Reylo reads: {why}"))?;
+    // Written out as its entries are named, so that it reads those of the project's own URL for the file.
+    let path = project::sqlite_name(url, cwd).map_err(|why| format!("--url {url} is no SQLite file Reylo reads: {why}"))?;
     Ok(if path == ":memory:" {
         url.to_string()
     } else {
@@ -119,7 +124,7 @@ struct GeneratedQuery {
     geojson: bool,
 }
 
-/// Pooled database sessions + project cache for one `reylo generate -g typescript` run.
+/// Pooled database sessions + project cache for one `reylo generate:typescript` run.
 struct Runner {
     cwd: PathBuf,
     env: HashMap<String, String>,
@@ -128,7 +133,13 @@ struct Runner {
     /// Keyed by `(dialect, url, base)` so every query on one database shares one connection and `AnswerCache`.
     sessions: HashMap<(Dialect, String, PathBuf, PathBuf), Result<Session, Failure>>,
     /// Cached live schema fingerprint + stamp per `(dialect, url, base)`, trusted for `SCHEMA_TTL`.
-    schemas: HashMap<(Dialect, String, PathBuf, PathBuf), (Option<reylo_engine::Schema>, Instant)>,
+    schemas: HashMap<(Dialect, String, PathBuf, PathBuf), (Option<reylo_engine::Schema>, SystemTime)>,
+    /// What is known of each database's witness, once one analysis was checked with a read of its schema.
+    witnesses: HashMap<(Dialect, String, PathBuf, PathBuf), Witness>,
+    /// The connection the last query analyzed its statement through, with the database it reads:
+    /// on SQLite, the file's, for a short window of queries that analyze one after another
+    /// ([`Lease`]). Every other query lets it go ([`query_of`]).
+    lease: Option<((Dialect, String, PathBuf, PathBuf), Lease)>,
     warned_unverified: HashSet<String>,
 }
 
@@ -137,7 +148,7 @@ impl Runner {
         let env: HashMap<String, String> = std::env::vars_os()
             .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
             .collect();
-        Runner { cwd, env, given_url, projects: HashMap::new(), sessions: HashMap::new(), schemas: HashMap::new(), warned_unverified: HashSet::new() }
+        Runner { cwd, env, given_url, projects: HashMap::new(), sessions: HashMap::new(), schemas: HashMap::new(), witnesses: HashMap::new(), lease: None, warned_unverified: HashSet::new() }
     }
 }
 
@@ -173,6 +184,7 @@ async fn generate(inputs: &[String], out: &Path, base: &Path, url: Option<&str>)
             Err(errs) => errors.extend(errs),
         }
     }
+    runner.lease = None;
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -247,6 +259,11 @@ async fn generate(inputs: &[String], out: &Path, base: &Path, url: Option<&str>)
 }
 
 async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out: &Path) -> Result<GeneratedQuery, Vec<String>> {
+    // The connection the last query analyzed through passes to this one only where this one reads
+    // the same database, and back to the runner only from a query that analyzed its statement
+    // through it and is written: one that finds its statement cached or reads no database lets it
+    // go, and so does one that fails, since a run with an error writes nothing.
+    let mut carried = runner.lease.take();
     let where_file = relative_posix(base, file);
     let bytes = std::fs::read(file).map_err(|e| vec![format!("{where_file}: cannot read it: {e}")])?;
     let sql = String::from_utf8(bytes).map_err(|_| vec![format!("{where_file}: cannot read it: {where_file} is not UTF-8: save it as UTF-8")])?;
@@ -261,15 +278,19 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
     let package = project.package.clone();
     let project_file_path = project.file.clone();
     let project_file_shown = project.file.as_deref().map(|f| relative_posix(base, f)).unwrap_or_else(|| ".reylo.yaml".into());
-    let cache_dir = project_root.join(project.config.dir.as_deref().unwrap_or("reylo")).join(".cache");
-    let codecs = serde_json::to_value(&project.config.js.codecs).unwrap_or(Value::Null);
+    let cache_dir = project.home().map_err(|msg| vec![format!("{where_file}: {msg}")])?.join(".cache");
+    let options = TypeOptions::new(&project.config);
+    project.need("js.drivers").map_err(|msg| vec![format!("{where_file}: {msg}")])?;
     let configured_drivers = project.config.js.drivers.clone();
     let strict_params = project.strict_params();
-    let allow_nested_arrays = project.config.allow_nested_arrays.unwrap_or(false);
     let sqlcommenter = project.config.sqlcommenter.unwrap_or(true);
     let has_geometry_codec = project.config.js.codecs.geometry.is_some();
     let url_runs_command = project.url_runs_command();
     let missing_url = project.missing_url();
+    // A command the URL runs may take a while, and wait on a person.
+    if url_runs_command && runner.given_url.is_none() {
+        carried = None;
+    }
 
     let (resolved_url, url_source, given) = if let Some(u) = &runner.given_url {
         (Some(u.clone()), "--url".to_string(), true)
@@ -284,6 +305,7 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
     // Determine dialect and analyze (live with session pooling, or offline from reylo/.cache/).
     let (dialect, raw_analysis) = match resolved_url {
         None => {
+            carried = None;
             let Some((d, entry)) = offline_any_dialect(&cache_dir, &sql) else {
                 return Err(vec![format!("{where_file}: {missing_url}")]);
             };
@@ -314,6 +336,9 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
                 }
             }
             let session_key = (dialect, url.clone(), url_base.clone(), package.clone());
+            // Another database's connection is let go before this one's session opens.
+            let mut lease = carried.take().filter(|(leased, _)| *leased == session_key).map_or_else(Lease::default, |(_, lease)| lease);
+            let mut analyzed = false;
             if !runner.sessions.contains_key(&session_key) {
                 let mut opened = Session::open(dialect, &url, &url_base, &package).await;
                 if matches!(opened, Err(Failure::Refused(_))) && !given && url_runs_command {
@@ -331,23 +356,28 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
             let analysis_result = match runner.sessions.get_mut(&session_key).unwrap() {
                 Err(failure) => Err(failure.clone()),
                 Ok(session) => {
+                    let entry = read_entry(&own_cache);
+                    let started = SystemTime::now();
+                    let mut destination = None;
                     // Read live schema fingerprint + stamp, trusting a cached read for SCHEMA_TTL.
                     let schema_res: Result<Option<reylo_engine::Schema>, Failure> = match runner.schemas.get(&session_key) {
-                        Some((cached, at)) if at.elapsed() < SCHEMA_TTL => Ok(cached.clone()),
-                        _ => match session.schema().await {
+                        Some((cached, at)) if at.elapsed().is_ok_and(|age| age < SCHEMA_TTL)
+                            && !cached.as_ref().is_some_and(|s| needs_recheck(&own_cache, entry.as_ref(), &s.fingerprint, *at)) => Ok(cached.clone()),
+                        _ => match session.schema(&mut lease).await {
                             Ok(s) => {
+                                destination = Some(own_cache.as_path());
                                 if let Some((Some(prev), _)) = runner.schemas.get(&session_key) {
                                     if prev != &s {
                                         session.forget();
                                     }
                                 }
                                 let next = Some(s);
-                                runner.schemas.insert(session_key.clone(), (next.clone(), Instant::now()));
+                                runner.schemas.insert(session_key.clone(), (next.clone(), started));
                                 Ok(next)
                             }
                             Err(Failure::Unreachable(why)) => Err(Failure::Unreachable(why)),
                             Err(_) => {
-                                runner.schemas.insert(session_key.clone(), (None, Instant::now()));
+                                runner.schemas.insert(session_key.clone(), (None, started));
                                 Ok(None)
                             }
                         },
@@ -355,29 +385,23 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
                     match schema_res {
                         Err(e) => Err(e),
                         Ok(mut live_schema) => {
-                            // Reuse an existing cache entry matching the live schema fingerprint,
-                            // skipping entries carrying non-cacheable server errors.
-                            let cached_hit = live_schema.as_ref().and_then(|s| {
-                                let fp = s.fingerprint.as_str();
-                                read_cache_entry(&own_cache)
-                                    .filter(|e| e["schema"].as_str() == Some(fp) && cacheable(dialect, &e["analysis"]))
-                                    .or_else(|| matching_schema_entry(&queries_dir, &stmt_key, dialect, fp))
-                            });
-                            if let Some(entry) = cached_hit {
-                                Ok(entry["analysis"].clone())
+                            let cached_hit = live_schema.as_ref().and_then(|s| matching(destination, entry.as_ref(), dialect, &s.fingerprint));
+                            if let Some(hit) = cached_hit {
+                                Ok(hit)
                             } else {
+                                analyzed = true;
                                 let mut final_val: Option<Value> = None;
                                 let mut err_out: Option<Failure> = None;
                                 for attempt in 1..=ANALYSES {
                                     let label = live_schema.as_ref().map(|s| s.fingerprint.as_str());
-                                    match session.analyze_for(&sql, label).await {
+                                    match session.analyze_for(&sql, label, &mut lease).await {
                                         Err(e) => {
                                             err_out = Some(e);
                                             break;
                                         }
                                         Ok((mut a, kept, after, again)) => {
                                             if a.diagnostics.is_empty() {
-                                                if let Ok(planned) = session.scans(&sql, &a).await {
+                                                if let Ok(planned) = session.scans(&sql, &a, &mut lease).await {
                                                     reylo_engine::scans::note(&mut a, &planned.scans, dialect.title());
                                                 }
                                             }
@@ -388,9 +412,15 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
                                             let now_schema = if dialect == Dialect::Clickhouse {
                                                 after.map(|fp| reylo_engine::Schema { fingerprint: fp, stamp: None }).or_else(|| live_schema.clone())
                                             } else if live_schema.is_some() {
-                                                match session.schema().await {
-                                                    Ok(s) => Some(s),
-                                                    Err(_) => None,
+                                                let known = runner.witnesses.remove(&session_key);
+                                                let seen = if Witness::asked(known.as_ref()) { session.witness(&url).await } else { None };
+                                                if let Some(held) = Witness::held(known.as_ref(), seen.as_deref()) {
+                                                    runner.witnesses.insert(session_key.clone(), held);
+                                                    live_schema.clone()
+                                                } else {
+                                                    let read = session.schema(&mut lease).await.ok();
+                                                    runner.witnesses.insert(session_key.clone(), Witness::after(known, seen, read.is_some()));
+                                                    read
                                                 }
                                             } else {
                                                 None
@@ -401,7 +431,7 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
                                                 session.forget();
                                                 if moved {
                                                     live_schema = now_schema;
-                                                    runner.schemas.insert(session_key.clone(), (live_schema.clone(), Instant::now()));
+                                                    runner.schemas.insert(session_key.clone(), (live_schema.clone(), started));
                                                 }
                                                 if attempt < ANALYSES && again {
                                                     continue;
@@ -410,11 +440,11 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
                                                 break;
                                             }
                                             if refused {
-                                                let _ = std::fs::remove_file(&own_cache);
+                                                forget_entry(&own_cache, entry.as_ref());
                                             } else if kept && cacheable(dialect, &val) {
                                                 if let Some(ref s) = live_schema {
                                                     if now_schema.as_ref() == Some(s) {
-                                                        write_cache_entry(&cache_dir, &own_cache, &stmt_key, dialect, &s.fingerprint, &val);
+                                                        write_entry(&own_cache, entry.as_ref(), dialect, &s.fingerprint, &val);
                                                     }
                                                 }
                                             }
@@ -433,6 +463,8 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
                     }
                 }
             };
+            // A query that analyzed passes its connection on, until the window is done.
+            carried = (analyzed && lease.continues()).then_some((session_key, lease));
             match analysis_result {
                 Ok(val) => (dialect, val),
                 Err(Failure::Unreachable(why)) => {
@@ -496,9 +528,9 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
         marks,
         source: &source,
         dialect,
-        codecs: &codecs,
+        codecs: &options.codecs,
         sqlcommenter,
-        allow_nested_arrays,
+        allow_nested_arrays: options.allow_nested_arrays,
         drivers: drivers.as_deref(),
     };
     let libs = module_libraries(&input);
@@ -515,8 +547,7 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
         &placeholders,
         strict_params,
         &project_file_shown,
-        &codecs,
-        allow_nested_arrays && dialect == Dialect::Postgres,
+        &options,
     )
     .map_err(|e| vec![format!("{where_file}: {e}")])?;
     if !types.diagnostics.is_empty() {
@@ -534,7 +565,9 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
     let standard = standard_query(types.columns.as_deref(), analysis["ordered"].as_bool() == Some(true));
     let count = cardinality_type(types.cardinality.as_deref());
     let mut query_type_lines = vec![
-        format!("Query<{}, {}, {count}, {}, {}> & QueryColumns<{name}.Row> & {{", types.params, types.row, js_string(dialect.name()), types.query_error),
+        // Reference the namespace members declared below rather than repeating parameter, row and
+        // error types inline: structurally identical types with no duplicate definitions.
+        format!("Query<{name}.Params, {name}.Row, {count}, {}, {name}.QueryError> & QueryColumns<{name}.Row> & {{", js_string(dialect.name())),
         "  readonly source: string;".to_string(),
     ];
     if standard.is_some() {
@@ -545,13 +578,24 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
 
     let clean_sql = without_mark(&sql);
     let leading = leading_comment(clean_sql, dialect);
-    let notes_joined = analysis.get("notes").and_then(Value::as_array).map(|arr| {
-        arr.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n\n")
-    });
-    let doc = full_doc_comment(&leading.prose, Some(statement_after(clean_sql, &leading)), notes_joined.as_deref(), "");
+    // Leave advisory EXPLAIN scan notes out of generated files: on empty or freshly migrated
+    // databases planner tie-breakers can vary between runs (`reylo lint` reports missing indexes).
+    // Deterministic notes from the analysis itself (such as nesting-depth caveats) stay.
+    let notes_joined: String = items(&analysis["notes"])
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|n| !reylo_engine::scans::is_note(n))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let doc = full_doc_comment(
+        &leading.prose,
+        Some(statement_after(clean_sql, &leading)),
+        (!notes_joined.is_empty()).then_some(notes_joined.as_str()),
+        "",
+    );
 
     let mut export_lines = vec![
-        format!("{doc}export const {name} = reylo.{}({definition}) as {query_type};", define_fn(dialect)),
+        format!("{doc}export const {name} = /* @__PURE__ */ reylo.{}({definition}) as {query_type};", define_fn(dialect)),
         format!("export declare namespace {name} {{"),
         format!("  type Params = {};", indent(&types.params)),
         format!("  type Row = {};", indent(&types.row)),
@@ -568,6 +612,7 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
             .any(|t| strip_comments(t, false).contains(r#"import("geojson")"#));
 
     let type_list = vec![types.params, types.row, types.columns.unwrap_or_default(), count];
+    runner.lease = carried;
     Ok(GeneratedQuery {
         text: export_lines.join("\n"),
         types: type_list,
@@ -575,6 +620,49 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
         libraries: libs,
         geojson,
     })
+}
+
+/// What is known of a database's witness ([`Session::witness`]).
+#[derive(Clone, Debug, PartialEq)]
+enum Witness {
+    /// None read yet: the next check of an analysis reads one before its read of the schema.
+    Wanted,
+    /// The witness read just before the last read of the schema, and at how many checks running it
+    /// had moved.
+    Read(String, u32),
+    /// The database gives none, and is not asked again.
+    None,
+}
+
+impl Witness {
+    /// Whether a check after an analysis reads a witness first. A database's first check is a read of
+    /// the schema alone: a witness pays only from the second on.
+    fn asked(known: Option<&Witness>) -> bool {
+        matches!(known, Some(Witness::Wanted | Witness::Read(..)))
+    }
+
+    /// What is known where the witness just read, `seen`, is the one read just before the last read
+    /// of the schema, which then holds with no other read; `None` where the schema must be read.
+    fn held(known: Option<&Witness>, seen: Option<&str>) -> Option<Witness> {
+        match (known, seen) {
+            (Some(Witness::Read(kept, _)), Some(seen)) if kept == seen => Some(Witness::Read(seen.to_string(), 0)),
+            _ => None,
+        }
+    }
+
+    /// What is known after a read of the schema just after the witness `seen` was read, where `read`
+    /// says whether the schema's read succeeded. One that moves at every check, as on a busy server,
+    /// costs a round trip for nothing, and is not read again once it has moved at `WITNESS_MOVES`.
+    fn after(known: Option<Witness>, seen: Option<String>, read: bool) -> Witness {
+        match (known, seen) {
+            (None, _) => Witness::Wanted,
+            (Some(Witness::None), _) | (Some(_), None) => Witness::None,
+            (Some(_), Some(_)) if !read => Witness::Wanted,
+            (Some(Witness::Read(_, moved)), Some(_)) if moved + 1 >= WITNESS_MOVES => Witness::None,
+            (Some(Witness::Read(_, moved)), Some(seen)) => Witness::Read(seen, moved + 1),
+            (Some(Witness::Wanted), Some(seen)) => Witness::Read(seen, 0),
+        }
+    }
 }
 
 fn indent(ty: &str) -> String {
@@ -587,7 +675,7 @@ fn write_output(path: &Path, text: &str, name: &str) -> Result<bool, Vec<String>
             if old == text.as_bytes() {
                 return Ok(false);
             }
-            if !old.starts_with(MARK.as_bytes()) {
+            if !old.starts_with(MARK.as_bytes()) && !OLD_MARKS.iter().any(|mark| old.starts_with(mark.as_bytes())) {
                 return Err(vec![format!("{name} exists and reylo generate did not write it: move it, or name another file with --out")]);
             }
         }
@@ -624,29 +712,6 @@ fn statement_key(dialect: Dialect, sql: &str) -> String {
     sha256_hex(&payload)[..32].to_string()
 }
 
-fn read_cache_entry(path: &Path) -> Option<Value> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let val: Value = serde_json::from_str(&text).ok()?;
-    (val["version"].as_u64() == Some(1) && val.get("analysis").is_some_and(Value::is_object)).then_some(val)
-}
-
-fn newest_entry(queries_dir: &Path, key: &str) -> Option<Value> {
-    let prefix = format!("{key}-");
-    let mut best: Option<(f64, Value)> = None;
-    for entry in std::fs::read_dir(queries_dir).ok()?.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with(&prefix) || !name.ends_with(".json") {
-            continue;
-        }
-        let Some(val) = read_cache_entry(&entry.path()) else { continue };
-        let at = val["at"].as_f64().unwrap_or(f64::NEG_INFINITY);
-        if best.as_ref().is_none_or(|(b, _)| at > *b) {
-            best = Some((at, val));
-        }
-    }
-    best.map(|(_, v)| v)
-}
-
 fn offline_any_dialect(cache_dir: &Path, sql: &str) -> Option<(Dialect, Value)> {
     let queries_dir = cache_dir.join("queries");
     let mut best: Option<(f64, Dialect, Value)> = None;
@@ -664,87 +729,9 @@ fn offline_any_dialect(cache_dir: &Path, sql: &str) -> Option<(Dialect, Value)> 
 
 fn cache_server_id(dialect: Dialect, url: &str, base: &Path) -> String {
     if dialect == Dialect::Sqlite {
-        project::sqlite_path(url, base).unwrap_or_default()
+        project::sqlite_name(url, base).unwrap_or_default()
     } else {
         server_name(url, dialect)
-    }
-}
-
-/// Whether an analysis may be kept in or served from `reylo/.cache/` on a live run
-/// (`reylo_engine::server_errors::kept`).
-fn cacheable(dialect: Dialect, analysis: &Value) -> bool {
-    items(&analysis["diagnostics"]).iter().all(|d| {
-        let Some(code) = d.get("server_code").and_then(Value::as_str) else { return true };
-        reylo_engine::server_errors::kept(dialect, code, d.get("message").and_then(Value::as_str))
-    })
-}
-
-fn matching_schema_entry(queries_dir: &Path, key: &str, dialect: Dialect, schema: &str) -> Option<Value> {
-    let prefix = format!("{key}-");
-    for entry in std::fs::read_dir(queries_dir).ok()?.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with(&prefix) || !name.ends_with(".json") {
-            continue;
-        }
-        if let Some(val) = read_cache_entry(&entry.path()) {
-            if val["schema"].as_str() == Some(schema) && cacheable(dialect, &val["analysis"]) {
-                return Some(val);
-            }
-        }
-    }
-    None
-}
-
-fn write_cache_entry(cache_dir: &Path, own: &Path, stmt_key: &str, dialect: Dialect, schema: &str, analysis: &Value) {
-    let queries_dir = cache_dir.join("queries");
-    if std::fs::create_dir_all(&queries_dir).is_err() {
-        return;
-    }
-    let ignore = cache_dir.join(".gitignore");
-    if !ignore.exists() {
-        let _ = std::fs::write(&ignore, "# reylo's cache: written by the type check, the build steps and the migrations; never committed.\n*\n");
-    }
-    let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-    let payload = json!({
-        "version": 1,
-        "dialect": dialect.name(),
-        "schema": schema,
-        "analysis": analysis,
-        "at": at,
-    });
-    let tmp = own.with_extension(format!("json.{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, format!("{payload}\n")).is_ok() {
-        let _ = std::fs::rename(&tmp, own);
-        prune_cache_entries(&queries_dir, stmt_key, own);
-    } else {
-        let _ = std::fs::remove_file(&tmp);
-    }
-}
-
-fn prune_cache_entries(queries_dir: &Path, stmt_key: &str, written: &Path) {
-    let prefix = format!("{stmt_key}-");
-    let Ok(entries) = std::fs::read_dir(queries_dir) else { return };
-    let mut others: Vec<(f64, PathBuf)> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p != written
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".json"))
-        })
-        .map(|p| {
-            let at = read_cache_entry(&p).and_then(|v| v["at"].as_f64()).unwrap_or(f64::NEG_INFINITY);
-            (at, p)
-        })
-        .collect();
-    if others.len() < ENTRIES_KEPT {
-        return;
-    }
-    others.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let drop_count = others.len() - ENTRIES_KEPT + 1;
-    for (_, path) in others.into_iter().take(drop_count) {
-        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -783,7 +770,7 @@ fn offline_for_database(cache_dir: &Path, dialect: Dialect, url: &str, base: &Pa
     let key = statement_key(dialect, sql);
     let server = cache_server_id(dialect, url, base);
     let own = queries_dir.join(format!("{key}-{}.json", &sha256_hex(&server)[..16]));
-    if let Some(entry) = read_cache_entry(&own) {
+    if let Some(entry) = read_entry(&own) {
         return Some(entry);
     }
     if others {
@@ -918,7 +905,7 @@ fn warn_unverified(warned: &mut HashSet<String>, why: &str, project_root: &Path,
             None => String::new(),
         }
     };
-    let day = entry["at"]
+    let day = entry.get("analyzedAt").unwrap_or(&entry["at"])
         .as_f64()
         .filter(|n| n.is_finite())
         .map(|ms| format!(", analyzed {}", format_utc_date((ms / 1000.0) as i64)))
@@ -944,6 +931,7 @@ fn format_utc_date(secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reylo_migrate::db::Db;
 
     #[test]
     fn usage_lines_fit_80_columns() {
@@ -966,6 +954,237 @@ mod tests {
         std::fs::write(&path, [0xff, 0xfe, b'e', 0, b'x', 0, b'p', 0]).unwrap();
         let err = write_output(&path, &format!("{MARK} from a.sql\n"), "out.ts").unwrap_err();
         assert!(err[0].contains("exists and reylo generate did not write it"), "{err:?}");
+        // A file an earlier version wrote, under either of its headers, is still overwritten cleanly.
+        for old in OLD_MARKS {
+            std::fs::write(&path, format!("{old} from a.sql\n")).unwrap();
+            assert_eq!(write_output(&path, &format!("{MARK} from a.sql\n"), "out.ts").unwrap(), true);
+        }
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The databases the cache's tests run on: a SQLite file always, and a database of its own on
+    /// each server `REYLO_TEST_PG` and `REYLO_TEST_MYSQL` name, with the server's URL and the
+    /// database's name to drop it by.
+    async fn test_databases(root: &Path) -> Vec<(String, Option<(String, String)>)> {
+        std::fs::write(root.join("test.db"), b"").unwrap();
+        let mut databases = vec![(format!("file:{}", root.join("test.db").display()), None)];
+        let name = format!("reylo_generate_{}", std::process::id());
+        for var in ["REYLO_TEST_PG", "REYLO_TEST_MYSQL"] {
+            let Ok(server) = std::env::var(var) else { continue };
+            let mut admin = Db::connect(&server, root).await.unwrap();
+            admin.exec(&format!("drop database if exists {name}")).await.unwrap();
+            admin.exec(&format!("create database {name}")).await.unwrap();
+            databases.push((reylo_migrate::db::with_database(&server, &name), Some((server, name.clone()))));
+        }
+        databases
+    }
+
+    /// A project of its own under `root`, whose `q/` holds `s<n>.sql` for each of `statements`.
+    fn test_project(root: &Path, label: &str, statements: &[&str]) -> PathBuf {
+        let dir = root.join(label);
+        std::fs::create_dir_all(dir.join("q")).unwrap();
+        std::fs::write(dir.join("package.json"), "{}").unwrap();
+        std::fs::write(dir.join(".reylo.yaml"), "{}\n").unwrap();
+        for (n, sql) in statements.iter().enumerate() {
+            std::fs::write(dir.join("q").join(format!("s{n}.sql")), sql).unwrap();
+        }
+        dir
+    }
+
+    /// An analysis is kept only under the schema it read, however the schema changes between one
+    /// statement and the next: a table made after one statement, read by the next, and dropped
+    /// before a third leaves the second's entry under the schema with the table, never under the
+    /// schema before and after it, and a later run that finds the table gone refuses the second
+    /// statement, as a run with no cache does.
+    #[test]
+    fn an_analysis_is_kept_under_the_schema_it_read_whatever_changes_between_statements() {
+        let root = std::env::temp_dir().join(format!("reylo-between-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            for (url, server) in test_databases(&root).await {
+                let url = named_url(&url, &root).unwrap();
+                let dialect = project::dialect_of(&url).unwrap();
+                let mut db = Db::connect(&url, &root).await.unwrap();
+                db.exec("create table t (id integer primary key, name varchar(40) not null)").await.unwrap();
+                let statements = ["select * from t where id > 0", "select * from x", "select * from t where id > 1"];
+                let file = |dir: &Path, n: usize| dir.join("q").join(format!("s{n}.sql"));
+                let dir = test_project(&root, &format!("{}-between", dialect.name()), &statements);
+                let out = dir.join("query.ts");
+                let mut runner = Runner::new(dir.clone(), Some(url.clone()));
+                let fingerprint = async |runner: &mut Runner| runner.sessions.values_mut().next().unwrap().as_mut().unwrap().schema(&mut Lease::default()).await.unwrap().fingerprint;
+                assert!(query_of(&mut runner, "s0", &file(&dir, 0), &dir, &out).await.is_ok(), "{dialect:?}");
+                let before = fingerprint(&mut runner).await;
+                db.exec("create table x (b integer)").await.unwrap();
+                let with_x = fingerprint(&mut runner).await;
+                let read = query_of(&mut runner, "s1", &file(&dir, 1), &dir, &out).await;
+                assert!(read.is_ok(), "{dialect:?}: {:?}", read.err());
+                db.exec("drop table x").await.unwrap();
+                assert!(query_of(&mut runner, "s2", &file(&dir, 2), &dir, &out).await.is_ok(), "{dialect:?}");
+                assert_eq!(fingerprint(&mut runner).await, before, "{dialect:?}: the schema is the one before");
+                // Each statement's entry is under the schema it read: the second's under the one with x.
+                let entry = |sql: &str| {
+                    let key = statement_key(dialect, sql);
+                    let found: Vec<Value> = std::fs::read_dir(dir.join("reylo/.cache/queries")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&key)).filter_map(|e| read_entry(&e.path())).collect();
+                    assert_eq!(found.len(), 1, "{dialect:?}: {sql}");
+                    found.into_iter().next().unwrap()
+                };
+                let kept: Vec<Value> = statements.iter().map(|sql| entry(sql)).collect();
+                assert_eq!(kept.iter().map(|e| e["schema"].as_str().unwrap()).collect::<Vec<_>>(), [before.as_str(), with_x.as_str(), before.as_str()], "{dialect:?}");
+                assert!(items(&kept[1]["analysis"]["columns"]).iter().any(|c| c["name"] == "b"), "{dialect:?}: the second statement read x");
+                // A later run, with that cache and with none, finds x gone.
+                let clean = test_project(&root, &format!("{}-between-clean", dialect.name()), &statements);
+                let mut results = Vec::new();
+                for project in [&dir, &clean] {
+                    let mut later = Runner::new(project.clone(), Some(url.clone()));
+                    results.push(query_of(&mut later, "s1", &file(project, 1), project, &project.join("query.ts")).await.map(|q| q.text).map_err(|e| e.join("\n")));
+                }
+                assert!(results[0].is_err(), "{dialect:?}: {:?}", results[0]);
+                assert_eq!(results[0], results[1], "{dialect:?}");
+                drop((runner, db));
+                if let Some((server, name)) = server {
+                    let force = if dialect == Dialect::Postgres { " with (force)" } else { "" };
+                    Db::connect(&server, &root).await.unwrap().exec(&format!("drop database if exists {name}{force}")).await.unwrap();
+                }
+            }
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Queries of two SQLite files, two of each in turn, in one run, the second of each two read
+    /// through the connection the first carried and the first through a new one, are written as a
+    /// run of each project alone writes them; one that fails lets its connection go.
+    #[test]
+    fn queries_of_two_sqlite_files_in_turn_are_written_as_each_alone() {
+        let root = std::env::temp_dir().join(format!("reylo-in-turn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let statements = ["select * from t", "select id from t where id > :min", "select nope from t", "select t.id, u.id as other from t join t u on u.id = t.id"];
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let mut projects = Vec::new();
+            for (label, column) in [("a", "a_only text not null"), ("b", "b_only integer")] {
+                let db = root.join(format!("{label}.db"));
+                std::fs::write(&db, b"").unwrap();
+                let url = format!("file:{}", db.display());
+                Db::connect(&url, &root).await.unwrap().exec(&format!("create table t (id integer primary key, {column})")).await.unwrap();
+                let dirs = ["run", "alone"].map(|run| {
+                    let dir = test_project(&root, &format!("{label}-{run}"), &statements);
+                    std::fs::write(dir.join(".reylo.yaml"), format!("direct_url: {url}\n")).unwrap();
+                    dir
+                });
+                projects.push((url, dirs));
+            }
+            let mut runner = Runner::new(root.clone(), None);
+            let file = |dir: &Path, n: usize| dir.join("q").join(format!("s{n}.sql"));
+            for two in [0..2, 2..4] {
+                for (url, [run, alone]) in &projects {
+                    for n in two.clone() {
+                        let written = query_of(&mut runner, &format!("s{n}"), &file(run, n), &root, &root.join("query.ts")).await.map(|q| q.text);
+                        assert_eq!(runner.lease.is_none(), written.is_err(), "{url}: {}", statements[n]);
+                        let wanted = query_of(&mut Runner::new(root.clone(), None), &format!("s{n}"), &file(alone, n), &root, &root.join("query.ts")).await.map(|q| q.text);
+                        // An error names its file, in the project of its own.
+                        let wanted = wanted.map_err(|errors| errors.into_iter().map(|e| e.replace("-alone/", "-run/")).collect::<Vec<_>>());
+                        assert_eq!(written, wanted, "{url}: {}", statements[n]);
+                    }
+                }
+            }
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A query that analyzes its statement and is written gives its connection to the file to the
+    /// next query, until a window of them is done, and every other query lets it go, a cached one or
+    /// one that fails: the file is held only from such a query to the next, so that another process
+    /// can take a file in WAL mode, which an open connection holds shared, for itself.
+    #[test]
+    fn a_connection_is_carried_only_from_one_analyzed_query_to_the_next() {
+        let root = std::env::temp_dir().join(format!("reylo-carried-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("app.db");
+        std::fs::write(&db, b"").unwrap();
+        let url = format!("file:{}", db.display());
+        // Whether another connection takes the file for itself at once.
+        async fn free(url: &str, root: &Path) -> bool {
+            let Db::Sqlite(other) = Db::connect(url, root).await.unwrap() else { unreachable!() };
+            other.busy_timeout(Duration::ZERO).unwrap();
+            other.execute_batch("pragma locking_mode = exclusive; begin exclusive;").is_ok()
+        }
+        let statements: Vec<String> = (0..reylo_engine::WINDOW + 2).map(|n| format!("select id, name from t where id > {n}")).collect();
+        let statements: Vec<&str> = statements.iter().map(String::as_str).collect();
+        let dir = test_project(&root, "carried", &statements);
+        let file = |n: usize| dir.join("q").join(format!("s{n}.sql"));
+        let out = dir.join("query.ts");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let Db::Sqlite(app) = Db::connect(&url, &root).await.unwrap() else { unreachable!() };
+            app.execute_batch("pragma journal_mode = wal; create table t (id integer primary key, name text not null);").unwrap();
+            drop(app);
+            // Queries that miss the cache one after another share one connection until the window is
+            // done: only the one carried from the first counts to the last.
+            let mut runner = Runner::new(dir.clone(), Some(url.clone()));
+            for n in 0..statements.len() {
+                assert!(query_of(&mut runner, &format!("s{n}"), &file(n), &dir, &out).await.is_ok());
+                assert_eq!(free(&url, &root).await, (n + 1) % reylo_engine::WINDOW == 0, "{n}");
+            }
+            drop(runner);
+            // Each edited file misses the cache: one that reads, a file that can't be read, another
+            // that reads, one SQLite refuses, and one that reads, followed by the cached ones.
+            std::fs::write(file(0), format!("{} -- edited", statements[0])).unwrap();
+            std::fs::write(file(1), format!("{} -- edited", statements[1])).unwrap();
+            std::fs::write(file(2), "select nope from t").unwrap();
+            std::fs::write(file(3), format!("{} -- edited", statements[3])).unwrap();
+            let unread = dir.join("q").join("unread.sql");
+            std::fs::write(&unread, [0xff, 0xfe]).unwrap();
+            let mut runner = Runner::new(dir.clone(), Some(url.clone()));
+            assert!(query_of(&mut runner, "s0", &file(0), &dir, &out).await.is_ok());
+            assert!(!free(&url, &root).await, "the edited query's connection is kept for the next");
+            assert!(query_of(&mut runner, "unread", &unread, &dir, &out).await.is_err());
+            assert!(runner.lease.is_none() && free(&url, &root).await, "a file that can't be read lets the connection go");
+            assert!(query_of(&mut runner, "s1", &file(1), &dir, &out).await.is_ok());
+            assert!(!free(&url, &root).await);
+            assert!(query_of(&mut runner, "s2", &file(2), &dir, &out).await.is_err());
+            assert!(runner.lease.is_none() && free(&url, &root).await, "a statement SQLite refuses lets the connection go");
+            assert!(query_of(&mut runner, "s3", &file(3), &dir, &out).await.is_ok());
+            assert!(!free(&url, &root).await);
+            for n in 4..statements.len() {
+                assert!(query_of(&mut runner, &format!("s{n}"), &file(n), &dir, &out).await.is_ok());
+                assert!(runner.lease.is_none() && free(&url, &root).await, "{n}: a cached query lets the connection go");
+            }
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A witness is first read at a database's second check; an unchanged one stands for the read of
+    /// the schema and starts its count of moves again; one that moved calls for the read, and after
+    /// three moves running, or none given, the schema is read at every check, as before.
+    #[test]
+    fn a_witness_skips_a_read_only_while_it_is_unchanged() {
+        let read = |w: &str, moved| Witness::Read(w.to_string(), moved);
+        assert!(!Witness::asked(None));
+        assert_eq!(Witness::after(None, None, true), Witness::Wanted);
+        assert_eq!(Witness::after(None, None, false), Witness::Wanted);
+        assert!(Witness::asked(Some(&Witness::Wanted)));
+        assert_eq!(Witness::held(Some(&Witness::Wanted), Some("w")), None);
+        assert_eq!(Witness::after(Some(Witness::Wanted), Some("w".into()), true), read("w", 0));
+        assert_eq!(Witness::after(Some(Witness::Wanted), Some("w".into()), false), Witness::Wanted);
+        assert_eq!(Witness::after(Some(Witness::Wanted), None, true), Witness::None);
+        // Unchanged: the read is skipped and the count of moves starts again.
+        assert!(Witness::asked(Some(&read("w", 2))));
+        assert_eq!(Witness::held(Some(&read("w", 2)), Some("w")), Some(read("w", 0)));
+        // Changed: the schema is read, and the new witness kept.
+        assert_eq!(Witness::held(Some(&read("w", 0)), Some("v")), None);
+        assert_eq!(Witness::after(Some(read("w", 0)), Some("v".into()), true), read("v", 1));
+        assert_eq!(Witness::after(Some(read("v", 1)), Some("u".into()), true), read("u", 2));
+        assert_eq!(Witness::after(Some(read("u", 2)), Some("t".into()), true), Witness::None);
+        assert_eq!(Witness::after(Some(read("w", 2)), Some("v".into()), false), Witness::Wanted);
+        assert_eq!(Witness::held(Some(&read("w", 0)), None), None);
+        assert_eq!(Witness::after(Some(read("w", 0)), None, true), Witness::None);
+        // None given: never asked again, and nothing stands for a read.
+        assert!(!Witness::asked(Some(&Witness::None)));
+        assert_eq!(Witness::held(Some(&Witness::None), None), None);
+        assert_eq!(Witness::after(Some(Witness::None), None, true), Witness::None);
     }
 }

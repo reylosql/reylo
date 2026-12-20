@@ -1,15 +1,54 @@
 import { useState } from 'react';
+import { BaseTabs, BaseTabsContent, prepaintMarks, usePrepaintReady } from 'darjeeling/components';
 import { StarPill } from './star-pill';
 import { Wordmark } from './wordmark';
 import { VariadicMark } from './migrate-landing';
+import { LANGUAGE_FILES, LANGUAGES, SHOW_RUST, type LanguageName } from '@/lib/languages';
 import { githubUrl, introUrl } from '@/lib/layout.shared';
 import './home-landing.css';
 
 /*
  * The homepage's bar, install row and foot (components/home-landing.tsx), which the blog's index
- * (components/blog-index.tsx) and the Migrate landing (components/migrate-landing.tsx) share, in the styles of home-landing.css. Their own module, so the
- * blog's page doesn't load the homepage's examples.
+ * (components/blog-index.tsx) and the product landings (migrate, typescript, rust) share, in the
+ * styles of home-landing.css. Their own module, so the blog's page doesn't load the homepage's
+ * examples.
  */
+
+/** The blog post (content/blog) the announcement banner links: the latest launch, which a patch release never replaces. */
+export const NEWS = { href: '/blog/reylo-0-13-0', title: 'Reylo v0.13 — Reylo for Rust, Postgres streaming, and savepoints' };
+
+/** Sticky full-width release banner sitting at the very top of blueprint landing pages, above the main navigation bar. */
+export function StickyAnnouncementBar({ href = NEWS.href, title = NEWS.title }: { href?: string; title?: string } = {}) {
+  return (
+    <div className="rh-top-banner" role="region" aria-label="Latest release">
+      <a className="rh-top-banner-link" href={href}>
+        <span className="rh-new-chip">
+          <span>New</span>
+        </span>
+        <span className="rh-top-banner-title">{title}</span>
+        <span className="rh-top-banner-arrow" aria-hidden="true">
+          →
+        </span>
+      </a>
+    </div>
+  );
+}
+
+/** Precision `+` drafting crosshairs placed on the exact left and right vertical rail intersections. */
+export function Crosshairs({ bottom = false }: { bottom?: boolean }) {
+  return (
+    <>
+      <span className="rh-xhair rh-xhair-tl" aria-hidden="true" />
+      <span className="rh-xhair rh-xhair-tr" aria-hidden="true" />
+      {bottom && (
+        <>
+          <span className="rh-xhair rh-xhair-bl" aria-hidden="true" />
+          <span className="rh-xhair rh-xhair-br" aria-hidden="true" />
+        </>
+      )}
+    </>
+  );
+}
 
 /** The homepage's links: the docs, the playground, Migrate and the blog. */
 const LINKS: [label: string, href: string][] = [
@@ -19,7 +58,7 @@ const LINKS: [label: string, href: string][] = [
   ['Blog', '/blog'],
 ];
 
-/** The bar at the top of the homepage, the blog's index and the Migrate landing: the Reylo wordmark (always linking to `/`), the links and the star pill with its note. */
+/** The bar at the top of the homepage, the blog's index and the product landings: the Reylo wordmark (always linking to `/`), the links and the star pill with its note. */
 export function Nav({ stars, links = LINKS }: { stars?: number; links?: [label: string, href: string][] }) {
   return (
     <nav className="ml-nav rh-nav">
@@ -43,7 +82,13 @@ export function Nav({ stars, links = LINKS }: { stars?: number; links?: [label: 
 
 const INSTALL = 'npm i reylo';
 
-function CopyIcon({ done }: { done: boolean }) {
+export type InstallMethod = {
+  label: string;
+  command: string;
+  prompt?: string;
+};
+
+export function CopyIcon({ done }: { done: boolean }) {
   return done ? (
     <svg viewBox="0 0 16 16" aria-hidden="true">
       <path d="M3 8.5l3.2 3.2L13 4.8" />
@@ -59,17 +104,71 @@ function CopyIcon({ done }: { done: boolean }) {
 /**
  * The install command, with "Read the docs", which opens the docs (`docs`, the intro by default) at their top: side by side where the width allows. `centered` centres the two.
  * Given an `agentPrompt`, a quiet "Copy agent prompt" sits on its own line under them, the next step for a reader who sets projects up with a coding agent.
+ * With `methods`, renders a method switcher (defaulting to the first item, e.g. `curl`) over a fixed-width command stack so switching never shifts "Read the docs".
+ * With `languages`, the command follows the site's chosen language (`npm i reylo` or `cargo add reylo`).
  */
-export function Install({ centered, docs = introUrl, agentPrompt }: { centered?: boolean; docs?: string; agentPrompt?: string }) {
+export function Install({
+  centered,
+  docs = introUrl,
+  agentPrompt,
+  primaryAgentPrompt = false,
+  languages = false,
+  methods,
+  command: fixedCommand,
+}: {
+  centered?: boolean;
+  docs?: string;
+  agentPrompt?: string;
+  primaryAgentPrompt?: boolean;
+  languages?: boolean;
+  methods?: readonly InstallMethod[];
+  command?: string;
+}) {
   const [copied, setCopied] = useState(false);
-  const command = INSTALL;
+  const [methodAt, setMethodAt] = useState(0);
+  const [language, setLanguage] = useState<LanguageName>(LANGUAGES[0]!);
+  const activeMethod = methods?.[methodAt];
+  const command = activeMethod?.command ?? fixedCommand ?? (languages ? LANGUAGE_FILES[language].install : INSTALL);
+  const prompt = activeMethod?.prompt ?? '$';
+  const showPrimaryAgent = primaryAgentPrompt && agentPrompt !== undefined;
   return (
-    <div className={`ml-install rh-install${centered ? ' ml-centered' : ''}`}>
+    <div className={`ml-install rh-install${centered ? ' ml-centered' : ''}${methods && methods.length > 1 ? ' rh-install-multi' : ''}`}>
       <div className="ml-big">
         <div className="ml-box">
+          {methods && methods.length > 1 && (
+            <div className="rh-install-labels" role="tablist" aria-label="Install method">
+              {methods.map((m, i) => (
+                <button
+                  key={m.label}
+                  type="button"
+                  role="tab"
+                  aria-selected={i === methodAt}
+                  className={i === methodAt ? 'on' : undefined}
+                  onClick={() => {
+                    setMethodAt(i);
+                    setCopied(false);
+                  }}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+          )}
           <div className="ml-cmd">
-            <span className="ml-dollar">$</span>
-            <span>{command}</span>
+            <span className="ml-dollar">{prompt}</span>
+            {methods && methods.length > 1 ? (
+              <span className="rh-cmd-stack">
+                {methods.map((m, i) => (
+                  <span key={m.label} className="rh-cmd-item" data-on={i === methodAt || undefined} aria-hidden={i !== methodAt || undefined}>
+                    {m.command}
+                  </span>
+                ))}
+              </span>
+            ) : !fixedCommand && languages && LANGUAGES.length > 1 ? (
+              <InstallCommands value={language} onValueChange={setLanguage} />
+            ) : (
+              <span>{command}</span>
+            )}
             <button
               type="button"
               className="ml-copybtn"
@@ -84,15 +183,37 @@ export function Install({ centered, docs = introUrl, agentPrompt }: { centered?:
             </button>
           </div>
         </div>
-        <a className="ml-docs ml-docs-primary" href={docs}>
-          Read the docs
-          <svg viewBox="0 0 16 16" aria-hidden="true">
-            <path d="M2.5 8h11M9 3.5 13.5 8 9 12.5" />
-          </svg>
-        </a>
+        {showPrimaryAgent ? (
+          <CopyAgentPromptButton text={agentPrompt} />
+        ) : (
+          <a className="ml-docs ml-docs-primary" href={docs}>
+            Read the docs
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M2.5 8h11M9 3.5 13.5 8 9 12.5" />
+            </svg>
+          </a>
+        )}
       </div>
-      {agentPrompt !== undefined && <CopyAgentPromptLink text={agentPrompt} />}
+      {!showPrimaryAgent && agentPrompt !== undefined && <CopyAgentPromptLink text={agentPrompt} />}
     </div>
+  );
+}
+
+/**
+ * `languages`' commands, one per language, following the site's choice of language (the docs'
+ * `language` tab group): every command server-rendered so the head script shows the saved one from
+ * the first paint, and the choice is held here too for the copy button.
+ */
+function InstallCommands({ value, onValueChange }: { value: LanguageName; onValueChange: (v: LanguageName) => void }) {
+  const ref = usePrepaintReady<HTMLDivElement>();
+  return (
+    <BaseTabs ref={ref} {...prepaintMarks('language', true)} groupId="language" persist value={value} onValueChange={(v: string) => onValueChange(v as LanguageName)} className="rh-langs rh-install-cmds">
+      {LANGUAGES.map((l) => (
+        <BaseTabsContent key={l} value={l} forceMount tabIndex={-1} className="rh-lang">
+          {LANGUAGE_FILES[l].install}
+        </BaseTabsContent>
+      ))}
+    </BaseTabs>
   );
 }
 
@@ -122,18 +243,19 @@ function StarNote() {
   );
 }
 
-
 const FOOT_LINKS: [label: string, href: string][] = [
   ['Docs', introUrl],
-  ['Inference', '/docs/inference'],
+  ...(SHOW_RUST ? ([['TypeScript', '/typescript'], ['Rust', '/rust']] as [string, string][]) : []),
+  ['Inference', '/docs#inference'],
   ['Playground', '/play'],
   ['Migrate', '/migrate'],
   ['Blog', '/blog'],
   ['GitHub', githubUrl],
   ['npm', 'https://www.npmjs.com/package/reylo'],
+  ...(SHOW_RUST ? ([['crates.io', 'https://crates.io/crates/reylo']] as [string, string][]) : []),
 ];
 
-/** The foot of the homepage, the blog's index and the Migrate landing: Reylo wordmark and links above a quiet colophon bar. */
+/** The foot of the homepage, the blog's index and the product landings: Reylo wordmark and links above a quiet colophon bar. */
 export function Foot({ links = FOOT_LINKS }: { links?: [label: string, href: string][] }) {
   return (
     <footer className="ml-foot">
@@ -173,6 +295,30 @@ function SparklesIcon() {
       <path d="M4 17v2" />
       <path d="M5 18H3" />
     </svg>
+  );
+}
+
+/** Primary yellow "Copy agent prompt" button beside the hero install command (zero width shift on click). */
+function CopyAgentPromptButton({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <button
+      type="button"
+      className="ml-docs ml-docs-primary rh-agent-primary"
+      onClick={() => {
+        void navigator.clipboard.writeText(text);
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1600);
+      }}
+    >
+      {copied ? <CopyIcon done /> : <SparklesIcon />}
+      <span className="ml-agent-label">
+        <span data-shown={!copied || undefined}>Copy agent prompt</span>
+        <span data-shown={copied || undefined} aria-live="polite">
+          Copied
+        </span>
+      </span>
+    </button>
   );
 }
 

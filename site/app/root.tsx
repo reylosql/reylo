@@ -77,6 +77,7 @@ const staticIcons = '<link rel="icon" href="/favicon.ico" sizes="48x48"><link re
 export default function Root({ children }: { children: ReactNode }) {
   return (
     <DocsDocument
+      search={{ index: '/search.json' }}
       tabs={{ dialect: DIALECTS, language: LANGUAGES }}
       // Dark unless the reader picks light with the switch: the browser's own preference isn't followed.
       theme={{ defaultTheme: 'dark', enableSystem: false }}

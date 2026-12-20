@@ -114,6 +114,47 @@ test("lint prints each error as reylo analyze writes it, the untyped parameters 
   assert.equal(run.out, `${analyzed.stderr}\n✗ Errors in 2 of 2 statements\n`);
 });
 
+test("lint plans each SQLite statement as it would alone, past a PRAGMA before it that would turn its foreign key's action off", () => {
+  const root = project(undefined, "create table workspaces (id integer primary key, name text not null) strict; create table calls (id integer primary key, workspace_id integer not null references workspaces on delete cascade, status text not null) strict;");
+  mkdirSync(join(root, "p"));
+  writeFileSync(join(root, "p/a_off.sql"), "pragma foreign_keys = off\n");
+  writeFileSync(join(root, "p/b_remove.sql"), "delete from workspaces where id = :id\n");
+  const alone = lint(root, ["p/b_remove.sql"]);
+  const scan = alone.out.slice(0, alone.out.indexOf("\n\n"));
+  assert.match(scan, /SQLite reads every row of calls: no index serves its filter on workspace_id/);
+  const run = lint(root, ["p"]);
+  assert.equal(run.status, 1, run.err);
+  assert.equal(run.out, `✓ p/a_off.sql\n${scan}\n\n✗ Missing indexes: 1 of 2 statements reads every row of a table\n`);
+  const analyzed = spawnSync(nativeBinary(), ["analyze", "p"], { cwd: root, env: inherited(), encoding: "utf8" });
+  assert.equal(analyzed.status, 0, analyzed.stderr);
+  assert.equal(analyzed.stderr, spawnSync(nativeBinary(), ["analyze", "p/b_remove.sql"], { cwd: root, env: inherited(), encoding: "utf8" }).stderr);
+  assert.match(analyzed.stderr, /warning: SQLite reads every row of calls/);
+});
+
+test("lint --watch reads the database afresh on each save", async () => {
+  const root = project(undefined, "create table calls (id integer primary key, status text not null) strict");
+  mkdirSync(join(root, "s"));
+  writeFileSync(join(root, "s/by_status.sql"), "select id from calls where status = :status\n");
+  const child = spawn(nativeBinary(), ["lint", "--watch", "s"], { cwd: root, env: inherited() });
+  let out = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => (out += chunk));
+  const until = async (pattern: RegExp) => {
+    for (const end = Date.now() + 30_000; !pattern.test(out); await new Promise((resolve) => setTimeout(resolve, 50))) {
+      if (Date.now() > end) throw new Error(`no ${pattern} in:\n${out}`);
+    }
+  };
+  try {
+    await until(/✗ Missing indexes: 1 of 1 statement reads every row of a table\n/);
+    const db = new DatabaseSync(join(root, "app.db"));
+    db.exec("create index calls_status on calls (status)");
+    db.close();
+    writeFileSync(join(root, "s/by_status.sql"), "select id from calls where status = :status -- saved\n");
+    await until(/✓ No errors or missing indexes in 1 statement\n$/);
+  } finally {
+    child.kill();
+  }
+});
+
 test("lint --watch checks every statement again on each save, under the time it ran", async () => {
   const root = project(undefined, "create table workspaces (id integer primary key, name text not null); create unique index workspaces_name on workspaces (name); create table calls (id integer primary key, workspace_id integer not null, status text not null, at text not null); create index calls_ws on calls (workspace_id, at); create index calls_status on calls (status);");
   writeFileSync(join(root, "q/broken.sql"), "select nope from calls\n");
@@ -295,6 +336,37 @@ test("lint names what it needs, and refuses a flag it doesn't take", () => {
   assert.match(stdin.err, /^reylo lint: --watch checks files as they're saved, and - reads standard input once\n/);
 });
 
+test("Postgres: lint --watch forgets shared answers between passes, including for unchanged files", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_watch_window", "create table items (id int primary key)");
+  const root = project(own.url);
+  writeFileSync(join(root, "a.sql"), "select id from items");
+  writeFileSync(join(root, "b.sql"), "select id from items");
+  const { child, until } = watching(root, ["a.sql", "b.sql"]);
+  try {
+    await until(/✓ No errors or missing indexes in 2 statements/);
+    await own.sql.unsafe("alter table items rename id to item_id");
+    writeFileSync(join(root, "b.sql"), "select item_id from items");
+    await until(/a\.sql:1:8:[^\n]*id[\s\S]*✓ b\.sql\n\n✗ Errors in 1 of 2 statements/);
+  } finally {
+    child.kill();
+    await own.drop();
+  }
+});
+
+test("Postgres: a failed plan leaves neither its transaction nor its error on the next file", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_plan_window", "create table items (id int primary key)");
+  try {
+    const root = project(own.url);
+    writeFileSync(join(root, "a.sql"), "select id from items where id = 1 / 0");
+    writeFileSync(join(root, "b.sql"), "select id from items where id = :id");
+    const run = lint(root, ["a.sql", "b.sql"]);
+    assert.equal(run.status, 0, run.err);
+    assert.match(run.out, /stopped planning a\.sql .*division by zero\n✓ b\.sql\n\n✓ No errors or missing indexes in 1 statement/);
+  } finally {
+    await own.drop();
+  }
+});
+
 test("lint reads Postgres's plan for any values of the parameters, and writes each condition with the statement's placeholders", { skip: pgLive }, async () => {
   const own = await postgresDatabase("reylo_lint", "create table workspaces (id int8 primary key, name text not null); create table calls (id int8 primary key, workspace_id int8 not null references workspaces, status text not null, at timestamptz not null); create index on calls (workspace_id, at);");
   try {
@@ -325,6 +397,26 @@ test("lint reads Postgres's plan for any values of the parameters, and writes ea
     const clean = lint(root, ["q"]);
     assert.equal(clean.status, 0, clean.out);
     assert.equal(clean.out, `${PASSED}\n✓ No errors or missing indexes in 4 statements\n`);
+  } finally {
+    await own.drop();
+  }
+});
+
+test("lint plans no MySQL statement whose plan would take a lock or set a variable, and says so", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_lint_claim", "create table calls (id bigint primary key, status varchar(20) not null)");
+  try {
+    const root = mkdtempSync(join(tmpdir(), "reylo-lint-"));
+    writeFileSync(join(root, "package.json"), "{}");
+    writeFileSync(join(root, ".env"), `DATABASE_URL=${own.url}\n`);
+    mkdirSync(join(root, "q"));
+    // MySQL's optimizer evaluates the GET_LOCK as it plans, before anything runs.
+    writeFileSync(join(root, "q/claim.sql"), "select id from calls where status = :status and get_lock('reylo_lint_claim', 0) = 1\n");
+    writeFileSync(join(root, "q/pending.sql"), "select id from calls where status = :status\n");
+    const found = lint(root, ["q"]);
+    assert.equal(found.status, 1, found.err);
+    assert.ok(found.out.startsWith("» MySQL stopped planning q/claim.sql before it began: planning runs some of its calls, which would leave a lock or a variable on the session or reach past the database\n"), found.out);
+    assert.ok(found.out.includes("q/pending.sql:1:16: MySQL reads every row of calls: no index serves its filter on status\n"), found.out);
+    assert.ok(found.out.endsWith("✗ Missing indexes: 1 of 2 statements reads every row of a table\n"), found.out);
   } finally {
     await own.drop();
   }

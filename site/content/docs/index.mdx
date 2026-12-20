@@ -7,7 +7,7 @@ description: Reylo is an engine that infers type information from SQL queries, r
 
 <HeroActions />
 
-Reylo is a type inference engine for SQL. It lets you import SQL queries into your TypeScript files with full type information.
+Reylo is a direct alternative to ORMs and query builders. Instead of re-declaring your schema in <Rust>application code</Rust><NoRust>TypeScript</NoRust>, you write plain SQL and let your database infer every type.
 
 <PageSchema>
 
@@ -170,6 +170,18 @@ create table events (
 );
 ```
 
+```sql file="get_user.sql" dialect="clickhouse"
+SELECT id, name, email FROM users WHERE id = {id:UInt32} LIMIT 1
+```
+
+```sql file="get_user.sql" dialect="postgres,mysql,sqlite"
+select id, name, email from users where id = :id::int
+```
+
+```sql file="get_user.sql" dialect="sqlserver"
+select id, name, email from users where id = @id
+```
+
 </PageSchema>
 
 If you have a query like this:
@@ -183,9 +195,20 @@ where u.id = :id::int
 group by u.id
 ```
 
-You can import it like this. Hover over `author` to see the inferred type!
+<LanguagePanels>
+<LanguagePanel value="TypeScript">
 
-```ts twoslash title="main.ts" dialect="postgres"
+You can use it like this. Hover over `author` to see the inferred type!
+
+</LanguagePanel>
+<LanguagePanel value="Rust">
+
+You can use it like this:
+
+</LanguagePanel>
+</LanguagePanels>
+
+```ts twoslash file="main.ts" tab="TypeScript" tab-group="language" dialect="postgres"
 // @noErrors
 import postgres from "postgres";
 import getAuthor from "./get_author.sql";
@@ -194,56 +217,9 @@ const db = postgres(process.env.DATABASE_URL!);
 const author = await getAuthor.run(db, { id: 1 });
 ```
 
-<Callout title="Content mappers">
-
-Reylo relies on the Content Mapper API (introduced in TypeScript 7.1) to let you directly import `.sql` files into TypeScript.
-
-</Callout>
-
-Reylo infers type information about both the parameters and the return types, including [nullable and optional parameters](/docs/inference#nullable-parameters). Throughout the docs, you will see "inference cards" like this where you can quickly see both a query and its inferred type information.
-
-<InferenceCard>
-
-```sql file="get_user.sql" dialect="clickhouse"
-SELECT id, name, email FROM users WHERE id = {id:UInt32} LIMIT 1
-```
-
-```sql file="get_user.sql" dialect="postgres,mysql,sqlite"
-select id, name, email from users where id = :id::int
-```
-
-```sql file="get_user.sql" dialect="sqlserver"
-select id, name, email from users where id = @id
-```
-
-</InferenceCard>
-
-Reylo gets type information about a query by sending it to a *live dev database* and getting back the database's own type descriptors. It then maps these to TypeScript types.
-
-<HowItWorksDiagram />
-
-Reylo is the perfect option for the agent era:
-
-<div className="dk-features">
-
-- 💪 **The full power of SQL** — any syntax, function or operator your database supports
-- 🌵 **DRY** — no redundant hand-written types
-- 🎯 **Checked against your database** — a misspelled column is a compile error
-- 🤖 **Agent-friendly** — DRY code is more maintainable for agents
-- 🧩 **Postgres, MySQL, SQLite, ClickHouse (preview), and SQL Server (preview)** — Neon, PlanetScale, Cloudflare D1, Turso, and more
-- 🔌 **Your own driver** — `pg`, postgres.js, `mysql2`, `better-sqlite3`, `@clickhouse/client`, `mssql`, and [more](/docs/typescript#run) in TypeScript<Rust>; sqlx in Rust for Postgres, MySQL, and SQLite</Rust>
-
-</div>
-
 <Rust>
-### Rust
-
-An attribute macro types each statement as your crate compiles, and runs it on sqlx:
-
-<Completion items="id: i32, name: String, post_count: i32" at="7">
-
-```rust title="main.rs"
-#[reylo::query("
+```rust file="main.rs" tab="Rust" completion="id: i32, name: String, post_count: i32"
+#[reylo::sql("
     select u.id, u.name, count(p.id)::int as post_count
     from users u
     left join posts p on p.user_id = u.id
@@ -255,17 +231,46 @@ pub mod get_author {}
 let author = get_author::Query { id: 1 }.run(&pool).await?.expect("author 1");
 author.
 ```
-
-</Completion>
-
 </Rust>
 
----
+<LanguagePanels>
+<LanguagePanel value="TypeScript">
 
-<Callout title="Looking for a schema migration tool?">
+<Callout title="Content mappers">
 
-Try Reylo Migrate. Model your schema in `schema.sql`, then generate migrations or write your own.
-
-<a className="callout-cta" href="/docs/migrate">Read the Reylo Migrate docs <span aria-hidden="true">→</span></a>
+Reylo relies on the Content Mapper API (introduced in TypeScript 7.1) to let you directly import `.sql` files into TypeScript.
 
 </Callout>
+
+</LanguagePanel>
+<LanguagePanel value="Rust" />
+</LanguagePanels>
+
+With no duplicate schema and no query-builder API to learn, your database stays the source of truth. Reylo is the perfect option for the agent era:
+
+<div className="dk-features">
+
+- 💪 **The full power of SQL** — any syntax, function or operator your database supports
+- 🌵 **DRY** — no redundant hand-written types
+- 🎯 **Checked against your database** — a misspelled column is a compile error
+- 🤖 **Agent-friendly** — DRY code is more maintainable for agents
+- 🧩 **Postgres, MySQL, SQLite, ClickHouse (preview), and SQL Server (preview)** — Neon, PlanetScale, Cloudflare D1, Turso, and more
+- 🔌 **Your own driver** — `pg`, postgres.js, `mysql2`, `better-sqlite3`, `@clickhouse/client`, `mssql`, and [more](/docs/typescript/api#run) in TypeScript<Rust>; sqlx in Rust for Postgres, MySQL, and SQLite</Rust>
+
+</div>
+
+<MigrateCompanionStrip />
+
+## Inference [#inference]
+
+Reylo infers types, nullability, and cardinality directly from your SQL. Pick an example below to inspect its inferred types across dialects:
+
+<InferenceExamples />
+
+See [Primitives](/docs/typescript/primitives) for the full type table and [parameter casts](/docs/typescript/inference#casts).
+
+## How it works [#how-it-works]
+
+Reylo prepares each query against your *live dev database* without running it and reads back the server's type metadata. On SQLite, it prepares the statement against your schema in its own copy of SQLite.
+
+<HowItWorksDiagram />

@@ -5,7 +5,9 @@
 use crate::{server_errors, AnswerCache, Analysis, AsyncAnswerer, DbError, HostError, HostErrorKind as Kind, ReplayError};
 use ::mysql_async::prelude::Queryable;
 use ::mysql_async::{Conn, Value as My};
+use reylo_engine_core::api::Columns;
 use reylo_engine_core::database::Database;
+use reylo_engine_core::errors::Does;
 use reylo_engine_mysql::Mysql;
 use serde_json::{json, Value};
 use std::future::Future;
@@ -13,43 +15,172 @@ use std::future::Future;
 /// The error a server answers a lock waited for until `lock_wait_timeout` with.
 const LOCK_WAIT_TIMEOUT: u16 = 1205;
 
+/// The error a server's parser answers a statement with that it can't read, before it runs any of it.
+const PARSE_ERROR: u16 = 1064;
+
 /// The error a server answers a statement `KILL QUERY` interrupted with.
 const QUERY_INTERRUPTED: u16 = 1317;
+
+/// How long a prepare may go unanswered. MySQL's prepare can count a parameter it sends no
+/// definition for, as it does for a parameter alone as a sort key of a query it merges into another
+/// (`select k from (select ? as k from t order by 1) d`), and a client that reads the reply by the
+/// count, as mysql_async does, waits for one more definition without end. A server held up by a lock
+/// or a failover also leaves a prepare unanswered, for a while. Past the deadline a query of the
+/// connection's own tells them apart ([`unanswered`]).
+const PREPARE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// How long the query that follows an unanswered prepare may take ([`unanswered`]).
+const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The statement's error where its prepare's reply ended short.
+const SHORT: &str = "MySQL's prepare of this statement sent fewer parameter definitions than it counted, so the statement is not typed. A parameter alone as a sort key of a derived table or a WITH query, by position or by name, is one it leaves out: sort by a column, or by case :p when 'name' then name end";
+
+/// The error where a prepare went unanswered for a reason of the server's.
+const STALLED: &str = "MySQL's prepare of this statement did not answer within 20 seconds, as a server held up by a lock or a failover does: run the analysis again";
 
 /// What a MySQL describe is answered with.
 pub type Describe = <Mysql as Database>::Describe;
 
-/// The analysis of `sql`, its needs answered over `conn`, which describes each value in its own
-/// character set while it runs: with no `character_set_results`, a prepare's column names the set
-/// of the value itself, an expression's and a view's column's too, where it otherwise names the one
-/// results are sent in. The engine reads MySQL's JSON writer by it, which writes text of a set whose
-/// every character takes two bytes or more as its bytes. The session's own setting is put back
-/// after; a server that refuses the setting is analyzed as before.
-pub async fn analyze(conn: &mut Conn, sql: &str, cache: &mut AnswerCache<Describe>) -> Result<Analysis, ReplayError<HostError>> {
-    let kept: Option<Option<String>> = conn.query_first("select @@session.character_set_results").await.ok();
-    let own = kept.is_some() && conn.query_drop("set session character_set_results = NULL").await.is_ok();
-    let analysis = crate::replay::run_async::<Mysql, _>(sql, &mut Answers(conn), cache).await;
-    if own {
-        // A character set's name is letters, digits and underscores.
-        let back = match kept.flatten() {
-            Some(name) if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => name,
-            _ => "NULL".to_string(),
-        };
-        let _ = conn.query_drop(format!("set session character_set_results = {back}")).await;
+/// A session's `character_set_results`, which an analysis runs without: a prepare's column then names
+/// the set of the value itself, an expression's and a view's column's too, where it otherwise names
+/// the one results are sent in. The engine reads MySQL's JSON writer by it, which writes text of a set
+/// whose every character takes two bytes or more as its bytes. Text comes in its own set while it is
+/// held, which need not be UTF-8: a read of it takes bytes.
+#[derive(Default)]
+pub struct Results(Held);
+
+#[derive(Default)]
+enum Held {
+    /// As the session has it.
+    #[default]
+    No,
+    /// NULL, with the name to put back where the session had one.
+    Yes(Option<String>),
+}
+
+impl Results {
+    /// Sets it to NULL, unless it is held already. A session that won't say what it has, or that
+    /// refuses NULL, is left as it is, and asked again by the next analysis.
+    pub async fn hold(&mut self, conn: &mut Conn) {
+        if let Held::Yes(_) = self.0 {
+            return;
+        }
+        match conn.query_first::<Option<String>, _>("select @@session.character_set_results").await {
+            // NULL already, which TiDB writes as an empty name.
+            Ok(Some(None)) => self.0 = Held::Yes(None),
+            Ok(Some(Some(name))) if name.is_empty() => self.0 = Held::Yes(None),
+            // A character set's name is letters, digits and underscores.
+            Ok(Some(Some(name))) if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => {
+                if conn.query_drop("set session character_set_results = NULL").await.is_ok() {
+                    self.0 = Held::Yes(Some(name));
+                }
+            }
+            _ => {}
+        }
     }
-    analysis
+
+    /// Puts back what the session had. Until that succeeds, text still comes in its own set.
+    pub async fn restore(&mut self, conn: &mut Conn) -> ::mysql_async::Result<()> {
+        if let Held::Yes(Some(name)) = &self.0 {
+            conn.query_drop(format!("set session character_set_results = {name}")).await.map_err(|e| match e {
+                ::mysql_async::Error::Server(mut e) => {
+                    e.message = format!("cannot put back the session's character_set_results: {}", e.message);
+                    ::mysql_async::Error::Server(e)
+                }
+                e => e,
+            })?;
+        }
+        self.0 = Held::No;
+        Ok(())
+    }
+}
+
+/// The analysis of `sql`, its needs answered over `conn`, a connection lent for it: the session's
+/// `character_set_results` ([`Results`]) is put back before this returns, unless a prepare went
+/// unanswered, and where it can't be, the analysis fails with why.
+pub async fn analyze(conn: &mut Conn, sql: &str, cache: &mut AnswerCache<Describe>) -> Result<Analysis, ReplayError<HostError>> {
+    let mut results = Results::default();
+    let (analysis, _) = replay(conn, &mut results, async |answers| crate::replay::run_async::<Mysql, _>(sql, answers, cache).await).await;
+    // A connection a prepare left unanswered serves nothing more, the setting's restore included.
+    if matches!(&analysis, Err(ReplayError::Host(e)) if e.kind == Kind::Unanswered) {
+        return analysis;
+    }
+    match results.restore(conn).await {
+        Ok(()) => analysis,
+        // Whatever the analysis gave, the connection no longer reads as its caller set it.
+        Err(e) => Err(ReplayError::Host(failed(e, |m| m))),
+    }
+}
+
+/// [`analyze`] over a connection of Reylo's own, which keeps `results` held from one analysis to the
+/// next. Whatever reads text in the session's own character set restores it first, a connection that
+/// replaces this one starts from the default, and a caller that stops waiting gives the connection up.
+///
+/// With the analysis, whether it spent the session, which its caller then closes, and opens another
+/// for the next. MySQL's prepare evaluates what it folds of a statement's constant expressions, a
+/// call compared with a BIGINT column or written in an IN list among them, as its plan does: a
+/// GET_LOCK there is taken by the describe itself, and waited for where another session holds it, for
+/// as long as the call says, which the server does past the prepare's deadline too; an assignment
+/// sets its variable, which a later statement on the session reads, and is planned by. So a session
+/// is spent where a prepare on it ran and the statement, itself or through a view it reads, may leave
+/// state there, or the engine can't say ([`reylo_engine_core::api::Analysis::does`]), whether or not
+/// the statement was then refused; and where a prepare went unanswered, whose reply may yet come. One
+/// that answers lets go of its named locks here, before the analysis is given: a server is told of a
+/// session's end without a reply, and ends it, locks and all, in its own time.
+pub async fn analyze_holding(conn: &mut Conn, results: &mut Results, sql: &str, cache: &mut AnswerCache<Describe>) -> (Result<Analysis, ReplayError<HostError>>, bool) {
+    let (analysis, ran) = replay(conn, results, async |answers| crate::replay::run_async::<Mysql, _>(sql, answers, cache).await).await;
+    spending(conn, analysis, ran, |analysis| analysis.does.as_ref()).await
+}
+
+/// The columns of `sql`'s result alone ([`reylo_engine_core::api::Asks::Columns`]), as
+/// [`analyze_holding`] reads its analysis, with whether they spent the session.
+pub async fn columns_holding(conn: &mut Conn, results: &mut Results, sql: &str, cache: &mut AnswerCache<Describe>) -> (Result<Columns, ReplayError<HostError>>, bool) {
+    let (columns, ran) = replay(conn, results, async |answers| crate::replay::columns_async::<Mysql, _>(sql, answers, cache).await).await;
+    spending(conn, columns, ran, |columns| columns.does.as_ref()).await
+}
+
+/// What a replay settled over `conn`, with whether it spent the session ([`analyze_holding`]): where
+/// a prepare of the statement `ran` and what it `does` may leave state on the session.
+async fn spending<T>(conn: &mut Conn, settled: Result<T, ReplayError<HostError>>, ran: bool, does: impl Fn(&T) -> Option<&Does>) -> (Result<T, ReplayError<HostError>>, bool) {
+    if matches!(&settled, Err(ReplayError::Host(e)) if e.kind == Kind::Unanswered) {
+        return (settled, true);
+    }
+    let spent = ran && settled.as_ref().map_or(true, |settled| does(settled).is_none_or(|does| does.session));
+    if spent {
+        let _ = conn.query_drop("do release_all_locks()").await;
+    }
+    (settled, spent)
+}
+
+/// What `run` settles over `conn`, with `results` held ([`Results`]), and whether a prepare of the
+/// statement ran there ([`Answers::ran`]).
+async fn replay<T>(conn: &mut Conn, results: &mut Results, run: impl AsyncFnOnce(&mut Answers<'_>) -> T) -> (T, bool) {
+    results.hold(conn).await;
+    let mut answers = Answers { conn, ran: false };
+    let settled = run(&mut answers).await;
+    (settled, answers.ran)
 }
 
 /// The engine's needs, answered over a connection.
-pub struct Answers<'a>(pub &'a mut Conn);
+struct Answers<'a> {
+    conn: &'a mut Conn,
+    /// Whether the server may have run some of a statement it was sent to prepare: any but one its
+    /// parser refused, or that gave up waiting for a table's lock, which both come before it folds.
+    ran: bool,
+}
 
 impl AsyncAnswerer<Describe> for Answers<'_> {
     type Error = HostError;
 
     fn describe(&mut self, sql: &str) -> impl Future<Output = Result<Result<Describe, DbError>, HostError>> + Send {
-        let conn = &mut *self.0;
+        let Answers { conn, ran } = self;
         async move {
-            match conn.prep(sql).await {
+            let Ok(prepared) = tokio::time::timeout(PREPARE_DEADLINE, conn.prep(sql)).await else {
+                *ran = true;
+                return unanswered(conn).await;
+            };
+            *ran |= !matches!(&prepared, Err(e) if lock(e).is_some() || matches!(e, ::mysql_async::Error::Server(e) if e.code == PARSE_ERROR));
+            match prepared {
                 Ok(statement) => {
                     let columns: Vec<Value> = statement.columns().iter().map(|c| json!({ "name": c.name_str(), "type": c.column_type() as u8, "flags": c.flags().bits(), "charset": c.character_set(), "length": c.column_length(), "decimals": c.decimals(), "schema": c.schema_str(), "org_table": c.org_table_str(), "org_name": c.org_name_str() })).collect();
                     let params: Vec<Value> = statement.params().iter().map(|p| json!({ "type": p.column_type() as u8, "flags": p.flags().bits(), "charset": p.character_set() })).collect();
@@ -59,8 +190,8 @@ impl AsyncAnswerer<Describe> for Answers<'_> {
                 // Another session's metadata lock on a table the statement names ([`lock`]).
                 Err(e) if lock(&e).is_some() => Err(lock(&e).expect("matched")),
                 // A prepare interrupted (ER_QUERY_INTERRUPTED), as by `KILL QUERY` while it waited on
-                // such a lock: a prepare runs nothing, so the interruption says nothing of the
-                // statement either, and nothing is kept as its error.
+                // such a lock: the interruption is the server's, and says nothing of the statement
+                // either, so nothing is kept as its error.
                 Err(::mysql_async::Error::Server(e)) if e.code == QUERY_INTERRUPTED => Err(HostError::new(Kind::Transient, format!("The server interrupted the analysis of this statement: {} ({})", e.message, e.code)).code(e.code.to_string())),
                 // Any other error that is not the statement's, as a deadlock, the server's memory, its
                 // limit on prepared statements or a Vitess tablet not serving: the next analysis asks again.
@@ -73,7 +204,7 @@ impl AsyncAnswerer<Describe> for Answers<'_> {
     }
 
     fn query(&mut self, sql: &str, params: &[Value]) -> impl Future<Output = Result<Result<Vec<Vec<Value>>, DbError>, HostError>> + Send {
-        let conn = &mut *self.0;
+        let conn = &mut *self.conn;
         async move {
             let text = interpolate(sql, params).ok_or_else(|| HostError::new(Kind::Host, format!("cannot write {params:?} into the catalog query\n    {sql}")))?;
             let catalog = |e| failed(e, |m| format!("catalog query failed: {m}\n    {sql}"));
@@ -85,6 +216,18 @@ impl AsyncAnswerer<Describe> for Answers<'_> {
             }
             Ok(Ok(rows))
         }
+    }
+}
+
+/// A prepare unanswered past [`PREPARE_DEADLINE`], by a query of the connection's own that echoes a
+/// text no reply holds. Where the echo comes back at once, nothing else was coming: the prepare's
+/// reply arrived whole and ended short, the statement's error, over a connection that serves the next
+/// request as before. Otherwise its reply may still come, and the connection serves nothing more.
+async fn unanswered(conn: &mut Conn) -> Result<Result<Describe, DbError>, HostError> {
+    let echo = format!("reylo {:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+    match tokio::time::timeout(PROBE_DEADLINE, conn.query_first::<String, _>(format!("select '{echo}'"))).await {
+        Ok(Ok(Some(back))) if back == echo => Ok(Err(DbError { message: SHORT.to_string(), code: None, position: None })),
+        _ => Err(HostError::new(Kind::Unanswered, STALLED)),
     }
 }
 
@@ -219,5 +362,47 @@ mod tests {
         assert_eq!(decoded(My::Bytes(b"12".to_vec()), 8), json!(12));
         assert_eq!(decoded(My::Bytes(b"12".to_vec()), 253), json!("12"));
         assert_eq!(decoded(My::NULL, 253), Value::Null);
+    }
+
+    /// A connection a caller lends, on the server `REYLO_TEST_MYSQL` names: its session keeps its
+    /// `character_set_results`, a set's name, NULL, or one the analysis can't read, and is sent a SET
+    /// only where there is a name to put back.
+    #[test]
+    fn a_lent_session_keeps_its_character_set_results() {
+        let Ok(url) = std::env::var("REYLO_TEST_MYSQL") else {
+            eprintln!("skipped: REYLO_TEST_MYSQL is not set");
+            return;
+        };
+        // Each with its own limit, which `sql_select_limit` leaves.
+        async fn setting(conn: &mut Conn) -> Option<String> {
+            conn.query_first("select @@session.character_set_results limit 1").await.unwrap().expect("a row")
+        }
+        async fn sets(conn: &mut Conn) -> u64 {
+            conn.query_first("select count_star from performance_schema.events_statements_summary_by_thread_by_event_name where thread_id = ps_current_thread_id() and event_name = 'statement/sql/set_option' limit 1").await.unwrap().expect("a row")
+        }
+        // Text in a set that only a prepare with no `character_set_results` names.
+        const SQL: &str = "select json_object('v', convert('a' using ucs2)) as v";
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let mut conn = Conn::from_url(&url).await.expect("the test server");
+            for (own, expected) in [(None, 0), (Some("latin1"), 2), (Some("utf8mb4"), 2)] {
+                conn.query_drop(format!("set session character_set_results = {}", own.unwrap_or("NULL"))).await.unwrap();
+                for _ in 0..2 {
+                    let before = sets(&mut conn).await;
+                    let analysis = analyze(&mut conn, SQL, &mut AnswerCache::default()).await.unwrap_or_else(|e| panic!("{own:?}: {e}"));
+                    assert!(analysis.diagnostics.iter().any(|d| d.message.contains("UTF-16")), "{own:?}: {:?}", analysis.diagnostics);
+                    assert_eq!(sets(&mut conn).await - before, expected, "{own:?}");
+                    assert_eq!(setting(&mut conn).await.as_deref(), own);
+                }
+            }
+            // The setting's read answers no row: nothing is set.
+            conn.query_drop("set session sql_select_limit = 0").await.unwrap();
+            let read: Option<Option<String>> = conn.query_first("select @@session.character_set_results").await.unwrap();
+            assert_eq!(read, None);
+            let before = sets(&mut conn).await;
+            let _ = analyze(&mut conn, SQL, &mut AnswerCache::default()).await;
+            assert_eq!(sets(&mut conn).await - before, 0);
+            assert_eq!(setting(&mut conn).await.as_deref(), Some("utf8mb4"));
+            conn.disconnect().await.unwrap();
+        });
     }
 }

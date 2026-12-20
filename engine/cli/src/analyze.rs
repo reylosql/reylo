@@ -4,6 +4,7 @@
 //! types, or its Rust module for sqlx.
 
 use reylo_engine::project::{self, Project};
+use reylo_engine::scans::Planned;
 use reylo_engine_core::api::{utf16_offset, Analysis};
 use reylo_engine_core::dialect::Dialect;
 use reylo_engine_core::types::{Cardinality, DialectVersion, Diagnostic, Kind, ResultRows, StatementDescriptor};
@@ -34,7 +35,7 @@ Formats:
   yaml                      The type descriptor, a YAML document per statement
   typescript                Its parameters and what .run() resolves to, as
                             TypeScript types
-  rust                      Its module for sqlx, as reylo generate -g rust-sqlx
+  rust                      Its module for sqlx, as reylo generate:rust-sqlx
                             writes it
 
 The database is --url; else, under reylo migrate deploy --dry-run -- <command>,
@@ -56,7 +57,7 @@ enum Format {
     Yaml,
     /// Its parameters and what `.run()` resolves to ([`crate::typescript`]).
     TypeScript,
-    /// Its module for sqlx, as `reylo generate rust-sqlx` writes it.
+    /// Its module for sqlx, as `reylo generate:rust-sqlx` writes it.
     Rust,
 }
 
@@ -77,6 +78,11 @@ pub(crate) struct Input {
     /// Its project's database, of the run's [`Target::databases`].
     pub(crate) database: usize,
 }
+
+/// What a run carries from one request to the next on SQLite: a connection to the file, for a
+/// short window of statements ([`reylo_engine::sqlite::Lease`]). The other databases' sessions
+/// hold a connection of their own, and leave it untouched.
+pub(crate) use reylo_engine::sqlite::Lease;
 
 /// One database's statements, over one connection.
 pub(crate) enum Session {
@@ -146,30 +152,57 @@ impl Session {
     /// could narrow the read ([`reylo_engine::scans`]). ClickHouse reports none: its one index is
     /// the sort key a table's parts are stored in, and reading every part is the ordinary plan of an
     /// analytic query there, not a missing index. SQL Server's plans aren't read yet ([`crate::lint`]
-    /// says so).
-    pub(crate) async fn scans(&mut self, sql: &str, analysis: &Analysis) -> Result<reylo_engine::scans::Planned, Failure> {
+    /// says so). SQLite reads the file through `lease`'s connection ([`Lease`]).
+    pub(crate) async fn scans(&mut self, sql: &str, analysis: &Analysis, lease: &mut Lease) -> Result<reylo_engine::scans::Planned, Failure> {
         match self {
             Session::Postgres(s) => s.scans(sql, analysis).await,
             Session::Mysql(s) => s.scans(analysis).await,
-            Session::Sqlite(s) => s.scans(analysis),
+            Session::Sqlite(s) => lease.scans(s, analysis),
             Session::Clickhouse(_) | Session::Sqlserver(_) => Ok(Default::default()),
         }
     }
 
-    pub(crate) async fn schema(&mut self) -> Result<reylo_engine::Schema, Failure> {
+    /// What shows that nothing the session reads has changed, where the database gives one. On
+    /// Postgres it is one row: the transaction snapshot, which changes as any transaction ends, a
+    /// schema change's included; and the backend and its start, the server's start and the
+    /// session's last read of its configuration, without a change to which the session settings the
+    /// schema's fingerprint holds (the search path, the date style, the server's version) stay as
+    /// they were. A standby, whose snapshot leaves out the transactions it replays, gives none, and
+    /// nor does Aurora DSQL, whose transactions are its own. A witness stands only for what is read
+    /// after it: one read later that is the same says nothing changed between the two. `url` is the
+    /// one the session opened. `reylo generate:typescript` reads one before a read of the schema it
+    /// may skip later, and the editor before a group of statements shares what they read.
+    pub(crate) async fn witness(&mut self, url: &str) -> Option<String> {
+        const WITNESS: &str = "select pg_catalog.pg_is_in_recovery(), pg_catalog.pg_current_snapshot()::pg_catalog.text, pg_catalog.pg_backend_pid()::pg_catalog.text, (select a.backend_start::pg_catalog.text from pg_catalog.pg_stat_activity a where a.pid operator(pg_catalog.=) pg_catalog.pg_backend_pid()), pg_catalog.pg_postmaster_start_time()::pg_catalog.text, pg_catalog.pg_conf_load_time()::pg_catalog.text";
+        let Session::Postgres(pg) = self else { return None };
+        if reylo_engine::postgres::dsql_region_of(url).is_some() {
+            return None;
+        }
+        let rows = pg.query(WITNESS).await.ok()?;
+        let (recovering, rest) = rows.first()?.split_first()?;
+        if recovering.as_bool()? {
+            return None;
+        }
+        rest.iter().map(|v| v.as_str()).collect::<Option<Vec<_>>>().map(|parts| parts.join(" "))
+    }
+
+    /// The schema's fingerprint; SQLite reads the file through `lease`'s connection ([`Lease`]).
+    pub(crate) async fn schema(&mut self, lease: &mut Lease) -> Result<reylo_engine::Schema, Failure> {
         match self {
             Session::Postgres(s) => s.schema().await,
             Session::Mysql(s) => s.schema().await,
-            Session::Sqlite(s) => s.schema(),
+            Session::Sqlite(s) => lease.schema(s),
             Session::Sqlserver(s) => s.schema().await,
             Session::Clickhouse(s) => s.schema(),
         }
     }
 
     /// Analyzes `sql` against `label`, returning `(analysis, kept, after, again)` for cache safety.
-    pub(crate) async fn analyze_for(&mut self, sql: &str, label: Option<&str>) -> Result<(Analysis, bool, Option<String>, bool), Failure> {
+    /// SQLite reads the file through `lease`'s connection ([`Lease`]).
+    pub(crate) async fn analyze_for(&mut self, sql: &str, label: Option<&str>, lease: &mut Lease) -> Result<(Analysis, bool, Option<String>, bool), Failure> {
         match self {
             Session::Clickhouse(s) => s.analyze_for(sql, label),
+            Session::Sqlite(s) => Ok((lease.analyze(s, sql)?, true, None, true)),
             other => Ok((other.analyze(sql).await?, true, None, true)),
         }
     }
@@ -228,7 +261,7 @@ pub fn run(args: &[String]) -> i32 {
 
 /// What a command that reads statements reads: each statement, and the project it is read with and
 /// the database that project names, as `reylo analyze` and `reylo lint` find them. A file's project
-/// is its own directory's, as the type check, a build and `reylo generate typescript` find it, so a
+/// is its own directory's, as the type check, a build and `reylo generate:typescript` find it, so a
 /// workspace's package is read with its own from the workspace's root too; a statement of no file
 /// takes the working directory's.
 pub(crate) struct Target {
@@ -410,6 +443,7 @@ fn format_of(name: &str) -> Option<Format> {
 
 async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i32 {
     let mut sessions = Sessions::default();
+    let mut window = Window::default();
     let mut flagged = false;
     // Whether a statement is printed yet, which the next one is set apart from.
     let mut shown = false;
@@ -426,17 +460,23 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
             Err(message) => return fail(&message),
         };
         let version = DialectVersion { name: dialect.name().to_string(), version: session.version().to_string() };
-        let (descriptor, analysis) = match check(session, &input.sql, &version, dialect, project).await {
+        let (mut descriptor, analysis) = match window.check(session, target, at, &version).await {
             Ok(checked) => checked,
             Err(failure) => return fail(&failed(input, &failure)),
         };
         // A table the statement reads whole, where an index could narrow the read, is a warning on
         // standard error, which fails nothing (`reylo lint` fails on it). A plan that fails says
-        // nothing, and stops nothing: the next analysis finds a lost connection.
+        // nothing, and stops nothing: the next analysis finds a lost connection. The plan's reads go
+        // into the capabilities, but not beside tables the analysis can't name, where code it doesn't
+        // read may read them too, nor where a foreign key's action changes rows no read reaches:
+        // there they would not be every read.
         if let Some(analysis) = analysis.as_ref().filter(|_| descriptor.diagnostics.is_empty()) {
-            if let Ok(planned) = session.scans(&input.sql, analysis).await {
+            if let Ok(planned) = window.scans(session, &input.sql, analysis).await {
                 for line in crate::scans::reported(dialect, input.file.as_deref(), &input.sql, &planned.scans, true) {
                     eprintln!("{line}");
+                }
+                if let Some(capabilities) = descriptor.capabilities.as_mut().filter(|c| !c.tables_unknown() && !c.foreign_key_writes) {
+                    capabilities.reads = planned.reads;
                 }
             }
         }
@@ -474,7 +514,7 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
             }
             Format::TypeScript => {
                 let printed = match &analyzed {
-                    Some(analysis) => crate::typescript::printed(analysis, dialect, &serde_json::to_value(&project.config.js.codecs).unwrap_or(Value::Null), project.config.allow_nested_arrays.unwrap_or(false)),
+                    Some(analysis) => crate::typescript::printed(analysis, dialect, &project.config),
                     None => crate::typescript::Printed::unknown(),
                 };
                 if gap {
@@ -516,7 +556,62 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
 /// analyze has one diagnostic over its whole text saying why, and the run goes on; the error is a
 /// failure no later statement can be read past: the connection is gone, or never was the database's.
 pub(crate) async fn check(session: &mut Session, sql: &str, version: &DialectVersion, dialect: Dialect, project: &Project) -> Result<(StatementDescriptor, Option<Analysis>), Failure> {
-    match session.analyze(sql).await {
+    checked(session.analyze(sql).await, sql, version, dialect, project)
+}
+
+/// Only adjacent inputs on the same session can share a window. A pass owns it, not the session:
+/// a watch never carries pending output across a save. Postgres's plans still run one at a time,
+/// in file order, each reading the catalog of the tables it reads at once, but of those no plan
+/// before it in the window read (`reylo_engine::postgres::Session::scans_known`); SQLite's come
+/// with the window, whose statements share a connection to the file where they can
+/// (`reylo_engine::sqlite::Session::analyze_window`).
+#[derive(Default)]
+pub(crate) struct Window {
+    slots: std::vec::IntoIter<Option<Result<(Analysis, Option<Planned>), Failure>>>,
+    /// The plan the window made of the statement checked last, which [`Window::scans`] answers with.
+    planned: Option<Planned>,
+    /// The catalog the window's Postgres plans read.
+    known: reylo_engine::postgres::Known,
+}
+
+impl Window {
+    pub(crate) async fn check(&mut self, session: &mut Session, target: &Target, at: usize, version: &DialectVersion) -> Result<(StatementDescriptor, Option<Analysis>), Failure> {
+        let input = &target.inputs[at];
+        let database = target.database(input);
+        self.planned = None;
+        if self.slots.len() == 0 {
+            self.known = Default::default();
+            let sql: Vec<_> = target.inputs[at..].iter().take(reylo_engine::WINDOW).take_while(|i| i.database == input.database).map(|i| i.sql.as_str()).collect();
+            let slots: Vec<_> = match session {
+                Session::Postgres(pg) if sql.len() > 1 => pg.analyze_window(&sql).await.into_iter().map(|slot| slot.map(|result| result.map(|analysis| (analysis, None)))).collect(),
+                Session::Sqlite(sqlite) => sqlite.analyze_window(&sql).into_iter().map(Some).collect(),
+                _ => Vec::new(),
+            };
+            self.slots = slots.into_iter();
+        }
+        let result = match self.slots.next().flatten() {
+            Some(result) => result.map(|(analysis, planned)| {
+                self.planned = planned;
+                analysis
+            }),
+            None => session.analyze(&input.sql).await,
+        };
+        checked(result, &input.sql, version, database.dialect, &database.project)
+    }
+
+    /// The plan of the statement checked last: the window's, where it made one, else the session's
+    /// of `sql` ([`Session::scans`]).
+    pub(crate) async fn scans(&mut self, session: &mut Session, sql: &str, analysis: &Analysis) -> Result<Planned, Failure> {
+        match (self.planned.take(), session) {
+            (Some(planned), _) => Ok(planned),
+            (None, Session::Postgres(pg)) => pg.scans_known(sql, analysis, &mut self.known).await,
+            (None, session) => session.scans(sql, analysis, &mut Lease::default()).await,
+        }
+    }
+}
+
+fn checked(result: Result<Analysis, Failure>, sql: &str, version: &DialectVersion, dialect: Dialect, project: &Project) -> Result<(StatementDescriptor, Option<Analysis>), Failure> {
+    match result {
         Ok(analysis) => Ok((descriptor(sql, &analysis, version.clone(), dialect, Some(project)), Some(analysis))),
         Err(failure @ (Failure::Unreachable(_) | Failure::Refused(_) | Failure::NotMysql(_))) => Err(failure),
         Err(Failure::Locked(message) | Failure::Error(message)) => Ok((

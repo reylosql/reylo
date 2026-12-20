@@ -1,5 +1,5 @@
 //! The `Query` struct, and what `.run()` returns, then `Row` and the enums and structs it names, as
-//! `#[reylo::query]` writes them, with the derives, the `run` method and the full paths the
+//! `#[reylo::sql]` writes them, with the derives, the `run` method and the full paths the
 //! expansion writes left out, as a reader writes them. The docs' inference cards (the `docs`
 //! example) and the docs site's /play (its WebAssembly component, engine/wasip2) both print them
 //! here.
@@ -11,7 +11,7 @@ use serde_json::Value;
 
 /// The crates the shown types name: chrono's dates, uuid and rust_decimal, as a crate with those of
 /// `reylo`'s features on writes them.
-pub const OPTIONS: Options = Options { dates: Some(Dates::Chrono), uuid: true, decimals: Some(Decimals::RustDecimal), pgvector: false, networks: None, mac_address: false, bit_vec: false };
+pub const OPTIONS: Options = Options { dates: Some(Dates::Chrono), uuid: true, decimals: Some(Decimals::RustDecimal), pgvector: false, networks: None, mac_address: false, bit_vec: false, sqlx_0_8: false };
 
 /// A statement's parameters, `Query { id: i32 }`, and what `.run()` returns, each followed by the
 /// items it names.
@@ -188,5 +188,67 @@ mod tests {
     fn a_line_breaks_where_the_short_paths_make_it_too_long() {
         let item: syn::Item = syn::parse_quote!(type T = ::core::option::Option<::reylo::sqlx::types::chrono::DateTime<::reylo::sqlx::types::chrono::Utc>>;);
         assert_eq!(unparse(vec![item]), "type T = Option<chrono::DateTime<chrono::Utc>>;\n");
+    }
+
+    #[test]
+    fn structured_parameters_show_their_row_struct_under_query() {
+        let analysis = serde_json::json!({
+            "columns": [{ "name": "id", "type": { "kind": "integer", "bits": 64, "label": "int8" }, "nullable": false }],
+            "cardinality": "many",
+            "params": [{
+                "name": "events",
+                "type": {
+                    "kind": "array",
+                    "element": {
+                        "type": {
+                            "kind": "struct",
+                            "fields": [
+                                { "name": "id", "type": { "kind": "integer", "bits": 64, "label": "int8" } },
+                                { "name": "at", "type": { "kind": "instant", "label": "timestamptz" } },
+                                { "name": "status", "type": { "kind": "string", "label": "text" }, "optional": true }
+                            ]
+                        }
+                    }
+                }
+            }],
+            "rewritten": { "sql": "select 1", "order": ["events"] }
+        });
+        let got = shown(reylo_engine_core::dialect::Dialect::Postgres, &analysis).unwrap();
+        assert!(got.params.starts_with("Query { events: Vec<Event> }"), "{}", got.params);
+        assert!(got.params.contains("pub struct Event"), "{}", got.params);
+        assert!(got.params.contains("pub at: chrono::DateTime<chrono::Utc>"), "{}", got.params);
+        assert!(got.params.contains("pub status: Option<String>"), "{}", got.params);
+        assert!(!got.params.contains("serde"), "{}", got.params);
+    }
+
+    #[test]
+    fn ranges_timetz_and_composites_show_clean_rust_types() {
+        let analysis = serde_json::json!({
+            "columns": [
+                { "name": "span", "type": { "kind": "range", "label": "int4range", "subtype": { "kind": "integer", "bits": 32, "label": "int4" } }, "nullable": false },
+                { "name": "at", "type": { "kind": "time", "offset": true, "label": "timetz" }, "nullable": false },
+                {
+                    "name": "buyer",
+                    "type": {
+                        "kind": "struct",
+                        "label": "public.users",
+                        "fields": [
+                            { "name": "id", "type": { "kind": "integer", "bits": 32, "label": "int4" } },
+                            { "name": "name", "type": { "kind": "string", "label": "text" } }
+                        ]
+                    },
+                    "nullable": false
+                }
+            ],
+            "cardinality": "one",
+            "params": [],
+            "rewritten": { "sql": "select 1", "order": [] }
+        });
+        let got = shown(reylo_engine_core::dialect::Dialect::Postgres, &analysis).unwrap();
+        assert!(got.returns.contains("span: sqlx::postgres::types::PgRange<i32>"), "{}", got.returns);
+        assert!(got.returns.contains("at: sqlx::postgres::types::PgTimeTz<chrono::NaiveTime, chrono::FixedOffset>"), "{}", got.returns);
+        assert!(got.returns.contains("buyer: Users"), "{}", got.returns);
+        assert!(got.returns.contains("pub struct Users"), "{}", got.returns);
+        assert!(!got.returns.contains("__Reylo"), "{}", got.returns);
     }
 }

@@ -1,0 +1,1 @@
+SELECT true AS c0, a3.c0 AS c1, a1.c1 AS c2, a1.c1 AS c3 FROM t0_157 AS a1 CROSS JOIN t0_157 AS a2 LEFT JOIN (SELECT 'c' AS c0, a5.c3 AS c1, GREATEST('a', 'a') AS c2 FROM t1_157 AS a4 JOIN t0_157 AS a5 ON a4.c0 = a5.c1) AS a3 ON a1.c3 = a3.c1 AND 1.50 > 1.50 WHERE a3.c2 IS NOT NULL

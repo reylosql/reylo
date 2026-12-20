@@ -1,4 +1,18 @@
+filtered.sql: many () -> { top: int64? }
+having_alias.sql: many () -> { k: int64, low: string(UTF-8, ill-formed) }
+having_bare.sql: many () -> { order_id: INTEGER, note: TEXT(UTF-8, ill-formed)?, top: int64 }
+having_count.sql: many () -> { low: string(UTF-8, ill-formed), top: int64, total: int64, mean: float(11,52), notes: string(UTF-8, ill-formed) }
+having_either.sql: many () -> { low: string(UTF-8, ill-formed)?, least: int64 }
+having_filter.sql: many () -> { low: string(UTF-8, ill-formed), high: string(UTF-8, ill-formed)? }
+having_not_positive.sql: many () -> { least: int64? }
+left_join_counted.sql: many () -> { id: INTEGER, least: int64, doc: json { q: int64 } }
+left_join_grouped.sql: many () -> { id: INTEGER, least: int64? }
+no_from.sql: one () -> { m: int64, x: string(UTF-8, ill-formed), g: string(UTF-8, ill-formed) }
+no_from_where.sql: one () -> { m: int64? }
 sum_all.sql: one () -> { cents: int64? }
+sum_derived.sql: many () -> { order_id: INTEGER, total: int64 }
 sum_grouped.sql: many () -> { customer: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), cents: int64?, weight: float(11,52)? }
 sum_one.sql: one (customer: int64) -> { cents: int64? }
+sum_strict.sql: many () -> { order_id: INTEGER, total: int64, mean: float(11,52), ids: int64 }
+sum_window.sql: many () -> { running: int64, ahead: int64? }
 total.sql: one () -> { cents: float(11,52), top: int64? }

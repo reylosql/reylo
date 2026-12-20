@@ -1,0 +1,1 @@
+select json_arrayagg(jsonb_build_object('qty', qty, 'cost', cost) - 'qty' order by id) as costs, jsonb_agg_strict(jsonb_build_object('tag', tag) || jsonb_build_object('note', note) order by id) as tags from items

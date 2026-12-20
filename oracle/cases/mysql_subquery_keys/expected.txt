@@ -37,7 +37,7 @@ join_unpinned.sql: many (id: bigint) -> { title: text(≤65535 bytes, UTF-8), na
 joined_on_key.sql: at_most_one (id: bigint) -> { title: text(≤65535), name: varchar(≤200) }
 key_double_arithmetic.sql: many (x: double) -> { id: bigint }
 key_double_cast.sql: many (x: double) -> { id: bigint }
-key_double_constant_cast.sql: at_most_one () -> { id: bigint }
+key_double_constant_cast.sql: many () -> { id: bigint }
 key_double_function.sql: many (x: double) -> { id: bigint }
 key_double_literal.sql: at_most_one () -> { id: bigint }
 key_dropped.sql: many (t: text) -> { title: text(≤65535) }

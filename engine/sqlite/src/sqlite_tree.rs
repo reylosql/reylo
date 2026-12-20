@@ -14,15 +14,16 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::marker::PhantomData;
 use std::os::raw::{c_char, c_int};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
-/// The serializer keeps one schema replay and one capture in globals, so calls are serialized.
+/// The serializer keeps the replays of the last few schemas and one statement's capture in globals
+/// of its SQLite, which is built without mutexes, so calls are serialized.
 static LOCK: Mutex<()> = Mutex::new(());
 
 /// The version of the tree's format, which the walker writes as the tree's first member
 /// (`REYLO_TREE_VERSION` in `csrc/reylo_sqlite.c`): a tree of another is refused, by both numbers,
 /// before anything in it is read. A change to what either side reads or writes moves both.
-pub const TREE_VERSION: u32 = 8;
+pub const TREE_VERSION: u32 = 10;
 
 #[derive(Debug, Deserialize)]
 #[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
@@ -55,10 +56,26 @@ pub struct Tree {
     pub readonly: bool,
     #[serde(default)]
     pub tables: HashMap<String, TableInfo>,
-    /// Each virtual table the statement reads or writes, which `tables` leaves out, with its
-    /// module's name (`fts5`, `rtree`, one the application registers).
+    /// Each virtual table the statement reads or writes, which `tables` leaves out, by its name.
     #[serde(default)]
-    pub virtual_tables: HashMap<String, String>,
+    pub virtual_tables: HashMap<String, VirtualTable>,
+    /// Each table of the schema whose own schema calls a function whose code is the host's
+    /// ([`Tree::host_calls`]), by the name its DDL spells: SQLite runs it as it writes a row of the
+    /// table, and a CHECK's as `PRAGMA integrity_check` and `quick_check` check one.
+    #[serde(default)]
+    pub host_tables: HashMap<String, HostTable>,
+    /// Each view the statement reads, which `tables` leaves out too, by the name its DDL spells.
+    #[serde(default)]
+    pub views: Vec<String>,
+    /// Whether the statement, or a view it reads, calls a function whose code is the host's: one
+    /// the host's connection registers, one its SQLite lists that the embedded one lacks, or one
+    /// its schema calls that the embedded one lacks, each of which the replay stubs.
+    #[serde(default)]
+    pub host_calls: bool,
+    /// Each other function it calls, in a view it reads too, that SQLite does not mark innocuous,
+    /// as it marks a function with side effects, by its name, lowercased.
+    #[serde(default)]
+    pub unsafe_calls: Vec<String>,
     /// The schema's triggers, as SQLite parsed them.
     #[serde(default)]
     pub triggers: Vec<TriggerInfo>,
@@ -113,6 +130,37 @@ pub struct TriggerInfo {
     pub table: String,
     pub timing: String,
     pub event: String,
+}
+
+/// A virtual table: its module's name (`fts5`, `pragma_table_info`), as the DDL spells it, and
+/// whether it is the module's own table, which SQLite makes for a module a statement calls by its
+/// name (`json_each(…)`, `pragma_table_info`, `dbstat`), and no table of the schema.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VirtualTable {
+    pub module: String,
+    pub eponymous: bool,
+}
+
+/// A table whose schema calls a function of the host's: in a default or a CHECK, which an INSERT or
+/// an UPDATE runs; where `deletes`, in an index or a generated column, which a DELETE runs too; and
+/// where `checks`, in a CHECK, an index or a generated column, which `PRAGMA integrity_check` and
+/// `quick_check` run; and in each of `columns`, a VIRTUAL generated column, which SQLite computes
+/// wherever a statement reads it, itself or through another VIRTUAL one (an upsert's DO UPDATE's
+/// reads are [`Tree::host_calls`]: SQLite resolves it after the INSERT's tree is written).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostTable {
+    pub deletes: bool,
+    pub checks: bool,
+    pub columns: Vec<String>,
+}
+
+impl HostTable {
+    /// Whether writing a row of the table runs one: deleting it, or inserting or updating it.
+    pub fn runs(&self, deleting: bool) -> bool {
+        !deleting || self.deletes
+    }
 }
 
 /// A PRAGMA: its name, lowercased and its schema left off, and whether it is given a value
@@ -182,6 +230,8 @@ pub struct ColumnInfo {
 #[derive(Debug, Deserialize)]
 #[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct Sel {
+    /// The walker's id for the arm, which names it as an aggregate's owner ([`Node::owner`]).
+    pub id: u32,
     pub columns: Vec<Col>,
     /// The rows after the first of a multi-row VALUES, whose first row is `columns`; absent for
     /// any other SELECT.
@@ -275,6 +325,19 @@ pub struct InView<'a> {
 }
 
 impl Tree {
+    /// Every arm of every SELECT in the statement: [`Tree::each_node`] reaches each subquery an
+    /// expression holds, and each arm here the subqueries of its FROM items.
+    pub fn each_arm<'a>(&'a self, f: &mut dyn FnMut(&'a Sel)) {
+        let mut pending: Vec<&Sel> = self.statement.iter().chain(&self.update_from).chain(&self.ddl_select).collect();
+        self.each_node(&mut |n, _| pending.extend(n.select.as_deref()));
+        while let Some(sel) = pending.pop() {
+            for arm in sel.arms() {
+                f(arm);
+                pending.extend(arm.from.iter().filter_map(|item| item.subquery.as_deref()));
+            }
+        }
+    }
+
     /// Every expression of the statement as SQLite resolved it, its views expanded, depth first:
     /// each with where it is in a view the statement reads, where it is in one.
     pub fn each_node<'a>(&'a self, f: &mut dyn FnMut(&'a Node, Option<InView<'a>>)) {
@@ -529,6 +592,11 @@ pub struct Node {
     // A function's.
     #[serde(default)]
     pub agg: bool,
+    /// An aggregate's: the arm whose rows it reads, by its [`Sel::id`], as SQLite resolved it: the
+    /// innermost whose FROM items its arguments, ORDER BY or FILTER read, or the one it is written
+    /// in where they read none. `None` where the walker could not place it.
+    #[serde(default)]
+    pub owner: Option<u32>,
     /// A window call, or an aggregate with a FILTER, which SQLite holds as a window as well.
     #[serde(default)]
     pub window: bool,
@@ -593,7 +661,7 @@ impl Members for Tree {
         "the tree of a statement that prepared".into()
     }
     fn required(&self) -> Vec<&'static str> {
-        if self.error.is_some() { Vec::new() } else { vec!["statement", "dml", "updateFrom", "returning", "columns", "params", "readonly", "ddlSelect", "tables", "virtualTables", "triggers", "pragma"] }
+        if self.error.is_some() { Vec::new() } else { vec!["statement", "dml", "updateFrom", "returning", "columns", "params", "readonly", "ddlSelect", "tables", "virtualTables", "hostTables", "views", "hostCalls", "unsafeCalls", "triggers", "pragma"] }
     }
 }
 
@@ -649,6 +717,9 @@ impl Members for Node {
             "integer" | "float" | "string" | "blob" | "truefalse" | "id" => members.push("value"),
             "function" => {
                 members.extend(["name", "agg", "window", "over", "distinct", "args"]);
+                if self.agg {
+                    members.push("owner");
+                }
                 if self.over {
                     members.extend(["partitionBy", "orderBy", "frameStart", "frameEnd", "exclude", "filter"]);
                 }
@@ -737,6 +808,8 @@ extern "C" {
     fn reylo_sqlite_free(p: *mut c_char);
     fn reylo_sqlite_version() -> *const c_char;
     fn reylo_sqlite_method_index(ddl: *const c_char) -> c_int;
+    #[cfg(test)]
+    fn reylo_sqlite_replays(kept: *mut c_int, open: *mut c_int, built: *mut c_int) -> c_int;
 }
 
 /// Whether `ddl` is an index of an access method SQLite doesn't have, as Turso's own engine writes
@@ -768,6 +841,11 @@ pub type Listed<'a> = (&'a str, i32, char);
 /// the embedded build has and the host does not. `sent` is the statement as the application runs it,
 /// whose text names the columns.
 pub fn analyze(ddl: &[String], sql: &str, sent: &str, functions: &[(&str, i32)], host: Option<&[Listed]>) -> Result<Tree, String> {
+    analyze_held(&LOCK.lock().unwrap_or_else(|e| e.into_inner()), ddl, sql, sent, functions, host)
+}
+
+/// [`analyze`], with [`LOCK`] held.
+fn analyze_held(_held: &MutexGuard<'_, ()>, ddl: &[String], sql: &str, sent: &str, functions: &[(&str, i32)], host: Option<&[Listed]>) -> Result<Tree, String> {
     let owned: Vec<CString> = ddl.iter().map(|d| CString::new(d.replace('\0', " ")).unwrap()).collect();
     let pointers: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
     let names: Vec<CString> = functions.iter().map(|(n, _)| CString::new(n.replace('\0', " ")).unwrap()).collect();
@@ -781,7 +859,6 @@ pub fn analyze(ddl: &[String], sql: &str, sent: &str, functions: &[(&str, i32)],
     let n_host = if host.is_some() { listed.len() as c_int } else { -1 };
     let sql = CString::new(sql.replace('\0', " ")).map_err(|e| e.to_string())?;
     let sent = CString::new(sent.replace('\0', " ")).map_err(|e| e.to_string())?;
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let json = unsafe {
         let p = reylo_sqlite_analyze(pointers.as_ptr(), pointers.len() as c_int, sql.as_ptr(), sent.as_ptr(), name_pointers.as_ptr(), arities.as_ptr(), name_pointers.len() as c_int, host_pointers.as_ptr(), host_arities.as_ptr(), host_kinds.as_ptr(), n_host);
         if p.is_null() {
@@ -813,8 +890,8 @@ mod tests {
     fn tree() -> Value {
         let column = json!({ "op": "column", "aff": "none", "outerOn": false, "innerOn": false, "cursor": 0, "index": 0, "register": false, "table": "t", "column": "a", "declared": "", "affinity": "blob", "coll": "BINARY", "notNull": false, "rowid": false, "generated": false, "subtype": false, "outer": false, "strict": false, "view": false });
         let from = json!({ "cursor": 0, "table": "t", "alias": null, "outer": false, "right": false, "leftOfRight": false, "tabFunc": false, "args": [], "vectorTable": null, "cte": false, "recursive": false, "view": false, "virtual": false, "subquery": null, "on": null });
-        let statement = json!({ "columns": [{ "name": "a", "named": false, "expr": column }], "from": [from], "where": null, "groupBy": [], "having": null, "orderBy": [], "limit": null, "offset": null, "distinct": false, "aggregate": false, "values": false, "window": false });
-        json!({ "version": TREE_VERSION, "statement": statement, "dml": null, "updateFrom": null, "returning": null, "ddlSelect": null, "columns": [{ "name": "a", "declared": null }], "params": [], "readonly": true, "tables": {}, "virtualTables": {}, "triggers": [], "pragma": null, "schemaErrors": [] })
+        let statement = json!({ "id": 1, "columns": [{ "name": "a", "named": false, "expr": column }], "from": [from], "where": null, "groupBy": [], "having": null, "orderBy": [], "limit": null, "offset": null, "distinct": false, "aggregate": false, "values": false, "window": false });
+        json!({ "version": TREE_VERSION, "statement": statement, "dml": null, "updateFrom": null, "returning": null, "ddlSelect": null, "columns": [{ "name": "a", "declared": null }], "params": [], "readonly": true, "tables": {}, "virtualTables": {}, "hostTables": {}, "views": [], "hostCalls": false, "unsafeCalls": [], "triggers": [], "pragma": null, "schemaErrors": [] })
     }
 
     fn read(tree: &Value) -> Result<Tree, String> {
@@ -844,6 +921,168 @@ mod tests {
         assert!(read(&t).is_ok());
         // A failed statement's tree has no statement.
         assert!(read(&json!({ "version": TREE_VERSION, "error": { "message": "no such table: x", "offset": 14 }, "schemaErrors": [] })).is_ok());
+    }
+
+    /// The replays' upkeep: how many may be kept, how many are, how many connections they hold
+    /// open, and how many were built.
+    struct Replays {
+        bound: i32,
+        kept: i32,
+        open: i32,
+        built: i32,
+    }
+
+    /// Read with [`LOCK`] held, as every test of the replays holds it throughout, so that no other
+    /// test's statement builds or drops one in between.
+    fn replays(_held: &MutexGuard<'_, ()>) -> Replays {
+        let (mut kept, mut open, mut built) = (0, 0, 0);
+        let bound = unsafe { reylo_sqlite_replays(&mut kept, &mut open, &mut built) };
+        Replays { bound, kept, open, built }
+    }
+
+    fn ddl(steps: &[&str]) -> Vec<String> {
+        steps.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn names(t: &Tree) -> Vec<&str> {
+        t.columns.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    #[test]
+    fn schemas_taken_in_turn_keep_their_replays_and_one_past_the_bound_closes_the_oldest() {
+        let held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let run = |ddl: &[String], sql: &str| analyze_held(&held, ddl, sql, sql, &[], None).unwrap();
+        // A's virtual tables are disconnected as its replay closes.
+        let a = ddl(&["create table turn_a (x integer not null)", "create virtual table turn_ft using fts5(body)", "create virtual table turn_box using rtree(id, x0, x1)"]);
+        let b = ddl(&["create table turn_b (y text)"]);
+        let before = replays(&held);
+        for _ in 0..3 {
+            assert!(run(&a, "select x from turn_a").error.is_none());
+            assert!(run(&b, "select y from turn_b").error.is_none());
+        }
+        let after = replays(&held);
+        assert_eq!(after.built - before.built, 2, "A and B, each built once");
+        // As many schemas again as may be kept: each is built, the replay used longest ago is
+        // closed to make room for it, and no connection outlives its replay.
+        let turns: Vec<Vec<String>> = (0..after.bound).map(|i| ddl(&[&format!("create table turn_{i} (z)")])).collect();
+        let turn = |i: usize| run(&turns[i], &format!("select z from turn_{i}"));
+        for i in 0..turns.len() {
+            assert!(turn(i).error.is_none());
+            let now = replays(&held);
+            assert!(now.kept <= now.bound && now.kept == now.open, "{} kept, {} open, {} at most", now.kept, now.open, now.bound);
+        }
+        let full = replays(&held);
+        assert_eq!((full.kept, full.built - after.built), (full.bound, full.bound), "each built, and as many kept as may be");
+        // The first is used again, so A, closed by now, is built again in the place of the second.
+        assert!(turn(0).error.is_none());
+        assert!(run(&a, "select x from turn_a").error.is_none());
+        assert!(turn(0).error.is_none());
+        assert_eq!(replays(&held).built - full.built, 1, "A built again, and the first kept");
+        assert!(turn(1).error.is_none());
+        assert_eq!(replays(&held).built - full.built, 2, "the second closed");
+    }
+
+    #[test]
+    fn a_kept_replay_reports_its_own_failed_steps_and_triggers() {
+        let held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let run = |ddl: &[String], sql: &str| analyze_held(&held, ddl, sql, sql, &[], None).unwrap();
+        let broken = ddl(&["create table own_a (x integer)", "create table own_broken (", "create trigger own_t after insert on own_a begin select 1; end"]);
+        let clean = ddl(&["create table own_b (y)"]);
+        let first = run(&broken, "select x from own_a");
+        let built = replays(&held).built;
+        let other = run(&clean, "select y from own_b");
+        let again = run(&broken, "select x from own_a");
+        assert_eq!(replays(&held).built, built + 1, "the broken schema's replay is kept");
+        for t in [&first, &again] {
+            assert_eq!(t.schema_errors.iter().map(|e| e.index).collect::<Vec<_>>(), [1], "{:?}", t.schema_errors);
+            assert_eq!(t.triggers.iter().map(|t| (t.table.as_str(), t.timing.as_str(), t.event.as_str())).collect::<Vec<_>>(), [("own_a", "after", "insert")]);
+        }
+        assert!(other.schema_errors.is_empty() && other.triggers.is_empty(), "{:?} {:?}", other.schema_errors, other.triggers);
+    }
+
+    #[test]
+    fn a_replay_is_kept_by_everything_it_is_built_from() {
+        let held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let run = |ddl: &[String], sql: &str, functions: &[(&str, i32)], host: Option<&[Listed]>| analyze_held(&held, ddl, sql, sql, functions, host).unwrap();
+        let error = |t: Tree| t.error.map(|e| e.message).unwrap_or_default();
+        // Two steps, and one step holding both with a byte between them that SQLite reads as no token.
+        let steps = ddl(&["create table by_t (a)", "create table by_u (b)"]);
+        let joined = ddl(&["create table by_t (a)\u{1}create table by_u (b)"]);
+        assert_eq!(error(run(&steps, "select b from by_u", &[], None)), "");
+        assert_eq!(error(run(&joined, "select b from by_u", &[], None)), "no such table: by_u");
+        // As many steps either way, split at different places.
+        let late = ddl(&["create table by_p (a)", "create table by_q (b)\u{1}create table by_r (c)"]);
+        let early = ddl(&["create table by_p (a)\u{1}create table by_q (b)", "create table by_r (c)"]);
+        assert_eq!(error(run(&late, "select a from by_p", &[], None)), "");
+        assert_eq!(error(run(&early, "select a from by_p", &[], None)), "no such table: by_p");
+        // Two functions of the host's, and one whose name holds both.
+        let t = ddl(&["create table by_v (c)"]);
+        assert_eq!(error(run(&t, "select by_g(1, 2)", &[("by_f", 1), ("by_g", 2)], None)), "");
+        assert_eq!(error(run(&t, "select by_g(1, 2)", &[("by_f/1\u{2}by_g", 2)], None)), "no such function: by_g");
+        // A function's argument count, and the argument count and kind of one the host's SQLite lists.
+        assert_eq!(error(run(&t, "select by_h(1)", &[("by_h", 1)], None)), "");
+        assert_eq!(error(run(&t, "select by_h(1)", &[("by_h", 2)], None)), "wrong number of arguments to function by_h()");
+        let aggregate = |kind: char| run(&t, "select by_k(c) from by_v", &[], Some(&[("by_k", 1, kind)][..])).statement.unwrap().aggregate;
+        assert!(aggregate('a'));
+        assert!(!aggregate('s'));
+        assert!(aggregate('a'));
+        let listed = |arity: i32| error(run(&t, "select by_k(c) from by_v", &[], Some(&[("by_k", arity, 'a')][..])));
+        assert_eq!(listed(1), "");
+        assert_eq!(listed(2), "wrong number of arguments to function by_k()");
+    }
+
+    #[test]
+    fn a_pragma_given_a_value_leaves_no_replay_behind() {
+        let held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let run = |sql: &str| analyze_held(&held, &ddl(&["create table set_t (a integer)"]), sql, sql, &[], None).unwrap();
+        assert_eq!(names(&run("select a from set_t")), ["a"]);
+        let kept = replays(&held);
+        // SQLite sets it as it prepares the statement, on the connection it prepares it on.
+        let set = run("pragma full_column_names = 1");
+        assert!(set.error.is_none() && set.pragma.as_ref().is_some_and(|p| p.value), "{:?}", set.pragma);
+        let now = replays(&held);
+        assert_eq!((now.kept, now.open), (kept.kept - 1, kept.open - 1));
+        assert_eq!(names(&run("select a from set_t")), ["a"]);
+        // One that only reads changes nothing, and the replay is kept: with no value, or with the
+        // table it describes, which SQLite reads as no setting.
+        let built = replays(&held).built;
+        assert!(run("pragma full_column_names").pragma.is_some_and(|p| !p.value));
+        assert!(run("pragma table_info(set_t)").pragma.is_some_and(|p| p.value));
+        assert!(run("pragma main.index_list('set_t')").pragma.is_some_and(|p| p.value));
+        assert_eq!(names(&run("select a from set_t")), ["a"]);
+        assert_eq!(replays(&held).built, built);
+    }
+
+    #[test]
+    fn a_statement_first_to_read_a_virtual_table_after_a_step_resets_the_schema_reads_as_written() {
+        // A step that fails after it changed the schema, a virtual table of a module the replay
+        // lacks, resets every table; FTS5's, R*Tree's and FTS4's connections run SQL of their own.
+        let missing = "CREATE VIRTUAL TABLE first_vec USING vec0(e float[4])";
+        let schemas: [(&[&str], &str, &str); 3] = [
+            (&["CREATE VIRTUAL TABLE first_ft using fts5(body)", "CREATE TABLE 'first_ft_data'(id INTEGER PRIMARY KEY, block BLOB)", "CREATE TABLE 'first_ft_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID", "CREATE TABLE 'first_ft_content'(id INTEGER PRIMARY KEY, c0)", "CREATE TABLE 'first_ft_docsize'(id INTEGER PRIMARY KEY, sz BLOB)", "CREATE TABLE 'first_ft_config'(k PRIMARY KEY, v) WITHOUT ROWID"], "insert into first_ft(body) values (?1)", "first_ft"),
+            (&["CREATE VIRTUAL TABLE first_box using rtree(id, x0, x1)", "CREATE TABLE \"first_box_rowid\"(rowid INTEGER PRIMARY KEY,nodeno)", "CREATE TABLE \"first_box_node\"(nodeno INTEGER PRIMARY KEY,data)", "CREATE TABLE \"first_box_parent\"(nodeno INTEGER PRIMARY KEY,parentnode)"], "insert into first_box values (?1, ?2, ?3)", "first_box"),
+            (&["CREATE VIRTUAL TABLE first_ft4 using fts4(body)", "CREATE TABLE 'first_ft4_content'(docid INTEGER PRIMARY KEY, 'c0body')", "CREATE TABLE 'first_ft4_segments'(blockid INTEGER PRIMARY KEY, block BLOB)", "CREATE TABLE 'first_ft4_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))", "CREATE TABLE 'first_ft4_docsize'(docid INTEGER PRIMARY KEY, size BLOB)", "CREATE TABLE 'first_ft4_stat'(id INTEGER PRIMARY KEY, value BLOB)"], "insert into first_ft4(body) values (?1)", "first_ft4"),
+        ];
+        // What a statement reads and writes, which the module's own SQL would stand in for.
+        let reading = |t: &Tree| {
+            let (mut tables, mut virtual_tables): (Vec<&String>, Vec<&String>) = (t.tables.keys().collect(), t.virtual_tables.keys().collect());
+            tables.sort();
+            virtual_tables.sort();
+            format!("{:?} {:?} {:?} {:?} {tables:?} {virtual_tables:?}", t.dml.as_ref().map(|d| (&d.kind, &d.table)), t.statement.as_ref().map(|s| s.from.iter().map(|f| &f.table).collect::<Vec<_>>()), names(t), t.pragma.as_ref().map(|p| &p.name))
+        };
+        let held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (steps, sql, table) in schemas {
+            let schema: Vec<String> = steps.iter().chain([&missing]).map(|s| s.to_string()).collect();
+            // On a replay built for it, then on the same replay kept.
+            let built = replays(&held).built;
+            let fresh = analyze_held(&held, &schema, sql, sql, &[], None).unwrap();
+            let kept = analyze_held(&held, &schema, sql, sql, &[], None).unwrap();
+            assert_eq!(replays(&held).built, built + 1);
+            assert_eq!(fresh.schema_errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>(), ["no such module: vec0"]);
+            assert_eq!(fresh.dml.as_ref().map(|d| d.table.as_str()), Some(table), "{sql}");
+            assert!(fresh.pragma.is_none(), "{sql}: {:?}", fresh.pragma);
+            assert_eq!(reading(&fresh), reading(&kept), "{sql}");
+        }
     }
 
     #[test]

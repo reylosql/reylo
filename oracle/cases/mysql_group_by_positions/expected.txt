@@ -1,0 +1,15 @@
+columns_listed.sql: many () -> { label: varchar(≤10), id: int, fixed: bigint | int }
+decimal_constant.sql: at_most_one () -> { n: bigint }
+derived_key_after_star.sql: many (label: varchar) -> { id: int }
+derived_key_before_star.sql: at_most_one (k: int32) -> { label: varchar(≤10) }
+derived_key_parenthesized.sql: at_most_one (id: int32) -> { n: bigint }
+derived_star.sql: many () -> { id: int }
+negative_constant.sql: at_most_one () -> { n: bigint }
+odbc_escape.sql: many () -> { label: varchar(≤10), id: int }
+odbc_escape_in_subquery.sql: many () -> { label: varchar(≤10) }
+parenthesized.sql: many () -> { label: varchar(≤10), id: int }
+star_bare.sql: many () -> { label: varchar(≤10), id: int, fixed: bigint | int }
+star_qualified.sql: many () -> { label: varchar(≤10), id: int, fixed: bigint | int }
+star_table_name.sql: many () -> { label: varchar(≤10), id: int, fixed: bigint | int }
+stars_two.sql: many () -> { label: varchar(≤10), id: int, fixed: bigint | int, code: varchar(≤10), ref: int }
+unary_plus.sql: many () -> { label: varchar(≤10), id: int }

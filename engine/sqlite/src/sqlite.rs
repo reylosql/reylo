@@ -17,7 +17,7 @@ use crate::fresh::Tables;
 use crate::host::{as_str, Host, Lazy};
 use crate::lex::{self, Lexed, Target};
 use crate::sqlite_tree::{self as tree, From, Node, Sel, Tree};
-use crate::types::{Cardinality, Field, FloatType, Kind, StatementKind, StructType, StringType, TupleType, Type};
+use crate::types::{Cardinality, Field, FloatType, Kind, StatementKind, StringType, TupleType, Type};
 
 /// What the analysis reasons in: a value's storage class by the affinity name SQLite gives it
 /// (`integer`, `real`, `text`, `blob`, `numeric`; `int8` for a value a column declared 64 bits wide
@@ -57,7 +57,7 @@ pub const DDL_QUERY: &str = "select sql from sqlite_schema where sql is not null
 /// hands the rows to [`Extras::host`] through [`host_functions`]. A SQLite that cannot answer (an
 /// old one whose pragma lacks these columns, or a service that refuses the pragma) is taken to
 /// have what the embedded one has.
-pub const FUNCTIONS_QUERY: &str = "select name, narg, type from pragma_function_list";
+pub const FUNCTIONS_QUERY: &str = "select name, narg, type, builtin from pragma_function_list";
 
 /// One row of [`FUNCTIONS_QUERY`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +67,10 @@ pub struct HostFunction {
     pub arity: i32,
     /// `s` for a scalar function, `a` for an aggregate, `w` for a window function.
     pub kind: char,
+    /// Whether it is one SQLite builds in, rather than one the host's connection registers or an
+    /// extension loads, which may stand in for a built-in of the same name (an application's own
+    /// `lower()`).
+    pub builtin: bool,
 }
 
 /// The rows of [`FUNCTIONS_QUERY`] as the host's function list; `None` when there is none to
@@ -78,7 +82,8 @@ pub fn host_functions(rows: &[Vec<serde_json::Value>]) -> Option<Vec<HostFunctio
             let name = row.first().and_then(as_str)?.to_string();
             let arity = row.get(1).and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok())).unwrap_or(-1) as i32;
             let kind = row.get(2).and_then(as_str).and_then(|k| k.chars().next()).unwrap_or('s');
-            Some(HostFunction { name, arity, kind })
+            let builtin = row.get(3).and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok())).is_none_or(|b| b != 0);
+            Some(HostFunction { name, arity, kind, builtin })
         })
         .collect();
     (!listed.is_empty()).then_some(listed)
@@ -169,8 +174,8 @@ pub struct SqliteAnalysis {
 /// The replayed entry: the host answers [`DDL_QUERY`] and [`FUNCTIONS_QUERY`] (session-scoped,
 /// asked in one round), the rest is [`run`]. `marked` names the parameters cast to `nullable(…)`.
 pub fn analyze(sql: &str, lexed: &Lexed, host: &Host, marked: &[String]) -> Lazy<Analysis> {
-    let schema = host.query(DDL_QUERY, Vec::new(), Scope::Session);
-    let functions = host.query(FUNCTIONS_QUERY, Vec::new(), Scope::Session);
+    let schema = host.rows(DDL_QUERY, Vec::new(), Scope::Session);
+    let functions = host.rows(FUNCTIONS_QUERY, Vec::new(), Scope::Session);
     let (rows, functions) = (schema?, functions?);
     let ddl: Vec<String> = match rows {
         Ok(rows) => rows.iter().filter_map(|r| r.first().and_then(as_str)).map(String::from).collect(),
@@ -334,7 +339,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     }
     // The parameters cast to `nullable(…)`, by the `?n` the tree names each by.
     let nullable_params: HashSet<String> = lexed.params.iter().enumerate().filter(|(_, name)| marked.contains(name)).map(|(k, _)| format!("?{}", k + 1)).collect();
-    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), unwritable: std::cell::RefCell::new(None), checked: std::cell::RefCell::new(HashSet::new()), recursion: std::cell::RefCell::new(Vec::new()), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()), bound: std::cell::RefCell::new(HashMap::new()) };
+    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), unwritable: std::cell::RefCell::new(None), checked: std::cell::RefCell::new(HashSet::new()), recursion: std::cell::RefCell::new(Vec::new()), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()), bound: std::cell::RefCell::new(HashMap::new()), stable_columns: std::cell::RefCell::new(HashMap::new()), groups: groups(&t) };
     let a = Analyzer { nullable_values: a.bare_nullable().into_iter().chain(a.nullable_params.iter().cloned()).collect(), ..a };
     // A command (DDL, a PRAGMA, a transaction's control) has no tree to read: SQLite's prepare
     // says what it takes and returns, and nothing says where a column comes from, so each is of
@@ -342,7 +347,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     if let lex::Statement::Command(kind) = statement {
         let columns: Vec<Column> = t.columns.iter().map(|c| Column::new(c.name.clone(), Type::unknown(), true)).collect();
         let cardinality = if columns.is_empty() { Cardinality::None } else { Cardinality::Many };
-        let capabilities = crate::capabilities::of_command(&rewritten.sql, &kind, t.pragma.as_ref());
+        let capabilities = crate::capabilities::of_command(&rewritten.sql, &kind, &t);
         let analysis = Analysis {
             kind: Some(StatementKind::of(&kind)),
             comment: None,
@@ -393,8 +398,10 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     let (facts, kind) = a.columns();
     a.written_values();
     // A value a JSON function writes that no type states, wherever its document's type goes: a
-    // column's, and one a write stores, which no column of the statement's own shows.
-    if let (true, Some(why)) = (diagnostics.is_empty(), a.unwritable.borrow_mut().take()) {
+    // column's, and one a write stores, which no column of the statement's own shows. Beside any
+    // other error: one that leaves the statement typed (a parameter alone as a sort key) leaves
+    // this one true too.
+    if let Some(why) = a.unwritable.borrow_mut().take() {
         diagnostics.push(diag(why, 0, sql.trim_end().len(), reylo_engine_core::schema::UNWRITTEN));
     }
     let booleans = a.booleans();
@@ -428,6 +435,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         diagnostics.push(diag(format!("The parameter {written} is cast to nullable(…), but it is written to {table}.{column}, which refuses null: cast it to its type alone."), at.start, at.end - at.start, crate::structured::CODE));
     }
     let (cardinality, reason) = a.cardinality();
+    let (capabilities, reads) = crate::capabilities::of_statement(&t);
     let mut analysis = Analysis {
         kind: (!kind.is_empty()).then(|| StatementKind::of(&kind)),
         comment: None,
@@ -451,8 +459,9 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         unresolved: Vec::new(),
         structured: Vec::new(),
         errors: None,
-        capabilities: Some(crate::capabilities::of_statement(&t)),
-        read_only: false,
+        capabilities: Some(capabilities),
+        // A SELECT writes no row of its own on SQLite, which has no locking clause.
+        read_only: reads && !kind.is_empty() && StatementKind::of(&kind) == StatementKind::Select,
         notes: Vec::new(),
         tables: Some(tables(&t)),
         domains: Default::default(),
@@ -494,9 +503,10 @@ fn drawn_names(sql: &str, ddl: &[String], analysis: &mut Analysis) {
     analysis.diagnostics.extend(found);
 }
 
-/// The host's functions as the walker takes them.
+/// The host's functions as the walker takes them, the kind of one SQLite does not build in in
+/// capitals.
 fn listed(host: Option<&[HostFunction]>) -> Option<Vec<tree::Listed<'_>>> {
-    host.map(|host| host.iter().map(|f| (f.name.as_str(), f.arity, f.kind)).collect())
+    host.map(|host| host.iter().map(|f| (f.name.as_str(), f.arity, if f.builtin { f.kind } else { f.kind.to_ascii_uppercase() })).collect())
 }
 
 /// Whether a row an INSERT writes may change a key a foreign key refers to, as the embedded SQLite
@@ -507,8 +517,8 @@ fn listed(host: Option<&[HostFunction]>) -> Option<Vec<tree::Listed<'_>>> {
 /// the delete or the update. The statement is prepared again on the replay the analysis made, from
 /// the same answers. True where it does not prepare, or writes no table the tree describes.
 pub(crate) fn may_cascade(analysis: &Analysis, host: &Host) -> Lazy<bool> {
-    let schema = host.query(DDL_QUERY, Vec::new(), Scope::Session);
-    let functions = host.query(FUNCTIONS_QUERY, Vec::new(), Scope::Session);
+    let schema = host.rows(DDL_QUERY, Vec::new(), Scope::Session);
+    let functions = host.rows(FUNCTIONS_QUERY, Vec::new(), Scope::Session);
     let (Ok(rows), functions) = (schema?, functions?) else { return Some(true) };
     let ddl: Vec<String> = rows.iter().filter_map(|r| r.first().and_then(as_str)).map(String::from).collect();
     let host_functions = functions.ok().and_then(|rows| host_functions(&rows));
@@ -521,6 +531,19 @@ pub(crate) fn may_cascade(analysis: &Analysis, host: &Host) -> Lazy<bool> {
         _ => false,
     };
     Some(t.tables.get(&dml.table).is_none_or(replaces) || dml.upserts.iter().any(|u| u.do_update))
+}
+
+/// The tables of the host's schema whose own schema calls a function of the host's
+/// ([`tree::Tree::host_tables`]), by the names the replay of it gives them, from the answers the
+/// analysis read; none where the host can't say its schema, which the analysis refuses first.
+pub(crate) fn host_tables(host: &Host) -> Lazy<Vec<(String, tree::HostTable)>> {
+    let schema = host.rows(DDL_QUERY, Vec::new(), Scope::Session);
+    let functions = host.rows(FUNCTIONS_QUERY, Vec::new(), Scope::Session);
+    let (Ok(rows), functions) = (schema?, functions?) else { return Some(Vec::new()) };
+    let ddl: Vec<String> = rows.iter().filter_map(|r| r.first().and_then(as_str)).map(String::from).collect();
+    let host_functions = functions.ok().and_then(|rows| host_functions(&rows));
+    let t = tree::analyze(&ddl, "select 1", "select 1", &[], listed(host_functions.as_deref()).as_deref()).ok();
+    Some(t.map(|t| t.host_tables.into_iter().collect()).unwrap_or_default())
 }
 
 /// Whether a WITH query reads itself: an arm of its statement has a FROM item SQLite marks as the
@@ -939,7 +962,7 @@ fn content(ty: &Ty) -> Type {
         Ty::Record { values } => {
             let ty = Type::union(values.iter().map(|(t, _)| content(t)).collect());
             let rest = crate::types::Slot::new(ty, values.iter().any(|(_, nullable)| *nullable));
-            Type::new(Kind::Struct(StructType { fields: Vec::new(), patterns: Vec::new(), extra: Some(Box::new(rest)) }))
+            reylo_engine_core::shape::record(rest)
         }
         Ty::Scalar { name } if name == LAX => Type::union(vec![int64(), real()]).named("INTEGER"),
         other => {
@@ -1313,45 +1336,137 @@ struct Analyzer<'a> {
     /// is wherever the statement hands it back, unknown for one nothing gave a type; empty while the
     /// parameters are being typed.
     bound: std::cell::RefCell<HashMap<String, Ty>>,
+    /// Whether column `k` of a subquery, a view or a WITH query is stable ([`Analyzer::stable`]),
+    /// by the SELECT's node and `k`, each worked out once: a chain of views whose columns each read
+    /// several of the view below is read in time linear in its size.
+    stable_columns: std::cell::RefCell<HashMap<(usize, usize), bool>>,
+    /// What each arm's grouping proves of the rows its aggregates read, by its [`Sel::id`]: an
+    /// aggregate reads the rows of the arm SQLite resolved it to ([`Node::owner`]).
+    groups: HashMap<u32, Group>,
 }
 
 /// What one SELECT arm's WHERE and grouping prove of the expressions in its select list.
 #[derive(Debug, Clone, Default)]
 struct Level {
-    /// Columns (cursor, name) a strict WHERE test rejects NULL in: not NULL in a returned row.
+    /// Columns (cursor, name) a strict WHERE test rejects NULL in, each one value wherever the row
+    /// reads it ([`Analyzer::stable`]): not NULL in a returned row.
     narrowed: HashSet<(i64, String)>,
-    /// Cursors of outer-joined items a returned row has a row of: a strict WHERE test reads them,
-    /// or the join never null-extends them ([`Analyzer::paired`]).
+    /// Cursors of outer-joined items a returned row has a row of: a strict WHERE test reads one of
+    /// their columns, which a null-extended row holds NULL in however often it computes it, or the
+    /// join never null-extends them ([`Analyzer::paired`]).
     reduced: HashSet<i64>,
-    /// A plain GROUP BY: no group is empty.
-    grouped: bool,
-    /// The cursors of the arm's own FROM items where it aggregates with no GROUP BY: over no rows
-    /// it still returns one row, in which a column outside an aggregate's arguments is NULL,
-    /// whatever its table declares and its WHERE tests.
+    /// The cursors of the arm's own FROM items where it aggregates over a group that may have no
+    /// row ([`filled`]): with no GROUP BY, over no rows it still returns one row, in which a column
+    /// outside an aggregate's arguments is NULL, whatever its table declares and its WHERE tests.
     lone: HashSet<i64>,
     /// How many aggregate calls the expression being typed stands inside: their arguments are
     /// read from the rows aggregated, each a row that is there.
     aggregating: u32,
-    /// The cursors of the arm's own FROM items.
-    own: HashSet<i64>,
     /// The same cursors of the arms around this one, each read here outside its arm's
     /// aggregates: a subquery's read of such an arm's column (`(select e.name)`) is NULL in the
     /// row that arm returns over no rows.
     around: HashSet<i64>,
-    /// How many of the aggregate calls the expression stands inside read none of this arm's own
-    /// items for certain. SQLite gives an aggregate to the innermost query whose items it reads,
-    /// so such a call is an arm's around this one (`(select json_group_array(name) from posts)`
-    /// over `users` aggregates the users), and reads that arm's rows, each one there.
-    foreign: u32,
+    /// The cursors of the arm each aggregate call the expression stands inside belongs to
+    /// ([`Node::owner`]), this one or one around it: `(select json_group_array(name) from posts)`
+    /// over `users` aggregates the users, and reads their rows, each one there, though an arm
+    /// around theirs may still be in the row it returns over no rows.
+    owned: HashSet<i64>,
     /// Expressions other than columns, as written ([`written`]), that a strict WHERE test of the arm
     /// is strict in and that are one value wherever the row computes them ([`Analyzer::tested`]):
-    /// not NULL in a returned row.
+    /// not NULL in a returned row. Inside an aggregate's arguments, a strict test of its FILTER
+    /// adds to these and to `narrowed` and `reduced` ([`Analyzer::aggregated`]).
     tested: HashSet<String>,
     /// The arm has a window call. SQLite then computes the arm's aggregates in a subquery and
     /// reads each back as that subquery's column, which drops the JSON subtype:
     /// `json_object('a', json_group_array(x))` beside `count(*) over ()` is `{"a":"[1]"}` on
     /// 3.45.1 to 3.54.1.
     windowed: bool,
+}
+
+/// What an arm's grouping proves of the rows each aggregate it owns reads ([`Node::owner`]).
+#[derive(Debug)]
+struct Group {
+    /// The cursors of its FROM items.
+    cursors: HashSet<i64>,
+    /// Every group it returns a row of has a row ([`filled`]). An aggregate that is NULL only over
+    /// no rows or nothing but NULLs then follows its argument.
+    filled: bool,
+    /// Columns (cursor, index) its HAVING holds only where a count of them is positive ([`counted`]):
+    /// every group it returns a row of has a row where the column is not NULL.
+    counted: HashSet<(i64, i64)>,
+}
+
+/// Each arm's [`Group`], by its [`Sel::id`].
+fn groups(t: &Tree) -> HashMap<u32, Group> {
+    let mut out = HashMap::new();
+    t.each_arm(&mut |sel| {
+        let counted = sel.having.as_ref().map(|h| counted(h, sel.id)).unwrap_or_default();
+        out.insert(sel.id, Group { cursors: sel.from.iter().map(|f| f.cursor).collect(), filled: filled(sel), counted });
+    });
+    out
+}
+
+/// Whether every group an arm returns a row of has a row: it groups by something, a HAVING it
+/// filters its groups by holds only where a count of its own is positive, or it reads its one row
+/// from no FROM and no WHERE.
+fn filled(sel: &Sel) -> bool {
+    !sel.group_by.is_empty() || (sel.from.is_empty() && sel.where_.is_none()) || sel.having.as_ref().is_some_and(|h| least_count(h, &|c| own_count(c, sel.id)) >= 1)
+}
+
+/// Whether `n` is a `count` arm `arm` owns ([`Node::owner`]), a FILTER's too: it counts rows of the
+/// arm's groups.
+fn own_count(n: &Node, arm: u32) -> bool {
+    n.op == "function" && n.agg && !n.over && n.owner == Some(arm) && n.name.as_deref() == Some("count")
+}
+
+/// The columns (cursor, index) a HAVING of arm `arm` holds only where a count of them is positive:
+/// `count(x)`, `count(distinct x)` and a FILTER's count of `x` count rows of the group where `x` is
+/// not NULL.
+fn counted(having: &Node, arm: u32) -> HashSet<(i64, i64)> {
+    let mut out = HashSet::new();
+    let mut nodes = vec![having];
+    while let Some(n) = nodes.pop() {
+        if let Some(x) = n.args.first().filter(|x| own_count(n, arm) && x.op == "column") {
+            let of = |c: &Node| own_count(c, arm) && c.args.first().is_some_and(|y| y.op == "column" && (y.cursor, y.index) == (x.cursor, x.index));
+            if least_count(having, &of) >= 1 {
+                out.insert((x.cursor, x.index));
+            }
+        }
+        nodes.extend(n.left.iter().chain(&n.right).map(|x| &**x).chain(&n.list));
+    }
+    out
+}
+
+/// The least number of rows a count `counts` takes finds in a group a HAVING keeps, as on Postgres:
+/// what a comparison of one with an integer literal lets through (`count(*) > 0`, `1 <= count(x)`,
+/// `count(x) != 0`, `count(x) between 1 and 3`, and the count alone, true where it is not 0), the
+/// most either term of an AND asks for, the least either term of an OR does, and 0 for anything else.
+fn least_count(n: &Node, counts: &dyn Fn(&Node) -> bool) -> i64 {
+    if counts(n) {
+        return 1;
+    }
+    let Some(left) = n.left.as_deref() else { return 0 };
+    match (n.op.as_str(), n.right.as_deref()) {
+        ("and", Some(right)) => least_count(left, counts).max(least_count(right, counts)),
+        ("or", Some(right)) => least_count(left, counts).min(least_count(right, counts)),
+        // `x BETWEEN a AND b` is `x >= a AND x <= b`.
+        ("between", _) if counts(left) => n.list.first().and_then(integer).unwrap_or(0),
+        (op, Some(right)) => {
+            // A literal on the left mirrors the comparison.
+            let (mirrored, literal) = match (counts(left), counts(right)) {
+                (true, _) => (false, integer(right)),
+                (_, true) => (true, integer(left)),
+                _ => return 0,
+            };
+            match (op, mirrored, literal) {
+                (">", false, Some(k)) | ("<", true, Some(k)) => k.saturating_add(1),
+                (">=", false, Some(k)) | ("<=", true, Some(k)) | ("=" | "is", _, Some(k)) => k,
+                ("!=" | "is not", _, Some(0)) => 1,
+                _ => 0,
+            }
+        }
+        _ => 0,
+    }
 }
 
 /// The parameter a value is under the conversion a `::type` cast compiles to: `CAST(?n AS type)`,
@@ -1366,31 +1481,28 @@ fn cast_variable<'n>(n: &'n Node, extras: &Extras) -> Option<&'n String> {
 }
 
 /// What a SELECT arm's WHERE proves of its own FROM items, by the strict tests at its top level
-/// (not the ON terms of outer joins SQLite moved there), and whether it groups plainly.
-fn level_of(sel: &Sel, extras: &Extras) -> Level {
+/// (not the ON terms of outer joins SQLite moved there). A test
+/// narrows the columns `stable` holds of ([`Analyzer::stable`]), and reduces the outer-joined items
+/// of all it reads.
+fn level_of(sel: &Sel, extras: &Extras, stable: &dyn Fn(&Node) -> bool) -> Level {
     let own: HashSet<i64> = sel.from.iter().map(|f| f.cursor).collect();
     let outer: HashSet<i64> = sel.from.iter().filter(|f| f.outer).map(|f| f.cursor).collect();
     // A RIGHT or FULL JOIN null-extends the items before it after their inner joins' ON terms
     // removed rows: those terms narrow none of their columns.
     let extended: HashSet<i64> = sel.from.iter().filter(|f| f.left_of_right).map(|f| f.cursor).collect();
-    let mut narrowed = HashSet::new();
+    let (mut narrowed, mut strict) = (HashSet::new(), HashSet::new());
     for term in conjuncts(sel.where_.as_ref()).into_iter().filter(|t| !t.outer_on) {
-        narrowed.extend(strict_in(term, extras).into_iter().filter(|(cursor, _)| own.contains(cursor) && !(term.inner_on && extended.contains(cursor))));
+        for x in strict_all(term, extras).into_iter().filter(|x| x.op == "column" && own.contains(&x.cursor) && !(term.inner_on && extended.contains(&x.cursor))) {
+            let Some(column) = x.column.clone() else { continue };
+            strict.insert(x.cursor);
+            if stable(x) {
+                narrowed.insert((x.cursor, column));
+            }
+        }
     }
-    let reduced = narrowed.iter().map(|(cursor, _)| *cursor).filter(|c| outer.contains(c)).collect();
-    let lone = if sel.aggregate && sel.group_by.is_empty() { own.clone() } else { HashSet::new() };
-    Level { narrowed, reduced, grouped: !sel.group_by.is_empty(), lone, aggregating: 0, own, around: HashSet::new(), foreign: 0, tested: HashSet::new(), windowed: sel.window }
-}
-
-/// Whether an expression reads a column of one of `cursors`, or may: a subquery in it may read
-/// one in any of its clauses.
-fn reads_cursor(n: &Node, cursors: &HashSet<i64>) -> bool {
-    if (n.op == "column" && cursors.contains(&n.cursor)) || n.select.is_some() {
-        return true;
-    }
-    n.left.as_deref().is_some_and(|x| reads_cursor(x, cursors))
-        || n.right.as_deref().is_some_and(|x| reads_cursor(x, cursors))
-        || n.list.iter().chain(&n.args).chain(&n.order_by).chain(&n.partition_by).any(|x| reads_cursor(x, cursors))
+    let reduced = strict.into_iter().filter(|c| outer.contains(c)).collect();
+    let lone = if sel.aggregate && !filled(sel) { own } else { HashSet::new() };
+    Level { narrowed, reduced, lone, aggregating: 0, around: HashSet::new(), owned: HashSet::new(), tested: HashSet::new(), windowed: sel.window }
 }
 
 /// Which arguments of a call to a built-in make it NULL where they are NULL.
@@ -1471,17 +1583,12 @@ fn strict_positions(name: &str, count: usize, second: Option<&str>) -> Vec<usize
     positions
 }
 
-/// The columns a WHERE test at the top level rejects NULL in: under AND the ones any arm does, and
-/// under OR the ones every arm does; `IS NOT NULL` and `IN`, the columns the tested value answers
-/// NULL for; `BETWEEN`, the ones the value or a bound does; any other test, a comparison, a `LIKE`
-/// or a bare value, the columns it answers NULL for ([`answering`]). `IS` and `IS NOT` compare
-/// NULL like a value, and reject nothing.
-fn strict_in(n: &Node, extras: &Extras) -> HashSet<(i64, String)> {
-    columns(strict_all(n, extras))
-}
-
-/// What a test is strict in, as [`strict_in`] reads it: its columns, and the expressions on the
-/// way to them ([`answering`]), each of which is NULL where the test rejects the row.
+/// What a test at the top level of a WHERE or a FILTER is strict in: the columns and the
+/// expressions on the way to them, each of which is NULL where the test rejects the row. Under AND
+/// the ones any arm is, and under OR the ones every arm is; `IS NOT NULL` and `IN`, what the tested
+/// value answers NULL for; `BETWEEN`, what the value or a bound does; any other test, a
+/// comparison, a `LIKE` or a bare value, what it answers NULL for ([`answering`]). `IS` and `IS
+/// NOT` compare NULL like a value, and reject nothing.
 fn strict_all<'n>(n: &'n Node, extras: &Extras) -> Vec<&'n Node> {
     let nulls = |x: &'n Node| answering(x, extras);
     match n.op.as_str() {
@@ -1499,11 +1606,6 @@ fn strict_all<'n>(n: &'n Node, extras: &Extras) -> Vec<&'n Node> {
         "not" if n.left.as_deref().is_some_and(|inner| inner.op == "isnull") => n.left.as_deref().and_then(|inner| inner.left.as_deref()).map(nulls).unwrap_or_default(),
         _ => nulls(n),
     }
-}
-
-/// The columns among expressions.
-fn columns(nodes: Vec<&Node>) -> HashSet<(i64, String)> {
-    nodes.into_iter().filter(|x| x.op == "column").filter_map(|x| Some((x.cursor, x.column.clone()?))).collect()
 }
 
 /// Whether two expressions are one column, or one expression as written ([`written`]).
@@ -1906,7 +2008,7 @@ impl Analyzer<'_> {
             .flat_map(|arm| {
                 let mut inner = scope.clone();
                 inner.push(&arm.from);
-                let outer = self.level.replace(self.level_within(arm));
+                let outer = self.level.replace(self.level_within(arm, &inner));
                 let rows = std::iter::once(arm.columns.get(i).map(|c| &c.expr)).chain(arm.rows.iter().map(|row| row.get(i)));
                 let facts: Vec<(Option<&Node>, Fact)> = rows.map(|e| (e, e.map(|e| self.type_of(e, &inner)).unwrap_or_else(Fact::unknown))).collect();
                 self.level.replace(outer);
@@ -1943,7 +2045,7 @@ impl Analyzer<'_> {
         let width = first.columns.len();
         let mut inner = scope.clone();
         inner.push(&first.from);
-        let outer = self.level.replace(self.level_within(first));
+        let outer = self.level.replace(self.level_within(first, &inner));
         let mut assumed: Vec<Fact> = first.columns.iter().map(|c| Fact { ty: self.type_of(&c.expr, &inner).ty, non_null: true }).collect();
         self.level.replace(outer);
         // What a round works out under its assumption, a JSON constructor's shape or a recursive
@@ -1992,7 +2094,7 @@ impl Analyzer<'_> {
         // its NULL (or the item's null extension) out of every returned row.
         let (narrowed, reduced, lone) = {
             let level = self.level.borrow();
-            (n.column.as_ref().is_some_and(|c| level.narrowed.contains(&(n.cursor, c.clone()))), level.reduced.contains(&n.cursor), (level.aggregating == 0 && level.lone.contains(&n.cursor)) || (level.foreign == 0 && level.around.contains(&n.cursor)))
+            (n.column.as_ref().is_some_and(|c| level.narrowed.contains(&(n.cursor, c.clone()))), level.reduced.contains(&n.cursor), (level.aggregating == 0 && level.lone.contains(&n.cursor)) || (level.around.contains(&n.cursor) && !level.owned.contains(&n.cursor)))
         };
         for froms in scope.iter().rev() {
             if let Some(f) = froms.iter().find(|f| f.cursor == n.cursor) {
@@ -2051,7 +2153,7 @@ impl Analyzer<'_> {
             return Fact { ty, non_null: self.built_non_null(n, scope) };
         }
         let args: Vec<Fact> = n.args.iter().map(|a| self.type_of(a, scope)).collect();
-        let fact = self.function(n, &args);
+        let fact = self.function(n, &args, scope);
         // A call NULL for a NULL argument ([`NULL_STRICT`]) is NULL where that argument may be,
         // whatever the function's own row says of it.
         let nullable_strict = strict_args(n, &self.extras).iter().any(|i| args.get(*i).is_some_and(|a| !a.non_null));
@@ -2127,7 +2229,7 @@ impl Analyzer<'_> {
         if level.tested.is_empty() {
             return false;
         }
-        let unseen = cursors(n).unwrap_or_default().iter().any(|c| (level.aggregating == 0 && level.lone.contains(c)) || (level.foreign == 0 && level.around.contains(c)));
+        let unseen = cursors(n).unwrap_or_default().iter().any(|c| (level.aggregating == 0 && level.lone.contains(c)) || (level.around.contains(c) && !level.owned.contains(c)));
         !unseen && written(n).is_some_and(|w| level.tested.contains(&w))
     }
 
@@ -2144,7 +2246,7 @@ impl Analyzer<'_> {
             // A parameter is a non-null value unless the statement means to take NULL for it.
             "variable" => Fact { ty: n.name.as_ref().and_then(|name| self.bound.borrow().get(name).cloned()).unwrap_or(Ty::Unknown), non_null: n.name.as_ref().is_some_and(|name| !self.nullable_values.contains(name)) },
             "function" => {
-                self.aggregated(n, || self.call(n, scope))
+                self.aggregated(n, scope, || self.call(n, scope))
             }
             "+" | "-" | "*" => {
                 let (l, r) = (arg(&n.left), arg(&n.right));
@@ -2215,7 +2317,7 @@ impl Analyzer<'_> {
     }
 
     /// The built-in functions: their result type, and when it is NULL.
-    fn function(&self, n: &Node, args: &[Fact]) -> Fact {
+    fn function(&self, n: &Node, args: &[Fact], scope: &ScopeStack) -> Fact {
         let name = n.name.as_deref().unwrap_or("");
         let all_non_null = args.iter().all(|a| a.non_null);
         let first = args.first().cloned().unwrap_or_else(Fact::unknown);
@@ -2234,19 +2336,24 @@ impl Analyzer<'_> {
             }
         }
         let name = sqlean_alias(name);
+        // A column that holds its declared type alone, an INTEGER's, holds no REAL: a `sum` or
+        // `avg` of `1e999` and `-1e999` is NaN, which SQLite stores as NULL.
+        let arg = n.args.first();
+        let integers = arg.is_some_and(|x| is_integral(&first.ty) && self.exact(x, scope));
         if n.window {
             // A frame that always holds the current row has that row, so there `min` and `max`
-            // follow their argument, as under a plain GROUP BY; `sum` and `avg` stay nullable as
-            // they do there. So does a window's `group_concat` or `string_agg`: before 3.47.0
+            // follow their argument, as in a group that has a row, and so do `sum` and `avg` of
+            // integers. A window's `group_concat` or `string_agg` stays nullable: before 3.47.0
             // (libSQL and Turso run 3.45.1) it is NULL over a frame of nothing but `''`.
             let has_a_row = holds_current_row(n);
+            let summed = if has_a_row && first.non_null && integers { Nulls::Never } else { Nulls::Always };
             return match name {
                 "row_number" | "rank" | "dense_rank" | "ntile" => done("integer", Nulls::Never),
                 "percent_rank" | "cume_dist" => done("real", Nulls::Never),
                 "count" => done("integer", Nulls::Never),
                 "total" => done("real", total_nulls(&first)),
-                "sum" => typed(as_number(&first.ty), Nulls::Always),
-                "avg" => done("real", Nulls::Always),
+                "sum" => typed(as_number(&first.ty), summed),
+                "avg" => done("real", summed),
                 // `lag` and `lead` hand back their default where the row they read is missing.
                 "lag" | "lead" if args.len() >= 3 => typed(values_type(&[(&n.args[0], &args[0]), (&n.args[2], &args[2])], &|e| self.typing(e)), Nulls::Always),
                 "min" | "max" => typed(first.ty.clone(), if has_a_row { Nulls::IfArgs } else { Nulls::Always }),
@@ -2256,18 +2363,23 @@ impl Analyzer<'_> {
             };
         }
         if n.agg {
-            // Under a plain GROUP BY every group has a row, so an aggregate that is NULL only
-            // over no rows or only NULLs follows its argument. (A FILTER makes the call a window
-            // call in SQLite's tree, and is read above.) `sum` stays nullable: a sum of `1e999`
-            // and `-1e999` is NaN, which SQLite stores as NULL, and so is a `total` of them.
-            let grouped = self.level.borrow().grouped;
+            // An aggregate reads the rows of the arm SQLite resolved it to, which may be an arm
+            // around the one it is written in. Where that arm's every group has a row, and one of
+            // them a non-null argument (every row has one, or a HAVING counted one where the
+            // column is one value wherever the row reads it), an aggregate that is NULL only over
+            // no rows or nothing but NULLs is not NULL; a `sum` or `avg` only of integers. (A
+            // FILTER makes the call a window call in SQLite's tree, and is read above.)
+            let group = n.owner.and_then(|id| self.groups.get(&id)).filter(|g| g.filled);
+            let present = group.is_some_and(|g| first.non_null || arg.is_some_and(|x| x.op == "column" && g.counted.contains(&(x.cursor, x.index)) && self.stable(x, scope)));
+            let nulls = |when: bool| if when { Nulls::Never } else { Nulls::Always };
             return match name {
                 "count" => done("integer", Nulls::Never),
                 "total" => done("real", total_nulls(&first)),
-                "sum" => typed(as_number(&first.ty), Nulls::Always),
-                "avg" => done("real", Nulls::Always),
-                "min" | "max" => typed(first.ty.clone(), if grouped { Nulls::IfArgs } else { Nulls::Always }),
-                "group_concat" | "string_agg" => done("text", if grouped { Nulls::IfArgs } else { Nulls::Always }),
+                "sum" => typed(as_number(&first.ty), nulls(present && integers)),
+                "avg" => done("real", nulls(present && integers)),
+                "min" | "max" => typed(first.ty.clone(), nulls(present)),
+                // A NULL separator writes nothing between the values.
+                "group_concat" | "string_agg" => done("text", nulls(present)),
                 "json_group_array" | "json_group_object" => done("text", Nulls::Never),
                 "jsonb_group_array" | "jsonb_group_object" => done("blob", Nulls::Never),
                 // A percentile, SQLite's (`SQLITE_ENABLE_PERCENTILE`) or sqlean's, which Turso
@@ -2529,7 +2641,7 @@ impl Analyzer<'_> {
         if let Some(found) = self.shapes.borrow().get(&key) {
             return found.clone();
         }
-        let shape = self.aggregated(n, || self.shape_here(n, scope));
+        let shape = self.aggregated(n, scope, || self.shape_here(n, scope));
         self.shapes.borrow_mut().insert(key, shape.clone());
         shape
     }
@@ -2600,7 +2712,7 @@ impl Analyzer<'_> {
         // value reaches each writer it holds ([`Analyzer::refuse_unwritten`]).
         if self.checked.borrow_mut().insert(n as *const Node as usize) {
             match n.op.as_str() {
-                "function" => self.refuse_unwritten(n, scope),
+                "function" => self.aggregated(n, scope, || self.refuse_unwritten(n, scope)),
                 "select" | "column" | "cast" => {
                     let _ = self.type_of(n, scope);
                 }
@@ -2783,25 +2895,40 @@ impl Analyzer<'_> {
 
     /// `f` inside the arguments of `n` where it is an aggregate call: they are read from the rows
     /// it aggregates ([`Level`]), where a window call's are read from the statement's own rows.
-    fn aggregated<T>(&self, n: &Node, f: impl FnOnce() -> T) -> T {
-        if !(n.op == "function" && n.agg && !n.over) {
+    /// An aggregate with a FILTER, a window call's as well, reads its arguments only in the rows
+    /// the FILTER keeps, in the same evaluation of each row: there a strict test of the FILTER
+    /// narrows what a WHERE's would ([`level_of`], [`Analyzer::tested`]), of whichever query's
+    /// items, and nowhere else, not in the call's siblings nor in a subquery among its arguments.
+    fn aggregated<T>(&self, n: &Node, scope: &ScopeStack, f: impl FnOnce() -> T) -> T {
+        let aggregate = n.op == "function" && n.agg && !n.over;
+        // A window call's FILTER tests the row the window reads, where an aggregate among its
+        // arguments reads its group's rows, which the FILTER never tested: `json(json_group_array(v))`
+        // inside `json_group_array(…) filter (where v is not null) over ()` holds the group's NULLs.
+        let filter = n.filter_where.as_deref().filter(|_| aggregate || !n.args.iter().any(holds_aggregate));
+        if !aggregate && filter.is_none() {
             return f();
         }
-        // A FILTER, which the tree does not carry (`window`, on a call with no OVER), may read
-        // the arm's own items too: only a call seen to read none of them is an arm's around it.
-        let foreign = {
-            let level = self.level.borrow();
-            !n.window && !reads_cursor(n, &level.own)
-        };
+        let owned = n.owner.filter(|_| aggregate).and_then(|id| self.groups.get(&id)).map(|g| g.cursors.clone());
+        let (mut narrowed, mut reduced, mut tested) = (Vec::new(), Vec::new(), Vec::new());
+        for x in filter.map(|t| strict_all(t, self.extras)).unwrap_or_default() {
+            if x.op == "column" {
+                reduced.push(x.cursor);
+                narrowed.extend(x.column.clone().filter(|_| self.stable(x, scope)).map(|c| (x.cursor, c)));
+            } else if cursors(x).is_some_and(|read| !read.is_empty()) && self.stable(x, scope) {
+                tested.extend(written(x));
+            }
+        }
+        let outer = self.level.borrow().clone();
         {
             let mut level = self.level.borrow_mut();
-            level.aggregating += 1;
-            level.foreign += u32::from(foreign);
+            level.aggregating += u32::from(aggregate);
+            level.owned.extend(owned.into_iter().flatten());
+            level.narrowed.extend(narrowed);
+            level.reduced.extend(reduced);
+            level.tested.extend(tested);
         }
         let out = f();
-        let mut level = self.level.borrow_mut();
-        level.aggregating -= 1;
-        level.foreign -= u32::from(foreign);
+        self.level.replace(outer);
         out
     }
 
@@ -2812,11 +2939,12 @@ impl Analyzer<'_> {
         n.op == "function" && n.agg && !n.over && self.level.borrow().windowed
     }
 
-    /// A select arm's level, read from where the analysis stands: what the arm proves of its own
-    /// FROM items, and the cursors of the arms around it that are NULL where it reads them.
-    fn level_within(&self, sel: &Sel) -> Level {
-        let mut level = level_of(sel, self.extras);
-        level.tested = self.tested(sel);
+    /// A select arm's level, read from where the analysis stands, `scope` ending in its own FROM
+    /// items: what the arm proves of them, and the cursors of the arms around it that are NULL
+    /// where it reads them.
+    fn level_within(&self, sel: &Sel, scope: &ScopeStack) -> Level {
+        let mut level = level_of(sel, self.extras, &|x| self.stable(x, scope));
+        level.tested = self.tested(sel, scope);
         level.reduced.extend(self.paired(sel));
         let outer = self.level.borrow();
         level.around = outer.around.clone();
@@ -2828,19 +2956,19 @@ impl Analyzer<'_> {
 
     /// The expressions other than columns a strict WHERE test of an arm is strict in, as written
     /// ([`written`]), that read the arm's own FROM items, and nothing else, as [`level_of`] narrows
-    /// columns: one that reads only constants is no value of a row the WHERE passed,
-    /// and call nothing that may give one row two values ([`Self::calls_volatile`]). An arm around
-    /// this one reads the expression in rows the WHERE never tested, as an aggregate's one row
-    /// over none. An inner join's ON narrows nothing where a RIGHT or FULL JOIN null-extends after
-    /// it.
-    fn tested(&self, sel: &Sel) -> HashSet<String> {
+    /// columns: one that reads only constants is no value of a row the WHERE passed; and that are
+    /// stable, one value wherever the row computes them ([`Self::stable`]), `scope` holding the
+    /// arm's items. An arm around this one reads the expression in rows the WHERE never tested, as
+    /// an aggregate's one row over none. An inner join's ON narrows nothing where a RIGHT or FULL
+    /// JOIN null-extends after it.
+    fn tested(&self, sel: &Sel, scope: &ScopeStack) -> HashSet<String> {
         let extended = sel.from.iter().any(|f| f.left_of_right);
         let own: HashSet<i64> = sel.from.iter().map(|f| f.cursor).collect();
         conjuncts(sel.where_.as_ref())
             .into_iter()
             .filter(|t| !t.outer_on && !(t.inner_on && extended))
             .flat_map(|t| strict_all(t, self.extras))
-            .filter(|n| n.op != "column" && !self.calls_volatile(n) && cursors(n).is_some_and(|read| !read.is_empty() && read.iter().all(|c| own.contains(c))))
+            .filter(|n| n.op != "column" && cursors(n).is_some_and(|read| !read.is_empty() && read.iter().all(|c| own.contains(c))) && self.stable(n, scope))
             .filter_map(written)
             .collect()
     }
@@ -2849,7 +2977,7 @@ impl Analyzer<'_> {
     fn within<T>(&self, sel: &Sel, scope: &ScopeStack, f: impl FnOnce(&ScopeStack) -> T) -> T {
         let mut inner = scope.clone();
         inner.push(&sel.from);
-        let outer = self.level.replace(self.level_within(sel));
+        let outer = self.level.replace(self.level_within(sel, &inner));
         let out = f(&inner);
         self.level.replace(outer);
         out
@@ -3967,23 +4095,75 @@ impl Analyzer<'_> {
             .collect()
     }
 
-    /// Whether `n` calls a function that may give each row another value: `random()`,
-    /// `changes()`, a date or time function (`'now'` moves), one the host registers or the
-    /// engine does not know, whose determinism it cannot tell, or a window call or aggregate,
-    /// whose value is its frame's or its group's (`min(1) over (… rows 1 preceding …)` is NULL on
-    /// the first row and 1 on the next).
+    /// Whether `n` calls a function that may give each row another value: one that may give
+    /// each call another ([`Self::may_differ`]), or a window call or aggregate, whose value is its
+    /// frame's or its group's (`min(1) over (… rows 1 preceding …)` is NULL on the first row and 1
+    /// on the next).
     fn calls_volatile(&self, n: &Node) -> bool {
-        const VOLATILE: &[&str] = &["random", "randomblob", "changes", "total_changes", "last_insert_rowid", "date", "time", "datetime", "julianday", "unixepoch", "strftime", "timediff"];
-        if n.op == "function" {
-            if n.agg || n.window || n.over {
-                return true;
-            }
-            let name = n.name.as_deref().unwrap_or("").to_ascii_lowercase();
-            if VOLATILE.contains(&name.as_str()) || self.extras.function(&name, n.args.len()).is_some() || !KNOWN_FUNCTIONS.contains(&name.as_str()) {
-                return true;
-            }
+        if n.op == "function" && (n.agg || n.window || n.over) || self.may_differ(n) {
+            return true;
         }
         n.left.as_deref().is_some_and(|x| self.calls_volatile(x)) || n.right.as_deref().is_some_and(|x| self.calls_volatile(x)) || n.list.iter().any(|x| self.calls_volatile(x)) || n.args.iter().any(|x| self.calls_volatile(x))
+    }
+
+    /// Whether `n` is a call of a function that may give each call another value, in one row:
+    /// `random()`, `changes()`, a date or time function (`'now'` moves), or one the host registers
+    /// or the engine does not know, whose determinism it cannot tell. An aggregate's value is its
+    /// group's and a window call's its row's, each computed once.
+    fn may_differ(&self, n: &Node) -> bool {
+        const VOLATILE: &[&str] = &["random", "randomblob", "changes", "total_changes", "last_insert_rowid", "date", "time", "datetime", "julianday", "unixepoch", "strftime", "timediff"];
+        if n.op != "function" || n.agg || n.window || n.over {
+            return false;
+        }
+        let name = n.name.as_deref().unwrap_or("").to_ascii_lowercase();
+        VOLATILE.contains(&name.as_str()) || self.extras.function(&name, n.args.len()).is_some() || !KNOWN_FUNCTIONS.contains(&name.as_str())
+    }
+
+    /// Whether every evaluation of `n` in one row gives the same value, so that what a test proves
+    /// of one evaluation holds of another. SQLite may evaluate a subquery's, a view's or a WITH
+    /// query's column again wherever the query around it reads it, having flattened it into that
+    /// query or pushed a WHERE term down into it, so `b.v IS NOT NULL` proves nothing of `b.v`
+    /// where `v` is `CASE WHEN random() < 0.5 THEN id END`. An expression is stable where it holds
+    /// no subquery, which may read another row each time it runs, calls nothing that may give
+    /// another value each time ([`Self::may_differ`]), and reads stable columns alone, `scope`
+    /// holding their items ([`Self::stable_column`]).
+    fn stable(&self, n: &Node, scope: &ScopeStack) -> bool {
+        n.select.is_none()
+            && !self.may_differ(n)
+            && (n.op != "column" || self.stable_column(n, scope))
+            && n.left.iter().chain(&n.right).chain(&n.filter_where).map(|x| &**x).chain(&n.list).chain(&n.args).chain(&n.order_by).chain(&n.partition_by).all(|x| self.stable(x, scope))
+    }
+
+    /// Whether a column is one value wherever a row reads it: a table's, a virtual table's and a
+    /// table-valued function's, which the row holds; a recursive WITH query's, inside it or out,
+    /// since SQLite computes each of its rows once into the queue it reads them back from, and
+    /// neither flattens it nor pushes a WHERE term into it; and any other subquery's, view's or
+    /// WITH query's where its expression is stable in every arm ([`Self::derived_stable`]). A
+    /// column of no item in scope is not.
+    fn stable_column(&self, n: &Node, scope: &ScopeStack) -> bool {
+        let Some((at, f)) = scope.iter().enumerate().rev().find_map(|(at, froms)| Some((at, froms.iter().find(|f| f.cursor == n.cursor)?))) else { return false };
+        match (&f.subquery, usize::try_from(n.index)) {
+            (Some(sub), _) if f.cte && reads_itself(sub) => true,
+            (Some(sub), Ok(k)) => self.derived_stable(sub, k, &scope[..at]),
+            (Some(_), Err(_)) => false,
+            (None, _) => true,
+        }
+    }
+
+    /// Whether column `k` of a subquery, a view or a WITH query that does not read itself is
+    /// stable: its expression in every arm, every row of a VALUES, over the arm's own items.
+    fn derived_stable(&self, sub: &Sel, k: usize, scope: &[&[From]]) -> bool {
+        let key = (sub as *const Sel as usize, k);
+        if let Some(found) = self.stable_columns.borrow().get(&key) {
+            return *found;
+        }
+        let stable = sub.arms().all(|arm| {
+            let mut inner = scope.to_vec();
+            inner.push(&arm.from);
+            std::iter::once(arm.columns.get(k).map(|c| &c.expr)).chain(arm.rows.iter().map(|row| row.get(k))).all(|e| e.is_some_and(|e| self.stable(e, &inner)))
+        });
+        self.stable_columns.borrow_mut().insert(key, stable);
+        stable
     }
 }
 
@@ -4428,6 +4608,12 @@ fn has_aggregate(n: &Node) -> bool {
     n.left.as_deref().is_some_and(has_aggregate) || n.right.as_deref().is_some_and(has_aggregate) || n.list.iter().any(has_aggregate) || n.args.iter().any(has_aggregate)
 }
 
+/// Whether an expression holds an aggregate call outside its subqueries, one with a FILTER
+/// included.
+fn holds_aggregate(n: &Node) -> bool {
+    (n.op == "function" && n.agg && !n.over) || n.left.iter().chain(&n.right).any(|x| holds_aggregate(x)) || n.list.iter().chain(&n.args).any(holds_aggregate)
+}
+
 /// Whether `n` is a scalar subquery that reads nothing of the statement around it: one value for
 /// every row, since SQLite runs such a subquery once per statement (`OP_Once`) and takes its first
 /// row, or NULL for none. A COLLATE inside it leaves a comparison with it alone: SQLite reads no
@@ -4546,6 +4732,14 @@ fn i_of(slot: Position) -> usize {
         Position::Arg(i) => i,
         _ => 0,
     }
+}
+
+/// The type SQLite's analysis gives a column declared as a structured parameter's member is
+/// written, where its describe of the expansion says less: a BOOLEAN, which the expansion's cast
+/// gives NUMERIC affinity, named by its declaration as a column declared so is. None for every
+/// other type.
+pub(crate) fn member_type(written: &str) -> Option<Type> {
+    is_boolean_declared(written).then(|| stored("numeric").named(written.trim()))
 }
 
 /// Whether a column's declared type is `BOOLEAN` or `BOOL`, in any case.
@@ -4731,7 +4925,7 @@ mod tests {
             assert!(t.error.is_none(), "{sql}: {:?}", t.error);
             let mut tables = tables(&t).read;
             tables.sort();
-            let named = match crate::capabilities::of_statement(&t).tables {
+            let named = match crate::capabilities::of_statement(&t).0.tables {
                 crate::types::CapabilityTables::Named(named) => named.into_keys().collect::<Vec<_>>(),
                 other => panic!("{other:?}"),
             };
@@ -5285,12 +5479,248 @@ mod tests {
         assert_eq!(odd("select id from ordered"), 0);
     }
 
+    /// What a statement may do, as the analysis says it, on a schema with an index, an FTS5 table
+    /// and its vocabulary, an FTS4 table, a dbstat table and a view.
+    fn capabilities_of(sql: &str, extras: &Extras) -> crate::types::Capabilities {
+        analysis_of(sql, extras).capabilities.unwrap()
+    }
+
+    fn read_only(sql: &str, extras: &Extras) -> bool {
+        analysis_of(sql, extras).read_only
+    }
+
+    fn analysis_of(sql: &str, extras: &Extras) -> Analysis {
+        let schema = [
+            "create table t (id integer primary key, name text, data text)",
+            "create index t_name on t (name)",
+            "create table other (id integer primary key, name text)",
+            "create view names as select name from other",
+            "create virtual table docs using fts5 (body)",
+            "create virtual table words using fts5vocab (docs, row)",
+            "create virtual table pages using dbstat",
+            "create virtual table notes using fts4 (body)",
+        ]
+        .map(String::from);
+        let analysis = analyze_ddl(sql, &schema, extras).analysis;
+        assert!(analysis.diagnostics.is_empty(), "{sql}: {:?}", analysis.diagnostics);
+        analysis
+    }
+
+    fn named(tables: &[(&str, crate::types::Access)]) -> crate::types::Capabilities {
+        let mut capabilities = crate::types::Capabilities::default();
+        for (table, access) in tables {
+            capabilities.touch(*table, *access);
+        }
+        capabilities
+    }
+
+    /// Any table, with the effects named.
+    fn any_table(ddl: bool, session: bool, external: bool) -> crate::types::Capabilities {
+        let mut capabilities = crate::types::Capabilities { ddl, session, external, ..Default::default() };
+        capabilities.unknown_tables();
+        capabilities
+    }
+
     #[test]
-    fn a_table_valued_function_is_no_virtual_table_of_the_schemas() {
-        let schema = vec!["create table t (id integer primary key)".to_string()];
-        for sql in ["select value from json_each('[1,2]')", "select name from pragma_table_info('t')"] {
-            let capabilities = analyze_ddl(sql, &schema, &Extras::default()).analysis.capabilities.unwrap();
-            assert!(!capabilities.external && !capabilities.ddl, "{sql}: {capabilities:?}");
+    fn a_pragma_does_the_same_as_a_command_and_as_a_table() {
+        use crate::types::Access::Read;
+        // PRAGMA optimize may run ANALYZE, which makes and writes sqlite_stat1; a check reads every
+        // table and changes nothing.
+        for (pragma, changes) in [("optimize", true), ("integrity_check", false), ("quick_check", false), ("foreign_key_check", false)] {
+            let expected = any_table(changes, false, false);
+            for sql in [format!("pragma {pragma}"), format!("select * from pragma_{pragma}"), format!("select * from main.pragma_{pragma}"), format!("select * from pragma_{pragma} where arg = 1"), format!("select count(*) as n from t, pragma_{pragma}"), format!("select * from pragma_{pragma}(1)")] {
+                assert_eq!(capabilities_of(&sql, &Extras::default()), expected, "{sql}");
+                assert_eq!(read_only(&sql, &Extras::default()), sql.starts_with("select") && !changes, "{sql}");
+            }
+        }
+        // One that reads a setting or the schema reads no table's rows, with or without parentheses.
+        for sql in ["select * from pragma_table_info('t')", "select * from pragma_table_info where arg = 't'", "select name from pragma_index_list('t')", "select * from pragma_journal_mode", "select * from pragma_user_version", "select name from pragma_function_list"] {
+            assert_eq!(capabilities_of(sql, &Extras::default()), named(&[]), "{sql}");
+        }
+        assert_eq!(capabilities_of("select t.id, c.name from t join pragma_table_info('t') c", &Extras::default()), named(&[("t", Read)]));
+        // A value sets something, but a table to describe or a number of errors to report.
+        assert_eq!(capabilities_of("pragma user_version = 5", &Extras::default()), crate::types::Capabilities { ddl: true, session: true, ..named(&[]) });
+        assert_eq!(capabilities_of("pragma table_info(t)", &Extras::default()), named(&[]));
+        // A limit on the heap is the whole process's.
+        assert_eq!(capabilities_of("pragma hard_heap_limit = 1000", &Extras::default()), crate::types::Capabilities { ddl: true, session: true, external: true, ..named(&[]) });
+        assert_eq!(capabilities_of("pragma integrity_check(5)", &Extras::default()), any_table(false, false, false));
+    }
+
+    #[test]
+    fn sqlite_s_own_functions_and_modules_reach_nothing_the_statement_does_not_name() {
+        use crate::types::Access::Read;
+        let none = Extras::default();
+        for (sql, tables) in [
+            ("select data ->> '$.a' as a, data -> 'b' as b from t", vec![("t", Read)]),
+            ("select value from json_each('[1,2]')", vec![]),
+            ("select t.id from t, json_each(t.data) j where j.value = 1", vec![("t", Read)]),
+            ("select body from docs where docs match 'x'", vec![("docs", Read)]),
+            ("select body from docs('x')", vec![("docs", Read)]),
+            ("select highlight(docs, 0, '[', ']') as h from docs where docs match 'x' order by rank", vec![("docs", Read)]),
+            ("select term from words where term like 'a%'", vec![("words", Read)]),
+            ("select fts5_source_id() as v, sqlite_version() as w, unistr('a') as u", vec![]),
+            ("select name from names", vec![("names", Read), ("other", Read)]),
+            ("select value from generate_series(1, 3)", vec![]),
+            ("select uuid4() as id, vector_extract(vector('[1]')) as v", vec![]),
+            ("select id from t where name regexp 'x'", vec![("t", Read)]),
+            // Functions SQLite does not mark innocuous, but which read only what they are given.
+            ("select snippet(notes) as s, offsets(notes) as o, matchinfo(notes) as m from notes where notes match 'x'", vec![("notes", Read)]),
+            ("select median(id) as m, percentile(id, 50) as p from t", vec![("t", Read)]),
+            // A FILTER's subquery, and an UPDATE's FROM below, read their tables too.
+            ("select count(*) filter (where id in (select id from other)) as n from t", vec![("other", Read), ("t", Read)]),
+        ] {
+            assert_eq!(capabilities_of(sql, &none), named(&tables), "{sql}");
+            assert!(read_only(sql, &none), "{sql}");
+        }
+        // FTS3's optimize() merges the table's index, a write through a SELECT.
+        assert_eq!(capabilities_of("select optimize(notes) as o from notes limit 1", &none), any_table(false, false, false));
+        assert!(!read_only("select optimize(notes) as o from notes limit 1", &none));
+        // An upsert's DO UPDATE reads what its subquery reads, which SQLite resolves after the INSERT.
+        assert_eq!(capabilities_of("insert into t (id, name) values (1, 'x') on conflict (id) do update set name = (select name from other) where t.id in (select id from names)", &none), named(&[("names", Read), ("other", Read), ("t", crate::types::Access::Write)]));
+        let mut written = named(&[("other", Read), ("t", crate::types::Access::Write)]);
+        assert_eq!(capabilities_of("update t set name = o.name from other o where o.id = t.id", &none), written, "update from");
+        written.touch("names", Read);
+        assert_eq!(capabilities_of("update t set name = n.name from names n", &none), written, "update from a view");
+        // dbstat and sqlite_dbpage read every table's pages, by their module's own table or one of the schema.
+        for sql in ["select * from dbstat", "select * from dbstat('main')", "select name from pages", "select pgno from sqlite_dbpage", "select rtreecheck('boxes') as r"] {
+            assert_eq!(capabilities_of(sql, &none), any_table(false, false, false), "{sql}");
+            assert!(read_only(sql, &none), "{sql}");
+        }
+        // A write to a virtual table writes what its module keeps, which the statement does not name.
+        for sql in ["insert into docs (body) values ('x')", "insert into docs (docs) values ('optimize')", "insert into sqlite_dbpage (pgno, data) values (1, x'00')"] {
+            assert_eq!(capabilities_of(sql, &none), any_table(false, false, false), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_function_of_the_hosts_runs_code_the_engine_does_not_read() {
+        let unread = || any_table(true, true, true);
+        let registered = Extras { total: vec![TotalFunction { name: "slugify".into(), arity: 1, returns: Affinity::Text }], host: None };
+        assert!(!read_only("select slugify(name) as s from t", &registered));
+        for sql in [
+            "select slugify(name) as s from t",
+            "select count(*) filter (where slugify(name) = 'x') as n from t",
+            "select id from t where id in (select id from other where slugify(name) = 'x')",
+            "update t set name = o.n from (select id, slugify(name) as n from other) o where o.id = t.id",
+            "insert into t (name) values (slugify('A')) returning slugify(name) as s",
+        ] {
+            assert_eq!(capabilities_of(sql, &registered), unread(), "{sql}");
+        }
+        // In a view the statement reads, too.
+        let schema = ["create table t (id integer primary key, name text)", "create view slugs as select slugify(name) as s from t"].map(String::from);
+        assert_eq!(analyze_ddl("select s from slugs", &schema, &registered).analysis.capabilities.unwrap(), unread());
+        // A function the host's SQLite lists that this one lacks is the host's, load_extension
+        // among them, which this SQLite leaves out: without the host's list, a call to it is refused.
+        let listing = |names: &[&str]| Extras { total: vec![], host: Some(names.iter().map(|&name| HostFunction { name: name.into(), arity: -1, kind: 's', builtin: true }).collect()) };
+        assert_eq!(capabilities_of("select load_extension('x') as e", &listing(&["load_extension"])), unread());
+        let refused = analyze_ddl("select load_extension('x') as e", &[], &Extras::default()).analysis;
+        assert!(refused.diagnostics.iter().any(|d| d.message.contains("no such function: load_extension")), "{:?}", refused.diagnostics);
+        // One both have is this SQLite's, but where the host's SQLite lists one of the name that it
+        // does not build in, which the host's connection registers in the built-in's place.
+        assert_eq!(capabilities_of("select lower(name) as n from t", &listing(&["lower"])), named(&[("t", crate::types::Access::Read)]));
+        let mut replaced = listing(&["lower"]);
+        replaced.host.as_mut().unwrap().push(HostFunction { name: "lower".into(), arity: 1, kind: 's', builtin: false });
+        assert_eq!(capabilities_of("select lower(name) as n from t", &replaced), unread());
+        assert!(!read_only("select lower(name) as n from t", &replaced));
+        // An extension's function the host lists as not built in, as SQLite lists FTS5's, is one
+        // this build has too, and no stand-in.
+        let mut extension = listing(&["match"]);
+        extension.host.as_mut().unwrap().push(HostFunction { name: "match".into(), arity: 2, kind: 's', builtin: false });
+        assert!(read_only("select body from docs where docs match 'x'", &extension));
+        // A default, a CHECK or an index that calls one runs it as a row is written, and a read does not.
+        let schema = [
+            "create table ids (id text default (app_id()), n integer)",
+            "create table checked (data text check (app_valid(data)))",
+            "create table indexed (name text)",
+            "create index by_slug on indexed (slugify(name))",
+            "create table plain (n integer)",
+        ]
+        .map(String::from);
+        let calls = Extras { total: ["app_id", "app_valid"].map(|name| TotalFunction { name: name.into(), arity: if name == "app_id" { 0 } else { 1 }, returns: Affinity::Any }).to_vec(), host: None };
+        // SQLite checks no function a DEFAULT names as it makes the table, so where the replay
+        // knows none of these names either, the INSERT that takes the default still prepares.
+        for extras in [&calls, &Extras::default()] {
+            for sql in ["insert into ids (n) values (1)", "insert into checked (data) values ('{}')", "update checked set data = '{}'", "delete from indexed", "select * from pragma_integrity_check", "pragma quick_check"] {
+                let analysis = analyze_ddl(sql, &schema, extras).analysis;
+                assert!(analysis.diagnostics.is_empty(), "{sql}: {:?}", analysis.diagnostics);
+                assert_eq!(analysis.capabilities.unwrap(), unread(), "{sql}");
+                assert!(!analysis.read_only, "{sql}");
+            }
+            // A DELETE runs no default or CHECK, and a read or a key check none of the schema's.
+            for (sql, capabilities) in [
+                ("select data from checked", named(&[("checked", crate::types::Access::Read)])),
+                ("select name from indexed", named(&[("indexed", crate::types::Access::Read)])),
+                ("delete from checked", named(&[("checked", crate::types::Access::Write)])),
+                ("insert into plain (n) values (1)", named(&[("plain", crate::types::Access::Write)])),
+                ("select * from pragma_foreign_key_check", any_table(false, false, false)),
+            ] {
+                assert_eq!(analyze_ddl(sql, &schema, extras).analysis.capabilities.unwrap(), capabilities, "{sql}");
+            }
+        }
+        // A VIRTUAL generated column is computed where a statement reads it, through another
+        // generated column and a view too; a STORED one where a row is written.
+        let generated = [
+            "create table docs (id integer primary key, body text, valid int generated always as (app_valid(body)) virtual, flag int generated always as (valid + 1) virtual, slug text generated always as (lower(body)) virtual, kept int generated always as (app_valid(body)) stored, kept_flag int generated always as (kept + 1) virtual)",
+            "create table marks (id integer primary key, x int)",
+            "create view checked_docs as select valid from docs",
+        ]
+        .map(String::from);
+        for extras in [&calls, &Extras::default()] {
+            // A VIRTUAL column that reads a STORED one reads its stored value.
+            for (sql, runs) in [("select valid from docs", true), ("select flag from docs", true), ("select * from docs", true), ("select valid from checked_docs", true), ("select slug, kept, kept_flag, body from docs", false), ("select count(*) as n from docs", false)] {
+                let analysis = analyze_ddl(sql, &generated, extras).analysis;
+                assert!(analysis.diagnostics.is_empty(), "{sql}: {:?}", analysis.diagnostics);
+                let expected = if runs { unread() } else { named(&[("docs", crate::types::Access::Read)]) };
+                assert_eq!(analysis.capabilities.unwrap(), expected, "{sql}");
+                assert_eq!(analysis.read_only, !runs, "{sql}");
+            }
+            // So is one an upsert's DO UPDATE reads.
+            let upsert = "insert into marks (id, x) values (1, 2) on conflict (id) do update set x = (select valid from docs limit 1)";
+            assert_eq!(analyze_ddl(upsert, &generated, extras).analysis.capabilities.unwrap(), unread(), "{upsert}");
+        }
+        // A check of the tables runs no default.
+        let defaults = ["create table ids (id text default (app_id()), n integer)".to_string()];
+        for sql in ["select * from pragma_integrity_check", "pragma quick_check"] {
+            let analysis = analyze_ddl(sql, &defaults, &Extras::default()).analysis;
+            assert_eq!(analysis.capabilities.unwrap(), any_table(false, false, false), "{sql}");
+            assert_eq!(analysis.read_only, sql.starts_with("select"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn every_table_of_a_statement_is_named_however_many() {
+        let tables: Vec<String> = (0..300).map(|k| format!("t{k}")).collect();
+        let schema: Vec<String> = tables.iter().map(|t| format!("create table {t} (a integer)")).collect();
+        let union = tables.iter().map(|t| format!("select a from {t}")).collect::<Vec<_>>().join(" union all ");
+        let capabilities = analyze_ddl(&union, &schema, &Extras::default()).analysis.capabilities.unwrap();
+        assert_eq!(capabilities, named(&tables.iter().map(|t| (t.as_str(), crate::types::Access::Read)).collect::<Vec<_>>()));
+    }
+
+    #[test]
+    fn what_a_virtual_table_prepares_as_it_connects_is_not_the_statement() {
+        // A virtual table of a module the replay lacks fails after it has changed the schema, which
+        // SQLite then unloads, so the next statement on an FTS5 or R*Tree table connects it, and
+        // its module prepares statements of its own while SQLite prepares this one.
+        let schema = [
+            "create table notes (id integer primary key, body text)",
+            "create virtual table docs using fts5 (body)",
+            "create virtual table boxes using rtree (id, x0, x1)",
+            "create virtual table vecs using app_module (embedding)",
+        ]
+        .map(String::from);
+        for (sql, kind, tables) in [
+            ("insert into docs (rowid, body) values (1, 'x')", StatementKind::Insert, None),
+            ("insert into boxes (id, x0, x1) values (1, 2, 3)", StatementKind::Insert, None),
+            ("delete from notes where id in (select rowid from docs where docs match 'x')", StatementKind::Delete, Some(named(&[("docs", crate::types::Access::Read), ("notes", crate::types::Access::Write)]))),
+            ("select id from boxes where x0 > 1", StatementKind::Select, Some(named(&[("boxes", crate::types::Access::Read)]))),
+        ] {
+            let analysis = analyze_ddl(sql, &schema, &Extras::default()).analysis;
+            assert_eq!(analysis.kind, Some(kind), "{sql}");
+            assert_eq!(analysis.read_only, kind == StatementKind::Select, "{sql}");
+            match tables {
+                Some(tables) => assert_eq!(analysis.capabilities.unwrap(), tables, "{sql}"),
+                None => assert!(analysis.capabilities.unwrap().tables_unknown(), "{sql}"),
+            }
         }
     }
 
@@ -5428,7 +5858,7 @@ mod tests {
 
     /// The SQLite that reads the file lists none of libSQL's functions, as the engine's program's does.
     fn sqlite_host() -> Extras {
-        Extras { total: vec![], host: Some(["lower", "upper", "length", "count"].map(|name| HostFunction { name: name.into(), arity: -1, kind: 's' }).to_vec()) }
+        Extras { total: vec![], host: Some(["lower", "upper", "length", "count"].map(|name| HostFunction { name: name.into(), arity: -1, kind: 's', builtin: true }).to_vec()) }
     }
 
     /// A schema as Turso's own engine (`@tursodatabase/database` 0.8.4) writes it into
@@ -5452,7 +5882,7 @@ mod tests {
         if libsql_too {
             names.push("libsql_vector_idx");
         }
-        Extras { total: vec![], host: Some(names.into_iter().map(|name| HostFunction { name: name.into(), arity: -1, kind: 's' }).collect()) }
+        Extras { total: vec![], host: Some(names.into_iter().map(|name| HostFunction { name: name.into(), arity: -1, kind: 's', builtin: true }).collect()) }
     }
 
     #[test]
@@ -5644,7 +6074,7 @@ mod tests {
         // sqlite-jsonschema's function, which the application's connection loads and the type
         // check's does not: CREATE TABLE resolves the CHECK, and the table was left out.
         let ddl = vec!["create table docs (id integer primary key, doc text check (doc is null or jsonschema_matches('{\"type\":\"object\"}', doc)))".to_string()];
-        let without = Extras { total: vec![], host: Some(vec![HostFunction { name: "lower".into(), arity: 1, kind: 's' }]) };
+        let without = Extras { total: vec![], host: Some(vec![HostFunction { name: "lower".into(), arity: 1, kind: 's', builtin: true }]) };
         for extras in [Extras::default(), without.clone()] {
             let read = analyze_ddl("select id, doc from docs", &ddl, &extras).analysis;
             assert!(read.diagnostics.is_empty(), "{:?}", read.diagnostics);
@@ -5900,8 +6330,8 @@ mod tests {
 
     /// The whole path over a schema of the test's own.
     fn over(ddl: &[&str], sql: &str) -> Analysis {
-        let rows = ddl.iter().map(|d| vec![serde_json::Value::String(d.to_string())]).collect();
-        let answers = HashMap::from([(format!("query:{DDL_QUERY}|[]"), crate::api::Answer::Rows { rows }), (format!("query:{FUNCTIONS_QUERY}|[]"), functions_answer(&[]))]);
+        let rows: Vec<_> = ddl.iter().map(|d| vec![serde_json::Value::String(d.to_string())]).collect();
+        let answers = HashMap::from([(format!("query:{DDL_QUERY}|[]"), crate::api::Answer::Rows { rows: rows.into() }), (format!("query:{FUNCTIONS_QUERY}|[]"), functions_answer(&[]))]);
         let host = Host::new(&answers);
         analyze(sql, &lex::lex(sql, Dialect::Sqlite).unwrap(), &host, &[]).expect("the schema and the functions were answered")
     }
@@ -5920,7 +6350,7 @@ mod tests {
     }
 
     fn functions_answer(extra: &[(&str, i32, char)]) -> crate::api::Answer {
-        crate::api::Answer::Rows { rows: listed(extra) }
+        crate::api::Answer::Rows { rows: listed(extra).into() }
     }
 
     /// The direct entry on a host whose SQLite lists [`listed`]'s functions.
@@ -6114,14 +6544,15 @@ mod tests {
         assert_eq!(col(&on_host("select reylo_html(name) as h from users", &ddl(), &[], html), "h"), ("text".into(), false));
         // No list at all is no list: every SQLite has functions.
         assert_eq!(host_functions(&[]), None);
-        assert_eq!(host_functions(&[vec![serde_json::json!("abs"), serde_json::json!("1"), serde_json::json!("s")]]), Some(vec![HostFunction { name: "abs".into(), arity: 1, kind: 's' }]));
+        assert_eq!(host_functions(&[vec![serde_json::json!("abs"), serde_json::json!("1"), serde_json::json!("s")]]), Some(vec![HostFunction { name: "abs".into(), arity: 1, kind: 's', builtin: true }]));
+        assert_eq!(host_functions(&[vec![serde_json::json!("lower"), serde_json::json!(1), serde_json::json!("s"), serde_json::json!(0)]]), Some(vec![HostFunction { name: "lower".into(), arity: 1, kind: 's', builtin: false }]));
     }
 
     #[test]
     fn the_replay_asks_the_host_for_its_functions_with_the_schema() {
         let sql = "select acos(score) as a from users";
         let lexed = lex::lex(sql, Dialect::Sqlite).unwrap();
-        let schema = crate::api::Answer::Rows { rows: ddl().iter().map(|d| vec![serde_json::Value::String(d.clone())]).collect() };
+        let schema = crate::api::Answer::Rows { rows: ddl().iter().map(|d| vec![serde_json::Value::String(d.clone())]).collect::<Vec<_>>().into() };
         let ask = |answers: &HashMap<String, crate::api::Answer>| {
             let host = Host::new(answers);
             let analysis = analyze(sql, &lexed, &host, &[]);
@@ -6152,7 +6583,7 @@ mod tests {
         // A host whose SQLite refuses the question, or answers nothing, keeps the embedded one's.
         answers.insert(format!("query:{FUNCTIONS_QUERY}|[]"), crate::api::Answer::Error { error: crate::api::DbError { message: "not authorized".into(), code: None, position: None } });
         assert_eq!(col(&ask(&answers).0.unwrap(), "a"), ("real".into(), true));
-        answers.insert(format!("query:{FUNCTIONS_QUERY}|[]"), crate::api::Answer::Rows { rows: Vec::new() });
+        answers.insert(format!("query:{FUNCTIONS_QUERY}|[]"), crate::api::Answer::Rows { rows: Vec::new().into() });
         assert_eq!(col(&ask(&answers).0.unwrap(), "a"), ("real".into(), true));
     }
 
@@ -6245,6 +6676,139 @@ mod tests {
     }
 
     #[test]
+    fn a_vacuumed_schema_replays_its_virtual_tables() {
+        // `sqlite_schema` by rowid, as SQLite 3.53.4 writes it: each virtual table's shadow tables
+        // after it. An FTS4 table with no columns of its own takes those of its content table or
+        // view as it is made, and a content table may be named as a shadow table of its FTS table.
+        let created = [
+            "CREATE TABLE t (id integer primary key autoincrement, v text)",
+            "CREATE TABLE sqlite_sequence(name,seq)",
+            "CREATE VIRTUAL TABLE ft using fts5(body)",
+            "CREATE TABLE 'ft_data'(id INTEGER PRIMARY KEY, block BLOB)",
+            "CREATE TABLE 'ft_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID",
+            "CREATE TABLE 'ft_content'(id INTEGER PRIMARY KEY, c0)",
+            "CREATE TABLE 'ft_docsize'(id INTEGER PRIMARY KEY, sz BLOB)",
+            "CREATE TABLE 'ft_config'(k PRIMARY KEY, v) WITHOUT ROWID",
+            "CREATE UNIQUE INDEX \"ft\u{1}body\" on ft_content(c0)",
+            "CREATE VIRTUAL TABLE rt using rtree(id, minx, maxx)",
+            "CREATE TABLE \"rt_rowid\"(rowid INTEGER PRIMARY KEY,nodeno)",
+            "CREATE TABLE \"rt_node\"(nodeno INTEGER PRIMARY KEY,data)",
+            "CREATE TABLE \"rt_parent\"(nodeno INTEGER PRIMARY KEY,parentnode)",
+            "CREATE VIRTUAL TABLE g using geopoly(name)",
+            "CREATE TABLE \"g_rowid\"(rowid INTEGER PRIMARY KEY,nodeno,a0,a1)",
+            "CREATE TABLE \"g_node\"(nodeno INTEGER PRIMARY KEY,data)",
+            "CREATE TABLE \"g_parent\"(nodeno INTEGER PRIMARY KEY,parentnode)",
+            "CREATE VIRTUAL TABLE f3 using fts3(body)",
+            "CREATE TABLE 'f3_content'(docid INTEGER PRIMARY KEY, 'c0body')",
+            "CREATE TABLE 'f3_segments'(blockid INTEGER PRIMARY KEY, block BLOB)",
+            "CREATE TABLE 'f3_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
+            "CREATE TABLE notes_content(title, body)",
+            "CREATE VIRTUAL TABLE notes using fts4(content=notes_content)",
+            "CREATE TABLE 'notes_segments'(blockid INTEGER PRIMARY KEY, block BLOB)",
+            "CREATE TABLE 'notes_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
+            "CREATE TABLE 'notes_docsize'(docid INTEGER PRIMARY KEY, size BLOB)",
+            "CREATE TABLE 'notes_stat'(id INTEGER PRIMARY KEY, value BLOB)",
+            "CREATE VIEW published as select id, v as body from t",
+            "CREATE VIRTUAL TABLE search using fts4(content=published)",
+            "CREATE TABLE 'search_segments'(blockid INTEGER PRIMARY KEY, block BLOB)",
+            "CREATE TABLE 'search_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
+            "CREATE TABLE 'search_docsize'(docid INTEGER PRIMARY KEY, size BLOB)",
+            "CREATE TABLE 'search_stat'(id INTEGER PRIMARY KEY, value BLOB)",
+            "CREATE TABLE docs_content(id integer primary key, slug text, body text)",
+            "CREATE UNIQUE INDEX docs_slug on docs_content(slug)",
+            "CREATE VIRTUAL TABLE docs using fts5(body, content=docs_content, content_rowid=id)",
+            "CREATE TABLE 'docs_data'(id INTEGER PRIMARY KEY, block BLOB)",
+            "CREATE TABLE 'docs_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID",
+            "CREATE TABLE 'docs_docsize'(id INTEGER PRIMARY KEY, sz BLOB)",
+            "CREATE TABLE 'docs_config'(k PRIMARY KEY, v) WITHOUT ROWID",
+            // Written by hand: the view calls a function only the application registers, which the
+            // FTS4 table reads its columns through as it is made.
+            "CREATE TABLE articles(body text)",
+            "CREATE VIEW normalized as select rowid, app_normalize(body) as body from articles",
+            "CREATE VIRTUAL TABLE wiki using fts4(content=normalized)",
+            "CREATE TABLE 'wiki_segments'(blockid INTEGER PRIMARY KEY, block BLOB)",
+            "CREATE TABLE 'wiki_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
+            "CREATE TABLE 'wiki_docsize'(docid INTEGER PRIMARY KEY, size BLOB)",
+            "CREATE TABLE 'wiki_stat'(id INTEGER PRIMARY KEY, value BLOB)",
+            // A content view made again after its FTS4 table, so that its row comes after the
+            // table's, in either order.
+            "CREATE TABLE pages_source(body text)",
+            "CREATE VIRTUAL TABLE pages using fts4(content=page_view)",
+            "CREATE TABLE 'pages_segments'(blockid INTEGER PRIMARY KEY, block BLOB)",
+            "CREATE TABLE 'pages_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
+            "CREATE TABLE 'pages_docsize'(docid INTEGER PRIMARY KEY, size BLOB)",
+            "CREATE TABLE 'pages_stat'(id INTEGER PRIMARY KEY, value BLOB)",
+            "CREATE VIEW page_view as select rowid, body from pages_source",
+        ];
+        // VACUUM writes the ordinary tables first, then the indexes, then the views, triggers and
+        // virtual tables, each group in the order it was in.
+        let vacuum = |rows: &[&'static str]| -> Vec<&'static str> {
+            let mut rows = rows.to_vec();
+            rows.sort_by_key(|sql| if sql.starts_with("CREATE TABLE") { 0 } else if sql.starts_with("CREATE UNIQUE INDEX") { 1 } else { 2 });
+            rows
+        };
+        let a = |rows: &[&str], sql: &str| {
+            let schema: Vec<String> = rows.iter().map(|s| s.to_string()).collect();
+            analyze_ddl(sql, &schema, &Extras::default()).analysis
+        };
+        let notes = |rows: &[&str]| -> Vec<String> { a(rows, "select nope from t").diagnostics.iter().map(|d| d.message.clone()).collect() };
+        let vacuumed = vacuum(&created);
+        for sql in [
+            "select rowid, body from ft where ft match :q",
+            "insert into ft (body) values (:b) returning rowid",
+            "select id from ft_content where c0 = :c",
+            "insert into ft_content (c0) values (:c) on conflict (c0) do nothing",
+            "select id, minx from rt where maxx > :x",
+            "select _shape, name from g",
+            "select docid, body from f3 where f3 match :q",
+            "select title, body from notes where notes match :q",
+            "select id, body from search where search match :q",
+            "select rowid, body from docs where docs match :q",
+            "insert into docs_content (slug, body) values (:s, :b) on conflict (slug) do update set body = excluded.body returning id",
+            "select seq from sqlite_sequence where name = :n",
+            "select rowid, body from wiki where wiki match :q",
+            "select rowid, body from pages where pages match :q",
+        ] {
+            let (before, after) = (a(&created, sql), a(&vacuumed, sql));
+            assert!(before.diagnostics.is_empty(), "{sql}: {:?}", before.diagnostics);
+            assert_eq!(serde_json::to_value(after).unwrap(), serde_json::to_value(before).unwrap(), "{sql}");
+        }
+        // Every step replayed: a statement's error is reported alone.
+        assert_eq!(notes(&created), ["no such column: nope"]);
+        assert_eq!(notes(&vacuumed), ["no such column: nope"]);
+        // A virtual table the replay can't make, here for a tokenizer only the application has, is
+        // reported at its own step, and its shadow tables stay the plain tables their rows make.
+        let unmade = created.map(|sql| if sql.starts_with("CREATE VIRTUAL TABLE docs ") { "CREATE VIRTUAL TABLE docs using fts5(body, content=docs_content, content_rowid=id, tokenize='jieba')" } else { sql });
+        for rows in [unmade.to_vec(), vacuum(&unmade)] {
+            let step = rows.iter().position(|sql| sql.starts_with("CREATE VIRTUAL TABLE docs ")).unwrap() + 1;
+            assert_eq!(notes(&rows), ["no such column: nope".to_string(), format!("The schema replay skipped statement {step}: no such tokenizer: jieba")]);
+            assert!(a(&rows, "select block from docs_data where id = :id").diagnostics.is_empty());
+            assert_eq!(a(&rows, "select id from docs_content where slug = :s").cardinality, "at_most_one");
+        }
+        // One that fails after some of its shadow tables were replaced, here as an index has the
+        // last one's name, leaves them and the indexes on them as their rows made them.
+        let rows: Vec<&str> = vacuumed.iter().map(|sql| if sql.starts_with("CREATE TABLE 'ft_config'") { "CREATE INDEX ft_config on t(v)" } else { *sql }).collect();
+        let step = rows.iter().position(|sql| sql.starts_with("CREATE VIRTUAL TABLE ft ")).unwrap() + 1;
+        assert_eq!(notes(&rows), ["no such column: nope".to_string(), format!("The schema replay skipped statement {step}: fts5: error creating shadow table ft_config: there is already an index named ft_config")]);
+        assert!(a(&rows, "select block from ft_data where id = :id").diagnostics.is_empty());
+        assert_eq!(a(&rows, "select id from ft_content where c0 = :c").cardinality, "at_most_one");
+        // A content table made after its FTS table is named as one of its shadow tables, which
+        // SQLite makes only with the schema writable: a function its CHECK calls is stubbed there too.
+        let late = [
+            "CREATE VIRTUAL TABLE late USING fts5(body, content=late_content, content_rowid=id)",
+            "CREATE TABLE 'late_data'(id INTEGER PRIMARY KEY, block BLOB)",
+            "CREATE TABLE 'late_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID",
+            "CREATE TABLE 'late_docsize'(id INTEGER PRIMARY KEY, sz BLOB)",
+            "CREATE TABLE 'late_config'(k PRIMARY KEY, v) WITHOUT ROWID",
+            "CREATE TABLE late_content(id integer primary key, body text check (body is null or jsonschema_matches('{\"type\":\"string\"}', body)))",
+        ];
+        for rows in [late.to_vec(), vacuum(&late)] {
+            let written = a(&rows, "insert into late_content (body) values (:b) returning id");
+            assert!(written.diagnostics.is_empty(), "{:?}", written.diagnostics);
+        }
+    }
+
+    #[test]
     fn a_double_quoted_word_that_names_no_column_is_refused_as_the_drivers_refuse_it() {
         // A schema that holds one replays, as SQLite reads it from a file.
         let schema = vec!["create table t (id integer primary key, v text default \"none\" check (v <> \"bad\"))".to_string()];
@@ -6291,8 +6855,8 @@ mod tests {
         // Through the protocol's whole path, which compiles a `::type` cast to SQLite's own.
         let full = |sql: &str| {
             let ddl = ["create table users (id integer primary key, name text not null, email text unique, score real, avatar blob, created_at text not null default current_timestamp)"];
-            let rows = ddl.iter().map(|d| vec![serde_json::Value::String(d.to_string())]).collect();
-            let answers = HashMap::from([(format!("query:{DDL_QUERY}|[]"), crate::api::Answer::Rows { rows }), (format!("query:{FUNCTIONS_QUERY}|[]"), functions_answer(&[]))]);
+            let rows: Vec<_> = ddl.iter().map(|d| vec![serde_json::Value::String(d.to_string())]).collect();
+            let answers = HashMap::from([(format!("query:{DDL_QUERY}|[]"), crate::api::Answer::Rows { rows: rows.into() }), (format!("query:{FUNCTIONS_QUERY}|[]"), functions_answer(&[]))]);
             let host = Host::new(&answers);
             <crate::api::Sqlite as reylo_engine_core::database::Database>::analyze(sql, &host).expect("answered")
         };
@@ -6662,6 +7226,100 @@ mod tests {
     }
 
     #[test]
+    fn each_aggregate_names_the_arm_whose_items_it_reads() {
+        // SQLite gives an aggregate to the innermost query whose FROM items its arguments read, and
+        // one that reads none to the query it is written in: through a compound's arms, each at the
+        // compound's depth, a FROM item's subquery, which reads the queries around the one that
+        // holds it, a WITH query read twice, a HAVING and an ORDER BY.
+        fn walk<'a>(sel: &'a Sel, arms: &mut Vec<&'a Sel>, found: &mut Vec<(Option<u32>, u32, u32)>) {
+            for arm in sel.arms() {
+                arms.push(arm);
+                for item in &arm.from {
+                    if let Some(q) = &item.subquery {
+                        walk(q, arms, found);
+                    }
+                }
+                let mut nodes: Vec<&Node> = arm.columns.iter().map(|c| &c.expr).chain(&arm.having).chain(&arm.order_by).collect();
+                while let Some(n) = nodes.pop() {
+                    if n.op == "function" && n.agg {
+                        let read = cursors(n).expect("no subquery in an aggregate's arguments");
+                        let owner = arms.iter().rev().find(|a| a.from.iter().any(|f| read.contains(&f.cursor))).unwrap_or(&arm);
+                        found.push((n.owner, owner.id, arm.id));
+                    }
+                    if let Some(q) = &n.select {
+                        walk(q, arms, found);
+                    }
+                    nodes.extend(n.left.iter().chain(&n.right).map(|x| &**x).chain(&n.list).chain(&n.args));
+                }
+                arms.pop();
+            }
+        }
+        for sql in [
+            "select (select max(u.id) from posts p group by p.user_id union all select min(p.id) + max(u.id) from posts p) as v from users u",
+            "select (select x from (select max(u.id) as x from posts p group by p.user_id)) as v from users u",
+            "select (select y from (select x as y from (select max(u.id) + count(*) as x from posts p))) as v from users u",
+            "with s as (select user_id, max(id) as top from posts group by user_id) select (select max(a.top) + min(b.top) from s b) as v from s a",
+            "select (select json_object('m', min(p.id)) from posts p group by p.user_id having max(u.id) > 0 order by min(u.id)) as doc, count(*) as n from users u",
+        ] {
+            let t = tree::analyze(&json_ddl(), sql, sql, &[], None).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let mut found = Vec::new();
+            walk(t.statement.as_ref().unwrap(), &mut Vec::new(), &mut found);
+            assert!(found.iter().any(|(_, owner, at)| owner != at), "{sql}: no aggregate of a query around its own");
+            for (got, owner, _) in found {
+                assert_eq!(got, Some(owner), "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_aggregate_reads_the_rows_of_the_query_sqlite_gives_it_to() {
+        // `max(u.id)` reads only the outer query's rows, so it is the outer query's aggregate: over
+        // no users it is NULL in every group the subquery returns, whatever the subquery groups by.
+        assert_eq!(json_typed("select (select json_object('n', max(u.id)) from posts p group by p.user_id) as doc from users u"), "doc: { n: number | null } | null");
+        assert_eq!(json_typed("select (select (select json_object('n', min(u.id)) from posts p group by p.user_id) from posts q) as doc from users u"), "doc: { n: number | null } | null");
+        // So is a query's between them, which it reads alone.
+        assert_eq!(json_typed("select (select (select json_object('n', min(q.id)) from posts p group by p.user_id) from posts q where 0) as doc from users u"), "doc: { n: number | null } | null");
+        // The subquery's own aggregate reads its groups, and the outer query's reads the outer groups.
+        assert_eq!(json_typed("select json_object('n', max(p.id)) as doc from posts p group by p.user_id"), "doc: { n: number }");
+        assert_eq!(json_typed("select u.id, (select json_object('n', max(u.id)) from posts p) as doc from users u group by u.id"), "id: number; doc: { n: number } | null");
+    }
+
+    #[test]
+    fn an_aggregate_has_a_row_where_its_query_fills_every_group() {
+        // A group the HAVING keeps has a row, and one with a non-null value of a column it counts,
+        // a FILTER's count's too; and so does a query's one row read from no FROM and no WHERE.
+        assert_eq!(json_typed("select min(title) as t, max(body) as b from posts having count(*) > 0"), "t: string; b: string | null");
+        assert_eq!(json_typed("select max(body) as b, json_object('b', min(body)) as doc from posts having count(body) > 0"), "b: string; doc: { b: string }");
+        assert_eq!(json_typed("select count(body) as k, min(body) as b from posts having k between 1 and 2"), "k: number; b: string");
+        assert_eq!(json_typed("select min(body) as b from posts group by user_id having 0 < count(body) and count(*) is not 0"), "b: string");
+        assert_eq!(json_typed("select min(body) as b, min(title) as t from posts having count(body) filter (where id > 1) > 0"), "b: string; t: string");
+        assert_eq!(json_typed("select min(1) as m, max('x') as x, group_concat('a', null) as g"), "m: number; x: string; g: string");
+        // Either count may be the positive one, and `count(*) >= 0` holds over no rows.
+        assert_eq!(json_typed("select min(body) as b, min(title) as t from posts having count(body) > 0 or count(title) > 0"), "b: string | null; t: string");
+        assert_eq!(json_typed("select min(title) as t from posts having count(*) >= 0"), "t: string | null");
+        assert_eq!(json_typed("select max(1) as m where 0"), "m: number | null");
+        // A count of the outer query's says nothing of the subquery's rows.
+        assert_eq!(json_typed("select (select json_object('t', min(p.title)) from posts p having count(u.email) > 0) as doc from users u"), "doc: { t: string | null } | null");
+        // Nor does a FILTER keep a row of its own call.
+        assert_eq!(json_typed("select max(title) filter (where id > 1) as t from posts group by user_id"), "t: string | null");
+        // A column beside the aggregates is a row's where the HAVING keeps only groups that have one.
+        assert_eq!(json_typed("select user_id, max(id) as m from posts having count(*) > 0"), "user_id: number; m: number");
+        assert_eq!(json_typed("select user_id, max(id) as m from posts"), "user_id: number | null; m: number | null");
+    }
+
+    #[test]
+    fn a_sum_of_integers_alone_has_a_value_over_a_row() {
+        // A STRICT table's INTEGER column, through a subquery too, and a rowid hold integers alone;
+        // a REAL may be `1e999` beside `-1e999`, whose sum SQLite stores as NULL.
+        assert_eq!(json_typed("select sum(user_id) as s, avg(id) as a, total(id) as t from posts group by title"), "s: number; a: number; t: number");
+        assert_eq!(json_typed("select sum(x.user_id) as s from (select user_id from posts) x group by x.user_id"), "s: number");
+        assert_eq!(json_typed("select sum(score) as s, avg(score) as a from users group by name"), "s: number | null; a: number | null");
+        assert_eq!(json_typed("select sum(user_id) as s from posts"), "s: number | null");
+        // A frame that holds the current row has a row; one that may not, none.
+        assert_eq!(json_typed("select sum(user_id) over (order by id) as s, sum(user_id) over (order by id rows between 1 following and 2 following) as ahead from posts"), "s: number; ahead: number | null");
+    }
+
+    #[test]
     fn json_whose_subtype_is_out_of_sight_is_any_json() {
         // Beside a window call, SQLite reads each aggregate back from a subquery of its own, which
         // drops the subtype: `{"ids":"[1]"}`. An aggregate that builds no JSON keeps its type.
@@ -6709,6 +7367,87 @@ mod tests {
         assert_eq!(count("select distinct min(1) over (order by id rows between 1 preceding and 1 preceding) as m from users"), "many");
         assert_eq!(count("select distinct max(1) filter (where id > 2) over (order by id) as m from users"), "many");
         assert_eq!(count("select distinct 1 as m from users"), "at_most_one");
+    }
+
+    fn guarded() -> Vec<String> {
+        [
+            "create table aa (id integer primary key, g integer not null, v integer, s text) strict",
+            "create table bb (id integer primary key, g integer not null, v integer, s text) strict",
+            "create view bview as select id, g, v, s from bb",
+            "create view bflip as select id, g, case when random() < 0 then id end as v, s from bb",
+            "create view bmix as select id, g, v, case when random() < 0 then id end as r from bb",
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    #[test]
+    fn a_test_narrows_a_value_only_where_every_read_of_it_is_the_same_value() {
+        let typed = |sql: &str| shown(&analyze_ddl(sql, &guarded(), &Extras::default()).analysis);
+        // SQLite may compute a view's, a subquery's or a WITH query's column again wherever the
+        // query reads it, so a test of one evaluation proves nothing of another.
+        assert_eq!(typed("select json_group_array(b.v) as doc from bflip b where b.v is not null"), "doc: (number | null)[]");
+        assert_eq!(typed("select b.v from bflip b where b.v is not null"), "v: number | null");
+        assert_eq!(typed("select b.v as w from bflip b where w is not null"), "w: number | null");
+        assert_eq!(typed("select b.v from (select * from bflip) b where b.v is not null"), "v: number | null");
+        assert_eq!(typed("select b.v from (select id, v + 0 as v from bflip) b where b.v > 0"), "v: number | null");
+        assert_eq!(typed("select b.v from (select id, case when random() < 0 then id end as v from bb) b where (b.v) is not null"), "v: number | null");
+        assert_eq!(typed("with f as materialized (select id, case when random() < 0 then id end as v from bb) select f.v from f where f.v is not null"), "v: number | null");
+        assert_eq!(typed("select b.v from (select v from bb union all select case when random() < 0 then id end from bb) b where b.v is not null"), "v: number | null");
+        assert_eq!(typed("select b.column1 as v from (values (1), (case when random() < 0 then 2 end)) b where b.column1 is not null"), "v: number | null");
+        assert_eq!(typed("select b.v + 1 as w from bflip b where b.v + 1 is not null"), "w: number | null");
+        assert_eq!(typed("select b.v from aa a join bflip b on b.v = a.v"), "v: number | null");
+        assert_eq!(typed("select b.v + b.r as t, b.v from bmix b where b.v is not null and b.r is not null"), "t: number | null; v: number");
+        // A null-extended row holds NULL in every column of the item however often it computes
+        // it, so the test still proves the row has one.
+        assert_eq!(typed("select b.id from aa a left join bflip b on b.g = a.g where b.v is not null"), "id: number");
+        // A value computed once, a table's, an aggregate's or a window call's, stays narrowed
+        // through any number of queries.
+        assert_eq!(typed("select json_group_array(b.v) as doc from bview b where b.v is not null"), "doc: number[]");
+        assert_eq!(typed("select b.v from (select id, v + 1 as v from (select * from bview)) b where b.v is not null"), "v: number");
+        assert_eq!(typed("select x.m from (select g, max(v) as m from bb group by g) x where x.m is not null"), "m: number");
+        assert_eq!(typed("select x.p from (select lag(v) over (order by id) as p from bb) x where x.p is not null"), "p: number");
+        assert_eq!(typed("select x.f from (select g, json_group_array(v) ->> '$[0]' as f from bb group by g) x where x.f is not null"), "f: unknown");
+        assert_eq!(typed("select j.value as val from json_each('[1, null]') j where j.value is not null"), "val: unknown");
+        // SQLite computes each row of a recursive WITH query once, into the queue it reads the
+        // rows back from, so its columns are stable, `random()` and all.
+        assert_eq!(typed("with recursive r(x) as (select v from bb union all select x - 1 from r where x > 0) select r.x from r where r.x is not null"), "x: number");
+        assert_eq!(typed("with recursive r(n, x) as (select 1, case when random() < 0 then 1 end union all select n + 1, x from r where n < 3) select r.x from r where r.x is not null"), "x: number");
+        assert_eq!(typed("with recursive r(n, a, b) as (select 1, 1, case when random() < 0 then 1 end union all select n + 1, b, a from r where n < 3 and r.b is not null) select r.a from r where r.a is not null"), "a: number");
+    }
+
+    #[test]
+    fn a_filter_narrows_the_arguments_of_its_own_aggregate_alone() {
+        let typed = |sql: &str| shown(&analyze_ddl(sql, &guarded(), &Extras::default()).analysis);
+        assert_eq!(typed("select json_group_array(v) filter (where v is not null) as doc from bb"), "doc: number[]");
+        assert_eq!(typed("select json_group_array(v) filter (where v = 1 or v = 2) as doc from bb"), "doc: number[]");
+        assert_eq!(typed("select json_group_array(v) filter (where v is not null or g > 0) as doc from bb"), "doc: (number | null)[]");
+        assert_eq!(typed("select json_group_object(cast(id as text), v) filter (where v > 0) as doc from bb"), "doc: { [key: string]: number }");
+        assert_eq!(typed("select json(jsonb_group_array(v) filter (where not (v is null))) as doc from bb"), "doc: number[]");
+        assert_eq!(typed("select json_group_array(v) filter (where v is not null) over (order by id rows between 1 preceding and current row) as doc from bb"), "doc: number[]");
+        // A window call's FILTER tests the row it reads, never the group an aggregate inside it reads.
+        assert_eq!(typed("select json_group_array(json(json_group_array(v))) filter (where v is not null) over () as doc from bb"), "doc: ((number | null)[])[]");
+        assert_eq!(typed("select json_group_object('all', json(json_group_array(v))) filter (where v > 0) over (partition by g) as doc from bb group by g"), "doc: { [key: string]: (number | null)[] }");
+        // Its siblings, the outer join's other rows and other queries read rows it never tested.
+        assert_eq!(typed("select json_object('some', json_group_array(v) filter (where v is not null), 'all', json_group_array(v)) as doc from bb"), "doc: { some: number[]; all: (number | null)[] }");
+        assert_eq!(
+            typed("select json_group_array(b.v) filter (where b.v is not null) as some, json_group_array(b.id) filter (where b.v is not null) as ids, json_group_array(b.id) as every from aa a left join bb b on b.g = a.g group by a.id"),
+            "some: number[]; ids: number[]; every: (number | null)[]"
+        );
+        assert_eq!(typed("select json_group_array((select b.v)) filter (where b.v is not null) as doc from bb b"), "doc: (number | null)[]");
+        assert_eq!(typed("select (select json_group_array(b.v) filter (where b.v > a.v) from bb b where b.g = a.g) as doc from aa a"), "doc: number[] | null");
+        assert_eq!(typed("select (select json_group_array(a.v) filter (where a.v is not null) from bb b where b.g = a.g) as doc from aa a"), "doc: number[] | null");
+        // An aggregate reads the rows of the query it belongs to, where a query around that one
+        // may be in the row it returns over no rows.
+        assert_eq!(typed("select count(*) as n, (select (select json_group_array(a.id) filter (where b.id = 1)) from bb b) as doc from aa a where 0"), "n: number; doc: (number | null)[] | null");
+        assert_eq!(typed("select count(*) as n, (select (select json_group_array(a.id + b.id)) from bb b) as doc from aa a where 0"), "n: number; doc: (number | null)[] | null");
+        assert_eq!(typed("select json_object('items', json_group_array(json_object('v', v)) filter (where v is not null)) as doc from bb"), "doc: { items: { v: number }[] }");
+        // An expression it tests is narrowed where it is stable: `->>` reads JSON's null as SQL's
+        // NULL, where `->` keeps it a JSON null, which a test for SQL's NULL keeps.
+        assert_eq!(typed("select json_group_array(lower(s ->> '$.k')) filter (where s ->> '$.k' is not null) as doc from bb"), "doc: string[]");
+        assert_eq!(typed("select json_group_array(s -> '$.k') filter (where s -> '$.k' is not null) as doc from bb"), "doc: (unknown | null)[]");
+        assert_eq!(typed("select json_group_array(b.v) filter (where b.v is not null) as doc from bflip b"), "doc: (number | null)[]");
+        assert_eq!(typed("select json_group_array(b.r + 1) filter (where b.r + 1 is not null) as doc from bmix b"), "doc: (number | null)[]");
     }
 
     #[test]
@@ -6765,6 +7504,9 @@ mod tests {
             let a = analyze_ddl(sql, &json_ddl(), &Extras::default()).analysis;
             assert_eq!(a.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(), [reylo_engine_core::schema::UNWRITTEN], "{sql}");
         }
+        // Beside an error that leaves the statement typed.
+        let a = analyze_ddl("select json_array(x'00') as doc from users order by :sort", &json_ddl(), &Extras::default()).analysis;
+        assert_eq!(a.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(), [reylo_engine_core::analysis::CONSTANT_KEY, reylo_engine_core::schema::UNWRITTEN]);
         assert!(analyze_ddl("update users set doc = json_object('a', hex(avatar)) where id = 1", &json_ddl(), &Extras::default()).analysis.diagnostics.is_empty());
         assert!(analyze_ddl("insert into users (name, doc) select 'a', json_array(hex(x'01')) union all select 'b', json_array(1)", &json_ddl(), &Extras::default()).analysis.diagnostics.is_empty());
         // A JSONB document a jsonb_*() function built nests as the JSON it is.
@@ -6914,7 +7656,7 @@ mod tests {
         let sql = "select json_object('id', id, 'name') as j from users";
         let odd = |extras: &Extras| analyze_ddl(sql, &ddl(), extras).analysis.diagnostics.iter().filter(|d| d.code == 15).count();
         assert_eq!(odd(&Extras::default()), 1);
-        let listed = |arities: &[i32]| Extras { total: vec![], host: Some(arities.iter().map(|&arity| HostFunction { name: "json_object".into(), arity, kind: 's' }).collect()) };
+        let listed = |arities: &[i32]| Extras { total: vec![], host: Some(arities.iter().map(|&arity| HostFunction { name: "json_object".into(), arity, kind: 's', builtin: true }).collect()) };
         assert_eq!(odd(&listed(&[-1])), 1);
         // A function of the name the host registers is called in the built-in's place.
         assert_eq!(odd(&listed(&[-1, 3])), 0);

@@ -1,0 +1,1 @@
+select id as g, jsonb_agg(max(cost)) over () as costs, jsonb_object_agg(tag, count(*) + id) over () as counts, jsonb_build_object('costs', jsonb_agg(max(cost)) over (), 'counts', jsonb_object_agg(tag, count(*) + id) over ()) as doc from items group by g, tag

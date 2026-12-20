@@ -91,12 +91,14 @@ test("the shape refuses an integer's exclusive bound, a UUID version outside 1 t
   const type = ajv.getSchema(`${schema.$id}#/$defs/Type`)!;
   for (const t of [
     { kind: "integer", bits: 32, min: "1" },
-    { kind: "float", exponent_bits: 11, mantissa_bits: 52, exclusive_min: "0" },
+    { kind: "float", exponent_bits: 11, mantissa_bits: 52, exclusive_min: "0", multiple_of: "0.5" },
     { kind: "decimal", exclusive_max: "1e126" },
     { kind: "uuid", versions: [4, 7] },
     { kind: "enum", type: { kind: "string" }, values: [{ value: "a" }, { value: "b" }] },
     { kind: "literal", type: { kind: "string" }, value: "a", name: "A" },
     { kind: "union", members: [{ kind: "string" }, { kind: "bytes" }] },
+    { kind: "never" },
+    { kind: "never", ext: { zod: { source: "never" } } },
   ]) assert.ok(type(t), `${JSON.stringify(t)}: ${ajv.errorsText(type.errors)}`);
   for (const t of [
     { kind: "integer", bits: 32, exclusive_min: "0" },
@@ -120,7 +122,16 @@ test("the shape refuses an integer's exclusive bound, a UUID version outside 1 t
     { kind: "string", size: { max: 2.5 } },
     { kind: "string", code_points: [[1, 1114111.5]] },
     { kind: "geometry", srid: 4326.5 },
+    { kind: "never", label: "empty" },
+    { kind: "never", title: "Empty" },
+    { kind: "never", comment: "None" },
   ]) assert.ok(!type(t), JSON.stringify(t));
+  // Top-level named `types` forbids both `null` and `never`.
+  const descriptor = ajv.getSchema(`${schema.$id}#/$defs/StatementDescriptor`)!;
+  const base = { $schema: schema.$id, dialect: { name: "postgres", version: "18" }, sql: "select 1", params: [], result: { kind: "table", cardinality: "one", columns: [] }, diagnostics: [] };
+  assert.ok(descriptor({ ...base, types: { a: { kind: "string" } } }));
+  assert.ok(!descriptor({ ...base, types: { a: { kind: "null" } } }));
+  assert.ok(!descriptor({ ...base, types: { a: { kind: "never" } } }));
 });
 
 test("every example in spec/examples.ts is a descriptor of the format, whole or in part", () => {
@@ -140,5 +151,17 @@ test("every example in spec/examples.ts is a descriptor of the format, whole or 
     const validate = descriptor.$schema === undefined ? part : whole;
     assert.ok(validate(descriptor), `${name}: ${ajv.errorsText(validate.errors)}`);
     if (descriptor.dialect) assert.equal(descriptor.dialect.name, (example as Example).database, name);
+    // Every `pattern` in the examples compiles under real ECMA-262 Unicode mode (`/u`).
+    const walk = (v: unknown) => {
+      if (!v || typeof v !== "object") return;
+      if (Array.isArray(v)) {
+        for (const item of v) walk(item);
+        return;
+      }
+      const o = v as Record<string, unknown>;
+      if (typeof o.pattern === "string") new RegExp(o.pattern, "u");
+      for (const child of Object.values(o)) walk(child);
+    };
+    walk(descriptor);
   }
 });

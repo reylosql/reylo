@@ -9,7 +9,7 @@
 //! }
 //! ```
 //!
-//! The rest of the crate is what `#[reylo::query]` and `reylo generate rust-sqlx` run: a statement's
+//! The rest of the crate is what `reylo::query!`, `#[reylo::sql]` and `reylo generate:rust-sqlx` run: a statement's
 //! analysis as the Rust items of its module:
 //!
 //! - `Params`, a struct of the statement's parameters, one field per `:name` (a text parameter a
@@ -31,15 +31,17 @@
 
 mod names;
 mod types;
+#[cfg(feature = "analyze")]
+mod cache;
 
 /// A statement's analysis, from the project's database or `reylo/.cache/`.
 #[cfg(feature = "analyze")]
 pub mod analysis;
-/// The `.sql` files a path, a directory or a glob names, for `reylo generate rust-sqlx`.
+/// The `.sql` files a path, a directory or a glob names, for `reylo generate:rust-sqlx`.
 #[cfg(feature = "generate")]
 #[doc(hidden)]
 pub mod files;
-/// The modules written to files, as `reylo generate rust-sqlx` writes them; a build script's are
+/// The modules written to files, as `reylo generate:rust-sqlx` writes them; a build script's are
 /// `rust_sqlx()`'s.
 #[cfg(feature = "generate")]
 #[doc(hidden)]
@@ -123,6 +125,9 @@ pub struct Options {
     pub networks: Option<Networks>,
     pub mac_address: bool,
     pub bit_vec: bool,
+    /// Whether the crate runs on `reylo`'s `sqlx_0_8` feature (sqlx 0.8), where MySQL's `0xf2`
+    /// `VECTOR` column type is rejected before any decoder runs.
+    pub sqlx_0_8: bool,
 }
 
 /// What the query's module, as the crate wrote it, holds in place of the generated items.
@@ -177,11 +182,77 @@ pub fn items(dialect: Dialect, options: Options, analysis: &Value, span: Span) -
 /// `shared`, each Postgres enum type is read from `__reylo_shared_root::<schema>`, which the
 /// generator that writes the file points at its schema modules.
 pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, overrides: &Overrides, shared: bool) -> syn::Result<Generated> {
+    generate_items(dialect, options, analysis, span, overrides, if shared { Target::Shared } else { Target::Module })
+}
+
+type Arguments = syn::punctuated::Punctuated<syn::Expr, syn::Token![,]>;
+
+enum Target<'a> {
+    Module,
+    Shared,
+    Expression(&'a Arguments, TokenStream),
+}
+
+/// The same items in a block of their own. Leave the arguments outside the module and
+/// in call order: Rust checks each expression against its field and evaluates it once.
+#[doc(hidden)]
+pub fn expression(dialect: Dialect, options: Options, analysis: &Value, span: Span, args: &Arguments, inputs: TokenStream) -> syn::Result<TokenStream> {
+    Ok(generate_items(dialect, options, analysis, span, &Overrides::default(), Target::Expression(args, inputs))?.tokens)
+}
+
+/// As in `format!`, a name in the literal refers to the local of that name unless
+/// the call supplies it explicitly. Only the engine decides what is a placeholder.
+fn arguments(args: &Arguments, params: &[Param], positional: bool, span: Span) -> syn::Result<Vec<(Ident, TokenStream)>> {
+    use syn::ext::IdentExt;
+    let count = params.len();
+    if (positional || count == 0) && args.len() != count {
+        return Err(syn::Error::new(span, format!("SQL argument count: expected {count}, got {}", args.len())));
+    }
+    let mut fields = Vec::new();
+    let mut explicit = BTreeSet::new();
+    for (i, mut arg) in args.iter().enumerate() {
+        // A macro_rules! wrapper forwarding an expr adds invisible delimiters.
+        while let syn::Expr::Group(group) = arg {
+            arg = &group.expr;
+        }
+        if positional {
+            if matches!(arg, syn::Expr::Assign(_)) {
+                return Err(syn::Error::new_spanned(arg, "the statement uses positional parameters: pass each value without a name"));
+            }
+            let field = format_ident!("_{}", i + 1);
+            fields.push((field, quote!(#arg)));
+        } else {
+            let syn::Expr::Assign(a) = arg else {
+                return Err(syn::Error::new_spanned(arg, "the statement uses named parameters: pass `id = value` for `:id`, or omit the argument to use the local `id`"));
+            };
+            let field = match &*a.left {
+                syn::Expr::Path(p) if p.qself.is_none() => p.path.get_ident(),
+                _ => None,
+            }.ok_or_else(|| syn::Error::new_spanned(&a.left, "name the argument, as `id = user.id`"))?;
+            explicit.insert(field.unraw().to_string());
+            let value = &a.right;
+            fields.push((field.clone(), quote!(#value)));
+        }
+    }
+    if !positional {
+        for param in params.iter().filter(|p| !explicit.contains(&p.name)) {
+            let mut field = field_ident(&param.name, span)?;
+            // Resolve in the literal's context, including when it came through macro_rules!.
+            field.set_span(span);
+            fields.push((field.clone(), quote!(#field)));
+        }
+    }
+    Ok(fields)
+}
+
+fn generate_items(dialect: Dialect, options: Options, analysis: &Value, span: Span, overrides: &Overrides, target: Target<'_>) -> syn::Result<Generated> {
     if let Some(diagnostics) = analysis["diagnostics"].as_array().filter(|d| !d.is_empty()) {
         let messages: Vec<&str> = diagnostics.iter().filter_map(|d| d["message"].as_str()).collect();
         return Err(syn::Error::new(span, messages.join("\n")));
     }
-    if analysis["style"].as_str() == Some("positional") {
+    let positional = analysis["style"] == "positional";
+    let expression = matches!(target, Target::Expression(..));
+    if positional && !expression {
         return Err(syn::Error::new(span, "name each parameter, `:id`: it becomes a field of `Query`"));
     }
     let read = |key: &str| syn::Error::new(span, format!("the analysis's {key} could not be read: build again where the database can be reached"));
@@ -190,7 +261,7 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
     let domains = serde_json::from_value(analysis.get("domains").cloned().unwrap_or(Value::Null)).unwrap_or_default();
     // `/// One user, by id.`: rustdoc reads each line after the space a written comment leaves.
     let doc = analysis["comment"].as_str().map(|c| format!(" {}", c.replace('\n', "\n "))).map(|c| quote!(#[doc = #c]));
-    let mut types = Types::new(dialect, options, domains, span, shared);
+    let mut types = Types::new(dialect, options, domains, span, matches!(target, Target::Shared));
     let mut conversions = Conversions::default();
 
     // The row: one field per column, typed by its descriptor or by the crate's own type for it.
@@ -268,9 +339,29 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
     let mut declared_count = 0;
     let mut encodes = std::collections::HashMap::new();
     let mut borrows = false;
-    for param in &params {
-        let field = field_ident(&param.name, span)?;
+    let order: Vec<String> = analysis["rewritten"]["order"].as_array().cloned().unwrap_or_default().iter().filter_map(|v| v.as_str().map(String::from)).collect();
+    let mut uses = std::collections::HashMap::new();
+    if expression {
+        for name in &order {
+            *uses.entry(name).or_insert(0) += 1;
+        }
+    }
+    for (i, param) in params.iter().enumerate() {
+        let field = if positional {
+            if param.name != (i + 1).to_string() {
+                return Err(syn::Error::new(span, format!("number positional parameters from 1 without gaps: parameter {} is missing", i + 1)));
+            }
+            format_ident!("_{}", i + 1)
+        } else {
+            field_ident(&param.name, span).map_err(|_| {
+                let binding = if expression { "pass `id = user.id`" } else { "set `id: user.id` in `Query`" };
+                syn::Error::new(span, format!("the parameter `{}` is not a Rust identifier: use a simple placeholder such as `:id` and {binding}", param.name))
+            })?
+        };
         let (shape, borrowed) = types.param(&param.ty, param.nullable, &param.name)?;
+        if expression && matches!(shape.innermost().1, types::Leaf::Structured { .. } | types::Leaf::Composite) {
+            return Err(syn::Error::new(span, format!("use `#[reylo::sql]` for the structured parameter `{}` so its input type has a name", param.name)));
+        }
         let own = params_partial.and_then(|p| p.fields.iter().find(|f| f.name == param.name));
         let this = quote!(&self.#field);
         let (ty, encode) = match own {
@@ -313,7 +404,18 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
             }
             None => {
                 borrows |= borrowed;
-                (shape.ty(), shape.encode(this))
+                // A one-shot query can give sqlx the whole value, including an array or JSON.
+                // Repeated placeholders bind once per occurrence. Only sqlx 0.9 can take
+                // a reference to the field without borrowing it for the life of a stream.
+                let encode = match shape.innermost().1 {
+                    types::Leaf::Plain | types::Leaf::Json(_) if expression => match uses.get(&param.name).copied() {
+                        Some(2..) if options.sqlx_0_8 => shape.encode(this),
+                        Some(2..) => this,
+                        _ => quote!(self.#field),
+                    },
+                    _ => shape.encode(this),
+                };
+                (shape.ty(), encode)
             }
         };
         let (attrs, vis) = match own {
@@ -324,7 +426,6 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
         encodes.insert(param.name.clone(), encode);
     }
     // Bound in the order the rewritten statement numbers them, a parameter written twice bound twice.
-    let order: Vec<String> = analysis["rewritten"]["order"].as_array().cloned().unwrap_or_default().iter().filter_map(|v| v.as_str().map(String::from)).collect();
     let mut binds = Vec::new();
     for name in &order {
         let encode = encodes.get(name).cloned().unwrap_or_else(|| {
@@ -344,7 +445,8 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
     let cardinality = analysis["cardinality"].as_str();
     // sqlx 0.8 binds a borrowed value for the life of the query, so a stream of rows lives no longer
     // than the text it was given.
-    let outlives = borrows.then(|| quote!('a: 'e,));
+    let outlives = (borrows && (!expression || options.sqlx_0_8)).then(|| quote!('a: 'e,));
+    let receiver = if expression { quote!(self) } else { quote!(&self) };
     let (out, run, stream) = if columns.is_empty() {
         (quote!(u64), quote!(::core::result::Result::Ok(#query.execute(db).await?.rows_affected())), quote!())
     } else {
@@ -364,7 +466,7 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
                 quote! {
                     /// Runs the statement and hands its rows on one at a time, as they arrive.
                     #[allow(dead_code)]
-                    pub fn stream<'e, 'c: 'e, E>(&self, db: E) -> ::reylo::__private::BoxStream<'e, ::reylo::sqlx::Result<Row>>
+                    pub fn stream<'e, 'c: 'e, E>(#receiver, db: E) -> ::reylo::__private::BoxStream<'e, ::reylo::sqlx::Result<Row>>
                     where
                         #outlives
                         E: 'e + ::reylo::sqlx::Executor<'c, Database = #db>,
@@ -418,11 +520,13 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
     let nested = &finished.items;
     let converts = &conversions.tokens;
     let vector_binds = vector_binds.then(|| vector_bind_items(halfvec_binds));
+    let vector_wire = finished.vector_wire.then(|| vector_wire_items(finished.halfvec_wire));
     let declared_items = (!declared.is_empty()).then(declared_items);
     let tokens = quote! {
         #(#nested)*
         #(#converts)*
         #vector_binds
+        #vector_wire
         #declared_items
         #(#declared)*
         /// The statement as it is sent, its parameters written as the database's own placeholders.
@@ -436,7 +540,7 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
         #decode
         impl #lifetime Params #lifetime {
             /// Runs the statement on a pool, a connection or a transaction.
-            pub async fn run<'e, E>(&self, db: E) -> ::reylo::sqlx::Result<#out>
+            pub async fn run<'e, E>(#receiver, db: E) -> ::reylo::sqlx::Result<#out>
             where
                 E: ::reylo::sqlx::Executor<'e, Database = #db>,
             {
@@ -445,7 +549,18 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
             #stream
         }
     };
-    Ok(Generated { tokens: finished.named(tokens), shared: finished.shared })
+    let mut tokens = finished.named(tokens);
+    if let Target::Expression(args, inputs) = target {
+        let (fields, values): (Vec<_>, Vec<_>) = arguments(args, &params, positional, span)?.into_iter().unzip();
+        let vars: Vec<_> = (0..fields.len()).map(|i| format_ident!("__arg{}", i)).collect();
+        // Evaluate the arguments outside the block. Its module can't shadow a caller's
+        // path, and a temporary borrowed by .run() lives to the end of the statement.
+        tokens = quote!(({
+            mod __reylo_sql { #inputs #tokens }
+            |#(#vars),*| __reylo_sql::Params { #(#fields: #vars,)* }
+        })(#(#values),*));
+    }
+    Ok(Generated { tokens, shared: finished.shared })
 }
 
 /// The functions between the module's enums and the crate's own: one each way per pair, each an
@@ -562,6 +677,63 @@ fn vector_bind_items(halfvec: bool) -> TokenStream {
     }
 }
 
+/// The serializer helper for a `pgvector::Vector` or `pgvector::HalfVector` field inside a
+/// generated `::row`/`::rows` struct, emitted against the crate's own `pgvector` since `reylo`
+/// depends on no version of it and cannot rely on `pgvector`'s optional `serde` feature.
+fn vector_wire_items(halfvec: bool) -> TokenStream {
+    let halfvec = halfvec.then(|| {
+        quote! {
+            impl __ReyloPgVectorWire for ::pgvector::HalfVector {
+                fn serialize_wire<S: ::reylo::serde::Serializer>(&self, s: S) -> ::core::result::Result<S::Ok, S::Error> {
+                    ::reylo::__private::pg_f16_vector(&self.to_vec(), s)
+                }
+            }
+        }
+    });
+    quote! {
+        #[doc(hidden)]
+        #[allow(dead_code)]
+        trait __ReyloPgVectorWire {
+            fn serialize_wire<S: ::reylo::serde::Serializer>(&self, s: S) -> ::core::result::Result<S::Ok, S::Error>;
+        }
+        impl __ReyloPgVectorWire for ::pgvector::Vector {
+            fn serialize_wire<S: ::reylo::serde::Serializer>(&self, s: S) -> ::core::result::Result<S::Ok, S::Error> {
+                ::reylo::__private::pg_f32_vector(&self.to_vec(), s)
+            }
+        }
+        #halfvec
+        impl<T: __ReyloPgVectorWire> __ReyloPgVectorWire for ::core::option::Option<T> {
+            fn serialize_wire<S: ::reylo::serde::Serializer>(&self, s: S) -> ::core::result::Result<S::Ok, S::Error> {
+                match self {
+                    ::core::option::Option::Some(v) => v.serialize_wire(s),
+                    ::core::option::Option::None => s.serialize_none(),
+                }
+            }
+        }
+        impl<T: __ReyloPgVectorWire> __ReyloPgVectorWire for ::std::vec::Vec<T> {
+            fn serialize_wire<S: ::reylo::serde::Serializer>(&self, s: S) -> ::core::result::Result<S::Ok, S::Error> {
+                use ::reylo::serde::ser::SerializeSeq;
+                struct Ref<'a, U>(&'a U);
+                impl<U: __ReyloPgVectorWire> ::reylo::serde::Serialize for Ref<'_, U> {
+                    fn serialize<S: ::reylo::serde::Serializer>(&self, s: S) -> ::core::result::Result<S::Ok, S::Error> {
+                        self.0.serialize_wire(s)
+                    }
+                }
+                let mut seq = s.serialize_seq(::core::option::Option::Some(self.len()))?;
+                for item in self {
+                    seq.serialize_element(&Ref(item))?;
+                }
+                seq.end()
+            }
+        }
+        #[doc(hidden)]
+        #[allow(dead_code)]
+        fn __reylo_pg_vector_wire<T: __ReyloPgVectorWire, S: ::reylo::serde::Serializer>(v: &T, s: S) -> ::core::result::Result<S::Ok, S::Error> {
+            v.serialize_wire(s)
+        }
+    }
+}
+
 /// The trait a field the crate declares for `param` is bound through: implemented for each type whose
 /// value converts into the parameter's own type, leaf by leaf (`bind_declared`), and refusing any
 /// other with one message naming the parameter, its type and the field's. An integer, a date or
@@ -575,13 +747,17 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
     let ty = if borrowed { quote!(::std::string::String) } else { ty.clone() };
     let shown = ty.to_string().replace(' ', "").replace("::reylo::sqlx::types::", "").replace("::std::string::", "").replace("::std::vec::", "");
     // An array type by its element's name, as Postgres writes it: `_text` as `text[]`.
-    let sql = match param.ty.label.as_deref() {
-        Some(label) => match label.rsplit_once('.') {
-            Some((schema, name)) if name.starts_with('_') => format!("{schema}.{}[]", &name[1..]),
-            None if label.starts_with('_') => format!("{}[]", &label[1..]),
-            _ => label.to_string(),
+    let sql = match leaf {
+        types::Leaf::Structured { many: true } => "a list of rows".to_string(),
+        types::Leaf::Structured { many: false } => "a row".to_string(),
+        _ => match param.ty.label.as_deref() {
+            Some(label) => match label.rsplit_once('.') {
+                Some((schema, name)) if name.starts_with('_') => format!("{schema}.{}[]", &name[1..]),
+                None if label.starts_with('_') => format!("{}[]", &label[1..]),
+                _ => label.to_string(),
+            },
+            None => param.ty.short(),
         },
-        None => param.ty.short(),
     };
     let (accepts, codec, body) = match leaf {
         types::Leaf::Via(codec) => {
@@ -599,7 +775,7 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
             };
             (accepts, Some(*codec), body)
         }
-        types::Leaf::Json => {
+        types::Leaf::Json(_) => {
             let body = quote! {
                 impl<T: ::core::clone::Clone + ::reylo::serde::Serialize> #ident for T {
                     type Bound = ::reylo::sqlx::types::Json<T>;
@@ -620,6 +796,39 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
                 }
             };
             (format!("a `Clone` type that converts into `{shown}`"), None, body)
+        }
+        types::Leaf::Codec { ty: wrapper_ty, ctor: wrapper_ctor } => {
+            let body = quote! {
+                impl<T: ::core::clone::Clone + ::core::convert::Into<#ty>> #ident for T {
+                    type Bound = #wrapper_ty;
+                    fn bound(&self) -> Self::Bound {
+                        #wrapper_ctor(::core::convert::Into::into(::core::clone::Clone::clone(self)))
+                    }
+                }
+            };
+            (format!("a `Clone` type that converts into `{shown}`"), None, body)
+        }
+        types::Leaf::Structured { many: false } => {
+            let body = quote! {
+                impl<T: ::reylo::serde::Serialize> #ident for T {
+                    type Bound = ::reylo::__private::JsonText;
+                    fn bound(&self) -> Self::Bound {
+                        ::reylo::__private::json_text(self)
+                    }
+                }
+            };
+            ("a value serde writes".to_string(), None, body)
+        }
+        types::Leaf::Structured { many: true } => {
+            let body = quote! {
+                impl<T: ::reylo::serde::Serialize> #ident for ::std::vec::Vec<T> {
+                    type Bound = ::reylo::__private::JsonText;
+                    fn bound(&self) -> Self::Bound {
+                        ::reylo::__private::json_text(self)
+                    }
+                }
+            };
+            ("a `Vec` of values serde writes".to_string(), None, body)
         }
         _ => {
             let body = quote! {
@@ -822,7 +1031,13 @@ pub fn field_ident(name: &str, span: Span) -> syn::Result<Ident> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || name.starts_with(|c: char| c.is_ascii_digit()) || matches!(name, "self" | "Self" | "super" | "crate" | "_") {
         return Err(syn::Error::new(span, format!("the column {name:?} is no Rust name: give it one with `as`")));
     }
-    Ok(syn::parse_str::<Ident>(name).unwrap_or_else(|_| Ident::new_raw(name, span)))
+    // Rust 2024 reserves `gen`, which syn still reads as an identifier.
+    if name != "gen" {
+        if let Ok(ident) = syn::parse_str::<Ident>(name) {
+            return Ok(ident);
+        }
+    }
+    Ok(Ident::new_raw(name, span))
 }
 
 #[cfg(test)]
@@ -836,7 +1051,32 @@ mod tests {
             assert!(field_ident(name, Span::call_site()).is_err(), "{name}");
         }
         assert_eq!(field_ident("type", Span::call_site()).unwrap().to_string(), "r#type");
+        assert_eq!(field_ident("gen", Span::call_site()).unwrap().to_string(), "r#gen");
         assert_eq!(field_ident("name", Span::call_site()).unwrap().to_string(), "name");
+    }
+
+    #[test]
+    fn only_an_expression_takes_positional_arguments_and_moves_their_values() {
+        let mut analysis = serde_json::json!({
+            "style": "positional", "columns": [],
+            "params": [
+                { "name": "1", "type": { "kind": "array", "element": { "type": { "kind": "integer", "bits": 32, "label": "int4" } }, "label": "_int4" } },
+                { "name": "2", "type": { "kind": "json", "label": "jsonb" } }
+            ],
+            "rewritten": { "sql": "update users set data = $2 where id = any($1)", "order": ["1", "2"] }
+        });
+        let db = super::Dialect::Postgres;
+        let options = super::Options::default();
+        let span = Span::call_site();
+        assert!(super::items(db, options, &analysis, span).unwrap_err().to_string().contains("name each parameter"));
+        let call = |analysis: &serde_json::Value, args: Vec<syn::Expr>| super::expression(db, options, analysis, span, &args.into_iter().collect(), Default::default());
+        let args = || vec![syn::parse_quote!(ids), syn::parse_quote!(doc)];
+        let tokens = call(&analysis, args()).unwrap().to_string().replace(' ', "");
+        assert!(tokens.contains(".bind(self._1).bind(self._2)"), "{tokens}");
+        assert!(call(&analysis, vec![]).unwrap_err().to_string().contains("expected 2, got 0"));
+        assert!(call(&analysis, vec![syn::parse_quote!(ids = list), syn::parse_quote!(doc)]).unwrap_err().to_string().contains("without a name"));
+        analysis["params"][1]["name"] = "3".into();
+        assert!(call(&analysis, args()).unwrap_err().to_string().contains("parameter 2 is missing"));
     }
 
     /// The module of `params`, each with the type written beside it in the crate's own `Params`.
@@ -871,5 +1111,43 @@ mod tests {
         assert!(module.contains("\"theparameter`id`isint4,andtakesa`Clone`typethatconvertsinto`i32`,not`{Self}`\""), "{module}");
         assert!(module.contains("#[diagnostic::do_not_recommend]"), "{module}");
         assert!(module.contains("theparameter`names`istext[],andtakesa`Clone`typethatconvertsinto`String`"), "{module}");
+    }
+
+    #[test]
+    fn structured_parameters_bind_as_json_text_and_support_overrides() {
+        let row_ty = serde_json::json!({
+            "kind": "struct",
+            "fields": [
+                { "name": "id", "type": { "kind": "integer", "bits": 64, "label": "int8" } },
+                { "name": "status", "type": { "kind": "string", "label": "text" }, "optional": true },
+                { "name": "note", "type": { "kind": "string", "label": "text" }, "nullable": true, "optional": true }
+            ]
+        });
+        let params = serde_json::json!([
+            { "name": "events", "type": { "kind": "array", "element": { "type": row_ty } } },
+            { "name": "one", "type": row_ty }
+        ]);
+        let analysis = serde_json::json!({
+            "columns": [],
+            "params": params,
+            "rewritten": { "sql": "select 1", "order": ["events", "one"] }
+        });
+        let inline = super::expression(super::Dialect::Postgres, super::Options::default(), &analysis, Span::call_site(), &Default::default(), Default::default());
+        assert!(inline.unwrap_err().to_string().contains("use `#[reylo::sql]` for the structured parameter `events`"));
+        let generated = super::module(super::Dialect::Postgres, super::Options::default(), &analysis, Span::call_site(), &super::Overrides::default(), false)
+            .unwrap()
+            .tokens
+            .to_string()
+            .replace(' ', "");
+        assert!(generated.contains("pubstructEvent{"), "{generated}");
+        assert!(generated.contains("pubstructOne{"), "{generated}");
+        assert!(generated.contains("pubstructParams{pubevents:::std::vec::Vec<Event>,pubone:One,}"), "{generated}");
+        assert!(generated.contains(".bind(::reylo::__private::json_text(&self.events)).bind(::reylo::__private::json_text(&self.one))"), "{generated}");
+
+        let overridden = declared(params, &[("events", "Vec<crate::MyEvent>"), ("one", "crate::MyEvent")]);
+        assert!(overridden.contains("impl<T:::reylo::serde::Serialize>__ReyloParam0for::std::vec::Vec<T>{typeBound=::reylo::__private::JsonText;"), "{overridden}");
+        assert!(overridden.contains("theparameter`events`isalistofrows,andtakesa`Vec`ofvaluesserdewrites,not`{Self}`"), "{overridden}");
+        assert!(overridden.contains("impl<T:::reylo::serde::Serialize>__ReyloParam1forT{typeBound=::reylo::__private::JsonText;"), "{overridden}");
+        assert!(overridden.contains("theparameter`one`isarow,andtakesavalueserdewrites,not`{Self}`"), "{overridden}");
     }
 }

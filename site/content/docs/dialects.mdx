@@ -1,0 +1,26 @@
+---
+title: Dialects
+description: Databases supported by Reylo, with per-dialect references for types, nullability, drivers, and edge cases on Postgres, MySQL, SQLite, ClickHouse, and SQL Server.
+---
+
+Reylo infers query types directly from your live database across five SQL dialects. Pick a database below for supported versions and dialect rules:
+
+<LinkCards>
+  <LinkCard title="Postgres" href="/docs/postgres" icon="postgres" description="Postgres 14 to 19, enums, domains, ranges, JSON Schema, pgvector, and 10+ drivers." />
+  <LinkCard title="MySQL" href="/docs/mysql" icon="mysql" description="MySQL 8.0 and 8.4+, MariaDB, strict SQL modes, JSON constructors, and mysql2 or PlanetScale." />
+  <LinkCard title="SQLite" href="/docs/sqlite" icon="sqlite" description="Bundled SQLite 3.54, STRICT tables, expression nullability, D1, Turso, and Durable Objects." />
+  <LinkCard title="ClickHouse" href="/docs/clickhouse" icon="clickhouse" badge="Preview" description="Declared parameter types, arrays, tuples, maps, LowCardinality, and HTTP client setup." />
+  <LinkCard title="SQL Server" href="/docs/sqlserver" icon="sqlserver" badge="Preview" description="T-SQL parameter types, FOR JSON, Entra ID authentication, and mssql or tedious drivers." />
+</LinkCards>
+
+## Overview
+
+Each dialect's supported server versions and connection scheme:
+
+| Database | Versions | URL scheme | Migrations |
+| --- | --- | --- | --- |
+| **[Postgres](/docs/postgres)** | 14 to 19 | `postgres://`, `postgresql://` | [Postgres migrations](/docs/migrate/postgres) |
+| **[MySQL](/docs/mysql)** | 8.0.38 and 8.4+ | `mysql://`, `mariadb://` | [MySQL migrations](/docs/migrate/mysql) |
+| **[SQLite](/docs/sqlite)** | Bundled 3.54, libSQL, Turso | `sqlite:` | [SQLite migrations](/docs/migrate/sqlite) |
+| **[ClickHouse](/docs/clickhouse)** | Preview | `clickhouse+http://`, `clickhouse+https://` | Queries only |
+| **[SQL Server](/docs/sqlserver)** | Preview | `sqlserver://`, `mssql://` | Preview |

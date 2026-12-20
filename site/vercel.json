@@ -4,6 +4,9 @@
   "buildCommand": "pnpm run build",
   "outputDirectory": "build/client",
   "functions": {
+    "api/sections.mjs": {
+      "includeFiles": "build/{sections.json,client/docs/**/index.html}"
+    },
     "api/play/*.mjs": {
       "memory": 1024,
       "maxDuration": 30,
@@ -126,7 +129,7 @@
       }
     },
     {
-      "src": "^/docs/(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|protocol|migrate)/?$",
+      "src": "^/docs/(typescript|rust|configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|prisma-postgres|d1|turso|hyperdrive|aurora-dsql|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|sqlx|linting|codegen|database-per-tenant|lsp|typedefs|protocol|migrate)/?$",
       "has": [
         {
           "type": "header",
@@ -135,6 +138,21 @@
         }
       ],
       "dest": "/docs/$1.md",
+      "headers": {
+        "Content-Type": "text/markdown; charset=utf-8",
+        "Vary": "Accept"
+      }
+    },
+    {
+      "src": "^/docs/typescript/(api|primitives|inference|dynamic-queries|observability)/?$",
+      "has": [
+        {
+          "type": "header",
+          "key": "accept",
+          "value": "^(?:(?!(?:^|,)\\s*text/html(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$))).)*(?:^|,)\\s*text/(?:x-)?markdown(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$)).*$"
+        }
+      ],
+      "dest": "/docs/typescript/$1.md",
       "headers": {
         "Content-Type": "text/markdown; charset=utf-8",
         "Vary": "Accept"
@@ -171,6 +189,16 @@
       }
     },
     {
+      "src": "^(/docs(?:/[a-z0-9-]+)*)/?$",
+      "has": [
+        {
+          "type": "query",
+          "key": "section"
+        }
+      ],
+      "dest": "/api/sections?doc=$1"
+    },
+    {
       "src": "^/migrate/?$",
       "has": [
         {
@@ -186,7 +214,7 @@
       }
     },
     {
-      "src": "^/deslop/?$",
+      "src": "^/typescript/?$",
       "has": [
         {
           "type": "header",
@@ -194,14 +222,14 @@
           "value": "^(?:(?!(?:^|,)\\s*text/html(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$))).)*(?:^|,)\\s*text/(?:x-)?markdown(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$)).*$"
         }
       ],
-      "dest": "/deslop.md",
+      "dest": "/docs/typescript.md",
       "headers": {
         "Content-Type": "text/markdown; charset=utf-8",
         "Vary": "Accept"
       }
     },
     {
-      "src": "^/deslop/([a-z0-9-]+)/?$",
+      "src": "^/rust/?$",
       "has": [
         {
           "type": "header",
@@ -209,7 +237,7 @@
           "value": "^(?:(?!(?:^|,)\\s*text/html(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$))).)*(?:^|,)\\s*text/(?:x-)?markdown(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$)).*$"
         }
       ],
-      "dest": "/deslop/$1.md",
+      "dest": "/docs/rust.md",
       "headers": {
         "Content-Type": "text/markdown; charset=utf-8",
         "Vary": "Accept"
@@ -246,10 +274,80 @@
       }
     },
     {
-      "src": "^/(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs)(?:/|/index\\.html)$",
+      "src": "^/(configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs)(?:/|/index\\.html)$",
       "status": 308,
       "headers": {
         "Location": "/docs/$1"
+      }
+    },
+    {
+      "src": "^/(?:docs/)?cli(?:/|/index\\.html)?$",
+      "status": 308,
+      "headers": {
+        "Location": "/docs/reylo/cli"
+      }
+    },
+    {
+      "src": "^/(?:docs/)?cli\\.md/?$",
+      "status": 308,
+      "headers": {
+        "Location": "/docs/reylo/cli.md"
+      }
+    },
+    {
+      "src": "^/(?:docs/)?inference(?:/|/index\\.html)?$",
+      "status": 308,
+      "headers": {
+        "Location": "/docs#inference"
+      }
+    },
+    {
+      "src": "^/(?:docs/)?inference\\.md/?$",
+      "status": 308,
+      "headers": {
+        "Location": "/docs.md"
+      }
+    },
+    {
+      "src": "^/docs/typescript/parameters(?:/|/index\\.html)?$",
+      "status": 308,
+      "headers": {
+        "Location": "/docs/typescript/inference"
+      }
+    },
+    {
+      "src": "^/docs/typescript/parameters\\.md/?$",
+      "status": 308,
+      "headers": {
+        "Location": "/docs/typescript/inference.md"
+      }
+    },
+    {
+      "src": "^/(?:docs/)?faq(?:/|/index\\.html)?$",
+      "status": 308,
+      "headers": {
+        "Location": "/docs"
+      }
+    },
+    {
+      "src": "^/(?:docs/)?faq\\.md/?$",
+      "status": 308,
+      "headers": {
+        "Location": "/docs.md"
+      }
+    },
+    {
+      "src": "^/(?:docs/)?custom-lint-rules(?:/|/index\\.html)?$",
+      "status": 308,
+      "headers": {
+        "Location": "/docs/linting#custom-lint-rules"
+      }
+    },
+    {
+      "src": "^/(?:docs/)?custom-lint-rules\\.md/?$",
+      "status": 308,
+      "headers": {
+        "Location": "/docs/linting.md"
       }
     },
     {
@@ -281,7 +379,7 @@
       }
     },
     {
-      "src": "^/(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|migrate)\\.md/$",
+      "src": "^/(typescript|rust|configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|migrate)\\.md/$",
       "status": 308,
       "headers": {
         "Location": "/docs/$1.md"
@@ -290,18 +388,23 @@
   ],
   "redirects": [
     {
-      "source": "/typescript",
-      "destination": "/docs/typescript",
-      "permanent": true
-    },
-    {
-      "source": "/rust",
-      "destination": "/docs/rust",
-      "permanent": true
-    },
-    {
       "source": "/inference",
-      "destination": "/docs/inference",
+      "destination": "/docs#inference",
+      "permanent": true
+    },
+    {
+      "source": "/docs/inference",
+      "destination": "/docs#inference",
+      "permanent": true
+    },
+    {
+      "source": "/docs/typescript/parameters",
+      "destination": "/docs/typescript/inference",
+      "permanent": true
+    },
+    {
+      "source": "/docs/typescript/parameters.md",
+      "destination": "/docs/typescript/inference.md",
       "permanent": true
     },
     {
@@ -311,7 +414,17 @@
     },
     {
       "source": "/faq",
-      "destination": "/docs/faq",
+      "destination": "/docs",
+      "permanent": true
+    },
+    {
+      "source": "/docs/faq",
+      "destination": "/docs",
+      "permanent": true
+    },
+    {
+      "source": "/docs/custom-lint-rules",
+      "destination": "/docs/linting#custom-lint-rules",
       "permanent": true
     },
     {
@@ -411,7 +524,12 @@
     },
     {
       "source": "/cli",
-      "destination": "/docs/cli",
+      "destination": "/docs/reylo/cli",
+      "permanent": true
+    },
+    {
+      "source": "/docs/cli",
+      "destination": "/docs/reylo/cli",
       "permanent": true
     },
     {
@@ -460,7 +578,7 @@
       "permanent": true
     },
     {
-      "source": "/:page(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|migrate).md",
+      "source": "/:page(typescript|rust|configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|migrate).md",
       "destination": "/docs/:page.md",
       "permanent": true
     },
@@ -491,7 +609,7 @@
     },
     {
       "source": "/observability",
-      "destination": "/docs/typescript#observability",
+      "destination": "/docs/typescript/observability",
       "permanent": true
     },
     {
@@ -518,11 +636,36 @@
       "source": "/details",
       "destination": "/docs/configuration",
       "permanent": true
+    },
+    {
+      "source": "/deslop",
+      "destination": "https://dbdeslop.com/",
+      "permanent": true
+    },
+    {
+      "source": "/deslop/",
+      "destination": "https://dbdeslop.com/",
+      "permanent": true
+    },
+    {
+      "source": "/deslop.md",
+      "destination": "https://dbdeslop.com/index.md",
+      "permanent": true
+    },
+    {
+      "source": "/deslop/:slug",
+      "destination": "https://dbdeslop.com/:slug",
+      "permanent": true
+    },
+    {
+      "source": "/deslop/:slug/",
+      "destination": "https://dbdeslop.com/:slug",
+      "permanent": true
     }
   ],
   "headers": [
     {
-      "source": "/:page(|docs|migrate|blog|play)",
+      "source": "/:page(|docs|migrate|typescript|rust|blog|play)",
       "headers": [
         {
           "key": "Vary",
@@ -531,7 +674,7 @@
       ]
     },
     {
-      "source": "/:page(docs|migrate|blog)/",
+      "source": "/:page(docs|migrate|typescript|rust|blog)/",
       "headers": [
         {
           "key": "Vary",
@@ -540,7 +683,7 @@
       ]
     },
     {
-      "source": "/docs/:page(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|protocol|migrate)",
+      "source": "/docs/:page(typescript|rust|configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|prisma-postgres|d1|turso|hyperdrive|aurora-dsql|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|sqlx|linting|codegen|database-per-tenant|lsp|typedefs|protocol|migrate)",
       "headers": [
         {
           "key": "Vary",
@@ -549,7 +692,25 @@
       ]
     },
     {
-      "source": "/docs/:page(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|protocol|migrate)/",
+      "source": "/docs/:page(typescript|rust|configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|prisma-postgres|d1|turso|hyperdrive|aurora-dsql|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|sqlx|linting|codegen|database-per-tenant|lsp|typedefs|protocol|migrate)/",
+      "headers": [
+        {
+          "key": "Vary",
+          "value": "Accept"
+        }
+      ]
+    },
+    {
+      "source": "/docs/typescript/:sub(api|primitives|inference|dynamic-queries|observability)",
+      "headers": [
+        {
+          "key": "Vary",
+          "value": "Accept"
+        }
+      ]
+    },
+    {
+      "source": "/docs/typescript/:sub(api|primitives|inference|dynamic-queries|observability)/",
       "headers": [
         {
           "key": "Vary",
@@ -586,42 +747,6 @@
     },
     {
       "source": "/docs/migrate/:sub(usage|dialects|deployment|postgres|mysql|sqlite|cli|compare)/",
-      "headers": [
-        {
-          "key": "Vary",
-          "value": "Accept"
-        }
-      ]
-    },
-    {
-      "source": "/deslop",
-      "headers": [
-        {
-          "key": "Vary",
-          "value": "Accept"
-        }
-      ]
-    },
-    {
-      "source": "/deslop/",
-      "headers": [
-        {
-          "key": "Vary",
-          "value": "Accept"
-        }
-      ]
-    },
-    {
-      "source": "/deslop/:slug",
-      "headers": [
-        {
-          "key": "Vary",
-          "value": "Accept"
-        }
-      ]
-    },
-    {
-      "source": "/deslop/:slug/",
       "headers": [
         {
           "key": "Vary",

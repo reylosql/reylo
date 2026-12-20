@@ -2,10 +2,11 @@
 //!
 //! Syntax errors come from the dialect's tree on every edit. Once the text has been still for a moment, a file of one statement is analyzed on the project's database, as `reylo analyze` analyzes it, for its diagnostics and the types hover shows. A table's columns are read from the catalog, each type as its declaration writes it in the names a statement's hover uses ([`declared`]). Completion and go-to-definition read the statement's tokens, the database's columns and the `CREATE TABLE`s under the project's `reylo/` directory.
 //!
-//! Everything that can wait runs off the message loop, each on a thread of its own: finding a project (its URL may run a command), analyzing a statement, and reading the schema. So a locked table or a silent server never holds up the editor, and requests are answered from what was last read.
+//! Everything that can wait runs off the message loop: finding a project (its URL may run a command), analyzing a statement, and reading the schema. Analyses and schema reads have separate pools, each serving projects in turn.
 
 mod declared;
 pub(crate) mod reading;
+mod schedule;
 
 use crate::analyze::Session;
 use reading::{catalog_key, created_tables, for_grammar, items, key, output_column, scopes, select_list, tokens, Class, Created, Lines, Named, Scopes, Source, SourceKind, Tok, RESERVED};
@@ -15,11 +16,13 @@ use reylo_engine_core::api::Analysis;
 use reylo_engine_core::dialect::Dialect as Engine;
 use reylo_engine_core::types::Type;
 use reylo_migrate::db::Db;
+use schedule::{Job, Pool, Turn};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use syntax::Dialect;
 
@@ -99,17 +102,18 @@ pub fn run(args: &[String]) -> i32 {
         let _ = from_client.send(Event::Closed);
     });
     let (locate, locate_jobs) = mpsc::channel();
-    let (analyze, analyze_jobs) = mpsc::channel();
-    let (read, read_jobs) = mpsc::channel();
+    // A session's connection driver must keep running even when the worker that opened
+    // it is busy with a different project. Only the drivers run on the runtime's thread.
+    let runtime = Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().expect("a runtime"));
+    let analyze = Pool::start(runtime.clone(), events.clone());
+    let read = Pool::start(runtime, events.clone());
     let locator = Locator { events: events.clone(), forced, allow_commands, analyze: analyze.clone(), read: read.clone(), places: HashMap::new() };
     std::thread::spawn(move || locator.run(locate_jobs));
-    let analyzer = Analyzer { events: events.clone(), places: Places::new() };
-    // The analyzer walks each analysis it gets back, as deep as the statement nests, so it works
-    // on the engine's stack, as the command itself does.
-    std::thread::spawn(move || reylo_engine_core::stack::host(|| analyzer.run(analyze_jobs)));
-    let reader = Reader { events, places: Places::new() };
-    std::thread::spawn(move || reader.run(read_jobs));
-    Server::new(locate, analyze, read).serve(inbox)
+    let mut server = Server::new(locate, analyze, read);
+    let code = server.serve(inbox);
+    server.analyze.stop();
+    server.read.stop();
+    code
 }
 
 /// Each dialect by the name a project's URL and `--dialect` give it. `USAGE` and the VS Code extension's `reylo.dialect` setting list these names, which a test holds them to.
@@ -257,14 +261,14 @@ enum LocateJob {
     Files { place: PlaceId },
 }
 
-/// What the analyzing thread is asked.
+/// What the analysis pool is asked.
 enum AnalyzeJob {
     Register { place: PlaceId, database: Option<(String, Engine)>, base: PathBuf, project: Option<Box<Project>> },
     /// `epoch`: which submission of the document this is, even if its text hasn't changed.
     Statement { uri: String, place: PlaceId, text: String, epoch: u64 },
 }
 
-/// What the schema-reading thread is asked.
+/// What the schema pool is asked.
 enum ReadJob {
     Register { place: PlaceId, dialect: Dialect, database: Option<(String, Engine)>, base: PathBuf },
     Schema { place: PlaceId },
@@ -307,8 +311,8 @@ struct Locator {
     forced: Option<Dialect>,
     /// Whether the user, outside the project, allowed a `$(command)` in its `direct_url`.
     allow_commands: bool,
-    analyze: Sender<AnalyzeJob>,
-    read: Sender<ReadJob>,
+    analyze: Arc<Pool<AnalyzeJob>>,
+    read: Arc<Pool<ReadJob>>,
     places: HashMap<PathBuf, Located>,
 }
 
@@ -344,10 +348,11 @@ impl Locator {
         }
         let refused = || format!("{}: direct_url runs a command, which reylo lsp runs only with --allow-url-command, so its files get no database", key.display());
         let read = project.map(|p| if p.url_runs_command() && !self.allow_commands { Err(refused()) } else { p.analysis_url() });
-        let problem = resolved.as_ref().err().cloned().or_else(|| read.as_ref().and_then(|r| r.as_ref().err().cloned()));
+        let home = project.map(Project::home);
+        let problem = resolved.as_ref().err().cloned().or_else(|| read.as_ref().and_then(|r| r.as_ref().err().cloned())).or_else(|| home.as_ref().and_then(|h| h.as_ref().err().cloned()));
         let url = read.and_then(|r| r.ok().flatten()).map(|(url, _)| url).filter(|u| !u.is_empty());
         let named = url.as_deref().and_then(project::dialect_of);
-        let home = project.map_or_else(|| dir.join("reylo"), |p| p.root.join(p.config.dir.as_deref().unwrap_or("reylo")));
+        let home = home.and_then(Result::ok).unwrap_or_else(|| dir.join("reylo"));
         // The project's database decides; `--dialect` is for the file that has none.
         // A URL whose command wasn't run still says its dialect, where it opens with a scheme, and that's enough for syntax errors.
         let unrun = project.filter(|p| p.url_runs_command() && !self.allow_commands).and_then(|p| p.config.direct_url.as_deref()).and_then(project::dialect_of);
@@ -362,56 +367,142 @@ impl Locator {
         self.places.insert(key.clone(), Located { generation, signature: now, dialect, home, url: url.clone(), read_at: Instant::now(), said: problem });
         if let Some(dialect) = dialect.filter(|_| changed) {
             let database = url.zip(named);
-            let _ = self.read.send(ReadJob::Register { place: place.clone(), dialect, database: database.clone(), base: key.clone() });
-            let _ = self.analyze.send(AnalyzeJob::Register { place: place.clone(), database, base: key, project: resolved.ok().map(Box::new) });
+            self.read.send(ReadJob::Register { place: place.clone(), dialect, database: database.clone(), base: key.clone() });
+            self.analyze.send(AnalyzeJob::Register { place: place.clone(), database, base: key, project: resolved.ok().map(Box::new) });
         }
         (place, dialect)
     }
 }
 
-/// The analyzing thread's side of a project.
+/// A project's analysis sessions.
 struct AnalysisPlace {
+    id: PlaceId,
     database: Option<(String, Engine)>,
     base: PathBuf,
     project: Option<Box<Project>>,
     /// A session for each package whose files it has analyzed, opened on the SQLite engines that
     /// package's app runs on, as packages that take one project from above share its place.
-    sessions: HashMap<PathBuf, Session>,
+    sessions: HashMap<PathBuf, Opened>,
+}
+
+/// A package's session, and the statements reading what it has learned since it last forgot.
+struct Opened {
+    session: Session,
+    group: Option<Group>,
+    /// The newest place sent when a group's witness last moved, or the database gave none: a
+    /// statement sent no later reads afresh, so that a server written to all the time costs one
+    /// analysis more for each burst, and one that gives no witness is asked once.
+    moved: u64,
+}
+
+impl Opened {
+    /// Forgets what the session knew for the statement taken at `turn`, which starts a group where
+    /// one sent after it and before it was taken can join and the database gives a witness. `Err`
+    /// where the witness took too long.
+    fn start(&mut self, runtime: &tokio::runtime::Runtime, turn: Turn, url: &str) -> Result<(), tokio::time::error::Elapsed> {
+        self.session.forget();
+        self.group = None;
+        if turn.newest > turn.sent && turn.sent > self.moved {
+            match runtime.block_on(async { tokio::time::timeout(TIMEOUT, self.session.witness(url)).await })? {
+                Some(witness) => self.group = Some(Group::new(turn, witness)),
+                None => self.moved = turn.newest,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Statements that read what their session learned since the first of them forgot what it knew: the
+/// first, then those sent before it was taken. Each was sent before anything the session now knows
+/// was read, so none reads an answer older than its own text; one sent later, such as an edit made
+/// since, starts a group of its own. What a statement asks that the group hasn't read is read as it
+/// asks, after what the group read, so a change to the schema between the two could pair a column
+/// the change made with a fact read before it, an answer no schema gave. A group so holds only while
+/// the database's witness stands ([`Session::witness`]), read before the first statement reads
+/// anything: where the one read after a statement's analysis is the same, nothing changed between,
+/// and where it moved, the statement is analyzed again afresh. A database that gives no witness
+/// keeps no group. A statement whose describe the group has read, the same text or one its
+/// placeholders alone tell apart, takes none of its tables' locks until its plan, which waits for a
+/// change under way as its own describe would; one whose diagnostics leave nothing to plan starts
+/// a group of its own.
+struct Group {
+    /// The newest place sent when the first was taken ([`Turn::newest`]).
+    closed: u64,
+    /// The witness read before the first read anything.
+    witness: String,
+    /// The texts its statements' analyses described ([`Analysis::rewritten`]), each by its hash.
+    described: HashSet<u64>,
+}
+
+impl Group {
+    /// The group of the statement taken at `turn`, whose session's witness read `witness` before it
+    /// read anything.
+    fn new(turn: Turn, witness: String) -> Group {
+        Group { closed: turn.newest, witness, described: HashSet::new() }
+    }
+
+    /// Whether a statement taken at `turn` joins `group`; if not, the group ends.
+    fn join(group: &mut Option<Group>, turn: Turn) -> bool {
+        if group.as_ref().is_some_and(|g| turn.sent <= g.closed) {
+            return true;
+        }
+        *group = None;
+        false
+    }
+}
+
+/// A described text as a [`Group`] tells one from another.
+fn hashed(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
 struct Analyzer {
     events: Sender<Event>,
-    places: Places<AnalysisPlace>,
+    place: Option<AnalysisPlace>,
 }
 
-impl Analyzer {
-    fn run(mut self, queue: Receiver<AnalyzeJob>) {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
-        while let Ok(first) = queue.recv() {
-            // What piled up while the last one ran: only the newest text of each document.
-            let mut batch = vec![first];
-            batch.extend(queue.try_iter());
-            let mut seen = HashSet::new();
-            let mut wanted = Vec::with_capacity(batch.len());
-            for job in batch.into_iter().rev() {
-                if !matches!(&job, AnalyzeJob::Statement { uri, .. } if !seen.insert(uri.clone())) {
-                    wanted.push(job);
-                }
-            }
-            for job in wanted.into_iter().rev() {
-                match job {
-                    AnalyzeJob::Register { place, database, base, project } => {
-                        let kept = self.places.remove(&place).filter(|p| p.database == database);
-                        self.places.insert(place, AnalysisPlace { database, base, project, sessions: kept.map(|p| p.sessions).unwrap_or_default() });
-                    }
-                    AnalyzeJob::Statement { uri, place, text, epoch } => self.analyze(&runtime, uri, place, text, epoch),
-                }
-            }
+impl Job for AnalyzeJob {
+    type Worker = Analyzer;
+
+    fn worker(events: Sender<Event>) -> Analyzer {
+        Analyzer { events, place: None }
+    }
+
+    fn root(&self) -> &Path {
+        match self {
+            Self::Register { place, .. } | Self::Statement { place, .. } => &place.root,
         }
     }
 
+    fn document(&self) -> Option<&str> {
+        match self {
+            Self::Register { .. } => None,
+            Self::Statement { uri, .. } => Some(uri),
+        }
+    }
+
+    fn run(self, worker: &mut Analyzer, runtime: &tokio::runtime::Runtime, turn: Turn) {
+        match self {
+            Self::Register { place, database, base, project } => {
+                let kept = worker.place.take().filter(|p| p.database == database);
+                let mut sessions = kept.map(|p| p.sessions).unwrap_or_default();
+                // No group runs across a registration.
+                for opened in sessions.values_mut() {
+                    opened.group = None;
+                }
+                worker.place = Some(AnalysisPlace { id: place, database, base, project, sessions });
+            }
+            Self::Statement { uri, place, text, epoch } => worker.analyze(runtime, uri, place, text, epoch, turn),
+        }
+    }
+}
+
+impl Analyzer {
     fn unavailable(&mut self, key: &PlaceId, uri: String, epoch: u64, why: String, keep_session: bool) {
-        if let Some(place) = self.places.get_mut(key) {
+        if let Some(place) = self.place.as_mut().filter(|p| &p.id == key) {
             if !keep_session {
                 place.sessions.clear();
             }
@@ -420,8 +511,8 @@ impl Analyzer {
     }
 
     /// Analyzes a file of one statement on its database.
-    fn analyze(&mut self, runtime: &tokio::runtime::Runtime, uri: String, key: PlaceId, text: String, epoch: u64) {
-        let Some(place) = self.places.get_mut(&key) else { return };
+    fn analyze(&mut self, runtime: &tokio::runtime::Runtime, uri: String, key: PlaceId, text: String, epoch: u64, turn: Turn) {
+        let Some(place) = self.place.as_mut().filter(|p| p.id == key) else { return };
         let Some((url, name)) = place.database.clone() else { return };
         // The package of the file, whose app's SQLite engines its statements are read with.
         let env: HashMap<String, String> = std::env::vars_os().map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned())).collect();
@@ -431,7 +522,7 @@ impl Analyzer {
             match opened {
                 Ok(Ok(mut session)) => match runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.for_an_editor(LOCK_WAIT_SECONDS)).await }) {
                     Ok(Ok(())) => {
-                        place.sessions.insert(app.clone(), session);
+                        place.sessions.insert(app.clone(), Opened { session, group: None, moved: 0 });
                     }
                     Ok(Err(why)) => return self.unavailable(&key, uri, epoch, why, false),
                     Err(_) => return self.unavailable(&key, uri, epoch, format!("the database took more than {} seconds to set up a session", TIMEOUT.as_secs()), false),
@@ -440,49 +531,137 @@ impl Analyzer {
                 Err(_) => return self.unavailable(&key, uri, epoch, format!("the database took more than {} seconds to connect", TIMEOUT.as_secs()), false),
             }
         }
-        let session = place.sessions.get_mut(&app).expect("opened above");
-        let version = reylo_engine_core::types::DialectVersion { name: name.name().to_string(), version: session.version().to_string() };
+        let opened = place.sessions.get_mut(&app).expect("opened above");
+        let version = reylo_engine_core::types::DialectVersion { name: name.name().to_string(), version: opened.session.version().to_string() };
         // The schema may have changed since the last analysis, which an editor can't tell the session.
-        session.forget();
-        let result = runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.analyze(&text)).await });
-        let lines = Lines::new(&text);
-        let (analysis, found) = match result {
-            Ok(Ok(analysis)) => {
-                let diagnostics = crate::analyze::descriptor(&text, &analysis, version, name, place.project.as_deref()).diagnostics;
-                let mut found: Vec<Value> = diagnostics.iter().map(|d| diagnostic(&text, &lines, byte_of(&text, d.start), byte_of(&text, d.end), &d.message, d.code.as_deref())).collect();
-                // A table the statement reads whole, where an index could narrow the read, is a
-                // warning on the table's name. A plan that fails or runs out of time says nothing.
-                if found.is_empty() {
-                    let planned = runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.scans(&text, &analysis)).await });
-                    // A plan cut off part way may leave its transaction open on the session, which
-                    // is given up on, as an analysis that runs out of time is.
-                    if planned.is_err() {
-                        place.sessions.remove(&app);
-                    }
-                    if let Ok(Ok(planned)) = planned {
+        let unanswered = || format!("the database took more than {} seconds to answer", TIMEOUT.as_secs());
+        let mut joined = Group::join(&mut opened.group, turn);
+        if !joined && opened.start(runtime, turn, &url).is_err() {
+            return self.unavailable(&key, uri, epoch, unanswered(), false);
+        }
+        let project = place.project.as_deref();
+        let analyzed = |session: &mut Session| runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.analyze(&text)).await });
+        // Whether the group has yet to read the describe of the statement `result` analyzed, which
+        // it now has.
+        let unread = |group: &mut Option<Group>, result: &Result<Result<Analysis, Failure>, tokio::time::error::Elapsed>| match (result, group) {
+            (Ok(Ok(analysis)), Some(group)) => group.described.insert(hashed(&analysis.rewritten.sql)),
+            _ => true,
+        };
+        let result = analyzed(&mut opened.session);
+        let repeated = !unread(&mut opened.group, &result);
+        let mut outcome = read(runtime, &mut opened.session, &text, result, name, &version, project);
+        // One whose describe the group had read, which nothing planned, starts a group of its own
+        // ([`Group`]).
+        if joined && repeated && matches!(outcome, Read::Found(_, _, Plan::Skipped)) {
+            joined = false;
+            if opened.start(runtime, turn, &url).is_err() {
+                return self.unavailable(&key, uri, epoch, unanswered(), false);
+            }
+            let result = analyzed(&mut opened.session);
+            unread(&mut opened.group, &result);
+            outcome = read(runtime, &mut opened.session, &text, result, name, &version, project);
+        }
+        // A statement that read what its group learned stands only where nothing changed while it
+        // read, its plan's wait for its tables' locks included, so the witness is read after the
+        // plan. A plan that gave up on a lock met a change under way, which the next analysis reads
+        // once it ends, and one cut off part way leaves the session to be given up on.
+        if joined && !matches!(outcome, Read::Unavailable(..)) {
+            if let Read::Found(_, _, Plan::Failed(Failure::Locked(message))) = &outcome {
+                let message = message.clone();
+                opened.group = None;
+                return self.unavailable(&key, uri, epoch, message, true);
+            }
+            if matches!(outcome, Read::Found(_, _, Plan::Cut)) {
+                return self.unavailable(&key, uri, epoch, unanswered(), false);
+            }
+            let Ok(witness) = runtime.block_on(async { tokio::time::timeout(TIMEOUT, opened.session.witness(&url)).await }) else {
+                return self.unavailable(&key, uri, epoch, unanswered(), false);
+            };
+            if witness.is_none() || witness.as_deref() != opened.group.as_ref().map(|g| g.witness.as_str()) {
+                opened.group = None;
+                opened.moved = turn.newest;
+                opened.session.forget();
+                let result = analyzed(&mut opened.session);
+                outcome = read(runtime, &mut opened.session, &text, result, name, &version, project);
+            }
+        }
+        // What a statement that didn't finish reading read is left to no other statement.
+        if !matches!(outcome, Read::Found(Some(_), _, Plan::Done | Plan::Skipped)) {
+            opened.group = None;
+        }
+        match outcome {
+            Read::Found(analysis, found, plan) => {
+                // A plan cut off part way may leave its transaction open on the session, which is
+                // given up on, as an analysis that runs out of time is.
+                if matches!(plan, Plan::Cut) {
+                    place.sessions.remove(&app);
+                }
+                let _ = self.events.send(Event::Analyzed { uri, place: key, epoch, analysis, found });
+            }
+            Read::Unavailable(why, keep_session) => self.unavailable(&key, uri, epoch, why, keep_session),
+        }
+    }
+}
+
+/// How a statement's plan ended ([`read`]).
+enum Plan {
+    /// It ran.
+    Done,
+    /// The statement's diagnostics left nothing to plan.
+    Skipped,
+    /// The database refused it, or a lock it waited for was given up on.
+    Failed(Failure),
+    /// It ran out of time part way.
+    Cut,
+}
+
+/// What reading a statement on its session came to ([`read`]).
+enum Read {
+    /// Its analysis, where it has one, what it found, and how its plan ended.
+    Found(Option<Box<Analysis>>, Vec<Value>, Plan),
+    /// Why the database couldn't say, and whether the session stays.
+    Unavailable(String, bool),
+}
+
+/// What the analysis of `text` on `session`, `result`, finds: its diagnostics and, where it has
+/// none, a warning on each table it reads whole where an index could narrow the read. A plan that
+/// fails or runs out of time says nothing.
+fn read(runtime: &tokio::runtime::Runtime, session: &mut Session, text: &str, result: Result<Result<Analysis, Failure>, tokio::time::error::Elapsed>, name: Engine, version: &reylo_engine_core::types::DialectVersion, project: Option<&Project>) -> Read {
+    let lines = Lines::new(text);
+    match result {
+        Ok(Ok(analysis)) => {
+            let diagnostics = crate::analyze::descriptor(text, &analysis, version.clone(), name, project).diagnostics;
+            let mut found: Vec<Value> = diagnostics.iter().map(|d| diagnostic(text, &lines, byte_of(text, d.start), byte_of(text, d.end), &d.message, d.code.as_deref())).collect();
+            let mut plan = Plan::Skipped;
+            if found.is_empty() {
+                plan = Plan::Done;
+                match runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.scans(text, &analysis, &mut crate::analyze::Lease::default())).await }) {
+                    Ok(Ok(planned)) => {
                         for scan in &planned.scans {
-                            let (start, end) = crate::scans::located(crate::scans::grammar(name), &text, scan);
-                            let mut warning = diagnostic(&text, &lines, start, end, &scan.message(name.title()), None);
+                            let (start, end) = crate::scans::located(crate::scans::grammar(name), text, scan);
+                            let mut warning = diagnostic(text, &lines, start, end, &scan.message(name.title()), None);
                             warning["severity"] = json!(2);
                             found.push(warning);
                         }
                     }
+                    Ok(Err(failure)) => plan = Plan::Failed(failure),
+                    Err(_) => plan = Plan::Cut,
                 }
-                (Some(Box::new(analysis)), found)
             }
-            // A wait for another session's lock, given up on, says nothing of the statement: the
-            // session stays, and the next analysis asks again.
-            Ok(Err(Failure::Locked(message))) => return self.unavailable(&key, uri, epoch, message, true),
-            Ok(Err(Failure::Error(message))) => (None, vec![diagnostic(&text, &lines, 0, text.len(), &message, None)]),
-            Ok(Err(failure)) => return self.unavailable(&key, uri, epoch, failure.to_string(), false),
-            Err(_) => return self.unavailable(&key, uri, epoch, format!("the database took more than {} seconds to analyze a statement", TIMEOUT.as_secs()), false),
-        };
-        let _ = self.events.send(Event::Analyzed { uri, place: key, epoch, analysis, found });
+            Read::Found(Some(Box::new(analysis)), found, plan)
+        }
+        // A wait for another session's lock, given up on, says nothing of the statement: the
+        // session stays, and the next analysis asks again.
+        Ok(Err(Failure::Locked(message))) => Read::Unavailable(message, true),
+        Ok(Err(Failure::Error(message))) => Read::Found(None, vec![diagnostic(text, &lines, 0, text.len(), &message, None)], Plan::Skipped),
+        Ok(Err(failure)) => Read::Unavailable(failure.to_string(), false),
+        Err(_) => Read::Unavailable(format!("the database took more than {} seconds to analyze a statement", TIMEOUT.as_secs()), false),
     }
 }
 
-/// The schema-reading thread's side of a project.
+/// A project's schema connection.
 struct ReadPlace {
+    id: PlaceId,
     dialect: Dialect,
     database: Option<(String, Engine)>,
     base: PathBuf,
@@ -494,26 +673,37 @@ struct ReadPlace {
 
 struct Reader {
     events: Sender<Event>,
-    places: Places<ReadPlace>,
+    place: Option<ReadPlace>,
 }
 
-impl Reader {
-    fn run(mut self, queue: Receiver<ReadJob>) {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
-        while let Ok(job) = queue.recv() {
-            match job {
-                ReadJob::Register { place, dialect, database, base } => {
-                    let db = self.places.remove(&place).filter(|p| p.database == database).and_then(|p| p.db);
-                    let file = database.as_ref().filter(|(_, name)| *name == Engine::Sqlite).and_then(|(url, _)| project::sqlite_target(url, &base).ok()).map(|target| reylo_engine::sqlite::ReadableFile::new(&target));
-                    self.places.insert(place, ReadPlace { dialect, database, base, db, file });
-                }
-                ReadJob::Schema { place } => self.read(&runtime, place),
-            }
+impl Job for ReadJob {
+    type Worker = Reader;
+
+    fn worker(events: Sender<Event>) -> Reader {
+        Reader { events, place: None }
+    }
+
+    fn root(&self) -> &Path {
+        match self {
+            Self::Register { place, .. } | Self::Schema { place } => &place.root,
         }
     }
 
+    fn run(self, worker: &mut Reader, runtime: &tokio::runtime::Runtime, _: Turn) {
+        match self {
+            Self::Register { place, dialect, database, base } => {
+                let db = worker.place.take().filter(|p| p.database == database).and_then(|p| p.db);
+                let file = database.as_ref().filter(|(_, name)| *name == Engine::Sqlite).and_then(|(url, _)| project::sqlite_target(url, &base).ok()).map(|target| reylo_engine::sqlite::ReadableFile::new(&target));
+                worker.place = Some(ReadPlace { id: place, dialect, database, base, db, file });
+            }
+            Self::Schema { place } => worker.read(runtime, place),
+        }
+    }
+}
+
+impl Reader {
     fn read(&mut self, runtime: &tokio::runtime::Runtime, key: PlaceId) {
-        let Some(place) = self.places.get_mut(&key) else { return };
+        let Some(place) = self.place.as_mut().filter(|p| p.id == key) else { return };
         let dialect = place.dialect;
         let Some((url, name)) = place.database.clone() else {
             let _ = self.events.send(Event::Read { place: key, tables: Vec::new(), reserved: Vec::new() });
@@ -761,8 +951,8 @@ impl Place {
 
 struct Server {
     locate: Sender<LocateJob>,
-    analyze: Sender<AnalyzeJob>,
-    read: Sender<ReadJob>,
+    analyze: Arc<Pool<AnalyzeJob>>,
+    read: Arc<Pool<ReadJob>>,
     docs: HashMap<String, Doc>,
     places: Places<Place>,
     /// Last resolution per directory, independent of whether its document is still open.
@@ -777,7 +967,7 @@ struct Server {
 }
 
 impl Server {
-    fn new(locate: Sender<LocateJob>, analyze: Sender<AnalyzeJob>, read: Sender<ReadJob>) -> Server {
+    fn new(locate: Sender<LocateJob>, analyze: Arc<Pool<AnalyzeJob>>, read: Arc<Pool<ReadJob>>) -> Server {
         Server { locate, analyze, read, docs: HashMap::new(), places: Places::new(), roots: HashMap::new(), next_epoch: 0, pending: HashMap::new(), retrying: HashSet::new(), initialized: false, shutting_down: false }
     }
 
@@ -931,7 +1121,7 @@ impl Server {
             return;
         }
         place.reading = true;
-        let _ = self.read.send(ReadJob::Schema { place: key.clone() });
+        self.read.send(ReadJob::Schema { place: key.clone() });
         let _ = self.locate.send(LocateJob::Files { place: key.clone() });
     }
 
@@ -962,7 +1152,7 @@ impl Server {
         if (exact && !reading.errors.is_empty()) || reading.statements.len() != 1 {
             return;
         }
-        let _ = self.analyze.send(AnalyzeJob::Statement { uri: uri.to_string(), place: key, text: doc.text.clone(), epoch });
+        self.analyze.send(AnalyzeJob::Statement { uri: uri.to_string(), place: key, text: doc.text.clone(), epoch });
     }
 
     /// Answers one message; the exit code, once the client says to exit.
@@ -1005,6 +1195,8 @@ impl Server {
             _ if !self.initialized => Err((-32002, "the server has not been initialized")),
             "shutdown" => {
                 self.shutting_down = true;
+                self.analyze.stop();
+                self.read.stop();
                 Ok(Value::Null)
             }
             "textDocument/hover" => Ok(self.hover(params)),
@@ -1653,8 +1845,7 @@ mod tests {
     #[test]
     fn a_lookup_cannot_submit_an_edit_or_a_reopened_document() {
         let (locate, lookups) = mpsc::channel();
-        let (analyze, jobs) = mpsc::channel();
-        let mut server = Server::new(locate, analyze, mpsc::channel().0);
+        let mut server = Server::new(locate, Pool::new(mpsc::channel().0), Pool::new(mpsc::channel().0));
         let uri = "file:///app/q.sql";
         let open = json!({ "textDocument": { "uri": uri, "text": "select 1", "version": 1 } });
         let answer = || {
@@ -1665,25 +1856,24 @@ mod tests {
         let first = answer();
         server.notified("textDocument/didChange", &json!({ "textDocument": { "uri": uri, "version": 2 }, "contentChanges": [{ "text": "select 2" }] }));
         server.from_worker(first);
-        assert!(server.docs[uri].place.is_none() && jobs.try_recv().is_err());
+        assert!(server.docs[uri].place.is_none() && server.analyze.take().is_none());
         server.analyze(uri);
         let second = answer();
         server.notified("textDocument/didClose", &open);
         server.notified("textDocument/didOpen", &open);
         server.from_worker(second);
-        assert!(server.docs[uri].place.is_none() && jobs.try_recv().is_err());
+        assert!(server.docs[uri].place.is_none() && server.analyze.take().is_none());
         let before_save = answer();
         server.notified("textDocument/didSave", &open);
         server.from_worker(before_save);
-        assert!(server.docs[uri].place.is_none() && jobs.try_recv().is_err());
+        assert!(server.docs[uri].place.is_none() && server.analyze.take().is_none());
         server.from_worker(answer());
-        assert!(matches!(jobs.try_recv(), Ok(AnalyzeJob::Statement { text, .. }) if text == "select 1"));
+        assert!(matches!(server.analyze.take(), Some(AnalyzeJob::Statement { text, .. }) if text == "select 1"));
     }
 
     #[test]
     fn a_closed_files_lookup_can_still_relocate_a_sibling() {
-        let (analyze, jobs) = mpsc::channel();
-        let mut server = Server::new(mpsc::channel().0, analyze, mpsc::channel().0);
+        let mut server = Server::new(mpsc::channel().0, Pool::new(mpsc::channel().0), Pool::new(mpsc::channel().0));
         let dir = PathBuf::from("/app/package");
         let sibling = "file:///app/package/a.sql";
         let trigger = "file:///app/package/b.sql";
@@ -1691,7 +1881,7 @@ mod tests {
         server.notified("textDocument/didOpen", &open(sibling));
         let parent = PlaceId { root: "/app".into(), generation: 0 };
         server.from_worker(Event::Located { uri: sibling.into(), dir: dir.clone(), epoch: server.next_epoch, place: parent.clone(), dialect: Some(Dialect::Sqlite) });
-        let AnalyzeJob::Statement { epoch, .. } = jobs.try_recv().unwrap() else { panic!("expected a statement") };
+        let AnalyzeJob::Statement { epoch, .. } = server.analyze.take().unwrap() else { panic!("expected a statement") };
         server.notified("textDocument/didOpen", &open(trigger));
         server.notified("textDocument/didClose", &open(trigger));
         let package = PlaceId { root: dir.clone(), generation: 0 };
@@ -1703,7 +1893,7 @@ mod tests {
 
     #[test]
     fn moving_one_package_rechecks_its_previous_siblings_once() {
-        let mut server = Server::new(mpsc::channel().0, mpsc::channel().0, mpsc::channel().0);
+        let mut server = Server::new(mpsc::channel().0, Pool::new(mpsc::channel().0), Pool::new(mpsc::channel().0));
         let resolve = |server: &mut Server, dir: &str, root: &str| {
             let uri = format!("file://{dir}/q.sql");
             server.pending.remove(&uri);
@@ -1740,8 +1930,7 @@ mod tests {
 
     #[test]
     fn late_replies_cannot_replace_the_new_projects_answers() {
-        let (analyze, jobs) = mpsc::channel();
-        let mut server = Server::new(mpsc::channel().0, analyze, mpsc::channel().0);
+        let mut server = Server::new(mpsc::channel().0, Pool::new(mpsc::channel().0), Pool::new(mpsc::channel().0));
         let uri = "file:///app/q.sql".to_string();
         server.notified("textDocument/didOpen", &json!({ "textDocument": { "uri": uri, "text": "select 1" } }));
         let first = PlaceId { root: "/app".into(), generation: 0 };
@@ -1750,7 +1939,7 @@ mod tests {
         let locate = |server: &mut Server, place: &PlaceId| {
             server.analyze(&uri);
             server.from_worker(Event::Located { uri: uri.clone(), dir: "/app".into(), epoch: server.next_epoch, place: place.clone(), dialect: Some(Dialect::Sqlite) });
-            let AnalyzeJob::Statement { epoch, .. } = jobs.try_recv().unwrap() else { panic!("expected a statement") };
+            let AnalyzeJob::Statement { epoch, .. } = server.analyze.take().unwrap() else { panic!("expected a statement") };
             epoch
         };
         let analyzed = |place: &PlaceId, epoch, message| Event::Analyzed { uri: uri.clone(), place: place.clone(), epoch, analysis: None, found: vec![json!(message)] };
@@ -1799,6 +1988,16 @@ mod tests {
         }
         assert_eq!(server.docs[&uri].found, [json!("latest")]);
         assert!(server.retrying.is_empty() && server.pending.is_empty());
+    }
+
+    #[test]
+    fn a_group_takes_only_statements_sent_before_its_first_was_taken() {
+        let mut group = Some(Group::new(Turn { sent: 1, newest: 9 }, String::new()));
+        for sent in 2..=9 {
+            assert!(Group::join(&mut group, Turn { sent, newest: 12 }));
+        }
+        // One sent after the group's first was taken reads afresh, an edit made since among them.
+        assert!(!Group::join(&mut group, Turn { sent: 10, newest: 12 }) && group.is_none());
     }
 
     #[test]

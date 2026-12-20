@@ -90,7 +90,8 @@ func TestSQLServer(t *testing.T) {
 		t.Fatalf("set ref: %v", err)
 	}
 	jv, err := mssqldb.JSONValuesQuery{ID: a.ID}.Run(ctx, db)
-	if err != nil || len(jv.Doc) != 1 || jv.Doc[0].Balance != "12.50" || *jv.Doc[0].Wallet != "922337203685477.5807" {
+	// A datetimeoffset inside a document is a time.Time, read from RFC 3339's text with its offset.
+	if err != nil || len(jv.Doc) != 1 || jv.Doc[0].Balance != "12.50" || *jv.Doc[0].Wallet != "922337203685477.5807" || !jv.Doc[0].SeenAt.Equal(seen) || jv.Doc[0].SeenAt.Format("-07:00") != "+05:30" {
 		j, _ := json.Marshal(jv)
 		t.Fatalf("json values %s %v", j, err)
 	}

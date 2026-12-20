@@ -1,6 +1,7 @@
 //! Postgres type knowledge: the well-known OIDs the rules read, and the registry of the types a
 //! statement mentions, read from `pg_type` through the host.
 
+use crate::cardinality::RelationQuery;
 use crate::host::{as_bool, as_strings, as_u32};
 use reylo_engine_core::types::{
     ArrayType, Bounds, BytesType, Coordinates, DateTimeType, DateType, DecimalType, DurationType, Field, FloatType, GeometryModel, GeometrySubtype, GeometryType, InstantType, IntegerType, Kind, MapType, Slot, RangeType, Size, StringType, TimeType, Type, XmlType, MAX_CODE_POINT, MICROSECOND,
@@ -238,12 +239,12 @@ macro_rules! type_columns {
 /// `$1` is `oid[]`.
 pub const TYPE_QUERY: &str = concat!("SELECT ", type_columns!(), " FROM pg_catalog.pg_type t WHERE t.oid OPERATOR(pg_catalog.=) ANY ($1::pg_catalog.oid[])");
 
-/// The same rows for every column type of the named relations, with the element and base types
-/// those name, so a statement over plain columns has its types before it is described. `$1` is
-/// `text[]` of relation names as the statement writes them, `$2` how many.
-pub const RELATION_TYPES_QUERY: &str = concat!(
+/// The same rows for every column type of a relation the statement names, with the element and base
+/// types those name, so a statement over plain columns has its types before it is described. `$1` is
+/// the relation's name as the statement writes it ([`RelationQuery`]).
+pub const RELATION_TYPES_QUERY: RelationQuery = RelationQuery::new(concat!(
     "WITH cols AS (SELECT a.atttypid AS oid FROM ",
-    crate::cardinality::names!("$1::pg_catalog.text[]", "$2::pg_catalog.int4", "x"),
+    crate::cardinality::relation!("x"),
     " JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) ",
     crate::cardinality::relation_named!("x.name"),
     " \
@@ -254,7 +255,7 @@ pub const RELATION_TYPES_QUERY: &str = concat!(
     SELECT ",
     type_columns!(),
     " FROM pg_catalog.pg_type t WHERE t.oid OPERATOR(pg_catalog.=) ANY (SELECT w.oid FROM wanted w)"
-);
+));
 
 /// The `pg_catalog` array type of a `pg_catalog` element type the registry starts with
 /// (`_int4` of `int4`).
@@ -354,8 +355,13 @@ const BUILTINS: &[(u32, &str, &str, u32, u32, &str)] = &[
 const MAX_DEPTH: usize = 16;
 
 impl TypeRegistry {
-    /// A registry holding [`BUILTINS`].
+    /// A registry holding [`BUILTINS`], read into one once and copied.
     pub fn with_builtins() -> TypeRegistry {
+        static BUILT_IN: std::sync::LazyLock<TypeRegistry> = std::sync::LazyLock::new(TypeRegistry::read_builtins);
+        BUILT_IN.clone()
+    }
+
+    fn read_builtins() -> TypeRegistry {
         let mut registry = TypeRegistry::default();
         let subtype = |oid: u32| match oid {
             3904 => Value::from(oid::INT4),
@@ -621,6 +627,7 @@ impl TypeRegistry {
             let slot = |s: Slot| Slot { ty: walk(s.ty, cast), ..s };
             let kind = match ty.kind {
                 Kind::Array(a) => Kind::Array(crate::types::ArrayType { element: Box::new(slot(*a.element)), ..a }),
+                Kind::Tuple(t) => Kind::Tuple(crate::types::TupleType { elements: t.elements.into_iter().map(slot).collect(), ..t }),
                 Kind::Struct(s) => Kind::Struct(crate::types::StructType { fields: s.fields.into_iter().map(|f| Field { ty: walk(f.ty, cast), ..f }).collect(), patterns: s.patterns.into_iter().map(|p| crate::types::PatternField { ty: walk(p.ty, cast), ..p }).collect(), extra: s.extra.map(|e| Box::new(slot(*e))) }),
                 Kind::Json(crate::types::JsonType { content: Some(c), schema }) => Kind::Json(crate::types::JsonType { content: Some(Box::new(slot(*c))), schema }),
                 Kind::Union(u) => Kind::Union(crate::types::UnionType { members: u.members.into_iter().map(|m| walk(m, cast)).collect() }),

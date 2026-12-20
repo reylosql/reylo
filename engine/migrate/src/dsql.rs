@@ -1,11 +1,11 @@
 //! Amazon Aurora DSQL, a Postgres 16 that differs in what a migration may hold and how it runs:
-//! one DDL statement per transaction and none beside a row's change, `create index async` whose
-//! build is a job of its own, optimistic concurrency that fails a commit (40001) where Postgres
+//! one DDL statement per transaction and none beside a row's change, asynchronous index builds
+//! and constraint validation, optimistic concurrency that fails a commit (40001) where Postgres
 //! waits on a lock, no advisory locks, and no `set lock_timeout`. What it refuses outright is
-//! [`refusals`]: checked before any change, as each kind was found refused on a live cluster.
+//! [`refusals`]: checked before any change against DSQL's syntax and the live cluster's refusals.
 
 use crate::db::{Db, Ran};
-use crate::sql::{split_statements, Statement};
+use crate::sql::{pg_alter_table, split_statements, Statement};
 use crate::Error;
 use crate::Dialect;
 
@@ -14,8 +14,8 @@ use crate::Dialect;
 const RETRIES: u32 = 5;
 
 /// Runs a migration's statements one at a time, each in a transaction of its own, as DSQL takes a
-/// DDL statement: a statement that lost a race to another transaction is run again, and an index
-/// built `async` is waited for, so that what follows it, the history's row among it, sees it built.
+/// DDL statement: retry a statement that lost a race, and wait for each asynchronous job before
+/// running the next statement or recording the migration.
 /// A failure after the first statement may leave the statements before it in place.
 pub(crate) async fn run_statements(db: &mut Db, sql: &str) -> Result<(), Ran> {
     let statements = split_statements(sql, Dialect::Postgres);
@@ -40,43 +40,39 @@ async fn run_one(db: &mut Db, statement: &Statement) -> Result<(), Ran> {
             other => break other?,
         }
     };
-    if !builds_index_async(statement) {
-        return Ok(());
-    }
-    // `create index async` answers the job that builds the index, which fails on its own, as a
-    // unique index does on a duplicate: the index it leaves is invalid, and dropped.
-    let Some(job) = rows.first().and_then(|r| r.get("job_id")).map(String::from) else { return Ok(()) };
-    // Once the job is submitted, a failure leaves nothing in place only where its index is known gone.
-    wait_for_job(db, &job).await.map_err(|failed| if failed.gone { Ran::Failed(failed.error) } else { Ran::Partly(failed.error) })
+    // An already valid constraint or an index that already exists may need no job.
+    let Some(job) = rows.first().and_then(|r| r.get("job_id")) else { return Ok(()) };
+    let Some(kind) = async_job(statement) else { return Ok(()) };
+    wait_for_job(db, job, kind).await
 }
 
-/// An index build that did not succeed, and whether the index it was building is known to be gone:
-/// where it isn't, as when the wait itself failed, the index may be in place, building or invalid.
-pub(crate) struct JobFailed {
-    pub(crate) error: Error,
-    pub(crate) gone: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Job {
+    Index,
+    Validation,
 }
 
-/// Waits for an asynchronous job of DSQL's (`sys.wait_for_job`), and says why one failed. A failed
-/// build leaves its index invalid, which is dropped ([`drop_invalid`]).
-pub(crate) async fn wait_for_job(db: &mut Db, job: &str) -> Result<(), JobFailed> {
-    let unknown = |error: Error| JobFailed { error, gone: false };
+/// Only a known failure with nothing left by this statement lets deploy forget its started row.
+/// A lost wait, unlike a failed validation, doesn't tell us what the job applied.
+async fn wait_for_job(db: &mut Db, job: &str, kind: Job) -> Result<(), Ran> {
     let job = crate::db::literal(job);
-    let done = db.rows(&format!("call sys.wait_for_job({job})")).await.map_err(unknown)?;
+    let done = db.rows(&format!("call sys.wait_for_job({job})")).await.map_err(Ran::Partly)?;
     if done.first().is_some_and(|r| r.flag("succeeded")) {
         return Ok(());
     }
-    let why = db.rows(&format!("select status, details, object_name from sys.jobs where job_id = {job}")).await.map_err(unknown)?;
+    let why = db.rows(&format!("select status, details, object_name from sys.jobs where job_id = {job}")).await.map_err(Ran::Partly)?;
     let row = why.first();
-    let index = row.map(|r| r.text("object_name").to_string()).filter(|n| !n.is_empty());
-    let error = Error::new(format!(
-        "the index build {} {}: {}",
-        index.as_ref().map(|i| format!("of {i}")).unwrap_or_else(|| format!("job {job}")),
-        row.map_or("did not finish", |r| r.text("status")),
-        row.map(|r| r.text("details")).filter(|d| !d.is_empty()).unwrap_or("no reason given")
-    ));
-    let gone = drop_invalid(db, &job).await;
-    Err(JobFailed { error, gone })
+    let object = row.and_then(|r| r.get("object_name")).filter(|n| !n.is_empty()).map(|n| format!("of {n}")).unwrap_or_else(|| format!("job {job}"));
+    let status = row.map_or("did not finish", |r| r.text("status"));
+    let details = row.and_then(|r| r.get("details")).filter(|d| !d.is_empty()).unwrap_or("no reason given");
+    match kind {
+        Job::Validation if status.eq_ignore_ascii_case("failed") => Err(Ran::Failed(Error::new(format!("constraint validation {object} failed: {details}. The constraint remains NOT VALID")))),
+        Job::Validation => Err(Ran::Partly(Error::new(format!("constraint validation {object} {status}: {details}")))),
+        Job::Index => {
+            let error = Error::new(format!("the index build {object} {status}: {details}"));
+            Err(if drop_invalid(db, &job).await { Ran::Failed(error) } else { Ran::Partly(error) })
+        }
+    }
 }
 
 /// Drops the index the failed job `job` was building, found by its oid (`sys.jobs.object_id`), where
@@ -99,11 +95,15 @@ pub(crate) fn conflicted(e: &Error) -> bool {
     e.code.as_deref() == Some("40001")
 }
 
-/// Whether a statement is `create [unique] index async`.
-pub(crate) fn builds_index_async(statement: &Statement) -> bool {
-    let words: Vec<String> = statement.tokens.iter().take(4).map(|t| t.text.to_ascii_lowercase()).collect();
-    let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    matches!(words.as_slice(), ["create", "index", "async", ..] | ["create", "unique", "index", "async"])
+/// The same ASYNC keyword determines both how we parse a statement and how we run it.
+fn async_job(statement: &Statement) -> Option<Job> {
+    match crate::sql::head(statement, 3).as_str() {
+        "CREATE INDEX ASYNC" => Some(Job::Index),
+        "CREATE UNIQUE INDEX" if crate::sql::head(statement, 4) == "CREATE UNIQUE INDEX ASYNC" => Some(Job::Index),
+        // Never skip a returned job because the server accepted syntax the local grammar can't read.
+        "ALTER TABLE ASYNC" if pg_alter_table(statement).is_none_or(|a| a.asynchronous) => Some(Job::Validation),
+        _ => None,
+    }
 }
 
 fn quote(name: &str) -> String {
@@ -248,8 +248,8 @@ const TYPES: &[&str] = &[
     "interval", "json", "jsonb", "macaddr", "macaddr8", "name", "numeric", "decimal", "oid", "oidvector", "text", "time", "timetz", "timestamp", "timestamptz", "uuid", "varchar",
 ];
 
-/// The statements of `sql` that DSQL refuses, each found refused on a live cluster
-/// (`tests/dsql/capabilities.json`). A statement this can't read is left to the server.
+/// Check DSQL's documented ASYNC syntax and the refusals measured in `tests/dsql/capabilities.json`.
+/// A statement this can't read is left to the server.
 pub fn refusals(sql: &str) -> Vec<Refusal> {
     let mut domains: Vec<String> = Vec::new();
     let mut out = Vec::new();
@@ -271,10 +271,10 @@ pub fn refusals(sql: &str) -> Vec<Refusal> {
 
 use syntax::postgres::protobuf::{node::Node as N, AlterDomainType, AlterTableType as At, ConstrType, ObjectType, SortByDir, SortByNulls};
 
-/// The statement's text with the `async` of `create [unique] index async` left out, which the
+/// The statement's text with the DSQL keyword `async` left out, which the
 /// parser, Postgres's own grammar, does not read, and whether it had one.
 fn without_async(statement: &Statement) -> (String, bool) {
-    if !builds_index_async(statement) {
+    if async_job(statement).is_none() {
         return (statement.text.clone(), false);
     }
     let token = statement.tokens.iter().find(|t| t.text.eq_ignore_ascii_case("async")).expect("an async token");
@@ -304,6 +304,13 @@ fn refused(node: &N, is_async: bool, domains: &[String]) -> Vec<(String, Option<
     let mut out: Vec<(String, Option<&'static str>)> = Vec::new();
     let mut no = |why: &str, instead: Option<&'static str>| out.push((why.to_string(), instead));
     match node {
+        // RENAME and SET SCHEMA have their own nodes. No ALTER TABLE action other than a
+        // single validation takes ASYNC, whatever node Postgres uses for it.
+        _ if is_async && !matches!(node, N::IndexStmt(_)) => {
+            if !matches!(node, N::AlterTableStmt(a) if crate::sql::single_validation(a)) {
+                no("ALTER TABLE ASYNC takes one VALIDATE CONSTRAINT action. Put each validation in its own migration. Omit ASYNC for other actions", None);
+            }
+        }
         N::CreateStmt(c) => {
             let persistence = c.relation.as_ref().map(|r| r.relpersistence.as_str()).unwrap_or("p");
             if persistence == "t" {
@@ -469,8 +476,8 @@ fn alter_refused(c: &syntax::postgres::protobuf::AlterTableCmd, domains: &[Strin
         At::AtAddConstraint => match c.def.as_deref().and_then(|d| d.node.as_ref()) {
             Some(N::Constraint(k)) => match ConstrType::try_from(k.contype).unwrap_or(ConstrType::Undefined) {
                 ConstrType::ConstrForeign | ConstrType::ConstrCheck if k.skip_validation => vec![],
-                ConstrType::ConstrForeign => one("DSQL adds a foreign key to a table only NOT VALID, and validates none", Some("alter table <table> add constraint <name> foreign key (…) references <table> (…) not valid")),
-                ConstrType::ConstrCheck => one("DSQL adds a check constraint to a table only NOT VALID, and validates none", Some("alter table <table> add constraint <name> check (…) not valid")),
+                ConstrType::ConstrForeign => one("DSQL adds a foreign key to a table only NOT VALID", Some("alter table <table> add constraint <name> foreign key (…) references <table> (…) not valid")),
+                ConstrType::ConstrCheck => one("DSQL adds a check constraint to a table only NOT VALID", Some("alter table <table> add constraint <name> check (…) not valid")),
                 ConstrType::ConstrPrimary => one("DSQL adds no primary key to a table that exists: it is made with the table", None),
                 ConstrType::ConstrUnique => one("DSQL adds no unique constraint to a table that exists", Some("create unique index async <name> on <table> (<columns>)")),
                 ConstrType::ConstrExclusion => one("DSQL has no exclusion constraints", None),
@@ -478,7 +485,7 @@ fn alter_refused(c: &syntax::postgres::protobuf::AlterTableCmd, domains: &[Strin
             },
             _ => vec![],
         },
-        At::AtValidateConstraint => one("DSQL validates no constraint (ALTER TABLE … VALIDATE CONSTRAINT)", None),
+        At::AtValidateConstraint => one("DSQL validates a constraint only with ALTER TABLE ASYNC", Some("alter table async <table> validate constraint <name>")),
         At::AtAlterColumnType => one("DSQL changes no column's type (ALTER COLUMN … TYPE): add a column of the new type, copy the values over in batches of at most 3,000 rows, and drop the old one", None),
         At::AtSetNotNull => one("DSQL refuses ALTER COLUMN … SET NOT NULL", Some("alter table <table> add constraint <name> check (<column> is not null) not valid")),
         At::AtSetStatistics => one("DSQL refuses ALTER COLUMN … SET STATISTICS", None),
@@ -598,20 +605,69 @@ fn sequence_cache(options: &[syntax::postgres::protobuf::Node]) -> Vec<(String, 
     }
 }
 
-/// A statement the planner wrote, in the form DSQL runs: an index is built `async` (never
-/// `concurrently`, and with none of the `using btree_index` DSQL's catalog renders), and a foreign key
-/// or a check is added to a table that exists `not valid`, since DSQL validates neither. Anything else
-/// is as it was; what DSQL refuses of it is [`refusals`]'s to say.
-pub(crate) fn planned(statement: &str) -> String {
+/// A check or foreign key the target wants valid. Keep the SQL spelling of each name:
+/// an identifier can itself contain spaces, dots or keywords.
+struct Addition<'a> {
+    table: &'a str,
+    constraint: &'a str,
+    name: &'a str,
+    references: Option<&'a str>,
+}
+
+impl Addition<'_> {
+    fn validation(&self) -> String {
+        format!("alter table async {} validate constraint {}", self.table, self.name)
+    }
+
+    fn steps(&self) -> [String; 2] {
+        [format!("alter table {} add {} not valid", self.table, self.constraint), self.validation()]
+    }
+}
+
+fn addition(statement: &str) -> Option<Addition<'_>> {
+    let text = statement.trim().trim_end_matches(';');
+    if !text.to_ascii_lowercase().starts_with("alter table ") {
+        return None;
+    }
+    let tokens = crate::sql::tokenize(text, Dialect::Postgres);
+    if matches!(tokens.as_slice(), [.., n, v] if n.upper() == "NOT" && v.upper() == "VALID") {
+        return None;
+    }
+    let at = tokens.windows(2).position(|w| w[0].upper() == "ADD" && w[1].upper() == "CONSTRAINT")?;
+    let [add, constraint, name, kind, ..] = &tokens[at..] else { return None };
+    let references = match kind.upper().as_str() {
+        "CHECK" => None,
+        "FOREIGN" => {
+            let start = tokens.iter().position(|t| t.upper() == "REFERENCES")? + 1;
+            Some(relation_name(text, &tokens[start..])?)
+        }
+        _ => return None,
+    };
+    Some(Addition {
+        table: text[tokens[1].end..add.start].trim(),
+        constraint: &text[constraint.start..],
+        name: &text[name.start..name.end],
+        references,
+    })
+}
+
+/// A separate validation, including a constraint added NOT VALID in an earlier migration.
+fn validation(statement: &str) -> Option<String> {
+    let text = statement.trim().trim_end_matches(';');
+    if !text.to_ascii_lowercase().starts_with("alter table ") {
+        return None;
+    }
+    let statements = split_statements(text, Dialect::Postgres);
+    let [s] = statements.as_slice() else { return None };
+    let a = pg_alter_table(s)?;
+    (!a.asynchronous && a.validation.is_some()).then(|| format!("alter table async {}", &text[s.tokens[2].start..]))
+}
+
+fn planned(statement: &str) -> String {
     let lower = statement.trim_start().to_ascii_lowercase();
     let tokens = lower.split_whitespace().collect::<Vec<_>>();
-    let index = matches!(tokens.as_slice(), ["create", "index", ..] | ["create", "unique", "index", ..]);
-    if index {
+    if matches!(tokens.as_slice(), ["create", "index", ..] | ["create", "unique", "index", ..]) {
         return index_async(statement);
-    }
-    let adds_constraint = tokens.first() == Some(&"alter") && tokens.get(1) == Some(&"table") && lower.contains(" add constraint ") && (lower.contains(" foreign key") || lower.contains(" check ") || lower.contains(" check("));
-    if adds_constraint && !lower.trim_end().trim_end_matches(';').ends_with("not valid") {
-        return format!("{} not valid", statement.trim_end().trim_end_matches(';'));
     }
     statement.to_string()
 }
@@ -653,19 +709,21 @@ fn index_async(statement: &str) -> String {
 /// table it also makes written into that table's `create table`, valid, as `schema.sql` writes
 /// one: DSQL adds a foreign key to a table that exists only `not valid`. The tables the plan makes
 /// are made in an order where each one's referenced tables come first; a key in a cycle of them
-/// stays apart, `not valid`.
+/// stays apart until all its tables exist, then is added and validated.
 pub(crate) fn plan(statements: &[String]) -> Vec<String> {
-    let statements: Vec<&String> = statements.iter().filter(|s| !validates(s)).collect();
-    let made: Vec<(usize, String)> = statements.iter().enumerate().filter_map(|(at, s)| created_table(s).map(|t| (at, t))).collect();
+    let made: Vec<(usize, &str)> = statements.iter().enumerate().filter_map(|(at, s)| created_table(s).map(|t| (at, t))).collect();
     let made_index = |name: &str| made.iter().position(|(_, t)| same_table(t, name));
-    // Each key the plan adds to a table it makes, by that table, with the table it references.
-    let mut keys: Vec<Vec<(String, Option<usize>)>> = vec![Vec::new(); made.len()];
+    let additions: Vec<_> = statements.iter().map(|s| addition(s)).collect();
+    // A validated addition either goes inside CREATE TABLE or gets its own validation below.
+    let covered: std::collections::BTreeSet<_> = additions.iter().flatten().map(Addition::validation).collect();
+    let mut keys: Vec<Vec<(&Addition, Option<usize>)>> = vec![Vec::new(); made.len()];
     let mut folded = vec![false; statements.len()];
-    for (at, statement) in statements.iter().enumerate() {
-        let Some((table, constraint, referenced)) = added_foreign_key(statement) else { continue };
-        let Some(own) = made_index(&table) else { continue };
-        let target = referenced.as_deref().and_then(made_index).filter(|&r| r != own);
-        keys[own].push((constraint, target));
+    for (at, key) in additions.iter().enumerate() {
+        let Some(key) = key else { continue };
+        let Some(referenced) = key.references else { continue };
+        let Some(own) = made_index(key.table) else { continue };
+        let target = made_index(referenced).filter(|&r| r != own);
+        keys[own].push((key, target));
         folded[at] = true;
     }
     // The tables in an order that makes each referenced one first, by their order in the plan
@@ -684,11 +742,11 @@ pub(crate) fn plan(statements: &[String]) -> Vec<String> {
     let mut tables: Vec<String> = Vec::new();
     for &t in &order {
         let mut text = statements[made[t].0].to_string();
-        for (constraint, referenced) in &keys[t] {
+        for (key, referenced) in &keys[t] {
             let inline = referenced.is_none_or(|r| !cycle.contains(&t) || !cycle.contains(&r));
             match text.rfind(')') {
-                Some(close) if inline => text = format!("{},\n  {constraint}\n{}", text[..close].trim_end(), &text[close..]),
-                _ => apart.push(format!("alter table {} add {constraint} not valid", made[t].1)),
+                Some(close) if inline => text = format!("{},\n  {}\n{}", text[..close].trim_end(), key.constraint, &text[close..]),
+                _ => apart.extend(key.steps()),
             }
         }
         tables.push(text);
@@ -701,6 +759,16 @@ pub(crate) fn plan(statements: &[String]) -> Vec<String> {
         }
         if created_table(statement).is_some() {
             out.extend(tables.next());
+            continue;
+        }
+        if let Some(add) = &additions[at] {
+            out.extend(add.steps());
+            continue;
+        }
+        if let Some(sql) = validation(statement) {
+            if !covered.contains(&sql) {
+                out.push(sql);
+            }
             continue;
         }
         if let Some(split) = default_apart(statement) {
@@ -716,29 +784,21 @@ pub(crate) fn plan(statements: &[String]) -> Vec<String> {
 }
 
 /// The table a `create table` makes, as it names it.
-fn created_table(statement: &str) -> Option<String> {
-    let lower = statement.trim_start().to_ascii_lowercase();
-    let rest = lower.strip_prefix("create table ")?;
-    let rest = rest.strip_prefix("if not exists ").unwrap_or(rest);
-    Some(rest.split(|c: char| c.is_whitespace() || c == '(').next()?.to_string())
-}
-
-/// `alter table <table> add constraint <name> foreign key …`: its table, the constraint as a table's
-/// definition writes it, and the table it references.
-fn added_foreign_key(statement: &str) -> Option<(String, String, Option<String>)> {
-    let trimmed = statement.trim().trim_end_matches(';');
-    let lower = trimmed.to_ascii_lowercase();
-    let rest = lower.strip_prefix("alter table ")?;
-    let rest = rest.strip_prefix("only ").unwrap_or(rest);
-    let table = rest.split_whitespace().next()?.to_string();
-    let at = lower.find(" add constraint ")?;
-    let constraint = &trimmed[at + " add ".len()..];
-    let constraint_lower = constraint.to_ascii_lowercase();
-    if !constraint_lower.contains(" foreign key ") || constraint_lower.ends_with(" not valid") {
+fn created_table(statement: &str) -> Option<&str> {
+    let text = statement.trim_start();
+    if !text.to_ascii_lowercase().starts_with("create table ") {
         return None;
     }
-    let referenced = constraint_lower.split(" references ").nth(1).and_then(|r| r.split(|c: char| c.is_whitespace() || c == '(').next()).map(String::from);
-    Some((table, constraint.to_string(), referenced))
+    let tokens = crate::sql::tokenize(text, Dialect::Postgres);
+    let at = if tokens.get(2).is_some_and(|t| t.upper() == "IF") { 5 } else { 2 };
+    relation_name(text, tokens.get(at..)?)
+}
+
+/// Keep a quoted identifier (including its case and spaces) intact in the later ALTER TABLE.
+fn relation_name<'a>(text: &'a str, tokens: &[crate::sql::Token]) -> Option<&'a str> {
+    let first = tokens.first()?;
+    let last = if tokens.get(1).is_some_and(|t| t.text == ".") { tokens.get(2)? } else { first };
+    Some(&text[first.start..last.end])
 }
 
 /// Whether two names of a table name the same one, `public.` written or not.
@@ -789,19 +849,11 @@ fn quote_if_needed(name: &str) -> String {
     }
 }
 
-/// Whether a statement of the planner's validates a constraint, which DSQL does not do: the
-/// constraint stays `not valid`, and still holds for every row written after it.
-pub(crate) fn validates(statement: &str) -> bool {
-    let lower = statement.to_ascii_lowercase();
-    lower.starts_with("alter table ") && lower.contains(" validate constraint ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Each statement a live cluster accepted is not refused, and each it refused is, with the
-    /// matrix's statements read alone.
+    /// Each recorded verdict holds when its statement is read alone.
     #[test]
     fn the_profile_refuses_what_the_cluster_refused() {
         let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/dsql/capabilities.json")).expect("the fixtures");
@@ -823,6 +875,18 @@ mod tests {
     }
 
     #[test]
+    fn async_validation_is_the_only_action_in_its_statement() {
+        for actions in ["validate constraint c, validate constraint d", "add column n int, validate constraint c", "validate constraint c, drop column n", "add column n int", "rename to t2"] {
+            let rejected = refusals(&format!("alter table async t {actions};"));
+            assert_eq!(rejected.len(), 1, "{actions}");
+            assert!(rejected[0].why.contains("each validation in its own migration"));
+            assert!(rejected[0].why.contains("Omit ASYNC for other actions"));
+        }
+        assert!(refusals("alter table async t validate constraint c; alter table async t validate constraint d;").is_empty());
+        assert!(refusals("alter table async add column n int;").is_empty());
+    }
+
+    #[test]
     fn the_planner_s_statements_are_written_as_dsql_runs_them() {
         assert_eq!(planned("create index concurrently posts_author_idx on public.posts using btree (author)"), "create index async posts_author_idx on public.posts (author)");
         assert_eq!(planned("CREATE UNIQUE INDEX users_email_key ON public.users USING btree_index (email) INCLUDE (name)"), "CREATE UNIQUE INDEX async users_email_key ON public.users (email) INCLUDE (name)");
@@ -831,11 +895,7 @@ mod tests {
         // The keys and the predicate are kept as written, a string's spaces among them.
         assert_eq!(planned("create unique index i on t using btree (label) where label = 'a  b'"), "create unique index async i on t (label) where label = 'a  b'");
         assert_eq!(planned("create index i on t (\"using  btree\") where note <> 'only  this'"), "create index async i on t (\"using  btree\") where note <> 'only  this'");
-        assert_eq!(planned("alter table posts add constraint posts_author_fkey foreign key (author) references users(id)"), "alter table posts add constraint posts_author_fkey foreign key (author) references users(id) not valid");
-        assert_eq!(planned("alter table t add constraint c check (n > 0) not valid"), "alter table t add constraint c check (n > 0) not valid");
         assert_eq!(planned("alter table t add column c int"), "alter table t add column c int");
-        assert!(validates("alter table posts validate constraint posts_author_fkey"));
-        assert!(!validates("alter table posts add column c int"));
         // What it writes, DSQL runs (each was run on a live cluster).
         for statement in [
             "create index async posts_author_idx on public.posts (author)",
@@ -860,6 +920,7 @@ mod tests {
             vec![
                 "create table posts (\n  id uuid not null,\n  author uuid not null,\n  constraint posts_pkey primary key (id),\n  constraint posts_author_fkey foreign key (author) references users(id)\n)".to_string(),
                 "alter table comments add constraint comments_post_fkey foreign key (post) references posts(id) not valid".to_string(),
+                "alter table async comments validate constraint comments_post_fkey".to_string(),
                 "create index async i on posts (author)".to_string(),
             ]
         );
@@ -884,10 +945,77 @@ mod tests {
             "alter table b add constraint b_a_fkey foreign key (a) references a(id)".to_string(),
         ]);
         assert_eq!(cycle[2], "alter table a add constraint a_b_fkey foreign key (b) references b(id) not valid");
-        assert_eq!(cycle[3], "alter table b add constraint b_a_fkey foreign key (a) references a(id) not valid");
+        assert_eq!(cycle[3], "alter table async a validate constraint a_b_fkey");
+        assert_eq!(cycle[4], "alter table b add constraint b_a_fkey foreign key (a) references a(id) not valid");
+        assert_eq!(cycle[5], "alter table async b validate constraint b_a_fkey");
         for statement in &plan {
             assert!(refusals(statement).is_empty(), "{statement}: {:?}", refusals(statement));
         }
+    }
+
+    #[test]
+    fn only_requested_constraints_are_validated() {
+        let check = r#"alter table public."Old Books" add constraint "Price Check" check (label <> ' validate constraint ')"#;
+        let validate = r#"alter table async public."Old Books" validate constraint "Price Check""#;
+        let add = format!("{check} not valid");
+        assert_eq!(plan(&[check.into()]), [add.clone(), validate.into()]);
+        assert_eq!(plan(std::slice::from_ref(&add)), [add.clone()]);
+        let plain = validate.replace(" async", "");
+        assert_eq!(plan(&[add.clone(), plain.clone()]), [add, validate.into()]);
+        assert_eq!(refusals(&plain).len(), 1);
+        assert!(refusals(validate).is_empty());
+        let sql = r#"select 1; ALTER TABLE /* job */ ASYNC IF EXISTS ONLY public."Old Books" VALIDATE CONSTRAINT "Price Check";"#;
+        let statement = &split_statements(sql, Dialect::Postgres)[1];
+        assert_eq!(async_job(statement), Some(Job::Validation));
+        assert!(syntax::postgres::parse(&without_async(statement).0, 0).is_ok());
+        for table in ["async", "async *", "async.t", r#"U&"p\0065ople""#] {
+            let plain = format!("alter table {table} validate constraint c");
+            assert_eq!(async_job(&split_statements(&plain, Dialect::Postgres)[0]), None);
+            let planned = plan(&[plain]);
+            assert_eq!(planned, [format!("alter table async {table} validate constraint c")]);
+            assert_eq!(async_job(&split_statements(&planned[0], Dialect::Postgres)[0]), Some(Job::Validation));
+        }
+    }
+
+    async fn validation_job(status: &'static str) -> Result<(), Ran> {
+        use crate::db::{Answer, Row, Session};
+        struct Validation(&'static str);
+        impl Session for Validation {
+            fn dialect(&self) -> Dialect {
+                Dialect::Postgres
+            }
+
+            fn rows<'a>(&'a mut self, sql: &'a str) -> Answer<'a, Vec<Row>> {
+                Box::pin(async move {
+                    let row = match sql {
+                        "alter table async t validate constraint c" => Row::new(vec!["job_id".into()], vec![Some("123".into())]),
+                        "call sys.wait_for_job('123')" => Row::new(vec!["succeeded".into()], vec![Some((self.0 == "completed").to_string())]),
+                        _ if sql.starts_with("select status, details, object_name from sys.jobs") => Row::new(vec!["status".into(), "details".into()], vec![Some(self.0.into()), Some("old row".into())]),
+                        _ => panic!("unexpected query: {sql}"),
+                    };
+                    Ok(vec![row])
+                })
+            }
+
+            fn exec<'a>(&'a mut self, sql: &'a str) -> Answer<'a, ()> {
+                panic!("unexpected cleanup: {sql}")
+            }
+
+            fn exec_with<'a>(&'a mut self, sql: &'a str, _: &'a [&'a str]) -> Answer<'a, ()> {
+                panic!("unexpected cleanup: {sql}")
+            }
+        }
+
+        run_statements(&mut Db::Host(Box::new(Validation(status))), "alter table async t validate constraint c;").await
+    }
+
+    #[tokio::test]
+    async fn validation_waits_without_cleaning_up_an_index() {
+        validation_job("completed").await.unwrap();
+        let Err(Ran::Failed(error)) = validation_job("failed").await else { panic!("a failed validation must be retryable") };
+        assert!(error.message.contains("old row"));
+        assert!(error.message.contains("NOT VALID"));
+        assert!(matches!(validation_job("processing").await, Err(Ran::Partly(_))));
     }
 
     #[test]
@@ -904,11 +1032,11 @@ mod tests {
     #[test]
     fn an_index_async_is_read_past_its_keyword() {
         let statement = &split_statements("create unique index async if not exists i on t (a) where a > 0", Dialect::Postgres)[0];
-        assert!(builds_index_async(statement));
+        assert_eq!(async_job(statement), Some(Job::Index));
         let (text, is_async) = without_async(statement);
         assert!(is_async);
         assert!(syntax::postgres::parse(&text, 0).is_ok(), "{text}");
-        assert!(!builds_index_async(&split_statements("create index i on t (a)", Dialect::Postgres)[0]));
+        assert_eq!(async_job(&split_statements("create index i on t (a)", Dialect::Postgres)[0]), None);
     }
 
     #[test]

@@ -1,0 +1,1 @@
+select jsonb_agg(max(p.title)) over () as titles, jsonb_agg(count(*) + p.id) over () as counts, jsonb_build_object('titles', jsonb_agg(max(p.title)) over (), 'n', count(*), 'score', max(p.score)) as o from posts p group by p.id, p.title

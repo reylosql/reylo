@@ -3,8 +3,6 @@ title: Cloudflare D1
 description: Use Reylo with Cloudflare D1 in a Worker. Covers the Vite plugin, local schema setup, queries, Wrangler migrations, Vitest tests and blocked SQLite functions.
 ---
 
-<p className="dk-subheader">Reylo on Cloudflare D1</p>
-
 D1 is SQLite, so everything on the [SQLite](/docs/sqlite) page applies (for per-object SQLite, see [Durable Objects](/docs/durable-objects)).
 
 | | |
@@ -121,7 +119,7 @@ export default {
 update users set email = :email where id = :id
 ```
 
-Pass a D1 binding, a session from `.withSession()`, or a Drizzle connection over D1. See [`batch()`](/docs/typescript#batch) for return types, error handling, and other supported drivers.
+Pass a D1 binding, a session from `.withSession()`, or a Drizzle connection over D1. See [`batch()`](/docs/typescript/api#batch) for return types, error handling, and other supported drivers.
 
 <Callout title="Blocked functions">
 

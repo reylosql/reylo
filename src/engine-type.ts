@@ -44,6 +44,15 @@ export function schemaOf(t: Type): JsonSchema | undefined {
 
 const isEmptyObject = (v: unknown) => v !== null && typeof v === "object" && !Array.isArray(v) && Object.keys(v).length === 0;
 
+/** Whether a JSON Schema admits no value (`false`, `{"not": {}}`, `{"not": true}`, or an `anyOf` of them). */
+export function isFalseSchema(schema: unknown): boolean {
+  if (schema === false) return true;
+  if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return false;
+  const m = schema as Record<string, unknown>;
+  if (m.not === true || isEmptyObject(m.not)) return true;
+  return Array.isArray(m.anyOf) && m.anyOf.every(isFalseSchema);
+}
+
 /** A type's name without the schema that qualifies it: `vector` of `public.vector`, `"Odd"` of `app."Odd"` unquoted. */
 export function bareName(t: Type): string {
   const name = "label" in t ? (t.label ?? "") : "";
@@ -54,6 +63,11 @@ export function bareName(t: Type): string {
 /** Whether a type is a MySQL `SET`: an array of its members, each at most once, which `.run()` returns as a `Set`. */
 export function isMysqlSet(t: Type): boolean {
   return t.kind === "array" && t.distinct === true && t.label === "set";
+}
+
+/** Whether a type is a MySQL `BIT` of more than one bit (a `BIT(1)` is a truth value): a string of bits, which `.run()` returns as their bytes. */
+export function isMysqlBits(t: Type): boolean {
+  return t.kind === "array" && t.label === "bit" && t.size?.exact !== 1;
 }
 
 /** The members of a union, or the type alone. */
@@ -105,7 +119,7 @@ export function schemaNests(schema: object): boolean {
 
 /** Whether a JSON Schema admits an array at its top, which an array of its items may then hold. */
 export function admitsArray(schema: unknown): boolean {
-  if (schema === false) return false;
+  if (isFalseSchema(schema)) return false;
   if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return true;
   const m = schema as Record<string, unknown>;
   if (Array.isArray(m.anyOf)) return m.anyOf.some(admitsArray);
@@ -127,7 +141,7 @@ function markSchemaNesting(schema: unknown): unknown {
   for (const key of ["items", "additionalProperties", "not"]) if (key in m) out[key] = markSchemaNesting(m[key]);
   for (const key of ["anyOf", "allOf", "oneOf", "prefixItems"]) if (Array.isArray(m[key])) out[key] = (m[key] as unknown[]).map(markSchemaNesting);
   const kinds = typeof m.type === "string" ? [m.type] : Array.isArray(m.type) ? m.type : [];
-  return kinds.includes("array") && m.prefixItems === undefined && m.items !== undefined && !admitsArray(m.items) ? Object.assign(out, { [NESTS]: true }) : out;
+  return kinds.includes("array") && m.prefixItems === undefined && m.items !== undefined && !isFalseSchema(m.items) && !admitsArray(m.items) ? Object.assign(out, { [NESTS]: true }) : out;
 }
 
 /**
@@ -163,7 +177,7 @@ function markNesting(t: Type, parameter = false): Type {
   switch (t.kind) {
     case "array": {
       const marked = { ...t, element: { ...t.element, type: markNesting(t.element.type, parameter) } };
-      return postgresArray(t) && t.element.type.kind !== "json" && !(parameter && holdsWholeArrays(t)) ? Object.assign(marked, { [NESTS]: true }) : marked;
+      return postgresArray(t) && t.element.type.kind !== "json" && t.element.type.kind !== "never" && !(parameter && holdsWholeArrays(t)) ? Object.assign(marked, { [NESTS]: true }) : marked;
     }
     case "struct": return { ...t, fields: t.fields.map((f) => ({ ...f, type: markNesting(f.type, parameter) })) };
     // A document a statement builds holds its Postgres arrays as the statement's columns do; a

@@ -1,0 +1,1 @@
+select json_arrayagg(max(cost)) over () as costs, json_objectagg(tag, count(*) + id) over () as counts, json_object('costs', json_arrayagg(max(cost)) over (), 'counts', json_objectagg(tag, count(*) + id) over ()) as doc from items group by id, tag

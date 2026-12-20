@@ -32,8 +32,9 @@ function parseSemver(value: string): [number, number, number] | undefined {
 }
 
 /**
- * Whether a received protocol `version` is wire-compatible with `expected` (defaulting to the
- * installed `REYLO_VERSION`): same `0.minor` before 1.0, same `major` from 1.0 onward.
+ * Checks a received Reylo package version against `expected` (defaults to the installed
+ * `REYLO_VERSION`), matching `0.minor` before 1.0 and `major` from 1.0 onward. Descriptor fields
+ * may still change within that range.
  */
 export function isCompatibleVersion(received: string, expected: string = REYLO_VERSION): boolean {
   const got = parseSemver(received);
@@ -50,7 +51,7 @@ function expectedVersionRange(expected: string): string {
 
 /** The `params` object sent in a JSON-RPC 2.0 `generate` request. */
 export interface GenerateParams {
-  /** Reylo version (e.g. "0.12.0"); follows semver compatibility (same `0.minor` pre-1.0, same `major` from 1.0). */
+  /** Reylo package version; see {@link isCompatibleVersion} for the version check. */
   version: string;
   /** Database dialect and server version (RTD `Dialect`). */
   dialect: Dialect;

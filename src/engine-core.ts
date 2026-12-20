@@ -83,9 +83,10 @@ export type Analysis = {
   /** `nullable`: the statement lets the caller pass null. `optional`: the caller may leave the parameter out (a typed JSON parameter whose schema has a `default`). */
   /** `cast`: a `::type` written on MySQL or SQLite, which the run time checks a value against (src/rows.ts). `members`: a structured parameter's column list as written, by field. `delimiter`: what separates an array's elements in its text, where it is not a comma. */
   /** `comment`: the comment the database keeps on the column a parameter is written to (or, on MySQL, compared with), and on the table column a result column reads as it is; the declaration prints it as the field's doc comment. */
-  params: { name: string; type: EngineType; nullable?: boolean; optional?: boolean; comment?: string; schema?: import("./engine-type.ts").JsonSchema; cast?: string; delimiter?: string; members?: { written: string; schema?: import("./engine-type.ts").JsonSchema }[] }[];
+  /** `bind_length`: the SQL Server declaration's length where a wider parameter could change the result type. */
+  params: { name: string; type: EngineType; identity?: string; nullable?: boolean; optional?: boolean; comment?: string; schema?: import("./engine-type.ts").JsonSchema; cast?: string; bind_length?: number; delimiter?: string; members?: { written: string; schema?: import("./engine-type.ts").JsonSchema }[] }[];
   /** `described`: a ClickHouse column's type as the server names it, which the run time holds each result's against (src/decode-clickhouse.ts). */
-  columns: { name: string; type: EngineType; nullable?: boolean; comment?: string; delimiter?: string; described?: string }[];
+  columns: { name: string; type: EngineType; identity?: string; nullable?: boolean; comment?: string; delimiter?: string; described?: string }[];
   cardinality: "one" | "at_most_one" | "many" | "none";
   /** What running the statement may do, an upper bound (spec/index.ts, `Capabilities`); absent where nothing is said. */
   capabilities?: import("../spec/index.ts").Capabilities;
@@ -167,7 +168,8 @@ export type Response =
   | { status: "need"; needs: Need[] }
   | { status: "analysis"; analysis: Analysis }
   | { status: "config"; config: unknown }
-  | { status: "configError"; error: { message: string; start: number; end: number } }
+  | { status: "envFiles"; env: string[] | null }
+  | { status: "configError"; error: { message: string; start: number; end: number; unset?: { key: string; names: string[] } } }
   | { status: "connection"; name: string; shown: string }
   | { status: "error"; message: string };
 
@@ -184,7 +186,7 @@ export interface ComponentExports {
   call(request: string): string;
   /** The answer to a request on a connection the engine opens itself: `open`, `run`, `query`, `describe`, `forget`, `close`. */
   serve(request: string): string;
-  /** An analysis's Rust types, as the docs show them; it throws the message `#[reylo::query]` fails with. A build from before the export has none. */
+  /** An analysis's Rust types, as the docs show them; it throws the message `#[reylo::sql]` fails with. A build from before the export has none. */
   rust?(analysis: string): { params: string; returns: string };
 }
 

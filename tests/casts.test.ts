@@ -64,6 +64,8 @@ test("SQLite: a cast is SQLite's own, a date's to TEXT, JSON's through json(), a
     assert.equal(doc.text, "select json_extract(json(?), '$.a') as a, json_object('d', json(?), 's', ?) as d");
     assert.match(doc.code, /"doc":\{"type":\{"kind":"json"/);
     assert.deepEqual({ ...(await doc.query.run(db, { doc: { a: 5 }, inner: [1], text: "[1]" })) }, { a: 5, d: { d: [1], s: "[1]" } });
+    // A JSON truth value stays JSON's, alone as inside a document.
+    assert.deepEqual({ ...(await doc.query.run(db, { doc: { a: true }, inner: false, text: "t" })) }, { a: 1, d: { d: false, s: "t" } });
     const short = await built(root, url, "short", "select :s::varchar(3) as s, :x::real * 2 as x");
     await assert.rejects(short.query.run(db, { s: "abcd", x: 1 }), /Parameter "s" is varchar\(3\), at most 3 characters; got 4/);
     await assert.rejects(short.query.run(db, { s: "abc", x: "2" }), /Parameter "x" is real, a number other than NaN; got "2"/);
@@ -72,6 +74,23 @@ test("SQLite: a cast is SQLite's own, a date's to TEXT, JSON's through json(), a
     await assert.rejects(short.query.run(db, { s: "abc", x: NaN }), /Parameter "x" is real, a number other than NaN; got NaN/);
     assert.deepEqual({ ...(await short.query.run(db, { s: "abc", x: 1.25 })) }, { s: "abc", x: 2.5 });
     await assert.rejects(built(root, url, "flag", "select :b::boolean as b"), /SQLite has no boolean type/);
+  } finally {
+    db.close();
+    await closeSessions();
+  }
+});
+
+test("SQLite: an integer parameter and a BOOLEAN column's truth value bind as the INTEGER a literal is, where node:sqlite binds a number as a REAL", async () => {
+  const root = project();
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec("create table posts (id integer primary key, likes integer not null, ready boolean not null)");
+  db.exec("insert into posts (likes, ready) values (7, true), (8, false)");
+  try {
+    const half = await built(root, "file:./app.db", "half", "select likes / :d as share, typeof(:d) as d from posts where id = :id");
+    assert.deepEqual({ ...(await half.query.run(db, { d: 2, id: 1 })) }, { share: 3, d: "integer" });
+    const ready = await built(root, "file:./app.db", "ready", "select id, typeof(:ready) as t from posts where ready = :ready");
+    assert.deepEqual(plain(await ready.query.run(db, { ready: true })), [{ id: 1, t: "integer" }]);
+    assert.deepEqual(plain(await ready.query.run(db, { ready: false })), [{ id: 2, t: "integer" }]);
   } finally {
     db.close();
     await closeSessions();
@@ -126,6 +145,16 @@ test("MySQL: a cast is MySQL's own, LIMIT and a text cast take the bare placehol
     await assert.rejects(prefix.query.run(db, { prefix: 1, code: "ALN", uid: "c3d4e5f6-a7b8-4c9d-8e0f-1a2b3c4d5e03" }), /Parameter "prefix" is text, a string; got 1/);
     await assert.rejects(prefix.query.run(db, { prefix: "A", code: "ALAN", uid: "c3d4e5f6-a7b8-4c9d-8e0f-1a2b3c4d5e03" }), /Parameter "code" is char\(3\), at most 3 characters; got 4/);
     await assert.rejects(prefix.query.run(db, { prefix: "A", code: "ALN", uid: "not-a-uuid" }), /Parameter "uid" is uuid, a UUID in hexadecimal/);
+    // `float(n)` keeps its precision: MySQL's FLOAT holds 24 bits, where 16777217 is 16777216, so a
+    // FLOAT key lookup can find the neighbouring id.
+    await db.query("create table bill (id int primary key, counter int not null default 0)");
+    await db.query("insert into bill (id) values (16777216), (16777217)");
+    const wide = await built(root, url.href, "wide", "select id from bill where id = :v::float(53)");
+    assert.equal(wide.text, "select id from bill where id = CAST(? AS DOUBLE)");
+    assert.deepEqual(plain(await wide.query.run(db, { v: 16777217 })), [{ id: 16777217 }]);
+    const narrow = await built(root, url.href, "narrow", "select id from bill where id = :v::float(24)");
+    assert.equal(narrow.text, "select id from bill where id = CAST(? AS FLOAT)");
+    assert.deepEqual(plain(await narrow.query.run(db, { v: 16777217 })), [{ id: 16777216 }]);
     await assert.rejects(built(root, url.href, "flag", "select :b::bool as b"), /MySQL has no boolean type/);
     await assert.rejects(built(root, url.href, "zone", "select :t::timestamptz as t"), /drops the zone/);
   } finally {

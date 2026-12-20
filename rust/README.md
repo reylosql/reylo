@@ -1,9 +1,14 @@
 # Reylo for Rust
 
-`#[reylo::query("…")]` types a Postgres, MySQL or SQLite statement with Reylo's engine at compile time and fills the module under it with the statement's types. The query runs on sqlx, on the app's own pool, connection or transaction. The scheme of `DATABASE_URL` names the database: `postgres://` or `postgresql://`, `mysql://`, else `sqlite:` or `file:` with a path relative to the crate.
+Write one-shot queries inline with `reylo::query!`, or attach `#[reylo::sql]` to a module for named, reusable query types:
 
 ```rust
-#[reylo::query("select id, name, nickname from users where id = :id")]
+let id: i32 = 1;
+let user = reylo::query!("select name from users where id = $1", id)
+    .run(&pool)
+    .await?;
+
+#[reylo::sql("select id, name, nickname from users where id = :id")]
 pub mod get_user {
     impl Row {
         pub fn display_name(&self) -> &str {
@@ -19,6 +24,8 @@ pub async fn find(pool: &sqlx::PgPool, id: i32) -> sqlx::Result<Option<get_user:
 }
 ```
 
+Both macros share the same compile-time analysis, offline cache (`reylo/.cache/`), and sqlx execution (pool, connection, or transaction).
+
 The module holds:
 
 - `Query`, the statement's parameters, one field per `:name`, a text parameter a `&str`. Its `.run(executor)` returns what the statement's cardinality says: `Row` for exactly one row, `Option<Row>` for at most one, `Vec<Row>` for any number, and the number of rows changed for a write that returns none; a second row where the cardinality allows one is an error, `reylo::UnexpectedRow`, never a row dropped. A query of any number of rows also has `.stream(executor)`, its rows one at a time. A statement with no parameters has a unit `Query`: `list_users::Query.run(&pool)`. The struct is also named `Params`, the name compiler errors use.
@@ -30,20 +37,20 @@ The module holds:
 
 `reylo::migrate!()` compiles the project's migrations into the crate, with their lock and `reylo/schema.sql` (the `migrate` feature, a default one): `.run(&pool)` runs `reylo migrate deploy` with them on the pool's database and returns the names it ran, and `.status(&pool)` runs `reylo migrate status`. Both are the command's own code (`reylo-migrate` without its `cli` feature, so without the command line's clients, shadow databases or diff engine), over one connection of the pool's (`rust/reylo/src/migrate.rs`), and `rust/reylo/tests/migrate.rs` holds each against the command line on the same database.
 
-`#[reylo::reflect("public.mood")]` on an enum of the crate's own, or `#[reylo::reflect("posts.status")]` for a column a `CHECK` or a MySQL `ENUM` lists values for (the database says which a name is; a name that is both is the type, and the column is written with its schema), checks its variants against the database's values, fills in an empty one, and implements `reylo::Enum` and sqlx's `Type`, `Encode` and `Decode` for it. In a file `reylo generate rust-sqlx --out` or `reylo-build` writes, each Postgres enum type is declared once, in `enums`, in a module named after its schema (`queries::enums::public::Mood`, the public schema's also at the top, `queries::Mood`), which each query's module names as its own.
+`#[reylo::reflect("public.mood")]` on an enum of the crate's own, or `#[reylo::reflect("posts.status")]` for a column a `CHECK` or a MySQL `ENUM` lists values for (the database says which a name is; a name that is both is the type, and the column is written with its schema), checks its variants against the database's values, fills in an empty one, and implements `reylo::Enum` and sqlx's `Type`, `Encode` and `Decode` for it. In a file `reylo generate:rust-sqlx --out` or `reylo-build` writes, each Postgres enum type is declared once, in `enums`, in a module named after its schema (`queries::enums::public::Mood`, the public schema's also at the top, `queries::Mood`), which each query's module names as its own.
 
 A misspelt, missing or mistyped parameter is Rust's own error on the struct literal (``struct `get_user::Params` has no field named `user_id` ``, with the fields it has). A statement the database refuses is one error at the statement, and the items written inside its module add none of their own.
 
 | Crate | What it is |
 | --- | --- |
-| `reylo-macros` | The attribute macro: the engine run against `DATABASE_URL` (or `reylo/.cache/` where the database cannot be reached), connected as the engine connects, TLS included, filling the module with `Query` (also named `Params`), `Row` and `run` |
-| `reylo` | The run time, which a crate depends on: the macro, `Exact`, and the crates the expansion names. Its features `sqlx_0_9` (the default) and `sqlx_0_8` name the sqlx it runs on; `postgres` (the default), `mysql` and `sqlite` turn on sqlx's drivers and the macro's engine and client for each, so a crate builds only its database's (SQLite on sqlx 0.9 alone); `migrate` (a default) `reylo::migrate!()`; `chrono`, `time`, `uuid`, `rust_decimal` and `bigdecimal` the Rust types of dates, uuids and decimals, with their serde support; `ipnetwork` or `ipnet` (ipnetwork's where both are on, as sqlx prefers it), `mac_address` and `bit-vec` those of `inet` and `cidr`, `macaddr`, and `bit` and `varbit`, with serde support for ipnet's and mac_address's, the two whose version is the same on both sqlx versions, and a cidr parameter declared a cidr (`rust/reylo/src/network.rs`), since the server zeroes the host bits of an inet cast to one; and `pgvector` pgvector's `vector` and `halfvec` as the crate's own `pgvector::Vector` and `pgvector::HalfVector`, of whatever version from 0.4 on it depends on, read and bound through reylo's own codec (`rust/reylo/src/vector.rs`) on the sqlx the queries run on, so reylo depends on no version of the `pgvector` crate. On sqlx 0.8 the crate turns on sqlx's own `json`, `chrono`, `time` and `uuid`, which reylo leaves alone there, since each names sqlx 0.8's SQLite driver |
-| `reylo-build` | A statement's analysis as its module's items, which the macro expands to; the analysis itself, from the database or `reylo/.cache/` (`analyze`); the generator `reylo generate rust-sqlx` runs, which writes the modules to files (`generate`); and that generator for a build script: `reylo_build::rust_sqlx().input("src/queries").run()` writes every module into one file in `OUT_DIR`. Its default features, `generate` and `postgres`, are a build script's; `mysql` and `sqlite` add those databases |
+| `reylo-macros` | Procedural macros for `reylo`: inline `reylo::query!`, `#[reylo::sql]` query modules, `#[reylo::reflect]` enums, and `reylo::migrate!()` |
+| `reylo` | The run time, which a crate depends on: the macro, `Exact`, and the crates the expansion names. Its features `sqlx_0_9` (the default) and `sqlx_0_8` name the sqlx it runs on; `postgres` (the default), `mysql` and `sqlite` turn on sqlx's drivers and, with `macros`, the macro's engine and client for each, so a crate builds only its database's (SQLite on sqlx 0.9 alone); `macros` (a default) `reylo::query!`, `#[reylo::sql]`, and `#[reylo::reflect]`, without which a crate compiling modules generated separately by `reylo generate:rust-sqlx` skips building the analysis engine and its compile-time database clients (a `build.rs` using `reylo-build` still compiles the engine as a build dependency); `migrate` (a default) `reylo::migrate!()`, which reads the project file and none of the databases; `chrono`, `time`, `uuid`, `rust_decimal` and `bigdecimal` the Rust types of dates, uuids and decimals, with their serde support; `ipnetwork` or `ipnet` (ipnetwork's where both are on, as sqlx prefers it), `mac_address` and `bit-vec` those of `inet` and `cidr`, `macaddr`, and `bit` and `varbit`, with serde support for ipnet's and mac_address's, the two whose version is the same on both sqlx versions, and a cidr parameter declared a cidr (`rust/reylo/src/network.rs`), since the server zeroes the host bits of an inet cast to one; and `pgvector` pgvector's `vector` and `halfvec` as the crate's own `pgvector::Vector` and `pgvector::HalfVector`, of whatever version from 0.4 on it depends on, read and bound through reylo's own codec (`rust/reylo/src/vector.rs`) on the sqlx the queries run on, so reylo depends on no version of the `pgvector` crate. On sqlx 0.8 the crate turns on sqlx's own `json`, `chrono`, `time` and `uuid`, which reylo leaves alone there, since each names sqlx 0.8's SQLite driver |
+| `reylo-build` | A statement's analysis as its module's items, which the macro expands to; the analysis itself, from the database or `reylo/.cache/` (`analyze`); the generator `reylo generate:rust-sqlx` runs, which writes the modules to files (`generate`); and that generator for a build script: `reylo_build::rust_sqlx().input("src/queries").run()` writes every module into one file in `OUT_DIR`. Its default features, `generate` and `postgres`, are a build script's; `mysql` and `sqlite` add those databases |
 | `demo-reylo` | Statements on Postgres: a left join, `count(*)`, `coalesce`, a key lookup, built JSON, an array, an enum, a timestamptz, a uuid, a numeric and an interval; an enum parameter, an array parameter; the geometric types, hstore, `void`, pgvector's `vector` and `halfvec`, `inet`, `cidr` (a parameter with host bits refused), `macaddr`, `bit` and `varbit`; rows held in a struct of the crate's own and serialized; a write; a CHECK-listed column; the crate's own enum for a column and a parameter, and its struct as a whole row with a `reflect` enum; `.cast()`, from a list the statement names into a column's longer list and into a Postgres enum type too, and between two enums of a column a `CHECK` lists 200 values for; `.stream()` and `SQL` |
 | `demo-mysql` | The statements on MySQL, with an unsigned BIGINT, a BOOLEAN, an ENUM (a column and a parameter, one cast to the other), a TIMESTAMP, a DATE, a TIME, a DECIMAL, a YEAR, a BIT, a BLOB and two writes |
 | `demo-sqlite` | The statements on SQLite, from `demo.db`, with a boolean, a 64-bit integer, a blob and two writes |
 | `demo-docs` | Every Rust snippet of the docs site, as the pages write it, with the types the pages name written out, and `reylo::migrate!()` run on a database of its own with the demo's `reylo/migrations` |
-| `demo-codegen` | The file of modules `reylo generate rust-sqlx` writes from a directory of `.sql` files, and the one `reylo-build` writes from `build.rs`, with ipnet's type for `inet` and `cidr` as the crate's features pick |
+| `demo-codegen` | The file of modules `reylo generate:rust-sqlx` writes from a directory of `.sql` files, and the one `reylo-build` writes from `build.rs`, with ipnet's type for `inet` and `cidr` as the crate's features pick |
 
 ## How a column gets its Rust type
 
@@ -59,12 +66,22 @@ Each demo's statements are typed against its database as it compiles, so a build
 REYLO_TEST_PG=postgres://postgres@127.0.0.1:25432/postgres REYLO_TEST_MYSQL=mysql://root@127.0.0.1:23306 .github/scripts/rust-demos.sh
 ```
 
+The scheme of `DATABASE_URL` names the database: `postgres://` or `postgresql://`, `mysql://`, else `sqlite:` or `file:` with a path relative to the crate.
+
 One demo, with its own database:
 
 ```sh
 DATABASE_URL=postgres://postgres@127.0.0.1:25432/rust_demo cargo run -p demo-reylo --features live
 ```
 
-Where the database cannot be reached (the server down, the file gone) or no URL is set, the macro reads the analysis `reylo/.cache/` holds, so a crate built once builds again offline.
+Where no URL is set, the macro reads the statement's newest cached entry in `reylo/.cache/`. Where a Postgres or MySQL URL cannot connect, it reads only entries cached for that same server. A missing SQLite file checks its own entry first, then falls back to the newest entry from another path. A reachable database reuses cache entries matching its live schema fingerprint. When a statement fails live analysis, the build errors instead of falling back to an unverified cache.
 
-A crate's statements are compiled again when the project's `reylo/schema.sql`, its migrations' lock or its project file changes: the macro includes each in its expansion, so Cargo watches them.
+Cargo can reuse old types after changing `DATABASE_URL`, `.env` or `REYLO_CONFIG`. The same holds for editing the selected project file or changing the schema by hand. Clean the affected package with the same profile, `--target` and `--target-dir`. Match any `build.build-dir` or `CARGO_BUILD_BUILD_DIR` setting too. Then rebuild with the same features:
+
+```sh
+cargo clean -p my-app && cargo check -p my-app
+```
+
+A crate using `reylo::query!` or `#[reylo::sql]` recompiles when `reylo/schema.sql` or `reylo/reylo.lock` changes. Standalone `#[reylo::reflect]` doesn't watch those files.
+
+Builds with Reylo 0.11.1 or earlier may have left credentials in Cargo fingerprints or incremental caches. After upgrading, run a full `cargo clean` once for each affected build and target directory. Invalidate old CI build caches. Rotate credentials if anyone outside the intended audience had access to those artifacts or caches.

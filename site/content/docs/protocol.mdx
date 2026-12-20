@@ -3,13 +3,11 @@ title: Protocol
 description: Reference for the reylo generate JSON-RPC 2.0 protocol, SchemaDescriptor format, and reylo analyze CLI output.
 ---
 
-<p className="dk-subheader">The wire format for <code>reylo generate</code> and <code>reylo analyze</code></p>
-
 Reylo emits query analyses, database schemas, and code-generator payloads as structured JSON built on [Reylo Type Defs](/docs/typedefs).
 
 <Callout title="Preview">
 
-This protocol is in preview until 1.0.0, so fields may still change. Statement descriptors, value types, and slots are defined by [Reylo Type Defs](/docs/typedefs#specification).
+This protocol is in preview, so payload fields may change between releases. The request's `version` field carries the Reylo package version rather than guaranteeing a stable descriptor shape. Statement descriptors, value types and slots follow [Reylo Type Defs](/docs/typedefs#specification), an internal draft.
 
 </Callout>
 
@@ -21,6 +19,7 @@ Custom generators speak one-shot NDJSON JSON-RPC 2.0 over stdio. Each invocation
 - **Environment.** Child processes inherit resolved `.env` values plus `REYLO_PROJECT_ROOT` set to the absolute project root.
 - **Streams.** Reylo inherits `stderr` straight to the terminal and reserves `stdout` for one JSON-RPC response line. Non-JSON text before that line fails the run. Anything written to `stdout` after the response line is undefined.
 - **One-shot exchange.** Reylo writes one JSON-RPC request line to `stdin` and closes `stdin` immediately. It then reads one non-empty response line from `stdout`, closes `stdout`, and waits for exit code `0`.
+- **Built-in entries.** An entry whose command is `reylo generate:typescript`<Rust> or `reylo generate:rust-sqlx`</Rust> runs that command from the project root, with no request or response.
 
 CLI exit codes for `reylo generate`:
 
@@ -302,7 +301,7 @@ Running `reylo analyze` prints one [`StatementDescriptor`](#statementdescriptor)
 
 <Rust>
 
-Pass `--format rust` to print the sqlx Rust module that `reylo generate` writes.
+Pass `--format rust` to print the sqlx Rust module that `reylo generate:rust-sqlx` writes.
 
 </Rust>
 
@@ -401,6 +400,15 @@ export interface Capabilities {
   transaction?: true;
   session?: true;
   external?: true;
+  reads?: { table: string; conditions: Condition[] }[]; // Postgres, from `reylo analyze`
+}
+
+export interface Condition {
+  sql: string;     // e.g. "org_id = :org_id"
+  column?: string; // the table's column it compares
+  op?: string;     // e.g. "=", ">", "IS NULL", with column on its left
+  param?: string;  // the parameter it's compared with
+  value?: string;  // or anything else, e.g. "now()"
 }
 
 export interface Diagnostic {
@@ -414,7 +422,7 @@ export interface Diagnostic {
 Rules for `result`, `capabilities`, and `diagnostics`:
 
 - **Keys and sort order.** Both `result.unique` and `result.order` appear only when `result.cardinality` is `"many"`.
-- **Upper-bound effects.** Each table in `capabilities.tables` maps to its strongest access level. The `tables` field becomes `"unknown"` when a function or trigger hides table access. Boolean flags appear only when true.
+- **Upper-bound effects.** Each table in `capabilities.tables` maps to its strongest access level. The `tables` field becomes `"unknown"` when a function or trigger hides table access. Boolean flags appear only when true. On Postgres, `reylo analyze` adds `reads`, each read of a table in the statement's plan with conditions every row it reads meets. It is empty when the plan reads no table, and absent when no plan was read, `tables` is `"unknown"`, or a foreign key's action may change rows.
 - **Diagnostic spans.** Offsets in `start` and `end` count UTF-16 code units in the original SQL file. A statement that fails to parse omits `kind` and reports the error in `diagnostics`.
 
 ## TypeScript helper
@@ -432,4 +440,4 @@ import {
 } from "reylo/generator";
 ```
 
-Calling `defineGenerator()` reads the request from `stdin` and writes the response to `stdout`. It redirects `console.log()` to `stderr` so logs stay off the protocol stream. Use `runGenerator()` to test [custom generators](/docs/reylo/cli#custom-codegen) against in-memory streams.
+Calling `defineGenerator()` reads the request from `stdin` and writes the response to `stdout`. It redirects `console.log()` to `stderr` so logs stay off the protocol stream. Use `runGenerator()` to test [custom generators](/docs/codegen#custom-codegen) against in-memory streams.

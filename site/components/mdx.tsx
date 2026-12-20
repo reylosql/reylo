@@ -2,6 +2,7 @@ import { AgentPrompt, CodeBlockTabsTrigger, docsMdxComponents } from 'darjeeling
 import type { MDXComponents } from 'mdx/types';
 import type { ComponentProps, ReactNode } from 'react';
 import { DIALECT_BADGES, type DialectName } from '@/lib/dialects';
+import type { LanguageName } from '@/lib/languages';
 import { CompareTable } from './compare-table';
 import { Completion } from './completion';
 import { Dialect, DialectRule, DialectSwitch, DialectTabs } from './dialect-tabs';
@@ -10,7 +11,10 @@ import { Step, Steps } from './steps';
 import { HeroActions, HeroDemo } from './hero';
 import { HowItWorksDiagram } from './how-it-works-diagram';
 import { MigrationsDiagram } from './migrations-diagram';
-import { InferenceCard, InferenceCardPlay, InferenceCardRow, InferenceCardTypes, InferenceLanguage, InferenceLanguages, LanguagePanel, LanguagePanels, LanguageSwitch } from './inference-card';
+import { CompareCard, CompareCardPane, CompareCardQuery, CompareCardSplit, InferenceCard, InferenceCardPlay, InferenceCardRow, InferenceCardTypes, InferenceLanguage, InferenceLanguages, LanguagePanel, LanguagePanels, LanguageSwitch, QueryCard } from './inference-card';
+import { InferenceExamples } from './inference-examples';
+import { InferenceExplorer } from './inference-explorer';
+import { MigrateCompanionStrip } from './migrate-strip';
 import { Pairs, Rules } from './value-pairs';
 
 /**
@@ -53,9 +57,18 @@ export function getMDXComponents(components?: MDXComponents) {
     // Destination cards for overview pages such as Deployment (components/link-cards.tsx).
     LinkCards,
     LinkCard,
+    // Multi-tab inference showcase on /docs Intro (components/inference-explorer.tsx).
+    InferenceExplorer,
+    // Quiet Reylo Migrate companion strip on /docs Intro (components/migrate-strip.tsx).
+    MigrateCompanionStrip,
     // The inference cards: a statement and the types Reylo infers for it, in labelled
     // rows (components/inference-card.tsx; lib/remark-mapper.ts fills them).
     InferenceCard,
+    QueryCard,
+    CompareCard,
+    CompareCardQuery,
+    CompareCardSplit,
+    CompareCardPane,
     InferenceCardRow,
     InferenceCardTypes,
     InferenceCardPlay,
@@ -65,6 +78,8 @@ export function getMDXComponents(components?: MDXComponents) {
     LanguageSwitch,
     LanguagePanels,
     LanguagePanel,
+    // The click-through inference examples card on /docs Intro and /docs/typescript/inference (components/inference-examples.tsx).
+    InferenceExamples: (props: { language?: LanguageName }) => <InferenceExamples docs {...props} />,
     // The vertical stepper on /migrate (components/steps.tsx).
     Steps,
     Step,

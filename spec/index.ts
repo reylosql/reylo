@@ -34,7 +34,8 @@ export type Type =
   | NullType
   | OpaqueType
   | UnknownType
-  | RefType;
+  | RefType
+  | NeverType;
 
 /** What every type may carry. */
 export interface Base {
@@ -96,6 +97,7 @@ export interface FloatType extends Base, Bounded {
   infinity?: true;
   /** Also holds NaN. */
   nan?: true;
+  multiple_of?: string;
 }
 
 /** An exact decimal: a coefficient, a whole number, times a power of ten (1.25 is 125 × 10^-2). It is a kind of its own, so that a generator switching on the kind never turns money into a float. SQL counts the power negated, as the scale, the digits after the point, and a type bounds both: `numeric(10,2)` has precision 10 and scale 2, so it holds up to 99,999,999.99. A decimal is a number, so 1.5 and 1.50 are one value however a source prints them. */
@@ -123,7 +125,7 @@ export interface StringType extends Base {
   /** Inclusive ranges of code points every character falls in, beside what `encoding` allows: `[[1, 1114111]]` holds no NUL, `[[0, 65535]]` nothing past the Basic Multilingual Plane. Sorted, disjoint and never adjacent. In ill-formed text, a lone surrogate or a 32-bit unit is held to them by its value. */
   code_points?: [number, number][];
   size?: TextSize;
-  /** An I-Regexp (RFC 9485) every value matches whole: `[^@]+@[^@]+`. Matched against ill-formed text as decoded, each ill-formed sequence read as U+FFFD. */
+  /** An ECMAScript (ECMA-262) regular expression in Unicode mode (`/u`) that matches somewhere in every value, as JSON Schema's `pattern` does; write `^` and `$` to match whole (`^[^@]+@[^@]+$`). Matched against ill-formed text as decoded, each ill-formed sequence read as U+FFFD. */
   pattern?: string;
   /** What the text is, as a media type (`text/html`): JSON Schema's `contentMediaType`. */
   media_type?: string;
@@ -438,9 +440,16 @@ export interface RefType {
   ext?: { [namespace: string]: unknown; };
 }
 
+/** The empty type, which holds no value, in a non-nullable slot: a field that cannot appear, an array that must be empty, or a schema no value satisfies (JSON Schema's `false`). */
+export interface NeverType {
+  kind: "never";
+  /** A tool's own facts, by its namespace: `{ "heyapi": { … } }`. None of them changes which values the type holds, and a consumer ignores a namespace it doesn't know. */
+  ext?: { [namespace: string]: unknown; };
+}
+
 /** What introspecting one statement returns. A tool may write keys of its own beside these, as `reylo analyze` writes the file a statement was read from. */
 export interface StatementDescriptor {
-  /** The format the descriptor is written in, as the URL of its JSON Schema, which a validator or an editor reads. Until 1.0.0 the format is a preview, which changes in place and has no version number; from 1.0.0 the URL names the version. */
+  /** The JSON Schema URL for this descriptor's format, read by validators and editors. Reylo Type Defs is an internal draft, so fields may change between releases. */
   $schema: "https://reylo.dev/typedefs/preview.json";
   dialect: Dialect;
   /** The statement as the database runs it, with its own placeholders (`$1` on Postgres, `?` on MySQL and SQLite), in the order `params` lists them, or `binds` where it is present. */
@@ -454,7 +463,7 @@ export interface StatementDescriptor {
   params: Param[];
   /** What the statement returns, a table: a row of columns per row, and its cardinality. A statement that returns one value is still a row of one column, which keeps the column's name. A row is an object keyed by its columns' names, which keeps only the last of two with one name, so a statement whose result repeats a name (`select a.id, b.id`) has a diagnostic at each later column of it, asking for another name with `as`. The name the database gives a column stands: Postgres calls `select 1`'s `?column?`. */
   result: TableType;
-  /** The named types its `ref`s point to, each by a name of letters, digits, `.`, `-` and `_`, as OpenAPI's component names are, which a ref writes as it is. A named type is never the `null` kind, which stands only in a nullable slot. */
+  /** The named types its `ref`s point to, each by a name of letters, digits, `.`, `-` and `_`, as OpenAPI's component names are, which a ref writes as it is. A named type is never the `null` or `never` kind, each of which stands only in its own slot. */
   types?: { [keyword: string]: Type; };
   /** What running the statement may do, an upper bound: a flag it lacks, or a table it does not name, is something it cannot do, so a statement whose tables are all `read` and that has no flag only reads. Absent, nothing is said. */
   capabilities?: Capabilities;
@@ -498,7 +507,7 @@ export interface Field extends Slot {
 
 /** A struct's fields for every key a pattern matches, as JSON Schema's `patternProperties`: each such key holds a value in this slot. A key that a named field and a pattern both match holds a value both allow, and so does a key two patterns match. A pattern field is never optional and has no default, since it covers any number of keys. */
 export interface PatternField extends Slot {
-  /** The keys this field covers: every key the pattern matches whole, in the dialect of a string's `pattern`. */
+  /** The keys this field covers: every key the pattern matches, in the dialect of a string's `pattern`. */
   pattern: string;
   /** A short name for the field, as JSON Schema's `title`. */
   title?: string;
@@ -535,7 +544,31 @@ export interface Capabilities {
   session?: true;
   /** Reaches past the connection and the data: the server's settings (`ALTER SYSTEM`, `SET GLOBAL`), another session (`NOTIFY`, ending a backend), a file or the network. */
   external?: true;
+  /** Each read of a table in the database's own plan of the statement, with conditions every row it reads meets. Where present, every row the statement reads or changes in a table comes through one of these reads, but for a row it inserts, one a foreign key or a unique constraint checks, and a sequence's value: a table of `tables` no read names is touched only so, or not at all. Empty where the plan reads no table. Absent where no plan was read, where `tables` is `unknown`, where a foreign key's action may change rows, and where the plan reads tables it doesn't name (an extension's custom scan, a foreign join), so nothing is known of the reads. Postgres only, in what `reylo analyze` prints. */
+  reads?: TableRead[];
 }
 
 /** The most a statement may do to a table's rows, each covering the ones before it: `read`; `readlock`, which reads them and locks them until its transaction ends (`FOR UPDATE`, `LOCK TABLE`); and `write`, which inserts, updates or deletes them. */
 export type Access = "read" | "readlock" | "write";
+
+/** One read of a table in a statement's plan. */
+export interface TableRead {
+  /** The table, qualified as in `tables`. A partition's read names its partitioned table, which `tables` may not name where the statement names the partition itself. */
+  table: string;
+  /** Conditions every row read here meets, one conjunct each. Not every one the statement applies: one the plan states in no single table's terms, or in doubt, is left out. A partial index's predicate the read relies on is one too, and so is a row-level security policy's where the role that analyzes is held to it. */
+  conditions: Condition[];
+}
+
+/** A condition every row of a read meets. Where it compares one of the table's columns, `column`, `op` and `param` or `value` say how: `org_id = :org_id` is `org_id`, `=` and the parameter `org_id`. */
+export interface Condition {
+  /** The condition as the database writes it, the table's own columns unqualified and each parameter as the statement names it: `deleted_at IS NULL`, `(org_id = :org_id) OR (cents = 0)`. */
+  sql: string;
+  /** The table's column the condition compares. */
+  column?: string;
+  /** The operator, with `column` on its left, as the database names it: `=`, `<>`, `>`, `~~` for `LIKE`, `= ANY` against an array's elements, `IS NULL`, `IS NOT NULL`. */
+  op?: string;
+  /** The parameter `column` is compared with, by its name. */
+  param?: string;
+  /** Anything else `column` is compared with, as the database writes it: `now()`, `'paid'::text`, another table's column (`o.id`). */
+  value?: string;
+}

@@ -4,7 +4,8 @@ import { readFileSync } from "node:fs";
 import { engine } from "../src/engine.ts";
 import type { ModuleInput } from "../src/loader.ts";
 import { withBases, type EngineType } from "../src/engine-type.ts";
-import { array, field, pg, record } from "./descriptors.ts";
+import { jsonNumbers } from "../src/render.ts";
+import { array, checked, field, pg, record } from "./descriptors.ts";
 
 // Statements' analyses as the engine gave them, each with the project's settings, and the module a
 // build step wrote for it, held character for character: Postgres with a decimal codec and its
@@ -78,6 +79,43 @@ test("a Postgres module with an array column and no hold of its dimensions is re
   definePostgresQuery({ ...def, nestedArrays: true } as never);
   // Nor does an array a later column of its name hides.
   definePostgresQuery({ ...def, columns: [["tags", "text[]"], ["tags", "text"]] } as never);
+});
+
+test("the renderer and the emitted module agree on integer and dimension checks across JSON alternatives", async () => {
+  const template = FIXTURES.find((f) => f.name.startsWith("postgres"))!.input;
+  const int = { type: "integer", format: "int64" };
+  const small = { type: "integer", format: "int32" };
+  const float = { type: "number", format: "double" };
+  const object = (properties: object) => ({ type: "object", properties, additionalProperties: false });
+  const pair = (v: object) => ({ type: "array", prefixItems: [v, int], items: false });
+  const tuple = { type: "array", prefixItems: [{ type: "array", prefixItems: [{ type: "string" }], items: false }], items: false };
+  const either = (a: object, b: object) => checked({ anyOf: [a, b] });
+  const columns = [
+    either(object({ v: int, id: int }), object({ v: float })),
+    either({ type: "object", additionalProperties: int }, object({ n: float })),
+    either(pair(int), { type: "array", prefixItems: [float, { type: "string" }], items: false }),
+    either(object({ v: int }), object({ n: float })),
+    either({ type: "array", items: int }, { type: "array", prefixItems: [float], items: false }),
+    either({ type: "object", additionalProperties: int }, object({ n: small })),
+    either({ type: "array", items: int }, { type: "array", prefixItems: [small], items: false }),
+    either(object({ v: { type: "array", items: int } }), object({ v: tuple })),
+    either({ type: "array", items: int }, { anyOf: [{ type: "array", items: int }, tuple] }),
+  ].map((type, i) => ({ name: `c${i}`, type }));
+  const expected = [
+    { keys: [["id", "integer"]] },
+    { keys: [["n", null]], others: "integer" },
+    { items: false, elements: [null, "integer"] },
+    { keys: [["v", "integer"]] },
+    { items: "integer", flat: true, elements: [null] },
+    { keys: [], others: "integer" },
+    { items: "integer", flat: true },
+    { keys: [["v", { items: "integer", flat: true, nested: [tuple] }]] },
+    { items: "integer", flat: true, nested: [tuple] },
+  ];
+  assert.deepEqual(columns.map(({ type }) => jsonNumbers(type) ?? null), expected);
+  assert.deepEqual(jsonNumbers(columns[0]!.type, "sqlite"), { keys: [["v", "integer"], ["id", "integer"]] });
+  const { code } = await (await engine("postgres")).emit({ ...template, codecs: {}, analysis: { ...template.analysis, columns, params: [] } as ModuleInput["analysis"] });
+  assert.ok(code.includes(`nonFinite: ${JSON.stringify(expected)}, jsonNumbers`), code);
 });
 
 test("a module's plan names each decimal inside a document, read as a decimal column is, and under js.codecs.decimal imports the codec's run time and library for it", async () => {

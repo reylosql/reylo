@@ -3,7 +3,7 @@
  * panel of the other pages, and the Rust types on the inference cards. While it is off, the Rust
  * content stays in the pages, and lib/rust-content.ts leaves it out of the build.
  */
-export const SHOW_RUST = false;
+export const SHOW_RUST = true;
 
 /** Every language the docs are written for. */
 export type LanguageName = 'TypeScript' | 'Rust';
@@ -14,3 +14,18 @@ export type LanguageName = 'TypeScript' | 'Rust';
  * With one language, no switch is drawn.
  */
 export const LANGUAGES: readonly LanguageName[] = SHOW_RUST ? ['TypeScript', 'Rust'] : ['TypeScript'];
+
+/**
+ * Each language's file extensions, by which a code tab named for a file (`main.ts`, `main.rs`) in a
+ * group marked `tab-group="language"` joins the page's one language choice (lib/language-tabs.ts),
+ * and the file the homepage's windows name (components/home-landing.tsx). A new language adds its
+ * name above and its entry here.
+ */
+export const LANGUAGE_FILES: Record<LanguageName, { extensions: readonly string[]; main: string; install: string }> = {
+  TypeScript: { extensions: ['.ts', '.tsx', '.mts', '.cts'], main: 'main.ts', install: 'npm i reylo' },
+  Rust: { extensions: ['.rs'], main: 'main.rs', install: 'cargo add reylo' },
+};
+
+/** The language a file is written in, by its extension, or undefined for a file of none of them. */
+export const languageOfFile = (file: string): LanguageName | undefined =>
+  (Object.keys(LANGUAGE_FILES) as LanguageName[]).find((language) => LANGUAGE_FILES[language].extensions.some((ext) => file.endsWith(ext)));

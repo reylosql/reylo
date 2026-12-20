@@ -3,8 +3,6 @@ title: Neon
 description: Use Reylo with Neon. Covers direct vs pooled connection strings, Neon's serverless HTTP and WebSocket drivers, pg and postgres.js, and database branches.
 ---
 
-<p className="dk-subheader">Reylo on Neon's serverless Postgres</p>
-
 Neon is Postgres, so everything on the [Postgres](/docs/postgres) page holds for it.
 
 | | |
@@ -105,7 +103,7 @@ returning id
 
 Transactions on Neon:
 
-- Over HTTP, pass bound queries to [`batch()`](/docs/typescript#batch) with a `neon()` function (`@neondatabase/serverless` 0.9.5+) or a Drizzle `neon-http` client. Reylo sends them as one `sql.transaction([...])` request.
+- Over HTTP, pass bound queries to [`batch()`](/docs/typescript/api#batch) with a `neon()` function (`@neondatabase/serverless` 0.9.5+) or a Drizzle `neon-http` client. Reylo sends them as one `sql.transaction([...])` request.
 - With `.run()`, [Drizzle](/docs/postgres#drizzle) over Neon's driver supports transactions over a `Pool`, and none over HTTP.
 
 ## TCP drivers
@@ -138,7 +136,7 @@ const user = await getUser.run(db, { id: 1 });
 
 <Rust>
 ```rust tab="sqlx"
-#[reylo::query("select id, name, email from users where id = :id")]
+#[reylo::sql("select id, name, email from users where id = :id")]
 pub mod get_user {}
 
 // sqlx with its "tls-rustls" feature: Neon requires TLS

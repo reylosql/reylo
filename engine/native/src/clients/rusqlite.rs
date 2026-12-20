@@ -59,32 +59,41 @@ impl Answerer<Describe> for Answers<'_> {
     }
 
     fn query(&mut self, sql: &str, params: &[Value]) -> Result<Result<Vec<Vec<Value>>, DbError>, HostError> {
-        let mut stmt = self.0.prepare(sql).map_err(|e| catalog(e))?;
-        let width = stmt.column_count();
-        let bound = params.iter().map(sql_value).collect::<Vec<_>>();
-        let rows = stmt
-            .query_map(::rusqlite::params_from_iter(bound), |row| {
-                (0..width)
-                    .map(|i| {
-                        Ok(match row.get_ref(i)? {
-                            ValueRef::Null => Value::Null,
-                            ValueRef::Integer(n) => json!(n),
-                            ValueRef::Real(f) => json!(f),
-                            ValueRef::Text(t) => json!(String::from_utf8_lossy(t)),
-                            ValueRef::Blob(_) => Value::Null,
-                        })
-                    })
-                    .collect::<Result<Vec<Value>, ::rusqlite::Error>>()
-            })
-            .map_err(|e| catalog(e))?
-            .collect::<Result<Vec<Vec<Value>>, ::rusqlite::Error>>()
-            .map_err(|e| catalog(e))?;
-        Ok(Ok(rows))
+        rows(self.0, sql, params).map(Ok)
     }
 }
 
-fn catalog(e: ::rusqlite::Error) -> HostError {
-    HostError::new(Kind::Catalog, format!("catalog query: {e}"))
+/// The rows of `sql` over `conn`, with `params` bound, as JSON values: how the engine's catalog
+/// queries and a host's own are answered.
+pub(crate) fn rows(conn: &Connection, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>, HostError> {
+    let mut stmt = conn.prepare(sql).map_err(host_error)?;
+    let width = stmt.column_count();
+    let bound = params.iter().map(sql_value).collect::<Vec<_>>();
+    let rows = stmt
+        .query_map(::rusqlite::params_from_iter(bound), |row| {
+            (0..width)
+                .map(|i| {
+                    Ok(match row.get_ref(i)? {
+                        ValueRef::Null => Value::Null,
+                        ValueRef::Integer(n) => json!(n),
+                        ValueRef::Real(f) => json!(f),
+                        ValueRef::Text(t) => json!(String::from_utf8_lossy(t)),
+                        ValueRef::Blob(_) => Value::Null,
+                    })
+                })
+                .collect::<Result<Vec<Value>, ::rusqlite::Error>>()
+        })
+        .map_err(host_error)?;
+    rows.collect::<Result<Vec<Vec<Value>>, ::rusqlite::Error>>().map_err(host_error)
+}
+
+/// A query's failure, as a lock where the next try may not meet it ([`Kind::Locked`]): the file
+/// locked past the connection's busy timeout, a table a shared cache locked, or the write-ahead
+/// log's locks moving under every try.
+pub(crate) fn host_error(e: ::rusqlite::Error) -> HostError {
+    use ::rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked, FileLockingProtocolFailed};
+    let kind = if matches!(e.sqlite_error_code(), Some(DatabaseBusy | DatabaseLocked | FileLockingProtocolFailed)) { Kind::Locked } else { Kind::Catalog };
+    HostError::new(kind, format!("catalog query: {e}"))
 }
 
 /// A catalog query's parameter as SQLite binds it.

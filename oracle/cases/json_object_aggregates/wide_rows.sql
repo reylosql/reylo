@@ -1,0 +1,1 @@
+select jsonb_agg(i.*) as r0, jsonb_agg(i.*) as r1, jsonb_agg(i.*) as r2, jsonb_agg(i.*) as r3, jsonb_agg(i.*) as r4, jsonb_agg(i.*) as r5, jsonb_agg(i.*) as r6, jsonb_object_agg(i.id, i.*) as by_id, jsonb_build_object('price', max(i.cost), 'quantity', max(i.qty)) as doc from items i

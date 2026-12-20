@@ -6,7 +6,8 @@ const color = {
   muted: 'var(--color-fd-muted-foreground)',
   headings: 'var(--color-fd-headings)',
   border: 'var(--color-fd-border)',
-  card: 'var(--color-fd-card)',
+  card: 'var(--reylo-plate, var(--color-fd-card))',
+  tick: 'var(--reylo-tick, var(--color-fd-muted-foreground))',
   accent: 'var(--color-fd-primary)',
 };
 const mono = 'var(--font-code), ui-monospace, monospace';
@@ -73,14 +74,25 @@ function Title({ x, y, icon, name, code = true, struck = false }: { x: number; y
 }
 
 function Card({ x, y, h, dashed = false }: { x: number; y: number; h: number; dashed?: boolean }) {
-  return <rect x={x + 0.5} y={y + 0.5} width={CARD_W - 1} height={h - 1} rx={10} style={{ fill: color.card, stroke: color.border, strokeDasharray: dashed ? '4 3' : undefined }} />;
+  const rx = x + 0.5;
+  const ry = y + 0.5;
+  const rw = CARD_W - 1;
+  const rh = h - 1;
+  const t = 6;
+  const tickPath = `M${rx} ${ry + t}V${ry}H${rx + t}M${rx + rw - t} ${ry}H${rx + rw}V${ry + t}M${rx} ${ry + rh - t}V${ry + rh}H${rx + t}M${rx + rw - t} ${ry + rh}H${rx + rw}V${ry + rh - t}`;
+  return (
+    <g>
+      <rect x={rx} y={ry} width={rw} height={rh} rx={0} style={{ fill: color.card, stroke: color.border, strokeDasharray: dashed ? '4 3' : undefined }} />
+      {!dashed && <path d={tickPath} style={{ fill: 'none', stroke: color.tick, strokeWidth: 1.5, opacity: 0.72 }} />}
+    </g>
+  );
 }
 
-/** A line through `points` with rounded corners and an arrowhead at its end, or none with `head={false}`. */
+/** An orthogonal drafting line through `points` with crisp 90-degree corners and an arrowhead at its end, or none with `head={false}`. */
 function Line({ points, accent = false, dashed = false, head = true }: { points: [number, number][]; accent?: boolean; dashed?: boolean; head?: boolean }) {
   const stroke = accent ? color.accent : color.muted;
   const width = accent ? 1.75 : 1.25;
-  const L = accent ? 8 : 7, W = accent ? 4.25 : 3.75, r = 10;
+  const L = accent ? 8 : 7, W = accent ? 4.25 : 3.75, r = 0;
   const p = points.map((q) => [...q] as [number, number]);
   const n = p.length;
   const [ax, ay] = p[n - 2], [bx, by] = p[n - 1];
@@ -113,7 +125,7 @@ function Chip({ cx, cy, command, accent = false, dashed = false }: { cx: number;
         y={cy - CHIP_H / 2 + 0.5}
         width={w - 1}
         height={CHIP_H - 1}
-        rx={7}
+        rx={0}
         style={{
           fill: accent ? `color-mix(in oklab, ${color.accent} 10%, ${color.card})` : color.card,
           stroke: accent ? `color-mix(in oklab, ${color.accent} 55%, transparent)` : `color-mix(in oklab, ${color.muted} 45%, transparent)`,
@@ -205,7 +217,7 @@ function Figure({ without, narrow }: { without?: Without; narrow: boolean }) {
       <Card x={x0} y={my} h={mh} />
       <Title x={x0} y={my + 28} icon={icons.folder} name="migrations/" />
       <Gone off={noLock}>
-        {noLock && <rect x={x0 + 5.5} y={my + 36.5} width={CARD_W - 11} height={24} rx={6} style={{ fill: 'none', stroke: color.border, strokeDasharray: '4 3' }} />}
+        {noLock && <rect x={x0 + 5.5} y={my + 36.5} width={CARD_W - 11} height={24} rx={0} style={{ fill: 'none', stroke: color.border, strokeDasharray: '4 3' }} />}
         <Title x={x0} y={my + 50} icon={icons.lock} name="reylo.lock" struck={noLock} />
       </Gone>
 

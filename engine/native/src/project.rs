@@ -1,16 +1,21 @@
 //! The project file, `.reylo.yaml` (or `.reylo.yml`), and the connection it names, resolved as the
 //! type check resolves them (src/project.ts): the file is `REYLO_CONFIG`, else the one beside the
 //! nearest manifest ([`MANIFESTS`]: a `package.json`, a `Cargo.toml` or a `go.mod`) at or above the
-//! working directory, or, where that package has no project file or env file of its own, beside the
-//! nearest manifest above it that has; with no manifest there, the nearest project file at or above it. A `${VAR}` in a URL
-//! comes from the process environment, then the `.env` files the project file names under `env`
-//! (`.env.local`, then `.env`, beside it, by default); a `$(command)` in `direct_url` is replaced by
-//! what the command prints. The type check's connection is `direct_url`, else `DATABASE_URL`.
+//! working directory with a project file or migration markers, else the nearest manifest; with no
+//! manifest there, the nearest project file at or above it. A `${VAR}` in any of its keys comes
+//! from the process environment, then the `.env` files the project file names under `env`
+//! (`.env.local`, then `.env`, beside it, by default), and a key that needs one nothing sets is
+//! refused where it is read ([`Project::need`]); a `$(command)` in `direct_url` is replaced by what
+//! the command prints. The type check's connection is `direct_url`, else `DATABASE_URL`.
 
 use reylo_engine_core::config;
 use reylo_engine_core::dialect::Dialect;
+use reylo_engine_core::substitute;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+#[doc(hidden)]
+pub mod embedded;
 
 const PROJECT_FILES: &[&str] = &[".reylo.yaml", ".reylo.yml"];
 /// The files that make a directory a project's root: a JavaScript package's, a Rust crate's or a Go
@@ -37,6 +42,20 @@ fn types_key(text: &str) -> Option<usize> {
     None
 }
 
+/// Why a project can't be resolved, and whether its file is refused for a variable nothing sets, which
+/// a setting the environment holds would mend.
+#[derive(Debug, Clone)]
+pub struct Unread {
+    pub message: String,
+    pub unset: bool,
+}
+
+impl From<String> for Unread {
+    fn from(message: String) -> Unread {
+        Unread { message, unset: false }
+    }
+}
+
 pub struct Project {
     pub file: Option<PathBuf>,
     /// The directory a relative path in the project resolves against: the project file's, else its
@@ -50,6 +69,9 @@ pub struct Project {
     cwd: PathBuf,
     pub config: config::Project,
     env_files: Vec<PathBuf>,
+    /// What each of `env_files` set, read once as the project was resolved, so that every value
+    /// taken from them, a command's environment included, agrees with the file's.
+    env_file_values: Vec<HashMap<String, String>>,
     /// The files that decide which package is the project ([`Project::markers`]).
     markers: Vec<PathBuf>,
     env: HashMap<String, String>,
@@ -82,13 +104,13 @@ pub fn package_dir(from: &Path, env: &HashMap<String, String>) -> Option<PathBuf
     ancestors(from, env).find(|d| is_package(d)).map(Path::to_path_buf)
 }
 
-/// The files that give a package configuration of its own: a project file, an env file a project
-/// reads by default, or what Reylo Migrate keeps in its Reylo directory (`reylo/`, as no project
+/// The files that give a package configuration of its own: a project file or what Reylo Migrate
+/// keeps in its Reylo directory (`reylo/`, as no project
 /// file names another): its schema, its migrations and its lock. Its cache alone is not one, since a
 /// type check writes it wherever it ran. The type check (`OWN_CONFIG` in src/project.ts) and the Go module's search
 /// (`ownConfig` in go/internal/gen/project.go) keep the same list, all three held to
 /// project-cases.json.
-pub const OWN_CONFIG: &[&str] = &[".reylo.yaml", ".reylo.yml", ".env.local", ".env", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"];
+pub const OWN_CONFIG: &[&str] = &[".reylo.yaml", ".reylo.yml", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"];
 
 /// Whether the package `dir` holds configuration of its own ([`OWN_CONFIG`]).
 fn configured(dir: &Path) -> bool {
@@ -173,8 +195,8 @@ pub fn dialect_of(url: &str) -> Option<Dialect> {
     Dialect::of_url(url)
 }
 
-/// The file a SQLite URL names, and what an analysis opens for it: [`reylo_engine_core::url`].
-pub use reylo_engine_core::url::{sqlite_path, sqlite_target};
+/// The file a SQLite URL names, what an analysis opens for it, and the name its entries are kept by: [`reylo_engine_core::url`].
+pub use reylo_engine_core::url::{sqlite_name, sqlite_path, sqlite_target};
 
 /// The variables an env file sets, none when it is missing or cannot be read: [`parse_env`]. A byte
 /// that is not UTF-8 reads as U+FFFD, as Node reads it.
@@ -260,6 +282,12 @@ fn place(text: &str, offset: usize) -> String {
     format!("{line}:{column}")
 }
 
+/// Cargo sets CARGO_CRATE_NAME for rustc and rustdoc, and OUT_DIR for build scripts.
+/// CARGO_MANIFEST_DIR alone also reaches binaries launched by `cargo run`.
+fn cargo_build(env: &HashMap<String, String>) -> bool {
+    env.contains_key("CARGO_CRATE_NAME") || env.contains_key("OUT_DIR")
+}
+
 impl Project {
     /// The project of the working directory `cwd`.
     pub fn resolve(cwd: &Path, env: HashMap<String, String>) -> Result<Project, String> {
@@ -270,10 +298,15 @@ impl Project {
     /// file's own directory, with `REYLO_CONFIG` and every path a message names read from the
     /// working directory `cwd`.
     pub fn resolve_from(from: &Path, cwd: &Path, env: HashMap<String, String>) -> Result<Project, String> {
+        Project::read_from(from, cwd, env).map_err(|unread| unread.message)
+    }
+
+    /// [`Project::resolve_from`], saying too whether the file is refused for a variable nothing sets.
+    pub fn read_from(from: &Path, cwd: &Path, env: HashMap<String, String>) -> Result<Project, Unread> {
         let file = find(from, cwd, &env);
         if env.get("REYLO_CONFIG").is_none_or(|f| f.is_empty()) {
             if let Some((unread, manifest)) = misplaced(from, &env) {
-                return Err(format!("{} is not read: Reylo reads the project file beside {}; move it there, or name it in REYLO_CONFIG.", shown(cwd, &unread), shown(cwd, &manifest)));
+                return Err(format!("{} is not read: Reylo reads the project file beside {}; move it there, or name it in REYLO_CONFIG.", shown(cwd, &unread), shown(cwd, &manifest)).into());
             }
         }
         let root = project_root(from, cwd, &env);
@@ -282,17 +315,34 @@ impl Project {
         // REYLO_CONFIG names no file, as `find` reads it.
         let both: Vec<PathBuf> = PROJECT_FILES.iter().map(|name| root.join(name)).collect();
         if env.get("REYLO_CONFIG").is_none_or(|f| f.is_empty()) && both.iter().all(|p| p.exists()) {
-            return Err(format!("{} are both project files; keep one.", both.iter().map(|p| shown(cwd, p)).collect::<Vec<_>>().join(" and ")));
+            return Err(format!("{} are both project files; keep one.", both.iter().map(|p| shown(cwd, p)).collect::<Vec<_>>().join(" and ")).into());
         }
         let mut config = config::Project::default();
+        let in_root = |files: Option<Vec<String>>| -> Vec<PathBuf> { files.unwrap_or_else(|| DEFAULT_ENV_FILES.iter().map(|s| s.to_string()).collect()).iter().map(|f| root.join(f)).collect() };
+        let mut env_files = in_root(None);
+        let mut env_file_values = None;
         if let Some(path) = &file {
             let text = std::fs::read_to_string(path).map_err(|e| format!("Cannot read {}: {}.", shown(cwd, path), unreadable(path, &e)))?;
             if let Some(at) = types_key(&text) {
-                return Err(format!("{}:{}: types: the types section was removed on 2026-10-20. Reylo now gives every value one type on every driver, whatever the driver's settings: a 64-bit integer is a BigInt, a decimal its exact text, a timestamptz its ISO 8601 text in UTC, a date and a timestamp their text, JSON parsed and binary data a Uint8Array. Delete the section.", shown(cwd, path), place(&text, at)));
+                return Err(format!("{}:{}: types: the types section was removed on 2026-10-20. Reylo now gives every value one type on every driver, whatever the driver's settings: a 64-bit integer is a BigInt, a decimal its exact text, a timestamptz its ISO 8601 text in UTC, a date and a timestamp their text, JSON parsed and binary data a Uint8Array. Delete the section.", shown(cwd, path), place(&text, at)).into());
             }
-            config = config::parse(&text).map_err(|e| format!("{}:{}: {}", shown(cwd, path), place(&text, e.start), e.message))?;
+            let refused = |e: config::ConfigError, env_files: &[PathBuf]| match e.unset {
+                // It names no value, only the variables, so it is said whole even to Cargo.
+                Some(unset) => Unread { message: unset_message(&shown(cwd, path), &unset.key, &unset.names, cwd, env_files), unset: true },
+                None => {
+                    // Cargo caches compiler diagnostics. A YAML error can quote a whole database URL.
+                    let why = if cargo_build(&env) { "invalid project file" } else { &e.message };
+                    format!("{}:{}: {why}", shown(cwd, path), place(&text, e.start)).into()
+                }
+            };
+            // The files its variables are read from first, which the `env` key names from the environment alone.
+            env_files = in_root(config::env_files(&text, &env).map_err(|e| refused(e, &[]))?);
+            let values: Vec<HashMap<String, String>> = env_files.iter().map(|p| read_env_file(p)).collect();
+            let files = file_variables(&values);
+            config = config::read(&text, config::Variables { environment: Some(&env), files: Some(&files) }).map_err(|e| refused(e, &env_files))?;
+            env_file_values = Some(values);
         }
-        let env_files = config.env.clone().unwrap_or_else(|| DEFAULT_ENV_FILES.iter().map(|s| s.to_string()).collect()).iter().map(|f| root.join(f)).collect();
+        let env_file_values = env_file_values.unwrap_or_else(|| env_files.iter().map(|p| read_env_file(p)).collect());
         // The files that decide which package is the project: configuration of its own in each
         // package from this one up to the project's, which one created moves, and one removed may.
         let mut markers = Vec::new();
@@ -309,7 +359,7 @@ impl Project {
             }
         }
         let package = package_dir(from, &env).unwrap_or_else(|| root.clone());
-        Ok(Project { file, root, package, cwd: cwd.to_path_buf(), config, env_files, markers, env })
+        Ok(Project { file, root, package, cwd: cwd.to_path_buf(), config, env_files, env_file_values, markers, env })
     }
 
     /// The `.env` files the project reads, in the order a variable is looked up in them.
@@ -374,7 +424,7 @@ impl Project {
         if let Some(v) = self.env.get(name) {
             return Some((v.clone(), format!("{name} in the environment")));
         }
-        self.env_files.iter().find_map(|p| read_env_file(p).remove(name).map(|v| (v, format!("{name} in {}", shown(&self.cwd, p)))))
+        self.env_files.iter().zip(&self.env_file_values).find_map(|(p, values)| values.get(name).map(|v| (v.clone(), format!("{name} in {}", shown(&self.cwd, p)))))
     }
 
     /// The project file, or where one would go: beside the project's root.
@@ -382,59 +432,57 @@ impl Project {
         shown(&self.cwd, &self.file.clone().unwrap_or_else(|| self.root.join(PROJECT_FILES[0])))
     }
 
-    /// Each `${VAR}` replaced, or the variables nothing sets: a `migrate` setting's value.
-    pub fn expand(&self, key: &str, text: &str) -> Result<String, String> {
-        let mut missing = Vec::new();
-        let out = self.substitute(text, &mut missing, &mut Vec::new());
-        if missing.is_empty() { Ok(out) } else { Err(self.unset(key, &missing)) }
+    /// Refuses `key` where its value, or a key's above or below it, names a variable nothing sets,
+    /// with no fallback ([`config::Project::unset`]): what a host checks before it reads a key.
+    pub fn need(&self, key: &str) -> Result<(), String> {
+        let within = |inner: &str, outer: &str| inner.strip_prefix(outer).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'));
+        match self.config.unset.iter().find(|(held, _)| within(held, key) || within(key, held)) {
+            Some((held, names)) => Err(self.unset(held, names)),
+            None => Ok(()),
+        }
     }
 
-    /// `text` with each `${VAR}` replaced, the variables nothing sets added to `missing` and where
-    /// each one read was set to `sources`, and each `${VAR:-fallback}` by its variable, or where that
-    /// is unset or empty by its fallback, read the same way, as a shell reads one. A name starts with
-    /// a letter or `_`, and a `${` that opens neither stays as written.
-    fn substitute(&self, text: &str, missing: &mut Vec<String>, sources: &mut Vec<String>) -> String {
-        let mut out = String::new();
-        let mut rest = text;
-        while let Some(at) = rest.find("${") {
-            out.push_str(&rest[..at]);
-            let after = &rest[at + 2..];
-            let name_len = if after.starts_with(|c: char| c.is_ascii_digit()) { 0 } else { after.find(|c: char| !(c == '_' || c.is_ascii_alphanumeric())).unwrap_or(after.len()) };
-            let name = &after[..name_len];
-            let tail = &after[name_len..];
-            let body = tail.strip_prefix(":-").filter(|_| !name.is_empty());
-            let closes = body.and_then(fallback_end);
-            if !name.is_empty() && tail.starts_with('}') {
-                match self.found(name) {
-                    Some((v, source)) => {
-                        out.push_str(&v);
-                        sources.push(source);
-                    }
-                    None => missing.push(format!("${{{name}}}")),
-                }
-                rest = &tail[1..];
-            } else if let (Some(body), Some(end)) = (body, closes) {
-                match self.found(name).filter(|(v, _)| !v.is_empty()) {
-                    Some((v, source)) => {
-                        out.push_str(&v);
-                        sources.push(source);
-                    }
-                    None => out.push_str(&self.substitute(&body[..end], missing, sources)),
-                }
-                rest = &body[end + 1..];
-            } else {
-                out.push_str("${");
-                rest = after;
-            }
+    /// Refuses the generator `name` where its command names a variable nothing sets: by its own key
+    /// alone, since a generator's name may hold a `.` and so look like another's key below it.
+    pub fn generator(&self, name: &str) -> Result<(), String> {
+        let key = format!("generators.{name}");
+        match self.config.unset.get(&key) {
+            Some(names) => Err(self.unset(&key, names)),
+            None => Ok(()),
         }
-        out.push_str(rest);
-        out
+    }
+
+    /// The directory of the project's own files, `dir` (`reylo` when absent) beside the project file.
+    pub fn home(&self) -> Result<PathBuf, String> {
+        self.need("dir")?;
+        Ok(self.root.join(self.config.dir.as_deref().unwrap_or("reylo")))
+    }
+
+    /// `shadow_url`, where the file sets it.
+    pub fn shadow_url(&self) -> Result<Option<&str>, String> {
+        self.need("shadow_url")?;
+        Ok(self.config.shadow_url.as_deref())
+    }
+
+    /// `migrate.exclude`, what the migrations leave out.
+    pub fn exclude(&self) -> Result<&config::Exclude, String> {
+        self.need("migrate.exclude")?;
+        Ok(&self.config.migrate.exclude)
+    }
+
+    /// `text`, a part of a command key's value, with each `${VAR}` replaced ([`substitute`]) from
+    /// the environment, then the env files: the variables nothing sets added to `missing`, and where
+    /// each one read was set to `sources`.
+    fn substitute(&self, text: &str, missing: &mut Vec<String>, sources: &mut Vec<String>) -> String {
+        let read = substitute::substitute(text, &|name| self.found(name).map(|(value, _)| value));
+        missing.extend(read.unset);
+        sources.extend(read.read.iter().filter_map(|name| self.found(name).map(|(_, source)| source)));
+        read.text
     }
 
     /// The message for a key that names variables nothing sets.
-    fn unset(&self, key: &str, missing: &[String]) -> String {
-        let files = self.env_files.iter().map(|p| shown(&self.cwd, p)).collect::<Vec<_>>().join(" nor ");
-        format!("{}: \"{key}\" names {}, which neither the environment nor {files} sets.", self.shown_file(), missing.join(", "))
+    fn unset(&self, key: &str, names: &[String]) -> String {
+        unset_message(&self.shown_file(), key, names, &self.cwd, &self.env_files)
     }
 
     /// The type check's connection, `direct_url`, its `$(command)`s run, else `DATABASE_URL`, and
@@ -460,7 +508,14 @@ impl Project {
             match part {
                 Part::Text(_) => url.push_str(texts[k].as_deref().unwrap_or_default()),
                 Part::Command(c) => {
-                    let value = self.command_output(c).map_err(|why| format!("{}: \"direct_url\" runs `{c}`, {why}.", self.shown_file()))?;
+                    let value = self.command_output(c).map_err(|why| {
+                        // Neither the command nor its stderr belongs in Cargo's diagnostics.
+                        if cargo_build(&self.env) {
+                            format!("{}: a command in direct_url failed. Run it separately to see the error.", self.shown_file())
+                        } else {
+                            format!("{}: \"direct_url\" runs `{c}`, {why}.", self.shown_file())
+                        }
+                    })?;
                     url.push_str(&if encoded.contains(&k) {
                         percent_encode(&value)
                     } else if values.contains(&k) {
@@ -521,9 +576,9 @@ impl Project {
             }
             env.insert(k, v);
         };
-        for path in self.env_files.iter().rev() {
-            for (k, v) in read_env_file(path) {
-                insert(&mut env, k, v);
+        for values in self.env_file_values.iter().rev() {
+            for (k, v) in values {
+                insert(&mut env, k.clone(), v.clone());
             }
         }
         for (k, v) in &self.env {
@@ -546,6 +601,28 @@ impl Project {
             Ok(value)
         }
     }
+}
+
+/// The variables the env files set, each file's `values`, the first file to set one winning.
+fn file_variables(values: &[HashMap<String, String>]) -> HashMap<String, String> {
+    let mut variables = HashMap::new();
+    for file in values {
+        for (name, value) in file {
+            variables.entry(name.clone()).or_insert_with(|| value.clone());
+        }
+    }
+    variables
+}
+
+/// The message for a key of the project file `file` that names variables nothing sets, which
+/// names the env files read: none for `env`, which reads the environment alone.
+fn unset_message(file: &str, key: &str, names: &[String], cwd: &Path, env_files: &[PathBuf]) -> String {
+    let named = names.iter().map(|n| format!("${{{n}}}")).collect::<Vec<_>>().join(", ");
+    if key == "env" {
+        return format!("{file}: \"env\" names {named}, which the environment does not set.");
+    }
+    let files = env_files.iter().map(|p| shown(cwd, p)).collect::<Vec<_>>().join(" nor ");
+    format!("{file}: \"{key}\" names {named}, which neither the environment nor {files} sets.")
 }
 
 /// Runs a `$(command)` of the project file in `cwd` with `env` alone and its standard input empty:
@@ -760,26 +837,6 @@ fn percent_encode(text: &str) -> String {
         .collect()
 }
 
-/// Where the `}` that closes a `${VAR:-` falls in what follows it, past any `${…}` inside.
-fn fallback_end(body: &str) -> Option<usize> {
-    let mut depth = 1;
-    let bytes = body.as_bytes();
-    let mut at = 0;
-    while at < bytes.len() {
-        if bytes[at] == b'$' && bytes.get(at + 1) == Some(&b'{') {
-            depth += 1;
-            at += 1;
-        } else if bytes[at] == b'}' {
-            depth -= 1;
-            if depth == 0 {
-                return Some(at);
-            }
-        }
-        at += 1;
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -833,6 +890,21 @@ mod tests {
         std::fs::create_dir_all(sub.join("conf")).unwrap();
         assert_eq!(Project::resolve(&sub, config("conf")).err().unwrap(), "Cannot read conf: it is a directory.");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn cargo_builds_omit_yaml_values_but_cargo_run_keeps_the_parser_error() {
+        let dir = std::env::temp_dir().join(format!("reylo-build-diagnostics-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".reylo.yaml"), "direct_url postgres://u:private-marker@h/db\n").unwrap();
+        let runtime = HashMap::from([("CARGO_MANIFEST_DIR".to_string(), dir.display().to_string())]);
+        for name in ["CARGO_CRATE_NAME", "OUT_DIR"] {
+            let mut build = runtime.clone();
+            build.insert(name.to_string(), "demo".to_string());
+            assert_eq!(Project::resolve(&dir, build).err().unwrap(), ".reylo.yaml:1:1: invalid project file");
+        }
+        assert!(Project::resolve(&dir, runtime).err().unwrap().contains("invalid type"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -933,7 +1005,7 @@ mod tests {
         assert_eq!(p.type_check_url().unwrap().map(|(url, _)| url).as_deref(), Some("postgres://u:pw@h/app"));
         // A command a signal ends is said so, the signal named.
         std::fs::write(dir.join(".reylo.yaml"), "direct_url: postgres://u:$(kill -TERM $$)@h/app\n").unwrap();
-        let p = Project::resolve(&dir, HashMap::new()).unwrap();
+        let p = Project::resolve(&dir, HashMap::from([("CARGO_MANIFEST_DIR".into(), dir.display().to_string())])).unwrap();
         assert_eq!(p.type_check_url().unwrap_err(), ".reylo.yaml: \"direct_url\" runs `kill -TERM $$`, which ended on SIGTERM.");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -967,6 +1039,9 @@ mod tests {
         assert!(!dir.join("ran").exists());
         assert_eq!(read("migrate:\n  schema: ${EMPTY_SCHEMA_X:-}\n").migrate_schema().unwrap_err(), ".reylo.yaml: \"migrate.schema\" declares no SQL.");
         assert_eq!(read("dir: reylo\n").migrate_schema().unwrap(), None);
+        // A fallback in the schema's SQL may span its lines.
+        let p = read("migrate:\n  schema: |\n    ${UNSET_SCHEMA_X:-\n    create table t (id int);\n    create table u (id int);\n    }\n");
+        assert_eq!(p.migrate_schema().unwrap().as_deref(), Some("\ncreate table t (id int);\ncreate table u (id int);\n\n"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1056,19 +1131,34 @@ mod tests {
         assert!(read_env_file(&dir.join("dir.env")).is_empty());
         std::fs::write(dir.join("bytes.env"), b"A=caf\xe9\nB=2\n").unwrap();
         assert_eq!(read_env_file(&dir.join("bytes.env")), HashMap::from([("A".to_string(), "caf\u{fffd}".to_string()), ("B".to_string(), "2".to_string())]));
-        std::fs::write(dir.join(".env"), "export A=1\n").unwrap();
-        std::fs::write(dir.join(".reylo.yaml"), "allow_untyped_params: true\n").unwrap();
-        let p = Project::resolve(&dir, HashMap::new()).unwrap();
-        assert!(p.expand("url", "${A}-${MISSING_VAR_X}").unwrap_err().contains("${MISSING_VAR_X}"));
-        assert_eq!(p.expand("url", "db-${A}").unwrap(), "db-1");
-        // A fallback is read only where the variable is unset or empty, and may name another.
-        assert_eq!(p.expand("url", "${A:-x}").unwrap(), "1");
-        assert_eq!(p.expand("url", "${MISSING_VAR_X:-x}").unwrap(), "x");
-        assert_eq!(p.expand("url", "${MISSING_VAR_X:-}").unwrap(), "");
-        assert_eq!(p.expand("url", "a${MISSING_VAR_X:-${A}}b").unwrap(), "a1b");
-        assert_eq!(p.expand("url", "${MISSING_VAR_X:-${MISSING_VAR_Y:-z}}").unwrap(), "z");
-        assert!(p.expand("url", "${MISSING_VAR_X:-${MISSING_VAR_Y}}").unwrap_err().contains("${MISSING_VAR_Y}"));
-        assert_eq!(p.expand("url", "${MISSING_VAR_X:-unclosed").unwrap(), "${MISSING_VAR_X:-unclosed");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reads_every_keys_variables_from_the_environment_and_the_env_files() {
+        let dir = std::env::temp_dir().join(format!("reylo-every-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".env.test"), "export LOOSE=true\n").unwrap();
+        std::fs::write(dir.join(".env"), "STRICT=false\nTOKEN=t0k\nLOOSE=false\n").unwrap();
+        let yaml = "env: [.env.${STAGE}, .env]\nallow_untyped_params: ${LOOSE:-false}\nmigrate:\n  strict_checks: ${STRICT}\n  exclude:\n    tables: [${EXTRA_TABLE}]\ngenerators:\n  py: [uvx, gen, --token, ${TOKEN}]\nshadow_url: ${SHADOW_URL}\ndir: ${REYLO_DIR:-db}\n";
+        std::fs::write(dir.join(".reylo.yaml"), yaml).unwrap();
+        let env = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<HashMap<_, _>>();
+        let p = Project::resolve(&dir, env(&[("STAGE", "test")])).unwrap();
+        // A boolean takes its value from the files the environment names, the first winning.
+        assert!(!p.strict_params());
+        assert_eq!(p.config.migrate.strict_checks, Some(false));
+        assert_eq!(p.config.generators["py"], ["uvx", "gen", "--token", "t0k"]);
+        assert_eq!(p.home().unwrap(), dir.join("db"));
+        // A key the command does not read may name a variable nothing sets; one it reads is refused, naming it.
+        assert_eq!(p.shadow_url().unwrap_err(), ".reylo.yaml: \"shadow_url\" names ${SHADOW_URL}, which neither the environment nor .env.test nor .env sets.");
+        assert_eq!(p.exclude().unwrap_err(), ".reylo.yaml: \"migrate.exclude.tables\" names ${EXTRA_TABLE}, which neither the environment nor .env.test nor .env sets.");
+        assert!(p.need("migrate.strict_checks").is_ok() && p.need("migrate").is_err());
+        // The files are named from the environment alone.
+        assert_eq!(Project::resolve(&dir, HashMap::new()).err().unwrap(), ".reylo.yaml: \"env\" names ${STAGE}, which the environment does not set.");
+        // A boolean that needs a variable nothing sets refuses the file, naming it, even to Cargo.
+        std::fs::write(dir.join(".reylo.yaml"), "migrate:\n  strict_checks: ${NO_SUCH_STRICT}\n").unwrap();
+        assert_eq!(Project::resolve(&dir, env(&[("CARGO_CRATE_NAME", "demo")])).err().unwrap(), ".reylo.yaml: \"migrate.strict_checks\" names ${NO_SUCH_STRICT}, which neither the environment nor .env.local nor .env sets.");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

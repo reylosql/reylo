@@ -1,0 +1,1 @@
+select cast(ifnull(json_object('id', u.id), u.raw) as json) as o, json_object('k', cast(ifnull(json_object('id', u.id), u.raw) as json), 't', cast(coalesce(json_object('id', u.id), u.name) as json)) as d from users u

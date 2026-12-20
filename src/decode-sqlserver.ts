@@ -21,7 +21,7 @@
 //
 // - a text or binary value longer than the deduced length is declared at its own, so that the
 //   server meets it as SQL Server would (a comparison matches nothing, a write fails with error
-//   2628) rather than the protocol;
+//   2628) rather than the protocol, unless that could change a result's type;
 // - a decimal is written exactly or refused: a tedious before `options.decimalAsString` writes one
 //   through a JavaScript number, so a value that doesn't survive that needs the version that has
 //   it, which the pool proves once by reading a decimal back as its text;
@@ -48,6 +48,19 @@ function requestOf(c: AnyClient): AnyClient | undefined {
   return undefined;
 }
 
+/** Both .run() and its checks read buffered rows by position, regardless of the pool's defaults. */
+async function buffered(request: AnyClient, text: string) {
+  const { stream, arrayRowMode } = request;
+  request.stream = false;
+  request.arrayRowMode = true;
+  try {
+    return await request.query(text);
+  } finally {
+    request.stream = stream;
+    request.arrayRowMode = arrayRowMode;
+  }
+}
+
 /** The pool's settings, through a transaction's or a request's `parent`. */
 function optionsOf(c: AnyClient): { useUTC?: boolean; decimalAsString?: boolean } | undefined {
   let at: AnyClient | undefined = c;
@@ -58,33 +71,32 @@ function optionsOf(c: AnyClient): { useUTC?: boolean; decimalAsString?: boolean 
   return undefined;
 }
 
-/** A Uint8Array that is not a Buffer as a Buffer over the same memory: tedious takes a Buffer alone. */
+/** A plain Buffer over the same bytes. Even for a Buffer, keep mssql's valueOf() from
+ * replacing the checked value with a stream, which tedious always declares as MAX. */
 function asBuffer(v: unknown): unknown {
-  const NodeBuffer = (globalThis as { Buffer?: { isBuffer(v: unknown): boolean; from(buffer: ArrayBufferLike, offset: number, length: number): Uint8Array } }).Buffer;
-  return v instanceof Uint8Array && NodeBuffer !== undefined && !NodeBuffer.isBuffer(v) ? NodeBuffer.from(v.buffer, v.byteOffset, v.byteLength) : v;
+  const NodeBuffer = (globalThis as { Buffer?: { from(buffer: ArrayBufferLike, offset: number, length: number): Uint8Array } }).Buffer;
+  return v instanceof Uint8Array && NodeBuffer !== undefined ? NodeBuffer.from(v.buffer, v.byteOffset, v.byteLength) : v;
 }
 
 /** A string's length in UTF-8, which no code page's encoding of it exceeds. */
 function utf8Length(s: string): number {
   let n = 0;
   for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    n += c < 0x80 ? 1 : c < 0x800 ? 2 : c >= 0xd800 && c < 0xdc00 ? (i++, 4) : 3;
+    const c = s.codePointAt(i)!;
+    n += c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : (i++, 4);
   }
   return n;
 }
 
+/** The length mssql uses for MAX, also when only its TYPES object was imported. */
+function maxLength(types: MssqlTypes): number {
+  return (types.MAX as unknown as number) ?? 65535;
+}
+
 /** The SQL type of a parameter's engine type, by its label and size, as `mssql`'s factory makes it, for the value `v` it binds. */
-function mssqlType(types: MssqlTypes, t: EngineType, v: unknown): unknown {
+function mssqlType(types: MssqlTypes, t: EngineType, v: unknown, parameter: string, bindLength?: number, encodedBytes?: number): unknown {
   const name = bareName(t);
-  const size = (t as { size?: { max?: number; exact?: number } }).size;
-  const length = size?.exact ?? size?.max;
-  const max = (types.MAX as unknown as number) ?? 65535;
-  // A value's length, in UTF-16 code units for nchar and nvarchar, in bytes for the rest.
-  const units = typeof v === "string" ? v.length : 0;
-  const bytes = typeof v === "string" ? utf8Length(v) : v instanceof Uint8Array ? v.byteLength : 0;
-  // The declared length: the deduced one, or the value's where that is longer, up to `limit`.
-  const fit = (measured: number, limit: number) => (length === undefined ? max : measured <= length ? length : measured <= limit ? measured : max);
+  const max = maxLength(types);
   // A time's scale, from its tick: `1/1000` is 3 digits past the second.
   const tick = (t as { tick?: string }).tick;
   const scale = tick === "1" ? 0 : tick?.match(/^1\/1(0+)$/)?.[1]?.length;
@@ -113,22 +125,40 @@ function mssqlType(types: MssqlTypes, t: EngineType, v: unknown): unknown {
     case "real":
       return types.Real?.();
     case "char":
-      return bytes > (length ?? 1) ? types.VarChar?.(fit(bytes, 8000)) : types.Char?.(length ?? 1);
     case "varchar":
-      return types.VarChar?.(fit(bytes, 8000));
     case "nchar":
-      return units > (length ?? 1) ? types.NVarChar?.(fit(units, 4000)) : types.NChar?.(length ?? 1);
     case "nvarchar":
     case "sysname":
-      return types.NVarChar?.(fit(units, 4000));
+    case "binary":
+    case "varbinary": {
+      const size = t.kind === "string" || t.kind === "bytes" ? t.size : undefined;
+      const length = bindLength ?? size?.exact ?? size?.max;
+      const unicode = name === "nvarchar" || name === "nchar" || name === "sysname";
+      const binary = name === "binary" || name === "varbinary";
+      // tedious sends a stream as MAX even with an explicit length.
+      if (bindLength !== undefined && v != null && (binary ? !(v instanceof Uint8Array) || Symbol.asyncIterator in v : typeof v !== "string")) {
+        throw new ParameterError(`Parameter "${parameter}" takes a ${binary ? "Uint8Array" : "string"} with a known length, not ${describe(v)}.`);
+      }
+      // tedious writes one byte per UTF-16 code unit on the single-byte Windows and OEM pages.
+      const units = unicode || (t.kind === "string" && (t.encoding?.startsWith("windows-") || t.encoding?.startsWith("IBM")));
+      const measured = encodedBytes ?? (typeof v === "string" ? (units ? v.length : utf8Length(v)) : v instanceof Uint8Array ? v.byteLength : 0);
+      if (bindLength !== undefined && measured > bindLength) {
+        const wide = unicode ? "nvarchar" : binary ? "varbinary" : "varchar";
+        const exceeds = encodedBytes === undefined && !unicode && !binary && t.kind === "string" && !t.encoding ? "may exceed" : "exceeds";
+        throw new ParameterError(`Parameter "${parameter}" ${exceeds} ${name}(${bindLength}). A longer declaration could change the result type: cast the parameter to ${wide}(max) in the query.`);
+      }
+      if (measured <= (length ?? 1)) {
+        if (name === "char") return types.Char?.(length ?? 1);
+        if (name === "nchar") return types.NChar?.(length ?? 1);
+        if (name === "binary") return types.Binary?.(length ?? 1);
+      }
+      const fit = length === undefined || measured > (unicode ? 4000 : 8000) ? max : Math.max(length, measured);
+      return unicode ? types.NVarChar?.(fit) : binary ? types.VarBinary?.(fit) : types.VarChar?.(fit);
+    }
     case "text":
       return types.Text?.();
     case "ntext":
       return types.NText?.();
-    case "binary":
-      return bytes > (length ?? 1) ? types.VarBinary?.(fit(bytes, 8000)) : types.Binary?.(length ?? 1);
-    case "varbinary":
-      return types.VarBinary?.(fit(bytes, 8000));
     case "image":
       return types.Image?.();
     case "uniqueidentifier":
@@ -316,9 +346,9 @@ function writesExactDecimals(c: AnyClient): Promise<boolean> {
   let known = exactDecimals.get(pool);
   if (!known) {
     known = Promise.resolve()
-      .then(() => on.request().query("select cast(1.5 as decimal(2, 1)) as d"))
+      .then(() => buffered(on.request(), "select cast(1.5 as decimal(2, 1)) as d"))
       .then(
-        (result) => typeof result?.recordset?.[0]?.d === "string",
+        (result) => typeof result?.recordset?.[0]?.[0] === "string",
         () => {
           exactDecimals.delete(pool);
           return false;
@@ -344,29 +374,60 @@ function decimalScale(t: EngineType): { scale: number; money: boolean } | undefi
 }
 
 /** A SQL Server statement's rows on an `mssql` pool, transaction or request, or undefined on any other client. */
-async function runSqlserver(c: Client, query: QueryModule<"sqlserver">, { text, values, names }: Bound): Promise<unknown[] | undefined> {
+async function runSqlserver(c: Client, query: QueryModule<"sqlserver">, { text, values, names, signal }: Bound): Promise<unknown[] | undefined> {
   const request = requestOf(c);
   if (!request) return undefined;
   const options = optionsOf(request);
   if (options?.useUTC === false) throw new TypeError(`reylo reads SQL Server's dates and times in UTC, and this pool reads them in the process's time zone: create it with options.useUTC left on, its default.`);
   const types = query.libraries?.mssql as MssqlTypes | undefined;
+  const uncertain: number[] = [];
   for (const [i, name] of names.entries()) {
-    const t = query.inputs?.[name]?.type;
+    const input = query.inputs?.[name];
+    const t = input?.type;
     const v = values[i];
+    // On other code pages, e.g. CP932, the text may fit even if its UTF-8 encoding wouldn't.
+    if (input?.bindLength !== undefined && t?.kind === "string" && !t.encoding && typeof v === "string" &&
+        (bareName(t) === "varchar" || bareName(t) === "char") && v.length <= input.bindLength && utf8Length(v) > input.bindLength) {
+      uncertain.push(i);
+    }
     const decimal = t !== undefined ? decimalScale(t) : undefined;
-    if (decimal && typeof v === "string" && !floatKeeps(v, decimal.scale, decimal.money) && !(await writesExactDecimals(c))) {
+    if (decimal && typeof v === "string" && !floatKeeps(v, decimal.scale, decimal.money)) {
+      const exact = await writesExactDecimals(c);
+      if (signal?.aborted) throw signal.reason;
+      if (exact) continue;
       throw new TypeError(`Parameter "${name}" is a SQL Server ${bareName(t!)}, which tedious would write as ${parseFloat(v)}: Reylo binds its exact text, which tedious writes with the pool's options.decimalAsString set to true.`);
     }
   }
+  // Measure ambiguous values together as the driver encodes them, without touching the caller's Request.
+  const lengths: number[] = [];
+  if (uncertain.length && types?.VarChar && typeof request.parent?.request === "function") {
+    const probe = request.parent.request();
+    const varchar = types.VarChar(maxLength(types));
+    const columns = uncertain.map((i) => {
+      probe.input(`p_${i + 1}`, varchar, values[i]);
+      return `convert(int, datalength(@p_${i + 1}))`;
+    });
+    const row = (await buffered(probe, `select ${columns.join(", ")}`)).recordset?.[0];
+    if (signal?.aborted) throw signal.reason;
+    uncertain.forEach((i, j) => {
+      if (Number.isInteger(row?.[j]) && row[j] >= 0) lengths[i] = row[j];
+    });
+  }
+  // Check every declaration before adding any inputs to a caller's Request.
+  const declarations = names.map((name, i) => {
+    const input = query.inputs?.[name];
+    const declaration = types !== undefined && input !== undefined ? mssqlType(types, input.type, values[i], name, input.bindLength, lengths[i]) : undefined;
+    if (declaration === undefined && input?.bindLength !== undefined) throw new ParameterError(`Parameter "${name}" needs its SQL Server declaration: rebuild this query with mssql.`);
+    return declaration;
+  });
   names.forEach((name, i) => {
     const t = query.inputs?.[name]?.type;
-    const sqlType = types !== undefined && t !== undefined ? mssqlType(types, t, values[i]) : undefined;
+    const sqlType = declarations[i];
     const value = t !== undefined ? bindValue(t, values[i], name) : asBuffer(values[i]);
     if (sqlType === undefined) request.input(`p_${i + 1}`, value);
     else request.input(`p_${i + 1}`, sqlType, value);
   });
-  request.arrayRowMode = true;
-  const result = await request.query(text);
+  const result = await buffered(request, text);
   // The type is the batch's first result set's: one a procedure sends after it has no type here.
   const sets: number = result?.recordsets?.length ?? 0;
   if (sets > 1) throw new TypeError(`${query.source ?? "The statement"} returned ${sets} result sets, and Reylo types a batch's first alone: return the others from files of their own.`);
@@ -401,6 +462,11 @@ export const sqlserver: Runtime<"sqlserver"> = {
   run: runSqlserver,
   readError: readSqlserverError,
   decoder: sqlserverDecoder,
+  // A raw list of values cannot tell the driver which SQL Server declaration to use.
+  rawValue(query, name, v) {
+    if (query.inputs?.[name]?.bindLength !== undefined) throw new ParameterError(`Parameter "${name}" needs its SQL Server declaration to preserve the result type. Run this query with .run(), not as a Standard Query.`);
+    return v;
+  },
   // Each value is bound as the analysis typed it where the statement runs (`runSqlserver`). An
   // integer that tedious would truncate is refused first, so `where id = :id` with 3.5 can't match
   // the row with id 3.

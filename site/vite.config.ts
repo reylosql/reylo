@@ -4,8 +4,8 @@ import { darjeeling, frontmatterSchema } from 'darjeeling/vite';
 import { defineConfig } from 'vite';
 import { builtContentPlugin } from './lib/built-content.ts';
 import { compareCards } from './lib/compare-cards.ts';
-import { DESLOP_PACK_SLUGS } from './lib/deslop-content.ts';
 import { homeExamples } from './lib/home-examples.ts';
+import { docsUrl, isNestedDocSlug } from './lib/layout.shared.tsx';
 import { live } from './lib/live/plugin.ts';
 import { playground } from './lib/playground-plugin.ts';
 import { mapperDependents } from './lib/remark-mapper.ts';
@@ -34,16 +34,10 @@ export const collections = {
 const names = readdirSync('content/docs')
   .filter(builtPage)
   .map((name) => name.slice(0, -'.mdx'.length));
-const docPath = (name: string) =>
-  name === 'index'
-    ? '/docs'
-    : name.startsWith('reylo-')
-      ? `/docs/reylo/${name.slice('reylo-'.length)}`
-      : name.startsWith('migrate-')
-        ? `/docs/migrate/${name.slice('migrate-'.length)}`
-        : `/docs/${name}`;
-// The pages at /docs/<slug>, which the one `docs/:slug` route draws.
-const slugPages = names.filter((name) => name !== 'index' && !name.startsWith('reylo-') && !name.startsWith('migrate-')).map(docPath);
+const docPath = (name: string) => docsUrl(name === 'index' ? '/' : `/${name}`);
+// The pages at /docs/<slug>, which the one `docs/:slug` route draws, and nested `/docs/<prefix>/<rest>` pages.
+const slugPages = names.filter((name) => name !== 'index' && !isNestedDocSlug(name)).map(docPath);
+const nestedPages = names.filter((name) => isNestedDocSlug(name));
 // Each docs page's slug, '' for the intro, for the link previews Darjeeling draws (docs.config.ts).
 const slugs = names.map((name) => (name === 'index' ? '' : name));
 const isDraftBlogFile = (name: string) => {
@@ -64,25 +58,12 @@ const routes = (command: 'build' | 'serve') => {
   route('', 'routes/home.tsx'),
   route('docs', 'routes/page.tsx', { id: 'docs' }),
   route('docs/:slug', 'routes/page.tsx', { prerender: slugPages }),
-  route('docs/reylo/cli', 'routes/page.tsx', { id: 'docs-reylo-cli' }),
-  route('docs/migrate/usage', 'routes/page.tsx', { id: 'docs-migrate-usage' }),
-  route('docs/migrate/dialects', 'routes/page.tsx', { id: 'docs-migrate-dialects' }),
-  route('docs/migrate/deployment', 'routes/page.tsx', { id: 'docs-migrate-deployment' }),
-  route('docs/migrate/postgres', 'routes/page.tsx', { id: 'docs-migrate-postgres' }),
-  route('docs/migrate/mysql', 'routes/page.tsx', { id: 'docs-migrate-mysql' }),
-  route('docs/migrate/sqlite', 'routes/page.tsx', { id: 'docs-migrate-sqlite' }),
-  route('docs/migrate/cli', 'routes/page.tsx', { id: 'docs-migrate-cli' }),
-  route('docs/migrate/compare', 'routes/page.tsx', { id: 'docs-migrate-compare' }),
+  ...nestedPages.map((name) => route(docPath(name).slice(1), 'routes/page.tsx', { id: `docs-${name}` })),
   // Reylo Migrate's landing page stays at /migrate; its docs live under /docs/migrate.
   route('migrate', 'routes/migrate.tsx'),
-  // Database Deslop: copyable memo at /deslop, 19 dedicated stack packs at /deslop/<slug>,
-  // and standalone Markdown mirrors at /deslop.md and /deslop/<slug>.md.
-  route('deslop', 'routes/deslop.tsx'),
-  route('deslop/:slug', 'routes/deslop-pack.tsx', { prerender: DESLOP_PACK_SLUGS.map((slug) => `/deslop/${slug}`) }),
-  route('deslop.md', 'routes/deslop-markdown.ts', { id: 'markdown/deslop.md' }),
-  ...DESLOP_PACK_SLUGS.map((slug) =>
-    route(`deslop/${slug}.md`, 'routes/deslop-pack-markdown.ts', { id: `markdown/deslop/${slug}.md` }),
-  ),
+  // Each language's landing page; its docs live under /docs.
+  route('typescript', 'routes/typescript.tsx'),
+  route('rust', 'routes/rust.tsx'),
   // The blog: its list of posts, and each post (content/blog, lib/blog.ts), plus Markdown mirrors.
   route('blog', 'routes/blog.tsx'),
   route('blog/:slug', 'routes/blog-post.tsx', { prerender: blogPosts.map((name) => `/blog/${name}`) }),
@@ -101,6 +82,7 @@ const routes = (command: 'build' | 'serve') => {
   // /llms.txt and sitemap; the pages, their Markdown and their link previews are routed here, at
   // their own addresses.
   ...docsRoutes({ page: false, markdown: false, llms: 'routes/llms.ts', sitemap: 'routes/sitemap.ts', og: false }),
+  route('search.json', 'routes/search.ts'),
   route('opengraph-image.png', 'routes/opengraph-image.tsx'),
   route('migrate/opengraph-image.png', 'routes/migrate-opengraph-image.tsx'),
   // Each docs page's link preview, its title on Darjeeling's card (docs.config.ts), at

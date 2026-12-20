@@ -16,7 +16,7 @@ type Deploy = {
 
 /** `reylo migrate deploy`, on the database `options.url` names or the project's. */
 export async function migrate(options: MigrateOptions): Promise<string[]> {
-  const args = ["migrate", "deploy", "--json", ...(options.url !== undefined ? ["--url", options.url] : [])];
+  const args = ["migrate", "deploy", "--json", ...(options.url !== undefined ? ["--url", options.url] : []), ...(options.driftCheck === false ? ["--no-drift-check"] : [])];
   const child = spawn(nativeBinary(), args, { cwd: process.cwd(), env: process.env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
   let out = "";
   let err = "";

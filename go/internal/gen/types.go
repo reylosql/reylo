@@ -109,6 +109,18 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 	if t == nil {
 		return "", fmt.Errorf("%s has no type", at.where)
 	}
+	if t.Kind == "never" {
+		return "", fmt.Errorf("%s is never, which holds no value and has no Go type", at.where)
+	}
+	if at.param && at.inJSON && m.pkg.dialect == "mysql" && t.Kind == "array" && t.Label == "bit" {
+		// A row parameter's BIT member goes as the integer its bits make, which MySQL reads into
+		// the BIT from JSON, a BIT(1) as a truth value; not as the base64 text a document it
+		// builds holds.
+		if t.Size != nil && t.Size.Exact != nil && *t.Size.Exact == 1 {
+			return "bool", nil
+		}
+		return "uint64", nil
+	}
 	if at.inJSON {
 		if g, ok := m.inDocument(t); ok {
 			return g, nil
@@ -314,6 +326,10 @@ func (m *mapper) inDocument(t *Type) (string, bool) {
 			// Postgres writes a bytea as \x and its hex, and reads one back from that text.
 			m.pkg.uses["JSONBytes"] = true
 			return "JSONBytes", true
+		case t.Kind == "instant" && postgres:
+			// A timestamptz, as the text Postgres reads and writes.
+			m.pkg.uses["JSONTime"] = true
+			return "JSONTime", true
 		}
 		return "string", true
 	case "number":

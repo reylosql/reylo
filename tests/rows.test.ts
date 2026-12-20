@@ -1,9 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { defineQuery } from "../src/index.ts";
 import type { EngineType } from "../src/engine.ts";
 import { renderParamType } from "../src/render.ts";
 import { prepareRows, rowsOf, variant, type Members, type RowsType } from "../src/rows.ts";
-import { writeJson } from "../src/values.ts";
+import { ParameterError, writeJson } from "../src/values.ts";
 import { array, checked, field, lite, my, pg, record } from "./descriptors.ts";
 
 /** A structured parameter as the engine gives it: its type (one record, or an array of them) and its column list as written. */
@@ -163,6 +165,100 @@ test("the rows an insert writes carry the same keys, and its lists name only tho
   assert.throws(() => prepareRows("p", { one: true, fields: [{ ...events.fields[2]! }] }, {}, "postgres", true), /every key is left out/);
 });
 
+test("a row's keys are its own, whatever names every object inherits: a setter or a read-only property on Object.prototype writes no member", () => {
+  const named = structured(false, [
+    ["id", pg("int4"), "int4", false, false],
+    ["label", pg("text"), "text", true, true],
+    ["zone", pg("text"), "text", true, true],
+    ["meta", pg("jsonb"), "jsonb", true, true],
+  ]).rows;
+  const proto = Object.prototype as Record<string, unknown>;
+  Object.defineProperty(proto, "label", { configurable: true, set: () => assert.fail("the setter ran") });
+  Object.defineProperty(proto, "zone", { configurable: true, writable: false, value: undefined });
+  try {
+    const rows = [{ id: 1, label: "a", zone: "z", meta: { k: [1] } }, { id: 2, zone: null, label: "b", meta: null }];
+    const json = `[{"id":1,"label":"a","zone":"z","meta":{"k":[1]}},{"id":2,"label":"b","zone":null,"meta":null}]`;
+    for (const dialect of ["postgres", "mysql", "sqlite"] as const) {
+      const out = prepareRows("items", named, rows, dialect, true);
+      assert.deepEqual([...out.present], ["id", "label", "zone", "meta"], dialect);
+      if (dialect !== "postgres") assert.equal(out.value, json, dialect);
+      else for (const row of out.value as object[]) assert.ok(Object.getPrototypeOf(row) === Object.prototype && ["id", "label", "zone", "meta"].every((k) => Object.hasOwn(row, k)));
+    }
+    assert.equal(JSON.stringify(prepareRows("items", named, rows, "postgres", true).value), json);
+    // The rows an insert writes are compared by the members each writes, in the column list's order.
+    assert.throws(() => prepareRows("items", named, [{ id: 1, zone: "z" }, { id: 2 }], "mysql", true), /^TypeError: Parameter "items": row 2 leaves out "zone", which row 1 gives\./);
+    assert.throws(() => prepareRows("items", named, [{ id: 1 }, { id: 2, meta: null, label: "b" }], "mysql", true), /^TypeError: Parameter "items": row 2 gives "label", which row 1 leaves out\./);
+    assert.deepEqual([...prepareRows("items", named, [{ meta: 1, zone: undefined, id: 1, label: "a" }], "mysql", true).present], ["id", "label", "meta"]);
+  } finally {
+    delete proto.label;
+    delete proto.zone;
+  }
+});
+
+test("a 64-bit integer goes into MySQL's and SQLite's JSON as its digits, past 2^53 too, whatever toJSON an app gives BigInt", () => {
+  const one = (type: EngineType, written: string) => structured(false, [["n", type, written, true, true]]).rows;
+  const big = one(my("bigint"), "bigint");
+  const unsigned = one({ kind: "integer", bits: 64, unsigned: true, label: "bigint unsigned" }, "bigint unsigned");
+  const integer = one(lite("integer"), "integer");
+  const check = () => {
+    assert.equal(prepareRows("r", big, [{ n: 1 }, { n: -0 }, { n: 9007199254740991n }, { n: 9007199254740993n }, { n: "-9223372036854775808" }, { n: 2n ** 63n - 1n }], "mysql", true).value, `[{"n":1},{"n":0},{"n":9007199254740991},{"n":9007199254740993},{"n":-9223372036854775808},{"n":9223372036854775807}]`);
+    assert.equal(prepareRows("r", unsigned, [{ n: 2n ** 64n - 1n }, { n: "18446744073709551615" }], "mysql", true).value, `[{"n":18446744073709551615},{"n":18446744073709551615}]`);
+    assert.throws(() => prepareRows("r", unsigned, [{ n: 2n ** 64n }], "mysql", true), /"n" is bigint unsigned, from 0 to 18446744073709551615; got 18446744073709551616\./);
+    assert.equal(prepareRows("r", integer, [{ n: 2n ** 62n }, { n: -0 }, { n: -(2n ** 63n) }, { n: 9007199254740993n }], "sqlite", false).value, `[{"n":4611686018427387904},{"n":0},{"n":-9223372036854775808},{"n":9007199254740993}]`);
+  };
+  check();
+  const proto = BigInt.prototype as unknown as { toJSON?: () => unknown };
+  proto.toJSON = function (this: bigint) {
+    return Number(this);
+  };
+  try {
+    check();
+  } finally {
+    delete proto.toJSON;
+  }
+  // Even one an app gives BigInt while the rows are written, from a value's own toJSON().
+  const late = structured(false, [["v", { kind: "unknown" }, "blob", true, true], ["n", lite("integer"), "integer", true, true]]).rows;
+  const installs = {
+    toJSON: () => {
+      proto.toJSON = function (this: bigint) {
+        return Number(this);
+      };
+      return "x";
+    },
+  };
+  try {
+    assert.equal(prepareRows("r", late, [{ v: installs }, { n: 2n ** 60n + 1n }], "sqlite", false).value, `[{"v":"x"},{"n":1152921504606846977}]`);
+  } finally {
+    delete proto.toJSON;
+  }
+});
+
+test("a MySQL BIT member goes into the JSON as the integer its bits make, past 2^53 as its digits, a BIT(1) as a truth value, 1 or 0, and bytes past its width are refused", () => {
+  const one = (width: number) => structured(false, [["b", my("bit", width), `bit(${width})`, true, true]]).rows;
+  const wide = [{ b: Uint8Array.of(5) }, { b: Uint8Array.of(0, 0x1f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff) }, { b: Uint8Array.of(0xff, 0, 0, 0, 0, 0, 0, 1) }, { b: new Uint8Array(0) }, { b: null }];
+  assert.equal(prepareRows("r", one(64), wide, "mysql", true).value, `[{"b":5},{"b":9007199254740991},{"b":18374686479671623681},{"b":0},{"b":null}]`);
+  assert.equal(prepareRows("r", one(1), [{ b: true }, { b: false }, { b: 1 }, { b: 0 }], "mysql", true).value, `[{"b":true},{"b":false},{"b":1},{"b":0}]`);
+  assert.throws(() => prepareRows("r", one(1), [{ b: 2 }], "mysql", true), /"b" is bit\(1\), true or false, or 1 or 0; got 2\./);
+  assert.throws(() => prepareRows("r", one(8), [{ b: Uint8Array.of(1, 0) }], "mysql", true), /"b" is bit\(8\), at most 8 bits; got bytes holding more, which the database would refuse\./);
+  assert.throws(() => prepareRows("r", one(8), [{ b: 5 }], "mysql", true), /"b" is bit\(8\), its bits' bytes, a Uint8Array; got 5\./);
+});
+
+test("an enum member takes exactly one of its labels, which MySQL would read as a position or store as its empty error value otherwise", () => {
+  const labels = (label: string) => ({ kind: "enum", type: { kind: "string" }, values: [{ value: "ready" }, { value: "done" }], label }) as EngineType;
+  const mysqlRows = structured(false, [["s", labels("enum"), "enum('ready','done')", false, false]]).rows;
+  assert.equal(prepareRows("r", mysqlRows, [{ s: "ready" }, { s: "done" }], "mysql", true).value, `[{"s":"ready"},{"s":"done"}]`);
+  for (const s of ["READY", "2", "0", "archived"]) assert.throws(() => prepareRows("r", mysqlRows, [{ s }], "mysql", true), new RegExp(`is the enum enum, one of "ready", "done"; got "${s}"\\.`));
+  const postgresRows = structured(false, [["s", labels("public.state"), "state", false, false]]).rows;
+  assert.throws(() => prepareRows("r", postgresRows, [{ s: "READY" }], "postgres", true), /is the enum public\.state, one of "ready", "done"; got "READY"\./);
+});
+
+test("a SQLite BOOLEAN member takes a truth value or a number, never text or bytes, which its cast would read as the number they begin with", () => {
+  const boolean = { kind: "union", members: [{ kind: "integer", bits: 64 }, { kind: "float" }, { kind: "string" }, { kind: "bytes" }], label: "boolean" } as EngineType;
+  const flags = structured(false, [["on_off", boolean, "boolean", false, false]]).rows;
+  assert.equal(prepareRows("r", flags, [{ on_off: true }, { on_off: false }, { on_off: 1 }, { on_off: 0 }, { on_off: 2.5 }], "sqlite", true).value, `[{"on_off":true},{"on_off":false},{"on_off":1},{"on_off":0},{"on_off":2.5}]`);
+  for (const on_off of ["true", "1abc", Uint8Array.of(0x12, 0x34), NaN]) assert.throws(() => prepareRows("r", flags, [{ on_off }], "sqlite", true), /"on_off" is boolean, true or false, or a number; got /);
+});
+
 test("a pgvector vector member takes an array of finite numbers, written as the text pgvector reads", () => {
   const itemsOf = structured(false, [
     ["embedding", pg("vector"), "vector(3)", false, false],
@@ -228,4 +324,105 @@ test("an hstore member takes an object of its keys, written as the text hstore r
   assert.deepEqual(prepareRows("settings", settings, { prefs: { theme: "dark", gone: null } }, "postgres", true).value, { prefs: '"theme"=>"dark", "gone"=>NULL' });
   assert.throws(() => prepareRows("settings", settings, { prefs: { n: 1 } }, "postgres", true), /prefs.* is hstore, whose values are strings or null, and its key "n" holds 1/);
   assert.throws(() => prepareRows("settings", settings, { prefs: 1 }, "postgres", true), /prefs.* is hstore, an object of its keys/);
+});
+
+test("a never member refuses every value", () => {
+  const empty = structured(true, [["x", { kind: "never" }, "never", false, false]]).rows;
+  assert.throws(() => prepareRows("e", empty, { x: "anything" }, "postgres", true), /"x" is never, which holds no value; got "anything"/);
+  const emptyArray = structured(true, [["xs", array({ kind: "never" }, false), "never[]", false, false]]).rows;
+  assert.deepEqual(prepareRows("e", emptyArray, { xs: [] }, "postgres", true).value, { xs: [] });
+  assert.throws(() => prepareRows("e", emptyArray, { xs: [null] }, "postgres", true), /"xs" element 1 is never, which holds no value; got null/);
+  assert.throws(() => prepareRows("e", emptyArray, { xs: [[]] }, "postgres", true), /"xs" element 1 is never, which holds no value; got an array/);
+  const composite = structured(true, [["c", record([field("x", { kind: "never" }, false, true), field("xs", array({ kind: "never" }, false))], "public.box"), "box", false, false]]).rows;
+  assert.deepEqual(prepareRows("e", composite, { c: { xs: [] } }, "postgres", true).value, { c: '(,"{}")' });
+  assert.throws(() => prepareRows("e", composite, { c: { x: null, xs: [] } }, "postgres", true), /field "x" is never, which holds no value; got null/);
+  assert.throws(() => prepareRows("e", composite, { c: { x: "a", xs: [] } }, "postgres", true), /field "x" is never, which holds no value/);
+  assert.throws(() => prepareRows("e", composite, { c: { xs: [[]] } }, "postgres", true), /field "xs" is never, which holds no value/);
+  const requiredComposite = structured(true, [["c", record([field("x", { kind: "never" }), field("xs", array({ kind: "never" }, false))], "public.box"), "box", false, false]]).rows;
+  assert.throws(() => prepareRows("e", requiredComposite, { c: { xs: [] } }, "postgres", true), /field "x" is never, which holds no value; got undefined/);
+});
+
+test("ordinary query binding refuses values in never slots before the driver sees them", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const sqliteNever = defineQuery<{ p: never }, { v: unknown }, "one", "sqlite">({
+      dialect: "sqlite",
+      sql: "select :p as v",
+      params: ["p"],
+      text: "select ? as v",
+      order: ["p"],
+      inputs: { p: { type: { kind: "never" }, nullable: false } },
+      columns: [["v", "unknown"]],
+      cardinality: "one",
+    });
+    for (const bad of ["hi", 1, null, undefined]) {
+      assert.throws(() => sqliteNever.runSync(db, { p: bad as never }), ParameterError);
+      assert.throws(() => sqliteNever["~standard"].query.encode({ p: bad as never }), ParameterError);
+    }
+    assert.throws(() => sqliteNever.runSync(db, {} as never), ParameterError);
+  } finally {
+    db.close();
+  }
+  const seen: unknown[][] = [];
+  const stubPg = {
+    getTypeParser: () => () => {},
+    query: async (q: any) => (seen.push(q.values ?? []), { rows: [{ ok: 1 }] }),
+  };
+  const pgNeverArray = defineQuery<{ xs: never[] }, { ok: number }, "one", "postgres">({
+    dialect: "postgres",
+    sql: "select 1 as ok where $1::text[] = '{}'",
+    params: ["xs"],
+    text: "select 1 as ok where $1::text[] = '{}'",
+    order: ["xs"],
+    inputs: { xs: { type: { kind: "array", label: "_never", element: { type: { kind: "never" } } }, nullable: false } },
+    columns: [["ok", "int"]],
+    cardinality: "one",
+  });
+  await pgNeverArray.run(stubPg, { xs: [] });
+  assert.deepEqual(seen, [["{}"]]);
+  assert.deepEqual(pgNeverArray["~standard"].query.encode({ xs: [] }), ["{}"]);
+  for (const bad of [["a"], [null], [[]], "not-an-array"]) {
+    await assert.rejects(() => pgNeverArray.run(stubPg, { xs: bad as never }), ParameterError);
+    assert.throws(() => pgNeverArray["~standard"].query.encode({ xs: bad as never }), ParameterError);
+  }
+  assert.equal(seen.length, 1, "rejected bindings never reach the driver");
+  const pgComposite = defineQuery<{ box: { a: number; b?: never } }, { ok: number }, "one", "postgres">({
+    dialect: "postgres",
+    sql: "select 1 as ok where $1 is not null",
+    params: ["box"],
+    text: "select 1 as ok where $1 is not null",
+    order: ["box"],
+    inputs: { box: { type: record([field("a", pg("int4")), field("b", { kind: "never" }, false, true)], "public.box"), nullable: false } },
+    columns: [["ok", "int"]],
+    cardinality: "one",
+  });
+  await pgComposite.run(stubPg, { box: { a: 1 } });
+  assert.deepEqual(seen[1], ['("1",)']);
+  await assert.rejects(() => pgComposite.run(stubPg, { box: { a: 1, b: null as never } }), ParameterError);
+  await assert.rejects(() => pgComposite.run(stubPg, { box: { a: 1, b: "x" as never } }), ParameterError);
+  assert.equal(seen.length, 2, "rejected composite bindings never reach the driver");
+  // Pattern fields apply to named keys too, and tagged unions reject values in `never` alternatives.
+  const patternStruct: EngineType = { kind: "struct", fields: [{ name: "x", type: { kind: "string" }, optional: true }, { pattern: "^x$", type: { kind: "never" } }] };
+  const pgPattern = defineQuery<{ s: { x?: string } }, { ok: number }, "one", "postgres">({
+    dialect: "postgres",
+    sql: "select 1 as ok where $1 is not null",
+    params: ["s"],
+    text: "select 1 as ok where $1 is not null",
+    order: ["s"],
+    inputs: { s: { type: patternStruct, nullable: false } },
+    columns: [["ok", "int"]],
+    cardinality: "one",
+  });
+  assert.throws(() => pgPattern["~standard"].query.encode({ s: { x: "value" } }), ParameterError);
+  const tagged = defineQuery<{ u: { tag: "none"; value: never } | { tag: "ok"; value: string } }, { ok: number }, "one", "postgres">({
+    dialect: "postgres",
+    sql: "select 1 as ok where $1 is not null",
+    params: ["u"],
+    text: "select 1 as ok where $1 is not null",
+    order: ["u"],
+    inputs: { u: { type: { kind: "tagged_union", alternatives: [{ tag: "none", type: { kind: "never" } }, { tag: "ok", type: { kind: "string" } }] }, nullable: false } },
+    columns: [["ok", "int"]],
+    cardinality: "one",
+  });
+  assert.throws(() => tagged["~standard"].query.encode({ u: { tag: "none", value: "value" as never } }), ParameterError);
 });

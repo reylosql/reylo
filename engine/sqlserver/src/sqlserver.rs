@@ -6,7 +6,8 @@
 //! columns nullable, `count(*)` among them. The engine takes it as it is and narrows it where a
 //! rule of its own holds ([`crate::nulls`]); it reads a `sqlparser` tree of the statement for how
 //! many rows it returns ([`crate::cardinality`]) and which parameters may be null
-//! ([`crate::params`]).
+//! ([`crate::params`]), and asks the server whose an aggregate in a subquery is where the tree
+//! cannot tell ([`crate::levels`]).
 //!
 //! A file is a batch: one `SELECT`, `INSERT`, `UPDATE`, `DELETE` or `MERGE`, its rows the
 //! `SELECT`'s or the `OUTPUT` clause's, or several statements with variables, `IF`, `WHILE` and
@@ -31,14 +32,14 @@ use sqlparser::ast::{Expr, FromTable, ObjectName, OutputClause, Query, SelectIte
 /// `suggested_precision`, `suggested_scale`). An error where a parameter's type cannot be deduced.
 pub const UNDECLARED: &str = "exec sys.sp_describe_undeclared_parameters @tsql = @P1";
 
-/// The database's default collation, which a parameter of a character type takes.
-pub const DATABASE_COLLATION: &str = "select convert(nvarchar(128), databasepropertyex(db_name(), 'Collation'))";
+/// The code page of the database's default collation, which a character parameter takes.
+pub const DATABASE_CODE_PAGE: &str = "select convert(int, collationproperty(convert(nvarchar(128), databasepropertyex(db_name(), 'Collation')), 'CodePage'))";
 
 /// The first result set's columns, given the parameters' declarations (`@P2`, NULL for none), in
 /// browse mode, which names each column's source and adds the source's hidden key columns. A
 /// statement the server refuses is one row with its error in the last two columns, not an error.
 /// A CLR type's `system_type_name` may be NULL, where its own name stands in (`geography`).
-pub const FIRST_RESULT_SET: &str = "select is_hidden, column_ordinal, name, is_nullable, coalesce(system_type_name, user_type_name), max_length, precision, scale, collation_name, \
+pub const FIRST_RESULT_SET: &str = "select is_hidden, column_ordinal, name, is_nullable, coalesce(system_type_name, user_type_name), max_length, precision, scale, convert(int, collationproperty(collation_name, 'CodePage')), \
     source_schema, source_table, source_column, is_part_of_unique_key, error_number, error_message \
     from sys.dm_exec_describe_first_result_set(@P1, @P2, 1) order by column_ordinal";
 
@@ -58,7 +59,7 @@ type Deduced = Vec<Option<Described>>;
 pub fn analyze_text(sql: &str, host: &Host) -> Lazy<Analysis> {
     // The server deduces each use of a parameter on its own ([`UNDECLARED`]).
     crate::uses::analyze(sql, Dialect::Sqlserver, host, crate::uses::Typing::Apart, &|sql| {
-        reylo_engine_core::structured::analyze(sql, Dialect::Sqlserver, host, &|sql, marked, _| analyze(sql, host, marked), &|diagnostics| crate::analysis::bare_of(sql, Dialect::Sqlserver, diagnostics))
+        reylo_engine_core::structured::analyze(sql, Dialect::Sqlserver, host, &|sql, marked, _| analyze(sql, host, marked), &|_| None, &|diagnostics| crate::analysis::bare_of(sql, Dialect::Sqlserver, diagnostics))
     })
 }
 
@@ -81,13 +82,12 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         return refuse(vec![Diagnostic { message: GO.into(), start: at, length: 2, code: 10, server_code: None }]);
     }
     let rewritten = lex::rewrite(sql, &lexed, Target::AtNumbered);
+    let (apart, uses) = each_use_apart(&rewritten, &lexed);
     // The author's text for each `@p_n` the server's messages name.
     let authored = |message: &str| -> String {
         let mut out = message.to_string();
-        for (i, name) in rewritten.order.iter().enumerate().rev() {
-            if let Some(p) = lexed.placeholders.iter().find(|p| &p.name == name) {
-                out = out.replace(&format!("@p_{}", i + 1), &sql[p.start..p.end]);
-            }
+        for (i, p) in uses.iter().enumerate().rev() {
+            out = out.replace(&format!("@p_{}", i + 1), &sql[p.start..p.end]);
         }
         out
     };
@@ -110,19 +110,24 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     let deduced: Deduced = if rewritten.order.is_empty() {
         Vec::new()
     } else {
-        let collation = host.query(DATABASE_COLLATION, Vec::new(), Scope::Session);
-        let undeclared = host.query(UNDECLARED, vec![json!(each_use_apart(&rewritten, &lexed))], Scope::Statement);
-        let collation = collation?.ok().and_then(|rows| rows.first()?.first().and_then(as_str).map(String::from));
+        let code_page = host.query(DATABASE_CODE_PAGE, Vec::new(), Scope::Session);
+        let undeclared = host.query(UNDECLARED, vec![json!(apart)], Scope::Statement);
+        let code_page = code_page?.ok().and_then(|rows| rows.first().map(|row| int(row.first()))).unwrap_or(0);
         match undeclared? {
-            Ok(rows) => deduced(&rows, rewritten.order.len(), collation.as_deref()),
+            Ok(rows) => deduced(&rows, rewritten.order.len(), code_page),
             Err(e) => {
                 let message = authored(&e.message);
                 // A parameter the server cannot type takes a cast, at the parameter.
-                let at = cannot_deduce(&e.code).then(|| rewritten.order.iter().enumerate().find(|(i, _)| e.message.contains(&format!("'@p_{}'", i + 1)))).flatten();
-                return match at.and_then(|(_, name)| lexed.placeholders.iter().find(|p| &p.name == name)) {
-                    Some(p) => {
+                let at = cannot_deduce(&e.code).then(|| uses.iter().enumerate().find(|(i, _)| e.message.contains(&format!("'@p_{}'", i + 1)))).flatten();
+                return match at {
+                    Some((i, p)) => {
                         let written = &sql[p.start..p.end];
-                        let message = format!("SQL Server cannot tell the type of {written} here ({}): give it one, as in cast({written} as int).", message.trim_end_matches('.'));
+                        // Error 11506 can name sql_variant and xml, neither of which OPENJSON takes.
+                        let message = if e.code.as_deref() == Some("11506") && crate::params::openjson(&apart, i) {
+                            format!("SQL Server cannot tell the type of {written} in openjson: cast it to nvarchar(max), as in openjson(cast({written} as nvarchar(max))).")
+                        } else {
+                            format!("SQL Server cannot tell the type of {written} here ({}): give it one, as in cast({written} as int).", message.trim_end_matches('.'))
+                        };
                         refuse(vec![Diagnostic { message, start: p.start, length: p.end - p.start, code: 6, server_code: e.code.clone() }])
                     }
                     None => refuse(vec![whole(sql, message, 6, e.code.clone())]),
@@ -130,21 +135,44 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
             }
         }
     };
-    let declarations = declarations(&deduced);
-    let declared = declarations.clone().map_or(Value::Null, Value::from);
+    let declared = declarations(&deduced).map_or(Value::Null, Value::from);
     // The second round, asked at once: the statement's result, the probe of the columns its
-    // computed columns read ([`crate::nulls`]), the unique keys of the tables its row count turns
-    // on ([`crate::cardinality`]), and the columns of the table it writes ([`crate::params`]).
-    let described = host.query(FIRST_RESULT_SET, vec![json!(rewritten.sql), declared.clone()], Scope::Statement);
-    let mut plan = parsed.map(crate::nulls::plan).unwrap_or_default();
+    // computed columns read ([`crate::nulls`]), whose its subqueries' aggregates are
+    // ([`crate::levels`]), the unique keys of the tables its row count turns on
+    // ([`crate::cardinality`]), and the columns of the table it writes ([`crate::params`]).
+    let widenable = std::cell::LazyCell::new(|| crate::params::widenable(statements.as_deref().unwrap_or_default(), &rewritten));
+    let wider = wider_declarations(&deduced, |i| !widenable.contains(&rewritten.order[i]));
+    let mut unchanged = !wider.is_empty();
+    // Compare every describe the result depends on, including the values inside a JSON
+    // document: its outer column stays nvarchar(max) even when a field's type changes.
+    let mut describe = |sql: &str| {
+        let ask = |params: Value| host.query(FIRST_RESULT_SET, vec![json!(sql), params], Scope::Statement);
+        let result = ask(declared.clone());
+        let others: Vec<_> = wider.iter().map(|d| ask(json!(d))).collect();
+        let result = result?;
+        for other in others {
+            unchanged &= matches!((&result, &other?), (Ok(a), Ok(b)) if a == b && a.iter().all(|r| r.get(13).is_none_or(Value::is_null)));
+        }
+        Some(result)
+    };
+    let described = describe(&rewritten.sql);
+    let prelude = found.map(|f| f.prelude.as_str()).unwrap_or_default();
+    // Whose a subquery's aggregates are, where its text cannot tell: whether the server refuses
+    // them in the subquery's WHERE as no outer reference's, with error 147.
+    let levels = crate::levels::Levels::new(parsed, |asked| {
+        let rows = host.query(FIRST_RESULT_SET, vec![json!(format!("{prelude}{asked}")), declared.clone()], Scope::Statement)?;
+        Some(rows.is_ok_and(|rows| rows.iter().any(|r| int(r.get(13)) == 147)))
+    });
+    let mut plan = parsed.map(|s| crate::nulls::plan(s, &levels)).unwrap_or_default();
     if let (Some(probe), Some(f)) = (plan.probe.as_mut(), found) {
         probe.insert_str(0, &f.prelude);
     }
-    let probe = plan.probe.as_ref().map(|probe| host.query(FIRST_RESULT_SET, vec![json!(probe), declared.clone()], Scope::Statement));
+    // The probe is asked where its answer can narrow a column, and wherever every describe is
+    // compared under a wider declaration, which its answer takes part in.
+    let probe = plan.probe.as_deref().filter(|_| plan.decides || !wider.is_empty()).map(&mut describe);
     // The JSON its columns build, and the probes that type its values ([`crate::json`]).
-    let json_plan = parsed.map(crate::json::plan).unwrap_or_default();
-    let prelude = found.map(|f| f.prelude.as_str()).unwrap_or_default();
-    let json_probes: Vec<_> = json_plan.probes.iter().map(|p| host.query(FIRST_RESULT_SET, vec![json!(format!("{prelude}{p}")), declared.clone()], Scope::Statement)).collect();
+    let json_plan = parsed.map(|s| crate::json::plan(s, &levels)).unwrap_or_default();
+    let json_probes: Vec<_> = json_plan.probes.iter().map(|p| describe(&format!("{prelude}{p}"))).collect();
     let keys = parsed.map(|s| crate::cardinality::keys(s, host));
     // A written table's columns are read where the engine follows every statement: one it does not,
     // as a `use`, may move the batch to another database's tables.
@@ -184,7 +212,10 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     let described: Vec<Described1> = rows.iter().filter(|r| !r.first().and_then(as_bool).unwrap_or(false)).map(described_column).collect();
     // A probe the server refused narrows nothing.
     let probed: Option<Vec<bool>> = probe.and_then(|p| p.ok()).filter(|rows| rows.iter().all(|r| r.get(13).is_none_or(Value::is_null))).map(|rows| rows.iter().filter(|r| !r.first().and_then(as_bool).unwrap_or(false)).map(|r| r.get(3).and_then(as_bool).unwrap_or(true)).collect());
-    let never_null = crate::nulls::never_null(parsed, &plan, probed.as_deref(), described.len());
+    let never_null = crate::nulls::never_null(parsed, &plan, probed.as_deref(), described.len(), &levels);
+    // Every aggregate a rule asked the server to place, placed: until then each read as the outer
+    // query's, and a rule bounded nothing by it.
+    levels.settled()?;
     // Each item's shape, in the column the item is: a `*` is the columns the others leave.
     let shapes = crate::analysis::by_column(json_plan.columns.clone(), &crate::analysis::places(&json_plan.widths, described.len()), described.len(), None);
     let columns: Vec<Column> = described
@@ -203,12 +234,16 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         })
         .collect();
     let nullable: std::collections::HashSet<String> = all.iter().enumerate().flat_map(|(i, s)| crate::params::nullable(s, &rewritten.order, columns_written.get(i))).chain(marked.iter().cloned()).collect();
+    // `@p_n` binds the parameters in their order, so the `i`th is declared `i`th.
     let params: Vec<Param> = lexed
         .params
         .iter()
-        .map(|name| {
-            let ty = rewritten.order.iter().position(|n| n == name).and_then(|i| deduced.get(i).cloned().flatten()).map_or_else(Type::unknown, |d| crate::types::of(&d));
-            Param { nullable: nullable.contains(name), ..Param::new(name.clone(), ty) }
+        .enumerate()
+        .map(|(i, name)| {
+            let declared = deduced.get(i).and_then(Option::as_ref);
+            let ty = declared.map_or_else(Type::unknown, crate::types::of);
+            let bind_length = declared.and_then(crate::types::binding).map(|(length, _)| length).filter(|_| !columns.is_empty() && !unchanged && !widenable.contains(name));
+            Param { nullable: nullable.contains(name), bind_length, ..Param::new(name.clone(), ty) }
         })
         .collect();
     // A batch of one statement is that statement's kind; a batch of several is of none of them.
@@ -219,7 +254,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     };
     let (cardinality, reason) = match (parsed, found, &read) {
         (Some(statement), Some(f), _) => {
-            let (cardinality, reason) = crate::cardinality::of(statement, keys.as_ref(), columns.len(), &f.variables);
+            let (cardinality, reason) = crate::cardinality::of(statement, keys.as_ref(), columns.len(), crate::cardinality::Names { params: &rewritten.order, variables: &f.variables });
             match cardinality {
                 // A result that may not come is at most one row where its statement returns one.
                 Cardinality::One if !f.sure => (Cardinality::AtMostOne, Some("the statement that returns the row may not run, as in a branch of an if".into())),
@@ -254,7 +289,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         structured: Vec::new(),
         errors: None,
         capabilities: None,
-        read_only: statements.is_some() && all.iter().all(|s| read_only(s)),
+        read_only: statements.as_deref().is_some_and(crate::reads::only_reads),
         notes: Vec::new(),
         tables: statements.as_ref().map(|_| all_tables(&all)),
         domains: Default::default(),
@@ -302,25 +337,35 @@ fn cannot_deduce(code: &Option<String>) -> bool {
 /// (11508), so each use of a parameter after its first is a parameter of its own there, numbered
 /// past the statement's. The first use's type is the parameter's, and the analysis holds the
 /// others to it ([`crate::uses`]).
-fn each_use_apart(rewritten: &lex::Rewritten, lexed: &Lexed) -> String {
-    let (mut out, mut last, mut next) = (String::with_capacity(rewritten.sql.len()), 0, rewritten.order.len() + 1);
+/// Keep the use behind each number for the position and cast in a diagnostic.
+fn each_use_apart<'a>(rewritten: &lex::Rewritten, lexed: &'a Lexed) -> (String, Vec<&'a lex::Placeholder>) {
+    if lexed.placeholders.is_empty() {
+        return Default::default();
+    }
+    let (mut out, mut last) = (String::with_capacity(rewritten.sql.len()), 0);
+    let mut seen = std::collections::HashSet::new();
+    let mut uses = Vec::new();
+    let mut repeated = Vec::new();
     for (k, &(_, _, start, end)) in rewritten.spans.iter().enumerate() {
-        if !lexed.placeholders[..k].iter().any(|p| p.name == lexed.placeholders[k].name) {
+        let p = &lexed.placeholders[k];
+        if seen.insert(&p.name) {
+            uses.push(p);
             continue;
         }
+        repeated.push(p);
         out.push_str(&rewritten.sql[last..start]);
-        out.push_str(&format!("@p_{next}"));
-        next += 1;
+        out.push_str(&format!("@p_{}", rewritten.order.len() + repeated.len()));
         last = end;
     }
     out.push_str(&rewritten.sql[last..]);
-    out
+    uses.extend(repeated);
+    (out, uses)
 }
 
 /// Each parameter's deduced type, in binding order, by the name the rewrite gave it (`@p_1`).
 /// A parameter of a character type takes the database's default collation, whose code page its
 /// length in bytes is counted in.
-fn deduced(rows: &[Vec<Value>], count: usize, collation: Option<&str>) -> Deduced {
+fn deduced(rows: &[Vec<Value>], count: usize, code_page: i64) -> Deduced {
     let mut out: Deduced = vec![None; count];
     for row in rows {
         let Some(name) = row.get(1).and_then(as_str) else { continue };
@@ -329,7 +374,7 @@ fn deduced(rows: &[Vec<Value>], count: usize, collation: Option<&str>) -> Deduce
         if n == 0 || n > count {
             continue;
         }
-        out[n - 1] = Some(Described { name: ty.to_string(), max_length: int(row.get(4)), precision: int(row.get(5)) as u32, scale: int(row.get(6)) as u32, collation: collation.map(String::from) });
+        out[n - 1] = Some(Described { name: ty.to_string(), max_length: int(row.get(4)), precision: int(row.get(5)) as u32, scale: int(row.get(6)) as u32, code_page });
     }
     out
 }
@@ -338,6 +383,27 @@ fn deduced(rows: &[Vec<Value>], count: usize, collation: Option<&str>) -> Deduce
 /// parameter the server named no type for is declared as `sql_variant`, which takes any value.
 fn declarations(deduced: &Deduced) -> Option<String> {
     (!deduced.is_empty()).then(|| deduced.iter().enumerate().map(|(i, d)| format!("@p_{} {}", i + 1, d.as_ref().map_or("sql_variant", |d| d.name.as_str()))).collect::<Vec<_>>().join(", "))
+}
+
+/// Only compare a single varying declaration. Two widened together can yield the original
+/// metadata even if widening either alone changes a decimal expression's precision or scale.
+fn wider_declarations(deduced: &Deduced, may_affect_result: impl Fn(usize) -> bool) -> Vec<String> {
+    let mut varying = deduced.iter().enumerate().filter_map(|(i, d)| Some((i, crate::types::binding(d.as_ref()?)?.1))).filter(|(i, _)| may_affect_result(*i));
+    let Some((i, ty)) = varying.next() else { return Vec::new() };
+    if varying.next().is_some() {
+        return Vec::new();
+    }
+    let mut wide = deduced.clone();
+    let mut with = |name: &str| {
+        wide[i].as_mut()?.name = name.into();
+        declarations(&wide)
+    };
+    let mut out = Vec::from_iter(with(ty));
+    // A raw string can also bind as Unicode.
+    if ty == "varchar(max)" {
+        out.extend(with("nvarchar(max)"));
+    }
+    out
 }
 
 fn int(v: Option<&Value>) -> i64 {
@@ -352,7 +418,7 @@ fn described_column(row: &Vec<Value>) -> Described1 {
     Described1 {
         name: text(row.get(2)).unwrap_or_default(),
         nullable: row.get(3).and_then(as_bool).unwrap_or(true),
-        ty: Described { name: text(row.get(4)).unwrap_or_default(), max_length: int(row.get(5)), precision: int(row.get(6)) as u32, scale: int(row.get(7)) as u32, collation: text(row.get(8)) },
+        ty: Described { name: text(row.get(4)).unwrap_or_default(), max_length: int(row.get(5)), precision: int(row.get(6)) as u32, scale: int(row.get(7)) as u32, code_page: int(row.get(8)) },
     }
 }
 
@@ -390,9 +456,9 @@ fn all_tables(statements: &[&Statement]) -> Tables {
     out
 }
 
-/// The kind of statement the tree is.
+/// The kind of statement the tree is: a write's, WITH-led or not ([`write`]).
 fn kind(statement: &Statement) -> Option<StatementKind> {
-    Some(match statement {
+    Some(match write(statement).unwrap_or(statement) {
         Statement::Query(_) => StatementKind::Select,
         Statement::Insert(_) => StatementKind::Insert,
         Statement::Update(_) => StatementKind::Update,
@@ -402,39 +468,38 @@ fn kind(statement: &Statement) -> Option<StatementKind> {
     })
 }
 
-/// A query that makes no table of its rows (`SELECT … INTO`) writes nothing.
-fn read_only(statement: &Statement) -> bool {
+/// The write a statement is: an INSERT, an UPDATE, a DELETE or a MERGE, or the one a WITH clause
+/// leads, which the tree holds as a query whose body is the write. Everything that turns on whether
+/// a statement writes reads it here, never off the tree's top.
+pub(crate) fn write(statement: &Statement) -> Option<&Statement> {
     match statement {
-        Statement::Query(q) => !selects_into(q),
-        // A batch's declarations, its own settings and its messages write nothing.
-        Statement::Declare { .. } | Statement::Set(_) | Statement::Print(_) | Statement::Return(_) | Statement::Throw(_) | Statement::RaisError { .. } => true,
-        _ => false,
-    }
-}
-
-fn selects_into(q: &Query) -> bool {
-    match q.body.as_ref() {
-        SetExpr::Select(s) => s.into.is_some(),
-        SetExpr::Query(q) => selects_into(q),
-        SetExpr::SetOperation { left, .. } => matches!(left.as_ref(), SetExpr::Select(s) if s.into.is_some()),
-        _ => false,
+        Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => Some(statement),
+        Statement::Query(q) => match q.body.as_ref() {
+            SetExpr::Insert(s) | SetExpr::Update(s) | SetExpr::Delete(s) | SetExpr::Merge(s) => Some(s),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
 /// The select list, or the `OUTPUT` list, the result's columns are written by.
 pub(crate) fn result_items(statement: &Statement) -> Option<&[SelectItem]> {
-    fn output(o: &Option<OutputClause>) -> Option<&[SelectItem]> {
-        match o {
+    match write(statement).unwrap_or(statement) {
+        Statement::Query(q) => first_select(q).map(|s| s.projection.as_slice()),
+        w => match output(w) {
             Some(OutputClause::Output { select_items, into_table: None, .. }) => Some(select_items.as_slice()),
             _ => None,
-        }
+        },
     }
-    match statement {
-        Statement::Query(q) => first_select(q).map(|s| s.projection.as_slice()),
-        Statement::Insert(i) => output(&i.output),
-        Statement::Update(u) => output(&u.output),
-        Statement::Delete(d) => output(&d.output),
-        Statement::Merge(m) => output(&m.output),
+}
+
+/// A write's `OUTPUT` clause, which sends its rows or fills a table with them.
+pub(crate) fn output(write: &Statement) -> Option<&OutputClause> {
+    match write {
+        Statement::Insert(i) => i.output.as_ref(),
+        Statement::Update(u) => u.output.as_ref(),
+        Statement::Delete(d) => d.output.as_ref(),
+        Statement::Merge(m) => m.output.as_ref(),
         _ => None,
     }
 }
@@ -475,7 +540,28 @@ fn result_targets(statement: &Statement) -> Option<Vec<ResultTarget>> {
 fn tables(statement: &Statement) -> Tables {
     let mut t = Tables::default();
     let mut ctes: Vec<String> = Vec::new();
-    match statement {
+    // A WITH-led write reads its WITH queries, each with the tables it reads.
+    let mut through: Vec<(String, Vec<String>)> = Vec::new();
+    if let (Statement::Query(q), Some(_)) = (statement, write(statement)) {
+        for cte in q.with.iter().flat_map(|w| &w.cte_tables) {
+            ctes.push(cte.alias.name.value.clone());
+            let mut read = Vec::new();
+            query_tables(&cte.query, &mut read, &mut ctes);
+            t.read.extend(read.iter().cloned());
+            through.push((cte.alias.name.value.clone(), read));
+        }
+    }
+    // A `select … into` fills the table it names, in its first arm, and an `output … into` the one
+    // it names, but a table variable, which is the batch's own.
+    let into = match write(statement).unwrap_or(statement) {
+        Statement::Query(q) => first_select(q).and_then(|s| s.into.as_ref()),
+        w => match output(w) {
+            Some(OutputClause::Output { into_table, .. }) => into_table.as_ref(),
+            _ => None,
+        },
+    };
+    t.write.extend(into.iter().flat_map(|i| &i.targets).filter_map(filled));
+    match write(statement).unwrap_or(statement) {
         Statement::Query(q) => query_tables(q, &mut t.read, &mut ctes),
         Statement::Insert(i) => {
             if let TableObject::TableName(name) = &i.table {
@@ -519,12 +605,29 @@ fn tables(statement: &Statement) -> Tables {
         }
         _ => {}
     }
-    t.read.retain(|n| !ctes.iter().any(|c| c.eq_ignore_ascii_case(n)));
+    // A write through a WITH query writes the table under it, one of those the query reads, and
+    // through a WITH query it reads, one of that one's.
+    for _ in 0..through.len() {
+        let under: Vec<String> = t.write.iter().flat_map(|n| through.iter().filter(|(c, _)| names_cte(std::slice::from_ref(c), n)).flat_map(|(_, read)| read.iter().cloned())).collect();
+        t.write.extend(under);
+    }
+    t.read.retain(|n| !names_cte(&ctes, n));
+    t.write.retain(|n| !names_cte(&ctes, n));
     t.read.sort();
     t.read.dedup();
     t.write.sort();
     t.write.dedup();
     t
+}
+
+/// The table a `select … into` or an `output … into` fills, as the statement names it; none where
+/// that is a table variable. The parser reads `output … into t (a)` as a call of `t`.
+pub(crate) fn filled(target: &Expr) -> Option<String> {
+    let name = match target {
+        Expr::Function(f) => f.name.to_string(),
+        e => e.to_string(),
+    };
+    (!name.starts_with('@')).then_some(name)
 }
 
 fn query_tables(q: &Query, out: &mut Vec<String>, ctes: &mut Vec<String>) {
@@ -561,6 +664,20 @@ fn twj_tables(from: &[TableWithJoins], out: &mut Vec<String>, ctes: &mut Vec<Str
 }
 
 /// A table factor's table into `named`, and what a derived table inside it reads into `inner`.
+/// Whether a table's name, as the statement writes it, is one of the WITH queries `ctes` names: a
+/// name of one part, bare, in brackets or in double quotes, compared without case.
+pub(crate) fn names_cte(ctes: &[String], name: &str) -> bool {
+    let one = match name.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
+        Some(inner) if !inner.contains("].[") => inner.replace("]]", "]"),
+        _ => match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+            Some(inner) => inner.replace("\"\"", "\""),
+            None if !name.contains('.') => name.to_string(),
+            None => return false,
+        },
+    };
+    ctes.iter().any(|c| c.eq_ignore_ascii_case(&one))
+}
+
 fn factor_tables(f: &TableFactor, named: &mut Vec<String>, inner: &mut Vec<String>, ctes: &mut Vec<String>) {
     match f {
         TableFactor::Table { name, args: None, .. } => named.push(name.to_string()),
@@ -589,7 +706,7 @@ mod tests {
             for need in host.needs() {
                 if let crate::api::Need::Query { id, sql, params, .. } = need {
                     let a = match answer(&sql, &params) {
-                        Ok(rows) => crate::api::Answer::Rows { rows },
+                        Ok(rows) => crate::api::Answer::Rows { rows: rows.into() },
                         Err(error) => crate::api::Answer::Error { error },
                     };
                     answers.insert(id, a);
@@ -601,6 +718,14 @@ mod tests {
 
     fn column(name: &str, nullable: bool, ty: &str, max_length: i64, precision: u32, scale: u32) -> Vec<Value> {
         vec![json!(false), json!(1), json!(name), json!(nullable), json!(ty), json!(max_length), json!(precision), json!(scale), Value::Null, Value::Null, Value::Null, Value::Null, json!(false), Value::Null, Value::Null]
+    }
+
+    #[test]
+    fn comparing_all_max_cannot_clear_two_independent_bindings() {
+        let text = Some(Described { name: "varchar(30)".into(), max_length: 30, precision: 0, scale: 0, code_page: 1252 });
+        let id = Some(Described { name: "int".into(), max_length: 4, precision: 10, scale: 0, code_page: 0 });
+        assert_eq!(wider_declarations(&vec![id, text.clone()], |_| true), ["@p_1 int, @p_2 varchar(max)", "@p_1 int, @p_2 nvarchar(max)"]);
+        assert!(wider_declarations(&vec![text.clone(), text], |_| true).is_empty());
     }
 
     #[test]
@@ -625,10 +750,76 @@ mod tests {
     }
 
     #[test]
+    fn a_rollup_over_a_key_returns_its_row_and_the_total() {
+        let customers = |sql: &str| {
+            analyzed(sql, &|query, _| {
+                if query == crate::cardinality::UNIQUE_KEYS {
+                    return Ok(vec![vec![json!(1), json!("id"), json!("int"), Value::Null]]);
+                }
+                if query == FIRST_RESULT_SET {
+                    return Ok(vec![column("id", true, "int", 4, 10, 0), column("n", true, "int", 4, 10, 0)]);
+                }
+                Ok(vec![])
+            })
+        };
+        for sql in ["select id, count(*) as n from dbo.customers where id = 1 group by rollup(id)", "select id, count(*) as n from dbo.customers where id = 1 group by cube(id)"] {
+            let a = customers(sql);
+            assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics);
+            assert_eq!(a.cardinality, Cardinality::Many, "{sql}");
+        }
+        assert_eq!(customers("select id, count(*) as n from dbo.customers where id = 1 group by id").cardinality, Cardinality::AtMostOne);
+    }
+
+    #[test]
+    fn a_write_a_with_clause_leads_is_the_write() {
+        // The tree holds a WITH-led write as a query whose body is the write: it writes all the
+        // same, and through a WITH query it writes the table under it.
+        let nothing = |_: &str, _: &[Value]| -> Result<Vec<Vec<Value>>, crate::api::DbError> { Ok(vec![]) };
+        for (sql, kind, written, read) in [
+            ("with x as (select 1 as id) update users set name = 'a' where id in (select id from x)", StatementKind::Update, vec!["users"], vec![]),
+            ("with x as (select 1 as id) delete from users where id in (select id from x)", StatementKind::Delete, vec!["users"], vec![]),
+            ("with x as (select id from users where id = 1) delete from x", StatementKind::Delete, vec!["users"], vec!["users"]),
+            ("with x as (select id from users), y as (select id from x where id = 1) delete from y", StatementKind::Delete, vec!["users"], vec!["users"]),
+            ("with x as (select id from users where id = 1) delete from [x]", StatementKind::Delete, vec!["users"], vec!["users"]),
+            ("with x as (select 1 as a) insert into users (id) select a from x", StatementKind::Insert, vec!["users"], vec![]),
+            ("with x as (select 1 as id) merge into users using x on users.id = x.id when matched then delete;", StatementKind::Merge, vec!["users"], vec![]),
+        ] {
+            let a = analyzed(sql, &nothing);
+            assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
+            assert_eq!(a.kind, Some(kind), "{sql}");
+            assert!(!a.read_only, "{sql}");
+            let tables = a.tables.unwrap();
+            assert_eq!((tables.write, tables.read), (written.iter().map(|t| t.to_string()).collect(), read.iter().map(|t| t.to_string()).collect()), "{sql}");
+        }
+        // A WITH query's name, bare, in brackets or in quotes, in any case; never a name of two parts.
+        let ctes = ["x".to_string()];
+        assert!(["x", "X", "[x]", "\"X\""].iter().all(|n| names_cte(&ctes, n)));
+        assert!(["dbo.x", "[dbo].[x]", "y"].iter().all(|n| !names_cte(&ctes, n)));
+    }
+
+    #[test]
+    fn a_batch_is_read_only_where_its_every_statement_only_reads() {
+        // The rule is the tree's ([`crate::reads`]); here, that the analysis takes it.
+        let nothing = |_: &str, _: &[Value]| -> Result<Vec<Vec<Value>>, crate::api::DbError> { Ok(vec![]) };
+        for (sql, read_only) in [
+            ("select id from users with (nolock)", true),
+            ("declare @n int = 1; select id from users where id = @n", true),
+            ("select a into t2 from t union all select a from u union all select a from v", false),
+            ("select top 1 id from q with (updlock, readpast, rowlock) order by id", false),
+            ("set nocount on; select id from users", false),
+            ("select * from openquery(lnk, 'select 1 as a')", false),
+            ("select 1 as a\ncheckpoint", false),
+            ("select next value for dbo.s as id", false),
+        ] {
+            assert_eq!(analyzed(sql, &nothing).read_only, read_only, "{sql}");
+        }
+    }
+
+    #[test]
     fn a_parameter_the_server_cannot_type_asks_for_a_cast() {
         let a = analyzed("select :p as p", &|sql, _| {
-            if sql == DATABASE_COLLATION {
-                return Ok(vec![vec![json!("SQL_Latin1_General_CP1_CI_AS")]]);
+            if sql == DATABASE_CODE_PAGE {
+                return Ok(vec![vec![json!(1252)]]);
             }
             assert_eq!(sql, UNDECLARED);
             Err(crate::api::DbError { message: "The parameter type for '@p_1' cannot be uniquely deduced; two possibilities are 'sql_variant' and 'xml'.".into(), code: Some("11506".into()), position: None })
@@ -639,6 +830,32 @@ mod tests {
     }
 
     #[test]
+    fn only_the_untyped_openjson_document_gets_the_json_cast() {
+        let sql = "select :other from t cross apply openjson(:doc) with (id int) j";
+        for n in [1, 2] {
+            let a = analyzed(sql, &|query, _| {
+                if query == DATABASE_CODE_PAGE {
+                    return Ok(vec![]);
+                }
+                Err(crate::api::DbError { message: format!("Cannot deduce '@p_{n}'."), code: Some("11506".into()), position: None })
+            });
+            let d = &a.diagnostics[0];
+            assert_eq!(d.server_code.as_deref(), Some("11506"));
+            assert_eq!(&sql[d.start..d.start + d.length], if n == 2 { ":doc" } else { ":other" });
+            assert_eq!(d.message.contains("openjson(cast(:doc as nvarchar(max)))"), n == 2, "{}", d.message);
+        }
+        let sql = "select cast(:doc as nvarchar(max)) as original from openjson(:doc)";
+        let a = analyzed(sql, &|query, _| {
+            if query == DATABASE_CODE_PAGE {
+                return Ok(vec![]);
+            }
+            Err(crate::api::DbError { message: "Cannot deduce '@p_2'.".into(), code: Some("11506".into()), position: None })
+        });
+        assert_eq!(a.diagnostics[0].start, sql.rfind(":doc").unwrap());
+        assert!(a.diagnostics[0].message.contains("openjson(cast(:doc as nvarchar(max)))"));
+    }
+
+    #[test]
     fn a_batch_returns_one_result_set_and_has_no_go_line() {
         let none = |_: &str, _: &[Value]| -> Result<Vec<Vec<Value>>, crate::api::DbError> { panic!("nothing is asked") };
         assert!(analyzed("select 1 as a select 2 as b", &none).diagnostics[0].message.starts_with("Reylo types a batch's first result set, and a typed .sql file returns one"));
@@ -646,6 +863,62 @@ mod tests {
         let go = analyzed("create table t (a int)\ngo\nselect a from t", &none);
         assert_eq!((go.diagnostics[0].start, go.diagnostics[0].message.as_str()), (23, GO));
         assert_eq!(go_line("select 'a\ngo\n' as x", &lex::lex("select 'a\ngo\n' as x", Dialect::Sqlserver).unwrap()), None);
+    }
+
+    #[test]
+    fn the_probe_of_the_columns_is_asked_only_where_its_answer_counts() {
+        // A server whose `users` holds `id` and `code` NOT NULL and `name` and `alt` nullable, and
+        // which, as SQL Server does, says a column of a table as the table holds it and calls every
+        // computed column nullable.
+        let not_null = |column: &str| matches!(column, "id" | "code");
+        let run = |sql: &str, params: &[(&str, i64)]| {
+            let asked = std::cell::RefCell::new(Vec::new());
+            let a = analyzed(sql, &|query, args| {
+                if query == UNDECLARED {
+                    return Ok(params.iter().enumerate().map(|(i, (ty, length))| vec![json!(i + 1), json!(format!("@p_{}", i + 1)), json!(0), json!(ty), json!(length), json!(0), json!(0)]).collect());
+                }
+                if query != FIRST_RESULT_SET {
+                    return Ok(vec![]);
+                }
+                let text = args[0].as_str().unwrap();
+                asked.borrow_mut().push((text.to_string(), args[1].clone()));
+                let Some(Statement::Query(q)) = Parser::parse_sql(&MsSqlDialect {}, text).unwrap().pop() else { panic!("{text}") };
+                let SetExpr::Select(s) = q.body.as_ref() else { panic!("{text}") };
+                Ok(s.projection
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| {
+                        let nullable = match item {
+                            SelectItem::UnnamedExpr(Expr::Identifier(c)) | SelectItem::ExprWithAlias { expr: Expr::Identifier(c), .. } => !not_null(&c.value),
+                            _ => true,
+                        };
+                        column(&format!("c{i}"), nullable, "int", 4, 10, 0)
+                    })
+                    .collect())
+            });
+            assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
+            (asked.into_inner(), a.columns.iter().map(|c| c.nullable).collect::<Vec<_>>())
+        };
+        // No probe where the result's describe and the WHERE say all the probe could.
+        for (sql, nullable) in [
+            ("select id, code, name as n from users where id = :id", vec![false, false, true]),
+            ("select count(*) as n, coalesce(alt, N'_') as a, alt from users", vec![false, false, true]),
+            ("select upper(name) as u, alt from users where name is not null", vec![false, true]),
+            ("select alt, count(*) as n from users group by rollup(alt)", vec![true, false]),
+        ] {
+            let (asked, got) = run(sql, &[("int", 4)]);
+            assert_eq!(asked.len(), 1, "{sql}: {asked:?}");
+            assert_eq!(got, nullable, "{sql}");
+        }
+        // The whole probe, bare columns too, where it decides a computed one.
+        let (asked, got) = run("select upper(code) as u, upper(name) as v, alt from users", &[]);
+        assert_eq!(asked.iter().map(|(sql, _)| sql.as_str()).collect::<Vec<_>>(), ["select upper(code) as u, upper(name) as v, alt from users", "SELECT code, name, alt FROM users"]);
+        assert_eq!(got, [false, true, true]);
+        // And under every wider declaration of a parameter, which compares each describe.
+        let (asked, got) = run("select id, :tag as tag from users", &[("varchar(10)", 10)]);
+        assert_eq!(asked.iter().filter(|(sql, _)| sql.starts_with("SELECT id, @p_1 FROM")).count(), 3, "{asked:?}");
+        assert_eq!(asked.len(), 6, "{asked:?}");
+        assert_eq!(got, [false, true]);
     }
 
     #[test]
@@ -678,5 +951,16 @@ mod tests {
         assert_eq!((t.read, t.write), (vec!["a".to_string(), "d".into(), "dbo.b".into()], vec![]));
         let t = tables(&parse("insert into t (a) output inserted.id select a from s"));
         assert_eq!((t.read, t.write), (vec!["s".to_string()], vec!["t".to_string()]));
+        // The table a `select … into` or an `output … into` fills is written; a table variable is no table.
+        let t = tables(&parse("select a into t2 from t union all select a from u union all select a from v"));
+        assert_eq!((t.read, t.write), (vec!["t".to_string(), "u".into(), "v".into()], vec!["t2".to_string()]));
+        let t = tables(&parse("delete from t output deleted.id into dbo.log where id = 1"));
+        assert_eq!(t.write, ["dbo.log", "t"]);
+        let t = tables(&parse("delete from t output deleted.id into @log where id = 1"));
+        assert_eq!(t.write, ["t"]);
+        let t = tables(&parse("delete from dbo.jobs output deleted.id into dbo.audit_log (job_id) where id = 1"));
+        assert_eq!(t.write, ["dbo.audit_log", "dbo.jobs"]);
+        let t = tables(&parse("delete from dbo.jobs output deleted.id into @log (id) where id = 1"));
+        assert_eq!(t.write, ["dbo.jobs"]);
     }
 }

@@ -1,4 +1,4 @@
-//! The modules `reylo generate rust-sqlx` writes, written by a build script instead. Each input is
+//! The modules `reylo generate:rust-sqlx` writes, written by a build script instead. Each input is
 //! read from the crate's directory, `src/` where none is given, and every module goes into the one
 //! file in Cargo's `OUT_DIR`, each named after its `.sql` file. Cargo runs the script again
 //! when a `.sql` file, the project file, a `.env` file or the project's migrations change.
@@ -14,7 +14,7 @@
 use crate::generate::Generator;
 use std::path::PathBuf;
 
-/// The modules of sqlx queries, as `#[reylo::query]` writes them, for a build script:
+/// The modules of sqlx queries, as `#[reylo::sql]` writes them, for a build script:
 ///
 /// ```no_run
 /// // build.rs

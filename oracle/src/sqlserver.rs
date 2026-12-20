@@ -25,7 +25,7 @@
 //! type each value comes back as, which is what a driver decodes by: a column the engine types
 //! `int` that comes back as a `bigint` contradicts it.
 
-use crate::seed::{assignments, contradiction_written, key_repeats, length_contradiction, out_of_order, report, tick_digits, Report, Scenario, Tally, EMPTY, SCENARIOS};
+use crate::seed::{assignments, contradiction_written, key_repeats, length_contradiction, not_read_only, out_of_order, read_only, report, tick_digits, Report, Scenario, Tally, EMPTY, SCENARIOS};
 use reylo_engine::AnswerCache;
 use reylo_engine_core::types::{Kind, SizeUnit, Type};
 use reylo_engine_core::url::sqlserver::{with_database, Connection};
@@ -35,7 +35,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
-use tiberius::ColumnData;
+use tiberius::{ColumnData, ColumnType};
 
 pub struct Server {
     admin: Conn,
@@ -286,7 +286,7 @@ fn text(value: &ColumnData<'_>) -> Option<String> {
 
 /// What kind of value a driver decodes a value of this variant as, by the engine's type: None where
 /// it agrees, else why not.
-fn variant_contradiction(ty: &Type, value: &ColumnData<'_>) -> Option<String> {
+fn variant_contradiction(ty: &Type, value: &ColumnData<'_>, sent: Option<ColumnType>) -> Option<String> {
     use ColumnData::*;
     let label = ty.label.as_deref().unwrap_or_default();
     let ok = match (&ty.base().kind, value) {
@@ -297,9 +297,12 @@ fn variant_contradiction(ty: &Type, value: &ColumnData<'_>) -> Option<String> {
         (Kind::Boolean(_), Bit(_)) => true,
         (Kind::Float(_), F32(_)) => label == "real" || label == "float",
         (Kind::Float(_), F64(_)) => label == "float",
-        // tiberius reads money as a float; the run time's driver reads it as a decimal.
-        (Kind::Decimal(_), F64(_)) => matches!(label, "money" | "smallmoney"),
-        (Kind::Decimal(_), Numeric(_)) => matches!(label, "decimal" | "numeric"),
+        // Money and a decimal both decode as a decimal: the type the server sent the column as tells them apart.
+        (Kind::Decimal(_), Numeric(_)) => match label {
+            "money" => sent == Some(ColumnType::Money),
+            "smallmoney" => sent == Some(ColumnType::Money4),
+            _ => matches!(label, "decimal" | "numeric") && !matches!(sent, Some(ColumnType::Money | ColumnType::Money4)),
+        },
         (Kind::String(_), String(_)) => true,
         (Kind::Bytes(_), Binary(_)) => true,
         (Kind::Uuid(_), Guid(_)) => true,
@@ -314,7 +317,12 @@ fn variant_contradiction(ty: &Type, value: &ColumnData<'_>) -> Option<String> {
         (Kind::Opaque, _) | (Kind::Unknown, _) | (Kind::Enum(_) | Kind::Literal(_), _) => true,
         _ => false,
     };
-    (!ok).then(|| format!("typed {} comes back as {}", ty.short(), variant_name(value)))
+    let came = match (value, sent) {
+        (Numeric(_), Some(ColumnType::Money)) => "money",
+        (Numeric(_), Some(ColumnType::Money4)) => "smallmoney",
+        _ => variant_name(value),
+    };
+    (!ok).then(|| format!("typed {} comes back as {came}", ty.short()))
 }
 
 fn variant_name(value: &ColumnData<'_>) -> &'static str {
@@ -578,6 +586,13 @@ async fn transaction_state(conn: &mut Conn) -> Result<(i64, i64), String> {
     Ok((n(0), n(1)))
 }
 
+/// How many log records the session's transaction has written in the case's database: a statement
+/// that writes adds some, and one that reads adds none.
+async fn logged(conn: &mut Conn) -> Result<Option<String>, String> {
+    let rows = texts(conn, "select cast(sum(database_transaction_log_record_count) as bigint) from sys.dm_tran_database_transactions where transaction_id = current_transaction_id() and database_id = db_id()").await?;
+    Ok(rows.into_iter().next().and_then(|row| row.into_iter().next()).flatten())
+}
+
 /// Seeds every table in a transaction left open, as `scenario` says; the rows each took.
 async fn seed(conn: &mut Conn, tables: &[Table], scenario: Scenario, refused: &mut HashSet<String>, bare: &mut Vec<String>) -> Result<String, String> {
     exec(conn, "begin transaction").await?;
@@ -655,15 +670,20 @@ async fn seeded_session(url: &str, tables: &[Table], scenario: Scenario, refused
 // Runs
 // ---------------------------------------------------------------------------------------------
 
-/// A parameter's declaration, as the run time declares it from its type.
-fn declaration(ty: &Type) -> String {
-    let label = ty.label.as_deref().unwrap_or("sql_variant");
-    let size = match &ty.base().kind {
+/// The declaration's length matters even when the type cannot name the encoding or byte bound.
+fn parameter_length(param: &Value, ty: &Type) -> Option<u64> {
+    param["bind_length"].as_u64().or_else(|| match &ty.base().kind {
         Kind::String(t) => t.size.as_ref().and_then(|s| s.exact.or(s.max)),
         Kind::Bytes(b) => b.size.as_ref().and_then(|s| s.exact.or(s.max)),
         _ => None,
-    };
-    let length = || size.map_or("max".to_string(), |n| n.to_string());
+    })
+}
+
+/// A parameter's declaration, as the run time declares it from its type.
+fn declaration(param: &Value) -> String {
+    let Ok(ty) = serde_json::from_value::<Type>(param["type"].clone()) else { return "sql_variant".into() };
+    let label = ty.label.as_deref().unwrap_or("sql_variant");
+    let length = || parameter_length(param, &ty).map_or("max".to_string(), |n| n.to_string());
     let scale = |tick: &Option<String>| tick.as_deref().and_then(tick_digits).unwrap_or(7);
     match (&ty.base().kind, label) {
         (Kind::Decimal(d), "decimal" | "numeric") => format!("{label}({}, {})", d.precision.unwrap_or(18), d.max_scale.unwrap_or(0)),
@@ -697,8 +717,7 @@ fn parameter_pool(param: &Value, scenario: Scenario) -> Vec<String> {
     let label = ty.label.clone().unwrap_or_default();
     let (precision, scale, length) = match &ty.base().kind {
         Kind::Decimal(d) => (d.precision.unwrap_or(18), d.max_scale.unwrap_or(0).max(0) as u32, 0),
-        Kind::String(t) => (0, 0, t.size.as_ref().and_then(|s| s.exact.or(s.max)).map_or(-1, |n| if label.starts_with('n') { n as i64 * 2 } else { n as i64 })),
-        Kind::Bytes(b) => (0, 0, b.size.as_ref().and_then(|s| s.exact.or(s.max)).map_or(-1, |n| n as i64)),
+        Kind::String(_) | Kind::Bytes(_) => (0, 0, parameter_length(param, &ty).map_or(-1, |n| if label.starts_with('n') || label == "sysname" { n as i64 * 2 } else { n as i64 })),
         _ => (0, 0, 0),
     };
     let mut out = pool(&label, length, precision, scale, scenario);
@@ -719,8 +738,9 @@ fn run_text(rewritten: &str, decls: &[String], values: &[String]) -> String {
 }
 
 enum Outcome {
-    /// The first result set's rows, and how many result sets the run returned.
-    Rows(Vec<Vec<ColumnData<'static>>>, usize),
+    /// The first result set's rows, the type the server sent each of its columns as, and how many
+    /// result sets the run returned.
+    Rows(Vec<Vec<ColumnData<'static>>>, Vec<ColumnType>, usize),
     Failed(String, u32),
     TimedOut,
 }
@@ -735,7 +755,9 @@ async fn run_one(conn: &mut Conn, sql: &str, timeout_ms: u64) -> Outcome {
         Ok(Err(e)) => Outcome::Failed(message(&e), code(&e)),
         Ok(Ok(results)) => {
             let sets = results.len();
-            Outcome::Rows(results.into_iter().next().unwrap_or_default().into_iter().map(|row| row.into_iter().collect()).collect(), sets)
+            let first = results.into_iter().next().unwrap_or_default();
+            let sent = first.first().map(|row| row.columns().iter().map(|c| c.column_type()).collect()).unwrap_or_default();
+            Outcome::Rows(first.into_iter().map(|row| row.into_iter().collect()).collect(), sent, sets)
         }
     }
 }
@@ -770,7 +792,7 @@ pub async fn check(url: &str, statements: &[(String, String, Value)], timeout_ms
             continue;
         };
         let params = analysis["params"].as_array().cloned().unwrap_or_default();
-        let decls: Vec<String> = params.iter().enumerate().map(|(i, p)| format!("@p_{} {}", i + 1, serde_json::from_value::<Type>(p["type"].clone()).map(|t| declaration(&t)).unwrap_or_else(|_| "sql_variant".into()))).collect();
+        let decls: Vec<String> = params.iter().enumerate().map(|(i, p)| format!("@p_{} {}", i + 1, declaration(p))).collect();
         // A MERGE must end with its `;`, which the statement keeps as written.
         prepared.push(Some((rewritten.trim().to_string(), decls)));
     }
@@ -821,7 +843,9 @@ pub async fn check(url: &str, statements: &[(String, String, Value)], timeout_ms
                 }
                 let shown = values.join(", ");
                 exec(&mut conn, "save transaction q").await?;
+                let before = if read_only(analysis) { logged(&mut conn).await? } else { None };
                 let outcome = run_one(&mut conn, &run_text(rewritten, decls, &values), timeout_ms).await;
+                let succeeded = matches!(outcome, Outcome::Rows(..));
                 match outcome {
                     Outcome::TimedOut => {
                         tallies[k].timed_out += 1;
@@ -838,7 +862,7 @@ pub async fn check(url: &str, statements: &[(String, String, Value)], timeout_ms
                         }
                         tallies[k].fail(why);
                     }
-                    Outcome::Rows(rows, sets) => {
+                    Outcome::Rows(rows, sent, sets) => {
                         // A batch's analysis types its first result set, and refuses one that may return more.
                         if sets > 1 {
                             problems.push(format!("{file}: typed as one result set, returned {sets} with ({shown})"));
@@ -872,10 +896,9 @@ pub async fn check(url: &str, statements: &[(String, String, Value)], timeout_ms
                                     continue;
                                 };
                                 let Some(ty) = &types[i] else { continue };
-                                let money = matches!(ty.label.as_deref(), Some("money" | "smallmoney"));
-                                let why = variant_contradiction(ty, value)
+                                let why = variant_contradiction(ty, value, sent.get(i).copied())
                                     .or_else(|| sized_contradiction(ty, value, text))
-                                    .or_else(|| if money || matches!(value, ColumnData::F32(_) | ColumnData::F64(_)) { None } else { contradiction_written(&columns[i]["type"], text, nullable, ',', false) });
+                                    .or_else(|| if matches!(value, ColumnData::F32(_) | ColumnData::F64(_)) { None } else { contradiction_written(&columns[i]["type"], text, nullable, ',', false) });
                                 if let Some(why) = why {
                                     problems.push(format!("{file}: column {name} {why} with ({shown})"));
                                 }
@@ -884,6 +907,15 @@ pub async fn check(url: &str, statements: &[(String, String, Value)], timeout_ms
                     }
                 }
                 let (n, state) = transaction_state(&mut conn).await?;
+                // SQL Server has no read-only transaction, so its log says whether the run wrote. An
+                // error may have ended the transaction, and its log with it.
+                if n > 0 && read_only(analysis) && before.is_some() {
+                    let after = logged(&mut conn).await?;
+                    tallies[k].held |= succeeded || before != after;
+                    if before != after {
+                        problems.push(not_read_only(file, &format!("the transaction's log went from {} to {} records", before.as_deref().unwrap_or("no"), after.as_deref().unwrap_or("no")), &shown));
+                    }
+                }
                 if n == 0 || state == -1 {
                     if n > 0 {
                         exec(&mut conn, "rollback transaction").await?;
@@ -922,7 +954,8 @@ mod tests {
 
     #[test]
     fn declares_parameters_as_the_run_time_does() {
-        let ty = |v: Value| serde_json::from_value::<Type>(v).unwrap();
+        let ty = |v: Value| serde_json::json!({"type": v});
+        assert_eq!(declaration(&serde_json::json!({"type": {"kind": "string", "label": "varchar"}, "bind_length": 8000})), "varchar(8000)");
         assert_eq!(declaration(&ty(serde_json::json!({"kind": "decimal", "precision": 10, "min_scale": 2, "max_scale": 2, "label": "decimal"}))), "decimal(10, 2)");
         assert_eq!(declaration(&ty(serde_json::json!({"kind": "string", "encoding": "UTF-16", "ill_formed": true, "size": {"unit": "code_unit", "max": 10}, "label": "nvarchar"}))), "nvarchar(10)");
         assert_eq!(declaration(&ty(serde_json::json!({"kind": "string", "label": "varchar"}))), "varchar(max)");

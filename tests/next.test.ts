@@ -47,6 +47,17 @@ test("withReylo adds the loader on the server for Turbopack and webpack, for .sq
   assert.deepEqual(own.turbopack.rules["*.sql"], { loaders: ["own"] });
 });
 
+// Next builds from any directory and Turbopack's root can be the workspace's, so the option is an
+// absolute path, which reaches both loaders as it is.
+test("withReylo hands its project option to the loader that fills reylo's placeholder, under Turbopack and webpack, and takes an absolute path alone", () => {
+  const project = join(tmpdir(), "db");
+  const config = withReylo({}, { project }) as { turbopack: { rules: Record<string, unknown> }; webpack(config: { module: { rules: unknown[] } }, context: { isServer: boolean }): { module: { rules: unknown[] } } };
+  for (const name of ["embedded-migrations.js", "embedded-migrations.ts"]) assert.deepEqual(config.turbopack.rules[name], { condition: { not: "browser" }, loaders: [{ loader: "reylo/turbopack", options: { project } }] });
+  assert.deepEqual(config.turbopack.rules["*.sql"], { condition: { not: "browser" }, loaders: ["reylo/turbopack"], as: "*.js" });
+  assert.deepEqual(config.webpack({ module: { rules: [] } }, { isServer: true }).module.rules, [rule({ project })]);
+  assert.throws(() => withReylo({}, { project: "../db" }), /withReylo's project option is an absolute path, .*new URL\("\.\.\/db\/", import\.meta\.url\)/);
+});
+
 test("withReylo transpiles reylo, so that Pages Router code bundles the migrations too, unless the project keeps it external", () => {
   const transpiled = (config: { transpilePackages?: string[]; serverExternalPackages?: string[] }) => withReylo(config).transpilePackages;
   assert.deepEqual(transpiled({}), ["reylo"]);
@@ -169,14 +180,14 @@ for (const version of ["7.1.0-beta", "7.1.0-dev.20261111.1"]) {
     await assert.rejects(afterCompile({})({ projectDir: root, distDir: join(root, ".next") }), (error: Error) => {
       assert.equal(
         error.message,
-        `Failed to type check (tsc --runExternalCode). TypeScript ${version} loads a content mapper only from a tsconfig entry that lists its extensions, so { "package": "reylo" } types no .sql import: install TypeScript 7.1.1-rc or later.`,
+        `Failed to type check (tsc --runExternalCode). TypeScript ${version} loads a content mapper only from a tsconfig entry that lists its extensions, so { "package": "reylo" } types no .sql import: install TypeScript 7.1 or later.`,
       );
       return true;
     });
   });
 }
 
-for (const version of ["7.1.0-dev.20261112.1", "7.1.0", "7.1.1-rc", "7.2.0-dev.20261211.1", "8.0.0"]) {
+for (const version of ["7.1.0-dev.20261112.1", "7.1.0", "7.1.1-rc", "7.1.2", "7.2.0-dev.20261211.1", "8.0.0"]) {
   test(`a failed check on TypeScript ${version} says only that it failed`, async () => {
     const root = withTypeScript(version, 2);
     await assert.rejects(afterCompile({})({ projectDir: root, distDir: join(root, ".next") }), /^Error: Failed to type check \(tsc --runExternalCode\)\.$/);

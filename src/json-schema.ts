@@ -42,10 +42,11 @@ export function withDefaults(schema: Schema, value: unknown): unknown {
   if (value !== null && typeof value === "object" && !Array.isArray(value)) {
     const o: Record<string, unknown> = { ...(value as Object_) };
     const properties = (s.properties ?? {}) as Record<string, Schema>;
-    for (const [key, sub] of Object.entries(properties)) {
+    for (const key of Object.keys(properties)) {
+      const sub = properties[key]!;
       if (!holds(o, key) && sub !== null && typeof sub === "object" && "default" in sub) put(o, key, cloneJson((sub as Object_).default));
     }
-    const patterns = Object.entries((s.patternProperties ?? {}) as Record<string, Schema>).map(([p, sub]) => [regex(p), sub] as const);
+    const patterns = patternsOf(s);
     for (const key of Object.keys(o)) {
       if (!written(o[key])) continue;
       let named = false;
@@ -90,20 +91,25 @@ export function validate(schema: Schema, value: unknown): Failure | undefined {
   return failures[0];
 }
 
-/** What a passing check evaluated of an object's keys, for `unevaluatedProperties`. */
-type Evaluated = Set<string>;
+/** What a passing check evaluated of an object's keys, for `unevaluatedProperties: false`. */
+type Evaluated = ReadonlySet<string>;
+/** What a pass that gathered no keys returns: the value is no object, or nothing reads its keys. Never written. */
+const none: Evaluated = new Set();
 
 /** Checks `value`; on failure pushes why and returns `undefined`, on success the keys it evaluated. */
 /**
  * `asserted`: whether the schema asserts the value, as everywhere but inside `not` and an `if`,
  * where a whole number past 2^53 - 1 is an integer as JSON Schema says, so that neither turns on
  * Reylo's refusal of one.
+ *
+ * `gather`: whether an enclosing `unevaluatedProperties: false` at the value's place reads the keys
+ * this check evaluates. Nothing else reads them, so an object's keys are gathered only for that
+ * one or for the schema's own.
  */
-function check(schema: Schema, value: unknown, path: string, out: Failure[], asserted = true): Evaluated | undefined {
-  const evaluated: Evaluated = new Set();
-  if (schema === true) return evaluated;
+function check(schema: Schema, value: unknown, path: string, out: Failure[], asserted = true, gather = false): Evaluated | undefined {
+  if (schema === true) return none;
   if (schema === false) return fail(out, path, "no value is allowed here");
-  if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return evaluated;
+  if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return none;
   const s = schema as Object_;
 
   if (s.type !== undefined) {
@@ -128,18 +134,23 @@ function check(schema: Schema, value: unknown, path: string, out: Failure[], ass
     if (typeof s.exclusiveMinimum === "number" && value <= s.exclusiveMinimum) return fail(out, path, `must be more than ${bound(s.exclusiveMinimum)}`);
   }
   if (typeof value === "string") {
-    // A length counts code points, as JSON Schema says.
-    const length = [...value].length;
-    if (typeof s.maxLength === "number" && length > s.maxLength) return fail(out, path, `must be at most ${s.maxLength} characters long`);
-    if (typeof s.minLength === "number" && length < s.minLength) return fail(out, path, `must be at least ${s.minLength} characters long`);
+    if (typeof s.maxLength === "number" || typeof s.minLength === "number") {
+      // The string iterator counts code points, not UTF-16 code units.
+      let length = 0;
+      for (const _ of value) length++;
+      if (typeof s.maxLength === "number" && length > s.maxLength) return fail(out, path, `must be at most ${s.maxLength} characters long`);
+      if (typeof s.minLength === "number" && length < s.minLength) return fail(out, path, `must be at least ${s.minLength} characters long`);
+    }
     if (typeof s.pattern === "string" && !regex(s.pattern).test(value)) return fail(out, path, `must match the pattern ${s.pattern}`);
     if (typeof s.format === "string" && !format(s.format, value)) return fail(out, path, `must be a ${s.format}`);
   }
+  const evaluated = (gather || s.unevaluatedProperties === false) && value !== null && typeof value === "object" && !Array.isArray(value) ? new Set<string>() : undefined;
   if (Array.isArray(value)) {
     if (typeof s.maxItems === "number" && value.length > s.maxItems) return fail(out, path, `must have at most ${s.maxItems} items`);
     if (typeof s.minItems === "number" && value.length < s.minItems) return fail(out, path, `must have at least ${s.minItems} items`);
     if (s.uniqueItems === true) {
-      for (let i = 0; i < value.length; i++) for (let j = i + 1; j < value.length; j++) if (equal(item(value[i]), item(value[j]))) return fail(out, path, `must have no two equal items (${i} and ${j})`);
+      const pair = duplicate(value);
+      if (pair) return fail(out, path, `must have no two equal items (${pair[0]} and ${pair[1]})`);
     }
     const prefix = Array.isArray(s.prefixItems) ? (s.prefixItems as Schema[]) : [];
     for (let i = 0; i < Math.min(prefix.length, value.length); i++) if (!check(prefix[i]!, item(value[i]), `${path}/${i}`, out, asserted)) return undefined;
@@ -159,7 +170,7 @@ function check(schema: Schema, value: unknown, path: string, out: Failure[], ass
   }
   if (value !== null && typeof value === "object" && !Array.isArray(value)) {
     const o = value as Object_;
-    const keys = Object.keys(o).filter((key) => written(o[key]));
+    const keys = writtenKeys(o);
     if (typeof s.maxProperties === "number" && keys.length > s.maxProperties) return fail(out, path, `must have at most ${s.maxProperties} keys`);
     if (typeof s.minProperties === "number" && keys.length < s.minProperties) return fail(out, path, `must have at least ${s.minProperties} keys`);
     // A key is the object's own: `toString` and `__proto__` are keys only where the value has them.
@@ -171,7 +182,7 @@ function check(schema: Schema, value: unknown, path: string, out: Failure[], ass
       }
     }
     const properties = (s.properties ?? {}) as Record<string, Schema>;
-    const patterns = Object.entries((s.patternProperties ?? {}) as Record<string, Schema>).map(([p, sub]) => [regex(p), sub] as const);
+    const patterns = patternsOf(s);
     for (const key of keys) {
       const at = `${path}/${pointer(key)}`;
       let named = false;
@@ -185,19 +196,19 @@ function check(schema: Schema, value: unknown, path: string, out: Failure[], ass
           if (!check(sub, o[key], at, out, asserted)) return undefined;
         }
       }
-      if (named) evaluated.add(key);
+      if (named) evaluated?.add(key);
       else if (s.additionalProperties !== undefined) {
         if (!check(s.additionalProperties as Schema, o[key], at, out, asserted)) return s.additionalProperties === false ? fail(out, at, `is a key the schema does not allow`, true) : undefined;
-        evaluated.add(key);
+        evaluated?.add(key);
       }
       if (s.propertyNames !== undefined && !check(s.propertyNames as Schema, key, at, [], asserted)) return fail(out, at, `is a key whose name the schema does not allow`);
     }
     if (s.dependentSchemas && typeof s.dependentSchemas === "object") {
       for (const [key, sub] of Object.entries(s.dependentSchemas as Record<string, Schema>)) {
         if (!has(key)) continue;
-        const e = check(sub, value, path, out, asserted);
+        const e = check(sub, value, path, out, asserted, !!evaluated);
         if (!e) return undefined;
-        e.forEach((k) => evaluated.add(k));
+        if (evaluated) e.forEach((k) => evaluated.add(k));
       }
     }
   }
@@ -205,18 +216,18 @@ function check(schema: Schema, value: unknown, path: string, out: Failure[], ass
   // The applicators: a subschema's evaluated keys count only where it passed.
   if (Array.isArray(s.allOf)) {
     for (const sub of s.allOf as Schema[]) {
-      const e = check(sub, value, path, out, asserted);
+      const e = check(sub, value, path, out, asserted, !!evaluated);
       if (!e) return undefined;
-      e.forEach((k) => evaluated.add(k));
+      if (evaluated) e.forEach((k) => evaluated.add(k));
     }
   }
   if (Array.isArray(s.anyOf)) {
     let any = false;
     for (const sub of s.anyOf as Schema[]) {
-      const e = check(sub, value, path, [], asserted);
+      const e = check(sub, value, path, [], asserted, !!evaluated);
       if (e) {
         any = true;
-        e.forEach((k) => evaluated.add(k));
+        if (evaluated) e.forEach((k) => evaluated.add(k));
       }
     }
     if (!any) return fail(out, path, "must match one of its `anyOf` schemas");
@@ -226,22 +237,23 @@ function check(schema: Schema, value: unknown, path: string, out: Failure[], ass
     // matches is then checked as it asserts the value.
     const matches = (s.oneOf as Schema[]).filter((sub) => check(sub, value, path, [], false));
     if (matches.length !== 1) return fail(out, path, matches.length === 0 ? "must match one of its `oneOf` schemas" : "must match only one of its `oneOf` schemas, and matches more");
-    const e = check(matches[0]!, value, path, out, asserted);
+    const e = check(matches[0]!, value, path, out, asserted, !!evaluated);
     if (!e) return undefined;
-    e.forEach((k) => evaluated.add(k));
+    if (evaluated) e.forEach((k) => evaluated.add(k));
   }
   if (s.not !== undefined && check(s.not as Schema, value, path, [], false)) return fail(out, path, "must not match its `not` schema");
   if (s.if !== undefined) {
-    const e = check(s.if as Schema, value, path, [], false);
+    const e = check(s.if as Schema, value, path, [], false, !!evaluated);
     const branch = e ? s.then : s.else;
-    if (e) e.forEach((k) => evaluated.add(k));
+    if (e && evaluated) e.forEach((k) => evaluated.add(k));
     if (branch !== undefined) {
-      const b = check(branch as Schema, value, path, out, asserted);
+      const b = check(branch as Schema, value, path, out, asserted, !!evaluated);
       if (!b) return undefined;
-      b.forEach((k) => evaluated.add(k));
+      if (evaluated) b.forEach((k) => evaluated.add(k));
     }
   }
-  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+  // An object's keys are gathered wherever this schema's `unevaluatedProperties: false` reads them.
+  if (evaluated) {
     const o = value as Object_;
     if (s.unevaluatedProperties === false) {
       for (const key of Object.keys(o)) if (written(o[key]) && !evaluated.has(key)) return fail(out, `${path}/${pointer(key)}`, "is a key the schema does not allow");
@@ -249,7 +261,7 @@ function check(schema: Schema, value: unknown, path: string, out: Failure[], ass
     // `true` evaluates every key left, for an enclosing `unevaluatedProperties: false`.
     if (s.unevaluatedProperties === true) for (const key of Object.keys(o)) if (written(o[key])) evaluated.add(key);
   }
-  return evaluated;
+  return evaluated ?? none;
 }
 
 /** A bound as its digits: a whole number past 2^53 prints as 4611686018427388000 otherwise. */
@@ -296,8 +308,8 @@ function equal(a: unknown, b: unknown): boolean {
     for (let i = 0; i < a.length; i++) if (!equal(item(a[i]), item((b as unknown[])[i]))) return false;
     return true;
   }
-  const ka = Object.keys(a as object).filter((k) => written((a as Object_)[k]));
-  const kb = Object.keys(b as object).filter((k) => written((b as Object_)[k]));
+  const ka = writtenKeys(a as Object_);
+  const kb = writtenKeys(b as Object_);
   return ka.length === kb.length && ka.every((k) => holds(b as Object_, k) && equal((a as Object_)[k], (b as Object_)[k]));
 }
 
@@ -307,6 +319,140 @@ function equal(a: unknown, b: unknown): boolean {
 const written = (v: unknown) => v !== undefined && typeof v !== "function" && typeof v !== "symbol";
 const holds = (o: Object_, key: string) => Object.prototype.hasOwnProperty.call(o, key) && written(o[key]);
 const item = (v: unknown) => (written(v) ? v : null);
+const writtenKeys = (o: Object_, keys = Object.keys(o)) => keys.filter((key) => written(o[key]));
+
+function duplicate(values: unknown[]): [number, number] | undefined {
+  const n = values.length;
+  if (n < 16) return scan(values, 0, n);
+  // Keep the early exit for repeats of the first two items at a fixed linear cost. A repeat
+  // inside a short prefix also bounds the direct scan to a few rows, but needn't be the first
+  // pair. With at most sqrt(n) items the probe itself costs fewer than n comparisons.
+  const start = 2;
+  const early = scan(values, 0, n, start);
+  if (early) return early;
+  try {
+    return indexedDuplicate(values, start);
+  } catch (error) {
+    if (error !== unordered) throw error;
+    return scan(values, start, n);
+  }
+}
+
+// Only the input-order scan may call a getter: an earlier duplicate can make the read unnecessary.
+const unordered = Symbol();
+function checkRead(o: object, key: string | number): void {
+  try {
+    const property = Object.getOwnPropertyDescriptor(o, key);
+    if (property ? !property.get : !(key in o)) return;
+  } catch {
+    // A proxy may refuse inspection even when indexed reads work.
+  }
+  throw unordered;
+}
+
+/** Sort positions, not values. Equal items are neighbours, in input order (a stable sort), so
+ * the pair with the lowest first position is the one the direct scan would report. */
+function indexedDuplicate(values: unknown[], start: number): [number, number] | undefined {
+  const n = values.length;
+  const keys = new Map<object, string[]>();
+  const checked = new Map<unknown[], number>();
+  function names(o: Object_) {
+    let result = keys.get(o);
+    if (!result) {
+      // holds() can find a non-enumerable property too. Such objects need the direct comparison.
+      let own: string[];
+      let count: number;
+      try {
+        own = Object.keys(o);
+        count = Object.getOwnPropertyNames(o).length;
+      } catch {
+        throw unordered;
+      }
+      if (count !== own.length) throw unordered;
+      for (const k of own) checkRead(o, k);
+      // Compare scalar fields before descending into potentially large shared payloads.
+      const nested = (k: string) => (o[k] !== null && typeof o[k] === "object" ? 1 : 0);
+      result = writtenKeys(o, own).sort((a, b) => nested(a) - nested(b) || (a < b ? -1 : a > b ? 1 : 0));
+      keys.set(o, result);
+    }
+    return result;
+  }
+  function compare(a: unknown, b: unknown, depth: number): number {
+    if (a === b) return 0;
+    if (a === null) return -1;
+    if (b === null) return 1;
+    // Relational comparisons, like equal(), compare a BigInt and a number exactly.
+    if (typeof a === "number" || typeof a === "bigint") {
+      if (typeof b !== "number" && typeof b !== "bigint") return -1;
+      if (Number.isNaN(a)) {
+        if (!Number.isNaN(b)) return -1;
+        // NaNs never match, but two references to the same object holding one do. A different
+        // object holding NaN could sort between them, so don't rely on adjacency in that case.
+        if (depth) throw unordered;
+        return 0;
+      }
+      if (Number.isNaN(b)) return 1;
+      return a < b ? -1 : a > b ? 1 : 0;
+    }
+    if (typeof b === "number" || typeof b === "bigint") return 1;
+    if (typeof a !== typeof b) return typeof a < typeof b ? -1 : 1;
+    if (typeof a === "string" && typeof b === "string") return a < b ? -1 : 1;
+    if (typeof a === "boolean") return a ? 1 : -1;
+    // Don't recurse unboundedly into values a direct comparison might never reach.
+    if (depth > 128) throw unordered;
+    if (Array.isArray(a)) {
+      if (!Array.isArray(b)) return -1;
+      if (a.length !== b.length) return a.length - b.length;
+      // Comparisons always start at zero. Remember how far each array is safe to read,
+      // not the values: a proxy can return something different from the descriptor.
+      const left = checked.get(a) ?? 0;
+      const right = checked.get(b) ?? 0;
+      let order = 0;
+      let i = 0;
+      for (; i < a.length && !order; i++) {
+        if (i >= left) checkRead(a, i);
+        if (i >= right) checkRead(b, i);
+        order = compare(item(a[i]), item(b[i]), depth + 1);
+      }
+      if (i > left) checked.set(a, i);
+      if (i > right) checked.set(b, i);
+      return order;
+    }
+    if (Array.isArray(b)) return 1;
+    const ka = names(a as Object_);
+    const kb = names(b as Object_);
+    if (ka.length !== kb.length) return ka.length - kb.length;
+    for (let i = 0; i < ka.length; i++) {
+      const k = ka[i]!;
+      if (k !== kb[i]) return k < kb[i]! ? -1 : 1;
+      const order = compare((a as Object_)[k], (b as Object_)[k], depth + 1);
+      if (order) return order;
+    }
+    return 0;
+  }
+  const order = (i: number, j: number) => compare(item(values[i]), item(values[j]), 0);
+  const match = (i: number, j: number) => order(i, j) === 0 && equal(item(values[i]), item(values[j]));
+  const end = Math.min(16, Math.floor(Math.sqrt(n)));
+  for (let i = start; i < end; i++) checkRead(values, i);
+  for (let i = start; i < end; i++) for (let j = i + 1; j < end; j++) if (match(i, j)) return scan(values, start, n);
+  const positions = Array.from({ length: n - start }, (_, i) => {
+    if (i + start >= end) checkRead(values, i + start);
+    return i + start;
+  });
+  positions.sort(order);
+  let pair: [number, number] | undefined;
+  for (let k = 1; k < positions.length; k++) {
+    const i = positions[k - 1]!;
+    const j = positions[k]!;
+    if ((!pair || i < pair[0]) && match(i, j)) pair = [i, j];
+  }
+  return pair;
+}
+
+function scan(values: unknown[], start: number, end: number, stopAt = end): [number, number] | undefined {
+  for (let i = start; i < stopAt; i++) for (let j = i + 1; j < end; j++) if (equal(item(values[i]), item(values[j]))) return [i, j];
+  return undefined;
+}
 
 // Each number is read as the decimal it prints as, the text JSON.stringify stores, and the
 // remainder is taken exactly: 0.3 is a multiple of 0.1, and 1.0000000000000002 is none of 1. A
@@ -351,9 +497,14 @@ function regex(pattern: string): RegExp {
   return re;
 }
 
-/** A key as one JSON Pointer segment. */
+/** `patternProperties` as each pattern's regular expression beside its schema. */
+function patternsOf(s: Object_): (readonly [RegExp, Schema])[] {
+  return s.patternProperties ? Object.entries(s.patternProperties as Record<string, Schema>).map(([p, sub]) => [regex(p), sub] as const) : [];
+}
+
+/** A key as one JSON Pointer segment: a key with neither `~` nor `/` is one as it is. */
 function pointer(key: string): string {
-  return key.replace(/~/g, "~0").replace(/\//g, "~1");
+  return key.includes("~") || key.includes("/") ? key.replace(/~/g, "~0").replace(/\//g, "~1") : key;
 }
 
 const DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
