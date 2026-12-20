@@ -477,10 +477,9 @@ impl Types {
         self.value(t, label, Use::Param)
     }
 
-    /// Whether the type's values are text, so that a parameter of it takes a `&str`.
     /// Whether a parameter of `t` is text, or a plain array of it, whose field the crate declares may
     /// hold a Reylo enum, bound as its label: each is bound as a `String`.
-    pub fn takes_label(&self, t: &Type) -> bool {
+    pub(crate) fn takes_label(&self, t: &Type) -> bool {
         if self.is_string(t) {
             return true;
         }
@@ -491,6 +490,7 @@ impl Types {
         }
     }
 
+    /// Whether the type's values are text, so that a parameter of it takes a `&str`.
     fn is_string(&self, t: &Type) -> bool {
         let t = &*self.based(t);
         match (&t.kind, self.dialect) {

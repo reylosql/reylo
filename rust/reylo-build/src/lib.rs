@@ -300,15 +300,16 @@ fn generate_items(dialect: Dialect, options: Options, analysis: &Value, span: Sp
             gets.push(quote!(let #local: #ty = #decoded;));
         }
         let own = row_partial.and_then(|p| p.fields.iter().find(|f| f.name == column.name));
+        let mut convert = |at: Span| {
+            let ident = format_ident!("__ReyloColumn{}", i, span = at);
+            column_traits.push(column_into(&ident, column, &shape.ty()));
+            quote_spanned!(at=> #ident::__reylo_from(#local))
+        };
         let (ty, value) = if whole_row {
             // The crate's struct: an enum through `reylo::Enum::cast`, whose type the field gives.
             let value = match shape.enumeration() {
                 Some(_) => shape.map_leaves(quote!(#local), &|v| quote!(::reylo::Enum::cast(#v))),
-                None => {
-                    column_traits.push(column_into(i, column, &shape.ty()));
-                    let ident = format_ident!("__ReyloColumn{}", i);
-                    quote!(#ident::__reylo_from(#local))
-                }
+                None => convert(span),
             };
             (shape.ty(), value)
         } else if let Some(own) = own {
@@ -318,12 +319,8 @@ fn generate_items(dialect: Dialect, options: Options, analysis: &Value, span: Sp
                     let into = conversions.between(e, &shape.leaf_of(written, &column.name)?)?.0;
                     shape.map_leaves(quote!(#local), &|v| quote!(#into(#v)))
                 }
-                None => {
-                    column_traits.push(column_into(i, column, &shape.ty()));
-                    // At the field's type as the crate wrote it, where a mismatch is reported.
-                    let ident = Ident::new(&format!("__ReyloColumn{i}"), syn::spanned::Spanned::span(written));
-                    quote_spanned!(syn::spanned::Spanned::span(written)=> #ident::__reylo_from(#local))
-                }
+                // At the field's type as the crate wrote it, where a mismatch is reported.
+                None => convert(syn::spanned::Spanned::span(written)),
             };
             (quote!(#written), value)
         } else {
@@ -530,7 +527,6 @@ fn generate_items(dialect: Dialect, options: Options, analysis: &Value, span: Sp
     let finished = types.finish(&overrides.taken)?;
     let nested = &finished.items;
     let converts = &conversions.tokens;
-    let column_traits = &column_traits;
     let vector_binds = vector_binds.then(|| vector_bind_items(halfvec_binds));
     let vector_wire = finished.vector_wire.then(|| vector_wire_items(finished.halfvec_wire));
     let declared_items = (!declared.is_empty()).then(declared_items);
@@ -750,8 +746,7 @@ fn vector_wire_items(halfvec: bool) -> TokenStream {
 /// The trait a field of the crate's own row takes `column` through, from `ty`, the column's own Rust
 /// type: implemented for each type `ty` converts into with `Into`, and refusing any other with one
 /// message naming the column, its type and the field's, where Rust's own would name neither.
-fn column_into(index: usize, column: &Column, ty: &TokenStream) -> TokenStream {
-    let ident = format_ident!("__ReyloColumn{}", index);
+fn column_into(ident: &Ident, column: &Column, ty: &TokenStream) -> TokenStream {
     let shown = ty.to_string().replace(' ', "").replace("::reylo::sqlx::types::", "").replace("::std::string::", "").replace("::std::vec::", "").replace("::core::option::", "");
     // A type the module itself declares (a built JSON object's struct) is named only once the
     // module's names are settled, after this message is written: say the column's own type instead.
@@ -771,11 +766,11 @@ fn column_into(index: usize, column: &Column, ty: &TokenStream) -> TokenStream {
             fn __reylo_from(value: #ty) -> Self;
         }
         #[diagnostic::do_not_recommend]
-        impl<T> #ident for T
+        impl<__Field> #ident for __Field
         where
-            #ty: ::core::convert::Into<T>,
+            #ty: ::core::convert::Into<__Field>,
         {
-            fn __reylo_from(value: #ty) -> T {
+            fn __reylo_from(value: #ty) -> __Field {
                 ::core::convert::Into::into(value)
             }
         }
@@ -1197,7 +1192,12 @@ mod tests {
         assert!(module.contains("impl<T:::core::clone::Clone+::reylo::serde::Serialize>__ReyloParam2forT{typeBound=::reylo::sqlx::types::Json<T>;"), "{module}");
         assert!(module.contains("impl<T:::core::clone::Clone+::core::convert::Into<::std::string::String>>__ReyloParam3forT"), "{module}");
         // An array is bound as one whatever the field's spelling, each element an `Option` or a value.
-        assert!(module.contains(".bind(__ReyloArray1_0::items(&self.names).iter().map(|v|(&&__ReyloAt(v)).reylo_at().map(|v|__ReyloParam1::bound(v))).collect::<::std::vec::Vec<_>>())"), "{module}");
+        assert!(module.contains(".bind(__ReyloArray1_0::items(&self.names).iter().map(|v|(&&__ReyloAt(v)).reylo_at().map(|v|(&&__ReyloText1(v)).reylo_text())).collect::<::std::vec::Vec<_>>())"), "{module}");
+        assert!(module.contains(".bind((&&__ReyloText3(&self.title)).reylo_text())"), "{module}");
+        for index in [1, 3] {
+            assert!(module.contains(&format!("impl<T:::reylo::Enum>__ReyloTextLabel{index}for&__ReyloText{index}")), "{module}");
+            assert!(module.contains(&format!("__ReyloParam{index}::bound(self.0)")), "{module}");
+        }
         assert!(module.contains("theparameter`names`isanarray,andtakesa`Vec`,not`{Self}`"), "{module}");
         assert!(module.contains("\"theparameter`id`isint4,andtakesa`Clone`typethatconvertsinto`i32`,not`{Self}`\""), "{module}");
         assert!(module.contains("#[diagnostic::do_not_recommend]"), "{module}");

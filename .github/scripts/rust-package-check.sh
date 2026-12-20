@@ -60,20 +60,6 @@ trap 'rm -rf "$projects"' EXIT
 export CARGO_TARGET_DIR="$projects/target"
 version=$(awk '$1 == "reylo" { print $2 }' <<<"$crates")
 
-# Fails where a crate of reylo's turns on serde_json's `preserve_order` in the project's own build,
-# where it would order every map of the app's, which an app's JSON output and snapshots read. The
-# macro's build (proc-macro edges) is apart from the app's under resolver 2, and may.
-keeps_json_order() {
-  local tree
-  tree=$(cargo tree -q -e features,normal,no-proc-macro --target all -i serde_json "$@")
-  grep -q '^serde_json v1' <<<"$tree" || { echo "serde_json is not in the project's build, so the check checks nothing" >&2; exit 1; }
-  if grep -Fq 'feature "preserve_order"' <<<"$tree"; then
-    echo "a crate of reylo's turns on serde_json's preserve_order in the app's build:" >&2
-    echo "$tree" >&2
-    exit 1
-  fi
-}
-
 # A project's manifest: its dependencies, then each of Reylo's crates patched to its packed copy.
 manifest() {
   cat <<EOF
@@ -114,6 +100,9 @@ migrations() {
 # run, then the status, as `reylo migrate deploy` and `reylo migrate status` would.
 migrate_main() {
   cat <<EOF
+    // The macro and build script need insertion order, but the app still gets sorted JSON keys.
+    let object = reylo::serde_json::json!({"z": 1, "a": 2});
+    assert_eq!(object.to_string(), r#"{"a":2,"z":1}"#);
     let fresh = sqlx::${1}::connect(&std::env::var("MIGRATE_URL").expect("MIGRATE_URL")).await?;
     let ran = reylo::migrate!().run(&fresh).await?;
     assert_eq!(ran, ["20260101000000_notes.sql", "20260102000000_hello.sql"]);
@@ -216,8 +205,14 @@ EOF
 psql "$pg" -v ON_ERROR_STOP=1 -q -c 'drop database if exists reylo_fresh' -c 'create database reylo_fresh' -c 'drop database if exists reylo_fresh_migrate' -c 'create database reylo_fresh_migrate'
 psql "$server/reylo_fresh" -v ON_ERROR_STOP=1 -q -f "$project/schema.sql"
 echo '::group::a new project on sqlx 0.9, built from the packages and run'
-(cd "$project" && cargo generate-lockfile -q && keeps_json_order)
 (cd "$project" && DATABASE_URL="$server/reylo_fresh" MIGRATE_URL="$server/reylo_fresh_migrate" cargo run -q)
+# An offline checkout needs only the query entries, not the rest of the ignored cache.
+offline="$projects/offline"
+mkdir -p "$offline/reylo/.cache/queries"
+cp -R "$project"/{Cargo.toml,Cargo.lock,src,queries,build.rs} "$offline/"
+cp -R "$project/reylo/migrations" "$offline/reylo/"
+cp "$project"/reylo/.cache/queries/*.json "$offline/reylo/.cache/queries/"
+(cd "$offline" && SQLX_OFFLINE=true DATABASE_URL="$pg" cargo build -q --locked)
 echo '::endgroup::'
 
 # --- sqlx 0.8 on Postgres: a borrowed parameter's stream, an enum bound, an exact numeric, a vector -
@@ -363,7 +358,6 @@ psql "$pg" -v ON_ERROR_STOP=1 -q -c 'drop database if exists reylo_fresh_sqlx08'
 psql "$server/reylo_fresh_sqlx08" -v ON_ERROR_STOP=1 -q -f "$project/schema.sql"
 echo '::group::a new project on sqlx 0.8 and Postgres'
 (cd "$project" && cargo generate-lockfile -q && cargo tree -q -p pgvector -e normal --depth 1 | grep -q 'sqlx v0.9') || { echo "the project's pgvector did not resolve to sqlx 0.9, so the check checks nothing" >&2; exit 1; }
-(cd "$project" && keeps_json_order)
 (cd "$project" && DATABASE_URL="$server/reylo_fresh_sqlx08" MIGRATE_URL="$server/reylo_fresh_sqlx08_migrate" cargo run -q)
 echo '::endgroup::'
 
@@ -418,7 +412,6 @@ EOF
 mysql_client -e 'drop database if exists reylo_fresh_sqlx08; create database reylo_fresh_sqlx08; drop database if exists reylo_fresh_sqlx08_migrate; create database reylo_fresh_sqlx08_migrate'
 mysql_client reylo_fresh_sqlx08 < "$project/schema.sql"
 echo '::group::a new project on sqlx 0.8 and MySQL'
-(cd "$project" && cargo generate-lockfile -q && keeps_json_order)
 (cd "$project" && DATABASE_URL="$mysql/reylo_fresh_sqlx08" MIGRATE_URL="$mysql/reylo_fresh_sqlx08_migrate" cargo run -q)
 echo '::endgroup::'
 
@@ -489,7 +482,6 @@ echo '::group::a new project on the modules a generator wrote, with the macros o
       for dep in reylo-macros reylo-migrate reylo-engine reylo-engine-core reylo-sql; do forbid "$dep"; done
     fi
     for dep in reylo-build reylo-engine-postgres tokio-postgres ring rustls; do forbid "$dep"; done
-    keeps_json_order --locked --features "$features"
     env -u DATABASE_URL cargo build -q --locked --features "$features"
     DATABASE_URL="$server/reylo_fresh_codegen" MIGRATE_URL="$server/reylo_fresh_codegen_migrate" "$CARGO_TARGET_DIR/debug/fresh-codegen"
   done

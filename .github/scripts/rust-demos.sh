@@ -43,12 +43,14 @@ demo_fresh() {
     jq -es --argjson fresh "$1" '[.[] | select(.reason == "compiler-artifact" and .target.name == "demo-reylo") | .fresh] == [$fresh]'
 }
 SQLX_OFFLINE=true DATABASE_URL="$server/rust_demo_empty" REYLO_ANALYSIS_KEY=offline demo_fresh false
+REYLO_OFFLINE=1 SQLX_OFFLINE=true DATABASE_URL="$server/rust_demo_empty" REYLO_ANALYSIS_KEY=offline demo_fresh false
 REYLO_OFFLINE=1 DATABASE_URL="$server/rust_demo_empty" REYLO_ANALYSIS_KEY=offline demo_fresh false
 # Reylo's own variable decides over sqlx's: with it off, the empty database answers, and refuses.
-if REYLO_OFFLINE=false SQLX_OFFLINE=true DATABASE_URL="$server/rust_demo_empty" REYLO_ANALYSIS_KEY=offline cargo build -q -p demo-reylo --features live 2>/dev/null; then
+if REYLO_OFFLINE=false SQLX_OFFLINE=true DATABASE_URL="$server/rust_demo_empty" REYLO_ANALYSIS_KEY=offline cargo build -q -p demo-reylo --features live 2> "${RUNNER_TEMP:-/tmp}/empty.log"; then
   echo "REYLO_OFFLINE=false built from the cache, where the database must answer" >&2
   exit 1
 fi
+grep -q 'does not exist (42P01)' "${RUNNER_TEMP:-/tmp}/empty.log" || { cat "${RUNNER_TEMP:-/tmp}/empty.log"; exit 1; }
 echo '::endgroup::'
 echo '::group::demo-docs, the docs site'"'"'s snippets'
 DATABASE_URL="$server/rust_docs" MIGRATE_URL="$server/rust_docs_migrate" cargo run -q -p demo-docs --features live
@@ -62,6 +64,21 @@ bash rust/demo-sqlite/refresh.sh
 echo '::endgroup::'
 echo '::group::demo-codegen, reylo generate and reylo-build'
 (cd rust/demo-codegen && DATABASE_URL="$server/rust_demo" ../../target/debug/reylo generate:rust-sqlx src/queries --out src/queries.rs)
+(
+  cd rust/demo-codegen
+  export REYLO_OFFLINE=1 DATABASE_URL="$server/rust_demo_empty"
+  ../../target/debug/reylo generate:rust-sqlx src/queries --out src/queries.rs
+  # Even a valid URL cannot fill in a missing entry. Start with a project with no cache.
+  fresh=$(mktemp -d)
+  trap 'rm -rf "$fresh"' EXIT
+  cp src/queries/get_user.sql "$fresh/"
+  if DATABASE_URL="$server/rust_demo" ../../target/debug/reylo generate:rust-sqlx "$fresh/get_user.sql" --out "$fresh/report.rs" 2> "$fresh/missing.log"; then
+    echo 'offline codegen analyzed an uncached statement' >&2
+    exit 1
+  fi
+  grep -q 'get_user.sql: Offline (REYLO_OFFLINE in the environment)' "$fresh/missing.log" || { cat "$fresh/missing.log"; exit 1; }
+  ../../target/debug/reylo generate:rust-sqlx "$fresh/get_user.sql" --out "$fresh/report.rs" --url "$server/rust_demo"
+)
 DATABASE_URL="$server/rust_demo" cargo run -q -p demo-codegen --features live
 # Cargo stores each watched variable's value. A change to the URL alone must leave the
 # build script fresh, but a dry run's opaque key must make it run again.
@@ -70,6 +87,10 @@ codegen_fresh() {
     jq -es --argjson fresh "$1" '[.[] | select(.reason == "compiler-artifact" and .target.name == "demo-codegen") | .fresh] == [$fresh]'
 }
 DATABASE_URL="$server/rust_demo?application_name=other" codegen_fresh true
+SQLX_OFFLINE=true DATABASE_URL="$server/rust_demo_empty" codegen_fresh false
+SQLX_OFFLINE=true REYLO_OFFLINE=1 DATABASE_URL="$server/rust_demo_empty" codegen_fresh false
+SQLX_OFFLINE=true REYLO_OFFLINE=false DATABASE_URL="$server/rust_demo" codegen_fresh false
+DATABASE_URL="$server/rust_demo" codegen_fresh false
 REYLO_ANALYSIS_KEY=shadow DATABASE_URL="$server/rust_demo" codegen_fresh false
 query=rust/demo-codegen/src/queries/get_user.sql
 cp "$query" "${RUNNER_TEMP:-/tmp}/get_user.sql"

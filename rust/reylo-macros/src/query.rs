@@ -282,11 +282,8 @@ pub(crate) fn reflect(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// reads itself; it tracks one the expanded code names. None holds a URL, so no credential reaches
 /// Cargo's records.
 fn analysis_key() -> TokenStream2 {
-    let offline = reylo_build::analysis::OFFLINE;
-    quote! {
-        const _: ::core::option::Option<&str> = ::core::option_env!("REYLO_ANALYSIS_KEY");
-        #(const _: ::core::option::Option<&str> = ::core::option_env!(#offline);)*
-    }
+    let names = reylo_build::analysis::BUILD_ENV;
+    quote! { #(const _: ::core::option::Option<&str> = ::core::option_env!(#names);)* }
 }
 
 /// What the database says of a statement written to read what a `reflect` names.

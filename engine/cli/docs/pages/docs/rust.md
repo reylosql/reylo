@@ -459,21 +459,21 @@ Offline, the macro matches exact SQL against [cached analyses](https://reylo.dev
 - **No URL set:** The macro tries Postgres, then SQLite, then MySQL. It skips dialects that are not enabled. It reads the newest compatible entry per statement in the first matching dialect.
 - **Unreachable database:** With an unreachable server URL, the macro reads only that database's entries. If a SQLite file is missing, the macro checks its entry first, then the newest compatible entry.
 
-Set `REYLO_OFFLINE=1` or `SQLX_OFFLINE=true` to read only `reylo/.cache/`, even when `DATABASE_URL` is reachable. Both accept 1 or true in any case, so test jobs with an empty database compile offline:
+Export `REYLO_OFFLINE=1` or `SQLX_OFFLINE=true` to read only `reylo/.cache/`, even when `DATABASE_URL` is reachable. Both accept 1 or true in any case, so test jobs with an empty database compile offline:
 
 ```sh
 SQLX_OFFLINE=true DATABASE_URL=postgres://postgres@localhost/test cargo test
 ```
 
-- **Precedence and sources:** Both variables load from the environment, never from `.env` files. If `REYLO_OFFLINE` is set and not empty, it wins, so `REYLO_OFFLINE=false` keeps Reylo online beside `SQLX_OFFLINE=true`.
-- **Behavior across tools:** The macro, `reylo-build`, and `reylo generate:rust-sqlx` read each statement's newest cached entry from any database. They never resolve `direct_url` or run its command, fail on missing entries, and recompile when either variable changes.
-- **Deploy dry runs:** Commands inside `reylo migrate deploy --dry-run` always analyze the dry run's shadow database.
+- **Precedence and sources:** Both variables load from the process environment only, never `.env` files. An empty `REYLO_OFFLINE` defers to `SQLX_OFFLINE`; any non-empty value wins, so `REYLO_OFFLINE=false` stays online beside `SQLX_OFFLINE=true`.
+- **Cache lookup and Cargo:** Macros, `reylo-build`, and `reylo generate:rust-sqlx` use the no-URL lookup above and skip `direct_url`. Missing entries fail. Cargo watches both variables for macros and build scripts, not the CLI.
+- **Overrides:** Passing `--url` or running inside `reylo migrate deploy --dry-run` ignores the offline variables and uses normal database resolution.
 
 Query macros watch existing `reylo/schema.sql` and `reylo/reylo.lock`. Manual schema edits or URL changes can require cleaning the package ([Database](https://reylo.dev/docs/rust#database)).
 
 Because `reylo/.cache/` is git-ignored, offline CI or container builds have two options:
 
-- Commit `reylo/.cache/` after building against your dev database. The `reylo analyze` command does not discover inline Rust macros.
+- Build fresh against a migrated dev database from an empty cache. Stage only `reylo/.cache/queries/*.json` under that crate with `git add -f`, and review the files before committing. Lock files and other cache entries aren't needed; `reylo analyze` doesn't discover inline Rust macros.
 - Move inline queries into `.sql` files and generate `src/queries.rs` with [`reylo generate:rust-sqlx`](https://reylo.dev/docs/rust#codegen), then commit both.
 
 To validate migrations in CI with inline macros, compile fresh against a migrated database without restoring `reylo/.cache/`. Compiling committed `src/queries.rs` alone checks only the existing `.sql` files with `include_str!`, so regenerate it against the migrated database instead.

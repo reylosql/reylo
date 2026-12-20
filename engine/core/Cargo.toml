@@ -26,10 +26,9 @@ serde_json = { version = "1", features = ["unbounded_depth"] }
 yaml_serde.workspace = true
 
 [features]
-default = ["postgres", "preserve_order"]
 # JSON objects in the order the analysis writes them: a descriptor's, a shape's, a request's. Each
 # engine, the binary and the oracle turn serde_json's own feature on themselves.
-preserve_order = ["serde_json/preserve_order"]
+default = ["postgres", "serde_json/preserve_order"]
 # The lexer reads a Postgres statement's colons with Postgres's grammar. A build with no Postgres
 # engine, which lexes no Postgres statement, goes without it.
 postgres = ["dep:syntax"]

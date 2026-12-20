@@ -177,8 +177,7 @@ impl Generator {
                 println!("cargo:rerun-if-changed={}", file.display());
             }
             // Never watch DATABASE_URL itself: Cargo saves the value in its fingerprint.
-            println!("cargo:rerun-if-env-changed=REYLO_ANALYSIS_KEY");
-            for name in analysis::OFFLINE {
+            for name in analysis::BUILD_ENV {
                 println!("cargo:rerun-if-env-changed={name}");
             }
             return Ok(vec![written]);
