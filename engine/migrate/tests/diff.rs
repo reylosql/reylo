@@ -12,7 +12,13 @@
 //! leave nothing for a second plan. Where the way back can't hold those rows, `back-fails.txt` names
 //! the error it must fail with, and the round trip runs without them. The plan is kept beside the case as `plan.sql`,
 //! compared like the oracle's expected output: `REYLO_BLESS=1` writes it. Postgres's cases run
-//! against the server `REYLO_TEST_PG` names, and are skipped where it is not set.
+//! against the server `REYLO_TEST_PG` names, and are skipped where it is not set. Where
+//! `REYLO_TEST_PG_OLDER` names a server of an older major, each plan also runs there, on v1 as that
+//! server builds it, and must reach its v2, as a migration written on a newer development server
+//! deploys to an older one, and pass `check.sql` there. A case whose schemas don't build there names in
+//! `older-unbuilt.txt` the newest major that lacks what they need, and why, and one whose v2 asks for
+//! what only a newer server keeps names in `older-fails.txt` that major and the error its plan fails
+//! with there (`17 syntax error at or near "not"`); every other case must build and reach v2.
 
 use reylo_migrate::catalog::{catalog, difference};
 use reylo_migrate::db::{with_database, Db};
@@ -343,13 +349,106 @@ async fn postgres() {
         admin.exec(&read(&case.join("server.sql"))).await.unwrap_or_else(|e| panic!("{name}: server.sql: {e}"));
     }
     admin.close().await;
-    let failures: Vec<String> = side_by_side(cases, |n, case| postgres_case(n, case, base.clone(), version, bless)).into_iter().flatten().collect();
+    // A server of an older major, where `REYLO_TEST_PG_OLDER` names one, which each plan made on the
+    // newer one must run on too: a migration is written on a development server that may be newer
+    // than the one it deploys to.
+    let older = std::env::var("REYLO_TEST_PG_OLDER").ok().filter(|u| !u.is_empty());
+    if let Some(older) = &older {
+        let mut admin = Db::connect(older, &here).await.unwrap();
+        for case in &cases {
+            let name = case.file_name().unwrap().to_string_lossy().into_owned();
+            admin.exec(&read(&case.join("server.sql"))).await.unwrap_or_else(|e| panic!("{name}: server.sql on the older server: {e}"));
+        }
+        admin.close().await;
+    }
+    let failures: Vec<String> = side_by_side(cases, |n, case| postgres_case(n, case, base.clone(), version, bless, older.clone())).into_iter().flatten().collect();
     assert!(failures.is_empty(), "{} cases failed:\n\n{}", failures.len(), failures.join("\n\n"));
+}
+
+/// A case's plan, made on a newer server (its moves, then its files), on the older server `base` names,
+/// where both of the case's schemas build there: it must run, reach v2 as that server builds it, and
+/// pass the case's `check.sql` there. A case whose v2 asks for what only a newer server keeps (the
+/// name of a not null, which Postgres 17 takes and drops) names in `older-fails.txt` the newest major
+/// that lacks it and the error its plan fails with there (`17 syntax error at or near "not"`): on
+/// that major or an older one the plan must fail with it, and on a newer one it must run as any
+/// other. A case whose schemas don't build there names in `older-unbuilt.txt` the newest major that
+/// lacks what they need, and why (`17 v1 adds a not null not valid, which Postgres 18 added`): left out
+/// on that major or an older one, every other case must build, so that none drops out unseen.
+async fn on_older(n: usize, case: &Path, base: &str, moves: &[String], files: &[String]) -> Option<String> {
+    let here = std::env::temp_dir();
+    let name = case.file_name().unwrap().to_string_lossy().into_owned();
+    let mut admin = Db::connect(base, &here).await.unwrap();
+    let rows = admin.rows("select current_setting('server_version') as v, current_setting('server_version_num')::int / 10000 as major").await.unwrap();
+    let (version, major) = (rows[0].text("v").to_string(), rows[0].text("major").parse::<i64>().unwrap());
+    // `<newest major it holds for> <text>`, on this server: the text where it holds here.
+    let holds = |file: &str| -> Option<String> {
+        let line = read(&case.join(file));
+        let line = line.trim();
+        if line.is_empty() {
+            return None;
+        }
+        let (upto, text) = line.split_once(' ').unwrap_or_else(|| panic!("{name}: {file} is `<major> <text>`"));
+        let upto: i64 = upto.parse().unwrap_or_else(|_| panic!("{name}: {file} opens with the newest major it holds for"));
+        (major <= upto).then(|| text.to_string())
+    };
+    let (excuse, unbuildable) = (holds("older-fails.txt"), holds("older-unbuilt.txt"));
+    let (a, b) = (format!("diff_{}_{n}_older_a", std::process::id()), format!("diff_{}_{n}_older_b", std::process::id()));
+    for db in [&a, &b] {
+        admin.exec(&format!("drop database if exists {db} with (force)")).await.unwrap();
+        admin.exec(&format!("create database {db}")).await.unwrap();
+    }
+    let mut from = Db::connect(&with_database(base, &a), &here).await.unwrap();
+    let mut to = Db::connect(&with_database(base, &b), &here).await.unwrap();
+    let unbuilt = async {
+        from.exec(&read(&case.join("v1.sql"))).await.map_err(|e| format!("v1.sql: {e}"))?;
+        from.exec(&read(&case.join("seed.sql"))).await.map_err(|e| format!("seed.sql: {e}"))?;
+        to.exec(&read(&case.join("v2.sql"))).await.map_err(|e| format!("v2.sql: {e}"))
+    }
+    .await
+    .err();
+    let problem = match (unbuilt, unbuildable) {
+        (Some(_), Some(_)) => None,
+        (Some(why), None) => Some(format!("on Postgres {version}, the case's schemas don't build ({why}): older-unbuilt.txt names the newest major that lacks what they need, and why")),
+        (None, Some(_)) => Some(format!("on Postgres {version}, the case's schemas build, where older-unbuilt.txt says they can't")),
+        (None, None) => {
+            let mut failed = None;
+            for s in moves {
+                if let Err(e) = from.exec(s).await {
+                    failed.get_or_insert(format!("{s}: {e}"));
+                }
+            }
+            if failed.is_none() {
+                failed = run_files(&mut from, files).await;
+            }
+            match (failed, excuse) {
+                (Some(f), Some(error)) if f.contains(&error) => None,
+                (Some(f), _) => Some(format!("on Postgres {version}, the plan failed at {f}")),
+                (None, Some(error)) => Some(format!("on Postgres {version}, the plan ran, where older-fails.txt says it fails with {error}")),
+                (None, None) => {
+                    let (only_a, only_b) = differences(&mut from, &mut to).await;
+                    if !only_a.is_empty() || !only_b.is_empty() {
+                        Some(format!("on Postgres {version}, after the plan the database differs from v2:\n{}", only_a.iter().map(|l| format!("  - {l}")).chain(only_b.iter().map(|l| format!("  + {l}"))).collect::<Vec<_>>().join("\n")))
+                    } else {
+                        let check = read(&case.join("check.sql"));
+                        let checked = if check.is_empty() { None } else { from.exec(&check).await.err() };
+                        checked.map(|e| format!("on Postgres {version}, check.sql failed after the plan: {e}"))
+                    }
+                }
+            }
+        }
+    };
+    from.close().await;
+    to.close().await;
+    for db in [&a, &b] {
+        admin.exec(&format!("drop database if exists {db} with (force)")).await.unwrap();
+    }
+    admin.close().await;
+    problem
 }
 
 /// One case of the corpus, on databases of its own and with an alterer of its own, which keeps the types of
 /// the schemas it plans between: how it failed, if it did.
-async fn postgres_case(n: usize, case: PathBuf, base: String, version: i64, bless: bool) -> Option<String> {
+async fn postgres_case(n: usize, case: PathBuf, base: String, version: i64, bless: bool, older: Option<String>) -> Option<String> {
     let here = std::env::temp_dir();
     let mut admin = Db::connect(&base, &here).await.unwrap();
     let alterer = diff::postgres::PostgresAlterer::read(&mut admin, version).await.unwrap();
@@ -434,6 +533,9 @@ async fn postgres_case(n: usize, case: PathBuf, base: String, version: i64, bles
     }
     if !bless && read(&expected) != text {
         problems.push(format!("the plan is not plan.sql's (REYLO_BLESS=1 writes it):\n{text}"));
+    }
+    if let Some(older) = &older {
+        problems.extend(on_older(n, &case, older, &moves, &files).await);
     }
     // Planned again, a database the plan took to the target needs nothing more.
     let reached = failed.is_none() && only_a.is_empty() && only_b.is_empty();

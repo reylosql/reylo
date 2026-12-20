@@ -1,0 +1,1 @@
+17 constraint "b_not_null" for table "t" does not exist
