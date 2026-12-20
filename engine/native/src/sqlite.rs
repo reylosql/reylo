@@ -357,8 +357,9 @@ fn sqlite_scans(db: &Db, sql: &str) -> rusqlite::Result<Vec<crate::scans::Scan>>
 /// What each root page of each database holds ([`crate::scans::SqliteCatalog`]), its columns in
 /// the order its records keep them: an index's as `pragma_index_xinfo` lists them; a table's in
 /// their order but for the columns it computes on read (`VIRTUAL`), which no record holds, and a
-/// table `WITHOUT ROWID`'s as its primary key's index keeps them, the key first. Only the tables
-/// the program opens, by database and root page (`opened`), and their indexes, are read.
+/// table `WITHOUT ROWID`'s as its primary key's index keeps them, the key first; and each table's
+/// foreign keys. Only the tables the program opens, by database and root page (`opened`), and
+/// their indexes and keys, are read.
 fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>) -> rusqlite::Result<crate::scans::SqliteCatalog> {
     let mut catalog = crate::scans::SqliteCatalog::default();
     let databases: Vec<(i64, String)> = db.prepare("select seq, name from pragma_database_list")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
@@ -390,6 +391,17 @@ fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>) -> rusq
                 }
             };
             catalog.roots.insert((seq, root), crate::scans::Btree { table, columns, index: kind == "index" });
+        }
+        for table in tables {
+            let mut keys: Vec<(i64, Vec<String>, String)> = Vec::new();
+            for row in db.prepare("select id, \"table\", \"from\" from pragma_foreign_key_list(?1, ?2) order by id, seq")?.query_map([table, &schema], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
+                let (id, parent, from) = row?;
+                match keys.last_mut().filter(|(at, _, _)| *at == id) {
+                    Some((_, columns, _)) => columns.push(from),
+                    None => keys.push((id, vec![from], parent)),
+                }
+            }
+            catalog.foreign_keys.insert(table.clone(), keys.into_iter().map(|(_, columns, parent)| (columns, parent)).collect());
         }
     }
     Ok(catalog)
@@ -935,18 +947,18 @@ mod tests {
         )
         .unwrap();
         let read_on = |db: &Db, sql: &str| {
-            let mut found: Vec<String> = sqlite_scans(db, sql).unwrap().iter().map(|s| format!("{}{}: {}", s.table, if s.join { " (join)" } else { "" }, s.columns.join(", "))).collect();
+            let mut found: Vec<String> = sqlite_scans(db, sql).unwrap().iter().map(|s| format!("{}{}: {}", s.table, s.foreign_key.as_ref().map_or(if s.join { " (join)".to_string() } else { String::new() }, |to| format!(" (key to {to})")), s.columns.join(", "))).collect();
             found.sort();
             found
         };
         let read = |sql: &str| read_on(&db, sql);
-        // Each child's foreign key, which the delete counts and acts on (cascade, set null) in programs
-        // of their own, and the trigger the cascade into users fires; projects' is indexed. The
-        // statement finds orgs by its rowid.
-        assert_eq!(read("delete from orgs where id = ?1"), ["invoices: org_id", "notes: body", "users: org_id"]);
-        // A key that changes is counted in each child, by the old key and by the new, which is one
+        // Each child's foreign key, which the delete checks in its own program and acts on (cascade,
+        // set null) in programs of their own, and the trigger the cascade into users fires;
+        // projects' is indexed. The statement finds orgs by its rowid.
+        assert_eq!(read("delete from orgs where id = ?1"), ["invoices (key to orgs): org_id", "notes: body", "users (key to orgs): org_id"]);
+        // A key that changes is checked in each child, by the old key and by the new, which is one
         // finding a child, and cascades into invoices.
-        assert_eq!(read("update orgs set id = ?1 where id = ?2"), ["invoices: org_id", "users: org_id"]);
+        assert_eq!(read("update orgs set id = ?1 where id = ?2"), ["invoices (key to orgs): org_id", "users (key to orgs): org_id"]);
         // An `after` and a `before` trigger, and an `instead of` trigger on a view, whose update
         // fires the `after` trigger. An insert that writes more than one row (its trigger's, or a
         // second row) has a loop for the children a new key repairs, which never runs where
@@ -983,16 +995,16 @@ mod tests {
         .unwrap();
         // The delete's own check joins members to the team's row, and the cascade filters the
         // same rows by the key it is passed: one finding. The deferred key is checked too.
-        assert_eq!(read_on(&db, "delete from teams where slug = ?1"), ["members (join): slug, region", "tags (join): team"]);
+        assert_eq!(read_on(&db, "delete from teams where slug = ?1"), ["members (key to teams): slug, region", "tags (key to teams): team"]);
         // A new team ends a deferred violation a tag written before it left. A second row makes
         // the insert look for the members a new key repairs, which no row of it breaks.
-        assert_eq!(read_on(&db, "insert into teams (slug, region) values (?1, ?2)"), ["tags: team"]);
-        assert_eq!(read_on(&db, "insert into teams (slug, region) values (?1, ?2), (?3, ?4)"), ["tags: team"]);
+        assert_eq!(read_on(&db, "insert into teams (slug, region) values (?1, ?2)"), ["tags (key to teams): team"]);
+        assert_eq!(read_on(&db, "insert into teams (slug, region) values (?1, ?2), (?3, ?4)"), ["tags (key to teams): team"]);
         // A new region changes members' key, not tags', and the trigger filters by `old` and `new`.
-        assert_eq!(read_on(&db, "update teams set region = ?1 where slug = ?2"), ["a: x", "a: y", "b: x", "members (join): slug, region"]);
+        assert_eq!(read_on(&db, "update teams set region = ?1 where slug = ?2"), ["a: x", "a: y", "b: x", "members (key to teams): slug, region"]);
         // A row written before its parent, in one statement, breaks the key until the parent's row
         // comes, which looks for the children it repairs.
-        assert_eq!(read_on(&db, "insert into nodes values (?1, ?2), (?3, ?4)"), ["nodes: parent_id"]);
+        assert_eq!(read_on(&db, "insert into nodes values (?1, ?2), (?3, ?4)"), ["nodes (key to nodes): parent_id"]);
         // A trigger's joins that SQLite builds an automatic index for, each on its own columns,
         // after another trigger's automatic index of a subquery's rows, which is no table's.
         assert_eq!(read_on(&db, "insert into people (email, phone) values (?1, ?2)"), ["lookup (join): by_email", "lookup (join): by_phone"]);
@@ -1412,7 +1424,7 @@ mod tests {
             // SQLite refuses one statement, which has no plan; the commands have none to refuse, and each is planned.
             let refused = |at: usize| first[at]["analysis"]["diagnostics"].as_array().is_some_and(|d| !d.is_empty());
             assert_eq!([2, 4, 7, 8].map(refused), [false, false, true, false], "{first:?}");
-            for (at, read) in [(1, "users: no index serves its filter"), (3, "users: no index serves its filter"), (5, ": no index serves its join"), (6, "audit: no index serves its filter"), (10, "users: no index serves its filter")] {
+            for (at, read) in [(1, "users: no index serves its filter"), (3, "users: no index serves its foreign key to orgs on org_id"), (5, ": no index serves its join"), (6, "audit: no index serves its filter"), (10, "users: no index serves its filter")] {
                 assert!(notes(&first, at).iter().any(|n| n.contains(read)), "{}: {:?}", window[at], notes(&first, at));
             }
             // The next window opens the file afresh: an index made since serves its filter.
