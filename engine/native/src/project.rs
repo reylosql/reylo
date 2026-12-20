@@ -428,17 +428,19 @@ impl Project {
     }
 
     /// Where an analysis is asked to read the cache alone and never the database, as a message names
-    /// it (`SQLX_OFFLINE in the environment`). The first of [`OFFLINE`] that is set decides, from the
-    /// environment or an env file as `DATABASE_URL` is read, and `true` in any case or `1` turns it on,
-    /// as sqlx reads `SQLX_OFFLINE`; so `REYLO_OFFLINE=false` keeps Reylo's analyses online beside
-    /// `SQLX_OFFLINE=true`. A dry run's shadow is read whatever either says: its analyses check the
-    /// migrations it is about to deploy.
+    /// it (`SQLX_OFFLINE in the environment`). The first of [`OFFLINE`] set in the environment decides,
+    /// empty being unset, and `true` in any case or `1` turns it on, as sqlx reads `SQLX_OFFLINE`; so
+    /// `REYLO_OFFLINE=false` keeps Reylo's analyses online beside `SQLX_OFFLINE=true`. Never from an
+    /// env file: Cargo recompiles a crate when a variable of its environment changes, not when an env
+    /// file does, and a project may commit `SQLX_OFFLINE=true` in `.env` beside sqlx's own committed
+    /// cache, where Reylo's is ignored. A dry run's shadow is read whatever either says: its analyses
+    /// check the migrations it is about to deploy.
     pub fn offline(&self) -> Option<String> {
         if self.env.get(ANALYSIS_URL).is_some_and(|url| !url.is_empty()) {
             return None;
         }
-        let (value, source) = OFFLINE.iter().find_map(|name| self.found(name))?;
-        (value.eq_ignore_ascii_case("true") || value == "1").then_some(source)
+        let (name, value) = OFFLINE.iter().find_map(|name| self.env.get(*name).filter(|v| !v.is_empty()).map(|v| (name, v)))?;
+        (value.eq_ignore_ascii_case("true") || value == "1").then(|| format!("{name} in the environment"))
     }
 
     /// A variable from the environment, else the first env file that sets it, and where it was set,
@@ -1060,17 +1062,18 @@ mod tests {
     fn reylo_offline_then_sqlx_offline_ask_for_the_cache_alone() {
         let dir = std::env::temp_dir().join(format!("reylo-offline-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(".env"), "DATABASE_URL=postgres://u@ci/app\nSQLX_OFFLINE=true\n").unwrap();
+        // An env file sets neither: a project may commit sqlx's beside sqlx's own cache.
+        std::fs::write(dir.join(".env"), "DATABASE_URL=postgres://u@ci/app\nSQLX_OFFLINE=true\nREYLO_OFFLINE=1\n").unwrap();
         let offline = |pairs: &[(&str, &str)]| Project::resolve(&dir, pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()).unwrap().offline();
-        // sqlx's variable, read from an env file as sqlx reads it, and as Reylo reads DATABASE_URL.
-        assert_eq!(offline(&[]).as_deref(), Some("SQLX_OFFLINE in .env"));
-        // The environment comes before the env files.
-        assert_eq!(offline(&[("SQLX_OFFLINE", "false")]), None);
+        assert_eq!(offline(&[]), None);
+        assert_eq!(offline(&[("SQLX_OFFLINE", "true")]).as_deref(), Some("SQLX_OFFLINE in the environment"));
         // Reylo's own decides wherever it is set, so Reylo can stay online beside sqlx's offline build.
-        assert_eq!(offline(&[("REYLO_OFFLINE", "false")]), None);
+        assert_eq!(offline(&[("REYLO_OFFLINE", "false"), ("SQLX_OFFLINE", "true")]), None);
         assert_eq!(offline(&[("REYLO_OFFLINE", "1"), ("SQLX_OFFLINE", "false")]).as_deref(), Some("REYLO_OFFLINE in the environment"));
+        // Empty is unset, as an unset CI variable often arrives.
+        assert_eq!(offline(&[("REYLO_OFFLINE", ""), ("SQLX_OFFLINE", "true")]).as_deref(), Some("SQLX_OFFLINE in the environment"));
         // `true` in any case, or `1`: anything else is off, as sqlx reads SQLX_OFFLINE.
-        for (value, on) in [("TRUE", true), ("True", true), ("1", true), ("yes", false), ("0", false), ("", false)] {
+        for (value, on) in [("TRUE", true), ("True", true), ("1", true), ("yes", false), ("0", false)] {
             assert_eq!(offline(&[("REYLO_OFFLINE", value)]).is_some(), on, "REYLO_OFFLINE={value}");
         }
         // A dry run's analyses read its shadow, which checks the migrations it is about to deploy.

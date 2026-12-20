@@ -240,7 +240,7 @@ pub mod posts_by {
 let ada_s = posts_by::Query { user_id: UserId(1) }.run(&pool).await?;
 ```
 
-For a text parameter, a field typed as a `#[reylo::reflect]` enum or another query's enum binds its database label:
+For a text parameter or an array of text, a field typed as a `#[reylo::reflect]` enum or another query's enum binds its database label:
 
 ```rust
 #[reylo::reflect("posts.status")]
@@ -462,7 +462,7 @@ Set `REYLO_OFFLINE=1` or `SQLX_OFFLINE=true` to read only `reylo/.cache/`, even 
 SQLX_OFFLINE=true DATABASE_URL=postgres://postgres@localhost/test cargo test
 ```
 
-- **Precedence and sources:** Both variables load from the environment or `.env` files. If `REYLO_OFFLINE` is set, it wins, so `REYLO_OFFLINE=false` keeps Reylo online beside `SQLX_OFFLINE=true`.
+- **Precedence and sources:** Both variables load from the environment, never from `.env` files. If `REYLO_OFFLINE` is set and not empty, it wins, so `REYLO_OFFLINE=false` keeps Reylo online beside `SQLX_OFFLINE=true`.
 - **Behavior across tools:** The macro, `reylo-build`, and `reylo generate:rust-sqlx` read each statement's newest cached entry from any database. They never resolve `direct_url` or run its command, fail on missing entries, and recompile when either variable changes.
 - **Deploy dry runs:** Commands inside `reylo migrate deploy --dry-run` always analyze the dry run's shadow database.
 

@@ -118,6 +118,14 @@ pub mod posts_by_publication {
     }
 }
 
+/// The same for an array of text: each enum bound as its label.
+#[reylo::sql("select id from posts where status = any(:statuses) order by id")]
+pub mod posts_by_publications {
+    pub struct Params {
+        pub statuses: Vec<crate::queries::Publication>,
+    }
+}
+
 /// The crate's own struct as the whole row: the mood cast to the crate's enum.
 #[derive(Debug)]
 pub struct UserMood {

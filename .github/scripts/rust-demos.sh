@@ -248,7 +248,7 @@ pub mod plain_nickname {
     pub struct Row {
         pub nickname: String,
     }
-}' 'the column `nickname` may be null, so it reads as `Option<String>`, which doesn'"'"'t convert into `(std::string::)?String`'
+}' 'the column `nickname` may be null, and reads as `Option<String>`, which doesn'"'"'t convert into `(std::string::)?String`'
 row_refuses whole_row_narrower '#[allow(dead_code)]
 pub struct NarrowUser {
     pub id: i16,

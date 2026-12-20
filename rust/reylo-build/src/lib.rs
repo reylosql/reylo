@@ -401,13 +401,14 @@ fn generate_items(dialect: Dialect, options: Options, analysis: &Value, span: Sp
                     None => {
                         let index = declared_count;
                         declared_count += 1;
-                        let (item, codec) = declared_param(index, param, &shape, borrowed);
+                        let text = types.takes_label(&param.ty);
+                        let (item, codec) = declared_param(index, param, &shape, borrowed, text);
                         if let Some(codec) = codec {
                             vector_binds = true;
                             halfvec_binds |= codec == types::Codec::HalfVector;
                         }
                         declared.push(item);
-                        bind_declared(index, &param.name, &shape, this, 0, &mut declared, borrowed)
+                        bind_declared(index, &param.name, &shape, this, 0, &mut declared, text)
                     }
                 };
                 (quote!(#written), encode)
@@ -752,13 +753,16 @@ fn vector_wire_items(halfvec: bool) -> TokenStream {
 fn column_into(index: usize, column: &Column, ty: &TokenStream) -> TokenStream {
     let ident = format_ident!("__ReyloColumn{}", index);
     let shown = ty.to_string().replace(' ', "").replace("::reylo::sqlx::types::", "").replace("::std::string::", "").replace("::std::vec::", "").replace("::core::option::", "");
+    // A type the module itself declares (a built JSON object's struct) is named only once the
+    // module's names are settled, after this message is written: say the column's own type instead.
+    let reads = if shown.contains("__reylo") { format!("is {}", column.ty.label.as_deref().map_or_else(|| column.ty.short(), String::from)) } else { format!("reads as `{shown}`") };
     let (message, note) = if column.nullable {
         (
-            format!("the column `{}` may be null, so it reads as `{shown}`, which doesn't convert into `{{Self}}`", column.name),
-            "make the field an `Option`, or make the column non-null in the statement, as with `coalesce` or a `where … is not null` filter",
+            format!("the column `{}` may be null, and {reads}, which doesn't convert into `{{Self}}`", column.name),
+            "a field takes a column that may be null as an `Option`, or as a value once the statement makes it non-null, as with `coalesce` or a `where … is not null` filter",
         )
     } else {
-        (format!("the column `{}` reads as `{shown}`, which doesn't convert into `{{Self}}`", column.name), "a field of the crate's own `Row` takes its column through `Into`")
+        (format!("the column `{}` {reads}, which doesn't convert into `{{Self}}`", column.name), "a field of the crate's own `Row` takes its column through `Into`")
     };
     quote! {
         #[doc(hidden)]
@@ -785,7 +789,7 @@ fn column_into(index: usize, column: &Column, ty: &TokenStream) -> TokenStream {
 /// JSON takes any value serde writes, as sqlx's `Json`; a cidr converts into its network type
 /// and is declared a cidr; a vector or a halfvec goes through reylo's codec. With the codec the
 /// parameter's kind takes, for `vector_bind_items`.
-fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: bool) -> (TokenStream, Option<types::Codec>) {
+fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: bool, text: bool) -> (TokenStream, Option<types::Codec>) {
     let ident = format_ident!("__ReyloParam{}", index);
     let (ty, leaf) = shape.innermost();
     let ty = if borrowed { quote!(::std::string::String) } else { ty.clone() };
@@ -886,9 +890,9 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
             (format!("a `Clone` type that converts into `{shown}`"), None, body)
         }
     };
-    let accepts = if borrowed { format!("{accepts}, or a Reylo enum") } else { accepts };
+    let accepts = if text { format!("{accepts}, or a Reylo enum") } else { accepts };
     let message = format!("the parameter `{}` is {sql}, and takes {accepts}, not `{{Self}}`", param.name);
-    let text = borrowed.then(|| text_param(index));
+    let text = text.then(|| text_param(index));
     let item = quote! {
         #[doc(hidden)]
         #[diagnostic::on_unimplemented(message = #message)]
