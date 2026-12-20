@@ -27,8 +27,8 @@ func TestPgx(t *testing.T) {
 	bio := "hi"
 	avatar := pgdb.JSONBytes{0x00, 0xff, '\\', '0'}
 	admin := pgdb.UserRoleAdmin
-	// A timestamptz member is written in UTC, so an offset with seconds keeps its instant, and its
-	// nanoseconds are rounded to Postgres's microseconds.
+	// A timestamptz member is written in UTC, so an offset with seconds keeps its instant, and to the
+	// microsecond, as pgx binds a parameter.
 	monrovia, err := time.LoadLocation("Africa/Monrovia")
 	if err != nil {
 		t.Fatal(err)
@@ -68,7 +68,7 @@ func TestPgx(t *testing.T) {
 		t.Fatalf("default role %v %v", b, err)
 	}
 	u, err := pgdb.GetUserQuery{ID: ids[0].ID}.Run(ctx, pool)
-	if err != nil || u == nil || *u.Bio != "hi" || u.Role != pgdb.UserRoleAdmin || !u.CreatedAt.Equal(created.Round(time.Microsecond)) {
+	if err != nil || u == nil || *u.Bio != "hi" || u.Role != pgdb.UserRoleAdmin || !u.CreatedAt.Equal(created.Truncate(time.Microsecond)) {
 		t.Fatalf("get %v %v", u, err)
 	}
 	if n, err := (pgdb.SetRoleQuery{Role: pgdb.UserRoleAdmin, ID: ids[0].ID}).Run(ctx, pool); err != nil || n != 1 {
@@ -129,5 +129,16 @@ func TestPgx(t *testing.T) {
 	}
 	if len(names) != 2 {
 		t.Fatalf("by ids %v", names)
+	}
+	// A member before the year 1 is written with BC, and one past 9999 with its five digits.
+	bc, far := time.Date(-43, 3, 15, 12, 0, 0, 0, time.UTC), time.Date(12026, 1, 1, 0, 0, 0, 0, time.UTC)
+	more, err := pgdb.InsertUsersQuery{Users: []pgdb.InsertUsersUser{{Email: "c@x", Name: "Cy", CreatedAt: &pgdb.JSONTime{Time: bc}}, {Email: "d@x", Name: "Di", CreatedAt: &pgdb.JSONTime{Time: far}}}}.Run(ctx, pool)
+	if err != nil || len(more) != 2 {
+		t.Fatalf("insert bc and far %v %v", more, err)
+	}
+	for i, want := range []time.Time{bc, far} {
+		if u, err := (pgdb.GetUserQuery{ID: more[i].ID}).Run(ctx, pool); err != nil || u == nil || !u.CreatedAt.Equal(want) {
+			t.Fatalf("user %d's created_at %v %v, want %v", i, u, err, want)
+		}
 	}
 }
