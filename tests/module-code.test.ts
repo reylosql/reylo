@@ -102,11 +102,11 @@ test("the renderer and the emitted module agree on integer and dimension checks 
     either({ type: "array", items: int }, { anyOf: [{ type: "array", items: int }, tuple] }),
   ].map((type, i) => ({ name: `c${i}`, type }));
   const expected = [
-    { keys: [["id", "integer"]] },
-    { keys: [["n", null]], others: "integer" },
-    { items: false, elements: [null, "integer"] },
+    { keys: [["v", "integer"], ["id", "integer"]] },
+    { keys: [], others: "integer" },
+    { items: false, elements: ["integer", "integer"] },
     { keys: [["v", "integer"]] },
-    { items: "integer", flat: true, elements: [null] },
+    { items: "integer", flat: true },
     { keys: [], others: "integer" },
     { items: "integer", flat: true },
     { keys: [["v", { items: "integer", flat: true, nested: [tuple] }]] },

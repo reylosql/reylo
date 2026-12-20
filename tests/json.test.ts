@@ -625,7 +625,7 @@ test("Postgres: an object aggregate's values are typed as its value is, under an
       assert.deepEqual(doc.present, { alpha: [alpha], beta: [beta] });
       assert.deepEqual(doc.total, { cost: "1234567890123471.123456789013" });
       assert.deepEqual({ ...((await withRepeat.run(db)) as object) }, { doc: { cost, by_tag: { alpha: { n: 2 } } } });
-      assert.deepEqual({ ...((await withFloat.run(db)) as object) }, { doc: { alpha: [{ v: 1 }, { v: 1e16 }] } });
+      await assert.rejects(withFloat.run(db), /at \/alpha\/1\/v, the integer 10000000000000000/);
       await assert.rejects(withMap.run(db), /at \/0\/alpha, the integer 9007199254740992/);
       await assert.rejects(withList.run(db), /at \/0\/1, the integer 9007199254740992/);
       await assert.rejects(withNested.run(db), /at \/0\/0\/alpha, the integer 9007199254740992/);
