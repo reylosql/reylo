@@ -8063,6 +8063,19 @@ mod adversarial {
         p.output();
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
         assert!(!p.output().contains("Shadow databases"));
+        // Shadows made as a role that may take on reylo_platform, on a server where no new database
+        // can be made to see what one holds: what no role of theirs makes is unknown, and the note
+        // says so, and why.
+        let sql = |s: &str| vec![(s.to_string(), s.to_string())];
+        let as_admin = Options { url: admin.clone(), ..p.opts() };
+        assert_eq!(p.run(async |_, log| reylo_migrate::run_sql(&as_admin, &sql("grant reylo_platform to madv_nocreatedb"), log).await).await, 0, "{}", p.peek());
+        let mut out = Vec::new();
+        let _ = reylo_migrate::dry_run(&unknown, &mut |l: &str| out.push(l.to_string())).await;
+        let _ = p.run(async |_, log| reylo_migrate::run_sql(&as_admin, &sql("revoke reylo_platform from madv_nocreatedb"), log).await).await;
+        assert_has!(
+            out.join("\n"),
+            r"Shadow databases may leave out what only a superuser can give them of the schema timescale_functions, owned here by \S+ \(a role madv_rolemaker can't act as\): no new database could be made and read to check \(.*permission denied to create database.*\)"
+        );
     }
 
     /// The application's tables, made by a superuser on a database that a role that is no superuser

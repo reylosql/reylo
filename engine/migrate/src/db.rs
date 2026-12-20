@@ -1916,6 +1916,10 @@ fn platform_dump(url: &str, major: i64, schemas: &[String]) -> Result<Vec<String
 /// How the note opens that says what every shadow leaves out of the target.
 pub const LEFT_OUT: &str = "Shadow databases leave out";
 
+/// How the note opens that says what every shadow may leave out of the target, where what a new
+/// shadow holds couldn't be read.
+pub const MAY_LEAVE_OUT: &str = "Shadow databases may leave out";
+
 /// Runs `statements` in the new shadow `name` as `bare`, a role the connection may become, which may
 /// create schemas in it and has `privileges` on every schema for the while it makes them, given back
 /// after. A statement it can't run is left out.
@@ -2057,10 +2061,11 @@ async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url:
     let held = lacking(rows.iter().filter(only_superuser), new);
     // The target's role, which may not act as the owner there.
     let actor = target.rows("select current_user::text as u").await?.first().map(|r| r.text("u").to_string()).unwrap_or_default();
-    let opening = |lacks: &Lacks| {
+    let owned_by = |lacks: &Lacks| {
         let roles = if lacks.owners.len() == 1 { "a role" } else { "roles" };
-        format!("{LEFT_OUT} {}, owned here by {} ({roles} {actor} can't act as)", lacks.names(), and_list(&lacks.owners))
+        format!("owned here by {} ({roles} {actor} can't act as)", and_list(&lacks.owners))
     };
+    let opening = |lacks: &Lacks| format!("{LEFT_OUT} {}, {}", lacks.names(), owned_by(lacks));
     let pronouns = |lacks: &Lacks| if lacks.count() == 1 { ("it", "it") } else { ("them", "one of them") };
     let held_note = (!held.is_empty())
         .then(|| format!("{}. This matters only to a migration that uses {}, which fails in a shadow database, and only a superuser of the shadow server can change that.", opening(&held), pronouns(&held).1));
@@ -2070,7 +2075,13 @@ async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url:
         let (mut statements, note) = if schemas.is_empty() { (vec![], None) } else { platform_ddl(target, url, version, &schemas).await? };
         statements.extend(schema_grants(target, &schemas).await?);
         statements.extend(of("f").map(|r| r.text("a").to_string()));
-        let note = note.into_iter().chain(held_note).reduce(|a, b| format!("{a}\n{b}"));
+        // Where no new database could be read, what a shadow lacks of what no role of theirs makes is
+        // unknown, and the note says so, with why.
+        let unknown = fresh.as_ref().err().and_then(|why| {
+            let maybe = lacking(rows.iter().filter(|r| r.text("k") == "x" || (r.text("k") == "s" && !superuser)), &[]);
+            (!maybe.is_empty()).then(|| format!("{MAY_LEAVE_OUT} what only a superuser can give them of {}, {}: no new database could be made and read to check ({why})", maybe.names(), owned_by(&maybe)))
+        });
+        let note = note.into_iter().chain(held_note).chain(unknown).reduce(|a, b| format!("{a}\n{b}"));
         return Ok(Owned { statements, extensions, role: Some(role.to_string()), note, fix: None });
     }
     let lacks = lacking(rows.iter().filter(|r| !only_superuser(r)), new);

@@ -13367,7 +13367,7 @@ async fn init_in(opts: &Options, schemas: &[String], log: Log<'_>) -> Result<i32
     let code = match recorded {
         Ok(0) => {
             // What the shadows leave out of this database holds for every command after.
-            for line in said.iter().filter(|l| l.contains(crate::db::LEFT_OUT)) {
+            for line in said.iter().filter(|l| l.contains(crate::db::LEFT_OUT) || l.contains(crate::db::MAY_LEAVE_OUT)) {
                 log(line);
             }
             0
