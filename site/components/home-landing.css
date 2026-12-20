@@ -365,27 +365,26 @@
   max-width: 100%;
 }
 
-/* Quiet inline method labels to the upper-left of the install command (no outer tab-box chrome;
-   soft neutral pill on the active label only). */
+/* Quiet inline method labels to the upper-left of the install command with sharp 0px drafting tabs. */
 .rh-install-labels {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 3px;
-  padding-left: 2px;
+  gap: 2px;
+  padding-left: 0;
 }
 
 .rh-install-labels button {
-  /* +0.5px top / -0.5px bottom centres Geist Mono labels inside the pill (verified via ink-align.mjs). */
-  padding: 4px 9px 3px;
-  border: 0;
-  border-radius: 6px;
+  /* 3px/4px centres Geist Mono labels inside the sharp 0px tab (verified via ink-align.mjs). */
+  padding: 3px 9px 4px;
+  border: 1px solid transparent;
+  border-radius: 0;
   background: transparent;
   font: 500 0.75rem/1rem var(--font-code);
   color: var(--color-fd-muted-foreground);
   white-space: nowrap;
   cursor: pointer;
-  transition: color 120ms, background-color 120ms;
+  transition: color 120ms, background-color 120ms, border-color 120ms;
 }
 
 .rh-install-labels button:hover:not(.on) {
@@ -394,18 +393,20 @@
 }
 
 .rh-install-labels button.on {
-  background: hsl(0 0% 91.5%);
-  color: var(--color-fd-headings);
+  border-color: transparent;
+  background: var(--reylo-tab-on-bg);
+  color: var(--reylo-tab-on-fg);
 }
 
 .dark .rh-install-labels button:hover:not(.on) {
-  background: hsl(0 0% 12%);
+  background: hsl(0 0% 11%);
   color: var(--color-fd-foreground);
 }
 
 .dark .rh-install-labels button.on {
-  background: hsl(0 0% 15.5%);
-  color: var(--color-fd-headings);
+  border-color: transparent;
+  background: var(--reylo-tab-on-bg);
+  color: var(--reylo-tab-on-fg);
 }
 
 .rh-install-labels button:focus-visible {
@@ -498,14 +499,14 @@
   padding-bottom: 9.5rem;
 }
 
-/* Under `author`, on the last line: the bar, the code's top padding and five lines down, six characters in. */
+/* Under `author`, on the last line: clean neutral 0px hover popover matching the 0px editor frame. */
 .rh-hover {
   position: absolute;
   top: calc(2.375rem + 1.25rem + 5 * var(--rh-lh) + 4px);
   left: calc(1.5rem + 6ch - 0.875rem - 1px);
   font: 400 var(--rh-code) / var(--rh-lh) var(--font-code);
   border: 1px solid var(--ml-win-pop-border);
-  border-radius: 0.5rem;
+  border-radius: 0;
   background: var(--ml-win-pop);
   box-shadow: var(--ml-win-pop-shadow);
 }
@@ -610,7 +611,7 @@
   max-width: calc(100% - 2rem);
   padding: 0.5rem 0.875rem;
   border: 1px solid var(--ml-win-pop-border);
-  border-radius: 0.5rem;
+  border-radius: 0;
   background: var(--ml-win-pop);
   box-shadow: var(--ml-win-pop-shadow);
   font: 400 var(--rh-code) / var(--rh-lh) var(--font-code);

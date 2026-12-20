@@ -142,7 +142,7 @@
   height: 3.25rem;
   padding: 0 0.5rem 0 1.25rem;
   font-size: 1rem;
-  border-radius: 0.75rem;
+  border-radius: 0;
 }
 
 .rh-hero-actions .ml-copybtn {
@@ -156,7 +156,7 @@
   padding: 0 1.375rem;
   font-size: 0.9375rem;
   line-height: 1.25rem;
-  border-radius: 0.75rem;
+  border-radius: 0;
 }
 
 .rh-hero-actions .ml-docs-primary {
@@ -444,25 +444,25 @@
 .rh-beat-lang .dk-variant-switch [role='tablist'] {
   gap: 2px;
   padding: 3px;
-  border-radius: 0.5625rem;
-  background: var(--color-fd-secondary);
+  border-radius: 0;
+  background: var(--reylo-plate-bar);
 }
 
 .rh-beat-lang .dk-variant-switch [role='tab'] {
-  /* +0.5px top / -0.5px bottom centres Geist Mono labels cleanly inside the pill. */
-  padding: 6px 14px 5px;
-  border-radius: 0.375rem;
+  /* 5px/6px lifts Geist Mono 0.5px inside the 0px tab (ink-align.mjs: 0.00px). */
+  padding: 5px 14px 6px;
+  border-radius: 0;
   font: 500 0.8125rem/1rem var(--font-code);
 }
 
 .dark .rh-beat-lang .dk-variant-switch [role='tablist'] {
-  background: hsl(0 0% 8%);
+  background: var(--reylo-plate-bar);
 }
 
 .dark .rh-beat-lang .dk-variant-switch [role='tab'][data-state='active'],
 .dark .rh-beat-lang .dk-variant-switch:not(:has([role='tab'][data-state='active'])) [role='tab']:first-child {
-  color: #ffd43b;
-  background: hsl(0 0% 15.5%);
+  color: var(--reylo-tab-on-fg);
+  background: var(--reylo-tab-on-bg);
 }
 
 .rh-beat-head {
@@ -870,27 +870,31 @@
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 0.25rem;
+  gap: 0.375rem;
 }
 
 .rh-workflow-tabs button {
-  /* Label sat -0.89px high on symmetric 7px padding (ink-align.mjs); 8px/6px centres it to +0.02px. */
-  padding: 8px 12px 6px;
-  border: 1px solid transparent;
-  border-radius: 0.5rem;
+  position: relative;
+  /* 8px/7px centres IBM Plex Sans inside the 0px tab (ink-align.mjs: -0.13px). */
+  padding: 8px 12px 7px;
+  border: 1px solid color-mix(in oklab, var(--color-fd-border) 70%, transparent);
+  border-radius: 0;
+  background: transparent;
   font: 500 0.8125rem/18px var(--font-text);
   color: var(--color-fd-muted-foreground);
   transition: color 120ms, background-color 120ms, border-color 120ms;
 }
 
 .rh-workflow-tabs button:hover {
+  border-color: var(--color-fd-border);
+  background: color-mix(in oklab, var(--color-fd-foreground) 3.5%, transparent);
   color: var(--color-fd-foreground);
 }
 
 .rh-workflow-tabs button.on {
-  border-color: var(--color-fd-border);
-  background: var(--color-fd-card);
-  color: var(--color-fd-headings);
+  border-color: var(--reylo-tab-on-border);
+  background: var(--reylo-tab-on-bg);
+  color: var(--reylo-tab-on-fg);
 }
 
 .rh-workflow-panel {
@@ -964,8 +968,8 @@
 
 .dark .ml-win .rh-bar-lang .dk-variant-switch [role='tab'][data-state='active'],
 .dark .ml-win .rh-bar-lang .dk-variant-switch:not(:has([role='tab'][data-state='active'])) [role='tab']:first-child {
-  color: #ffd43b;
-  background: hsl(0 0% 16%);
+  color: var(--reylo-tab-on-fg);
+  background: var(--reylo-tab-on-bg);
 }
 
 /* ── Language-switched code windows (ImportVisual, AgentEdit, ErrorWindow) ── */

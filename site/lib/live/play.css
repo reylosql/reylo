@@ -14,8 +14,8 @@
   --play-pad: 20px;
   --play-head: 48px;
   --play-control: 32px;
-  --play-radius: 6px;
-  --play-radius-pop: 8px;
+  --play-radius: 0px;
+  --play-radius-pop: 0px;
   --play-ui: 13px;
   --play-label: 11px;
   --dk-code-size: 13px;
@@ -198,7 +198,7 @@ html:not(.dark) #nd-page.play .play-theme-dark {
   height: 30px;
   padding: 0 12px;
   border: 1px solid var(--color-fd-border);
-  border-radius: 15px;
+  border-radius: 0;
   background: transparent;
   font-size: var(--play-ui);
   font-weight: 500;
@@ -219,9 +219,9 @@ html:not(.dark) #nd-page.play .play-theme-dark {
 }
 
 #nd-page.play .play-pill[aria-pressed='true'] {
-  border-color: color-mix(in srgb, var(--dk-accent) 55%, transparent);
-  background: color-mix(in srgb, var(--dk-accent) 14%, transparent);
-  color: var(--color-fd-headings);
+  border-color: var(--reylo-tab-on-border);
+  background: var(--reylo-tab-on-bg);
+  color: var(--reylo-tab-on-fg);
 }
 
 /* The panes: the query, and its types, over which the schema's card slides. */
@@ -240,7 +240,7 @@ html:not(.dark) #nd-page.play .play-theme-dark {
   gap: 2px;
   padding: 2px;
   border: 1px solid var(--color-fd-border);
-  border-radius: 8px;
+  border-radius: 0;
 }
 
 #nd-page.play .play-tab {
@@ -249,7 +249,7 @@ html:not(.dark) #nd-page.play .play-theme-dark {
   height: 26px;
   padding: 0 10px;
   line-height: 1;
-  border-radius: 6px;
+  border-radius: 0;
   font-size: 12px;
   font-weight: 500;
   color: var(--color-fd-muted-foreground);
@@ -264,8 +264,8 @@ html:not(.dark) #nd-page.play .play-theme-dark {
 }
 
 #nd-page.play .play-tab[aria-pressed='true'] {
-  background: var(--play-hover);
-  color: var(--color-fd-headings);
+  background: var(--reylo-tab-on-bg);
+  color: var(--reylo-tab-on-fg);
 }
 
 #nd-page.play .play-pane {
@@ -367,6 +367,7 @@ html:not(.dark) #nd-page.play .play-theme-dark {
   overflow: auto;
   overscroll-behavior: contain;
   padding: 4px;
+  border: 1px solid var(--color-fd-border);
   border-radius: var(--play-radius-pop);
   background: var(--play-surface-pop);
   box-shadow: var(--play-shadow-pop);
@@ -393,7 +394,7 @@ html:not(.dark) #nd-page.play .play-theme-dark {
   justify-content: space-between;
   height: var(--play-control);
   padding: 0 8px 0 12px;
-  border-radius: 4px;
+  border-radius: 0;
   font-size: var(--play-ui);
   color: var(--color-fd-foreground);
   cursor: pointer;
@@ -864,7 +865,7 @@ html[data-play-schema] #nd-page.play .play-types[data-built] .play-row::after {
 
 /* Completions: the page's popover, inset rows, the candidates on the column being typed. */
 #nd-page.play .cm-tooltip {
-  border: 0;
+  border: 1px solid var(--color-fd-border);
   border-radius: var(--play-radius-pop);
   background: var(--play-surface-pop);
   color: var(--color-fd-popover-foreground);
@@ -887,7 +888,7 @@ html[data-play-schema] #nd-page.play .play-types[data-built] .play-row::after {
 #nd-page.play .cm-tooltip-autocomplete > ul > li {
   padding: 0 8px;
   line-height: 26px;
-  border-radius: 4px;
+  border-radius: 0;
 }
 
 #nd-page.play .cm-tooltip-autocomplete > ul > li[aria-selected] {
@@ -1062,7 +1063,7 @@ html[data-play-schema] #nd-page.play .play-types[data-built] .play-row::after {
   width: min(680px, calc(100vw - 32px));
   max-height: calc(100dvh - 64px);
   padding: 0;
-  border: 0;
+  border: 1px solid var(--color-fd-border);
   border-radius: var(--play-radius-pop);
   background: var(--play-surface-pop);
   color: var(--color-fd-foreground);

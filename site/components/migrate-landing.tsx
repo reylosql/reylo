@@ -525,11 +525,7 @@ export function TermWindow({ lines, script, className, sql }: { lines: Line[]; s
   return (
     <div className={className ? `ml-win ml-terminal ${className}` : 'ml-win ml-terminal'} aria-hidden="true">
       <div className="ml-bar">
-        <span className="ml-dots">
-          <i />
-          <i />
-          <i />
-        </span>
+        <TermIcon />
         ~/app
       </div>
       <pre className="ml-term">
@@ -661,8 +657,17 @@ const ty = (s: string) => <span className="ml-ty">{s}</span>;
 
 export function FileIcon() {
   return (
-    <svg viewBox="0 0 16 16">
+    <svg viewBox="0 0 16 16" aria-hidden="true">
       <path d="M4.5 1.75h4.75l3.25 3.25v8.5a.75.75 0 0 1-.75.75h-7.25a.75.75 0 0 1-.75-.75v-11a.75.75 0 0 1 .75-.75z M9.25 1.75v3.25h3.25" />
+    </svg>
+  );
+}
+
+export function TermIcon() {
+  return (
+    <svg className="ml-term-icon" viewBox="0 0 16 16" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="m3.5 4.75 3.5 3.25-3.5 3.25" />
+      <path d="M8.5 11.25h4" />
     </svg>
   );
 }

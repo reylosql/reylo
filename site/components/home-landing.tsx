@@ -18,6 +18,7 @@ import {
   RENAMES,
   SchemaKinds,
   SchemaToMigration,
+  TermIcon,
   TermWindow,
   finished,
 } from './migrate-landing';
@@ -287,11 +288,7 @@ function WindowBar({ tsFile, rsFile, rsTerminal = false, hideSwitch = false }: {
           ),
           Rust: rsTerminal ? (
             <span className="rh-bar-title">
-              <span className="ml-dots">
-                <i />
-                <i />
-                <i />
-              </span>
+              <TermIcon />
               ~/app
             </span>
           ) : (
