@@ -1,6 +1,6 @@
 diff -ruN a/Cargo.toml b/Cargo.toml
---- a/Cargo.toml	2026-12-20 14:38:59
-+++ b/Cargo.toml	2026-12-20 14:38:59
+--- a/Cargo.toml	2026-12-20 15:04:58
++++ b/Cargo.toml	2026-12-20 15:04:58
 @@ -12,8 +12,13 @@
  [package]
  edition = "2021"
@@ -329,8 +329,8 @@ diff -ruN a/Cargo.toml b/Cargo.toml
 +[lints.rust]
 +warnings = "allow"
 diff -ruN a/src/client/auth.rs b/src/client/auth.rs
---- a/src/client/auth.rs	2026-12-20 14:38:59
-+++ b/src/client/auth.rs	2026-12-20 14:38:59
+--- a/src/client/auth.rs	2026-12-20 15:04:58
++++ b/src/client/auth.rs	2026-12-20 15:04:58
 @@ -79,7 +79,7 @@
      /// Authenticate as the currently logged in user. On Windows uses SSPI and
      /// Kerberos on Unix platforms.
@@ -359,8 +359,8 @@ diff -ruN a/src/client/auth.rs b/src/client/auth.rs
      ))]
      #[test]
 diff -ruN a/src/client/config.rs b/src/client/config.rs
---- a/src/client/config.rs	2026-12-20 14:38:59
-+++ b/src/client/config.rs	2026-12-20 14:38:59
+--- a/src/client/config.rs	2026-12-20 15:04:58
++++ b/src/client/config.rs	2026-12-20 15:04:58
 @@ -58,6 +58,7 @@
      pub(crate) readonly: bool,
      pub(crate) packet_size: Option<u32>,
@@ -410,8 +410,8 @@ diff -ruN a/src/client/config.rs b/src/client/config.rs
          feature = "integrated-auth-gssapi"
      ))]
 diff -ruN a/src/client/connection.rs b/src/client/connection.rs
---- a/src/client/connection.rs	2026-12-20 14:38:59
-+++ b/src/client/connection.rs	2026-12-20 14:38:59
+--- a/src/client/connection.rs	2026-12-20 15:04:58
++++ b/src/client/connection.rs	2026-12-20 15:04:58
 @@ -46,7 +46,9 @@
  use task::Poll;
  use tracing::{event, Level};
@@ -481,7 +481,7 @@ diff -ruN a/src/client/connection.rs b/src/client/connection.rs
  
          if let Some(db) = db {
              login_message.db_name(db);
-@@ -586,37 +602,28 @@
+@@ -586,37 +602,32 @@
          }
  
          match auth {
@@ -494,7 +494,7 @@ diff -ruN a/src/client/connection.rs b/src/client/connection.rs
 +                let mut negotiate = Negotiate::new(self.context.spn())?;
  
 -                login_message.integrated_security(client.next_bytes(None)?);
-+                login_message.integrated_security(Some(negotiate.step(None)?));
++                login_message.integrated_security(Some(negotiate.step(None)?.0));
  
                  let id = self.context.next_packet_id();
                  self.send(PacketHeader::login(id), login_message).await?;
@@ -502,13 +502,7 @@ diff -ruN a/src/client/connection.rs b/src/client/connection.rs
                  self = self.post_login_encryption(encryption);
  
 -                let sspi_bytes = self.flush_sspi().await?;
-+                // Each token the server sends is answered, an empty answer included, as
-+                // Microsoft.Data.SqlClient answers it, until the login's DONE: one round for
-+                // NTLM's challenge, and one for Kerberos's mutual authentication.
-+                while let Some(token) = self.flush_sspi_or_done().await? {
-+                    let answer = negotiate.step(Some(token.as_ref()))?;
-+                    event!(Level::TRACE, sspi_response_len = answer.len());
- 
+-
 -                match client.next_bytes(Some(sspi_bytes.as_ref()))? {
 -                    Some(sspi_response) => {
 -                        event!(Level::TRACE, sspi_response_len = sspi_response.len());
@@ -518,12 +512,22 @@ diff -ruN a/src/client/connection.rs b/src/client/connection.rs
 -
 -                        let token = TokenSspi::new(sspi_response);
 -                        self.send(header, token).await?;
--                    }
++                // Each token the server sends is answered until the login's DONE: NTLM's challenge
++                // with the client's response, and a round SSPI says needs the server's reply. A
++                // context the server's token completed, as Kerberos's mutual authentication
++                // completes it, has nothing to send, and the login's DONE follows that token.
++                while let Some(token) = self.flush_sspi_or_done().await? {
++                    let (answer, more) = negotiate.step(Some(token.as_ref()))?;
++                    event!(Level::TRACE, sspi_response_len = answer.len());
++                    if answer.is_empty() && !more {
++                        continue;
+                     }
 -                    None => {
 -                        return Err(crate::Error::Protocol(
 -                            "NTLM handshake produced no response to the server challenge".into(),
 -                        ))
 -                    }
++
 +                    let id = self.context.next_packet_id();
 +                    self.send(PacketHeader::sspi(id), TokenSspi::new(answer)).await?;
                  }
@@ -531,7 +535,7 @@ diff -ruN a/src/client/connection.rs b/src/client/connection.rs
              }
              #[cfg(all(unix, feature = "integrated-auth-gssapi"))]
              AuthMethod::Integrated => {
-@@ -836,7 +843,7 @@
+@@ -836,7 +847,7 @@
              }
          }
  
@@ -540,7 +544,7 @@ diff -ruN a/src/client/connection.rs b/src/client/connection.rs
      }
  
      /// Implements the TLS handshake with the SQL Server.
-@@ -878,6 +885,20 @@
+@@ -878,6 +889,20 @@
                      command_desync,
                      ..
                  } = self;
@@ -563,8 +567,8 @@ diff -ruN a/src/client/connection.rs b/src/client/connection.rs
                          create_tls_stream(config, TlsPreloginWrapper::new(tcp)).await?
 diff -ruN a/src/client/negotiate.rs b/src/client/negotiate.rs
 --- a/src/client/negotiate.rs	1969-12-31 16:00:00
-+++ b/src/client/negotiate.rs	2026-12-20 14:38:59
-@@ -0,0 +1,124 @@
++++ b/src/client/negotiate.rs	2026-12-20 15:04:58
+@@ -0,0 +1,125 @@
 +//! A sign-in as the Windows user through SSPI's Negotiate package: Kerberos where the domain offers a
 +//! ticket for the server's service principal name, and NTLM otherwise, as Microsoft.Data.SqlClient
 +//! signs in with `Integrated Security=true`.
@@ -628,8 +632,9 @@ diff -ruN a/src/client/negotiate.rs b/src/client/negotiate.rs
 +    }
 +
 +    /// The token to send next: the first, for the login, when `input` is none, and the answer to
-+    /// the server's token otherwise, which is empty once the context needs nothing more.
-+    pub(crate) fn step(&mut self, input: Option<&[u8]>) -> crate::Result<Vec<u8>> {
++    /// the server's token otherwise; and whether the server's answer to it is needed, as
++    /// `SEC_I_CONTINUE_NEEDED` says. A context complete with no token has nothing to send.
++    pub(crate) fn step(&mut self, input: Option<&[u8]>) -> crate::Result<(Vec<u8>, bool)> {
 +        let mut input_buffer = SecBuffer {
 +            cbBuffer: input.map_or(0, |bytes| bytes.len() as u32),
 +            BufferType: SECBUFFER_TOKEN,
@@ -675,7 +680,7 @@ diff -ruN a/src/client/negotiate.rs b/src/client/negotiate.rs
 +        if completed != SEC_E_OK {
 +            return Err(failed("Completing the Windows sign-in", completed));
 +        }
-+        Ok(token)
++        Ok((token, matches!(status, SEC_I_CONTINUE_NEEDED | SEC_I_COMPLETE_AND_CONTINUE)))
 +    }
 +}
 +
@@ -690,8 +695,8 @@ diff -ruN a/src/client/negotiate.rs b/src/client/negotiate.rs
 +    }
 +}
 diff -ruN a/src/client/tls_stream/rustls_tls_stream.rs b/src/client/tls_stream/rustls_tls_stream.rs
---- a/src/client/tls_stream/rustls_tls_stream.rs	2026-12-20 14:38:59
-+++ b/src/client/tls_stream/rustls_tls_stream.rs	2026-12-20 14:38:59
+--- a/src/client/tls_stream/rustls_tls_stream.rs	2026-12-20 15:04:58
++++ b/src/client/tls_stream/rustls_tls_stream.rs	2026-12-20 15:04:58
 @@ -21,7 +21,7 @@
              danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
              WantsClientCert,
@@ -755,8 +760,8 @@ diff -ruN a/src/client/tls_stream/rustls_tls_stream.rs b/src/client/tls_stream/r
              Arc::new(roots),
              provider,
 diff -ruN a/src/client.rs b/src/client.rs
---- a/src/client.rs	2026-12-20 14:38:59
-+++ b/src/client.rs	2026-12-20 14:38:59
+--- a/src/client.rs	2026-12-20 15:04:58
++++ b/src/client.rs	2026-12-20 15:04:58
 @@ -1,6 +1,8 @@
  pub(crate) mod auth;
  mod config;
@@ -971,8 +976,8 @@ diff -ruN a/src/row.rs b/src/row.rs
      }
  }
 diff -ruN a/src/tds/codec/column_data/money.rs b/src/tds/codec/column_data/money.rs
---- a/src/tds/codec/column_data/money.rs	2026-12-20 14:38:59
-+++ b/src/tds/codec/column_data/money.rs	2026-12-20 14:38:59
+--- a/src/tds/codec/column_data/money.rs	2026-12-20 15:04:58
++++ b/src/tds/codec/column_data/money.rs	2026-12-20 15:04:58
 @@ -213,6 +213,42 @@
      put_scaled(dst, max_len, scaled, &num, length_prefixed)
  }
@@ -1365,8 +1370,8 @@ diff -ruN a/src/tds/codec/column_data/money.rs b/src/tds/codec/column_data/money
      }
  
 diff -ruN a/src/tds/codec/column_data/var_len.rs b/src/tds/codec/column_data/var_len.rs
---- a/src/tds/codec/column_data/var_len.rs	2026-12-20 14:38:59
-+++ b/src/tds/codec/column_data/var_len.rs	2026-12-20 14:38:59
+--- a/src/tds/codec/column_data/var_len.rs	2026-12-20 15:04:58
++++ b/src/tds/codec/column_data/var_len.rs	2026-12-20 15:04:58
 @@ -110,6 +110,9 @@
  
          let ctx = VarLenContext::new(VarLenType::Money, 8, None);
@@ -1378,8 +1383,8 @@ diff -ruN a/src/tds/codec/column_data/var_len.rs b/src/tds/codec/column_data/var
      }
  
 diff -ruN a/src/tds/codec/column_data.rs b/src/tds/codec/column_data.rs
---- a/src/tds/codec/column_data.rs	2026-12-20 14:38:59
-+++ b/src/tds/codec/column_data.rs	2026-12-20 14:38:59
+--- a/src/tds/codec/column_data.rs	2026-12-20 15:04:58
++++ b/src/tds/codec/column_data.rs	2026-12-20 15:04:58
 @@ -13,7 +13,7 @@
  mod guid;
  mod image;
@@ -1502,8 +1507,8 @@ diff -ruN a/src/tds/codec/column_data.rs b/src/tds/codec/column_data.rs
  
      // ----- Numeric rescale on encode (lines 859-879) -----
 diff -ruN a/src/tds/codec/header.rs b/src/tds/codec/header.rs
---- a/src/tds/codec/header.rs	2026-12-20 14:38:59
-+++ b/src/tds/codec/header.rs	2026-12-20 14:38:59
+--- a/src/tds/codec/header.rs	2026-12-20 15:04:58
++++ b/src/tds/codec/header.rs	2026-12-20 15:04:58
 @@ -103,7 +103,7 @@
      // Only the Windows integrated-auth (winauth) login path sends a standalone
      // SSPI packet; every other auth path (including unix GSSAPI) wraps the token
@@ -1532,8 +1537,8 @@ diff -ruN a/src/tds/codec/header.rs b/src/tds/codec/header.rs
      fn sspi_header_type_and_status() {
          let header = PacketHeader::sspi(7);
 diff -ruN a/src/tds/codec/pre_login.rs b/src/tds/codec/pre_login.rs
---- a/src/tds/codec/pre_login.rs	2026-12-20 14:38:59
-+++ b/src/tds/codec/pre_login.rs	2026-12-20 14:38:59
+--- a/src/tds/codec/pre_login.rs	2026-12-20 15:04:58
++++ b/src/tds/codec/pre_login.rs	2026-12-20 15:04:58
 @@ -105,6 +105,10 @@
                  EncryptionLevel::NotSupported
              }
@@ -1546,8 +1551,8 @@ diff -ruN a/src/tds/codec/pre_login.rs b/src/tds/codec/pre_login.rs
              | (EncryptionLevel::On, EncryptionLevel::NotSupported) => {
                  return Err(Error::Protocol(
 diff -ruN a/src/tds/codec/token/token_col_metadata.rs b/src/tds/codec/token/token_col_metadata.rs
---- a/src/tds/codec/token/token_col_metadata.rs	2026-12-20 14:38:59
-+++ b/src/tds/codec/token/token_col_metadata.rs	2026-12-20 14:38:59
+--- a/src/tds/codec/token/token_col_metadata.rs	2026-12-20 15:04:58
++++ b/src/tds/codec/token/token_col_metadata.rs	2026-12-20 15:04:58
 @@ -1,7 +1,9 @@
  use std::{borrow::Cow, fmt::Display};
  
@@ -1642,8 +1647,8 @@ diff -ruN a/src/tds/codec/token/token_col_metadata.rs b/src/tds/codec/token/toke
          assert_eq!(vprec_null(BigVarBin), ColumnData::Binary(None));
          assert_eq!(vprec_null(BigVarChar), ColumnData::String(None));
 diff -ruN a/src/tds/context.rs b/src/tds/context.rs
---- a/src/tds/context.rs	2026-12-20 14:38:59
-+++ b/src/tds/context.rs	2026-12-20 14:38:59
+--- a/src/tds/context.rs	2026-12-20 15:04:58
++++ b/src/tds/context.rs	2026-12-20 15:04:58
 @@ -137,6 +137,10 @@
          self.spn = Some(format!("MSSQLSvc/{}:{}", host.as_ref(), port));
      }
@@ -1656,8 +1661,8 @@ diff -ruN a/src/tds/context.rs b/src/tds/context.rs
          windows,
          all(unix, any(feature = "integrated-auth-gssapi", feature = "sspi-rs"))
 diff -ruN a/src/tds/stream/token.rs b/src/tds/stream/token.rs
---- a/src/tds/stream/token.rs	2026-12-20 14:38:59
-+++ b/src/tds/stream/token.rs	2026-12-20 14:38:59
+--- a/src/tds/stream/token.rs	2026-12-20 15:04:58
++++ b/src/tds/stream/token.rs	2026-12-20 15:04:58
 @@ -262,6 +262,36 @@
          }
      }

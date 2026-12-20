@@ -90,46 +90,68 @@ pub async fn reach(server: &Server, preference: IpPreference, every_address: boo
 }
 
 /// The service principal name a Windows sign-in asks Kerberos for, as Microsoft.Data.SqlClient
-/// names it: `given`, from `Server SPN`, else `MSSQLSvc/<host>:<port>` with the host by the canonical
-/// name DNS gives it, since a domain registers its SQL Servers by their fully qualified names. Where
-/// Kerberos has no ticket for it, the sign-in is NTLM's.
+/// names it: `given`, from `Server SPN`, else `MSSQLSvc/<host>` with the host by the canonical name
+/// DNS gives it, since a domain registers its SQL Servers by their fully qualified names, and then
+/// what SQL Server registers after it: the port of a server reached over TCP, and the instance of
+/// one reached over a named pipe, which a default instance's pipe has none of. Where Kerberos has no
+/// ticket for it, the sign-in is NTLM's.
 #[cfg(windows)]
-pub async fn service_principal_name(given: Option<&str>, host: &str, port: u16) -> String {
+pub async fn service_principal_name(given: Option<&str>, server: &Server, host: &str, port: u16) -> String {
     if let Some(spn) = given {
         return spn.to_string();
     }
     let name = host.to_string();
     let canonical = tokio::task::spawn_blocking(move || canonical_name(&name)).await.ok().flatten();
-    format!("MSSQLSvc/{}:{port}", canonical.as_deref().unwrap_or(host))
+    let host = canonical.as_deref().unwrap_or(host);
+    match server {
+        Server::Tcp { .. } => format!("MSSQLSvc/{host}:{port}"),
+        Server::Pipe(path) => match pipe_instance(path) {
+            Some(instance) => format!("MSSQLSvc/{host}:{instance}"),
+            None => format!("MSSQLSvc/{host}"),
+        },
+        Server::LocalDb(_) => format!("MSSQLSvc/{host}"),
+    }
+}
+
+/// The instance a named pipe's path names, as `\\host\pipe\MSSQL$SQLEXPRESS\sql\query` names
+/// SQLEXPRESS; none for a default instance's, `\\host\pipe\sql\query`.
+#[cfg(any(windows, test))]
+fn pipe_instance(path: &str) -> Option<&str> {
+    path.split('\\').find_map(|part| part.get(..6).filter(|p| p.eq_ignore_ascii_case("MSSQL$")).map(|_| &part[6..])).filter(|i| !i.is_empty())
 }
 
 /// The canonical name DNS gives `host`, as `Dns.GetHostEntry(host).HostName` reads it; none for an
 /// address, or a name that doesn't resolve.
 #[cfg(windows)]
 fn canonical_name(host: &str) -> Option<String> {
-    use windows_sys::Win32::Networking::WinSock::{FreeAddrInfoW, GetAddrInfoW, WSAStartup, ADDRINFOW, AF_UNSPEC, AI_CANONNAME, WSADATA};
+    use windows_sys::Win32::Networking::WinSock::{FreeAddrInfoW, GetAddrInfoW, WSACleanup, WSAStartup, ADDRINFOW, AF_UNSPEC, AI_CANONNAME, WSADATA};
     if host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok() {
         return None;
     }
     let wide: Vec<u16> = host.encode_utf16().chain([0]).collect();
     unsafe {
-        // Winsock counts its starts, and one already made by the process's sockets is enough; a
-        // connection over a pipe has made none.
+        // Winsock counts its starts, each to be ended by a cleanup: a connection over a pipe has
+        // made none of its own.
         let mut data: WSADATA = std::mem::zeroed();
-        WSAStartup(0x0202, &mut data);
+        if WSAStartup(0x0202, &mut data) != 0 {
+            return None;
+        }
         let mut hints: ADDRINFOW = std::mem::zeroed();
         hints.ai_flags = AI_CANONNAME as i32;
         hints.ai_family = i32::from(AF_UNSPEC);
         let mut found: *mut ADDRINFOW = std::ptr::null_mut();
-        if GetAddrInfoW(wide.as_ptr(), std::ptr::null(), &hints, &mut found) != 0 || found.is_null() {
-            return None;
-        }
-        let name = (*found).ai_canonname;
-        let canonical = (!name.is_null()).then(|| {
-            let len = (0..).take_while(|&i| *name.add(i) != 0).count();
-            String::from_utf16_lossy(std::slice::from_raw_parts(name, len))
-        });
-        FreeAddrInfoW(found);
+        let canonical = if GetAddrInfoW(wide.as_ptr(), std::ptr::null(), &hints, &mut found) != 0 || found.is_null() {
+            None
+        } else {
+            let name = (*found).ai_canonname;
+            let canonical = (!name.is_null()).then(|| {
+                let len = (0..).take_while(|&i| *name.add(i) != 0).count();
+                String::from_utf16_lossy(std::slice::from_raw_parts(name, len))
+            });
+            FreeAddrInfoW(found);
+            canonical
+        };
+        WSACleanup();
         canonical.filter(|c| !c.is_empty())
     }
 }
@@ -420,6 +442,16 @@ mod localdb {
 
 #[cfg(test)]
 mod tests {
+    use super::pipe_instance;
+
+    #[test]
+    fn names_a_pipes_instance() {
+        assert_eq!(pipe_instance(r"\\db\pipe\MSSQL$SQLEXPRESS\sql\query"), Some("SQLEXPRESS"));
+        assert_eq!(pipe_instance(r"\\.\pipe\mssql$Reports\sql\query"), Some("Reports"));
+        assert_eq!(pipe_instance(r"\\db\pipe\sql\query"), None);
+        assert_eq!(pipe_instance(r"\\.\pipe\LOCALDB#1A2B3C4D\tsql\query"), None);
+    }
+
     use super::*;
 
     #[test]

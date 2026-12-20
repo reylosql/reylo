@@ -296,7 +296,7 @@ fn connect(url: &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = Resu
             config.port(reached.port);
             #[cfg(windows)]
             if matches!(setting.login, Login::Integrated) {
-                config.service_principal_name(net::service_principal_name(setting.server_spn.as_deref(), &reached.host, reached.port).await);
+                config.service_principal_name(net::service_principal_name(setting.server_spn.as_deref(), &setting.server, &reached.host, reached.port).await);
             }
             match Client::connect(config.clone(), reached.stream.compat_write()).await {
                 // The server sends the connection on to another, as an availability group routes a
@@ -309,7 +309,7 @@ fn connect(url: &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = Resu
                     // The server routed to is signed in to by its own name, `Server SPN` being the first's.
                     #[cfg(windows)]
                     if matches!(setting.login, Login::Integrated) {
-                        config.service_principal_name(net::service_principal_name(None, &host, port).await);
+                        config.service_principal_name(net::service_principal_name(None, &to, &host, port).await);
                     }
                     Client::connect(config, reached.stream.compat_write()).await.map_err(|e| failure(&e))
                 }
