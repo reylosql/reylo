@@ -6,9 +6,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"time"
 )
 
-const jsonValuesSQL = `select (select u.balance, u.wallet, u.score, u.avatar from users u where u.id = @p_1 for json path) as doc`
+const jsonValuesSQL = `select (select u.balance, u.wallet, u.score, u.avatar, u.seen_at from users u where u.id = @p_1 for json path) as doc`
 
 // JSONValuesQuery is the statement in json_values.sql, with its parameters.
 type JSONValuesQuery struct {
@@ -26,6 +27,7 @@ type JSONValuesDoc struct {
 	Wallet  *json.Number `json:"wallet"`
 	Score   *JSONFloat   `json:"score"`
 	Avatar  *string      `json:"avatar"`
+	SeenAt  *time.Time   `json:"seen_at"`
 }
 
 // Run runs the statement and returns its one row.

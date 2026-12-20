@@ -205,15 +205,17 @@ func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 		m.pkg.uses["JSONFloat"] = true
 		return "JSONFloat", nil
 	case "string":
-		if mm.keywords.str("format") == "date-time" || mm.keywords.str("pattern") == postgresInstantText {
-			// An instant as RFC 3339 writes it, which time.Time's JSON reads: SQL Server's
-			// datetimeoffset, and Postgres's timestamptz but where Postgres writes past RFC 3339 (a
-			// year past 9999, a BC date, an offset with seconds), whose read then fails, as
-			// infinity's does in a column.
-			m.file.imports["time"] = true
-			return "time.Time", nil
+		if mm.keywords.str("pattern") == postgresInstantText {
+			// A timestamptz, whose text RFC 3339 doesn't hold all of (an offset with seconds, a BC
+			// date, a year past 9999).
+			m.pkg.uses["JSONTime"] = true
+			return "JSONTime", nil
 		}
 		switch mm.keywords.str("format") {
+		case "date-time":
+			// An instant as RFC 3339 writes it, which time.Time's JSON reads: SQL Server's datetimeoffset.
+			m.file.imports["time"] = true
+			return "time.Time", nil
 		case "uuid":
 			m.file.imports["github.com/google/uuid"] = true
 			return "uuid.UUID", nil

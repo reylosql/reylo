@@ -77,7 +77,8 @@ A value that may be null is a pointer; a slice or raw JSON is nil for null, and 
 
 Inside a JSON document, a value uses the JSON representation its database writes:
 
-- **Postgres `timestamptz` and SQL Server `datetimeoffset`** use `time.Time`, decoded from RFC 3339 text. Postgres values outside RFC 3339 fail the read, just as `infinity` does in a column. That covers `infinity`/`-infinity`, BC dates, years past 9999 and offsets with seconds.
+- **Postgres `timestamptz`** uses `JSONTime`, which embeds a `time.Time`. It reads every instant Postgres writes, including offsets with seconds, BC dates and years past 9999, and writes the instant back in UTC. As in a column, `infinity` and `-infinity` fail the read.
+- **SQL Server `datetimeoffset`** uses `time.Time`, decoded from RFC 3339 text.
 - **Dates, times and timestamps without a zone** stay `string` because their text has no offset. Postgres `timestamp`, SQL Server `datetime2` and MySQL `DATETIME` or `TIMESTAMP` all fall here.
 - **Intervals and network addresses** stay `string`.
 - **Decimals on `database/sql`** and numbers that may be an integer or a float use `json.Number`. For example, a SQLite `INTEGER` column may hold a `REAL`.

@@ -27,9 +27,14 @@ func TestPgx(t *testing.T) {
 	bio := "hi"
 	avatar := pgdb.JSONBytes{0x00, 0xff, '\\', '0'}
 	admin := pgdb.UserRoleAdmin
-	// A timestamptz member travels as RFC 3339's text, its nanoseconds rounded to Postgres's microseconds.
-	created := time.Date(2026, 12, 9, 8, 5, 12, 123456789, time.FixedZone("", 2*60*60))
-	ids, err := pgdb.InsertUsersQuery{Users: []pgdb.InsertUsersUser{{Email: "a@x", Name: "Ada", Bio: &bio, Avatar: &avatar, Role: &admin, Tags: &[]string{}, CreatedAt: &created}, {Email: "b@x", Name: "Bob"}}}.Run(ctx, pool)
+	// A timestamptz member is written in UTC, so an offset with seconds keeps its instant, and its
+	// nanoseconds are rounded to Postgres's microseconds.
+	monrovia, err := time.LoadLocation("Africa/Monrovia")
+	if err != nil {
+		t.Fatal(err)
+	}
+	created := time.Date(1950, 1, 1, 0, 0, 0, 123456789, monrovia)
+	ids, err := pgdb.InsertUsersQuery{Users: []pgdb.InsertUsersUser{{Email: "a@x", Name: "Ada", Bio: &bio, Avatar: &avatar, Role: &admin, Tags: &[]string{}, CreatedAt: &pgdb.JSONTime{Time: created}}, {Email: "b@x", Name: "Bob"}}}.Run(ctx, pool)
 	if err != nil || len(ids) != 2 {
 		t.Fatalf("insert %v %v", ids, err)
 	}
@@ -78,11 +83,25 @@ func TestPgx(t *testing.T) {
 	if err != nil || w.Profile.Role != pgdb.UserWithPostsRoleAdmin || len(w.Posts) != 1 || w.Posts[0].PublishedAt == nil {
 		t.Fatalf("with posts %+v %v", w, err)
 	}
-	d, err := pgdb.DatesInJSONQuery{}.Run(ctx, pool)
-	// A timestamptz inside a document is a time.Time, read from RFC 3339's text; a date and a
+	// A timestamptz inside a document is its instant, in any session time zone, where Postgres
+	// writes an offset with seconds for a time before the zone's standard time; a date and a
 	// timestamp, which have no offset, are their text.
-	if err != nil || d.Doc.D != "2026-12-09" || d.Doc.Ts != "2026-12-09T06:05:12.5" || !d.Doc.Tz.Equal(time.Date(2026, 12, 9, 6, 5, 12, 500000000, time.UTC)) {
-		t.Fatalf("dates %+v %v", d, err)
+	for _, zone := range []string{"UTC", "Africa/Monrovia", "America/New_York"} {
+		config, err := pgx.ParseConfig(os.Getenv("PG_URL"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		config.RuntimeParams["timezone"] = zone
+		conn, err := pgx.ConnectConfig(ctx, config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := pgdb.DatesInJSONQuery{}.Run(ctx, conn)
+		conn.Close(ctx)
+		if err != nil || d.Doc.D != "2026-12-09" || d.Doc.Ts != "2026-12-09T06:05:12.5" || !d.Doc.Tz.Equal(time.Date(2026, 12, 9, 6, 5, 12, 500000000, time.UTC)) ||
+			!d.Doc.Old.Equal(time.Date(1850, 6, 1, 0, 0, 0, 0, time.UTC)) || !d.Doc.Bc.Equal(time.Date(-43, 3, 15, 12, 0, 0, 0, time.UTC)) || !d.Doc.Far.Equal(time.Date(12026, 1, 1, 0, 0, 0, 0, time.UTC)) {
+			t.Fatalf("dates in %s: %+v %v", zone, d, err)
+		}
 	}
 	// One batch: a write, a read and a count, each typed.
 	var b pgx.Batch

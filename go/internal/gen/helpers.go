@@ -287,6 +287,52 @@ func (b JSONBytes) MarshalJSON() ([]byte, error) {
 	return json.Marshal("\\x" + hex.EncodeToString(b))
 }
 `},
+	"JSONTime": {imports: []string{"encoding/json", "fmt", "regexp", "strconv", "time"}, src: `// JSONTime is a timestamptz inside a JSON document Postgres builds or reads. It reads every instant
+// Postgres writes there, an offset with seconds, a BC date and a year past 9999 among them, which
+// RFC 3339 doesn't hold, and writes one in UTC, which Postgres reads back exactly. As in a column,
+// infinity has no time.Time.
+type JSONTime struct{ time.Time }
+
+var reyloPostgresInstant = regexp.MustCompile("^([0-9]{4,})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\\.([0-9]+))?([+-])([0-9]{2,3}):([0-9]{2})(?::([0-9]{2}))?( BC)?$")
+
+func (t *JSONTime) UnmarshalJSON(b []byte) error {
+	if string(b) == "null" {
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return err
+	}
+	m := reyloPostgresInstant.FindStringSubmatch(s)
+	if m == nil {
+		return fmt.Errorf("reylo: %q is no instant a time.Time holds", s)
+	}
+	n := func(i int) int {
+		v, _ := strconv.Atoi(m[i])
+		return v
+	}
+	year := n(1)
+	if m[12] != "" {
+		year = 1 - year
+	}
+	nanos, _ := strconv.Atoi((m[7] + "000000000")[:9])
+	offset := (n(9)*60+n(10))*60 + n(11)
+	if m[8] == "-" {
+		offset = -offset
+	}
+	t.Time = time.Date(year, time.Month(n(2)), n(3), n(4), n(5), n(6), nanos, time.FixedZone("", offset))
+	return nil
+}
+
+func (t JSONTime) MarshalJSON() ([]byte, error) {
+	u, bc := t.UTC(), ""
+	year := u.Year()
+	if year <= 0 {
+		year, bc = 1-year, " BC"
+	}
+	return json.Marshal(fmt.Sprintf("%04d-%s%s", year, u.Format("01-02T15:04:05.999999999-07:00"), bc))
+}
+`},
 	"reyloOrEmpty": {src: `// reyloOrEmpty is s, or an empty slice for nil, which a parameter that takes no null binds as empty.
 func reyloOrEmpty[S ~[]E, E any](s S) S {
 	if s == nil {
