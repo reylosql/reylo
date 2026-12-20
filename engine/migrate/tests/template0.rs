@@ -2,10 +2,11 @@
 //! here an extension in `pg_catalog`, a schema of its functions that every role may use, and one
 //! that only the roles it grants may, which the server's template0 holds for the length of the test.
 //! Every shadow holds them, so no command says a shadow leaves anything out, and a migration that
-//! calls them replays; once the target lets its role use the second schema, which no new database
-//! does, the note says so, and that only a superuser of the server can change it. A target of its
-//! own, which cargo runs alone, since template0 is every database's: a scenario running beside it
-//! would take those objects into each database and shadow it made meanwhile.
+//! calls them replays. Once the target lets its role use the second schema, which no new database
+//! does, and holds an extension only a superuser may create, the note says so, and that only a
+//! superuser of the server can change that, whether or not the shadows have a role of their own. A
+//! target of its own, which cargo runs alone, since template0 is every database's: a scenario
+//! running beside it would take those objects into each database and shadow it made meanwhile.
 
 use reylo_migrate::db::{with_database, Db};
 use reylo_migrate::Options;
@@ -80,28 +81,42 @@ async fn check(base: String) {
     let dry_run = Box::pin(reylo_migrate::dry_run(&opts, &mut log)).await;
     let status = Box::pin(reylo_migrate::status(&opts, &mut log)).await;
     // The schema only the roles it grants may use, granted here to the target's role: a new database's
-    // grants are its template's, which no role the shadows take on may change.
+    // grants are its template's, which no role the shadows take on may change. And an extension its
+    // server lets only a superuser create, which the superuser made here.
     let mut target = Db::connect(&with_database(&base, &name), &dir).await.unwrap();
     target.exec("grant usage on schema host_private to madv_hostapp").await.unwrap();
+    target.exec("create extension pageinspect with schema pg_catalog").await.unwrap();
     target.close().await;
     let mut noted: Vec<String> = Vec::new();
     let granted = Box::pin(reylo_migrate::dry_run(&opts, &mut |l: &str| noted.push(l.to_string()))).await;
-    let runs = [dev, dry_run, status, granted];
-    drop(template0);
+    // The same with a role of the shadows' own, which makes what a role may and not that.
     let mut admin = Db::connect(&base, &dir).await.unwrap();
+    let existed = !admin.rows("select 1 from pg_roles where rolname = 'reylo_platform'").await.unwrap().is_empty();
+    admin.exec("do $$ begin create role reylo_platform nologin; exception when duplicate_object or unique_violation then null; end $$").await.unwrap();
+    admin.exec("grant reylo_platform to madv_hostapp").await.unwrap();
+    let mut roled: Vec<String> = Vec::new();
+    let with_role = Box::pin(reylo_migrate::dry_run(&opts, &mut |l: &str| roled.push(l.to_string()))).await;
+    let _ = admin.exec("revoke reylo_platform from madv_hostapp").await;
+    if !existed {
+        let _ = admin.exec("drop role reylo_platform").await;
+    }
+    let runs = [dev, dry_run, status, granted, with_role];
+    drop(template0);
     let _ = admin.exec(&format!("drop database if exists {name} with (force)")).await;
     admin.close().await;
     let said = said.join("\n");
-    let codes: Vec<i32> = runs.into_iter().map(|r| r.unwrap_or_else(|e| panic!("{e}\n{said}\n{}", noted.join("\n")))).collect();
-    assert_eq!(codes, [0, 0, 0, 0], "{said}");
+    let (noted, roled) = (noted.join("\n"), roled.join("\n"));
+    let codes: Vec<i32> = runs.into_iter().map(|r| r.unwrap_or_else(|e| panic!("{e}\n{said}\n{noted}\n{roled}"))).collect();
+    assert_eq!(codes, [0, 0, 0, 0, 0], "{said}\n{noted}\n{roled}");
     assert!(!said.contains("Shadow databases"), "{said}");
-    let noted = noted.join("\n");
     let held = regex::Regex::new(
-        r"Shadow databases leave out USAGE on the schema host_private, owned here by \S+ \(a role madv_hostapp can't act as\)\. This matters only to a migration that uses it, which fails in a shadow database\. Every new database on the shadow server has the schema host_private already, and only a superuser of that server can change what it holds or who may use it\.",
+        r"Shadow databases leave out the extension pageinspect and USAGE on the schema host_private, owned here by \S+ \(a role madv_hostapp can't act as\)\. This matters only to a migration that uses one of them, which fails in a shadow database, and only a superuser of the shadow server can change that\.",
     )
     .unwrap();
-    assert_eq!(held.find_iter(&noted).count(), 1, "{noted}");
-    assert!(!noted.contains("reylo run") && !noted.contains("reylo_platform"), "{noted}");
+    for out in [&noted, &roled] {
+        assert_eq!(held.find_iter(out).count(), 1, "{out}");
+        assert!(!out.contains("reylo run") && !out.contains("reylo_platform"), "{out}");
+    }
 }
 
 /// template0 holding what `sql` makes for as long as this lives; given back as it was with [`UNDO`]

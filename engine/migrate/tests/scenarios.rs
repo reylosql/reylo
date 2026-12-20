@@ -8032,9 +8032,9 @@ mod adversarial {
         let said = p.output();
         assert_has!(said.clone(), r"(?m)^» Shadow databases leave out the schema timescale_functions and public\.create_playground\(\), owned here by \S+ \(a role madv_rolemaker can't act as\)\. This matters only to a migration that uses one of them, which fails in a shadow database\.$");
         if made {
-            assert_has!(said.clone(), r"(?m)^    reylo run (--url <url> )?'grant reylo_platform to madv_rolemaker'$");
+            assert_has!(said.clone(), r"(?m)^    reylo run (--url <url> )?'grant reylo_platform to madv_rolemaker( with set true)?'$");
         } else {
-            assert_has!(said.clone(), r"(?m)^  To let shadow databases make them as a role of their own:\n    reylo run 'create role reylo_platform nologin' 'grant reylo_platform to madv_rolemaker'$");
+            assert_has!(said.clone(), r"(?m)^  To let shadow databases make them as a role of their own:\n    reylo run 'create role reylo_platform nologin' 'grant reylo_platform to madv_rolemaker( with set true)?'$");
         }
         // Shadows made on shadow_url's server, as its role, which may create no role: the target's role
         // is the one that can't act as the owner, the grant names the shadows' role, and the command
@@ -8044,7 +8044,7 @@ mod adversarial {
         let _ = reylo_migrate::dry_run(&shadowed, &mut |l: &str| out.push(l.to_string())).await.unwrap_or_else(|e| panic!("dry run: {e}"));
         assert_has!(out.join("\n"), r"\(a role madv_rolemaker can't act as\)\.");
         let create = if made { "" } else { "'create role reylo_platform nologin' " };
-        assert_has!(out.join("\n"), &format!(r"(?m)^    reylo run --url <shadow_url> {create}'grant reylo_platform to madv_hosted'$"));
+        assert_has!(out.join("\n"), &format!(r"(?m)^    reylo run --url <shadow_url> {create}'grant reylo_platform to madv_hosted( with set true)?'$"));
         // Shadows on a server where no new database can be made to see what one holds: the note says
         // so, and why, rather than that they leave everything out.
         let unknown = Options { shadow_url: Some(as_role(&p.url, "madv_nocreatedb")), ..p.opts() };

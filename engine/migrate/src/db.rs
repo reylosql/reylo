@@ -1981,9 +1981,11 @@ impl Owned {
 }
 
 /// What [`Owned`] the target has, with the role the shadows' server (`admin`'s) makes it as, where
-/// that server has it and the connection may become it; else the note that says it is left out.
-/// Reylo makes no role itself: a role is the whole server's, and outlives every run, so the shadows'
-/// server, often the target's own, is given one only by whoever runs it.
+/// that server has it and the connection may become it; and the note that says what the shadows
+/// leave out: what no role but a superuser gives them, and, where they have no role of their own,
+/// the rest, with the command that gives them one. Reylo makes no role itself: a role is the whole
+/// server's, and outlives every run, so the shadows' server, often the target's own, is given one
+/// only by whoever runs it.
 #[cfg(feature = "cli")]
 async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url: &str, server_url: &str, create: &str, version: i64) -> Result<Owned, Error> {
     use crate::catalog::{beyond_reach, in_project_schema, not_extension, not_platform_schema, user_ns, PLATFORM_ROLES, SHADOW_PLATFORM_ROLE};
@@ -2016,25 +2018,43 @@ async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url:
     }
     let of = |k: &'static str| rows.iter().filter(move |r| r.text("k") == k);
     let role = SHADOW_PLATFORM_ROLE;
-    let may = format!("select pg_has_role(current_user, oid, case when current_setting('server_version_num')::int >= 160000 then 'SET' else 'MEMBER' end)::text as may from pg_roles where rolname = {}", literal(role));
-    if pg_rows(admin, &may).await?.first().is_some_and(|r| r.text("may") == "true") {
-        let schemas: Vec<String> = of("s").map(|r| r.text("a").to_string()).collect();
-        let extensions = of("x").map(|r| (r.text("a").to_string(), r.text("b").to_string())).collect();
-        let (mut statements, note) = if schemas.is_empty() { (vec![], None) } else { platform_ddl(target, url, version, &schemas).await? };
-        statements.extend(schema_grants(target, &schemas).await?);
-        statements.extend(of("f").map(|r| r.text("a").to_string()));
-        return Ok(Owned { statements, extensions, role: Some(role.to_string()), note, fix: None });
-    }
     // What a new shadow holds before Reylo makes anything in it, it doesn't leave out: a server may
-    // put extensions of its own in every database it makes, a shadow included. Where no new database
-    // could be read, what a shadow holds is unknown, and the note says so, with why, rather than that
-    // everything is left out.
+    // put extensions of its own in every database it makes, a shadow included.
     let fresh = fresh_database(admin, server_url, create).await;
     let new = fresh.as_deref().unwrap_or_default();
-    let all = lacking(&rows, new);
-    if all.is_empty() {
-        return Ok(Owned::default());
-    }
+    // The role the shadows are made as (`shadow_url`'s, else the target's), and what it may do on
+    // their server: take on the role that makes the platform's objects, or give itself that role;
+    // and which of the platform's extensions the server lets a role that is no superuser create.
+    let facts = format!(
+        "select current_user::text as u, r.rolsuper::text as super, r.rolcreaterole::text as createrole, current_setting('server_version_num')::int as version,
+           exists (select 1 from pg_roles where rolname = {0})::text as made,
+           coalesce((select pg_has_role(current_user, p.oid, 'MEMBER WITH ADMIN OPTION') from pg_roles p where p.rolname = {0}), false)::text as admin,
+           coalesce((select pg_has_role(current_user, p.oid, case when current_setting('server_version_num')::int >= 160000 then 'SET' else 'MEMBER' end) from pg_roles p where p.rolname = {0}), false)::text as may,
+           coalesce((select string_agg(a.name, ' ') from pg_available_extensions a join pg_available_extension_versions v on v.name = a.name and v.version = a.default_version
+             where a.name = any (array[{1}]::text[]) and (v.trusted or not v.superuser)), '') as creatable
+         from pg_roles r where r.rolname = current_user",
+        literal(role),
+        of("x").map(|r| literal(r.text("a"))).collect::<Vec<_>>().join(", ")
+    );
+    let facts = pg_rows(admin, &facts).await?;
+    let fact = |key: &str| facts.first().map(|r| r.text(key).to_string()).unwrap_or_default();
+    let superuser = fact("super") == "true";
+    let creatable = fact("creatable");
+    let in_new = |k: &str, name: &str| new.iter().any(|f| f.text("k") == k && f.text("name") == name);
+    // What no role but a superuser gives a shadow, a role of its own or none: what a schema of the
+    // platform's that every new database has holds, and who may use it, since only its owner may make
+    // an object in it or grant on it; an extension a new database has in another schema, which stays
+    // there; and one the server lets no role but a superuser create. Where no new database could be
+    // read, none of it is known.
+    let only_superuser = |r: &&Row| {
+        fresh.is_ok()
+            && match r.text("k") {
+                "s" => !superuser && in_new("s", r.text("name")),
+                "x" => in_new("x", r.text("name")) || (!superuser && !creatable.split(' ').any(|e| e == r.text("name"))),
+                _ => false,
+            }
+    };
+    let held = lacking(rows.iter().filter(only_superuser), new);
     // The target's role, which may not act as the owner there.
     let actor = target.rows("select current_user::text as u").await?.first().map(|r| r.text("u").to_string()).unwrap_or_default();
     let opening = |lacks: &Lacks| {
@@ -2042,51 +2062,40 @@ async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url:
         format!("{LEFT_OUT} {}, owned here by {} ({roles} {actor} can't act as)", lacks.names(), and_list(&lacks.owners))
     };
     let pronouns = |lacks: &Lacks| if lacks.count() == 1 { ("it", "it") } else { ("them", "one of them") };
-    if let Err(why) = &fresh {
-        let note = format!("{}, unless every new database on the shadow server has {}: none could be made and read to check ({why})", opening(&all), pronouns(&all).0);
-        return Ok(Owned { statements: vec![], extensions: all.extensions, role: None, note: Some(note), fix: None });
+    let held_note = (!held.is_empty())
+        .then(|| format!("{}. This matters only to a migration that uses {}, which fails in a shadow database, and only a superuser of the shadow server can change that.", opening(&held), pronouns(&held).1));
+    if fact("may") == "true" {
+        let schemas: Vec<String> = of("s").map(|r| r.text("a").to_string()).collect();
+        let extensions = of("x").map(|r| (r.text("a").to_string(), r.text("b").to_string())).collect();
+        let (mut statements, note) = if schemas.is_empty() { (vec![], None) } else { platform_ddl(target, url, version, &schemas).await? };
+        statements.extend(schema_grants(target, &schemas).await?);
+        statements.extend(of("f").map(|r| r.text("a").to_string()));
+        let note = note.into_iter().chain(held_note).reduce(|a, b| format!("{a}\n{b}"));
+        return Ok(Owned { statements, extensions, role: Some(role.to_string()), note, fix: None });
     }
-    // The role the shadows are made as, which takes on the role to make it: `shadow_url`'s, else
-    // the target's; and what it may do on their server to give itself that role.
-    let facts = format!(
-        "select current_user::text as u, r.rolsuper::text as super, r.rolcreaterole::text as createrole, current_setting('server_version_num')::int as version,
-           exists (select 1 from pg_roles where rolname = {0})::text as made,
-           coalesce((select pg_has_role(current_user, p.oid, 'MEMBER WITH ADMIN OPTION') from pg_roles p where p.rolname = {0}), false)::text as admin
-         from pg_roles r where r.rolname = current_user",
-        literal(role)
-    );
-    let facts = pg_rows(admin, &facts).await?;
-    let fact = |key: &str| facts.first().map(|r| r.text(key).to_string()).unwrap_or_default();
-    let user = fact("u");
-    // A schema of the platform's that every new database on their server has holds what it holds
-    // there, and lets use it whom it lets: no role but a superuser may make an object in it or grant
-    // on it, so what a shadow lacks of it, no role the shadows take on gives them.
-    let has = |r: &&Row| r.text("k") == "s" && new.iter().any(|f| f.text("k") == "s" && f.text("name") == r.text("name"));
-    let superuser = fact("super") == "true";
-    let held = lacking(rows.iter().filter(|r| !superuser && has(r)), new);
-    let lacks = lacking(rows.iter().filter(|r| superuser || !has(r)), new);
-    let held_note = (!held.is_empty()).then(|| {
-        let lacked = |s: &str| held.usage.iter().any(|u| u == s) || held.objects.iter().any(|o| o.starts_with(&format!("{s}.")));
-        let schemas: Vec<String> = rows.iter().filter(has).map(|r| r.text("name").to_string()).filter(|s| lacked(s)).collect();
-        let schemas = if schemas.len() == 1 { format!("the schema {}", schemas[0]) } else { format!("the schemas {}", and_list(&schemas)) };
-        format!(
-            "{}. This matters only to a migration that uses {}, which fails in a shadow database. Every new database on the shadow server has {schemas} already, and only a superuser of that server can change what it holds or who may use it.",
-            opening(&held),
-            pronouns(&held).1
-        )
-    });
+    let lacks = lacking(rows.iter().filter(|r| !only_superuser(r)), new);
+    let extensions = held.extensions.iter().chain(&lacks.extensions).cloned().collect();
     if lacks.is_empty() {
-        return Ok(Owned { note: held_note, ..Owned::default() });
+        return Ok(Owned { extensions, note: held_note, ..Owned::default() });
+    }
+    // Where no new database could be read, what a shadow holds is unknown, and the note says so,
+    // with why, rather than that everything is left out.
+    if let Err(why) = &fresh {
+        let note = format!("{}, unless every new database on the shadow server has {}: none could be made and read to check ({why})", opening(&lacks), pronouns(&lacks).0);
+        return Ok(Owned { statements: vec![], extensions, role: None, note: Some(note), fix: None });
     }
     let (it, them) = pronouns(&lacks);
     let note = format!("{}. This matters only to a migration that uses {them}, which fails in a shadow database.", opening(&lacks));
     let note = held_note.into_iter().chain([note]).collect::<Vec<_>>().join("\n");
     // Postgres 16 grants a role only with its admin option, which a role that may create roles holds
-    // on each one it creates; before it, creating roles was enough to grant any.
+    // on each one it creates; before it, creating roles was enough to grant any. From 16 a grant also
+    // says the role may be taken on, which a membership granted without it keeps until it does.
+    let user = fact("u");
     let made = fact("made") == "true";
     let old = fact("version").parse::<i64>().unwrap_or(0) < 160000;
-    let may_grant = fact("super") == "true" || fact("admin") == "true" || (fact("createrole") == "true" && (!made || old));
-    let statements: Vec<String> = (!made).then(|| format!("create role {role} nologin")).into_iter().chain([format!("grant {role} to {}", crate::diff::postgres::quote_ident(&user))]).collect();
+    let may_grant = superuser || fact("admin") == "true" || (fact("createrole") == "true" && (!made || old));
+    let set = if old { "" } else { " with set true" };
+    let statements: Vec<String> = (!made).then(|| format!("create role {role} nologin")).into_iter().chain([format!("grant {role} to {}{set}", crate::diff::postgres::quote_ident(&user))]).collect();
     let (on, at) = if server_url == url { ("", "<url>") } else { (" --url <shadow_url>", "<shadow_url>") };
     let words = statements.iter().map(|s| crate::commands::shell_word(s)).collect::<Vec<_>>().join(" ");
     let fix = match (may_grant, made) {
@@ -2094,7 +2103,7 @@ async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url:
         (false, false) => (format!("To let shadow databases make {it}, connected to the shadow server as a role that may create roles"), vec![format!("reylo run --url {at} {words}")]),
         (false, true) => (format!("To let shadow databases make {it}, connected to the shadow server as a role that may grant {role}"), vec![format!("reylo run --url {at} {words}")]),
     };
-    Ok(Owned { statements: vec![], extensions: lacks.extensions, role: None, note: Some(note), fix: Some(fix) })
+    Ok(Owned { statements: vec![], extensions, role: None, note: Some(note), fix: Some(fix) })
 }
 
 /// A routine `p` (a `pg_proc` row in the schema `n`) as a migration names it: schema-qualified, with
