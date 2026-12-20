@@ -88,7 +88,7 @@ DATABASE_URL="Server=np:localhost\SQLEXPRESS;Database=app;Integrated Security=tr
 DATABASE_URL="Server=(localdb)\MSSQLLocalDB;Database=app;Trusted_Connection=True"
 ```
 
-Integrated sign-in requires Windows; on Linux and macOS, use a SQL login or [Microsoft Entra ID](#entra-id). Setting `Encrypt=true` connects to LocalDB without encryption, matching `SqlClient`.
+Windows sign-in uses Kerberos when the domain offers it and NTLM otherwise. Integrated sign-in requires Windows; on Linux and macOS, use a SQL login or [Microsoft Entra ID](#entra-id). Setting `Encrypt=true` connects to LocalDB without encryption, matching `SqlClient`.
 
 ### Connection-string keywords
 
@@ -103,6 +103,7 @@ Supported keywords:
 | `User ID` | `UID` | SQL login or Entra ID client ID |
 | `Password` | `PWD` | SQL login password or Entra ID client secret |
 | `Integrated Security` | `Trusted_Connection` | `true`, `yes`, or `SSPI` for Windows integrated sign-in |
+| `Server SPN` | `ServerSPN` | Kerberos service principal name for Windows sign-in (URL `serverSpn=`), replacing `MSSQLSvc/<host>:<port>` |
 | `Encrypt` | — | `true` (default), `false` (login only, but all of an Entra ID sign-in), or `strict` (TDS 8.0) |
 | `TrustServerCertificate` | — | Skip certificate verification (ignored when `Encrypt=strict`) |
 | `Authentication` | — | Same values as URL [`authentication=`](#entra-id) |
@@ -121,7 +122,7 @@ Keywords Reylo cannot honor are refused by name, and no error prints the passwor
 | Refused keyword | Reason |
 | --- | --- |
 | `AttachDbFilename` | Name the database with `Database=` instead |
-| `Failover Partner`, `Server SPN`, `Server Certificate` | Unsupported connection target or TLS override |
+| `Failover Partner`, `Server Certificate` | Unsupported connection target or TLS override |
 | `Column Encryption Setting=Enabled`, `User Instance=true` | Unsupported SQL Server features |
 | Non-TCP `Network Library`, ODBC `Driver` | Unsupported transport or driver keyword |
 | Non-SQL-Server keys (such as `Host=`) | Other databases take their own URL format |
