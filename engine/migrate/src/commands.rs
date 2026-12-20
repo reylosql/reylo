@@ -4372,28 +4372,23 @@ async fn fails_on_children(shadows: &mut Shadows<'_>, target: &mut Db, run: &Run
 /// takes one to the other.
 #[cfg(feature = "cli")]
 async fn schema_problems(shadows: &mut Shadows<'_>, b_lane: usize, b: &[String], schema_sql: &str, schema: &str) -> Result<Vec<Problem>, Error> {
-    let mut problems = Vec::new();
     let a_lane = shadows.lane();
     shadows.push(a_lane, [Step::script(schema, schema_sql)]);
-    let a = match shadows.lines(a_lane).await? {
-        Ok(lines) => lines,
-        Err((_, error)) => {
-            problems.push(Problem::new("schema-sql-fails", format!("On an empty database, {schema} fails")).note(error));
-            return Ok(problems);
-        }
+    let reach = match shadows.lines(a_lane).await? {
+        Ok(a) => replay_reach(shadows, (b_lane, b), (a_lane, &a), schema_sql).await?,
+        Err((_, error)) => Reach::SchemaFails(error),
     };
-    if a != b {
-        let problem = match sides(&a, b) {
-            (true, false) => Problem::new("schema-sql-ahead", "The schema is ahead of the migrations").sql(&lane_plan(shadows, b_lane, a_lane, Some(schema_sql)).await.unwrap_or_default()).fix("Write the changes to a migration", &["reylo migrate new <name>"]),
-            (false, true) => Problem::new("migrations-ahead", format!("The migrations are ahead of {schema}")).sql(&lane_plan(shadows, a_lane, b_lane, None).await.unwrap_or_default()).note(format!("Add what they make to {schema}, or take it out of the migration that makes it.")),
-            _ => Problem::new("schema-sql-disagrees", format!("The migrations and {schema} disagree"))
-                .sql(&lane_plan(shadows, b_lane, a_lane, Some(schema_sql)).await.unwrap_or_default())
-                .note(format!("Change {schema} or the migrations so that they agree."))
-                .fix(format!("Then write a migration for what only {schema} has"), &["reylo migrate new <name>"]),
-        };
-        problems.push(problem);
-    }
-    Ok(problems)
+    let problem = match reach {
+        Reach::Same => return Ok(vec![]),
+        Reach::SchemaFails(error) => Problem::new("schema-sql-fails", format!("On an empty database, {schema} fails")).note(error),
+        Reach::SchemaAhead => Problem::new("schema-sql-ahead", "The schema is ahead of the migrations").sql(&lane_plan(shadows, b_lane, a_lane, Some(schema_sql)).await.unwrap_or_default()).fix("Write the changes to a migration", &["reylo migrate new <name>"]),
+        Reach::MigrationsAhead => Problem::new("migrations-ahead", format!("The migrations are ahead of {schema}")).sql(&lane_plan(shadows, a_lane, b_lane, None).await.unwrap_or_default()).note(format!("Add what they make to {schema}, or take it out of the migration that makes it.")),
+        Reach::Differ => Problem::new("schema-sql-disagrees", format!("The migrations and {schema} disagree"))
+            .sql(&lane_plan(shadows, b_lane, a_lane, Some(schema_sql)).await.unwrap_or_default())
+            .note(format!("Change {schema} or the migrations so that they agree."))
+            .fix(format!("Then write a migration for what only {schema} has"), &["reylo migrate new <name>"]),
+    };
+    Ok(vec![problem])
 }
 
 /// The refusal for a database that differs from its history: what changed, as SQL from what the
@@ -14135,8 +14130,8 @@ fn mentions_not_null_name(sql: &str) -> bool {
 /// The fingerprint alone cannot certify an explicit name of the form Postgres generates.
 /// Only reopen cached replays when the schema could be asking for such a name.
 #[cfg(feature = "cli")]
-async fn requested_names(shadows: &mut Shadows<'_>, lane: usize, d: Dialect, sql: &str) -> Result<BTreeMap<String, String>, Error> {
-    if d != Dialect::Postgres || !mentions_not_null_name(sql) {
+async fn requested_names(shadows: &mut Shadows<'_>, lane: usize, sql: &str) -> Result<BTreeMap<String, String>, Error> {
+    if shadows.server.dialect() != Dialect::Postgres || !mentions_not_null_name(sql) {
         return Ok(BTreeMap::new());
     }
     if let Err((_, error)) = shadows.open(lane).await? {
@@ -14155,6 +14150,21 @@ async fn replay_has_names(shadows: &mut Shadows<'_>, lane: usize, names: &BTreeM
         return Ok(false);
     }
     crate::diff::postgres::has_names(shadows.db(lane), names).await
+}
+
+/// The lock, deploy's dry run and history push must agree on what the migrations reach.
+/// A name schema.sql declares can be the only difference, absent from both sets of lines.
+#[cfg(feature = "cli")]
+async fn replay_reach(shadows: &mut Shadows<'_>, (replay, made): (usize, &[String]), (schema, wanted): (usize, &[String]), sql: &str) -> Result<Reach, Error> {
+    if made == wanted {
+        let names = requested_names(shadows, schema, sql).await?;
+        return Ok(if replay_has_names(shadows, replay, &names).await? { Reach::Same } else { Reach::SchemaAhead });
+    }
+    Ok(match sides(made, wanted) {
+        (false, true) => Reach::SchemaAhead,
+        (true, false) => Reach::MigrationsAhead,
+        _ => Reach::Differ,
+    })
 }
 
 /// The lock as the database's history makes it: the migrations it ran, in its order, with
@@ -14180,22 +14190,14 @@ async fn locked(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, files: &
         let theirs = shadows.lane();
         shadows.push(theirs, [Step::script(&opts.schema_shown(), sql)]);
         let reach = match (shadows.lines(ours).await?, shadows.lines(theirs).await?) {
-            (Ok(a), Ok(b)) if a == b => {
-                let names = requested_names(shadows, theirs, db.dialect(), sql).await?;
-                if replay_has_names(shadows, ours, &names).await? { Reach::Same } else { Reach::SchemaAhead }
-            }
             // A database that has schema.sql and not what its migrations make (db push made it) has
             // what the next migration writes, whatever changed. What it doesn't compare (a comment)
             // can match both.
-            (Ok(a), Ok(b)) if {
+            (Ok(a), Ok(b)) if a != b && {
                 let live = catalog(db).await?;
                 crate::catalog::same_schema(&live, &b) && !crate::catalog::same_schema(&live, &a)
             } => Reach::SchemaAhead,
-            (Ok(a), Ok(b)) => match sides(&a, &b) {
-                (false, true) => Reach::SchemaAhead,
-                (true, false) => Reach::MigrationsAhead,
-                _ => Reach::Differ,
-            },
+            (Ok(a), Ok(b)) => replay_reach(shadows, (ours, &a), (theirs, &b), sql).await?,
             (_, Err((_, e))) => Reach::SchemaFails(e),
             (Err(_), Ok(_)) => Reach::Differ,
         };
@@ -14537,7 +14539,7 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
                     if !changed && !order_sensitive(&sql, d).is_empty() {
                         continue;
                     }
-                    let mut requested = requested_names(shadows, lane, d, &sql).await?;
+                    let mut requested = requested_names(shadows, lane, &sql).await?;
                     requested.retain(|id, name| before.get(id) != Some(name));
                     // The structure is already in place. Undoing and rerunning an ADD COLUMN
                     // just to correct its constraint's name would throw away the column's rows.
@@ -14903,7 +14905,7 @@ async fn db_push_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Optio
     let wanted = catalog(shadows.db(s_lane)).await?;
     let now = crate::catalog::without_extra_children(&catalog(db).await?, &wanted);
     unmodeled_note("Reylo doesn't fully compare these in schema.sql, so a push can leave them, or a change to them, out: check them by hand", &crate::catalog::unmodeled(shadows.db(s_lane), true).await?, log);
-    let names = requested_names(shadows, s_lane, db.dialect(), schema_sql).await?;
+    let names = requested_names(shadows, s_lane, schema_sql).await?;
     if now != wanted || !crate::diff::postgres::has_names(db, &names).await? {
         let target = read_target(shadows.db(s_lane), Some(schema_sql)).await?;
         let counts = table_rows(db).await?;

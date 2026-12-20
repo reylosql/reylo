@@ -4974,6 +4974,7 @@ on!(
     a_suggested_command_says_blocking_where_its_migration_needs_it,
     a_column_renamed_with_its_declared_not_null_renames_it_once,
     not_nulls_named_before_a_rename_are_left_as_postgres_named_them,
+    a_replay_must_reach_a_declared_not_null_name,
     not_null_names_disambiguate_rewinds_and_are_checked_on_push,
     a_suggested_blocking_names_the_rewrite_it_accepts,
     a_not_null_renamed_with_its_table_leaves_a_held_name_alone,
@@ -7305,6 +7306,30 @@ mod adversarial {
         assert!(sql.contains("rename to t_newest") && sql.contains("rename column held to grip") && !sql.contains("_not_null") && !sql.contains("set default"), "{sql}");
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         assert_eq!(p.rows("select grip::text as g from t_newest").await[0].text("g"), "7");
+    }
+
+    pub async fn a_replay_must_reach_a_declared_not_null_name(mut p: P) {
+        p.linear();
+        p.file("20261027100000_users.sql", "create table users (given text not null);");
+        p.file("20261027110000_rename.sql", "alter table users rename column given to first_name;");
+        p.schema("create table users (first_name text not null);");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        p.output();
+
+        // The same catalog lines, but now the schema requests a particular name.
+        p.schema("create table users (first_name text constraint first_name_not_null not null);");
+        let (code, out) = p.check_every_way().await;
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("The schema is ahead of the migrations") && out.contains("rename constraint users_given_not_null to first_name_not_null"), "{out}");
+        assert_eq!(p.history_push().await, 1, "{}", p.peek());
+        assert_has!(p.output(), "rename constraint users_given_not_null to first_name_not_null");
+        assert_eq!(p.migrate().await, 1, "{}", p.peek());
+
+        p.file("20261027120000_name.sql", "alter table users rename constraint users_given_not_null to first_name_not_null;");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
     }
 
     pub async fn not_null_names_disambiguate_rewinds_and_are_checked_on_push(mut p: P) {
