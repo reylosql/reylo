@@ -679,6 +679,8 @@ export class Session {
   async #release(): Promise<void> {
     const io = this.#io;
     this.#io = undefined;
+    // The next live-only build needs a fingerprint of its own, even within SCHEMA_TTL.
+    if (this.project.requireLive) this.#schema = undefined;
     if (io) await io.then((i) => i.close()).catch(() => {});
   }
 

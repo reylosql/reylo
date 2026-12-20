@@ -52,6 +52,7 @@ const OFFLINE_TTL: Duration = Duration::from_secs(60);
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 struct Session<C, D> {
     url: String,
+    require_live: bool,
     conn: Option<C>,
     /// The schema's fingerprint, or why the database could not be reached, and when.
     schema: Option<(Result<String, String>, SystemTime)>,
@@ -104,12 +105,12 @@ fn runtime() -> Result<&'static tokio::runtime::Runtime, String> {
     Ok(RUNTIME.get().expect("set above"))
 }
 
-/// The session for `url`, a new one where the last expansion named another database.
+/// Do not carry a fingerprint across a change of database or live requirement.
 #[cfg(any(feature = "postgres", feature = "mysql"))]
-fn session<C, D>(cell: &'static Mutex<Option<Session<C, D>>>, url: &str) -> MutexGuard<'static, Option<Session<C, D>>> {
+fn session<C, D>(cell: &'static Mutex<Option<Session<C, D>>>, url: &str, require_live: bool) -> MutexGuard<'static, Option<Session<C, D>>> {
     let mut guard = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if guard.as_ref().map_or(true, |s| s.url != url) {
-        *guard = Some(Session { url: url.to_string(), conn: None, schema: None, answers: AnswerCache::default() });
+    if guard.as_ref().map_or(true, |s| s.url != url || s.require_live != require_live) {
+        *guard = Some(Session { url: url.to_string(), require_live, conn: None, schema: None, answers: AnswerCache::default() });
     }
     guard
 }
@@ -205,14 +206,14 @@ fn recorded(dir: &Path, cwd: &Path, sql: &str, url: Option<&str>) -> Result<(Dia
     let analysis = match dialect {
         #[cfg(feature = "postgres")]
         Dialect::Postgres => runtime()?.block_on(async {
-            let mut guard = session(&POSTGRES, &url);
+            let mut guard = session(&POSTGRES, &url, located.require_live);
             postgres(&located, &queries, sql, guard.as_mut().expect("made by session")).await
         })?,
         #[cfg(feature = "sqlite")]
         Dialect::Sqlite => sqlite(&located, &queries, &url, sql)?,
         #[cfg(feature = "mysql")]
         Dialect::Mysql => runtime()?.block_on(async {
-            let mut guard = session(&MYSQL, &url);
+            let mut guard = session(&MYSQL, &url, located.require_live);
             mysql(&located, &queries, sql, guard.as_mut().expect("made by session")).await
         })?,
         #[allow(unreachable_patterns)]
@@ -718,6 +719,16 @@ fn sha256(text: &str) -> String {
 mod tests {
     use super::{exclude, home, newest_entry, offline_entry, old_lock, place, read_entry, sha256, unverified_line, utc_day, ENTRY_VERSION};
     use serde_json::json;
+
+    #[cfg(any(feature = "postgres", feature = "mysql"))]
+    #[test]
+    fn a_change_in_the_live_requirement_starts_a_new_session() {
+        use super::{session, Mutex, Session};
+        static CELL: Mutex<Option<Session<(), ()>>> = Mutex::new(None);
+        session(&CELL, "db", false).as_mut().unwrap().conn = Some(());
+        assert!(session(&CELL, "db", false).as_ref().unwrap().conn.is_some());
+        assert!(session(&CELL, "db", true).as_ref().unwrap().conn.is_none());
+    }
 
     #[test]
     fn an_entry_with_an_error_no_analysis_is_kept_with_is_read_as_none() {

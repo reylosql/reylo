@@ -54,11 +54,16 @@ test("REYLO_REQUIRE_LIVE keeps verified cache hits but refuses both offline path
   const live = { ...env, REYLO_REQUIRE_LIVE: "1" };
   const first = await analyze(root, live, SELECT);
   assert.ok(first.ok && first.source === "database");
-  const hit = await analyze(root, live, SELECT);
+  const build = await Session.for(root, live);
+  const hit = await build.analyze(SELECT);
   assert.ok(hit.ok && hit.source === "cache" && !hit.unverified);
+  await build.release();
   const invalid = await analyze(root, { ...env, REYLO_REQUIRE_LIVE: "typo" }, SELECT);
   assert.ok(!invalid.ok && invalid.message.includes("REYLO_REQUIRE_LIVE"));
   renameSync(join(root, "app.db"), join(root, "gone.db"));
+  const next = await (await Session.for(root, live)).analyze(SELECT);
+  assert.ok(!next.ok && next.message.includes("REYLO_REQUIRE_LIVE"));
+  await build.close();
   for (const url of [env, {}]) {
     const normal = await Session.for(root, { ...url, REYLO_REQUIRE_LIVE: "0" });
     const cached = await normal.analyze(SELECT);
