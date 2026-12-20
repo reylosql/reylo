@@ -57,9 +57,11 @@ DATABASE_URL="$server/rust_docs" MIGRATE_URL="$server/rust_docs_migrate" cargo r
 echo '::endgroup::'
 echo '::group::demo-mysql, on MySQL'
 DATABASE_URL="$mysql/rust_demo" cargo run -q -p demo-mysql --features live
+SQLX_OFFLINE=1 DATABASE_URL="$server/rust_demo_empty" cargo build -q -p demo-mysql --features live
 echo '::endgroup::'
 echo '::group::demo-sqlite, on SQLite'
 DATABASE_URL=sqlite:demo.db cargo run -q -p demo-sqlite --features live
+REYLO_OFFLINE=true DATABASE_URL="$server/rust_demo_empty" cargo build -q -p demo-sqlite --features live
 bash rust/demo-sqlite/refresh.sh
 echo '::endgroup::'
 echo '::group::demo-codegen, reylo generate and reylo-build'
@@ -77,7 +79,10 @@ echo '::group::demo-codegen, reylo generate and reylo-build'
     exit 1
   fi
   grep -q 'get_user.sql: Offline (REYLO_OFFLINE in the environment)' "$fresh/missing.log" || { cat "$fresh/missing.log"; exit 1; }
+  # Resolution itself would execute this command; a connection failure would be too late.
+  printf '%s\n' 'direct_url: "$(exit 1)"' > "$fresh/.reylo.yaml"
   ../../target/debug/reylo generate:rust-sqlx "$fresh/get_user.sql" --out "$fresh/report.rs" --url "$server/rust_demo"
+  ../../target/debug/reylo generate:rust-sqlx "$fresh/get_user.sql" --out "$fresh/report.rs"
 )
 DATABASE_URL="$server/rust_demo" cargo run -q -p demo-codegen --features live
 # Cargo stores each watched variable's value. A change to the URL alone must leave the
