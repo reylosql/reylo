@@ -176,7 +176,13 @@ export class Session {
     // no part of the key.
     const key = JSON.stringify([project, engine instanceof MissingEngine ? engine.message : null]);
     let session = sessions.get(key);
-    if (!session) sessions.set(key, (session = new Session(engine, project, BUILD_IDLE, dir, env, url, from)));
+    // Each compilation has one environment snapshot (buildEnvironment). A new strict build must
+    // open the database even if the previous build has not released its connection yet.
+    if (!session || (project.requireLive && session.#env !== env)) {
+      const previous = session;
+      sessions.set(key, (session = new Session(engine, project, BUILD_IDLE, dir, env, url, from)));
+      if (previous && !previous.#busy) await previous.release();
+    }
     return session;
   }
 
