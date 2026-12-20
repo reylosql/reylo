@@ -4462,20 +4462,30 @@ async fn drift(shadows: &mut Shadows<'_>, target: &mut Db, run: &Run<'_>, checkp
 /// Where the database has, on top of `ran`, exactly what a pending migration other than the next
 /// makes: a change made outside the migrations, written since as one that the lock runs after others
 /// this database hasn't run. It is recorded where the order can move to run it first, as this
-/// database did. The index in `pending` of the newest such, of the last three.
+/// database did. Try the last three, and any earlier one that could have changed a name
+/// the catalog lines omit: missing that change can let a backfill before it go unrun.
 #[cfg(feature = "cli")]
 async fn behind(shadows: &mut Shadows<'_>, ran: &[Migration], pending: &[Migration], target: &mut Db, live: &[String]) -> Result<Option<usize>, Error> {
-    let lane = shadows.lane();
-    shadows.push(lane, ran.iter().map(Step::of));
-    let Ok(before) = shadows.lines(lane).await? else { return Ok(None) };
-    for j in (1..pending.len()).rev().take(3) {
+    let base = shadows.lane();
+    shadows.push(base, ran.iter().map(Step::of));
+    let Ok(before) = shadows.lines(base).await? else { return Ok(None) };
+    let postgres = target.dialect() == Dialect::Postgres;
+    for j in (1..pending.len()).rev().filter(|&j| pending.len() - j <= 3 || postgres && mentions_not_null_name(&pending[j].sql)) {
         let lane = shadows.lane();
         let prefix = ran.iter().chain([&pending[j]]);
         shadows.push(lane, prefix.clone().map(Step::of));
         if let Ok(lines) = shadows.lines(lane).await? {
+            if !crate::catalog::same_schema(live, &lines) {
+                continue;
+            }
+            let names = compared_names(shadows, lane, prefix, live, &lines).await?;
+            if !crate::diff::postgres::has_names(target, &names).await? {
+                continue;
+            }
             // Only one whose change the database shows ran here ahead of the others: one it doesn't
             // show (a partition it lacks, or one dropped since) matches it with the change or without.
-            if crate::catalog::same_schema(live, &lines) && ran_shown(live, &before, &lines, &lines) == Some(true) && names_in_place(shadows, lane, prefix, target, live, &lines).await? {
+            // A name on the live column that the replay lacked before this migration counts too.
+            if ran_shown(live, &before, &lines, &lines) == Some(true) || !names.is_empty() && shadows.open(base).await?.is_ok() && !crate::diff::postgres::has_names(shadows.db(base), &names).await? {
                 return Ok(Some(j));
             }
         }
@@ -4712,9 +4722,9 @@ async fn behind_problem(shadows: &mut Shadows<'_>, target: &mut Db, url: &str, r
     let (mut change, mut sql) = (None, None);
     if let Ok(Ok(())) = shadows.open(lane).await {
         shadows.taint(lane);
-        change = scoped_change(target, shadows.db(lane), &[]).await;
+        change = scoped_change(target, shadows.db(lane), &[], Some(&it.sql)).await;
         if change.is_none() {
-            sql = plan_text(shadows.db(lane), target, None).await;
+            sql = plan_text(shadows.db(lane), target, Some(&it.sql)).await;
         }
     }
     let (sql, undo, lost) = match change {
@@ -9322,7 +9332,10 @@ async fn history_push_locked(db: &mut Db, server: &mut Server, opts: &Options, i
     let unproven = |n: usize| history_run.is_some_and(|h| (h.min(n)..n).any(|i| unseen(&live, &stages[i], &stages[i + 1], &stages[n], &order[i], d) && !ran(&order[i])));
     let mut moved: Option<(Vec<Migration>, usize, String, String)> = None;
     let mut unskipped: Option<String> = None;
-    if let Some(h) = history_run.filter(|&h| !init && h < order.len() && matched.is_none_or(unproven)) {
+    // Before any explicit rename the name is unconstrained. That earlier prefix can
+    // still match after a later hotfix, even one that supersedes an already recorded name.
+    let later_name = |h: usize| d == Dialect::Postgres && matched.is_some_and(|n| n <= h) && order[h + 1..].iter().any(|m| mentions_not_null_name(&m.sql));
+    if let Some(h) = history_run.filter(|&h| !init && h < order.len() && (matched.is_none_or(unproven) || later_name(h))) {
         let found = match behind(&mut shadows, &order[..h], &order[h..], db, &live).await {
             Ok(Some(j)) => unmovable(&mut shadows, &order[..h], &order[h..], j, d).await.map(|why| Some((j, why))),
             other => other.map(|_| None),
@@ -10534,7 +10547,7 @@ async fn read_target(db: &mut Db, declared: Option<&str>) -> Result<Target, Erro
         if let Some(sql) = declared {
             crate::diff::postgres::declare(db, &mut schema, sql).await?;
         } else {
-            crate::diff::postgres::replay_names(&mut schema);
+            crate::diff::postgres::replay_names(&mut schema, None);
         }
         indexes = crate::diff::postgres::index_names(db).await?;
     }
@@ -14157,13 +14170,18 @@ async fn prefix_names<'a>(shadows: &mut Shadows<'_>, lane: usize, files: impl It
 /// Before recording a matching prefix, check the names that prefix asked for, not the
 /// names at the end of the whole replay. As in the catalog comparison, a missing child is data.
 #[cfg(feature = "cli")]
-async fn names_in_place<'a>(shadows: &mut Shadows<'_>, lane: usize, files: impl Iterator<Item = &'a Migration> + Clone, target: &mut Db, live: &[String], made: &[String]) -> Result<bool, Error> {
+async fn compared_names<'a>(shadows: &mut Shadows<'_>, lane: usize, files: impl Iterator<Item = &'a Migration> + Clone, live: &[String], made: &[String]) -> Result<BTreeMap<String, String>, Error> {
     let mut names = prefix_names(shadows, lane, files).await?;
-    if names.is_empty() {
-        return Ok(true);
+    if !names.is_empty() {
+        let missing = crate::catalog::child_tables(made).difference(&crate::catalog::child_tables(live)).cloned().collect();
+        names.retain(|id, _| !crate::catalog::of_any(id, &missing));
     }
-    let missing = crate::catalog::child_tables(made).difference(&crate::catalog::child_tables(live)).cloned().collect();
-    names.retain(|id, _| !crate::catalog::of_any(id, &missing));
+    Ok(names)
+}
+
+#[cfg(feature = "cli")]
+async fn names_in_place<'a>(shadows: &mut Shadows<'_>, lane: usize, files: impl Iterator<Item = &'a Migration> + Clone, target: &mut Db, live: &[String], made: &[String]) -> Result<bool, Error> {
+    let names = compared_names(shadows, lane, files, live, made).await?;
     crate::diff::postgres::has_names(target, &names).await
 }
 
@@ -14313,7 +14331,7 @@ async fn unexplained(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, kep
     let mut undo = None;
     if let Ok(Ok(())) = shadows.open(ran).await {
         shadows.taint(ran);
-        match scoped_change(db, shadows.db(ran), &explaining).await {
+        match scoped_change(db, shadows.db(ran), &explaining, None).await {
             Some((sql, statements, _)) => {
                 problem = problem.sql(&sql);
                 undo = Some(statements);
@@ -14357,10 +14375,15 @@ async fn unexplained(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, kep
 /// else stays as it is on the database. Last, what the undo loses: each table or column it drops or
 /// narrows, by name. None where nothing would change.
 #[cfg(feature = "cli")]
-async fn scoped_change(db: &mut Db, history: &mut Db, explaining: &[crate::diff::Schema]) -> Option<(String, Vec<String>, Vec<String>)> {
+async fn scoped_change(db: &mut Db, history: &mut Db, explaining: &[crate::diff::Schema], hotfix: Option<&str>) -> Option<(String, Vec<String>, Vec<String>)> {
     let mut current = crate::diff::read(db).await.ok()?;
     current.live = true;
     let mut target = crate::diff::read(history).await.ok()?;
+    // Undo a hotfix's explicit names, not unrelated names left by ordinary column renames.
+    if let Some(sql) = hotfix.filter(|sql| db.dialect() == Dialect::Postgres && mentions_not_null_name(sql)) {
+        crate::diff::postgres::declare(db, &mut current, sql).await.ok()?;
+        crate::diff::postgres::replay_names(&mut target, Some(&crate::diff::postgres::requested_names(&current)));
+    }
     let ids: std::collections::BTreeSet<String> = current.objects.keys().chain(target.objects.keys()).cloned().collect();
     let def = |o: Option<&crate::diff::Object>| o.map(|o| o.def.clone());
     let mut kept: Vec<(String, Option<crate::diff::Object>)> = Vec::new();

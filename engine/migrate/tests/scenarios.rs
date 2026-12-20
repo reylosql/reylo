@@ -4976,6 +4976,7 @@ on!(
     not_nulls_named_before_a_rename_are_left_as_postgres_named_them,
     a_replay_must_reach_a_declared_not_null_name,
     history_push_records_a_not_null_rename_only_where_it_ran,
+    a_not_null_hotfix_cannot_stand_in_for_a_backfill,
     not_null_names_disambiguate_rewinds_and_are_checked_on_push,
     a_suggested_blocking_names_the_rewrite_it_accepts,
     a_not_null_renamed_with_its_table_leaves_a_held_name_alone,
@@ -7382,6 +7383,45 @@ mod adversarial {
         assert_eq!(p.history().await, [users, name, later]);
         assert_eq!(p.locked(), [users, name, later, notes]);
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    }
+
+    pub async fn a_not_null_hotfix_cannot_stand_in_for_a_backfill(mut p: P) {
+        p.linear();
+        let (users, fill, name) = ("20261027100000_users.sql", "20261027110000_fill.sql", "20261027120000_name.sql");
+        p.file(users, "create table users (first_name text not null);");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.exec("insert into users values ('before')").await;
+        let rename = "alter table users rename constraint users_first_name_not_null to first_name_not_null;";
+        p.file(fill, "update users set first_name = 'after';");
+        p.file(name, rename);
+        p.lock(&[users, fill, name]);
+        p.schema("create table users (first_name text constraint first_name_not_null not null);");
+        p.exec(rename).await;
+        p.output();
+        assert_eq!(p.history_push().await, 1, "{}", p.peek());
+        let out = p.output();
+        assert_has!(&out, "changes data, which can run differently");
+        assert_eq!(p.history().await, [users]);
+        assert_eq!(p.locked(), [users, fill, name]);
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "before");
+        p.exec(&undo_on(&out)).await;
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "after");
+
+        // A later name alone can show that the hotfix ran, even though the catalog lines
+        // also match the run before the first rename. Keep that earlier migration recorded.
+        let (notes, later) = ("20261027130000_notes.sql", "20261027140000_later.sql");
+        let again = "alter table users rename constraint first_name_not_null to given_name_not_null;";
+        p.file(notes, "create table notes (id int);");
+        p.file(later, again);
+        p.lock(&[users, fill, name, notes, later]);
+        p.schema("create table users (first_name text constraint given_name_not_null not null); create table notes (id int);");
+        p.exec(again).await;
+        assert_eq!(p.history_push().await, 0, "{}", p.peek());
+        assert_eq!(p.history().await, [users, fill, name, later]);
+        assert_eq!(p.locked(), [users, fill, name, later, notes]);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("comment on constraint given_name_not_null on users is null").await;
     }
 
     pub async fn not_null_names_disambiguate_rewinds_and_are_checked_on_push(mut p: P) {
