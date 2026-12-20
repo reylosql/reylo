@@ -482,8 +482,9 @@ fn cast_around(written: &str, dialect: Dialect, spot: Spot, server: &Server) -> 
         b if integer_type(b) => cast("SIGNED"),
         "numeric" | "decimal" | "dec" | "fixed" => cast(&format!("DECIMAL{modifiers}")),
         "float" if !modifiers.is_empty() => cast(if single_float(written, modifiers)? { "FLOAT" } else { "DOUBLE" }),
-        "float4" | "real" | "float" => cast("FLOAT"),
-        "float8" | "double" | "double precision" => cast("DOUBLE"),
+        // A bare `float` is Postgres's double precision, MySQL's DOUBLE.
+        "float4" | "real" => cast("FLOAT"),
+        "float" | "float8" | "double" | "double precision" => cast("DOUBLE"),
         // A CAST to CHAR takes the connection's collation with IMPLICIT coercibility
         // (`utf8mb4_unicode_ci` under mysql2), which a column of another one refuses to compare
         // with ("Illegal mix of collations"), while a bare placeholder is COERCIBLE and takes the
@@ -2685,10 +2686,10 @@ mod tests {
     #[test]
     fn a_float_cast_keeps_the_precision_written() {
         // `float(n)` is single precision to 24 bits and double to 53, as Postgres reads it, in each
-        // dialect's own spelling; a bare `float` keeps the dialect's own meaning.
+        // dialect's own spelling; a bare `float` is double precision, as on Postgres.
         let expanded = |sql: &str, dialect: Dialect| expand(sql, find(sql, dialect, &Server::default()).unwrap(), dialect, &Server::default()).sql;
         let sql = "select :a::float(24), :b::float(25), :c::float(53), :d::float, :e::real";
-        assert_eq!(expanded(sql, Dialect::Mysql), "select CAST(:a AS FLOAT), CAST(:b AS DOUBLE), CAST(:c AS DOUBLE), CAST(:d AS FLOAT), CAST(:e AS FLOAT)");
+        assert_eq!(expanded(sql, Dialect::Mysql), "select CAST(:a AS FLOAT), CAST(:b AS DOUBLE), CAST(:c AS DOUBLE), CAST(:d AS DOUBLE), CAST(:e AS FLOAT)");
         assert_eq!(expanded(sql, Dialect::Sqlserver), "select CAST(:a AS real), CAST(:b AS float), CAST(:c AS float), CAST(:d AS float), CAST(:e AS real)");
         assert_eq!(expanded("select :a::FLOAT ( 24 ), :b::float(053)", Dialect::Sqlserver), "select CAST(:a AS real), CAST(:b AS float)");
         // SQLite has one floating-point type, REAL, of 53 bits.
