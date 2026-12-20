@@ -909,7 +909,7 @@ async fn stored_catalog(db: &mut Db, name: &str) -> Result<Option<Vec<String>>, 
 
 /// The live schema's fingerprint, stored on `name`'s row with the lines it is of.
 async fn store_fingerprint(db: &mut Db, name: &str) -> Result<(), Error> {
-    let lines = catalog(db).await?;
+    let lines = crate::catalog::observed(db).await?;
     let value = fingerprint_of(db, &lines).await?;
     set_fingerprint(db, name, &value).await?;
     store_catalog(db, name, &lines).await
@@ -4149,7 +4149,7 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
     // what it holds besides is no business of theirs. A dry run still replays the history, so it
     // reads the schema it tries the pending migrations against.
     let compare = opts.drift_check;
-    let live: Vec<String> = if compare || server.is_some() { catalog(db).await?.into_iter().filter(|l| !leftovers.iter().any(|x| l.starts_with(&x.line))).collect() } else { vec![] };
+    let live: Vec<String> = if compare || server.is_some() { crate::catalog::observed(db).await?.into_iter().filter(|l| !leftovers.iter().any(|x| l.starts_with(&x.line))).collect() } else { vec![] };
     let stored = applied.last().and_then(|r| r.fingerprint.clone()).filter(|_| compare);
     // A run cut off after a migration committed, before it read the schema the migration left: one
     // that left the schema as it is goes on.
@@ -4245,7 +4245,22 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
         // which, and one that landed is recorded, as the row it started says it ran.
         let started: Vec<String> = history.iter().filter(|r| !r.applied).map(|r| r.name.clone()).collect();
         let deploys = pending.clone();
-        let mut run = Run { live: &live, url: &opts.url, schema_sql: schema_sql.as_deref(), schema: opts.schema_shown(), applied_files: &applied_files, records, pending, started, landed: vec![], untried: None, compare, d };
+        // The shadow may legitimately have different generated names. Compare those only
+        // with what this database recorded, before reducing the live catalog to portable lines.
+        let mut name_drift = None;
+        if d == Dialect::Postgres && unchanged == Some(false) && !unread {
+            if let Some(last) = applied.last() {
+                if let Some(stored) = stored_catalog(db, &last.name).await? {
+                    let names = |lines: Vec<String>| lines.into_iter().filter(|l| l.starts_with(crate::catalog::LOCAL_NOT_NULL)).collect::<Vec<_>>();
+                    let (before, now) = (names(stored), names(fingerprinted(&live, d)));
+                    if before != now {
+                        name_drift = Some(changed_lines(&before, &now, d));
+                    }
+                }
+            }
+        }
+        let live = crate::catalog::portable(live);
+        let mut run = Run { live: &live, name_drift, url: &opts.url, schema_sql: schema_sql.as_deref(), schema: opts.schema_shown(), applied_files: &applied_files, records, pending, started, landed: vec![], untried: None, compare, d };
         let result = check_in_shadows(&mut shadows, db, &mut run).await;
         shadows.finish().await;
         let problems: Vec<Problem> = cut_off.into_iter().chain(result?).collect();
@@ -4256,6 +4271,7 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
 /// What a check holds the shadows against.
 struct Run<'a> {
     live: &'a [String],
+    name_drift: Option<Vec<String>>,
     /// The target's URL, which a refusal's commands name it by.
     url: &'a str,
     schema_sql: Option<&'a str>,
@@ -4300,7 +4316,7 @@ async fn check_in_shadows(shadows: &mut Shadows<'_>, target: &mut Db, run: &mut 
         Ok(lines) => lines,
         Err((m, error)) => return Ok(vec![Problem::new("replay-fails", format!("Migration {m} fails when the migrations run from scratch")).note(error)]),
     };
-    if run.compare && !crate::catalog::same_schema(run.live, &checkpoint) {
+    if run.compare && (run.name_drift.is_some() || !crate::catalog::same_schema(run.live, &checkpoint)) {
         return drift(shadows, target, run, &checkpoint).await;
     }
     shadows.push(b_lane, run.pending.iter().map(Step::of));
@@ -4409,10 +4425,16 @@ async fn drift(shadows: &mut Shadows<'_>, target: &mut Db, run: &Run<'_>, checkp
             }
         }
     }
+    let names_only = run.name_drift.is_some() && only_live.is_empty() && only_history.is_empty();
     let mut hint = Vec::new();
     for j in 1..=run.pending.len().min(3) {
-        if !run.pending[..j].iter().all(|m| data_statements(&m.sql, run.d).is_empty()) {
+        let sql = &run.pending[j - 1].sql;
+        let writes = if names_only { order_sensitive(sql, run.d) } else { data_statements(sql, run.d) };
+        if !writes.is_empty() {
             break;
+        }
+        if names_only && !mentions_not_null_name(sql) {
+            continue;
         }
         let lane = shadows.lane();
         let prefix = run.applied_files.iter().chain(&run.records).chain(&run.pending[..j]);
@@ -4445,6 +4467,11 @@ async fn drift(shadows: &mut Shadows<'_>, target: &mut Db, run: &Run<'_>, checkp
     }
     let mut problem = Problem::new("database-drift", CHANGED_OUTSIDE);
     problem = if sql.is_empty() { problem.lines(changed_lines(&checkpoint, &live, run.d)) } else { problem.sql(&sql) };
+    if only_live.is_empty() && only_history.is_empty() {
+        if let Some(lines) = &run.name_drift {
+            problem = problem.lines(lines.clone());
+        }
+    }
     if !hint.is_empty() {
         let lead = if hint.len() == 1 { format!("Migration {} makes exactly this change: record it here without running it", hint[0]) } else { format!("Migrations {} make exactly this change: record them here without running them", hint.join(" and ")) };
         problem = problem.fix(lead, &["reylo migrate history push"]);
@@ -4647,6 +4674,11 @@ fn ran_shown(live: &[String], before: &[String], after: &[String], end: &[String
 /// end.
 #[cfg(feature = "cli")]
 fn unseen(live: &[String], before: &[String], after: &[String], end: &[String], m: &Migration, d: Dialect) -> bool {
+    // A type change with USING can rewrite every row while leaving the type unchanged.
+    // Neither a later rename nor a name in that file shows that the rewrite ran.
+    if d == Dialect::Postgres && before == after {
+        return !order_sensitive(&m.sql, d).is_empty();
+    }
     !data_statements(&m.sql, d).is_empty() || ran_shown(live, before, after, end) == Some(false)
 }
 
@@ -9254,8 +9286,9 @@ async fn history_push_locked(db: &mut Db, server: &mut Server, opts: &Options, i
         return Ok(refuse(&agreement, log));
     }
     // The run the database's history says it ran, where that is how the order starts.
+    // A file renamed since is still evidence of the run if its statements identify it.
     let applied: Vec<&HistoryRow> = before_rows.iter().filter(|r| r.applied).collect();
-    let history_run = (!applied.is_empty() && applied.len() <= order.len() && applied.iter().zip(&order).all(|(r, f)| r.name == f.name && same_statements(&r.sql, &f.sql, d))).then_some(applied.len());
+    let history_run = (!applied.is_empty() && applied.len() <= order.len() && applied.iter().zip(&order).all(|(r, f)| started_file(r, &files, d).is_some_and(|found| found.name == f.name))).then_some(applied.len());
     // The replay after each migration, from none: the longest run that equals the database, and
     // else the one closest to it: the history's run where it is as close as any, since a migration
     // that changes no schema leaves the run before it just as close.
@@ -9272,9 +9305,15 @@ async fn history_push_locked(db: &mut Db, server: &mut Server, opts: &Options, i
         for k in 0..=order.len() {
             let now = crate::catalog::without_comments(&catalog(shadows.db(lane)).await?);
             stages.push(now.clone());
-            if crate::catalog::same_schema(&live, &now) && names_in_place(&mut shadows, lane, order[..k].iter(), db, &live, &now).await? {
+            let same = crate::catalog::same_schema(&live, &now);
+            if same && names_in_place(&mut shadows, lane, order[..k].iter(), db, &live, &now).await? {
                 matches.push(k);
             } else {
+                // A name alone changed since the recorded run. An older prefix that never
+                // specified that name is no evidence that this database undid its migrations.
+                if same && Some(k) == history_run {
+                    matches.clear();
+                }
                 let (here, now) = crate::catalog::comparable(&live, &now);
                 let (a, b) = difference(&now, &here);
                 if Some(k) == history_run {
@@ -9316,7 +9355,8 @@ async fn history_push_locked(db: &mut Db, server: &mut Server, opts: &Options, i
     // One the history says ran, as written, stays recorded, and so does one a cut-off run started,
     // under its name or renamed since: where its change is in place, or the schema can't say, a
     // deploy refused to run it again, and this command is how it is recorded as run.
-    let ran = |m: &Migration| before_rows.iter().any(|r| if r.applied { r.name == m.name && same_statements(&r.sql, &m.sql, d) } else { started_file(r, &files, d).is_some_and(|f| f.name == m.name) });
+    let known: BTreeSet<_> = before_rows.iter().filter_map(|r| started_file(r, &files, d).map(|f| &f.name)).collect();
+    let ran = |m: &Migration| known.contains(&m.name);
     let matched = matches.last().copied().map(|mut n| {
         while n > 0 && matches.contains(&(n - 1)) && !ran(&order[n - 1]) && unseen(&live, &stages[n - 1], &stages[n], &stages[n], &order[n - 1], d) {
             n -= 1;
@@ -9396,7 +9436,20 @@ async fn history_push_locked(db: &mut Db, server: &mut Server, opts: &Options, i
         let lane = shadows.lane();
         shadows.push(lane, order[..k].iter().map(Step::of));
         let mut sql = None;
+        let mut detail = changed_lines(&lines, &live, d);
         if let Ok(Ok(())) = shadows.open(lane).await {
+            // The portable catalogs can agree while a name this prefix specified differs.
+            if d == Dialect::Postgres && crate::catalog::same_schema(&live, &lines) {
+                if let (Ok(wanted), Ok(here)) = (compared_names(&mut shadows, lane, order[..k].iter(), &live, &lines).await, crate::diff::postgres::column_names(db).await) {
+                    for (id, name) in wanted {
+                        if let Some(actual) = here.get(&id).filter(|n| **n != name) {
+                            let column = id.strip_prefix("column ").unwrap_or(&id);
+                            let line = |n: &str| crate::catalog::local_not_null(column, &unquoted(n, d));
+                            detail.extend(changed_lines(&[line(&name)], &[line(actual)], d));
+                        }
+                    }
+                }
+            }
             shadows.taint(lane);
             sql = plan_text(shadows.db(lane), db, None).await;
         }
@@ -9405,7 +9458,7 @@ async fn history_push_locked(db: &mut Db, server: &mut Server, opts: &Options, i
         let problem = Problem::new("history-push-no-match", "This database's schema matches no point in the migrations").note(closest);
         let problem = match sql {
             Some(sql) => problem.sql(&sql),
-            None => problem.lines(changed_lines(&lines, &live, d)),
+            None => problem.lines(detail),
         };
         let problem = match unskipped {
             Some(why) => problem.note(why),
@@ -9444,7 +9497,7 @@ async fn history_push_locked(db: &mut Db, server: &mut Server, opts: &Options, i
         note_api_began(db, on, &began_extensions.unwrap_or_default()).await?;
     }
     // The schema it records, which running nothing leaves as it is, on the last row.
-    let lines = catalog(db).await?;
+    let lines = crate::catalog::observed(db).await?;
     let value = fingerprint_of(db, &lines).await?;
     // The rows that stay as they are, with the time each ran: the history's start, as far as it
     // agrees with what is recorded, in its order. The rest is written again, in order, after them.
@@ -9717,7 +9770,7 @@ async fn status_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
                 );
             }
             Some(stored) => {
-                let now_lines = catalog(db).await?;
+                let now_lines = crate::catalog::observed(db).await?;
                 let now = fingerprint_of(db, &now_lines).await?;
                 let how = |f: &str| f.rsplit_once(':').map(|(how, _)| how.to_string());
                 if how(stored) != how(&now) {
@@ -13907,7 +13960,7 @@ async fn dev_locked(db: &mut Db, server: &mut Server, opts: &Options, heading: &
     } else {
         applied.iter().zip(&files).take_while(|(r, f)| r.name == f.name && same_statements(&f.sql, &r.sql, d)).count()
     };
-    let live = catalog(db).await?;
+    let live = crate::catalog::observed(db).await?;
     let schema_sql = opts.schema_text()?;
     if left.is_empty() && !history.iter().any(|r| !r.applied) && agree == applied.len() {
         if let Some(code) = dev_without_shadows(db, opts, &files, &applied, schema_sql.as_deref(), &live, heading, log).await? {
@@ -13916,6 +13969,7 @@ async fn dev_locked(db: &mut Db, server: &mut Server, opts: &Options, heading: &
     }
     let texts: Vec<&str> = files.iter().map(|f| f.sql.as_str()).chain(history.iter().map(|r| r.sql.as_str())).chain(schema_sql.as_deref()).collect();
     let mut shadows = Shadows::new(server, &opts.url, &opts.root, &opts.cache, &texts).await;
+    let live = crate::catalog::portable(live);
     let result = dev_in_shadows(&mut shadows, db, opts, &files, &applied, agree, &live, heading, log).await;
     let result = match result {
         Ok(code) => async {
@@ -13957,7 +14011,7 @@ async fn dev_without_shadows(db: &mut Db, opts: &Options, files: &[Migration], a
     let d = db.dialect();
     let Some(stored) = applied.last().and_then(|r| r.fingerprint.clone()) else { return Ok(None) };
     let pending: Vec<&Migration> = files.iter().filter(|f| !applied.iter().any(|r| r.name == f.name)).collect();
-    // A push may already have made a name-only change that the fingerprint doesn't see.
+    // Check which names the pending migrations request against what was pushed.
     if d == Dialect::Postgres && pending.iter().any(|m| mentions_not_null_name(&m.sql)) {
         return Ok(None);
     }
@@ -14007,7 +14061,24 @@ async fn replayed_fingerprint(shadows: &mut Shadows<'_>, db: &mut Db, files: &[M
     let ran: Vec<&Migration> = history.iter().filter(|r| r.applied).filter_map(|r| files.iter().find(|f| f.name == r.name)).collect();
     let lane = shadows.lane();
     shadows.push(lane, ran.iter().map(|m| Step::of(m)));
-    if let Ok(Ok(lines)) = shadows.lines(lane).await {
+    if let Ok(Ok(mut lines)) = shadows.observed(lane).await {
+        // Two pushes can add a column and rename it before a single migration adds
+        // it under its final name. Keep this database's spelling for automatic names,
+        // never for names the migrations specified or columns the replay didn't make.
+        if lines.iter().any(|l| l.starts_with(crate::catalog::LOCAL_NOT_NULL)) {
+            let requested = prefix_names(shadows, lane, ran.iter().copied()).await?;
+            let live = crate::diff::postgres::column_names(db).await?;
+            for line in &mut lines {
+                let Some(rest) = line.strip_prefix(crate::catalog::LOCAL_NOT_NULL) else { continue };
+                let column = crate::catalog::name_at(rest);
+                let id = format!("column {column}");
+                if !requested.contains_key(&id) {
+                    if let Some(name) = live.get(&id) {
+                        *line = crate::catalog::local_not_null(column, &unquoted(name, Dialect::Postgres));
+                    }
+                }
+            }
+        }
         let value = fingerprint_of(db, &lines).await?;
         ensure_history(db).await?;
         set_fingerprint(db, &last.name, &value).await?;
@@ -14144,7 +14215,7 @@ fn mentions_not_null_name(sql: &str) -> bool {
     sql.to_ascii_lowercase().contains("_not_null")
 }
 
-/// The fingerprint alone cannot certify an explicit name of the form Postgres generates.
+/// The portable schema alone cannot certify an explicit name of the form Postgres generates.
 /// Only reopen cached replays when the schema could be asking for such a name.
 #[cfg(feature = "cli")]
 async fn requested_names(shadows: &mut Shadows<'_>, lane: usize, sql: &str) -> Result<BTreeMap<String, String>, Error> {

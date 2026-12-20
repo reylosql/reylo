@@ -4977,6 +4977,9 @@ on!(
     a_replay_must_reach_a_declared_not_null_name,
     history_push_records_a_not_null_rename_only_where_it_ran,
     a_not_null_hotfix_cannot_stand_in_for_a_backfill,
+    a_not_null_hotfix_cannot_stand_in_for_a_row_rewrite,
+    dev_remembers_the_local_not_null_name_after_two_pushes,
+    an_unexplained_not_null_name_cannot_erase_recorded_history,
     not_null_names_disambiguate_rewinds_and_are_checked_on_push,
     a_suggested_blocking_names_the_rewrite_it_accepts,
     a_not_null_renamed_with_its_table_leaves_a_held_name_alone,
@@ -7394,13 +7397,23 @@ mod adversarial {
         let rename = "alter table users rename constraint users_first_name_not_null to first_name_not_null;";
         p.file(fill, "update users set first_name = 'after';");
         p.file(name, rename);
-        p.lock(&[users, fill, name]);
         p.schema("create table users (first_name text constraint first_name_not_null not null);");
+        let dev = P::new(p.d).await.unwrap();
+        let live = std::mem::replace(&mut p.url, dev.url.clone());
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.url = live;
         p.exec(rename).await;
         p.output();
+        let (code, dry) = p.check_every_way().await;
+        assert_eq!(code, 1, "{dry}");
+        assert_eq!(p.migrate().await, 1, "{}", p.peek());
+        assert_has!(p.output(), "This database was changed outside its migrations");
+        assert_eq!(p.history().await, [users]);
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "before");
         assert_eq!(p.history_push().await, 1, "{}", p.peek());
         let out = p.output();
         assert_has!(&out, "changes data, which can run differently");
+        assert_eq!(undo_on(&dry), undo_on(&out));
         assert_eq!(p.history().await, [users]);
         assert_eq!(p.locked(), [users, fill, name]);
         assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "before");
@@ -7422,6 +7435,95 @@ mod adversarial {
         assert_eq!(p.locked(), [users, fill, name, later, notes]);
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         p.exec("comment on constraint given_name_not_null on users is null").await;
+    }
+
+    pub async fn a_not_null_hotfix_cannot_stand_in_for_a_row_rewrite(mut p: P) {
+        p.linear();
+        let (users, fill, name) = ("20261027100000_users.sql", "20261027110000_fill.sql", "20261027120000_name.sql");
+        p.file(users, "create table users (first_name text not null);");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.exec("insert into users values ('before')").await;
+        let rename = "alter table users rename constraint users_first_name_not_null to first_name_not_null;";
+        p.file(fill, "alter table users alter column first_name type text using upper(first_name);");
+        p.file(name, rename);
+        p.lock(&[users, fill, name]);
+        p.exec(rename).await;
+        p.output();
+        assert_eq!(p.history_push().await, 1, "{}", p.peek());
+        let out = p.output();
+        assert_has!(&out, "changes data, which can run differently");
+        assert_eq!(p.history().await, [users]);
+        p.exec(&undo_on(&out)).await;
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "BEFORE");
+    }
+
+    pub async fn dev_remembers_the_local_not_null_name_after_two_pushes(mut p: P) {
+        p.linear();
+        p.file("20261027100000_users.sql", "create table users (id int primary key);");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.schema("create table users (id int primary key, given text default '' not null);");
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.exec("insert into users values (1, 'kept')").await;
+        p.schema("create table users (id int primary key, first_name text default '' not null);");
+        assert_eq!(p.db_push_with(&push(&[], &[("users.given", "first_name")], false)).await, 0, "{}", p.peek());
+        p.exec("comment on constraint users_given_not_null on users is null").await;
+        // The migration adds the column under its final name, unlike the two pushes.
+        p.file("20261027110000_add.sql", "alter table users add column first_name text default '' not null;");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        assert_eq!(p.status().await, 0, "{}", p.peek());
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "kept");
+    }
+
+    pub async fn an_unexplained_not_null_name_cannot_erase_recorded_history(mut p: P) {
+        p.linear();
+        let (users, name, fill) = ("20261027100000_users.sql", "20261027110000_name.sql", "20261027120000_fill.sql");
+        p.file(users, "create table users (first_name text not null);");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.exec("insert into users values ('before')").await;
+        p.file(name, "alter table users rename constraint users_first_name_not_null to first_name_not_null;");
+        p.file(fill, "update users set first_name = first_name || '!';");
+        p.schema("create table users (first_name text constraint first_name_not_null not null);");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        assert_eq!(p.status().await, 0, "{}", p.peek());
+        let rename = "alter table users rename constraint first_name_not_null to given_name_not_null;";
+        p.exec(rename).await;
+        p.output();
+        assert_eq!(p.status().await, 1, "{}", p.peek());
+        let out = p.output();
+        assert!(out.contains("first_name_not_null") && out.contains("given_name_not_null"), "{out}");
+        assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+        assert_has!(p.output(), "This database was changed outside its migrations");
+        assert_eq!(p.history_push().await, 1, "{}", p.peek());
+        let out = p.output();
+        assert!(out.contains("first_name_not_null") && out.contains("given_name_not_null"), "{out}");
+        assert_eq!(p.history().await, [users, name, fill]);
+        assert_eq!(p.locked(), [users, name, fill]);
+
+        // Renaming a file doesn't take away the evidence of what ran.
+        let renamed = "20261027110000_renamed.sql";
+        std::fs::rename(p.dir.join("migrations").join(name), p.dir.join("migrations").join(renamed)).unwrap();
+        p.lock(&[users, renamed, fill]);
+        assert_eq!(p.history_push().await, 1, "{}", p.peek());
+        assert_eq!(p.history().await, [users, name, fill]);
+        std::fs::rename(p.dir.join("migrations").join(renamed), p.dir.join("migrations").join(name)).unwrap();
+
+        // A future migration naming it but also making an index that's missing isn't a match.
+        let later = "20261027130000_later.sql";
+        let index = "create index by_name on users (first_name);";
+        p.file(later, &format!("{rename} {index}"));
+        p.lock(&[users, name, fill, later]);
+        p.schema(&format!("create table users (first_name text constraint given_name_not_null not null); {index}"));
+        assert_eq!(p.history_push().await, 1, "{}", p.peek());
+        assert_eq!(p.history().await, [users, name, fill]);
+        assert_eq!(p.locked(), [users, name, fill, later]);
+        p.exec(index).await;
+        assert_eq!(p.history_push().await, 0, "{}", p.peek());
+        assert_eq!(p.history().await, [users, name, fill, later]);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "before!");
     }
 
     pub async fn not_null_names_disambiguate_rewinds_and_are_checked_on_push(mut p: P) {

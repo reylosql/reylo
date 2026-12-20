@@ -3754,8 +3754,7 @@ fn moved_to_start(sequence: &str, start: &str, increment: &str, low: &str, high:
 /// Whether `name`, a not null's as a line of the catalog writes it, has the form Postgres gives
 /// the not nulls it makes ([`crate::catalog::MADE_NOT_NULL`]), which is no part of the schema.
 fn made_not_null(name: &str) -> bool {
-    static MADE: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!("(?s){}", crate::catalog::MADE_NOT_NULL)).expect("a valid pattern"));
-    MADE.is_match(&unquoted(name))
+    crate::catalog::made_not_null(&unquoted(name))
 }
 
 /// The name Postgres gives a not null it makes on a table's column, the column's name and its own as
