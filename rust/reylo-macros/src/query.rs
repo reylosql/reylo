@@ -276,7 +276,7 @@ pub(crate) fn reflect(attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 /// Items that read `REYLO_ANALYSIS_KEY`, which `reylo migrate deploy --dry-run -- <command>` sets
-/// anew for each run's shadow, and the variables that ask for an offline build, so that rustc
+/// anew for each run's shadow, and the variables that require a live or an offline build, so rustc
 /// compiles the crate again, and the macro reads the database or the cache again, when a build moves
 /// onto a shadow, off one, or onto another, or offline or back. Cargo tracks no variable a macro
 /// reads itself; it tracks one the expanded code names. None holds a URL, so no credential reaches

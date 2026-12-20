@@ -53,6 +53,7 @@ const OFFLINE_TTL: Duration = Duration::from_secs(60);
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 struct Session<C, D> {
     url: String,
+    require_live: bool,
     conn: Option<C>,
     /// The schema's fingerprint, or why the database could not be reached, and when.
     schema: Option<(Result<String, String>, SystemTime)>,
@@ -105,12 +106,12 @@ fn runtime() -> Result<&'static tokio::runtime::Runtime, String> {
     Ok(RUNTIME.get().expect("set above"))
 }
 
-/// The session for `url`, a new one where the last expansion named another database.
+/// Do not carry a fingerprint across a change of database or live requirement.
 #[cfg(any(feature = "postgres", feature = "mysql"))]
-fn session<C, D>(cell: &'static Mutex<Option<Session<C, D>>>, url: &str) -> MutexGuard<'static, Option<Session<C, D>>> {
+fn session<C, D>(cell: &'static Mutex<Option<Session<C, D>>>, url: &str, require_live: bool) -> MutexGuard<'static, Option<Session<C, D>>> {
     let mut guard = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if guard.as_ref().map_or(true, |s| s.url != url) {
-        *guard = Some(Session { url: url.to_string(), conn: None, schema: None, answers: AnswerCache::default() });
+    if guard.as_ref().map_or(true, |s| s.url != url || s.require_live != require_live) {
+        *guard = Some(Session { url: url.to_string(), require_live, conn: None, schema: None, answers: AnswerCache::default() });
     }
     guard
 }
@@ -189,6 +190,9 @@ fn recorded(dir: &Path, cwd: &Path, sql: &str, url: Option<&str>) -> Result<(Dia
     let located = locate(dir, cwd, url)?;
     let queries = located.cache.join("queries");
     let Some(url) = located.url.clone() else {
+        if located.require_live {
+            return Err(format!("REYLO_REQUIRE_LIVE=1: {}", located.missing));
+        }
         // No URL, or an offline build: whichever database the cache holds an analysis of the
         // statement for, since the database a build elsewhere names (CI's, a container's) is never
         // the one the entries were recorded on.
@@ -205,14 +209,14 @@ fn recorded(dir: &Path, cwd: &Path, sql: &str, url: Option<&str>) -> Result<(Dia
     let analysis = match dialect {
         #[cfg(feature = "postgres")]
         Dialect::Postgres => runtime()?.block_on(async {
-            let mut guard = session(&POSTGRES, &url);
+            let mut guard = session(&POSTGRES, &url, located.require_live);
             postgres(&located, &queries, sql, guard.as_mut().expect("made by session")).await
         })?,
         #[cfg(feature = "sqlite")]
         Dialect::Sqlite => sqlite(&located, &queries, &url, sql)?,
         #[cfg(feature = "mysql")]
         Dialect::Mysql => runtime()?.block_on(async {
-            let mut guard = session(&MYSQL, &url);
+            let mut guard = session(&MYSQL, &url, located.require_live);
             mysql(&located, &queries, sql, guard.as_mut().expect("made by session")).await
         })?,
         #[allow(unreachable_patterns)]
@@ -240,6 +244,7 @@ struct Located {
     missing: String,
     /// The process variable that forced an offline build, if any.
     offline: Option<&'static str>,
+    require_live: bool,
     /// Whether the caller named the URL (`--url`), whose database alone answers: never another's entries.
     /// Only SQLite's analysis falls back on entries recorded for another database.
     #[cfg(feature = "sqlite")]
@@ -252,7 +257,7 @@ const OFFLINE: [&str; 2] = ["REYLO_OFFLINE", "SQLX_OFFLINE"];
 
 /// Cargo records these values, never the URL. Both the macros and build scripts must track them.
 #[doc(hidden)]
-pub const BUILD_ENV: [&str; 3] = ["REYLO_ANALYSIS_KEY", OFFLINE[0], OFFLINE[1]];
+pub const BUILD_ENV: [&str; 4] = ["REYLO_ANALYSIS_KEY", "REYLO_REQUIRE_LIVE", OFFLINE[0], OFFLINE[1]];
 
 /// Read the process environment alone: a project may commit sqlx's switch in its .env file,
 /// and Cargo doesn't track edits to that file for macros. The first nonempty value decides.
@@ -276,9 +281,15 @@ fn locate_in(dir: &Path, cwd: &Path, given: Option<&str>, env: HashMap<String, S
     // Resolving the project reads files and runs nothing; its URL, which may run a command, is kept
     // per project, so every directory of one project shares it.
     let project = reylo_engine::project::Project::resolve_from(dir, cwd, env)?;
+    let require_live = project.require_live()?;
+    if let Some(name) = offline.filter(|_| require_live) {
+        return Err(format!("REYLO_REQUIRE_LIVE=1 conflicts with {name}: unset the offline switch to check the database."));
+    }
     let key = project.root.clone();
     let mut held = LOCATED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((_, _, located)) = held.iter().find(|(m, at, l)| !overridden && *m == key && l.offline == offline && at.elapsed() < URL_TTL) {
+    if let Some((_, _, located)) = held.iter().find(|(m, at, l)| {
+        !overridden && *m == key && l.offline == offline && l.require_live == require_live && at.elapsed() < URL_TTL
+    }) {
         return Ok(located.clone());
     }
     // A URL the caller names stands in for the project's, which is left unread, so that neither a
@@ -300,6 +311,7 @@ fn locate_in(dir: &Path, cwd: &Path, given: Option<&str>, env: HashMap<String, S
         source,
         missing,
         offline,
+        require_live,
         #[cfg(feature = "sqlite")]
         given: given.is_some(),
     };
@@ -538,6 +550,9 @@ fn sqlite_schema(conn: &rusqlite::Connection) -> Result<reylo_engine::Schema, St
 /// that is a file has no server to mistake: its project built elsewhere, as in a container, names
 /// the same file at another path (`#offlineEntry` in `src/analyze.ts`).
 fn offline(located: &Located, queries: &Path, statement: &str, server: &str, others: bool, found: &str) -> Result<Value, String> {
+    if located.require_live {
+        return Err(format!("REYLO_REQUIRE_LIVE=1: {found}"));
+    }
     let entry = offline_entry(queries, statement, server, others).map_err(|next| format!("{}{}; {} {next}.", found[..1].to_uppercase(), &found[1..], located.cache_name()))?;
     unverified(located, found, &entry);
     Ok(entry["analysis"].clone())
@@ -747,6 +762,16 @@ mod tests {
     use super::{exclude, home, newest_entry, offline_entry, old_lock, place, read_entry, sha256, unverified_line, utc_day, ENTRY_VERSION};
     use serde_json::json;
 
+    #[cfg(any(feature = "postgres", feature = "mysql"))]
+    #[test]
+    fn a_change_in_the_live_requirement_starts_a_new_session() {
+        use super::{session, Mutex, Session};
+        static CELL: Mutex<Option<Session<(), ()>>> = Mutex::new(None);
+        session(&CELL, "db", false).as_mut().unwrap().conn = Some(());
+        assert!(session(&CELL, "db", false).as_ref().unwrap().conn.is_some());
+        assert!(session(&CELL, "db", true).as_ref().unwrap().conn.is_none());
+    }
+
     #[test]
     fn offline_switches_take_the_first_nonempty_value() {
         for (own, alias, expected) in [
@@ -786,9 +811,22 @@ mod tests {
         let shadow = "postgres://u@ci/temporary";
         assert_eq!(locate(None, &[forced[0], ("REYLO_ANALYSIS_URL", shadow)]).unwrap().url.as_deref(), Some(shadow));
         assert_eq!(locate(None, &[]).unwrap().url.as_deref(), dev);
+        let live = ("REYLO_REQUIRE_LIVE", "1");
+        let online = locate(None, &[live, forced[0], ("REYLO_OFFLINE", "false")]).unwrap();
+        assert!(online.require_live);
+        assert_eq!(online.url.as_deref(), dev);
+        assert!(!locate(None, &[]).unwrap().require_live);
         // A missing variable makes resolving direct_url fail, but cannot prevent offline builds.
         std::fs::write(root.join(".reylo.yaml"), "direct_url: ${UNSET_TEST_URL}\n").unwrap();
         assert_eq!(locate(None, &forced).unwrap().url, None);
+        // Neither a warm entry nor a URL error may mask a conflict or an invalid live setting.
+        for name in super::OFFLINE {
+            let both = [(name, "1"), live];
+            assert!(locate(None, &both).err().unwrap().contains(&format!("REYLO_REQUIRE_LIVE=1 conflicts with {name}")));
+            assert_eq!(locate(other, &both).unwrap().url.as_deref(), other);
+            assert_eq!(locate(None, &[both[0], live, ("REYLO_ANALYSIS_URL", shadow)]).unwrap().url.as_deref(), Some(shadow));
+        }
+        assert_eq!(locate(None, &[forced[0], ("REYLO_REQUIRE_LIVE", "true")]).err().unwrap(), "REYLO_REQUIRE_LIVE must be 0 or 1.");
         assert!(locate(None, &[]).err().unwrap().contains("UNSET_TEST_URL"));
         std::fs::remove_dir_all(&root).unwrap();
     }

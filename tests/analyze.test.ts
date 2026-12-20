@@ -49,6 +49,33 @@ async function analyze(root: string, env: Record<string, string>, sql: string, o
 
 const SELECT = "select id, name from users where id = :id";
 
+test("REYLO_REQUIRE_LIVE keeps verified cache hits but refuses both offline paths", async () => {
+  const { root, env } = project();
+  const live = { ...env, REYLO_REQUIRE_LIVE: "1" };
+  const first = await analyze(root, live, SELECT);
+  assert.ok(first.ok && first.source === "database");
+  const build = await Session.for(root, live);
+  const hit = await build.analyze(SELECT);
+  assert.ok(hit.ok && hit.source === "cache" && !hit.unverified);
+  await build.release();
+  const invalid = await analyze(root, { ...env, REYLO_REQUIRE_LIVE: "typo" }, SELECT);
+  assert.ok(!invalid.ok && invalid.message.includes("REYLO_REQUIRE_LIVE"));
+  renameSync(join(root, "app.db"), join(root, "gone.db"));
+  const next = await (await Session.for(root, live)).analyze(SELECT);
+  assert.ok(!next.ok && next.message.includes("REYLO_REQUIRE_LIVE"));
+  await build.close();
+  for (const url of [env, {}]) {
+    const normal = await Session.for(root, { ...url, REYLO_REQUIRE_LIVE: "0" });
+    const cached = await normal.analyze(SELECT);
+    assert.ok(cached.ok && cached.unverified);
+    const strict = await Session.for(root, { ...url, REYLO_REQUIRE_LIVE: "1" });
+    const refused = await strict.analyze(SELECT);
+    assert.ok(!refused.ok && refused.message.includes("REYLO_REQUIRE_LIVE"));
+    await normal.close();
+    await strict.close();
+  }
+});
+
 // A project file's command runs in the system's shell, cmd.exe on Windows, and these tests write theirs for a POSIX shell.
 const posixShell = process.platform === "win32" && "its command is written for a POSIX shell, and Windows runs it in cmd.exe";
 

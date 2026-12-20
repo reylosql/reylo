@@ -287,6 +287,7 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
     let has_geometry_codec = project.config.js.codecs.geometry.is_some();
     let url_runs_command = project.url_runs_command();
     let missing_url = project.missing_url();
+    let require_live = project.require_live().map_err(|msg| vec![format!("{where_file}: {msg}")])?;
     // A command the URL runs may take a while, and wait on a person.
     if url_runs_command && runner.given_url.is_none() {
         carried = None;
@@ -304,6 +305,7 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
 
     // Determine dialect and analyze (live with session pooling, or offline from reylo/.cache/).
     let (dialect, raw_analysis) = match resolved_url {
+        None if require_live => return Err(vec![format!("{where_file}: REYLO_REQUIRE_LIVE=1: {missing_url}")]),
         None => {
             carried = None;
             let Some((d, entry)) = offline_any_dialect(&cache_dir, &sql) else {
@@ -467,6 +469,10 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
             carried = (analyzed && lease.continues()).then_some((session_key, lease));
             match analysis_result {
                 Ok(val) => (dialect, val),
+                Err(Failure::Unreachable(why)) if require_live => {
+                    let reason = cannot_connect(dialect, &url, &url_base, &url_source, &why);
+                    return Err(vec![format!("{where_file}: REYLO_REQUIRE_LIVE=1: {reason}")]);
+                }
                 Err(Failure::Unreachable(why)) => {
                     match offline_fallback(runner, &cache_dir, &project_root, dialect, &url, &url_base, &url_source, given, &sql, &where_file, &why) {
                         Ok(val) => (dialect, val),

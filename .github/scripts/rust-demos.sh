@@ -33,6 +33,12 @@ echo '::group::demo-reylo, on Postgres'
 DATABASE_URL="$server/rust_demo" cargo run -q -p demo-reylo --features live
 # Force another expansion, this time without the URL: the cache must cover both macros.
 env -u DATABASE_URL REYLO_ANALYSIS_KEY=offline cargo build -q -p demo-reylo --features live
+# Only the live requirement changes. Cargo must expand the macros again, not reuse the offline build.
+if env -u DATABASE_URL REYLO_ANALYSIS_KEY=offline REYLO_REQUIRE_LIVE=1 cargo build -q -p demo-reylo --features live 2> "${RUNNER_TEMP:-/tmp}/require-live.log"; then
+  echo 'cargo reused an offline macro expansion with REYLO_REQUIRE_LIVE=1' >&2
+  exit 1
+fi
+grep -q 'REYLO_REQUIRE_LIVE=1' "${RUNNER_TEMP:-/tmp}/require-live.log" || { cat "${RUNNER_TEMP:-/tmp}/require-live.log"; exit 1; }
 # An offline build reads the cache with a URL set too, as a CI that sets SQLX_OFFLINE for sqlx's own
 # macros keeps DATABASE_URL for its tests: here a database that can be reached and holds none of the
 # demo's tables, whose own answer would refuse every statement. Each variable is watched, so turning
@@ -45,6 +51,18 @@ demo_fresh() {
 SQLX_OFFLINE=true DATABASE_URL="$server/rust_demo_empty" REYLO_ANALYSIS_KEY=offline demo_fresh false
 REYLO_OFFLINE=1 SQLX_OFFLINE=true DATABASE_URL="$server/rust_demo_empty" REYLO_ANALYSIS_KEY=offline demo_fresh false
 REYLO_OFFLINE=1 DATABASE_URL="$server/rust_demo_empty" REYLO_ANALYSIS_KEY=offline demo_fresh false
+# The same cached build, now with live checks required. Neither policy can silently win.
+conflict() {
+  local log=${RUNNER_TEMP:-/tmp}/conflict.log name=$1
+  shift
+  if REYLO_REQUIRE_LIVE=1 "$@" 2> "$log"; then
+    echo "a live check accepted $name" >&2
+    exit 1
+  fi
+  grep -Fq "REYLO_REQUIRE_LIVE=1 conflicts with $name" "$log" || { cat "$log"; exit 1; }
+}
+REYLO_OFFLINE=1 DATABASE_URL="$server/rust_demo_empty" REYLO_ANALYSIS_KEY=offline conflict REYLO_OFFLINE cargo build -q -p demo-reylo --features live
+REYLO_REQUIRE_LIVE=1 REYLO_OFFLINE=false SQLX_OFFLINE=true DATABASE_URL="$server/rust_demo" REYLO_ANALYSIS_KEY=offline demo_fresh false
 # Reylo's own variable decides over sqlx's: with it off, the empty database answers, and refuses.
 if REYLO_OFFLINE=false SQLX_OFFLINE=true DATABASE_URL="$server/rust_demo_empty" REYLO_ANALYSIS_KEY=offline cargo build -q -p demo-reylo --features live 2> "${RUNNER_TEMP:-/tmp}/empty.log"; then
   echo "REYLO_OFFLINE=false built from the cache, where the database must answer" >&2
@@ -81,7 +99,10 @@ echo '::group::demo-codegen, reylo generate and reylo-build'
   grep -q 'get_user.sql: Offline (REYLO_OFFLINE in the environment)' "$fresh/missing.log" || { cat "$fresh/missing.log"; exit 1; }
   # Resolution itself would execute this command; a connection failure would be too late.
   printf '%s\n' 'direct_url: "$(exit 1)"' > "$fresh/.reylo.yaml"
-  ../../target/debug/reylo generate:rust-sqlx "$fresh/get_user.sql" --out "$fresh/report.rs" --url "$server/rust_demo"
+  generate=(../../target/debug/reylo generate:rust-sqlx "$fresh/get_user.sql" --out "$fresh/report.rs")
+  conflict REYLO_OFFLINE "${generate[@]}"
+  REYLO_REQUIRE_LIVE=1 "${generate[@]}" --url "$server/rust_demo"
+  REYLO_REQUIRE_LIVE=1 REYLO_ANALYSIS_URL="$server/rust_demo" "${generate[@]}"
   ../../target/debug/reylo generate:rust-sqlx "$fresh/get_user.sql" --out "$fresh/report.rs"
 )
 DATABASE_URL="$server/rust_demo" cargo run -q -p demo-codegen --features live
@@ -92,9 +113,13 @@ codegen_fresh() {
     jq -es --argjson fresh "$1" '[.[] | select(.reason == "compiler-artifact" and .target.name == "demo-codegen") | .fresh] == [$fresh]'
 }
 DATABASE_URL="$server/rust_demo?application_name=other" codegen_fresh true
+REYLO_REQUIRE_LIVE=1 DATABASE_URL="$server/rust_demo" codegen_fresh false
+DATABASE_URL="$server/rust_demo" codegen_fresh false
 SQLX_OFFLINE=true DATABASE_URL="$server/rust_demo_empty" codegen_fresh false
+SQLX_OFFLINE=true DATABASE_URL="$server/rust_demo_empty" conflict SQLX_OFFLINE cargo build -q -p demo-codegen --features live
 SQLX_OFFLINE=true REYLO_OFFLINE=1 DATABASE_URL="$server/rust_demo_empty" codegen_fresh false
 SQLX_OFFLINE=true REYLO_OFFLINE=false DATABASE_URL="$server/rust_demo" codegen_fresh false
+REYLO_REQUIRE_LIVE=1 SQLX_OFFLINE=true REYLO_OFFLINE=false DATABASE_URL="$server/rust_demo" codegen_fresh false
 DATABASE_URL="$server/rust_demo" codegen_fresh false
 REYLO_ANALYSIS_KEY=shadow DATABASE_URL="$server/rust_demo" codegen_fresh false
 query=rust/demo-codegen/src/queries/get_user.sql

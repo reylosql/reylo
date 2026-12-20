@@ -14,7 +14,7 @@ export function sqlModuleSync(path: string): string {
   worker.unref();
   const done = new Int32Array(new SharedArrayBuffer(4));
   const { port1, port2 } = new MessageChannel();
-  worker.postMessage({ path, source: readSqlFile(path), port: port2, done }, [port2]);
+  worker.postMessage({ path, source: readSqlFile(path), requireLive: process.env.REYLO_REQUIRE_LIVE, port: port2, done }, [port2]);
   // The analysis is bounded by the driver's own timeouts (10 s to connect); this one only ends the
   // wait on a worker that died.
   const waited = Atomics.wait(done, 0, 0, 120_000);

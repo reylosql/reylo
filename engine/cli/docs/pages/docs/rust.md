@@ -467,7 +467,7 @@ SQLX_OFFLINE=true DATABASE_URL=postgres://postgres@localhost/test cargo test
 
 - **Precedence and sources:** Both variables load from the process environment only, never `.env` files. An empty `REYLO_OFFLINE` defers to `SQLX_OFFLINE`; any non-empty value wins, so `REYLO_OFFLINE=false` stays online beside `SQLX_OFFLINE=true`.
 - **Cache lookup and Cargo:** Macros, `reylo-build`, and `reylo generate:rust-sqlx` use the no-URL lookup above and skip `direct_url`. Missing entries fail. Cargo watches both variables for macros and build scripts, not the CLI.
-- **Overrides:** Passing `--url` or running inside `reylo migrate deploy --dry-run` ignores the offline variables and uses normal database resolution.
+- **Overrides:** Passing `--url` or running inside `reylo migrate deploy --dry-run` ignores the offline variables and uses normal database resolution. Setting both offline mode and `REYLO_REQUIRE_LIVE=1` fails before URL lookup unless `--url` or a dry run overrides it.
 
 Query macros watch existing `reylo/schema.sql` and `reylo/reylo.lock`. Manual schema edits or URL changes can require cleaning the package ([Database](https://reylo.dev/docs/rust#database)).
 
@@ -476,7 +476,13 @@ Because `reylo/.cache/` is git-ignored, offline CI or container builds have two 
 - Build fresh against a migrated dev database from an empty cache. Stage only `reylo/.cache/queries/*.json` under that crate with `git add -f`, and review the files before committing. Lock files and other cache entries aren't needed; `reylo analyze` doesn't discover inline Rust macros.
 - Move inline queries into `.sql` files and generate `src/queries.rs` with [`reylo generate:rust-sqlx`](https://reylo.dev/docs/rust#codegen), then commit both.
 
-To validate migrations in CI with inline macros, compile fresh against a migrated database without restoring `reylo/.cache/`. Compiling committed `src/queries.rs` alone checks only the existing `.sql` files with `include_str!`, so regenerate it against the migrated database instead.
+In CI, export [`REYLO_REQUIRE_LIVE=1`](https://reylo.dev/docs/deployment#offline-builds) to fail when Reylo cannot check the database:
+
+```sh
+REYLO_REQUIRE_LIVE=1 cargo check
+```
+
+Changing `REYLO_REQUIRE_LIVE` reruns Cargo macros and build scripts, while leaving it unchanged does not force re-analysis. Validate migrations by compiling fresh against a migrated database or regenerating committed `src/queries.rs`. Compiling checked-in output alone checks only existing `.sql` files with `include_str!`.
 
 ## Codegen
 
