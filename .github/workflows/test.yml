@@ -341,6 +341,45 @@ jobs:
       - run: nub scripts/build.ts --binary "$REYLO_ENGINE_PATH"
         if: matrix.half == 1
 
+  # The packaged loader under real Next.js 16 and Turbopack, which a fake loader context can't stand in
+  # for: only Turbopack says what it does with each path the loader asks it to watch (it reads one
+  # given as a file as a file, a directory included). lab/nextjs/standalone.mjs builds an app with a
+  # reylo/migrations directory, and serves one with next dev, which must take a migration added, a
+  # .sql file edited and a migrations directory made while it runs.
+  nextjs:
+    if: ${{ !github.event.repository.private }}
+    name: Build and serve a Next.js app with Turbopack
+    needs: binary
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: nubjs/setup-nub@c7b970ec04655a2f0a111cd436cc182a3b660e7a # v0.6.0
+        with:
+          nub-version: "0.9.6"
+          node-version: "24"
+          cache-key-prefix: ${{ github.job }}
+          cache-dependency-path: |
+            **/pnpm-lock.yaml
+            **/package-lock.json
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: reylo-test-linux-x64
+          path: ${{ runner.temp }}/engine
+      - name: Name the binary for the build
+        run: |
+          chmod +x "$RUNNER_TEMP/engine/reylo"
+          echo "REYLO_ENGINE_PATH=$RUNNER_TEMP/engine/reylo" >> "$GITHUB_ENV"
+      - run: nub install --frozen-lockfile
+      # The docs site's toolchain, which builds reylo play's page into the reylo package.
+      - run: nub install --frozen-lockfile
+        working-directory: site
+      # dist/reylo, which the app installs as the registry's package would hold it.
+      - run: nub scripts/build.ts --binary "$REYLO_ENGINE_PATH"
+      - run: node --test lab/nextjs/standalone.mjs
+
   # Reylo for Go (go/): the generator's tests, then go/e2e/run.sh, which writes each dialect's statements
   # with the binary above, on a database made from its schema, and runs them on the drivers Go programs use,
   # none skipped. Every pull request runs it, since what the binary infers is what the code it writes reads.
