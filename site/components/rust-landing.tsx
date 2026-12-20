@@ -383,17 +383,22 @@ function FileIcon() {
   );
 }
 
-/** A window's title bar: a file's icon and name, a terminal's dots and directory, or a plain label. */
+function TermIcon() {
+  return (
+    <svg className="ml-term-icon" viewBox="0 0 16 16" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="m3.5 4.75 3.5 3.25-3.5 3.25" />
+      <path d="M8.5 11.25h4" />
+    </svg>
+  );
+}
+
+/** A window's title bar: a file's icon and name, a terminal's prompt icon and directory, or a plain label. */
 function Bar({ file, terminal, label }: { file?: string; terminal?: boolean; label?: string }) {
   return (
     <div className="ml-bar">
       {terminal ? (
         <>
-          <span className="ml-dots">
-            <i />
-            <i />
-            <i />
-          </span>
+          <TermIcon />
           ~/app
         </>
       ) : file ? (

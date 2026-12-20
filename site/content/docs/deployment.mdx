@@ -234,18 +234,25 @@ Pages the build prerenders still query production, before it's migrated. Render 
 
 ## Offline builds and cache [#offline-builds]
 
-A type check or build that cannot reach the database falls back to cached analyses in `reylo/.cache/`. It prints a warning in the build output and notes it in each query's hover:
+Reylo caches each query's database analysis in `reylo/.cache/`, never rows or query results. Offline, Reylo checks exact SQL against that cache and warns you, but it cannot tell if your schema changed:
 
 ```text
 reylo: cannot connect to the database at localhost:5432/app (DATABASE_URL in .env): connection refused; building from reylo/.cache/, analyzed 2026-11-07
 ```
 
-Cached types match the schema from that run, so later migrations will not appear until the database is reachable again:
+Suppose `select email from users` is cached while `email` is `NOT NULL`, and a later migration allows `NULL`. A live check catches that change, while an offline build of the same SQL still compiles with non-nullable types. Offline fallback also appears in query hovers.
 
-- **Matched database:** With a server URL set, a build reads only entries analyzed on that database.
-- **No server URL:** With no URL set, or on SQLite, a build reads the newest analysis available.
-- **Missing queries:** Any query absent from `reylo/.cache/` fails the build.
-- **Fresh hosts:** Hosts that build before migrating have no cache. [Run the build on a deploy dry run](#build-before-migrate) instead.
+Reylo chooses cache entries from your resolved URL (`direct_url` precedes `DATABASE_URL` and `.env`):
+
+- **Exact entry match:** Reylo matches offline reads on SQL text and dialect, plus the engine fingerprint and format. If no entry matches, the build fails.
+- **Reachable database:** Reylo reuses a cached analysis when the live schema fingerprint matches, including after a reverted migration. Otherwise Reylo re-analyzes. Rejected SQL, bad config, or login errors fail instead of falling back.
+- **No URL set:** Reylo reads the newest compatible entry per statement, which may come from different databases.
+- **Unreachable server:** When a server URL is unreachable, Reylo reads only entries cached for that same database.
+- **Missing SQLite file:** If a SQLite file is missing, Reylo checks its entry first, then the newest compatible entry from another path. Passing `--url` to the CLI disables cross-path fallback.
+
+Fresh hosts have no git-ignored `reylo/.cache/`, so [run the build on a deploy dry run](#build-before-migrate) instead.
+
+To validate migrations in [CI](#github-actions), point the job at a migrated database without restoring `reylo/.cache/`. Running `reylo analyze` checks `.sql` files (or `--sql` and stdin) against a live database.
 
 ## Errors
 

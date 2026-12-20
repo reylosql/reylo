@@ -434,16 +434,20 @@ error[E0560]: struct `Params` has no field named `user_id`
 
 ### Offline builds
 
-Each analyzed statement is cached in `reylo/.cache/` ([offline builds](https://reylo.dev/docs/deployment#offline-builds)). How the macro reads that cache depends on your database URL:
+Offline, the macro matches exact SQL against [cached analyses](https://reylo.dev/docs/deployment#offline-builds) in `reylo/.cache/` and prints a warning. It cannot tell if your schema changed, and fails if no entry matches. It picks entries from your resolved URL (`direct_url` before `DATABASE_URL` and `.env`):
 
-- **No URL set:** With no `direct_url` or `DATABASE_URL`, the macro builds from the statement's newest cached entry.
-- **Unreachable database:** A Postgres or MySQL URL reads only entries cached for that same server. A missing SQLite file checks its own entry first, then falls back to the newest entry from another path.
-- **Reachable database:** A reachable database reuses cache entries that match its live schema fingerprint. When a statement fails live analysis, the build errors instead of falling back to an unverified cache.
+- **Reachable database:** The macro reuses cached entries whose live schema fingerprint matches and re-analyzes otherwise. Rejected SQL, bad config, or login errors fail instead of falling back.
+- **No URL set:** The macro tries Postgres, then SQLite, then MySQL. It skips dialects that are not enabled. It reads the newest compatible entry per statement in the first matching dialect.
+- **Unreachable database:** With an unreachable server URL, the macro reads only that database's entries. If a SQLite file is missing, the macro checks its entry first, then the newest compatible entry.
 
-Because `reylo/.cache/` is ignored by git by default, CI or container builds without a database have two options:
+Query macros watch existing `reylo/schema.sql` and `reylo/reylo.lock`. Manual schema edits or URL changes can require cleaning the package ([Database](https://reylo.dev/docs/rust#database)).
 
-- Commit `reylo/.cache/` after building against your dev database. The `reylo analyze` command only scans `.sql` files, not inline macros.
-- Move inline statements into `.sql` files, replace the `#[reylo::sql]` calls with modules from [`reylo generate:rust-sqlx`](https://reylo.dev/docs/rust#codegen), and commit both the `.sql` files and `src/queries.rs`. The generated file checks each `.sql` file at compile time with `include_str!`.
+Because `reylo/.cache/` is git-ignored, offline CI or container builds have two options:
+
+- Commit `reylo/.cache/` after building against your dev database. The `reylo analyze` command does not discover inline Rust macros.
+- Move inline queries into `.sql` files and generate `src/queries.rs` with [`reylo generate:rust-sqlx`](https://reylo.dev/docs/rust#codegen), then commit both.
+
+To validate migrations in CI with inline macros, compile fresh against a migrated database without restoring `reylo/.cache/`. Compiling committed `src/queries.rs` alone checks only the existing `.sql` files with `include_str!`, so regenerate it against the migrated database instead.
 
 ## Codegen
 

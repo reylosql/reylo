@@ -7,7 +7,8 @@ const color = {
   muted: 'var(--color-fd-muted-foreground)',
   headings: 'var(--color-fd-headings)',
   border: 'var(--color-fd-border)',
-  card: 'var(--color-fd-card)',
+  card: 'var(--reylo-plate, var(--color-fd-card))',
+  tick: 'var(--reylo-tick, var(--color-fd-muted-foreground))',
   accent: 'var(--color-fd-primary)',
 };
 const mono = 'var(--font-code), ui-monospace, monospace';
@@ -64,9 +65,19 @@ function Text({ x, y, children, size = 12, fill = color.muted, weight = 400, anc
   );
 }
 
-/** A box with the code blocks' thin border and rounded corners; Reylo's in the accent. */
+/** A sharp 0px drafting plate with 6px L-corner brackets matching Beat 01; Reylo's framed in the accent. */
 function Box({ x, y, w, h, accent = false }: { x: number; y: number; w: number; h: number; accent?: boolean }) {
-  return <rect x={x} y={y} width={w} height={h} rx={12} style={{ fill: color.card, stroke: accent ? color.accent : color.border, strokeWidth: 1 }} />;
+  const t = 6;
+  const x2 = x + w;
+  const y2 = y + h;
+  const tickStroke = accent ? color.accent : color.tick;
+  const tickPath = `M${x} ${y + t}V${y}H${x + t}M${x2 - t} ${y}H${x2}V${y + t}M${x} ${y2 - t}V${y2}H${x + t}M${x2 - t} ${y2}H${x2}V${y2 - t}`;
+  return (
+    <g>
+      <rect x={x} y={y} width={w} height={h} rx={0} style={{ fill: color.card, stroke: accent ? color.accent : color.border, strokeWidth: 1 }} />
+      <path d={tickPath} style={{ fill: 'none', stroke: tickStroke, strokeWidth: 1.5, opacity: accent ? 1 : 0.72 }} />
+    </g>
+  );
 }
 
 /** A straight arrow from (x1, y1) to (x2, y2) with an open head, drawn thin and muted. */

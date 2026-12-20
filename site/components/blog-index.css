@@ -34,37 +34,79 @@
   color: var(--color-fd-foreground);
 }
 
-/* The card: the words on the left, the glimpse on the right; the yellow wash in its corner and the
-   border warm on hover. */
+/* The clickable featured card: 0px hairline container with a luminous top yellow seam on hover
+   and an inset corner-ticked code plate (mirroring homepage Beat 01). */
 .bl-feat {
+  position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr);
   gap: 2.25rem;
   align-items: center;
   padding: 2.25rem;
   border: 1px solid var(--color-fd-border);
-  border-radius: 1rem;
-  background:
-    radial-gradient(120% 140% at 0% 0%, color-mix(in oklab, var(--dk-accent) 10%, transparent), transparent 55%),
-    var(--color-fd-card);
+  border-radius: 0;
+  background: var(--reylo-plate);
   color: inherit;
   text-decoration: none;
-  transition: border-color 150ms;
+  transition: border-color 160ms, background-color 160ms;
+}
+
+.bl-feat::before {
+  content: '';
+  position: absolute;
+  top: -1px;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--dk-accent), transparent);
+  opacity: 0;
+  transition: opacity 180ms;
+  pointer-events: none;
+  z-index: 2;
 }
 
 .bl-feat-words-only {
   grid-template-columns: minmax(0, 1fr);
 }
 
+.bl-feat-words-only::after {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  pointer-events: none;
+  z-index: 3;
+  color: var(--reylo-tick);
+  opacity: 0.72;
+  transition: color 160ms, opacity 160ms;
+  background:
+    linear-gradient(currentColor, currentColor) 0 0 / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 0 / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 0 / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 0 / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 100% / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 100% / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 100% / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 100% / 1.5px 6px no-repeat;
+}
+
+.bl-feat-words-only:hover::after {
+  color: var(--reylo-tick-hover);
+  opacity: 1;
+}
+
 .bl-feat:hover {
-  border-color: color-mix(in oklab, var(--dk-accent) 50%, transparent);
+  background: color-mix(in oklab, var(--color-fd-card) 55%, var(--reylo-plate));
+}
+
+.bl-feat:hover::before {
+  opacity: 1;
 }
 
 /* Its capitals sat 0.44px low with 4px over them and 3px under, measured by their ink, so the two are even. */
 .bl-new {
   display: inline-block;
   padding: 0.21875rem 0.5625rem;
-  border-radius: 999px;
+  border-radius: 0;
   background: var(--dk-accent);
   font: 500 0.6875rem/1 var(--font-code);
   letter-spacing: 0.08em;
@@ -106,18 +148,46 @@
   transform: translate(3px, -1.375px);
 }
 
-/* The glimpse: an editor window, dark on either theme, with schema.sql's edit as a diff. */
+/* The inset glimpse plate: 0px recessed obsidian with corner brackets that illuminate yellow when
+   the enclosing clickable `.bl-feat` card is hovered. */
 .bl-win {
-  overflow: hidden;
+  position: relative;
+  overflow: visible;
   border: 1px solid hsl(0 0% 17%);
-  border-radius: 0.625rem;
-  background: hsl(0 0% 6%);
-  box-shadow: 0 20px 50px -20px rgb(0 0 0 / 0.7);
+  border-radius: 0;
+  background: #09090c;
+  box-shadow: none;
+}
+
+.bl-win::before {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  pointer-events: none;
+  z-index: 3;
+  color: hsl(0 0% 63%);
+  opacity: 0.72;
+  transition: color 160ms, opacity 160ms;
+  background:
+    linear-gradient(currentColor, currentColor) 0 0 / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 0 / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 0 / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 0 / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 100% / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 100% / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 100% / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 100% / 1.5px 6px no-repeat;
+}
+
+.bl-feat:hover .bl-win::before {
+  color: var(--dk-accent);
+  opacity: 1;
 }
 
 .bl-bar {
   padding: 0.5625rem 0.875rem;
   border-bottom: 1px solid hsl(0 0% 13%);
+  background: #111115;
   font: 0.75rem var(--font-code);
   color: hsl(0 0% 55%);
 }

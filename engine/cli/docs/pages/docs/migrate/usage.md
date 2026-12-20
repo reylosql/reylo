@@ -54,7 +54,28 @@ $ reylo migrate status
 
 Run the deploy before your new code goes live. On Postgres, MySQL, and SQL Server, two deploys at once take turns. So each instance of your app can instead run [`migrate()`](https://reylo.dev/docs/migrate/usage#api) as it starts. Your app's database user then needs permission to alter the schema, which a separate deploy step avoids. On [Aurora DSQL](https://reylo.dev/docs/aurora-dsql#migrations), a second deploy is refused rather than waiting. On [Turso Cloud](https://reylo.dev/docs/turso#migrations), deploys on one machine wait, while a deploy from another machine is refused. On a rollback, an older release warns and runs nothing instead of failing to start. Queries that read what newer migrations changed fail when they run.
 
-Your old code keeps serving while the deploy runs. Drop a column only once no running code reads it. To undo a deployed migration, revert `reylo/schema.sql` and write a new migration instead of editing deployed files.
+Your old code keeps serving while the deploy runs. Drop a column only once no running code reads it. Lint a checkout of the deployed release (such as `git worktree add live <tag>`) against the migrated schema:
+
+```terminal
+$ reylo migrate deploy --dry-run -- reylo lint live/queries
+✓ This database matches its migrations
+✓ The migrations match reylo/schema.sql
+✓ Tested 1 pending migration:
+    · 20261218191734_rename.sql
+✓ Running on a temporary database with the schema this deploy leaves:
+  reylo lint live/queries
+live/queries/add_user.sql:1:27: column "name" of relation "users" does not exist (42703)
+  insert into users (email, name) values (:email, :name);
+                            ^^^^
+✓ live/queries/all.sql
+live/queries/get_user.sql:1:12: column "name" does not exist (42703)
+  select id, name from users where id = :id;
+             ^^^^
+
+✗ Errors in 2 of 3 statements
+```
+
+It exits 1 on broken queries, including inserts missing a newly required column. It reads the temporary database regardless of the live checkout's `.reylo.yaml` URL. To undo a deployed migration, revert `reylo/schema.sql` and write a new migration instead of editing deployed files.
 
 ### Switching branches
 

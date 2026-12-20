@@ -40,15 +40,14 @@
   padding-bottom: calc(var(--rl-rows) * var(--rl-hero-lh) + 0.75rem + 2.25rem);
 }
 
-/* Under the last line, at its end: the bar, the code's top padding and every line down, `at`
-   characters in, as the homepage's hero places its list (`.rh-hover`). */
+/* Under the last line, at its end: clean neutral 0px autocomplete matching the 0px editor frame. */
 .rl-complete {
   position: absolute;
   top: calc(2.375rem + 1.25rem + var(--rl-line) * var(--rl-hero-lh) + 4px);
   left: calc(1.5rem + var(--rl-col) * 1ch - 0.875rem - 1px);
   font: 400 var(--rl-hero-size) / var(--rl-hero-lh) var(--font-code);
   border: 1px solid var(--ml-win-pop-border);
-  border-radius: 0.5rem;
+  border-radius: 0;
   background: var(--ml-win-pop);
   box-shadow: var(--ml-win-pop-shadow);
 }
