@@ -74,9 +74,9 @@ insert into users (name) values (:name)
 About the client:
 
 - The client answers through a promise, so use `.run()`, not `.runSync()`.
-- With the default `intMode`, libSQL throws a `RangeError` on an integer past 2^53. Set `intMode: "bigint"` to get it exact. Over `libsql://`, that error from a [`batch()`](/docs/typescript#batch) can come after the commit.
+- With the default `intMode`, libSQL throws a `RangeError` on an integer past 2^53. Set `intMode: "bigint"` to get it exact. Over `libsql://`, that error from a [`batch()`](/docs/typescript/api#batch) can come after the commit.
 - A Drizzle connection over `@libsql/client` works too ([Drizzle](/docs/sqlite#drizzle)).
-- Run bound queries atomically with [`batch()`](/docs/typescript#batch) on an `@libsql/client` client, its transaction, or Drizzle over either.
+- Run bound queries atomically with [`batch()`](/docs/typescript/api#batch) on an `@libsql/client` client, its transaction, or Drizzle over either.
 - Calling `.run()` with `@tursodatabase/serverless` throws a `TypeError`. Pass `@libsql/client` (or Drizzle over it) with your `libsql://` URL instead.
 
 ## Local database
@@ -249,10 +249,10 @@ const sameUser = findUser.runSync(compat, { id: 1 });
 About the compat driver:
 
 - The `Database` of `@tursodatabase/database/compat` is synchronous, so `.runSync()` works on it, inside its `db.transaction(fn)` as well.
-- Run bound queries with [`batch()`](/docs/typescript#batch) on a `connect()` database, `.transactionAsync()` transaction, or compat `Database` from 0.7 on. Drizzle over Turso works too.
+- Run bound queries with [`batch()`](/docs/typescript/api#batch) on a `connect()` database, `.transactionAsync()` transaction, or compat `Database` from 0.7 on. Drizzle over Turso works too.
 - The type check reads the same file, through `direct_url` as above.
 - With `@tursodatabase/database` in your `package.json`, the type check also runs each query on Turso's engine. It skips a schema with an FTS5 table or a vector index, which the engine can't open.
-- From 0.8 on, its errors carry no code. With [`.try()`](/docs/typescript#try), `code` is `undefined` and only `message` names the failure.
+- From 0.8 on, its errors carry no code. With [`.try()`](/docs/typescript/api#try), `code` is `undefined` and only `message` names the failure.
 - An integer past 2^53 comes back exact.
 
 Run your migrations on the app's own connection, before it serves requests:

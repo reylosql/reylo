@@ -5,6 +5,7 @@ import { defineConfig } from 'vite';
 import { builtContentPlugin } from './lib/built-content.ts';
 import { compareCards } from './lib/compare-cards.ts';
 import { homeExamples } from './lib/home-examples.ts';
+import { docsUrl, isNestedDocSlug } from './lib/layout.shared.tsx';
 import { live } from './lib/live/plugin.ts';
 import { playground } from './lib/playground-plugin.ts';
 import { mapperDependents } from './lib/remark-mapper.ts';
@@ -33,16 +34,10 @@ export const collections = {
 const names = readdirSync('content/docs')
   .filter(builtPage)
   .map((name) => name.slice(0, -'.mdx'.length));
-const docPath = (name: string) =>
-  name === 'index'
-    ? '/docs'
-    : name.startsWith('reylo-')
-      ? `/docs/reylo/${name.slice('reylo-'.length)}`
-      : name.startsWith('migrate-')
-        ? `/docs/migrate/${name.slice('migrate-'.length)}`
-        : `/docs/${name}`;
-// The pages at /docs/<slug>, which the one `docs/:slug` route draws.
-const slugPages = names.filter((name) => name !== 'index' && !name.startsWith('reylo-') && !name.startsWith('migrate-')).map(docPath);
+const docPath = (name: string) => docsUrl(name === 'index' ? '/' : `/${name}`);
+// The pages at /docs/<slug>, which the one `docs/:slug` route draws, and nested `/docs/<prefix>/<rest>` pages.
+const slugPages = names.filter((name) => name !== 'index' && !isNestedDocSlug(name)).map(docPath);
+const nestedPages = names.filter((name) => isNestedDocSlug(name));
 // Each docs page's slug, '' for the intro, for the link previews Darjeeling draws (docs.config.ts).
 const slugs = names.map((name) => (name === 'index' ? '' : name));
 const isDraftBlogFile = (name: string) => {
@@ -63,15 +58,7 @@ const routes = (command: 'build' | 'serve') => {
   route('', 'routes/home.tsx'),
   route('docs', 'routes/page.tsx', { id: 'docs' }),
   route('docs/:slug', 'routes/page.tsx', { prerender: slugPages }),
-  route('docs/reylo/cli', 'routes/page.tsx', { id: 'docs-reylo-cli' }),
-  route('docs/migrate/usage', 'routes/page.tsx', { id: 'docs-migrate-usage' }),
-  route('docs/migrate/dialects', 'routes/page.tsx', { id: 'docs-migrate-dialects' }),
-  route('docs/migrate/deployment', 'routes/page.tsx', { id: 'docs-migrate-deployment' }),
-  route('docs/migrate/postgres', 'routes/page.tsx', { id: 'docs-migrate-postgres' }),
-  route('docs/migrate/mysql', 'routes/page.tsx', { id: 'docs-migrate-mysql' }),
-  route('docs/migrate/sqlite', 'routes/page.tsx', { id: 'docs-migrate-sqlite' }),
-  route('docs/migrate/cli', 'routes/page.tsx', { id: 'docs-migrate-cli' }),
-  route('docs/migrate/compare', 'routes/page.tsx', { id: 'docs-migrate-compare' }),
+  ...nestedPages.map((name) => route(docPath(name).slice(1), 'routes/page.tsx', { id: `docs-${name}` })),
   // Reylo Migrate's landing page stays at /migrate; its docs live under /docs/migrate.
   route('migrate', 'routes/migrate.tsx'),
   // Each language's landing page; its docs live under /docs.

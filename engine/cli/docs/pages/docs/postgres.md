@@ -57,7 +57,7 @@ create table events (
 
 Reylo types each query from Postgres's own analysis of it.
 
-Reylo sends each query to your live database [prepared](https://www.postgresql.org/docs/current/sql-prepare.html) to read Postgres's parameter and column types. It then reads constraints, keys and nullability from the catalog. If a later migration retypes a column, Reylo warns at run time and flags it on [`reylo:query`](https://reylo.dev/docs/typescript#schema-drift).
+Reylo sends each query to your live database [prepared](https://www.postgresql.org/docs/current/sql-prepare.html) to read Postgres's parameter and column types. It then reads constraints, keys and nullability from the catalog. If a later migration retypes a column, Reylo warns at run time and flags it on [`reylo:query`](https://reylo.dev/docs/typescript/observability#schema-drift).
 
 ## Search path
 
@@ -906,7 +906,7 @@ Any other cast sets the parameter's whole type, so `:email::text` never accepts 
 
 ## Database errors
 
-With [`.try()`](https://reylo.dev/docs/typescript#try), a Postgres error comes back as `{ error }`. Its fields have the same names on every driver:
+With [`.try()`](https://reylo.dev/docs/typescript/api#try), a Postgres error comes back as `{ error }`. Its fields have the same names on every driver:
 
 | Field | What it holds |
 | --- | --- |
@@ -936,7 +936,7 @@ Since a function may raise any code, TypeScript takes any string for `code`. A c
 
 Reylo decodes its query results itself, so your client's type parsers don't affect Reylo's queries, or the reverse. Type checking reads your schema over its own connection, whatever driver your app uses.
 
-Bundled queries and generated files keep only drivers from `package.json` and Bun, or every driver when none are listed. Name the drivers yourself with [`js.drivers`](https://reylo.dev/docs/configuration#jsdrivers). Every driver checks an [`AbortSignal`](https://reylo.dev/docs/typescript#cancellation) before sending; drivers that also cancel a running query say so below.
+Bundled queries and generated files keep only drivers from `package.json` and Bun, or every driver when none are listed. Name the drivers yourself with [`js.drivers`](https://reylo.dev/docs/configuration#jsdrivers). Every driver checks an [`AbortSignal`](https://reylo.dev/docs/typescript/api#cancellation) before sending; drivers that also cancel a running query say so below.
 
 Each example below runs this query:
 
@@ -968,7 +968,7 @@ How `pg` runs queries:
 
 - **Options and wrappers.** A client created with `binary: true` isn't supported, and neither is `pg.native`. A retry wrapper around a `Pool` must stay a `Pool`, as a subclass or a proxy; on any other object, `.run()` throws before it runs the query.
 - **Unnamed queries.** Queries on `pg` run unnamed, so Postgres plans each call. Wrappers that add a `name` aren't supported. Use [postgres.js](https://reylo.dev/docs/postgres#postgresjs) or [`Bun.sql`](https://reylo.dev/docs/postgres#bunsql) if you want statements prepared once per connection.
-- **Cancellation.** On a `Pool`, [`{ signal }`](https://reylo.dev/docs/typescript#cancellation) cancels a running query, writes included, and stops waiting for a free connection. A statement that finishes before the cancel lands resolves. Reylo checks out a connection for the query and closes it after a cancel, so a late cancel can't stop another caller's query. A `Client` or a client taken from the pool checks the signal before sending only. So does a `Pool` with `pipeline: true` or a custom `query()` or `connect()`, without ending the wait for a connection.
+- **Cancellation.** On a `Pool`, [`{ signal }`](https://reylo.dev/docs/typescript/api#cancellation) cancels a running query, writes included, and stops waiting for a free connection. A statement that finishes before the cancel lands resolves. Reylo checks out a connection for the query and closes it after a cancel, so a late cancel can't stop another caller's query. A `Client` or a client taken from the pool checks the signal before sending only. So does a `Pool` with `pipeline: true` or a custom `query()` or `connect()`, without ending the wait for a connection.
 
 ### postgres.js
 
@@ -999,7 +999,7 @@ reserved.release();
 How postgres.js runs queries:
 
 - **Prepared statements.** Reylo prepares queries on each connection, as postgres.js prepares its own. Behind a transaction pooler like PgBouncer, pass `prepare: false` and Reylo runs unprepared too.
-- **Custom plans.** Setting `plan_cache_mode` plans each run with its values. Without it, Postgres can switch to a generic plan after five runs, slowing [optional filters](https://reylo.dev/docs/typescript#dynamic-queries).
+- **Custom plans.** Setting `plan_cache_mode` plans each run with its values. Without it, Postgres can switch to a generic plan after five runs, slowing [optional filters](https://reylo.dev/docs/typescript/dynamic-queries).
 - **Row transforms.** Using `transform.row` needs postgres.js 4.2, and isn't supported on a hand-written query without `columns`.
 - **Cancellation.** On postgres.js 4.2 and later, `{ signal }` cancels queued and running queries on Postgres, writes included. A statement that finishes before the cancel lands resolves; older versions check the signal before sending only. On a pool, Reylo reserves a connection for the query so no other caller's query queues behind it. Waiting for that connection is bounded by the signal and `queue_timeout`, not `query_timeout` (which starts only when the query is sent). Use postgres.js 4.3.0 or later; on 4.2, a late cancel can still stop the connection's next query with `57014`. Inside a transaction or reserved connection, a late cancel can still stop another concurrent query on that connection.
 
@@ -1074,7 +1074,7 @@ await getUser.run(reserved, { id: 1 });
 reserved.release();
 ```
 
-Bun.sql prepares each statement once per connection. Setting `plan_cache_mode` keeps a query with [optional filters](https://reylo.dev/docs/typescript#dynamic-queries) using its indexes.
+Bun.sql prepares each statement once per connection. Setting `plan_cache_mode` keeps a query with [optional filters](https://reylo.dev/docs/typescript/dynamic-queries) using its indexes.
 
 From Bun 1.4.4, Reylo decodes the bytes Bun receives itself, so each type comes back as on the other drivers. Before 1.4.4, Bun loses a timestamp's microseconds and dates before 1 AD. It also fails on some arrays, such as a `NULL` in an `int4[]`, and parses JSON itself, so a `numeric` inside JSON throws unless cast to `text`.
 

@@ -1,8 +1,9 @@
 'use client';
 
-import { createContext, useContext, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { BaseTabs, BaseTabsContent, BaseTabsList, BaseTabsTrigger, prepaintMarks, usePrepaintReady, VariantSwitch } from 'darjeeling/components';
+import { useLocation } from 'darjeeling/route';
 import data from 'virtual:home-examples';
 import { Check, Chevron, DatabaseLogo, useDatabaseMenu } from './database-menu';
 import { DIALECT_BADGES, type DialectName } from '@/lib/dialects';
@@ -388,9 +389,27 @@ function Prose({ text }: { text: string }) {
   return text.split(/(`[^`]+`)/).map((part, i) => (part.startsWith('`') ? <code key={i}>{part.slice(1, -1)}</code> : part));
 }
 
+/** Deep-link aliases mapping legacy anchor slugs to their matching example tab id. */
+const EXAMPLE_ALIASES: Record<string, string> = {
+  'typed-json': 'typed-json:2',
+  'column-types': 'left-joins',
+  values: 'aggregates',
+};
+
+function findExampleIndex(query: string | null): number {
+  if (!query) return -1;
+  const target = EXAMPLE_ALIASES[query] ?? query;
+  return EXAMPLES.findIndex((e) => e.id === target);
+}
+
 function ExamplesBody({ docs, language }: { docs: boolean; language?: LanguageName }) {
+  const { search } = useLocation();
   const [at, setAt] = useState(0);
   const [dialect, setDialect] = useState<Dialect>('postgres');
+  useEffect(() => {
+    const idx = findExampleIndex(new URLSearchParams(search).get('example'));
+    if (idx >= 0) setAt(idx);
+  }, [search]);
   const example = EXAMPLES[at]!;
   const shown: Dialect = example.variants[dialect] ? dialect : (Object.keys(example.variants)[0] as Dialect);
   const tabs = (

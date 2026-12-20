@@ -612,7 +612,7 @@ The check rejects a non-integer for `::int`, and any value outside SQLite's 64-b
 
 ## Database errors
 
-With [`.try()`](https://reylo.dev/docs/typescript#try), an error SQLite raised comes back as `{ error }`, with the same fields on every driver:
+With [`.try()`](https://reylo.dev/docs/typescript/api#try), an error SQLite raised comes back as `{ error }`, with the same fields on every driver:
 
 | Field | What it holds |
 | --- | --- |
@@ -630,7 +630,7 @@ When the query fires no trigger, its error type is narrowed. A unique, not-null 
 
 Reylo decodes its query results itself, so your connection's settings don't affect Reylo's queries, or the reverse. Type checking needs no driver. It reads your schema from the database file.
 
-Bundled queries and generated files keep only drivers from `package.json` and Bun, or every driver when none are listed. They also keep `node:sqlite`, D1, and Durable Objects unless `js.drivers` leaves them out. Name the drivers yourself with [`js.drivers`](https://reylo.dev/docs/configuration#jsdrivers). SQLite drivers check an [`AbortSignal`](https://reylo.dev/docs/typescript#cancellation) before sending on `.run()` and `.try()`; `.runSync()` and `.trySync()` take no signal.
+Bundled queries and generated files keep only drivers from `package.json` and Bun, or every driver when none are listed. They also keep `node:sqlite`, D1, and Durable Objects unless `js.drivers` leaves them out. Name the drivers yourself with [`js.drivers`](https://reylo.dev/docs/configuration#jsdrivers). SQLite drivers check an [`AbortSignal`](https://reylo.dev/docs/typescript/api#cancellation) before sending on `.run()` and `.try()`; `.runSync()` and `.trySync()` take no signal.
 
 Each example below runs this query:
 

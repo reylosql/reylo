@@ -1,12 +1,10 @@
 ---
-title: "Tracing"
+title: "Observability"
 ---
-
-## Observability
 
 Trace queries and catch Postgres schema drift at run time.
 
-### Tracing
+## Tracing
 
 Subscribe to Node's [tracing channel](https://nodejs.org/api/diagnostics_channel.html#class-tracingchannel) `reylo:query` to wrap each query in a span (streams are untraced):
 
@@ -44,7 +42,7 @@ Each event carries the `query`, its `params` and the `client`. A later event add
 
 The channel is there on Node, on Bun, and on Cloudflare Workers with the `nodejs_compat` flag. Elsewhere, queries run untraced.
 
-### Schema drift [#schema-drift]
+## Schema drift [#schema-drift]
 
 On Postgres, Reylo compares each result column's type OID against the type your query was built with. No extra query runs.
 

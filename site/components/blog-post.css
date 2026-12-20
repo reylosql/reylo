@@ -349,9 +349,10 @@ html #nd-page.bl-post-article .prose > h2 + h3 {
 }
 
 /* In blog posts, show inference cards in full without an inner scrollbar clipping trailing structs or enums. */
-#nd-page.bl-post-article .reylo-inference-card {
+#nd-page.bl-post-article .reylo-inference-card,
+#nd-page.bl-post-article .reylo-inference-card-scroll {
   max-height: none;
-  overflow: hidden;
+  overflow: visible;
 }
 
 /* ── Release post appendix: refined upgrade card + collapsed changelog drawer + contributors ── */
@@ -406,7 +407,7 @@ html #nd-page.bl-post-article .prose .bl-appendix .bl-appendix-drawer-body > h3:
 
 .bl-upgrade-card {
   border: 1px solid var(--color-fd-border);
-  border-radius: 0.5rem;
+  border-radius: 0;
   background: color-mix(in oklab, var(--color-fd-card) 55%, var(--color-fd-background));
   overflow: hidden;
 }
@@ -428,7 +429,7 @@ html #nd-page.bl-post-article .prose .bl-appendix .bl-appendix-drawer-body > h3:
 .bl-appendix-drawer {
   margin-top: 1rem;
   border: 1px solid var(--color-fd-border);
-  border-radius: 0.5rem;
+  border-radius: 0;
   background: color-mix(in oklab, var(--color-fd-card) 45%, var(--color-fd-background));
   overflow: hidden;
 }

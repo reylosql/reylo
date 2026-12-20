@@ -15,6 +15,31 @@
           "file": "pages/docs/typescript.md"
         },
         {
+          "slug": "/docs/typescript/api",
+          "title": "API",
+          "file": "pages/docs/typescript/api.md"
+        },
+        {
+          "slug": "/docs/typescript/primitives",
+          "title": "Primitives",
+          "file": "pages/docs/typescript/primitives.md"
+        },
+        {
+          "slug": "/docs/typescript/inference",
+          "title": "Inference",
+          "file": "pages/docs/typescript/inference.md"
+        },
+        {
+          "slug": "/docs/typescript/dynamic-queries",
+          "title": "Dynamic queries (preview)",
+          "file": "pages/docs/typescript/dynamic-queries.md"
+        },
+        {
+          "slug": "/docs/typescript/observability",
+          "title": "Observability",
+          "file": "pages/docs/typescript/observability.md"
+        },
+        {
           "slug": "/docs/rust",
           "title": "Usage with Rust",
           "file": "pages/docs/rust.md"
@@ -153,6 +178,11 @@
           "slug": "/docs/prisma",
           "title": "Prisma",
           "file": "pages/docs/prisma.md"
+        },
+        {
+          "slug": "/docs/sqlx",
+          "title": "sqlx",
+          "file": "pages/docs/sqlx.md"
         }
       ]
     },

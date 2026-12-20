@@ -146,7 +146,7 @@ It resolves to the rows, shaped by how many the query can return:
 | An `insert`, `update` or `delete` without `returning` | `void` |
 | Anything else | `Row[]` |
 
-An imported query also has `.runSync()`, `.try()`, `.readOnly`, `.bindClient()`, `.sql`, `.raw` and `.source` ([Usage](https://reylo.dev/docs/typescript#usage)). Reylo publishes queries except streams on Node's tracing channel `reylo:query` ([Observability](https://reylo.dev/docs/typescript#observability)).
+An imported query also has `.runSync()`, `.try()`, `.readOnly`, `.bindClient()`, `.sql`, `.raw` and `.source` ([API](https://reylo.dev/docs/typescript/api)). Reylo publishes queries except streams on Node's tracing channel `reylo:query` ([Observability](https://reylo.dev/docs/typescript/observability)).
 
 ## What Reylo infers
 
@@ -157,7 +157,7 @@ To type a query, Reylo has your dev database prepare it, without running it, and
 - **Unions** — an enum, or a column whose check constraint lists its values, is a union of them.
 - **JSON** — JSON the query builds, and a JSON column with a JSON Schema check, keep their shape.
 
-Each has examples in [Inference](https://reylo.dev/docs/inference).
+Each has examples in [Inference](https://reylo.dev/docs/typescript/inference).
 
 ## Supported drivers
 

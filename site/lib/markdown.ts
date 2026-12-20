@@ -26,7 +26,7 @@ function expandInferenceExplorer(text: string): string {
     '- **JSON & JSON Schema:** Structurally types `json_agg` / `json_build_object` trees, nested fetching, JSON Schema `CHECK` columns, and validated JSON parameters (including discriminated `oneOf` unions).',
     '- **Lists & bulk operations:** Types list filters (`ANY(:ids)`, `json_table`, `json_each`), bulk inserts, and nested multi-table inserts.',
   ].join('\n');
-  return text.replace(/<Inference(?:Explorer|Examples)\s*\/>/g, summary);
+  return text.replace(/<Inference(?:Explorer|Examples)\b[^>]*\/>/g, summary);
 }
 
 /** Each `<LinkCard>` inside `<LinkCards>` as a Markdown bullet link so `.md` and `/llms.txt` keep card links. */

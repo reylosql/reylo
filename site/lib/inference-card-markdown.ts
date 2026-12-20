@@ -14,7 +14,7 @@ import { NO_PARAMS } from '../../src/query-module.ts';
 const CARD = new RegExp(`<${INFERENCE_CARD}(\\b[^>]*)?>([\\s\\S]*?)</${INFERENCE_CARD}>`, 'g');
 const QUERY_CARD = /<QueryCard\b[^>]*>([\s\S]*?)<\/QueryCard>/g;
 const COMPARE_CARD = /<CompareCard\b[^>]*>([\s\S]*?)<\/CompareCard>/g;
-const COMPARE_QUERY = /<CompareCardQuery\b[^>]*>([\s\S]*?)<\/CompareCardQuery>/;
+const COMPARE_QUERY = /<CompareCardQuery\b([^>]*)>([\s\S]*?)<\/CompareCardQuery>/g;
 const COMPARE_PANE = /<CompareCardPane\b([^>]*)>([\s\S]*?)<\/CompareCardPane>/g;
 const CARD_ROW = /<InferenceCardRow\b([^>]*)>([\s\S]*?)<\/InferenceCardRow>/g;
 const FENCE = /^```sql([^\n]*)\n([\s\S]*?)\n```$/gm;
@@ -98,11 +98,15 @@ function queryCardMarkdown(body: string): string {
   return rows.length ? rows.join('\n\n') : body.trim();
 }
 
-/** A side-by-side `<CompareCard>` as clean Markdown: the query fence, then each pane's title and fence. */
+/** A side-by-side `<CompareCard>` as clean Markdown: each SQL band, then each pane's title and fence. */
 function compareCardMarkdown(body: string): string {
   const parts: string[] = [];
-  const query = COMPARE_QUERY.exec(body)?.[1]?.trim();
-  if (query) parts.push(query);
+  for (const [, attrs = '', inner = ''] of body.matchAll(COMPARE_QUERY)) {
+    const label = metaOf(attrs, 'label');
+    const content = inner.trim();
+    if (!content) continue;
+    parts.push(label && label !== 'Query' ? `${label}:\n\n${content}` : content);
+  }
   for (const [, attrs = '', inner = ''] of body.matchAll(COMPARE_PANE)) {
     const title = metaOf(attrs, 'title');
     const content = inner.trim();

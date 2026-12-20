@@ -114,7 +114,7 @@ returning id
 
 Transactions on Neon:
 
-- Over HTTP, pass bound queries to [`batch()`](https://reylo.dev/docs/typescript#batch) with a `neon()` function (`@neondatabase/serverless` 0.9.5+) or a Drizzle `neon-http` client. Reylo sends them as one `sql.transaction([...])` request.
+- Over HTTP, pass bound queries to [`batch()`](https://reylo.dev/docs/typescript/api#batch) with a `neon()` function (`@neondatabase/serverless` 0.9.5+) or a Drizzle `neon-http` client. Reylo sends them as one `sql.transaction([...])` request.
 - With `.run()`, [Drizzle](https://reylo.dev/docs/postgres#drizzle) over Neon's driver supports transactions over a `Pool`, and none over HTTP.
 
 ## TCP drivers

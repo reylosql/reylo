@@ -21,7 +21,7 @@ const ONE_LANGUAGE = LANGUAGES.length === 1;
 export function InferenceCard({ layout = 'side', children }: { layout?: 'side' | 'rows'; children: ReactNode }) {
   return (
     <div className="reylo-inference-card" data-layout={layout}>
-      {children}
+      <div className="reylo-inference-card-scroll">{children}</div>
     </div>
   );
 }

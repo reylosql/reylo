@@ -129,7 +129,7 @@
       }
     },
     {
-      "src": "^/docs/(typescript|rust|configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|prisma-postgres|d1|turso|hyperdrive|aurora-dsql|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|linting|codegen|database-per-tenant|lsp|typedefs|protocol|migrate)/?$",
+      "src": "^/docs/(typescript|rust|configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|prisma-postgres|d1|turso|hyperdrive|aurora-dsql|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|sqlx|linting|codegen|database-per-tenant|lsp|typedefs|protocol|migrate)/?$",
       "has": [
         {
           "type": "header",
@@ -138,6 +138,21 @@
         }
       ],
       "dest": "/docs/$1.md",
+      "headers": {
+        "Content-Type": "text/markdown; charset=utf-8",
+        "Vary": "Accept"
+      }
+    },
+    {
+      "src": "^/docs/typescript/(api|primitives|inference|dynamic-queries|observability)/?$",
+      "has": [
+        {
+          "type": "header",
+          "key": "accept",
+          "value": "^(?:(?!(?:^|,)\\s*text/html(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$))).)*(?:^|,)\\s*text/(?:x-)?markdown(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$)).*$"
+        }
+      ],
+      "dest": "/docs/typescript/$1.md",
       "headers": {
         "Content-Type": "text/markdown; charset=utf-8",
         "Vary": "Accept"
@@ -294,6 +309,20 @@
       }
     },
     {
+      "src": "^/docs/typescript/parameters(?:/|/index\\.html)?$",
+      "status": 308,
+      "headers": {
+        "Location": "/docs/typescript/inference"
+      }
+    },
+    {
+      "src": "^/docs/typescript/parameters\\.md/?$",
+      "status": 308,
+      "headers": {
+        "Location": "/docs/typescript/inference.md"
+      }
+    },
+    {
       "src": "^/(?:docs/)?faq(?:/|/index\\.html)?$",
       "status": 308,
       "headers": {
@@ -366,6 +395,16 @@
     {
       "source": "/docs/inference",
       "destination": "/docs#inference",
+      "permanent": true
+    },
+    {
+      "source": "/docs/typescript/parameters",
+      "destination": "/docs/typescript/inference",
+      "permanent": true
+    },
+    {
+      "source": "/docs/typescript/parameters.md",
+      "destination": "/docs/typescript/inference.md",
       "permanent": true
     },
     {
@@ -570,7 +609,7 @@
     },
     {
       "source": "/observability",
-      "destination": "/docs/typescript#observability",
+      "destination": "/docs/typescript/observability",
       "permanent": true
     },
     {
@@ -644,7 +683,7 @@
       ]
     },
     {
-      "source": "/docs/:page(typescript|rust|configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|prisma-postgres|d1|turso|hyperdrive|aurora-dsql|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|linting|codegen|database-per-tenant|lsp|typedefs|protocol|migrate)",
+      "source": "/docs/:page(typescript|rust|configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|prisma-postgres|d1|turso|hyperdrive|aurora-dsql|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|sqlx|linting|codegen|database-per-tenant|lsp|typedefs|protocol|migrate)",
       "headers": [
         {
           "key": "Vary",
@@ -653,7 +692,25 @@
       ]
     },
     {
-      "source": "/docs/:page(typescript|rust|configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|prisma-postgres|d1|turso|hyperdrive|aurora-dsql|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|linting|codegen|database-per-tenant|lsp|typedefs|protocol|migrate)/",
+      "source": "/docs/:page(typescript|rust|configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|prisma-postgres|d1|turso|hyperdrive|aurora-dsql|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|sqlx|linting|codegen|database-per-tenant|lsp|typedefs|protocol|migrate)/",
+      "headers": [
+        {
+          "key": "Vary",
+          "value": "Accept"
+        }
+      ]
+    },
+    {
+      "source": "/docs/typescript/:sub(api|primitives|inference|dynamic-queries|observability)",
+      "headers": [
+        {
+          "key": "Vary",
+          "value": "Accept"
+        }
+      ]
+    },
+    {
+      "source": "/docs/typescript/:sub(api|primitives|inference|dynamic-queries|observability)/",
       "headers": [
         {
           "key": "Vary",

@@ -36,21 +36,27 @@ export const introUrl = '/docs';
 /** Reylo Migrate's comparison with other migration tools: content/docs/migrate-compare.mdx, beside its docs. */
 export const migrateCompareUrl = '/docs/migrate/compare';
 
-/** A page's address: /docs for the intro, /docs/reylo/<name> and /docs/migrate/<name> for sub-pages, and /docs/<name> for every other page. */
-export const docsUrl = (url: string) =>
-  url === '/'
-    ? introUrl
-    : url.startsWith('/reylo-')
-      ? `/docs/reylo/${url.slice('/reylo-'.length)}`
-      : url.startsWith('/migrate-')
-        ? `/docs/migrate/${url.slice('/migrate-'.length)}`
-        : `/docs${url}`;
+/** Content stems with `<prefix>-<rest>.mdx` live at `/docs/<prefix>/<rest>` rather than `/docs/<prefix>-<rest>`. */
+const NESTED_DOC_PREFIXES = ['reylo', 'migrate', 'typescript'] as const;
+
+/** Whether a content/docs stem (`migrate-usage`, `typescript-inference`, …) maps to a nested `/docs/<prefix>/<rest>` route. */
+export const isNestedDocSlug = (slug: string): boolean => NESTED_DOC_PREFIXES.some((prefix) => slug.startsWith(`${prefix}-`));
+
+/** A page's address: /docs for the intro, /docs/<prefix>/<name> for nested sub-pages, and /docs/<name> for every other page. */
+export const docsUrl = (url: string) => {
+  if (url === '/') return introUrl;
+  for (const prefix of NESTED_DOC_PREFIXES) {
+    if (url.startsWith(`/${prefix}-`)) return `/docs/${prefix}/${url.slice(prefix.length + 2)}`;
+  }
+  return `/docs${url}`;
+};
 
 /** Inverse of `docsUrl`: map a `/docs...` href back to its `content/docs` stem (`''` for `index.mdx`). */
 export const contentSlugOf = (href: string): string => {
   if (href === introUrl) return '';
-  if (href.startsWith('/docs/reylo/')) return `reylo-${href.slice('/docs/reylo/'.length)}`;
-  if (href.startsWith('/docs/migrate/')) return `migrate-${href.slice('/docs/migrate/'.length)}`;
+  for (const prefix of NESTED_DOC_PREFIXES) {
+    if (href.startsWith(`/docs/${prefix}/`)) return `${prefix}-${href.slice(`/docs/${prefix}/`.length)}`;
+  }
   return href.replace(/^\/docs\//, '');
 };
 
@@ -90,11 +96,24 @@ const engineItems: PageListEntry[] = [
 const comparisonItems: PageListEntry[] = [
   { title: 'Drizzle', href: '/docs/drizzle' },
   { title: 'Prisma', href: '/docs/prisma' },
+  ...(SHOW_RUST ? [{ title: 'sqlx', href: '/docs/sqlx' }] : []),
+];
+
+const typescriptItems: PageListEntry[] = [
+  { title: 'API', href: '/docs/typescript/api' },
+  { title: 'Primitives', href: '/docs/typescript/primitives' },
+  { title: 'Inference', href: '/docs/typescript/inference' },
+  { title: 'Dynamic queries', href: '/docs/typescript/dynamic-queries', badge: 'Preview' },
+  { title: 'Observability', href: '/docs/typescript/observability' },
 ];
 
 const reyloItems: PageListItem[] = [
   { title: 'Intro', href: introUrl },
-  { title: SHOW_RUST ? 'Usage with TypeScript' : 'Usage', href: '/docs/typescript' },
+  {
+    title: SHOW_RUST ? 'Usage with TypeScript' : 'Usage',
+    href: '/docs/typescript',
+    items: typescriptItems,
+  },
   ...(SHOW_RUST ? [{ title: 'Usage with Rust', href: '/docs/rust' }] : []),
   { title: 'LSP', href: '/docs/lsp' },
   { title: 'Linting', href: '/docs/linting' },

@@ -513,7 +513,7 @@ order by
 
 ## Dynamic filtering
 
-To filter a list by a form's values, pass them as one [JSON parameter](#typed-json). Reylo checks it against its schema before the query runs:
+To filter a list by a form's values, pass them as one [JSON parameter](/docs/typescript/inference#json-parameters). Reylo checks it against its schema before the query runs:
 
 <InferenceCard>
 
@@ -653,7 +653,7 @@ Each filter read with `->>` is a value the database can plan with. On Postgres a
 
 <Callout type="warning" title="Indexes">
 
-A given filter can use an index on Postgres only when each run is planned with its values. Every Postgres driver plans each run, except postgres.js and Bun.sql, and Drizzle over them. Create those clients with `connection: { plan_cache_mode: "force_custom_plan" }` ([postgres.js](/docs/postgres#postgresjs)). Without it, Postgres can switch to a full-table scan after five runs. MySQL plans each run. SQLite reads every row for this query. Add optional filters with `.extend()` instead to keep the index ([Dynamic queries](/docs/typescript#dynamic-queries)). Turso's engine doesn't merge `.extend()` subqueries yet, so join a `select` per case with `union all` there. SQL Server keeps one plan whatever the values, so it reads every row too, unless the statement ends with `option (recompile)`, which plans each run with its values.
+A given filter can use an index on Postgres only when each run is planned with its values. Every Postgres driver plans each run, except postgres.js and Bun.sql, and Drizzle over them. Create those clients with `connection: { plan_cache_mode: "force_custom_plan" }` ([postgres.js](/docs/postgres#postgresjs)). Without it, Postgres can switch to a full-table scan after five runs. MySQL plans each run. SQLite reads every row for this query. Add optional filters with `.extend()` instead to keep the index ([Dynamic queries](/docs/typescript/dynamic-queries)). Turso's engine doesn't merge `.extend()` subqueries yet, so join a `select` per case with `union all` there. SQL Server keeps one plan whatever the values, so it reads every row too, unless the statement ends with `option (recompile)`, which plans each run with its values.
 
 </Callout>
 
@@ -1506,7 +1506,7 @@ where id in (
 
 ## Bulk inserts
 
-Pass the rows as one [JSON parameter](#typed-json). The schema in its cast types them, and Reylo checks every row before the statement runs:
+Use [structured parameters](/docs/typescript/inference#structured-parameters) for shorter bulk inserts on Postgres, MySQL, and SQLite. For JSON Schema validation or SQL Server, pass the rows as one [JSON parameter](/docs/typescript/inference#json-parameters):
 
 <InferenceCard>
 

@@ -12,9 +12,10 @@ import { HeroActions } from '@/components/hero';
 import { migratePage } from '@/components/og-logo';
 import { loadPage } from '@/lib/content';
 import { agentPromptFiles, readAgentPrompt } from '@/lib/agent-prompt';
-import { migrateMovedAnchorsScript } from '@/lib/moved-anchors';
-import { allPageItems, breadcrumbsFor, docsTitle, docsUrl, githubUrl, introUrl, markdownPath, pageLinks, productOf, siteUrl, visiblePageGroups } from '@/lib/layout.shared';
+import { migrateMovedAnchorsScript, typescriptMovedAnchorsScript } from '@/lib/moved-anchors';
+import { allPageItems, breadcrumbsFor, contentSlugOf, docsTitle, docsUrl, githubUrl, introUrl, isNestedDocSlug, markdownPath, pageLinks, productOf, siteUrl, visiblePageGroups } from '@/lib/layout.shared';
 import { ogAlt, ogSize } from '@/lib/og';
+import { PAGE_SECTIONS } from '@/lib/page-sections';
 import { unlistedPage } from '@/lib/rust-content';
 import { source } from '@/lib/source';
 import { fetchStars } from '@/lib/stars';
@@ -39,19 +40,11 @@ const CENTERED: Record<string, string> = {
  * the card changes the URL and the caches of X and Slack fetch the new card.
  */
 export async function loader({ params, request }: Route.LoaderArgs) {
-  // All docs live under /docs (vite.config.ts): /docs is index.mdx, /docs/reylo/<name> is
-  // reylo-<name>.mdx, /docs/migrate/<name> is migrate-<name>.mdx, and /docs/<slug> is <slug>.mdx.
-  if (params.slug?.startsWith('migrate-') || params.slug?.startsWith('reylo-')) throw new Response('Not found', { status: 404 });
+  // All docs live under /docs (vite.config.ts): /docs is index.mdx, /docs/<prefix>/<name> is
+  // <prefix>-<name>.mdx for nested prefixes, and /docs/<slug> is <slug>.mdx.
+  if (params.slug && isNestedDocSlug(params.slug)) throw new Response('Not found', { status: 404 });
   const pathname = new URL(request.url).pathname.replace(/\/$/, '');
-  const slug =
-    params.slug ??
-    (pathname.startsWith('/docs/reylo/')
-      ? `reylo-${pathname.slice('/docs/reylo/'.length)}`
-      : pathname.startsWith('/docs/migrate/')
-        ? `migrate-${pathname.slice('/docs/migrate/'.length)}`
-        : pathname === introUrl
-          ? ''
-          : undefined);
+  const slug = params.slug ?? (pathname === introUrl || pathname.startsWith('/docs/') ? contentSlugOf(pathname) : undefined);
   if (slug === undefined) throw new Response('Not found', { status: 404 });
   const page = source.getPage(slug ? [slug] : []);
   if (!page) throw new Response('Not found', { status: 404 });
@@ -154,7 +147,9 @@ function PageContent({ loaderData }: Pick<Route.ComponentProps<typeof loader>, '
   const badge = entry && 'badge' in entry ? entry.badge : undefined;
   const crumbs = breadcrumbsFor(url, title);
 
-  const editUrl = site.editBase ? `${site.editBase.replace(/\/$/, '')}/${path}` : undefined;
+  const sectionFiles = PAGE_SECTIONS[path];
+  const editPath = sectionFiles?.length === 1 ? `sections/${sectionFiles[0]}` : `docs/${path}`;
+  const editUrl = site.editBase ? `${site.editBase.replace(/\/docs\/?$/, '')}/${editPath}` : undefined;
   const nav = site.nav?.map((item) => ({ ...item, active: item.href === introUrl }));
 
   return (
@@ -187,7 +182,13 @@ function PageContent({ loaderData }: Pick<Route.ComponentProps<typeof loader>, '
       editUrl={editUrl}
       variadic={site.variadic}
       stars={starLabel}
-      before={slug === 'migrate' ? <script dangerouslySetInnerHTML={{ __html: migrateMovedAnchorsScript }} /> : undefined}
+      before={
+        slug === 'migrate' ? (
+          <script dangerouslySetInnerHTML={{ __html: migrateMovedAnchorsScript }} />
+        ) : slug === 'typescript' ? (
+          <script dangerouslySetInnerHTML={{ __html: typescriptMovedAnchorsScript }} />
+        ) : undefined
+      }
       titleAside={
         typedefs ? (
           <p className="typedef-version not-prose">

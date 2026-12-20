@@ -93,6 +93,12 @@ In CI, pair `reylo lint` with Reylo Migrate to apply pending migrations to a sha
 reylo migrate deploy --dry-run -- reylo lint queries
 ```
 
+Point it at a checkout of the deployed release to catch migrations that break running code:
+
+```sh
+reylo migrate deploy --dry-run -- reylo lint live/queries
+```
+
 The command exits 0 when every statement is clean. It exits 1 on an error, missing index, or locked table, and 2 when the database or input cannot be read.
 
 How `reylo lint` checks your queries:

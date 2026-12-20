@@ -26,7 +26,7 @@ pub const BUILTIN_GENERATORS: &[&str] = &["typescript", "rust-sqlx"];
 pub struct Project {
     /// The published schema an editor validates the file against; no host reads it.
     #[serde(rename = "$schema", default, skip_serializing)]
-    pub schema: Option<serde_yaml::Value>,
+    pub schema: Option<yaml_serde::Value>,
     /// The connection a host that serves the queries runs them through, usually `${DATABASE_URL}`.
     /// Parsed for that host: the importer's type check never connects through it, and tells a file
     /// that sets it without `direct_url` so.
@@ -74,10 +74,10 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "deserialize_generators")]
     pub generators: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing)]
-    pub rest: Option<serde_yaml::Value>,
+    pub rest: Option<yaml_serde::Value>,
     /// The settings of a host that serves the queries, which that host parses.
     #[serde(default, skip_serializing)]
-    pub api: Option<serde_yaml::Value>,
+    pub api: Option<yaml_serde::Value>,
     /// Each key whose value names a variable nothing sets, with no fallback, and those variables, by
     /// name. The value keeps the variable as written, and a host refuses the key where it reads it,
     /// so that a key a command never reads needs nothing set. Never read from the file.
@@ -482,7 +482,7 @@ fn unset_error(key: &str, names: &[String], start: usize, end: usize) -> ConfigE
 }
 
 /// A parse's message, without the " at line L column C" it carries: the host places the error itself.
-fn message(e: &serde_yaml::Error) -> String {
+fn message(e: &yaml_serde::Error) -> String {
     let message = e.to_string();
     match message.rfind(" at line ") {
         Some(i) if message[i..].contains(" column ") => message[..i].trim_end().to_string(),
@@ -571,8 +571,8 @@ fn held<T: serde::de::DeserializeOwned>(held: &str, environment_only: bool) -> R
         let marks = [reading.open, reading.close];
         let mut found: Vec<char> = marks.into_iter().filter(|m| read.text.contains(*m)).collect();
         if whole {
-            fn strings(value: &serde_yaml::Value, out: &mut dyn FnMut(&str)) {
-                use serde_yaml::Value;
+            fn strings(value: &yaml_serde::Value, out: &mut dyn FnMut(&str)) {
+                use yaml_serde::Value;
                 match value {
                     Value::String(s) => out(s),
                     Value::Sequence(items) => items.iter().for_each(|item| strings(item, out)),
@@ -584,7 +584,7 @@ fn held<T: serde::de::DeserializeOwned>(held: &str, environment_only: bool) -> R
                     _ => {}
                 }
             }
-            if let Ok(value) = serde_yaml::from_str::<serde_yaml::Value>(&read.text) {
+            if let Ok(value) = yaml_serde::from_str::<yaml_serde::Value>(&read.text) {
                 strings(&value, &mut |s| found.extend(marks.into_iter().filter(|m| s.contains(*m))));
             }
         }
@@ -597,7 +597,7 @@ fn held<T: serde::de::DeserializeOwned>(held: &str, environment_only: bool) -> R
     }
     if whole {
         // A position in what the variable holds is no position in the file.
-        return serde_yaml::from_str::<Option<T>>(&read.text).map_err(|e| e.to_string().split(" at line ").next().unwrap_or_default().to_string());
+        return yaml_serde::from_str::<Option<T>>(&read.text).map_err(|e| e.to_string().split(" at line ").next().unwrap_or_default().to_string());
     }
     T::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(&read.text)).map(Some).map_err(|e| e.to_string())
 }
@@ -833,7 +833,7 @@ impl Masked {
             *reading.borrow_mut() = Some(Reading { open: self.open, close: self.close, environment: variables.environment.cloned().unwrap_or_default(), files: variables.files.cloned().unwrap_or_default(), unset: Vec::new(), met: Vec::new() })
         });
         let _done = Done;
-        let read = serde_yaml::from_str::<T>(&self.text);
+        let read = yaml_serde::from_str::<T>(&self.text);
         let met = READING.with(|reading| reading.borrow_mut().as_mut().map(|reading| std::mem::take(&mut reading.met))).unwrap_or_default();
         if !met.is_empty() {
             return Err(Err(met));
@@ -858,8 +858,8 @@ impl Masked {
     /// alone; a command key's left as written for its host. The keys of a mapping are given back as
     /// written.
     fn substituted(&self, project: Project, variables: Variables) -> Result<Project, ConfigError> {
-        fn walk(value: &mut serde_yaml::Value, key: &str, text: &mut dyn FnMut(&str, &str) -> String, name: &dyn Fn(&str) -> String) {
-            use serde_yaml::Value;
+        fn walk(value: &mut yaml_serde::Value, key: &str, text: &mut dyn FnMut(&str, &str) -> String, name: &dyn Fn(&str) -> String) {
+            use yaml_serde::Value;
             match value {
                 Value::String(s) => *s = text(key, s),
                 Value::Sequence(items) => items.iter_mut().for_each(|item| walk(item, key, text, name)),
@@ -905,9 +905,9 @@ impl Masked {
                 walk(value, key, &mut text, &name);
             }
         }
-        let mut value = serde_yaml::to_value(&project).expect("the project serializes");
+        let mut value = yaml_serde::to_value(&project).expect("the project serializes");
         walk(&mut value, "", &mut text, &name);
-        let own: Project = serde_yaml::from_value(value).map_err(|e| ConfigError { message: message(&e), start: 0, end: 0, unset: None })?;
+        let own: Project = yaml_serde::from_value(value).map_err(|e| ConfigError { message: message(&e), start: 0, end: 0, unset: None })?;
         Ok(Project { schema, rest, api, unset, ..own })
     }
 }
@@ -954,6 +954,15 @@ mod tests {
         assert_eq!(serde_json::to_value(&p).unwrap(), serde_json::json!({ "url": "${DATABASE_URL}", "direct_url": "${DIRECT_URL}", "env": [".env"], "allow_untyped_params": true, "allow_nested_arrays": true, "sqlcommenter": false, "unset": { "url": ["DATABASE_URL"] } }));
         assert_eq!(parse("").unwrap(), Project::default());
         assert_eq!(parse("# nothing yet\n").unwrap(), Project::default());
+    }
+
+    #[test]
+    fn a_merge_key_is_an_ordinary_key_not_a_source_of_settings() {
+        let e = parse("<<: {dir: db}\n").unwrap_err();
+        assert!(e.message.starts_with("unknown field `<<`"), "{}", e.message);
+        assert_eq!((e.start, e.end), (0, 2));
+        let p = parse("api: {<<: {dir: db}}\n").unwrap();
+        assert_eq!(p.api.unwrap()["<<"]["dir"].as_str(), Some("db"));
     }
 
     #[test]

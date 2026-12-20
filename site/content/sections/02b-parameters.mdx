@@ -1,12 +1,12 @@
 ---
-title: "Parameters"
+title: "Inference"
 ---
 
-## Parameters
+Reylo infers types, nullability, and cardinality directly from your live database. Pick an example below, or read on for parameter syntax:
 
-Reylo infers parameter types from your SQL and checks every value passed to `.run()`.
+<InferenceExamples language="TypeScript" />
 
-### Named parameters [#named-parameters]
+## Named parameters [#named-parameters]
 
 Write parameters as `:name` (or `@name` on SQL Server) and pass an object with those keys to `.run()`. Where the query doesn't pin down a type, add a [cast](#casts) such as `:q::text`:
 
@@ -22,7 +22,7 @@ from users
 where name like concat('%', :q::text, '%')
 ```
 
-### Nullable and optional parameters [#nullable-parameters]
+## Nullable and optional parameters [#nullable-parameters]
 
 Parameters are required and non-null by default. To accept `null` or make a parameter optional, cast it to `nullable(…)` in your SQL:
 
@@ -57,7 +57,7 @@ insert into users (name, email) values (:name, :email)
 
 Writing `coalesce(:x, col)` or `:x is null` does not make `:x` nullable on its own; add `::nullable(…)` to accept `null`. Any other parameter rejects `null` or omission at compile time and throws in `.run()`.
 
-### Casts [#casts]
+## Casts [#casts]
 
 Where a query doesn't pin down a parameter's type, cast it. Reylo compiles the cast to each database's own syntax:
 
@@ -125,7 +125,7 @@ select len(@text::text) as n
 
 </Details>
 
-### Repeated parameters [#repeated-parameters]
+## Repeated parameters [#repeated-parameters]
 
 You can reuse a parameter name in the same statement. Reylo takes the narrowest type among its uses, one whose values every other use accepts:
 
@@ -135,3 +135,162 @@ update users set email = :email where id = :id and email <> :email
 ```
 
 A repeated parameter accepts `null` only when every use accepts `null`. Tighter limits win within the same kind, such as `varchar(20)` beside `text` or `int` beside `bigint`. Uses of different kinds, differing casts, or incompatible limits error and name the fix. On Postgres, a test like `:min is null` still needs a cast at each use.
+
+## JSON parameters [#json-parameters]
+
+Pass a JSON Schema string inside a `::json('{…}')` or `::jsonb('{…}')` cast. Reylo infers the TypeScript type and validates values when `.run()` executes:
+
+```ts twoslash tab="main.ts" dialect="postgres"
+import recordClick from "./record_click.sql";
+
+await recordClick.run(db, { payload: { x: 10, y: 20, button: "left" } });
+
+// type-checks, but .run() rejects it: x must be an integer
+await recordClick.run(db, { payload: { x: 1.5, y: 20 } });
+```
+
+```sql tab="record_click.sql" file="record_click.sql" dialect="postgres,mysql,sqlite,sqlserver"
+insert into events (kind, payload)
+values ('click', :payload::json('{
+  "type": "object",
+  "properties": {
+    "x": { "type": "integer" },
+    "y": { "type": "integer" },
+    "button": { "type": "string", "enum": ["left", "right"] }
+  },
+  "required": ["x", "y"]
+}'))
+```
+
+A schema `"integer"` also accepts a `bigint`, keeping 64-bit integers exact past 2^53:
+
+```ts twoslash dialect="postgres"
+import recordClick from "./record_click.sql";
+
+await recordClick.run(db, { payload: { x: 9007199254740993n, y: 20 } });
+
+// .run() rejects a number past 2^53, which JavaScript has already rounded
+await recordClick.run(db, { payload: { x: 9007199254740993, y: 20 } });
+```
+
+A few rules apply across queries:
+
+- **SQL `NULL` vs JSON `null`:** A non-nullable JSON parameter passes `null` as JSON `null` when its schema allows `"null"`. Wrap the cast in `nullable(…)` (such as `:meta::nullable(jsonb('{…}'))`) to make it optional and pass SQL `NULL`.
+- **Inferred column schemas on Postgres:** Writing into a column with a [JSON Schema `CHECK` constraint](/docs/postgres#json) infers the parameter schema with no cast.
+- **More schema forms:** Explore [nested objects and formats](/docs/typescript/inference?example=typed-json), [`oneOf` unions](/docs/typescript/inference?example=oneof), and [JSON bulk inserts](/docs/typescript/inference?example=bulk-inserts).
+
+Syntax and compiled SQL vary by database:
+
+| Database | Syntax | Compiled SQL |
+| --- | --- | --- |
+| Postgres | `:p::json('{…}')`, `:p::jsonb('{…}')` | `$1::json`, `$1::jsonb` |
+| MySQL, MariaDB | `:p::json('{…}')` | `cast(? as json)` (MySQL), `JSON_COMPACT(?)` (MariaDB) |
+| SQLite | `:p::json('{…}')` | `?` |
+| SQL Server | `@p::json('{…}')` | `CAST(@p_1 AS nvarchar(max))` |
+| ClickHouse | Not supported | Use typed parameters like `{p:String}` |
+
+## Structured parameters [#structured-parameters]
+
+Cast a parameter to `::rows(…)` for an array of objects, or `::row(…)` for one object. Put it right after `insert into <table>`, and Reylo generates the column list from the descriptor:
+
+```ts twoslash tab="main.ts (Postgres)" dialect="postgres"
+import addUsers from "./add_users.sql";
+
+const created = await addUsers.run(db, {
+  users: [
+    { name: "Ada", email: "ada@example.com", role: "admin" },
+    { name: "Grace" }, // role takes its database default; email stores NULL
+    { name: "Linus", email: null }, // explicit null stores NULL
+  ],
+});
+```
+
+```ts twoslash tab="main.ts (MySQL)" dialect="mysql"
+import addUsers from "./add_users.sql";
+
+// every row passes the same keys; omitting role uses its database default
+await addUsers.run(db, {
+  users: [
+    { name: "Ada", email: "ada@example.com" },
+    { name: "Linus", email: null }, // explicit null stores NULL
+  ],
+});
+```
+
+```ts twoslash tab="main.ts (SQLite)" dialect="sqlite"
+import addUsers from "./add_users.sql";
+
+const created = await addUsers.run(db, {
+  users: [
+    { name: "Ada", email: "ada@example.com", role: "admin" },
+    { name: "Grace" }, // role takes its database default; email stores NULL
+    { name: "Linus", email: null }, // explicit null stores NULL
+  ],
+});
+```
+
+```sql tab="add_users.sql (Postgres)" file="add_users.sql" dialect="postgres"
+insert into users :users::rows(name text not null, email text, role? user_role not null)
+returning id, name, email, role
+```
+
+```sql tab="add_users.sql (MySQL)" file="add_users.sql" dialect="mysql"
+insert into users :users::rows(name text not null, email varchar(255), role? enum('admin', 'member') not null)
+```
+
+```sql tab="add_users.sql (SQLite)" file="add_users.sql" dialect="sqlite"
+insert into users :users::rows(name text not null, email text, role? text not null)
+returning id, name, email, role
+```
+
+Each member writes `name[?] type [not null]`, and can carry a [JSON Schema cast](#json-parameters) like `jsonb('…')`:
+
+| Column syntax | TypeScript type | Behavior |
+| --- | --- | --- |
+| `name text not null` | `string` | Required and non-null |
+| `email text` | `string \| null` (optional) | Omitting uses the column default on insert (or `NULL`); passing `null` stores `NULL` |
+| `role? user_role not null` | `"admin" \| "member"` (optional) | Omitting uses the column default; explicit `null` is rejected |
+
+In an insert, Reylo checks every member against the target table. Type mismatches, generated columns, and missing required columns fail the check. Adding `?` requires a column default. For a single object, cast to `::row(…)` instead:
+
+```ts twoslash tab="main.ts" dialect="postgres"
+import registerUser from "./register_user.sql";
+
+const created = await registerUser.run(db, {
+  user: { name: "Ada", email: "ada@example.com" },
+});
+```
+
+```sql tab="register_user.sql" file="register_user.sql" dialect="postgres"
+insert into users :user::row(name text not null, email text, role? user_role not null)
+returning id, name, email, role
+```
+
+Structured parameters also work anywhere a table goes, such as `from` or `join`. Reference them by an alias or parameter name; `?` is allowed only in inserts:
+
+```ts twoslash tab="main.ts" dialect="postgres"
+import updateUserEmails from "./update_user_emails.sql";
+
+const updated = await updateUserEmails.run(db, {
+  updates: [
+    { id: 1, email: "ada@example.com" },
+    { id: 2, email: null },
+  ],
+});
+```
+
+```sql tab="update_user_emails.sql" file="update_user_emails.sql" dialect="postgres"
+update users u
+set email = v.email
+from :updates::rows(id int not null, email text) as v
+where u.id = v.id
+returning u.id, u.email
+```
+
+Support and per-row defaults vary by database:
+
+| Database | Support |
+| --- | --- |
+| Postgres, SQLite | Supported; one static statement handles rows omitting different keys, applying database defaults checked for freshness |
+| MySQL | Supported; every row in one insert batch must pass the same keys, or `.run()` throws `ParameterError` |
+| SQL Server, ClickHouse | Refused at type check; use [JSON Schema bulk inserts](/docs/typescript/inference?example=bulk-inserts) on SQL Server instead |

@@ -65,6 +65,8 @@ The SQLx team is aware of these limits and treats them as out of scope in favor 
 >
 > — Austin Bonander, [SQLx FAQ](https://github.com/transact-rs/sqlx/blob/main/FAQ.md#why-cant-sqlx-just-look-at-my-database-schemamigrations-and-parse-the-sql-itself) (July 2021)
 
+## Introducing Reylo
+
 Fortunately agents have made many formerly Sisyphean tasks eminently tractable. [Reylo](https://reylo.dev) is a SQL inference engine dedicated to solving this exact problem in its full Sisyphean, edge-casey glory.
 
 Compare what SQLx and Reylo infer for that same query:
@@ -86,7 +88,7 @@ where p.id = :id group by p.id
 ```rust
 // @squiggle status: String
 // @squiggle comment_count: Option<i64>
-struct Record {                      // ❌ caller picks .fetch_optional()
+{                                    // ❌ caller picks .fetch_optional()
     id: i32,
     title: String,
     status: String,                  // ❌ ignores CHECK constraint
@@ -98,12 +100,12 @@ struct Record {                      // ❌ caller picks .fetch_optional()
 <CompareCardPane title="Reylo">
 
 ```rust
-struct Row {                         // ✅ returns Option<Row>
+Option<{                             // ✅ primary key -> at most 1 row
     id: i32,
     title: String,
     status: Status,                  // ✅ inferred from CHECK constraint
     comment_count: i64,              // ✅ inferred non-null
-}
+}>
 
 enum Status { Draft, Published }
 ```
@@ -112,9 +114,9 @@ enum Status { Draft, Published }
 </CompareCardSplit>
 </CompareCard>
 
-## `reylo::query!`
+### `reylo::query!`
 
-Reylo is a compile-time SQL type inference engine for Postgres, MySQL, and SQLite that runs on your existing `sqlx` pools. Here's that same query with `reylo::query!`:
+Reylo supports Postgres, MySQL, and SQLite. Every query executes on your existing `sqlx` pools. Here's that same query with `reylo::query!`:
 
 ```rust tab="main.rs"
 // @type[1] post = Option<Row>
@@ -171,7 +173,7 @@ let post = {
 .await?;
 ```
 
-Named parameters capture locals in scope like `format!`, accept explicit `name = value` overrides, or use positional placeholders (`$1` on Postgres, `?` on MySQL and SQLite):
+Named parameters capture locals in scope like `format!` or take explicit `name = value` bindings. Positional placeholders (`$1` or `?`) work too:
 
 ```rust
 // Positional
@@ -201,9 +203,9 @@ while let Some(post) = rows.try_next().await? {
 }
 ```
 
-## `#[reylo::sql]`
+### `#[reylo::sql]`
 
-Each `reylo::query!` call generates an anonymous block-local `Row` and enum, which works for local code but can't be named in a function return type or matched directly on variants. Attach `#[reylo::sql]` to a module whenever you want reusable named types, `impl` blocks, or overrides:
+Each `reylo::query!` call generates an anonymous block-local `Row` and enum, which can't be named in a return type. Attach `#[reylo::sql]` to a module whenever you want reusable named types, `impl` blocks, or overrides:
 
 ```rust tab="main.rs"
 // @type[1] post = Option<get_post::Row>
@@ -256,61 +258,241 @@ pub mod get_post {
 }
 ```
 
-## Cardinality
+## Inference
 
-In SQLx, you pick the fetch method by hand, and picking the wrong one compiles fine and fails—or silently discards rows—at runtime:
+Reylo analyzes your SQL against your live database schema, inferring types that SQLx leaves to runtime or skips altogether.
 
-```rust title="SQLx"
-// ⚠️ Compiles; unnecessary Option around an aggregate that always returns 1 row
-let count = sqlx::query!("select count(*) as total from posts")
-    .fetch_optional(&pool).await?;
+### Cardinality
 
-// ⚠️ Compiles; returns Err(RowNotFound) when the id doesn't exist
-let post = sqlx::query!("select id, title from posts where id = $1", 1i32)
-    .fetch_one(&pool).await?;
+In SQLx, you pick the fetch method by hand. The wrong choice compiles and fails—or silently drops rows—at runtime.
 
-// ⚠️ Compiles; silently discards rows 2..N if the author has multiple posts
-let by_author = sqlx::query!("select id, title from posts where author_id = $1", 1i32)
-    .fetch_optional(&pool).await?;
+An ungrouped aggregate always returns one row:
+
+<CompareCard>
+<CompareCardQuery>
+
+```sql
+select count(*) as total from posts
 ```
 
-Reylo infers the cardinality of the query, so all you need is `.run()`:
+</CompareCardQuery>
+<CompareCardSplit>
+<CompareCardPane title="SQLx">
 
-```rust title="Reylo"
-let count = reylo::query!("select count(*) as total from posts").run(&pool).await?;
-// => Row
-
-let post = reylo::query!("select id, title from posts where id = :id").run(&pool).await?;
-// => Option<Row>
-
-let posts = reylo::query!("select id, title from posts where author_id = :author_id").run(&pool).await?;
-// => Vec<Row>
-
-let updated = reylo::query!("update posts set status = 'published' where id = :id").run(&pool).await?;
-// => u64
+```rust
+// @squiggle fetch_optional
+// @squiggle total: Option<i64>
+.fetch_optional(&pool) -> Option<{   // ❌ unnecessary Option on count(*)
+    total: Option<i64>,              // ❌ count(*) assumed nullable
+}>
 ```
 
-If a dropped index ever causes a single-row query to return a second row, `.run()` returns `reylo::UnexpectedRow` instead of dropping it.
+</CompareCardPane>
+<CompareCardPane title="Reylo">
 
-## Enums and custom types
+```rust
+.run(&pool) -> {                     // ✅ always 1 row
+    total: i64,                      // ✅ inferred non-null
+}
+```
 
-You get Rust enums from Postgres `CREATE TYPE` enums, `CHECK` constraints, MySQL `ENUM` columns, and string-literal `CASE` expressions:
+</CompareCardPane>
+</CompareCardSplit>
+</CompareCard>
 
-```sql title="schema.sql + query.sql"
--- Postgres CREATE TYPE enum
+A primary key lookup returns zero or one row:
+
+<CompareCard>
+<CompareCardQuery>
+
+```sql
+select id, title from posts where id = :id
+```
+
+</CompareCardQuery>
+<CompareCardSplit>
+<CompareCardPane title="SQLx">
+
+```rust
+// @squiggle fetch_one
+.fetch_one(&pool) -> {               // ❌ Err(RowNotFound) if missing
+    id: i32,
+    title: String,
+}
+```
+
+</CompareCardPane>
+<CompareCardPane title="Reylo">
+
+```rust
+.run(&pool) -> Option<{              // ✅ 0 or 1 row (primary key)
+    id: i32,
+    title: String,
+}>
+```
+
+</CompareCardPane>
+</CompareCardSplit>
+</CompareCard>
+
+A non-unique filter can return any number of rows:
+
+<CompareCard>
+<CompareCardQuery>
+
+```sql
+select id, title from posts where author_id = :author_id
+```
+
+</CompareCardQuery>
+<CompareCardSplit>
+<CompareCardPane title="SQLx">
+
+```rust
+// @squiggle fetch_optional
+.fetch_optional(&pool) -> Option<{   // ❌ silently drops rows 2..N
+    id: i32,
+    title: String,
+}>
+```
+
+</CompareCardPane>
+<CompareCardPane title="Reylo">
+
+```rust
+.run(&pool) -> Vec<{                 // ✅ 0 to N rows
+    id: i32,
+    title: String,
+}>
+```
+
+</CompareCardPane>
+</CompareCardSplit>
+</CompareCard>
+
+A write without `RETURNING` gives back the affected row count:
+
+<CompareCard>
+<CompareCardQuery>
+
+```sql
+update posts set status = 'published' where id = :id
+```
+
+</CompareCardQuery>
+<CompareCardSplit>
+<CompareCardPane title="SQLx">
+
+```rust
+// @squiggle execute
+.execute(&pool) -> PgQueryResult     // ❌ caller picks .execute() by hand
+```
+
+</CompareCardPane>
+<CompareCardPane title="Reylo">
+
+```rust
+.run(&pool) -> u64                   // ✅ affected row count
+```
+
+</CompareCardPane>
+</CompareCardSplit>
+</CompareCard>
+
+The same analysis covers unique constraints, `LIMIT 1`, and upserts. If a single-row query ever returns a second row, `.run()` returns `reylo::UnexpectedRow` instead of dropping it.
+
+### Enums
+
+SQLx rejects Postgres `CREATE TYPE` enums unless you hand-write `#[derive(sqlx::Type)]` and add column overrides on every query. Reylo generates the Rust enum from the catalog for both columns and parameters:
+
+<CompareCard>
+<CompareCardQuery label="Schema">
+
+```sql
 create type user_role as enum ('admin', 'member');
--- => pub enum UserRole { Admin, Member }
-
--- CHECK constraint (MySQL ENUM works the same way)
-status text not null check (status in ('draft', 'published'))
--- => pub enum Status { Draft, Published }
-
--- String-literal CASE expression
-case when published_at is not null then 'live' else 'draft' end as state
--- => pub enum State { Live, Draft }
 ```
 
-Each query gets a module-local enum by default. To share your own plain Rust enum across queries, override that field inside the module:
+</CompareCardQuery>
+<CompareCardQuery>
+
+```sql
+select id, role from users where role = :role
+```
+
+</CompareCardQuery>
+<CompareCardSplit>
+<CompareCardPane title="SQLx">
+
+```rust
+// ❌ compile error: no built-in mapping found for type user_role
+//    requires #[derive(sqlx::Type)] and role as "role: UserRole"
+```
+
+</CompareCardPane>
+<CompareCardPane title="Reylo">
+
+```rust
+struct Params {
+    role: UserRole,                  // ✅ typed enum parameter
+}
+
+Vec<{
+    id: i32,
+    role: UserRole,                  // ✅ inferred from CREATE TYPE
+}>
+
+enum UserRole { Admin, Member }
+```
+
+</CompareCardPane>
+</CompareCardSplit>
+</CompareCard>
+
+Narrowing works for `CHECK` constraints, MySQL `ENUM` columns, and string-literal `CASE` expressions too:
+
+<CompareCard>
+<CompareCardQuery>
+
+```sql
+select id, status,
+  case when published_at is null then 'draft' else 'live' end as state
+from posts
+where author_id = :author_id
+```
+
+</CompareCardQuery>
+<CompareCardSplit>
+<CompareCardPane title="SQLx">
+
+```rust
+// @squiggle status: String
+// @squiggle state: Option<String>
+{
+    id: i32,
+    status: String,                  // ❌ ignores CHECK constraint
+    state: Option<String>,           // ❌ assumed nullable plain String
+}
+```
+
+</CompareCardPane>
+<CompareCardPane title="Reylo">
+
+```rust
+Vec<{
+    id: i32,
+    status: Status,                  // ✅ inferred from CHECK constraint
+    state: State,                    // ✅ inferred from CASE literals
+}>
+
+enum Status { Draft, Published }
+enum State { Draft, Live }
+```
+
+</CompareCardPane>
+</CompareCardSplit>
+</CompareCard>
+
+Each query gets a module-local enum by default. To share your own plain Rust enum across queries, override that field inside `#[reylo::sql]`:
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -335,13 +517,11 @@ pub mod set_post_status {
 }
 ```
 
-Reylo fills in the remaining fields and generates an exhaustive `match` on variant names. Missing or extra variants fail to compile. Partial `Row` overrides replace the default derives, so keep any derives you want on the struct. Non-enum newtypes like `UserId(i32)` convert through `Into`.
-
-Module-local enums for the same database enum also convert with `.cast()`.
+Reylo fills in the remaining fields and checks variants exhaustively. Missing or extra variants fail to compile. Partial `Row` overrides replace the default derives. Non-enum newtypes convert through `Into`, and matching module-local enums convert with `.cast()`.
 
 <Callout title="Reflecting database enums">
 
-To let Postgres fill in an enum—for decoding into your own struct, or for exhaustive matching on inline `reylo::query!` results with `.cast()`—add `#[reylo::reflect]`:
+To let Postgres fill in an enum for custom structs or `.cast()` matching on inline queries, add `#[reylo::reflect]`:
 
 ```rust
 #[reylo::reflect("public.user_role")]
@@ -363,9 +543,9 @@ pub mod find_member {
 
 </Callout>
 
-## Nullability
+### Nullability
 
-Reylo tracks expression nullability across aggregates, `coalesce`, joins, views, and window functions, keeping `Option` only where `NULL` can occur:
+SQLx assumes every expression column is nullable. It skips nullability inference for `coalesce`, `exists`, and window functions:
 
 <CompareCard>
 <CompareCardQuery>
@@ -382,7 +562,7 @@ window w as (order by id)
 
 ```rust
 // @squiggle n: Option<i64>
-struct Record {
+{
     id: i32,
     n: Option<i64>,                  // ❌ assumed nullable (needs as "n!")
     prev_title: Option<String>,
@@ -393,24 +573,423 @@ struct Record {
 <CompareCardPane title="Reylo">
 
 ```rust
-struct Row {
+Vec<{
     id: i32,
     n: i64,                          // ✅ row_number() is never NULL
     prev_title: Option<String>,      // ✅ nullable on the first row
-}
+}>
 ```
 
 </CompareCardPane>
 </CompareCardSplit>
 </CompareCard>
 
-## JSON
+Predicates in `WHERE` narrow nullable columns too:
 
-When Reylo knows a JSON value's shape from a builder or JSON Schema, it generates typed serde structs wrapped in `sqlx::types::Json<T>`. That wrapper (re-exported by Reylo) derefs to the inner value for reading fields and methods, and `.0` unwraps ownership.
+<CompareCard>
+<CompareCardQuery>
 
-### Nested objects
+```sql
+select id, nickname from users where nickname is not null
+```
 
-Nested `jsonb_agg` and `jsonb_build_object` calls generate matching Rust structs:
+</CompareCardQuery>
+<CompareCardSplit>
+<CompareCardPane title="SQLx">
+
+```rust
+// @squiggle nickname: Option<String>
+{
+    id: i32,
+    nickname: Option<String>,        // ❌ ignores WHERE IS NOT NULL
+}
+```
+
+</CompareCardPane>
+<CompareCardPane title="Reylo">
+
+```rust
+Vec<{
+    id: i32,
+    nickname: String,                // ✅ narrowed by WHERE clause
+}>
+```
+
+</CompareCardPane>
+</CompareCardSplit>
+</CompareCard>
+
+### Parameters
+
+SQLx skips bind parameter nullability at compile time. Passing `None` into a `NOT NULL` column compiles and fails at runtime, while Reylo types parameters as non-null by default:
+
+<CompareCard>
+<CompareCardQuery>
+
+```sql
+insert into users (email, name)
+values (:email, :name)
+returning id
+```
+
+</CompareCardQuery>
+<CompareCardSplit>
+<CompareCardPane title="SQLx">
+
+```rust
+// @squiggle Option<&str>
+// Bind nullability is unchecked; None compiles for NOT NULL columns
+($1: Option<&str>, $2: Option<&str>) // ❌ None fails NOT NULL at runtime
+```
+
+</CompareCardPane>
+<CompareCardPane title="Reylo">
+
+```rust
+struct Params {
+    email: &str,                     // ✅ rejects Option at compile time
+    name: &str,                      // ✅ rejects Option at compile time
+}
+
+{ id: i32 }                          // ✅ always 1 row
+```
+
+</CompareCardPane>
+</CompareCardSplit>
+</CompareCard>
+
+Use `:param::nullable(type)` when an optional parameter is intentional. Reylo also catches inserts that omit a required `NOT NULL` column at compile time:
+
+<CompareCard>
+<CompareCardQuery>
+
+```sql
+insert into posts (body) values (:body)
+```
+
+</CompareCardQuery>
+<CompareCardSplit>
+<CompareCardPane title="SQLx">
+
+```rust
+// @squiggle execute
+.execute(&pool) -> PgQueryResult     // ❌ compiles; posts.title is NOT NULL
+```
+
+</CompareCardPane>
+<CompareCardPane title="Reylo">
+
+```rust
+// ✅ compile error: Column "title" of "posts" is NOT NULL with no default,
+//    and this insert leaves it out or writes DEFAULT to it
+```
+
+</CompareCardPane>
+</CompareCardSplit>
+</CompareCard>
+
+### Aggregates and grouping
+
+Under `GROUP BY`, every group has at least one row, so `sum` and `max` over non-null columns can never be `NULL`:
+
+<CompareCard>
+<CompareCardQuery>
+
+```sql
+select author_id, sum(id) as total, max(title) as last_title
+from posts
+group by author_id
+```
+
+</CompareCardQuery>
+<CompareCardSplit>
+<CompareCardPane title="SQLx">
+
+```rust
+// @squiggle total: Option<i64>
+// @squiggle last_title: Option<String>
+{
+    author_id: Option<i32>,
+    total: Option<i64>,              // ❌ assumed nullable
+    last_title: Option<String>,      // ❌ assumed nullable
+}
+```
+
+</CompareCardPane>
+<CompareCardPane title="Reylo">
+
+```rust
+Vec<{
+    author_id: Option<i32>,
+    total: i64,                      // ✅ every group has >= 1 row
+    last_title: String,              // ✅ non-null input in non-empty group
+}>
+```
+
+</CompareCardPane>
+</CompareCardSplit>
+</CompareCard>
+
+Without `GROUP BY`, Reylo keeps `sum` and `max` optional for an empty table while keeping `count(*)` non-null. With `ROLLUP`, it goes the other way and widens grouped columns for the subtotal row:
+
+<CompareCard>
+<CompareCardQuery>
+
+```sql
+select status, count(*) as n
+from posts
+group by rollup (status)
+```
+
+</CompareCardQuery>
+<CompareCardSplit>
+<CompareCardPane title="SQLx">
+
+```rust
+// @squiggle status: String
+// @squiggle n: Option<i64>
+{
+    status: String,                  // ❌ crashes on NULL subtotal row
+    n: Option<i64>,                  // ❌ count(*) is never NULL
+}
+```
+
+</CompareCardPane>
+<CompareCardPane title="Reylo">
+
+```rust
+Vec<{
+    status: Option<Status>,          // ✅ nullable on the subtotal row
+    n: i64,                          // ✅ inferred non-null
+}>
+
+enum Status { Draft, Published }
+```
+
+</CompareCardPane>
+</CompareCardSplit>
+</CompareCard>
+
+### Views and SQL functions
+
+Postgres doesn't report base-table `NOT NULL` metadata for view columns in `Describe`, so SQLx marks every column of a view nullable. Reylo reads the view's definition and tracks nullability through its joins:
+
+<CompareCard>
+<CompareCardQuery label="Schema">
+
+```sql
+create view post_authors as
+  select p.id, p.title, u.name as author
+  from posts p left join users u on u.id = p.author_id;
+```
+
+</CompareCardQuery>
+<CompareCardQuery>
+
+```sql
+select id, title, author from post_authors
+```
+
+</CompareCardQuery>
+<CompareCardSplit>
+<CompareCardPane title="SQLx">
+
+```rust
+// @squiggle id: Option<i32>
+// @squiggle title: Option<String>
+{
+    id: Option<i32>,                 // ❌ every view column marked nullable
+    title: Option<String>,           // ❌ every view column marked nullable
+    author: Option<String>,
+}
+```
+
+</CompareCardPane>
+<CompareCardPane title="Reylo">
+
+```rust
+Vec<{
+    id: i32,                         // ✅ traced through view definition
+    title: String,                   // ✅ traced through view definition
+    author: Option<String>,          // ✅ nullable from left join
+}>
+```
+
+</CompareCardPane>
+</CompareCardSplit>
+</CompareCard>
+
+It traces through correlated scalar subqueries and `language sql` function bodies the same way:
+
+<CompareCard>
+<CompareCardQuery label="Schema">
+
+```sql
+create function display_name(u users) returns text language sql as $$
+  select coalesce(u.nickname, u.name)
+$$;
+```
+
+</CompareCardQuery>
+<CompareCardQuery>
+
+```sql
+select u.id, display_name(u) as display_name from users u
+```
+
+</CompareCardQuery>
+<CompareCardSplit>
+<CompareCardPane title="SQLx">
+
+```rust
+// @squiggle display_name: Option<String>
+{
+    id: i32,
+    display_name: Option<String>,    // ❌ assumed nullable
+}
+```
+
+</CompareCardPane>
+<CompareCardPane title="Reylo">
+
+```rust
+Vec<{
+    id: i32,
+    display_name: String,            // ✅ traced through function body
+}>
+```
+
+</CompareCardPane>
+</CompareCardSplit>
+</CompareCard>
+
+### Unions
+
+Across `UNION ALL`, SQLx marks every column nullable and loses string-literal discriminators. Reylo intersects branch nullability and builds an enum from the constant tags:
+
+<CompareCard>
+<CompareCardQuery>
+
+```sql
+select 'user' as kind, id, name as label from users
+union all
+select 'post', id, title from posts
+```
+
+</CompareCardQuery>
+<CompareCardSplit>
+<CompareCardPane title="SQLx">
+
+```rust
+// @squiggle kind: Option<String>
+// @squiggle id: Option<i32>
+// @squiggle label: Option<String>
+{
+    kind: Option<String>,            // ❌ nullable String, loses literals
+    id: Option<i32>,                 // ❌ both branches are NOT NULL
+    label: Option<String>,           // ❌ both branches are NOT NULL
+}
+```
+
+</CompareCardPane>
+<CompareCardPane title="Reylo">
+
+```rust
+Vec<{
+    kind: Kind,                      // ✅ inferred from branch literals
+    id: i32,                         // ✅ inferred non-null
+    label: String,                   // ✅ inferred non-null
+}>
+
+enum Kind { User, Post }
+```
+
+</CompareCardPane>
+</CompareCardSplit>
+</CompareCard>
+
+### Arrays
+
+Over an inner join, grouped `array_agg` never returns `NULL`, and neither do its elements:
+
+<CompareCard>
+<CompareCardQuery>
+
+```sql
+select u.id, array_agg(p.title) as titles
+from users u join posts p on p.author_id = u.id
+group by u.id
+```
+
+</CompareCardQuery>
+<CompareCardSplit>
+<CompareCardPane title="SQLx">
+
+```rust
+// @squiggle titles: Option<Vec<String>>
+{
+    id: i32,
+    titles: Option<Vec<String>>,     // ❌ outer Option unnecessary
+}
+```
+
+</CompareCardPane>
+<CompareCardPane title="Reylo">
+
+```rust
+Vec<{
+    id: i32,
+    titles: Vec<String>,             // ✅ non-null array and elements
+}>
+```
+
+</CompareCardPane>
+</CompareCardSplit>
+</CompareCard>
+
+Over a left join, unmatched users produce `{NULL}`—which SQLx still types as `Option<Vec<String>>`, missing the nullable elements inside the array:
+
+<CompareCard>
+<CompareCardQuery>
+
+```sql
+select u.id, array_agg(p.title) as titles
+from users u left join posts p on p.author_id = u.id
+group by u.id
+```
+
+</CompareCardQuery>
+<CompareCardSplit>
+<CompareCardPane title="SQLx">
+
+```rust
+// @squiggle titles: Option<Vec<String>>
+{
+    id: i32,
+    titles: Option<Vec<String>>,     // ❌ misses NULL elements in array
+}
+```
+
+</CompareCardPane>
+<CompareCardPane title="Reylo">
+
+```rust
+Vec<{
+    id: i32,
+    titles: Vec<Option<String>>,     // ✅ non-null array, nullable elements
+}>
+```
+
+</CompareCardPane>
+</CompareCardSplit>
+</CompareCard>
+
+### Nested JSON
+
+Nested `jsonb_agg` and `jsonb_build_object` calls return untyped `Option<serde_json::Value>` in SQLx. Reylo traces the builder tree and generates matching serde structs:
+
+<CompareCard>
+<CompareCardQuery>
 
 ```sql
 select
@@ -420,38 +999,61 @@ select
       'id', p.id,
       'title', p.title,
       'published', p.published_at is not null,
-      'comments', (select coalesce(jsonb_agg(jsonb_build_object('id', c.id, 'body', c.body) order by c.id), '[]')
-                   from comments c where c.post_id = p.id)
+      'comments', (
+        select coalesce(
+          jsonb_agg(jsonb_build_object('id', c.id, 'body', c.body)
+            order by c.id),
+          '[]'
+        )
+        from comments c where c.post_id = p.id
+      )
     ) order by p.id), '[]')
    from posts p where p.author_id = u.id) as posts
 from users u
 where u.id = :id
 ```
 
-Expands to:
+</CompareCardQuery>
+<CompareCardSplit>
+<CompareCardPane title="SQLx">
 
 ```rust
-// Returns: Option<Row>
-pub struct Row {
-    pub id: i32,
-    pub name: String,
-    pub posts: sqlx::types::Json<Vec<PostsItem>>,
-}
-
-pub struct PostsItem {
-    pub id: i32,
-    pub title: String,
-    pub published: bool,
-    pub comments: Vec<PostsItemCommentsItem>,
-}
-
-pub struct PostsItemCommentsItem {
-    pub id: i32,
-    pub body: String,
+// @squiggle Option<serde_json::Value>
+{                                     // ❌ caller picks .fetch_optional()
+    id: i32,
+    name: String,
+    posts: Option<serde_json::Value>, // ❌ untyped JSON, assumed nullable
 }
 ```
 
-Read methods like `.len()` through `Deref` or unwrap ownership with `.0`:
+</CompareCardPane>
+<CompareCardPane title="Reylo">
+
+```rust
+Option<{
+    id: i32,
+    name: String,
+    posts: Json<Vec<PostsItem>>,      // ✅ nested structs, non-null
+}>
+
+struct PostsItem {
+    id: i32,
+    title: String,
+    published: bool,
+    comments: Vec<PostsItemCommentsItem>,
+}
+
+struct PostsItemCommentsItem {
+    id: i32,
+    body: String,
+}
+```
+
+</CompareCardPane>
+</CompareCardSplit>
+</CompareCard>
+
+Generated JSON columns wrap their structs in `sqlx::types::Json<T>`, which Reylo re-exports. Read fields and methods through `Deref`, or unwrap ownership with `.0`:
 
 ```rust
 // @type user.posts = sqlx::types::Json<Vec<PostsItem>>
@@ -469,18 +1071,62 @@ if let Some(user) = user {
 
 ### JSON Schema
 
-If a `jsonb` column has a `pg_jsonschema` `CHECK` constraint, Reylo reads the schema out of the constraint:
+When a `jsonb` column has a `pg_jsonschema` `CHECK` constraint, Reylo reads the schema and generates the struct:
 
-<InferenceCard language="rust">
+<CompareCard>
+<CompareCardQuery label="Schema">
 
-```sql file="rust_event_payload.sql" dialect="postgres"
--- 💡 hover events to inspect its pg_jsonschema CHECK constraint
-select id, payload
-from events
-where id = :id
+```sql
+create table events (
+  id serial primary key,
+  kind text not null check (kind in ('click', 'key')),
+  payload jsonb not null check (jsonb_matches_schema('{
+    "type": "object",
+    "properties": { "x": { "type": "integer" }, "y": { "type": "integer" } },
+    "required": ["x", "y"],
+    "additionalProperties": false
+  }', payload))
+);
 ```
 
-</InferenceCard>
+</CompareCardQuery>
+<CompareCardQuery>
+
+```sql
+select id, kind, payload from events where id = :id
+```
+
+</CompareCardQuery>
+<CompareCardSplit>
+<CompareCardPane title="SQLx">
+
+```rust
+// @squiggle kind: String
+// @squiggle payload: serde_json::Value
+{                                    // ❌ caller picks .fetch_optional()
+    id: i32,
+    kind: String,                    // ❌ ignores CHECK constraint
+    payload: serde_json::Value,      // ❌ ignores pg_jsonschema CHECK
+}
+```
+
+</CompareCardPane>
+<CompareCardPane title="Reylo">
+
+```rust
+Option<{
+    id: i32,
+    kind: Kind,                      // ✅ inferred from CHECK constraint
+    payload: Json<Payload>,          // ✅ inferred from JSON Schema
+}>
+
+enum Kind { Click, Key }
+struct Payload { x: i64, y: i64 }
+```
+
+</CompareCardPane>
+</CompareCardSplit>
+</CompareCard>
 
 Read the decoded fields straight through `Deref`:
 
@@ -488,13 +1134,16 @@ Read the decoded fields straight through `Deref`:
 // @type event.payload = sqlx::types::Json<Payload>
 let event = get_event::Query { id: 1 }.run(&pool).await?;
 if let Some(event) = event {
-    println!("event {} at ({}, {})", event.id, event.payload.x, event.payload.y);
+    println!("{} at ({}, {})", event.id, event.payload.x, event.payload.y);
 }
 ```
 
 ### Typed JSON parameters
 
-For typed bulk inserts, attach a JSON Schema inline to a parameter cast:
+For typed bulk inserts, attach a JSON Schema to a parameter cast. Reylo checks the input shape at compile time:
+
+<CompareCard>
+<CompareCardQuery>
 
 ```sql
 with input as (
@@ -517,20 +1166,81 @@ from input, jsonb_to_recordset(input.users) as u(name text, email text)
 returning id
 ```
 
-Expands to:
+</CompareCardQuery>
+<CompareCardSplit>
+<CompareCardPane title="SQLx">
 
 ```rust
-pub struct Query {
-    pub users: sqlx::types::Json<Vec<UsersItem>>,
-}
-
-pub struct UsersItem {
-    pub name: String,
-    pub email: String,
-}
-
-// Returns: Vec<Row> where Row { pub id: i32 }
+// @squiggle serde_json::Value
+// Binds $1::jsonb directly — no compile-time check on keys or types
+$1: serde_json::Value                // ❌ untyped JSON parameter
 ```
+
+</CompareCardPane>
+<CompareCardPane title="Reylo">
+
+```rust
+struct Params {
+    users: Json<Vec<UsersItem>>,     // ✅ typed JSON parameter
+}
+
+struct UsersItem {
+    name: String,
+    email: String,
+}
+
+Vec<{ id: i32 }>
+```
+
+</CompareCardPane>
+</CompareCardSplit>
+</CompareCard>
+
+### Whole rows
+
+Selecting a table alias or Postgres composite type fails in SQLx without a hand-written `#[derive(sqlx::Type)]` struct. Reylo generates the row struct from the schema and preserves column `CHECK` enums inside it:
+
+<CompareCard>
+<CompareCardQuery>
+
+```sql
+select p as post
+from posts p
+where p.id = :id
+```
+
+</CompareCardQuery>
+<CompareCardSplit>
+<CompareCardPane title="SQLx">
+
+```rust
+// ❌ compile error: no built-in mapping for composite type posts
+//    requires hand-written #[derive(sqlx::Type)] and as "post: Posts"
+```
+
+</CompareCardPane>
+<CompareCardPane title="Reylo">
+
+```rust
+Option<{
+    post: Posts,                     // ✅ generated from table schema
+}>
+
+struct Posts {
+    id: i32,
+    author_id: Option<i32>,
+    title: String,
+    body: Option<String>,
+    status: Status,                  // ✅ CHECK enum preserved inside row
+    published_at: Option<DateTime<Utc>>,
+}
+
+enum Status { Draft, Published }
+```
+
+</CompareCardPane>
+</CompareCardSplit>
+</CompareCard>
 
 ## Codegen
 
@@ -741,19 +1451,6 @@ create table comments (
   id serial primary key,
   post_id integer not null references posts (id),
   body text not null
-);
-
-create table events (
-  id serial primary key,
-  payload jsonb not null check (jsonb_matches_schema('{
-    "type": "object",
-    "properties": {
-      "x": { "type": "integer" },
-      "y": { "type": "integer" }
-    },
-    "required": ["x", "y"],
-    "additionalProperties": false
-  }', payload))
 );
 ```
 

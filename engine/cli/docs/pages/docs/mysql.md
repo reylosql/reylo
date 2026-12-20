@@ -614,7 +614,7 @@ A `cast(… as char)` takes the connection's collation too. Prefer `::text`, whi
 
 ## Database errors
 
-With [`.try()`](https://reylo.dev/docs/typescript#try), an error MySQL raised comes back as `{ error }`, with the same fields on every driver:
+With [`.try()`](https://reylo.dev/docs/typescript/api#try), an error MySQL raised comes back as `{ error }`, with the same fields on every driver:
 
 | Field | What it holds |
 | --- | --- |
@@ -634,7 +634,7 @@ When the query fires no trigger and calls only MySQL's own functions, its error 
 
 Reylo decodes its query results itself, so your client's options don't affect Reylo's queries, or the reverse. Type checking reads your schema over its own connection, whatever driver your app uses.
 
-Bundled queries and generated files keep only drivers from `package.json` and Bun, or every driver when none are listed. Name the drivers yourself with [`js.drivers`](https://reylo.dev/docs/configuration#jsdrivers). MySQL drivers check an [`AbortSignal`](https://reylo.dev/docs/typescript#cancellation) before sending only; running queries finish normally.
+Bundled queries and generated files keep only drivers from `package.json` and Bun, or every driver when none are listed. Name the drivers yourself with [`js.drivers`](https://reylo.dev/docs/configuration#jsdrivers). MySQL drivers check an [`AbortSignal`](https://reylo.dev/docs/typescript/api#cancellation) before sending only; running queries finish normally.
 
 Each example below runs this query:
 

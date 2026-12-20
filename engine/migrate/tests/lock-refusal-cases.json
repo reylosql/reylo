@@ -90,6 +90,19 @@
       ]
     },
     {
+      "why": "A checksum must be an entry's own key, not supplied by a YAML merge.",
+      "files": {
+        "reylo/reylo.lock": "version: 1\nmigrations:\n  - {name: 20260101000000_a.sql, <<: {checksum: 6b503eeb}}\n",
+        "reylo/migrations/20260101000000_a.sql": "create table a (id int);\n"
+      },
+      "refusal": [
+        "Reylo can't read reylo/reylo.lock as a lock",
+        "  Its line 3 doesn't parse.",
+        "  Write it again from a database that ran its migrations:",
+        "    reylo migrate history pull"
+      ]
+    },
+    {
       "why": "An entry as written up to 0.8.2 with no checksum after its name.",
       "files": {
         "reylo/reylo.lock": "version: 1\nmigrations:\n  - 20260101000000_a.sql\n",

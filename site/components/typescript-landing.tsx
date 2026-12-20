@@ -35,7 +35,7 @@ const NAV_LINKS: [label: string, href: string][] = [
 const FOOT_LINKS: [label: string, href: string][] = [
   ['Docs', DOCS],
   ['Rust', '/rust'],
-  ['Inference', '/docs#inference'],
+  ['Inference', '/docs/typescript/inference'],
   ['Playground', '/play'],
   ['Migrate', '/migrate'],
   ['Reylo', '/'],
@@ -147,7 +147,7 @@ function Features() {
       ),
       body: (
         <p>
-          Parameters (including <a href="/docs/typescript#nullable-parameters">nullable and optional parameters</a>), columns, nullability, and cardinality come from the database's own analysis of each query.
+          Parameters (including <a href="/docs/typescript/inference#nullable-parameters">nullable and optional parameters</a>), columns, nullability, and cardinality come from the database's own analysis of each query.
         </p>
       ),
     },

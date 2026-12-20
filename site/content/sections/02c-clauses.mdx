@@ -2,8 +2,6 @@
 title: "Dynamic queries"
 ---
 
-## Dynamic queries [preview]
-
 Filter, sort, and page a list query dynamically with `.extend()`, or count its rows with `count()`. Values bind as parameters, and the database uses your indexes:
 
 ```ts twoslash tab="main.ts" dialect="postgres"
@@ -61,7 +59,7 @@ In runtimes without a bundler, import the clause helpers from `"reylo/clauses"` 
 import { where, orderBy, limit, offset, sql, count } from "reylo/clauses";
 ```
 
-### Filters
+## Filters
 
 Write filters in your database's SQL with the `where` tag, using `$`-prefixed columns on the query. Each `$` column becomes a quoted identifier, and other values bind as parameters:
 
@@ -107,7 +105,7 @@ const rows = await userPosts
   .run(db, { user_id: 3 });
 ```
 
-### Sorting
+## Sorting
 
 Write sorts in your database's `ORDER BY` syntax with the `orderBy` tag. Multiple `orderBy` sorts apply in the order given:
 
@@ -148,7 +146,7 @@ const rows = await userPosts
 
 Passing a bound value as a whole sort key, like `` orderBy`${input.sort} desc` ``, throws because every row would sort identically. Values inside a sort expression, like `` orderBy`abs(${userPosts.$id} - ${target})` ``, are allowed.
 
-### Pagination
+## Pagination
 
 Page results with `limit()` and `offset()`:
 
@@ -190,7 +188,7 @@ const next = await userPosts
   .run(db, { user_id: 3 });
 ```
 
-### Row counts
+## Row counts
 
 Wrap a query in `count()` to count the rows your filters keep. Calling `.run()` resolves to a `number`:
 
@@ -213,8 +211,7 @@ const total = await count(posts).run(db, { user_id: 3 });
 
 Any `orderBy` sort is dropped when counting, since order never changes a count. Counting a query with `limit()` or `offset()` throws. A count query has no `$` columns and cannot be extended further.
 
-<Accordions>
-<Accordion title="Query rules" id="dynamic-queries-rules">
+## Query rules [#dynamic-queries-rules]
 
 A query using `.extend()` clauses or `count()` must follow these rules:
 
@@ -226,6 +223,3 @@ A query using `.extend()` clauses or `count()` must follow these rules:
 - **Values outside quotes.** Interpolating inside a string, quoted name, or comment throws. Write `` like ${`%${q}%`} ``, never `like '%${q}%'`. Fragments with an unclosed string, quoted name, or comment throw too.
 - **SQLite and volatile columns.** SQLite merges the wrapper into the statement, so a column calling `random()` recomputes when filtered or sorted. Filtering `r > 0` on `random() as r` can still return rows below 0.
 - **Postgres, MySQL, and SQLite.** ClickHouse and SQL Server are not supported.
-
-</Accordion>
-</Accordions>

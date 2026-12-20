@@ -158,9 +158,9 @@ DATABASE_URL="postgres://app:pa#ss@localhost:5432/app" # the dev database
 
 ## `allow_untyped_params`
 
-Whether a [parameter whose type cannot be inferred](/docs/typescript#a-parameter-nothing-types) may stay `unknown`.
+Whether a [parameter whose type cannot be inferred](/docs/typescript/inference#a-parameter-nothing-types) may stay `unknown`.
 
-By default it's an error that says to [cast it](/docs/typescript#casts).
+By default it's an error that says to [cast it](/docs/typescript/inference#casts).
 
 ```yaml title=".reylo.yaml"
 # the default is false
@@ -187,7 +187,7 @@ Reylo appends a [sqlcommenter](https://google.github.io/sqlcommenter/) comment n
 sqlcommenter: false
 ```
 
-On SQLite, the comment opens the query instead. The query's [`.sql`](/docs/typescript#sql) property leaves the comment out. By default, Postgres receives:
+On SQLite, the comment opens the query instead. The query's [`.sql`](/docs/typescript/api#sql) property leaves the comment out. By default, Postgres receives:
 
 ```sql title="What Postgres receives for queries/get_user.sql, by default"
 select id, name, email from users where id = $1::int /*file='queries%2Fget_user.sql'*/
@@ -241,7 +241,7 @@ Leave wrappers like Drizzle, Knex, and Effect out of `js.drivers`. Reylo keeps t
 
 ## `js.codecs` [preview]
 
-The TypeScript type of a family of values, in what `.run()` returns and in its parameters. A family you leave out keeps [its default](/docs/typescript#primitives):
+The TypeScript type of a family of values, in what `.run()` returns and in its parameters. A family you leave out keeps [its default](/docs/typescript/primitives):
 
 ```yaml title=".reylo.yaml"
 js:

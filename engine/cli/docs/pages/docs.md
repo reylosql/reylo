@@ -245,7 +245,7 @@ With no duplicate schema and no query-builder API to learn, your database stays 
 - 🎯 **Checked against your database** — a misspelled column is a compile error
 - 🤖 **Agent-friendly** — DRY code is more maintainable for agents
 - 🧩 **Postgres, MySQL, SQLite, ClickHouse (preview), and SQL Server (preview)** — Neon, PlanetScale, Cloudflare D1, Turso, and more
-- 🔌 **Your own driver** — `pg`, postgres.js, `mysql2`, `better-sqlite3`, `@clickhouse/client`, `mssql`, and [more](https://reylo.dev/docs/typescript#run) in TypeScript; sqlx in Rust for Postgres, MySQL, and SQLite
+- 🔌 **Your own driver** — `pg`, postgres.js, `mysql2`, `better-sqlite3`, `@clickhouse/client`, `mssql`, and [more](https://reylo.dev/docs/typescript/api#run) in TypeScript; sqlx in Rust for Postgres, MySQL, and SQLite
 
 Need schema migrations too? [Reylo Migrate](https://reylo.dev/docs/migrate) models your schema in `schema.sql`.
 
@@ -260,7 +260,7 @@ Reylo infers types, nullability, and cardinality directly from your SQL. Pick an
 - **JSON & JSON Schema:** Structurally types `json_agg` / `json_build_object` trees, nested fetching, JSON Schema `CHECK` columns, and validated JSON parameters (including discriminated `oneOf` unions).
 - **Lists & bulk operations:** Types list filters (`ANY(:ids)`, `json_table`, `json_each`), bulk inserts, and nested multi-table inserts.
 
-See [Usage](https://reylo.dev/docs/typescript#primitives) for the full type table and [parameter casts](https://reylo.dev/docs/typescript#casts).
+See [Primitives](https://reylo.dev/docs/typescript/primitives) for the full type table and [parameter casts](https://reylo.dev/docs/typescript/inference#casts).
 
 ## How it works
 

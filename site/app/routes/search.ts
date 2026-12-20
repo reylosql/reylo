@@ -3,19 +3,11 @@ import path from 'node:path';
 import { sections } from 'collections/server';
 import { searchIndex } from 'darjeeling/search';
 import { builtContent } from '@/lib/built-content';
-import { allPageItems, docsUrl } from '@/lib/layout.shared';
+import { allPageItems, contentSlugOf, docsUrl } from '@/lib/layout.shared';
 import { PAGE_SECTIONS } from '@/lib/page-sections';
 import { source } from '@/lib/source';
 
 const sectionByPath = new Map(sections.map((entry) => [entry.info.path.split(/\/|\\/).filter(Boolean).join('/'), entry]));
-
-function slugFromHref(href: string): string | undefined {
-  if (href === '/docs') return '';
-  if (href.startsWith('/docs/reylo/')) return `reylo-${href.slice('/docs/reylo/'.length)}`;
-  if (href.startsWith('/docs/migrate/')) return `migrate-${href.slice('/docs/migrate/'.length)}`;
-  if (href.startsWith('/docs/')) return href.slice('/docs/'.length);
-  return undefined;
-}
 
 /**
  * Static full-text search index at `/search.json`, built once across every listed docs page in
@@ -24,9 +16,10 @@ function slugFromHref(href: string): string | undefined {
 export async function loader() {
   const seen = new Set<string>();
   const ordered = allPageItems()
-    .map((item) => slugFromHref(item.href))
-    .filter((slug): slug is string => {
-      if (slug === undefined || seen.has(slug)) return false;
+    .filter((item) => item.href === '/docs' || item.href.startsWith('/docs/'))
+    .map((item) => contentSlugOf(item.href))
+    .filter((slug) => {
+      if (seen.has(slug)) return false;
       seen.add(slug);
       return true;
     });

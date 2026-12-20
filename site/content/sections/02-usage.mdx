@@ -2,10 +2,7 @@
 title: "Usage"
 ---
 
-{/* Usage is basic usage only: the first example, then one h2 per member of an imported query (.sql, .run(), .runSync(), .try(), .bindClient(), .bindParams(), .watch()). Anything else, such as tracing, goes in a section of its own or in the FAQ, never under Usage. */}
-
-## Usage
-
+{/* Usage is basic usage only: the first example, then one h2 per member of an imported query (.sql, .run(), stream(), .runSync(), .try(), .readOnly, .bindClient(), .bindParams(), batch(), .watch()). Anything else, such as tracing, goes in a section of its own, never here. */}
 
 Write a query in a `.sql` file, import it, and run it with your database driver. The query is your database's own SQL: any function, operator or syntax it supports works.
 
@@ -23,7 +20,7 @@ select id, name, email from users where id = :id::int
 
 Pass your database client as the first argument of `.run()`. It takes a pool, a client, a connection or a [transaction](#run) from any [supported driver](#run).
 
-### `.sql`
+## `.sql`
 
 To get the compiled query, with your database's own placeholders:
 
@@ -33,9 +30,9 @@ import getUser from "./get_user.sql";
 getUser.sql; // "select id, name, email from users where id = $1::int"
 ```
 
-To get the file's contents as written, before Reylo compiles its [parameters](/docs/typescript#named-parameters), use `.raw`. Its path in your project is `.source`, for your [logs and traces](/docs/typescript#observability).
+To get the file's contents as written, before Reylo compiles its [parameters](/docs/typescript/inference#named-parameters), use `.raw`. Its path in your project is `.source`, for your [logs and traces](/docs/typescript/observability).
 
-### `.run()`
+## `.run()`
 
 To run a query, pass your database client and the query's parameters to `.run()`:
 
@@ -51,7 +48,7 @@ const user = await getUser.run(db, { id: 1 });
 
 The example above is showing usage with the postgres.js driver, but the `.run()` method accepts connections from all major drivers across the supported dialects. When the database refuses a query, `.run()` throws the driver's error unchanged; [`.try()`](#try) returns `{ error }` with uniform fields.
 
-#### Postgres [#postgres-drivers]
+### Postgres [#postgres-drivers]
 
 ```ts twoslash tab="pg" dialect="postgres" tab-group="postgres-driver"
 import pg from "pg";
@@ -167,7 +164,7 @@ const program = Effect.gen(function* () {
 await Effect.runPromise(program.pipe(Effect.provide(db)));
 ```
 
-#### MySQL [#mysql-drivers]
+### MySQL [#mysql-drivers]
 
 ```ts twoslash tab="mysql2" dialect="mysql" tab-group="mysql-driver"
 import mysql from "mysql2/promise";
@@ -240,7 +237,7 @@ const program = Effect.gen(function* () {
 await Effect.runPromise(program.pipe(Effect.provide(db)));
 ```
 
-#### SQLite [#sqlite-drivers]
+### SQLite [#sqlite-drivers]
 
 ```ts twoslash tab="better-sqlite3" dialect="sqlite" tab-group="sqlite-driver"
 import Database from "better-sqlite3";
@@ -384,7 +381,7 @@ const program = Effect.gen(function* () {
 await Effect.runPromise(program.pipe(Effect.provide(db)));
 ```
 
-#### ClickHouse [#clickhouse-drivers]
+### ClickHouse [#clickhouse-drivers]
 
 ```ts twoslash dialect="clickhouse"
 import { createClient } from "@clickhouse/client";
@@ -401,7 +398,7 @@ await createUser.run(db, { id: 2, name: "Ada" });
 
 The web client, `@clickhouse/client-web`, takes the same queries ([ClickHouse](/docs/clickhouse#client)).
 
-#### SQL Server [#sqlserver-drivers]
+### SQL Server [#sqlserver-drivers]
 
 ```ts twoslash tab="mssql" dialect="sqlserver" tab-group="sqlserver-driver"
 // tedious's decimalAsString, until a release of tedious declares it (tediousjs/tedious#1839)
@@ -424,7 +421,7 @@ const user = await getUser.run(db, { id: 1 });
 
 SQL Server support is in preview ([SQL Server](/docs/sqlserver#driver)).
 
-#### Transactions
+### Transactions
 
 Pass a transaction's client to `.run()`, as you pass the client:
 
@@ -1000,7 +997,7 @@ await db.begin(async (tx) => {
 
 It takes a transaction's client: a pool is refused.
 
-#### Cancellation [preview]
+### Cancellation [preview]
 
 Pass `{ signal }` as the third argument to `.run()` or `.try()` to cancel a query or set a timeout:
 
@@ -1022,7 +1019,7 @@ How cancellation behaves:
 - A cancelled call rejects with `signal.reason` and removes its listener, so one signal can serve many calls. Inside a transaction, a cancelled query fails the transaction like any error.
 - You can't pass a signal to `.runSync()`, `.trySync()` or `.bindClient()`. Passing a bare `AbortSignal`, an unknown option or `signal` inside the parameters object rejects with a `TypeError`.
 
-### `stream()`
+## `stream()`
 
 To stream rows from a Postgres cursor, install `pg-cursor` alongside `pg`:
 
@@ -1060,7 +1057,7 @@ Each cursor holds a pool connection until it closes. Don't wait for another quer
 - A page holds 1 to 8192 rows. Reylo requests the next page only after you consume the current one.
 - A `break` or `throw` closes the cursor. Aborting rejects with `signal.reason` and discards the connection if the cursor is still open. A signal requires a server that supports `client_connection_check_interval`.
 
-### `.runSync()`
+## `.runSync()`
 
 For databases that support synchronous operations, you can use `.runSync()`.
 
@@ -1087,7 +1084,7 @@ It works on these drivers:
 
 </Callout>
 
-### `.try()`
+## `.try()`
 
 To get your database's errors as values, use `.try()`. It returns `{ value }`, or `{ error }` when the database refuses the query:
 
@@ -1207,7 +1204,7 @@ Reylo also narrows each error to the names it can carry. A unique violation name
 - The file exports the error's type as `QueryError`. On a synchronous SQLite driver, `.trySync()` returns the result itself.
 - On Postgres, any error aborts its transaction, even one `.try()` returned. Every later statement in it fails, and the transaction rolls back. MySQL, SQLite, and SQL Server keep it open after most errors. On Postgres, [`{ savepoint: true }`](#transactions) lets a transaction carry on after one.
 
-### `.readOnly`
+## `.readOnly`
 
 To tell whether a query only reads, read `.readOnly`:
 
@@ -1227,7 +1224,7 @@ On Postgres, a function from you or an extension counts by its declared volatili
 
 When `.extend()` adds a filter or sort to the SQL, `.readOnly` is `false`. Reylo hasn't analyzed that SQL. Paging and counting keep the statement's own flag. A count drops sorts, so only a filter makes its `.readOnly` `false`.
 
-### `.bindClient()`
+## `.bindClient()`
 
 To bind the query to a client, call `.bindClient()`:
 
@@ -1238,7 +1235,7 @@ const get = getUser.bindClient(db);
 const user = await get({ id: 1 });
 ```
 
-### `.bindParams()`
+## `.bindParams()`
 
 To bind parameters without running the query, call `.bindParams()`:
 
@@ -1250,7 +1247,7 @@ const bound = getUser.bindParams({ id: 1 });
 
 Parameters are type-checked in `.bindParams()`. Pass bound queries to [`batch()`](#batch) to run them atomically in one request.
 
-### `batch()` [preview]
+## `batch()` [preview]
 
 To run bound queries atomically on a driver with native batching, pass them to `batch()`:
 
@@ -1298,7 +1295,7 @@ Supported clients:
 
 Inside an open transaction, the batch runs in it. A statement that fails leaves the ones before it to the transaction. There, "The batch committed" means the batch ran in it. On libSQL and Turso, a batch whose queries only read runs as a read transaction, so read-only tokens work. Any other batch runs as a write transaction. On Turso's engine, a `BIGINT` past 2^53 in a batch's result throws after the commit, where `.run()` returns it exactly. So does a whole `REAL` past 2^53 in a column that may hold an `INTEGER`. Every other client is refused. Use `.run()` inside the driver's own transaction instead. Passing a MySQL, ClickHouse or SQL Server query is a type error. So is mixing two databases' queries.
 
-### `.watch()` [preview]
+## `.watch()` [preview]
 
 To watch a query on a live-query client, call `.watch()`. Pass a client implementing `~standard.watch`, the query's parameters, and optional client options:
 
@@ -1317,7 +1314,7 @@ const stream = getUser.watch(live, { id: 1 }, { every: 5000 });
 
 Reylo has no live-query engine of its own. Parameters match `.run()` and are omitted when a query takes none. The client decides the options type, return type, and which queries pass the type check. For example, a diffing client can require `ordered: true` from [Standard Query](/docs/postgres#standard-query), while a polling client can accept any order. Passing a client without `~standard.watch` or for another dialect fails the type check and throws a `TypeError`. A query that may write throws one too.
 
-#### Binding and dynamic queries
+### Binding and dynamic queries
 
 Calling `.bindClient()` on a live-query client exposes `.watch()` on the returned function. Calling `.bindParams()` exposes `.watch()` on the bound query:
 
@@ -1340,7 +1337,7 @@ const sameStream = bound.watch(live, { every: 5000 });
 
 You can watch a read-only query with paging or a count. A count narrows a list query to one row. On polling clients, `.watch()` throws a `TypeError` if the SQL includes a filter or sort from `.extend()`, even on a bound query.
 
-#### Implementing a client
+### Implementing a client
 
 Implement `StandardWatchV1` from `reylo` on a client's `"~standard"` object. Like Standard Schema, `StandardWatchV1` is type-only, so a library can copy it with no runtime dependency:
 
