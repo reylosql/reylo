@@ -78,11 +78,11 @@ dependencies = [
 
 [[package]]
 name = "reylo-engine-build"
-version = "0.12.0"
+version = "0.13.0"
 
 [[package]]
 name = "reylo-engine-core"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "libc",
  "reylo-engine-build",
@@ -94,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "reylo-engine-postgres"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "reylo-engine-build",
  "reylo-engine-core",
@@ -105,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "reylo-sql"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "reylo-engine-build",
  "serde",
