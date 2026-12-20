@@ -202,13 +202,9 @@ function schemaNumbers(schema: unknown, dialect: Dialect, decimal: JsonDecimal |
   if (kinds.includes("array")) {
     const elements = Array.isArray(m.prefixItems) ? m.prefixItems.map((s) => schemaNumbers(s, dialect, decimal, false, strays) ?? null) : [];
     const items = typeof m.items === "object" ? schemaNumbers(m.items, dialect, decimal, false, strays) : undefined;
-    // An array a statement built holds no deeper array than its items, but one Postgres wrote from
-    // a Postgres array may: Postgres holds no array to the dimensions its type has. Where the
-    // project lets such an array nest, its items are read at any depth.
-    const nests = schemaNests(m);
-    const flat = dialect === "postgres" && !nests && m.prefixItems === undefined && m.items !== undefined && !admitsArray(m.items);
-    if (items === undefined && !elements.some((at) => at !== null) && !flat) return undefined;
-    return { items: items ?? false, ...(elements.some((at) => at !== null) ? { elements } : {}), ...(nests ? { deep: true as const } : {}), ...(flat ? { flat: true as const } : {}) };
+    const form = arrayForm(m, dialect);
+    if (items === undefined && !elements.some((at) => at !== null) && !form.flat) return undefined;
+    return { items: items ?? false, ...(elements.some((at) => at !== null) ? { elements } : {}), ...form };
   }
   if (kinds.includes("object")) {
     const keys = Object.entries(propertiesOf(m)).flatMap(([key, s]): [string, JsonNumbers][] => {
@@ -219,6 +215,18 @@ function schemaNumbers(schema: unknown, dialect: Dialect, decimal: JsonDecimal |
     return keys.length || others !== undefined ? { keys, ...(others === undefined ? {} : { others }) } : undefined;
   }
   return undefined;
+}
+
+/**
+ * How a plan reads an array beyond its items: an array a statement built holds no deeper array than
+ * its items, but one Postgres wrote from a Postgres array may, since Postgres holds no array to the
+ * dimensions its type has. Where the project lets such an array nest, its items are read at any
+ * depth (`deep`); else on Postgres an array whose items hold no array is held to one (`flat`).
+ */
+function arrayForm(m: Record<string, unknown>, dialect: Dialect): { deep?: true; flat?: true } {
+  const nests = schemaNests(m);
+  const flat = dialect === "postgres" && !nests && m.prefixItems === undefined && m.items !== undefined && !admitsArray(m.items);
+  return { ...(nests ? { deep: true as const } : {}), ...(flat ? { flat: true as const } : {}) };
 }
 
 /**
@@ -245,13 +253,13 @@ function unionPlan(alternatives: unknown[], dialect: Dialect, decimal: JsonDecim
 type Strays = { found: boolean };
 
 /**
- * The plan a union's alternatives are read by, null where they agree on none: key by key where
- * they are objects whose keys are known (`byKey`), else as their own plans agree (`agreement`).
+ * The plan a union's alternatives are read by, null where they agree on none: key by key or item by
+ * item where they are objects or arrays whose contents are known (`composite`), else as their own
+ * plans agree (`agreement`).
  */
 function reading(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal | undefined, root: boolean, strays: Strays): JsonNumbers | undefined | null {
-  const objects = closedObjects(alternatives, dialect, decimal, root);
-  const keyed = objects && byKey(objects, dialect, decimal);
-  return keyed !== null && keyed !== false ? keyed : agreement(alternatives, alternatives.map((s) => schemaNumbers(s, dialect, decimal, root, strays)), strays);
+  const composed = composite(alternatives, dialect, decimal, root);
+  return composed !== null && composed !== false ? composed : agreement(alternatives, alternatives.map((s) => schemaNumbers(s, dialect, decimal, root, strays)), strays);
 }
 
 /**
@@ -275,37 +283,42 @@ function agreement(alternatives: unknown[], plans: (JsonNumbers | undefined)[], 
 }
 
 /**
- * Two readings of one value as one, null where none reads both: the same reader (`sameReader`); a
- * 64-bit integer beside an unsigned one as the unsigned, which refuses every number the signed one's
- * does; and arrays of one depth item by item, where a 64-bit integer's reading also reads items
- * that have none, since a number past 2^53 there may be that integer rounded.
+ * Two readings of one value as one, null where none reads both: the same reader (`sameReader`), or
+ * a 64-bit integer beside an unsigned one as the unsigned, which refuses every number the signed
+ * one's does.
  */
 function joined(a: JsonNumbers, b: JsonNumbers): JsonNumbers | null {
   if (sameReader(a, b)) return a;
-  const integer = (at: JsonNumbers | false) => at === "integer" || at === "unsigned";
-  if (integer(a) && integer(b)) return "unsigned";
-  if (typeof a !== "object" || typeof b !== "object" || !("items" in a) || !("items" in b) || a.elements || b.elements || a.flat !== b.flat || a.deep !== b.deep) return null;
-  const items = a.items === false ? (b.items === false || integer(b.items) ? b.items : null) : b.items === false ? (integer(a.items) ? a.items : null) : joined(a.items, b.items);
-  return items === null ? null : { ...a, items, ...(a.nested || b.nested ? { nested: [...(a.nested ?? []), ...(b.nested ?? [])] } : {}) };
+  const integer = (at: JsonNumbers) => at === "integer" || at === "unsigned";
+  return integer(a) && integer(b) ? "unsigned" : null;
 }
 
 /**
- * The properties of each of a union's objects where they are objects whose keys are known
- * (`closedProperties`), beside values that are neither objects nor arrays and hold nothing to read;
- * false where the union is no such union (a union inside it counting as its alternatives).
+ * The plan of a union whose alternatives are all objects whose keys are known (`closedProperties`)
+ * or all arrays of one form with no tuple's prefix (`listed`), beside values that are neither
+ * objects nor arrays and hold nothing to read: key by key (`byKey`), or item by item, every array's
+ * items read as one union (`held`), since a plan of keys reads no value but an object and one of
+ * items none but an array. Null where they agree on no plan; false where the union is no such union
+ * (a union inside it counting as its alternatives).
  */
-function closedObjects(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal | undefined, root: boolean): Record<string, unknown>[] | false {
-  const objects: Record<string, unknown>[] = [];
+function composite(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal | undefined, root: boolean): JsonNumbers | undefined | null | false {
+  const objects: Record<string, unknown>[] = [], items: unknown[] = [];
+  let form: ReturnType<typeof arrayForm> | undefined;
   for (const s of flattened(alternatives)) {
     const properties = closedProperties(s);
+    const list = properties === undefined ? listed(s, dialect) : undefined;
     if (properties !== undefined) objects.push(properties);
+    else if (list !== undefined && (form ??= list.form).deep === list.form.deep && form.flat === list.form.flat) items.push(list.items);
     else if (admitsComposite(s) || schemaNumbers(s, dialect, decimal, root) !== undefined) return false;
   }
-  return objects.length > 0 && objects;
+  if (objects.length) return !items.length && byKey(objects, dialect, decimal);
+  if (form === undefined) return false;
+  const at = held(items, dialect, decimal);
+  return at === null ? null : at === undefined && !form.flat ? undefined : { items: at ?? false, ...form };
 }
 
 /**
- * The plan of a union of objects whose keys are known (`closedObjects`): an object never holds a key
+ * The plan of a union of objects whose keys are known (`composite`): an object never holds a key
  * it doesn't name, and a plan of keys reads no value but an object, so each key reads as the values
  * the objects that name it hold there (`held`). Null where a key's values agree on no plan.
  */
@@ -322,13 +335,13 @@ function byKey(objects: Record<string, unknown>[], dialect: Dialect, decimal: Js
 }
 
 /**
- * What the values objects hold under one key read as: key by key again where they are objects whose
- * keys are known (`byKey`), or not at all; else as their plans agree (`agreement`), where the
- * reading reaches no value beyond its own plan; null where none does.
+ * What the values under one key, or the items of arrays, read as: key by key or item by item again
+ * where their contents are known (`composite`), or not at all; else as their plans agree
+ * (`agreement`), where the reading reaches no value beyond its own plan; null where none does.
  */
 function held(values: unknown[], dialect: Dialect, decimal: JsonDecimal | undefined): JsonNumbers | undefined | null {
-  const objects = closedObjects(values, dialect, decimal, false);
-  if (objects) return byKey(objects, dialect, decimal);
+  const composed = composite(values, dialect, decimal, false);
+  if (composed !== false) return composed;
   const strays: Strays = { found: false };
   const at = agreement(values, values.map((s) => schemaNumbers(s, dialect, decimal, false, strays)), strays);
   return at != null && strays.found ? null : at;
@@ -345,6 +358,15 @@ function closedProperties(schema: unknown): Record<string, unknown> | undefined 
   const kinds = kindsOf(m);
   const closed = kinds.includes("object") && kinds.every((k) => k === "object" || k === "null") && m.additionalProperties === false && m.patternProperties === undefined;
   return closed ? propertiesOf(m) : undefined;
+}
+
+/** The items of an array schema with no tuple's prefix, null beside it or not, and the form its plan gives it (`arrayForm`). */
+function listed(schema: unknown, dialect: Dialect): { items: unknown; form: ReturnType<typeof arrayForm> } | undefined {
+  if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return undefined;
+  const m = schema as Record<string, unknown>;
+  const kinds = kindsOf(m);
+  const list = kinds.includes("array") && kinds.every((k) => k === "array" || k === "null") && m.prefixItems === undefined;
+  return list ? { items: m.items ?? true, form: arrayForm(m, dialect) } : undefined;
 }
 
 /** An object schema's `properties`, none where it names none. */
