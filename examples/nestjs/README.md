@@ -33,16 +33,22 @@ curl -i -X POST http://127.0.0.1:3000/posts \
 
 Verified responses from the seeded data:
 
-- `GET /users/1` returns `200` with `ada`, and `GET /users/2` returns `bob` with `email: null`.
-- `GET /users/99` returns `404`, and `GET /users/invalid` returns `400`.
-- `GET /posts` returns `200` listing posts with their authors.
-- `POST /posts` with `user_id: 2` and `title` returns `201` with `body: null`.
+| Request | Result |
+| --- | --- |
+| `GET /users/1` | 200 with `ada`; user `2` returns `bob` with `email: null` |
+| `GET /users/99` | 404 when no user matches |
+| `GET /users/invalid` or `2147483648` | 400 on either route for non-integer or out-of-range signed 32-bit IDs |
+| `GET /posts` | 200 listing posts with their authors |
+| `POST /posts` with `user_id: 2` and `title` | 201 with `body: null` |
+| `POST /posts` with `user_id: 99` and `title` | 404 when the user does not exist |
 
 ## How Reylo is wired in
 
+Node loads the copied `.sql` files at startup through the `reylo/register` preload:
+
 - **Direct `tsc` build:** Compiles with `tsc --runExternalCode` without the Nest CLI and copies `src/queries` into `dist/queries` so `dist/` includes the SQL files.
 - **Decorator metadata:** In `tsconfig.json`, `experimentalDecorators` and `emitDecoratorMetadata` preserve NestJS injection beside `contentMappers`, while `include: ["src"]` excludes `setup.sql`.
-- **Inferred query calls:** In [`src/blog.ts`](./src/blog.ts), `BlogService` calls `.run(this.pool, ...)` on imported queries and `BlogController` returns the inferred results directly.
+- **Inferred query calls:** In [`src/blog.ts`](./src/blog.ts), `BlogService` runs reads with `.run(this.pool, ...)` and inserts with `createPost.try()`. Its typed error maps only foreign-key violation `23503` on `posts_user_id_fkey` to `404`, while unrelated errors propagate.
 - **Production startup:** Runs `node --env-file-if-exists=.env --import reylo/register dist/main.js`. Deploy `dist/` with your package manifests, run `npm ci --omit=dev`, and provide `DATABASE_URL` at startup.
 - **Editor config:** The `.vscode/` and `.zed/` files point the TypeScript 7 language server at this project's `typescript` package.
 
