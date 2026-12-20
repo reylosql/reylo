@@ -1992,20 +1992,20 @@ async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url:
     let theirs = |owner: &str| format!("{} and pg_get_userbyid({owner}) <> all (array[{named}])", beyond_reach(owner));
     let rows = target
         .rows(&format!(
-            "select 's' as k, n.nspname::text as a, null::text as b, pg_get_userbyid(n.nspowner)::text as owner, 0::int8 as o, {} as v, n.nspname::text as name from pg_namespace n
+            "select 's' as k, n.nspname::text as a, null::text as b, pg_get_userbyid(n.nspowner)::text as owner, 0::int8 as o, {} as v, n.nspname::text as name, n.nspname::text as shown,
+                has_schema_privilege(n.oid, 'USAGE')::text as usage from pg_namespace n
               where {} and n.nspname <> 'public' and n.nspname not like 'pg\\_%' and n.nspname <> 'information_schema' and {}
             union all
-            select 'x', x.extname, n.nspname, pg_get_userbyid(x.extowner), 0, x.extversion, x.extname from pg_extension x join pg_namespace n on n.oid = x.extnamespace where x.extname <> 'plpgsql' and {}
+            select 'x', x.extname, n.nspname, pg_get_userbyid(x.extowner), 0, x.extversion, x.extname, x.extname, null from pg_extension x join pg_namespace n on n.oid = x.extnamespace where x.extname <> 'plpgsql' and {}
             union all
-            select 'f', pg_get_functiondef(p.oid), null, pg_get_userbyid(p.proowner), p.oid::int8, null, {} from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+            select 'f', pg_get_functiondef(p.oid), null, pg_get_userbyid(p.proowner), p.oid::int8, null, {ROUTINE_KEY}, {ROUTINE_SHOWN}, null from pg_proc p join pg_namespace n on n.oid = p.pronamespace
               where p.prokind in ('f', 'p') and {user_ns} and {} and {} and {}
             order by 1, 5, 2",
-            schema_contents("n"),
+            schema_contents("n", true),
             theirs("n.nspowner"),
             not_extension("pg_namespace", "n"),
             // One in a schema of the project's is the project's, whoever owns it.
             format!("{} and not {}", theirs("x.extowner"), in_project_schema("n")),
-            ROUTINE_NAME,
             theirs("p.proowner"),
             not_platform_schema("n"),
             not_extension("pg_proc", "p")
@@ -2035,9 +2035,10 @@ async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url:
         return Ok(Owned::default());
     }
     // The role the shadows are made as, which takes on the role to make it: `shadow_url`'s, else
-    // the target's; and what it may do to give itself that role.
+    // the target's; and what it may do on their server to give itself that role.
     let facts = format!(
-        "select current_user::text as u, r.rolcreaterole::text as createrole, exists (select 1 from pg_roles where rolname = {0})::text as made,
+        "select current_user::text as u, r.rolsuper::text as super, r.rolcreaterole::text as createrole, current_setting('server_version_num')::int as version,
+           exists (select 1 from pg_roles where rolname = {0})::text as made,
            coalesce((select pg_has_role(current_user, p.oid, 'MEMBER WITH ADMIN OPTION') from pg_roles p where p.rolname = {0}), false)::text as admin
          from pg_roles r where r.rolname = current_user",
         literal(role)
@@ -2045,33 +2046,42 @@ async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url:
     let facts = pg_rows(admin, &facts).await?;
     let fact = |key: &str| facts.first().map(|r| r.text(key).to_string()).unwrap_or_default();
     let user = fact("u");
+    // The target's role, which may not act as the owner there.
+    let actor = target.rows("select current_user::text as u").await?.first().map(|r| r.text("u").to_string()).unwrap_or_default();
     let (what, owners) = (lacks.names(), and_list(&lacks.owners));
     let owns = if lacks.owners.len() == 1 { "owns" } else { "own" };
     let (it, them) = if lacks.count() == 1 { ("it", "it") } else { ("them", "one of them") };
     if let Err(why) = fresh {
-        let note = format!("{LEFT_OUT} {what}, which {owners} {owns} here and {user} can't act as, unless a new database on their server has {it}: none could be made and read to check ({why})");
+        let note = format!("{LEFT_OUT} {what}, which {owners} {owns} here and {actor} can't act as, unless a new database on their server has {it}: none could be made and read to check ({why})");
         return Ok(Owned { statements: vec![], extensions: lacks.extensions, role: None, note: Some(note), fix: None });
     }
-    let note = format!("{LEFT_OUT} {what}, which {owners} {owns} here and {user} can't act as. This matters only to a migration that uses {them}, which fails in them.");
+    let note = format!("{LEFT_OUT} {what}, which {owners} {owns} here and {actor} can't act as. This matters only to a migration that uses {them}, which fails in them.");
     // Postgres 16 grants a role only with its admin option, which a role that may create roles holds
     // on each one it creates; before it, creating roles was enough to grant any.
     let made = fact("made") == "true";
-    let may_grant = fact("admin") == "true" || (fact("createrole") == "true" && (!made || version < 160000));
+    let old = fact("version").parse::<i64>().unwrap_or(0) < 160000;
+    let may_grant = fact("super") == "true" || fact("admin") == "true" || (fact("createrole") == "true" && (!made || old));
     let statements: Vec<String> = (!made).then(|| format!("create role {role} nologin")).into_iter().chain([format!("grant {role} to {}", crate::diff::postgres::quote_ident(&user))]).collect();
-    let on = if server_url == url { "" } else { " --url <shadow_url>" };
+    let (on, at) = if server_url == url { ("", "<url>") } else { (" --url <shadow_url>", "<shadow_url>") };
     let words = statements.iter().map(|s| crate::commands::shell_word(s)).collect::<Vec<_>>().join(" ");
     let fix = match (may_grant, made) {
         (true, _) => (format!("To let them make {it} as a role of their own"), vec![format!("reylo run{on} {words}")]),
-        (false, false) => (format!("To let them make {it}, connected to their server as a role that may create roles"), vec![format!("reylo run --url <url> {words}")]),
-        (false, true) => (format!("To let them make {it}, connected to their server as a role that may grant {role}"), vec![format!("reylo run --url <url> {words}")]),
+        (false, false) => (format!("To let them make {it}, connected to their server as a role that may create roles"), vec![format!("reylo run --url {at} {words}")]),
+        (false, true) => (format!("To let them make {it}, connected to their server as a role that may grant {role}"), vec![format!("reylo run --url {at} {words}")]),
     };
     Ok(Owned { statements: vec![], extensions: lacks.extensions, role: None, note: Some(note), fix: Some(fix) })
 }
 
-/// A routine `p` (a `pg_proc` row in the schema `n`) as a person names it, schema-qualified, with its
-/// argument types: what tells it apart from another of its name.
+/// A routine `p` (a `pg_proc` row in the schema `n`) as a migration names it: schema-qualified, with
+/// its argument types, which tell it apart from another of its name, each named with its schema, as
+/// no session's `search_path` changes them.
 #[cfg(feature = "cli")]
-const ROUTINE_NAME: &str = "format('%I.%I(%s)', n.nspname, p.proname, pg_get_function_identity_arguments(p.oid))";
+const ROUTINE_KEY: &str = "format('%I.%I(%s)', n.nspname, p.proname, coalesce((select string_agg(quote_ident(tn.nspname) || '.' || quote_ident(t.typname), ', ' order by a.i)
+    from unnest(p.proargtypes::oid[]) with ordinality a(t, i) join pg_type t on t.oid = a.t join pg_namespace tn on tn.oid = t.typnamespace), ''))";
+
+/// The same routine as a person reads it.
+#[cfg(feature = "cli")]
+const ROUTINE_SHOWN: &str = "format('%I.%I(%s)', n.nspname, p.proname, pg_get_function_identity_arguments(p.oid))";
 
 /// "a", "a and b", "a, b and c".
 #[cfg(feature = "cli")]
@@ -2085,8 +2095,8 @@ fn and_list(items: &[String]) -> String {
 
 /// What a new shadow holds before Reylo makes anything in it, as [`owned_by_platform`] reads the
 /// target: its schemas (`s`, with what each holds), extensions (`x`, with their schema and version) and the routines outside
-/// the system's schemas that no extension made (`f`, each named as [`ROUTINE_NAME`] names it). Read from a database made on the shadows' server as a
-/// shadow is, then dropped; where none can be made and read, why.
+/// the system's schemas that no extension made (`f`, each named as [`ROUTINE_KEY`] names it), and whether the shadows' role may use each schema. Read
+/// from a database made on the shadows' server as a shadow is, as that role, then dropped; where none can be made and read, why.
 #[cfg(feature = "cli")]
 async fn fresh_database(admin: &tokio_postgres::Client, server_url: &str, create: &str) -> Result<Vec<Row>, String> {
     let name = random_name();
@@ -2100,13 +2110,13 @@ async fn fresh_database(admin: &tokio_postgres::Client, server_url: &str, create
             pg_rows(
                 &client,
                 &format!(
-                    "select 's' as k, n.nspname::text as a, null::text as b, {} as v, n.nspname::text as name from pg_namespace n
+                    "select 's' as k, n.nspname::text as a, null::text as b, {} as v, n.nspname::text as name, has_schema_privilege(n.oid, 'USAGE')::text as usage from pg_namespace n
                     union all
-                    select 'x', x.extname, n.nspname, x.extversion, x.extname from pg_extension x join pg_namespace n on n.oid = x.extnamespace
+                    select 'x', x.extname, n.nspname, x.extversion, x.extname, null from pg_extension x join pg_namespace n on n.oid = x.extnamespace
                     union all
-                    select 'f', pg_get_functiondef(p.oid), null, null, {ROUTINE_NAME} from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+                    select 'f', null, null, null, {ROUTINE_KEY}, null from pg_proc p join pg_namespace n on n.oid = p.pronamespace
                       where p.prokind in ('f', 'p') and n.nspname <> 'pg_catalog' and n.nspname <> 'information_schema' and {}",
-                    schema_contents("n"),
+                    schema_contents("n", false),
                     crate::catalog::not_extension("pg_proc", "p")
                 ),
             )
@@ -2123,17 +2133,27 @@ async fn fresh_database(admin: &tokio_postgres::Client, server_url: &str, create
 }
 
 /// What the schema `n` (a `pg_namespace` row) holds, one line each, to compare with another
-/// database's: the kind and name of each relation, routine and type in it (a relation's row type,
-/// and a type's array, go with it). A routine's argument types are named with their schemas, as no
-/// session's `search_path` changes them.
+/// database's: the kind and name of each relation, routine and type in it that a migration may name.
+/// A relation's indexes, row type and sequences' owners, a type's array, and an extension's objects
+/// go with what they belong to; `of_platform` keeps only what a superuser the connected role may not
+/// act as owns, since what the project made there its migrations make. A routine's argument types are
+/// named with their schemas, as no session's `search_path` changes them.
 #[cfg(feature = "cli")]
-fn schema_contents(n: &str) -> String {
+fn schema_contents(n: &str, of_platform: bool) -> String {
+    use crate::catalog::{beyond_reach, not_extension};
+    let theirs = |owner: &str| if of_platform { format!(" and {}", beyond_reach(owner)) } else { String::new() };
     format!(
         "(select coalesce(string_agg(o, chr(10) order by o), '') from (
-            select c.relkind::text || ' ' || c.relname as o from pg_class c where c.relnamespace = {n}.oid
+            select c.relkind::text || ' ' || c.relname as o from pg_class c where c.relnamespace = {n}.oid and c.relkind not in ('i', 'I') and {}{}
             union all select 'f ' || p.proname || '(' || coalesce((select string_agg(quote_ident(tn.nspname) || '.' || quote_ident(t.typname), ',' order by a.i)
-                from unnest(p.proargtypes::oid[]) with ordinality a(t, i) join pg_type t on t.oid = a.t join pg_namespace tn on tn.oid = t.typnamespace), '') || ')' from pg_proc p where p.pronamespace = {n}.oid
-            union all select 't ' || t.typname from pg_type t where t.typnamespace = {n}.oid and t.typrelid = 0 and not exists (select 1 from pg_type e where e.typarray = t.oid)) m)"
+                from unnest(p.proargtypes::oid[]) with ordinality a(t, i) join pg_type t on t.oid = a.t join pg_namespace tn on tn.oid = t.typnamespace), '') || ')' from pg_proc p where p.pronamespace = {n}.oid and {}{}
+            union all select 't ' || t.typname from pg_type t where t.typnamespace = {n}.oid and t.typrelid = 0 and not exists (select 1 from pg_type e where e.typarray = t.oid) and {}{}) m)",
+        not_extension("pg_class", "c"),
+        theirs("c.relowner"),
+        not_extension("pg_proc", "p"),
+        theirs("p.proowner"),
+        not_extension("pg_type", "t"),
+        theirs("t.typowner")
     )
 }
 
@@ -2147,6 +2167,8 @@ struct Lacks {
     schemas: Vec<String>,
     /// Relations, routines and types, each schema-qualified.
     objects: Vec<String>,
+    /// Schemas the shadows' role may not use there, where the target's role may here.
+    usage: Vec<String>,
     owners: Vec<String>,
 }
 
@@ -2157,7 +2179,7 @@ impl Lacks {
     }
 
     fn count(&self) -> usize {
-        self.extensions.len() + self.schemas.len() + self.objects.len()
+        self.extensions.len() + self.schemas.len() + self.objects.len() + self.usage.len()
     }
 
     /// What it lacks, as a sentence names it: "the extensions a and b, the schema s and public.f()",
@@ -2174,6 +2196,7 @@ impl Lacks {
         };
         let extensions: Vec<String> = self.extensions.iter().map(|(e, _)| e.clone()).collect();
         let mut parts: Vec<String> = [kind("extension", "extensions", &extensions), kind("schema", "schemas", &self.schemas)].into_iter().flatten().collect();
+        parts.extend(kind("schema", "schemas", &self.usage).map(|schemas| format!("USAGE on {schemas}")));
         match self.objects.as_slice() {
             [] => {}
             objects if objects.len() > SHOWN => parts.push(format!("{} and {} more", objects[..SHOWN].join(", "), objects.len() - SHOWN)),
@@ -2188,7 +2211,8 @@ impl Lacks {
 /// there where the shadow has it in the same schema, at whatever version its server makes new
 /// databases with, as a platform upgrading its extensions makes no drift; a routine where the shadow
 /// has one of the same name and arguments; and a schema where the shadow has it, less each object of
-/// it the shadow's lacks.
+/// it the shadow's lacks, and USAGE on it where the target's role has it and the shadows' role there
+/// doesn't.
 #[cfg(feature = "cli")]
 fn lacking(owned: &[Row], fresh: &[Row]) -> Lacks {
     let mut lacks = Lacks::default();
@@ -2210,20 +2234,23 @@ fn lacking(owned: &[Row], fresh: &[Row]) -> Lacks {
                 }
                 Some(f) => {
                     let has: std::collections::HashSet<&str> = f.text("v").lines().collect();
-                    let before = lacks.objects.len();
+                    let before = lacks.objects.len() + lacks.usage.len();
+                    if r.text("usage") == "true" && f.text("usage") != "true" {
+                        lacks.usage.push(name.clone());
+                    }
                     for object in r.text("v").lines().filter(|o| !has.contains(o)) {
                         let shown = format!("{name}.{}", object.split_once(' ').map_or(object, |(_, o)| o).replace("pg_catalog.", ""));
                         if !lacks.objects.contains(&shown) {
                             lacks.objects.push(shown);
                         }
                     }
-                    lacks.objects.len() > before
+                    lacks.objects.len() + lacks.usage.len() > before
                 }
             },
             _ => {
                 let lacked = theirs("f", &name).is_none();
                 if lacked {
-                    lacks.objects.push(name);
+                    lacks.objects.push(r.text("shown").to_string());
                 }
                 lacked
             }
@@ -3590,7 +3617,10 @@ mod url_tests {
     #[cfg(feature = "cli")]
     #[test]
     fn what_a_new_shadow_holds_is_not_left_out() {
-        let row = |k: &str, name: &str, b: Option<&str>, v: Option<&str>| Row::new(["k", "a", "b", "owner", "v", "name"].map(String::from).to_vec(), vec![Some(k.into()), Some(format!("{name} as made")), b.map(String::from), Some("host_admin".into()), v.map(String::from), Some(name.into())]);
+        let row = |k: &str, name: &str, b: Option<&str>, v: Option<&str>| {
+            let columns = ["k", "a", "b", "owner", "v", "name", "shown", "usage"].map(String::from).to_vec();
+            Row::new(columns, vec![Some(k.into()), Some(format!("{name} as made")), b.map(String::from), Some("host_admin".into()), v.map(String::from), Some(name.into()), Some(format!("{name} shown")), Some("true".into())])
+        };
         let owned = vec![
             row("x", "host_ext", Some("pg_catalog"), Some("1.3")),
             row("x", "example_ext", Some("example_ext"), Some("1.0")),
@@ -3600,8 +3630,13 @@ mod url_tests {
             row("x", "pgaadauth", Some("public"), Some("1.9")),
             row("s", "timescale_functions", None, Some("")),
             row("f", "public.f()", None, None),
-            row("f", "public.g(integer)", None, None),
+            row("f", "public.g(pg_catalog.int4)", None, None),
         ];
+        let usable = |r: Row, usage: &str| {
+            let (columns, mut values): (Vec<String>, Vec<Option<String>>) = ["k", "a", "b", "owner", "v", "name", "shown", "usage"].iter().map(|c| (c.to_string(), r.get(c).map(String::from))).unzip();
+            values[7] = Some(usage.into());
+            Row::new(columns, values)
+        };
         let fresh = vec![
             row("x", "host_ext", Some("pg_catalog"), Some("1.3")),
             row("x", "example_ext", Some("example_ext"), Some("1.0")),
@@ -3610,17 +3645,21 @@ mod url_tests {
             row("s", "public", None, Some("")),
             row("x", "timescaledb", Some("other"), Some("2.18")),
             row("x", "pgaadauth", Some("public"), Some("2.0")),
-            row("f", "public.g(integer)", None, None),
+            row("f", "public.g(pg_catalog.int4)", None, None),
         ];
         assert!(lacking(&owned[..3], &fresh).is_empty());
+        // A schema the shadows' role may not use there, where the target's may here.
+        let unusable: Vec<Row> = fresh.into_iter().map(|r| if r.text("name") == "example_ext" && r.text("k") == "s" { usable(r, "false") } else { r }).collect();
+        assert_eq!(lacking(&owned[..3], &unusable).names(), "USAGE on the schema example_ext");
+        let fresh = unusable.into_iter().map(|r| usable(r, "true")).collect::<Vec<_>>();
         let lacks = lacking(&owned, &fresh);
         // The same extension at another version is there, as its server makes it; in another schema
         // it isn't. A schema of the same name lacks only what it doesn't hold.
         assert_eq!(lacks.extensions, [("timescaledb".to_string(), "public".to_string())]);
         assert_eq!(lacks.schemas, ["timescale_functions"]);
-        assert_eq!(lacks.objects, ["platform.jobs", "public.f()"]);
+        assert_eq!(lacks.objects, ["platform.jobs", "public.f() shown"]);
         assert_eq!(lacks.owners, ["host_admin"]);
-        assert_eq!(lacks.names(), "the extension timescaledb, the schema timescale_functions, platform.jobs and public.f()");
+        assert_eq!(lacks.names(), "the extension timescaledb, the schema timescale_functions, platform.jobs and public.f() shown");
         // None read: every one may be left out.
         assert_eq!(lacking(&owned[..3], &[]).names(), "the extensions host_ext and example_ext and the schema example_ext");
         let many = Lacks { objects: (1..=8).map(|i| format!("public.f{i}()")).collect(), ..Default::default() };
