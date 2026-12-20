@@ -77,7 +77,7 @@ A value that may be null is a pointer; a slice or raw JSON is nil for null, and 
 
 Inside a JSON document, a value uses the JSON representation its database writes:
 
-- **Postgres `timestamptz`** uses `JSONTime`, which embeds a `time.Time`. It reads every instant Postgres writes, including offsets with seconds, BC dates and years past 9999, and writes the instant back in UTC. As in a column, `infinity` and `-infinity` fail the read.
+- **Postgres `timestamptz`** uses `JSONTime`, which embeds `time.Time` and writes the instant back in UTC. It reads every instant Postgres writes, including offsets with seconds. BC dates and years past 9999 decode too; `infinity` and `-infinity` fail as in a column.
 - **SQL Server `datetimeoffset`** uses `time.Time`, decoded from RFC 3339 text.
 - **Dates, times and timestamps without a zone** stay `string` because their text has no offset. Postgres `timestamp`, SQL Server `datetime2` and MySQL `DATETIME` or `TIMESTAMP` all fall here.
 - **Intervals and network addresses** stay `string`.
@@ -86,7 +86,7 @@ Inside a JSON document, a value uses the JSON representation its database writes
 - **Postgres `bytea`** uses `JSONBytes`, which reads and writes its `\x` hex.
 - **Enums**, including Postgres enum columns, use a `string` type declared beside the statement. Each type is named after its key, such as `UserWithPostsRole`.
 
-Structured `::row(…)` and `::rows(…)` parameters bind as JSON with these types. A nil value sends NULL when nullable, or omits `?` keys for column defaults. On MySQL, `go-sql` stops at a `?` member, since omitting keys needs per-call statements.
+Both `::row(…)` and `::rows(…)` parameters bind as JSON with these types. A nil value sends NULL when nullable, or omits a `?` key for its default. On MySQL, `go-sql` stops at those keys since omitting them needs per-call SQL.
 
 pgx reads an array of an enum type, a composite type, a bit string, a geometric type, `money` and an array of JSON documents only once the program registers them, so `go-pgx` stops at them and says to cast them in the statement.
 
