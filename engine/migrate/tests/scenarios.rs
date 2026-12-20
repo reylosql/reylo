@@ -8074,7 +8074,7 @@ mod adversarial {
         let _ = p.run(async |_, log| reylo_migrate::run_sql(&as_admin, &sql("revoke reylo_platform from madv_nocreatedb"), log).await).await;
         assert_has!(
             out.join("\n"),
-            r"Shadow databases may leave out what only a superuser can give them of the schema timescale_functions, owned here by \S+ \(a role madv_rolemaker can't act as\): no new database could be made and read to check \(.*permission denied to create database.*\)"
+            r"Shadow databases may leave out the schema timescale_functions or what is in it, owned here by \S+ \(a role madv_rolemaker can't act as\), that only a superuser can give them\. Reylo couldn't check: no new database could be made and read on the shadow server \(.*permission denied to create database.*\)\."
         );
     }
 

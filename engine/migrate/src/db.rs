@@ -2079,7 +2079,10 @@ async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url:
         // unknown, and the note says so, with why.
         let unknown = fresh.as_ref().err().and_then(|why| {
             let maybe = lacking(rows.iter().filter(|r| r.text("k") == "x" || (r.text("k") == "s" && !superuser)), &[]);
-            (!maybe.is_empty()).then(|| format!("{MAY_LEAVE_OUT} what only a superuser can give them of {}, {}: no new database could be made and read to check ({why})", maybe.names(), owned_by(&maybe)))
+            let it = if maybe.count() == 1 { "it" } else { "them" };
+            (!maybe.is_empty()).then(|| {
+                format!("{MAY_LEAVE_OUT} {} or what is in {it}, {}, that only a superuser can give them. Reylo couldn't check: no new database could be made and read on the shadow server ({why}).", maybe.names(), owned_by(&maybe))
+            })
         });
         let note = note.into_iter().chain(held_note).chain(unknown).reduce(|a, b| format!("{a}\n{b}"));
         return Ok(Owned { statements, extensions, role: Some(role.to_string()), note, fix: None });
