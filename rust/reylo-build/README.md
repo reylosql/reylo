@@ -4,10 +4,10 @@ Build-script codegen for [`reylo`](https://crates.io/crates/reylo), compiling `.
 
 ```toml
 [dependencies]
-reylo = "0.11" # Postgres (default); or features = ["mysql"] / ["sqlite"]
+reylo = "0.13" # Postgres (default); or features = ["mysql"] / ["sqlite"]
 
 [build-dependencies]
-reylo-build = "0.11" # Postgres (default); or features = ["mysql"] / ["sqlite"]
+reylo-build = "0.13" # Postgres (default); or features = ["mysql"] / ["sqlite"]
 ```
 
 Match database features such as `mysql` or `sqlite` on both crates.

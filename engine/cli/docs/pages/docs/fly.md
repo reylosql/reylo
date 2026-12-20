@@ -61,7 +61,7 @@ A Next.js standalone build, or any image without your `node_modules`, has no `re
 **Dockerfile**:
 
 ```dockerfile
-COPY --from=ghcr.io/reylosql/reylo:0.12.0 /usr/local/bin/reylo /usr/local/bin/reylo
+COPY --from=ghcr.io/reylosql/reylo:0.13.0 /usr/local/bin/reylo /usr/local/bin/reylo
 COPY reylo/ reylo/
 COPY .reylo.yaml ./
 ```

@@ -61,25 +61,35 @@ if (goVersion !== pkg.version) throw new Error(`go/internal/engine/engine.go: th
 // The bundled CLI docs snapshot (`reylo agent docs` / `reylo agent skill`) moves with reylo's release version.
 const cliDocsVersion = (JSON.parse(readFileSync(join(root, "engine/cli/docs/manifest.json"), "utf8")) as { version?: string }).version;
 if (cliDocsVersion !== pkg.version) throw new Error(`engine/cli/docs/manifest.json is at ${cliDocsVersion}, and reylo is ${pkg.version}; run \`nub run export-cli-docs\` in site/`);
-// A Cargo.toml in the docs asks for the crates at this release's minor version: Cargo reads "0.8" as
-// 0.8.x, so a page left at an older one installs that release's crates, and the binary they pin.
+// A Cargo.toml in the docs or crate READMEs asks for the crates at this release's minor version:
+// Cargo reads "0.8" as 0.8.x, so a file left at an older one installs that release's crates, and
+// the binary they pin.
 {
   const minor = pkg.version.split(".").slice(0, 2).join(".");
   const stale: string[] = [];
+  const checkCargoPins = (file: string, fencePattern: RegExp) => {
+    const text = readFileSync(join(root, file), "utf8");
+    for (const fence of text.matchAll(fencePattern)) {
+      const first = text.slice(0, fence.index).split("\n").length + 1;
+      fence[1]!.split("\n").forEach((line, at) => {
+        const named = /^\s*#?\s*(reylo[\w-]*)\s*=\s*(?:\{[^}]*?\bversion\s*=\s*)?"([^"]+)"/.exec(line);
+        if (named && named[2] !== minor && !named[2]!.startsWith(`${minor}.`)) stale.push(`${file}:${first + at}: ${named[1]} "${named[2]}"`);
+      });
+    }
+  };
   for (const dir of ["site/content/docs", "site/content/sections"]) {
     for (const name of readdirSync(join(root, dir)).filter((n) => n.endsWith(".mdx"))) {
-      const file = join(dir, name);
-      const text = readFileSync(join(root, file), "utf8");
-      for (const fence of text.matchAll(/^```toml[^\n]*title="[^"]*Cargo\.toml"[^\n]*\n([\s\S]*?)^```/gm)) {
-        const first = text.slice(0, fence.index).split("\n").length + 1;
-        fence[1]!.split("\n").forEach((line, at) => {
-          const named = /^\s*#?\s*(reylo[\w-]*)\s*=\s*(?:\{[^}]*?\bversion\s*=\s*)?"([^"]+)"/.exec(line);
-          if (named && named[2] !== minor && !named[2]!.startsWith(`${minor}.`)) stale.push(`${file}:${first + at}: ${named[1]} "${named[2]}"`);
-        });
-      }
+      checkCargoPins(join(dir, name), /^```toml[^\n]*title="[^"]*Cargo\.toml"[^\n]*\n([\s\S]*?)^```/gm);
     }
   }
-  if (stale.length) throw new Error(`the docs ask for Reylo's crates at another version than ${minor}, reylo's:\n${stale.join("\n")}`);
+  for (const dir of ["rust", "engine"]) {
+    for (const entry of readdirSync(join(root, dir), { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const file = join(dir, entry.name, "README.md");
+      if (existsSync(join(root, file))) checkCargoPins(file, /^```toml[^\n]*\n([\s\S]*?)^```/gm);
+    }
+  }
+  if (stale.length) throw new Error(`docs or crate READMEs ask for Reylo's crates at another version than ${minor}, reylo's:\n${stale.join("\n")}`);
 }
 if (pkg.optionalDependencies && Object.keys(pkg.optionalDependencies).some((name) => name.startsWith("@reylosql/"))) {
   throw new Error("package.json names a platform package: the build writes them into dist/reylo/package.json, and a checkout runs its own binary");

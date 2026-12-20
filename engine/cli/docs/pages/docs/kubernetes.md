@@ -7,7 +7,7 @@ Build an image of your migrations from Reylo's:
 `Dockerfile.migrate`:
 
 ```dockerfile
-FROM ghcr.io/reylosql/reylo:0.12.0
+FROM ghcr.io/reylosql/reylo:0.13.0
 COPY reylo/ /work/reylo/
 CMD ["migrate", "deploy"]
 ```

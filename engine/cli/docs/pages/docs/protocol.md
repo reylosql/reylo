@@ -29,14 +29,14 @@ CLI exit codes for `reylo generate`:
 Reylo writes one NDJSON JSON-RPC 2.0 request line to `stdin`:
 
 ```jsonc
-{"jsonrpc":"2.0","id":1,"method":"generate","params":{"version":"0.12.0","dialect":{"name":"postgres","version":"18.6"},"root":"/path/to/project","schema":{/* SchemaDescriptor */},"queries":[/* QueryEntry[] */]}}
+{"jsonrpc":"2.0","id":1,"method":"generate","params":{"version":"0.13.0","dialect":{"name":"postgres","version":"18.6"},"root":"/path/to/project","schema":{/* SchemaDescriptor */},"queries":[/* QueryEntry[] */]}}
 ```
 
 The request's `params` payload has this shape:
 
 ```ts
 export interface GenerateParams {
-  version: string; // Reylo version (e.g. "0.12.0"); same 0.minor pre-1.0, same major from 1.0
+  version: string; // Reylo version (e.g. "0.13.0"); same 0.minor pre-1.0, same major from 1.0
   dialect: Dialect;
   root: string; // absolute path to project root
   scoped?: true; // present when positional paths or globs filtered queries to a subset

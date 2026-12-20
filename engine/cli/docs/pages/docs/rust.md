@@ -43,7 +43,7 @@ Add Reylo and sqlx to `Cargo.toml`:
 
 ```toml
 [dependencies]
-reylo = { version = "0.12", features = ["chrono", "uuid"] }
+reylo = { version = "0.13", features = ["chrono", "uuid"] }
 sqlx = { version = "0.9", features = ["runtime-tokio", "postgres"] }
 ```
 
@@ -52,7 +52,7 @@ Reylo's features choose the database and the Rust types the macros write:
 `Cargo.toml`:
 
 ```toml
-reylo = { version = "0.12", features = [
+reylo = { version = "0.13", features = [
   "sqlx_0_9",      # the default; or "sqlx_0_8"
   "postgres",      # the default; or "mysql" or "sqlite"
   "chrono",        # dates and times as chrono's types; or "time"
@@ -75,7 +75,7 @@ On sqlx 0.8, turn off Reylo's default features and turn on `sqlx_0_8`:
 
 ```toml
 [dependencies]
-reylo = { version = "0.12", default-features = false, features = ["sqlx_0_8", "postgres", "migrate", "chrono"] }
+reylo = { version = "0.13", default-features = false, features = ["sqlx_0_8", "postgres", "migrate", "chrono"] }
 sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "chrono"] }
 ```
 
@@ -134,7 +134,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
-reylo-cli = "0.12"
+reylo-cli = "0.13"
 ```
 
 `tools/src/main.rs`:
@@ -518,8 +518,8 @@ To commit nothing generated, write the modules in `build.rs` instead. Add `reylo
 
 ```toml
 [build-dependencies]
-reylo-build = "0.12"                                       # Postgres
-# reylo-build = { version = "0.12", features = ["mysql"] } # or "sqlite"
+reylo-build = "0.13"                                       # Postgres
+# reylo-build = { version = "0.13", features = ["mysql"] } # or "sqlite"
 ```
 
 Then generate the queries in `build.rs`:
