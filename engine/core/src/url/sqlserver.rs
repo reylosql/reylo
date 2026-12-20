@@ -43,6 +43,9 @@ pub struct Connection {
     pub packet_size: Option<u32>,
     /// How long a connection may take to open, in seconds.
     pub connect_timeout: Option<u32>,
+    /// The service principal name a Windows sign-in asks Kerberos for, in place of
+    /// `MSSQLSvc/<host>:<port>`.
+    pub server_spn: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -609,7 +612,6 @@ fn from_connection_string(text: &str) -> Result<Connection, String> {
         match k {
             K::AttachDbFilename => return refused(*n, p, "Reylo reads a database the server already has attached; attach it, and name it with Database="),
             K::FailoverPartner | K::FailoverPartnerSpn => return refused(*n, p, "Reylo connects to the one server Server= names, and fails over to no partner"),
-            K::ServerSpn => return refused(*n, p, "Reylo signs in with the server's own name"),
             K::ServerCertificate => return refused(*n, p, "Reylo checks the server's certificate against the system's roots; trust a self-signed one with TrustServerCertificate=true"),
             K::EnclaveAttestationUrl | K::AttestationProtocol => return refused(*n, p, "Reylo reads no column under Always Encrypted"),
             K::ColumnEncryptionSetting if !p.value.eq_ignore_ascii_case("disabled") => return refused(*n, p, "Reylo reads no column under Always Encrypted"),
@@ -684,6 +686,7 @@ fn from_connection_string(text: &str) -> Result<Connection, String> {
         ip_preference,
         packet_size: number(K::PacketSize)?,
         connect_timeout: number(K::ConnectTimeout)?,
+        server_spn: text_of(K::ServerSpn),
     })
 }
 
@@ -858,6 +861,7 @@ fn from_url(url: &str) -> Result<Connection, String> {
     let mut authentication = None;
     let mut tenant = None;
     let mut integrated = false;
+    let mut server_spn = None;
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, "true"));
         let (key, value) = (super::percent_decode(key), super::percent_decode(value));
@@ -880,6 +884,8 @@ fn from_url(url: &str) -> Result<Connection, String> {
             "integratedsecurity" => integrated = truth(&value)?,
             "authentication" => authentication = Some(value),
             "tenantid" => tenant = Some(value),
+            // As JDBC's driver names it.
+            "serverspn" => server_spn = Some(value).filter(|v| !v.is_empty()),
             // The package's other options are its own: timeouts, pool sizes, its app name.
             _ => {}
         }
@@ -917,6 +923,7 @@ fn from_url(url: &str) -> Result<Connection, String> {
         ip_preference: IpPreference::Ipv4First,
         packet_size: None,
         connect_timeout: None,
+        server_spn,
     })
 }
 
@@ -977,6 +984,10 @@ mod tests {
         let c = Connection::parse("Server=h;User ID=sa;Password=x;Encrypt=Strict;Application Name=app;Workstation ID=ws;ApplicationIntent=ReadOnly;MultiSubnetFailover=True;Packet Size=8000;Connect Timeout=5;IP Address Preference=IPv6First;Host Name In Certificate=cert.example;Pooling=false;Max Pool Size=10;MultipleActiveResultSets=True;Command Timeout=0;Persist Security Info=False").unwrap();
         assert_eq!((c.encrypt, c.application_name.as_deref(), c.workstation.as_deref(), c.read_only, c.multi_subnet_failover), (Encrypt::Strict, Some("app"), Some("ws"), true, true));
         assert_eq!((c.packet_size, c.connect_timeout, c.ip_preference, c.host_name_in_certificate.as_deref()), (Some(8000), Some(5), IpPreference::Ipv6First, Some("cert.example")));
+        // A Windows sign-in asks Kerberos for the name `Server SPN` gives, in either spelling, as JDBC names it in a URL.
+        assert_eq!(Connection::parse("Server=db;Integrated Security=true;Server SPN=MSSQLSvc/sql.corp.example:1433").unwrap().server_spn.as_deref(), Some("MSSQLSvc/sql.corp.example:1433"));
+        assert_eq!(Connection::parse("Server=db;Integrated Security=true;ServerSPN=").unwrap().server_spn, None);
+        assert_eq!(Connection::parse("sqlserver://db/app?integratedSecurity=true&serverSpn=MSSQLSvc%2Fsql%3A1433").unwrap().server_spn.as_deref(), Some("MSSQLSvc/sql:1433"));
     }
 
     #[test]

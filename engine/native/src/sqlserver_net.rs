@@ -89,6 +89,51 @@ pub async fn reach(server: &Server, preference: IpPreference, every_address: boo
     }
 }
 
+/// The service principal name a Windows sign-in asks Kerberos for, as Microsoft.Data.SqlClient
+/// names it: `given`, from `Server SPN`, else `MSSQLSvc/<host>:<port>` with the host by the canonical
+/// name DNS gives it, since a domain registers its SQL Servers by their fully qualified names. Where
+/// Kerberos has no ticket for it, the sign-in is NTLM's.
+#[cfg(windows)]
+pub async fn service_principal_name(given: Option<&str>, host: &str, port: u16) -> String {
+    if let Some(spn) = given {
+        return spn.to_string();
+    }
+    let name = host.to_string();
+    let canonical = tokio::task::spawn_blocking(move || canonical_name(&name)).await.ok().flatten();
+    format!("MSSQLSvc/{}:{port}", canonical.as_deref().unwrap_or(host))
+}
+
+/// The canonical name DNS gives `host`, as `Dns.GetHostEntry(host).HostName` reads it; none for an
+/// address, or a name that doesn't resolve.
+#[cfg(windows)]
+fn canonical_name(host: &str) -> Option<String> {
+    use windows_sys::Win32::Networking::WinSock::{FreeAddrInfoW, GetAddrInfoW, WSAStartup, ADDRINFOW, AF_UNSPEC, AI_CANONNAME, WSADATA};
+    if host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    let wide: Vec<u16> = host.encode_utf16().chain([0]).collect();
+    unsafe {
+        // Winsock counts its starts, and one already made by the process's sockets is enough; a
+        // connection over a pipe has made none.
+        let mut data: WSADATA = std::mem::zeroed();
+        WSAStartup(0x0202, &mut data);
+        let mut hints: ADDRINFOW = std::mem::zeroed();
+        hints.ai_flags = AI_CANONNAME as i32;
+        hints.ai_family = i32::from(AF_UNSPEC);
+        let mut found: *mut ADDRINFOW = std::ptr::null_mut();
+        if GetAddrInfoW(wide.as_ptr(), std::ptr::null(), &hints, &mut found) != 0 || found.is_null() {
+            return None;
+        }
+        let name = (*found).ai_canonname;
+        let canonical = (!name.is_null()).then(|| {
+            let len = (0..).take_while(|&i| *name.add(i) != 0).count();
+            String::from_utf16_lossy(std::slice::from_raw_parts(name, len))
+        });
+        FreeAddrInfoW(found);
+        canonical.filter(|c| !c.is_empty())
+    }
+}
+
 /// A failure to reach this machine's own server, with what a Windows developer's SQL Server
 /// usually lacks: SQL Server Express and Developer edition install with TCP/IP off, taking
 /// connections over shared memory alone, which only Microsoft's own drivers speak.
