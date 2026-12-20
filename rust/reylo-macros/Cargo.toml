@@ -17,10 +17,16 @@ proc-macro = true
 # Which Rust types the macro writes for dates and times, uuids, decimals, pgvector's vectors, network and MAC addresses
 # and bit strings: `reylo`'s features of the same names turn these on beside sqlx's support for the types.
 [features]
-# The databases the macro can analyze a statement on: each builds that database's engine and client.
-postgres = ["reylo-build/postgres"]
-mysql = ["reylo-build/mysql"]
-sqlite = ["reylo-build/sqlite"]
+default = ["query"]
+# `reylo::query!`, `#[reylo::sql]` and `#[reylo::reflect]`, which analyze a statement as the crate
+# compiles. `reylo::migrate!()` needs none of it, so a crate that runs its migrations with modules a
+# generator wrote builds no database's engine or client.
+query = ["dep:reylo-build"]
+# The databases the query macros can analyze a statement on: each builds that database's engine and
+# client, where `query` is on.
+postgres = ["reylo-build?/postgres"]
+mysql = ["reylo-build?/mysql"]
+sqlite = ["reylo-build?/sqlite"]
 chrono = []
 time = []
 uuid = []
@@ -35,7 +41,10 @@ sqlx_0_8 = []
 
 [dependencies]
 # The statement's analysis, and the module's items from it.
-reylo-build = { workspace = true, features = ["analyze"] }
+reylo-build = { workspace = true, features = ["analyze"], optional = true }
+# The project file, read as `reylo migrate` reads it, for `reylo::migrate!()`: the engine's resolver,
+# with no database's engine or client.
+reylo-engine.workspace = true
 proc-macro2 = "1"
 quote = "1"
 syn = { version = "2", features = ["full"] }

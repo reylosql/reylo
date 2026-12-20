@@ -5,11 +5,9 @@
 # 1. `cargo package` packs every published crate and builds each one from its own tarball, against
 #    the tarballs of the others, so a crate that reads a file its package doesn't carry, or names
 #    a dependency crates.io can't resolve, fails here rather than for whoever installs it.
-# 2. New projects, each in a directory of its own, depend on `reylo` (and one on `reylo-build`) by
-#    version alone, each of Reylo's crates resolved to its packed copy, and their statements are
-#    typed at compile time against a database made from their schema, then run: one on sqlx 0.9,
-#    the default, and one on sqlx 0.8 for each of Postgres and MySQL, which no workspace member can
-#    be, since a workspace builds `reylo` once with every member's features.
+# 2. New projects depend on the packed crates by version alone: queries typed as the crate builds
+#    on sqlx 0.9 and 0.8, then modules generated separately, with and without migrations. Each
+#    builds outside the workspace so no other member's features can affect it.
 #
 # REYLO_TEST_PG names the Postgres server, and REYLO_TEST_MYSQL the MySQL one, whose schema is loaded
 # with the client in MYSQL_CONTAINER, else the mysql on the PATH. Run it after
@@ -21,12 +19,18 @@ server=${pg%/*}
 root=$(pwd)
 
 # The published crates, each with its version, from the workspace's own manifests.
-crates=$(cargo metadata --no-deps --format-version 1 --locked | python3 -c '
+metadata=$(cargo metadata --no-deps --format-version 1 --locked)
+crates=$(python3 -c '
 import json, sys
 for p in json.load(sys.stdin)["packages"]:
     if p["publish"] is None:
         print(p["name"], p["version"])
-')
+' <<<"$metadata")
+runtime_features=$(python3 -c '
+import json, sys
+features = next(p["features"] for p in json.load(sys.stdin)["packages"] if p["name"] == "reylo")
+print(",".join("reylo/" + name for name in features if name not in ("default", "macros", "migrate", "sqlx_0_8")))
+' <<<"$metadata")
 echo "$crates"
 flags=$(awk '{ printf "-p %s ", $1 }' <<<"$crates")
 
@@ -205,7 +209,7 @@ echo '::endgroup::'
 project="$projects/fresh-sqlx08"
 mkdir -p "$project/src"
 manifest fresh-sqlx08 '[dependencies]
-reylo = { version = "='"$version"'", default-features = false, features = ["sqlx_0_8", "postgres", "migrate", "rust_decimal", "chrono", "pgvector", "ipnet", "mac_address", "bit-vec"] }
+reylo = { version = "='"$version"'", default-features = false, features = ["sqlx_0_8", "postgres", "macros", "migrate", "rust_decimal", "chrono", "pgvector", "ipnet", "mac_address", "bit-vec"] }
 sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "rust_decimal", "chrono"] }
 # The pgvector of the project, whose Vector and HalfVector the queries take, with its sqlx support on,
 # which Cargo resolves to sqlx 0.9: the vectors go through the codec of reylo on sqlx 0.8 all the same.
@@ -351,7 +355,7 @@ echo '::endgroup::'
 project="$projects/fresh-sqlx08-mysql"
 mkdir -p "$project/src"
 manifest fresh-sqlx08-mysql '[dependencies]
-reylo = { version = "='"$version"'", default-features = false, features = ["sqlx_0_8", "mysql", "migrate"] }
+reylo = { version = "='"$version"'", default-features = false, features = ["sqlx_0_8", "mysql", "macros", "migrate"] }
 sqlx = { version = "0.8", default-features = false, features = ["mysql", "runtime-tokio"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }' > "$project/Cargo.toml"
 cat > "$project/schema.sql" <<'EOF'
@@ -399,4 +403,86 @@ mysql_client -e 'drop database if exists reylo_fresh_sqlx08; create database rey
 mysql_client reylo_fresh_sqlx08 < "$project/schema.sql"
 echo '::group::a new project on sqlx 0.8 and MySQL'
 (cd "$project" && DATABASE_URL="$mysql/reylo_fresh_sqlx08" MIGRATE_URL="$mysql/reylo_fresh_sqlx08_migrate" cargo run -q)
+echo '::endgroup::'
+
+# --- Modules a generator wrote, with the macros off: no statement analyzed as the crate compiles ----
+# Generate outside the app so the generator's own dependencies can never mask a leak.
+project="$projects/fresh-codegen"
+generator="$projects/fresh-codegen-generator"
+mkdir -p "$project/src" "$project/queries" "$generator/src"
+manifest fresh-codegen '[dependencies]
+reylo = { version = "='"$version"'", default-features = false, features = ["sqlx_0_9", "postgres"] }
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+[features]
+migrate = ["reylo/migrate"]' > "$project/Cargo.toml"
+# What `reylo generate:rust-sqlx --out src/queries.rs` runs, from the crate's directory.
+manifest fresh-codegen-generator '[dependencies]
+reylo-build = "='"$version"'"' > "$generator/Cargo.toml"
+cat > "$generator/src/main.rs" <<'EOF'
+fn main() {
+    reylo_build::generate::rust_sqlx().input("queries").out("src/queries.rs").run().expect("the modules");
+}
+EOF
+cat > "$project/schema.sql" <<'EOF'
+create table users (id int primary key, name text not null, nickname text);
+insert into users values (1, 'ada', 'countess'), (2, 'bob', null);
+EOF
+cat > "$project/queries/get_user.sql" <<'EOF'
+select id, name, nickname from users where id = :id
+EOF
+migrations "$project" text
+cat > "$project/src/main.rs" <<EOF
+mod queries;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(feature = "migrate")]
+    {
+$(migrate_main PgPool)
+    }
+    let pool = sqlx::PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL")).await?;
+    let bob: Option<queries::get_user::Row> = queries::get_user::Query { id: 2 }.run(&pool).await?;
+    assert_eq!(bob.expect("bob").nickname, None);
+    Ok(())
+}
+EOF
+psql "$pg" -v ON_ERROR_STOP=1 -q -c 'drop database if exists reylo_fresh_codegen' -c 'create database reylo_fresh_codegen' -c 'drop database if exists reylo_fresh_codegen_migrate' -c 'create database reylo_fresh_codegen_migrate'
+psql "$server/reylo_fresh_codegen" -v ON_ERROR_STOP=1 -q -f "$project/schema.sql"
+echo '::group::a new project on the modules a generator wrote, with the macros off'
+(cd "$project" && DATABASE_URL="$server/reylo_fresh_codegen" cargo run -q --manifest-path "$generator/Cargo.toml")
+# A reverse lookup can succeed with no output for a disabled optional dependency. Check the
+# complete locked build graph instead, and require packages we know should be there.
+(
+  cd "$project"
+  cargo generate-lockfile -q
+  graph() {
+    cargo tree -q --locked -e normal,build --target all --prefix none --format '{p}' "$@" | awk '{print $1}' | sort -u
+  }
+  require() { grep -Fxq "$1" <<<"$packages" || { echo "missing dependency: $1" >&2; exit 1; }; }
+  forbid() { if grep -Fxq "$1" <<<"$packages"; then echo "unexpected dependency: $1" >&2; exit 1; fi; }
+  for features in '' migrate; do
+    packages=$(graph --features "$features")
+    require reylo
+    require sqlx-postgres
+    if [ "$features" = migrate ]; then
+      require reylo-macros
+      require reylo-migrate
+    else
+      for dep in reylo-macros reylo-migrate reylo-engine reylo-engine-core reylo-sql; do forbid "$dep"; done
+    fi
+    for dep in reylo-build reylo-engine-postgres tokio-postgres ring rustls; do forbid "$dep"; done
+    env -u DATABASE_URL cargo build -q --locked --features "$features"
+    DATABASE_URL="$server/reylo_fresh_codegen" MIGRATE_URL="$server/reylo_fresh_codegen_migrate" "$CARGO_TARGET_DIR/debug/fresh-codegen"
+  done
+  # No database or type feature may silently turn the query macros back on.
+  packages=$(graph --features "$runtime_features")
+  require sqlx-mysql
+  require sqlx-sqlite
+  for dep in reylo-macros reylo-migrate reylo-build reylo-engine reylo-engine-core reylo-sql; do forbid "$dep"; done
+  packages=$(graph --features "$runtime_features,migrate")
+  require reylo-macros
+  forbid reylo-build
+  for dep in reylo-engine-postgres reylo-engine-mysql reylo-engine-sqlite; do forbid "$dep"; done
+)
 echo '::endgroup::'

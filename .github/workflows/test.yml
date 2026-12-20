@@ -86,7 +86,7 @@ jobs:
           # the docs claim.
           everything() {
             echo engine=true
-            echo 'tests=-p reylo-engine-core -p reylo-sql -p reylo-engine-postgres -p reylo-engine-sqlite -p reylo-engine-mysql -p reylo-engine-clickhouse -p reylo-engine-sqlserver -p reylo-engine -p reylo-cli -p reylo-oracle -p reylo-build -p reylo --features reylo/mysql,reylo/sqlite,reylo-build/mysql,reylo-build/sqlite'
+            echo 'tests=-p reylo-engine-core -p reylo-sql -p reylo-engine-postgres -p reylo-engine-sqlite -p reylo-engine-mysql -p reylo-engine-clickhouse -p reylo-engine-sqlserver -p reylo-engine -p reylo-cli -p reylo-oracle -p reylo-build -p reylo-macros -p reylo --features reylo/mysql,reylo/sqlite,reylo-build/mysql,reylo-build/sqlite'
             echo 'engine_parts=["crates","migrate","scenarios-1","scenarios-2","diff-1","diff-2"]'
             echo "shards=[\"postgres-1\",\"postgres-2\",\"sqlite\",\"mysql-1\",\"mysql-2\",\"mysql-slow\",\"clickhouse\",\"sqlserver\"${1-}]"
             echo playground=true
@@ -146,7 +146,7 @@ jobs:
           parts='["crates"]'
           $binary && { tests="$tests -p reylo-cli"; parts='["crates","migrate","scenarios-1","scenarios-2","diff-1","diff-2"]'; }
           # The Rust crate on each of its databases, whose own tests (tests/migrate.rs) run on all three.
-          $rust && tests="$tests -p reylo-build -p reylo --features reylo/mysql,reylo/sqlite,reylo-build/mysql,reylo-build/sqlite"
+          $rust && tests="$tests -p reylo-build -p reylo-macros -p reylo --features reylo/mysql,reylo/sqlite,reylo-build/mysql,reylo-build/sqlite"
           if [ -z "$tests" ]; then
             { echo engine=false; echo tests=; echo 'engine_parts=[]'; echo 'shards=[]'; } >> "$GITHUB_OUTPUT"
           else
@@ -630,6 +630,9 @@ jobs:
           cargo build --workspace --all-targets 2>&1 | tee "$RUNNER_TEMP/build.log"
           # The migrations as an app's reylo::migrate!() builds them, without the command line's clients.
           cargo check -p reylo-migrate --no-default-features 2>&1 | tee -a "$RUNNER_TEMP/build.log"
+          # Generated queries, with and without the migration macro.
+          cargo check -p reylo --no-default-features --features sqlx_0_9,postgres,migrate 2>&1 | tee -a "$RUNNER_TEMP/build.log"
+          cargo check -p reylo --no-default-features --features sqlx_0_9,postgres 2>&1 | tee -a "$RUNNER_TEMP/build.log"
           ! grep -E '^warning' "$RUNNER_TEMP/build.log"
       # The migrations' init writes its baseline with pg_dump, which refuses a server newer than itself, and
       # the runner's own is older than the service's Postgres 18. Its directory goes first on the PATH, since

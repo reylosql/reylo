@@ -42,9 +42,10 @@ Enable optional features for the databases and types your queries use:
 | Decimals | `rust_decimal`, `bigdecimal` |
 | Network and bits | `ipnetwork`, `ipnet`, `mac_address`, `bit-vec` |
 | Vectors | `pgvector` |
+| Macros | `macros` (default): `query!`, `#[sql]`, and `#[reflect]` |
 | Migrations | `migrate` (default) |
 
-For sqlx 0.8, set `default-features = false` and enable `sqlx_0_8` alongside your database feature (see the [Rust setup docs](https://reylo.dev/docs/rust#install)).
+For [sqlx 0.8](https://reylo.dev/docs/rust#install), set `default-features = false` and enable `sqlx_0_8` alongside your database and `macros` features.
 
 Set `DATABASE_URL` to your development database (or put it in `.env`) and build. Analyses are cached in `reylo/.cache/` for offline rebuilds.
 

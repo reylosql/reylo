@@ -32,75 +32,30 @@
 //! The run time is sqlx's: the query runs on the caller's sqlx pool, connection or transaction.
 //! Postgres, SQLite and MySQL, whichever the URL's scheme names.
 
-use reylo_build::{Dates, Decimals, Dialect, Networks, Options, Overrides, Partial, PartialField, RowOverride};
-
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
-use quote::{format_ident, quote};
-use syn::ext::IdentExt;
-use syn::{Item, ItemEnum, ItemMod, LitStr, UseTree};
+use quote::quote;
+use reylo_engine::project::embedded as project;
+
+#[cfg(feature = "query")]
+mod query;
 
 /// An inline query: `reylo::query!("select name from users where id = $1", id).run(&pool)`.
 /// Use positional placeholders (`$1` on Postgres, `?` on MySQL and SQLite, or `?1` on SQLite)
 /// or named placeholders. Like `format!`, `:id` takes the local `id` or an explicit `id = user.id`.
 /// Arguments move into the query; text parameters take `&str`. Each expansion defines its own
 /// local row type. Use `#[reylo::sql]` for a named `Row` returned from a function.
+#[cfg(feature = "query")]
 #[proc_macro]
 pub fn query(input: TokenStream) -> TokenStream {
-    use syn::parse::{Parse, Parser};
-    let parse = |input: syn::parse::ParseStream| {
-        let sql: LitStr = input.parse()?;
-        if !input.is_empty() {
-            input.parse::<syn::Token![,]>()?;
-        }
-        let args = input.parse_terminated(syn::Expr::parse, syn::Token![,])?;
-        let (dialect, analysis) = analyze(&sql, &sql.value())?;
-        reylo_build::expression(dialect, options(), &analysis, sql.span(), &args, query_inputs())
-    };
-    parse.parse(input).unwrap_or_else(|e| {
-        let error = e.to_compile_error();
-        quote!({ #error })
-    }).into()
+    query::inline(input)
 }
 
 /// A statement, typed by the database at compile time: `#[reylo::sql("select …")] pub mod get_user {}`.
+#[cfg(feature = "query")]
 #[proc_macro_attribute]
 pub fn sql(attr: TokenStream, item: TokenStream) -> TokenStream {
-    let sql = syn::parse_macro_input!(attr as LitStr);
-    let module = syn::parse_macro_input!(item as ItemMod);
-    expand(&sql, module).into()
-}
-
-fn expand(sql: &LitStr, module: ItemMod) -> TokenStream2 {
-    let ItemMod { attrs, vis, ident, content, .. } = module;
-    let Some((_, mut own)) = content else {
-        return syn::Error::new(ident.span(), format!("write the module with braces, `mod {ident} {{}}`: the query's types go inside it")).to_compile_error();
-    };
-    let overrides = match overrides(&mut own) {
-        Ok(overrides) => overrides,
-        Err(e) => {
-            let error = e.to_compile_error();
-            return quote!(#(#attrs)* #vis mod #ident { #error });
-        }
-    };
-    // Where the statement cannot be typed, its error stands at the statement, and empty stand-ins
-    // for the two structs keep the crate's own items in the module from adding errors of their own.
-    let body = items(sql, &overrides).unwrap_or_else(|e| {
-        let error = e.to_compile_error();
-        let stand_ins = reylo_build::stand_ins(&overrides);
-        quote!(#error #stand_ins)
-    });
-    let inputs = query_inputs();
-    quote! {
-        #(#attrs)*
-        #vis mod #ident {
-            #[allow(unused_imports)]
-            use super::*;
-            #inputs
-            #body
-            #(#own)*
-        }
-    }
+    query::module(attr, item)
 }
 
 /// The project's migrations, its lock and its `schema.sql`, compiled into the crate:
@@ -122,7 +77,7 @@ pub fn migrate(input: TokenStream) -> TokenStream {
 fn migrations() -> syn::Result<TokenStream2> {
     let span = proc_macro2::Span::call_site();
     let manifest = std::env::var("CARGO_MANIFEST_DIR").map_err(|_| syn::Error::new(span, "CARGO_MANIFEST_DIR is not set"))?;
-    let (root, home) = reylo_build::analysis::home(std::path::Path::new(&manifest)).map_err(|e| syn::Error::new(span, e))?;
+    let (root, home) = project::home(std::path::Path::new(&manifest)).map_err(|e| syn::Error::new(span, e))?;
     // As messages show the project's paths, `reylo/migrations` on every platform.
     let shown = home.strip_prefix(&root).unwrap_or(&home).to_string_lossy().replace('\\', "/");
     let shown = if shown.is_empty() { ".".to_string() } else { shown };
@@ -150,13 +105,13 @@ fn migrations() -> syn::Result<TokenStream2> {
             quote!(::core::option::Option::None)
         }
     };
-    if let Some(error) = reylo_build::analysis::old_lock(&home, &shown) {
+    if let Some(error) = project::old_lock(&home, &shown) {
         return Err(syn::Error::new(span, error));
     }
     let lock = included(home.join("reylo.lock"));
     // A schema the project file declares is held by the commands of development and CI, and a deploy
     // runs none of its commands; one source of the schema, as every command holds it to.
-    let schema = if reylo_build::analysis::declares_schema(std::path::Path::new(&manifest)).map_err(|e| syn::Error::new(span, e))? {
+    let schema = if project::declares_schema(std::path::Path::new(&manifest)).map_err(|e| syn::Error::new(span, e))? {
         if home.join("schema.sql").is_file() {
             return Err(syn::Error::new(span, format!(".reylo.yaml sets migrate.schema, and {shown}/schema.sql is here too: the schema is declared in one place, so delete {shown}/schema.sql, or take migrate.schema out of .reylo.yaml")));
         }
@@ -165,194 +120,10 @@ fn migrations() -> syn::Result<TokenStream2> {
         included(home.join("schema.sql"))
     };
     // Compile in the exclusions alone: the project file can hold a database password.
-    let (exclude, _) = reylo_build::analysis::exclude(std::path::Path::new(&manifest)).map_err(|e| syn::Error::new(span, e))?;
+    let (exclude, _) = project::exclude(std::path::Path::new(&manifest)).map_err(|e| syn::Error::new(span, e))?;
     Ok(quote!({
         ::reylo::migrate::Migrator::__new(#shown, &[#(#files),*], #lock, #schema, #exclude)
     }))
-}
-
-/// Both forms of query have the same Cargo dependencies.
-fn query_inputs() -> TokenStream2 {
-    let tracked = tracked();
-    let key = analysis_key();
-    quote! {
-        #(const _: &str = ::core::include_str!(#tracked);)*
-        #key
-    }
-}
-
-/// Include only the schema and lock. A build script can watch paths alone, but `include_str!`
-/// puts their contents in the expansion, and both the project file and any of the env files it
-/// names can hold credentials.
-fn tracked() -> Vec<LitStr> {
-    let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") else { return Vec::new() };
-    let Ok((_, home)) = reylo_build::analysis::home(std::path::Path::new(&manifest)) else { return Vec::new() };
-    [home.join("schema.sql"), home.join("reylo.lock")]
-        .into_iter()
-        .filter(|path| path.is_file())
-        .map(|path| LitStr::new(&path.to_string_lossy(), proc_macro2::Span::call_site()))
-        .collect()
-}
-
-/// What the module's own items stand in for, taken out of `own` where the generated item replaces
-/// them: a partial `Row` or `Params` struct. The names of the rest are left to them.
-fn overrides(own: &mut Vec<Item>) -> syn::Result<Overrides> {
-    let mut found = Overrides::default();
-    let mut kept = Vec::new();
-    for item in std::mem::take(own) {
-        match &item {
-            Item::Struct(s) if s.ident == "Row" || s.ident == "Params" => {
-                if !s.generics.params.is_empty() {
-                    return Err(syn::Error::new_spanned(&s.generics, format!("write `{}` without generics: the macro gives it the lifetime a text parameter needs", s.ident)));
-                }
-                let fields = match &s.fields {
-                    syn::Fields::Named(named) => named.named.iter().map(|f| PartialField { name: f.ident.as_ref().map(|i| i.unraw().to_string()).unwrap_or_default(), attrs: f.attrs.clone(), vis: f.vis.clone(), ty: f.ty.clone() }).collect(),
-                    syn::Fields::Unit => Vec::new(),
-                    syn::Fields::Unnamed(_) => return Err(syn::Error::new_spanned(&s.fields, format!("name `{}`'s fields after the columns or parameters they stand for", s.ident))),
-                };
-                let partial = Partial { attrs: s.attrs.clone(), vis: s.vis.clone(), fields, span: s.ident.span() };
-                if s.ident == "Row" {
-                    found.row = Some(RowOverride::Partial(partial));
-                } else {
-                    found.params = Some(partial);
-                }
-                continue;
-            }
-            Item::Use(u) => {
-                let mut names = Vec::new();
-                use_names(&u.tree, &mut names);
-                for name in names {
-                    claim(&mut found, &name, &item)?;
-                }
-            }
-            other => {
-                if let Some(name) = item_name(other) {
-                    claim(&mut found, &name, &item)?;
-                }
-            }
-        }
-        kept.push(item);
-    }
-    *own = kept;
-    Ok(found)
-}
-
-/// Records that the module's own item `item` takes `name`: `Row` makes the crate's struct the row.
-fn claim(found: &mut Overrides, name: &str, item: &Item) -> syn::Result<()> {
-    match name {
-        "Row" => match item {
-            Item::Use(_) | Item::Type(_) => found.row = Some(RowOverride::Whole),
-            _ => return Err(syn::Error::new_spanned(item, "a `Row` of the crate's own is a struct with some of the row's fields, `pub struct Row { … }`, or one named elsewhere, `pub use crate::jobs::QueryJob as Row;`")),
-        },
-        "Params" | "Query" => return Err(syn::Error::new_spanned(item, format!("`{name}` is the query's own: give some of its fields the crate's types with `pub struct Params {{ … }}`, holding just those fields"))),
-        _ => {
-            found.taken.insert(name.to_string());
-        }
-    }
-    Ok(())
-}
-
-/// The names a `use` brings into the module; none for a glob.
-fn use_names(tree: &UseTree, out: &mut Vec<String>) {
-    match tree {
-        UseTree::Path(p) => use_names(&p.tree, out),
-        UseTree::Name(n) => out.push(n.ident.unraw().to_string()),
-        UseTree::Rename(r) => out.push(r.rename.unraw().to_string()),
-        UseTree::Group(g) => g.items.iter().for_each(|t| use_names(t, out)),
-        UseTree::Glob(_) => {}
-    }
-}
-
-/// The name an item declares in the module.
-fn item_name(item: &Item) -> Option<String> {
-    let ident = match item {
-        Item::Struct(i) => &i.ident,
-        Item::Enum(i) => &i.ident,
-        Item::Type(i) => &i.ident,
-        Item::Union(i) => &i.ident,
-        Item::Trait(i) => &i.ident,
-        Item::Mod(i) => &i.ident,
-        Item::Fn(i) => &i.sig.ident,
-        Item::Const(i) => &i.ident,
-        Item::Static(i) => &i.ident,
-        _ => return None,
-    };
-    Some(ident.unraw().to_string())
-}
-
-fn items(sql: &LitStr, overrides: &Overrides) -> syn::Result<TokenStream2> {
-    let span = sql.span();
-    let (dialect, analysis) = analyze(sql, &sql.value())?;
-    Ok(reylo_build::module(dialect, options(), &analysis, span, overrides, false)?.tokens)
-}
-
-/// The analysis of `text`, which the literal `at` holds: the engine's diagnostics as errors at the
-/// literal, each placed inside it.
-fn analyze(at: &LitStr, text: &str) -> syn::Result<(Dialect, serde_json::Value)> {
-    let span = at.span();
-    let manifest = std::env::var("CARGO_MANIFEST_DIR").map_err(|_| syn::Error::new(span, "CARGO_MANIFEST_DIR is not set"))?;
-    let (dialect, analysis) = reylo_build::analysis::analyze(std::path::Path::new(&manifest), text).map_err(|message| syn::Error::new(span, message))?;
-    if let Some(diagnostics) = analysis["diagnostics"].as_array().filter(|d| !d.is_empty()) {
-        let each = diagnostics.iter().map(|d| (d["message"].as_str().unwrap_or("the statement cannot be analyzed"), d["start"].as_u64().map_or(0, |s| s as usize)));
-        return Err(refused(at, each));
-    }
-    Ok((dialect, analysis))
-}
-
-/// An error at the statement for each of the engine's diagnostics. A compiler error cannot point
-/// inside a string on stable Rust, so one the engine places past the statement's first byte also
-/// names its file, line and column, as `at src/main.rs:3:16` under the message. Where the macro's
-/// host cannot say where the string is (rust-analyzer's macro server, without a file to read, names
-/// none), the error stands at the string alone.
-fn refused<'a>(sql: &LitStr, diagnostics: impl Iterator<Item = (&'a str, usize)>) -> syn::Error {
-    let start = sql.span().unwrap();
-    let file = start.file();
-    let literal = sql.token().to_string();
-    let mut errors = diagnostics.map(|(message, offset)| {
-        if offset == 0 || file.is_empty() {
-            return syn::Error::new(sql.span(), message);
-        }
-        let (line, column) = reylo_build::place::in_literal(&literal, start.line(), start.column(), offset);
-        syn::Error::new(sql.span(), format!("{message}\nat {file}:{line}:{column}"))
-    });
-    let mut error = errors.next().expect("a diagnostic");
-    for next in errors {
-        error.combine(next);
-    }
-    error
-}
-
-/// The crates the expansion may name, as `reylo`'s features of the same names turn them on.
-fn options() -> Options {
-    Options {
-        dates: if cfg!(feature = "chrono") {
-            Some(Dates::Chrono)
-        } else if cfg!(feature = "time") {
-            Some(Dates::Time)
-        } else {
-            None
-        },
-        uuid: cfg!(feature = "uuid"),
-        pgvector: cfg!(feature = "pgvector"),
-        // As sqlx's own macros prefer them, ipnetwork's type where both are on.
-        networks: if cfg!(feature = "ipnetwork") {
-            Some(Networks::IpNetwork)
-        } else if cfg!(feature = "ipnet") {
-            Some(Networks::IpNet)
-        } else {
-            None
-        },
-        mac_address: cfg!(feature = "mac_address"),
-        bit_vec: cfg!(feature = "bit-vec"),
-        sqlx_0_8: cfg!(feature = "sqlx_0_8"),
-        decimals: if cfg!(feature = "rust_decimal") {
-            Some(Decimals::RustDecimal)
-        } else if cfg!(feature = "bigdecimal") {
-            Some(Decimals::BigDecimal)
-        } else {
-            None
-        },
-    }
 }
 
 /// One of the crate's enums as a database enum: `#[reylo::reflect("public.job_kind")]` names a
@@ -361,145 +132,8 @@ fn options() -> Options {
 /// and the column is written with its schema (`public.events.kind`). The variants are the values'
 /// names, as a query's module names them; an enum with none is given them all. It goes on an enum:
 /// a struct would reflect a table's row, which it does not write.
+#[cfg(feature = "query")]
 #[proc_macro_attribute]
 pub fn reflect(attr: TokenStream, item: TokenStream) -> TokenStream {
-    // The item stays beside an error, so that its uses do not fail too.
-    let name = match syn::parse::<LitStr>(attr) {
-        Ok(name) => name,
-        Err(e) => {
-            let error = syn::Error::new(e.span(), "name the database enum, as `#[reylo::reflect(\"public.job_kind\")]`, or a column whose values a CHECK or an ENUM lists, as `#[reylo::reflect(\"events.kind\")]`").to_compile_error();
-            let item = TokenStream2::from(item);
-            return quote!(#item #error).into();
-        }
-    };
-    let item = syn::parse_macro_input!(item as Item);
-    let Item::Enum(item) = item else {
-        let error = syn::Error::new_spanned(&item, "`#[reylo::reflect]` goes on an enum, whose variants are the database enum's values").to_compile_error();
-        return quote!(#item #error).into();
-    };
-    match expand_enum(&name, item.clone()) {
-        Ok(tokens) => {
-            let key = analysis_key();
-            quote!(#tokens #key).into()
-        }
-        Err(e) => {
-            let error = e.to_compile_error();
-            quote!(#item #error).into()
-        }
-    }
-}
-
-/// An item that reads `REYLO_ANALYSIS_KEY`, which `reylo migrate deploy --dry-run -- <command>` sets
-/// anew for each run's shadow, so that rustc compiles the crate again, and the macro reads the
-/// database again, when a build moves onto a shadow, off one, or onto another. Cargo tracks no
-/// variable a macro reads itself; it tracks one the expanded code names. The key holds no URL, so
-/// no credential reaches Cargo's records.
-fn analysis_key() -> TokenStream2 {
-    quote!(const _: ::core::option::Option<&str> = ::core::option_env!("REYLO_ANALYSIS_KEY");)
-}
-
-/// What the database says of a statement written to read what a `reflect` names.
-enum Lookup {
-    /// A list of values.
-    Found(Dialect, serde_json::Value),
-    /// A value of another type, which the label names.
-    Other(String),
-    /// The database's errors, as for a type that does not exist.
-    Refused(Vec<String>),
-}
-
-fn lookup(at: &LitStr, sql: &str) -> syn::Result<Lookup> {
-    let manifest = std::env::var("CARGO_MANIFEST_DIR").map_err(|_| syn::Error::new(at.span(), "CARGO_MANIFEST_DIR is not set"))?;
-    let (dialect, analysis) = reylo_build::analysis::analyze(std::path::Path::new(&manifest), sql).map_err(|message| syn::Error::new(at.span(), message))?;
-    if let Some(diagnostics) = analysis["diagnostics"].as_array().filter(|d| !d.is_empty()) {
-        return Ok(Lookup::Refused(diagnostics.iter().map(|d| d["message"].as_str().unwrap_or("the statement cannot be analyzed").to_string()).collect()));
-    }
-    let ty = &analysis["columns"][0]["type"];
-    if ty["kind"].as_str() == Some("enum") {
-        return Ok(Lookup::Found(dialect, analysis));
-    }
-    Ok(Lookup::Other(ty["label"].as_str().or(ty["kind"].as_str()).unwrap_or_default().to_string()))
-}
-
-fn expand_enum(at: &LitStr, mut item: ItemEnum) -> syn::Result<TokenStream2> {
-    if !item.generics.params.is_empty() {
-        return Err(syn::Error::new_spanned(&item.generics, "a database enum's Rust enum takes no generics"));
-    }
-    // The name as a type, then as a column; a type wins where the name is both.
-    let path = at.value();
-    let as_type = lookup(at, &format!("select cast(null as {path}) as value"));
-    let as_column = path.rsplit_once('.').map(|(table, column)| lookup(at, &format!("select {column} as value from {table}")));
-    let (dialect, analysis) = match (as_type, as_column) {
-        (Ok(Lookup::Found(dialect, analysis)), _) | (_, Some(Ok(Lookup::Found(dialect, analysis)))) => (dialect, analysis),
-        (Err(e), _) | (_, Some(Err(e))) => return Err(e),
-        (Ok(as_type), as_column) => {
-            // Neither is a list: what the database said of each, since either may be what was meant.
-            let said = |what: &str, found: Lookup| match found {
-                Lookup::Refused(messages) => format!("\nas {what}: {}", messages.join("; ")),
-                Lookup::Other(label) if label.is_empty() => format!("\nas {what}: it lists no values"),
-                Lookup::Other(label) => format!("\nas {what}: `{label}`, which lists no values"),
-                Lookup::Found(..) => unreachable!(),
-            };
-            let mut message = format!("{path} is no list of values: name a Postgres enum type, or a column a CHECK (… in (…)) or a MySQL ENUM lists values for, with its table, as `events.kind`");
-            message += &said("a type", as_type);
-            if let Some(Ok(as_column)) = as_column {
-                message += &said("a column", as_column);
-            }
-            return Err(syn::Error::new_spanned(at, message));
-        }
-    };
-    let ty = &analysis["columns"][0]["type"];
-    let values: Vec<String> = ty["values"].as_array().into_iter().flatten().filter_map(|v| v["value"].as_str().map(String::from)).collect();
-    let label = ty["label"].as_str().unwrap_or_default();
-    let domains = analysis.get("domains").and_then(|d| d.as_object());
-    let is_type = dialect == Dialect::Postgres && label.contains('.') && !domains.is_some_and(|d| d.contains_key(label));
-    let type_name = if is_type { label.to_string() } else { String::new() };
-
-    // The variants: the values' names, the crate's own checked against them.
-    let wanted = reylo_build::variants(&values);
-    if let Some(v) = item.variants.iter().find(|v| !matches!(v.fields, syn::Fields::Unit)) {
-        return Err(syn::Error::new_spanned(&v.fields, "a database enum's variants hold no fields"));
-    }
-    if item.variants.is_empty() {
-        item.variants = wanted.iter().map(|w| -> syn::Variant { let ident = format_ident!("{}", w); syn::parse_quote!(#ident) }).collect();
-    } else {
-        let have: Vec<String> = item.variants.iter().map(|v| v.ident.to_string()).collect();
-        let missing: Vec<&String> = wanted.iter().filter(|w| !have.contains(w)).collect();
-        let extra: Vec<&syn::Variant> = item.variants.iter().filter(|v| !wanted.contains(&v.ident.to_string())).collect();
-        if !missing.is_empty() || !extra.is_empty() {
-            let pairs: Vec<String> = values.iter().zip(&wanted).map(|(v, w)| format!("{w} ({v:?})")).collect();
-            let mut message = format!("{} has the values {}", at.value(), pairs.join(", "));
-            if !missing.is_empty() {
-                message.push_str(&format!("; add {}", missing.iter().map(|m| m.as_str()).collect::<Vec<_>>().join(", ")));
-            }
-            let mut error = syn::Error::new_spanned(&item.ident, message);
-            for v in extra {
-                error.combine(syn::Error::new_spanned(&v.ident, format!("`{}` is none of {}'s values", v.ident, at.value())));
-            }
-            return Err(error);
-        }
-    }
-    // `reylo::Enum` is `Copy`, which a fieldless enum always can be.
-    let derived: Vec<String> = item.attrs.iter().filter(|a| a.path().is_ident("derive")).flat_map(|a| a.parse_args_with(syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated).map(|p| p.into_iter().filter_map(|p| p.segments.last().map(|s| s.ident.to_string())).collect::<Vec<_>>()).unwrap_or_default()).collect();
-    if !derived.iter().any(|d| d == "Clone") {
-        item.attrs.push(syn::parse_quote!(#[derive(::core::clone::Clone)]));
-    }
-    if !derived.iter().any(|d| d == "Copy") {
-        item.attrs.push(syn::parse_quote!(#[derive(::core::marker::Copy)]));
-    }
-    item.attrs.push(syn::parse_quote!(#[allow(non_camel_case_types)]));
-
-    let ident = &item.ident;
-    let trait_impl = reylo_build::enum_impl(ident, &type_name, &values);
-    let sqlx = if is_type {
-        reylo_build::postgres_impls(ident, &type_name)
-    } else {
-        let db = match dialect {
-            Dialect::Postgres => quote!(Postgres),
-            Dialect::Mysql => quote!(MySql),
-            Dialect::Sqlite => quote!(Sqlite),
-        };
-        reylo_build::text_impls(ident, &db)
-    };
-    Ok(quote!(#item #trait_impl #sqlx))
+    query::reflect(attr, item)
 }
