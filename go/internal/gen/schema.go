@@ -138,12 +138,18 @@ func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 		}
 		return mm.values != nil
 	}
-	// Text beside a string, as an infinite date's `infinity` beside its date: the string.
+	// Text beside a string, as an infinite date's `infinity` beside its date: the string, which is
+	// plain text where that text is any but a timestamp's infinity, which its decoder doesn't read.
+	plain := false
 	if has("string") {
 		kept := members[:0:0]
 		for _, mm := range members {
 			if !text(mm) {
 				kept = append(kept, mm)
+				continue
+			}
+			for _, v := range mm.values {
+				plain = plain || v != "infinity" && v != "-infinity"
 			}
 		}
 		members = kept
@@ -205,6 +211,9 @@ func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 		m.pkg.uses["JSONFloat"] = true
 		return "JSONFloat", nil
 	case "string":
+		if plain {
+			return "string", nil
+		}
 		if mm.keywords.str("pattern") == postgresInstantText {
 			// A timestamptz, whose text RFC 3339 doesn't hold all of (an offset with seconds, a BC
 			// date, a year past 9999).

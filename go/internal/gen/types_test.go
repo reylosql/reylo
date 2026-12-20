@@ -176,6 +176,9 @@ func TestSchemaType(t *testing.T) {
 		{pgx, `{"anyOf": [{"type": "string", "pattern": "^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$"}, {"enum": ["infinity", "-infinity"]}]}`, "JSONTime"},
 		{pgx, `{"type": "string", "pattern": "^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?( BC)?$"}`, "string"},
 		{sqlLib, `{"type": "string", "format": "date-time"}`, "time.Time"},
+		// A typed text beside other text, as a timestamptz and a text enum in one array: plain text.
+		{pgx, `{"anyOf": [{"type": "string", "pattern": "^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$"}, {"enum": ["infinity", "-infinity"]}, {"enum": ["draft", "published"]}]}`, "string"},
+		{sqlLib, `{"anyOf": [{"type": "string", "format": "uuid"}, {"enum": ["none"]}]}`, "string"},
 		{sqlLib, `{"type": "string", "format": "date"}`, "string"},
 		{pgx, `{"anyOf": [{"type": "string"}, {"enum": ["auto", 1]}]}`, "json.RawMessage"},
 		{pgx, `{"type": "string", "enum": ["admin", "member"]}`, "QC"},
