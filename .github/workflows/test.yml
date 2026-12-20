@@ -66,6 +66,7 @@ jobs:
       playground: ${{ steps.scope.outputs.playground }}
       postgres19: ${{ steps.scope.outputs.postgres19 }}
       extension: ${{ steps.scope.outputs.extension }}
+      go: ${{ steps.scope.outputs.go }}
     steps:
       # A pull request's run checks out the merge of it into main: its first parent is main, so the
       # files between the two are the ones the pull request changes, without a token that reads pull requests.
@@ -91,6 +92,7 @@ jobs:
             echo playground=true
             echo postgres19=true
             echo extension=true
+            echo go=true
           }
           if [ "$SCOPE" = changed ]; then
             base=$(git merge-base origin/main HEAD)
@@ -113,7 +115,7 @@ jobs:
             everything >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          extension=false postgres=false mysql=false sqlite=false clickhouse=false sqlserver=false binary=false rust=false migrate=false playground=false
+          extension=false postgres=false mysql=false sqlite=false clickhouse=false sqlserver=false binary=false rust=false migrate=false playground=false go=false
           while read -r file; do
             case "$file" in
               engine/postgres/*) postgres=true extension=true ;;
@@ -130,6 +132,7 @@ jobs:
               # The Rust crate, whose generator the binary's reylo generate runs.
               rust/*) rust=true binary=true ;;
               oracle/cases/* | oracle/overloads.txt) postgres=true ;;
+              go/*) go=true ;;
             esac
           done <<<"$files"
           tests='' shards=''
@@ -153,6 +156,7 @@ jobs:
           if $postgres || $playground; then echo playground=true; else echo playground=false; fi >> "$GITHUB_OUTPUT"
           if $postgres || $migrate; then echo postgres19=true; else echo postgres19=false; fi >> "$GITHUB_OUTPUT"
           echo "extension=$extension" >> "$GITHUB_OUTPUT"
+          echo "go=$go" >> "$GITHUB_OUTPUT"
 
   # The `reylo` binary the loader's tests run (REYLO_ENGINE_PATH), built once per run from this commit's
   # sources, on every pull request: the loader has no engine of its own. It is the release build
@@ -419,6 +423,65 @@ jobs:
           code=$(curl -sSL -o /dev/null -w '%{http_code}' "https://github.com/reylosql/reylo/releases/download/v$version/SHA256SUMS")
           case $code in
             200) env -u REYLO_ENGINE_PATH go run ./cmd/reylo --version ;;
+            404) echo "::notice::reylo v$version is not released yet, so there is no engine to download" ;;
+            *) echo "::error::the release v$version answered $code"; exit 1 ;;
+          esac
+
+  # The same download on every other platform the engine is released for, each on a machine of its
+  # own (Linux on musl in Alpine, where the launcher picks the musl build), so `go tool reylo` runs
+  # wherever Go does: on a pull request that changes go/, and wherever every check runs.
+  go-launcher:
+    needs: scope
+    if: ${{ !github.event.repository.private && needs.scope.outputs.go == 'true' }}
+    name: Run the Go launcher (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS on Apple silicon
+            runner: macos-15
+          - name: macOS on Intel
+            runner: macos-15-intel
+          - name: Linux on arm64
+            runner: ubuntu-24.04-arm
+          - name: Linux on x64, musl
+            runner: ubuntu-24.04
+            image: golang:1.27.5-alpine3.25@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa
+          - name: Linux on arm64, musl
+            runner: ubuntu-24.04-arm
+            image: golang:1.27.5-alpine3.25@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa
+          - name: Windows on x64
+            runner: windows-2025
+          - name: Windows on arm64
+            runner: windows-11-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: ${{ !matrix.image }}
+        with:
+          go-version: stable
+          # The module depends on nothing, so there is nothing to cache.
+          cache: false
+      - name: Download the module's engine
+        shell: bash
+        working-directory: go
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          version=$(sed -n 's/^const Version = "\(.*\)"$/\1/p' internal/engine/engine.go)
+          code=$(curl -sSL -o /dev/null -w '%{http_code}' "https://github.com/reylosql/reylo/releases/download/v$version/SHA256SUMS")
+          case $code in
+            200)
+              if [ -n "$IMAGE" ]; then
+                got=$(docker run --rm -v "$GITHUB_WORKSPACE:/w" -w /w/go "$IMAGE" go run ./cmd/reylo --version)
+              else
+                got=$(go run ./cmd/reylo --version)
+              fi
+              [ "$got" = "reylo $version" ] || { echo "::error::the launcher ran '$got', not reylo $version"; exit 1; } ;;
             404) echo "::notice::reylo v$version is not released yet, so there is no engine to download" ;;
             *) echo "::error::the release v$version answered $code"; exit 1 ;;
           esac
