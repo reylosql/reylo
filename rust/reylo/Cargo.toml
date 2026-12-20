@@ -12,7 +12,8 @@ categories = ["database"]
 description = "Compile-time typed SQL for Rust and sqlx on Postgres, MySQL, and SQLite, with inline reylo::query! and #[reylo::sql] modules."
 
 [dependencies]
-reylo-macros.workspace = true
+# Generated modules need neither the query macros nor the migration macro.
+reylo-macros = { workspace = true, optional = true }
 # sqlx, 0.9 or 0.8 by the feature of its version: the expansion names the one enabled as `reylo::sqlx`.
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "json"], optional = true }
 # On 0.8, reylo turns on no feature of sqlx's that names its SQLite driver (json, chrono, time, uuid):
@@ -50,34 +51,37 @@ reylo-migrate = { workspace = true, features = ["cli"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 
 [features]
-default = ["sqlx_0_9", "postgres", "migrate"]
+default = ["sqlx_0_9", "postgres", "macros", "migrate"]
 # The sqlx the queries run on, one of the two: its 0.9 releases, or its 0.8 releases.
 sqlx_0_9 = ["dep:sqlx"]
-sqlx_0_8 = ["dep:sqlx08", "reylo-macros/sqlx_0_8"]
+sqlx_0_8 = ["dep:sqlx08", "reylo-macros?/sqlx_0_8"]
+# `reylo::query!`, `#[reylo::sql]` and `#[reylo::reflect]`, which type a statement as the crate
+# compiles: each database's feature builds its engine and client into them.
+macros = ["dep:reylo-macros", "reylo-macros/query"]
 # `reylo::migrate!()`, which runs the project's migrations from the app.
-migrate = ["dep:reylo-migrate"]
+migrate = ["dep:reylo-migrate", "dep:reylo-macros"]
 # The databases the queries run on: each turns on sqlx's driver for it, and the macro's engine and
 # client for it. SQLite is on sqlx 0.9.1 and later alone, since an older sqlx's SQLite links an older
 # libsqlite3-sys than the one the macro's own SQLite client takes, and Cargo builds one per project.
-postgres = ["sqlx?/postgres", "sqlx08?/postgres", "reylo-macros/postgres"]
-sqlite = ["sqlx?/sqlite", "reylo-macros/sqlite"]
-mysql = ["sqlx?/mysql", "sqlx08?/mysql", "reylo-macros/mysql"]
+postgres = ["sqlx?/postgres", "sqlx08?/postgres", "reylo-macros?/postgres"]
+sqlite = ["sqlx?/sqlite", "reylo-macros?/sqlite"]
+mysql = ["sqlx?/mysql", "sqlx08?/mysql", "reylo-macros?/mysql"]
 # Rust types for Postgres's dates and times (chrono or time), uuids, and decimals (rust_decimal
 # or bigdecimal): each turns on sqlx's support for the type and tells the macro to write it.
-chrono = ["dep:chrono", "sqlx?/chrono", "reylo-macros/chrono"]
-time = ["dep:time", "sqlx?/time", "reylo-macros/time"]
-uuid = ["dep:uuid", "sqlx?/uuid", "reylo-macros/uuid"]
-rust_decimal = ["dep:rust_decimal", "sqlx?/rust_decimal", "sqlx08?/rust_decimal", "reylo-macros/rust_decimal"]
-bigdecimal = ["dep:bigdecimal", "sqlx?/bigdecimal", "sqlx08?/bigdecimal", "reylo-macros/bigdecimal"]
+chrono = ["dep:chrono", "sqlx?/chrono", "reylo-macros?/chrono"]
+time = ["dep:time", "sqlx?/time", "reylo-macros?/time"]
+uuid = ["dep:uuid", "sqlx?/uuid", "reylo-macros?/uuid"]
+rust_decimal = ["dep:rust_decimal", "sqlx?/rust_decimal", "sqlx08?/rust_decimal", "reylo-macros?/rust_decimal"]
+bigdecimal = ["dep:bigdecimal", "sqlx?/bigdecimal", "sqlx08?/bigdecimal", "reylo-macros?/bigdecimal"]
 # pgvector's `vector` and `halfvec` as the crate's own `pgvector::Vector` and `pgvector::HalfVector`
 # (the pgvector crate's halfvec feature), whatever its version, read and bound through reylo's codec
 # (src/vector.rs) on the sqlx the queries run on.
-pgvector = ["dep:half", "reylo-macros/pgvector"]
+pgvector = ["dep:half", "reylo-macros?/pgvector"]
 # Rust types for Postgres's inet and cidr (ipnetwork or ipnet; ipnetwork's where both are on, as sqlx
 # prefers it; ipnet on sqlx 0.8.4 and later), macaddr (mac_address) and bit and varbit (bit-vec): each
 # turns on sqlx's support for the type and tells the macro to write it. ipnetwork's and bit-vec's
 # versions differ between sqlx 0.8 and 0.9, so a row that holds one derives no `Serialize`.
-ipnetwork = ["sqlx?/ipnetwork", "sqlx08?/ipnetwork", "reylo-macros/ipnetwork"]
-ipnet = ["dep:ipnet", "sqlx?/ipnet", "sqlx08?/ipnet", "reylo-macros/ipnet"]
-mac_address = ["dep:mac_address", "sqlx?/mac_address", "sqlx08?/mac_address", "reylo-macros/mac_address"]
-bit-vec = ["sqlx?/bit-vec", "sqlx08?/bit-vec", "reylo-macros/bit-vec"]
+ipnetwork = ["sqlx?/ipnetwork", "sqlx08?/ipnetwork", "reylo-macros?/ipnetwork"]
+ipnet = ["dep:ipnet", "sqlx?/ipnet", "sqlx08?/ipnet", "reylo-macros?/ipnet"]
+mac_address = ["dep:mac_address", "sqlx?/mac_address", "sqlx08?/mac_address", "reylo-macros?/mac_address"]
+bit-vec = ["sqlx?/bit-vec", "sqlx08?/bit-vec", "reylo-macros?/bit-vec"]

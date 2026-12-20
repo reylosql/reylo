@@ -14,6 +14,9 @@ use reylo_engine_core::substitute;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+#[doc(hidden)]
+pub mod embedded;
+
 const PROJECT_FILES: &[&str] = &[".reylo.yaml", ".reylo.yml"];
 /// The files that make a directory a project's root: a JavaScript package's, a Rust crate's or a Go
 /// module's. The type check (`MANIFESTS` in src/project.ts) and the Go module's search

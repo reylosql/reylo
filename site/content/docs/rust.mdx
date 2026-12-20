@@ -42,16 +42,15 @@ ClickHouse and SQL Server work from TypeScript only, since sqlx has no driver fo
 
 Add Reylo and sqlx to `Cargo.toml`:
 
-```toml title="Cargo.toml"
-[dependencies]
-reylo = { version = "0.13", features = ["chrono", "uuid"] }
-sqlx = { version = "0.9", features = ["runtime-tokio", "postgres"] }
+```sh
+cargo add reylo --features chrono,uuid
+cargo add sqlx@0.9 --features runtime-tokio,postgres
 ```
 
 Reylo's features choose the database and the Rust types the macros write:
 
-```toml title="Cargo.toml"
-reylo = { version = "0.13", features = [
+```toml title="Cargo.toml · dependencies.reylo"
+features = [
   "sqlx_0_9",      # the default; or "sqlx_0_8"
   "postgres",      # the default; or "mysql" or "sqlite"
   "chrono",        # dates and times as chrono's types; or "time"
@@ -62,19 +61,21 @@ reylo = { version = "0.13", features = [
   "bit-vec",       # bit and varbit as bit_vec::BitVec
   "pgvector",      # pgvector's vector as your pgvector crate's Vector, 0.4 or later,
                    # and halfvec as its HalfVector, with that crate's "halfvec" feature
+  "macros",        # the default; reylo::query!, #[reylo::sql], and #[reylo::reflect]
   "migrate",       # the default; reylo::migrate!(), which runs your migrations
-] }
+]
 ```
 
 A statement that reads a type whose feature is off fails to compile, and says which feature to turn on. A Postgres multirange column or parameter fails to compile: cast it with `::text`, or read it as `array(select unnest(col))`. Reylo's crates need Rust 1.94 or later, the oldest sqlx 0.9 builds on.
 
 On sqlx 0.8, turn off Reylo's default features and turn on `sqlx_0_8`:
 
-```toml title="Cargo.toml"
-[dependencies]
-reylo = { version = "0.13", default-features = false, features = ["sqlx_0_8", "postgres", "migrate", "chrono"] }
-sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "chrono"] }
+```sh
+cargo add sqlx@0.8 --features runtime-tokio,postgres,chrono
+cargo add reylo --no-default-features --features sqlx_0_8,postgres,macros,migrate,chrono
 ```
+
+Crates that disable default features must add `macros` for `reylo::query!`, `#[reylo::sql]`, and `#[reylo::reflect]`. That includes sqlx 0.8 setups, even with `migrate` enabled. The feature is not available on 0.13.0.
 
 On sqlx 0.8, enable sqlx's own `json`, `chrono`, `time` and `uuid` features as your types need them (`json` is enabled by default). A MySQL 9 `VECTOR` needs sqlx 0.9: on sqlx 0.8, cast it to `binary`.
 
@@ -468,7 +469,13 @@ Run a query from its module:
 let user = queries::get_user::Query { id: 1 }.run(&pool).await?;
 ```
 
-The crate compiles the file as any other Rust: no proc macro, and no database when it builds.
+The crate compiles the file as any other Rust: no proc macro, and no database when it builds. For CLI-generated modules, disable default features to leave `macros` and its analysis engine out of the build:
+
+```sh
+cargo add reylo --no-default-features --features sqlx_0_9,postgres
+```
+
+Keep `migrate` only if you call `reylo::migrate!()`. A `build.rs` script using `reylo-build` still compiles the analysis engine as a build dependency even with `macros` off.
 
 ### Inputs
 

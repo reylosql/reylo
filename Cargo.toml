@@ -63,7 +63,7 @@ reylo-engine-clickhouse = { path = "engine/clickhouse", version = "=0.13.0" }
 reylo-engine-sqlserver = { path = "engine/sqlserver", version = "=0.13.0" }
 reylo-engine = { path = "engine/native", version = "=0.13.0", default-features = false }
 reylo-migrate = { path = "engine/migrate", version = "=0.13.0", default-features = false }
-reylo-macros = { path = "rust/reylo-macros", version = "=0.13.0" }
+reylo-macros = { path = "rust/reylo-macros", version = "=0.13.0", default-features = false }
 reylo = { path = "rust/reylo", version = "=0.13.0", default-features = false }
 reylo-build = { path = "rust/reylo-build", version = "=0.13.0", default-features = false }
 syntax = { package = "reylo-sql", path = "engine/syntax", version = "=0.13.0" }

@@ -10,6 +10,7 @@
 //! Each database enum a query reads or binds is an enum in its module, which implements [`Enum`];
 //! `#[reylo::reflect("…")]` makes one of the crate's own enums one too.
 
+#[cfg(feature = "macros")]
 pub use reylo_macros::{query, reflect, sql};
 
 #[cfg(feature = "migrate")]

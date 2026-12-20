@@ -279,57 +279,8 @@ fn locate(dir: &Path, cwd: &Path, given: Option<&str>) -> Result<Located, String
     Ok(located)
 }
 
-/// The project of the crate at `dir`, as `reylo migrate` resolves it: its directory, and the
-/// directory of its own files (`reylo`, or the one the project file's `dir` names), where its
-/// migrations, lock and `schema.sql` are.
-pub fn home(dir: &Path) -> Result<(PathBuf, PathBuf), String> {
-    let project = reylo_engine::project::Project::resolve(dir, std::env::vars().collect())?;
-    let home = project.home()?;
-    Ok((project.root, home))
-}
-
-/// What the project file found from `dir` leaves out of the migrations' reads, `migrate.exclude`, as
-/// JSON, which `reylo::migrate!()` compiles in, and the project file's path, if there is one.
-pub fn exclude(dir: &Path) -> Result<(String, Option<PathBuf>), String> {
-    let project = reylo_engine::project::Project::resolve(dir, std::env::vars().collect())?;
-    Ok((serde_json::to_string(project.exclude()?).map_err(|e| e.to_string())?, project.file))
-}
-
-/// Whether the project file at or above `dir` declares the schema itself, in `migrate.schema`, in
-/// place of `schema.sql`.
-pub fn declares_schema(dir: &Path) -> Result<bool, String> {
-    Ok(reylo_engine::project::Project::resolve(dir, std::env::vars().collect())?.config.migrate.schema.is_some())
-}
-
-/// Why a project whose files are in `home` (`shown` as its messages write it) can't have its
-/// migrations read: it holds the lock under its name before 0.8.0, `reylo-lock.yaml`, alone or
-/// beside `reylo.lock`, which `reylo migrate` refuses too, in the same words
-/// (engine/migrate/tests/lock-refusal-cases.json). Read as no lock, it would run the migrations in
-/// name order.
-pub fn old_lock(home: &Path, shown: &str) -> Option<String> {
-    if !home.join("reylo-lock.yaml").is_file() {
-        return None;
-    }
-    let (was, is) = (format!("{shown}/reylo-lock.yaml"), format!("{shown}/reylo.lock"));
-    let (was_word, is_word) = (shell_word(&was), shell_word(&is));
-    Some(if home.join("reylo.lock").is_file() {
-        format!("Both {was} and {is} exist\n  Reylo reads {is}, and ignores {was}, the lock's name before 0.8.0.\n  Delete {was} in git:\n    git rm {was_word}\n  Delete {was} in jj:\n    rm {was_word}")
-    } else {
-        format!("The lock still has its old name, {was}\n  Reylo ignores it under that name, and without a lock it would run the migrations in name order.\n  Rename it in git:\n    git mv {was_word} {is_word}\n  Rename it in jj:\n    mv {was_word} {is_word}")
-    })
-}
-
-/// A path as one word of a shell command, quoted where a shell would split or read it, as `reylo
-/// migrate` writes one (`shell_word` in engine/migrate/src/commands.rs).
-fn shell_word(path: &str) -> String {
-    if path.chars().all(|c| c.is_ascii_alphanumeric() || "_.$-/".contains(c)) {
-        return path.to_string();
-    }
-    if cfg!(windows) {
-        return format!("\"{}\"", path.replace('"', "\\\""));
-    }
-    format!("'{}'", path.replace('\'', "'\\''"))
-}
+// The migration macro needs the same project files without depending on statement analysis.
+pub use reylo_engine::project::embedded::{declares_schema, exclude, home, old_lock};
 
 /// The files a statement's analysis depends on beside the statement, which a build script names
 /// to Cargo so that a change to one runs it again: the project file, the `.env` files, and the
