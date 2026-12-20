@@ -27,7 +27,9 @@ func TestPgx(t *testing.T) {
 	bio := "hi"
 	avatar := pgdb.JSONBytes{0x00, 0xff, '\\', '0'}
 	admin := pgdb.UserRoleAdmin
-	ids, err := pgdb.InsertUsersQuery{Users: []pgdb.InsertUsersUser{{Email: "a@x", Name: "Ada", Bio: &bio, Avatar: &avatar, Role: &admin, Tags: &[]string{}}, {Email: "b@x", Name: "Bob"}}}.Run(ctx, pool)
+	// A timestamptz member travels as RFC 3339's text, its nanoseconds rounded to Postgres's microseconds.
+	created := time.Date(2026, 12, 9, 8, 5, 12, 123456789, time.FixedZone("", 2*60*60))
+	ids, err := pgdb.InsertUsersQuery{Users: []pgdb.InsertUsersUser{{Email: "a@x", Name: "Ada", Bio: &bio, Avatar: &avatar, Role: &admin, Tags: &[]string{}, CreatedAt: &created}, {Email: "b@x", Name: "Bob"}}}.Run(ctx, pool)
 	if err != nil || len(ids) != 2 {
 		t.Fatalf("insert %v %v", ids, err)
 	}
@@ -61,7 +63,7 @@ func TestPgx(t *testing.T) {
 		t.Fatalf("default role %v %v", b, err)
 	}
 	u, err := pgdb.GetUserQuery{ID: ids[0].ID}.Run(ctx, pool)
-	if err != nil || u == nil || *u.Bio != "hi" || u.Role != pgdb.UserRoleAdmin {
+	if err != nil || u == nil || *u.Bio != "hi" || u.Role != pgdb.UserRoleAdmin || !u.CreatedAt.Equal(created.Round(time.Microsecond)) {
 		t.Fatalf("get %v %v", u, err)
 	}
 	if n, err := (pgdb.SetRoleQuery{Role: pgdb.UserRoleAdmin, ID: ids[0].ID}).Run(ctx, pool); err != nil || n != 1 {
@@ -77,9 +79,9 @@ func TestPgx(t *testing.T) {
 		t.Fatalf("with posts %+v %v", w, err)
 	}
 	d, err := pgdb.DatesInJSONQuery{}.Run(ctx, pool)
-	// A timestamptz inside a document is its text in the session's time zone.
-	tz, _ := time.Parse(time.RFC3339Nano, d.Doc.Tz)
-	if err != nil || d.Doc.D != "2026-12-09" || d.Doc.Ts != "2026-12-09T06:05:12.5" || !tz.Equal(time.Date(2026, 12, 9, 6, 5, 12, 500000000, time.UTC)) {
+	// A timestamptz inside a document is a time.Time, read from RFC 3339's text; a date and a
+	// timestamp, which have no offset, are their text.
+	if err != nil || d.Doc.D != "2026-12-09" || d.Doc.Ts != "2026-12-09T06:05:12.5" || !d.Doc.Tz.Equal(time.Date(2026, 12, 9, 6, 5, 12, 500000000, time.UTC)) {
 		t.Fatalf("dates %+v %v", d, err)
 	}
 	// One batch: a write, a read and a count, each typed.

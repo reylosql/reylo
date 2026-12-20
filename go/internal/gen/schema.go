@@ -205,6 +205,14 @@ func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 		m.pkg.uses["JSONFloat"] = true
 		return "JSONFloat", nil
 	case "string":
+		if mm.keywords.str("format") == "date-time" || mm.keywords.str("pattern") == postgresInstantText {
+			// An instant as RFC 3339 writes it, which time.Time's JSON reads: SQL Server's
+			// datetimeoffset, and Postgres's timestamptz but where Postgres writes past RFC 3339 (a
+			// year past 9999, a BC date, an offset with seconds), whose read then fails, as
+			// infinity's does in a column.
+			m.file.imports["time"] = true
+			return "time.Time", nil
+		}
 		switch mm.keywords.str("format") {
 		case "uuid":
 			m.file.imports["github.com/google/uuid"] = true
@@ -235,6 +243,10 @@ func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 	}
 	return anyJSON()
 }
+
+// postgresInstantText is the pattern of a timestamptz's text inside a document Postgres builds,
+// engine/core/src/schema.rs's, which TestPostgresInstantText holds it to.
+const postgresInstantText = `^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$`
 
 // valuesType is the Go type of one of an enum's values: an enum of its text, else the kind they
 // all are.

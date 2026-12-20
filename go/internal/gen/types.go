@@ -247,9 +247,10 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 }
 
 // docForm is the JSON a database reads a row parameter's field from, which a statement reads its
-// values out of: "string", "number", "boolean", "any" for a value of any shape, or "" for a
-// structure whose parts answer for themselves (an array, a row, an enum, a document). A document a
-// statement returns is typed by the JSON Schema the engine writes for it (schemaType).
+// values out of: "string", "date-time" for RFC 3339's text of an instant, "number", "boolean",
+// "any" for a value of any shape, or "" for a structure whose parts answer for themselves (an
+// array, a row, an enum, a document). A document a statement returns is typed by the JSON Schema
+// the engine writes for it (schemaType).
 func docForm(dialect string, t *Type) string {
 	if isSet(t) {
 		// MySQL writes a SET as its members joined by commas.
@@ -286,6 +287,9 @@ func docForm(dialect string, t *Type) string {
 			return "number"
 		case "bytes", "duration", "range", "multirange", "xml":
 			return "string"
+		case "instant":
+			// A timestamptz, which Postgres reads from RFC 3339's text.
+			return "date-time"
 		case "opaque", "map", "geometry", "zoned_datetime":
 			if postgresText(t) {
 				return "string"
@@ -328,6 +332,10 @@ func (m *mapper) inDocument(t *Type) (string, bool) {
 			return "JSONBytes", true
 		}
 		return "string", true
+	case "date-time":
+		// time.Time's JSON is RFC 3339's text.
+		m.file.imports["time"] = true
+		return "time.Time", true
 	case "number":
 		switch {
 		case t.Kind == "float" && (t.NaN || t.Infinity):
