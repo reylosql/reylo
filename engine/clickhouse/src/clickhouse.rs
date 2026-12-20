@@ -53,7 +53,7 @@
 //! How many rows the statement returns is read from the server's query tree ([`crate::tree`]). A
 //! write (`INSERT`, `DELETE`, `UPDATE`, `ALTER TABLE … UPDATE` or `DELETE`) returns no rows, and
 //! ClickHouse describes none: an `INSERT` is checked against its table by `EXPLAIN PIPELINE`,
-//! which builds the insert and writes nothing, and a `DELETE` or an `UPDATE` as the `SELECT` of
+//! with a source query replaced by columns of its types, and a `DELETE` or an `UPDATE` as the `SELECT` of
 //! the rows it would change and the values it would write. An `ALTER` that does anything else
 //! (`ADD COLUMN`, `FREEZE`) changes no rows, and is refused. ClickHouse converts what a write
 //! gives a column to the column's type and changes a value the column cannot hold without an
@@ -84,8 +84,8 @@ const INFERS: &str = "cast_string_to_dynamic_use_inference";
 const KEEPS_NULLABLE: &str = "cast_keep_nullable";
 /// The two, as a statement's SETTINGS are read for them.
 const SETTINGS_READ: [&str; 2] = [INFERS, KEEPS_NULLABLE];
-/// Asks what the session has the two set to.
-const CONVERSION_SETTINGS: &str = "SELECT name, value FROM system.settings WHERE name IN ('cast_string_to_dynamic_use_inference', 'cast_keep_nullable')";
+/// Asks what the session has the two set to, and how large a conversion check can be.
+const CONVERSION_SETTINGS: &str = "SELECT name, value FROM system.settings WHERE name IN ('cast_string_to_dynamic_use_inference', 'cast_keep_nullable', 'max_query_size')";
 
 const DESCRIBE: &str = "DESCRIBE (\n";
 pub(crate) const TREE: &str = "EXPLAIN QUERY TREE\n";
@@ -93,7 +93,7 @@ pub(crate) const TREE: &str = "EXPLAIN QUERY TREE\n";
 /// whose condition the server knows still holds both its branches.
 pub(crate) const ANALYZED: &str = "EXPLAIN QUERY TREE\npasses = 1\n";
 /// Asks the tree the server builds of a SELECT before it reads any name: the statement as parsed.
-const PARSED: &str = "EXPLAIN QUERY TREE run_passes = 0\n";
+pub(crate) const PARSED: &str = "EXPLAIN QUERY TREE run_passes = 0\n";
 const PIPELINE: &str = "EXPLAIN PIPELINE\n";
 const AST: &str = "EXPLAIN AST\n";
 /// Asks the type the server reads a name as; the name, quoted, and `))` follow.
@@ -791,6 +791,10 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     if writes {
         return write(sql, &lexed, &parameters, body, &asked, typed, host);
     }
+    // What checking the statement would set running past the server, refused before anything is described.
+    if let Some(why) = crate::does::runs_while_checked(&[(asked.sql.clone(), true)], || Some(None), host)? {
+        return refuse(vec![whole(sql, why, 10, None)]);
+    }
 
     let describe = |parameters: &Parameters, choice: &Choice| own_columns(host.query(&format!("{DESCRIBE}{}\n)", parameters.text(body, &lexed, choice).sql), Vec::new(), Scope::Statement));
     // One round: the describe with each parameter a column, the query tree, the session's
@@ -1407,7 +1411,8 @@ struct Told {
 }
 
 /// The analysis of a write, which returns no rows. Any write is parsed. An INSERT is built, and
-/// not run, by `EXPLAIN PIPELINE`, which checks its table and columns and the SELECT it reads;
+/// not run, by `EXPLAIN PIPELINE`, which checks its table and columns against the types the
+/// server describes for its SELECT, without giving the planner that SELECT to read;
 /// the server builds an `INSERT … VALUES` without reading its rows, so each row is built as the
 /// SELECT of its values. A DELETE or an UPDATE is described as the SELECT it reads as
 /// ([`as_select`]), which checks its table, the rows it names and the values it writes, and one
@@ -1474,41 +1479,120 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     let columns = parameters.columns(&first);
     let select = if insert { None } else { as_select(body, lexed, &code, true) };
     let values = written.as_ref().and_then(|w| w.rows.as_ref());
-    // What running it may do: write its table, and run what the SELECT it is checked as reads and
-    // calls, each parameter a column: an INSERT's own SELECT, the values of its VALUES, or the
-    // SELECT of the rows a DELETE or an UPDATE changes.
+    // The same SELECTs tell what checking the write may run, and what the write itself may do.
+    // VALUES is checked row by row, not as the one SELECT the guard parses, so a parse failure
+    // of that SELECT alone does not tell us that the write would fail before running a call.
     let checked = parameters.text(body, lexed, &columns);
-    let selects: Option<Vec<String>> = match (&written, &select) {
+    let checks = match (&written, &select) {
         (Some(w), _) => match (&w.rows, w.select) {
-            (_, Some(start)) => Some(vec![checked.sql[moved(&checked, start)..].to_string()]),
-            (Some((_, rows)), None) if rows.iter().all(|&(start, end)| reads_as_select(body, lexed, &code, start, end)) => {
+            (_, Some(start)) => Some((checked.sql[moved(&checked, start)..].to_string(), true)),
+            (Some((_, rows)), None) if !rows.is_empty() => {
                 let values: Vec<String> = rows.iter().map(|&(start, end)| format!("(\n{}\n)", &checked.sql[moved(&checked, start)..moved(&checked, end)])).collect();
-                Some(if values.is_empty() { Vec::new() } else { vec![format!("SELECT\n{}", values.join(",\n"))] })
+                Some((format!("SELECT\n{}", values.join(",\n")), false))
             }
             _ => None,
         },
-        (None, Some((edits, _))) => Some(vec![edited(&checked, edits)]),
+        (None, Some((edits, _))) => Some((edited(&checked, edits), true)),
         (None, None) => None,
+    };
+    // The trailing SETTINGS on an INSERT … SELECT or an UPDATE: the last such word outside
+    // parentheses followed by a setting's name and its `=`, unlike a column called settings.
+    // A clause on an earlier branch belongs to that branch alone.
+    let settings = top_words(body, lexed, &code).into_iter().rev().take_while(|(_, word)| !insert || !matches!(word.as_str(), "union" | "intersect" | "except")).find(|(at, word)| {
+        let name = code_after(body, lexed, at + word.len());
+        word == "settings" && name_length(&body[name..]).is_some_and(|length| body.as_bytes().get(code_after(body, lexed, name + length)) == Some(&b'='))
+    }).map(|(at, _)| at);
+    let source = written.as_ref().and_then(|w| w.select);
+    let conversions = (source.is_some() || !lexed.placeholders.is_empty()).then(|| host.query(CONVERSION_SETTINGS, Vec::new(), Scope::Session));
+    // Settings before the rows apply to the SELECT too, for its description and its tree.
+    let before = |text: &Rewritten| written.as_ref().and_then(|w| w.settings).map(|(start, end)| text.sql[moved(text, start)..moved(text, end)].trim().to_string());
+    let source_text = |text: &Rewritten, start: usize| {
+        let select = &text.sql[moved(text, start)..];
+        match before(text) {
+            Some(settings) => format!("SELECT * FROM (\n{select}\n) {settings}"),
+            None => select.to_string(),
+        }
+    };
+    // Building the source's pipeline can read rows, even under WHERE 0: MergeTree can build
+    // an IN set for its index before applying the filter. Only the described types and the
+    // values the server has already folded go into the INSERT pipeline. ClickHouse checks
+    // columns by position, converting a known constant (a label to an enum, for example).
+    let check_source = |text: &Rewritten, start: usize| -> Lazy<Described> {
+        let select = source_text(text, start);
+        let described = own_columns(ask(format!("{DESCRIBE}{select}\n)")));
+        let tree = ask(format!("{TREE}{select}"));
+        let rows = match described? {
+            Ok(rows) => rows,
+            Err(e) => return Some(Err(e)),
+        };
+        let tree = tree?;
+        let lines = tree.as_ref().ok().map(|rows| node_lines(rows));
+        let shown = lines.as_ref().and_then(|lines| Tree::read(lines, &[]));
+        if rows.is_empty() {
+            return Some(Err(DbError { message: "ClickHouse described no columns for the SELECT of an INSERT.".into(), code: None, position: None }));
+        }
+        let mut inputs = Vec::new();
+        let mut known = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            let Some(ty) = row.get(1).and_then(as_str) else {
+                return Some(Err(DbError { message: "ClickHouse did not describe the type of an INSERT column.".into(), code: None, position: None }));
+            };
+            inputs.push(format!("materialize(defaultValueOfTypeName({})) AS c{i}", types::quoted(ty)));
+            if let Some(field) = shown.as_ref().and_then(|tree| tree.projected_constant(i)) {
+                known.push((i, field, ty));
+            }
+        }
+        let into = &text.sql[..moved(text, start)];
+        let after = settings.filter(|&at| at > start).map(|at| &text.sql[moved(text, at)..]).unwrap_or_default();
+        // A short expression like range(15000) can fold into more SQL than the server
+        // will parse. Reserve the type-only check first, then fit the smallest fields
+        // first so a large array cannot displace a label in another column.
+        let settings = conversions.as_ref()?.as_ref()?.as_ref().ok();
+        let limit = settings.and_then(|rows| rows.iter().find(|r| r.first().and_then(as_str) == Some("max_query_size"))?.get(1).and_then(as_str)?.parse::<usize>().ok());
+        let size = PIPELINE.len() + into.len() + "SELECT \n".len() + after.len() + inputs.iter().map(String::len).sum::<usize>() + 2 * (inputs.len() - 1);
+        // Even a session with no byte limit can refuse a large syntax tree. Bound the
+        // extra SQL across all columns: each numeric field adds a cast and its arguments.
+        let mut left = limit.filter(|&n| n != 0).unwrap_or(256 * 1024).saturating_sub(size).min(64 * 1024);
+        known.sort_unstable_by_key(|(_, field, _)| field.len());
+        for (i, field, ty) in known {
+            let available = left + inputs[i].len();
+            if field.len() > available {
+                continue;
+            }
+            let Some(value) = types::field(field, ty) else { continue };
+            let input = format!("CAST({value}, {}) AS c{i}", types::quoted(ty));
+            if input.len() <= available {
+                left = available - input.len();
+                inputs[i] = input;
+            }
+        }
+        ask(format!("{PIPELINE}{into}SELECT {}\n{after}", inputs.join(", ")))
     };
     // What the server is asked of the statement with its parameters written one way: of an
     // INSERT … VALUES, each of `rows` as the SELECT of its values, built into the table, or, where
     // `by_column` says VALUES reads a value by its column's type, described alone, and then the
     // statement whole, for its table and its columns.
-    let questions = |choice: &Choice, rows: &[(usize, usize)], by_column: bool| -> Vec<String> {
+    let asked_as = |choice: &Choice, rows: &[(usize, usize)], by_column: bool, retry: Option<&[(usize, DbError)]>| -> Vec<Lazy<Described>> {
         let text = parameters.text(body, lexed, choice);
+        if let Some(start) = source {
+            return vec![check_source(&text, start)];
+        }
         let row = |&(start, end): &(usize, usize)| &text.sql[moved(&text, start)..moved(&text, end)];
-        match (&select, values) {
+        let questions: Vec<String> = match (&select, values) {
             (_, Some(_)) if !rows.is_empty() && by_column => rows.iter().map(|at| format!("{DESCRIBE}SELECT {}\n)", row(at))).chain([format!("{PIPELINE}{}", text.sql)]).collect(),
             (_, Some((values, _))) if !rows.is_empty() => rows.iter().map(|at| format!("{PIPELINE}{}SELECT {}", &text.sql[..moved(&text, *values)], row(at))).collect(),
-            _ if insert => vec![format!("{PIPELINE}{}", text.sql)],
+            (_, Some(_)) => vec![format!("{PIPELINE}{}", text.sql)],
             (Some((edits, _)), _) => vec![format!("{DESCRIBE}{}\n)", edited(&text, edits))],
             (None, _) => Vec::new(),
+        };
+        match retry {
+            Some(failed) => failed.iter().map(|&(i, _)| ask(questions[i].clone())).collect(),
+            None => questions.into_iter().map(ask).collect(),
         }
     };
-    let asked_as = |choice: &Choice, rows: &[(usize, usize)], by_column: bool| -> Vec<Lazy<Described>> { questions(choice, rows, by_column).into_iter().map(ask).collect() };
     // The values the write gives its columns, as a SELECT's columns: an INSERT's own SELECT,
     // from where it starts, where it holds a parameter;
-    let select_from = written.as_ref().and_then(|w| w.select).filter(|&start| lexed.placeholders.iter().any(|p| p.start >= start));
+    let select_from = source.filter(|&start| lexed.placeholders.iter().any(|p| p.start >= start));
     // the values of VALUES that compute with a parameter, each by its place in its row, where it
     // starts and where it ends;
     let mut computed: Vec<(usize, usize, usize)> = Vec::new();
@@ -1521,19 +1605,24 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     let assigned = if insert || lexed.placeholders.is_empty() { None } else { as_select(body, lexed, &code, false).filter(|(_, assignments)| !assignments.is_empty()) };
     // An `UPDATE … SET`, which ClickHouse reads otherwise than an `ALTER TABLE … UPDATE`.
     let lightweight = typed.kind == Some(StatementKind::Update);
-    // The SETTINGS clause that ends it: the last such word outside every parenthesis that a
-    // setting's name and its `=` follow, which a column named as the clause is does not have.
-    let update_settings = top_words(body, lexed, &code).into_iter().rev().map(|(at, word)| (at, word)).find(|(at, word)| {
-        let name = code_after(body, lexed, at + word.len());
-        word == "settings" && name_length(&body[name..]).is_some_and(|length| body.as_bytes().get(code_after(body, lexed, name + length)) == Some(&b'='))
-    });
-    let update_settings = update_settings.map(|(at, _)| at).filter(|_| lightweight);
+    let update_settings = settings.filter(|_| lightweight);
+    let written_name = |names: &[String]| crate::does::Written {
+        database: names.first().filter(|_| names.len() == 2).cloned(),
+        table: names[names.len() - 1].clone(),
+        defaults: typed.kind != Some(StatementKind::Delete),
+        feeds: insert,
+    };
+    let written_table = || -> Lazy<Option<crate::does::Written>> {
+        let Ok(rows) = parsed.as_ref()? else { return Some(None) };
+        Some(target(&node_lines(rows)).filter(|target| !target.names.is_empty()).map(|target| written_name(&target.names)))
+    };
+    if let Some(why) = crate::does::runs_while_checked(checks.as_slice(), written_table, host)? {
+        return refuse(vec![whole(sql, why, 10, None)]);
+    }
     // Whether the text reads as the SELECT it is checked as.
     let reads = select.as_ref().map(|(edits, _)| ask(format!("{AST}{}", edited(&parameters.text(body, lexed, &columns), edits))));
     // Asked with the rest, where which rows are asked does not wait on the table's columns.
-    let early = values.is_none().then(|| asked_as(&columns, &[], false));
-    // The session's settings that change what a conversion gives: asked where one may bear on a value.
-    let conversions = (!lexed.placeholders.is_empty()).then(|| host.query(CONVERSION_SETTINGS, Vec::new(), Scope::Session));
+    let early = values.is_none().then(|| asked_as(&columns, &[], false, None));
     let parsed = match parsed? {
         Ok(rows) => rows,
         Err(e) => return refuse(vec![server_error(sql, lexed, parameters, asked, AST, &e)]),
@@ -1565,19 +1654,13 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     };
     let flowing = |choice: &Choice| -> Option<String> {
         let text = parameters.text(body, lexed, choice);
-        // The settings an INSERT names before its rows are the rows' too: a setting may change a value's type.
-        let settings = written.as_ref().and_then(|w| w.settings).map(|(start, end)| text.sql[moved(&text, start)..moved(&text, end)].trim().to_string());
         if let Some(start) = select_from {
-            let select = &text.sql[moved(&text, start)..];
-            Some(match settings {
-                Some(settings) => format!("SELECT * FROM (\n{select}\n) {settings}"),
-                None => select.to_string(),
-            })
+            Some(source_text(&text, start))
         } else if !computed.is_empty() {
             // Each value in parentheses on lines of its own, which a comment at its end leaves it,
             // and under no name of the engine's: a name over a value takes the place of its own.
             let listed: Vec<String> = computed.iter().map(|&(_, start, end)| format!("(\n{}\n)", &text.sql[moved(&text, start)..moved(&text, end)])).collect();
-            Some(format!("SELECT\n{}{}", listed.join(",\n"), settings.map(|settings| format!("\n{settings}")).unwrap_or_default()))
+            Some(format!("SELECT\n{}{}", listed.join(",\n"), before(&text).map(|settings| format!("\n{settings}")).unwrap_or_default()))
         } else {
             let (edits, assignments) = assigned.as_ref()?;
             Some(match updated_table.as_ref().filter(|_| lightweight) {
@@ -1630,16 +1713,26 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
             }
         }
     }
-    // An INSERT whose rows the text does not show, or whose parse says otherwise than its text,
-    // holds parameters nothing would hold to their columns.
+    // An unknown source must never be planned as part of the INSERT. A disagreement with
+    // the parse also leaves nothing to hold a parameter to its column.
+    if insert && written.is_none() && lexed.placeholders.is_empty() {
+        return refuse(vec![whole(sql, "Reylo cannot read what this INSERT writes, so it cannot check its rows without running the query. Write its rows as VALUES, or as a SELECT.", 10, None)]);
+    }
     if insert && (written.is_none() || target.is_none()) && !lexed.placeholders.is_empty() {
         return refuse(vec![whole(sql, "Reylo cannot read what this INSERT writes, so nothing would hold its parameters to their columns. Write its rows as VALUES, or as a SELECT.", 10, None)]);
     }
     let to = target.as_ref().map(|target| match target.names.as_slice() {
         [] if written.as_ref().is_some_and(|w| w.function) => crate::does::Target::Function,
         [] => crate::does::Target::Unnamed,
-        names => crate::does::Target::Table(crate::does::Written { database: names.first().filter(|_| names.len() == 2).cloned(), table: names[names.len() - 1].clone(), defaults: typed.kind != Some(StatementKind::Delete), feeds: insert }),
+        names => crate::does::Target::Table(written_name(names)),
     });
+    // Even a VALUES row read by the destination column's type had to pass the guard above.
+    // Its run-time capabilities, though, cannot be inferred from a SELECT of that text.
+    let selects = match values {
+        Some((_, rows)) if rows.is_empty() => Some(Vec::new()),
+        Some((_, rows)) if rows.iter().any(|&(start, end)| !reads_as_select(body, lexed, &code, start, end)) => None,
+        _ => checks.map(|(text, _)| vec![text]),
+    };
     let capabilities = crate::does::of_write(selects, to, host);
     let described_table: Option<Described> = match table {
         Some(answer) => Some(answer?),
@@ -1830,8 +1923,8 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     // turns it on, as the tree of each SELECT the statement is checked as says: one the engine
     // cannot ask, or a tree it does not read, may have. A clause that turns it off is none the
     // tree tells from a text another setting is given, so it leaves the session's.
-    let session: Option<Described> = match conversions.filter(|_| infers || converts) {
-        Some(answer) => Some(answer?),
+    let session: Option<&Described> = match conversions.as_ref().filter(|_| infers || converts) {
+        Some(answer) => Some(answer.as_ref()?),
         None => None,
     };
     if (infers || converts) && answers.iter().any(|(_, _, set)| set.is_none()) {
@@ -1839,7 +1932,7 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     }
     let on = |at: usize| {
         let setting = SETTINGS_READ[at];
-        let by_session = session.as_ref().is_some_and(|answer| match answer {
+        let by_session = session.is_some_and(|answer| match answer {
             Ok(rows) => rows.iter().any(|row| text(row, 0) == setting && text(row, 1) != "0"),
             Err(_) => true,
         });
@@ -1919,7 +2012,7 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     // where it refuses that too, any later one of every parameter at once, since a value may have
     // been computed with.
     let mut failed: Vec<(usize, DbError)> = Vec::new();
-    for (i, answer) in early.unwrap_or_else(|| asked_as(&columns, &rows, by_column)).into_iter().enumerate() {
+    for (i, answer) in early.unwrap_or_else(|| asked_as(&columns, &rows, by_column, None)).into_iter().enumerate() {
         if let Err(e) = answer? {
             failed.push((i, e));
         }
@@ -1930,10 +2023,7 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
         }
         // Each refused question, asked again with every parameter its constant numbered `j`.
         let again: Vec<Vec<Lazy<Described>>> = constants
-            .map(|j| {
-                let texts = questions(&parameters.joint(j), &rows, by_column);
-                failed.iter().map(|&(i, _)| ask(texts[i].clone())).collect()
-            })
+            .map(|j| asked_as(&parameters.joint(j), &rows, by_column, Some(&failed)))
             .collect();
         let mut taken = vec![false; failed.len()];
         for answers in again {
@@ -1949,7 +2039,7 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
         return refuse(vec![match rows.get(*i) {
             // A row of VALUES, at the row: its `(` to its `)`.
             Some(&(start, end)) => Diagnostic { message, start: start - 1, length: end + 2 - start, code: 6, server_code: e.code.clone() },
-            None if insert => server_error(sql, lexed, parameters, asked, PIPELINE, e),
+            None if insert && source.is_none() => server_error(sql, lexed, parameters, asked, PIPELINE, e),
             None => whole(sql, message, 6, e.code.clone()),
         }]);
     }
@@ -2649,10 +2739,15 @@ mod tests {
             }
             for need in host.needs() {
                 let Need::Query { id, sql, .. } = need else { panic!("ClickHouse asks no describe") };
-                // A write's parse, where the test says nothing of it, is the one its text reads as.
-                let answered = match answer(&sql) {
-                    Ok(rows) if rows.is_empty() && sql.starts_with(AST) => Ok(parse_of(&sql[AST.len()..])),
-                    answered => answered,
+                // These tests have no executable functions, tables or computed columns.
+                let answered = if sql == crate::does::risks() {
+                    Ok(vec![vec![json!("database"), json!("app"), json!(""), json!(""), json!(""), json!("")]])
+                } else {
+                    // A write's parse, where the test says nothing of it, is the one its text reads as.
+                    match answer(&sql) {
+                        Ok(rows) if rows.is_empty() && sql.starts_with(AST) => Ok(parse_of(&sql[AST.len()..])),
+                        answered => answered,
+                    }
                 };
                 answers.insert(id, match answered {
                     Ok(rows) => Answer::Rows { rows: rows.into() },
@@ -3576,6 +3671,22 @@ mod tests {
         assert_eq!((insert.kind, insert.cardinality, insert.columns.len()), (Some(StatementKind::Insert), Cardinality::None, 0));
         assert_eq!(insert.params.iter().map(|p| p.nullable).collect::<Vec<_>>(), [false, true]);
         assert!(asked.borrow().iter().any(|s| s.starts_with(PIPELINE)) && asked.borrow().iter().any(|s| s.starts_with(AST)));
+        // Only the described types reach the planner, with the INSERT's own settings.
+        let copy = |sent: &str| {
+            if sent.starts_with(DESCRIBE) {
+                Ok(vec![vec![json!("id"), json!("UInt64")]])
+            } else {
+                ok(sent)
+            }
+        };
+        asked.borrow_mut().clear();
+        let copied = run("INSERT INTO orders (id) SELECT id FROM gone WHERE id > 1 SETTINGS max_threads = 1", &copy);
+        assert!(copied.diagnostics.is_empty(), "{:?}", copied.diagnostics);
+        assert!(asked.borrow().iter().any(|s| s == "EXPLAIN PIPELINE\nINSERT INTO orders (id) SELECT materialize(defaultValueOfTypeName('UInt64')) AS c0\nSETTINGS max_threads = 1"), "{:?}", asked.borrow());
+        asked.borrow_mut().clear();
+        let union = run("INSERT INTO orders (id) SELECT 1 SETTINGS max_threads = 1 UNION ALL SELECT id FROM gone", &copy);
+        assert!(union.diagnostics.is_empty(), "{:?}", union.diagnostics);
+        assert!(asked.borrow().iter().any(|s| s == "EXPLAIN PIPELINE\nINSERT INTO orders (id) SELECT materialize(defaultValueOfTypeName('UInt64')) AS c0\n"), "{:?}", asked.borrow());
         asked.borrow_mut().clear();
         let delete = run("DELETE FROM orders WHERE id = {id:UInt64}", &ok);
         assert_eq!((delete.kind, delete.cardinality), (Some(StatementKind::Delete), Cardinality::None));
@@ -3954,12 +4065,15 @@ mod tests {
         let either = messages("INSERT INTO u (id) SELECT CAST(x AS {n:UInt8})", &constant("CAST", ["UInt8", "UInt16"], true));
         assert_eq!(either.len(), 1, "{either:?}");
         assert!(either[0].starts_with("{n:UInt8} is in a value of the type UInt16 that is written to the column id, of the type UInt8."), "{}", either[0]);
-        // A SELECT with no parameter writes nothing that depends on one, and is asked nothing of its
-        // values: its tree only for what it runs ([`crate::does`]).
+        // Even without a parameter, describe the source instead of planning a read of it.
         asked.borrow_mut().clear();
-        assert!(refused("INSERT INTO u (id, a) SELECT 1000, 2", &[]).is_empty());
-        assert!(!asked.borrow().iter().any(|s| s.starts_with(DESCRIBE)), "{:?}", asked.borrow());
-        assert_eq!(asked.borrow().iter().filter(|s| s.starts_with(TREE)).cloned().collect::<Vec<_>>(), [format!("{ANALYZED}SELECT 1000, 2")], "{:?}", asked.borrow());
+        assert!(refused("INSERT INTO u (id, a) SELECT 1000, 2", &[("UInt16", false), ("UInt8", false)]).is_empty());
+        assert!(asked.borrow().iter().any(|s| s == "DESCRIBE (\nSELECT 1000, 2\n)"));
+        assert!(asked.borrow().iter().any(|s| s == "EXPLAIN PIPELINE\nINSERT INTO u (id, a) SELECT materialize(defaultValueOfTypeName('UInt16')) AS c0, materialize(defaultValueOfTypeName('UInt8')) AS c1\n"));
+        asked.borrow_mut().clear();
+        let unread = refused("INSERT INTO u SETTINGS max_threads = 1", &[]);
+        assert!(unread[0].1.contains("cannot read what this INSERT writes"));
+        assert!(!asked.borrow().iter().any(|s| s.starts_with(PIPELINE)));
         // An INSERT whose rows the text does not show is refused where it holds a parameter.
         let hidden = refused("INSERT INTO u SETTINGS max_threads = {n:UInt64}", &[]);
         assert_eq!(hidden.iter().map(|(_, message)| message.as_str()).collect::<Vec<_>>(), ["Reylo cannot read what this INSERT writes, so nothing would hold its parameters to their columns. Write its rows as VALUES, or as a SELECT."]);

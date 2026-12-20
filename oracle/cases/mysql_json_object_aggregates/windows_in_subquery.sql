@@ -1,0 +1,1 @@
+select i.id, (select json_object('cost', max(j.cost), 'costs', json_arrayagg(max(j.cost)) over (), 'sums', json_objectagg(j.tag, max(j.id) + i.id) over ()) from items j group by j.id, j.tag order by j.id limit 1) as doc from items i

@@ -1,0 +1,84 @@
+aggregate_field.sql: many () -> { v: text(¬NUL)? }
+aggregate_indirection.sql: many () -> { v: text(¬NUL)? }
+aliased_join_on_beside_a_namesake.sql: many () -> { format: text(¬NUL)? }
+aliased_join_on_expression.sql: many () -> { f: text(¬NUL)? }
+aliased_join_on_spelled_like_its_column.sql: many () -> { id: text(¬NUL)? }
+aliased_star.sql: many () -> { id: int4, pid: int4? }
+bare_name_beside_a_call.sql: many () -> { nn: int4? }
+builtin_num_nonnulls.sql: many () -> { id: int4, pid: int4? }
+builtin_typeof.sql: many () -> { id: int4, pid: int4? }
+call_beside_an_inner_join.sql: many () -> { id: int4, pid: int4 }
+case_call.sql: many () -> { value: int4? }
+case_column.sql: many () -> { value: text(¬NUL) }
+catalog_type.sql: at_most_one () -> { id: int8 }
+column.sql: many () -> { id: int4, pid: int4 } key (id, pid)
+column_named_like_a_computed_field.sql: many () -> { id: int4, pid: int4 } key (id, pid)
+column_named_like_a_function.sql: many () -> { id: int4, pid: int4 } key (id, pid)
+cte_pinned_column.sql: at_most_one () -> { id: int4 }
+delete_call.sql: many () -> { value: int4? }
+delete_column.sql: many () -> { value: text(¬NUL) }
+derived.sql: many () -> { id: int4, pid: int4? }
+derived_cast_named_like_a_function.sql: many () -> { id: int4, pid: int4 } key (id, pid)
+derived_column.sql: many () -> { id: int4, pid: int4 } key (id, pid)
+distinct_call.sql: many () -> { value: int4? } key (value)
+domain_type.sql: many () -> { id: int8 } key (id)
+expression.sql: many () -> { id: int4, pid: int4? }
+function_item_named_like_a_function.sql: many () -> { ordinality: int8? }
+inner_join_on.sql: many () -> { id: int4, pid: int4? }
+join_alias_hides_its_items.sql: many () -> { pid: int4? }
+json_filter.sql: many () -> { id: int4, j: json ({ pid: int32? })[]? } key (id)
+json_object.sql: many () -> { id: int4, j: json { pid: int32? } }
+later_inner_join.sql: many () -> { id: int4, pid: int4 }
+lateral_join_bare_key.sql: many () -> { id: int8 }
+lateral_join_key.sql: many () -> { id: int8 }
+lateral_schema_star.sql: many () -> { v: int4? }
+local_on.sql: many () -> { nn: int4? }
+local_on_bare.sql: many () -> { nn: int4? }
+local_on_column.sql: many () -> { label: text(¬NUL) }
+local_on_exists.sql: many () -> { label: text(¬NUL) }
+nested_count_call.sql: many () -> { v: text(¬NUL)? }
+nested_count_column.sql: many () -> { format: text(¬NUL), n: int4 }
+nested_count_subscript.sql: many () -> { v: text(¬NUL)? }
+on_inside_an_aliased_join.sql: many () -> { pid: int4? }
+ordered_call.sql: many () -> { id: int4 } key (id)
+ordered_column.sql: many () -> { id: int4 } key (id) ordered
+overlay_type.sql: at_most_one () -> { id: int8 }
+partial_alias_type.sql: at_most_one () -> { id: int8 }
+partial_cte_type.sql: at_most_one () -> { id: int8 }
+partial_implicit_type.sql: at_most_one () -> { id: int8 }
+partial_values_type.sql: at_most_one () -> { id: int8 }
+pinned_column.sql: at_most_one () -> { id: int4 }
+qualified_column_named_like_a_function.sql: many () -> { id: int4, pid: int4 } key (id, pid)
+recursive_field.sql: many () -> { x: text(¬NUL)? }
+renamed_away.sql: many () -> { id: int4, pid: int4? }
+renamed_away_inner_join_on.sql: many () -> { id: int4, pid: int4? }
+renamed_column.sql: many () -> { id: int4, pid: int4 }
+renamed_cte_key_type.sql: many () -> { id: int8 } key (id)
+renamed_first_columns.sql: many () -> { id: int4, pid: int4 }
+renamed_key_type.sql: many () -> { id: int8 } key (id)
+repeated_call.sql: many () -> { value: int4? }
+repeated_column.sql: many () -> { label: text(¬NUL) }
+repeated_derived_column.sql: many () -> { label: text(¬NUL) }
+repeated_expression.sql: many () -> { value: int4? }
+repeated_indirection.sql: many () -> { value: int4? }
+repeated_rename.sql: many () -> { label: text(¬NUL) }
+scalar_cast_call.sql: many () -> { id: int4, pid: int4? }
+scalar_column.sql: many () -> { id: int4, pid: int4 } key (id)
+scalar_rollup.sql: many () -> { int4: int8?, n: int8 }
+shadowed_cte_type.sql: many () -> { id: int8 } key (id)
+shadowed_subquery_type.sql: many () -> { id: int8 } key (id)
+spread_values_type.sql: many () -> { id: int8 } key (id)
+strict_call.sql: many () -> { id: int4, pid: int4? }
+subquery_pinned_column.sql: at_most_one () -> { id: int4 }
+unaliased_join_on.sql: many () -> { format: text(¬NUL) }
+update_assigned.sql: many () -> { value: text(¬NUL)? }
+update_case_call.sql: many () -> { customer_id: int4? }
+update_case_column.sql: many () -> { label: text(¬NUL) }
+update_column.sql: many () -> { value: text(¬NUL) }
+user_call.sql: many () -> { id: int4, pid: int4? }
+user_comparison.sql: many () -> { id: int4, pid: int4? }
+using_alias_hides_nothing.sql: many () -> { format: text(¬NUL) }
+volatile_call.sql: many () -> { id: int4, pid: int4? }
+with_query.sql: many () -> { id: int4, pid: int4? }
+with_query_column.sql: many () -> { id: int4, pid: int4 } key (id, pid)
+with_query_column_named_like_a_function.sql: many () -> { id: int4, pid: int4 } key (id, pid)

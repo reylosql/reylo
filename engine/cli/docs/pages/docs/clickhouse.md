@@ -94,6 +94,25 @@ How Reylo uses your client:
 
 Reylo asks your live ClickHouse server to [`DESCRIBE`](https://clickhouse.com/docs/sql-reference/statements/describe-table) each query and reads every column's exact type without executing it. ClickHouse evaluates scalar subqueries during `DESCRIBE`, so Reylo also describes queries with every table treated as empty. Each column takes whichever type holds both results, or `unknown` if neither does.
 
+ClickHouse folds constant calls during type checking. Reylo types executable, WebAssembly and AI functions only when an argument cannot fold to a constant. In a statement, use ClickHouse's built-in `materialize(…)`:
+
+```sql
+-- refused: requires materialize(...)
+select summarize(name) from users
+select summarize({text:String})
+
+-- accepted: materialize defers the call to query execution
+select summarize(materialize(name)) from users
+select summarize(materialize({text:String}))
+```
+
+Where the rule relaxes or stays strict:
+
+- **Table column expressions.** Inside a `DEFAULT`, `MATERIALIZED` or `ALIAS` expression, a stored column of that table already counts. So `MATERIALIZED aiEmbed(body)` needs no `materialize(…)`, while constant arguments there are still refused. Stored means a regular, `DEFAULT` or `MATERIALIZED` column, not `ALIAS` or `EPHEMERAL`.
+- **Always refused.** Scalar subqueries, `EXISTS`, lambdas and SQL function arguments refuse those calls even with `materialize(…)`. Reylo also refuses `generateSerialID()` in a scalar subquery, `Executable` or `ExecutablePool` tables, and `executable()` or `eval()`.
+- **Indirect definitions.** The same checks reach views, SQL functions, `ALIAS` columns and write defaults.
+- **Metadata errors.** A failed, denied or incomplete metadata query stops the type check instead of passing unchecked. That differs from a successful response omitting objects the account can't list.
+
 ClickHouse's type system determines nullability directly: a column can be null only when typed `Nullable` or `Variant`. Reylo infers row cardinality separately using [`EXPLAIN QUERY TREE`](https://clickhouse.com/docs/sql-reference/statements/explain).
 
 ## Data types
@@ -222,6 +241,8 @@ Selecting one of these types raises a type-check error suggesting an alternative
 | `AggregateFunction` | `finalizeAggregation(x)` or an aggregate with `-Merge` |
 | Intervals, `Time`, `Time64` | `toString(x)` or `toInt64(x)` |
 
+ClickHouse has no JSON array or object aggregates. Its `groupArray()` returns a native array, and `Map(K, V)` holds key-value data. Reylo represents maps as `{ key, value }` pairs because keys can repeat, while `toJSONString()` returns plain text.
+
 ## Nullability
 
 A column can be null only when ClickHouse types it as `Nullable` or `Variant`. ClickHouse uses default values instead of `NULL` in several places where other SQL databases don't:
@@ -283,7 +304,7 @@ Settings on a shared user profile apply to both connections too. At runtime, `.r
 
 Reylo infers how many rows a query returns from its aggregates and `LIMIT`:
 
-- **An aggregate without `GROUP BY`** returns exactly one row. ClickHouse can fold an aggregate away inside `if`, a `CASE` branch or later `WHEN`, or an `AND`, where a parameter, a subquery's answer or a value the server computes, such as `now()`, can settle it. When a query's only aggregates sit there, Reylo types it as an array instead of one row. Aggregates in an `if`'s condition, a `CASE`'s first `WHEN`, or outside those expressions still return one row.
+- **An aggregate without `GROUP BY`** returns exactly one row. ClickHouse can fold an aggregate away inside `if`, a `CASE` branch or later `WHEN`, or an `AND`, where a parameter, a subquery's answer or a value the server computes, such as `now()`, can settle it. When a query's only aggregates sit there, Reylo types it as an array if ClickHouse can analyze every branch. If an untaken branch fails analysis, ClickHouse keeps only the taken branch, so Reylo types the [branch its type check takes](https://reylo.dev/docs/clickhouse#types-and-queries). Aggregates in an `if`'s condition, a `CASE`'s first `WHEN`, or outside those expressions still return one row.
 - **A literal `LIMIT 1`** returns at most one row (`Row | null`).
 - **Everything else** returns an array (`Row[]`). ClickHouse does not enforce primary-key uniqueness, so add `LIMIT 1` for single-row lookups.
 
@@ -631,6 +652,7 @@ These column types and statement forms require an explicit projection or your ra
 | Empty tuples returned by `tuple()` | Omit them from the `SELECT` list |
 | Unnamed expression columns beside other columns, like `count()` | Add an alias: `count() AS orders` |
 | Columns whose type changes from a scalar subquery over a table function (`merge()`, `remote()`, `cluster()`, `s3()`, or `url()`), or a type argument set by a scalar subquery (such as a `toDecimal64` scale) | Cast the column explicitly, such as `CAST(… AS Decimal(18, 4))` |
+| An `if` or `CASE` settled by a parameter, subquery or `now()` when another branch fails analysis (a `CAST` that fails or a multi-row scalar subquery): ClickHouse keeps only the branch it takes, so Reylo types the branch its type check takes, and other values, rows or times can change column types, nullability or row counts | Write every branch so ClickHouse can analyze it |
 | `WITH TOTALS` and the `extremes` setting | Use `WITH ROLLUP` or a second query |
 | Statements setting `additional_table_filters` in a `SETTINGS` clause | Set `additional_table_filters` on the user's profile instead |
 | Statements outside `SELECT`, `INSERT`, `DELETE` and `UPDATE` (such as `CREATE TABLE` or `SHOW TABLES`) | Run them directly on your client |
@@ -677,3 +699,12 @@ These server settings, TLS setups and versions are not supported:
 | `clickhouse+https://` servers with self-signed or private certificates | None: type checking verifies certificates against Mozilla's roots |
 | Servers before 25.11, or proxies stripping `X-ClickHouse-Exception-Tag` | None: type checking stops on older servers and `.run()` refuses the response |
 | A proxy that drops the `X-ClickHouse-Server-Display-Name` header, which tells replicas apart | None: the type check keeps no analysis in `reylo/.cache/` |
+
+### Executable code
+
+Type checking can still run executable code in four indirect setups Reylo cannot see:
+
+- **Indirect table wrappers.** Scalar subqueries can reach an `Executable` table through wrapper engines like `Merge`, `Buffer` or `Alias`. Table functions like `merge()` and `loop()`, or `remote()` and `cluster()`, do the same. A plain `FROM` runs nothing, so keep `Executable` tables out of wrapped scalar subqueries.
+- **Queries in text.** SQL inside `additional_result_filter` in `SETTINGS` isn't inspected. Neither is a `url()` call hitting ClickHouse's own HTTP interface with a query. Avoid embedded queries in settings or loopback URLs, or check without executable code behind them.
+- **Direct dictionaries.** A `DIRECT`-layout dictionary backed by an `Executable` table runs on check for a constant or parameter key. Wrap the key in `materialize(key)`, or avoid `Executable` sources on `DIRECT` dictionaries.
+- **Unseen views.** A `SQL SECURITY DEFINER` view can hide tables the type-check user can't list. A newly created view can also stay unseen while Reylo's ~5-second schema cache is fresh. Grant metadata access to the type-check user, or wait a few seconds after creating a view.

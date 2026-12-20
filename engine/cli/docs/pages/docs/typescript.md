@@ -1,4 +1,4 @@
-# Usage
+# Usage with TypeScript
 
 > Import .sql files into TypeScript with full type inference. A TypeScript 7.1 content mapper types each query from your live Postgres, MySQL, SQLite, ClickHouse, or SQL Server database.
 
@@ -2297,6 +2297,37 @@ Reylo decodes values itself so every driver agrees: 64-bit integers are `bigint`
 | `hstore` | `Record<string, string \| null>` |
 | Every other type (`inet`, `cidr`, `tsvector`, `xml`, …) | a `string`, as the database writes it |
 
+**Rust**
+
+| SQL type | Rust |
+| --- | --- |
+| `smallint`, `integer`, `oid` | `i16`, `i32`, sqlx's `Oid` |
+| `bigint` | `i64` |
+| `real`, `double precision` | `f32`, `f64` |
+| `numeric`, `money` | `rust_decimal::Decimal` or `bigdecimal::BigDecimal`, sqlx's `PgMoney` |
+| `text`, `varchar`, `char` | `String` |
+| `boolean` | `bool` |
+| `uuid` | `uuid::Uuid` |
+| `date` | `chrono::NaiveDate`, or `time::Date` |
+| `timestamp` | `chrono::NaiveDateTime`, or `time::PrimitiveDateTime` |
+| `timestamptz` | `chrono::DateTime<Utc>`, or `time::OffsetDateTime` |
+| `time`, `timetz` | `chrono::NaiveTime`, or `time::Time`; `timetz` not yet |
+| `interval` | sqlx's `PgInterval` |
+| `json`, `jsonb` | `serde_json::Value`, or sqlx's `Json` of a struct |
+| `bytea` | `Vec<u8>` |
+| `inet`, `cidr` | `ipnetwork::IpNetwork`, or `ipnet::IpNet` |
+| `macaddr` | `mac_address::MacAddress` |
+| `bit`, `varbit` | `bit_vec::BitVec` |
+| An array | a `Vec` of its element type, each an `Option` where an element can be NULL |
+| An enum | an enum the module holds |
+| A domain | its base type |
+| A row value of a table, a subquery or a composite type | not yet: cast it to `text` |
+| `point`, `box`, `circle` and the other geometric types | sqlx's `PgPoint`, `PgBox`, `PgCircle` and the rest |
+| A range | not yet: cast it to `text` |
+| pgvector's `vector`, `halfvec` | `pgvector::Vector`, `pgvector::HalfVector`, with Reylo's `pgvector` feature |
+| `hstore` | sqlx's `PgHstore` |
+| Every other type (`macaddr8`, `tsvector`, `xml`, …) | not yet: cast it to `text` |
+
 **MySQL**
 
 **TypeScript**
@@ -2319,6 +2350,27 @@ Reylo decodes values itself so every driver agrees: 64-bit integers are `bigint`
 | `BINARY`, `VARBINARY`, `BLOB`, `BIT` wider than 1 | `Uint8Array` |
 | `VECTOR` | `number[]` |
 
+**Rust**
+
+| SQL type | Rust |
+| --- | --- |
+| `TINYINT`, `SMALLINT`, `MEDIUMINT`, `INT`, `YEAR` | `i8`, `i16`, `i32`, `i32`, `u16`; `u8` to `u32` when `UNSIGNED` |
+| `BOOLEAN` (a `TINYINT(1)`), `BIT(1)` | `bool` |
+| A comparison, `IS NULL`, `IN`, `BETWEEN`, `LIKE`, `EXISTS`, `NOT`, `AND`, `OR` | `bool` |
+| `BIGINT`, `count(*)` | `i64`, or `u64` when `UNSIGNED` |
+| `DECIMAL` | `rust_decimal::Decimal` or `bigdecimal::BigDecimal` |
+| `FLOAT`, `DOUBLE` | `f32`, `f64` |
+| `CHAR`, `VARCHAR`, `TEXT` | `String` |
+| `ENUM` | an enum the module holds; a `String` for one label |
+| `SET` | `String`, its labels joined by commas |
+| `DATE` | `chrono::NaiveDate`, or `time::Date` |
+| `DATETIME`, `TIMESTAMP` | `chrono::NaiveDateTime`, `chrono::DateTime<Utc>`; or `time::PrimitiveDateTime`, `time::OffsetDateTime` |
+| `TIME` | sqlx's `MySqlTime` |
+| `JSON` | `serde_json::Value`, or sqlx's `Json` of a struct |
+| `BINARY`, `VARBINARY`, `BLOB` | `Vec<u8>` |
+| `BIT` wider than 1 | `u64` |
+| `VECTOR` | not yet |
+
 **SQLite**
 
 **TypeScript**
@@ -2335,6 +2387,21 @@ Reylo decodes values itself so every driver agrees: 64-bit integers are `bigint`
 | `NUMERIC`, `DATE`, `DATETIME` | `number \| string` |
 | No type, or `ANY` in a `STRICT` table | `unknown` |
 | `json_object(…)`, `json_group_array(…)` | [the object or array it builds](https://reylo.dev/docs?example=json#inference) |
+
+**Rust**
+
+| Declared type | Rust |
+| --- | --- |
+| `INTEGER`, `INT`, `count(*)` | `i64` |
+| `BIGINT`, `INT8`, `UNSIGNED BIG INT` | `i64` |
+| `REAL` | `f64` |
+| `TEXT` | `String` |
+| `BLOB` | `Vec<u8>` |
+| `BOOLEAN`, `BOOL` | `bool` |
+| A comparison, `IS NULL`, `IN`, `BETWEEN`, `LIKE`, `EXISTS`, `NOT`, `AND`, `OR` | `bool` |
+| `NUMERIC`, `DATE`, `DATETIME` | not yet: cast it, as `cast(x as real)` |
+| No type, or `ANY` in a `STRICT` table | not yet: cast it |
+| `json_object(…)`, `json_group_array(…)` | sqlx's `Json` of what it builds |
 
 **ClickHouse**
 
@@ -2359,6 +2426,10 @@ Reylo decodes values itself so every driver agrees: 64-bit integers are `bigint`
 | `LowCardinality(T)` | the type of `T` |
 | `JSON`, `Dynamic`, `AggregateFunction`, an interval, `Time`, `Time64` | not yet: select it as [a type Reylo reads](https://reylo.dev/docs/clickhouse#unread-types) |
 
+**Rust**
+
+The Rust crate has no ClickHouse support yet: sqlx has no ClickHouse driver.
+
 **SQL Server**
 
 **TypeScript**
@@ -2378,6 +2449,10 @@ Reylo decodes values itself so every driver agrees: 64-bit integers are `bigint`
 | `datetime2`, `datetime`, `smalldatetime` | `string`, as `2026-10-20T10:00:00.123` |
 | `datetimeoffset` | `string`, with the offset it was written with, as `2026-10-20T10:00:00.123+05:30` |
 | A `for json` subquery, `json_object(…)`, `json_array(…)` | [the object or array it builds](https://reylo.dev/docs?example=json#inference) |
+
+**Rust**
+
+The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver.
 
 Each database's page has every rule and edge case: [Postgres](https://reylo.dev/docs/postgres#data-types), [MySQL](https://reylo.dev/docs/mysql#data-types), [SQLite](https://reylo.dev/docs/sqlite#data-types), [ClickHouse](https://reylo.dev/docs/clickhouse#data-types), and [SQL Server](https://reylo.dev/docs/sqlserver#data-types).
 

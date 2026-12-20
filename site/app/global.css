@@ -1,5 +1,5 @@
 /* The docs sites' shared stylesheet (darjeeling/dist/style.css, in the built copy of Darjeeling,
-   ~/Documents/docs-kit): the layout, the measure, prose, headings, the table of contents, code,
+   ~/Documents/darjeeling): the layout, the measure, prose, headings, the table of contents, code,
    Twoslash, collapsibles, tabs, the agent card and the cursors. Below it, only what is Reylo's own. */
 @import 'darjeeling/style.css';
 @import '../lib/live/play.css';
@@ -93,6 +93,107 @@
    longer, and code blocks, tab groups and tables keep the same one column. */
 :root {
   --dk-column: 42rem;
+}
+
+/* Editorial blockquote: open transparent layout smaller and quieter than regular 16px body prose,
+   2px muted accent bar, italic body with upright `<em>`, and a 12px muted attribution line when a
+   second paragraph carries `— Author, Source (Date)`. */
+html #nd-page .prose blockquote {
+  margin-block: 1.375rem;
+  padding: 0.125rem 0 0.125rem 1rem;
+  border-inline-start: 2px solid color-mix(in oklab, var(--dk-accent) 48%, var(--color-fd-border));
+  border-radius: 0;
+  background: transparent;
+  font-style: italic;
+  font-weight: 400;
+  font-size: 0.875rem;
+  line-height: 1.65;
+  color: var(--color-fd-muted-foreground);
+  quotes: none;
+}
+
+.dark #nd-page .prose blockquote {
+  border-inline-start-color: color-mix(in oklab, var(--dk-accent) 45%, var(--color-fd-border));
+  background: transparent;
+  color: color-mix(in oklab, var(--color-fd-foreground) 70%, var(--color-fd-muted-foreground));
+}
+
+html #nd-page .prose blockquote p:first-of-type::before,
+html #nd-page .prose blockquote p:last-of-type::after {
+  content: none;
+}
+
+html #nd-page .prose blockquote > :first-child {
+  margin-top: 0;
+}
+
+html #nd-page .prose blockquote > :last-child {
+  margin-bottom: 0;
+}
+
+html #nd-page .prose blockquote em {
+  font-style: normal;
+  font-weight: 450;
+  color: var(--color-fd-foreground);
+}
+
+html #nd-page .prose blockquote > p:last-child:not(:first-child) {
+  margin-top: 0.5rem;
+  font-style: normal;
+  font-size: 0.75rem;
+  line-height: 1.5;
+  color: var(--color-fd-muted-foreground);
+}
+
+html #nd-page .prose blockquote > p:last-child:not(:first-child) a {
+  color: var(--color-fd-muted-foreground);
+}
+
+html #nd-page .prose blockquote > p:last-child:not(:first-child) a:hover {
+  color: var(--color-fd-foreground);
+}
+
+/* Subordinate callouts: visually quieter than regular 16px body copy — faint hairline frame,
+   whisper-quiet surface, no split header bar, muted 14px icon, and 13px muted title and body. */
+html #nd-page .dk-callout {
+  margin-block: 1.25rem;
+  border: 1px solid color-mix(in oklab, var(--color-fd-border) 68%, transparent);
+  border-radius: 8px;
+  background: color-mix(in oklab, var(--color-fd-foreground) 2%, transparent);
+}
+
+html #nd-page .dk-callout-head {
+  gap: 0.4375rem;
+  min-height: 0;
+  padding: 0.6875rem 0.9375rem 0.25rem;
+  border-bottom: 0;
+  background: transparent;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  line-height: 1.4;
+  color: color-mix(in oklab, var(--color-fd-foreground) 72%, var(--color-fd-muted-foreground));
+}
+
+html #nd-page .dk-callout-head svg {
+  width: 14px;
+  height: 14px;
+  /* Measured with ink-align.mjs: -0.5px lifts the 14px lightbulb into ±0.1px of the 13px cap band. */
+  transform: translateY(-0.5px);
+  color: var(--color-fd-muted-foreground);
+}
+
+html #nd-page .dk-callout[data-type='warning'] .dk-callout-head svg {
+  color: color-mix(in oklab, var(--dk-accent) 75%, var(--color-fd-muted-foreground));
+}
+
+html #nd-page .dk-callout-body {
+  --dk-callout-text: var(--color-fd-muted-foreground);
+  --tw-prose-links: color-mix(in oklab, var(--color-fd-foreground) 78%, var(--color-fd-muted-foreground));
+  --dk-code-size: 11.5px;
+  padding: 0 0.9375rem 0.6875rem;
+  font-size: 0.8125rem;
+  line-height: 1.6;
+  color: var(--dk-callout-text);
 }
 
 /* The main page's heading, centred, as at the top of Zod's README (components/hero.tsx): the mark
@@ -355,6 +456,9 @@
 
 /* A row's label sits on a line of its own, above its code, at any width. */
 #nd-page .reylo-inference-card-label {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
   padding: 0.75rem 1rem 0;
   font-family: var(--font-text);
   font-size: 0.6875rem;
@@ -363,6 +467,25 @@
   letter-spacing: 0.06em;
   text-transform: uppercase;
   color: var(--color-fd-muted-foreground);
+}
+
+/* Tool badge right-aligned on a static card's row label (e.g. `sqlx::query!`): preserves case in monospace. */
+#nd-page .reylo-card-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-left: auto;
+  /* Measured with ink-align.mjs: 0px top / 2px bottom lifts Geist Mono text within ±0.35px of box center. */
+  padding: 0 0.375rem 2px;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.25rem;
+  background: var(--color-fd-secondary);
+  font-family: var(--font-code);
+  font-size: 0.6875rem;
+  font-weight: 450;
+  line-height: 16px;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--color-fd-foreground);
 }
 
 #nd-page .reylo-inference-card-body figure.shiki {
@@ -412,6 +535,84 @@
 
 #nd-page .reylo-inference-card[data-layout='rows'] .reylo-inference-languages {
   border-top: 1px solid var(--color-fd-border);
+}
+
+/* ── Stacked comparison cards (components/inference-card.tsx: <CompareCard>) ──────────────────
+   Flush with the 42rem prose column: full-width SQL query on top, then neutral stacked return-type
+   panes (`SQLx` and `Reylo`) underneath so inline end-of-line comments never wrap. */
+#nd-page .reylo-compare-card {
+  position: relative;
+  margin-block: 1.5rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.75rem;
+  background: var(--color-fd-secondary);
+  overflow: hidden;
+  --reylo-compare-wrong: hsl(5, 90%, 58%);
+}
+
+.dark #nd-page .reylo-compare-card {
+  --reylo-compare-wrong: #ff6a5c;
+}
+
+#nd-page .reylo-compare-query {
+  border-bottom: 1px solid var(--color-fd-border);
+  background: var(--color-fd-secondary);
+}
+
+#nd-page .reylo-compare-label {
+  padding: 0.75rem 1rem 0;
+  font-family: var(--font-text);
+  font-size: 0.6875rem;
+  font-weight: 500;
+  line-height: 1.25rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-fd-muted-foreground);
+}
+
+#nd-page .reylo-compare-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  background: var(--color-fd-muted);
+}
+
+#nd-page .reylo-compare-pane {
+  min-width: 0;
+}
+
+#nd-page .reylo-compare-pane + .reylo-compare-pane {
+  border-top: 1px solid var(--color-fd-border);
+}
+
+#nd-page .reylo-compare-pane-title {
+  padding: 0.75rem 1rem 0;
+  font-family: var(--font-text);
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1.25rem;
+  letter-spacing: 0.01em;
+  color: var(--color-fd-headings);
+}
+
+#nd-page .reylo-compare-body figure.shiki {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background: transparent;
+}
+
+#nd-page .reylo-compare-body figure.shiki > [role='region'] {
+  padding-block: 0;
+  max-height: none;
+}
+
+#nd-page .reylo-compare-body figure.shiki pre {
+  padding-block: 0.375rem 0.875rem;
+}
+
+#nd-page .reylo-compare-card .dk-code-copy {
+  display: none;
 }
 
 @media (min-width: 640px) {
@@ -844,33 +1045,106 @@
   translate: 0 -0.75px;
 }
 
-/* The button at the foot of a callout, as the intro's Reylo Migrate callout ends: the yellow, with
-   dark text in both themes, and none of a prose link's rule or glow. */
-#nd-page .dk-callout-body a.callout-cta {
-  display: inline-flex;
+/* A followed language group holding a callout (which carries its own margin) or an empty panel
+   takes no margin of its own, so hiding the callout for another language leaves zero gap. */
+#nd-page .dk-variant-follow:has(> .dk-variant-panel > .dk-callout) {
+  margin-block: 0;
+}
+
+/* Quiet Reylo Migrate companion strip on the Intro page (`/docs`), beneath the feature summary. */
+#nd-page .reylo-migrate-strip {
+  display: flex;
   align-items: center;
-  gap: 0.5rem;
-  /* A pixel over 2.5rem lowers the label the 0.44px it sat high (ink-align.mjs, 2026-11-22). */
-  height: calc(2.5rem + 1px);
-  margin-top: 0.875rem;
-  padding: 0 1.125rem;
-  border-radius: 0.625rem;
-  background: var(--dk-accent);
-  color: hsl(0 0% 6%);
-  font-size: 0.9375rem;
-  font-weight: 600;
+  gap: 0.625rem;
+  margin-top: 1.5rem;
+  padding: 0.625rem 0.875rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.5rem;
+  background: transparent;
+  font-size: 0.84375rem;
+  line-height: 1.25rem;
+  color: var(--color-fd-muted-foreground);
   text-decoration: none;
   box-shadow: none;
+  transition: border-color 140ms, background-color 140ms;
 }
 
-/* The arrow sat 1.5px low against the label's capitals. */
-#nd-page .dk-callout-body a.callout-cta > span {
-  translate: 0 -1.5px;
+#nd-page .reylo-migrate-strip:hover {
+  background: var(--color-fd-card);
+  border-color: color-mix(in oklab, var(--dk-accent) 55%, var(--color-fd-border));
 }
 
-#nd-page .dk-callout-body a.callout-cta:hover {
-  color: hsl(0 0% 6%);
-  filter: brightness(1.08);
+#nd-page .reylo-migrate-strip-icon {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  color: hsl(38 92% 31%);
+}
+
+.dark #nd-page .reylo-migrate-strip-icon {
+  color: #fbc40e;
+}
+
+#nd-page .reylo-migrate-strip-text {
+  min-width: 0;
+}
+
+#nd-page .reylo-migrate-strip-text strong {
+  color: var(--color-fd-headings);
+  font-weight: 600;
+}
+
+#nd-page .reylo-migrate-strip-text code {
+  font-family: var(--font-code);
+  font-size: 0.85em;
+  padding: 0.0625rem 0.3125rem;
+  border-radius: 0.25rem;
+  background: color-mix(in oklab, var(--dk-code-tint) var(--dk-wash-code), transparent);
+  color: var(--color-fd-headings);
+}
+
+#nd-page .reylo-migrate-strip-cta {
+  margin-inline-start: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  line-height: 1rem;
+  color: var(--color-fd-headings);
+  white-space: nowrap;
+  flex: none;
+}
+
+#nd-page .reylo-migrate-strip-cta svg {
+  flex: none;
+  /* Measured +1.06px low against "Migrate docs" cap band (ink-align.mjs); lift 1px to level. */
+  translate: 0 -1px;
+  transition: transform 140ms;
+}
+
+#nd-page .reylo-migrate-strip:hover .reylo-migrate-strip-cta svg {
+  transform: translateX(2px);
+}
+
+@media (max-width: 639px) {
+  #nd-page .reylo-migrate-strip {
+    align-items: flex-start;
+    flex-wrap: wrap;
+    row-gap: 0.375rem;
+  }
+
+  #nd-page .reylo-migrate-strip-icon {
+    margin-top: 0.125rem;
+  }
+
+  #nd-page .reylo-migrate-strip-text {
+    flex: 1 1 calc(100% - 2rem);
+  }
+
+  #nd-page .reylo-migrate-strip-cta {
+    margin-inline-start: 1.6875rem;
+  }
 }
 
 /* The glow of the yellow marks by night, in four strengths of one light (a bright near light, a gold
@@ -918,7 +1192,7 @@
 }
 
 .dark #nd-page .dk-callout-head svg {
-  filter: drop-shadow(0 0 4px rgb(255 200 31 / 0.55));
+  filter: none;
 }
 
 .dark .dk-star svg {
@@ -1516,6 +1790,12 @@ html #nd-page .prose :where(code):not(:where(pre code, [class~='not-prose'], [cl
 #nd-page .reylo-completion {
   position: relative;
 }
+/* Inside a code-tab group, `figure.shiki` gets its bottom corners from `last:rounded-b-xl`,
+   which misses when `<Completion>` places the completion list after it as a sibling. */
+#nd-page .dk-code-tabs .reylo-completion:last-child > figure.shiki {
+  border-bottom-left-radius: 0.75rem;
+  border-bottom-right-radius: 0.75rem;
+}
 /* Room at the block's foot for the list, as Twoslash leaves under its own. */
 #nd-page .reylo-completion pre {
   padding-bottom: 4.25rem;
@@ -1606,10 +1886,13 @@ html #nd-page .prose :where(code):not(:where(pre code, [class~='not-prose'], [cl
 }
 
 .ml-row-text h2 code {
+  /* A box of its own, so its padding takes room in its line rather than reaching into the line above. */
+  display: inline-block;
   padding: 0.12em 0.3em;
   border-radius: 0.5rem;
   font-size: 0.86em;
   font-weight: 500;
+  line-height: 1.15;
   letter-spacing: -0.02em;
 }
 
@@ -2942,8 +3225,8 @@ html .dk-shell-bp #nd-page .prose pre {
 /* Center the header grid & golden aura behind /docs's centered Orbitron hero */
 .dk-shell-bp #nd-docs-layout[data-dk-topbar] #nd-page:has(.hero-title)::before {
   height: 16rem;
-  mask-image: radial-gradient(ellipse 85% 95% at 50% 0%, #000 16%, transparent 88%);
   -webkit-mask-image: radial-gradient(ellipse 85% 95% at 50% 0%, #000 16%, transparent 88%);
+  mask-image: radial-gradient(ellipse 85% 95% at 50% 0%, #000 16%, transparent 88%);
 }
 
 .dk-shell-bp #nd-docs-layout[data-dk-topbar] #nd-page:has(.hero-title)::after {

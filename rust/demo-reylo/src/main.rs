@@ -7,10 +7,76 @@ use futures_util::TryStreamExt;
 use queries::*;
 use reylo::Enum;
 
+async fn inline(pool: &sqlx::PgPool) -> sqlx::Result<()> {
+    let count: i64 = reylo::query!("select count(*) as n from users").run(pool).await?.n;
+    assert_eq!(count, 2);
+    let id = 1;
+    let user = reylo::query!("select name, mood, jsonb_build_object('id', id) as profile from users where id = $1", id).run(pool).await?.expect("ada");
+    let profile_id: i32 = user.profile.0.id;
+    assert_eq!((user.name.as_str(), profile_id), ("ada", id));
+    // A forwarded literal captures at its caller, not the local in the forwarding macro.
+    macro_rules! lookup {
+        ($sql:literal) => {{
+            let id = 2;
+            let _ = id;
+            reylo::query!($sql)
+        }};
+    }
+    let captured = lookup!("select name from users where id = :id /* :not_a_parameter */").run(pool).await?.expect("ada");
+    assert_eq!(captured.name, user.name);
+    let r#gen = id;
+    let keyword = reylo::query!("select name as gen from users where id = :gen").run(pool).await?.expect("ada");
+    assert_eq!(keyword.r#gen, user.name);
+    macro_rules! by_name {
+        ($arg:expr) => { reylo::query!("select id from users where name = :name", $arg) };
+    }
+    mod __reylo_sql {
+        pub const SQL: &str = "ada";
+    }
+    let found = by_name!(name = __reylo_sql::SQL).run(pool).await?;
+    assert_eq!(found[0].id, id);
+    let found = by_name!(name = &format!("a{}", "da")).run(pool).await?;
+    assert_eq!(found[0].id, id);
+    // sqlx 0.9 encodes the text before stream returns.
+    let mut found = {
+        let name = user.name.clone();
+        by_name!(name = &name).stream(pool)
+    };
+    assert_eq!(found.try_next().await?.expect("ada").id, id);
+    let mood: Mood = user.mood.expect("mood").cast();
+    assert!(matches!(mood, Mood::Ok));
+    let users = reylo::query!("select id from users where mood = :mood", mood = mood.cast()).run(pool).await?;
+    assert_eq!(users[0].id, id);
+    let doc = serde_json::json!({ "name": "ada" });
+    let name = reylo::query!("select $1::jsonb ->> 'name' as name", doc).run(pool).await?.name;
+    assert_eq!(name.as_deref(), Some("ada"));
+
+    let mut conn = pool.acquire().await?;
+    let post = reylo::query!("select status, case when id = 1 then 'ok' else 'sad' end as mood from posts where id = :id").run(&mut *conn).await?.expect("post");
+    assert_eq!(post.status.label(), "draft");
+    assert_eq!(post.status.cast::<Publication>(), Publication::Draft);
+    assert_eq!(post.mood.cast::<Mood>(), Mood::Ok);
+    let ids = vec![1, 2];
+    let mut stream = reylo::query!("select name from users where id = any($1::int[]) order by id", ids).stream(&mut *conn);
+    assert_eq!(stream.try_next().await?.expect("first").name, "ada");
+    assert_eq!(stream.try_next().await?.expect("second").name, "bob");
+    assert!(stream.try_next().await?.is_none());
+
+    let mut tx = pool.begin().await?;
+    let changed: u64 = reylo::query!("update users set name = $2 where id = $1", id, "new").run(&mut *tx).await?;
+    assert_eq!(changed, 1);
+    let row = reylo::query!("select id from users where id = :id and name = :name", name = "new",).run(&mut *tx).await?;
+    assert_eq!(row.expect("updated").id, id);
+    let names: Vec<_> = reylo::query!("select name from users order by id").stream(&mut *tx).try_collect().await?;
+    assert_eq!(names[0].name, "new");
+    tx.rollback().await
+}
+
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL names the demo database");
     let pool = sqlx::PgPool::connect(&url).await?;
+    inline(&pool).await?;
 
     let rows = names_and_titles::Query.run(&pool).await?;
     let title: &Option<String> = &rows[rows.len() - 1].title;
@@ -386,6 +452,8 @@ async fn main() -> Result<(), sqlx::Error> {
 
     // All remaining Postgres types: timetz, ranges, composites, contrib & catalog codecs.
     let ex = get_extras::Query { id: 1 }.run(&pool).await?.expect("extras 1");
+    let inline = reylo::query!("select addr from extras where id = $1", 1).run(&pool).await?.expect("extras 1");
+    assert_eq!(inline.addr.zip, ex.addr.zip);
     assert_eq!(ex.clock.time.to_string(), "12:34:56.780");
     assert_eq!(ex.clock.offset.local_minus_utc(), 7200);
     assert_eq!(ex.span, reylo::sqlx::postgres::types::PgRange::from(1..5));

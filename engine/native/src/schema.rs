@@ -621,6 +621,36 @@ fn sqlite_index_where(create_sql: &str) -> Option<String> {
 // ---------------------------------------------------------------------------------------------
 // Postgres.
 
+/// The columns of each statement the Postgres schema reader asks them of (a relation's `SELECT *`,
+/// a type's `SELECT NULL::type`), in their order, the statements asked a window at a time as
+/// `reylo analyze` analyzes its inputs ([`crate::postgres::Session::columns_window`]). One the window
+/// left unfinished is asked alone, as `reylo analyze` asks its own: on the same session, or on one
+/// opened again where the window's ended under it. The read ends at the first failure that is the
+/// connection's ([`is_connection_failure`]), as it did statement by statement, without asking again
+/// on another session what the window left unfinished before it.
+#[cfg(feature = "postgres")]
+async fn probed(session: &mut crate::postgres::Session, sql: &[String]) -> Result<Vec<Result<crate::Columns, crate::Failure>>, crate::Failure> {
+    let mut probed = Vec::with_capacity(sql.len());
+    for window in sql.chunks(crate::WINDOW) {
+        let window: Vec<&str> = window.iter().map(String::as_str).collect();
+        // A statement left alone is asked as it always was.
+        let slots = if window.len() > 1 { session.columns_window(&window).await } else { vec![None] };
+        if let Some(Some(Err(failure))) = slots.iter().find(|slot| matches!(slot, Some(Err(failure)) if is_connection_failure(failure))) {
+            return Err(failure.clone());
+        }
+        for (slot, text) in slots.into_iter().zip(window) {
+            match slot {
+                Some(columns) => probed.push(columns),
+                None => match session.columns(text).await {
+                    Err(failure) if is_connection_failure(&failure) => return Err(failure),
+                    columns => probed.push(columns),
+                },
+            }
+        }
+    }
+    Ok(probed)
+}
+
 #[cfg(feature = "postgres")]
 pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<SchemaDescriptor, crate::Failure> {
     let default_schema = session.query("select current_schema()::text").await?.into_iter().next().and_then(|r| text_nonempty(&r, 0));
@@ -862,10 +892,10 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
     }
 
     // Assemble tables, using the Postgres analysis engine (`SELECT * FROM schema.table`) for RTD column types.
+    let probes: Vec<String> = table_metas.iter().map(|meta| format!("select * from {}.{}", quote_double(&meta.schema), quote_double(&meta.name))).collect();
     let mut tables = Vec::with_capacity(table_metas.len());
-    for meta in table_metas {
-        let qualified = format!("{}.{}", quote_double(&meta.schema), quote_double(&meta.name));
-        let analyzed = typed_columns(session.columns(&format!("select * from {qualified}")).await)?;
+    for (meta, columns) in table_metas.into_iter().zip(probed(session, &probes).await?) {
+        let analyzed = typed_columns(columns)?;
         let mut columns = Vec::new();
         for c in cols_by_rel.remove(&meta.oid).unwrap_or_default() {
             let (ty, nullable, comment) = analyzed.get(&c.name).cloned().unwrap_or_else(|| (unknown_type(), !c.notnull, c.comment.clone()));
@@ -953,16 +983,23 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
         )
         .await?;
     let mut types = Vec::new();
-    for r in type_rows {
+    let type_rows: Vec<(NamedTypeKind, Vec<Value>)> = type_rows
+        .into_iter()
+        .filter_map(|r| {
+            let kind = match text(&r, 2).as_deref() {
+                Some("e") => NamedTypeKind::Enum,
+                Some("d") => NamedTypeKind::Domain,
+                Some("c") => NamedTypeKind::Composite,
+                Some("r") => NamedTypeKind::Range,
+                _ => return None,
+            };
+            Some((kind, r))
+        })
+        .collect();
+    let probes: Vec<String> = type_rows.iter().map(|(_, r)| format!("select null::{}.{} as v", quote_double(&text(r, 0).unwrap_or_default()), quote_double(&text(r, 1).unwrap_or_default()))).collect();
+    for ((kind, r), columns) in type_rows.into_iter().zip(probed(session, &probes).await?) {
         let schema = text(&r, 0).unwrap_or_default();
         let name = text(&r, 1).unwrap_or_default();
-        let kind = match text(&r, 2).as_deref() {
-            Some("e") => NamedTypeKind::Enum,
-            Some("d") => NamedTypeKind::Domain,
-            Some("c") => NamedTypeKind::Composite,
-            Some("r") => NamedTypeKind::Range,
-            _ => continue,
-        };
         let comment = text_nonempty(&r, 3);
         let base = if kind == NamedTypeKind::Domain {
             match (text_nonempty(&r, 4), text_nonempty(&r, 5)) {
@@ -972,12 +1009,9 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
         } else {
             None
         };
-        let qualified = format!("{}.{}", quote_double(&schema), quote_double(&name));
-        let ty = match session.columns(&format!("select null::{qualified} as v")).await {
+        let ty = match columns {
             Ok(c) if c.diagnostics.is_empty() => c.columns.into_iter().next().map(|c| c.ty).unwrap_or_else(unknown_type),
-            Ok(_) => unknown_type(),
-            Err(err) if is_connection_failure(&err) => return Err(err),
-            Err(_) => unknown_type(),
+            _ => unknown_type(),
         };
         types.push(SchemaNamedType { schema: Some(schema), name, kind, ty, base, comment });
     }
@@ -1486,12 +1520,29 @@ pub async fn read_mysql(session: &mut crate::mysql::Session) -> Result<SchemaDes
 
 #[cfg(feature = "sqlite")]
 pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescriptor, crate::Failure> {
-    let table_rows = session
+    let tables = session.catalog(read_sqlite_tables)?;
+    Ok(SchemaDescriptor {
+        dialect: DialectVersion { name: "sqlite".into(), version: session.version.clone() },
+        default_schema: Some("main".into()),
+        schemas: Vec::new(),
+        extensions: Vec::new(),
+        charset: None,
+        collation: None,
+        tables,
+        types: Vec::new(),
+        routines: Vec::new(),
+    })
+}
+
+/// The tables and views of [`read_sqlite`]'s read of the catalog.
+#[cfg(feature = "sqlite")]
+pub(crate) fn read_sqlite_tables(catalog: &mut crate::sqlite::Catalog<'_>) -> Result<Vec<SchemaTable>, crate::Failure> {
+    let table_rows = catalog
         .query("select type, name, sql from sqlite_schema where type in ('table', 'view') and name not like 'sqlite!_%' escape '!' order by name")?;
 
     // strict & without_rowid flags from pragma_table_list.
     let mut table_flags: HashMap<String, (bool, bool)> = HashMap::new();
-    for r in session.query("select name, wr, strict from pragma_table_list where schema = 'main'")? {
+    for r in catalog.query("select name, wr, strict from pragma_table_list where schema = 'main'")? {
         if let Some(name) = text(&r, 0) {
             table_flags.insert(name, (flag(&r, 1), flag(&r, 2)));
         }
@@ -1499,7 +1550,7 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
 
     let trig_rows = optional_rows(
         "SQLite triggers",
-        session.query("select tbl_name, name, sql from sqlite_schema where type = 'trigger' and name not like 'sqlite!_%' escape '!' order by tbl_name, name"),
+        catalog.query("select tbl_name, name, sql from sqlite_schema where type = 'trigger' and name not like 'sqlite!_%' escape '!' order by tbl_name, name"),
     )?;
     let mut triggers_by_table: HashMap<String, Vec<SchemaTrigger>> = HashMap::new();
     for r in trig_rows {
@@ -1525,11 +1576,11 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
         let quoted = quote_double(&name);
         let literal_name = format!("'{}'", name.replace('\'', "''"));
 
-        let analyzed = analyzed_columns(session.analyze(&format!("select * from {quoted}")))?;
+        let analyzed = analyzed_columns(catalog.analyze(&format!("select * from {quoted}")))?;
 
-        let col_rows = session.query(&format!("select cid, name, type, \"notnull\", dflt_value, pk, hidden from pragma_table_xinfo({literal_name}) order by cid"))?;
+        let col_rows = catalog.query(&format!("select cid, name, type, \"notnull\", dflt_value, pk, hidden from pragma_table_xinfo({literal_name}) order by cid"))?;
         let idx_list = if kind == TableKind::Table {
-            session.query(&format!("select name, \"unique\", origin, partial from pragma_index_list({literal_name}) order by seq"))?
+            catalog.query(&format!("select name, \"unique\", origin, partial from pragma_index_list({literal_name}) order by seq"))?
         } else {
             Vec::new()
         };
@@ -1599,7 +1650,7 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
                 let origin = text(&ix, 2).unwrap_or_default();
                 let partial = flag(&ix, 3);
                 let idx_lit = format!("'{}'", idx_name.replace('\'', "''"));
-                let xinfo = session.query(&format!("select seqno, cid, name, desc, key from pragma_index_xinfo({idx_lit}) order by seqno"))?;
+                let xinfo = catalog.query(&format!("select seqno, cid, name, desc, key from pragma_index_xinfo({idx_lit}) order by seqno"))?;
                 let mut cols = Vec::new();
                 for ic in xinfo {
                     if !flag(&ic, 4) {
@@ -1625,7 +1676,7 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
                 if origin == "c" {
                     // Extract WHERE predicate for partial indexes from sqlite_schema if present.
                     let where_clause = if partial {
-                        session
+                        catalog
                             .query(&format!("select sql from sqlite_schema where type = 'index' and name = {idx_lit}"))?
                             .into_iter()
                             .next()
@@ -1641,7 +1692,7 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
         // Foreign keys.
         let mut fk_grouped: BTreeMap<i64, ForeignKey> = BTreeMap::new();
         if kind == TableKind::Table {
-            for fk in session.query(&format!("select id, seq, \"table\", \"from\", \"to\", on_update, on_delete from pragma_foreign_key_list({literal_name}) order by id, seq"))? {
+            for fk in catalog.query(&format!("select id, seq, \"table\", \"from\", \"to\", on_update, on_delete from pragma_foreign_key_list({literal_name}) order by id, seq"))? {
                 let id = int(&fk, 0);
                 let ref_table = text(&fk, 2).unwrap_or_default();
                 let from_col = text(&fk, 3).unwrap_or_default();
@@ -1707,18 +1758,7 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
         }
     }
     tables.sort_by(|a, b| a.name.cmp(&b.name));
-
-    Ok(SchemaDescriptor {
-        dialect: DialectVersion { name: "sqlite".into(), version: session.version.clone() },
-        default_schema: Some("main".into()),
-        schemas: Vec::new(),
-        extensions: Vec::new(),
-        charset: None,
-        collation: None,
-        tables,
-        types: Vec::new(),
-        routines: Vec::new(),
-    })
+    Ok(tables)
 }
 
 // ---------------------------------------------------------------------------------------------

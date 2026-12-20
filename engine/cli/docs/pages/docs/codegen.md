@@ -35,6 +35,12 @@ const user = await getUser.run(db, { id: 1 });
 
 The generated file needs no TypeScript 7.1, content mapper, bundler plugin, or preload. It includes only the drivers declared in your package or workspace, or listed in [`js.drivers`](https://reylo.dev/docs/configuration#jsdrivers). Generate it again when your drivers change.
 
+For Rust, run `reylo generate:rust-sqlx` to generate a single `sqlx` module ([Codegen](https://reylo.dev/docs/rust#codegen)):
+
+```sh
+reylo generate:rust-sqlx --out src/queries.rs
+```
+
 ### Types
 
 Each export's parameter and row types live on its namespace:

@@ -210,11 +210,25 @@ const MOVED: Record<string, string> = {
   "write-queries": "/docs/typescript#usage",
 };
 
+/** Homepage section ids that live on `/` itself and must not redirect to `/docs`. */
+const HOME_SECTIONS: Record<string, 1> = {
+  overview: 1,
+  import: 1,
+  diagnostics: 1,
+  agents: 1,
+  drivers: 1,
+  databases: 1,
+  migrate: 1,
+  schema: 1,
+  migrations: 1,
+  workflow: 1,
+};
+
 /**
  * On the homepage, /, where the docs' intro was until it moved to /docs: a link to a section that moved
- * goes to its page, and a link to any other heading to the intro's.
+ * goes to its page, a link to a section that lives on `/` stays here, and any other old heading goes to `/docs`.
  */
-export const movedAnchorsScript = `(function(){var h=location.hash.slice(1);if(!h)return;var m=${JSON.stringify(MOVED)};location.replace(m[h]||'/docs#'+h)})()`;
+export const movedAnchorsScript = `(function(){var h=location.hash.slice(1);if(!h||${JSON.stringify(HOME_SECTIONS)}[h])return;var m=${JSON.stringify(MOVED)};location.replace(m[h]||'/docs#'+h)})()`;
 
 /**
  * Where a link to a section of Reylo Migrate's docs goes, now that they are pages of their own

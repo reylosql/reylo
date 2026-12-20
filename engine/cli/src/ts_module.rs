@@ -369,14 +369,121 @@ fn agreed(alternatives: &[Value], dialect: Dialect, decimal: Option<&str>, root:
     }
     let Some(first) = read.first() else { return Some(None) };
     let Some(first) = *first else { return if decimal.is_none() { Some(None) } else { None } };
-    let first_text = first.to_string();
-    if !read.iter().all(|at| at.is_some_and(|v| v.to_string() == first_text)) {
+    let mut shared = first.clone();
+    if !read.iter().skip(1).all(|at| at.is_some_and(|v| same_reader(&mut shared, v))) {
         return if decimal.is_none() { Some(None) } else { None };
     }
-    if plan_holds_decimal(first) && alternatives.iter().zip(&plans).any(|(s, plan)| plan.is_none() && holds_number(s)) {
-        return None;
+    for (schema, plan) in alternatives.iter().zip(&plans) {
+        if plan.is_some() {
+            continue;
+        }
+        if plan_holds_decimal(first) && holds_number(schema) {
+            return None;
+        }
+        if !shared_guards(&mut shared, schema, dialect) {
+            return Some(None);
+        }
     }
-    Some(Some(first.clone()))
+    Some(Some(shared))
+}
+
+/// Collect the shapes allowed to nest from every alternative. They don't change
+/// where a number is read (src/render.ts, `sameReader`).
+fn same_reader(first: &mut Value, next: &Value) -> bool {
+    match (first, next) {
+        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter_mut().zip(b).all(|(left, right)| same_reader(left, right)),
+        (Value::Object(a), Value::Object(b)) => {
+            if a.keys().any(|k| k != "nested" && !b.contains_key(k)) {
+                return false;
+            }
+            for (key, value) in b {
+                if key == "nested" {
+                    a.entry(key.clone()).or_insert_with(|| json!([])).as_array_mut().unwrap().extend_from_slice(items(value));
+                } else if !a.get_mut(key).is_some_and(|left| same_reader(left, value)) {
+                    return false;
+                }
+            }
+            true
+        }
+        (left, right) => left == right,
+    }
+}
+
+/// An alternative with no reader can put a float where another puts a 64-bit integer,
+/// or a nested tuple where another puts a flat array (src/render.ts, `sharedGuards`).
+fn shared_guards(at: &mut Value, schema: &Value, dialect: Dialect) -> bool {
+    if is_false_schema(schema) || ((schema.get("enum").is_some() || schema.get("const").is_some()) && !holds_number(schema)) {
+        return true;
+    }
+    if let Some(branches) = schema["anyOf"].as_array() {
+        return branches.iter().all(|branch| shared_guards(at, branch, dialect));
+    }
+    if at.is_string() {
+        return !admits_number(schema) || integer_only(schema) || (dialect == Dialect::Sqlite && float_only(schema));
+    }
+    let array = at.get("items").is_some();
+    let kinds = schema.as_object().map(kinds_of).unwrap_or_default();
+    if !kinds.is_empty() && !kinds.iter().any(|k| k == if array { "array" } else { "object" }) {
+        return true;
+    }
+    if array {
+        let prefix = items(&schema["prefixItems"]);
+        let rest = schema.get("items").unwrap_or(&Value::Bool(true));
+        if at["flat"] == true && (admits_array(rest) || prefix.iter().any(admits_array)) {
+            let nested = at.as_object_mut().unwrap().entry("nested").or_insert_with(|| json!([]));
+            nested.as_array_mut().unwrap().push(schema.clone());
+        }
+        let mut elements = items(&at["elements"]).to_vec();
+        let original = elements.len();
+        let tail = if at["items"] == false { Value::Null } else { at["items"].clone() };
+        elements.resize(elements.len().max(prefix.len()), tail);
+        for (i, inner) in elements.iter_mut().enumerate() {
+            if !inner.is_null() && !shared_guards(inner, prefix.get(i).unwrap_or(rest), dialect) {
+                *inner = Value::Null;
+            }
+        }
+        if at["items"] != false && !shared_guards(&mut at["items"], rest, dialect) {
+            at["items"] = Value::Bool(false);
+        }
+        // An enclosing union compares the plans. Add only exceptions to the default,
+        // not a copy of the default for every position or key the other branch names.
+        let default = if at["items"] == false { &Value::Null } else { &at["items"] };
+        while elements.len() > original && elements.last() == Some(default) {
+            elements.pop();
+        }
+        let keep = at["flat"] == true || at["items"] != false || elements.iter().any(|v| !v.is_null());
+        if !elements.is_empty() {
+            at["elements"] = Value::Array(elements);
+        }
+        return keep;
+    }
+    let fields = &schema["properties"];
+    let rest = schema.get("additionalProperties").unwrap_or(&Value::Bool(true));
+    let mut keys = items(&at["keys"]).to_vec();
+    if let Some(extra) = at.get_mut("others") {
+        if let Some(fields) = fields.as_object() {
+            for (key, _) in js_entries(fields) {
+                if !keys.iter().any(|pair| pair[0] == key.as_str()) {
+                    keys.push(json!([key, extra]));
+                }
+            }
+        }
+        if !shared_guards(extra, rest, dialect) {
+            at.as_object_mut().unwrap().remove("others");
+        }
+    }
+    let extra = at.get("others");
+    keys.retain_mut(|pair| {
+        let other = fields.get(pair[0].as_str().unwrap()).unwrap_or(rest);
+        if !pair[1].is_null() && shared_guards(&mut pair[1], other, dialect) {
+            return Some(&pair[1]) != extra;
+        }
+        pair[1] = Value::Null;
+        extra.is_some()
+    });
+    let keep = extra.is_some() || !keys.is_empty();
+    at["keys"] = Value::Array(keys);
+    keep
 }
 
 /// Whether a plan reads a decimal anywhere (src/values.ts, `holdsDecimal`).

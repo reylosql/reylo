@@ -100,7 +100,9 @@ pub enum HostErrorKind {
     Ended,
     /// Another session's lock on a table the statement names, waited for until the session's
     /// limit (Postgres's and SQL Server's `lock_timeout`, MySQL's `lock_wait_timeout`, ClickHouse's
-    /// `lock_acquire_timeout`), or for a second by a plan read for its note. The connection may still
+    /// `lock_acquire_timeout`), or for a second by a plan read for its note; on SQLite, a lock on the
+    /// file past the connection's busy timeout, or the write-ahead log's locks moving under every try
+    /// (`clients::rusqlite`). The connection may still
     /// have describes queued behind the same lock.
     Locked,
     /// The server failed what it was asked for a reason of its own, as a cancel, a deadlock, its
@@ -305,7 +307,8 @@ pub enum Failure {
     /// A MySQL URL reached a server that is not MySQL: MariaDB, named as its `version()` names it.
     NotMysql(String),
     /// The analysis waited for another session's lock on a table the statement names until the
-    /// session's limit, which says nothing of the statement: the next analysis asks again.
+    /// session's limit, which says nothing of the statement: the next analysis asks again. A SQLite
+    /// catalog read that met a lock on the file is read again (`sqlite::Session::catalog`).
     Locked(String),
     /// Anything else: a URL that cannot be read, TLS settings, an error from the server.
     Error(String),
@@ -371,8 +374,9 @@ pub fn serve<P: Program>(mut program: P, call: bool) {
     runtime.block_on(answer_lines(&mut program, tokio::io::stdin(), tokio::io::stdout()));
 }
 
-/// How many `run` requests of one connection are answered together at most ([`answer_lines`]), and
-/// how many inputs `reylo analyze` and `reylo lint` analyze together: enough that a round's needs
+/// How many `run` requests of one connection are answered together at most ([`answer_lines`]), how
+/// many inputs `reylo analyze` and `reylo lint` analyze together, and how many of its statements the
+/// Postgres schema reader asks together ([`crate::schema::read_postgres`]): enough that a round's needs
 /// fill a round trip to a distant server, few enough that the first answer waits on little. A SQLite
 /// file's schema, parsed when it is opened, is so parsed once for many statements, and the file is
 /// held by one connection for no more: `reylo generate:typescript` reads it through one for as many

@@ -55,7 +55,7 @@ export declare function DocsShell({ tree, eyebrow, title, description, headerAft
     brand: ReactNode;
     /** The repository's URL. */
     github: string;
-    /** Whether a multi-page site renders the sticky Blueprint Rails desktop topbar (default `true`). */
+    /** Whether the site renders the sticky Blueprint Rails desktop topbar (default `true`; omitted on single-page `centered` layouts). */
     topbar?: boolean;
     /** Right-aligned cross-site links in the desktop topbar (`DocsTopbar`). */
     nav?: readonly TopbarLink[];
@@ -71,7 +71,7 @@ export declare function DocsShell({ tree, eyebrow, title, description, headerAft
     before?: ReactNode;
     /** Rendered at the right end of the title's row, above its rule: `<CopyAgentPrompt />`, say. */
     titleAside?: ReactNode;
-    /** Rendered at the foot of the column, under a hairline. A string on a `topbar` multi-page site renders as `MinimalFooter`; a React element renders verbatim. */
+    /** Rendered at the foot of the column, under a hairline. A string with `topbar` enabled renders as `MinimalFooter`; a React element renders verbatim. */
     footer?: ReactNode;
     /** The page's MDX, rendered. */
     children: ReactNode;

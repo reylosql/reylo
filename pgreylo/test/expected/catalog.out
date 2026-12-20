@@ -1,0 +1,161 @@
+-- The catalog in Reylo's type model: reylo.type, reylo.relation, reylo.function.
+SELECT reylo.type('int4') AS int4, reylo.type('lt_role') AS an_enum, reylo.type('lt_role[]') AS an_array, reylo.type('numeric(10,2)') AS a_numeric, reylo.type('anyelement') AS a_pseudo_type;
+                       int4                       |                                                           an_enum                                                            |                                                                                                      an_array                                                                                                      |                                                                               a_numeric                                                                               |    a_pseudo_type    
+--------------------------------------------------+------------------------------------------------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------+---------------------
+ {"bits": 32, "kind": "integer", "label": "int4"} | {"kind": "enum", "type": {"kind": "string"}, "label": "public.lt_role", "values": [{"value": "admin"}, {"value": "member"}]} | {"kind": "array", "label": "public._lt_role", "element": {"type": {"kind": "enum", "type": {"kind": "string"}, "label": "public.lt_role", "values": [{"value": "admin"}, {"value": "member"}]}, "nullable": true}} | {"nan": true, "kind": "decimal", "label": "numeric", "infinity": true, "max_scale": 16383, "min_scale": 0, "exclusive_max": "1e131072", "exclusive_min": "-1e131072"} | {"kind": "unknown"}
+(1 row)
+
+CREATE FUNCTION lt_relation(rel regclass) RETURNS TABLE (name text, type jsonb, nullable text, has_default text) LANGUAGE sql STABLE
+AS $$ SELECT c ->> 'name', c -> 'type', c ->> 'nullable', c ->> 'has_default' FROM jsonb_array_elements(reylo.relation(rel) -> 'columns') c $$;
+SELECT r ->> 'schema' AS schema, r ->> 'name' AS name, r ->> 'kind' AS kind, r -> 'keys' AS keys FROM reylo.relation('lt_users') r;
+ schema |   name   | kind  |   keys   
+--------+----------+-------+----------
+ public | lt_users | table | [["id"]]
+(1 row)
+
+SELECT * FROM lt_relation('lt_users');
+ name  |                                                             type                                                             | nullable | has_default 
+-------+------------------------------------------------------------------------------------------------------------------------------+----------+-------------
+ id    | {"bits": 32, "kind": "integer", "label": "int4"}                                                                             |          | false
+ name  | {"kind": "string", "label": "text", "code_points": [[1, 1114111]]}                                                           |          | false
+ email | {"kind": "string", "label": "text", "code_points": [[1, 1114111]]}                                                           | true     | false
+ role  | {"kind": "enum", "type": {"kind": "string"}, "label": "public.lt_role", "values": [{"value": "admin"}, {"value": "member"}]} |          | true
+ score | {"nan": true, "kind": "decimal", "label": "numeric", "max_scale": 2, "min_scale": 2, "precision": 10}                        | true     | false
+(5 rows)
+
+-- The view's id and name are NOT NULL and its count is never null: none of that is in pg_attribute.
+SELECT r ->> 'kind' AS kind, r -> 'keys' AS keys FROM reylo.relation('lt_authors') r;
+ kind | keys 
+------+------
+ view | []
+(1 row)
+
+SELECT * FROM lt_relation('lt_authors');
+ name  |                                type                                | nullable | has_default 
+-------+--------------------------------------------------------------------+----------+-------------
+ id    | {"bits": 32, "kind": "integer", "label": "int4"}                   |          | false
+ name  | {"kind": "string", "label": "text", "code_points": [[1, 1114111]]} |          | false
+ posts | {"bits": 64, "kind": "integer", "label": "int8"}                   |          | false
+(3 rows)
+
+SELECT attname, attnotnull FROM pg_attribute WHERE attrelid = 'lt_authors'::regclass AND attnum > 0 ORDER BY attnum;
+ attname | attnotnull 
+---------+------------
+ id      | f
+ name    | f
+ posts   | f
+(3 rows)
+
+CREATE FUNCTION lt_posts_of(author int, newest_first bool DEFAULT true) RETURNS SETOF lt_posts LANGUAGE sql STABLE
+AS $$ SELECT * FROM lt_posts WHERE author_id = author ORDER BY CASE WHEN newest_first THEN -id ELSE id END $$;
+CREATE FUNCTION lt_totals(OUT authors bigint, OUT posts bigint) LANGUAGE sql STABLE
+AS $$ SELECT (SELECT count(*) FROM lt_users), (SELECT count(*) FROM lt_posts) $$;
+CREATE FUNCTION lt_shout(t text) RETURNS text LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT upper(t) $$;
+SELECT jsonb_pretty(reylo.function('lt_posts_of(int, bool)')) AS posts_of;
+              posts_of               
+-------------------------------------
+ {                                  +
+     "args": [                      +
+         {                          +
+             "mode": "in",          +
+             "name": "author",      +
+             "type": {              +
+                 "bits": 32,        +
+                 "kind": "integer", +
+                 "label": "int4"    +
+             },                     +
+             "type_name": "integer",+
+             "has_default": false   +
+         },                         +
+         {                          +
+             "mode": "in",          +
+             "name": "newest_first",+
+             "type": {              +
+                 "kind": "boolean", +
+                 "label": "bool"    +
+             },                     +
+             "type_name": "boolean",+
+             "has_default": true    +
+         }                          +
+     ],                             +
+     "kind": "function",            +
+     "name": "lt_posts_of",         +
+     "schema": "public",            +
+     "strict": false,               +
+     "columns": [                   +
+         {                          +
+             "name": "id",          +
+             "type": {              +
+                 "bits": 32,        +
+                 "kind": "integer", +
+                 "label": "int4"    +
+             },                     +
+             "nullable": true       +
+         },                         +
+         {                          +
+             "name": "author_id",   +
+             "type": {              +
+                 "bits": 32,        +
+                 "kind": "integer", +
+                 "label": "int4"    +
+             },                     +
+             "nullable": true       +
+         },                         +
+         {                          +
+             "name": "title",       +
+             "type": {              +
+                 "kind": "string",  +
+                 "size": {          +
+                     "max": 80      +
+                 },                 +
+                 "label": "varchar",+
+                 "code_points": [   +
+                     [              +
+                         1,         +
+                         1114111    +
+                     ]              +
+                 ]                  +
+             },                     +
+             "nullable": true       +
+         },                         +
+         {                          +
+             "name": "body",        +
+             "type": {              +
+                 "kind": "string",  +
+                 "label": "text",   +
+                 "code_points": [   +
+                     [              +
+                         1,         +
+                         1114111    +
+                     ]              +
+                 ]                  +
+             },                     +
+             "nullable": true       +
+         }                          +
+     ],                             +
+     "returns": null,               +
+     "language": "sql",             +
+     "volatility": "stable",        +
+     "returns_set": true            +
+ }
+(1 row)
+
+SELECT f -> 'args' AS args, f -> 'returns' AS returns, f -> 'columns' AS columns FROM reylo.function('lt_totals()') f;
+ args | returns |                                                                           columns                                                                            
+------+---------+--------------------------------------------------------------------------------------------------------------------------------------------------------------
+ []   | null    | [{"name": "authors", "type": {"bits": 64, "kind": "integer", "label": "int8"}}, {"name": "posts", "type": {"bits": 64, "kind": "integer", "label": "int8"}}]
+(1 row)
+
+SELECT f ->> 'strict' AS strict, f ->> 'volatility' AS volatility, f -> 'returns' AS returns FROM reylo.function('lt_shout(text)') f;
+ strict | volatility |                                              returns                                              
+--------+------------+---------------------------------------------------------------------------------------------------
+ true   | immutable  | {"type": {"kind": "string", "label": "text", "code_points": [[1, 1114111]]}, "type_name": "text"}
+(1 row)
+
+SELECT f ->> 'kind' AS kind, f -> 'returns' AS returns FROM reylo.function('sum(int4)') f;
+   kind    |                                      returns                                      
+-----------+-----------------------------------------------------------------------------------
+ aggregate | {"type": {"bits": 64, "kind": "integer", "label": "int8"}, "type_name": "bigint"}
+(1 row)
+
+DROP FUNCTION lt_relation(regclass), lt_posts_of(int, bool), lt_totals(), lt_shout(text);

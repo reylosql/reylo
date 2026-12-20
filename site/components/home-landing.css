@@ -1,8 +1,8 @@
 /* ── Reylo's homepage (components/home-landing.tsx) ───────────────────────────
    On the Migrate landing's styles (`.ml-*` in app/global.css): its nav, install, windows and foot,
    with what the homepage adds: the star pill and its note, the hero's pair of windows, the docs'
-   inference card outside the docs, with a table's declaration on hover, and the features. Both the
-   windows and the cards follow the active light or dark theme, as the docs' do. */
+   inference card outside the docs, with a table's declaration on hover, and the features. The windows stay dark on
+   either theme, as an editor is; the cards follow the theme, as the docs' do. */
 
 .rh {
   /* Code's size and a whole-pixel line for it (see "Whole-pixel lines" below). */
@@ -73,109 +73,10 @@
   filter: var(--saber-glow);
 }
 
-/* ── Code ── */
-.rh-code {
-  margin: 0;
-  font: 400 var(--rh-code) / var(--rh-lh) var(--font-code);
-  font-variant-ligatures: none;
-  white-space: pre;
-  overflow-x: auto;
-}
-
-/* Each token in its colour by day and by night, following the active theme in cards and windows alike. */
-.rh-tok {
-  color: var(--l);
-}
-
-.dark .rh-tok {
-  color: var(--d);
-}
-
+/* ── Code windows ── (card, token, and example tab styles live in components/inference-examples.css) */
 .ml-win > .rh-code {
   padding: 1.25rem 1.5rem;
   color: var(--ml-win-fg);
-}
-
-/* ── The docs' inference card ──
-   As `.reylo-inference-card` in app/global.css, which is scoped to the docs' page: a row's label on a
-   line of its own over its code, the database switch at the right of the Query row's label line, and
-   Params and Returns in a band under a rule. */
-.rh-card {
-  border: 1px solid var(--color-fd-border);
-  border-radius: 0.75rem;
-  background: var(--color-fd-secondary);
-  overflow: hidden;
-  text-align: left;
-}
-
-.rh-card-row {
-  position: relative;
-}
-
-.rh-card-label {
-  padding: 0.75rem 1.25rem 0;
-  font: 500 0.6875rem/1.25rem var(--font-text);
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--color-fd-muted-foreground);
-}
-
-.rh-card .rh-code {
-  padding: 0.375rem 1.25rem 0.875rem;
-}
-
-.rh-card-types {
-  border-top: 1px solid var(--color-fd-border);
-  background: var(--color-fd-muted);
-}
-
-.rh-card-types .rh-card-row:first-child .rh-code {
-  padding-bottom: 0.25rem;
-}
-
-/* The docs' database switch (components/database-menu.tsx, `.reylo-db-*` in app/global.css), on the
-   Query label's line, the ink of its name ending where the code's padding does. */
-.rh-card .rh-switch {
-  position: absolute;
-  top: 0.75rem;
-  right: 1.25rem;
-  z-index: 1;
-}
-
-/* A table's name in a statement: a dotted underline, as Twoslash marks what it can show; on hover or
-   focus, its declaration in a popover under it (`TableHover`), on the page's body, following the
-   theme as the cards do. */
-.rh-ref {
-  cursor: help;
-  text-decoration: underline dotted color-mix(in oklab, currentColor 55%, transparent);
-  text-decoration-thickness: 1px;
-  text-underline-offset: 0.25em;
-  border-radius: 0.1875rem;
-  outline-offset: 1px;
-}
-
-.rh-ref:hover,
-.rh-ref:focus-visible {
-  text-decoration-color: currentColor;
-}
-
-.rh-decl {
-  position: absolute;
-  z-index: 50;
-  max-width: min(36rem, calc(100vw - 2rem));
-  max-height: min(28rem, 60vh);
-  overflow: auto;
-  border: 1px solid var(--color-fd-border);
-  border-radius: 0.625rem;
-  background: var(--color-fd-popover, var(--color-fd-card));
-  box-shadow: 0 16px 40px -12px rgb(0 0 0 / 0.45);
-}
-
-.rh-decl .rh-code {
-  --rh-code: 0.75rem;
-  --rh-lh: 1.25rem;
-  padding: 0.75rem 1rem;
-  overflow: visible;
 }
 
 /* ── Heroes ── */
@@ -451,7 +352,7 @@
 }
 
 /* The install and "Read the docs" side by side, aligned along their bottom edge so inline method
-   labels above the command box keep the primary button level with the command box itself. */
+   labels above the command box keep "Read the docs" level with the command box itself. */
 .rh .ml-hero .ml-big {
   flex-direction: row;
   flex-wrap: wrap;
@@ -512,7 +413,7 @@
   outline-offset: 2px;
 }
 
-/* Grid stack holds the widest command's width on desktop so switching methods never shifts the primary button. */
+/* Grid stack holds the widest command's width on desktop so switching methods never shifts "Read the docs". */
 .rh-cmd-stack {
   display: inline-grid;
   text-align: left;
@@ -530,7 +431,7 @@
   pointer-events: auto;
 }
 
-/* Multi-method CLI installs (`curl` one-liner) size comfortably beside the primary button in split heroes and CTAs. */
+/* Multi-method CLI installs (`curl` one-liner) size comfortably beside "Read the docs" in split heroes and CTAs. */
 .ml-hero .rh-install-multi .ml-cmd {
   font-size: 0.9375rem;
 }
@@ -854,56 +755,6 @@
 
 .rh-sqlfirst .ml-editor > .rh-code {
   padding-bottom: 2.25rem;
-}
-
-/* One card, centred, as wide as the docs' column: the examples' names as tabs across its top, in
-   rows the browser balances so no name sits alone on one, the picked one raised on a lighter pill;
-   the example's lede as a caption under the card. */
-.rh-ex {
-  max-width: 47rem;
-  margin: 0 auto;
-}
-
-.rh-tabs {
-  padding: 0.5625rem 0.75rem 0.5rem;
-  border-bottom: 1px solid var(--color-fd-border);
-  background: var(--color-fd-muted);
-  text-align: center;
-  text-wrap: balance;
-  line-height: 1.875rem;
-}
-
-.rh-tabs button {
-  display: inline-block;
-  margin: 0 0.0625rem;
-  padding: 0.375rem 0.5625rem;
-  border-radius: 0.4375rem;
-  font-size: 0.8125rem;
-  line-height: 1;
-  white-space: nowrap;
-  color: var(--color-fd-muted-foreground);
-  transition: color 120ms, background-color 120ms;
-}
-
-.rh-tabs button:hover {
-  color: var(--color-fd-foreground);
-}
-
-.rh-tabs button.on {
-  background: color-mix(in oklab, var(--color-fd-foreground) 9%, transparent);
-  color: var(--color-fd-foreground);
-}
-
-.rh-ex-caption {
-  margin: 0.75rem 0 0;
-  text-align: center;
-  font-size: 0.8125rem;
-  color: var(--color-fd-muted-foreground);
-  text-wrap: balance;
-}
-
-.rh-ex-caption code {
-  font-size: 0.9em;
 }
 
 /* Under the hero, the databases and hosts in two rows, each centred, under a small title in petite caps. */

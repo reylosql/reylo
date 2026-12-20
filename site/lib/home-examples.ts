@@ -4,30 +4,45 @@ import { createHighlighter } from 'shiki';
 import type { Plugin } from 'vite';
 import { pageFiles } from './page-files.ts';
 import { declarations } from './table-hovers.ts';
-import { collect, collectFiles, DIALECT_NAME, type Dialect, type MdNode, INFERENCE_CARD, isStatement, moduleTypes, type Modules, parsePage, readModules, SCHEMA_FILE } from './remark-mapper.ts';
+import { collect, collectFiles, DIALECT_NAME, type Dialect, type MdNode, INFERENCE_CARD, isStatement, moduleTypes, type Modules, parsePage, readInferenceCaptures, readModules, SCHEMA_FILE } from './remark-mapper.ts';
 import { formatType, resultType } from '../../src/type-format.ts';
 
 /*
- * What the homepage shows (components/home-landing.tsx), read from the docs and the types
- * captured for them (lib/sql-modules.json), never typed by hand: the Inference section's cards
- * (content/sections/03-inference.mdx), each h2's first by its id and a later one by its id and place, each with its statement and types in
- * every dialect it has; the main page's schema in each dialect; and the intro's `get_author.sql`
- * with the type its import gives. Highlighted here, once, as lines of [text, colour] tokens, so the
- * page ships highlighted text and no highlighter. `virtual:home-examples` is all three.
+ * What the homepage and language landing pages show (components/home-landing.tsx,
+ * typescript-landing.tsx, rust-landing.tsx), read from the docs and the types captured for them
+ * (lib/sql-modules.json, lib/inference-captures.json), never typed by hand: the Inference section's
+ * cards (content/sections/03-inference.mdx), each h2's first by its id and a later one by its id
+ * and place, each with its statement and types in every dialect it has; the main page's schema in
+ * each dialect; and the intro's `get_author.sql` with the type its import and Rust macro give.
+ * Highlighted here, once, as lines of [text, colour] tokens, so the page ships highlighted text and
+ * no highlighter. `virtual:home-examples` is all of them.
  */
 
 /** A line of code: its tokens, each its text and its colour by day and by night, as the docs' code has them (Shiki's github-light and github-dark), and for a table's name, the table, whose declaration a hover shows. */
 export type Line = [text: string, light: string, dark: string, table?: string][];
-/** A statement's parameters and result, as the docs' inference cards show them: `params` is undefined for none, `returns` is `void` for no rows. `tables` holds the declaration of each table it names. */
-export type HomeVariant = { file: string; sql: Line[]; tables: Record<string, Line[]>; params?: Line[]; returns: Line[] };
+/** A statement's types in Rust, as the docs' inference cards show them (lib/inference-captures.json): `params` is undefined for none; `error` says why Rust can't run it, on a database sqlx has no driver for. */
+export type HomeRust = { params?: Line[]; returns: Line[] } | { error: string };
+/** A statement's parameters and result, as the docs' inference cards show them: `params` is undefined for none, `returns` is `void` for no rows; `rust` is the same in Rust. `tables` holds the declaration of each table it names. */
+export type HomeVariant = { file: string; sql: Line[]; tables: Record<string, Line[]>; params?: Line[]; returns: Line[]; rust?: HomeRust };
 export type HomeExample = { id: string; title: string; lede: string; variants: Partial<Record<Dialect, HomeVariant>> };
 export type HomeData = {
   examples: HomeExample[];
-  intro: { sql: Line[]; tables: Record<string, Line[]>; ts: Line[]; type: Line[] };
-  /** The intro's statement with `u.email` added to its select list, and the type then, `email` beside `name`: the first line of each as it was and as it is, then the type whole. */
-  edit: { before: Line; after: Line; rest: Line[]; type: Line[]; added: number };
+  /**
+   * The intro's get_author.sql, its main.ts and the type of `author`; and its main.rs, and the members the editor offers after `author.` on its last line, `at` characters in.
+   * `rowRs` is that main.rs with its result left an `Option` and no `author.` after it, its type then `heroRsType`'s.
+   * `heroRs` is the homepage's main.rs, which reads get_author.sql through the build script's `queries` module as main.ts imports it, and `heroRsType` the type of its `author`, the Row's fields those same members.
+   */
+  intro: { sql: Line[]; tables: Record<string, Line[]>; ts: Line[]; type: Line[]; rs: Line[]; completion: { items: [name: string, type: string][]; at: number }; heroRs: Line[]; heroRsType: Line[]; rowRs: Line[] };
+  /** The intro's statement with `u.email` added to its select list, and the TS + Rust types then, `email` beside `name`: the first line of each as it was and as it is, then each type whole. */
+  edit: { before: Line; after: Line; rest: Line[]; type: Line[]; added: number; rsType: Line[]; rsAdded: number };
   /** The editor section's misspelled statement (content/sections/01-setup.mdx), and the error the content mapper gives it (lib/sql-errors.json). */
   error: { file: string; sql: Line[]; line: number; start: number; end: number; message: string; source: string };
+  /**
+   * Beat 01's Reylo Engine overview snippet: the Inference section's unique-key lookup on Postgres
+   * (`unique-keys`), tokenized as a compact 3-line preview for both TypeScript and Rust using the
+   * exact captured return types from `sql-modules.json` and `inference-captures.json`.
+   */
+  overview: { ts: Line[]; rs: Line[] };
   /** One main.ts per driver, from the Usage section's driver tabs (content/sections/02-usage.mdx). */
   drivers: { name: string; dialect: Dialect; ts: Line[] }[];
 };
@@ -113,8 +128,9 @@ function markTables(code: string, highlighted: Line[], tables: Map<string, strin
 }
 
 export async function buildHomeData(site = process.cwd(), modules: Modules = readModules(site)): Promise<HomeData> {
-  const highlighter = await createHighlighter({ themes: Object.values(THEMES), langs: ['sql', 'ts'] });
-  const lines = (code: string, lang: 'sql' | 'ts'): Line[] =>
+  const highlighter = await createHighlighter({ themes: Object.values(THEMES), langs: ['sql', 'ts', 'rust'] });
+  const captures = readInferenceCaptures(site);
+  const lines = (code: string, lang: 'sql' | 'ts' | 'rust'): Line[] =>
     (highlighter.codeToTokens(code.replace(/\n$/, ''), { lang, themes: THEMES, defaultColor: false }).tokens as Token[][]).map((line) =>
       line.map((t): Line[number] => [t.content, t.htmlStyle?.['--shiki-light'] ?? '#24292e', t.htmlStyle?.['--shiki-dark'] ?? '#e1e4e8']),
     );
@@ -172,10 +188,19 @@ export async function buildHomeData(site = process.cwd(), modules: Modules = rea
         returns: lines(formatType(resultType(row, cardinality), width), 'ts'),
       });
       const tables = block.schema !== undefined ? declarations(block.schema) : (pageTables[dialect] ?? new Map<string, string>());
+      // The Rust types the docs' card shows (lib/remark-mapper.ts): a unit `Query` says nothing worth a row.
+      const captured = captures[dialect]?.[block.name!]?.[block.hash]?.rust;
+      const rust: HomeRust | undefined =
+        captured === undefined
+          ? undefined
+          : 'error' in captured
+            ? { error: captured.error }
+            : { ...(/^pub struct Query;$/.test(captured.params.trim()) ? {} : { params: lines(captured.params, 'rust') }), returns: lines(captured.returns, 'rust') };
       variants[dialect] = {
         file: block.name!.replace(/^inferred_/, ''),
         ...statement(block.node.value, tables),
         ...types(WIDTH),
+        ...(rust && { rust }),
       };
     }
     if (Object.keys(variants).length) examples.push({ id, title, lede, variants });
@@ -190,8 +215,31 @@ export async function buildHomeData(site = process.cwd(), modules: Modules = rea
   const main = collect(parsePage(path.join(site, INTRO))).find((b) => b.name === 'main.ts')?.node.value;
   if (main === undefined) throw new Error(`lib/home-examples.ts: no main.ts block in ${INTRO}.`);
   const ts = main.split('\n').filter((l) => !l.startsWith('// @')).join('\n').replace(/\n+author\?\.[\s\S]*$/, '');
-  // The edit an agent makes: `u.email` added to the select list, and the type it then gives, from
-  // the schema's own note on the column (`email text unique -- email: string | null`).
+  // The intro's main.rs, its chained call on a line of its own so it fits the hero's window, and the
+  // members its completion list offers (`completion="name: type, …"` on the block).
+  const rsBlock = collect(parsePage(path.join(site, INTRO))).find((b) => b.name === 'main.rs');
+  const rs = (rsBlock?.node.value ?? '').replace(/\n$/, '').replace(/^(let \w+ = [^\n]*?)(\.run\()/m, '$1\n    $2');
+  const completionAttr = /(?:^|\s)completion="([^"]*)"/.exec(rsBlock?.node.meta ?? '')?.[1] ?? '';
+  const completion = {
+    items: !completionAttr ? [] : completionAttr.split(/,\s*(?![^<]*>)/).map((item): [string, string] => [item.slice(0, item.indexOf(':')).trim(), item.slice(item.indexOf(':') + 1).trim()]),
+    at: rs.split('\n').at(-1)!.length,
+  };
+  if (!completion.items.length) throw new Error(`lib/home-examples.ts: ${INTRO}'s main.rs block names no completion members; the hero's Rust type is read from them.`);
+  // The homepage's main.rs: reads get_author.sql through the build script's `queries` module as
+  // main.ts imports it, and `author`'s type, its Row's fields the completion's members.
+  const heroRs = [
+    'let url = std::env::var("DATABASE_URL")?;',
+    'let pool = sqlx::PgPool::connect(&url).await?;',
+    'let author = queries::get_author::Query { id: 1 }',
+    '    .run(&pool).await?;',
+  ].join('\n');
+  const heroRsTypeLines = ['let author: Option<Row>', 'struct Row {', ...completion.items.map(([name, type]) => `    ${name}: ${type},`), '}'];
+  const heroRsType = heroRsTypeLines.join('\n');
+  const rowRs = rs.replace(/\.expect\("[^"]*"\);\n\s*author\.$/, ';');
+  if (rowRs === rs) throw new Error(`lib/home-examples.ts: ${INTRO}'s main.rs no longer ends in \`.expect(…);\` and \`author.\`; update the homepage's Rust row.`);
+
+  // The edit an agent makes: `u.email` added to the select list, and the type it then gives in
+  // TypeScript and Rust, from the schema's note on the column (`email text unique -- email: string | null`).
   const introSql = intro.node.value.replace(/^(?:--[^\n]*\n)+/, '').replace(/\n$/, '');
   const [first, ...rest] = introSql.split('\n');
   const edited = first.replace('u.name,', 'u.name, u.email,');
@@ -201,7 +249,19 @@ export async function buildHomeData(site = process.cwd(), modules: Modules = rea
   const nameAt = typeLines.findIndex((l) => /^\s+name: string;$/.test(l));
   if (nameAt < 0) throw new Error(`lib/home-examples.ts: the intro's type has no \`name: string\`; update the homepage's edit.`);
   typeLines.splice(nameAt + 1, 0, typeLines[nameAt].replace('name: string', 'email: string | null'));
-  const edit = { before: lines(first, 'sql')[0]!, after: lines(edited, 'sql')[0]!, rest: lines(rest.join('\n'), 'sql'), type: lines(typeLines.join('\n'), 'ts'), added: nameAt + 1 };
+  const rsTypeLines = [...heroRsTypeLines];
+  const rsNameAt = rsTypeLines.findIndex((l) => /^\s+name: String,$/.test(l));
+  if (rsNameAt < 0) throw new Error(`lib/home-examples.ts: the intro's Rust type has no \`name: String,\`; update the homepage's edit.`);
+  rsTypeLines.splice(rsNameAt + 1, 0, rsTypeLines[rsNameAt].replace('name: String', 'email: Option<String>'));
+  const edit = {
+    before: lines(first, 'sql')[0]!,
+    after: lines(edited, 'sql')[0]!,
+    rest: lines(rest.join('\n'), 'sql'),
+    type: lines(typeLines.join('\n'), 'ts'),
+    added: nameAt + 1,
+    rsType: lines(rsTypeLines.join('\n'), 'rust'),
+    rsAdded: rsNameAt + 1,
+  };
 
   // The editor section's misspelled statement, and its captured error.
   const errorBlock = collect(parsePage(path.join(site, SETUP))).find((b) => b.name === 'get_user.sql' && b.dialect === 'postgres' && /\berrors\b/.test(b.node.meta ?? ''));
@@ -219,13 +279,52 @@ export async function buildHomeData(site = process.cwd(), modules: Modules = rea
     return { name, dialect, ts: lines(code, 'ts') };
   });
 
+  // Beat 01's Reylo Engine overview card preview: the Inference section's unique-key lookup on
+  // Postgres, rendered as a 3-line preview for TypeScript and Rust from its real captured types.
+  const lookup = examples.find((e) => e.id === 'unique-keys')?.variants.postgres;
+  const lookupRust = lookup?.rust && !('error' in lookup.rust) ? lookup.rust : undefined;
+  if (!lookup || !lookupRust) throw new Error(`lib/home-examples.ts: no Postgres types for the unique-keys card in ${SECTION}; run \`nub run capture\` in site/.`);
+  const text = (code: Line[]) => code.map((line) => line.map(([t]) => t).join('')).join('\n');
+  const rowFields = /^Option<\{ (.*) \}>$/.exec(text(lookupRust.returns))?.[1];
+  if (!rowFields) throw new Error(`lib/home-examples.ts: the unique-keys card's Rust result is no longer \`Option<{ … }>\`; update the homepage's card.`);
+  if (!/\{ email: &'a str \}/.test(text(lookupRust.params ?? []))) throw new Error(`lib/home-examples.ts: the unique-keys card's Rust parameter is no longer \`email: &str\`; update the homepage's card.`);
+  const module = lookup.file.replace(/\.sql$/, '');
+  const overview = {
+    ts: lines(
+      [
+        `import getUser from "./${lookup.file}";`,
+        'const user = await getUser.run(db, { email });',
+        `// ^? ${text(lookup.returns)}`,
+      ].join('\n'),
+      'ts',
+    ),
+    rs: lines(
+      [
+        `let user = ${module}::Query { email }`,
+        '    .run(&pool).await?;',
+        `// ^? Option<{ ${rowFields} }>`,
+      ].join('\n'),
+      'rust',
+    ),
+  };
+
   const data: HomeData = {
     examples,
+    overview,
     edit,
     error,
     drivers,
     // The hero shows the statement without the docs' leading comment, which points at the hovers.
-    intro: { ...statement(intro.node.value.replace(/^(?:--[^\n]*\n)+/, ''), pageTables.postgres ?? new Map()), ts: lines(ts, 'ts'), type: lines(`const author: ${formatType(resultType(row, cardinality), 44)}`, 'ts') },
+    intro: {
+      ...statement(intro.node.value.replace(/^(?:--[^\n]*\n)+/, ''), pageTables.postgres ?? new Map()),
+      ts: lines(ts, 'ts'),
+      type: lines(`const author: ${formatType(resultType(row, cardinality), 44)}`, 'ts'),
+      rs: lines(rs, 'rust'),
+      completion,
+      heroRs: lines(heroRs, 'rust'),
+      heroRsType: lines(heroRsType, 'rust'),
+      rowRs: lines(rowRs, 'rust'),
+    },
   };
   highlighter.dispose();
   return data;
@@ -239,7 +338,7 @@ export function homeExamples(): Plugin {
     async load(id) {
       if (id !== `\0${VIRTUAL}`) return;
       const site = process.cwd();
-      for (const file of [SECTION, INTRO, SETUP, USAGE, 'lib/sql-modules.json', 'lib/sql-errors.json']) this.addWatchFile(path.join(site, file));
+      for (const file of [SECTION, INTRO, SETUP, USAGE, 'lib/sql-modules.json', 'lib/sql-errors.json', 'lib/inference-captures.json']) this.addWatchFile(path.join(site, file));
       return `export default ${JSON.stringify(await buildHomeData(site))};`;
     },
   };

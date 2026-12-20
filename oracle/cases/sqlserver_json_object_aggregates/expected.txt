@@ -1,0 +1,10 @@
+correlated.sql: many () -> { id: int, costs: json { *: number(decimal) }? }
+documents.sql: one () -> { doc: json { all: { *: number(decimal) }?, wrapped: { *: number(decimal) }?, missing: [number(decimal)]?, present: { *: number(decimal) }, text: string? } }
+empty.sql: one () -> { costs: json { *: number(decimal) }?, quantities: json { *: int64? } }
+grouped.sql: many () -> { bucket: int, costs: json { *: number(decimal) }, quantities: json { *: int64? }, present: json { *: int64 } }
+native.sql: one () -> { costs: json { *: number(decimal) }? }
+nested.sql: one () -> { doc: json { by_tag: { *: { cost: number(decimal), qty: int64? } }? }, docs: json ({ prices?: { *: number(decimal) } })[]? }
+outer_group.sql: many () -> { id: int, costs: json { *: number(decimal) }? }
+outer_input.sql: at_most_one () -> { costs: json { *: number(decimal) }? }
+outer_rollup.sql: many () -> { id: int?, costs: json { *: number(decimal)? }? }
+outer_values.sql: many () -> { id: int, costs: json { *: number(decimal) }?, all_costs: json { *: number(decimal) }? }

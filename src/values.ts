@@ -28,6 +28,7 @@
 // This module runs in every generated module's process, so it names no Node type: a Buffer is
 // reached through `globalThis` where one exists.
 import { asList, bareName, holdsWholeArrays, isMysqlSet, namedFields, type EngineType } from "./engine-type.ts";
+import { validate } from "./json-schema.ts";
 import type { AnyClient, QueryModule } from "./execute.ts";
 import { lastOfEach } from "./row.ts";
 
@@ -60,14 +61,15 @@ export type Columns = readonly (readonly [name: string, kind: Kind, delimiter?: 
  * the codec `js.codecs.decimal` gives one (`decimal:number`, `decimal:decimal.js`, …); for an
  * array, `items` for its elements (`false` where they need nothing), the first of them by place in
  * `elements` where they differ, through nested arrays where `deep`, and `flat` where it is held to
- * one level; and `keys` for an object's fields, `others` for every key they don't name.
+ * one level; and `keys` for an object's fields, `others` for every key they don't name. A null
+ * element or named field skips the reading that applies everywhere else.
  */
 export type JsonNumbers =
   | "integer"
   | "unsigned"
   | JsonDecimal
-  | { readonly items: JsonNumbers | false; readonly elements?: readonly (JsonNumbers | null)[]; readonly deep?: true; readonly flat?: true }
-  | { readonly keys: readonly (readonly [key: string, at: JsonNumbers])[]; readonly others?: JsonNumbers };
+  | { readonly items: JsonNumbers | false; readonly elements?: readonly (JsonNumbers | null)[]; readonly deep?: true; readonly flat?: true; readonly nested?: readonly Parameters<typeof validate>[0][] }
+  | { readonly keys: readonly (readonly [key: string, at: JsonNumbers | null])[]; readonly others?: JsonNumbers };
 
 /** A decimal inside a JSON value: its digits, or the codec `js.codecs.decimal` gives it (src/codecs.ts). */
 export type JsonDecimal = "decimal" | `decimal:${string}`;
@@ -290,6 +292,9 @@ function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefine
   if ("items" in at) {
     if (!Array.isArray(v)) return v;
     if (at.flat === true && v.some(Array.isArray)) {
+      // A JSON tuple can stand beside a SQL array in a union. Only the tuple's own
+      // shape admits nesting; a multidimensional SQL array still fails the check.
+      if (at.nested?.some((schema) => validate(schema, v) === undefined)) return v;
       throw new DecodeError(`Column "${walk.column}" holds, inside its JSON, a Postgres array of more than one dimension, and its type has one: Reylo types a Postgres array with one dimension, which Postgres doesn't enforce. Write to_jsonb(<the array>) into the document to read it as JSON, or set allow_nested_arrays: true in .reylo.yaml to type it at any depth.`);
     }
     const { items, elements = [] } = at;
@@ -309,6 +314,8 @@ function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefine
     }
     return v;
   }
+  // An array in another arm of a union has indexes, not object keys.
+  if (Array.isArray(v)) return v;
   const o = v as Record<string, unknown>;
   const each = (key: string, inner: JsonNumbers) => {
     let value: unknown;
@@ -322,7 +329,7 @@ function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefine
     if (key === "__proto__") Object.defineProperty(o, key, { value, writable: true, enumerable: true, configurable: true });
     else o[key] = value;
   };
-  for (const [key, inner] of at.keys) if (Object.prototype.hasOwnProperty.call(o, key)) each(key, inner);
+  for (const [key, inner] of at.keys) if (inner !== null && Object.prototype.hasOwnProperty.call(o, key)) each(key, inner);
   if (at.others !== undefined) {
     const named = new Set(at.keys.map(([key]) => key));
     for (const key of Object.keys(o)) if (!named.has(key)) each(key, at.others);

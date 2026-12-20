@@ -1,0 +1,1 @@
+select o.region, jsonb_agg(json_array(select h.tag from holdings h where h.owner_id = o.id)) as tags, max(json_array(select h.tag from holdings h where h.owner_id = o.id)::text) as longest from owners o group by o.region

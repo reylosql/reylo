@@ -410,6 +410,10 @@ fn dotted_name_end(b: &[u8], start: usize) -> usize {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Last {
     Other,
+    /// SQL Server's JSON_OBJECT or JSON_OBJECTAGG. Within its parentheses a colon after
+    /// a key separates it from its value; after that, a colon can only open a parameter.
+    JsonKey(usize),
+    JsonValue,
     /// What may end an operand or a clause that an operand follows: a name other than `array`,
     /// `operator`, `on` and `with`, which may be a keyword (`select :a`), a quoted name or a `)`,
     /// which may end a table's name or column list (`insert into "T" (a) :p::rows(…)`). A colon
@@ -780,6 +784,17 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
                     last = Last::Type;
                     continue;
                 }
+                // The colon in `json_objectagg(tag :cost)` is part of T-SQL, as it is
+                // in `json_object('items':json_objectagg(…))`. A parameter can stand
+                // on either side (`json_object(:key : :value)`).
+                if !matches!(last, Last::Other | Last::Subscript) {
+                    if let Some(key @ Last::JsonKey(0)) = parens.last_mut() {
+                        *key = Last::JsonValue;
+                        i += 1;
+                        last = Last::Other;
+                        continue;
+                    }
+                }
                 // The `:` of a ClickHouse conditional, `c ? a : b`: the first after its `?` that
                 // a whole operand stands before. A name and a cast may follow it, and are no
                 // parameter (`c ? a :b::String`); a `:` inside the operand opens one
@@ -1022,6 +1037,16 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
                 let qualified = i > 0 && b[i - 1] == b'.';
                 last = if c.is_ascii_digit() {
                     Last::Operand
+                } else if sqlserver && (word.eq_ignore_ascii_case("json_object") || word.eq_ignore_ascii_case("json_objectagg")) {
+                    Last::JsonKey(0)
+                } else if let Some(Last::JsonKey(cases)) = parens.last_mut() {
+                    // A CASE key may read parameters before its matching END.
+                    if !qualified && word.eq_ignore_ascii_case("case") {
+                        *cases += 1;
+                    } else if !qualified && word.eq_ignore_ascii_case("end") {
+                        *cases = cases.saturating_sub(1);
+                    }
+                    Last::Word
                 } else if word.eq_ignore_ascii_case("array") {
                     Last::Other
                 } else if !qualified && ["operator", "on", "with"].iter().any(|clause| word.eq_ignore_ascii_case(clause)) {
@@ -1030,6 +1055,11 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
                     Last::Word
                 };
                 i = end;
+            }
+            b',' if parens.last() == Some(&Last::JsonValue) => {
+                *parens.last_mut().unwrap() = Last::JsonKey(0);
+                i += 1;
+                last = Last::Other;
             }
             b'(' => {
                 parens.push(last);
@@ -1666,6 +1696,21 @@ mod tests {
         // as a quoted name, the alias of `arr`.
         assert_eq!(names("select arr[:lo] from t", Dialect::Mysql), ["lo"]);
         assert!(names("select arr[:lo] from t", Dialect::Sqlite).is_empty());
+    }
+
+    #[test]
+    fn sql_server_object_colons_separate_only_after_a_key() {
+        for name in ["json_object", "JSON_OBJECTAGG"] {
+            for key in ["'k'", "N'k'", "[a:b]", "t.tag", "lower(t.tag)", "(t.tag)", "tag /* key */"] {
+                for gap in ["", " ", " /* gap */ "] {
+                    let sql = format!("select {name}({key}{gap}:v) from t where id = :id");
+                    assert_eq!(names(&sql, Dialect::Sqlserver), ["id"], "{sql}");
+                }
+            }
+        }
+        assert_eq!(names("select json_object('a':json_objectagg(tag :v), 'b': :param, :key : :value) from t", Dialect::Sqlserver), ["param", "key", "value"]);
+        assert_eq!(names("select json_objectagg(case when :x = 1 then :y else :z end:coalesce(v, :n)) from t", Dialect::Sqlserver), ["x", "y", "z", "n"]);
+        assert_eq!(names("select json_objectagg(@tag :v) from t where id = @id", Dialect::Sqlserver), ["tag", "id"]);
     }
 
     #[test]

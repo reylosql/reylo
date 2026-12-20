@@ -15,6 +15,7 @@ Turso Cloud runs libSQL, a fork of SQLite, so everything on the [SQLite](https:/
 | libSQL's own SQL | Vector columns and indexes, the vector functions, `vector_top_k` and `alter table … alter column` ([Vectors](https://reylo.dev/docs/turso#vectors)) |
 | Extensions | The functions of the sqlean extensions Turso Cloud loads ([Extensions](https://reylo.dev/docs/turso#extensions)) |
 | Turso's own engine's SQL | Full-text search, string UUIDs and time functions ([Turso's own engine](https://reylo.dev/docs/turso#turso-engine)) |
+| Rust | Types against the same local file. Apps on Turso's own engine, the `turso` crate, aren't supported yet. Neither is Turso Cloud, since sqlx has no libSQL client |
 
 ```sql
 create table users (

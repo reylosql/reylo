@@ -84,3 +84,10 @@ INSERT INTO t2_996 VALUES (1);
 -- values_first.sql (review of reylosql/reylo#996): the server refuses the parameter as a column, so the types are read with a value, and with every table read as empty one value that works gives an array and another no branch.
 
 -- one_value_fails.sql (review of reylosql/reylo#996): with every table read as empty one value that works with the rows gives an array and another fails, and that other gives no branch with t1_996 alone read as empty.
+
+-- aggregate_compared.sql, aggregate_in_condition.sql, aggregate_beside_clock.sql and aggregate_around_clock.sql: a condition that compares an aggregate is no constant, and one on now() settles only its own choice, which stands beside the aggregate or inside it: each returns the aggregate's one row. unused_parameter.sql: a WITH item nothing reads, which the server leaves out with the parameter in it.
+CREATE TABLE t1_3 (c0 Int32) ENGINE = MergeTree ORDER BY c0;
+
+-- guarded_scalar.sql: a value read only where the table holds one row, else a zero. With three rows the server drops the guarded branch, whose scalar subquery returns several rows, as it reads the statement, and the parameter with it; both branches are an Int64.
+CREATE TABLE t2_3 (c0 Int32) ENGINE = MergeTree ORDER BY c0;
+INSERT INTO t2_3 (c0) VALUES (7), (8), (9);

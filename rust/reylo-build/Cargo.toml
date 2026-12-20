@@ -9,7 +9,7 @@ homepage.workspace = true
 readme = "README.md"
 keywords = ["sql", "sqlx", "codegen", "postgres", "build-script"]
 categories = ["database", "development-tools::build-utils"]
-description = "Reylo's Rust modules: a statement's analysis as Query, Row and run on sqlx, which #[reylo::query] expands to, reylo generate:rust-sqlx writes to files, and a build script writes into Cargo's OUT_DIR."
+description = "Reylo's Rust modules: a statement's analysis as Query, Row and run on sqlx, which #[reylo::sql] expands to, reylo generate:rust-sqlx writes to files, and a build script writes into Cargo's OUT_DIR."
 
 [features]
 # A build script's modules (`rust_sqlx()`), on Postgres.

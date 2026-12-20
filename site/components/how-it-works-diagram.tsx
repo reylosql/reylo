@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { SHOW_RUST } from '@/lib/languages';
 
 // The site's theme variables, so the figure follows the light and dark themes as the text does.
 const color = {
@@ -12,10 +13,13 @@ const color = {
 const mono = 'var(--font-code), ui-monospace, monospace';
 const sans = 'var(--font-text), ui-sans-serif, system-ui, sans-serif';
 
+type DiagramNode = { title: string; note: string; accent?: boolean };
+type DiagramLeg = { request: string; code: boolean; answer: string };
+
 type DiagramCopy = {
   label: string;
-  nodes: readonly { title: string; note: string; accent?: boolean }[];
-  legs: readonly { request: string; code: boolean; answer: string }[];
+  nodes: readonly [DiagramNode, DiagramNode, DiagramNode];
+  legs: readonly [DiagramLeg, DiagramLeg];
   rowWidths: readonly [number, number, number];
 };
 
@@ -34,7 +38,7 @@ const TS_COPY: DiagramCopy = {
   rowWidths: [128, 116, 236],
 };
 
-const GENERIC_COPY: DiagramCopy = {
+const BOTH_COPY: DiagramCopy = {
   label:
     'How Reylo types a SQL query. Your SQL queries go through the Reylo inference engine. Reylo has your database (Postgres, MySQL, SQLite, ClickHouse, or SQL Server) prepare each statement without running it, reads the catalog, and returns the types of its parameters and result.',
   nodes: [
@@ -82,7 +86,7 @@ function Arrow({ x1, y1, x2, y2 }: { x1: number; y1: number; x2: number; y2: num
  * of components/mark.tsx), as tall as the name's capitals, so that the mark's flat top and bottom
  * sit on the cap line and the baseline; 10.9 is Inter's cap height at 15px.
  */
-function NodeTitle({ x, y, node }: { x: number; y: number; node: DiagramCopy['nodes'][number] }) {
+function NodeTitle({ x, y, node }: { x: number; y: number; node: DiagramNode }) {
   if (!node.accent) {
     return <Text x={x} y={y} anchor="middle" size={15} weight={600} fill={color.headings}>{node.title}</Text>;
   }
@@ -122,14 +126,14 @@ function Stack({ w, copy }: { w: number; copy: DiagramCopy }) {
     <g>
       {copy.nodes.map((node, i) => (
         <g key={node.title}>
-          <Box x={0.5} y={ys[i]} w={w - 1} h={boxHeight} accent={node.accent} />
-          <NodeTitle x={middle} y={ys[i] + 28} node={node} />
-          <Text x={middle} y={ys[i] + 48} anchor="middle" size={12.5}>{node.note}</Text>
+          <Box x={0.5} y={ys[i]!} w={w - 1} h={boxHeight} accent={node.accent} />
+          <NodeTitle x={middle} y={ys[i]! + 28} node={node} />
+          <Text x={middle} y={ys[i]! + 48} anchor="middle" size={12.5}>{node.note}</Text>
         </g>
       ))}
       {copy.legs.map((leg, i) => {
-        const from = ys[i] + boxHeight + 10;
-        const to = ys[i + 1] - 10;
+        const from = ys[i]! + boxHeight + 10;
+        const to = ys[i + 1]! - 10;
         const baseline = (from + to) / 2 + 4;
         return (
           <g key={leg.request}>
@@ -156,7 +160,7 @@ function Wide({ copy }: { copy: DiagramCopy }) {
   const w = 672;
   const { rowWidths } = copy;
   const gap = (w - 1 - rowWidths.reduce((a, b) => a + b, 0)) / 2;
-  const xs = [0.5, 0.5 + rowWidths[0]! + gap, 0.5 + rowWidths[0]! + rowWidths[1]! + 2 * gap];
+  const xs = [0.5, 0.5 + rowWidths[0] + gap, 0.5 + rowWidths[0] + rowWidths[1] + 2 * gap];
   const y = 0.5;
   const middle = y + rowHeight / 2;
   return (
@@ -196,15 +200,16 @@ function Narrow({ copy }: { copy: DiagramCopy }) {
 }
 
 /**
- * The diagram that opens Inference: a `.sql` import through TypeScript, Reylo and the database,
- * and the types that come back. `generic` generalizes the first node to "Your SQL queries" for the
- * homepage. A container query picks the form: the wide one from a 588px column (drawn for the
- * page's 672px, where its text is the size it was drawn at, and no smaller than 10.5px at 588px),
- * and the stacked one below that, kept to 400px so that it does not grow larger than the page's
- * text on a small tablet. `stacked` draws the stacked one at any width, centred.
+ * The diagram that opens Inference: a query through the compiler/editor, Reylo, and the database,
+ * and the types that come back. A container query picks the form: the wide one from a 588px column
+ * (drawn for the page's 672px, where its text is the size it was drawn at, and no smaller than
+ * 10.5px at 588px), and the stacked one below that, kept to 400px so that it does not grow larger
+ * than the page's text on a small tablet. `stacked` draws the stacked one at any width, centred, for
+ * a column beside other content; `typescriptOnly` keeps the TypeScript 7.1 content mapper wording
+ * for `/typescript`.
  */
-export function HowItWorksDiagram({ stacked, generic = false }: { stacked?: boolean; generic?: boolean }) {
-  const copy = generic ? GENERIC_COPY : TS_COPY;
+export function HowItWorksDiagram({ stacked, typescriptOnly = false }: { stacked?: boolean; typescriptOnly?: boolean }) {
+  const copy = !SHOW_RUST || typescriptOnly ? TS_COPY : BOTH_COPY;
   if (stacked) {
     return (
       <figure className="mx-auto my-0 max-w-[400px]">

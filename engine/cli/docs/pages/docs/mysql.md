@@ -1,14 +1,14 @@
 # MySQL
 
-> How Reylo infers types from SQL queries on MySQL. Each column's type in TypeScript, null values, row counts, parameters, drivers and limits.
+> How Reylo infers types from SQL queries on MySQL. Each column's type in TypeScript and Rust, null values, row counts, parameters, drivers and limits.
 
-[Reylo](https://reylo.dev/) is an engine that infers the types of SQL queries from your live database, for TypeScript.
+[Reylo](https://reylo.dev/) is an engine that infers the types of SQL queries from your live database, for TypeScript and Rust.
 
 | | |
 | --- | --- |
 | MySQL versions | 8.0.38 or later; tested on 8.0.38 and 8.4 |
 | Connection | A `mysql://` URL in `DATABASE_URL` or [`direct_url`](https://reylo.dev/docs/configuration#direct_url) |
-| Drivers | `mysql2`, `mariadb`, PlanetScale and `Bun.sql`, Drizzle over `mysql2` or PlanetScale, Knex over `mysql2` or `mariadb`, and Effect over `@effect/sql-mysql2` ([Drivers](https://reylo.dev/docs/mysql#drivers)) |
+| Drivers | In TypeScript, `mysql2`, `mariadb`, PlanetScale and `Bun.sql`, Drizzle over `mysql2` or PlanetScale, Knex over `mysql2` or `mariadb`, and Effect over `@effect/sql-mysql2` ([Drivers](https://reylo.dev/docs/mysql#drivers)); in Rust, sqlx |
 | Type checking | Reylo's engine connects to MySQL itself, so your project needs no driver for it |
 | Migrations | Declarative `schema.sql` diffing, lock and table-copy guards, shadow-DB dry runs, and programmatic `migrate(pool)` ([MySQL migrations](https://reylo.dev/docs/migrate/mysql)) |
 
@@ -54,7 +54,7 @@ Reylo sends each query to your live database [prepared](https://dev.mysql.com/do
 
 ## Data types
 
-Each MySQL type has one TypeScript type.
+Each MySQL type has one TypeScript type and one Rust type.
 
 **TypeScript**
 
@@ -76,10 +76,39 @@ In TypeScript, `.run()` returns the same value for a type on every driver. The e
 | `TIME` | `string` | `"10:00:00"` |
 | `JSON` | `Json` | `{ a: 1 }` |
 | `JSON` a JSON Schema `CHECK` holds | what the schema admits | `{ x: 10 }` |
-| `json_object(…)`, `json_array(…)`, `json_arrayagg(…)` | the object, tuple, or array it builds | `{ total: 12.5 }` |
+| `json_object(…)`, `json_array(…)`, `json_arrayagg(…)`, `json_objectagg(…)` | the object, tuple, or array it builds | `{ total: 12.5 }` |
 | `BINARY`, `VARBINARY`, `BLOB`, `BIT` wider than 1 | `Uint8Array` | `Uint8Array.of(1, 2, 255)` |
 | `GEOMETRY` | `unknown` | its bytes, a `Uint8Array` |
 | `VECTOR` | `number[]` | `[1, 2.5, -3]` |
+
+**Rust**
+
+In Rust, `#[reylo::sql]` writes these types:
+
+| SQL type | Rust |
+| --- | --- |
+| `TINYINT`, `SMALLINT`, `MEDIUMINT`, `INT`, `YEAR` | `i8`, `i16`, `i32`, `i32`, `u16`; `u8` to `u32` when `UNSIGNED` |
+| `BIGINT`, `BIGINT UNSIGNED`, `COUNT(*)` | `i64`, `u64` |
+| `BOOLEAN` (a `TINYINT(1)`), `BIT(1)` | `bool` |
+| A comparison, `IS NULL`, `IN`, `BETWEEN`, `LIKE`, `EXISTS`, `NOT`, `AND`, `OR` | `bool` |
+| `DECIMAL`, `SUM(…)`, `AVG(…)`, `/` | `rust_decimal::Decimal` or `bigdecimal::BigDecimal` |
+| `FLOAT`, `DOUBLE` | `f32`, `f64` |
+| `CHAR`, `VARCHAR`, `TEXT` | `String` |
+| `ENUM` | an enum the module holds |
+| `SET` | `String`, its labels joined by commas |
+| `DATE` | `chrono::NaiveDate`, or `time::Date` |
+| `DATETIME`, `TIMESTAMP` | `chrono::NaiveDateTime` or `time::PrimitiveDateTime`; `chrono::DateTime<Utc>` or `time::OffsetDateTime` |
+| `TIME` | sqlx's `MySqlTime` |
+| `JSON` | `serde_json::Value` |
+| `JSON` a JSON Schema `CHECK` holds | sqlx's `Json` of what the schema admits |
+| `json_object(…)`, `json_arrayagg(…)`, `json_objectagg(…)` | sqlx's `Json` of what it builds (`BTreeMap<String, V>` for `json_objectagg`) |
+| `json_array(…)` | `serde_json::Value`, or sqlx's `Json<Vec<serde_json::Value>>` for `json_array()`; a `DECIMAL` inside [fails to compile](https://reylo.dev/docs/rust#json) |
+| `BINARY`, `VARBINARY`, `BLOB` | `Vec<u8>` |
+| `BIT` wider than 1 | `u64` |
+| `GEOMETRY` | `Vec<u8>` |
+| `VECTOR` | `Vec<f32>` (sqlx 0.9; on sqlx 0.8, cast to `binary`) |
+
+The decimal and date types come from the [features you turn on](https://reylo.dev/docs/rust#install).
 
 In TypeScript, each example below pairs a SQL value with the value `.run()` returns for it: `select <SQL> as v` returns the row `{ v: <JavaScript> }`.
 
@@ -237,7 +266,7 @@ const rows = await events.run(db);
 select kind, payload from events
 ```
 
-JSON your query builds with `json_object`, `json_array`, and `json_arrayagg` is typed from what you put in it:
+JSON your query builds with `json_object`, `json_array`, `json_arrayagg`, and `json_objectagg` is typed from what you put in it:
 
 `main.ts`:
 
@@ -324,7 +353,7 @@ MySQL writes text in `utf16`, `utf16le`, `utf32`, or `ucs2` into JSON as its byt
 
 **Where a schema's type applies**
 
-A schema's type reaches the column when you select it straight from its table, and inside `json_object`, `json_array`, or `json_arrayagg`. Anywhere else, such as through a subquery or in an expression, it's `Json`.
+A schema's type reaches the column when you select it straight from its table, and inside `json_object`, `json_array`, `json_arrayagg`, or `json_objectagg`. Anywhere else, such as through a subquery or in an expression, it's `Json`.
 
 MySQL:
 
@@ -341,9 +370,9 @@ void
 { wrapped: { p: { x: number; code?: string } }; x: Json }[]
 ```
 
-**An empty array as a default**
+**An empty array or object as a default**
 
-Over no rows, `json_arrayagg` returns `NULL`. A default of an empty array keeps the array's type:
+Over no rows, `json_arrayagg` and `json_objectagg` return `NULL`. With `coalesce` or `ifnull`, `json_object()` or `cast('{}' as json)` keeps an object's type, and `json_array()` keeps an array's. Without `group by`, any other JSON default leaves it `Json`. Under `group by`, the aggregate is never `NULL`, so any JSON default keeps its type. A plain string like `'{}'` makes the value `string`, or `Json` inside built JSON without `group by`.
 
 MySQL:
 
@@ -559,7 +588,8 @@ MySQL has no `::` casts, so Reylo turns `:p::type` into MySQL's `CAST`. It also 
 | `::int`, `::bigint`, `::smallint` | `CAST(? AS SIGNED)` |
 | `::int unsigned` | `CAST(? AS UNSIGNED)` |
 | `::numeric(10,2)`, `::decimal(10,2)` | `CAST(? AS DECIMAL(10,2))` |
-| `::real`, `::double precision` | `CAST(? AS FLOAT)`, `CAST(? AS DOUBLE)` |
+| `::real`, `::float`, `::float(1)` to `::float(24)` | `CAST(? AS FLOAT)` |
+| `::double precision`, `::float(25)` to `::float(53)` | `CAST(? AS DOUBLE)` (`::float(n)` outside 1 to 53 is refused) |
 | `::text`, `::varchar(20)`, `::uuid` | `?`, typed as text, since it then takes the collation of the column it meets |
 | `::date`, `::time`, `::datetime` | `CAST(? AS DATE)`, `CAST(? AS TIME)`, `CAST(? AS DATETIME(6))` |
 | `::json` | `CAST(? AS JSON)` |

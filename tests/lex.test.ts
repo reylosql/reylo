@@ -20,6 +20,7 @@ test("the engine's lexer answers alike through its long-lived child and its one-
     ["select [a'b] as x, :p as p, [c'd?] as y, [n:m] from t where z = :z", "sqlite", ["p", "z"]],
     ["merge t using s on t.id = s.id when matched then update set v = :v output $action, inserted.[a:b], @@rowcount, $12.50, geography::Point(:lat, 1, 4326);", "sqlserver", ["v", "lat"]],
     ["select @a$b#c, @g.STDistance(@h) from t", "sqlserver", ["a$b#c", "g", "h"]],
+    ["select json_object('a':json_objectagg(tag :v), 'b': :amount, :key : :value) from t", "sqlserver", ["amount", "key", "value"]],
     ["declare @since datetime2 = dateadd(day, -@days, sysutcdatetime()), @t table (id int); select id from orders where placed_at > @since and user_id = @user", "sqlserver", ["days", "user"]],
     ["declare @a int = case when @flag = 1 then 2 else 3 end, @b int = 4; select @b as b", "sqlserver", ["flag"]],
     ["select [a]]:b] as x, N'it''s :y', e'\\' as z, :p from [t]", "sqlserver", ["p"]],

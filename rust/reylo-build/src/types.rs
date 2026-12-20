@@ -28,6 +28,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub enum Leaf {
     /// As sqlx decodes and encodes its type.
     Plain,
+    /// Like Plain, but constructing a Postgres composite requires the generated struct.
+    Composite,
     /// Decoded through `reylo::Exact`, which refuses what the type cannot hold.
     Exact,
     /// One of a list of values: decoded as text and read as the enum's variant, bound as its value.
@@ -170,7 +172,7 @@ impl Shape {
     /// Whether a value of the decode type is already the field's value.
     pub fn decoded_as_is(&self) -> bool {
         match self {
-            Shape::Leaf { leaf, .. } => matches!(leaf, Leaf::Plain | Leaf::Json(_) | Leaf::Declared(_)),
+            Shape::Leaf { leaf, .. } => matches!(leaf, Leaf::Plain | Leaf::Composite | Leaf::Json(_) | Leaf::Declared(_)),
             Shape::Option(s) | Shape::Vec(s) => s.decoded_as_is(),
         }
     }
@@ -506,7 +508,7 @@ impl Types {
             match &t.kind {
                 Kind::Struct(s) => {
                     let ident = self.pg_composite(t, s, label)?;
-                    return Ok(Shape::Leaf { ty: quote!(#ident), leaf: Leaf::Plain, enumeration: None });
+                    return Ok(Shape::Leaf { ty: quote!(#ident), leaf: Leaf::Composite, enumeration: None });
                 }
                 Kind::Range(r) => return self.pg_range(t, &r.subtype, label),
                 Kind::Multirange(r) => return self.pg_multirange(&r.subtype, label, at),
@@ -1842,10 +1844,10 @@ fn json_key_ident(key: &str) -> Option<Ident> {
     if name.starts_with(|c: char| c.is_ascii_digit()) {
         name.insert(0, '_');
     }
-    if name.is_empty() || name.chars().all(|c| c == '_') || matches!(name.as_str(), "self" | "Self" | "super" | "crate") {
+    if name.chars().all(|c| c == '_') {
         return None;
     }
-    Some(syn::parse_str::<Ident>(&name).unwrap_or_else(|_| Ident::new_raw(&name, Span::call_site())))
+    crate::field_ident(&name, Span::call_site()).ok()
 }
 
 /// An enum of `values` named `ident`, with `reylo::Enum` (of the Postgres type `type_name`, or of
@@ -2040,8 +2042,7 @@ fn unquoted(part: &str) -> String {
 
 /// A schema's name as a Rust module's, written raw where it is a keyword; none where it is no name.
 fn module_name(schema: &str) -> Option<String> {
-    let valid = !schema.is_empty() && schema.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !schema.starts_with(|c: char| c.is_ascii_digit()) && !matches!(schema, "self" | "Self" | "super" | "crate" | "_");
-    valid.then(|| if syn::parse_str::<Ident>(schema).is_ok() { schema.to_string() } else { format!("r#{schema}") })
+    crate::field_ident(schema, Span::call_site()).ok().map(|ident| ident.to_string())
 }
 
 /// The smallest Rust float whose exponent and mantissa are both at least these widths.

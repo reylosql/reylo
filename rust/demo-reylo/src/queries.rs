@@ -4,22 +4,22 @@
 use sqlx::PgPool;
 
 /// A left join under `order by`: bob has no posts, so his title is NULL.
-#[reylo::query("select u.name, p.title from users u left join posts p on p.author_id = u.id order by u.name, p.id")]
+#[reylo::sql("select u.name, p.title from users u left join posts p on p.author_id = u.id order by u.name, p.id")]
 pub mod names_and_titles {}
 
 /// `count(*)`: exactly one row, never NULL.
-#[reylo::query("select count(*) as n from users")]
+#[reylo::sql("select count(*) as n from users")]
 pub mod count_users {}
 
 /// `coalesce` of a nullable column and a NOT NULL one: never NULL.
-#[reylo::query("select coalesce(nickname, name) as display from users order by id")]
+#[reylo::sql("select coalesce(nickname, name) as display from users order by id")]
 pub mod display_names {}
 
-#[reylo::query("select title from posts where author_id = :author order by id")]
+#[reylo::sql("select title from posts where author_id = :author order by id")]
 pub mod titles_by_author {}
 
 // An equality on the primary key: at most one row. The crate's own methods sit with the query.
-#[reylo::query(r#"
+#[reylo::sql(r#"
     -- One user, by id.
     select id, name, nickname
     from users
@@ -34,42 +34,42 @@ pub mod get_user {
 }
 
 /// JSON the statement builds, typed field by field.
-#[reylo::query(
+#[reylo::sql(
     "select jsonb_build_object('id', u.id, 'name', u.name, 'titles', (select coalesce(jsonb_agg(p.title order by p.id), '[]') from posts p where p.author_id = u.id)) as profile from users u where u.id = :id"
 )]
 pub mod get_profile {}
 
 /// An array column: Postgres lets any element be NULL, so each is an Option.
-#[reylo::query("select tags from posts order by id")]
+#[reylo::sql("select tags from posts order by id")]
 pub mod post_tags {}
 
 /// An enum, a timestamptz, a uuid, a numeric and an interval, each its Rust type.
-#[reylo::query("select mood, joined, token, balance, joined - joined as since from users where id = :id")]
+#[reylo::sql("select mood, joined, token, balance, joined - joined as since from users where id = :id")]
 pub mod user_details {}
 
 /// An enum parameter, of the enum type the module holds.
-#[reylo::query("select name from users where mood = :mood order by id")]
+#[reylo::sql("select name from users where mood = :mood order by id")]
 pub mod users_by_mood {}
 
 /// A write with no `returning`: `run` gives how many rows changed.
-#[reylo::query("update users set nickname = :nickname where id = :id")]
+#[reylo::sql("update users set nickname = :nickname where id = :id")]
 pub mod set_nickname {}
 
 /// A column a CHECK limits to a list of values: an enum of them.
-#[reylo::query("select id, status from posts order by id")]
+#[reylo::sql("select id, status from posts order by id")]
 pub mod post_statuses {}
 
 /// Values the statement names: an enum of each list, which casts into an enum with more values, or
 /// into a Postgres enum type that has them all.
-#[reylo::query("select id, case when id = 1 then 'done' else 'todo' end as state, case when id = 1 then 'sad' else 'ok' end as mood from users order by id")]
+#[reylo::sql("select id, case when id = 1 then 'done' else 'todo' end as state, case when id = 1 then 'sad' else 'ok' end as mood from users order by id")]
 pub mod planned_states {}
 
 /// A parameter of a column a CHECK limits to three values.
-#[reylo::query("update tasks set state = :state where id = :id")]
+#[reylo::sql("update tasks set state = :state where id = :id")]
 pub mod set_task_state {}
 
 /// A column a CHECK lists 200 values for, whose enum casts into the crate's.
-#[reylo::query("select code from codes")]
+#[reylo::sql("select code from codes")]
 pub mod all_codes {}
 
 #[reylo::reflect("codes.code")]
@@ -84,7 +84,7 @@ pub enum PostStatus {
 }
 
 /// The crate's enum for a column, the rest of the row as the module types it.
-#[reylo::query("select id, title, status from posts where id = :id")]
+#[reylo::sql("select id, title, status from posts where id = :id")]
 pub mod get_post {
     #[derive(Debug)]
     pub struct Row {
@@ -93,7 +93,7 @@ pub mod get_post {
 }
 
 /// The crate's enum for a parameter.
-#[reylo::query("update posts set status = :status where id = :id")]
+#[reylo::sql("update posts set status = :status where id = :id")]
 pub mod set_post_status {
     pub struct Params {
         pub status: crate::queries::PostStatus,
@@ -117,7 +117,7 @@ pub struct UserMood {
     pub mood: Option<Mood>,
 }
 
-#[reylo::query("select id, mood from users order by id")]
+#[reylo::sql("select id, mood from users order by id")]
 pub mod user_moods {
     pub use crate::queries::UserMood as Row;
 }
@@ -143,27 +143,27 @@ pub async fn user_page(pool: &PgPool, id: i32) -> sqlx::Result<Option<UserPage>>
 }
 
 /// The geometric types and hstore, each sqlx's own type.
-#[reylo::query("select pin, area, route, outline, reach, edge, axis, attrs from places where id = :id")]
+#[reylo::sql("select pin, area, route, outline, reach, edge, axis, attrs from places where id = :id")]
 pub mod get_place {}
 
 /// A point and an hstore as parameters.
-#[reylo::query("update places set pin = :pin, attrs = :attrs where id = :id")]
+#[reylo::sql("update places set pin = :pin, attrs = :attrs where id = :id")]
 pub mod move_place {}
 
 /// A function that returns nothing, as `()`.
-#[reylo::query("select pg_sleep(0) as slept")]
+#[reylo::sql("select pg_sleep(0) as slept")]
 pub mod nap {}
 
 /// An array parameter: a `Vec` of its element type, none of them NULL.
-#[reylo::query("select id from users where id <> all(:skip::int[]) order by id")]
+#[reylo::sql("select id from users where id <> all(:skip::int[]) order by id")]
 pub mod users_but {}
 
 /// pgvector's `vector`, read and bound as the crate's own `pgvector::Vector`.
-#[reylo::query("select id, embedding from items order by embedding <-> :near limit 1")]
+#[reylo::sql("select id, embedding from items order by embedding <-> :near limit 1")]
 pub mod nearest_item {}
 
 /// A vector parameter the crate declares itself, bound through the same codec.
-#[reylo::query("select id from items order by embedding <-> :near limit 1")]
+#[reylo::sql("select id from items order by embedding <-> :near limit 1")]
 pub mod nearest_item_id {
     pub struct Params {
         pub near: pgvector::Vector,
@@ -171,7 +171,7 @@ pub mod nearest_item_id {
 }
 
 /// A vector parameter the crate declares as another type sqlx binds, cast in the statement.
-#[reylo::query("select :near::vector::text as near")]
+#[reylo::sql("select :near::vector::text as near")]
 pub mod vector_text {
     pub struct Params {
         pub near: Vec<f32>,
@@ -179,11 +179,11 @@ pub mod vector_text {
 }
 
 /// An enum type whose name is quoted mixed case, bound and read back.
-#[reylo::query("insert into resources (kind) values (:kind) returning id, kind")]
+#[reylo::sql("insert into resources (kind) values (:kind) returning id, kind")]
 pub mod insert_resource {}
 
 /// A vector parameter the crate declares under a name of its own, bound through the codec.
-#[reylo::query("select id from items order by embedding <-> :near limit 1")]
+#[reylo::sql("select id from items order by embedding <-> :near limit 1")]
 pub mod nearest_item_renamed {
     use pgvector::Vector as Embedding;
 
@@ -193,11 +193,11 @@ pub mod nearest_item_renamed {
 }
 
 /// An array of the quoted enum type, bound and read back.
-#[reylo::query("select :kinds::\"ResourceKind\"[] as kinds")]
+#[reylo::sql("select :kinds::\"ResourceKind\"[] as kinds")]
 pub mod resource_kinds {}
 
 /// A nullable array of vectors the crate declares, its elements bound through the codec.
-#[reylo::query("select :near::nullable(vector[])::text as shown")]
+#[reylo::sql("select :near::nullable(vector[])::text as shown")]
 pub mod vectors_text {
     pub struct Params {
         pub near: Option<Vec<pgvector::Vector>>,
@@ -205,7 +205,7 @@ pub mod vectors_text {
 }
 
 /// A vector parameter declared as text, bound as it is.
-#[reylo::query("select :v::vector::text as shown")]
+#[reylo::sql("select :v::vector::text as shown")]
 pub mod vector_from_text {
     pub struct Params {
         pub v: String,
@@ -213,7 +213,7 @@ pub mod vector_from_text {
 }
 
 /// An array of vectors declared with NULL elements, each one bound through the codec.
-#[reylo::query("select array_length(:vs::vector[], 1) as n")]
+#[reylo::sql("select array_length(:vs::vector[], 1) as n")]
 pub mod count_vectors {
     pub struct Params {
         pub vs: Vec<Option<pgvector::Vector>>,
@@ -221,11 +221,11 @@ pub mod count_vectors {
 }
 
 /// A vector parameter beside columns that serde can write: the row derives `Serialize`.
-#[reylo::query("select vector_dims(:v::vector) as dimensions")]
+#[reylo::sql("select vector_dims(:v::vector) as dimensions")]
 pub mod dimensions {}
 
 /// A vector parameter declared as its values, with no cast: bound through the codec as a vector.
-#[reylo::query("select id from items order by embedding <-> :near limit 1")]
+#[reylo::sql("select id from items order by embedding <-> :near limit 1")]
 pub mod nearest_item_by_values {
     pub struct Params {
         pub near: Vec<f32>,
@@ -233,20 +233,20 @@ pub mod nearest_item_by_values {
 }
 
 /// Network and MAC addresses and bit strings, each sqlx's own type, behind reylo's feature for it.
-#[reylo::query("select id, addr, net, mac, flags, mask, nets from hosts where id = :id")]
+#[reylo::sql("select id, addr, net, mac, flags, mask, nets from hosts where id = :id")]
 pub mod get_host {}
 
 /// An inet, a macaddr and a bit string bound.
-#[reylo::query("select id from hosts where addr <<= :within and mac = :mac and flags = :flags")]
+#[reylo::sql("select id from hosts where addr <<= :within and mac = :mac and flags = :flags")]
 pub mod hosts_matching {}
 
 /// A cidr parameter, and an array of them, each bound as a cidr: one with bits set past its prefix
 /// is refused, where the server would zero them in a value bound as an inet.
-#[reylo::query("update hosts set net = :net, nets = :nets where id = :id")]
+#[reylo::sql("update hosts set net = :net, nets = :nets where id = :id")]
 pub mod set_networks {}
 
 /// A cidr parameter the crate declares itself, bound as a cidr too.
-#[reylo::query("select :net::cidr::text as shown")]
+#[reylo::sql("select :net::cidr::text as shown")]
 pub mod cidr_text {
     pub struct Params {
         pub net: reylo::sqlx::types::ipnetwork::IpNetwork,
@@ -254,15 +254,15 @@ pub mod cidr_text {
 }
 
 /// A MAC address beside columns that serde can write: the row derives `Serialize`.
-#[reylo::query("select id, mac from hosts order by id")]
+#[reylo::sql("select id, mac from hosts order by id")]
 pub mod macs {}
 
 /// pgvector's `halfvec`, read and bound as the crate's own `pgvector::HalfVector`.
-#[reylo::query("select id, half from halves order by half <-> :near limit 1")]
+#[reylo::sql("select id, half from halves order by half <-> :near limit 1")]
 pub mod nearest_half {}
 
 /// A halfvec parameter the crate declares itself, bound through the same codec.
-#[reylo::query("select :near::halfvec::text as shown")]
+#[reylo::sql("select :near::halfvec::text as shown")]
 pub mod halfvec_text {
     pub struct Params {
         pub near: pgvector::HalfVector,
@@ -270,11 +270,11 @@ pub mod halfvec_text {
 }
 
 /// A nullable array of halfvecs, each bound through the codec.
-#[reylo::query("select :near::nullable(halfvec[])::text as shown")]
+#[reylo::sql("select :near::nullable(halfvec[])::text as shown")]
 pub mod halfvecs_text {}
 
 /// A halfvec parameter declared as text, bound as it is.
-#[reylo::query("select :v::halfvec::text as shown")]
+#[reylo::sql("select :v::halfvec::text as shown")]
 pub mod halfvec_from_text {
     pub struct Params {
         pub v: String,
@@ -282,19 +282,19 @@ pub mod halfvec_from_text {
 }
 
 /// A domain over each of them, read as its base type.
-#[reylo::query("select addr, net, mac, flags, mask, half, embedding from domained where id = :id")]
+#[reylo::sql("select addr, net, mac, flags, mask, half, embedding from domained where id = :id")]
 pub mod get_domained {}
 
 /// A domain over each of them, bound as its base type: the cidr one declared a cidr.
-#[reylo::query("update domained set addr = :addr, net = :net, mac = :mac, flags = :flags, mask = :mask, half = :half, embedding = :embedding where id = :id")]
+#[reylo::sql("update domained set addr = :addr, net = :net, mac = :mac, flags = :flags, mask = :mask, half = :half, embedding = :embedding where id = :id")]
 pub mod set_domained {}
 
 /// Arrays of each domain, read by their elements' base types.
-#[reylo::query("select addrs, nets, macs, flags, masks, halves, embeddings from domain_arrays where id = :id")]
+#[reylo::sql("select addrs, nets, macs, flags, masks, halves, embeddings from domain_arrays where id = :id")]
 pub mod get_domain_arrays {}
 
 /// Arrays of each domain, bound as arrays of their base types: the cidr one declared a cidr[].
-#[reylo::query("update domain_arrays set addrs = :addrs, nets = :nets, macs = :macs, flags = :flags, masks = :masks, halves = :halves, embeddings = :embeddings where id = :id")]
+#[reylo::sql("update domain_arrays set addrs = :addrs, nets = :nets, macs = :macs, flags = :flags, masks = :masks, halves = :halves, embeddings = :embeddings where id = :id")]
 pub mod set_domain_arrays {}
 
 /// A key of the crate's own, which converts into the parameter's type.
@@ -308,11 +308,11 @@ impl From<UserId> for i64 {
 }
 
 /// A bigint parameter, the type the module writes.
-#[reylo::query("select :id::int8 + 1 as next")]
+#[reylo::sql("select :id::int8 + 1 as next")]
 pub mod next_id {}
 
 /// The same statement, its parameter declared as the crate's own key: bound as the bigint it converts into.
-#[reylo::query("select :id::int8 + 1 as next")]
+#[reylo::sql("select :id::int8 + 1 as next")]
 pub mod next_user_id {
     pub struct Params {
         pub id: crate::queries::UserId,
@@ -320,7 +320,7 @@ pub mod next_user_id {
 }
 
 /// The same statement, its parameter declared as a narrower integer, which converts too.
-#[reylo::query("select :id::int8 + 1 as next")]
+#[reylo::sql("select :id::int8 + 1 as next")]
 pub mod next_small_id {
     pub struct Params {
         pub id: i16,
@@ -328,11 +328,11 @@ pub mod next_small_id {
 }
 
 /// A JSON parameter, the type the module writes.
-#[reylo::query("select :doc::jsonb ->> 'name' as name")]
+#[reylo::sql("select :doc::jsonb ->> 'name' as name")]
 pub mod doc_name {}
 
 /// The same statement, its parameter declared as a struct of the crate's own, bound as the JSON serde writes.
-#[reylo::query("select :doc::jsonb ->> 'name' as name")]
+#[reylo::sql("select :doc::jsonb ->> 'name' as name")]
 pub mod user_doc_name {
     pub struct Params {
         pub doc: crate::queries::Profile,
@@ -349,7 +349,7 @@ pub type Ids = Vec<i32>;
 pub type MaybeName = Option<String>;
 
 /// An array parameter declared as an alias of a `Vec`.
-#[reylo::query("select id from users where id = any(:ids::int[]) order by id")]
+#[reylo::sql("select id from users where id = any(:ids::int[]) order by id")]
 pub mod users_in {
     pub struct Params {
         pub ids: crate::queries::Ids,
@@ -357,7 +357,7 @@ pub mod users_in {
 }
 
 /// A nullable parameter declared as an alias of an `Option`, on the text `set_nickname` runs.
-#[reylo::query("update users set nickname = :nickname where id = :id")]
+#[reylo::sql("update users set nickname = :nickname where id = :id")]
 pub mod rename_nickname {
     pub struct Params {
         pub nickname: crate::queries::MaybeName,
@@ -367,7 +367,7 @@ pub mod rename_nickname {
 /// An alias of an array of the crate's own enum, for an array of the Postgres enum type.
 pub type Moods = Vec<crate::queries::Mood>;
 
-#[reylo::query("select id from users where mood = any(:moods) order by id")]
+#[reylo::sql("select id from users where mood = any(:moods) order by id")]
 pub mod users_by_moods {
     pub struct Params {
         pub moods: crate::queries::Moods,
@@ -375,24 +375,24 @@ pub mod users_by_moods {
 }
 
 /// Bulk insert via `::rows(…)`: mixed present/omitted `?` defaults, nullable fields and Postgres enums.
-#[reylo::query("insert into users :users::rows(id int4 not null, name text not null, nickname text, mood mood, balance? numeric(10, 2) not null) returning id, name, nickname, mood, balance")]
+#[reylo::sql("insert into users :users::rows(id int4 not null, name text not null, nickname text, mood mood, balance? numeric(10, 2) not null) returning id, name, nickname, mood, balance")]
 pub mod insert_users {}
 
 /// Bulk insert with `?` array and CHECK-constrained defaults.
-#[reylo::query("insert into posts :posts::rows(author_id int4 not null, title text not null, tags? text[] not null, status? text not null) returning id, title, tags, status")]
+#[reylo::sql("insert into posts :posts::rows(author_id int4 not null, title text not null, tags? text[] not null, status? text not null) returning id, title, tags, status")]
 pub mod insert_posts {}
 
 /// `::rows(…)` in FROM position, named `rows` (avoiding `Row` collision), with bytea, non-finite float,
 /// geometric point, timestamptz and typed jsonb.
-#[reylo::query(r#"select r.id, r.raw, r.score, r.pin, r.when_at, r.meta from :rows::rows(id int4 not null, raw bytea not null, score float8 not null, pin point not null, when_at timestamptz not null, meta jsonb('{"type":"object","properties":{"tag":{"type":"string"}},"required":["tag"],"additionalProperties":false}') not null) as r order by r.id"#)]
+#[reylo::sql(r#"select r.id, r.raw, r.score, r.pin, r.when_at, r.meta from :rows::rows(id int4 not null, raw bytea not null, score float8 not null, pin point not null, when_at timestamptz not null, meta jsonb('{"type":"object","properties":{"tag":{"type":"string"}},"required":["tag"],"additionalProperties":false}') not null) as r order by r.id"#)]
 pub mod read_rows {}
 
 /// Single-row `::row(…)` in FROM position.
-#[reylo::query("select u.id, u.name from :user::row(id int4 not null, name text not null) as u")]
+#[reylo::sql("select u.id, u.name from :user::row(id int4 not null, name text not null) as u")]
 pub mod read_user_row {}
 
 /// `pgvector::Vector` inside `::rows(…)`, serialized through the module's vector wire helper.
-#[reylo::query("select v.id, v.emb from :vectors::rows(id int4 not null, emb vector(3) not null) as v order by v.id")]
+#[reylo::sql("select v.id, v.emb from :vectors::rows(id int4 not null, emb vector(3) not null) as v order by v.id")]
 pub mod read_vec_rows {}
 
 /// A `::rows(…)` parameter whose struct is supplied by the crate itself.
@@ -402,7 +402,7 @@ pub struct CustomUserRow {
     pub name: String,
 }
 
-#[reylo::query("insert into users :users::rows(id int4 not null, name text not null) returning id, name")]
+#[reylo::sql("insert into users :users::rows(id int4 not null, name text not null) returning id, name")]
 pub mod insert_custom_users {
     pub struct Params {
         pub users: Vec<crate::queries::CustomUserRow>,
@@ -412,61 +412,61 @@ pub mod insert_custom_users {
 /// All remaining Postgres types: timetz, built-in & custom ranges, composites, domains,
 /// full-text, catalog vectors, contrib extensions (`citext`, `ltree`, `cube`, `earth`), and `sparsevec`.
 /// Multiranges are read via `array(select unnest(col))` because sqlx rejects `typtype = 'm'`.
-#[reylo::query("select clock, span, array(select unnest(spans)) as spans, dates, pos, fr, addr, vaddr, addrs, ch, doc, jp, mac8, lsn, i2v, oidv, tsv, tsq, ci, cis, path, lq, ltx, cb, loc, sv from extras where id = :id")]
+#[reylo::sql("select clock, span, array(select unnest(spans)) as spans, dates, pos, fr, addr, vaddr, addrs, ch, doc, jp, mac8, lsn, i2v, oidv, tsv, tsq, ci, cis, path, lq, ltx, cb, loc, sv from extras where id = :id")]
 pub mod get_extras {}
 
-#[reylo::query("update extras set clock = :clock, span = :span, dates = :dates, pos = :pos, fr = :fr, addr = :addr, vaddr = :vaddr, addrs = :addrs, ch = :ch, doc = :doc, jp = :jp, mac8 = :mac8, lsn = :lsn, i2v = :i2v, oidv = :oidv, tsv = :tsv, tsq = :tsq, ci = :ci, cis = :cis, path = :path, lq = :lq, ltx = :ltx, cb = :cb, loc = :loc, sv = :sv where id = :id")]
+#[reylo::sql("update extras set clock = :clock, span = :span, dates = :dates, pos = :pos, fr = :fr, addr = :addr, vaddr = :vaddr, addrs = :addrs, ch = :ch, doc = :doc, jp = :jp, mac8 = :mac8, lsn = :lsn, i2v = :i2v, oidv = :oidv, tsv = :tsv, tsq = :tsq, ci = :ci, cis = :cis, path = :path, lq = :lq, ltx = :ltx, cb = :cb, loc = :loc, sv = :sv where id = :id")]
 pub mod set_extras {}
 
 /// System & transaction metadata types: tid, xid, cid, xid8, regclass, regtype, regnamespace,
 /// pg_snapshot, txid_snapshot, and refcursor.
-#[reylo::query("select ctid as tid, xmin as xid, cmin as cid, pg_current_xact_id() as xid8, 'users'::regclass as rel, 'int4'::regtype as typ, 'public'::regnamespace as ns, pg_current_snapshot() as snap, txid_current_snapshot() as tsnap, 'cur1'::refcursor as cur from users where id = 1")]
+#[reylo::sql("select ctid as tid, xmin as xid, cmin as cid, pg_current_xact_id() as xid8, 'users'::regclass as rel, 'int4'::regtype as typ, 'public'::regnamespace as ns, pg_current_snapshot() as snap, txid_current_snapshot() as tsnap, 'cur1'::refcursor as cur from users where id = 1")]
 pub mod get_sys_types {}
 
 /// Parameter round-trip for system/catalog types.
-#[reylo::query("select :tid::tid as tid, :xid::xid as xid, :xid8::xid8 as xid8, :rel::regclass as rel, :snap::pg_snapshot as snap, :cur::refcursor as cur")]
+#[reylo::sql("select :tid::tid as tid, :xid::xid as xid, :xid8::xid8 as xid8, :rel::regclass as rel, :snap::pg_snapshot as snap, :cur::refcursor as cur")]
 pub mod echo_sys_types {}
 
 /// `timetz` 24:00:00 and `'empty'::int4range` are refused rather than silently corrupted.
-#[reylo::query("select '24:00:00+00'::timetz as t")]
+#[reylo::sql("select '24:00:00+00'::timetz as t")]
 pub mod midnight_timetz {}
 
-#[reylo::query("select 'empty'::int4range as r")]
+#[reylo::sql("select 'empty'::int4range as r")]
 pub mod empty_range {}
 
 /// Table whole-row, subquery whole-row (`record`), and array of subquery whole-rows (`_record`).
-#[reylo::query("select u from users u where u.id = :id")]
+#[reylo::sql("select u from users u where u.id = :id")]
 pub mod whole_user {}
 
-#[reylo::query("select q as summary from (select id, name, mood from users where id = :id) q")]
+#[reylo::sql("select q as summary from (select id, name, mood from users where id = :id) q")]
 pub mod subquery_row {}
 
-#[reylo::query("select u.id, array(select q from (select id, title from posts where author_id = u.id order by id) q) as posts from users u order by u.id")]
+#[reylo::sql("select u.id, array(select q from (select id, title from posts where author_id = u.id order by id) q) as posts from users u order by u.id")]
 pub mod user_post_records {}
 
 /// Structured `::rows(…)` with ranges, multiranges (bound via JSON text and unnested back),
 /// timetz, int2vector, oidvector, ltree and cube.
-#[reylo::query("select r.span, array(select unnest(r.spans)) as spans, r.clock, r.i2v, r.oidv, r.path, r.cb from :rows::rows(span int4range not null, spans int4multirange not null, clock timetz not null, i2v int2vector not null, oidv oidvector not null, path ltree not null, cb cube not null) as r")]
+#[reylo::sql("select r.span, array(select unnest(r.spans)) as spans, r.clock, r.i2v, r.oidv, r.path, r.cb from :rows::rows(span int4range not null, spans int4multirange not null, clock timetz not null, i2v int2vector not null, oidv oidvector not null, path ltree not null, cb cube not null) as r")]
 pub mod read_extra_rows {}
 
 /// Case-insensitive `citext` equality: binds via its schema-qualified wrapper so Postgres selects
 /// `citext_eq` rather than case-sensitive `texteq`.
-#[reylo::query("select id from extras where ci = :ci")]
+#[reylo::sql("select id from extras where ci = :ci")]
 pub mod find_extra_by_ci {}
 
 /// Schema-qualified `citext` write/read under an empty `search_path`: must resolve `public.citext`
 /// without relying on `search_path`.
-#[reylo::query("update public.extras set ci = :ci where id = :id returning ci")]
+#[reylo::sql("update public.extras set ci = :ci where id = :id returning ci")]
 pub mod set_extra_ci {}
 
 /// Empty `int2vector` / `oidvector` decode cleanly over binary, while binding an empty vector over
 /// binary returns an explicit error because PostgreSQL's binary receivers reject `nitems == 0`.
-#[reylo::query("select ''::int2vector as i2v, ''::oidvector as oidv")]
+#[reylo::sql("select ''::int2vector as i2v, ''::oidvector as oidv")]
 pub mod empty_vectors {}
 
-#[reylo::query("select :i2v::int2vector as i2v")]
+#[reylo::sql("select :i2v::int2vector as i2v")]
 pub mod echo_int2vector {}
 
 /// `tsvector` with repeated positions normalizes to the highest weight per position.
-#[reylo::query("select :tsv::tsvector as tsv")]
+#[reylo::sql("select :tsv::tsvector as tsv")]
 pub mod echo_tsvector {}

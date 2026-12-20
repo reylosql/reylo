@@ -27,6 +27,10 @@
    collapsibles, code that never scrolls sideways and one cursor per kind of thing. */
 
 @source './';
+/* The dev-mode comments overlay and its CLI never reach a built page, so no word in them may become a
+   class in a site's production CSS. */
+@source not './comments';
+@source not './comments-cli.js';
 
 :root {
   /* The brand colour, used for washes and rules; `--color-fd-primary` is the accent where it
@@ -446,10 +450,14 @@ html .prose {
 
 /* A quick fade: Fumadocs' 300ms one trails the popup. Every name that has a popup keeps its dotted
    rule, not only while the pointer is over the block, so a reader sees which names can be hovered
-   (Motherload's docs do the same). Its cursor is the code's text cursor (Cursors, at the end). */
+   (Motherload's docs do the same). Its cursor is the code's text cursor (Cursors, at the end).
+   The token is a button, which lays out as an inline block whatever its `display`, so its 1px rule
+   made every line holding one 1px taller than the rest (23.1px against 22.1px), so a block given
+   `maxLines` scrolled early; the negative margin takes the rule back out of the line's height. */
 .twoslash .twoslash-hover {
   transition: border-color 80ms;
   border-bottom-color: color-mix(in oklab, currentColor var(--dk-hover-rule), transparent);
+  margin-bottom: -1px;
 }
 
 /* The open token's rule is 2px, drawn as its 1px border plus a 1px shadow under it: a thicker
@@ -721,8 +729,8 @@ code {
    `--shiki-*` foreground so they inherit `--dk-term-out`, while ANSI-colored or grammar-colored
    spans override `--shiki-light` / `--shiki-dark` inline and stay vivid in both themes. */
 .shiki:not(.not-darjeeling-codeblock *) code .dk-prompt {
-  user-select: none;
   -webkit-user-select: none;
+  user-select: none;
   color: var(--dk-term-prompt);
   --shiki-light: var(--dk-term-prompt);
   --shiki-dark: var(--dk-term-prompt);
@@ -2146,30 +2154,31 @@ button.dk-pages-item {
 }
 
 /* ── The pager ──────────────────────────────────────────────────────────────
-   The previous and next pages at the foot of a page (`Pager` in shell.tsx): two large cards side
-   by side, the previous on the left and the next on the right, each its direction over the page's
-   name; the border takes the accent on hover. A page with only one keeps it on its own side. */
+   The previous and next pages at the foot of a page (`Pager` in shell.tsx): two compact hairline
+   cards side by side, the previous on the left and the next on the right, each its direction over
+   the page's name; hovering tints the card and border. A page with only one keeps it on its side. */
 #nd-page .dk-pager {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 1rem;
-  margin-top: 4rem;
+  gap: 0.75rem;
+  margin-top: 2.5rem;
 }
 
 #nd-page .dk-pager a {
   display: flex;
   flex-direction: column;
-  gap: 0.375rem;
-  padding: 1.125rem 1.25rem 1.25rem;
+  gap: 0.1875rem;
+  padding: 0.625rem 0.875rem 0.6875rem;
   border: 1px solid var(--color-fd-border);
-  border-radius: 0.875rem;
-  background: var(--color-fd-card);
+  border-radius: 0.5rem;
+  background: transparent;
   text-decoration: none;
   transition: border-color 120ms, background-color 120ms;
 }
 
 #nd-page .dk-pager a:hover {
-  border-color: color-mix(in oklab, var(--color-fd-primary) 70%, transparent);
+  background: var(--color-fd-card);
+  border-color: color-mix(in oklab, var(--dk-accent) 55%, var(--color-fd-border));
 }
 
 #nd-page .dk-pager .dk-pager-next {
@@ -2181,19 +2190,16 @@ button.dk-pages-item {
 #nd-page .dk-pager-label {
   display: inline-flex;
   align-items: center;
-  gap: 0.375rem;
-  font-size: 0.8125rem;
-  /* A whole-pixel line: on the inherited 19.5px one the label and its arrow snapped to the pixel
-     grid apart, and the arrow read level on some pages and 1px high on others. */
-  line-height: 1.25rem;
+  gap: 0.3125rem;
+  font-size: 0.71875rem;
+  /* A whole-pixel line so the label and its arrow snap together on every page height. */
+  line-height: 1rem;
   color: var(--color-fd-muted-foreground);
 }
 
 #nd-page .dk-pager-label svg {
-  width: 0.875rem;
-  height: 0.875rem;
-  /* The arrows sat 0.63px low beside their labels (optical-spacing's ink-align.mjs, 2026-11-19). */
-  translate: 0 -0.625px;
+  width: 0.75rem;
+  height: 0.75rem;
   fill: none;
   stroke: currentColor;
   stroke-width: 1.5;
@@ -2202,9 +2208,9 @@ button.dk-pages-item {
 }
 
 #nd-page .dk-pager-title {
-  font-size: 1.125rem;
-  font-weight: 600;
-  line-height: 1.35;
+  font-size: 0.875rem;
+  font-weight: 500;
+  line-height: 1.25rem;
   color: var(--color-fd-headings);
 }
 
@@ -2725,7 +2731,7 @@ html:has(.dk-search[open]) {
   background-color: var(--dk-accent);
 }
 
-/* ── Blueprint Rails default chrome (`DocsShell` with `pages` + `topbar = true`) ── */
+/* ── Blueprint Rails default chrome (`DocsShell` with `topbar = true`) ── */
 .dk-topbar {
   display: none;
 }
@@ -2738,16 +2744,37 @@ html:has(.dk-search[open]) {
     --dk-bp-col: var(--dk-column, 40rem);
   }
 
+  .dk-shell-bp[data-dk-single] {
+    --dk-bp-sidebar: 268px;
+  }
+
   .dk-topbar {
     position: sticky;
     top: 0;
     z-index: 40;
     display: block;
     height: 3.5rem;
-    border-bottom: 1px solid var(--color-fd-border);
-    background: color-mix(in oklab, var(--color-fd-background) 62%, transparent);
-    backdrop-filter: blur(18px) saturate(140%);
-    -webkit-backdrop-filter: blur(18px) saturate(140%);
+    border-bottom: 1px solid color-mix(in oklab, var(--color-fd-border) 88%, transparent);
+    background: color-mix(in oklab, var(--color-fd-background) 72%, transparent);
+    /* Put -webkit-backdrop-filter before backdrop-filter: LightningCSS drops unprefixed
+       backdrop-filter if the prefixed property comes second. */
+    -webkit-backdrop-filter: blur(20px) saturate(180%);
+    backdrop-filter: blur(20px) saturate(180%);
+    box-shadow:
+      inset 0 -1px 0 rgb(255 255 255 / 0.45),
+      0 1px 12px -4px rgb(0 0 0 / 0.06);
+  }
+
+  .dark .dk-topbar {
+    background: linear-gradient(
+      180deg,
+      color-mix(in oklab, var(--color-fd-card) 74%, transparent),
+      color-mix(in oklab, var(--color-fd-background) 68%, transparent)
+    );
+    border-bottom-color: color-mix(in oklab, var(--color-fd-border) 88%, rgb(255 255 255 / 0.14));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 0.06),
+      0 4px 18px -6px rgb(0 0 0 / 0.55);
   }
 
   .dk-topbar-inner {
@@ -2791,11 +2818,13 @@ html:has(.dk-search[open]) {
     transition: filter 180ms ease, opacity 160ms ease;
   }
 
-  .dk-topbar-brand:hover svg {
+  .dk-topbar-brand:hover svg,
+  .dk-topbar-brand:hover img {
     filter: drop-shadow(0 0 8px color-mix(in oklab, var(--dk-accent) 55%, transparent));
   }
 
-  .dark .dk-topbar-brand:hover svg {
+  .dark .dk-topbar-brand:hover svg,
+  .dark .dk-topbar-brand:hover img {
     filter: drop-shadow(0 0 12px color-mix(in oklab, var(--dk-accent) 85%, transparent));
   }
 
@@ -2904,6 +2933,52 @@ html:has(.dk-search[open]) {
   #nd-docs-layout[data-dk-topbar] .dk-sidebar-reopen {
     top: 4.5rem;
   }
+
+  /* Single-page Blueprint Rails (`!pages`): left TOC column framed by rails, right rail on `#nd-page`. */
+  #nd-docs-layout[data-dk-topbar]:not([data-dk-pages]) #nd-toc {
+    top: 3.5rem;
+    height: calc(100dvh - 3.5rem);
+    border-inline-start: 1px solid var(--color-fd-border);
+    border-inline-end: 1px solid var(--color-fd-border);
+    padding-top: 1.5rem;
+    padding-inline: 1.125rem;
+    position: sticky;
+    overflow: hidden;
+  }
+
+  #nd-docs-layout[data-dk-topbar]:not([data-dk-pages]) #nd-toc > h3 {
+    height: 1.5rem;
+    padding-inline-start: 0;
+    font-variant-caps: all-petite-caps;
+    font-size: 0.8125rem;
+    font-weight: 500;
+    letter-spacing: 0.07em;
+    color: var(--color-fd-muted-foreground);
+  }
+
+  #nd-docs-layout[data-dk-topbar]:not([data-dk-pages]) #nd-toc > h3 > svg {
+    display: none;
+  }
+
+  #nd-docs-layout[data-dk-topbar]:not([data-dk-pages]) #nd-toc > .overflow-auto {
+    flex: 0 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    scrollbar-width: none;
+    margin-top: 0.25rem;
+    padding-block: 0.75rem 1.25rem;
+    -webkit-mask-image: linear-gradient(to bottom, transparent, white 12px, white calc(100% - 12px), transparent);
+    mask-image: linear-gradient(to bottom, transparent, white 12px, white calc(100% - 12px), transparent);
+  }
+
+  #nd-docs-layout[data-dk-topbar]:not([data-dk-pages]) #nd-toc .overflow-auto a {
+    font-size: 0.8125rem;
+    line-height: 1.38;
+  }
+
+  #nd-docs-layout[data-dk-topbar]:not([data-dk-pages]) #nd-page {
+    border-inline-end: 1px solid var(--color-fd-border);
+  }
 }
 
 @media (min-width: 64rem) and (max-width: 73.49rem) {
@@ -2913,7 +2988,7 @@ html:has(.dk-search[open]) {
 }
 
 @media (min-width: 73.5rem) {
-  .dk-shell-bp:not(:has(#nd-docs-layout[data-dk-wide])) {
+  .dk-shell-bp:not([data-dk-single]):not(:has(#nd-docs-layout[data-dk-wide])) {
     --dk-bp-toc: 208px;
   }
 
@@ -2966,8 +3041,8 @@ html:has(.dk-search[open]) {
   #nd-docs-layout[data-dk-topbar] #nd-toc > .overflow-auto {
     margin-top: 0.25rem;
     padding-block: 0.75rem 1.25rem;
-    mask-image: linear-gradient(to bottom, transparent, white 12px, white calc(100% - 12px), transparent);
     -webkit-mask-image: linear-gradient(to bottom, transparent, white 12px, white calc(100% - 12px), transparent);
+    mask-image: linear-gradient(to bottom, transparent, white 12px, white calc(100% - 12px), transparent);
   }
 
   #nd-docs-layout[data-dk-pages] #nd-toc .overflow-auto a {
@@ -2977,11 +3052,11 @@ html:has(.dk-search[open]) {
 }
 
 @media (min-width: 80rem) {
-  .dk-shell-bp {
+  .dk-shell-bp:not([data-dk-single]) {
     --dk-bp-sidebar: 268px;
   }
 
-  .dk-shell-bp:not(:has(#nd-docs-layout[data-dk-wide])) {
+  .dk-shell-bp:not([data-dk-single]):not(:has(#nd-docs-layout[data-dk-wide])) {
     --dk-bp-toc: 240px;
   }
 
@@ -3007,8 +3082,8 @@ html:has(.dk-search[open]) {
     linear-gradient(to bottom, color-mix(in oklab, var(--color-fd-foreground) 4.5%, transparent) 1px, transparent 1px);
   background-size: 64px 64px;
   background-position: -1px -1px;
-  mask-image: radial-gradient(ellipse 88% 95% at 24% 0%, #000 12%, transparent 88%);
   -webkit-mask-image: radial-gradient(ellipse 88% 95% at 24% 0%, #000 12%, transparent 88%);
+  mask-image: radial-gradient(ellipse 88% 95% at 24% 0%, #000 12%, transparent 88%);
   pointer-events: none;
   z-index: 0;
 }

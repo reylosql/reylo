@@ -44,6 +44,27 @@ func TestPostgresTextInJSON(t *testing.T) {
 	}
 }
 
+// TestPostgresInstantText holds postgresInstantText to the pattern engine/core/src/schema.rs writes
+// for a timestamptz inside a document Postgres builds.
+func TestPostgresInstantText(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join("..", "..", "..", "engine", "core", "src", "schema.rs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rust := func(re string) string {
+		m := regexp.MustCompile(re).FindStringSubmatch(string(src))
+		if m == nil {
+			t.Fatalf("schema.rs has no match for %s", re)
+		}
+		return strings.NewReplacer(`\\`, `\`, "{{", "{", "}}", "}").Replace(m[1])
+	}
+	date, clock := rust(`const PG_DATE: &str = "([^"]+)";`), rust(`const PG_TIME: &str = "([^"]+)";`)
+	want := strings.NewReplacer("{PG_DATE}", date, "{PG_TIME}", clock).Replace(rust(`Kind::Instant\(i\) => Written\(beside_infinity\(postgres_text\(&format!\("([^"]+)"\)`))
+	if postgresInstantText != want {
+		t.Errorf("postgresInstantText is\n%s\nschema.rs writes\n%s", postgresInstantText, want)
+	}
+}
+
 // TestInDocument types a value inside a JSON document as the JSON its database writes there, and
 // refuses on pgx a type pgx reads only once the program registers it.
 func TestInDocument(t *testing.T) {
@@ -65,7 +86,8 @@ func TestInDocument(t *testing.T) {
 		{pgx, "postgres", &Type{Kind: "bytes"}, true, "JSONBytes"},
 		{sqlLib, "mysql", &Type{Kind: "bytes"}, true, "string"},
 		{pgx, "postgres", &Type{Kind: "duration"}, true, "string"},
-		{pgx, "postgres", &Type{Kind: "instant"}, true, "string"},
+		{pgx, "postgres", &Type{Kind: "instant"}, true, "JSONTime"},
+		{pgx, "postgres", &Type{Kind: "datetime"}, true, "string"},
 		{pgx, "postgres", &Type{Kind: "instant"}, false, "time.Time"},
 		{sqlLib, "sqlite", &Type{Kind: "enum", Of: &Type{Kind: "integer", Bits: 64}, Values: []EnumValue{{Value: "1"}}}, false, "int64"},
 		{sqlLib, "mysql", &Type{Kind: "enum", Of: &Type{Kind: "boolean"}, Values: []EnumValue{{Value: "true"}}}, true, "bool"},
@@ -151,6 +173,13 @@ func TestSchemaType(t *testing.T) {
 		{pgx, `{"type": "string", "format": "bytea"}`, "JSONBytes"},
 		{sqlLib, `{"type": "string", "format": "uuid", "pattern": "^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$"}`, "uuid.UUID"},
 		{pgx, `{"anyOf": [{"type": "string", "pattern": "^[0-9]{4,}-[0-9]{2}-[0-9]{2}( BC)?$"}, {"enum": ["infinity", "-infinity"]}]}`, "string"},
+		{pgx, `{"anyOf": [{"type": "string", "pattern": "^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$"}, {"enum": ["infinity", "-infinity"]}]}`, "JSONTime"},
+		{pgx, `{"type": "string", "pattern": "^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?( BC)?$"}`, "string"},
+		{sqlLib, `{"type": "string", "format": "date-time"}`, "time.Time"},
+		// A typed text beside other text, as a timestamptz and a text enum in one array: plain text.
+		{pgx, `{"anyOf": [{"type": "string", "pattern": "^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$"}, {"enum": ["infinity", "-infinity"]}, {"enum": ["draft", "published"]}]}`, "string"},
+		{sqlLib, `{"anyOf": [{"type": "string", "format": "uuid"}, {"enum": ["none"]}]}`, "string"},
+		{sqlLib, `{"type": "string", "format": "date"}`, "string"},
 		{pgx, `{"anyOf": [{"type": "string"}, {"enum": ["auto", 1]}]}`, "json.RawMessage"},
 		{pgx, `{"type": "string", "enum": ["admin", "member"]}`, "QC"},
 		{pgx, `{"type": "array", "items": {"type": ["string", "null"]}}`, "[]*string"},

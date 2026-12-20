@@ -1,0 +1,17 @@
+cardinality_query_count.sql: many () -> { counts: json int64[] }
+field_padding.sql: one () -> { docs: json ({ n: int32? })[] }
+json_null_json_type.sql: one () -> { raws: json any[]?, query_raws: json any[] }
+owner_local_alias_json_agg.sql: many () -> { id: int8, doc: jsonb { n: int64, costs: (((number(decimal) | 'NaN')[])[])? } } key (id)
+query_aggregate_no_rows.sql: one () -> { docs: jsonb ({ m: string?, n: int64 })[] }
+query_bare_star.sql: one () -> { vs: json any[] }
+query_independent_sets.sql: many () -> { doc: json { outside: int32, inside: ({ n: int32 })[] } }
+query_json_null_items.sql: one () -> { bodies: json any[], raws: jsonb any[] }
+query_outer_join_correlated.sql: many () -> { id: int8, docs: jsonb ({ tag: string?, n: string })[] }
+query_outer_join_value.sql: many () -> { id: int8, docs: jsonb ({ tag: string?, cost: (number(decimal) | 'NaN')? })[] }
+query_own_outer_join.sql: one () -> { docs: jsonb ({ owner: string, tag: string? })[] }
+query_padding.sql: one () -> { docs: json ({ n: int32?, cost: number(decimal) | 'NaN' | 'Infinity' | '-Infinity' })[] }
+query_row_constructor.sql: one () -> { rows: json object[] }
+query_star_function.sql: one () -> { ns: json int32[] }
+query_star_table.sql: one () -> { vs: json any[] }
+query_star_values.sql: one () -> { ns: json any[] }
+query_table.sql: one () -> { vs: json any[] }

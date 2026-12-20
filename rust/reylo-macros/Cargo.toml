@@ -9,7 +9,7 @@ homepage.workspace = true
 readme = "README.md"
 keywords = ["sql", "sqlx", "postgres", "proc-macro", "database"]
 categories = ["database", "development-tools::procedural-macro-helpers"]
-description = "The attribute #[reylo::query(\"…\")] mod name {}: the statement typed by Reylo's engine at compile time, against the project's database or reylo/.cache/ where it cannot be reached, and expanded to Query, Row and run on sqlx."
+description = "Procedural macros for reylo: inline reylo::query!, #[reylo::sql] query modules, #[reylo::reflect] enums, and reylo::migrate!()."
 
 [lib]
 proc-macro = true

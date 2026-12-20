@@ -186,6 +186,35 @@ pub(super) struct Declared {
     pub untrusted: BTreeSet<String>,
 }
 
+/// The search_path a statement sets: the schemas it names, in order, there or not, or `base`, the
+/// session's own, where it sets it back. None where it sets none.
+pub(crate) fn path_set(statement: &N, base: &[String]) -> Option<Vec<String>> {
+    match statement {
+        N::VariableSetStmt(v) if v.name == "search_path" => Some(match protobuf::VariableSetKind::try_from(v.kind) {
+            Ok(protobuf::VariableSetKind::VarSetValue) => v
+                .args
+                .iter()
+                .filter_map(|a| match &a.node {
+                    Some(N::AConst(protobuf::AConst { val: Some(protobuf::a_const::Val::Sval(s)), .. })) => Some(s.sval.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => base.to_vec(),
+        }),
+        // pg_dump's `select pg_catalog.set_config('search_path', '', false)`.
+        N::SelectStmt(s) => find(s.as_ref(), "FuncCall")
+            .iter()
+            .filter_map(|call| {
+                let name = call["funcname"].as_array().and_then(|f| f.last()).and_then(|f| f.pointer("/node/String/sval")).and_then(|v| v.as_str());
+                let args = call["args"].as_array().cloned().unwrap_or_default();
+                let arg = |k: usize| args.get(k).and_then(|a| a.pointer("/node/AConst/val/Sval/sval")).and_then(|v| v.as_str()).map(String::from);
+                (name == Some("set_config") && arg(0).as_deref() == Some("search_path")).then(|| arg(1).unwrap_or_default().split(',').map(|s| s.trim().trim_matches('"').to_string()).filter(|s| !s.is_empty()).collect())
+            })
+            .next_back(),
+        _ => None,
+    }
+}
+
 struct Reader<'a> {
     schema: &'a Schema,
     /// The search_path in effect, the schemas that exist in it.
@@ -413,33 +442,12 @@ impl Reader<'_> {
     fn read(&mut self, sql: &str, raw: &protobuf::RawStmt) {
         let Some(node) = raw.stmt.as_deref().and_then(|n| n.node.as_ref()) else { return };
         let text = || source(sql, raw);
+        if let Some(path) = path_set(node, &self.base) {
+            self.path = path;
+            self.keep_existing();
+            return;
+        }
         match node {
-            N::VariableSetStmt(v) if v.name == "search_path" => {
-                self.path = match protobuf::VariableSetKind::try_from(v.kind) {
-                    Ok(protobuf::VariableSetKind::VarSetValue) => v
-                        .args
-                        .iter()
-                        .filter_map(|a| match &a.node {
-                            Some(N::AConst(protobuf::AConst { val: Some(protobuf::a_const::Val::Sval(s)), .. })) => Some(s.sval.clone()),
-                            _ => None,
-                        })
-                        .collect(),
-                    _ => self.base.clone(),
-                };
-                self.keep_existing();
-            }
-            // pg_dump's `select pg_catalog.set_config('search_path', '', false)`.
-            N::SelectStmt(s) => {
-                for call in find(s.as_ref(), "FuncCall") {
-                    let name = call["funcname"].as_array().and_then(|f| f.last()).and_then(|f| f.pointer("/node/String/sval")).and_then(|v| v.as_str());
-                    let args = call["args"].as_array().cloned().unwrap_or_default();
-                    let arg = |k: usize| args.get(k).and_then(|a| a.pointer("/node/AConst/val/Sval/sval")).and_then(|v| v.as_str()).map(String::from);
-                    if name == Some("set_config") && arg(0).as_deref() == Some("search_path") {
-                        self.path = arg(1).unwrap_or_default().split(',').map(|s| s.trim().trim_matches('"').to_string()).filter(|s| !s.is_empty()).collect();
-                        self.keep_existing();
-                    }
-                }
-            }
             N::CreateStmt(c) => {
                 let Some(r) = &c.relation else { return };
                 if r.relpersistence == "t" || c.partbound.is_some() || c.of_typename.is_some() {

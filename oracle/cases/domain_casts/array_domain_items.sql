@@ -1,0 +1,1 @@
+select array[n]::amount_items as items, array[n]::amount_items_2 as nested, array[doc]::amount_items as docs, array[array[n]::amounts] as built, array[array[n]::amounts]::_amounts as arrays from readings

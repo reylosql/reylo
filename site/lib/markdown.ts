@@ -11,9 +11,13 @@ import { previewInMarkdown } from '@/lib/preview-headings';
 import { expandErrors } from '@/lib/sql-errors';
 import { DATABASE_NAMES, DATABASES } from '@/lib/typedefs';
 
-/** Expand `<InferenceExplorer />` into a concise Markdown summary of Reylo's SQL type inference rules. */
+/** Expand `<MigrateCompanionStrip />` into a plain Markdown companion pointer. */
+const expandMigrateStrip = (text: string): string =>
+  text.replace(/<MigrateCompanionStrip\s*\/>/g, 'Need schema migrations too? [Reylo Migrate](/docs/migrate) models your schema in `schema.sql`.');
+
+/** Expand `<InferenceExplorer />` or `<InferenceExamples />` into a concise Markdown summary of Reylo's SQL type inference rules. */
 function expandInferenceExplorer(text: string): string {
-  if (!text.includes('<InferenceExplorer')) return text;
+  if (!text.includes('<InferenceExplorer') && !text.includes('<InferenceExamples')) return text;
   const summary = [
     '- **Nullability & joins:** Tracks `NOT NULL` columns, nullable `LEFT JOIN` outputs, `WHERE` narrowing (`IS NOT NULL`), and expression nullability.',
     '- **Cardinality:** Infers single rows (`Row`), optional rows (`Row | null`), or arrays (`Row[]`) from primary keys, unique constraints, aggregates, `LIMIT 1`, and `RETURNING` / upserts.',
@@ -22,7 +26,7 @@ function expandInferenceExplorer(text: string): string {
     '- **JSON & JSON Schema:** Structurally types `json_agg` / `json_build_object` trees, nested fetching, JSON Schema `CHECK` columns, and validated JSON parameters (including discriminated `oneOf` unions).',
     '- **Lists & bulk operations:** Types list filters (`ANY(:ids)`, `json_table`, `json_each`), bulk inserts, and nested multi-table inserts.',
   ].join('\n');
-  return text.replace(/<InferenceExplorer\s*\/>/g, summary);
+  return text.replace(/<Inference(?:Explorer|Examples)\s*\/>/g, summary);
 }
 
 /** Each `<LinkCard>` inside `<LinkCards>` as a Markdown bullet link so `.md` and `/llms.txt` keep card links. */
@@ -184,8 +188,8 @@ export async function markdownOf(slug: string): Promise<string> {
   const files = [path.resolve('content/docs', own), ...(PAGE_SECTIONS[own] ?? []).map((name) => path.resolve('content/sections', name))];
   // Expand Twoslash `^?` answers on the pre-expansion `builtContent` text first (while `blockId()`
   // matches Darjeeling's cache), then expand inference cards, error examples, comparison tables,
-  // `<InferenceExplorer />`, `<LinkCards>`, and TypeDefs cards.
-  const sources = (await Promise.all(files.map((file) => readFile(file, 'utf8')))).map((text, i) => previewInMarkdown(expandTypeDefs(expandLinkCards(expandInferenceExplorer(expandAnchors(expandAsides(expandSteps(expandCompare(expandErrors(expandInferenceCards(expandTwoslashQueries(builtContent(text), path.relative(process.cwd(), files[i]!)))))))))))));
+  // `<InferenceExplorer />`, `<MigrateCompanionStrip />`, `<LinkCards>`, and TypeDefs cards.
+  const sources = (await Promise.all(files.map((file) => readFile(file, 'utf8')))).map((text, i) => previewInMarkdown(expandTypeDefs(expandLinkCards(expandMigrateStrip(expandInferenceExplorer(expandAnchors(expandAsides(expandSteps(expandCompare(expandErrors(expandInferenceCards(expandTwoslashQueries(builtContent(text), path.relative(process.cwd(), files[i]!))))))))))))));
   const page = docsUrl(slug ? `/${slug}` : '/');
   // A preview page, whose title carries its pill on the page, says so in its title here.
   const entry = allPageItems().find((item) => item.href === page);
@@ -197,8 +201,8 @@ export async function markdownOf(slug: string): Promise<string> {
 /** A blog post of content/blog as Markdown, at /blog/<slug>.md, with its date and release link. */
 export async function blogMarkdownOf(slug: string, meta?: { date: string; release?: { tag: string; url: string } }): Promise<string> {
   const file = path.resolve('content/blog', `${slug}.mdx`);
-  const raw = await readFile(file, 'utf8');
-  const expanded = expandAnchors(expandAsides(expandSteps(expandCompare(expandTwoslashQueries(builtContent(raw), path.relative(process.cwd(), file))))));
+  const raw = (await readFile(file, 'utf8')).replace(/<PageSchema>[\s\S]*?<\/PageSchema>\s*/g, '');
+  const expanded = expandAnchors(expandAsides(expandSteps(expandCompare(expandInferenceCards(expandTwoslashQueries(builtContent(raw), path.relative(process.cwd(), file)))))));
   const rendered = (await pageMarkdown([expanded], { site: siteUrl, page: `/blog/${slug}` }))
     .replace(/^# "([^"\n]+)"$/m, '# $1')
     .replace(/^> "([^"\n]+)"$/m, '> $1');

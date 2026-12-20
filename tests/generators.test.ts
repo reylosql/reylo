@@ -14,7 +14,8 @@ import { Readable, Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { build as esbuild } from "esbuild";
 import { isCompatibleVersion, REYLO_VERSION, runGenerator, type GenerateParams } from "../src/generator.ts";
-import { clickhouseDatabase, clickhouseLive, mysqlDatabase, mysqlLive, postgresDatabase, pgLive, sqlserverDatabase, sqlserverLive } from "./helpers.ts";
+import { nativeBinary } from "../src/native.ts";
+import { clickhouseDatabase, clickhouseLive, driver, mysqlDatabase, mysqlLive, postgresDatabase, pgLive, recording, sqlserverDatabase, sqlserverLive } from "./helpers.ts";
 
 const CLI = join(import.meta.dirname, "..", "src", "cli.ts");
 const GENERATOR_MOD = pathToFileURL(join(import.meta.dirname, "..", "src", "generator.ts")).href;
@@ -536,6 +537,144 @@ test("Postgres: reylo generate exposes enums, domains, keys, FKs, partial indexe
     });
     assert.deepEqual(userById.bind, { by: "position", order: [0] });
   } finally {
+    await drop();
+  }
+});
+
+test("Postgres: reylo generate reads its relations' columns a window at a time, each as alone, stopping where alone stops", { skip: pgLive, timeout: 120_000 }, async () => {
+  const { url, sql, drop } = await postgresDatabase(
+    "reylo_gen_window",
+    `
+    create schema other;
+    create schema private;
+    create type mood as enum ('calm', 'busy');
+    create domain cents as bigint check (value >= 0);
+    create type pair as (a int, b text);
+    create table accounts (id int generated always as identity primary key, email text not null, mood mood not null default 'calm', balance cents, spot pair, note text);
+    comment on table accounts is 'Who pays';
+    comment on column accounts.email is 'Where receipts go';
+    create table other.accounts (id bigint primary key, nick text);
+    create table "Accounts" (id int, "Name" text not null);
+    create view accounts_view as select id, email, mood from accounts;
+    create table "日本" (id int primary key, "名前" text not null);
+    create table events (id int not null, at int not null) partition by range (at);
+    create table events_2026 partition of events for values from (2026) to (2027);
+    create table hollow (a int, b text, c int not null);
+    alter table hollow drop column a;
+    alter table hollow drop column b;
+    create table ledger (id int primary key, amount cents not null, doubled bigint generated always as (amount * 2) stored, check (amount < 1000000));
+    create table private.secret (id int primary key, code text not null);
+    create materialized view totals as select mood, count(*) as n from accounts group by mood;
+    create table with_fk (id int primary key, account int references accounts (id));
+    create table items_0 (a int, b text);
+    create table items_1 (a int, b text);
+    create table items_2 (a int, b text);
+    create table items_3 (a int, b text);
+    create table items_4 (a int, b text);
+    `,
+  );
+  // A role that may read every relation, but not use the schema of one, whose statement it may not
+  // describe: the second of the first window.
+  const role = `reylo_gen_window_${process.pid}`;
+  const reader = new URL(url);
+  reader.username = role;
+  const proxies: { close: () => void }[] = [];
+  const root = mkdtempSync(join(tmpdir(), "reylo-gen-window-"));
+  writeFileSync(join(root, "package.json"), "{}");
+  writeDumpGenerator(root, "gen.ts", "out.json");
+  const generate = async (target: string) => {
+    writeFileSync(join(root, ".reylo.yaml"), `direct_url: ${JSON.stringify(target)}\ngenerators:\n  dump: [${JSON.stringify(process.execPath)}, "gen.ts"]\n`);
+    if (existsSync(join(root, "out.json"))) unlinkSync(join(root, "out.json"));
+    const child = spawn(process.execPath, [CLI, "generate"], { cwd: root, env: ENV });
+    let out = "";
+    let err = "";
+    child.stdout.setEncoding("utf8").on("data", (text: string) => (out += text));
+    child.stderr.setEncoding("utf8").on("data", (text: string) => (err += text));
+    const [status] = await once(child, "close");
+    return { status, out, err, payload: existsSync(join(root, "out.json")) ? (JSON.parse(readFileSync(join(root, "out.json"), "utf8")) as GenerateParams) : undefined };
+  };
+  try {
+    await sql.unsafe(`drop role if exists ${role}; create role ${role} login; grant usage on schema other to ${role}; grant select on all tables in schema public, other, private to ${role}`);
+    // Without TLS, so that the proxy reads the protocol from the first message.
+    const proxy = await recording(`${reader.href}${reader.search ? "&" : "?"}sslmode=disable`);
+    proxies.push(proxy);
+    const run = await generate(proxy.url);
+    assert.equal(run.status, 0, run.err + run.out);
+    const { tables, types } = run.payload!.schema;
+    assert.equal(tables.length, 17);
+    // The relation the role may not describe reads second, and the one locked below in the middle
+    // of the second window, a window holding eight.
+    assert.equal(`${tables[1]!.schema}.${tables[1]!.name}`, "private.secret");
+    assert.equal(tables.findIndex((t) => t.name === "items_2"), 10);
+    // Each relation's `select *`, and each type's `select null::type`, was analyzed in a window with
+    // others: their describes waited on the server together, where alone each waits for the one
+    // before it.
+    for (const probes of [/^select \* from "[^"]*"\."[^"]*"$/, /^select null::"[^"]*"\."[^"]*" as v$/]) {
+      const most = proxy.most(probes);
+      assert.ok(most > 1, `${most} of the schema reader's statements matching ${probes} waited on the server at once at most`);
+    }
+    const quoted = (name: string) => `"${name.replaceAll('"', '""')}"`;
+    const alone = (sql: string) => JSON.parse(spawnSync(nativeBinary(), ["analyze", "--url", reader.href, "--sql", sql, "--format", "json"], { cwd: root, env: ENV, encoding: "utf8" }).stdout.trim().split("\n")[0]!);
+    // Each type is what its statement analyzed alone gives.
+    assert.deepEqual(types?.map((t) => t.name), ["cents", "mood", "pair"]);
+    for (const type of types!) {
+      const descriptor = alone(`select null::${quoted(type.schema!)}.${quoted(type.name)} as v`);
+      assert.deepEqual(descriptor.diagnostics, [], type.name);
+      assert.deepEqual(type.type, descriptor.result.columns[0].type, type.name);
+    }
+    // Each relation's columns are what its statement analyzed alone gives, and the one the role may
+    // not describe keeps the catalog's word on each column, as it did when read alone.
+    for (const table of tables) {
+      const descriptor = alone(`select * from ${quoted(table.schema!)}.${quoted(table.name)}`);
+      const columns = table.columns.map((c) => ({ name: c.name, type: c.type, nullable: c.nullable ?? false, comment: c.comment }));
+      if (table.schema === "private") {
+        assert.match(descriptor.diagnostics[0].message, /permission denied for schema private/);
+        assert.deepEqual(columns, [
+          { name: "id", type: { kind: "unknown" }, nullable: false, comment: undefined },
+          { name: "code", type: { kind: "unknown" }, nullable: false, comment: undefined },
+        ]);
+        continue;
+      }
+      assert.deepEqual(descriptor.diagnostics, [], `${table.schema}.${table.name}`);
+      assert.deepEqual(columns, descriptor.result.columns.map((f: any) => ({ name: f.name, type: f.type, nullable: f.nullable ?? false, comment: f.comment })), `${table.schema}.${table.name}`);
+    }
+    // A lock on a relation in the middle of a window stops the read there, on its one session, as it
+    // stopped alone.
+    const holder = driver("postgres")(url, { max: 1, onnotice: () => {} });
+    try {
+      await holder.begin(async (tx: any) => {
+        await tx.unsafe("lock table items_2 in access exclusive mode");
+        const bounded = await recording(`${reader.href}${reader.search ? "&" : "?"}sslmode=disable&options=-c%20lock_timeout%3D1s`);
+        proxies.push(bounded);
+        const stopped = await generate(bounded.url);
+        assert.equal(stopped.status, 2, stopped.err);
+        assert.match(stopped.err, /cannot read database schema: A table this statement names is locked by another session/);
+        assert.equal(bounded.opened(), 1);
+      });
+      // A window's session ended while a describe waits on that lock goes on, on a replacement
+      // session, to the same schema.
+      const again = await holder.begin(async (tx: any) => {
+        await tx.unsafe("lock table items_2 in access exclusive mode");
+        const reading = generate(reader.href);
+        for (let tries = 0; ; tries++) {
+          await tx.unsafe("select pg_catalog.pg_stat_clear_snapshot()");
+          const [ended] = await tx.unsafe("select pg_catalog.pg_terminate_backend(pid) as ended from pg_catalog.pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and pid <> pg_catalog.pg_backend_pid()");
+          if (ended?.ended) break;
+          assert.ok(tries < 400, "the schema read never waited for the lock");
+          await new Promise((done) => setTimeout(done, 25));
+        }
+        // The lock is released as the transaction ends, before the replacement's describe waits out its bound.
+        return { reading };
+      });
+      const replaced = await again.reading;
+      assert.equal(replaced.status, 0, replaced.err);
+      assert.deepEqual(replaced.payload!.schema, run.payload!.schema);
+    } finally {
+      await holder.end();
+    }
+  } finally {
+    for (const proxy of proxies) proxy.close();
+    await sql.unsafe(`drop owned by ${role}; drop role ${role}`).catch(() => {});
     await drop();
   }
 });

@@ -13,6 +13,7 @@ bare_outer_json_object.sql: many () -> { names: json ({ name: string })[]? }
 bare_outer_nested.sql: many () -> { n: int8? }
 bare_outer_order.sql: many () -> { n: int8? }
 bare_outer_renamed.sql: many () -> { n: int8? }
+bare_outer_scalar_cast.sql: many () -> { n: int8? }
 bare_outer_schema.sql: many () -> { n: int8? }
 bare_outer_using.sql: many () -> { n: int8? }
 bare_outer_with.sql: many () -> { n: int8? }

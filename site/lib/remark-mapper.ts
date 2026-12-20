@@ -263,6 +263,8 @@ const where = (node: MdNode) => `line ${node.position?.start.line ?? '?'}`;
 
 /** A database's own page, whose every example is that database's. */
 const DIALECT_PAGE = /(^|\/)(postgres|mysql|sqlite|clickhouse|sqlserver)\.mdx$/;
+/** A blog post, where a single-dialect card shows that dialect's example without a "Postgres only" chip. */
+const BLOG_PAGE = /(^|\/)content\/blog\/[^/]+\.mdx$/;
 /** A file of the main page's sections, which share its schema (lib/page-files.ts). */
 const MAIN_PAGE = /(^|\/)content\/sections\/[^/]+\.mdx$/;
 
@@ -571,6 +573,38 @@ export function moduleTypes(module: string): { params: string | undefined; row: 
 
 const codeNode = (lang: string, value: string): MdNode => ({ type: 'code', lang, meta: null, value });
 
+/** Compacts short Rust enums and structs in inference cards onto one line so helper types don't dominate vertically. */
+export function compactRustTypes(code: string, maxLen = 72): string {
+  const compactBlock = (block: string): string => {
+    const enumMatch = /^(pub enum \w+)\s*\{\n([\s\S]*?)\n\}$/.exec(block);
+    if (enumMatch) {
+      const variants = enumMatch[2]!.split('\n').map((l) => l.trim().replace(/,$/, '')).filter(Boolean);
+      if (variants.length > 0 && variants.every((v) => /^\w+$/.test(v))) {
+        const inline = `${enumMatch[1]} { ${variants.join(', ')} }`;
+        if (inline.length <= maxLen) return inline;
+      }
+    }
+    const structMatch = /^(pub struct \w+)\s*\{\n([\s\S]*?)\n\}$/.exec(block);
+    if (structMatch) {
+      const fields = structMatch[2]!.split('\n').map((l) => l.trim().replace(/,$/, '')).filter(Boolean);
+      if (fields.length > 0 && fields.length <= 3 && fields.every((f) => /^pub \w+:\s+[^,{}]+$/.test(f))) {
+        const inline = `${structMatch[1]} { ${fields.join(', ')} }`;
+        if (inline.length <= maxLen) return inline;
+      }
+    }
+    return block;
+  };
+  const blocks = code.split(/\n\n+/).map(compactBlock);
+  let out = blocks[0] ?? '';
+  for (let i = 1; i < blocks.length; i++) {
+    const prev = blocks[i - 1]!;
+    const cur = blocks[i]!;
+    const bothSingleDecl = !prev.includes('\n') && !cur.includes('\n') && /^pub (?:enum|struct) /.test(prev) && /^pub (?:enum|struct) /.test(cur);
+    out += (bothSingleDecl ? '\n' : '\n\n') + cur;
+  }
+  return out;
+}
+
 /**
  * Each inference card of the file: its schema blocks (```sql schema```, one per dialect or one for
  * every dialect) and its statement (```sql file="name.sql" dialect="…"```, once for every dialect or
@@ -592,6 +626,14 @@ function renderInferenceCards(tree: MdNode, blocks: Block[], modules: Modules, p
   for (const { card, parent } of cards) {
     const statements = blocks.filter((b) => b.parent === card && isStatement(b));
     if (!statements.length) throw new Error(`${page}:${where(card)}: an inference card shows no statement; give it a \`sql\` block with file="<name>.sql".`);
+    const rawLanguage = attr(card, 'language');
+    let fixedLanguage: 'typescript' | 'rust' | undefined;
+    if (rawLanguage !== undefined) {
+      if (typeof rawLanguage !== 'string' || !/^(typescript|rust)$/i.test(rawLanguage)) {
+        throw new Error(`${page}:${where(card)}: InferenceCard language="${String(rawLanguage)}" must be "typescript" or "rust".`);
+      }
+      fixedLanguage = rawLanguage.toLowerCase() as 'typescript' | 'rust';
+    }
     const dialects = (Object.keys(DIALECT_NAME) as Dialect[]).filter((d) => statements.some((b) => b.dialect === d));
     const panels = dialects.map((dialect) => {
       const block = statements.find((b) => b.dialect === dialect)!;
@@ -605,7 +647,7 @@ function renderInferenceCards(tree: MdNode, blocks: Block[], modules: Modules, p
         jsx('InferenceCardRow', [['label', 'Params']], [codeNode('ts', params ? formatType(params, width) : 'void')]),
         jsx('InferenceCardRow', [['label', 'Returns']], [codeNode('ts', formatType(resultType(row, cardinality), width))]),
       ];
-      // The same statement as `#[reylo::query]` types it, where the docs show Rust (lib/languages.ts). Every
+      // The same statement as `#[reylo::sql]` types it, where the docs show Rust (lib/languages.ts). Every
       // card must hold its Rust types whether or not the docs show Rust, so that turning Rust on breaks no build.
       const captured = captures[dialect]?.[block.name!]?.[block.hash];
       if (captured === undefined) throw new Error(`${page}:${block.line}: lib/inference-captures.json holds no type descriptor for the ${DIALECT_NAME[dialect]} statement ${block.name} of this inference card; run \`nub run capture\` in site/ (with the scratch databases running and REYLO_DOCS_RUST naming the Rust renderer), then build again.`);
@@ -616,29 +658,36 @@ function renderInferenceCards(tree: MdNode, blocks: Block[], modules: Modules, p
           ? [jsx('InferenceCardRow', [['label', 'Error']], [codeNode('text', captured.rust.error)])]
           : [
               // A statement with no parameters has a unit `Query`, which says nothing worth a row.
-              ...(/^pub struct Query;$/.test(captured.rust.params.trim()) ? [] : [jsx('InferenceCardRow', [['label', 'Params']], [codeNode('rust', captured.rust.params)])]),
-              jsx('InferenceCardRow', [['label', 'Returns']], [codeNode('rust', captured.rust.returns)]),
+              ...(/^pub struct Query;$/.test(captured.rust.params.trim()) ? [] : [jsx('InferenceCardRow', [['label', 'Params']], [codeNode('rust', compactRustTypes(captured.rust.params))])]),
+              jsx('InferenceCardRow', [['label', 'Returns']], [codeNode('rust', compactRustTypes(captured.rust.returns))]),
             ];
-      rows.push(
-        jsx('InferenceLanguages', [], [
-          jsx('InferenceLanguage', [['value', 'TypeScript']], [jsx('InferenceCardTypes', [], typescript)]),
-          ...(SHOW_RUST ? [jsx('InferenceLanguage', [['value', 'Rust']], [jsx('InferenceCardTypes', [], rust)])] : []),
-        ]),
-      );
+      if (fixedLanguage === 'rust') {
+        if (SHOW_RUST) rows.push(jsx('InferenceLanguages', [['fixed', null]], [jsx('InferenceCardTypes', [], rust)]));
+      } else if (fixedLanguage === 'typescript') {
+        rows.push(jsx('InferenceLanguages', [['fixed', null]], [jsx('InferenceCardTypes', [], typescript)]));
+      } else {
+        rows.push(
+          jsx('InferenceLanguages', [], [
+            jsx('InferenceLanguage', [['value', 'TypeScript']], [jsx('InferenceCardTypes', [], typescript)]),
+            ...(SHOW_RUST ? [jsx('InferenceLanguage', [['value', 'Rust']], [jsx('InferenceCardTypes', [], rust)])] : []),
+          ]),
+        );
+      }
       return jsx('Dialect', [['value', DIALECT_NAME[dialect]]], rows);
     });
     // A card that every dialect shows alike, the same statement with the same types, needs no tabs:
     // it shows the one panel's rows. Elsewhere the database switch goes on the Query row's line, but
-    // on a database's own page, which is that database's throughout.
+    // on a database's own page, which is that database's throughout, or a single-dialect card in a blog post.
     const same = SHARED.every((d) => dialects.includes(d)) && panels.every((panel) => JSON.stringify(panel.children) === JSON.stringify(panels[0]!.children));
-    if (!same && !DIALECT_PAGE.test(page)) {
+    const singleBlogDialect = dialects.length === 1 && BLOG_PAGE.test(page);
+    if (!same && !DIALECT_PAGE.test(page) && !singleBlogDialect) {
       for (const panel of panels) {
         const query = panel.children!.find((row) => row.name === 'InferenceCardRow' && attr(row, 'label') === 'Query')!;
         query.attributes!.push({ type: 'mdxJsxAttribute', name: 'dialects', value: dialects.map((d) => DIALECT_NAME[d]).join(',') });
       }
     }
     card.attributes = [{ type: 'mdxJsxAttribute', name: 'layout', value: INFERENCE_CARD_LAYOUT }];
-    card.children = same ? panels[0]!.children! : [jsx('DialectTabs', [['follow', null]], panels)];
+    card.children = same || singleBlogDialect ? panels[0]!.children! : [jsx('DialectTabs', [['follow', null]], panels)];
     // The playground runs the main page's Postgres schema alone, so a card there whose Postgres
     // statement needs no schema of its own links that statement there, under the card, whichever
     // dialect shows.

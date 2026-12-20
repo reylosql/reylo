@@ -14,7 +14,7 @@ Custom generators speak one-shot NDJSON JSON-RPC 2.0 over stdio. Each invocation
 - **Environment.** Child processes inherit resolved `.env` values plus `REYLO_PROJECT_ROOT` set to the absolute project root.
 - **Streams.** Reylo inherits `stderr` straight to the terminal and reserves `stdout` for one JSON-RPC response line. Non-JSON text before that line fails the run. Anything written to `stdout` after the response line is undefined.
 - **One-shot exchange.** Reylo writes one JSON-RPC request line to `stdin` and closes `stdin` immediately. It then reads one non-empty response line from `stdout`, closes `stdout`, and waits for exit code `0`.
-- **Built-in entries.** An entry whose command is `reylo generate:typescript` runs that command from the project root, with no request or response.
+- **Built-in entries.** An entry whose command is `reylo generate:typescript` or `reylo generate:rust-sqlx` runs that command from the project root, with no request or response.
 
 CLI exit codes for `reylo generate`:
 
@@ -293,6 +293,8 @@ Running `reylo analyze` prints one [`StatementDescriptor`](https://reylo.dev/doc
 | `json` (default) | Pretty JSON in a TTY with blank lines between statements, or one-line NDJSON when stdout is piped or redirected |
 | `yaml` | One YAML document per statement, separated by `---` |
 | `typescript` | TypeScript parameter and return types for `.run()` |
+
+Pass `--format rust` to print the sqlx Rust module that `reylo generate:rust-sqlx` writes.
 
 When analyzing more than one statement, Reylo inserts `file` as the first key of each JSON or YAML object. Single-statement runs, `--sql`, and stdin `-` omit `file`. Exit codes and stream behavior:
 

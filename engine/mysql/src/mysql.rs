@@ -3401,6 +3401,8 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
         }
         Shape::Array { items, non_null, .. } => (Type::array(child(items)), *non_null),
         Shape::Tuple { items, non_null, skips_nulls: false } => (Type::new(TyKind::Tuple(TupleType { elements: items.iter().map(child).collect(), ..TupleType::default() })), *non_null),
+        // An object of any keys: a struct of no fields beside them, each value in one slot.
+        Shape::Record { values, non_null, .. } => (crate::shape::record(child(values)), *non_null),
         Shape::Column { probe, index } => match outcomes.get(*probe).and_then(|o| o.as_ref()).and_then(|o| o.columns.get(*index)) {
             Some(c) if plan.booleans.contains(&(*probe, *index)) => (Type::boolean(), flagged(c)),
             // A BIT's digits, written as a BIT's bytes ([`BIT_DIGITS`]).

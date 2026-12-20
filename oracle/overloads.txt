@@ -394,6 +394,7 @@ function int8range(bigint, bigint, text) returns int8range, not strict
 function isempty(anymultirange) returns boolean
 function isempty(anyrange) returns boolean
 function json_agg(anyelement) returns json, aggregate, not strict
+function json_agg_strict(anyelement) returns json, aggregate, not strict
 function json_array_elements(json) returns setof json
 function json_array_elements_text(json) returns setof text  # a NULL row for a JSON null: its column is read as nullable
 function json_build_array("any") returns json, not strict
@@ -405,9 +406,13 @@ function json_each_text(json) returns setof record  # a row's value is NULL for 
 function json_object(text[]) returns json
 function json_object(text[], text[]) returns json
 function json_object_agg("any", "any") returns json, aggregate, not strict
+function json_object_agg_strict("any", "any") returns json, aggregate, not strict
+function json_object_agg_unique("any", "any") returns json, aggregate, not strict
+function json_object_agg_unique_strict("any", "any") returns json, aggregate, not strict
 function json_object_keys(json) returns setof text
 function json_typeof(json) returns text
 function jsonb_agg(anyelement) returns jsonb, aggregate, not strict
+function jsonb_agg_strict(anyelement) returns jsonb, aggregate, not strict
 function jsonb_array_elements(jsonb) returns setof jsonb
 function jsonb_array_elements_text(jsonb) returns setof text  # a NULL row for a JSON null: its column is read as nullable
 function jsonb_build_array("any") returns jsonb, not strict
@@ -417,6 +422,9 @@ function jsonb_build_object() returns jsonb, not strict
 function jsonb_each(jsonb) returns setof record
 function jsonb_each_text(jsonb) returns setof record  # a row's value is NULL for a JSON null: its value column is read as nullable
 function jsonb_object_agg("any", "any") returns jsonb, aggregate, not strict
+function jsonb_object_agg_strict("any", "any") returns jsonb, aggregate, not strict
+function jsonb_object_agg_unique("any", "any") returns jsonb, aggregate, not strict
+function jsonb_object_agg_unique_strict("any", "any") returns jsonb, aggregate, not strict
 function jsonb_object_keys(jsonb) returns setof text
 function jsonb_pretty(jsonb) returns text
 function jsonb_strip_nulls(jsonb) returns jsonb

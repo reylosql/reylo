@@ -1,14 +1,14 @@
 # Postgres
 
-> How Reylo infers types from SQL queries on Postgres. Each column's type in TypeScript, null values, row counts, parameters, drivers and limits.
+> How Reylo infers types from SQL queries on Postgres. Each column's type in TypeScript and Rust, null values, row counts, parameters, drivers and limits.
 
-[Reylo](https://reylo.dev/) is an engine that infers the types of SQL queries from your live database, for TypeScript.
+[Reylo](https://reylo.dev/) is an engine that infers the types of SQL queries from your live database, for TypeScript and Rust.
 
 | | |
 | --- | --- |
 | Postgres versions | 14 to 19 |
 | Connection | A `postgres://` URL in `DATABASE_URL` or [`direct_url`](https://reylo.dev/docs/configuration#direct_url), and nothing else: Reylo never reads `PGHOST`, `PGPASSWORD` or the other PG variables, and refuses a URL that leaves out a host, port, user, database or `options` one of them sets. Connect directly or through a pooler in session mode, not one in transaction mode such as PgBouncer's. |
-| Drivers | postgres.js, `pg`, `pg-promise`, `Bun.sql`, PGlite, Neon, `@vercel/postgres`, Slonik and Drizzle Postgres, Drizzle over `pg`, postgres.js, Neon, PGlite, `Bun.sql` or Drizzle Postgres, Knex over `pg`, and Effect over `@effect/sql-pg` ([Drivers](https://reylo.dev/docs/postgres#drivers)) |
+| Drivers | In TypeScript, postgres.js, `pg`, `pg-promise`, `Bun.sql`, PGlite, Neon, `@vercel/postgres`, Slonik and Drizzle Postgres, Drizzle over `pg`, postgres.js, Neon, PGlite, `Bun.sql` or Drizzle Postgres, Knex over `pg`, and Effect over `@effect/sql-pg` ([Drivers](https://reylo.dev/docs/postgres#drivers)); in Rust, sqlx |
 | Type checking | Reylo's engine connects to Postgres itself, so your project needs no driver for it |
 | Migrations | Declarative `schema.sql` diffing, non-blocking indexes and constraints, shadow-DB dry runs, and programmatic `migrate(client)` ([Postgres migrations](https://reylo.dev/docs/migrate/postgres)) |
 
@@ -80,7 +80,7 @@ A search path set only on your app's connection (Knex's `searchPath` or `set sea
 
 ## Data types
 
-Each Postgres type has one TypeScript type.
+Each Postgres type has one TypeScript type and one Rust type.
 
 **TypeScript**
 
@@ -101,7 +101,7 @@ In TypeScript, `.run()` returns the same value for a type on every driver. The e
 | `interval` | `string` | `"P1DT2H3M4S"` |
 | `json`, `jsonb` | `Json` | `{ a: 1 }` |
 | `json`, `jsonb` a JSON Schema `CHECK` holds | what the schema admits | `{ x: 10, y: 20 }` |
-| JSON the statement builds (`jsonb_build_object`, `jsonb_agg`) | the object or array it builds | `{ total: 12.5 }` |
+| JSON the statement builds (`jsonb_build_object`, `jsonb_agg`, `jsonb_object_agg`) | the object or array it builds | `{ total: 12.5 }` |
 | `bytea` | `Uint8Array` | `Uint8Array.of(1, 2, 255)` |
 | An array | an array of its element type | `["math", "poetry"]` |
 | An enum | the union of its labels | `"admin"` |
@@ -114,6 +114,46 @@ In TypeScript, `.run()` returns the same value for a type on every driver. The e
 | pgvector's `vector`, `halfvec` | `number[]` | `[1, 2.5, -3]` |
 | `hstore` | `Record<string, string \| null>` | `{ a: "1", b: null }` |
 | Every other type (`inet`, `tsvector`, `xml`, …) | `string` | `"192.168.0.1"` |
+
+**Rust**
+
+In Rust, `#[reylo::sql]` writes these types:
+
+| SQL type | Rust |
+| --- | --- |
+| `smallint`, `integer`, `oid`, `reg*` | `i16`, `i32`, sqlx's `Oid` |
+| `bigint`, `bigserial`, `count(*)` | `i64` |
+| `xid`, `cid`, `xid8` | `u32`, `u64` |
+| `real`, `double precision` | `f32`, `f64` |
+| `numeric`, `money` | `rust_decimal::Decimal` or `bigdecimal::BigDecimal`; sqlx's `PgMoney` |
+| `text`, `varchar`, `char`, `citext`, `uuid` | `String`; `uuid::Uuid` |
+| `boolean` | `bool` |
+| `date` | `chrono::NaiveDate`, or `time::Date` |
+| `timestamp` | `chrono::NaiveDateTime`, or `time::PrimitiveDateTime` |
+| `timestamptz` | `chrono::DateTime<Utc>`, or `time::OffsetDateTime` |
+| `time`, `timetz` | `chrono::NaiveTime` or `time::Time`; sqlx's `PgTimeTz` |
+| `interval` | sqlx's `PgInterval` |
+| `json`, `jsonb` | `serde_json::Value` |
+| `json`, `jsonb` a JSON Schema `CHECK` holds | sqlx's `Json` of what the schema admits |
+| JSON the statement builds (`jsonb_build_object`, `jsonb_agg`, `jsonb_object_agg`) | sqlx's `Json` of what it builds (`BTreeMap<String, V>` for `jsonb_object_agg`) |
+| `bytea`, PostGIS `geometry`, `geography` | `Vec<u8>` |
+| `inet`, `cidr` | `ipnetwork::IpNetwork`, or `ipnet::IpNet` |
+| `macaddr`, `macaddr8` | `mac_address::MacAddress`; `String` |
+| `bit`, `varbit` | `bit_vec::BitVec` |
+| An array | a `Vec` of its element type; in a column, each element an `Option` where it may be `NULL` |
+| `int2vector`, `oidvector` | `Vec<i16>`, `Vec<Oid>` |
+| An enum, or `text` a `CHECK` lists values for | an enum the module holds |
+| A domain | its base type |
+| A row value of a table, a subquery or a composite type | a struct the module holds |
+| `point`, `box`, `circle` and the other geometric types | sqlx's `PgPoint`, `PgBox`, `PgCircle` and the rest |
+| A range | sqlx's `PgRange` |
+| A multirange | fails to compile, since sqlx rejects Postgres multiranges (`typtype = 'm'`) when preparing a statement: cast it to `text`, or `array(select unnest(col))` |
+| pgvector's `vector`, `halfvec`, `sparsevec` | `pgvector::Vector`, `pgvector::HalfVector`, `String` |
+| `hstore`, `ltree`, `lquery`, `cube`, `earth` | sqlx's `PgHstore`, `PgLTree`, `PgLQuery`, `PgCube` |
+| `xml`, `jsonpath`, `tsvector`, `tsquery`, `pg_lsn`, `tid`, `refcursor`, `pg_snapshot`, `ltxtquery` | `String` |
+| `void`, as `pg_sleep` returns | `()` |
+
+A type from a crate other than sqlx comes from the [features you turn on](https://reylo.dev/docs/rust#install). Values a Rust type can't represent, like `infinity` in a `date` or an empty range, fail when the row is read. A parameter of an extension type (`hstore`, `vector`, `ltree`, `cube`, `geometry`, …) needs that extension's schema on the connection's `search_path`. Custom types without a Postgres binary format, such as `seg` or `isbn`, fail to compile and ask you to cast them to `text`.
 
 In TypeScript, each example below pairs a SQL value with the value `.run()` returns for it: `select <SQL> as v` returns the row `{ v: <JavaScript> }`.
 
@@ -278,7 +318,7 @@ const rows = await events.run(db);
 select kind, payload from events
 ```
 
-JSON your query builds is typed from what you put in it. That covers the `build_object`, `build_array` and `agg` functions, `to_jsonb` of a whole row, and built `jsonb` objects edited with `||` or `- 'key'`:
+JSON your query builds is typed from what you put in it. That covers the `build_object`, `build_array`, `agg`, and `object_agg` functions, `to_jsonb` of a whole row, and built `jsonb` objects edited with `||` or `- 'key'`:
 
 `main.ts`:
 
@@ -426,10 +466,26 @@ group by u.id
 
 **Aggregates over no rows**
 
-Over no rows, `jsonb_agg` returns `null`, and its type includes `null`. Write `coalesce(jsonb_agg(…), '[]')` to always get an array. With any other default, the column is `Json`.
+Over no rows, JSON aggregates return SQL null on all Postgres versions. On Postgres 16 to 18, `json_array(select …)` returns SQL null too, while Postgres 19+ returns an empty array. Wrap them in `coalesce(…, '[]')` or `coalesce(…, '{}')` for a non-null result (matching casts work too). Any other default infers the column as `Json`.
 
 - `jsonb_agg(1) filter (where false)` → `null`
 - `coalesce(jsonb_agg(1) filter (where false), '[]')` → `[]`
+- `coalesce(jsonb_object_agg('a', 1) filter (where false), '{}')` → `{}`
+- `coalesce(json_array(select 1 where false), '[]')` → `[]`
+
+**Null-skipping JSON arrays**
+
+Reylo infers typed items for `json_arrayagg(x)` and `json_array(select x …)`, plus `json_agg_strict(x)` and `jsonb_agg_strict(x)`, on Postgres 16+. An ungrouped query of the three aggregates returns one row even on empty input. The subquery form doesn't group rows. All four skip SQL nulls by default, while JSON null stays an item. Skipping every input returns an empty array, and passing NULL ON NULL to the first keeps SQL nulls:
+
+- `json_arrayagg(null::int)` → `[]`
+- `json_arrayagg(null::int null on null)` → `[null]`
+
+**Object aggregates**
+
+Postgres 16+ `JSON_OBJECTAGG(tag : cost)` and `json[b]_object_agg_{strict,unique,unique_strict}` infer the same typed map as `json[b]_object_agg(tag, cost)`. Under `ABSENT ON NULL` or a strict variant, SQL nulls drop from the value type. Otherwise the key stays with a null value.
+
+- `json_objectagg('a' : null::int absent on null)` → `{}`
+- `json_objectagg('a' : null::int null on null)` → `{ a: null }`
 
 **Where a schema's type applies**
 
@@ -707,6 +763,7 @@ Each column can be null unless Reylo can tell it [never is](https://reylo.dev/do
 - **Aggregates over non-empty groups.** Aggregates such as `sum`, `avg`, `min`, `max`, `array_agg` and `json_agg` stay non-null when their argument is non-null (with no `filter (where …)`) and every group holds a row. That holds under a plain `group by` (not `rollup`, `cube`, or `()`), a `having` such as `having count(*) > 0`, or no `where` over no `from`, `values`, or a non-empty subquery or `with` query. For example, `select max(id) as top from users having count(*) > 0` infers a non-null `top` (returning a row or `null`), and `select sum(1), json_agg(1)` is non-null in both columns.
 - **Adding two paths** can return null. Postgres returns `null` for `path + path` when either path is closed.
 - **Casting a timestamp to `time` or `timetz`** can return null. An infinite timestamp has no time of day.
+- **Computed fields on a left join.** Testing `p.f` in `where` when `p` has no column `f` calls the function `f(p)`. A function can still return a value for a missing row, so the joined table's columns stay nullable.
 - **Your own operators, casts and functions** tell Reylo nothing, and neither do an extension's. Their results may be null. To say a value is never null, write `coalesce(x, …)` or `where x is not null`.
 
 ## Cardinality
@@ -716,6 +773,7 @@ Reylo infers [how many rows](https://reylo.dev/docs?example=unique-keys#inferenc
 - **Unique indexes on an expression** count when the query compares the same expression, cast included.
 - **Partial unique indexes** count only when the `where` includes the index's condition.
 - **A single group** returns one row even on empty input with `group by ()`. With no `group by` or with `group by ()`, `having` filters that group. For example, `select count(*) as n from orders having count(*) > 1` returns a row or `null`. A set-returning expression can still produce several rows.
+- **SQL/JSON constructors.** Ungrouped aggregates inside `json_object` or value-list `json_array` group rows, while window calls do not. Inner set calls in `json_array(select …)` don't multiply outer rows, unlike direct outer calls. Unequal sets across that inner `select` list and `order by` can make nested fields nullable.
 - **Writes that join** still return a row or `null` when their key is matched. That includes `from`, `using` and a one-row `with` query.
 - **`BEFORE` row triggers** can return `NULL` to skip a row, making the write return a row or `null`. A PL/pgSQL trigger that always returns `new` skips nothing.
 - **Nondeterministic collations** bound nothing. Under one, `'a'` can equal `'A'`, so a unique key can match several rows. One unique index still counts: one on just a string column cast to a domain with that collation, such as `((email::ci_text))`. A query that compares the same cast with a literal, under that collation, matches at most one row. A partial index of that shape doesn't count.
@@ -1219,6 +1277,27 @@ from orders o
 join users u on u.id = o.user_id
 order by o.placed_at desc, o.id
 ```
+
+### sqlx
+
+In Rust, queries run on sqlx, on your own pool.
+
+Through PgBouncer in transaction mode, turn on its prepared statements. Each query is prepared once per connection, under a name such as `sqlx_s_1`. A pooler can hand that name to another client. PgBouncer 1.21 and later keeps each client's statements apart:
+
+`pgbouncer.ini`:
+
+```ini
+pool_mode = transaction
+# keep each client's prepared statements
+max_prepared_statements = 200
+# sqlx sets extra_float_digits when it connects
+ignore_startup_parameters = extra_float_digits
+```
+
+- Without `max_prepared_statements`, queries fail with errors such as `prepared statement "sqlx_s_1" does not exist`, and some return another statement's rows with no error at all.
+- Turning off sqlx's statement cache with `statement_cache_capacity(0)` doesn't help, since sqlx still prepares each query under a name.
+- Where you can't change the pooler's settings, `.extra_float_digits(None)` on sqlx's `PgConnectOptions` does what `ignore_startup_parameters` does.
+- The attribute reads `DATABASE_URL` as the crate compiles, so point it at a direct connection, not the pooler.
 
 ## Migrations
 

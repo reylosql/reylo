@@ -68,7 +68,7 @@ export const markdownPath = (slug: string) => `${docsUrl(slug ? `/${slug}` : '/'
  * The title search results and link previews show: the name and what it does, in under 60
  * characters so that Google does not cut it. The page's h1 stays the name alone.
  */
-export const siteTitle = 'Reylo — Import .sql files into TypeScript, fully typed';
+export const siteTitle = 'Reylo — Type-safe SQL for TypeScript and Rust';
 
 /** A page's title in search results and link previews: `Title — Brand`, or `Title` when it already opens with the brand. */
 export const docsTitle = (title: string, brand = 'Reylo') =>

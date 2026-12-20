@@ -118,7 +118,7 @@ pub(crate) const RUST_SQLX_USAGE: &str = "Usage: reylo generate:rust-sqlx [<file
                       --out <file.rs> [--url <url>]
 
 Writes every .sql file's module into one Rust file: Query, Row and .run() on
-sqlx, as #[reylo::query] expands them, typed by the project's database, or the
+sqlx, as #[reylo::sql] expands them, typed by the project's database, or the
 one --url names. Reads src/ when no paths are given. Exits with 1 when any
 statement fails, writing nothing.";
 

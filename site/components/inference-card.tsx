@@ -26,12 +26,50 @@ export function InferenceCard({ layout = 'side', children }: { layout?: 'side' |
   );
 }
 
-/** One labelled row of the card: its label, then its code. `dialects` puts the database switch on the label's line, for the Query row of a card whose statement differs by database. */
-export function InferenceCardRow({ label, dialects, children }: { label: string; dialects?: string; children: ReactNode }) {
+/** A static card with the same frame as `<InferenceCard>`, for showing another tool's inferred type beside a statement. */
+export function QueryCard({ children }: { children: ReactNode }) {
+  return <InferenceCard layout="rows">{children}</InferenceCard>;
+}
+
+/** A wide side-by-side comparison card: full-width SQL query on top, two neutral return-type panes (`SQLx` and `Reylo`) underneath. */
+export function CompareCard({ children }: { children: ReactNode }) {
+  return <div className="reylo-compare-card">{children}</div>;
+}
+
+/** The full-width SQL band at the top of `<CompareCard>`. */
+export function CompareCardQuery({ label = 'Query', children }: { label?: string; children: ReactNode }) {
+  return (
+    <div className="reylo-compare-query">
+      <div className="reylo-compare-label">{label}</div>
+      <div className="reylo-compare-body">{children}</div>
+    </div>
+  );
+}
+
+/** The 50/50 split container underneath `<CompareCardQuery>` (stacks vertically on phones). */
+export function CompareCardSplit({ children }: { children: ReactNode }) {
+  return <div className="reylo-compare-split">{children}</div>;
+}
+
+/** One side of `<CompareCardSplit>`, headed simply by the tool's name (e.g. `SQLx` or `Reylo`). */
+export function CompareCardPane({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <div className="reylo-compare-pane">
+      <div className="reylo-compare-pane-title">{title}</div>
+      <div className="reylo-compare-body">{children}</div>
+    </div>
+  );
+}
+
+/** One labelled row of the card: its label, then its code. `badge` sits right-aligned on the label's line (for naming another tool, as `sqlx::query!`); `dialects` puts the database switch on the label's line, for the Query row of a card whose statement differs by database. */
+export function InferenceCardRow({ label, badge, dialects, children }: { label: string; badge?: string; dialects?: string; children: ReactNode }) {
   const shown = dialects ? DIALECTS.filter((d) => dialects.split(',').includes(d)) : [];
   return (
     <div className="reylo-inference-card-row" data-row={label.toLowerCase()}>
-      <div className="reylo-inference-card-label">{label}</div>
+      <div className="reylo-inference-card-label">
+        {label}
+        {badge && <span className="reylo-card-badge">{badge}</span>}
+      </div>
       {dialects && (
         <div className="reylo-inference-card-switch">
           <DialectSwitch dialects={shown.length < DIALECTS.length ? shown.join(',') : undefined} />
@@ -62,9 +100,9 @@ export function InferenceCardTypes({ children }: { children: ReactNode }) {
   return <div className="reylo-inference-card-types">{children}</div>;
 }
 
-/** The Params and Returns rows in each language, following the page's language choice, with the language switch on the band's first line (lib/remark-mapper.ts writes them). */
-export function InferenceLanguages({ children }: { children: ReactNode }) {
-  if (ONE_LANGUAGE) return <div className="reylo-inference-languages">{children}</div>;
+/** The Params and Returns rows in each language, following the page's language choice, with the language switch on the band's first line (lib/remark-mapper.ts writes them). With `fixed`, shows its children alone with no switch. */
+export function InferenceLanguages({ fixed = false, children }: { fixed?: boolean; children: ReactNode }) {
+  if (ONE_LANGUAGE || fixed) return <div className="reylo-inference-languages">{children}</div>;
   return (
     <div className="reylo-inference-languages">
       <div className="reylo-inference-card-switch">

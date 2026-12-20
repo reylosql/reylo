@@ -293,7 +293,7 @@ const MAIN = [
 const projectsTemp = realpathSync(mkdtempSync(join(tmpdir(), "reylo-project-fixtures-")));
 after(() => removeFixture(projectsTemp));
 
-function tree(): string {
+function tree(include = ["main.ts"]): string {
   const root = realpathSync(mkdtempSync(join(projectsTemp, "project-")));
   const files: Record<string, string> = {
     "package.json": `{ "type": "module" }`,
@@ -313,7 +313,7 @@ function tree(): string {
   mkdirSync(join(root, "node_modules"));
   symlinkSync(ROOT, join(root, "node_modules", "reylo"));
   const compilerOptions = { target: "esnext", module: "nodenext", lib: ["esnext"], types: [], strict: true, noEmit: true, skipLibCheck: true, allowImportingTsExtensions: true };
-  writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ compilerOptions, contentMappers: [{ package: "reylo" }], include: ["main.ts"] }));
+  writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ compilerOptions, contentMappers: [{ package: "reylo" }], include }));
   for (const [db, type] of [["app.db", "integer"], ["svc/svc.db", "text"], ["svc/other.db", "integer"]]) {
     const handle = new DatabaseSync(join(root, db!));
     handle.exec(`create table users (id ${type} primary key)`);
@@ -349,13 +349,15 @@ test("incremental tsc follows a new project boundary without changing SQL or Typ
 });
 
 test("a cold tsc watch follows a new project boundary and its removal", async () => {
-  const root = tree();
+  // Closing a watch on svc/reylo can hang tsc on Windows (microsoft/TypeScript#65872).
+  // Keep a recursive watch on svc across both removals. The glob adds no source files.
+  const root = process.platform === "win32" ? tree(["main.ts", "svc/**/*.ts"]) : tree();
   rmSync(join(root, "svc/go.mod"));
   rmSync(join(root, "svc/.reylo.yaml"));
   writeFileSync(join(root, "main.ts"), MAIN.replace("export const b: string", "export const b: number"));
   const { default: getExePath } = await import(pathToFileURL(join(ROOT, "node_modules/typescript/lib/getExePath.js")).href);
   const compiler = getExePath({ fs, module, path, url });
-  const child = spawn(compiler, ["-p", "tsconfig.json", "--runExternalCode", "--watch", "--preserveWatchOutput", "--pretty", "false"], { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(compiler, ["-p", "tsconfig.json", "--runExternalCode", "--watch", "--preserveWatchOutput", "--pretty", "false"], { cwd: root, env: { ...process.env, TS_WATCH_DEBUG: "1" }, stdio: ["ignore", "pipe", "pipe"] });
   const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
   let output = "";
   child.stdout.on("data", (data) => { output += data; });

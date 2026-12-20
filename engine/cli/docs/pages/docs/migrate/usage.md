@@ -90,13 +90,22 @@ $ reylo db wipe && reylo run --file seed.sql
 
 Run your migrations from code:
 
-`server.ts`:
+**TypeScript**, `server.ts`:
 
 ```ts
 import { migrate } from "reylo";
 
 // reylo migrate deploy, in this directory, on direct_url's database
 const ran = await migrate();
+```
+
+**Rust**, `src/main.rs`:
+
+```rust
+let pool = sqlx::PgPool::connect(&std::env::var("DATABASE_URL")?).await?;
+
+// reylo migrate deploy, on the pool's database
+let ran = reylo::migrate!().run(&pool).await?;
 ```
 
 It resolves to the names of the migrations it ran, and rejects with the deploy's problems. Pass `url` for another database:
@@ -170,6 +179,33 @@ Calling `migrate()` or `migrate({ url })` spawns the `reylo` CLI, so keep `reylo
 ```sh
 REYLO_CONFIG=/srv/app/.reylo.yaml       # the project file; dir is relative to it
 REYLO_ENGINE_PATH=/opt/reylo/bin/reylo  # the reylo executable, instead of the platform package
+```
+
+In Rust, `.run()` returns the same names, or an error with the deploy's problems. Its `.applied()` lists the migrations that ran before one failed. The macro compiles your migrations into the crate, so the app runs the migrations it was built with. To check the database without changing it, call `.status()`:
+
+```rust
+let status = reylo::migrate!().status(&pool).await?;
+if !status.is_current() {
+    eprintln!("{status}");
+}
+```
+
+A run holds a session, so connect this pool directly, never through a transaction pooler. Known transaction poolers (Neon `-pooler`, Supabase port 6543, Prisma Postgres `pooled.db.prisma.io`, PlanetScale port 6432, and Xata `-pooler`) are refused before connecting. A run through any other transaction pooler that keeps its lock fails at the end and names the `pg_terminate_backend` query to clear it.
+
+The crate compiles again when a migration, the lock or `reylo/schema.sql` changes. The lock lists each new migration, so without one, have a build script watch the directory:
+
+`build.rs`:
+
+```rust
+fn main() {
+    println!("cargo:rerun-if-changed=reylo/migrations");
+}
+```
+
+Switching `REYLO_CONFIG`, editing the project file, or changing an environment or `.env` variable it reads doesn't automatically recompile `reylo::migrate!()`. After changing `dir` or `migrate.exclude` (or any variable they read), clean the package with the same profile and target. Match any custom build or target directory, including `build.build-dir` or `CARGO_BUILD_BUILD_DIR`:
+
+```sh
+cargo clean -p my-app --release && cargo build -p my-app --release
 ```
 
 A [Cloudflare Durable Object](https://reylo.dev/docs/durable-objects#migrations) runs its migrations on itself, from its constructor.

@@ -1,0 +1,314 @@
+/* ── Interactive inference examples card (components/inference-examples.tsx) ───
+   Shared between the homepage (`components/home-landing.tsx`), `/typescript`, and the docs intro
+   (`content/docs/index.mdx`): the docs' inference card with balanced example tabs across its top,
+   hoverable table declarations, database switcher, and TypeScript | Rust switcher. */
+
+.rh {
+  /* Code's size and a whole-pixel line for it. */
+  --rh-code: 0.875rem;
+  --rh-lh: 1.5rem;
+  --rh-max: 1180px;
+}
+
+.rh code {
+  font-family: var(--font-code);
+}
+
+/* ── Language panels (`Languages`) ──
+   A stack keeps every language's panel in one cell, the hidden ones invisible, so the box keeps
+   the size of its largest and nothing moves on a switch. */
+.rh-langs-stack {
+  display: grid;
+}
+
+.rh-langs-stack > .rh-lang {
+  grid-area: 2 / 1;
+  min-width: 0;
+}
+
+.rh-langs-stack > [role='tablist'],
+.rh-langs-stack > .ml-bar {
+  grid-area: 1 / 1;
+}
+
+.rh-langs > .rh-lang[data-state='inactive'] {
+  display: none;
+}
+
+.rh-langs.rh-langs-stack > .rh-lang[data-state='inactive'] {
+  display: block;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.rh-install-cmds {
+  display: inline-grid;
+  text-align: left;
+}
+
+/* ── Code ── */
+.rh-code {
+  margin: 0;
+  font: 400 var(--rh-code) / var(--rh-lh) var(--font-code);
+  font-variant-ligatures: none;
+  white-space: pre;
+  overflow-x: auto;
+}
+
+/* Each token in its colour by day and by night, following the active theme everywhere. */
+.rh-tok {
+  color: var(--l);
+}
+
+.dark .rh-tok {
+  color: var(--d);
+}
+
+/* ── The card ── */
+.rh-card {
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.75rem;
+  background: var(--color-fd-secondary);
+  overflow: hidden;
+  text-align: left;
+}
+
+.rh-card-row {
+  position: relative;
+}
+
+.rh-card-label {
+  padding: 0.75rem 1.25rem 0;
+  font: 500 0.6875rem/1.25rem var(--font-text);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-fd-muted-foreground);
+}
+
+.rh-card .rh-code {
+  padding: 0.375rem 1.25rem 0.875rem;
+}
+
+.rh-card-types {
+  position: relative;
+  border-top: 1px solid var(--color-fd-border);
+  background: var(--color-fd-muted);
+}
+
+.rh-card-types .rh-card-row:not(:last-child) .rh-code {
+  padding-bottom: 0.25rem;
+}
+
+/* The docs' database switch (components/database-menu.tsx, `.reylo-db-*` in app/global.css), on the
+   Query label's line, the ink of its name ending where the code's padding does. */
+.rh-card .rh-switch {
+  position: absolute;
+  top: 0.75rem;
+  right: 1.25rem;
+  z-index: 1;
+}
+
+/* Its frame's centre on the label's cap band: at 0.5rem it read 0.69px low (ink-align.mjs, 2026-12-08). */
+.rh-card-lang {
+  position: absolute;
+  top: calc(0.5rem - 1px);
+  right: 1rem;
+  z-index: 1;
+}
+
+.rh .dk-variant-switch [role='tablist'] {
+  display: inline-flex;
+  flex-wrap: nowrap;
+  gap: 1px;
+  padding: 2px;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 7px;
+}
+
+.rh .dk-variant-switch [role='tab'] {
+  padding: 4.5px 7px 3.5px;
+  border-radius: 5px;
+  background: transparent;
+  font: 500 0.6875rem/1 var(--font-code);
+  color: var(--color-fd-muted-foreground);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.rh .dk-variant-switch [role='tab']:hover {
+  color: var(--color-fd-foreground);
+}
+
+.rh .dk-variant-switch [role='tab'][data-state='active'],
+.rh .dk-variant-switch:not(:has([role='tab'][data-state='active'])) [role='tab']:first-child {
+  color: var(--color-fd-primary);
+  background: var(--dk-switch-on);
+}
+
+.rh .dk-variant-switch [role='tab']:focus-visible {
+  outline: 2px solid var(--color-fd-ring);
+  outline-offset: 1px;
+}
+
+.rh-card-error {
+  white-space: pre-wrap;
+  color: var(--color-fd-muted-foreground);
+}
+
+/* A table's name in a statement: a dotted underline, as Twoslash marks what it can show; on hover or
+   focus, its declaration in a popover under it (`TableHover`), on the page's body, following the
+   theme as the cards do. */
+.rh-ref {
+  cursor: help;
+  text-decoration: underline dotted color-mix(in oklab, currentColor 55%, transparent);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.25em;
+  border-radius: 0.1875rem;
+  outline-offset: 1px;
+}
+
+.rh-ref:hover,
+.rh-ref:focus-visible {
+  text-decoration-color: currentColor;
+}
+
+.rh-decl {
+  position: absolute;
+  z-index: 50;
+  max-width: min(36rem, calc(100vw - 2rem));
+  max-height: min(28rem, 60vh);
+  overflow: auto;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.625rem;
+  background: var(--color-fd-popover, var(--color-fd-card));
+  box-shadow: 0 16px 40px -12px rgb(0 0 0 / 0.45);
+}
+
+.rh-decl .rh-code {
+  --rh-code: 0.75rem;
+  --rh-lh: 1.25rem;
+  padding: 0.75rem 1rem;
+  overflow: visible;
+}
+
+/* ── Example tabs & caption ── */
+.rh-ex {
+  max-width: 47rem;
+  margin: 0 auto;
+}
+
+.rh-tabs {
+  padding: 0.5625rem 0.75rem 0.5rem;
+  border-bottom: 1px solid var(--color-fd-border);
+  background: var(--color-fd-muted);
+  text-align: center;
+  text-wrap: balance;
+  line-height: 1.875rem;
+}
+
+.rh-tabs button {
+  display: inline-block;
+  margin: 0 0.0625rem;
+  padding: 0.375rem 0.5625rem;
+  border-radius: 0.4375rem;
+  font-size: 0.8125rem;
+  line-height: 1;
+  white-space: nowrap;
+  color: var(--color-fd-muted-foreground);
+  cursor: pointer;
+  transition: color 120ms, background-color 120ms;
+}
+
+.rh-tabs button:hover {
+  color: var(--color-fd-foreground);
+}
+
+.rh-tabs button.on {
+  background: color-mix(in oklab, var(--color-fd-foreground) 9%, transparent);
+  color: var(--color-fd-foreground);
+}
+
+.rh-ex-caption {
+  margin: 0.75rem 0 0;
+  text-align: center;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  color: var(--color-fd-muted-foreground);
+  text-wrap: balance;
+}
+
+.rh-ex-caption code {
+  font-size: 0.9em;
+  padding: 0.08rem 0.3rem;
+  border-radius: 0.25rem;
+  background: color-mix(in oklab, var(--dk-code-tint, currentColor) 7%, transparent);
+  color: var(--color-fd-headings);
+}
+
+/* ── Inside a docs page (content/docs/index.mdx) ──
+   Aligns edge-to-edge with the docs column (`--dk-column`) and matches `.reylo-inference-card`'s
+   code size, padding, and switch positions so both cards read as one family. */
+#nd-page .rh-ex-docs {
+  --rh-code: 0.8125rem;
+  --rh-lh: 1.375rem;
+  max-width: none;
+  margin: 1rem 0 0;
+}
+
+/* Darjeeling styles `#nd-page [role='tablist']:has(> [role='tab']:nth-child(7))` as compact mono
+   file tabs with tall line boxes; restore the examples strip's balanced sans pills here. */
+#nd-page .rh-ex-docs .rh-tabs[role='tablist'] {
+  padding: 0.5625rem 0.75rem 0.5rem;
+  line-height: 1.875rem;
+}
+
+#nd-page .rh-ex-docs .rh-tabs[role='tablist'] > button[role='tab'] {
+  font-family: var(--font-text);
+  font-size: 0.8125rem;
+  font-weight: 400;
+  line-height: 1rem;
+  /* +1px top / -1px bottom lowers IBM Plex Sans capitals from -0.83px to ~+0.17px (ink-align.mjs). */
+  padding: 5px 9px 3px;
+}
+
+#nd-page .rh-ex-docs .rh-card-label {
+  padding-inline: 1rem;
+}
+
+#nd-page .rh-ex-docs .rh-card .rh-code {
+  padding: 0.375rem 1rem 0.875rem;
+}
+
+#nd-page .rh-ex-docs .rh-card-types .rh-card-row:not(:last-child) .rh-code {
+  padding-bottom: 0.25rem;
+}
+
+#nd-page .rh-ex-docs .rh-card .rh-switch {
+  right: 1rem;
+}
+
+#nd-page .rh-ex-docs .rh-card-lang {
+  top: 0.375rem;
+  right: 0.625rem;
+}
+
+/* Symmetric 4px padding on a 12px line centres the 11px Geist Mono labels from -0.64px/+0.86px to ~-0.14px (ink-align.mjs). */
+#nd-page .rh-ex-docs .dk-variant-switch [role='tab'] {
+  font: 500 0.6875rem/12px var(--font-code);
+  padding: 4px 7px 4px;
+}
+
+/* Inside `#nd-page`, `.reylo-db-switch` sits in `.rh-card` where `right: 1rem` meets the code's
+   edge (unlike `.reylo-inference-card-switch` which also has `right: 1rem` and `-6px` end margin). */
+#nd-page .rh-ex-docs .reylo-db-switch {
+  margin-inline-end: -6px;
+}
+
+/* The 13px database logo sat +0.44px low beside the 11px cap band (ink-align.mjs). */
+#nd-page .rh-ex-docs .reylo-db-logo {
+  translate: 0 -0.5px;
+}
+
+#nd-page .rh-ex-docs .reylo-dialect-only {
+  margin-inline: 0 -6px;
+}

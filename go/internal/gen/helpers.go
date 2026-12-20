@@ -3,6 +3,7 @@ package gen
 import (
 	"fmt"
 	"sort"
+	"strconv"
 )
 
 // helper is a declaration reylo.go holds only where a statement of the package uses it, with the
@@ -287,6 +288,7 @@ func (b JSONBytes) MarshalJSON() ([]byte, error) {
 	return json.Marshal("\\x" + hex.EncodeToString(b))
 }
 `},
+	"JSONTime": {imports: []string{"encoding/json", "fmt", "regexp", "strconv", "strings", "time"}, src: jsonTimeHelper},
 	"reyloOrEmpty": {src: `// reyloOrEmpty is s, or an empty slice for nil, which a parameter that takes no null binds as empty.
 func reyloOrEmpty[S ~[]E, E any](s S) S {
 	if s == nil {
@@ -394,6 +396,59 @@ func (f JSONFloat) MarshalJSON() ([]byte, error) {
 }
 `},
 }
+
+// jsonTimeHelper is JSONTime's source, whose pattern is the engine's for a timestamptz's text.
+var jsonTimeHelper = `// JSONTime is a timestamptz inside a JSON document Postgres builds or reads. It reads every instant
+// Postgres writes there, an offset with seconds, a BC date and a year past 9999 among them, which
+// RFC 3339 doesn't hold, and writes one in UTC to the microsecond, as pgx binds a time.Time, which
+// Postgres reads back exactly. As in a column, infinity has no time.Time.
+type JSONTime struct{ time.Time }
+
+var reyloPostgresInstant = regexp.MustCompile(` + strconv.Quote(postgresInstantText) + `)
+
+func (t *JSONTime) UnmarshalJSON(b []byte) error {
+	if string(b) == "null" {
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return err
+	}
+	m := reyloPostgresInstant.FindStringSubmatch(s)
+	if m == nil {
+		return fmt.Errorf("reylo: %q is no instant a time.Time holds", s)
+	}
+	n := func(digits string) int {
+		v, _ := strconv.Atoi(digits)
+		return v
+	}
+	// The month and the day stand after the year, whose digits vary, and the zone after the fraction.
+	date, clock, _ := strings.Cut(s, "T")
+	y := len(date) - 6
+	year := n(date[:y])
+	if m[3] != "" {
+		year = 1 - year
+	}
+	zone := clock[8+len(m[1]):]
+	hours, minutes, _ := strings.Cut(zone[1:], ":")
+	offset := (n(hours)*60+n(minutes[:2]))*60 + n(strings.TrimPrefix(m[2], ":"))
+	if zone[0] == '-' {
+		offset = -offset
+	}
+	nanos := n((strings.TrimPrefix(m[1], ".") + "000000000")[:9])
+	t.Time = time.Date(year, time.Month(n(date[y+1:y+3])), n(date[y+4:]), n(clock[:2]), n(clock[3:5]), n(clock[6:8]), nanos, time.FixedZone("", offset))
+	return nil
+}
+
+func (t JSONTime) MarshalJSON() ([]byte, error) {
+	u, bc := t.UTC().Truncate(time.Microsecond), ""
+	year := u.Year()
+	if year <= 0 {
+		year, bc = 1-year, " BC"
+	}
+	return json.Marshal(fmt.Sprintf("%04d-%s%s", year, u.Format("01-02T15:04:05.999999-07:00"), bc))
+}
+`
 
 // usedHelpers is every helper a package's statements use, with the ones those call, in order, and
 // the imports they need.

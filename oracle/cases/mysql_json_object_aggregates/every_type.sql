@@ -1,0 +1,1 @@
+select json_objectagg(id, note) as notes, json_objectagg(concat('d', id), born) as dates, json_objectagg(concat('s', id), seen) as times, json_objectagg(concat('r', id), raw) as raws, json_objectagg(concat('b', id), bits) as bits, json_objectagg(concat('f', id), ratio) as ratios, json_objectagg(concat('o', id), ok) as oks from items

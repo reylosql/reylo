@@ -1,12 +1,11 @@
 //! Reylo's analysis engine for Postgres, over the core every database shares
 //! ([`reylo_engine_core`]): Postgres's parse tree (`reylo-sql`), the type
 //! registry read from `pg_type`, the expression rules ([`infer`]), the row-count proof
-//! ([`cardinality`]), the nested JSON shapes ([`jsonshape`]) and the handshake with a server-side extension
-//! ([`extension`]).
+//! ([`cardinality`]) and the nested JSON shapes ([`jsonshape`]).
 //!
 //! It is linked by `reylo-engine` (`engine/native`), whose program the
-//! `reylo` binary serves and the docs site's playground runs as a WebAssembly component; by a server-side extension, which calls
-//! [`postgres::analyze`] inside the server; and by a host that replays [`postgres::describe`], [`postgres::shaped`], [`postgres::trust`] and [`postgres::catalog`]
+//! `reylo` binary serves and the docs site's playground runs as a WebAssembly component; by the Postgres extension in
+//! `pgreylo/`, which runs the same replay inside the server; and by a host that replays [`postgres::describe`], [`postgres::shaped`], [`postgres::trust`] and [`postgres::catalog`]
 //! through its own driver and reads the parse-tree modules directly.
 
 pub mod analyze;
@@ -18,7 +17,6 @@ pub mod conditions;
 #[cfg(test)]
 mod catalog_queries;
 pub mod errors;
-pub mod extension;
 pub mod host;
 pub mod infer;
 pub mod jsonshape;
@@ -39,8 +37,7 @@ pub use api::Postgres;
 
 /// A fingerprint of the sources this engine was built from: core's, this crate's and the parser's
 /// ([`reylo_engine_core::fingerprint`]). Two engines with the same fingerprint give the same
-/// answer, which is how a client decides whether the engine inside a server-side extension
-/// may answer for it ([`extension`]).
+/// answer, which is how Reylo keys its cache of analyses.
 pub const FINGERPRINT: &str = reylo_engine_core::fingerprint!("REYLO_ENGINE_POSTGRES_HASH", reylo_engine_core::fingerprint::parse_hex(syntax::SOURCE_HASH));
 
 #[cfg(test)]

@@ -1,14 +1,17 @@
 import { useState } from 'react';
+import { BaseTabs, BaseTabsContent, prepaintMarks, usePrepaintReady } from 'darjeeling/components';
 import { StarPill } from './star-pill';
 import { Wordmark } from './wordmark';
 import { VariadicMark } from './migrate-landing';
+import { LANGUAGE_FILES, LANGUAGES, SHOW_RUST, type LanguageName } from '@/lib/languages';
 import { githubUrl, introUrl } from '@/lib/layout.shared';
 import './home-landing.css';
 
 /*
  * The homepage's bar, install row and foot (components/home-landing.tsx), which the blog's index
- * (components/blog-index.tsx) and the Migrate landing (components/migrate-landing.tsx) share, in the styles of home-landing.css. Their own module, so the
- * blog's page doesn't load the homepage's examples.
+ * (components/blog-index.tsx) and the product landings (migrate, typescript, rust) share, in the
+ * styles of home-landing.css. Their own module, so the blog's page doesn't load the homepage's
+ * examples.
  */
 
 /** The blog post (content/blog) the announcement banner links: the latest launch, which a patch release never replaces. */
@@ -55,7 +58,7 @@ const LINKS: [label: string, href: string][] = [
   ['Blog', '/blog'],
 ];
 
-/** The bar at the top of the homepage, the blog's index and the Migrate landing: the Reylo wordmark (always linking to `/`), the links and the star pill with its note. */
+/** The bar at the top of the homepage, the blog's index and the product landings: the Reylo wordmark (always linking to `/`), the links and the star pill with its note. */
 export function Nav({ stars, links = LINKS }: { stars?: number; links?: [label: string, href: string][] }) {
   return (
     <nav className="ml-nav rh-nav">
@@ -85,7 +88,7 @@ export type InstallMethod = {
   prompt?: string;
 };
 
-function CopyIcon({ done }: { done: boolean }) {
+export function CopyIcon({ done }: { done: boolean }) {
   return done ? (
     <svg viewBox="0 0 16 16" aria-hidden="true">
       <path d="M3 8.5l3.2 3.2L13 4.8" />
@@ -100,26 +103,32 @@ function CopyIcon({ done }: { done: boolean }) {
 
 /**
  * The install command, with "Read the docs", which opens the docs (`docs`, the intro by default) at their top: side by side where the width allows. `centered` centres the two.
- * Given an `agentPrompt`, a quiet "Copy agent prompt" sits on its own line under them, or replaces "Read the docs" as the primary yellow button when `primaryAgentPrompt` is set.
- * With `methods`, renders upper-left method labels (defaulting to the first item, e.g. `curl`) over a fixed-width command stack so switching never shifts the primary button.
+ * Given an `agentPrompt`, a quiet "Copy agent prompt" sits on its own line under them, the next step for a reader who sets projects up with a coding agent.
+ * With `methods`, renders a method switcher (defaulting to the first item, e.g. `curl`) over a fixed-width command stack so switching never shifts "Read the docs".
+ * With `languages`, the command follows the site's chosen language (`npm i reylo` or `cargo add reylo`).
  */
 export function Install({
   centered,
   docs = introUrl,
   agentPrompt,
   primaryAgentPrompt = false,
+  languages = false,
   methods,
+  command: fixedCommand,
 }: {
   centered?: boolean;
   docs?: string;
   agentPrompt?: string;
   primaryAgentPrompt?: boolean;
+  languages?: boolean;
   methods?: readonly InstallMethod[];
+  command?: string;
 }) {
   const [copied, setCopied] = useState(false);
   const [methodAt, setMethodAt] = useState(0);
+  const [language, setLanguage] = useState<LanguageName>(LANGUAGES[0]!);
   const activeMethod = methods?.[methodAt];
-  const command = activeMethod?.command ?? INSTALL;
+  const command = activeMethod?.command ?? fixedCommand ?? (languages ? LANGUAGE_FILES[language].install : INSTALL);
   const prompt = activeMethod?.prompt ?? '$';
   const showPrimaryAgent = primaryAgentPrompt && agentPrompt !== undefined;
   return (
@@ -155,6 +164,8 @@ export function Install({
                   </span>
                 ))}
               </span>
+            ) : !fixedCommand && languages && LANGUAGES.length > 1 ? (
+              <InstallCommands value={language} onValueChange={setLanguage} />
             ) : (
               <span>{command}</span>
             )}
@@ -189,6 +200,24 @@ export function Install({
 }
 
 /**
+ * `languages`' commands, one per language, following the site's choice of language (the docs'
+ * `language` tab group): every command server-rendered so the head script shows the saved one from
+ * the first paint, and the choice is held here too for the copy button.
+ */
+function InstallCommands({ value, onValueChange }: { value: LanguageName; onValueChange: (v: LanguageName) => void }) {
+  const ref = usePrepaintReady<HTMLDivElement>();
+  return (
+    <BaseTabs ref={ref} {...prepaintMarks('language', true)} groupId="language" persist value={value} onValueChange={(v: string) => onValueChange(v as LanguageName)} className="rh-langs rh-install-cmds">
+      {LANGUAGES.map((l) => (
+        <BaseTabsContent key={l} value={l} forceMount tabIndex={-1} className="rh-lang">
+          {LANGUAGE_FILES[l].install}
+        </BaseTabsContent>
+      ))}
+    </BaseTabs>
+  );
+}
+
+/**
  * "Leave a star!" in a hand, under the pill, and an arrow drawn from the end of it, sweeping right and
  * then up into the middle of the pill's underside; on a wide window, mirrored onto the pill's right. Drawn from the pill's own box (`.rh-star-note`), so
  * it lands on the pill at every width; the nav scrolls away with the page, and the note with it.
@@ -214,18 +243,19 @@ function StarNote() {
   );
 }
 
-
 const FOOT_LINKS: [label: string, href: string][] = [
   ['Docs', introUrl],
+  ...(SHOW_RUST ? ([['TypeScript', '/typescript'], ['Rust', '/rust']] as [string, string][]) : []),
   ['Inference', '/docs#inference'],
   ['Playground', '/play'],
   ['Migrate', '/migrate'],
   ['Blog', '/blog'],
   ['GitHub', githubUrl],
   ['npm', 'https://www.npmjs.com/package/reylo'],
+  ...(SHOW_RUST ? ([['crates.io', 'https://crates.io/crates/reylo']] as [string, string][]) : []),
 ];
 
-/** The foot of the homepage, the blog's index and the Migrate landing: Reylo wordmark and links above a quiet colophon bar. */
+/** The foot of the homepage, the blog's index and the product landings: Reylo wordmark and links above a quiet colophon bar. */
 export function Foot({ links = FOOT_LINKS }: { links?: [label: string, href: string][] }) {
   return (
     <footer className="ml-foot">

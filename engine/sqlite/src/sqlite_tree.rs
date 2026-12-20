@@ -23,7 +23,7 @@ static LOCK: Mutex<()> = Mutex::new(());
 /// The version of the tree's format, which the walker writes as the tree's first member
 /// (`REYLO_TREE_VERSION` in `csrc/reylo_sqlite.c`): a tree of another is refused, by both numbers,
 /// before anything in it is read. A change to what either side reads or writes moves both.
-pub const TREE_VERSION: u32 = 9;
+pub const TREE_VERSION: u32 = 10;
 
 #[derive(Debug, Deserialize)]
 #[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
@@ -230,6 +230,8 @@ pub struct ColumnInfo {
 #[derive(Debug, Deserialize)]
 #[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct Sel {
+    /// The walker's id for the arm, which names it as an aggregate's owner ([`Node::owner`]).
+    pub id: u32,
     pub columns: Vec<Col>,
     /// The rows after the first of a multi-row VALUES, whose first row is `columns`; absent for
     /// any other SELECT.
@@ -323,6 +325,19 @@ pub struct InView<'a> {
 }
 
 impl Tree {
+    /// Every arm of every SELECT in the statement: [`Tree::each_node`] reaches each subquery an
+    /// expression holds, and each arm here the subqueries of its FROM items.
+    pub fn each_arm<'a>(&'a self, f: &mut dyn FnMut(&'a Sel)) {
+        let mut pending: Vec<&Sel> = self.statement.iter().chain(&self.update_from).chain(&self.ddl_select).collect();
+        self.each_node(&mut |n, _| pending.extend(n.select.as_deref()));
+        while let Some(sel) = pending.pop() {
+            for arm in sel.arms() {
+                f(arm);
+                pending.extend(arm.from.iter().filter_map(|item| item.subquery.as_deref()));
+            }
+        }
+    }
+
     /// Every expression of the statement as SQLite resolved it, its views expanded, depth first:
     /// each with where it is in a view the statement reads, where it is in one.
     pub fn each_node<'a>(&'a self, f: &mut dyn FnMut(&'a Node, Option<InView<'a>>)) {
@@ -577,6 +592,11 @@ pub struct Node {
     // A function's.
     #[serde(default)]
     pub agg: bool,
+    /// An aggregate's: the arm whose rows it reads, by its [`Sel::id`], as SQLite resolved it: the
+    /// innermost whose FROM items its arguments, ORDER BY or FILTER read, or the one it is written
+    /// in where they read none. `None` where the walker could not place it.
+    #[serde(default)]
+    pub owner: Option<u32>,
     /// A window call, or an aggregate with a FILTER, which SQLite holds as a window as well.
     #[serde(default)]
     pub window: bool,
@@ -697,6 +717,9 @@ impl Members for Node {
             "integer" | "float" | "string" | "blob" | "truefalse" | "id" => members.push("value"),
             "function" => {
                 members.extend(["name", "agg", "window", "over", "distinct", "args"]);
+                if self.agg {
+                    members.push("owner");
+                }
                 if self.over {
                     members.extend(["partitionBy", "orderBy", "frameStart", "frameEnd", "exclude", "filter"]);
                 }
@@ -867,7 +890,7 @@ mod tests {
     fn tree() -> Value {
         let column = json!({ "op": "column", "aff": "none", "outerOn": false, "innerOn": false, "cursor": 0, "index": 0, "register": false, "table": "t", "column": "a", "declared": "", "affinity": "blob", "coll": "BINARY", "notNull": false, "rowid": false, "generated": false, "subtype": false, "outer": false, "strict": false, "view": false });
         let from = json!({ "cursor": 0, "table": "t", "alias": null, "outer": false, "right": false, "leftOfRight": false, "tabFunc": false, "args": [], "vectorTable": null, "cte": false, "recursive": false, "view": false, "virtual": false, "subquery": null, "on": null });
-        let statement = json!({ "columns": [{ "name": "a", "named": false, "expr": column }], "from": [from], "where": null, "groupBy": [], "having": null, "orderBy": [], "limit": null, "offset": null, "distinct": false, "aggregate": false, "values": false, "window": false });
+        let statement = json!({ "id": 1, "columns": [{ "name": "a", "named": false, "expr": column }], "from": [from], "where": null, "groupBy": [], "having": null, "orderBy": [], "limit": null, "offset": null, "distinct": false, "aggregate": false, "values": false, "window": false });
         json!({ "version": TREE_VERSION, "statement": statement, "dml": null, "updateFrom": null, "returning": null, "ddlSelect": null, "columns": [{ "name": "a", "declared": null }], "params": [], "readonly": true, "tables": {}, "virtualTables": {}, "hostTables": {}, "views": [], "hostCalls": false, "unsafeCalls": [], "triggers": [], "pragma": null, "schemaErrors": [] })
     }
 

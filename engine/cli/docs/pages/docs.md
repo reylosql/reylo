@@ -1,10 +1,10 @@
 # Reylo
 
-> Reylo is an engine that infers type information from SQL queries, read from your live database. TypeScript uses its types as you write, and its CLI writes and runs your migrations.
+> Reylo is an engine that infers type information from SQL queries, read from your live database. TypeScript and Rust use its types as you write, and its CLI writes and runs your migrations.
 
 An engine that infers the types of your SQL queries
 
-Reylo is a direct alternative to ORMs and query builders. Instead of re-declaring your schema in TypeScript, you write plain SQL and let your database infer every type.
+Reylo is a direct alternative to ORMs and query builders. Instead of re-declaring your schema in application code, you write plain SQL and let your database infer every type.
 
 **Postgres**:
 
@@ -200,9 +200,15 @@ where u.id = :id::int
 group by u.id
 ```
 
-You can import it like this. Hover over `author` to see the inferred type!
+**TypeScript**
 
-`main.ts`:
+You can use it like this. Hover over `author` to see the inferred type!
+
+**Rust**
+
+You can use it like this:
+
+**TypeScript**:
 
 ```ts
 import postgres from "postgres";
@@ -211,6 +217,24 @@ import getAuthor from "./get_author.sql";
 const db = postgres(process.env.DATABASE_URL!);
 const author = await getAuthor.run(db, { id: 1 });
 ```
+
+**Rust**:
+
+```rust
+#[reylo::sql("
+    select u.id, u.name, count(p.id)::int as post_count
+    from users u
+    left join posts p on p.user_id = u.id
+    where u.id = :id::int
+    group by u.id
+")]
+pub mod get_author {}
+
+let author = get_author::Query { id: 1 }.run(&pool).await?.expect("author 1");
+author.
+```
+
+**TypeScript**
 
 > **Content mappers.** Reylo relies on the Content Mapper API (introduced in TypeScript 7.1) to let you directly import `.sql` files into TypeScript.
 
@@ -221,7 +245,9 @@ With no duplicate schema and no query-builder API to learn, your database stays 
 - 🎯 **Checked against your database** — a misspelled column is a compile error
 - 🤖 **Agent-friendly** — DRY code is more maintainable for agents
 - 🧩 **Postgres, MySQL, SQLite, ClickHouse (preview), and SQL Server (preview)** — Neon, PlanetScale, Cloudflare D1, Turso, and more
-- 🔌 **Your own driver** — `pg`, postgres.js, `mysql2`, `better-sqlite3`, `@clickhouse/client`, `mssql`, and [more](https://reylo.dev/docs/typescript#run) in TypeScript
+- 🔌 **Your own driver** — `pg`, postgres.js, `mysql2`, `better-sqlite3`, `@clickhouse/client`, `mssql`, and [more](https://reylo.dev/docs/typescript#run) in TypeScript; sqlx in Rust for Postgres, MySQL, and SQLite
+
+Need schema migrations too? [Reylo Migrate](https://reylo.dev/docs/migrate) models your schema in `schema.sql`.
 
 ## Inference
 
@@ -234,14 +260,8 @@ Reylo infers types, nullability, and cardinality directly from your SQL. Pick an
 - **JSON & JSON Schema:** Structurally types `json_agg` / `json_build_object` trees, nested fetching, JSON Schema `CHECK` columns, and validated JSON parameters (including discriminated `oneOf` unions).
 - **Lists & bulk operations:** Types list filters (`ANY(:ids)`, `json_table`, `json_each`), bulk inserts, and nested multi-table inserts.
 
-See [Usage](https://reylo.dev/docs/typescript#primitives) for the full SQL-to-TypeScript type table and [parameter casts](https://reylo.dev/docs/typescript#casts).
+See [Usage](https://reylo.dev/docs/typescript#primitives) for the full type table and [parameter casts](https://reylo.dev/docs/typescript#casts).
 
 ## How it works
 
 Reylo prepares each query against your *live dev database* without running it and reads back the server's type metadata. On SQLite, it prepares the statement against your schema in its own copy of SQLite.
-
----
-
-> **Looking for a schema migration tool?.** Try Reylo Migrate. Model your schema in `schema.sql`, then generate migrations or write your own. Reylo also works alongside Prisma Migrate, Drizzle Kit, or plain SQL files.
-> 
-> [Read the Reylo Migrate docs](https://reylo.dev/docs/migrate)

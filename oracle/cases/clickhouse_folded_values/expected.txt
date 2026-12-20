@@ -1,6 +1,10 @@
+aggregate_around_clock.sql: one () -> { total: Int64 }
+aggregate_beside_clock.sql: one () -> { n: UInt64, period: String(UTF-8, ill-formed) }
 aggregate_branch.sql: many (p2: String(UTF-8, ill-formed), p1: Int64?) -> { c0: DateTime, c1: Float64, c2: DateTime, c3: String(UTF-8, ill-formed) }
 aggregate_branch_commented.sql: many (p2: String(UTF-8, ill-formed), p1: Int64?) -> { c0: DateTime, c1: Float64, c2: DateTime, c3: String(UTF-8, ill-formed) }
+aggregate_compared.sql: one () -> { c: String(UTF-8, ill-formed) }
 aggregate_condition.sql: one () -> { c0: Float64 }
+aggregate_in_condition.sql: one () -> { c: Int32 }
 array_branch.sql: many () -> { c0: String(UTF-8, ill-formed)?, c1: Int32?[], c2: String(UTF-8, ill-formed) }
 base_value.sql: many (p: String(UTF-8, ill-formed)) -> { a: unknown? }
 bool_branch.sql: many (p2: Int64, p3: String(UTF-8, ill-formed), p4: Float64, p1: Float64) -> { c0: String(UTF-8, ill-formed), c1: Bool? }
@@ -13,6 +17,7 @@ decimal_constant_branch.sql: many (p1: String(UTF-8, ill-formed), p2: String(UTF
 exists_branch.sql: many () -> { c0: Float64 }
 exists_branch_limited.sql: at_most_one () -> { c0: Float64 }
 failing_branch.sql: many (p1: Float64) -> { c0: String(UTF-8, ill-formed), c1: unknown?, c2: UInt8 }
+guarded_scalar.sql: many (delta: Int32) -> { adjusted: Int64 }
 int_branch.sql: many (p1: Float64, p2: String(UTF-8, ill-formed)) -> { c0: Int64, c1: UInt8 }
 later_condition.sql: many (p1: String(UTF-8, ill-formed)) -> { c0: Bool? }
 later_date.sql: many (p: String(UTF-8, ill-formed)) -> { a: unknown?, n: Date }
@@ -25,6 +30,7 @@ parameter_branch.sql: many (p1: Bool) -> { c0: Float64 }
 server_clock.sql: many () -> { c0: UInt64 }
 table_alone.sql: many (p: Float64) -> { a: unknown? }
 tuple_compared.sql: many (p1: (Int16, Int16)) -> { c0: UInt8 }
+unused_parameter.sql: one (p: UInt8) -> { n: UInt64 }
 values_apart.sql: many (p: Float64) -> { a: unknown? }
 values_first.sql: many (p: Float64) -> { a: unknown? }
 working_values.sql: many (p: String(UTF-8, ill-formed)) -> { a: unknown? }

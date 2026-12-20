@@ -74,6 +74,9 @@ const routes = (command: 'build' | 'serve') => {
   route('docs/migrate/compare', 'routes/page.tsx', { id: 'docs-migrate-compare' }),
   // Reylo Migrate's landing page stays at /migrate; its docs live under /docs/migrate.
   route('migrate', 'routes/migrate.tsx'),
+  // Each language's landing page; its docs live under /docs.
+  route('typescript', 'routes/typescript.tsx'),
+  route('rust', 'routes/rust.tsx'),
   // The blog: its list of posts, and each post (content/blog, lib/blog.ts), plus Markdown mirrors.
   route('blog', 'routes/blog.tsx'),
   route('blog/:slug', 'routes/blog-post.tsx', { prerender: blogPosts.map((name) => `/blog/${name}`) }),

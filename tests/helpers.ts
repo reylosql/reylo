@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { join } from "node:path";
+import { connect, createServer, type AddressInfo, type Socket } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { reportedDiagnostics } from "../src/mapper-diagnostics.ts";
@@ -177,6 +178,142 @@ export async function postgresDatabase(prefix: string, setup?: string) {
     }
   }
   return { url: url.href, sql, drop };
+}
+
+/**
+ * Each message of a stream of Postgres's protocol, by its type, with its bytes, as its bytes arrive in pieces of
+ * any size. A client's stream opens with its startup message, which has no type: `each` gets 0 for it.
+ */
+function postgresMessages(client: boolean, each: (type: number, message: Buffer) => void): (bytes: Buffer) => void {
+  let buffered = Buffer.alloc(0);
+  let startup = client;
+  return (bytes) => {
+    buffered = Buffer.concat([buffered, bytes]);
+    for (;;) {
+      const at = startup ? 0 : 1;
+      if (buffered.length < at + 4) return;
+      const length = buffered.readInt32BE(at);
+      if (buffered.length < at + length) return;
+      each(startup ? 0 : buffered[0]!, buffered.subarray(0, at + length));
+      buffered = buffered.subarray(at + length);
+      startup = false;
+    }
+  };
+}
+
+/**
+ * A proxy in front of the TCP server `url` names, which keeps what its clients send, to count the statements in
+ * it, and counts the round trips they waited on: each request sent while the connection had none unanswered.
+ * Every request is answered with one ReadyForQuery: the startup, a simple query and the extended protocol's Sync.
+ * It passes each message on whole and in its order, as `alter` gives it back where there is one, once it has, and keeps the text of each simple
+ * query, in the order they were sent, and how many connections were made through it. Once `cut`, it closes every
+ * connection, and each later one as it is made, as a server that went away would; while `refuse`d, it closes each
+ * connection as it is made, and keeps those made before. Its clients connect with
+ * `sslmode=disable`, so that each stream opens with the startup message and nothing on it is encrypted. `most`
+ * says how many statements matching a pattern waited on the server at once at most: each parsed in a request sent
+ * and not yet answered, a statement's Parse going with the request that ends it.
+ */
+export async function recording(url: string, alter?: (type: number, message: Buffer) => Buffer | Promise<Buffer>): Promise<{ url: string; count: (text: string) => number; trips: () => number; queries: () => string[]; opened: () => number; most: (pattern: RegExp) => number; cut: () => void; refuse: (refusing: boolean) => void; close: () => void }> {
+  const { hostname, port } = new URL(url);
+  let sent = "";
+  let trips = 0;
+  let opened = 0;
+  let cut = false;
+  let refusing = false;
+  const queries: string[] = [];
+  // Each connection's requests, by the statements each parsed, and a null for each answer.
+  const events: (string[] | null)[][] = [];
+  const sockets = new Set<Socket>();
+  const server = createServer((client) => {
+    opened++;
+    if (cut || refusing) return void client.destroy();
+    const upstream = connect(Number(port), hostname);
+    for (const socket of [client, upstream]) {
+      sockets.add(socket);
+      socket.on("error", () => {});
+      socket.on("close", () => {
+        client.destroy();
+        upstream.destroy();
+      });
+    }
+    let unanswered = 0;
+    let parsed: string[] = [];
+    const asks: (string[] | null)[] = [];
+    events.push(asks);
+    let passing = Promise.resolve();
+    const asked = postgresMessages(true, (type, message) => {
+      passing = passing.then(async () => {
+        const passed = (await alter?.(type, message)) ?? message;
+        if (cut) return;
+        sent += passed.toString("latin1");
+        upstream.write(passed);
+        // A simple query's text, which ends in a zero byte.
+        if (type === 0x51) queries.push(passed.subarray(5, passed.length - 1).toString("utf8"));
+        // A Parse ('P'): the statement's name, then its text, each ending in a zero byte.
+        if (type === 0x50) {
+          const name = passed.indexOf(0, 5);
+          parsed.push(passed.subarray(name + 1, passed.indexOf(0, name + 1)).toString("utf8"));
+        }
+        // The startup, a simple query ('Q') and a Sync ('S') each ask for a ReadyForQuery.
+        if (type !== 0 && type !== 0x51 && type !== 0x53) return;
+        if (unanswered === 0) trips++;
+        unanswered++;
+        asks.push(parsed);
+        parsed = [];
+      });
+    });
+    const answered = postgresMessages(false, (type) => {
+      if (type !== 0x5a) return;
+      unanswered--;
+      asks.push(null);
+    });
+    client.on("data", asked);
+    upstream.on("data", (bytes: Buffer) => {
+      answered(bytes);
+      client.write(bytes);
+    });
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  const at = new URL(url);
+  at.hostname = "127.0.0.1";
+  at.port = String((server.address() as AddressInfo).port);
+  return {
+    url: at.href,
+    count: (text) => sent.split(text).length - 1,
+    trips: () => trips,
+    queries: () => [...queries],
+    opened: () => opened,
+    most: (pattern) => {
+      let most = 0;
+      for (const asked of events) {
+        // Postgres answers a connection's requests in order.
+        const waiting: number[] = [];
+        let now = 0;
+        for (const statements of asked) {
+          if (statements === null) {
+            now -= waiting.shift() ?? 0;
+            continue;
+          }
+          const matching = statements.filter((text) => pattern.test(text)).length;
+          waiting.push(matching);
+          now += matching;
+          most = Math.max(most, now);
+        }
+      }
+      return most;
+    },
+    cut: () => {
+      cut = true;
+      for (const socket of sockets) socket.destroy();
+    },
+    refuse: (on) => {
+      refusing = on;
+    },
+    close: () => {
+      for (const socket of sockets) socket.destroy();
+      server.close();
+    },
+  };
 }
 
 /** A database of a test's own on the test MySQL, its URL, and a mysql2 connection to it as the driver connects by default, with `setup` run first. */

@@ -14,7 +14,7 @@ export default defineSite({
   url: siteUrl,
   repo: githubUrl,
   title: siteTitle,
-  description: 'Import .sql files into TypeScript with full type inference.',
+  description: 'Type-safe SQL, with types inferred from your live database.',
   pageUrl: (slug) => `${siteUrl}${docsUrl(slug ? `/${slug}` : '/')}`,
   author: { name: 'Colin McDonnell', url: 'https://github.com/colinhacks' },
   x: { creator: '@colinhacks' },
@@ -62,5 +62,5 @@ export default defineSite({
       },
     },
   },
-  software: { language: ['TypeScript', 'SQL'], platform: 'Node.js', license: 'https://opensource.org/licenses/MIT' },
+  software: { language: ['TypeScript', 'Rust', 'SQL'], platform: 'Node.js', license: 'https://opensource.org/licenses/MIT' },
 });

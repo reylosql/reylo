@@ -202,7 +202,7 @@ fn strip(e: &Expr) -> &Expr {
 /// FROM makes, or where its HAVING, which every row it returns passes, keeps only a group whose count
 /// is above zero ([`least_count`]). No rule says it of a SELECT that groups by `ROLLUP`, `CUBE`,
 /// `GROUPING SETS` or `ALL`, nor of one whose aggregates the engine does not see as its own.
-fn groups(s: &Select) -> (Grouping, bool) {
+pub(crate) fn groups(s: &Select) -> (Grouping, bool) {
     let g = crate::grouping::of(s, Level::Statement);
     let holds_a_row = match g {
         Grouping::Plain => true,

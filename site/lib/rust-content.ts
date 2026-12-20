@@ -32,6 +32,6 @@ export function rustContent(source: string): string {
   let out = source;
   for (const pattern of wrapped(hidden)) out = out.replace(pattern, '');
   for (const pattern of tags(shown)) out = out.replace(pattern, '');
-  if (!SHOW_RUST) out = out.replace(/^<LanguagePanel value="Rust">\n[\s\S]*?\n<\/LanguagePanel>\n/gm, '');
+  if (!SHOW_RUST) out = out.replace(/^<LanguagePanel value="Rust"(?: \/>|>\n[\s\S]*?\n<\/LanguagePanel>)\n/gm, '');
   return out;
 }

@@ -136,7 +136,7 @@ const user = await getUser.run(db, { id: 1 });
 
 <Rust>
 ```rust tab="sqlx"
-#[reylo::query("select id, name, email from users where id = :id")]
+#[reylo::sql("select id, name, email from users where id = :id")]
 pub mod get_user {}
 
 // sqlx with its "tls-rustls" feature: Neon requires TLS

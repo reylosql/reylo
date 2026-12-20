@@ -2,28 +2,28 @@
 //! `DATABASE_URL` names, which `schema.sql` fills. Each `let` names the type the macro gave, so
 //! building this crate is the check; running it shows the rows.
 
-#[reylo::query("select u.name, p.title from users u left join posts p on p.author_id = u.id order by u.name, p.id")]
+#[reylo::sql("select u.name, p.title from users u left join posts p on p.author_id = u.id order by u.name, p.id")]
 mod names_and_titles {}
 
-#[reylo::query("select count(*) as n from users")]
+#[reylo::sql("select count(*) as n from users")]
 mod count_users {}
 
-#[reylo::query("select coalesce(nickname, name) as display from users order by id")]
+#[reylo::sql("select coalesce(nickname, name) as display from users order by id")]
 mod display_names {}
 
-#[reylo::query("select title from posts where author_id = :author order by id")]
+#[reylo::sql("select title from posts where author_id = :author order by id")]
 mod titles_by_author {}
 
-#[reylo::query("select id, name, nickname from users where id = :id")]
+#[reylo::sql("select id, name, nickname from users where id = :id")]
 mod get_user {}
 
-#[reylo::query(
+#[reylo::sql(
     "select json_object('id', u.id, 'name', u.name, 'titles', (select json_arrayagg(p.title) from posts p where p.author_id = u.id)) as profile from users u where u.id = :id"
 )]
 mod get_profile {}
 
 /// MySQL's own types: BOOLEAN, ENUM, TIMESTAMP, DATE, TIME, DECIMAL, YEAR, BIT and BLOB.
-#[reylo::query("select active, status, joined, born, span, balance, since, flags, avatar from users where id = 1")]
+#[reylo::sql("select active, status, joined, born, span, balance, since, flags, avatar from users where id = 1")]
 mod user_details {}
 
 /// The crate's enum for an ENUM column: MySQL has no enum types, so the database says it is a column.
@@ -32,45 +32,52 @@ mod user_details {}
 enum AccountStatus {}
 
 /// An ENUM parameter: the enum of its values.
-#[reylo::query("select name from users where status = :status order by id")]
+#[reylo::sql("select name from users where status = :status order by id")]
 mod users_by_status {}
 
-#[reylo::query("insert into posts (author_id, title) values (:author, :title)")]
+#[reylo::sql("insert into posts (author_id, title) values (:author, :title)")]
 mod add_post {}
 
-#[reylo::query("update users set nickname = :nickname where id = :id")]
+#[reylo::sql("update users set nickname = :nickname where id = :id")]
 mod set_nickname {}
 
 /// A JSON column a CHECK holds to a JSON Schema: a struct of what the schema admits.
-#[reylo::query("select prefs from settings where user_id = :id")]
+#[reylo::sql("select prefs from settings where user_id = :id")]
 mod get_prefs {}
 
 /// A parameter written twice, bound at each `?`.
-#[reylo::query("select p.title from posts p join users u on u.id = p.author_id where p.author_id = :author and u.id = :author order by p.id")]
+#[reylo::sql("select p.title from posts p join users u on u.id = p.author_id where p.author_id = :author and u.id = :author order by p.id")]
 mod author_posts {}
 
 /// Bulk insert via `::rows(…)` across MySQL types: unsigned bigint, bool, enum, timestamp(3), date,
 /// time, decimal, year, bit(8) and blob.
-#[reylo::query("insert into users :users::rows(id bigint unsigned not null, name varchar(50) not null, nickname varchar(50), active boolean not null, status enum('new', 'gone') not null, joined timestamp(3) not null, born date, span time, balance decimal(10, 2) not null, since year, flags bit(8), avatar blob)")]
+#[reylo::sql("insert into users :users::rows(id bigint unsigned not null, name varchar(50) not null, nickname varchar(50), active boolean not null, status enum('new', 'gone') not null, joined timestamp(3) not null, born date, span time, balance decimal(10, 2) not null, since year, flags bit(8), avatar blob)")]
 mod insert_users {}
 
-#[reylo::query("select id, name, nickname, active, status, joined, born, span, balance, since, flags, avatar from users where id >= :min_id order by id")]
+#[reylo::sql("select id, name, nickname, active, status, joined, born, span, balance, since, flags, avatar from users where id >= :min_id order by id")]
 mod users_from {}
 
 /// Single-row `::row(…)` in FROM position.
-#[reylo::query("select u.id, u.name from :user::row(id bigint unsigned not null, name varchar(50) not null) as u")]
+#[reylo::sql("select u.id, u.name from :user::row(id bigint unsigned not null, name varchar(50) not null) as u")]
 mod read_user_row {}
 
 /// Spatial `GEOMETRY` and `POINT`, read and written as SRID-prefixed WKB bytes (`Vec<u8>`).
-#[reylo::query("select pin, shape from places where id = :id")]
+#[reylo::sql("select pin, shape from places where id = :id")]
 mod get_place {}
 
-#[reylo::query("update places set pin = :pin, shape = :shape where id = :id")]
+#[reylo::sql("update places set pin = :pin, shape = :shape where id = :id")]
 mod set_place {}
 
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
     let pool = sqlx::MySqlPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL names the demo database")).await?;
+    let user = reylo::query!("select name from users where id = ?", 1).run(&pool).await?.expect("ada");
+    assert_eq!(user.name, "ada");
+    let id = 1;
+    assert_eq!(reylo::query!("select name from users where id = :id").run(&pool).await?.expect("ada").name, user.name);
+    let mut calls = 0;
+    let rows = reylo::query!("select name from users where id = :id or id = :id", id = { calls += 1; 2 }).run(&pool).await?;
+    assert_eq!((calls, rows[0].name.as_str()), (1, "bob"));
 
     let rows = names_and_titles::Query.run(&pool).await?;
     let title: &Option<String> = &rows[rows.len() - 1].title;

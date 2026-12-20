@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import { Link } from 'darjeeling/components';
 import { Foot, Nav } from './home-chrome';
 import type { Post } from '@/lib/blog';
+import { renderInlineCode } from '@/lib/inline-code';
 import './blog-index.css';
 
 /*
@@ -34,7 +35,7 @@ export function BlogIndex({ posts, stars }: { posts: Post[]; stars?: number }) {
           <Link className={Glimpse ? 'bl-feat' : 'bl-feat bl-feat-words-only'} href={`${blogUrl}/${featured.slug}`}>
             <div className="bl-feat-words">
               <span className="bl-new">New</span>
-              <h2>{featured.title}</h2>
+              <h2>{renderInlineCode(featured.title)}</h2>
               <p>{featured.description}</p>
               <span className="bl-read">
                 Read the announcement <span aria-hidden="true">→</span>
@@ -54,7 +55,7 @@ export function BlogIndex({ posts, stars }: { posts: Post[]; stars?: number }) {
                   <Link href={`${blogUrl}/${post.slug}`}>
                     <span className="bl-post-head-col">
                       <span className="bl-draft-pill">Draft</span>
-                      <span className="bl-post-title">{post.title}</span>
+                      <span className="bl-post-title">{renderInlineCode(post.title)}</span>
                     </span>
                     <span className="bl-description">{post.description}</span>
                   </Link>
@@ -72,7 +73,7 @@ export function BlogIndex({ posts, stars }: { posts: Post[]; stars?: number }) {
               {otherArticles.map((post) => (
                 <li key={post.slug}>
                   <Link href={`${blogUrl}/${post.slug}`}>
-                    <span className="bl-post-title">{post.title}</span>
+                    <span className="bl-post-title">{renderInlineCode(post.title)}</span>
                     <span className="bl-description">{post.description}</span>
                   </Link>
                 </li>

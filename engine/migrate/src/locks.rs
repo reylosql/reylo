@@ -3005,6 +3005,110 @@ struct Stored {
     kind: String,
     /// An index's table; a table's own name.
     table: String,
+    /// Its schema and its name, unquoted.
+    schema: String,
+    name: String,
+}
+
+/// The tables there before a file runs, as its statements name them: with a schema or without,
+/// whichever the database prints, and as the file renames one, moves it or sets another search_path.
+/// Each answers to every name it has had, so a name may mean one ([`Places::table`]) where the file
+/// made another under it: enough to say a lock, whose note is never lost to a doubt. What takes a
+/// note away (a truncate, a validation) needs the name to mean it alone ([`Places::surely`]).
+struct Places {
+    /// Each table's own name in the database, and its schemas and names as the server stores them,
+    /// the one it has now last, which is empty once it is dropped.
+    tables: Vec<(String, Vec<(String, String)>)>,
+    /// The names tables the file makes have, or may: one it renames where the name it had was in doubt.
+    made: BTreeSet<String>,
+    /// The schemas a name without one is looked for in, in order, and those the session had.
+    path: Vec<String>,
+    base: Vec<String>,
+}
+
+impl Places {
+    /// The tables of `before`, under the search_path `db` has.
+    async fn read(db: &mut Db, before: &BTreeMap<String, Stored>) -> Result<Places, Error> {
+        let rows = db.rows("select format('%s', array_to_json(current_schemas(false))) as path").await?;
+        let path: Vec<String> = rows.first().and_then(|r| serde_json::from_str(r.text("path")).ok()).unwrap_or_default();
+        let tables = before.iter().filter(|(_, s)| s.kind != "i").map(|(table, s)| (table.clone(), vec![(s.schema.clone(), s.name.clone())])).collect();
+        Ok(Places { tables, made: BTreeSet::new(), base: path.clone(), path })
+    }
+
+    /// The schemas `r` may mean, in order: its own, or the path's.
+    fn schemas<'a>(&'a self, r: &'a RangeVar) -> &'a [String] {
+        if r.schemaname.is_empty() { &self.path } else { std::slice::from_ref(&r.schemaname) }
+    }
+
+    /// The one that has the name `r` gives now, by its schema or the path's order.
+    fn now(&self, r: &RangeVar) -> Option<usize> {
+        self.schemas(r).iter().find_map(|s| self.tables.iter().position(|(_, names)| names.last().is_some_and(|(schema, name)| schema == s && *name == r.relname)))
+    }
+
+    /// The one `r` may name: the one that has the name now, else one that had it, else one of that
+    /// name in a schema the path doesn't have.
+    fn find(&self, r: &RangeVar) -> Option<usize> {
+        let had = |is: &dyn Fn(&String) -> bool| self.tables.iter().position(|(_, names)| names.iter().any(|(schema, name)| is(schema) && *name == r.relname));
+        self.now(r).or_else(|| self.schemas(r).iter().find_map(|s| had(&|schema| schema == s))).or_else(|| had(&|_| r.schemaname.is_empty()))
+    }
+
+    /// The database's own name for the table `r` may name.
+    fn table(&self, r: &RangeVar) -> Option<String> {
+        self.find(r).map(|k| self.tables[k].0.clone())
+    }
+
+    /// The same where `r` can name no other: the table has the name now, and the file makes none of it.
+    fn surely(&self, r: &RangeVar) -> Option<String> {
+        self.now(r).filter(|_| !self.made.contains(&r.relname)).map(|k| self.tables[k].0.clone())
+    }
+
+    /// Takes the name, the schema or the search_path a statement gives, and the name of a table it makes.
+    fn follow(&mut self, statement: &N) {
+        if let Some(path) = crate::diff::postgres::path_set(statement, &self.base) {
+            self.path = path;
+            return;
+        }
+        let table = |kind: i32| is(kind, ObjectType::ObjectTable) || is(kind, ObjectType::ObjectMatview);
+        let (relation, schema, name) = match statement {
+            N::RenameStmt(r) if is(r.rename_type, ObjectType::ObjectSchema) => {
+                for (_, names) in &mut self.tables {
+                    if let Some((_, name)) = names.last().filter(|(schema, _)| *schema == r.subname).cloned() {
+                        names.push((r.newname.clone(), name));
+                    }
+                }
+                return;
+            }
+            N::DropStmt(d) if table(d.remove_type) => {
+                for object in &d.objects {
+                    let Some(N::List(parts)) = &object.node else { continue };
+                    let mut parts = parts.items.iter().rev().filter_map(|p| match &p.node {
+                        Some(N::String(s)) => Some(s.sval.clone()),
+                        _ => None,
+                    });
+                    let r = RangeVar { relname: parts.next().unwrap_or_default(), schemaname: parts.next().unwrap_or_default(), ..Default::default() };
+                    if let Some(k) = self.now(&r).filter(|_| self.surely(&r).is_some()) {
+                        self.tables[k].1.push(Default::default());
+                    }
+                }
+                return;
+            }
+            N::RenameStmt(r) if table(r.rename_type) => (&r.relation, None, Some(&r.newname)),
+            N::AlterObjectSchemaStmt(o) if table(o.object_type) => (&o.relation, Some(&o.newschema), None),
+            N::CreateStmt(c) => return self.made.extend(c.relation.as_ref().map(|r| r.relname.clone())),
+            N::CreateTableAsStmt(c) => return self.made.extend(c.into.iter().filter_map(|i| i.rel.as_ref()).map(|r| r.relname.clone())),
+            N::SelectStmt(s) => return self.made.extend(s.into_clause.iter().filter_map(|i| i.rel.as_ref()).map(|r| r.relname.clone())),
+            _ => return,
+        };
+        let Some(r) = relation else { return };
+        if self.surely(r).is_none() {
+            self.made.insert(name.unwrap_or(&r.relname).clone());
+        }
+        let Some(k) = self.find(r) else { return };
+        let names = &mut self.tables[k].1;
+        if let Some((had, was)) = names.last().cloned() {
+            names.push((schema.cloned().unwrap_or(had), name.cloned().unwrap_or(was)));
+        }
+    }
 }
 
 /// The storage of each table, materialized view, partitioned table and index of those, by the name
@@ -3016,12 +3120,13 @@ async fn storage(db: &mut Db) -> Result<BTreeMap<String, Stored>, Error> {
     let rows = db
         .rows(
             r"select c.oid::regclass::text as t, c.oid::text as oid, c.relfilenode::text as file, c.relkind::text as kind,
+              n.nspname as schema, c.relname as name,
               coalesce((select x.indrelid::regclass::text from pg_index x where x.indexrelid = c.oid), c.oid::regclass::text) as owner
             from pg_class c join pg_namespace n on n.oid = c.relnamespace
             where c.relkind in ('r', 'm', 'p', 'i') and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\_%'",
         )
         .await?;
-    Ok(rows.iter().map(|r| (r.text("t").to_string(), Stored { oid: r.text("oid").to_string(), file: r.text("file").to_string(), kind: r.text("kind").to_string(), table: r.text("owner").to_string() })).collect())
+    Ok(rows.iter().map(|r| (r.text("t").to_string(), Stored { oid: r.text("oid").to_string(), file: r.text("file").to_string(), kind: r.text("kind").to_string(), table: r.text("owner").to_string(), schema: r.text("schema").to_string(), name: r.text("name").to_string() })).collect())
 }
 
 /// What the statements of a file ahead of each block that reads for a sequence's move change, as
@@ -3148,10 +3253,8 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
     }
     let before = storage(db).await?;
     let proofs = not_null_proofs(db).await?;
-    // A statement names a table as the search path finds it; the database's own name for it is
-    // what the hazard gives.
-    let tables: BTreeSet<String> = before.iter().filter(|(_, s)| s.kind != "i").map(|(name, _)| name.clone()).collect();
-    let resolve = |name: &str| -> Option<String> { tables.contains(name).then(|| name.to_string()).or_else(|| tables.iter().find(|k| k.rsplit_once('.').is_some_and(|(_, t)| t == name)).cloned()) };
+    // The database's own name for a table is what the hazard gives.
+    let mut places = Places::read(db, &before).await?;
     let mut hazards: Vec<Hazard> = Vec::new();
     let mut truncated: BTreeSet<String> = BTreeSet::new();
     // Each table truncated, with the line of the file the truncate starts on: a read after it
@@ -3174,14 +3277,15 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
     let mut dropped: BTreeSet<(String, String)> = BTreeSet::new();
     // What the file does to index names, in order, read against the catalog once it is parsed.
     enum Named {
-        /// An index it makes: its table as written, its name, its key columns.
+        /// An index it makes: its table (as the catalog names it, or as written where the file makes
+        /// it), its name, its key columns.
         Made(String, String, Vec<String>),
         /// One it renames: as written, its name as stored, and the name it takes.
         Renamed(String, String, String),
-        /// A primary key added over one: its table as written and as the catalog names it, the
-        /// index's name, and the columns then made not null, the checks then validated and the
-        /// constraints then dropped.
-        Keyed(String, String, String, BTreeSet<String>, BTreeSet<(String, String)>, BTreeSet<(String, String)>),
+        /// A primary key added over one: its table as the catalog names it, the index's name, and
+        /// the columns then made not null, the checks then validated and the constraints then
+        /// dropped.
+        Keyed(String, String, BTreeSet<String>, BTreeSet<(String, String)>, BTreeSet<(String, String)>),
     }
     let mut named_events: Vec<Named> = Vec::new();
     // What reads every row with writes blocked but that a refusal would newly stop, said rather than
@@ -3193,10 +3297,11 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
             unknown.push(hazard);
         }
     };
-    // The tables given a partition, in the file's order: the parent as written, the partition as
-    // the catalog names it where it was there before, whether it is made as one (which locks the
-    // parent too) rather than attached, and whether it is the default. A default partition, there
-    // before or attached earlier in the file, is read for rows of the new one's bound.
+    // The tables given a partition, in the file's order: the parent as the catalog names it (or as
+    // written where the file makes it), the partition as the catalog names it where it was there
+    // before, whether it is made as one (which locks the parent too) rather than attached, and
+    // whether it is the default. A default partition, there before or attached earlier in the file,
+    // is read for rows of the new one's bound.
     let mut partitioned: Vec<(String, Option<String>, bool, bool)> = Vec::new();
     // The columns given a new type, which keep their checks and foreign keys, and those given a new
     // expression: (table, column).
@@ -3227,10 +3332,11 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                         }
                         let Some(N::PartitionCmd(pc)) = cmd.def.as_ref().and_then(|d| d.node.as_ref()) else { continue };
                         let Some(part) = pc.name.as_ref() else { continue };
-                        let written = a.relation.as_ref().map(named).unwrap_or_default();
-                        partitioned.push((written, resolve(&named(part)), false, pc.bound.as_ref().is_some_and(|b| b.is_default)));
+                        let parent = a.relation.as_ref().map(|r| places.table(r).unwrap_or_else(|| named(r))).unwrap_or_default();
+                        partitioned.push((parent, places.table(part), false, pc.bound.as_ref().is_some_and(|b| b.is_default)));
                     }
-                    let Some(table) = a.relation.as_ref().and_then(|r| resolve(&named(r))) else { continue };
+                    let Some(table) = a.relation.as_ref().and_then(|r| places.table(r)) else { continue };
+                    let sure = a.relation.as_ref().and_then(|r| places.surely(r)).is_some();
                     let mut locks = false;
                     for cmd in &a.cmds {
                         let Some(N::AlterTableCmd(cmd)) = &cmd.node else { continue };
@@ -3248,7 +3354,9 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                                 if locked.contains(&table) {
                                     add(&table, format!("checks every row of {table} while an earlier statement's lock blocks writes to it"));
                                 }
-                                validated.insert((table.clone(), cmd.name.clone()));
+                                if sure {
+                                    validated.insert((table.clone(), cmd.name.clone()));
+                                }
                             }
                             At::AtAddConstraint => {
                                 let Some(N::Constraint(c)) = cmd.def.as_ref().and_then(|d| d.node.as_ref()) else { continue };
@@ -3267,7 +3375,9 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                                         _ => continue,
                                     };
                                     let proven = nulled.contains(&(table.clone(), column.clone())) || proofs.get(&(table.clone(), column.clone())).is_some_and(|(name, valid)| !dropped.contains(&(table.clone(), name.clone())) && (*valid || validated.contains(&(table.clone(), name.clone()))));
-                                    nulled.insert((table.clone(), column.clone()));
+                                    if sure {
+                                        nulled.insert((table.clone(), column.clone()));
+                                    }
                                     if !proven {
                                         named_unproven.push((table.clone(), column));
                                     }
@@ -3278,8 +3388,7 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                                     made.insert(c.conname.clone());
                                     if is(c.contype, ConstrType::ConstrPrimary) {
                                         let set = nulled.iter().filter(|(t, _)| *t == table).map(|(_, column)| column.clone()).collect();
-                                        let written = a.relation.as_ref().map(named).unwrap_or_default();
-                                        named_events.push(Named::Keyed(written, table.clone(), c.indexname.clone(), set, validated.clone(), dropped.clone()));
+                                        named_events.push(Named::Keyed(table.clone(), c.indexname.clone(), set, validated.clone(), dropped.clone()));
                                     }
                                 }
                             }
@@ -3293,7 +3402,9 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                                 nulled.remove(&(table.clone(), cmd.name.clone()));
                             }
                             At::AtSetNotNull => {
-                                nulled.insert((table.clone(), cmd.name.clone()));
+                                if sure {
+                                    nulled.insert((table.clone(), cmd.name.clone()));
+                                }
                                 let proven = proofs.get(&(table.clone(), cmd.name.clone())).is_some_and(|(name, valid)| *valid || validated.contains(&(table.clone(), name.clone())));
                                 if !proven {
                                     add(&table, format!("checks every row of {table} for a null in {} while it blocks reads and writes to it", quote_ident(&cmd.name)));
@@ -3407,7 +3518,7 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                 // A partition made of a table that has a default partition: that one is read.
                 Some(N::CreateStmt(c)) if c.partbound.is_some() => {
                     if let Some(Some(N::RangeVar(parent))) = c.inh_relations.first().map(|r| r.node.as_ref()) {
-                        partitioned.push((named(parent), None, true, c.partbound.as_ref().is_some_and(|b| b.is_default)));
+                        partitioned.push((places.table(parent).unwrap_or_else(|| named(parent)), None, true, c.partbound.as_ref().is_some_and(|b| b.is_default)));
                     }
                 }
                 Some(N::IndexStmt(i)) => {
@@ -3416,11 +3527,11 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                         _ => None,
                     }).collect();
                     if let (Some(columns), Some(table)) = (columns, i.relation.as_ref()) {
-                        named_events.push(Named::Made(named(table), i.idxname.clone(), columns));
+                        named_events.push(Named::Made(places.table(table).unwrap_or_else(|| named(table)), i.idxname.clone(), columns));
                     }
                     if !i.concurrent {
                         made.insert(i.idxname.clone());
-                        if let Some(table) = i.relation.as_ref().and_then(|r| resolve(&named(r))) {
+                        if let Some(table) = i.relation.as_ref().and_then(|r| places.table(r)) {
                             add(&table, format!("builds an index on {table} while it blocks writes to it"));
                             locked.insert(table);
                         }
@@ -3431,7 +3542,7 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                     if is(r.kind, syntax::postgres::protobuf::ReindexObjectType::ReindexObjectIndex) {
                         made.insert(rel.relname.clone());
                     } else if is(r.kind, syntax::postgres::protobuf::ReindexObjectType::ReindexObjectTable) {
-                        reindexed.extend(resolve(&named(rel)));
+                        reindexed.extend(places.surely(rel));
                     }
                 }
                 Some(N::RenameStmt(r)) if is(r.rename_type, ObjectType::ObjectIndex) => {
@@ -3444,12 +3555,24 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                     let line = m.sql.get(..raw.stmt_location.max(0) as usize).map_or(0, |s| s.matches('\n').count());
                     for r in &t.relations {
                         if let Some(N::RangeVar(r)) = &r.node {
-                            truncated_at.extend(resolve(&named(r)).map(|t| (t, line)));
-                            truncated.extend(resolve(&named(r)));
+                            truncated_at.extend(places.surely(r).map(|t| (t, line)));
+                            // One whose column the file retyped first was copied with its rows.
+                            truncated.extend(places.surely(r).filter(|t| !retyped.iter().chain(&expressed).any(|(table, _)| table == t)));
                         }
                     }
                 }
                 _ => {}
+            }
+            if let Some(statement) = raw.stmt.as_ref().and_then(|s| s.node.as_ref()) {
+                // A rename, of a table, a column or a constraint, and a move to another schema hold a
+                // lock that blocks reads and writes until the file commits; an index's rename doesn't.
+                let renamed = match statement {
+                    N::RenameStmt(r) if !is(r.rename_type, ObjectType::ObjectIndex) => r.relation.as_ref(),
+                    N::AlterObjectSchemaStmt(o) => o.relation.as_ref(),
+                    _ => None,
+                };
+                locked.extend(renamed.and_then(|r| places.table(r)));
+                places.follow(statement);
             }
         }
         }
@@ -3471,7 +3594,7 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
             .await
             .ok()
             .and_then(|r| r.first().map(|r| r.text("d").to_string()))
-            .and_then(|d| resolve(&d));
+            .filter(|d| before.contains_key(d));
         let default = attached_defaults.get(parent).cloned().or(catalogs);
         if *is_default {
             if let Some(part) = attached {
@@ -3569,8 +3692,8 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                 bound.insert((ns.clone(), new), index);
                 bound.insert((ns, old), Err(vec![]));
             }
-            Named::Keyed(written, table, index, set, validated, dropped) => {
-                let ns = namespace_of(db, &written).await;
+            Named::Keyed(table, index, set, validated, dropped) => {
+                let ns = namespace_of(db, &table).await;
                 let index = ns.and_then(|ns| bound.get(&(ns, index.clone())).cloned()).unwrap_or(Ok(index));
                 keyed.push((table, index, set, validated, dropped));
             }
@@ -3720,8 +3843,7 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
     // name: there with other storage, where the file didn't make one of that name itself.
     let rebuilt = |name: &str, s: &Stored| after.get(name).is_some_and(|a| a.kind == "i" && (a.oid != s.oid || a.file != s.file));
     for (index, s) in before.iter().filter(|(_, s)| s.kind == "i") {
-        let bare = index.rsplit_once('.').map_or(index.as_str(), |(_, n)| n).trim_matches('"');
-        if !truncated.contains(&s.table) && !copied.contains(&s.table) && !reindexed.contains(&s.table) && !made.contains(bare) && rebuilt(index, s) {
+        if !truncated.contains(&s.table) && !copied.contains(&s.table) && !reindexed.contains(&s.table) && !made.contains(&s.name) && rebuilt(index, s) {
             let hazard = Hazard { table: s.table.clone(), what: format!("builds {index} again, reading every row of {} while it blocks reads and writes to it", s.table) };
             if !hazards.contains(&hazard) {
                 hazards.push(hazard);

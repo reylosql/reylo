@@ -1,0 +1,297 @@
+/* ── Reylo for Rust's landing page (components/rust-landing.tsx) ──────────────
+   On the Migrate landing's styles (`.ml-*` in app/global.css) and the homepage's hero and headline
+   (`.rh`, components/home-landing.css), with what this page adds: its code windows, each in the docs'
+   colours by night, a terminal in rustc's, tabs whose chosen panel sets the window's height, and the
+   hero's completion list. Every line of code is a whole number of pixels tall. */
+
+.rl {
+  --rl-size: 0.8125rem;
+  --rl-lh: 1.375rem;
+  --rl-hero-size: 0.875rem;
+  --rl-hero-lh: 1.5rem;
+}
+
+.rl-code {
+  margin: 0;
+  padding: 1.25rem 1.5rem;
+  font: 400 var(--rl-size) / var(--rl-lh) var(--font-code);
+  font-variant-ligatures: none;
+  white-space: pre;
+  overflow-x: auto;
+  color: var(--ml-win-fg);
+}
+
+.rl-tok {
+  color: var(--l);
+}
+
+.dark .rl-tok {
+  color: var(--d);
+}
+
+/* ── The hero: main.rs, and the members the editor offers under `author.` on its last line ── */
+.rl-hero-win {
+  position: relative;
+}
+
+.rl-hero-code {
+  font-size: var(--rl-hero-size);
+  line-height: var(--rl-hero-lh);
+  padding-bottom: calc(var(--rl-rows) * var(--rl-hero-lh) + 0.75rem + 2.25rem);
+}
+
+/* Under the last line, at its end: the bar, the code's top padding and every line down, `at`
+   characters in, as the homepage's hero places its list (`.rh-hover`). */
+.rl-complete {
+  position: absolute;
+  top: calc(2.375rem + 1.25rem + var(--rl-line) * var(--rl-hero-lh) + 4px);
+  left: calc(1.5rem + var(--rl-col) * 1ch - 0.875rem - 1px);
+  font: 400 var(--rl-hero-size) / var(--rl-hero-lh) var(--font-code);
+  border: 1px solid var(--ml-win-pop-border);
+  border-radius: 0.5rem;
+  background: var(--ml-win-pop);
+  box-shadow: var(--ml-win-pop-shadow);
+}
+
+.rl-complete ul {
+  margin: 0;
+  padding: 0.375rem 0;
+  list-style: none;
+}
+
+.rl-complete li {
+  display: flex;
+  justify-content: space-between;
+  gap: 2.5rem;
+  padding: 0 0.875rem;
+  white-space: pre;
+}
+
+.rl-complete li > :first-child {
+  color: var(--ml-win-fg);
+}
+
+.rl-complete li > :last-child {
+  color: var(--ml-win-dim);
+}
+
+/* The headline's two lines, each kept whole: "Reylo", and "for Rust" in the accent. */
+.rl .rl-h1 span,
+.rl .rl-h1 em {
+  display: block;
+  white-space: nowrap;
+}
+
+/* ── Tabs: each panel in the window's one cell, the chosen one shown, so the window is as tall as it ── */
+.rl-stack {
+  display: grid;
+}
+
+.rl-panel {
+  grid-area: 1 / 1;
+  display: none;
+  min-width: 0;
+}
+
+.rl-panel[data-on] {
+  display: block;
+}
+
+/* ── A terminal, in rustc's colours: the error's word red, its message bold, the gutter and arrow blue ── */
+.rl-term .rl-code {
+  font-size: 0.78125rem;
+}
+
+.rl-er {
+  color: #cf222e;
+  font-weight: 700;
+}
+
+.rl-b {
+  color: #1f2328;
+  font-weight: 700;
+}
+
+.rl-bl {
+  color: #0550ae;
+  font-weight: 700;
+}
+
+.rl-ps {
+  color: var(--ml-win-dim);
+}
+
+.rl-c {
+  color: #1f2328;
+}
+
+.rl-mu {
+  color: var(--ml-win-dim);
+}
+
+.dark .rl-er {
+  color: hsl(2 78% 66%);
+}
+
+.dark .rl-b {
+  color: hsl(0 0% 98%);
+}
+
+.dark .rl-bl {
+  color: hsl(212 92% 68%);
+}
+
+.dark .rl-c {
+  color: hsl(0 0% 98%);
+}
+
+.dark .rl-mu {
+  color: hsl(0 0% 50%);
+}
+
+/* ── Two windows, the second over the first's corner, wider than the Migrate landing's pair, so
+   each holds the docs' longer lines ── */
+.rl .rl-top {
+  width: 88%;
+}
+
+.rl .rl-bottom {
+  margin: -1.5rem 0 0 12%;
+}
+
+/* The migration is one line: its window as wide as the pair's, the app under it a little in. */
+.rl .rl-migration {
+  width: 94%;
+}
+
+.rl .rl-migration + .rl-bottom {
+  margin-left: 6%;
+}
+
+.rl .rl-top > .rl-stack > .rl-panel > .rl-code,
+.rl .rl-top > .rl-code {
+  padding-bottom: 2.75rem;
+}
+
+/* The Rust types: Params and Returns, each labelled as the docs' inference card labels them. */
+.rl-label {
+  padding: 1rem 1.5rem 0;
+  font: 500 0.6875rem/1rem var(--font-code);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ml-win-dim);
+}
+
+.rl-types .rl-code {
+  padding-top: 0.375rem;
+  padding-bottom: 0.25rem;
+}
+
+.rl-types .rl-code:last-child {
+  padding-bottom: 1.25rem;
+}
+
+/* A row's link in its words, as its code is: brighter than the words around it. */
+.rl .ml-row-text p a {
+  color: var(--color-fd-foreground);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in oklab, var(--color-fd-foreground) 35%, transparent);
+  text-underline-offset: 0.2em;
+}
+
+.rl .ml-row-text p a:hover {
+  text-decoration-color: currentColor;
+}
+
+/* The dialects' statements are the widest: their window spans the pair, the types under it set in. */
+.rl .rl-dialects .rl-top {
+  width: 100%;
+}
+
+.rl .rl-dialects .rl-bottom {
+  margin-left: 18%;
+}
+
+/* ── Narrower windows ── */
+
+/* Below 1280px a row's words column is too narrow for its heading, so each row stacks its words over
+   what it does, as the homepage's do. */
+@media (max-width: 1279px) {
+  .rl .ml-row,
+  .rl .ml-flip {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2.5rem;
+    padding-block: 3.5rem;
+  }
+
+  .rl .ml-flip .ml-row-text {
+    order: 0;
+  }
+
+  .rl .ml-row-text {
+    max-width: 40rem;
+  }
+}
+
+@media (max-width: 699px) {
+  .rl {
+    --rl-size: 0.75rem;
+    --rl-lh: 1.25rem;
+    --rl-hero-size: 0.75rem;
+    --rl-hero-lh: 1.25rem;
+  }
+
+  .rl-code {
+    padding: 1rem 1.125rem;
+  }
+
+  .rl-hero-code {
+    padding-bottom: calc(var(--rl-rows) * var(--rl-hero-lh) + 0.75rem + 2rem);
+  }
+
+  .rl-complete {
+    top: calc(2.375rem + 1rem + var(--rl-line) * var(--rl-hero-lh) + 4px);
+    left: calc(1.125rem + var(--rl-col) * 1ch - 0.875rem - 1px);
+  }
+
+  .rl-term .rl-code {
+    font-size: 0.6875rem;
+  }
+
+  .rl .rl-top,
+  .rl .rl-migration {
+    width: auto;
+  }
+
+  .rl .rl-bottom,
+  .rl .rl-migration + .rl-bottom,
+  .rl .rl-dialects .rl-bottom {
+    margin: 1rem 0 0;
+  }
+
+  .rl .rl-top > .rl-stack > .rl-panel > .rl-code,
+  .rl .rl-top > .rl-code {
+    padding-bottom: 1rem;
+  }
+}
+
+/* Code in a row's words stays on one line, so a command never breaks across two. */
+.rl .ml-row-text p code {
+  white-space: nowrap;
+}
+
+/* A tab on whole pixels: the shared padding, 0.4px more over the label than under it, falls between
+   Chrome's 1/64px layout units and left the tabs' row 0.016px short of whole, and every window under
+   it drifted off the pixel grid, the file icons in their bars reading half a pixel high
+   (ink-align.mjs, 2026-12-08). The same split in exact sixty-fourths, on a whole-pixel line. */
+.rl .ml-tabs button {
+  padding-top: 3.40625px;
+  padding-bottom: 2.59375px;
+  line-height: 1.125rem;
+}
+
+/* The file icon in a bar, on this page's whole-pixel windows, read 0.38–0.5px low under the shared
+   0.125px nudge (ink-align.mjs, 2026-12-08): 0.3125px up instead lands it level. */
+.rl .ml-bar svg {
+  translate: 0 -0.3125px;
+}

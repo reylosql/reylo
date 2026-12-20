@@ -1,0 +1,8 @@
+arrayagg.sql 17
+arrayagg_defaults.sql 17
+arrayagg_empty.sql 17
+arrayagg_grouped.sql 17
+arrayagg_mixed.sql 17
+arrayagg_nested.sql 17
+arrayagg_returning.sql 17
+arrayagg_scalar.sql 17

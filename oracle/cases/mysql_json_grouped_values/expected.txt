@@ -40,7 +40,7 @@ nested_inner_own.sql: one () -> { o: json { t: string, c: int64, o: { x: int32?,
 nested_mid_level.sql: one () -> { o: json { t: string, m: any, a: int32[]? }? }
 null_funcs_grouped_sub.sql: one () -> { o: json { d: number(decimal)?, dv: number(decimal)?, md: int64?, ni: int32?, cd: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)?, sd: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)?, ia: uint64?, x: number(decimal)?, y: int32?, c: int64 }? }
 null_funcs_grouped_top.sql: many () -> { o: json { d: number(decimal)?, dv: number(decimal)?, md: int64?, ni: int32?, cd: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)?, sd: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)?, je: any, ia: uint64?, x: number(decimal)?, y: int32?, k: int32 } }
-objectagg_sub.sql: one () -> { o: json { o: any, n: int64 }? }
+objectagg_sub.sql: one () -> { o: json { o: { *: int32? }, n: int64 }? }
 outer_agg_in_sub.sql: many () -> { o: json? }
 outer_agg_qualified_table.sql: many () -> { o: json? }
 outer_agg_shared_name.sql: many () -> { o: json? }
@@ -79,7 +79,7 @@ rollup_max_outer.sql: many () -> { id: int | bigint?, o: json { m: int64?, c: in
 rollup_mid_level.sql: one () -> { o: json { k: int32?, c: int64? }? }
 rollup_nested_object.sql: many () -> { id: int | bigint?, o: json { o: { k: int32? }?, c: int64? }? }
 rollup_no_agg_top.sql: many () -> { o: json { t: string?, u: string? }? }
-rollup_objectagg_outer.sql: many () -> { id: int | bigint?, o: json { o: any }? }
+rollup_objectagg_outer.sql: many () -> { id: int | bigint?, o: json { o: { *: int32? } }? }
 rollup_outer_row.sql: many () -> { id: int | bigint?, o: json { k: int32?, c: int64?, a: int32?[] }? }
 rollup_outer_row_expr.sql: many () -> { id: int | bigint?, o: json { k: any, c: any }? }
 rollup_outer_row_ungrouped.sql: many () -> { id: int | bigint?, o: json { k: any, c: any }? }

@@ -7,6 +7,7 @@ float_declare.sql: at_most_one () -> { k: int }
 float_int_max.sql: at_most_one () -> { k: int }
 float_literal.sql: at_most_one () -> { k: int }
 float_negative.sql: at_most_one () -> { k: int }
+float_shorthand.sql: at_most_one (v: float) -> { k: int }
 float_update_output.sql: at_most_one () -> { k: int }
 int_literal.sql: at_most_one () -> { k: int }
 real_bracketed.sql: many () -> { k: int }
@@ -21,6 +22,7 @@ real_negated.sql: many () -> { k: int }
 real_negative.sql: many () -> { k: int }
 real_param.sql: many (v: real) -> { k: int }
 real_reversed.sql: many () -> { k: int }
+real_shorthand.sql: many (v: real) -> { k: int }
 real_try_cast.sql: many () -> { k: int }
 real_update_output.sql: many () -> { k: int }
 repeated_int_param.sql: at_most_one (v: int) -> { k: int }

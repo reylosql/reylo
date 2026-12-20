@@ -6,6 +6,7 @@ beside_group_alias.sql: many () -> { p: decimal(30,12), t: json [int64], doc: js
 beside_guard.sql: many () -> { k: varchar(≤20), t: json [number(decimal)], doc: json { price: number(decimal) } }
 beside_guard_in_object.sql: many () -> { doc: json { k: string, pair: any } }
 beside_in_object.sql: many () -> { k: varchar(≤20), doc: json { top: int32, rows: [number(decimal)[]] } }
+beside_many_documents.sql: many () -> { s1: json { t: string }?, s2: json { t: string }?, s3: json { t: string }?, s4: json { t: string }?, s5: json { t: string }?, s6: json { t: string }?, s7: json { t: string }?, t: json [any], doc: json { price: number(decimal), quantity: int64? } }
 beside_rollup.sql: many () -> { t: json [int64?], doc: json { price: number(decimal)? }? }
 beside_window.sql: many () -> { t: json [uint64, string], doc: json { price: number(decimal), quantity: int64? } }
 bit_digits.sql: many () -> { doc: json [any, string(/^base64:type[0-9]+:/)?] }
@@ -30,7 +31,6 @@ nulls.sql: many () -> { doc: json [any, int32?, int32?, number(decimal), any, an
 outer_join.sql: many () -> { doc: json [int32, string?, number(decimal)?, boolean] }
 param_cast.sql: many (amount: decimal, flag: int32) -> { doc: json [number(decimal)?, int64?] }
 params.sql: at_most_one (item: varchar, n: int32) -> { doc: json [string?, (int64 | number(double) | number(decimal))?, number(decimal)] }
-past_the_limit.sql: many () -> { s1: json { t: string }?, s2: json { t: string }?, s3: json { t: string }?, s4: json { t: string }?, s5: json { t: string }?, s6: json { t: string }?, s7: json { t: string }?, t: json?, doc: json { price: number(decimal), quantity: int64? } }
 rollup_column.sql: many () -> { doc: json [string?, int64?] }
 rollup_fallback.sql: many () -> { doc: json? }
 rollup_key.sql: many () -> { doc: json [string?, number(decimal)?]? }

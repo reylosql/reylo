@@ -1,14 +1,14 @@
 # SQLite
 
-> How Reylo infers types from SQL queries on SQLite. Each column's type in TypeScript, null values, row counts, parameters, drivers and limits.
+> How Reylo infers types from SQL queries on SQLite. Each column's type in TypeScript and Rust, null values, row counts, parameters, drivers and limits.
 
-[Reylo](https://reylo.dev/) is an engine that infers the types of SQL queries from your live database, for TypeScript.
+[Reylo](https://reylo.dev/) is an engine that infers the types of SQL queries from your live database, for TypeScript and Rust.
 
 | | |
 | --- | --- |
 | SQLite versions | Reylo checks each query with its own SQLite 3.53, and again with your app's SQLite driver or `node:sqlite` ([Functions](https://reylo.dev/docs/sqlite#functions)) |
 | Connection | A `sqlite:` URL in `DATABASE_URL` or [`direct_url`](https://reylo.dev/docs/configuration#direct_url). Relative paths resolve from `.reylo.yaml`, or else the nearest `package.json`, `Cargo.toml`, or `go.mod`. A query string holds [SQLite's URI options](https://sqlite.org/uri.html), such as `?immutable=1`, which the type check opens the file with, read-only whatever `mode` asks. Use `sqlite::memory:` for an in-memory database. |
-| Drivers | `better-sqlite3`, `node:sqlite`, `bun:sqlite`, libSQL, Turso, SQLite Wasm, sql.js, Cloudflare D1 and Durable Objects, `sqlite3`, `sqlite` and `Bun.sql`, Drizzle over one of them, Knex over `better-sqlite3` or `sqlite3`, and Effect over `@effect/sql-sqlite-*`, `@effect/sql-d1` or `@effect/sql-libsql` ([Drivers](https://reylo.dev/docs/sqlite#drivers)) |
+| Drivers | In TypeScript, `better-sqlite3`, `node:sqlite`, `bun:sqlite`, libSQL, Turso, SQLite Wasm, sql.js, Cloudflare D1 and Durable Objects, `sqlite3`, `sqlite` and `Bun.sql`, Drizzle over one of them, Knex over `better-sqlite3` or `sqlite3`, and Effect over `@effect/sql-sqlite-*`, `@effect/sql-d1` or `@effect/sql-libsql` ([Drivers](https://reylo.dev/docs/sqlite#drivers)); in Rust, sqlx |
 | Type checking | Reylo's engine reads the database file itself, so your project needs no driver for it |
 | Migrations | Declarative `schema.sql` diffing, safe table rebuilds, in-memory shadows, and in-process `migrate(db)` ([SQLite migrations](https://reylo.dev/docs/migrate/sqlite)) |
 
@@ -50,7 +50,7 @@ Reylo reads the schema from the database file. It [prepares](https://sqlite.org/
 
 ## Data types
 
-SQLite doesn't enforce column types outside a [`STRICT` table](https://reylo.dev/docs/sqlite#declared-types-and-strict-tables). A column's declared type only sets its affinity. Reylo types each column by its declared type.
+SQLite doesn't enforce column types outside a [`STRICT` table](https://reylo.dev/docs/sqlite#declared-types-and-strict-tables). A column's declared type only sets its affinity. Reylo types each column by its declared type, in TypeScript and in Rust.
 
 **TypeScript**
 
@@ -70,6 +70,25 @@ In TypeScript, `.run()` returns the same value for a type on every driver. It th
 | `count(*)`, `length(…)` | `number` | `2` |
 | `json_object(…)`, `json_group_array(…)` | the object or array it builds | `{ total: 1250 }` |
 | `json_extract(…)`, `->`, `->>` | `unknown` | `1250` |
+
+**Rust**
+
+In Rust, `#[reylo::sql]` writes these types. A value of another kind than the declared type is an error when the row is read:
+
+| Declared type, or expression | Rust |
+| --- | --- |
+| `INTEGER`, `INT`, and any other type with `INT` in its name | `i64` |
+| `BIGINT`, `INT8`, `UNSIGNED BIG INT` | `i64` |
+| `REAL`, `FLOAT`, `DOUBLE` | `f64` |
+| `TEXT`, `VARCHAR`, and any type with `CHAR`, `CLOB` or `TEXT` | `String` |
+| `BLOB` | `Vec<u8>` |
+| `BOOLEAN`, `BOOL` | `bool` |
+| A comparison, `IS NULL`, `IN`, `BETWEEN`, `LIKE`, `GLOB`, `EXISTS`, `NOT`, `AND`, `OR` | `bool` |
+| `NUMERIC`, `DECIMAL`, `DATE`, `DATETIME`, and any other name | a compile error asking for a cast, as `cast(x as real)` |
+| No type, or `ANY` in a `STRICT` table | a compile error asking for a cast |
+| `count(*)`, `length(…)` | `i64` |
+| `json_object(…)`, `json_group_array(…)` | sqlx's `Json` of what it builds |
+| `json_extract(…)`, `->`, `->>` | a compile error asking for a cast |
 
 In TypeScript, each example below pairs a SQL value with the value `.run()` returns for it: `select <SQL> as v` returns the row `{ v: <JavaScript> }`.
 
@@ -373,7 +392,7 @@ Built JSON read through a subquery's column, a view or `lag` loses SQLite's JSON
 
 **Over no rows**
 
-Over no rows, `json_group_array` returns `[]`, never `null`.
+Over no rows, `json_group_array` returns `[]` and `json_group_object(k, v)` returns `{}`, never null. Its dynamic keys infer typed values.
 
 - `(select json_group_array(id) from users where 0)` → `[]`
 
@@ -448,8 +467,9 @@ That includes `sql.js` and SQLite Wasm, plus packages like Prisma's adapters, As
 Each column can be null unless Reylo can tell it [never is](https://reylo.dev/docs?example=left-joins#inference). SQLite reports nothing about nulls, so Reylo reads the schema and its own table of functions. On SQLite:
 
 - **Division** by a column is nullable, since dividing by zero returns `NULL`. So is a remainder by a fraction under 1, such as `x % 0.5`. The one exception is arithmetic on a `REAL` with [no answer](https://reylo.dev/docs/sqlite#limits).
-- **A column beside an aggregate** with no `group by` is nullable. The query returns its one row over no rows too.
-- **Over a window**, `sum`, `avg` and `group_concat` are nullable.
+- **Aggregates and bare columns.** SQLite assigns each aggregate to a specific query, even inside a nested subquery. That query has a non-empty group under `group by`, or with no `from` and no `where`. A `having` requiring a positive count of its own, like `having count(*) > 0`, ensures a non-empty group. A bare column beside an aggregate over possibly empty input is nullable, even if `not null`.
+- **Non-null aggregates.** Over a non-empty group, unfiltered `min`, `max` and `group_concat` infer non-null for a non-null argument. A positive `having` count like `having count(note) > 0` also covers an unfiltered call on that stable column. That holds even when the `having` count has a `filter`. Unfiltered `sum` and `avg` additionally need a non-generated integer column of a `STRICT` table or `rowid`. Adding a `filter` to one of those calls leaves it nullable, even beside a matching `having` filter. That `filter` narrows arguments inside the call without guaranteeing a matching row.
+- **Window aggregates.** In a frame guaranteed to include the current row with no `filter`, `min` and `max` follow a non-null argument. Under that same unfiltered frame, `sum` and `avg` follow a non-null, non-generated integer column of a `STRICT` table or `rowid`. Window `group_concat` stays nullable.
 - **What a write returns.** A column a write sets to a non-null value isn't null in `returning`. A `before` trigger on the write turns this off.
 - **An aggregate's `filter (where …)`** narrows its own arguments the same way `where` narrows the select list.
 - **Testing a view, subquery, or non-recursive `with` query column** narrows it only when every read returns the same value. SQLite may evaluate it again, so a test won't narrow columns calling `random()` or date/time functions. Nor does it narrow columns with a scalar subquery or a function outside Reylo's table.
@@ -579,7 +599,7 @@ SQLite has no `::` casts, so Reylo turns `:p::type` into SQLite's `CAST`. It als
 | You write | SQLite runs |
 | --- | --- |
 | `::int`, `::integer`, `::bigint` | `CAST(? AS INTEGER)` |
-| `::real`, `::float`, `::double precision` | `CAST(? AS REAL)` |
+| `::real`, `::float`, `::float(1)`–`::float(53)`, `::double precision` | `CAST(? AS REAL)` (SQLite has only 64-bit `REAL`; precisions outside 1–53 are refused) |
 | `::text`, `::varchar(20)` | `CAST(? AS TEXT)` |
 | `::numeric`, `::decimal` | `CAST(? AS NUMERIC)` |
 | `::date`, `::time`, `::timestamp`, `::uuid` | `CAST(? AS TEXT)`, since SQLite's `CAST` to a date reads `'2026-10-12'` as 2026 |

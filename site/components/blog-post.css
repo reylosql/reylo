@@ -1,9 +1,8 @@
 /* ── Blog post layout, header, author byline and right-hand TOC (components/blog-post.tsx) ───
-   Shares the site's top bar and footer (`.ml.rh`) with `/blog`. Wide desktop uses a symmetric
-   three-track grid so the reading column (`--dk-column`, 42rem) sits dead-center while the sticky
-   TOC floats in the right track; intermediate desktop (1024px–1279px) uses a centered two-column
-   grid so `<CompareTable>` and wide code blocks keep their full 42rem measure without colliding
-   with the TOC; narrow viewports (< 1024px) stack into one column with a collapsible TOC. */
+   Shares the site's top bar and footer (`.ml.rh`) with `/blog`. Desktop (`>= 1024px`) uses a
+   centered two-column pair (article column + sticky right-hand TOC) so the reading measure stays
+   42rem without reserving an empty mirror track on the left; narrow viewports (< 1024px) stack
+   into one column with a collapsible TOC. */
 
 .bl-post {
   /* Disable macOS subpixel dilation so IBM Plex Sans and Geist Mono stay crisp and never read
@@ -34,8 +33,8 @@
 
 /* ── Desktop layout geometry ────────────────────────────────────────────────────────────────── */
 
-/* 1024px–1279px: centered two-column container (46rem article + 14.5rem TOC = 60.5rem = 968px). */
-@media (min-width: 64rem) and (max-width: 79.9375rem) {
+/* >= 1024px: centered two-column pair (article + sticky right-hand TOC), no empty left track. */
+@media (min-width: 64rem) {
   .bl-post-shell.bl-post-has-toc {
     display: grid;
     grid-template-columns: minmax(0, calc(var(--dk-column) + 4rem)) 14.5rem;
@@ -49,26 +48,12 @@
   }
 }
 
-/* >= 1280px: symmetric three-track grid so the reading column stays dead-center at 1280px and
-   1440px while the sticky TOC sits cleanly in the right track. */
+/* >= 1280px: widen the TOC track and gap slightly while keeping the article + TOC centered as a pair. */
 @media (min-width: 80rem) {
-  .bl-post-shell {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, calc(var(--dk-column) + 4rem)) minmax(0, 1fr);
-    align-items: start;
-  }
-
-  .bl-post-main {
-    grid-column: 2;
-  }
-
-  .bl-post-shell #nd-page.bl-post-article {
-    margin: 0;
-  }
-
-  .bl-toc {
-    grid-column: 3;
-    justify-self: start;
+  .bl-post-shell.bl-post-has-toc {
+    grid-template-columns: minmax(0, calc(var(--dk-column) + 4rem)) 16rem;
+    column-gap: 2rem;
+    padding-inline: 2rem;
   }
 }
 
@@ -126,6 +111,18 @@
   letter-spacing: -0.025em;
   color: var(--color-fd-headings);
   text-wrap: balance;
+}
+
+.bl-title-code {
+  font-family: var(--font-code);
+  font-size: 0.86em;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  padding: 0.06em 0.28em 0.1em;
+  border-radius: 0.25rem;
+  color: var(--color-fd-headings);
+  background-color: color-mix(in oklab, var(--dk-code-tint) 7.5%, transparent);
+  border: 1px solid color-mix(in oklab, var(--color-fd-border) 70%, transparent);
 }
 
 /* ── Author byline & optional release link ──────────────────────────────────────────────────── */
@@ -260,12 +257,17 @@
 
 /* ── Editorial body typography refinements ──────────────────────────────────────────────────── */
 
-/* Restful long-form blog register: crisp antialiased regular weight, slightly softer dark-mode
-   contrast to avoid halation, calm prose links (no bold jump or neon under-glow), optical-matched
-   inline code chips, and lighter heading hierarchy without horizontal stripes under every h3. */
+/* Blog prose register: full-contrast body copy under bright headings (compensating for
+   antialiased rendering on dark backgrounds), calm prose links, optical-matched inline code chips,
+   and lighter heading hierarchy without horizontal stripes under every h3. */
+#nd-page.bl-post-article .prose {
+  --dk-prose: var(--color-fd-foreground);
+  --tw-prose-body: var(--dk-prose);
+  --tw-prose-links: var(--dk-prose);
+}
+
 .dark #nd-page.bl-post-article .prose {
-  --dk-prose-share: 85%;
-  --dk-prose: color-mix(in srgb, var(--color-fd-foreground) var(--dk-prose-share), var(--color-fd-background));
+  --dk-prose: color-mix(in oklab, var(--color-fd-foreground) 80%, var(--color-fd-headings));
   --tw-prose-body: var(--dk-prose);
   --tw-prose-links: var(--dk-prose);
 }
@@ -278,8 +280,8 @@
 }
 
 html #nd-page.bl-post-article .prose strong {
-  font-weight: 500;
-  color: color-mix(in oklab, var(--color-fd-headings) 92%, var(--color-fd-foreground));
+  font-weight: 550;
+  color: color-mix(in oklab, var(--color-fd-headings) 94%, var(--color-fd-foreground));
 }
 
 html #nd-page.bl-post-article .prose a:not(.not-prose a, .dk-anchor, .bl-pr-chip) {
@@ -344,6 +346,12 @@ html #nd-page.bl-post-article .prose > h2 + h3 {
 /* Scroll margin matches the unsticky nav (no fixed header obscuring jumped headings). */
 #nd-page.bl-post-article .prose .dk-heading {
   scroll-margin-top: 2.5rem;
+}
+
+/* In blog posts, show inference cards in full without an inner scrollbar clipping trailing structs or enums. */
+#nd-page.bl-post-article .reylo-inference-card {
+  max-height: none;
+  overflow: hidden;
 }
 
 /* ── Release post appendix: refined upgrade card + collapsed changelog drawer + contributors ── */

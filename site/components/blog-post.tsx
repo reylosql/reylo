@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import { Link } from 'darjeeling/components';
 import site from '@/docs.config';
 import type { Post } from '@/lib/blog';
+import { renderInlineCode } from '@/lib/inline-code';
 import { BlogToc, BlogTocMobile, type BlogTocItem } from './blog-toc';
 import { Foot, Nav } from './home-chrome';
 import './blog-post.css';
@@ -57,7 +58,7 @@ export function BlogPostView({
                 <BackArrow />
                 <span>Blog</span>
               </Link>
-              <h1>{post.title}</h1>
+              <h1>{renderInlineCode(post.title)}</h1>
               <div className="bl-byline">
                 {author ? (
                   <a className="bl-author" href={author.url} rel="noreferrer noopener" target="_blank">

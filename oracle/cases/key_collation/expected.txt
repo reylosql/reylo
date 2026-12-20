@@ -23,6 +23,8 @@ keep_literal.sql: at_most_one () -> { id: int4 }
 keep_own_collation.sql: at_most_one () -> { id: int4 }
 keep_param.sql: at_most_one (x: text(¬NUL)) -> { id: int4 }
 keep_pinned_distinct.sql: at_most_one () -> { d: text(¬NUL) }
+keep_renamed_calls.sql: at_most_one () -> { id: int4 }
+keep_renamed_cte.sql: at_most_one () -> { id: int4 }
 keep_set_operation_deterministic.sql: many () -> { code: text(¬NUL) }
 keep_set_operation_own_collation.sql: many () -> { code: text(¬NUL) }
 keep_text_cast.sql: at_most_one (x: text(¬NUL)) -> { id: int4 }
@@ -33,6 +35,8 @@ pinned_distinct.sql: many () -> { d: text(¬NUL) } key (d)
 pinned_group.sql: many () -> { d: text(¬NUL), n: int8 } key (d)
 relabeled.sql: many () -> { id: int4 } key (id)
 renamed_after_composite.sql: many () -> { chosen: text(¬NUL) }
+renamed_calls.sql: many () -> { id: int4 } key (id)
+renamed_cte.sql: many () -> { id: int4 } key (id)
 scalar_subquery.sql: many () -> { id: int4 } key (id)
 set_operation.sql: many () -> { code: text(¬NUL) }
 set_operation_aliased_star.sql: many () -> { code: text(¬NUL) }

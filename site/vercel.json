@@ -199,6 +199,36 @@
       }
     },
     {
+      "src": "^/typescript/?$",
+      "has": [
+        {
+          "type": "header",
+          "key": "accept",
+          "value": "^(?:(?!(?:^|,)\\s*text/html(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$))).)*(?:^|,)\\s*text/(?:x-)?markdown(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$)).*$"
+        }
+      ],
+      "dest": "/docs/typescript.md",
+      "headers": {
+        "Content-Type": "text/markdown; charset=utf-8",
+        "Vary": "Accept"
+      }
+    },
+    {
+      "src": "^/rust/?$",
+      "has": [
+        {
+          "type": "header",
+          "key": "accept",
+          "value": "^(?:(?!(?:^|,)\\s*text/html(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$))).)*(?:^|,)\\s*text/(?:x-)?markdown(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$)).*$"
+        }
+      ],
+      "dest": "/docs/rust.md",
+      "headers": {
+        "Content-Type": "text/markdown; charset=utf-8",
+        "Vary": "Accept"
+      }
+    },
+    {
       "src": "^/blog/?$",
       "has": [
         {
@@ -229,7 +259,7 @@
       }
     },
     {
-      "src": "^/(typescript|rust|configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs)(?:/|/index\\.html)$",
+      "src": "^/(configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs)(?:/|/index\\.html)$",
       "status": 308,
       "headers": {
         "Location": "/docs/$1"
@@ -328,16 +358,6 @@
     }
   ],
   "redirects": [
-    {
-      "source": "/typescript",
-      "destination": "/docs/typescript",
-      "permanent": true
-    },
-    {
-      "source": "/rust",
-      "destination": "/docs/rust",
-      "permanent": true
-    },
     {
       "source": "/inference",
       "destination": "/docs#inference",
@@ -606,7 +626,7 @@
   ],
   "headers": [
     {
-      "source": "/:page(|docs|migrate|blog|play)",
+      "source": "/:page(|docs|migrate|typescript|rust|blog|play)",
       "headers": [
         {
           "key": "Vary",
@@ -615,7 +635,7 @@
       ]
     },
     {
-      "source": "/:page(docs|migrate|blog)/",
+      "source": "/:page(docs|migrate|typescript|rust|blog)/",
       "headers": [
         {
           "key": "Vary",

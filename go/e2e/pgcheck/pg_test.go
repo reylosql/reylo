@@ -27,7 +27,14 @@ func TestPgx(t *testing.T) {
 	bio := "hi"
 	avatar := pgdb.JSONBytes{0x00, 0xff, '\\', '0'}
 	admin := pgdb.UserRoleAdmin
-	ids, err := pgdb.InsertUsersQuery{Users: []pgdb.InsertUsersUser{{Email: "a@x", Name: "Ada", Bio: &bio, Avatar: &avatar, Role: &admin, Tags: &[]string{}}, {Email: "b@x", Name: "Bob"}}}.Run(ctx, pool)
+	// A timestamptz member is written in UTC, so an offset with seconds keeps its instant, and to the
+	// microsecond, as pgx binds a parameter.
+	monrovia, err := time.LoadLocation("Africa/Monrovia")
+	if err != nil {
+		t.Fatal(err)
+	}
+	created := time.Date(1950, 1, 1, 0, 0, 0, 123456789, monrovia)
+	ids, err := pgdb.InsertUsersQuery{Users: []pgdb.InsertUsersUser{{Email: "a@x", Name: "Ada", Bio: &bio, Avatar: &avatar, Role: &admin, Tags: &[]string{}, CreatedAt: &pgdb.JSONTime{Time: created}}, {Email: "b@x", Name: "Bob"}}}.Run(ctx, pool)
 	if err != nil || len(ids) != 2 {
 		t.Fatalf("insert %v %v", ids, err)
 	}
@@ -61,7 +68,7 @@ func TestPgx(t *testing.T) {
 		t.Fatalf("default role %v %v", b, err)
 	}
 	u, err := pgdb.GetUserQuery{ID: ids[0].ID}.Run(ctx, pool)
-	if err != nil || u == nil || *u.Bio != "hi" || u.Role != pgdb.UserRoleAdmin {
+	if err != nil || u == nil || *u.Bio != "hi" || u.Role != pgdb.UserRoleAdmin || !u.CreatedAt.Equal(created.Truncate(time.Microsecond)) {
 		t.Fatalf("get %v %v", u, err)
 	}
 	if n, err := (pgdb.SetRoleQuery{Role: pgdb.UserRoleAdmin, ID: ids[0].ID}).Run(ctx, pool); err != nil || n != 1 {
@@ -76,11 +83,25 @@ func TestPgx(t *testing.T) {
 	if err != nil || w.Profile.Role != pgdb.UserWithPostsRoleAdmin || len(w.Posts) != 1 || w.Posts[0].PublishedAt == nil {
 		t.Fatalf("with posts %+v %v", w, err)
 	}
-	d, err := pgdb.DatesInJSONQuery{}.Run(ctx, pool)
-	// A timestamptz inside a document is its text in the session's time zone.
-	tz, _ := time.Parse(time.RFC3339Nano, d.Doc.Tz)
-	if err != nil || d.Doc.D != "2026-12-09" || d.Doc.Ts != "2026-12-09T06:05:12.5" || !tz.Equal(time.Date(2026, 12, 9, 6, 5, 12, 500000000, time.UTC)) {
-		t.Fatalf("dates %+v %v", d, err)
+	// A timestamptz inside a document is its instant, in any session time zone, where Postgres
+	// writes an offset with seconds for a time before the zone's standard time; a date and a
+	// timestamp, which have no offset, are their text.
+	for _, zone := range []string{"UTC", "Africa/Monrovia", "America/New_York"} {
+		config, err := pgx.ParseConfig(os.Getenv("PG_URL"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		config.RuntimeParams["timezone"] = zone
+		conn, err := pgx.ConnectConfig(ctx, config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := pgdb.DatesInJSONQuery{}.Run(ctx, conn)
+		conn.Close(ctx)
+		if err != nil || d.Doc.D != "2026-12-09" || d.Doc.Ts != "2026-12-09T06:05:12.5" || !d.Doc.Tz.Equal(time.Date(2026, 12, 9, 6, 5, 12, 500000000, time.UTC)) ||
+			!d.Doc.Old.Equal(time.Date(1850, 6, 1, 0, 0, 0, 0, time.UTC)) || !d.Doc.Bc.Equal(time.Date(-43, 3, 15, 12, 0, 0, 0, time.UTC)) || !d.Doc.Far.Equal(time.Date(12026, 1, 1, 0, 0, 0, 0, time.UTC)) {
+			t.Fatalf("dates in %s: %+v %v", zone, d, err)
+		}
 	}
 	// One batch: a write, a read and a count, each typed.
 	var b pgx.Batch
@@ -108,5 +129,16 @@ func TestPgx(t *testing.T) {
 	}
 	if len(names) != 2 {
 		t.Fatalf("by ids %v", names)
+	}
+	// A member before the year 1 is written with BC, and one past 9999 with its five digits.
+	bc, far := time.Date(-43, 3, 15, 12, 0, 0, 0, time.UTC), time.Date(12026, 1, 1, 0, 0, 0, 0, time.UTC)
+	more, err := pgdb.InsertUsersQuery{Users: []pgdb.InsertUsersUser{{Email: "c@x", Name: "Cy", CreatedAt: &pgdb.JSONTime{Time: bc}}, {Email: "d@x", Name: "Di", CreatedAt: &pgdb.JSONTime{Time: far}}}}.Run(ctx, pool)
+	if err != nil || len(more) != 2 {
+		t.Fatalf("insert bc and far %v %v", more, err)
+	}
+	for i, want := range []time.Time{bc, far} {
+		if u, err := (pgdb.GetUserQuery{ID: more[i].ID}).Run(ctx, pool); err != nil || u == nil || !u.CreatedAt.Equal(want) {
+			t.Fatalf("user %d's created_at %v %v, want %v", i, u, err, want)
+		}
 	}
 }

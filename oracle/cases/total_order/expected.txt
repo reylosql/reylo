@@ -12,7 +12,7 @@ expression.sql: many () -> { id: int8, title: text(¬NUL)? } key (id)
 group_by.sql: many () -> { author_id: int8, n: int8 } key (author_id) sorted (author_id nulls last) ordered
 group_by_count.sql: many () -> { author_id: int8, n: int8 } key (author_id) sorted (n nulls last)
 json_array_query.sql: many () -> { id: int8 } key (id)
-json_arrayagg.sql: many () -> { author_id: int8, titles: jsonb? } key (author_id)
+json_arrayagg.sql: many () -> { author_id: int8, titles: jsonb string[] } key (author_id)
 key_not_selected.sql: many () -> { title: text(¬NUL)? } ordered
 lateral_sibling.sql: many () -> { id: int8 } key (id)
 limited.sql: many () -> { id: int8, title: text(¬NUL)? } key (id) sorted (id nulls last) ordered

@@ -215,6 +215,8 @@ type Returns = {
 } | null;
 ```
 
+With `--format rust`, it prints the module [`reylo generate:rust-sqlx`](https://reylo.dev/docs/codegen) writes.
+
 The `--format yaml` flag prints a YAML document per statement.
 
 A statement the database refuses prints its error on stderr, and the command exits with 1:

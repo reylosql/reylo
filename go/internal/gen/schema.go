@@ -138,12 +138,18 @@ func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 		}
 		return mm.values != nil
 	}
-	// Text beside a string, as an infinite date's `infinity` beside its date: the string.
+	// Text beside a string, as an infinite date's `infinity` beside its date: the string, which is
+	// plain text where that text is any but a timestamp's infinity, which its decoder doesn't read.
+	plain := false
 	if has("string") {
 		kept := members[:0:0]
 		for _, mm := range members {
 			if !text(mm) {
 				kept = append(kept, mm)
+				continue
+			}
+			for _, v := range mm.values {
+				plain = plain || v != "infinity" && v != "-infinity"
 			}
 		}
 		members = kept
@@ -205,7 +211,20 @@ func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 		m.pkg.uses["JSONFloat"] = true
 		return "JSONFloat", nil
 	case "string":
+		if plain {
+			return "string", nil
+		}
+		if mm.keywords.str("pattern") == postgresInstantText {
+			// A timestamptz, whose text RFC 3339 doesn't hold all of (an offset with seconds, a BC
+			// date, a year past 9999).
+			m.pkg.uses["JSONTime"] = true
+			return "JSONTime", nil
+		}
 		switch mm.keywords.str("format") {
+		case "date-time":
+			// An instant as RFC 3339 writes it, which time.Time's JSON reads: SQL Server's datetimeoffset.
+			m.file.imports["time"] = true
+			return "time.Time", nil
 		case "uuid":
 			m.file.imports["github.com/google/uuid"] = true
 			return "uuid.UUID", nil
@@ -235,6 +254,10 @@ func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 	}
 	return anyJSON()
 }
+
+// postgresInstantText is the pattern of a timestamptz's text inside a document Postgres builds,
+// engine/core/src/schema.rs's, which TestPostgresInstantText holds it to.
+const postgresInstantText = `^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$`
 
 // valuesType is the Go type of one of an enum's values: an enum of its text, else the kind they
 // all are.

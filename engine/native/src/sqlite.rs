@@ -6,9 +6,9 @@
 //! engine's.
 
 use crate::Program;
-use crate::clients::rusqlite::{self as answers, Answers, Describe};
+use crate::clients::rusqlite::{self as answers, Describe};
 use crate::scans::Planned;
-use crate::{AnswerCache, Answerer, Failure};
+use crate::{AnswerCache, Failure};
 use reylo_engine_core::api::Analysis;
 use reylo_engine_core::types::StatementKind;
 use rusqlite::{Connection as Db, OpenFlags};
@@ -214,14 +214,47 @@ impl Session {
         self.connection.run(sql, true)
     }
 
-    /// Runs a catalog query on this database file and returns its rows as JSON values.
+    /// Runs one catalog query on a new connection to this database file and returns its rows as JSON values.
     pub fn query(&mut self, sql: &str) -> Result<Vec<Vec<Value>>, crate::Failure> {
-        let db = self.connection.file.open().map_err(|e| crate::Failure::Unreachable(e.to_string()))?;
-        match Answers(&db).query(sql, &[]) {
-            Ok(Ok(rows)) => Ok(rows),
-            Ok(Err(e)) => Err(crate::Failure::Error(e.message)),
-            Err(e) => Err(crate::Failure::Error(e.message)),
+        let db = self.connection.file.open().map_err(|e| Failure::Unreachable(e.to_string()))?;
+        answers::rows(&db, sql, &[]).map_err(|e| Failure::Error(e.message))
+    }
+
+    /// The file's catalog, read by `read` through a [`Catalog`]: one connection to the file, opened
+    /// as any other is ([`File::open`]), with answers of its own, so that the file is opened and its
+    /// schema parsed once rather than for each statement. No transaction outlives a statement, so a
+    /// writer waits on the read no longer than on one of its statements; in WAL mode the connection's
+    /// shared lock holds off, for the whole read, only what takes the file whole (a switch out of WAL,
+    /// a connection in exclusive locking mode, the last connection's removal of the log). A read is
+    /// of the file its connection opened, whole, and of one version of its schema: it stands where
+    /// the schema's stamp, read on that connection, has not moved since the read began. One the stamp
+    /// moved under, or that met another connection's lock (which `read` lets end it, as every reader
+    /// of a catalog does: `is_connection_failure` in schema.rs), is made again over a new connection,
+    /// which reads the file as it now stands (through a copy where another process holds it), at most
+    /// [`CATALOG_READS`] times; the last returns its own result, or that the schema changed under it.
+    pub(crate) fn catalog<T>(&mut self, mut read: impl FnMut(&mut Catalog<'_>) -> Result<T, Failure>) -> Result<T, Failure> {
+        for attempt in 1..=CATALOG_READS {
+            let again = attempt < CATALOG_READS;
+            let db = self.connection.file.open().map_err(|e| Failure::Unreachable(e.to_string()))?;
+            let mut catalog = Catalog { db, answers: AnswerCache::until_cleared(), functions: &self.connection.functions };
+            let outcome = catalog.stamp().and_then(|began| {
+                // The stamp is read from the file's header, which leaves alone the schema SQLite
+                // parsed at the open, and a pragma such as `index_list` answers from that schema,
+                // unchecked, where it finds nothing: a statement of the schema's own has SQLite parse
+                // it again where it moved before the stamp, whatever statements `read` sends.
+                catalog.query("select count(*) from sqlite_schema")?;
+                let read = read(&mut catalog);
+                Ok((read, catalog.stamp()? == began))
+            });
+            match outcome {
+                Ok((Err(Failure::Locked(_)), _)) | Err(Failure::Locked(_)) if again => continue,
+                Ok((read, true)) => return read,
+                Ok((_, false)) if again => continue,
+                Ok((_, false)) => return Err(Failure::Error(format!("the schema changed during each of {CATALOG_READS} reads of it"))),
+                Err(failure) => return Err(failure),
+            }
         }
+        unreachable!("the last read returns")
     }
 
     /// The tables the statement reads every row of where an index could narrow the read ([`plan`]),
@@ -234,6 +267,50 @@ impl Session {
     /// does, read through a new connection, as [`Session::analyze`] reads.
     pub fn schema(&mut self) -> Result<crate::Schema, crate::Failure> {
         Lease::default().schema(self)
+    }
+}
+
+/// How many times [`Session::catalog`] reads a catalog: changes that end before the last read begins,
+/// as a migration's commits come in a burst, leave it standing.
+const CATALOG_READS: usize = 3;
+
+/// One read of a database file's catalog ([`Session::catalog`]): its queries and analyses, over one
+/// connection.
+pub(crate) struct Catalog<'a> {
+    db: Db,
+    /// The answers of this read's analyses, read over its connection, and kept for no other.
+    answers: AnswerCache<Describe>,
+    /// The functions the session lists beside those of the SQLite here (`Connection::functions`).
+    functions: &'a [Vec<Value>],
+}
+
+impl Catalog<'_> {
+    /// A catalog query's rows.
+    pub(crate) fn query(&mut self, sql: &str) -> Result<Vec<Vec<Value>>, Failure> {
+        answers::rows(&self.db, sql, &[]).map_err(failure)
+    }
+
+    /// A statement's analysis, as [`Session::analyze`] answers it, its catalog queries answered over
+    /// this read's connection.
+    pub(crate) fn analyze(&mut self, sql: &str) -> Result<Analysis, Failure> {
+        answers::analyze_with(&self.db, sql, &mut self.answers, self.functions).map_err(|e| match e {
+            crate::ReplayError::Host(e) => failure(e),
+            e => Failure::Error(e.to_string()),
+        })
+    }
+
+    /// The schema's stamp, as [`schema`] reads it.
+    fn stamp(&self) -> Result<i64, Failure> {
+        self.db.query_row(crate::engines::sqlite::schema_fingerprint::STAMP_QUERY, [], |row| row.get(0)).map_err(|e| failure(answers::host_error(e)))
+    }
+}
+
+/// A catalog read's failure: a lock, which a read made again may not meet, as one
+/// ([`Failure::Locked`]).
+fn failure(e: crate::HostError) -> Failure {
+    match e.kind {
+        crate::HostErrorKind::Locked => Failure::Locked(e.message),
+        _ => Failure::Error(e.message),
     }
 }
 
@@ -326,7 +403,7 @@ fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>) -> rusq
 pub fn cache_fingerprint() -> &'static str {
     static FINGERPRINT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     FINGERPRINT.get_or_init(|| {
-        let functions = Db::open_in_memory().ok().and_then(|db| Answers(&db).query(crate::engines::sqlite::sqlite::FUNCTIONS_QUERY, &[]).ok()?.ok());
+        let functions = Db::open_in_memory().ok().and_then(|db| answers::rows(&db, crate::engines::sqlite::sqlite::FUNCTIONS_QUERY, &[]).ok());
         let mut functions = functions.unwrap_or_default();
         functions.sort_by_key(|row| Value::from(row.clone()).to_string());
         crate::cache_fingerprint(crate::engines::sqlite::FINGERPRINT, &[crate::fnv(serde_json::to_string(&functions).unwrap_or_default().as_bytes())])
@@ -404,14 +481,10 @@ impl Program for Sqlite {
                 None => closed(id),
                 Some(c) => match c.file.open() {
                     Err(e) => json!({ "status": "unreachable", "message": e.to_string() }),
-                    Ok(db) => {
-                        let params = request["params"].as_array().cloned().unwrap_or_default();
-                        match Answers(&db).query(sql, &params) {
-                            Ok(Ok(rows)) => json!({ "status": "rows", "rows": rows }),
-                            Ok(Err(e)) => json!({ "status": "error", "message": e.message }),
-                            Err(e) => json!({ "status": "error", "message": e.message }),
-                        }
-                    }
+                    Ok(db) => match answers::rows(&db, sql, request["params"].as_array().map(Vec::as_slice).unwrap_or_default()) {
+                        Ok(rows) => json!({ "status": "rows", "rows": rows }),
+                        Err(e) => json!({ "status": "error", "message": e.message }),
+                    },
                 },
             },
             // The schema's fingerprint and its stamp, as every host reads them ([`schema`]).
@@ -1118,6 +1191,142 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Each table and view a generator's read of the catalog found, with each column's name and the
+    /// kind of type its analysis gave it (`unknown` where no analysis answered).
+    fn shape(tables: Vec<crate::schema::SchemaTable>) -> Vec<(String, Vec<String>)> {
+        let kind = |c: &crate::schema::SchemaColumn| serde_json::to_value(&c.ty).unwrap()["kind"].as_str().unwrap_or_default().to_string();
+        tables.into_iter().map(|t| (t.name.clone(), t.columns.iter().map(|c| format!("{} {}", c.name, kind(c))).collect())).collect()
+    }
+
+    /// Tables and their columns, as [`shape`] gives them.
+    fn named(tables: &[(&str, &[&str])]) -> Vec<(String, Vec<String>)> {
+        tables.iter().map(|(name, columns)| (name.to_string(), columns.iter().map(|c| c.to_string()).collect())).collect()
+    }
+
+    #[test]
+    fn a_catalog_is_read_on_one_connection_and_again_where_its_schema_moved_with_no_writer_kept_waiting() {
+        let _turn = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("reylo-sqlite-catalog-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for journal in ["wal", "delete"] {
+            let path = dir.join(format!("{journal}.db"));
+            let app = Db::open(&path).unwrap();
+            // A table of the app's own may bear the name of the pragma's table the stamp could be read from.
+            app.execute_batch(&format!("pragma journal_mode = {journal}; create table users (id integer primary key, email text not null) strict; create table pragma_schema_version (schema_version integer) strict; insert into pragma_schema_version values (7);")).unwrap();
+            // The app's writer waits on no lock: one the read held between its statements would fail its DDL at once.
+            app.busy_timeout(std::time::Duration::ZERO).unwrap();
+            let mut session = Session::open(path.to_str().unwrap(), &dir).unwrap();
+            // Single queries, unlike the statements of one catalog read, share no connection.
+            assert_eq!(session.query("select schema_version from main.pragma_schema_version").unwrap(), vec![vec![json!(7)]], "{journal}");
+            session.query("pragma cache_size = 77").unwrap();
+            assert_ne!(session.query("pragma cache_size").unwrap()[0][0], json!(77), "{journal}");
+            assert!(matches!(session.query("select * from missing"), Err(Failure::Error(_))), "{journal}");
+            // The session's answers, given before a column was added, are not the read's: the read
+            // types the column.
+            assert_eq!(session.analyze("select * from users").unwrap().columns.len(), 2);
+            app.execute_batch("alter table users add column bio text;").unwrap();
+            let cache_size = |catalog: &mut Catalog<'_>| catalog.query("pragma cache_size").map(|rows| rows[0][0].clone());
+            let mut reads = 0;
+            let read = session.catalog(|catalog| {
+                reads += 1;
+                // Each read is a connection of its own, and each of its statements is on it: a setting
+                // its first makes is there for its last.
+                assert_ne!(cache_size(catalog)?, json!(77), "{journal}");
+                catalog.query("pragma cache_size = 77")?;
+                // Another connection changes the schema once the first read has begun.
+                if reads == 1 {
+                    app.execute_batch("create table tags (id integer primary key) strict;").unwrap();
+                }
+                let tables = crate::schema::read_sqlite_tables(catalog)?;
+                assert_eq!(cache_size(catalog)?, json!(77), "{journal}");
+                Ok(tables)
+            });
+            let expected = named(&[("pragma_schema_version", &["schema_version integer"]), ("tags", &["id integer"]), ("users", &["id integer", "email string", "bio string"])]);
+            assert_eq!((reads, shape(read.unwrap())), (2, expected), "{journal}");
+            // A schema that moves under every read leaves none standing, and its writer never waits.
+            let mut reads = 0;
+            let read = session.catalog(|catalog| {
+                reads += 1;
+                let tables = crate::schema::read_sqlite_tables(catalog);
+                app.execute_batch(&format!("create table made_{reads} (id integer);")).unwrap();
+                tables
+            });
+            assert_eq!(reads, CATALOG_READS, "{journal}");
+            assert_eq!(read.unwrap_err().to_string(), format!("the schema changed during each of {CATALOG_READS} reads of it"));
+            drop(session);
+            drop(app);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_catalog_read_that_met_a_lock_is_read_again_and_one_whose_path_moved_reads_the_file_it_opened_whole() {
+        let _turn = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("reylo-sqlite-catalog-moves-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let made = |name: &str, schema: &str| {
+            let path = dir.join(name);
+            let _ = std::fs::remove_file(&path);
+            Db::open(&path).unwrap().execute_batch(schema).unwrap();
+            path
+        };
+        let path = made("app.db", "create table users (id integer primary key, email text not null) strict;");
+        let users = named(&[("users", &["id integer", "email string"])]);
+        // A lock another process holds for a while during the read, in rollback-journal mode, ends the
+        // read even where it is gone by the read's end; the next reads the file itself. One it holds
+        // still is read past through a copy.
+        for (held, released) in [(false, true), (true, false)] {
+            let mut session = Session::open(path.to_str().unwrap(), &dir).unwrap();
+            let app = Db::open(&path).unwrap();
+            // In exclusive locking mode a commit keeps the lock, as an engine that holds the file does.
+            if held {
+                app.execute_batch("pragma locking_mode = exclusive;").unwrap();
+            }
+            let mut reads = 0;
+            let read = session.catalog(|catalog| {
+                reads += 1;
+                if reads > 1 {
+                    return crate::schema::read_sqlite_tables(catalog);
+                }
+                app.execute_batch("begin exclusive;").unwrap();
+                let tables = crate::schema::read_sqlite_tables(catalog);
+                if released {
+                    app.execute_batch("commit;").unwrap();
+                }
+                tables
+            });
+            assert_eq!((reads, shape(read.unwrap())), (2, users.clone()), "held: {held}");
+            assert_eq!(session.connection.file.held.get(), held);
+        }
+        // A file put in the path's place during the read, or a link to it pointed at another, leaves
+        // the read with the file it opened, whole, as a read that ended before it would be.
+        #[cfg(unix)]
+        {
+            let mut session = Session::open(path.to_str().unwrap(), &dir).unwrap();
+            let mut reads = 0;
+            let read = session.catalog(|catalog| {
+                reads += 1;
+                std::fs::rename(made("next.db", "create table accounts (id integer primary key) strict;"), &path).unwrap();
+                crate::schema::read_sqlite_tables(catalog)
+            });
+            assert_eq!((reads, shape(read.unwrap())), (1, users));
+            let link = dir.join("current.db");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            let other = made("other.db", "create table invoices (id integer primary key, cents integer) strict;");
+            let mut session = Session::open(link.to_str().unwrap(), &dir).unwrap();
+            let mut reads = 0;
+            let read = session.catalog(|catalog| {
+                reads += 1;
+                std::fs::remove_file(&link).unwrap();
+                std::os::unix::fs::symlink(&other, &link).unwrap();
+                crate::schema::read_sqlite_tables(catalog)
+            });
+            assert_eq!((reads, shape(read.unwrap())), (1, named(&[("accounts", &["id integer"])])));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A connection of the program to a file, as a host opens one.
     struct Host {
         runtime: tokio::runtime::Runtime,
@@ -1414,11 +1623,12 @@ mod schema_tests {
     use super::{cache_fingerprint, schema, Db};
 
     /// A schema changed and changed back has the fingerprint it had, and another stamp, so a host
-    /// that compares both tells it from one that never changed.
+    /// that compares both tells it from one that never changed; a table of the file's own named for
+    /// the pragma's table changes nothing of it.
     #[test]
     fn a_schema_changed_and_changed_back_keeps_its_fingerprint_and_moves_its_stamp() {
         let db = Db::open_in_memory().unwrap();
-        db.execute_batch("create table t (a int)").unwrap();
+        db.execute_batch("create table t (a int); create table pragma_schema_version (schema_version integer); insert into pragma_schema_version values (7);").unwrap();
         let before = schema(&db).unwrap();
         assert_eq!(before, schema(&db).unwrap());
         db.execute_batch("create table x (b int); drop table x").unwrap();

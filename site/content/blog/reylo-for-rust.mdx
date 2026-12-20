@@ -1,0 +1,760 @@
+---
+title: "Reylo for Rust: A better `sqlx::query!`"
+description: "Compile-time SQL type inference for Postgres, MySQL, and SQLite in Rust, built on top of SQLx."
+date: 2026-12-20
+---
+
+SQLx already provides a macro that checks SQL against your database at compile time and generates a typed row struct:
+
+```rust tab="main.rs"
+let pool = PgPool::connect(&std::env::var("DATABASE_URL")?).await?;
+
+let query = sqlx::query!(
+    "select p.id, p.title, p.status, count(c.id) as comment_count
+     from posts p left join comments c on c.post_id = p.id
+     where p.id = $1 group by p.id", 1i32
+);
+```
+
+```rust tab="main.rs (expanded)"
+// Simplified expansion of sqlx::query!
+let query = {
+    #[derive(Debug)]
+    struct Record {
+        id: i32,
+        title: String,
+        status: String,
+        comment_count: Option<i64>,
+    }
+    sqlx::__query_with_result::<sqlx::Postgres, _>(
+        "select p.id, p.title, p.status, count(c.id) as comment_count ...",
+        query_args,
+    )
+    .try_map(|row| Ok(Record {
+        id: row.try_get_unchecked(0)?,
+        title: row.try_get_unchecked(1)?,
+        status: row.try_get_unchecked(2)?,
+        comment_count: row.try_get_unchecked(3)?,
+    }))
+};
+```
+
+Unfortunately there's some significant limitations in SQLx's inference logic:
+
+```rust
+// @type[1] post = Option<Record>
+// @type post.status = String
+// @type post.comment_count = Option<i64>
+let post = query.fetch_optional(&pool).await?;
+// ❌ Caller picks .fetch_optional() by hand
+
+if let Some(post) = post {
+    let is_live = post.status == "published";
+    // ❌ Plain String, ignoring the CHECK constraint
+
+    let comments = post.comment_count.unwrap_or(0);
+    // ❌ Option<i64> even though count() is never NULL
+
+    println!("{} (live={}, {} comments)", post.title, is_live, comments);
+}
+```
+
+The SQLx team is aware of these limits and treats them as out of scope in favor of simpler heuristics. As [the docs](https://docs.rs/sqlx/latest/sqlx/macro.query.html#nullability-output-columns) note, `sqlx::query!` assumes all expression columns are nullable, and [the SQLx FAQ](https://github.com/transact-rs/sqlx/blob/main/FAQ.md#why-cant-sqlx-just-look-at-my-database-schemamigrations-and-parse-the-sql-itself) explains why:
+
+> This is effectively reimplementing a good chunk of the database server's frontend, *and* maintaining and ensuring correctness of that reimplementation, including bugs and idiosyncrasies, for the foreseeable future, for *every* database we intend to support. Even Sisyphus would pity us.
+>
+> — Austin Bonander, [SQLx FAQ](https://github.com/transact-rs/sqlx/blob/main/FAQ.md#why-cant-sqlx-just-look-at-my-database-schemamigrations-and-parse-the-sql-itself) (July 2021)
+
+Fortunately agents have made many formerly Sisyphean tasks eminently tractable. [Reylo](https://reylo.dev) is a SQL inference engine dedicated to solving this exact problem in its full Sisyphean, edge-casey glory.
+
+Compare what SQLx and Reylo infer for that same query:
+
+<CompareCard>
+<CompareCardQuery>
+
+```sql
+-- 💡 hover any table name to inspect its schema
+select p.id, p.title, p.status, count(c.id) as comment_count
+from posts p left join comments c on c.post_id = p.id
+where p.id = :id group by p.id
+```
+
+</CompareCardQuery>
+<CompareCardSplit>
+<CompareCardPane title="SQLx">
+
+```rust
+// @squiggle status: String
+// @squiggle comment_count: Option<i64>
+struct Record {                      // ❌ caller picks .fetch_optional()
+    id: i32,
+    title: String,
+    status: String,                  // ❌ ignores CHECK constraint
+    comment_count: Option<i64>,      // ❌ assumed nullable
+}
+```
+
+</CompareCardPane>
+<CompareCardPane title="Reylo">
+
+```rust
+struct Row {                         // ✅ returns Option<Row>
+    id: i32,
+    title: String,
+    status: Status,                  // ✅ inferred from CHECK constraint
+    comment_count: i64,              // ✅ inferred non-null
+}
+
+enum Status { Draft, Published }
+```
+
+</CompareCardPane>
+</CompareCardSplit>
+</CompareCard>
+
+## `reylo::query!`
+
+Reylo is a compile-time SQL type inference engine for Postgres, MySQL, and SQLite that runs on your existing `sqlx` pools. Here's that same query with `reylo::query!`:
+
+```rust tab="main.rs"
+// @type[1] post = Option<Row>
+// @type post.status = Status
+// @type post.comment_count = i64
+let pool = PgPool::connect(&std::env::var("DATABASE_URL")?).await?;
+let id = 1;
+
+let post = reylo::query!(
+    "select p.id, p.title, p.status, count(c.id) as comment_count
+     from posts p left join comments c on c.post_id = p.id
+     where p.id = :id group by p.id"
+).run(&pool).await?;
+
+if let Some(post) = post {
+    let is_live = post.status.label() == "published";
+    println!("{} (live={}, {})", post.title, is_live, post.comment_count);
+}
+```
+
+```rust tab="main.rs (expanded)"
+// Simplified expansion of reylo::query!
+let post = {
+    mod __reylo_sql {
+        pub const SQL: &str = "select p.id, p.title, p.status, count(c.id) as comment_count ...";
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+        pub enum Status { Draft, Published }
+
+        pub struct Params { pub id: i32 }
+
+        #[derive(Debug, Clone, PartialEq, Serialize)]
+        pub struct Row {
+            pub id: i32,
+            pub title: String,
+            pub status: Status,
+            pub comment_count: i64,
+        }
+
+        impl Params {
+            pub async fn run<'e, E>(self, db: E) -> sqlx::Result<Option<Row>>
+            where E: sqlx::Executor<'e, Database = sqlx::Postgres> {
+                let q = sqlx::query(SQL).bind(self.id).fetch(db);
+                match reylo::__private::at_most_one(q, SQL).await? {
+                    Some(row) => Ok(Some(__reylo_decode(&row)?)),
+                    None => Ok(None),
+                }
+            }
+        }
+    }
+    __reylo_sql::Params { id }
+}
+.run(&pool)
+.await?;
+```
+
+Named parameters capture locals in scope like `format!`, accept explicit `name = value` overrides, or use positional placeholders (`$1` on Postgres, `?` on MySQL and SQLite):
+
+```rust
+// Positional
+let post = reylo::query!("select title from posts where id = $1", 1i32).run(&pool).await?;
+
+// Format-style local capture, or explicit named override
+let post = reylo::query!("select title from posts where id = :id").run(&pool).await?;
+let post = reylo::query!("select title from posts where id = :id", id = user.id).run(&pool).await?;
+```
+
+Every `.run()` takes any `sqlx::Executor`, including pools and transactions:
+
+```rust
+let mut tx = pool.begin().await?;
+let post = reylo::query!("select title from posts where id = :id").run(&mut *tx).await?;
+tx.commit().await?;
+```
+
+Multi-row queries also provide `.stream(&pool)` for streaming rows with `futures_util::TryStreamExt`:
+
+```rust
+use futures_util::TryStreamExt;
+
+let mut rows = reylo::query!("select title from posts where author_id = :author_id").stream(&pool);
+while let Some(post) = rows.try_next().await? {
+    println!("{}", post.title);
+}
+```
+
+## `#[reylo::sql]`
+
+Each `reylo::query!` call generates an anonymous block-local `Row` and enum, which works for local code but can't be named in a function return type or matched directly on variants. Attach `#[reylo::sql]` to a module whenever you want reusable named types, `impl` blocks, or overrides:
+
+```rust tab="main.rs"
+// @type[1] post = Option<get_post::Row>
+// @type post.status = get_post::Status
+// @type post.comment_count = i64
+#[reylo::sql("
+    select p.id, p.title, p.status, count(c.id) as comment_count
+    from posts p left join comments c on c.post_id = p.id
+    where p.id = :id group by p.id
+")]
+pub mod get_post {}
+
+let post = get_post::Query { id: 1 }.run(&pool).await?;
+if let Some(post) = post {
+    let is_live = post.status == get_post::Status::Published;
+    println!("{} (live={}, {})", post.title, is_live, post.comment_count);
+}
+```
+
+```rust tab="main.rs (expanded)"
+// Simplified expansion of #[reylo::sql]
+pub mod get_post {
+    pub const SQL: &str = "select p.id, p.title, p.status, count(c.id) as comment_count ...";
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+    pub enum Status { Draft, Published }
+
+    #[derive(Debug, Clone)]
+    pub struct Params { pub id: i32 }
+    pub use Params as Query;
+
+    #[derive(Debug, Clone, PartialEq, Serialize)]
+    pub struct Row {
+        pub id: i32,
+        pub title: String,
+        pub status: Status,
+        pub comment_count: i64,
+    }
+
+    impl Params {
+        pub async fn run<'e, E>(&self, db: E) -> sqlx::Result<Option<Row>>
+        where E: sqlx::Executor<'e, Database = sqlx::Postgres> {
+            let q = sqlx::query(SQL).bind(self.id).fetch(db);
+            match reylo::__private::at_most_one(q, SQL).await? {
+                Some(row) => Ok(Some(__reylo_decode(&row)?)),
+                None => Ok(None),
+            }
+        }
+    }
+}
+```
+
+## Cardinality
+
+In SQLx, you pick the fetch method by hand, and picking the wrong one compiles fine and fails—or silently discards rows—at runtime:
+
+```rust title="SQLx"
+// ⚠️ Compiles; unnecessary Option around an aggregate that always returns 1 row
+let count = sqlx::query!("select count(*) as total from posts")
+    .fetch_optional(&pool).await?;
+
+// ⚠️ Compiles; returns Err(RowNotFound) when the id doesn't exist
+let post = sqlx::query!("select id, title from posts where id = $1", 1i32)
+    .fetch_one(&pool).await?;
+
+// ⚠️ Compiles; silently discards rows 2..N if the author has multiple posts
+let by_author = sqlx::query!("select id, title from posts where author_id = $1", 1i32)
+    .fetch_optional(&pool).await?;
+```
+
+Reylo infers the cardinality of the query, so all you need is `.run()`:
+
+```rust title="Reylo"
+let count = reylo::query!("select count(*) as total from posts").run(&pool).await?;
+// => Row
+
+let post = reylo::query!("select id, title from posts where id = :id").run(&pool).await?;
+// => Option<Row>
+
+let posts = reylo::query!("select id, title from posts where author_id = :author_id").run(&pool).await?;
+// => Vec<Row>
+
+let updated = reylo::query!("update posts set status = 'published' where id = :id").run(&pool).await?;
+// => u64
+```
+
+If a dropped index ever causes a single-row query to return a second row, `.run()` returns `reylo::UnexpectedRow` instead of dropping it.
+
+## Enums and custom types
+
+You get Rust enums from Postgres `CREATE TYPE` enums, `CHECK` constraints, MySQL `ENUM` columns, and string-literal `CASE` expressions:
+
+```sql title="schema.sql + query.sql"
+-- Postgres CREATE TYPE enum
+create type user_role as enum ('admin', 'member');
+-- => pub enum UserRole { Admin, Member }
+
+-- CHECK constraint (MySQL ENUM works the same way)
+status text not null check (status in ('draft', 'published'))
+-- => pub enum Status { Draft, Published }
+
+-- String-literal CASE expression
+case when published_at is not null then 'live' else 'draft' end as state
+-- => pub enum State { Live, Draft }
+```
+
+Each query gets a module-local enum by default. To share your own plain Rust enum across queries, override that field inside the module:
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostStatus {
+    Draft,
+    Published,
+}
+
+#[reylo::sql("select id, title, status from posts where id = :id")]
+pub mod get_post {
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Row {
+        pub status: crate::PostStatus,
+    }
+}
+
+#[reylo::sql("update posts set status = :status where id = :id")]
+pub mod set_post_status {
+    pub struct Params {
+        pub status: crate::PostStatus,
+    }
+}
+```
+
+Reylo fills in the remaining fields and generates an exhaustive `match` on variant names. Missing or extra variants fail to compile. Partial `Row` overrides replace the default derives, so keep any derives you want on the struct. Non-enum newtypes like `UserId(i32)` convert through `Into`.
+
+Module-local enums for the same database enum also convert with `.cast()`.
+
+<Callout title="Reflecting database enums">
+
+To let Postgres fill in an enum—for decoding into your own struct, or for exhaustive matching on inline `reylo::query!` results with `.cast()`—add `#[reylo::reflect]`:
+
+```rust
+#[reylo::reflect("public.user_role")]
+#[derive(Debug, PartialEq, Eq)]
+pub enum UserRole {} // filled in: Admin, Member
+
+#[derive(Debug)]
+pub struct Member {
+    pub id: i32,
+    pub name: String,
+    pub role: UserRole,
+}
+
+#[reylo::sql("select id, name, role from users where id = :id")]
+pub mod find_member {
+    pub use crate::Member as Row;
+}
+```
+
+</Callout>
+
+## Nullability
+
+Reylo tracks expression nullability across aggregates, `coalesce`, joins, views, and window functions, keeping `Option` only where `NULL` can occur:
+
+<CompareCard>
+<CompareCardQuery>
+
+```sql
+select id, row_number() over w as n, lag(title) over w as prev_title
+from posts
+window w as (order by id)
+```
+
+</CompareCardQuery>
+<CompareCardSplit>
+<CompareCardPane title="SQLx">
+
+```rust
+// @squiggle n: Option<i64>
+struct Record {
+    id: i32,
+    n: Option<i64>,                  // ❌ assumed nullable (needs as "n!")
+    prev_title: Option<String>,
+}
+```
+
+</CompareCardPane>
+<CompareCardPane title="Reylo">
+
+```rust
+struct Row {
+    id: i32,
+    n: i64,                          // ✅ row_number() is never NULL
+    prev_title: Option<String>,      // ✅ nullable on the first row
+}
+```
+
+</CompareCardPane>
+</CompareCardSplit>
+</CompareCard>
+
+## JSON
+
+When Reylo knows a JSON value's shape from a builder or JSON Schema, it generates typed serde structs wrapped in `sqlx::types::Json<T>`. That wrapper (re-exported by Reylo) derefs to the inner value for reading fields and methods, and `.0` unwraps ownership.
+
+### Nested objects
+
+Nested `jsonb_agg` and `jsonb_build_object` calls generate matching Rust structs:
+
+```sql
+select
+  u.id,
+  u.name,
+  (select coalesce(jsonb_agg(jsonb_build_object(
+      'id', p.id,
+      'title', p.title,
+      'published', p.published_at is not null,
+      'comments', (select coalesce(jsonb_agg(jsonb_build_object('id', c.id, 'body', c.body) order by c.id), '[]')
+                   from comments c where c.post_id = p.id)
+    ) order by p.id), '[]')
+   from posts p where p.author_id = u.id) as posts
+from users u
+where u.id = :id
+```
+
+Expands to:
+
+```rust
+// Returns: Option<Row>
+pub struct Row {
+    pub id: i32,
+    pub name: String,
+    pub posts: sqlx::types::Json<Vec<PostsItem>>,
+}
+
+pub struct PostsItem {
+    pub id: i32,
+    pub title: String,
+    pub published: bool,
+    pub comments: Vec<PostsItemCommentsItem>,
+}
+
+pub struct PostsItemCommentsItem {
+    pub id: i32,
+    pub body: String,
+}
+```
+
+Read methods like `.len()` through `Deref` or unwrap ownership with `.0`:
+
+```rust
+// @type user.posts = sqlx::types::Json<Vec<PostsItem>>
+// @type post.comments = Vec<PostsItemCommentsItem>
+let user = get_user_posts::Query { id: 1 }.run(&pool).await?;
+if let Some(user) = user {
+    println!("{} ({} posts)", user.name, user.posts.len());
+    for post in user.posts.0 {
+        for comment in &post.comments {
+            println!("{}: {}", post.title, comment.body);
+        }
+    }
+}
+```
+
+### JSON Schema
+
+If a `jsonb` column has a `pg_jsonschema` `CHECK` constraint, Reylo reads the schema out of the constraint:
+
+<InferenceCard language="rust">
+
+```sql file="rust_event_payload.sql" dialect="postgres"
+-- 💡 hover events to inspect its pg_jsonschema CHECK constraint
+select id, payload
+from events
+where id = :id
+```
+
+</InferenceCard>
+
+Read the decoded fields straight through `Deref`:
+
+```rust
+// @type event.payload = sqlx::types::Json<Payload>
+let event = get_event::Query { id: 1 }.run(&pool).await?;
+if let Some(event) = event {
+    println!("event {} at ({}, {})", event.id, event.payload.x, event.payload.y);
+}
+```
+
+### Typed JSON parameters
+
+For typed bulk inserts, attach a JSON Schema inline to a parameter cast:
+
+```sql
+with input as (
+  select :users::jsonb('{
+    "type": "array",
+    "items": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "email": { "type": "string" }
+      },
+      "required": ["name", "email"],
+      "additionalProperties": false
+    }
+  }') as users
+)
+insert into users (name, email)
+select u.name, u.email
+from input, jsonb_to_recordset(input.users) as u(name text, email text)
+returning id
+```
+
+Expands to:
+
+```rust
+pub struct Query {
+    pub users: sqlx::types::Json<Vec<UsersItem>>,
+}
+
+pub struct UsersItem {
+    pub name: String,
+    pub email: String,
+}
+
+// Returns: Vec<Row> where Row { pub id: i32 }
+```
+
+## Codegen
+
+If you don't want proc macros talking to a database during `cargo build`, generate one plain Rust file from `.sql` files instead. Save `get_post.sql` under `src/queries/`:
+
+```sql title="src/queries/get_post.sql"
+select p.id, p.title, p.status, count(c.id) as comment_count
+from posts p left join comments c on c.post_id = p.id
+where p.id = :id group by p.id
+```
+
+Generate `src/queries.rs`:
+
+```sh
+reylo generate:rust-sqlx src/queries --out src/queries.rs
+```
+
+Import `mod queries;` in `src/main.rs` and call it the same way:
+
+```rust title="src/main.rs"
+mod queries;
+
+use sqlx::PgPool;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let pool = PgPool::connect(&std::env::var("DATABASE_URL")?).await?;
+    let post = queries::get_post::Query { id: 1 }.run(&pool).await?;
+    if let Some(post) = post {
+        println!("{} ({} comments)", post.title, post.comment_count);
+    }
+    Ok(())
+}
+```
+
+<Details summary="View generated src/queries.rs">
+
+Each file becomes a module with a compile-time `include_str!` staleness check:
+
+```rust title="src/queries.rs" maxLines
+// Written by `reylo generate:rust-sqlx` from src/queries: edit the queries and run it again, never this file.
+
+pub mod get_post {
+    const _: () = assert!(
+        reylo::__private::same_text(
+            include_str!("queries/get_post.sql"),
+            "select\n  p.id,\n  p.title,\n  p.status,\n  count(c.id) as comment_count\n..."
+        ),
+        "get_post.sql changed after its module was written: run `reylo generate:rust-sqlx` again"
+    );
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum Status { Draft, Published }
+    // ... label(), reylo::Enum, serde::Serialize
+
+    pub const SQL: &str = "select p.id, p.title, p.status, count(c.id) as comment_count ...";
+
+    #[derive(Debug, Clone)]
+    pub struct Params { pub id: i32 }
+    pub use Params as Query;
+
+    #[derive(Debug, Clone, PartialEq, reylo::serde::Serialize)]
+    pub struct Row {
+        pub id: i32,
+        pub title: String,
+        pub status: Status,
+        pub comment_count: i64,
+    }
+
+    impl Params {
+        pub async fn run<'e, E>(&self, db: E) -> reylo::sqlx::Result<Option<Row>>
+        where
+            E: reylo::sqlx::Executor<'e, Database = reylo::sqlx::Postgres>,
+        {
+            // ... executes SQL on db via reylo::__private::at_most_one
+        }
+    }
+}
+```
+
+</Details>
+
+CI compiles plain Rust with no database connection. Check for drift by regenerating and diffing:
+
+```sh
+reylo generate:rust-sqlx src/queries --out src/queries.rs && git diff --exit-code
+```
+
+If you'd rather not commit generated code, [`reylo-build`](/docs/rust#build-scripts) runs the same generator from `build.rs`.
+
+## Custom generators
+
+The `rust-sqlx` generator is one consumer of Reylo's language-independent JSON descriptor ([Reylo Type Defs](/docs/typedefs)). Inspect the descriptor for `src/queries/get_post.sql` directly with [`reylo analyze`](/docs/reylo/cli#reylo-analyze):
+
+```terminal maxLines
+$ reylo analyze src/queries/get_post.sql
+{
+  "$schema": "https://reylo.dev/typedefs/preview.json",
+  "dialect": { "name": "postgres", "version": "18.7" },
+  "sql": "select\n  p.id,\n  p.title,\n  p.status,\n  count(c.id) as comment_count\nfrom posts p\nleft join comments c on c.post_id = p.id\nwhere p.id = $1\ngroup by p.id\n",
+  "kind": "select",
+  "params": [
+    { "name": "id", "type": { "kind": "integer", "bits": 32, "label": "int4" } }
+  ],
+  "result": {
+    "kind": "table",
+    "cardinality": "at_most_one",
+    "columns": [
+      { "name": "id", "type": { "kind": "integer", "bits": 32, "label": "int4" } },
+      { "name": "title", "type": { "kind": "string", "code_points": [[1, 1114111]], "label": "text" } },
+      {
+        "name": "status",
+        "type": {
+          "kind": "enum",
+          "type": { "kind": "string", "code_points": [[1, 1114111]], "label": "text" },
+          "values": [{ "value": "draft" }, { "value": "published" }]
+        }
+      },
+      { "name": "comment_count", "type": { "kind": "integer", "bits": 64, "label": "int8" } }
+    ]
+  },
+  "capabilities": {
+    "tables": { "public.comments": "read", "public.posts": "read" },
+    "reads": [
+      { "table": "public.posts", "conditions": [{ "sql": "id = :id", "column": "id", "op": "=", "param": "id" }] },
+      { "table": "public.comments", "conditions": [{ "sql": "post_id = :id", "column": "post_id", "op": "=", "param": "id" }] }
+    ]
+  },
+  "diagnostics": []
+}
+```
+
+To target another crate, driver, or language, register your own generator in `.reylo.yaml`. Reylo streams the schema and query descriptors over JSON-RPC on stdin ([Custom codegen](/docs/codegen#custom-codegen)):
+
+```yaml title=".reylo.yaml"
+generators:
+  queries: [reylo, generate:rust-sqlx, src/queries, --out, src/queries.rs]
+  custom: [cargo, run, -q, -p, my-codegen, --, --out, src/extra.rs]
+```
+
+Run every configured generator, or select one by name with `-g`:
+
+```sh
+reylo generate
+reylo generate -g custom
+```
+
+## Trade-offs
+
+Compared with `sqlx::query!`:
+
+- **No dynamic query construction** — for dynamic queries, stick with `sqlx::QueryBuilder`.
+- **Needs a dev database** — first builds connect to your dev database; commit `reylo/.cache/` or use `reylo generate:rust-sqlx` for offline CI builds.
+
+## Getting started
+
+Add `reylo` beside `sqlx` in `Cargo.toml`:
+
+```toml title="Cargo.toml"
+[dependencies]
+reylo = { version = "0.13", features = ["chrono"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "postgres"] }
+```
+
+If your crate uses an older `sqlx` release, the [Rust docs](/docs/rust#install) cover the `sqlx_0_8` feature flag.
+
+Point Reylo at your dev database with `DATABASE_URL` in `.env` (or `.env.local`):
+
+```sh title=".env"
+DATABASE_URL=postgres://postgres@localhost:5432/app
+```
+
+For custom env files or a separate dev URL, add a `.reylo.yaml` beside `Cargo.toml`:
+
+```yaml title=".reylo.yaml"
+env: [.env.development, .env]
+direct_url: ${DEV_DATABASE_URL}
+```
+
+Setup, feature flags, and type mappings are in the [Rust docs](/docs/rust), and the source is on [GitHub](https://github.com/reylosql/reylo). You can also test queries in the browser in the [playground](/play).
+
+<PageSchema>
+
+```sql file="schema.sql" dialect="postgres"
+create extension if not exists pg_jsonschema;
+
+create type user_role as enum ('admin', 'member');
+
+create table users (
+  id serial primary key,
+  email text not null unique,
+  name text not null,
+  nickname text,
+  role user_role not null default 'member',
+  created_at timestamptz not null default now()
+);
+
+create table posts (
+  id serial primary key,
+  author_id integer references users (id),
+  title text not null,
+  body text,
+  status text not null default 'draft' check (status in ('draft', 'published')),
+  published_at timestamptz
+);
+
+create table comments (
+  id serial primary key,
+  post_id integer not null references posts (id),
+  body text not null
+);
+
+create table events (
+  id serial primary key,
+  payload jsonb not null check (jsonb_matches_schema('{
+    "type": "object",
+    "properties": {
+      "x": { "type": "integer" },
+      "y": { "type": "integer" }
+    },
+    "required": ["x", "y"],
+    "additionalProperties": false
+  }', payload))
+);
+```
+
+</PageSchema>

@@ -1,5 +1,5 @@
 //! The `Query` struct, and what `.run()` returns, then `Row` and the enums and structs it names, as
-//! `#[reylo::query]` writes them, with the derives, the `run` method and the full paths the
+//! `#[reylo::sql]` writes them, with the derives, the `run` method and the full paths the
 //! expansion writes left out, as a reader writes them. The docs' inference cards (the `docs`
 //! example) and the docs site's /play (its WebAssembly component, engine/wasip2) both print them
 //! here.

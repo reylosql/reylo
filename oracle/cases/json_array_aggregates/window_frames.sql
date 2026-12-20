@@ -1,0 +1,1 @@
+select i.id, json_arrayagg(i.note null on null) over (partition by i.bucket order by i.id rows between 1 preceding and current row) as around, json_arrayagg(i.note) over (partition by i.bucket order by i.id rows between 1 following and 1 following) as next, jsonb_agg_strict(i.qty) over (partition by i.bucket) as quantities from items i

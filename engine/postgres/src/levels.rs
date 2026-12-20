@@ -70,9 +70,8 @@ impl<R: Into<String>, C: Into<String>> FromIterator<(R, Vec<C>)> for Columns {
     }
 }
 
-/// Whether a statement holds a scalar subquery, where a rule asks whose an aggregate is, or an
-/// `ARRAY(SELECT …)`, where one asks whether the column it collects is an array: a statement with
-/// neither needs no [`Columns`] for that.
+/// Whether a statement holds a scalar or array subquery, where the walk asks whose an
+/// aggregate is or whether the column it collects is an array.
 pub fn needed(sql: &str) -> bool {
     crate::stack::kept(&NEEDED, sql, || crate::stack::run(|| needed_here(sql)))
 }
@@ -84,7 +83,7 @@ thread_local! {
 fn needed_here(sql: &str) -> bool {
     fn walk(v: &Value) -> bool {
         match v {
-            Value::Object(map) => map.iter().any(|(key, child)| (key == "SubLink" && child.get("sub_link_type").and_then(Value::as_i64).is_some_and(|t| t == protobuf::SubLinkType::ExprSublink as i64 || t == protobuf::SubLinkType::ArraySublink as i64)) || walk(child)),
+            Value::Object(map) => map.iter().any(|(key, child)| key == "JsonArrayQueryConstructor" || (key == "SubLink" && child.get("sub_link_type").and_then(Value::as_i64).is_some_and(|t| t == protobuf::SubLinkType::ExprSublink as i64 || t == protobuf::SubLinkType::ArraySublink as i64)) || walk(child)),
             Value::Array(items) => items.iter().any(walk),
             _ => false,
         }
@@ -369,6 +368,27 @@ impl Level {
         }
     }
 
+    /// Whether `qualifier.column` reads a column of the one item of this FROM that goes by
+    /// `qualifier`, for certain. Postgres reads it as the call `column(qualifier)` of a function of
+    /// the item's row where the item has no such column, which a function that isn't strict answers
+    /// for a NULL row too.
+    pub(crate) fn has_column(&self, qualifier: &str, column: &str) -> bool {
+        self.qualified(&[qualifier]).is_some_and(|item| item.shown.has(column))
+    }
+
+    /// Whether an ON's references still denote the same rows or columns in a larger FROM.
+    /// A bare whole-row name, unlike a column, can be shadowed by a sibling's column.
+    pub(crate) fn local_reads(&self, expr: &Node) -> bool {
+        let Ok(tree) = serde_json::to_value(expr) else { return false };
+        let mut reads = Vec::new();
+        let mut inner = Vec::new();
+        !references(&tree, &mut reads, &mut inner) && inner.is_empty() && reads.iter().all(|fields| match fields.as_slice() {
+            [Some(column)] => self.shows(column),
+            [Some(item), _] => self.names(item) == Some(true),
+            _ => false,
+        })
+    }
+
     /// Whether an item of this FROM shows a column of this name, for certain.
     pub fn shows(&self, column: &str) -> bool {
         self.items.iter().any(|i| i.shown.has(column))
@@ -449,15 +469,13 @@ impl Level {
     /// it reads, so one such read outside a subquery in the call settles it; a subquery's own
     /// reads, which may reach a query around this one, are not read.
     pub fn owns(&self, call: &protobuf::FuncCall) -> bool {
-        let mut reads = Vec::new();
-        let mut subquery = false;
-        for node in call.args.iter().chain(&call.agg_order).chain(call.agg_filter.as_deref()) {
-            match serde_json::to_value(node) {
-                Ok(tree) => subquery |= references(&tree, &mut reads),
-                Err(_) => return false,
-            }
-        }
-        self.owns_reads(&reads, subquery)
+        serde_json::to_value(call).is_ok_and(|call| self.owns_call(&call))
+    }
+
+    /// [`Level::owns`] of an aggregate call as its JSON holds it, a function's or SQL/JSON's
+    /// ([`aggregate_parts`]).
+    pub fn owns_call(&self, call: &Value) -> bool {
+        self.owns_reads(&Reads::of(call))
     }
 
     /// Whether every call in `expr` outside its subqueries is this query's own, as [`Level::owns`]
@@ -470,51 +488,61 @@ impl Level {
 
     fn owns_calls(&self, v: &Value) -> bool {
         match v {
-            Value::Object(map) => map.iter().all(|(key, child)| match key.as_str() {
-                "SubLink" => child.get("testexpr").is_none_or(|test| self.owns_calls(test)),
-                "FuncCall" => {
-                    let window = child.get("over").is_some_and(|over| !over.is_null());
-                    let mut reads = Vec::new();
-                    let mut subquery = false;
-                    for part in ["args", "agg_order", "agg_filter"].iter().filter_map(|k| child.get(*k)) {
-                        subquery |= references(part, &mut reads);
-                    }
-                    (window || self.owns_reads(&reads, subquery)) && self.owns_calls(child)
+            Value::Object(map) => map.iter().all(|(key, child)| {
+                if key == "SubLink" {
+                    return child.get("testexpr").is_none_or(|test| self.owns_calls(test));
                 }
-                _ => self.owns_calls(child),
+                if key == "JsonArrayQueryConstructor" {
+                    return true;
+                }
+                match windowed(key, child) {
+                    Some(window) => (window || self.owns_call(child)) && self.owns_calls(child),
+                    None => self.owns_calls(child),
+                }
             }),
             Value::Array(items) => items.iter().all(|i| self.owns_calls(i)),
             _ => true,
         }
     }
 
-    /// Whether a call that reads these columns outside its subqueries, and holds a subquery or
-    /// not, is this query's ([`Level::owns`]).
     /// Whether a call, as its JSON holds it, may read a column of this FROM, which an aggregate
     /// must to be this query's: one qualified by an item's name, a bare one no item lacks for
     /// certain, or an item's whole row, or anything inside a subquery among its arguments, whose
     /// reads the walk does not place. One that reads none of them is a query's inside this one.
     pub fn may_read(&self, call: &Value) -> bool {
-        let mut reads = Vec::new();
-        let mut subquery = false;
-        for part in ["args", "agg_order", "agg_filter", "arg", "constructor"].iter().filter_map(|k| call.get(*k)) {
-            subquery |= references(part, &mut reads);
+        // A field written q.f can only be an aggregate of this query if q can name
+        // one of its items. A schema-qualified reference needs more than that test.
+        if let Some(fields) = call.get("fields").and_then(Value::as_array) {
+            return fields.len() != 2 || fields[0].pointer("/node/String/sval").and_then(Value::as_str).is_none_or(|q| self.names(q) != Some(false));
         }
-        subquery || reads.iter().any(|fields| match fields.as_slice() {
+        let reads = Reads::of(call);
+        reads.subquery || reads.direct.iter().chain(&reads.inner).any(|fields| self.may_name(fields))
+    }
+
+    /// Whether a column reference, as its fields, may be to this FROM: a bare name no item lacks
+    /// for certain or that names an item's whole row, a qualified one whose qualifier an item may
+    /// go by, and any longer one.
+    fn may_name(&self, fields: &[Option<String>]) -> bool {
+        match fields {
             [Some(column)] => !self.lacks(column) || self.items.iter().any(|i| i.name.as_deref() == Some(column.as_str())),
             [Some(item), _] => self.items.iter().any(|i| i.name.as_deref().is_none_or(|n| n == item)),
             _ => true,
-        })
+        }
     }
 
-    fn owns_reads(&self, reads: &[Vec<Option<String>>], subquery: bool) -> bool {
-        (reads.is_empty() && !subquery) || reads.iter().any(|fields| match fields.as_slice() {
+    /// Whether a call with these reads is this query's for certain: one it reads directly is, and
+    /// with none it is where it holds no subquery and no name inside a `JSON_ARRAY(SELECT …)` may
+    /// be to a FROM around this one, which needs those FROMs known ([`Level::within`]).
+    fn owns_reads(&self, reads: &Reads) -> bool {
+        let read_here = |fields: &Vec<Option<String>>| match fields.as_slice() {
             [Some(column)] => self.items.iter().any(|i| i.shown.has(column)) || self.whole_row(column),
             // `p.title` and `p.*`. A longer form (`app.posts.title`) names a relation by its
             // schema, which an alias here does not answer to.
             [Some(item), _] => self.items.iter().any(|i| i.name.as_deref() == Some(item.as_str())),
             _ => false,
-        })
+        };
+        let inner_stays = || reads.inner.is_empty() || self.outside.as_ref().is_some_and(|around| around.iter().all(|level| reads.inner.iter().all(|fields| !level.may_name(fields))));
+        reads.direct.iter().any(read_here) || (reads.direct.is_empty() && !reads.subquery && inner_stays())
     }
 }
 
@@ -526,14 +554,11 @@ impl Level {
 /// innermost level's with an item of that name, or the statement's own where no level has one and
 /// every item's name is known (a RETURNING list's `old` and `new`). `None` where a read is placed
 /// nowhere for certain, or a subquery among the arguments holds reads the walk does not place and
-/// no read makes the call the innermost level's.
+/// no read makes the call the innermost level's, or a name inside a `JSON_ARRAY(SELECT …)` may be
+/// to a level that would own the call instead.
 pub fn owner(call: &Value, levels: &[Level]) -> Option<usize> {
     let innermost = levels.len().checked_sub(1)?;
-    let mut reads = Vec::new();
-    let mut subquery = false;
-    for part in ["args", "agg_order", "agg_filter"].iter().filter_map(|k| call.get(*k)) {
-        subquery |= references(part, &mut reads);
-    }
+    let Reads { direct: reads, inner, subquery } = Reads::of(call);
     let placed = |fields: &Vec<Option<String>>| -> Option<usize> {
         match fields.as_slice() {
             [Some(item), _] => {
@@ -568,13 +593,61 @@ pub fn owner(call: &Value, levels: &[Level]) -> Option<usize> {
         let at = placed(fields)?;
         owner = Some(owner.map_or(at, |o| o.max(at)));
     }
-    owner.filter(|&o| !subquery || o == innermost)
+    let owner = owner.filter(|&o| !subquery || o == innermost)?;
+    // A name inside a `JSON_ARRAY(SELECT …)` is its own query's or one of a query around the call,
+    // which reading it would make the owner where it is inside the owner the direct reads found,
+    // or where it is the only read.
+    let owner_with = |at: usize| if reads.is_empty() { at } else { owner.max(at) };
+    inner.iter().all(|fields| levels.iter().enumerate().all(|(at, level)| !level.may_name(fields) || owner_with(at) == owner)).then_some(owner)
 }
 
-/// The column references in an expression outside any subquery in it, each as its fields with
-/// `None` for a `*`, and whether it holds a subquery, whose references have a scope of their own.
-/// The expression an `IN` or `ANY` subquery is compared with is outside it.
-fn references(v: &Value, out: &mut Vec<Vec<Option<String>>>) -> bool {
+/// Whether a call, by its key and as its JSON holds it, is a window call (`OVER`), a function's or
+/// SQL/JSON's aggregate's: `None` for a node that is no call.
+pub(crate) fn windowed(key: &str, call: &Value) -> Option<bool> {
+    let over = match key {
+        "FuncCall" => call.get("over"),
+        "JsonArrayAgg" | "JsonObjectAgg" => call.get("constructor").and_then(|c| c.get("over")),
+        _ => return None,
+    };
+    Some(over.is_some_and(|o| !o.is_null()))
+}
+
+/// The parts of an aggregate call, as its JSON holds it, whose columns say which query it belongs
+/// to, as Postgres's `check_agg_arguments` reads them: its arguments, ORDER BY and FILTER. A
+/// function's call holds them as `args`, `agg_order` and `agg_filter`; SQL/JSON's `JSON_ARRAYAGG`
+/// and `JSON_OBJECTAGG` as `arg` and their constructor's `agg_order` and `agg_filter`.
+fn aggregate_parts(call: &Value) -> impl Iterator<Item = &Value> {
+    let constructor = call.get("constructor");
+    // A field aggregate's input includes any subscripts before the field selection.
+    ["args", "agg_order", "agg_filter", "arg", "indirection"].into_iter().filter_map(|k| call.get(k)).chain(["agg_order", "agg_filter"].into_iter().filter_map(move |k| constructor?.get(k)))
+}
+
+/// The column references in a call's arguments, as their fields with `None` for a `*`: those it
+/// makes itself, and those inside a `JSON_ARRAY(SELECT …)`, a query of its own whose names may be
+/// its own FROM's or a query's around it; and whether it holds any other subquery, whose
+/// references have a scope of their own.
+#[derive(Default)]
+struct Reads {
+    direct: Vec<Vec<Option<String>>>,
+    inner: Vec<Vec<Option<String>>>,
+    subquery: bool,
+}
+
+impl Reads {
+    fn of(call: &Value) -> Self {
+        let mut reads = Reads::default();
+        for part in aggregate_parts(call) {
+            reads.subquery |= references(part, &mut reads.direct, &mut reads.inner);
+        }
+        reads
+    }
+}
+
+/// The column references in an expression outside any subquery in it, into `out`, each as its
+/// fields with `None` for a `*`, and those inside a `JSON_ARRAY(SELECT …)`, into `inner`; and
+/// whether it holds any other subquery, whose references have a scope of their own. The
+/// expression an `IN` or `ANY` subquery is compared with is outside it.
+fn references(v: &Value, out: &mut Vec<Vec<Option<String>>>, inner: &mut Vec<Vec<Option<String>>>) -> bool {
     fn text(v: &Value) -> Option<String> {
         match v {
             Value::Object(map) => map.iter().find_map(|(key, child)| if key == "sval" { child.as_str().map(str::to_string) } else { text(child) }),
@@ -585,23 +658,43 @@ fn references(v: &Value, out: &mut Vec<Vec<Option<String>>>) -> bool {
         Value::Object(map) => {
             let mut subquery = false;
             for (key, child) in map {
+                // A type modifier can look like a column in the raw tree, as "1" in
+                // x::"varchar"("1"), but it names a width, never a value from a row.
+                if key == "typmods" {
+                    continue;
+                }
                 if key == "SubLink" {
                     if let Some(test) = child.get("testexpr") {
-                        references(test, out);
+                        references(test, out, inner);
                     }
                     subquery = true;
                     continue;
                 }
+                if key == "JsonArrayQueryConstructor" {
+                    let mut within = Vec::new();
+                    subquery |= references(child, &mut within, inner);
+                    inner.append(&mut within);
+                    continue;
+                }
                 match child.get("fields").and_then(Value::as_array).filter(|_| key == "ColumnRef") {
                     Some(fields) => out.push(fields.iter().map(text).collect()),
-                    None => subquery |= references(child, out),
+                    None => subquery |= references(child, out, inner),
                 }
             }
             subquery
         }
-        Value::Array(items) => items.iter().fold(false, |subquery, i| references(i, out) | subquery),
+        Value::Array(items) => items.iter().fold(false, |subquery, i| references(i, out, inner) | subquery),
         _ => false,
     }
+}
+
+/// The default names of a VALUES row. An expansion can shift any later column.
+pub(crate) fn values_names(row: &Node) -> Option<Vec<Option<String>>> {
+    let NodeEnum::List(list) = row.node.as_ref()? else { return None };
+    if list.items.iter().any(crate::infer::spreads) {
+        return None;
+    }
+    Some((1..=list.items.len()).map(|i| Some(format!("column{i}"))).collect())
 }
 
 /// The columns a query shows, by the names the server gives them: a target's alias, a column
@@ -622,46 +715,29 @@ fn shown_by(select: &SelectStmt, withs: &Withs, columns: &Columns) -> Shown {
         return shown_by(left, withs, columns);
     }
     if let Some(row) = select.values_lists.first() {
-        let width = match row.node.as_ref() {
-            Some(NodeEnum::List(l)) if !l.items.iter().any(crate::infer::spreads) => l.items.len(),
-            _ => return Shown::unknown(),
-        };
-        return Shown { names: (1..=width).map(|i| Some(format!("column{i}"))).collect(), exact: true };
+        return values_names(row).map_or_else(Shown::unknown, |names| Shown { names, exact: true });
     }
     let level = Level::of(&select.from_clause, withs, columns);
     let mut shown = Shown { names: Vec::new(), exact: true };
     for target in &select.target_list {
         let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { return Shown::unknown() };
-        // A row expression's .* can stand for any number of columns.
-        if rt.val.as_deref().is_some_and(|v| crate::infer::spreads(v) && !crate::jsonshape::is_star(v)) {
-            return Shown::unknown();
-        }
-        if !rt.name.is_empty() {
-            shown.names.push(Some(rt.name.clone()));
+        let Some(value) = rt.val.as_deref() else { return Shown::unknown() };
+        if !crate::infer::spreads(value) {
+            shown.names.push(crate::jsonshape::certain_name(rt));
             continue;
         }
-        match rt.val.as_deref().and_then(|v| v.node.as_ref()) {
-            Some(NodeEnum::ColumnRef(c)) => match c.fields.split_last() {
-                Some((last, before)) if matches!(last.node, Some(NodeEnum::AStar(_))) => {
-                    let all = match before.last() {
-                        None => level.all(),
-                        Some(item) => {
-                            let name = last_string(std::slice::from_ref(item));
-                            match level.items.iter().find(|i| name.is_some() && before.len() == 1 && i.name == name) {
-                                Some(item) => item.shown.clone(),
-                                None => Shown::unknown(),
-                            }
-                        }
-                    };
-                    shown.exact &= all.exact;
-                    shown.names.extend(all.names);
-                }
-                Some((last, _)) => shown.names.push(last_string(std::slice::from_ref(last))),
-                None => shown.names.push(None),
-            },
-            Some(NodeEnum::FuncCall(f)) => shown.names.push(last_string(&f.funcname)),
-            _ => shown.names.push(None),
-        }
+        // An expanding target ignores its alias. A row expression's .* can stand for any
+        // number of columns; a qualified star keeps the item's own names.
+        let Some(NodeEnum::ColumnRef(c)) = value.node.as_ref() else { return Shown::unknown() };
+        let Some((_, before)) = c.fields.split_last() else { return Shown::unknown() };
+        let all = match before {
+            [] => level.all(),
+            [name] => last_string(std::slice::from_ref(name)).and_then(|n| level.qualified(&[&n])).map_or_else(Shown::unknown, |item| item.shown.clone()),
+            // A schema-qualified star can refer past an alias here to an outer query.
+            _ => Shown::unknown(),
+        };
+        shown.exact &= all.exact;
+        shown.names.extend(all.names);
     }
     shown
 }
@@ -732,7 +808,40 @@ mod tests {
     }
 
     #[test]
-    fn only_a_scalar_subquery_needs_the_columns() {
+    fn a_type_modifier_is_not_a_column_read() {
+        let c = catalog();
+        assert!(!owns_within(r#"select (select count(u.name::"varchar"("1")) from (values (0)) v("1")) from users u"#, &c));
+        assert!(owns_within(r#"select (select count("1"::"varchar"("1")) from (values ('x')) v("1")) from users u"#, &c));
+    }
+
+    #[test]
+    fn a_name_inside_a_json_array_query_is_never_a_read_of_its_own() {
+        let c = catalog();
+        // Its query's own items, or the query the call stands in: the call is that query's.
+        for sql in [
+            "select (select count(json_array(select t.id from comments t where t.post_id = p.id)) from posts p) from users",
+            "select (select count(json_array(select body from comments)) from posts p) from users",
+            "select (select count(json_array(select c.id from comments c)) from posts p) from users",
+            "select (select count(json_array(select c.id from comments c)) from posts p) from users, generate_series(1, 2) g",
+        ] {
+            assert!(owns_within(sql, &c), "{sql}");
+        }
+        for sql in [
+            // A name a FROM around the call may hold: its query may own the call.
+            "select (select count(json_array(select u.id from users u)) from posts p) from users u",
+            "select (select count(json_array(select x.id from comments x where x.post_id = u.id)) from posts x) from users u",
+            "select (select count(json_array(select name from comments)) from posts p) from users",
+            "select (select count(json_array(select v from comments)) from posts p) from users, generate_series(1, 2) g",
+        ] {
+            assert!(!owns_within(sql, &c), "{sql}");
+        }
+        // Without the FROMs around known, no name inside one says whose the call is.
+        assert!(!owns("select (select count(json_array(select t.id from comments t where t.post_id = p.id)) from posts p) from users", &c));
+    }
+
+    #[test]
+    fn scalar_and_array_subqueries_need_the_columns() {
+        assert!(needed("select json_array(select count(name) from posts) from users"));
         assert!(needed("select (select count(name) from posts) from users"));
         assert!(needed("select id from users where 0 < (select count(*) from posts)"));
         assert!(!needed("select id from users where exists (select 1 from posts)"));

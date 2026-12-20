@@ -33,9 +33,9 @@ cast_as_json.sql: many () -> { o: json { id: int32 }, n: json? }
 cast_guarded_binary.sql: many () -> { o: json any?, d: json { k: any, t: { id: int32 } } }
 json_array_literal.sql: many () -> { a: json [int32, string, string?], none: json never[] }
 json_functions.sql: many () -> { a: json?, b: json?, c: text?, merged: json?, changed: json?, removed: json?, k: json?, q: varchar?, u: varchar? }
-json_objectagg.sql: one () -> { by_name: json? }
+json_objectagg.sql: one () -> { by_name: json { *: int32 }? }
 json_table_column.sql: many () -> { a: int?, o: json { a: int32? } }
-many_constructors.sql: many () -> { a: json { a: int32 }, b: json { b: int32 }, c: json { c: int32 }, d: json { d: int32 }?, e: json { e: int32 }?, f: json { f: int32 }?, g: json { g: int32 }?, h: json { h: int32 }?, i: json { i: int32 }?, j: json { j: int32 }?, k: json? }
+many_constructors.sql: many () -> { a: json { a: int32 }, b: json { b: int32 }, c: json { c: int32 }, d: json { d: int32 }?, e: json { e: int32 }?, f: json { f: int32 }?, g: json { g: int32 }?, h: json { h: int32 }?, i: json { i: int32 }?, j: json { j: int32 }?, k: json { k: int32 }? }
 nested_fetch.sql: at_most_one (id: int32) -> { id: int, posts: json ({ id: int32, title: string, tag: string? })[], meta: json { email: string?, flag: int8 } }
 nested_fetch_empty.sql: many () -> { id: int, posts: json ({ id: int32, title: string })[] }
 nested_fetch_grouped.sql: many () -> { id: int, posts: json int32[]? }

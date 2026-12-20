@@ -3,6 +3,8 @@
 //! resolves them over its own tree (`reylo-engine-postgres`'s `jsonshape`, `reylo-engine-mysql`'s
 //! `mysql_shape`).
 
+use crate::types::{Kind, Slot, StructType, Type};
+
 /// A value the build recovered from a JSON constructor.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Shape {
@@ -10,10 +12,18 @@ pub enum Shape {
     /// constructor never returns SQL NULL, so `non_null` is true unless something above it —
     /// a scalar subquery that may match no row — can null the whole value.
     Object { fields: Vec<(String, Shape)>, non_null: bool },
-    /// `json[b]_agg(x)`. An aggregate over no rows is NULL, so `non_null` is true only under a
-    /// `coalesce(…, '[]'::jsonb)`. `distinct` for `json[b]_agg(DISTINCT x)`, which keeps one of
-    /// each set of values its argument's equality finds equal, NULL among them.
-    Array { items: Box<Shape>, non_null: bool, distinct: bool },
+    /// `json[b]_agg(x)` and its kin. An aggregate over no rows is NULL, so `non_null` needs a row
+    /// or a default like `coalesce(…, '[]'::jsonb)`. `distinct` for `json[b]_agg(DISTINCT x)`, which keeps one of
+    /// each set of values its argument's equality finds equal, NULL among them. `skips_nulls` for
+    /// one that leaves a NULL `x` out (`json[b]_agg_strict(x)`, `JSON_ARRAYAGG`'s default `ABSENT
+    /// ON NULL`), so that no item is SQL's NULL, though one may still be JSON's `null`.
+    Array { items: Box<Shape>, non_null: bool, distinct: bool, skips_nulls: bool },
+    /// `json[b]_object_agg(k, v)` and `JSON_OBJECTAGG(k, v)`: an object of any keys, each holding
+    /// a value of the shape `values`. An aggregate over no rows is NULL, so `non_null` is true only
+    /// where it always has a row (a group of a plain GROUP BY, a window frame that holds the current
+    /// row) or under a guard of an empty object (`coalesce(…, '{}')`). A strict aggregate or
+    /// `ABSENT ON NULL` excludes SQL NULL from the inferred value type.
+    Record { values: Box<Shape>, non_null: bool, skips_nulls: bool },
     /// `json[b]_build_array(a, b, …)` and `JSON_ARRAY(a, b, …)`: an array of exactly these values
     /// in order, a NULL one written as a JSON `null`, or, where `skips_nulls` (`ABSENT ON NULL`,
     /// `JSON_ARRAY`'s default), of the ones that are not NULL. The constructor never returns SQL
@@ -43,6 +53,17 @@ pub enum Shape {
     Guarded { shape: Box<Shape>, probe: usize, index: usize, parsed: bool },
     /// Nothing the build derived.
     Unknown,
+}
+
+/// The type of an object of any keys, each holding a value in the slot `values`, which a
+/// [`Shape::Record`] resolves to: a struct of no fields beside them.
+pub fn record(values: Slot) -> Type {
+    Type::new(Kind::Struct(StructType { fields: Vec::new(), patterns: Vec::new(), extra: Some(Box::new(values)) }))
+}
+
+/// Whether a type is one [`record`] makes.
+pub fn is_record(ty: &Type) -> bool {
+    matches!(&ty.kind, Kind::Struct(s) if s.fields.is_empty() && s.patterns.is_empty() && s.extra.is_some())
 }
 
 /// A synthesized statement whose result columns are one constructor's value expressions.

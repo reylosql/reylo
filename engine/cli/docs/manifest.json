@@ -11,8 +11,13 @@
         },
         {
           "slug": "/docs/typescript",
-          "title": "Usage",
+          "title": "Usage with TypeScript",
           "file": "pages/docs/typescript.md"
+        },
+        {
+          "slug": "/docs/rust",
+          "title": "Usage with Rust",
+          "file": "pages/docs/rust.md"
         },
         {
           "slug": "/docs/lsp",

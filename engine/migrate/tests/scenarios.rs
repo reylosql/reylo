@@ -13,6 +13,7 @@
 use reylo_migrate::catalog::catalog;
 use reylo_migrate::db::{with_database, Db, Row, Server};
 use reylo_migrate::{Dialect, Options};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -5186,6 +5187,7 @@ on!(
     new_drops_a_foreign_key_on_a_replaced_key_with_it,
     dev_rewinds_a_changed_index,
     a_primary_key_added_over_an_index_says_it_checks_for_nulls,
+    a_lock_is_said_however_its_table_is_named,
     new_renames_a_column_under_its_indexes_keys_and_views,
     a_renamed_key_column_whose_collation_changes_keeps_its_foreign_key,
     a_rename_carries_its_constraints_sequence_and_views,
@@ -10004,6 +10006,116 @@ mod adversarial {
         assert_has!(&out, r"_q_key\.sql\n      ! checks every row of a\.q for a null in id while it blocks reads and writes to it");
         assert_has!(&out, r"_w_key\.sql\n      ! checks every row of a\.w for a null in id while it blocks reads and writes to it");
         assert!(!out.contains("a null in n ") && !out.contains("every row of s for a null"), "{out}");
+    }
+
+    /// Each table a statement locks is found by every name it may give it: with its schema, without,
+    /// quoted, under the name or the schema an earlier statement of the file gave it, and as the
+    /// search_path the file sets finds it. Where a file builds the index `i`, Postgres says which
+    /// table it is on: one there before always has its note. A table the file makes under a name one
+    /// there had may have a note too, which is the side to err on.
+    pub async fn a_lock_is_said_however_its_table_is_named(mut p: P) {
+        let v1 = r#"create schema app; create table users (id int, n int); create table "Team" (id int, n int); create table app.logs (id int, n int); create table orders (id int, n int); create table gated (id int, n int); alter table gated add constraint gated_n check (n is not null) not valid; create table app.events (id int) partition by range (id); create table app.events_rest partition of app.events default; create table tagged (id int, n int); alter table tagged add constraint tagged_n check (n is not null) not valid; create table app.tags (id int); create index tagged on app.tags (id);"#;
+        p.file("20261027100000_tables.sql", v1);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        for (sql, says) in [
+            ("create index i on users (n);", vec!["builds an index on users while it blocks writes to it"]),
+            ("create index i on public.users (n);", vec!["builds an index on users while it blocks writes to it"]),
+            (r#"create index i on "public"."Team" (n);"#, vec![r#"builds an index on "Team" while it blocks writes to it"#]),
+            ("create index i on app.logs (n);", vec!["builds an index on app.logs while it blocks writes to it"]),
+            ("alter table public.users alter column n set not null;", vec!["checks every row of users for a null in n while it blocks reads and writes to it"]),
+            ("alter table public.users add constraint pos check (n > 0);", vec!["checks every row of users while it blocks reads and writes to it"]),
+            ("alter table only public.users add primary key (id);", vec!["builds an index on users while it blocks reads and writes to it"]),
+            ("alter table public.users add constraint pos check (n > 0) not valid;\nalter table users validate constraint pos;", vec!["checks every row of users while an earlier statement's lock blocks writes to it"]),
+            ("alter table users rename to people;\ncreate index i on people (n);", vec!["builds an index on users while it blocks writes to it"]),
+            ("alter table public.users rename to people;\nalter table public.people add constraint pos check (n > 0);", vec!["checks every row of users while it blocks reads and writes to it"]),
+            ("alter table app.logs set schema public;\ncreate index i on public.logs (n);", vec!["builds an index on app.logs while it blocks writes to it"]),
+            ("alter table users set schema app;\nalter table app.users rename to people;\ncreate index i on app.people (n);", vec!["builds an index on users while it blocks writes to it"]),
+            ("create unique index i on users (id);\nalter table users rename to people;\nalter table people add primary key using index i;", vec!["builds an index on users while it blocks writes to it", "checks every row of users for a null in id while it blocks reads and writes to it"]),
+            ("create index i on public.users (n);\nset local search_path = app, public;\ntruncate logs;", vec!["builds an index on users while it blocks writes to it"]),
+            ("truncate public.orders;", vec![]),
+            // A table the file makes, under a name none there has.
+            ("create table app.users (id int, n int);\ncreate index i on app.users (n);", vec![]),
+            ("create table public.logs (n int);\ncreate index i on public.logs (n);", vec![]),
+            // One name, two tables, one of them there before.
+            ("alter table app.logs set schema public;\ncreate table app.logs (n int);\ncreate index i on logs (n);", vec!["builds an index on app.logs while it blocks writes to it"]),
+            ("alter table app.logs set schema public;\ncreate table app.logs (n int);\ncreate index i on public.logs (n);", vec!["builds an index on app.logs while it blocks writes to it"]),
+            ("create table public.logs (n int);\nset local search_path = app, public;\ncreate index i on logs (n);", vec!["builds an index on app.logs while it blocks writes to it"]),
+            ("create table public.logs (n int);\nset local search_path = app, public;\nalter table logs add constraint pos check (n > 0);", vec!["checks every row of app.logs while it blocks reads and writes to it"]),
+            ("select pg_catalog.set_config('search_path', 'app', true);\ncreate index i on logs (n);", vec!["builds an index on app.logs while it blocks writes to it"]),
+            ("set local search_path = app;\ncreate table users (n int);\nset local search_path to default;\ncreate index i on users (n);", vec!["builds an index on users while it blocks writes to it"]),
+            ("set local search_path = app, public;\ncreate table app.users (n int);\ndrop table app.users;\ncreate index i on users (n);", vec!["builds an index on users while it blocks writes to it"]),
+            ("create temp table users (n int);\ndrop table pg_temp.users;\ncreate index i on users (n);", vec!["builds an index on users while it blocks writes to it"]),
+            ("create temp table users (n int) on commit drop;\nset local search_path = public, pg_temp;\ncreate index i on users (n);", vec!["builds an index on users while it blocks writes to it"]),
+            ("create temp table users (n int) on commit drop;\nalter table users rename to mine;\ncreate index i on users (n);", vec!["builds an index on users while it blocks writes to it"]),
+            // Two there before that trade names, and two of one name where the path's first is dropped.
+            ("alter table users set schema app;\nalter table app.logs rename to users_logs;\ndrop table app.users;\ncreate index i on app.users_logs (n);", vec!["builds an index on app.logs while it blocks writes to it"]),
+            ("alter table orders rename to logs;\nset local search_path = app, public;\ndrop table app.logs;\ncreate index i on logs (n);", vec!["builds an index on orders while it blocks writes to it"]),
+            ("alter table users rename to was;\nalter table orders rename to users;\nalter table was rename to orders;\ncreate index i on users (n);", vec!["builds an index on orders while it blocks writes to it"]),
+            // What takes a note away is the table's own: a truncate or a validation of another of its name isn't.
+            ("alter table public.users rename to people;\ncreate table public.users (n int);\ntruncate public.users;\nalter table public.people alter column n type bigint;", vec!["rewrites users, copying every row while it blocks reads and writes to it"]),
+            ("alter table users rename to people;\ncreate table users (n int);\ntruncate users;\nalter table people alter column n type bigint;", vec!["rewrites users, copying every row while it blocks reads and writes to it"]),
+            ("alter table public.users rename to people;\ncreate table public.users (n int);\ntruncate public.people;\nalter table public.people alter column n type bigint;", vec![]),
+            ("create temp table users (n int) on commit drop;\ntruncate users;\nalter table public.users alter column n type bigint;", vec!["rewrites users, copying every row while it blocks reads and writes to it"]),
+            ("create temp table users (n int) on commit drop;\nalter table users rename to mine;\ntruncate mine;\nalter table public.users alter column n type bigint;", vec!["rewrites users, copying every row while it blocks reads and writes to it"]),
+            ("alter table users rename to mine;\ntruncate mine;\nalter table mine alter column n type bigint;", vec![]),
+            ("create table app.fresh (n int);\nalter table app.fresh rename to users;\nset local search_path = app, public;\ntruncate users;\nalter table public.users alter column n type bigint;", vec!["rewrites users, copying every row while it blocks reads and writes to it"]),
+            ("alter table gated validate constraint gated_n;\nalter table gated alter column n set not null;", vec![]),
+            ("alter table gated rename to held;\ncreate table gated (n int, constraint gated_n check (n is not null));\nalter table gated validate constraint gated_n;\nalter table held alter column n set not null;", vec!["checks every row of gated while an earlier statement's lock blocks writes to it", "checks every row of gated for a null in n while it blocks reads and writes to it"]),
+            ("alter table public.users alter column n set default 0;\ntruncate public.users;", vec![]),
+            ("alter table public.users alter column n type bigint;\ntruncate public.users;", vec!["rewrites users, copying every row while it blocks reads and writes to it"]),
+            ("truncate public.users;\nalter table public.users alter column n type bigint;", vec![]),
+            // A validation under the lock of a rename or a move, which an index's rename doesn't hold.
+            ("set local search_path = app, public;\nalter index tagged rename to tags_id;\nalter table public.tagged validate constraint tagged_n;", vec![]),
+            ("alter table gated rename to held;\nalter table held validate constraint gated_n;", vec!["checks every row of gated while an earlier statement's lock blocks writes to it"]),
+            ("alter table gated rename column id to code;\nalter table gated validate constraint gated_n;", vec!["checks every row of gated while an earlier statement's lock blocks writes to it"]),
+            ("alter table gated set schema app;\nalter table app.gated validate constraint gated_n;", vec!["checks every row of gated while an earlier statement's lock blocks writes to it"]),
+            // A schema renamed takes its tables along, and a partition's parent is found as any table is.
+            ("alter schema app rename to archive;\ncreate index i on archive.logs (n);", vec!["builds an index on app.logs while it blocks writes to it"]),
+            ("create table app.events_1 partition of app.events for values from (1) to (10);", vec!["may read every row of app.events_rest, the default partition, for rows of the new bound while it blocks reads and writes to app.events and its partitions"]),
+            ("set local search_path = app, public;\ncreate table events_1 partition of events for values from (1) to (10);", vec!["may read every row of app.events_rest, the default partition, for rows of the new bound while it blocks reads and writes to app.events and its partitions"]),
+            // Said on a doubt, though nothing blocks: the statement is on a table the file made, whose
+            // name one there before has or had, or on one there before whose name the file gave another.
+            ("create table public.logs (n int);\nset local search_path = app, public;\ntruncate logs;", vec!["rewrites app.logs, copying every row while it blocks reads and writes to it"]),
+            ("alter table app.logs set schema public;\ncreate table app.logs (n int);\ncreate index i on app.logs (n);", vec!["builds an index on app.logs while it blocks writes to it"]),
+            ("create table public.logs (n int);\nset local search_path = public, app;\ncreate index i on logs (n);", vec!["builds an index on app.logs while it blocks writes to it"]),
+            ("create temp table users (n int) on commit drop;\ncreate index i on users (n);", vec!["builds an index on users while it blocks writes to it"]),
+        ] {
+            // Postgres's own account of the file, run a statement at a time and rolled back: the table
+            // the index `i` is on, and each table there before that gets new storage while it has rows
+            // to copy, as one truncated first hasn't.
+            let mut db = Db::open(&p.opts()).await.unwrap();
+            let stored = "select c.oid::text as oid, c.relfilenode::text as file from pg_class c where c.relkind = 'r'";
+            let files = |rows: Vec<Row>| -> BTreeMap<String, String> { rows.iter().map(|r| (r.text("oid").to_string(), r.text("file").to_string())).collect() };
+            let before = files(db.rows(stored).await.unwrap());
+            let (mut held, mut emptied, mut copied) = (before.clone(), Vec::new(), false);
+            db.exec("begin").await.unwrap();
+            for s in sql.split(";\n") {
+                db.exec(s.trim_end_matches(';')).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+                let now = files(db.rows(stored).await.unwrap());
+                let moved: Vec<String> = before.keys().filter(|oid| now.get(*oid).is_some_and(|f| held.get(*oid) != Some(f))).cloned().collect();
+                if s.starts_with("truncate") {
+                    emptied.extend(moved);
+                } else {
+                    copied |= moved.iter().any(|oid| !emptied.contains(oid));
+                }
+                held = now;
+            }
+            let on = db.rows("select x.indrelid::text as oid from pg_index x join pg_class c on c.oid = x.indexrelid where c.relname in ('i', 'people_pkey')").await.unwrap();
+            db.exec("rollback").await.unwrap();
+            db.close().await;
+            if on.iter().any(|r| before.contains_key(r.text("oid"))) {
+                assert!(says.iter().any(|w| w.starts_with("builds an index on")), "Postgres put the index on a table there before: {sql}");
+            }
+            if copied {
+                assert!(says.iter().any(|w| w.starts_with("rewrites ")), "Postgres copied a table there before: {sql}");
+            }
+            p.file("20261027110000_hand.sql", sql);
+            p.output();
+            p.dry_run().await;
+            let out = p.output();
+            let said: Vec<&str> = out.lines().filter(|l| l.contains("while it blocks") || l.contains("while an earlier")).map(|l| l.trim().trim_start_matches("! ")).collect();
+            assert_eq!(said, says, "{sql}\n{out}");
+        }
     }
 
     pub async fn new_refuses_a_table_rewrite_until_blocking(mut p: P) {

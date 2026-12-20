@@ -96,6 +96,40 @@ PlanetScale's connection string for Node ends with an `ssl` setting, which `mysq
 DATABASE_URL=mysql://…/app?ssl={"rejectUnauthorized":true}
 ```
 
+### sqlx
+
+In Rust, pass an sqlx pool, or the transaction `.begin()` gives:
+
+`main.rs`:
+
+```rust
+#[reylo::sql("select id, name, email from users where id = :id")]
+pub mod get_user {}
+
+let db = sqlx::MySqlPool::connect(&std::env::var("DATABASE_URL")?).await?;
+let user = get_user::Query { id: 1 }.run(&db).await?;
+
+let mut tx = db.begin().await?;
+get_user::Query { id: 1 }.run(&mut *tx).await?;
+tx.commit().await?;
+```
+
+`get_user.sql`:
+
+```sql
+select id, name, email
+from users
+where id = :id
+```
+
+Write MySQL's own `ssl-mode` in the connection string, which sqlx and Reylo both read, and turn on sqlx's `tls-rustls` feature:
+
+`.env`:
+
+```sh
+DATABASE_URL=mysql://…/app?ssl-mode=VERIFY_IDENTITY
+```
+
 ### Drizzle
 
 Pass a Drizzle connection made over a `Client` from `@planetscale/database`:

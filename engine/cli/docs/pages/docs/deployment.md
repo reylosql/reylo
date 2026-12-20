@@ -65,7 +65,7 @@ jobs:
 
 Then apply your schema, and run the type check, the build and your tests:
 
-`.github/workflows/ci.yml`:
+**TypeScript**, `.github/workflows/ci.yml`:
 
 ```yaml
 jobs:
@@ -84,9 +84,25 @@ jobs:
       - run: npm test
 ```
 
+**Rust**, `.github/workflows/ci.yml`:
+
+```yaml
+jobs:
+  check:
+    # ...
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      # your migrations, or a schema file
+      - run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f schema.sql
+      # each #[reylo::sql] reads the database as the crate compiles
+      - run: cargo build
+      - run: cargo test
+```
+
 About this workflow:
 
-- The build reads the database too. Reylo's plugins read each query's types from it as they bundle the query, and `next build` runs the type check itself.
+- The build reads the database too. Reylo's plugins read each query's types from it as they bundle the query, and `next build` runs the type check itself. In Rust, `cargo build` is the type check.
 - A `DATABASE_URL` in the environment wins over your `.env` files. A `direct_url` in `.reylo.yaml` wins over both. If yours names a database, point it at a variable the job sets.
 - Reylo's engine is an optional dependency, installed for the runner's platform, so don't install with `--omit=optional`.
 - Reylo caches each query's analysis in `reylo/.cache/`, which git ignores. If you revert a migration, Reylo can reuse the previous analysis once the schema matches again. A fresh checkout has no cache.

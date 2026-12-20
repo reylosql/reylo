@@ -18,4 +18,4 @@ own_shadowed_name.sql: many () -> { doc: json { m?: int32 }? }
 own_sum_beside_outer_max.sql: many () -> { doc: json { s?: int32, m?: int32 }? }
 own_unqualified_count.sql: many () -> { id: int, n: int }
 own_unqualified_sum.sql: many () -> { id: int, doc: json { total?: number(decimal) }? }
-own_values_of_the_row.sql: many () -> { id: int, doc: json { m?: any }? }
+own_values_of_the_row.sql: many () -> { id: int, doc: json { m?: int32 }? }

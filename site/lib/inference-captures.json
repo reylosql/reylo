@@ -2858,6 +2858,364 @@
         }
       }
     },
+    "rust_event_payload.sql": {
+      "c95b52c273e36f1a": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "id",
+              "type": {
+                "kind": "integer",
+                "bits": 32,
+                "label": "int4"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "at_most_one",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int4"
+                }
+              },
+              {
+                "name": "payload",
+                "type": {
+                  "kind": "json",
+                  "schema": {
+                    "type": "object",
+                    "properties": {
+                      "x": {
+                        "type": "integer"
+                      },
+                      "y": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "x",
+                      "y"
+                    ],
+                    "additionalProperties": false,
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                  },
+                  "label": "jsonb"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "Query { id: i32 }",
+          "returns": "Option<{ id: i32, payload: Json<Payload> }>\n\npub struct Payload {\n    pub x: i64,\n    pub y: i64,\n}"
+        }
+      }
+    },
+    "rust_post_author.sql": {
+      "1b477fbcae208350": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "id",
+              "type": {
+                "kind": "integer",
+                "bits": 32,
+                "label": "int4"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "at_most_one",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int4"
+                }
+              },
+              {
+                "name": "title",
+                "type": {
+                  "kind": "string",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                }
+              },
+              {
+                "name": "author",
+                "type": {
+                  "kind": "string",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "Query { id: i32 }",
+          "returns": "Option<{ id: i32, title: String, author: String }>"
+        }
+      }
+    },
+    "rust_post_summary.sql": {
+      "b5644aba3429a6d9": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "id",
+              "type": {
+                "kind": "integer",
+                "bits": 32,
+                "label": "int4"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "at_most_one",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int4"
+                }
+              },
+              {
+                "name": "state",
+                "type": {
+                  "kind": "enum",
+                  "type": {
+                    "kind": "string",
+                    "code_points": [
+                      [
+                        1,
+                        1114111
+                      ]
+                    ],
+                    "label": "text"
+                  },
+                  "values": [
+                    {
+                      "value": "live"
+                    },
+                    {
+                      "value": "draft"
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "summary",
+                "type": {
+                  "kind": "json",
+                  "schema": {
+                    "type": "object",
+                    "properties": {
+                      "title": {
+                        "type": "string"
+                      },
+                      "body": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "title",
+                      "body"
+                    ],
+                    "additionalProperties": false,
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                  },
+                  "label": "jsonb"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "Query { id: i32 }",
+          "returns": "Option<{\n    id: i32,\n    state: State,\n    summary: Json<Summary>,\n}>\n\npub enum State {\n    Live,\n    Draft,\n}\n\npub struct Summary {\n    pub title: String,\n    pub body: Option<String>,\n}"
+        }
+      }
+    },
+    "rust_post_window.sql": {
+      "84289f05127a369f": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int4"
+                }
+              },
+              {
+                "name": "n",
+                "type": {
+                  "kind": "integer",
+                  "bits": 64,
+                  "label": "int8"
+                }
+              },
+              {
+                "name": "prev_title",
+                "type": {
+                  "kind": "string",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                },
+                "nullable": true
+              }
+            ],
+            "unique": [
+              [
+                "id"
+              ]
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{ id: i32, n: i64, prev_title: Option<String> }>"
+        }
+      }
+    },
+    "rust_posts_by_role.sql": {
+      "2eda09274f737b80": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "role",
+              "type": {
+                "kind": "enum",
+                "type": {
+                  "kind": "string"
+                },
+                "values": [
+                  {
+                    "value": "admin"
+                  },
+                  {
+                    "value": "member"
+                  }
+                ],
+                "label": "public.user_role"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int4"
+                }
+              },
+              {
+                "name": "status",
+                "type": {
+                  "kind": "enum",
+                  "type": {
+                    "kind": "string",
+                    "code_points": [
+                      [
+                        1,
+                        1114111
+                      ]
+                    ],
+                    "label": "text"
+                  },
+                  "values": [
+                    {
+                      "value": "draft"
+                    },
+                    {
+                      "value": "published"
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "state",
+                "type": {
+                  "kind": "enum",
+                  "type": {
+                    "kind": "string",
+                    "code_points": [
+                      [
+                        1,
+                        1114111
+                      ]
+                    ],
+                    "label": "text"
+                  },
+                  "values": [
+                    {
+                      "value": "live"
+                    },
+                    {
+                      "value": "draft"
+                    }
+                  ]
+                }
+              }
+            ],
+            "unique": [
+              [
+                "id"
+              ]
+            ],
+            "order": [
+              {
+                "column": "id",
+                "nulls": "last"
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "Query { role: UserRole }\n\npub enum UserRole {\n    Admin,\n    Member,\n}",
+          "returns": "Vec<{ id: i32, status: Status, state: State }>\n\npub enum Status {\n    Draft,\n    Published,\n}\n\npub enum State {\n    Live,\n    Draft,\n}"
+        }
+      }
+    },
     "search_posts.sql": {
       "47007910993484e3": {
         "descriptor": {
@@ -3443,7 +3801,8 @@
           }
         },
         "rust": {
-          "error": "posts: Reylo has no Rust type for record yet: cast it to text in the statement, as `x::text`"
+          "params": "Query { id: i32 }",
+          "returns": "Option<{\n    id: i32,\n    name: String,\n    posts: Vec<Posts>,\n    latest_post: Option<Posts>,\n}>\n\npub struct Posts {\n    pub id: i32,\n    pub title: String,\n}"
         }
       }
     },

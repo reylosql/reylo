@@ -17,3 +17,5 @@ create unique index receipt_number on receipts ((json_value(doc, '$.number' retu
 insert into receipts values (1, '{"number": 7}'), (2, '{"number": 8}');
 create table quotes ("(" int primary key, control int unique not null);
 insert into quotes values (1, 1), (2, 2);
+create table codes (id int primary key, code text unique);
+insert into codes values (1, 'a'), (2, 'A');

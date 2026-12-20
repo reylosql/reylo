@@ -94,7 +94,7 @@ DATABASE_URL=mysql://…/app?ssl={"rejectUnauthorized":true}
 In Rust, pass an sqlx pool, or the transaction `.begin()` gives:
 
 ```rust tab="main.rs"
-#[reylo::query("select id, name, email from users where id = :id")]
+#[reylo::sql("select id, name, email from users where id = :id")]
 pub mod get_user {}
 
 let db = sqlx::MySqlPool::connect(&std::env::var("DATABASE_URL")?).await?;

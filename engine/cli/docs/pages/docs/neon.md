@@ -119,7 +119,7 @@ Transactions on Neon:
 
 ## TCP drivers
 
-Over TCP, use the pooled connection string. Make a `pg` pool, a postgres.js client or a Drizzle Postgres pool:
+Over TCP, use the pooled connection string. Make a `pg` pool, a postgres.js client or a Drizzle Postgres pool, or in Rust an sqlx pool:
 
 **pg**:
 
@@ -151,11 +151,23 @@ const db = new Pool({ url: process.env.DATABASE_URL! });
 const user = await getUser.run(db, { id: 1 });
 ```
 
+**sqlx**:
+
+```rust
+#[reylo::sql("select id, name, email from users where id = :id")]
+pub mod get_user {}
+
+// sqlx with its "tls-rustls" feature: Neon requires TLS
+let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL")?).await?;
+let user = get_user::Query { id: 1 }.run(&db).await?;
+```
+
 Each [driver](https://reylo.dev/docs/postgres#drivers) runs a transaction its own way:
 
 - `pg`: on a client checked out of the pool
 - postgres.js: in `db.begin()`
 - Drizzle Postgres: in `db.transaction()`
+- sqlx: in `db.begin()` ([Rust](https://reylo.dev/docs/rust#transactions))
 
 ## Branches
 

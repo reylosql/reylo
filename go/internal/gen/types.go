@@ -326,6 +326,10 @@ func (m *mapper) inDocument(t *Type) (string, bool) {
 			// Postgres writes a bytea as \x and its hex, and reads one back from that text.
 			m.pkg.uses["JSONBytes"] = true
 			return "JSONBytes", true
+		case t.Kind == "instant" && postgres:
+			// A timestamptz, as the text Postgres reads and writes.
+			m.pkg.uses["JSONTime"] = true
+			return "JSONTime", true
 		}
 		return "string", true
 	case "number":

@@ -14,7 +14,7 @@
 use crate::generate::Generator;
 use std::path::PathBuf;
 
-/// The modules of sqlx queries, as `#[reylo::query]` writes them, for a build script:
+/// The modules of sqlx queries, as `#[reylo::sql]` writes them, for a build script:
 ///
 /// ```no_run
 /// // build.rs
