@@ -220,7 +220,7 @@ mod tests {
     /// `value` written and read back by a YAML parser.
     fn read_back(value: &Value) -> Value {
         let text = document(value);
-        serde_yaml::from_str(&text).unwrap_or_else(|e| panic!("{e}\n{text}"))
+        yaml_serde::from_str(&text).unwrap_or_else(|e| panic!("{e}\n{text}"))
     }
 
     #[test]
