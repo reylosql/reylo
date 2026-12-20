@@ -4415,9 +4415,10 @@ async fn drift(shadows: &mut Shadows<'_>, target: &mut Db, run: &Run<'_>, checkp
             break;
         }
         let lane = shadows.lane();
-        shadows.push(lane, run.applied_files.iter().chain(&run.records).chain(&run.pending[..j]).map(Step::of));
+        let prefix = run.applied_files.iter().chain(&run.records).chain(&run.pending[..j]);
+        shadows.push(lane, prefix.clone().map(Step::of));
         if let Ok(Ok(lines)) = shadows.lines(lane).await {
-            if crate::catalog::without_comments(&lines) == live {
+            if crate::catalog::without_comments(&lines) == live && names_in_place(shadows, lane, prefix, target, run.live, &lines).await? {
                 hint = run.pending[..j].iter().map(|m| m.name.clone()).collect();
                 break;
             }
@@ -4427,7 +4428,7 @@ async fn drift(shadows: &mut Shadows<'_>, target: &mut Db, run: &Run<'_>, checkp
     let mut ahead = None;
     if hint.is_empty() {
         let ran: Vec<Migration> = run.applied_files.iter().chain(&run.records).cloned().collect();
-        if let Some(j) = behind(shadows, &ran, &run.pending, &crate::catalog::without_comments(run.live)).await? {
+        if let Some(j) = behind(shadows, &ran, &run.pending, target, &crate::catalog::without_comments(run.live)).await? {
             let (it, rest) = (&run.pending[j], &run.pending[..j]);
             if let Some(why) = unmovable(shadows, &ran, &run.pending, j, run.d).await? {
                 return Ok(vec![behind_problem(shadows, target, run.url, &ran, it, rest, &live, Some(why)).await]);
@@ -4463,17 +4464,18 @@ async fn drift(shadows: &mut Shadows<'_>, target: &mut Db, run: &Run<'_>, checkp
 /// this database hasn't run. It is recorded where the order can move to run it first, as this
 /// database did. The index in `pending` of the newest such, of the last three.
 #[cfg(feature = "cli")]
-async fn behind(shadows: &mut Shadows<'_>, ran: &[Migration], pending: &[Migration], live: &[String]) -> Result<Option<usize>, Error> {
+async fn behind(shadows: &mut Shadows<'_>, ran: &[Migration], pending: &[Migration], target: &mut Db, live: &[String]) -> Result<Option<usize>, Error> {
     let lane = shadows.lane();
     shadows.push(lane, ran.iter().map(Step::of));
     let Ok(before) = shadows.lines(lane).await? else { return Ok(None) };
     for j in (1..pending.len()).rev().take(3) {
         let lane = shadows.lane();
-        shadows.push(lane, ran.iter().chain([&pending[j]]).map(Step::of));
+        let prefix = ran.iter().chain([&pending[j]]);
+        shadows.push(lane, prefix.clone().map(Step::of));
         if let Ok(lines) = shadows.lines(lane).await? {
             // Only one whose change the database shows ran here ahead of the others: one it doesn't
             // show (a partition it lacks, or one dropped since) matches it with the change or without.
-            if crate::catalog::same_schema(live, &lines) && ran_shown(live, &before, &lines, &lines) == Some(true) {
+            if crate::catalog::same_schema(live, &lines) && ran_shown(live, &before, &lines, &lines) == Some(true) && names_in_place(shadows, lane, prefix, target, live, &lines).await? {
                 return Ok(Some(j));
             }
         }
@@ -4522,7 +4524,7 @@ async fn ends_alike(shadows: &mut Shadows<'_>, a: &[Migration], b: &[Migration],
             (Ok(p), Ok(q)) => crate::catalog::same(&crate::catalog::without_comments(&p), &crate::catalog::without_comments(&q)),
             _ => false,
         };
-        if !alike {
+        if !alike || prefix_names(shadows, x, a[..to].iter()).await? != prefix_names(shadows, y, b[..to].iter()).await? {
             return Ok(false);
         }
     }
@@ -4554,7 +4556,8 @@ fn run_of(migrations: &[Migration]) -> String {
 /// longest run after it, but for the migrations at its end whose change the comparison can't see
 /// (data, or a child table), which can't be told to have run.
 #[cfg(feature = "cli")]
-async fn skipped(shadows: &mut Shadows<'_>, order: &[Migration], stages: &[Vec<String>], from: usize, live: &[String], d: Dialect) -> Result<Option<(usize, usize)>, Error> {
+async fn skipped(shadows: &mut Shadows<'_>, order: &[Migration], stages: &[Vec<String>], from: usize, target: &mut Db, live: &[String]) -> Result<Option<(usize, usize)>, Error> {
+    let d = target.dialect();
     if stages.len() <= order.len() {
         return Ok(None);
     }
@@ -4588,7 +4591,8 @@ async fn skipped(shadows: &mut Shadows<'_>, order: &[Migration], stages: &[Vec<S
         for m in k + 1..order.len() {
             shadows.push(lane, [Step::of(&order[m])]);
             let Ok(lines) = shadows.lines(lane).await? else { break };
-            if crate::catalog::same_schema(live, &lines) {
+            let prefix = order[..k].iter().chain(&order[k + 1..=m]);
+            if crate::catalog::same_schema(live, &lines) && names_in_place(shadows, lane, prefix, target, live, &lines).await? {
                 hits.push(m + 1);
             }
             at.insert(m + 1, lines);
@@ -9258,7 +9262,7 @@ async fn history_push_locked(db: &mut Db, server: &mut Server, opts: &Options, i
         for k in 0..=order.len() {
             let now = crate::catalog::without_comments(&catalog(shadows.db(lane)).await?);
             stages.push(now.clone());
-            if crate::catalog::same_schema(&live, &now) {
+            if crate::catalog::same_schema(&live, &now) && names_in_place(&mut shadows, lane, order[..k].iter(), db, &live, &now).await? {
                 matches.push(k);
             } else {
                 let (here, now) = crate::catalog::comparable(&live, &now);
@@ -9319,7 +9323,7 @@ async fn history_push_locked(db: &mut Db, server: &mut Server, opts: &Options, i
     let mut moved: Option<(Vec<Migration>, usize, String, String)> = None;
     let mut unskipped: Option<String> = None;
     if let Some(h) = history_run.filter(|&h| !init && h < order.len() && matched.is_none_or(unproven)) {
-        let found = match behind(&mut shadows, &order[..h], &order[h..], &live).await {
+        let found = match behind(&mut shadows, &order[..h], &order[h..], db, &live).await {
             Ok(Some(j)) => unmovable(&mut shadows, &order[..h], &order[h..], j, d).await.map(|why| Some((j, why))),
             other => other.map(|_| None),
         };
@@ -9346,7 +9350,7 @@ async fn history_push_locked(db: &mut Db, server: &mut Server, opts: &Options, i
     // it can move there ([`unskippable`] says where it can't); the run is recorded. Where it can't,
     // its change is made here instead, and the migrations recorded in their order.
     if moved.is_none() && matched.is_none() && !init && (applied.is_empty() || history_run.is_some()) {
-        let found = match skipped(&mut shadows, &order, &stages, history_run.unwrap_or(0), &live, d).await {
+        let found = match skipped(&mut shadows, &order, &stages, history_run.unwrap_or(0), db, &live).await {
             Ok(Some((k, m))) => unskippable(&mut shadows, &order, k, m, d).await.map(|why| Some((k, m, why))),
             other => other.map(|_| None),
         };
@@ -14139,6 +14143,28 @@ async fn requested_names(shadows: &mut Shadows<'_>, lane: usize, sql: &str) -> R
     }
     let target = read_target(shadows.db(lane), Some(sql)).await?;
     Ok(crate::diff::postgres::requested_names(&target.schema))
+}
+
+#[cfg(feature = "cli")]
+async fn prefix_names<'a>(shadows: &mut Shadows<'_>, lane: usize, files: impl Iterator<Item = &'a Migration> + Clone) -> Result<BTreeMap<String, String>, Error> {
+    if shadows.server.dialect() != Dialect::Postgres || !files.clone().any(|m| mentions_not_null_name(&m.sql)) {
+        return Ok(BTreeMap::new());
+    }
+    let sql = files.map(|m| m.sql.as_str()).collect::<Vec<_>>().join("\n;\n");
+    requested_names(shadows, lane, &sql).await
+}
+
+/// Before recording a matching prefix, check the names that prefix asked for, not the
+/// names at the end of the whole replay. As in the catalog comparison, a missing child is data.
+#[cfg(feature = "cli")]
+async fn names_in_place<'a>(shadows: &mut Shadows<'_>, lane: usize, files: impl Iterator<Item = &'a Migration> + Clone, target: &mut Db, live: &[String], made: &[String]) -> Result<bool, Error> {
+    let mut names = prefix_names(shadows, lane, files).await?;
+    if names.is_empty() {
+        return Ok(true);
+    }
+    let missing = crate::catalog::child_tables(made).difference(&crate::catalog::child_tables(live)).cloned().collect();
+    names.retain(|id, _| !crate::catalog::of_any(id, &missing));
+    crate::diff::postgres::has_names(target, &names).await
 }
 
 #[cfg(feature = "cli")]

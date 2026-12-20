@@ -4975,6 +4975,7 @@ on!(
     a_column_renamed_with_its_declared_not_null_renames_it_once,
     not_nulls_named_before_a_rename_are_left_as_postgres_named_them,
     a_replay_must_reach_a_declared_not_null_name,
+    history_push_records_a_not_null_rename_only_where_it_ran,
     not_null_names_disambiguate_rewinds_and_are_checked_on_push,
     a_suggested_blocking_names_the_rewrite_it_accepts,
     a_not_null_renamed_with_its_table_leaves_a_held_name_alone,
@@ -7329,6 +7330,57 @@ mod adversarial {
         p.file("20261027120000_name.sql", "alter table users rename constraint users_given_not_null to first_name_not_null;");
         assert_eq!(p.dev().await, 0, "{}", p.peek());
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    }
+
+    pub async fn history_push_records_a_not_null_rename_only_where_it_ran(mut p: P) {
+        p.linear();
+        let (users, name) = ("20261027100000_users.sql", "20261027110000_name.sql");
+        let rename = "alter table users rename constraint users_first_name_not_null to first_name_not_null;";
+        let base = "create table users (first_name text not null);";
+        p.file(users, base);
+        p.schema(base);
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        let pending = P::new(p.d).await.unwrap();
+        let hotfix = P::new(p.d).await.unwrap();
+        let dev = p.url.clone();
+        for target in [&pending, &hotfix] {
+            p.url = target.url.clone();
+            assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        }
+        p.url = dev;
+        p.file(name, rename);
+        p.schema("create table users (first_name text constraint first_name_not_null not null);");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+
+        p.url = pending.url.clone();
+        assert_eq!(p.history_push().await, 0, "{}", p.peek());
+        assert_eq!(p.history().await, [users]);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("comment on constraint first_name_not_null on users is null").await;
+
+        p.url = hotfix.url.clone();
+        p.exec(rename).await;
+        assert_eq!(p.history_push().await, 0, "{}", p.peek());
+        assert_eq!(p.history().await, [users, name]);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+
+        // An index alone cannot prove a later migration ran early when its rename is missing.
+        let (notes, later) = ("20261027120000_notes.sql", "20261027130000_later.sql");
+        let index = "create index by_name on users (first_name);";
+        let again = "alter table users rename constraint first_name_not_null to given_name_not_null;";
+        p.file(notes, "create table notes (id int);");
+        p.file(later, &format!("{index} {again}"));
+        p.lock(&[users, name, notes, later]);
+        p.schema(&format!("create table users (first_name text constraint given_name_not_null not null); create table notes (id int); {index}"));
+        p.exec(index).await;
+        assert_eq!(p.history_push().await, 1, "{}", p.peek());
+        assert_eq!(p.history().await, [users, name]);
+        assert_eq!(p.locked(), [users, name, notes, later]);
+        p.exec(again).await;
+        assert_eq!(p.history_push().await, 0, "{}", p.peek());
+        assert_eq!(p.history().await, [users, name, later]);
+        assert_eq!(p.locked(), [users, name, later, notes]);
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
     }
 
