@@ -1,9 +1,11 @@
 //! A hosted Postgres whose superuser owns objects in every database it makes, its shadows included:
-//! here an extension in `pg_catalog` and a schema of its functions that every role may use, which
-//! the server's template0 holds for the length of the test. Every shadow holds them, so no command
-//! says a shadow leaves anything out, and a migration that calls them replays. A target of its own,
-//! which cargo runs alone, since template0 is every database's: a scenario running beside it would
-//! take those objects into each database and shadow it made meanwhile.
+//! here an extension in `pg_catalog`, a schema of its functions that every role may use, and one
+//! that only the roles it grants may, which the server's template0 holds for the length of the test.
+//! Every shadow holds them, so no command says a shadow leaves anything out, and a migration that
+//! calls them replays; once the target lets its role use the second schema, which no new database
+//! does, the note says so, and that only a superuser of the server can change it. A target of its
+//! own, which cargo runs alone, since template0 is every database's: a scenario running beside it
+//! would take those objects into each database and shadow it made meanwhile.
 
 use reylo_migrate::db::{with_database, Db};
 use reylo_migrate::Options;
@@ -11,8 +13,10 @@ use reylo_migrate::Options;
 const PLATFORM: &str = "create extension fuzzystrmatch with schema pg_catalog;
     create schema host_schema;
     create function host_schema.generation() returns int language sql as 'select 1';
-    grant usage on schema host_schema to public";
-const UNDO: &str = "drop extension if exists fuzzystrmatch; drop schema if exists host_schema cascade";
+    grant usage on schema host_schema to public;
+    create schema host_private;
+    create function host_private.secret() returns int language sql as 'select 2'";
+const UNDO: &str = "drop extension if exists fuzzystrmatch; drop schema if exists host_schema cascade; drop schema if exists host_private cascade";
 
 #[test]
 fn what_every_new_database_holds_is_left_out_of_no_shadow() {
@@ -75,15 +79,29 @@ async fn check(base: String) {
     let dev = Box::pin(reylo_migrate::dev(&opts, false, &mut log)).await;
     let dry_run = Box::pin(reylo_migrate::dry_run(&opts, &mut log)).await;
     let status = Box::pin(reylo_migrate::status(&opts, &mut log)).await;
-    let runs = [dev, dry_run, status];
+    // The schema only the roles it grants may use, granted here to the target's role: a new database's
+    // grants are its template's, which no role the shadows take on may change.
+    let mut target = Db::connect(&with_database(&base, &name), &dir).await.unwrap();
+    target.exec("grant usage on schema host_private to madv_hostapp").await.unwrap();
+    target.close().await;
+    let mut noted: Vec<String> = Vec::new();
+    let granted = Box::pin(reylo_migrate::dry_run(&opts, &mut |l: &str| noted.push(l.to_string()))).await;
+    let runs = [dev, dry_run, status, granted];
     drop(template0);
     let mut admin = Db::connect(&base, &dir).await.unwrap();
     let _ = admin.exec(&format!("drop database if exists {name} with (force)")).await;
     admin.close().await;
     let said = said.join("\n");
-    let codes: Vec<i32> = runs.into_iter().map(|r| r.unwrap_or_else(|e| panic!("{e}\n{said}"))).collect();
-    assert_eq!(codes, [0, 0, 0], "{said}");
+    let codes: Vec<i32> = runs.into_iter().map(|r| r.unwrap_or_else(|e| panic!("{e}\n{said}\n{}", noted.join("\n")))).collect();
+    assert_eq!(codes, [0, 0, 0, 0], "{said}");
     assert!(!said.contains("Shadow databases"), "{said}");
+    let noted = noted.join("\n");
+    let held = regex::Regex::new(
+        r"Shadow databases leave out USAGE on the schema host_private, owned here by \S+ \(a role madv_hostapp can't act as\)\. This matters only to a migration that uses it, which fails in a shadow database\. Every new database on the shadow server has the schema host_private already, and only a superuser of that server can change what it holds or who may use it\.",
+    )
+    .unwrap();
+    assert_eq!(held.find_iter(&noted).count(), 1, "{noted}");
+    assert!(!noted.contains("reylo run") && !noted.contains("reylo_platform"), "{noted}");
 }
 
 /// template0 holding what `sql` makes for as long as this lives; given back as it was with [`UNDO`]

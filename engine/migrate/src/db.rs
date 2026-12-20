@@ -2030,9 +2030,21 @@ async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url:
     // could be read, what a shadow holds is unknown, and the note says so, with why, rather than that
     // everything is left out.
     let fresh = fresh_database(admin, server_url, create).await;
-    let lacks = lacking(&rows, fresh.as_deref().unwrap_or_default());
-    if lacks.is_empty() {
+    let new = fresh.as_deref().unwrap_or_default();
+    let all = lacking(&rows, new);
+    if all.is_empty() {
         return Ok(Owned::default());
+    }
+    // The target's role, which may not act as the owner there.
+    let actor = target.rows("select current_user::text as u").await?.first().map(|r| r.text("u").to_string()).unwrap_or_default();
+    let opening = |lacks: &Lacks| {
+        let roles = if lacks.owners.len() == 1 { "a role" } else { "roles" };
+        format!("{LEFT_OUT} {}, owned here by {} ({roles} {actor} can't act as)", lacks.names(), and_list(&lacks.owners))
+    };
+    let pronouns = |lacks: &Lacks| if lacks.count() == 1 { ("it", "it") } else { ("them", "one of them") };
+    if let Err(why) = &fresh {
+        let note = format!("{}, unless every new database on the shadow server has {}: none could be made and read to check ({why})", opening(&all), pronouns(&all).0);
+        return Ok(Owned { statements: vec![], extensions: all.extensions, role: None, note: Some(note), fix: None });
     }
     // The role the shadows are made as, which takes on the role to make it: `shadow_url`'s, else
     // the target's; and what it may do on their server to give itself that role.
@@ -2046,16 +2058,29 @@ async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url:
     let facts = pg_rows(admin, &facts).await?;
     let fact = |key: &str| facts.first().map(|r| r.text(key).to_string()).unwrap_or_default();
     let user = fact("u");
-    // The target's role, which may not act as the owner there.
-    let actor = target.rows("select current_user::text as u").await?.first().map(|r| r.text("u").to_string()).unwrap_or_default();
-    let (what, owners) = (lacks.names(), and_list(&lacks.owners));
-    let owns = if lacks.owners.len() == 1 { "owns" } else { "own" };
-    let (it, them) = if lacks.count() == 1 { ("it", "it") } else { ("them", "one of them") };
-    if let Err(why) = fresh {
-        let note = format!("{LEFT_OUT} {what}, which {owners} {owns} here and {actor} can't act as, unless a new database on their server has {it}: none could be made and read to check ({why})");
-        return Ok(Owned { statements: vec![], extensions: lacks.extensions, role: None, note: Some(note), fix: None });
+    // A schema of the platform's that every new database on their server has holds what it holds
+    // there, and lets use it whom it lets: no role but a superuser may make an object in it or grant
+    // on it, so what a shadow lacks of it, no role the shadows take on gives them.
+    let has = |r: &&Row| r.text("k") == "s" && new.iter().any(|f| f.text("k") == "s" && f.text("name") == r.text("name"));
+    let superuser = fact("super") == "true";
+    let held = lacking(rows.iter().filter(|r| !superuser && has(r)), new);
+    let lacks = lacking(rows.iter().filter(|r| superuser || !has(r)), new);
+    let held_note = (!held.is_empty()).then(|| {
+        let lacked = |s: &str| held.usage.iter().any(|u| u == s) || held.objects.iter().any(|o| o.starts_with(&format!("{s}.")));
+        let schemas: Vec<String> = rows.iter().filter(has).map(|r| r.text("name").to_string()).filter(|s| lacked(s)).collect();
+        let schemas = if schemas.len() == 1 { format!("the schema {}", schemas[0]) } else { format!("the schemas {}", and_list(&schemas)) };
+        format!(
+            "{}. This matters only to a migration that uses {}, which fails in a shadow database. Every new database on the shadow server has {schemas} already, and only a superuser of that server can change what it holds or who may use it.",
+            opening(&held),
+            pronouns(&held).1
+        )
+    });
+    if lacks.is_empty() {
+        return Ok(Owned { note: held_note, ..Owned::default() });
     }
-    let note = format!("{LEFT_OUT} {what}, which {owners} {owns} here and {actor} can't act as. This matters only to a migration that uses {them}, which fails in them.");
+    let (it, them) = pronouns(&lacks);
+    let note = format!("{}. This matters only to a migration that uses {them}, which fails in a shadow database.", opening(&lacks));
+    let note = held_note.into_iter().chain([note]).collect::<Vec<_>>().join("\n");
     // Postgres 16 grants a role only with its admin option, which a role that may create roles holds
     // on each one it creates; before it, creating roles was enough to grant any.
     let made = fact("made") == "true";
@@ -2065,9 +2090,9 @@ async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url:
     let (on, at) = if server_url == url { ("", "<url>") } else { (" --url <shadow_url>", "<shadow_url>") };
     let words = statements.iter().map(|s| crate::commands::shell_word(s)).collect::<Vec<_>>().join(" ");
     let fix = match (may_grant, made) {
-        (true, _) => (format!("To let them make {it} as a role of their own"), vec![format!("reylo run{on} {words}")]),
-        (false, false) => (format!("To let them make {it}, connected to their server as a role that may create roles"), vec![format!("reylo run --url {at} {words}")]),
-        (false, true) => (format!("To let them make {it}, connected to their server as a role that may grant {role}"), vec![format!("reylo run --url {at} {words}")]),
+        (true, _) => (format!("To let shadow databases make {it} as a role of their own"), vec![format!("reylo run{on} {words}")]),
+        (false, false) => (format!("To let shadow databases make {it}, connected to the shadow server as a role that may create roles"), vec![format!("reylo run --url {at} {words}")]),
+        (false, true) => (format!("To let shadow databases make {it}, connected to the shadow server as a role that may grant {role}"), vec![format!("reylo run --url {at} {words}")]),
     };
     Ok(Owned { statements: vec![], extensions: lacks.extensions, role: None, note: Some(note), fix: Some(fix) })
 }
@@ -2094,9 +2119,11 @@ fn and_list(items: &[String]) -> String {
 }
 
 /// What a new shadow holds before Reylo makes anything in it, as [`owned_by_platform`] reads the
-/// target: its schemas (`s`, with what each holds), extensions (`x`, with their schema and version) and the routines outside
-/// the system's schemas that no extension made (`f`, each named as [`ROUTINE_KEY`] names it), and whether the shadows' role may use each schema. Read
-/// from a database made on the shadows' server as a shadow is, as that role, then dropped; where none can be made and read, why.
+/// target: its schemas (`s`, with what each holds, and whether the shadows' role may use it), its
+/// extensions (`x`, with their schema and version) and its routines outside the system's schemas
+/// (`f`, each named as [`ROUTINE_KEY`] names it), an extension's included, as a migration calls one
+/// whoever made it. Read from a database made on the shadows' server as a shadow is, as that role,
+/// then dropped; where none can be made and read, why.
 #[cfg(feature = "cli")]
 async fn fresh_database(admin: &tokio_postgres::Client, server_url: &str, create: &str) -> Result<Vec<Row>, String> {
     let name = random_name();
@@ -2115,9 +2142,8 @@ async fn fresh_database(admin: &tokio_postgres::Client, server_url: &str, create
                     select 'x', x.extname, n.nspname, x.extversion, x.extname, null from pg_extension x join pg_namespace n on n.oid = x.extnamespace
                     union all
                     select 'f', null, null, null, {ROUTINE_KEY}, null from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-                      where p.prokind in ('f', 'p') and n.nspname <> 'pg_catalog' and n.nspname <> 'information_schema' and {}",
-                    schema_contents("n", false),
-                    crate::catalog::not_extension("pg_proc", "p")
+                      where p.prokind in ('f', 'p') and n.nspname <> 'pg_catalog' and n.nspname <> 'information_schema'",
+                    schema_contents("n", false)
                 ),
             )
             .await
@@ -2134,26 +2160,24 @@ async fn fresh_database(admin: &tokio_postgres::Client, server_url: &str, create
 
 /// What the schema `n` (a `pg_namespace` row) holds, one line each, to compare with another
 /// database's: the kind and name of each relation, routine and type in it that a migration may name.
-/// A relation's indexes, row type and sequences' owners, a type's array, and an extension's objects
-/// go with what they belong to; `of_platform` keeps only what a superuser the connected role may not
-/// act as owns, since what the project made there its migrations make. A routine's argument types are
-/// named with their schemas, as no session's `search_path` changes them.
+/// A relation's indexes and row type and a type's array go with what they belong to. `of_platform`
+/// keeps only what the platform owns there, since what the project made there its migrations make,
+/// and none of an extension's objects, which go with its own row; the other side keeps all of it, as
+/// a migration names an object whoever made it. A routine's argument types are named with their
+/// schemas, as no session's `search_path` changes them.
 #[cfg(feature = "cli")]
 fn schema_contents(n: &str, of_platform: bool) -> String {
-    use crate::catalog::{beyond_reach, not_extension};
-    let theirs = |owner: &str| if of_platform { format!(" and {}", beyond_reach(owner)) } else { String::new() };
+    use crate::catalog::{not_extension, not_platform};
+    let theirs = |table: &str, alias: &str, owner: &str| if of_platform { format!(" and {} and not ({})", not_extension(table, alias), not_platform(owner)) } else { String::new() };
     format!(
         "(select coalesce(string_agg(o, chr(10) order by o), '') from (
-            select c.relkind::text || ' ' || c.relname as o from pg_class c where c.relnamespace = {n}.oid and c.relkind not in ('i', 'I') and {}{}
+            select c.relkind::text || ' ' || c.relname as o from pg_class c where c.relnamespace = {n}.oid and c.relkind not in ('i', 'I'){}
             union all select 'f ' || p.proname || '(' || coalesce((select string_agg(quote_ident(tn.nspname) || '.' || quote_ident(t.typname), ',' order by a.i)
-                from unnest(p.proargtypes::oid[]) with ordinality a(t, i) join pg_type t on t.oid = a.t join pg_namespace tn on tn.oid = t.typnamespace), '') || ')' from pg_proc p where p.pronamespace = {n}.oid and {}{}
-            union all select 't ' || t.typname from pg_type t where t.typnamespace = {n}.oid and t.typrelid = 0 and not exists (select 1 from pg_type e where e.typarray = t.oid) and {}{}) m)",
-        not_extension("pg_class", "c"),
-        theirs("c.relowner"),
-        not_extension("pg_proc", "p"),
-        theirs("p.proowner"),
-        not_extension("pg_type", "t"),
-        theirs("t.typowner")
+                from unnest(p.proargtypes::oid[]) with ordinality a(t, i) join pg_type t on t.oid = a.t join pg_namespace tn on tn.oid = t.typnamespace), '') || ')' from pg_proc p where p.pronamespace = {n}.oid{}
+            union all select 't ' || t.typname from pg_type t where t.typnamespace = {n}.oid and t.typrelid = 0 and not exists (select 1 from pg_type e where e.typarray = t.oid){}) m)",
+        theirs("pg_class", "c", "c.relowner"),
+        theirs("pg_proc", "p", "p.proowner"),
+        theirs("pg_type", "t", "t.typowner")
     )
 }
 
@@ -2214,7 +2238,7 @@ impl Lacks {
 /// it the shadow's lacks, and USAGE on it where the target's role has it and the shadows' role there
 /// doesn't.
 #[cfg(feature = "cli")]
-fn lacking(owned: &[Row], fresh: &[Row]) -> Lacks {
+fn lacking<'a>(owned: impl IntoIterator<Item = &'a Row>, fresh: &[Row]) -> Lacks {
     let mut lacks = Lacks::default();
     let theirs = |k: &str, name: &str| fresh.iter().find(|f| f.text("k") == k && f.text("name") == name);
     for r in owned {

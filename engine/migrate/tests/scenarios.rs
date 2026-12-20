@@ -7977,7 +7977,7 @@ mod adversarial {
         p.output();
         assert_eq!(p.dev().await, 0, "{}", p.peek());
         let said = p.output();
-        let left_out = r"Shadow databases leave out the schema timescale_functions and public\.create_playground\(regclass, boolean\), which \S+ owns here and madv_tiger can't act as\. This matters only to a migration that uses one of them, which fails in them\.";
+        let left_out = r"Shadow databases leave out the schema timescale_functions and public\.create_playground\(regclass, boolean\), owned here by \S+ \(a role madv_tiger can't act as\)\. This matters only to a migration that uses one of them, which fails in a shadow database\.";
         assert_eq!(regex::Regex::new(left_out).unwrap().find_iter(&said).count(), 1, "{said}");
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
@@ -8030,11 +8030,11 @@ mod adversarial {
         // What they leave out, by name; that it matters only to a migration that uses it; and the
         // command that lets them make it, which this role, which may create roles, may run itself.
         let said = p.output();
-        assert_has!(said.clone(), r"(?m)^» Shadow databases leave out the schema timescale_functions and public\.create_playground\(\), which \S+ owns here and madv_rolemaker can't act as\. This matters only to a migration that uses one of them, which fails in them\.$");
+        assert_has!(said.clone(), r"(?m)^» Shadow databases leave out the schema timescale_functions and public\.create_playground\(\), owned here by \S+ \(a role madv_rolemaker can't act as\)\. This matters only to a migration that uses one of them, which fails in a shadow database\.$");
         if made {
             assert_has!(said.clone(), r"(?m)^    reylo run (--url <url> )?'grant reylo_platform to madv_rolemaker'$");
         } else {
-            assert_has!(said.clone(), r"(?m)^  To let them make them as a role of their own:\n    reylo run 'create role reylo_platform nologin' 'grant reylo_platform to madv_rolemaker'$");
+            assert_has!(said.clone(), r"(?m)^  To let shadow databases make them as a role of their own:\n    reylo run 'create role reylo_platform nologin' 'grant reylo_platform to madv_rolemaker'$");
         }
         // Shadows made on shadow_url's server, as its role, which may create no role: the target's role
         // is the one that can't act as the owner, the grant names the shadows' role, and the command
@@ -8042,7 +8042,7 @@ mod adversarial {
         let shadowed = Options { shadow_url: Some(as_role(&p.url, "madv_hosted")), ..p.opts() };
         let mut out = Vec::new();
         let _ = reylo_migrate::dry_run(&shadowed, &mut |l: &str| out.push(l.to_string())).await.unwrap_or_else(|e| panic!("dry run: {e}"));
-        assert_has!(out.join("\n"), r"madv_rolemaker can't act as\.");
+        assert_has!(out.join("\n"), r"\(a role madv_rolemaker can't act as\)\.");
         let create = if made { "" } else { "'create role reylo_platform nologin' " };
         assert_has!(out.join("\n"), &format!(r"(?m)^    reylo run --url <shadow_url> {create}'grant reylo_platform to madv_hosted'$"));
         // Shadows on a server where no new database can be made to see what one holds: the note says
@@ -8050,7 +8050,7 @@ mod adversarial {
         let unknown = Options { shadow_url: Some(as_role(&p.url, "madv_nocreatedb")), ..p.opts() };
         let mut out = Vec::new();
         let _ = reylo_migrate::dry_run(&unknown, &mut |l: &str| out.push(l.to_string())).await;
-        assert_has!(out.join("\n"), r"madv_rolemaker can't act as, unless a new database on their server has them: none could be made and read to check \(.*permission denied to create database.*\)");
+        assert_has!(out.join("\n"), r"\(a role madv_rolemaker can't act as\), unless every new database on the shadow server has them: none could be made and read to check \(.*permission denied to create database.*\)");
         assert_eq!(roles(&p).await, before, "a run made or granted a role");
         // The command it gave, run as it says: the shadows then make the platform's objects, and no
         // command says they leave anything out.
