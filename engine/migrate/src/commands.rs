@@ -893,22 +893,57 @@ fn local_names(lines: &[String]) -> BTreeMap<String, String> {
     }).collect()
 }
 
-/// The local name and the name in the applied replay, by qualified column.
-type ReplayNames = BTreeMap<String, (String, String)>;
+/// A constraint keeps its OID across column and table renames. Its qualified
+/// column and local name still identify it after a dump and restore.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ReplayName {
+    oid: String,
+    column: String,
+    local: String,
+    expected: String,
+}
 
-async fn stored_names(db: &mut Db) -> Result<ReplayNames, Error> {
+async fn stored_names(db: &mut Db) -> Result<Vec<ReplayName>, Error> {
     let history = history_table(db).await?;
     let rows = db.rows(&format!("select catalog from {history} where catalog like '%{REPLAY_NAME}%'")).await?;
-    let mut names = ReplayNames::new();
+    let mut names = Vec::new();
     for row in rows {
         let lines: Vec<String> = serde_json::from_str(row.text("catalog")).unwrap_or_default();
         for line in lines {
-            if let Some(pair) = line.strip_prefix(REPLAY_NAME).and_then(|v| serde_json::from_str::<(String, (String, String))>(v).ok()) {
-                names.insert(pair.0, pair.1);
+            if let Some(value) = line.strip_prefix(REPLAY_NAME) {
+                names.push(serde_json::from_str(value).map_err(|e| Error::new(e.to_string()))?);
             }
         }
     }
     Ok(names)
+}
+
+/// With a shadow, compare the exact prefix about to be recorded. Without
+/// one, carry forward the differences on constraints that still exist.
+async fn replay_differences(db: &mut Db, replay: Option<&BTreeMap<String, String>>) -> Result<Vec<ReplayName>, Error> {
+    let saved = match replay {
+        Some(names) if names.is_empty() => return Ok(vec![]),
+        Some(_) => vec![],
+        None => {
+            let saved = stored_names(db).await?;
+            if saved.is_empty() {
+                return Ok(vec![]);
+            }
+            saved
+        }
+    };
+    let rows = db.rows(&format!("select nn.oid::text as id, format('%I.%I.%I', n.nspname, t.relname, a.attname) as col, nn.conname
+        from pg_constraint nn join pg_class t on t.oid = nn.conrelid join pg_namespace n on n.oid = t.relnamespace
+        join pg_attribute a on a.attrelid = t.oid and a.attnum = nn.conkey[1]
+        where nn.contype = 'n' and nn.conislocal and nn.coninhcount = 0 and {}", crate::catalog::pg_user_ns("n.nspname"))).await?;
+    Ok(rows.iter().filter_map(|row| {
+        let (oid, column, local) = (row.text("id"), row.text("col"), row.text("conname"));
+        let expected = match replay {
+            Some(names) => names.get(column)?,
+            None => &saved.iter().find(|n| n.local == local && (n.oid == oid || n.column == column))?.expected,
+        };
+        (local != expected).then(|| ReplayName { oid: oid.into(), column: column.into(), local: local.into(), expected: expected.clone() })
+    }).collect())
 }
 
 /// Keeps the lines `name`'s fingerprint is of, on its row alone, so that a refusal can show what
@@ -921,18 +956,11 @@ async fn store_catalog(db: &mut Db, name: &str, lines: &[String], replay: Option
     let mut saved = fingerprinted(lines, db.dialect());
     if db.dialect() == Dialect::Postgres {
         let here = local_names(&saved);
-        if !here.is_empty() {
-            let differences: ReplayNames = match replay {
-                Some(names) => names.iter().filter_map(|(column, expected)| {
-                    let local = here.get(column).filter(|local| *local != expected)?;
-                    Some((column.clone(), (local.clone(), expected.clone())))
-                }).collect(),
-                // Deploy has no shadow. Carry differences forward only while the
-                // corresponding live column still has the recorded constraint.
-                None => stored_names(db).await?.into_iter().filter(|(column, (local, _))| here.get(column) == Some(local)).collect(),
-            };
-            for pair in differences {
-                saved.push(format!("{REPLAY_NAME}{}", serde_json::to_string(&pair).unwrap()));
+        if !here.is_empty() && replay.is_none_or(|names| names.iter().any(|(col, expected)| here.get(col).is_some_and(|name| name != expected))) {
+            for diff in replay_differences(db, replay).await? {
+                if here.get(&diff.column) == Some(&diff.local) {
+                    saved.push(format!("{REPLAY_NAME}{}", serde_json::to_string(&diff).unwrap()));
+                }
             }
         }
     }
@@ -4249,8 +4277,8 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
     let pending: Vec<Migration> = pending.into_iter().filter(|m| !finished.iter().any(|f| f.name == m.name)).collect();
     // If the database changed, report that first: a hand rename may already be
     // explained by a migration, in which case the dry run can show how to undo it.
-    if unchanged != Some(false) && compare {
-        if let Some(problem) = missing_rename_source(db, &pending).await? {
+    if server.is_none() && unchanged != Some(false) && compare {
+        if let Some(problem) = missing_rename_source(db, &pending, None).await? {
             return Ok(Plan { problems: with_stamp(vec![problem]), ..Plan::default() });
         }
     }
@@ -4372,12 +4400,19 @@ async fn check_in_shadows(shadows: &mut Shadows<'_>, target: &mut Db, run: &mut 
     if !run.pending.is_empty() {
         shadows.mark(b_lane);
     }
-    let checkpoint = match shadows.lines(b_lane).await? {
+    let observed = match shadows.observed(b_lane).await? {
         Ok(lines) => lines,
         Err((m, error)) => return Ok(vec![Problem::new("replay-fails", format!("Migration {m} fails when the migrations run from scratch")).note(error)]),
     };
+    let replay = local_names(&observed);
+    let checkpoint = crate::catalog::portable(observed);
     if run.compare && (run.name_drift.is_some() || !crate::catalog::same_schema(run.live, &checkpoint)) {
         return drift(shadows, target, run, &checkpoint).await;
+    }
+    if run.compare {
+        if let Some(problem) = missing_rename_source(target, &run.pending, Some(&replay)).await? {
+            return Ok(vec![problem]);
+        }
     }
     shadows.push(b_lane, run.pending.iter().map(Step::of));
     let b = match shadows.lines(b_lane).await? {
@@ -4486,10 +4521,11 @@ async fn drift(shadows: &mut Shadows<'_>, target: &mut Db, run: &Run<'_>, checkp
         }
     }
     let names_only = run.name_drift.is_some() && only_live.is_empty() && only_history.is_empty();
+    let check_writes = names_only || run.pending.iter().any(|m| renames_not_null(&m.sql, run.d));
     let mut hint = Vec::new();
     for j in 1..=run.pending.len().min(3) {
         let sql = &run.pending[j - 1].sql;
-        if unproven_writes(sql, run.d, names_only) {
+        if unproven_writes(sql, run.d, check_writes) {
             break;
         }
         if names_only && !mentions_not_null_name(sql) {
@@ -4550,6 +4586,16 @@ enum Behind {
     Refused(Problem),
 }
 
+#[cfg(feature = "cli")]
+fn partial_write(write: &Migration, rename: Option<&Migration>) -> Problem {
+    let why = format!("Reylo cannot tell whether the data changes in {} ran", write.name);
+    let problem = match rename {
+        Some(m) => Problem::new("partial-migration-in-place", format!("This database already has the constraint rename from {}", m.name)).note(format!("{why}.")),
+        None => Problem::new("partial-migration-in-place", why),
+    };
+    problem.note("Do not undo unrelated schema changes, which may hold saved values. Split the schema edits from the data rewrite into separate migrations, and make sure the writes won't repeat changes that already ran. Record only the schema migration, then deploy the remaining rewrite.")
+}
+
 /// Compare each pending file with its own predecessor. A pushed rename shows
 /// nothing about a rewrite in that file, before it or after it. Stop recording
 /// before the first unproven write. If later changes are in place, don't rewind
@@ -4564,6 +4610,7 @@ async fn behind(shadows: &mut Shadows<'_>, ran: &[Migration], pending: &[Migrati
         let lane = shadows.lane();
         shadows.push(lane, ran.iter().map(Step::of));
         let here = crate::diff::postgres::column_names(target).await?;
+        let mut prefix = None;
         for (j, m) in pending.iter().enumerate() {
             let rename = renames_not_null(&m.sql, d);
             let Ok(was) = shadows.lines(lane).await? else { break };
@@ -4587,14 +4634,17 @@ async fn behind(shadows: &mut Shadows<'_>, ran: &[Migration], pending: &[Migrati
                 pushed = Some(m);
             }
             let writes = unproven_writes(&m.sql, d, true);
-            if writes {
-                limit = limit.min(j);
+            if writes && prefix.is_none() {
+                limit = j;
+                prefix = Some(was);
             }
             if visible && writes && j == 0 && same_columns && crate::catalog::same_schema(live, &now) {
                 let why = unmovable(shadows, ran, pending, j, d).await?;
                 return Ok(Behind::Refused(behind_problem(shadows, target, url, ran, m, &[], live, why).await));
             }
-            later |= j >= limit && (visible || ran_shown(live, &was, &now, &now) == Some(true));
+            // Compare with the last recordable prefix. A later file can remove
+            // something made by an earlier file that never ran here.
+            later |= prefix.as_ref().is_some_and(|before| visible || ran_shown(live, before, &now, &now) == Some(true));
         }
     }
     if let Some(j) = ahead_of_order(shadows, ran, pending, target, live).await? {
@@ -4603,10 +4653,8 @@ async fn behind(shadows: &mut Shadows<'_>, ran: &[Migration], pending: &[Migrati
         }
         return Ok(Behind::Move(j));
     }
-    if let Some(m) = pushed.filter(|_| later) {
-        return Ok(Behind::Refused(Problem::new("partial-migration-in-place", format!("This database already has the constraint rename from {}", m.name))
-            .note(format!("Reylo cannot tell whether the data changes in {} ran.", pending[limit].name))
-            .note("Do not undo unrelated schema changes, which may hold saved values. Split the schema edits from the data rewrite into separate migrations, and make sure the writes won't repeat changes that already ran. Record only the schema migration, then deploy the remaining rewrite.")));
+    if later {
+        return Ok(Behind::Refused(partial_write(&pending[limit], pushed)));
     }
     Ok(Behind::Prefix(limit))
 }
@@ -4900,6 +4948,9 @@ async fn behind_problem(shadows: &mut Shadows<'_>, target: &mut Db, url: &str, r
         Some((sql, undo, lost)) => (Some(sql), Some(undo), lost),
         None => (sql, None, vec![]),
     };
+    if !lost.is_empty() && renames_not_null(&it.sql, target.dialect()) {
+        return partial_write(ahead.first().unwrap_or(it), Some(it));
+    }
     let problem = match sql {
         Some(sql) => problem.sql(&sql),
         None => problem.lines(changed_lines(&made, live, target.dialect())),
@@ -9517,8 +9568,13 @@ async fn history_push_locked(db: &mut Db, server: &mut Server, opts: &Options, i
     // still match after a later hotfix, even one that supersedes an already recorded name.
     let later_name = |h: usize| d == Dialect::Postgres && order[h..].iter().any(|m| mentions_not_null_name(&m.sql))
         && (matched.is_some_and(|n| n <= h) || order[h..].iter().any(|m| !order_sensitive(&m.sql, d).is_empty()));
-    if let Some(h) = history_run.filter(|&h| !init && h < order.len() && (matched.is_none_or(unproven) || later_name(h))) {
+    let prefix = history_run.or_else(|| (applied.is_empty() && later_name(0)).then_some(0));
+    if let Some(h) = prefix.filter(|&h| !init && h < order.len() && (matched.is_none_or(unproven) || later_name(h))) {
         match behind(&mut shadows, &order[..h], &order[h..], db, &opts.url, &live).await {
+            Ok(Behind::Prefix(limit)) if matched.is_some_and(|n| n > h + limit) => {
+                shadows.finish().await;
+                return Ok(refuse(&[partial_write(&order[h + limit], None)], log));
+            }
             Ok(Behind::Prefix(_)) => {}
             Ok(Behind::Move(j)) => {
                 let (it, ahead) = (&order[h + j], &order[h..h + j]);
@@ -14379,13 +14435,13 @@ fn constraint_rename(action: &[crate::sql::Token]) -> Option<(&str, &str)> {
 /// A rename can rely on a replay's automatic name, where a development push
 /// left another one on the same column. Only check for that disagreement on
 /// existing columns. A constraint made by pending DDL need not exist yet.
-async fn missing_rename_source(db: &mut Db, pending: &[Migration]) -> Result<Option<Problem>, Error> {
+async fn missing_rename_source(db: &mut Db, pending: &[Migration], replay: Option<&BTreeMap<String, String>>) -> Result<Option<Problem>, Error> {
     use crate::db::literal;
     let d = db.dialect();
-    if !pending.iter().any(|m| renames_not_null(&m.sql, d)) || !has_column(db, "catalog").await? {
+    if !pending.iter().any(|m| renames_not_null(&m.sql, d)) || replay.is_none() && !has_column(db, "catalog").await? {
         return Ok(None);
     }
-    let differences = stored_names(db).await?;
+    let differences = replay_differences(db, replay).await?;
     if differences.is_empty() {
         return Ok(None);
     }
@@ -14419,16 +14475,14 @@ async fn missing_rename_source(db: &mut Db, pending: &[Migration]) -> Result<Opt
             }
             let (Some(source), Some((old, _))) = (source, constraint_rename(action)) else { continue };
             let name = unquoted(old, d);
-            if !differences.values().any(|(_, wanted)| *wanted == name) {
+            if !differences.iter().any(|diff| diff.expected == name) {
                 continue;
             }
-            let sql = format!("select format('%I.%I.%I', n.nspname, t.relname, a.attname) as col, nn.conname
-                from pg_class t join pg_constraint nn on nn.conrelid = t.oid and nn.contype = 'n'
-                join pg_namespace n on n.oid = t.relnamespace
-                join pg_attribute a on a.attrelid = t.oid and a.attnum = nn.conkey[1]
-                where t.oid = to_regclass({}) and not exists (select from pg_constraint where conrelid = t.oid and conname = {})",
+            let sql = format!("select nn.oid::text as id from pg_constraint nn
+                where nn.conrelid = to_regclass({}) and nn.contype = 'n'
+                and not exists (select from pg_constraint where conrelid = nn.conrelid and conname = {})",
                 literal(source), literal(&name));
-            if db.rows(&sql).await?.iter().any(|r| differences.get(r.text("col")).is_some_and(|(local, wanted)| local == r.text("conname") && wanted == &name)) {
+            if db.rows(&sql).await?.iter().any(|r| differences.iter().any(|diff| diff.oid == r.text("id") && diff.expected == name)) {
                 return Ok(Some(Problem::new("missing-rename-source", format!("Pending migration {} renames constraint {old} on {source}, which is missing on this database", m.name))
                     .note(format!("Earlier development pushes can leave a different generated name on this database. Rename the constraint to {old} first."))
                     .fix("Record the updated fingerprint, then deploy", &["reylo migrate history push", "reylo migrate deploy"])));
@@ -14929,6 +14983,17 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
             let lane = shadows.lane();
             shadows.push(lane, kept.iter().chain(&records).map(Step::of));
             if let Ok(()) = shadows.open(lane).await? {
+                // A push just recognized here is not in the stored fingerprint
+                // yet. Check its replay before trying any undo on the live rows.
+                if pending.iter().any(|m| renames_not_null(&m.sql, d)) {
+                    let replay = match shadows.observed(lane).await? {
+                        Ok(lines) => local_names(&lines),
+                        Err((m, e)) => return fail(&format!("Migration {m} fails when the migrations run from scratch"), e, log),
+                    };
+                    if let Some(problem) = missing_rename_source(db, &pending, Some(&replay)).await? {
+                        return Ok(refuse(&[problem], log));
+                    }
+                }
                 shadows.taint(lane);
                 let plan = plan_between(shadows.db(lane), db, None).await?;
                 let statements: Vec<String> = plan.runnable().cloned().collect();
@@ -14978,9 +15043,6 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
                 }
             }
         }
-    }
-    if let Some(problem) = missing_rename_source(db, &pending).await? {
-        return Ok(refuse(&[problem], log));
     }
     if !records.is_empty() || !pending.is_empty() {
         ensure_history(db).await?;
