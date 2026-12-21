@@ -4978,7 +4978,9 @@ on!(
     history_push_records_a_not_null_rename_only_where_it_ran,
     a_not_null_hotfix_cannot_stand_in_for_a_backfill,
     a_not_null_hotfix_cannot_stand_in_for_a_row_rewrite,
+    a_not_null_rename_cannot_certify_its_own_files_writes,
     dev_remembers_the_local_not_null_name_after_two_pushes,
+    a_pending_replacement_table_has_its_own_not_null_names,
     an_unexplained_not_null_name_cannot_erase_recorded_history,
     not_null_names_disambiguate_rewinds_and_are_checked_on_push,
     a_suggested_blocking_names_the_rewrite_it_accepts,
@@ -7458,6 +7460,49 @@ mod adversarial {
         assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "BEFORE");
     }
 
+    pub async fn a_not_null_rename_cannot_certify_its_own_files_writes(mut p: P) {
+        p.linear();
+        let users = "20261027100000_users.sql";
+        p.file(users, "create table users (first_name text constraint first_name_not_null not null, last_name text not null);");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.exec("insert into users values ('before', 'before')").await;
+        let mut files = vec![users];
+        for (col, old, new, file, full) in [
+            ("first_name", "first_name_not_null", "given_name_not_null", "20261027110000_first.sql", false),
+            ("last_name", "users_last_name_not_null", "family_name_not_null", "20261027120000_last.sql", true),
+            ("first_name", "given_name_not_null", "customer_required", "20261027130000_required.sql", false),
+        ] {
+            p.exec(&format!("update users set {col} = 'before'")).await;
+            let rewrite = format!("alter table users alter column {col} type text using upper({col});");
+            let rename = format!("alter table users rename constraint {old} to {new};");
+            p.file(file, &format!("{rewrite} {rename}"));
+            let mut locked = files.clone();
+            locked.push(file);
+            p.lock(&locked);
+            if full {
+                p.exec(&rewrite).await;
+            }
+            p.exec(&rename).await;
+            p.output();
+            assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+            let dry = p.output();
+            assert_eq!(p.history_push().await, 1, "{}", p.peek());
+            let out = p.output();
+            assert!(out.contains(file) && out.contains("data changes"), "{out}");
+            assert_eq!(undo_on(&dry), undo_on(&out));
+            assert_eq!(p.history().await, files);
+            assert_eq!(p.locked(), locked);
+            assert_eq!(p.rows(&format!("select {col} from users")).await[0].text(col), if full { "BEFORE" } else { "before" });
+            if full {
+                p.exec(&format!("update users set {col} = 'before'")).await;
+            }
+            p.exec(&undo_on(&out)).await;
+            assert_eq!(p.migrate().await, 0, "{}", p.peek());
+            assert_eq!(p.rows(&format!("select {col} from users")).await[0].text(col), "BEFORE");
+            files = locked;
+        }
+    }
+
     pub async fn dev_remembers_the_local_not_null_name_after_two_pushes(mut p: P) {
         p.linear();
         p.file("20261027100000_users.sql", "create table users (id int primary key);");
@@ -7475,6 +7520,40 @@ mod adversarial {
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "kept");
+
+        // A later migration names the replay's constraint. The first migration must
+        // not commit its update before the second fails on this database's name.
+        let before = p.history().await;
+        p.file("20261027120000_fill.sql", "alter table users add column other text default '' not null, alter column first_name set default 'x'; update users set first_name = upper(first_name); alter table users rename to customers;");
+        p.file("20261027130000_required.sql", "alter table only public.customers rename constraint users_first_name_not_null to customer_required; alter table public.customers rename constraint users_other_not_null to other_required;");
+        p.schema("create table customers (id int constraint users_pkey primary key, first_name text default 'x' constraint customer_required not null, other text default '' constraint other_required not null);");
+        let dev = P::new(p.d).await.unwrap();
+        let live = std::mem::replace(&mut p.url, dev.url.clone());
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.url = live;
+        p.output();
+        assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+        assert_has!(p.output(), "users_first_name_not_null");
+        assert_eq!(p.migrate().await, 1, "{}", p.peek());
+        assert_has!(p.output(), "users_first_name_not_null");
+        assert_eq!(p.dev().await, 1, "{}", p.peek());
+        assert_has!(p.output(), "users_first_name_not_null");
+        assert_eq!(p.history().await, before);
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "kept");
+        p.exec("alter table users rename constraint users_given_not_null to users_first_name_not_null").await;
+        assert_eq!(p.history_push().await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select first_name from customers").await[0].text("first_name"), "KEPT");
+    }
+
+    pub async fn a_pending_replacement_table_has_its_own_not_null_names(mut p: P) {
+        p.file("20261027100000_users.sql", "create table users (id int);");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.file("20261027110000_archive.sql", "alter table users rename to archived_users; create table users (first_name text not null);");
+        p.file("20261027120000_required.sql", "alter table users rename constraint users_first_name_not_null to required;");
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("comment on constraint required on users is null").await;
     }
 
     pub async fn an_unexplained_not_null_name_cannot_erase_recorded_history(mut p: P) {

@@ -13,6 +13,7 @@
 
 use super::{bare, parse_column, render_column, AROUND, SEP};
 use crate::diff::{Kind, Schema};
+pub(super) use crate::sql::pg_object_name as object_name;
 use syntax::postgres::protobuf::{self, node::Node as N, AlterDomainType as Ad, AlterTableType as At, ConstrType, ObjectType};
 use syntax::postgres::Node;
 use std::collections::{BTreeMap, BTreeSet};
@@ -75,32 +76,6 @@ fn find(node: &impl serde::Serialize, kind: &str) -> Vec<serde_json::Value> {
 /// The columns an expression names, each once: the last field of each column reference.
 fn columns_named(node: &Node) -> BTreeSet<String> {
     find(node, "ColumnRef").iter().filter_map(|r| r["fields"].as_array()?.last()?.pointer("/node/String/sval")?.as_str().map(String::from)).collect()
-}
-
-/// A name Postgres makes from parts (`makeObjectName`): `name1_name2_label`, the longer part
-/// shortened first until it fits in 63 bytes.
-pub(super) fn object_name(name1: &str, name2: Option<&str>, label: &str) -> String {
-    let overhead = label.len() + 1 + usize::from(name2.is_some());
-    let avail = 63usize.saturating_sub(overhead);
-    let (mut a, mut b) = (name1.len(), name2.map_or(0, str::len));
-    while a + b > avail {
-        if a > b {
-            a -= 1
-        } else {
-            b -= 1
-        }
-    }
-    let clip = |s: &str, n: usize| -> String {
-        let mut end = n.min(s.len());
-        while !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        s[..end].to_string()
-    };
-    match name2 {
-        Some(n2) => format!("{}_{}_{label}", clip(name1, a), clip(n2, b)),
-        None => format!("{}_{label}", clip(name1, a)),
-    }
 }
 
 /// The names Postgres tries in turn for an unnamed object (`ChooseConstraintName`,

@@ -3218,9 +3218,15 @@ const REQUESTED_NOT_NULL: &str = "declared not null";
 /// the next migration may refer to any of them, even one that looks generated. For a
 /// hotfix undo, only restore the names on columns the hotfix named.
 #[cfg(feature = "cli")]
-pub(crate) fn replay_names(schema: &mut Schema, only: Option<&BTreeMap<String, String>>) {
-    let not_nulls = schema.objects.values().filter(|o| only.is_none_or(|names| names.contains_key(&o.id))).filter_map(|o| {
+pub(crate) fn replay_names(schema: &mut Schema, hotfix: Option<&Schema>) {
+    let not_nulls = schema.objects.values().filter_map(|o| {
         let nn = not_null_name(o).filter(|n| made_not_null(n))?;
+        if let Some(current) = hotfix {
+            let now = current.objects.get(&o.id)?;
+            if made_not_null(&not_null_name(now)?) && !now.extra.iter().any(|s| s == REQUESTED_NOT_NULL) {
+                return None;
+            }
+        }
         Some((o.owner.clone()?, unquoted(&nn)))
     }).collect();
     declared::apply(schema, &declared::Declared { not_nulls, ..Default::default() });
