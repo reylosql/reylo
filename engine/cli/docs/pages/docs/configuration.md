@@ -500,4 +500,13 @@ migrate:
   allow: [missing-primary-key]
 ```
 
-Pre-existing findings are already ignored. Pass `--allow` to `reylo migrate new` for one migration, or to `reylo db push` for one push or watch session. Hand-written migrations accept a leading `-- allow: <rule>` header, as in [schema checks](https://reylo.dev/docs/migrate/cli#new).
+Set `all` to silence every current and future schema lint rule without affecting other migration checks:
+
+`.reylo.yaml`:
+
+```yaml
+migrate:
+  allow: all
+```
+
+Omitting the key or setting `[]` silences no rules, and pre-existing findings are already ignored. Pass `--allow` or `-a` for a single migration, push, or watch session. Hand-written migrations take named `-- allow: <rule>` headers ([schema checks](https://reylo.dev/docs/migrate/cli#new)).

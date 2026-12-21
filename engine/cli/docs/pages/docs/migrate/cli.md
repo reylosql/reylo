@@ -25,8 +25,7 @@ Commands:
     --rename <old>=<new>   Mark a table or column as renamed
     --blocking             Allow a statement that blocks writes while it reads
                            every row
-    --allow <rules>        Allow comma-separated schema rules for this
-                           change only
+    -a, --allow            Allow new schema lint findings for this change
     --no-strict-checks     Skip the pre-check before split Postgres check
                            constraints
   dev                      Apply pending migrations, rewinding if needed (may
@@ -186,7 +185,7 @@ Pass a flag to confirm [drops](https://reylo.dev/docs/migrate/usage#drops), [ren
 | `--drop <names>` | Dropping named tables, columns, or partitions, or a lossy type change |
 | `--rename <old>=<new>` | Marking a table or column as renamed so rows are kept |
 | `--blocking` | Statements that block writes while scanning or copying every row |
-| `--allow <rules>` | Allowing comma-separated schema rules for this change only |
+| `-a`, `--allow` | Allowing new schema lint findings for this change only |
 | `--no-strict-checks` | Skipping the Postgres row pre-check before split `CHECK` and `SET NOT NULL` constraints |
 
 Confirm each change on the command line:
@@ -197,14 +196,14 @@ $ reylo migrate new rename_title --rename posts.title=heading
 $ reylo migrate new widen_amount --blocking
 ```
 
-Both `reylo migrate new` and `reylo db push` (including `--watch`) refuse new structural findings and warn on two Postgres types. Allow or silence rules for one change with `--allow` (comma-separated for several):
+Both `migrate new` and `db push` refuse new structural findings and warn on two Postgres types. Pass `--allow` (or `-a`) to allow all new schema lint findings and silence warnings for one change:
 
 ```sh
-reylo migrate new events --allow missing-primary-key
-reylo db push --allow missing-primary-key,int-key
+reylo migrate new events --allow
+reylo db push --allow
 ```
 
-When `--allow` permits a rule, `reylo migrate new` writes a leading header line for `deploy --dry-run`:
+When `--allow` accepts findings, `reylo migrate new` writes one named header line per triggered rule for `deploy --dry-run`:
 
 `reylo/migrations/20261220120000_events.sql`:
 
@@ -224,10 +223,10 @@ Hand-written migrations accept the same `-- allow: <rule>` header, one line per 
 
 How schema checks behave across commands:
 
-- **Dry runs:** Calling `reylo migrate deploy --dry-run` checks pending migrations together and attributes surviving findings to their introducing file across renames. Structural findings fail the dry run; type rules warn.
-- **Watch mode:** Passing `--allow` to `reylo db push --watch` permits those rules on every save until the command stops.
-- **Unchanged commands:** Real `reylo migrate deploy` and `reylo migrate dev` skip these checks, pre-existing findings are ignored, and `--force` still accepts only drops.
-- **Project-wide setting:** Silence a rule across every migration under [`migrate.allow`](https://reylo.dev/docs/configuration#migrateallow) in `.reylo.yaml`.
+- **Dry runs:** Calling `reylo migrate deploy --dry-run` checks pending migrations together and attributes surviving findings to their introducing file across renames. Structural findings fail the dry run, type rules warn, and `deploy` has no lint bypass flag.
+- **Watch mode:** Passing `--allow` to `reylo db push --watch` allows new findings on every save until the command stops.
+- **Scope and unchanged commands:** Real `deploy` and `migrate dev` skip these checks, and pre-existing findings are ignored. Passing `--allow` never authorizes drops or blocking writes, and `--force` still accepts only drops.
+- **Project-wide setting:** List rule names or set `all` under [`migrate.allow`](https://reylo.dev/docs/configuration#migrateallow) in `.reylo.yaml` to silence rules across every migration.
 
 **Postgres**
 
@@ -623,7 +622,7 @@ Commands:
     --drop <names>         Allow dropping these tables, columns or partitions
     --rename <old>=<new>   Mark a table or column as renamed
     --force                Allow every drop
-    --allow <rules>        Allow comma-separated schema rules for this push
+    -a, --allow            Allow new schema lint findings for this push
                            (or every save under --watch)
     --watch                Push again on each save
   reset                    Rebuild this database from the migrations

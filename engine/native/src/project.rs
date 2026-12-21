@@ -69,7 +69,7 @@ pub struct Project {
     cwd: PathBuf,
     pub config: config::Project,
     #[doc(hidden)]
-    pub migrate_allow: Vec<String>,
+    pub migrate_allow: Option<Vec<String>>,
     env_files: Vec<PathBuf>,
     /// What each of `env_files` set, read once as the project was resolved, so that every value
     /// taken from them, a command's environment included, agrees with the file's.
@@ -320,7 +320,7 @@ impl Project {
             return Err(format!("{} are both project files; keep one.", both.iter().map(|p| shown(cwd, p)).collect::<Vec<_>>().join(" and ")).into());
         }
         let mut config = config::Project::default();
-        let mut migrate_allow = Vec::new();
+        let mut migrate_allow = Some(Vec::new());
         let in_root = |files: Option<Vec<String>>| -> Vec<PathBuf> { files.unwrap_or_else(|| DEFAULT_ENV_FILES.iter().map(|s| s.to_string()).collect()).iter().map(|f| root.join(f)).collect() };
         let mut env_files = in_root(None);
         let mut env_file_values = None;

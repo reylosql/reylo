@@ -45,7 +45,7 @@ struct P {
     exclude: reylo_engine_core::config::Exclude,
     /// The CLI checks, where a scenario exercises them: project and next-command exceptions.
     rules: Option<Vec<String>>,
-    allow: Vec<String>,
+    allow: bool,
     /// Its hold of [`SERVER`], for the rest of the scenario.
     holds: Option<Box<dyn Send>>,
 }
@@ -213,7 +213,7 @@ impl P {
             Dialect::Sqlite => Types { id: "integer primary key", text: "text", int: "integer" },
             Dialect::Sqlserver => Types { id: "bigint identity(1, 1) primary key", text: "nvarchar(200)", int: "bigint" },
         };
-        Some(P { d, dir, url, name, lines: vec![], t, strict: false, server: None, exclude: Default::default(), rules: None, allow: vec![], holds: None })
+        Some(P { d, dir, url, name, lines: vec![], t, strict: false, server: None, exclude: Default::default(), rules: None, allow: false, holds: None })
     }
 
     /// A project and, fresh, the one database pg_cron makes itself in: the one `cron.database_name`
@@ -267,7 +267,7 @@ impl P {
             Dialect::Sqlite => (format!("sqlite:{}", dir.join("dev.db").display()), None),
             _ => (p.url.clone(), None),
         };
-        P { d: p.d, dir, url, name: p.name.clone(), lines: vec![], t, strict: p.strict, server, exclude: p.exclude.clone(), rules: p.rules.clone(), allow: vec![], holds: None }
+        P { d: p.d, dir, url, name: p.name.clone(), lines: vec![], t, strict: p.strict, server, exclude: p.exclude.clone(), rules: p.rules.clone(), allow: false, holds: None }
     }
 
     fn opts(&self) -> Options {
@@ -6365,6 +6365,12 @@ async fn a_mysql_change_that_copies_its_table_is_refused_until_blocking() {
         p.output();
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, name, &Default::default(), log).await).await, 1, "{name}: {}", p.peek());
         assert_has!(p.output(), &format!(r"✗ This migration {what}\n[^✗]*Allow blocking writes if the table is small:\n    reylo migrate new {name} --blocking"));
+        if name == "widen_n" {
+            p.held_to_every_rule();
+            p.allow = true;
+            assert_eq!(p.run(async |o, log| reylo_migrate::create(o, name, &Default::default(), log).await).await, 1, "{}", p.peek());
+            assert_has!(p.output(), r"✗ This migration rewrites users[\s\S]*--blocking[\s\S]*--allow");
+        }
         assert!(p.files().iter().all(|f| !f.contains(name)), "{name}: nothing is written");
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, name, &blocking, log).await).await, 0, "{name}: {}", p.peek());
         assert_has!(p.output(), &format!("! {what}"));
@@ -6981,12 +6987,12 @@ async fn a_change_that_breaks_a_schema_rule_is_refused_until_allowed(mut p: P) {
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "events", &Default::default(), log).await).await, 1, "{}", p.peek());
     let out = p.output();
     assert_has!(&out, r"✗ This migration adds a table with no primary key: events\n");
-    assert_has!(&out, r"reylo migrate new events --allow missing-primary-key");
+    assert_has!(&out, r"reylo migrate new events --allow\n");
     assert!(!out.contains("logs"), "{out}");
     assert!(written(&p, "events").is_empty(), "nothing is written");
-    p.allow = vec!["missing-primary-key".into()];
+    p.allow = true;
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "events", &Default::default(), log).await).await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"! adds a table with no primary key: events, which --allow missing-primary-key allows");
+    assert_has!(p.output(), r"! adds a table with no primary key: events \(missing-primary-key, allowed by --allow\)");
     assert!(written(&p, "events")[0].starts_with("-- allow: missing-primary-key\n"), "{:?}", written(&p, "events"));
     // The dry run reads the file's line.
     assert_eq!(p.dry_run().await, 0, "{}", p.peek());
@@ -6998,7 +7004,7 @@ async fn a_change_that_breaks_a_schema_rule_is_refused_until_allowed(mut p: P) {
     p.schema(&v3);
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "email", &Default::default(), log).await).await, 1, "{}", p.peek());
     assert_has!(p.output(), r"✗ This migration adds a redundant index: users_email_b, as users_email_a");
-    p.allow = vec!["duplicate-index".into()];
+    p.allow = true;
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "email", &Default::default(), log).await).await, 0, "{}", p.peek());
     p.output();
     assert_eq!(p.dry_run().await, 0, "{}", p.peek());
@@ -7025,15 +7031,15 @@ async fn a_change_that_breaks_a_schema_rule_is_refused_until_allowed(mut p: P) {
     assert_eq!(p.db_push().await, 1, "{}", p.peek());
     let out = p.output();
     assert_has!(&out, r"✗ This push adds a table with no primary key: notes");
-    assert_has!(&out, r"reylo db push --allow missing-primary-key");
+    assert_has!(&out, r"reylo db push --allow\n");
     assert_eq!(p.db_push_with(&reylo_migrate::Push { force: true, ..Default::default() }).await, 1, "{}", p.peek());
     p.output();
     assert_eq!(p.run(async |o, log| reylo_migrate::db_push_watch(o, false, &Default::default(), Some(1), log).await).await, 1, "{}", p.peek());
-    assert_has!(p.output(), r"reylo db push --watch --allow missing-primary-key");
+    assert_has!(p.output(), r"reylo db push --watch --allow\n");
     assert!(p.try_rows("select body from notes").await.is_err());
-    p.allow = vec!["missing-primary-key".into()];
+    p.allow = true;
     assert_eq!(p.db_push().await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"! adds a table with no primary key: notes, which --allow missing-primary-key allows");
+    assert_has!(p.output(), r"! adds a table with no primary key: notes \(missing-primary-key, allowed by --allow\)");
     assert!(p.try_rows("select body from notes").await.is_ok());
 }
 
@@ -7061,6 +7067,16 @@ mod adversarial {
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
         let out = p.output();
         assert!(!out.contains("json column") && !out.contains("without a time zone"), "{out}");
+        p.schema(&format!("{moved} create table events (at timestamp, updated timestamp, doc json);"));
+        p.allow = true;
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "events", &Default::default(), log).await).await, 0, "{}", p.peek());
+        let out = p.output();
+        assert!(!out.contains("json column") && !out.contains("without a time zone"), "{out}");
+        let sql = std::fs::read_to_string(p.dir.join("migrations").join(p.files().last().unwrap())).unwrap();
+        assert_eq!(sql.lines().filter(|l| l.starts_with("-- allow:")).collect::<Vec<_>>(), ["-- allow: missing-primary-key", "-- allow: timestamp-without-time-zone", "-- allow: json-not-jsonb"]);
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        let out = p.output();
+        assert!(!out.contains("json column") && !out.contains("without a time zone"), "{out}");
     }
 
     /// Postgres's rules beside a primary key's: a key that counts in a 32-bit integer, by identity or
@@ -7080,7 +7096,8 @@ mod adversarial {
         assert_has!(&out, r"✗ This migration adds a foreign key with no index: orders \(user_id\) → users\n");
         assert_has!(&out, r"! This migration adds 2 timestamps without a time zone\n    orders\.at\n    orders\.seen\n");
         assert_has!(&out, r"! This migration adds a json column: orders\.doc\n");
-        assert_has!(&out, r"Allow them all:\n    reylo migrate new orders --allow int-key,unindexed-foreign-key\n");
+        assert_has!(&out, r"Allow all new schema lint findings for this change:\n    reylo migrate new orders --allow\n");
+        assert_eq!(out.matches("reylo migrate new orders --allow").count(), 1);
         let good = format!("{v1} create table orders (id bigint generated always as identity primary key, user_id bigint references users (id), at timestamptz, doc jsonb); create index orders_user_id on orders (user_id);");
         p.schema(&good);
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "orders", &Default::default(), log).await).await, 0, "{}", p.peek());

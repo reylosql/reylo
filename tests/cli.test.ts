@@ -177,11 +177,11 @@ test("the migration commands and reylo run are the binary's, with their output a
 test("schema rules can be allowed on one change or for the project, never by --force", () => {
   const root = project();
   for (const [args, why] of [
-    [["migrate", "deploy", "--allow", "int-key"], /deploy doesn't take --allow/],
-    [["run", "--allow", "int-key", "select 1"], /run doesn't take --allow/],
-    [["db", "push", "--allow="], /--allow needs a rule name/],
-    [["db", "push", "--allow"], /--allow needs a rule name/],
-    [["migrate", "new", "logs", "--allow", "int-key,typo"], /--allow names no rule typo/],
+    [["migrate", "deploy", "--allow"], /deploy doesn't take --allow/],
+    [["migrate", "deploy", "--dry-run", "-a"], /deploy doesn't take --allow/],
+    [["run", "--allow", "select 1"], /run doesn't take --allow/],
+    [["db", "push", "--allow=false"], /push doesn't take --allow=false/],
+    [["migrate", "new", "logs", "--allow", "int-key"], /new doesn't take int-key/],
   ] as const) {
     const result = reylo(root, [...args]);
     assert.equal(result.status, 2, result.err);
@@ -192,11 +192,11 @@ test("schema rules can be allowed on one change or for the project, never by --f
   writeFileSync(schema, readFileSync(schema, "utf8") + "\ncreate table logs (body text);\n");
   const refused = reylo(root, ["db", "push", "--force"]);
   assert.equal(refused.status, 1, refused.err + refused.out);
-  assert.match(refused.out, /reylo db push --allow missing-primary-key/);
+  assert.match(refused.out, /reylo db push --allow\n/);
   const json = reylo(root, ["migrate", "new", "logs", "--json"]);
   assert.equal(json.status, 1, json.err + json.out);
   assert.equal(JSON.parse(json.out).problems[0].code, "breaks-rule");
-  const allowed = reylo(root, ["migrate", "new", "logs", "--allow=int-key,missing-primary-key", "--allow", "missing-primary-key"]);
+  const allowed = reylo(root, ["migrate", "new", "-a", "logs"]);
   assert.equal(allowed.status, 0, allowed.err + allowed.out);
   const dir = join(root, "reylo", "migrations");
   const file = join(dir, readdirSync(dir).find((f) => f.endsWith("_logs.sql"))!);
@@ -230,6 +230,10 @@ test("schema rules can be allowed on one change or for the project, never by --f
   const built = reylo(root, then);
   assert.equal(built.status, 0, built.err + built.out);
   assert.match(built.out, /✓ .*events\.sql/);
+  writeFileSync(join(root, ".reylo.yaml"), "migrate:\n  allow: all\n");
+  const silent = reylo(root, pending);
+  assert.equal(silent.status, 0, silent.err + silent.out);
+  assert.doesNotMatch(silent.out, /no primary key/);
   writeFileSync(query, "select removed from logs");
   const incompatible = reylo(root, then);
   assert.equal(incompatible.status, 1, incompatible.err + incompatible.out);
@@ -240,6 +244,41 @@ test("schema rules can be allowed on one change or for the project, never by --f
   assert.match(reylo(root, ["db", "push"]).err, /migrate.allow.*RULE/);
   assert.equal(reylo(root, ["migrate", "deploy"]).status, 0);
   assert.equal(reylo(root, pending, { env: { RULE: "missing-primary-key" } }).status, 0);
+});
+
+test("a schema allowance covers only lint, and a generated file names only the rules it needed", () => {
+  const root = project();
+  assert.equal(reylo(root, ["migrate", "init"]).status, 0);
+  const schema = join(root, "reylo", "schema.sql");
+  const original = readFileSync(schema, "utf8");
+  const extra = "create table logs (body text);\ncreate index logs_a on logs(body);\ncreate index logs_b on logs(body);\n";
+  writeFileSync(schema, original + "\n" + extra);
+  const config = join(root, ".reylo.yaml");
+  writeFileSync(config, "migrate:\n  allow: [missing-primary-key]\n");
+  const partial = reylo(root, ["db", "push"]);
+  assert.equal(partial.status, 1, partial.out + partial.err);
+  assert.match(partial.out, /redundant index/);
+  assert.doesNotMatch(partial.out, /no primary key/);
+  writeFileSync(config, "migrate:\n  allow: []\n");
+  const allow = reylo(root, ["migrate", "new", "logs", "--allow"]);
+  assert.equal(allow.status, 0, allow.out + allow.err);
+  const dir = join(root, "reylo", "migrations");
+  const file = join(dir, readdirSync(dir).find((f) => f.endsWith("_logs.sql"))!);
+  const sql = readFileSync(file, "utf8");
+  assert.deepEqual(sql.match(/^-- allow: .*$/gm), ["-- allow: missing-primary-key", "-- allow: duplicate-index"]);
+  rmSync(file);
+  writeFileSync(schema, extra);
+  for (const flag of [["--allow"], ["-a"], []]) {
+    if (!flag.length) writeFileSync(config, "migrate:\n  allow: all\n");
+    const drop = reylo(root, ["db", "push", ...flag, "--json"]);
+    assert.equal(drop.status, 1, drop.out + drop.err);
+    assert.match(drop.out, /drops-data/);
+    assert.doesNotMatch(drop.out, /breaks-rule/);
+  }
+  writeFileSync(schema, original + "\n" + extra);
+  const push = reylo(root, ["db", "push"]);
+  assert.equal(push.status, 0, push.out + push.err);
+  assert.doesNotMatch(push.out, /no primary key|redundant index/);
 });
 
 test("reylo migrate init starts a project, and needs nothing in the project file", () => {

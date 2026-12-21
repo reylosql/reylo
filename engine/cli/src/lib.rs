@@ -148,8 +148,7 @@ Commands:
     --rename <old>=<new>   Mark a table or column as renamed
     --blocking             Allow a statement that blocks writes while it reads
                            every row
-    --allow <rules>        Allow comma-separated schema rules for this
-                           change only
+    -a, --allow            Allow new schema lint findings for this change
     --no-strict-checks     Skip the pre-check before split Postgres check
                            constraints
   dev                      Apply pending migrations, rewinding if needed (may
@@ -179,7 +178,7 @@ Commands:
     --drop <names>         Allow dropping these tables, columns or partitions
     --rename <old>=<new>   Mark a table or column as renamed
     --force                Allow every drop
-    --allow <rules>        Allow comma-separated schema rules for this push
+    -a, --allow            Allow new schema lint findings for this push
                            (or every save under --watch)
     --watch                Push again on each save
   reset                    Rebuild this database from the migrations
@@ -236,7 +235,6 @@ struct Args {
     files: Vec<String>,
     drops: Vec<String>,
     renames: Vec<(String, String)>,
-    allows: Vec<String>,
     switches: Vec<String>,
     rest: Vec<String>,
 }
@@ -293,13 +291,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--schema" => out.schemas.push(value()?),
             "--file" | "-f" => out.files.push(value()?),
             "--drop" => out.drops.extend(drop_names(&value()?)),
-            "--allow" => {
-                for name in value().unwrap_or_default().split(',').map(str::trim) {
-                    if !out.allows.iter().any(|a| a == name) {
-                        out.allows.push(name.to_string());
-                    }
-                }
-            }
+            "-a" => out.switches.push("allow".to_string()),
             "--rename" => {
                 let v = value()?;
                 let (old, new) = v.split_once('=').ok_or_else(|| format!("--rename takes <old name>=<new name>, a table as users=accounts or a column as users.bio=about, not {v}"))?;
@@ -315,7 +307,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
 
 /// The project's settings for these commands, `--url` over the file; each needs a database.
 /// `schema` is how the command reads the project's schema ([`SchemaRead`]).
-fn settings(args: &Args, schema: SchemaRead, check_rules: bool) -> Result<(Options, Vec<String>), String> {
+fn settings(args: &Args, schema: SchemaRead, check_rules: bool) -> Result<(Options, Option<Vec<String>>), String> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let project = Project::resolve(&cwd, environment())?;
     let url = match args.values.get("url") {
@@ -331,7 +323,7 @@ fn settings(args: &Args, schema: SchemaRead, check_rules: bool) -> Result<(Optio
     let shadow_url = project.shadow_url()?.map(str::to_string);
     if check_rules {
         project.need("migrate.allow")?;
-        if let Some(name) = project.migrate_allow.iter().find(|n| !reylo_migrate::schema_rule_names().any(|r| r == n.as_str())) {
+        if let Some(name) = project.migrate_allow.iter().flatten().find(|n| !reylo_migrate::schema_rule_names().any(|r| r == n.as_str())) {
             return Err(format!("migrate.allow names no rule {name}: the rules are {}", rule_names()));
         }
     }
@@ -351,7 +343,7 @@ fn settings(args: &Args, schema: SchemaRead, check_rules: bool) -> Result<(Optio
         exclude: exclude.clone(),
         strict_checks: project.config.migrate.strict_checks.unwrap_or(true),
         drift_check: true,
-    }, project.migrate_allow))
+    }, if check_rules { project.migrate_allow } else { None }))
 }
 
 /// How a command reads the project's schema.
@@ -485,9 +477,9 @@ fn group_command_checked(group: &str, args: &[String]) -> Result<i32, String> {
     // What a command doesn't take is refused, never passed over: deploy --dev must not run deploy, and
     // db reset --force must not seem to have overridden anything.
     let takes: &[&str] = match command {
-        "db push" => &["watch", "force"],
+        "db push" => &["watch", "force", "allow"],
         "migrate deploy" => &["dry-run", "no-drift-check"],
-        "migrate new" => &["blocking", "strict-checks", "no-strict-checks"],
+        "migrate new" => &["blocking", "allow", "strict-checks", "no-strict-checks"],
         _ => &[],
     };
     let short = args[..words].join(" ");
@@ -522,15 +514,6 @@ fn group_command_checked(group: &str, args: &[String]) -> Result<i32, String> {
     }
     if !matches!(command, "migrate new" | "db push") && !parsed.renames.is_empty() {
         return refused("--rename");
-    }
-    if !parsed.allows.is_empty() {
-        if !matches!(command, "migrate new" | "db push") {
-            return refused("--allow");
-        }
-        if let Some(name) = parsed.allows.iter().find(|n| !reylo_migrate::schema_rule_names().any(|r| r == n.as_str())) {
-            let why = if name.is_empty() { "--allow needs a rule name".to_string() } else { format!("--allow names no rule {name}: the rules are {}", rule_names()) };
-            return Ok(usage_error(group, args, &format!("reylo {group}: {why}"), ""));
-        }
     }
     if !matches!(command, "migrate init" | "db introspect") && !parsed.schemas.is_empty() {
         return refused("--schema");
@@ -669,7 +652,10 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
             other => Err(reylo_migrate::Error::new(format!("unknown command {other}"))),
         }
     });
-    let result = if check_rules { rt.block_on(reylo_migrate::with_schema_rules(allow, parsed.allows.clone(), run)) } else { rt.block_on(run) };
+    let result = match allow {
+        Some(project) => rt.block_on(reylo_migrate::with_schema_rules(project, has("allow"), run)),
+        None => rt.block_on(run),
+    };
     result.map_err(|e| e.message)
 }
 
@@ -869,10 +855,6 @@ fn run_command(args: &[String]) -> Result<i32, String> {
         return Ok(0);
     }
     let parsed = parse(args)?;
-    if !parsed.allows.is_empty() {
-        eprintln!("reylo run doesn't take --allow (reylo run --help)");
-        return Ok(2);
-    }
     if let Some(flag) = parsed.switches.first() {
         eprintln!("reylo run doesn't take --{flag} (reylo run --help)");
         return Ok(2);

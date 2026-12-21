@@ -144,10 +144,18 @@ macro_rules! migrate_settings {
         #[serde(deny_unknown_fields)]
         struct MigrationFile {
             $($field)*
-            #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "typed_list")]
-            allow: Vec<String>,
+            #[serde(default, skip_serializing, deserialize_with = "typed")]
+            allow: Option<RuleExceptions>,
         }
     };
+}
+
+#[derive(PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase", expecting = "all or a list of rule names")]
+enum RuleExceptions {
+    All,
+    #[serde(untagged)]
+    Names(Vec<String>),
 }
 
 migrate_settings! {
@@ -461,11 +469,12 @@ pub fn read(text: &str, variables: Variables) -> Result<Project, ConfigError> {
     read_with_rules(text, variables).map(|(project, _)| project)
 }
 
-/// The same read, also keeping the CLI's schema rule exceptions.
+/// The same read, also keeping the CLI's schema rule exceptions. An empty list
+/// checks every rule; `None` disables the checks (`migrate.allow: all`).
 #[doc(hidden)]
-pub fn read_with_rules(text: &str, variables: Variables) -> Result<(Project, Vec<String>), ConfigError> {
+pub fn read_with_rules(text: &str, variables: Variables) -> Result<(Project, Option<Vec<String>>), ConfigError> {
     if blank(text) {
-        return Ok((Project::default(), Vec::new()));
+        return Ok((Project::default(), Some(Vec::new())));
     }
     let (masked, project) = Masked::parse::<ProjectSettings<MigrationFile>>(text, variables)?;
     // The generators as the file writes them, so that a variable set empty refuses only the command that runs it.
@@ -885,7 +894,7 @@ impl Masked {
     /// only other hosts read: the environment's, then the files', and for `env` the environment's
     /// alone; a command key's left as written for its host. The keys of a mapping are given back as
     /// written.
-    fn substituted(&self, project: ProjectSettings<MigrationFile>, variables: Variables) -> Result<(Project, Vec<String>), ConfigError> {
+    fn substituted(&self, project: ProjectSettings<MigrationFile>, variables: Variables) -> Result<(Project, Option<Vec<String>>), ConfigError> {
         fn walk(value: &mut yaml_serde::Value, key: &str, text: &mut dyn FnMut(&str, &str) -> String, name: &dyn Fn(&str) -> String) {
             use yaml_serde::Value;
             match value {
@@ -934,10 +943,11 @@ impl Masked {
             }
         }
         let mut project = project;
-        let mut allow = std::mem::take(&mut project.migrate.allow);
-        for rule in &mut allow {
-            *rule = text("migrate.allow", rule);
-        }
+        let allow = match project.migrate.allow.take() {
+            None => Some(Vec::new()),
+            Some(RuleExceptions::All) => None,
+            Some(RuleExceptions::Names(rules)) => Some(rules.iter().map(|rule| text("migrate.allow", rule)).collect()),
+        };
         let mut value = yaml_serde::to_value(&project).expect("the project serializes");
         walk(&mut value, "", &mut text, &name);
         let own: Project = yaml_serde::from_value(value).map_err(|e| ConfigError { message: message(&e), start: 0, end: 0, unset: None })?;
@@ -1010,11 +1020,18 @@ mod tests {
         assert_eq!(on.migrate.strict_checks, Some(true));
         assert!(parse("migrate:\n  strict_checks: always\n").is_err());
         let (_, rules) = read_with_rules("migrate:\n  allow: [missing-primary-key, int-key]\n", Variables::default()).unwrap();
-        assert_eq!(rules, ["missing-primary-key", "int-key"]);
+        assert_eq!(rules.unwrap(), ["missing-primary-key", "int-key"]);
         let (project, rules) = read_with_rules("migrate:\n  allow: [${RULE:-int-key}]\n  strict_checks: true\n", Variables::default()).unwrap();
-        assert_eq!(rules, ["int-key"]);
+        assert_eq!(rules.unwrap(), ["int-key"]);
         assert_eq!(project.migrate, Migrate { schema: None, exclude: Exclude::default(), strict_checks: Some(true) });
         assert!(parse("migrate:\n  allow: true\n").is_err());
+        assert!(parse("migrate: { allow: any }").is_err());
+        for text in ["", "migrate: {}", "migrate: { allow: [] }"] {
+            assert_eq!(read_with_rules(text, Variables::default()).unwrap().1, Some(vec![]));
+        }
+        for text in ["migrate: { allow: all }", "migrate:\n  allow: ${RULES:-all}\n"] {
+            assert_eq!(read_with_rules(text, Variables::default()).unwrap().1, None);
+        }
         assert!(parse("migrate:\n  lock: true\n").is_err(), "the lock is always kept, and needs no setting");
         assert_eq!(parse("shadow_url: null\n").unwrap().shadow_url, None, "null is the default the docs show");
     }

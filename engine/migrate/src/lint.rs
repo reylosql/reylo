@@ -4,9 +4,8 @@
 //! rule says what the database holds, never what a statement's text looks like. A change is held to
 //! what it adds: the findings after it that weren't there before ([`added`]), so a schema that broke
 //! a rule before a project began never blocks one. Structural findings are refused, type preferences
-//! are warnings. Allow a rule with `--allow <rule>` for one migration or push, `migrate.allow` for every
-//! one, and in a migration's file a line `-- allow: <rule>`, which `reylo migrate new --allow` writes
-//! and the dry run reads.
+//! are warnings. `--allow` accepts the current change, `migrate.allow` silences rules project-wide.
+//! A file's `-- allow: <rule>` lines name only the rules the change needed to allow.
 
 use crate::catalog;
 use crate::db::Db;
@@ -16,19 +15,19 @@ use std::collections::BTreeMap;
 // Only commands the CLI runs opt in. Keep both sources of exceptions out of the public
 // Options and Choices literals, including those of hosts built without the CLI.
 tokio::task_local! {
-    static RULES: (Vec<String>, Vec<String>);
+    static RULES: (Vec<String>, bool);
 }
 
-pub async fn with_schema_rules<F: std::future::Future>(project: Vec<String>, change: Vec<String>, run: F) -> F::Output {
-    RULES.scope((project, change), run).await
+pub async fn with_schema_rules<F: std::future::Future>(project: Vec<String>, allow: bool, run: F) -> F::Output {
+    RULES.scope((project, allow), run).await
 }
 
 pub fn schema_rule_names() -> impl Iterator<Item = &'static str> {
     Rule::ALL.into_iter().map(Rule::name)
 }
 
-pub(crate) fn allowances() -> Vec<String> {
-    RULES.try_with(|(_, change)| change.clone()).unwrap_or_default()
+pub(crate) fn allowed() -> bool {
+    RULES.try_with(|(_, allow)| *allow).unwrap_or(false)
 }
 
 /// A rule a schema change is held to.
@@ -45,7 +44,7 @@ pub(crate) enum Rule {
 impl Rule {
     pub const ALL: [Rule; 6] = [Rule::MissingPrimaryKey, Rule::IntKey, Rule::UnindexedForeignKey, Rule::TimestampWithoutTimeZone, Rule::JsonNotJsonb, Rule::DuplicateIndex];
 
-    /// Its name, as `--allow`, `migrate.allow` and a file's `-- allow:` line write it.
+    /// Its name, as `migrate.allow` and a file's `-- allow:` line write it.
     pub fn name(self) -> &'static str {
         match self {
             Rule::MissingPrimaryKey => "missing-primary-key",

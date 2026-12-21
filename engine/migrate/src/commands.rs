@@ -10909,13 +10909,13 @@ fn create_command(asked: &Asked, choices: &Choices, more_drops: &[String], renam
 
 fn command_line(asked: &Asked, choices: &Choices, more_drops: &[String], renames: &[(String, String)], force: bool) -> String {
     #[cfg(feature = "cli")]
-    let allow = crate::lint::allowances();
+    let allow = crate::lint::allowed();
     #[cfg(not(feature = "cli"))]
-    let allow = Vec::new();
-    command_with_rules(asked, choices, more_drops, renames, force, &allow)
+    let allow = false;
+    command_with_rules(asked, choices, more_drops, renames, force, allow)
 }
 
-fn command_with_rules(asked: &Asked, choices: &Choices, more_drops: &[String], renames: &[(String, String)], force: bool, allow: &[String]) -> String {
+fn command_with_rules(asked: &Asked, choices: &Choices, more_drops: &[String], renames: &[(String, String)], force: bool, allow: bool) -> String {
     let mut drops: Vec<&String> = Vec::new();
     for name in choices.drop.iter().chain(more_drops) {
         if !drops.contains(&name) {
@@ -10930,8 +10930,8 @@ fn command_with_rules(asked: &Asked, choices: &Choices, more_drops: &[String], r
     if choices.blocking {
         flags.push("--blocking".to_string());
     }
-    if !allow.is_empty() {
-        flags.push(format!("--allow {}", allow.join(",")));
+    if allow {
+        flags.push("--allow".to_string());
     }
     match choices.strict_checks {
         Some(true) => flags.push("--strict-checks".to_string()),
@@ -11305,29 +11305,17 @@ fn guess_problem(guesses: &[Guess], drops: &[(String, String, Option<String>)], 
     problem.fix("Add the flags you picked to", &[&create_command(asked, stated, &rest, &[])])
 }
 
-/// What `added` breaks that neither `choices` nor the project file allows, one refusal for each rule,
-/// each with the command that allows it; with several, the last also allows them all. `target` is
-/// where the schema is written, `reylo/schema.sql`.
+/// One refusal per blocking rule, with one command to allow this change.
 #[cfg(feature = "cli")]
 fn rule_problems(added: &[crate::lint::Found], asked: &Asked, choices: &Choices, target: &str, log: Log<'_>) -> Vec<Problem> {
-    use crate::lint::Rule;
-    let allowances = crate::lint::allowances();
-    let allowed = |rule: Rule| allowances.iter().any(|n| n == rule.name());
-    let mut rules: Vec<Rule> = added.iter().map(|f| f.rule).filter(|r| !allowed(*r)).collect();
-    rules.dedup();
-    let allowing = |more: &[Rule]| {
-        let mut allow = allowances.clone();
-        for rule in more {
-            if !allow.iter().any(|n| n == rule.name()) {
-                allow.push(rule.name().to_string());
-            }
-        }
-        command_with_rules(asked, choices, &[], &[], false, &allow)
-    };
-    let mut problems: Vec<Problem> = rules
-        .iter()
-        .filter_map(|rule| {
-            let shown: Vec<&str> = added.iter().filter(|f| f.rule == *rule).map(|f| f.shown.as_str()).collect();
+    if crate::lint::allowed() {
+        return vec![];
+    }
+    let mut problems: Vec<Problem> = added
+        .chunk_by(|a, b| a.rule == b.rule)
+        .filter_map(|group| {
+            let rule = group[0].rule;
+            let shown: Vec<&str> = group.iter().map(|f| f.shown.as_str()).collect();
             let title = match shown.as_slice() {
                 [one] => format!("This {} adds {}: {one}", asked.subject, rule.one()),
                 many => format!("This {} adds {} {}", asked.subject, many.len(), rule.plural()),
@@ -11338,16 +11326,15 @@ fn rule_problems(added: &[crate::lint::Found], asked: &Asked, choices: &Choices,
                 for line in lines {
                     log(&line);
                 }
-                log(&format!("  {}\n  {} in {target}, or silence with --allow {}", rule.why(), rule.fix(), rule.name()));
+                log(&format!("  {}\n  {} in {target}, or silence with --allow", rule.why(), rule.fix()));
                 return None;
             }
-            Some(Problem::new("breaks-rule", title).lines(lines).note(rule.why()).fix(format!("{} in {target}, or allow it", rule.fix()), &[&allowing(&[*rule])]))
+            Some(Problem::new("breaks-rule", title).lines(lines).note(rule.why()).note(format!("{} in {target}", rule.fix())))
         })
         .collect();
-    if problems.len() > 1 {
-        let last = problems.pop().expect("a problem");
-        rules.retain(|r| r.blocks());
-        problems.push(last.fix("Allow them all", &[&allowing(&rules)]));
+    if let Some(last) = problems.pop() {
+        let title = if problems.is_empty() { "Allow new schema lint findings for this change" } else { "Allow all new schema lint findings for this change" };
+        problems.push(last.fix(title, &[&command_with_rules(asked, choices, &[], &[], false, true)]));
     }
     problems
 }
@@ -11355,8 +11342,10 @@ fn rule_problems(added: &[crate::lint::Found], asked: &Asked, choices: &Choices,
 /// The lines under a written migration or a push for each finding it adds that `--allow` allowed.
 #[cfg(feature = "cli")]
 fn allowed_notes(added: &[crate::lint::Found]) -> Vec<String> {
-    let allow = crate::lint::allowances();
-    added.iter().filter(|f| f.rule.blocks() && allow.iter().any(|n| n == f.rule.name())).map(|f| format!("  {} adds {}: {}, which --allow {} allows", paint("yellow", "!"), f.rule.one(), f.shown, f.rule.name())).collect()
+    if !crate::lint::allowed() {
+        return vec![];
+    }
+    added.iter().filter(|f| f.rule.blocks()).map(|f| format!("  {} adds {}: {} ({}, allowed by --allow)", paint("yellow", "!"), f.rule.one(), f.shown, f.rule.name())).collect()
 }
 
 /// The refusal of a migration that holds a lock blocking writes to a table with rows while it
@@ -12263,10 +12252,9 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
         };
         // The allowance is for this plan. Any of its files can introduce the finding, including
         // a later statement split off for MySQL's implicit commits or a lock-safe Postgres change.
-        let allow = crate::lint::allowances();
-        let mut allowing: Vec<crate::lint::Rule> = broken.iter().map(|f| f.rule).filter(|r| allow.iter().any(|n| n == r.name())).collect();
-        allowing.dedup();
-        if !allowing.is_empty() {
+        if crate::lint::allowed() && !broken.is_empty() {
+            let mut allowing: Vec<_> = broken.iter().map(|f| f.rule).collect();
+            allowing.dedup();
             let header = format!("{}\n", allowing.iter().map(|r| crate::lint::allow_line(*r)).collect::<Vec<_>>().join("\n"));
             for text in &mut texts {
                 text.insert_str(0, &header);
