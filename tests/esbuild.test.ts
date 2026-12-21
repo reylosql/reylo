@@ -166,6 +166,28 @@ test("a build whose onDispose throws, as Bun.build's before Bun 1.5 does, makes 
   }
 });
 
+test("a failed load is thrown to a Bun builder, which before Bun 1.5 hides an errors-only result's message", async () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-esbuild-bun-failure-"));
+  writeFileSync(join(root, "package.json"), "{}\n");
+  writeFileSync(join(root, ".reylo.yaml"), "direct_url: file:./app.db\n");
+  writeFileSync(join(root, "q.sql"), "select * from no_such_table");
+  new DatabaseSync(join(root, "app.db")).close();
+  const results: unknown[] = [];
+  // Bun.build's builder: esbuild's initialOptions, and Bun's own config.
+  const wrapped: Plugin = { name: "bun-builder", setup(host) {
+    reylo().setup({ ...host, config: {}, onLoad(options, callback) {
+      host.onLoad(options, async (args) => { const result = await callback(args); results.push(result); return result; });
+    } });
+  } };
+  try {
+    await assert.rejects(build({ absWorkingDir: root, entryPoints: ["q.sql"], bundle: true, external: ["reylo"], write: false, logLevel: "silent", plugins: [wrapped] }), /no such table: no_such_table/);
+    assert.deepEqual(results, []);
+  } finally {
+    await releaseConnections();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("esbuild retries signal creation on a later build", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "reylo-esbuild-retry-signal-"));
   writeFileSync(join(root, "package.json"), "{}\n");
