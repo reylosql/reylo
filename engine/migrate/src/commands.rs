@@ -6754,9 +6754,9 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
         .iter()
         .filter_map(|(rule, files)| {
             let (title, lines, place) = if files.len() == 1 {
-                (format!("{} adds {}", files.first().unwrap(), rule.one()), vec![], "the file")
+                (format!("Migration {} adds {}", files.first().unwrap(), rule.one()), vec![], "the file")
             } else {
-                (format!("{} pending migrations add {}", files.len(), rule.plural()), files.iter().map(|f| format!("    {f}")).collect(), "each file")
+                (format!("These {} pending migrations add {}", files.len(), rule.plural()), files.iter().map(|f| format!("    {f}")).collect(), "each file")
             };
             if !rule.blocks() {
                 log(&format!("{} {title}", paint("yellow", "!")));
@@ -6770,7 +6770,7 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
                 .lines(lines)
                 .note(rule.why())
                 .note(format!("{} before deploying", rule.fix()))
-                .fix(format!("Or allow it at the top of {place}"), &[&crate::lint::allow_line(*rule)]))
+                .fix(format!("Allow this rule at the top of {place}"), &[&crate::lint::allow_line(*rule)]))
         })
         .collect();
     if !breaks.is_empty() {

@@ -130,8 +130,37 @@ pub(crate) struct Subject {
     table: String,
     columns: Vec<String>,
     parent: Option<String>,
+    referenced: Vec<String>,
+    expression: Vec<Part>,
+    predicate: Vec<Part>,
     // The non-column parts of the key and which surplus copy it is, never a name.
     index: Option<(String, usize)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Part {
+    Column(String),
+    Text(String),
+}
+
+impl Subject {
+    // The same column can appear in a key, its filter, and both ends of a self-reference.
+    fn map_columns(&mut self, mut edit: impl FnMut(&str, &mut String) -> Option<()>) -> Option<()> {
+        for c in &mut self.columns {
+            edit(&self.table, c)?;
+        }
+        for part in self.expression.iter_mut().chain(&mut self.predicate) {
+            if let Part::Column(c) = part {
+                edit(&self.table, c)?;
+            }
+        }
+        if let Some(parent) = &self.parent {
+            for c in &mut self.referenced {
+                edit(parent, c)?;
+            }
+        }
+        Some(())
+    }
 }
 
 pub(crate) type Findings = BTreeMap<(Rule, Subject), String>;
@@ -151,13 +180,12 @@ impl Change {
     pub(crate) fn follow(&mut self, table: &str, column: Option<&str>, new: Option<&str>) {
         self.current = std::mem::take(&mut self.current).into_iter().filter_map(|((rule, mut key), origin)| {
             if let Some(column) = column {
-                if key.table == table {
-                    for c in &mut key.columns {
-                        if c == column {
-                            *c = new?.to_string();
-                        }
+                key.map_columns(|owner, c| {
+                    if owner == table && c == column {
+                        *c = new?.to_string();
                     }
-                }
+                    Some(())
+                })?;
             } else {
                 if key.table == table {
                     key.table = new?.to_string();
@@ -189,14 +217,15 @@ pub(crate) fn added(before: Findings, after: Findings, tables: &[(String, String
     for (old, new, _) in tables {
         change.follow(old.trim_start_matches("table "), None, Some(new.trim_start_matches("table ")));
     }
-    change.current = change.current.into_iter().map(|((rule, mut key), origin)| {
-        for c in &mut key.columns {
-            let prefix = format!("column {}.", key.table);
+    change.current = change.current.into_iter().filter_map(|((rule, mut key), origin)| {
+        key.map_columns(|owner, c| {
+            let prefix = format!("column {owner}.");
             if let Some(new) = columns.get(&format!("{prefix}{c}")).and_then(|id| id.strip_prefix(&prefix)) {
                 *c = new.to_string();
             }
-        }
-        ((rule, key), origin)
+            Some(())
+        })?;
+        Some(((rule, key), origin))
     }).collect();
     change.step(0, after);
     change.added().map(|(_, f)| f).collect()
@@ -245,18 +274,26 @@ pub(crate) async fn read(db: &mut Db, replay: bool) -> Result<Findings, Error> {
                 Some(ns) if ns != r.text("own_schema") => format!("{}.{}", name(ns), name(t)),
                 _ => name(t),
             };
-            let key = if let Some(id) = r.get("physical").filter(|_| replay) {
+            let physical = r.get("physical").filter(|_| replay);
+            let mut key = if let Some(id) = physical {
                 Subject { table: id.to_string(), ..Default::default() }
             } else {
+                let names = |json: &str| -> Result<Vec<String>, Error> {
+                    Ok(serde_json::from_str::<Vec<String>>(json).map_err(|e| Error::new(e.to_string()))?.iter().map(|s| name(s)).collect())
+                };
                 let columns = match r.get("cols_json") {
-                    Some(json) => serde_json::from_str::<Vec<String>>(json).map_err(|e| Error::new(e.to_string()))?.iter().map(|s| name(s)).collect(),
+                    Some(json) => names(json)?,
                     None => r.get("col_name").map(name).into_iter().collect(),
                 };
-                Subject { table: table("ns", r.text("tbl")), columns, parent: r.get("parent_name").map(|p| table("parent_ns", p)), index: None }
+                let referenced = r.get("ref_json").map(names).transpose()?.unwrap_or_default();
+                Subject { table: table("ns", r.text("tbl")), columns, parent: r.get("parent_name").map(|p| table("parent_ns", p)), referenced, ..Default::default() }
             };
             // An index can match several peers. Count it once, but keep distinct
             // surplus copies: adding a third index is another finding.
             let entry = if rule == Rule::DuplicateIndex {
+                if !index_terms(&mut key, db.dialect(), &r, physical.is_some())? {
+                    continue;
+                }
                 copies.entry((key, r.text("attrs").to_string())).or_default().entry(r.text("idx").to_string()).or_default()
             } else {
                 out.entry((rule, key)).or_default()
@@ -275,6 +312,49 @@ pub(crate) async fn read(db: &mut Db, replay: bool) -> Result<Findings, Error> {
         }
     }
     Ok(out)
+}
+
+// A catalog prints column names in expressions and filters. Keep the columns
+// separate from the surrounding SQL so a rename follows them, not a literal,
+// function, type or collation that happens to have the same spelling.
+fn index_terms(key: &mut Subject, d: Dialect, row: &crate::db::Row, physical: bool) -> Result<bool, Error> {
+    use crate::sql::{tokenize, TokenKind};
+    let Some(refs) = row.get("refs") else { return Ok(true) };
+    let refs: BTreeMap<String, String> = serde_json::from_str(refs).map_err(|e| Error::new(e.to_string()))?;
+    let terms = |sql: &str| {
+        let tokens = tokenize(sql, d);
+        // SQLite stores the entire CREATE INDEX. Compare from the key list,
+        // leaving out the index and table names.
+        let tokens = if d == Dialect::Sqlite {
+            &tokens[tokens.iter().position(|t| t.text == "(").unwrap_or(tokens.len())..]
+        } else {
+            &tokens[..]
+        };
+        tokens.iter().enumerate().map(|(i, t)| {
+            let name = match d {
+                Dialect::Sqlite => crate::diff::sqlite::name_of(t),
+                _ => matches!(t.kind, TokenKind::Word | TokenKind::Quoted).then(|| t.text.clone()),
+            };
+            let prior = i.checked_sub(1).map(|j| &tokens[j]);
+            if !tokens.get(i + 1).is_some_and(|n| matches!(n.text.as_str(), "(" | "."))
+                && !prior.is_some_and(|p| p.text == "::" || matches!(p.upper().as_str(), "COLLATE" | "AS"))
+            {
+                if let Some((name, id)) = name.as_ref().and_then(|n| refs.get_key_value(n)) {
+                    return Part::Column(if physical {
+                        id.clone()
+                    } else if d == Dialect::Sqlserver {
+                        crate::diff::sqlserver::ident(&name[1..name.len() - 1].replace("]]", "]"))
+                    } else {
+                        name.clone()
+                    });
+                }
+            }
+            Part::Text(t.text.clone())
+        }).collect::<Vec<_>>()
+    };
+    key.expression = terms(row.text("expr"));
+    key.predicate = terms(row.text("predicate"));
+    Ok(d != Dialect::Sqlite || !key.expression.is_empty() && key.expression == terms(row.text("peer")))
 }
 
 fn postgres() -> Vec<(Rule, String)> {
@@ -312,6 +392,8 @@ fn postgres() -> Vec<(Rule, String)> {
             // compares the child column with a parameter, using the child's collation.
             format!(
                 "select format('%I.%I', n.nspname, c.relname) as tbl, cols.cols_json, format('%I.%I', pn.nspname, p.relname) as parent_name,
+                   (select json_agg(quote_ident(a.attname) order by x.n)::text from unnest(k.confkey) with ordinality x(num, n)
+                    join pg_attribute a on a.attrelid = k.confrelid and a.attnum = x.num) as ref_json,
                    format('%s:%s:%s:%s', c.oid, k.conkey, p.oid, k.confkey) as physical,
                    format('%s (%s) → %s', c.oid::regclass, cols.names, k.confrelid::regclass) as shown
                  from pg_constraint k join pg_class c on c.oid = k.conrelid join pg_namespace n on n.oid = c.relnamespace
@@ -341,7 +423,11 @@ fn postgres() -> Vec<(Rule, String)> {
                    format('%s:%s', c.oid, i.indkey) as physical, format('%s, as %s', i.indexrelid::regclass, j.indexrelid::regclass) as shown,
                    (select json_agg(coalesce(quote_ident(a.attname), '') order by k.pos)::text
                     from unnest(i.indkey) with ordinality k(num, pos) left join pg_attribute a on a.attrelid = c.oid and a.attnum = k.num) as cols_json,
-                   json_build_array(am.amname, i.indnkeyatts, i.indoption::text, pg_get_expr(i.indexprs, c.oid), pg_get_expr(i.indpred, c.oid),
+                   pg_get_expr(i.indexprs, c.oid) as expr, pg_get_expr(i.indpred, c.oid) as predicate,
+                   case when i.indexprs is not null or i.indpred is not null then
+                     (select json_object_agg(quote_ident(a.attname), a.attnum::text)::text from pg_attribute a
+                      where a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped) end as refs,
+                   json_build_array(am.amname, i.indnkeyatts, i.indoption::text,
                      (select json_agg(json_build_array(ns.nspname, op.opcname, cn.nspname, co.collname) order by k.pos)
                       from generate_series(0, i.indnkeyatts - 1) k(pos)
                       join pg_opclass op on op.oid = i.indclass[k.pos] join pg_namespace ns on ns.oid = op.opcnamespace
@@ -418,11 +504,34 @@ async fn sqlite_lookup(db: &mut Db, key: &crate::db::Row) -> Result<bool, Error>
     if ops.iter().any(|op| matches!(op.text("opcode"), "OpenAutoindex" | "SeekGT" | "SeekLT")) {
         return Ok(false);
     }
-    Ok(ops.iter().any(|op| match op.text("opcode") {
+    Ok(ops.iter().enumerate().any(|(i, op)| match op.text("opcode") {
         "SeekRowid" => pairs.len() == 1,
         // Turso writes the key register range in the comment instead of its width in P4.
         "SeekGE" | "SeekLE" if db.is_turso() => op.text("p3").parse::<usize>().is_ok_and(|first| op.text("comment") == format!("key=[{first}..{}]", first + pairs.len() - 1)),
-        "SeekGE" | "SeekLE" => op.text("p4").parse() == Ok(pairs.len()),
+        "SeekGE" | "SeekLE" => {
+            let (Ok(first), Ok(width)) = (op.text("p3").parse::<usize>(), op.text("p4").parse::<usize>()) else { return false };
+            if width < pairs.len() {
+                return false;
+            }
+            // SQLite may bind a column twice, e.g. an INTEGER PRIMARY KEY and the
+            // implicit rowid at the end of its index. Count distinct inputs, not
+            // registers: an index on (x, x) doesn't cover (x, y).
+            let mut inputs = BTreeMap::new();
+            for load in &ops[..i] {
+                let (reg, source) = match load.text("opcode") {
+                    "Column" => (load.text("p3"), load.text("p2")),
+                    "Rowid" => (load.text("p2"), "rowid"),
+                    _ => continue,
+                };
+                if let Ok(n) = reg.parse::<usize>() {
+                    if (first..first + width).contains(&n) {
+                        inputs.insert(n, (load.text("p1"), source));
+                    }
+                }
+            }
+            let distinct = inputs.values().collect::<std::collections::BTreeSet<_>>().len();
+            width - inputs.len() + distinct == pairs.len()
+        }
         _ => false,
     }))
 }
@@ -431,10 +540,11 @@ fn sqlite(turso: bool) -> Vec<(Rule, String)> {
     // Turso's own engine doesn't take the optional schema argument to a pragma.
     let main = if turso { "" } else { ", 'main'" };
     let tables = format!("select name from pragma_table_list where schema = 'main' and type = 'table' and {}", catalog::sqlite_project("name"));
-    // Each index's columns in order, by name; an index over an expression, or partial, isn't read.
+    // The pragma has no expression or predicate text. For those candidates
+    // compare the stored definitions as well, before counting a duplicate.
     let indexes = format!(
         "select t.name as t, l.name as i, l.\"unique\" as u, l.origin as o, l.partial as p,
-           (select json_group_array(v) from (select x.name as v from pragma_index_xinfo(l.name) x where x.key = 1 order by x.seqno)) as names,
+           (select json_group_array(v) from (select coalesce(x.name, '') as v from pragma_index_xinfo(l.name) x where x.key = 1 order by x.seqno)) as names,
            (select group_concat(v, ',') from (select x.\"desc\" || ' ' || hex(x.coll) as v from pragma_index_xinfo(l.name) x where x.key = 1 order by x.seqno)) as attrs,
            (select count(*) from pragma_index_xinfo(l.name) x where x.key = 1 and x.name is null) as exprs
          from ({tables}) t, pragma_index_list(t.name) l"
@@ -449,7 +559,8 @@ fn sqlite(turso: bool) -> Vec<(Rule, String)> {
                    from ({tables}) t cross join pragma_foreign_key_list(t.name{main}) f
                    left join pragma_table_xinfo(f.\"table\"{main}) p on case when f.\"to\" is null then p.pk = f.seq + 1 else p.name = f.\"to\" collate nocase end
                    order by t.name, f.id, f.seq)
-                 select tbl, json_group_array(col) as cols_json, parent as parent_name, json_group_array(json_array(col, target)) as pairs,
+                 select tbl, json_group_array(col) as cols_json, parent as parent_name, json_group_array(coalesce(target, '')) as ref_json,
+                   json_group_array(json_array(col, target)) as pairs,
                    tbl || ' (' || group_concat(col, ', ') || ') → ' || parent as shown from fk group by tbl, id, parent"
             ),
         ),
@@ -457,9 +568,12 @@ fn sqlite(turso: bool) -> Vec<(Rule, String)> {
             Rule::DuplicateIndex,
             format!(
                 "with ix as ({indexes})
-                 select i.t as tbl, i.i as idx, i.names as cols_json, i.attrs, i.i || ', as ' || j.i as shown
+                 select i.t as tbl, i.i as idx, i.names as cols_json, i.attrs, i.i || ', as ' || j.i as shown,
+                   case when i.exprs > 0 or i.p = 1 then (select json_group_object(lower(name), cast(cid as text)) from pragma_table_xinfo(i.t)) end as refs,
+                   (select sql from main.sqlite_schema where type = 'index' and name = i.i) as expr,
+                   (select sql from main.sqlite_schema where type = 'index' and name = j.i) as peer
                  from ix i join ix j on j.t = i.t and j.i <> i.i and j.names = i.names and j.attrs = i.attrs
-                 where i.p = 0 and j.p = 0 and i.exprs = 0 and j.exprs = 0
+                 where i.p = j.p and i.exprs = j.exprs
                    and i.u = 0 and (j.u = 1 or i.i > j.i)"
             ),
         ),
@@ -467,7 +581,7 @@ fn sqlite(turso: bool) -> Vec<(Rule, String)> {
 }
 
 fn sqlserver() -> Vec<(Rule, String)> {
-    let own = format!("t.is_ms_shipped = 0 and {}", catalog::not_history("t.name"));
+    let own = format!("t.is_ms_shipped = 0 and t.temporal_type <> 1 and {}", catalog::not_history("t.name"));
     // Each index's key columns in order, and its included columns, with its filter.
     let indexes = "select i.object_id as o, i.index_id as id, i.name as i, i.is_unique as u, i.type as ty, coalesce(i.filter_definition, '') as f,
            (select string_agg(cast(c.column_id as varchar(10)) + case when c.is_descending_key = 1 then 'd' else '' end, ',') within group (order by c.key_ordinal) from sys.index_columns c where c.object_id = i.object_id and c.index_id = i.index_id and c.is_included_column = 0) as cols,
@@ -492,12 +606,13 @@ fn sqlserver() -> Vec<(Rule, String)> {
         (
             Rule::UnindexedForeignKey,
             format!(
-                "select schema_name() as own_schema, s.name as ns, t.name as tbl, '[' + cols.names + ']' as cols_json,
+                "select schema_name() as own_schema, s.name as ns, t.name as tbl, '[' + cols.names + ']' as cols_json, '[' + cols.targets + ']' as ref_json,
                    concat(t.object_id, ':', cols.pairs, ':', k.referenced_object_id) as physical,
                    object_schema_name(k.referenced_object_id) as parent_ns, object_name(k.referenced_object_id) as parent_name,
                    t.name + ' (' + cols.shown + N') → ' + object_name(k.referenced_object_id) as shown
                  from sys.foreign_keys k join sys.tables t on t.object_id = k.parent_object_id join sys.schemas s on s.schema_id = t.schema_id
                  cross apply (select string_agg(N'\"' + string_escape(c.name, 'json') + N'\"', ',') within group (order by fc.constraint_column_id) as names,
+                     string_agg(cast(N'\"' + string_escape(col_name(fc.referenced_object_id, fc.referenced_column_id), 'json') + N'\"' as nvarchar(max)), ',') within group (order by fc.constraint_column_id) as targets,
                      string_agg(concat(fc.parent_column_id, '.', fc.referenced_column_id), ',') within group (order by fc.constraint_column_id) as pairs,
                      string_agg(cast(c.name as nvarchar(max)), ', ') within group (order by fc.constraint_column_id) as shown
                    from sys.foreign_key_columns fc join sys.columns c on c.object_id = fc.parent_object_id and c.column_id = fc.parent_column_id where fc.constraint_object_id = k.object_id) cols
@@ -515,7 +630,9 @@ fn sqlserver() -> Vec<(Rule, String)> {
             format!(
                 "with ix as ({indexes})
                  select schema_name() as own_schema, s.name as ns, t.name as tbl, i.i as idx, concat(i.o, ':', i.cols, ':', i.inc) as physical,
-                   '[' + parts.names + ']' as cols_json, concat(i.ty, ':', parts.flags, ':', i.f) as attrs, i.i + ', as ' + j.i as shown
+                   '[' + parts.names + ']' as cols_json, concat(i.ty, ':', parts.flags) as attrs, i.i + ', as ' + j.i as shown, i.f as predicate,
+                   case when i.f <> '' then (select N'{{' + string_agg(cast(N'\"' + string_escape(quotename(c.name), 'json') + N'\":\"' + cast(c.column_id as nvarchar(12)) + N'\"' as nvarchar(max)), ',') + N'}}'
+                     from sys.columns c where c.object_id = i.o) end as refs
                  from ix i join ix j on j.o = i.o and j.id <> i.id and j.cols = i.cols and coalesce(j.inc, '') = coalesce(i.inc, '') and j.f = i.f and j.ty = i.ty
                  join sys.tables t on t.object_id = i.o join sys.schemas s on s.schema_id = t.schema_id
                  cross apply (select string_agg(cast(N'\"' + string_escape(c.name, 'json') + N'\"' as nvarchar(max)), ',') within group (order by k.is_included_column, k.key_ordinal, c.name) as names,
