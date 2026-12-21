@@ -2078,6 +2078,12 @@ impl Analyzer<'_> {
 
     /// A column reference: through the cursor to a subquery's column, or the table column itself.
     fn column_ref(&self, n: &Node, scope: &ScopeStack) -> Fact {
+        // A column that SQLite 3.54 reads from one table and an app's earlier SQLite from another
+        // of another declared type: neither type holds on both, so it is the value of any type,
+        // and NULL where t has no row.
+        if n.releases_differ {
+            return Fact::unknown();
+        }
         // RETURNING's read of a column the statement wrote a non-null value to in every row it
         // returns, where no BEFORE trigger fires on the write ([`Analyzer::written_non_null`]): no
         // trigger can assign NEW, and RETURNING reports the row before any AFTER trigger runs. A
@@ -5346,6 +5352,41 @@ mod tests {
         // `concat` skips NULLs; `concat_ws` is NULL only for a NULL separator.
         let concat = analysis("select concat(email, 'x') as c, concat_ws(',', email) as w, concat_ws(email, 'a') as n from users");
         assert_eq!((col(&concat, "c").1, col(&concat, "w").1, col(&concat, "n").1), (false, false, true));
+    }
+
+    #[test]
+    fn a_qualified_star_beside_a_right_or_full_using_holds_on_every_release() {
+        // SQLite 3.54 reads `t.*`'s column of a later RIGHT or FULL JOIN's USING (or NATURAL) as
+        // t's own, NULL where t has no row; every earlier release reads the column the USING
+        // merges. Where the joined tables declare it with different types it is either: unknown.
+        let ddl = [
+            "create table accounts (id integer primary key, name text not null) strict",
+            "create table imports (id text not null primary key, note text) strict",
+            "create table users (id integer primary key, name text not null)",
+            "create table posts (id integer primary key, title text not null)",
+            "create view star_imports as select accounts.* from accounts right join imports using (id)",
+        ]
+        .map(String::from);
+        let typed = |sql: &str, name: &str| {
+            let a = analyze_ddl(sql, &ddl, &Extras::default()).analysis;
+            assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
+            col(&a, name)
+        };
+        for sql in [
+            "select accounts.* from accounts right join imports using (id)",
+            "select accounts.* from accounts full join imports using (id)",
+            "select accounts.* from accounts natural right join imports",
+            "select * from star_imports",
+            "select s.id from (select accounts.* from accounts right join imports using (id)) s",
+        ] {
+            assert_eq!(typed(sql, "id"), ("unknown".into(), true), "{sql}");
+        }
+        // Of one declared type, t's own column; an explicit reference and the other columns of
+        // `t.*`, which every release reads alike, keep theirs; and a LEFT JOIN reads t's alike.
+        assert_eq!(typed("select users.* from users right join posts using (id)", "id"), ("integer".into(), true));
+        assert_eq!(typed("select accounts.id from accounts right join imports using (id)", "id"), ("integer".into(), true));
+        assert_eq!(typed("select accounts.* from accounts right join imports using (id)", "name"), ("text".into(), true));
+        assert_eq!(typed("select accounts.* from accounts left join imports using (id)", "id"), ("integer".into(), false));
     }
 
     #[test]

@@ -30,6 +30,7 @@ typedef void (*reylo_delete_fn)(struct Parse*, struct Table*, struct Expr*);
 typedef void (*reylo_returning_fn)(struct Parse*, struct Table*, struct ExprList*);
 typedef void (*reylo_insert_select_fn)(struct Parse*, struct Select*);
 typedef void (*reylo_trigger_fn)(struct Parse*, int, int, struct IdList*, struct SrcList*);
+typedef void (*reylo_star_fn)(struct Parse*, struct Expr*, struct SrcList*, int, const char*);
 static reylo_select_fn reylo_select_hook;
 static reylo_insert_fn reylo_insert_hook;
 static reylo_update_fn reylo_update_hook;
@@ -37,6 +38,7 @@ static reylo_delete_fn reylo_delete_hook;
 static reylo_returning_fn reylo_returning_hook;
 static reylo_insert_select_fn reylo_insert_select_hook;
 static reylo_trigger_fn reylo_trigger_hook;
+static reylo_star_fn reylo_star_hook;
 
 #include "sqlite3-patched.c"
 
@@ -258,6 +260,46 @@ static int callsOrReadsGenerated(Table *pTab, Expr *p){
   return 0;
 }
 
+/* The expressions a qualified `t.*` yields that SQLite reads, from 3.54, as t's own column, where
+** every earlier release reads the column a later RIGHT or FULL JOIN's USING (or NATURAL) merges
+** (selectExpander), and where the tables that USING joins declare the column with different types:
+** an app on an earlier SQLite gets another table's value there, of another type. columnRef marks
+** each, and the analysis types it as what holds on both. Gathered while a statement is prepared. */
+static Expr **gStarDiffers;
+static int gnStarDiffers, gnStarAlloc;
+static int columnTypesDiffer(Table *pA, Table *pB, const char *zName){
+  int a = pA ? sqlite3ColumnIndex(pA, zName) : -1, b = pB ? sqlite3ColumnIndex(pB, zName) : -1;
+  if( a<0 || b<0 ) return pB!=0 && b>=0; /* a table the analysis can't compare differs */
+  if( ((pA->tabFlags ^ pB->tabFlags) & TF_Strict)!=0 ) return 1;
+  return sqlite3StrICmp(sqlite3ColumnType(&pA->aCol[a], ""), sqlite3ColumnType(&pB->aCol[b], ""))!=0;
+}
+static void starHook(Parse *pParse, Expr *pExpr, SrcList *pList, int i, const char *zName){
+  SrcItem *pFrom = &pList->a[i];
+  int k, differ = 0;
+  for(k=0; k<pList->nSrc && !differ; k++){
+    SrcItem *pItem = &pList->a[k];
+    /* The tables the merged column reads: each later one whose USING names the column, and,
+    ** where t's own join is a USING that names it, the earlier ones that have it. */
+    int joined = k>i ? pItem->fg.isUsing && pItem->u3.pUsing && sqlite3IdListIndex(pItem->u3.pUsing, zName)>=0
+               : k<i ? pFrom->fg.isUsing && pFrom->u3.pUsing && sqlite3IdListIndex(pFrom->u3.pUsing, zName)>=0
+               : 0;
+    if( joined ) differ = columnTypesDiffer(pFrom->pSTab, pItem->pSTab, zName);
+  }
+  if( !differ ) return;
+  if( gnStarDiffers==gnStarAlloc ){
+    int n = gnStarAlloc ? gnStarAlloc*2 : 16;
+    Expr **a = (Expr**)sqlite3_realloc64(gStarDiffers, sizeof(Expr*)*(sqlite3_uint64)n);
+    if( a==0 ){ sqlite3OomFault(pParse->db); return; }
+    gStarDiffers = a; gnStarAlloc = n;
+  }
+  gStarDiffers[gnStarDiffers++] = pExpr;
+}
+static int starDiffers(Expr *p){
+  int i;
+  for(i=0; i<gnStarDiffers; i++) if( gStarDiffers[i]==p ) return 1;
+  return 0;
+}
+
 /* The provenance members of a column reference (the object is already open). One SQLite resolved
 ** to no Table has a null "table" and no member after it. */
 static void columnRef(sqlite3_str *s, Expr *p, Select *pSel){
@@ -293,6 +335,7 @@ static void columnRef(sqlite3_str *s, Expr *p, Select *pSel){
   kv_bool(s, "outer", ExprHasProperty(p, EP_CanBeNull) || (p->op==TK_COLUMN && outerCursor(pSel, p->iTable)));
   kv_bool(s, "strict", (pTab->tabFlags & TF_Strict)!=0);
   kv_bool(s, "view", IsView(pTab));
+  kv_bool(s, "releasesDiffer", starDiffers(p));
 }
 
 /* A row assigned fewer values than it has columns (`SET (a, b, c) = (SELECT x, y)`) is SQLite's
@@ -1129,6 +1172,7 @@ static void installHooks(int on){
   reylo_delete_hook = on ? deleteHook : 0;
   reylo_returning_hook = on ? returningHook : 0;
   reylo_insert_select_hook = on ? insertSelectHook : 0;
+  reylo_star_hook = on ? starHook : 0;
 }
 
 /* A host function's stand-in: the replay only prepares, so it is never called. Its code is the
@@ -2188,7 +2232,7 @@ char *reylo_sqlite_analyze(
     return sqlite3_str_finish(out);
   }
   gStmt = sqlite3_str_new(0); gDml = sqlite3_str_new(0); gReturning = sqlite3_str_new(0); gUpdateFrom = sqlite3_str_new(0); gDdlSelect = sqlite3_str_new(0);
-  gCaptured = 0; gInsertSelect = 0; gUpdateFromNext = 0; gTables.n = 0; gVirtual.n = 0; gViews.n = 0; gHostCall = 0; gnUnsafe = 0; gTooDeep = 0; gTooTall = 0; gDepth = 0; gFrames = 0; gInView = 0; gArm = 0; gnArms = 0;
+  gCaptured = 0; gInsertSelect = 0; gUpdateFromNext = 0; gTables.n = 0; gVirtual.n = 0; gViews.n = 0; gHostCall = 0; gnStarDiffers = 0; gnUnsafe = 0; gTooDeep = 0; gTooTall = 0; gDepth = 0; gFrames = 0; gInView = 0; gArm = 0; gnArms = 0;
   gHost = azHost; gnHost = nHost; gExtra = azFn; gnExtra = nFn; gnDenied = 0; gDeniedView = 0; gDeniedFn = 0; gPragma = 0;
   sqlite3_set_authorizer(gDb, statementAuth, 0);
   installHooks(1);

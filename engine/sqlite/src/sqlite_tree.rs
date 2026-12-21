@@ -571,6 +571,11 @@ pub struct Node {
     /// The column is a view's, as a write through the view's INSTEAD OF trigger reads it.
     #[serde(default)]
     pub view: bool,
+    /// The column is one a qualified `t.*` yields beside a later RIGHT or FULL JOIN's USING (or
+    /// NATURAL), which SQLite reads as t's own from 3.54 and every earlier release as the column
+    /// the USING merges, where the tables it joins declare that column with different types.
+    #[serde(default)]
+    pub releases_differ: bool,
     /// The column of the row the statement wrote, as its RETURNING reads it: from the registers
     /// that hold the row, with no cursor (`cursor` is a register's number).
     #[serde(default)]
