@@ -10,11 +10,19 @@ import { isPlaceholder } from "./placeholder.ts";
 import { releaseConnections, tooling } from "./tooling-loader.ts";
 import { migrationsRoot, pluginOptions, type PluginOptions } from "./plugin-options.ts";
 
+// A module, a failure, or nothing for a file that is not reylo's placeholder: two shapes and not one
+// with every field optional, because Bun's types take a result with `contents` or one with only
+// messages, and nothing between them.
+type Loaded =
+  | { contents: string; loader: "js"; watchFiles?: string[]; watchDirs?: string[]; warnings?: { text: string }[] }
+  | { errors: { text: string }[]; watchFiles?: string[]; watchDirs?: string[]; warnings?: { text: string }[] }
+  | undefined;
+
 type Build = {
   /** esbuild's; the build's root is its working directory. */
   initialOptions?: { absWorkingDir?: string };
   onStart?(callback: () => void): void;
-  onLoad(options: { filter: RegExp }, callback: (args: { path: string }) => Promise<{ contents?: string; loader?: "js"; watchFiles?: string[]; watchDirs?: string[]; warnings?: { text: string }[]; errors?: { text: string }[] } | undefined>): void;
+  onLoad(options: { filter: RegExp }, callback: (args: { path: string }) => Promise<Loaded>): void;
   /** esbuild's and Bun.build's; Bun's runtime plugin has none. */
   onEnd?(callback: () => Promise<void>): void;
   onDispose?(callback: () => void): void;
