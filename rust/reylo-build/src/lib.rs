@@ -743,6 +743,14 @@ fn vector_wire_items(halfvec: bool) -> TokenStream {
     }
 }
 
+/// Rust reads `on_unimplemented` as a format string. Braces in a type such as `json { id: int64 }`
+/// are literal; only the field's type at the end is a placeholder for rustc.
+fn type_mismatch(description: String) -> String {
+    let mut message = description.replace('{', "{{").replace('}', "}}");
+    message.push_str(" `{Self}`");
+    message
+}
+
 /// The trait a field of the crate's own row takes `column` through, from `ty`, the column's own Rust
 /// type: implemented for each type `ty` converts into with `Into`, and refusing any other with one
 /// message naming the column, its type and the field's, where Rust's own would name neither.
@@ -753,12 +761,13 @@ fn column_into(ident: &Ident, column: &Column, ty: &TokenStream) -> TokenStream 
     let reads = if shown.contains("__reylo") { format!("is {}", column.ty.label.as_deref().map_or_else(|| column.ty.short(), String::from)) } else { format!("reads as `{shown}`") };
     let (message, note) = if column.nullable {
         (
-            format!("the column `{}` may be null, and {reads}, which doesn't convert into `{{Self}}`", column.name),
+            format!("the column `{}` may be null, and {reads}, which doesn't convert into", column.name),
             "a field takes a column that may be null as an `Option`, or as a value once the statement makes it non-null, as with `coalesce` or a `where … is not null` filter",
         )
     } else {
-        (format!("the column `{}` {reads}, which doesn't convert into `{{Self}}`", column.name), "a field of the crate's own `Row` takes its column through `Into`")
+        (format!("the column `{}` {reads}, which doesn't convert into", column.name), "a field of the crate's own `Row` takes its column through `Into`")
     };
+    let message = type_mismatch(message);
     quote! {
         #[doc(hidden)]
         #[diagnostic::on_unimplemented(message = #message, note = #note)]
@@ -896,7 +905,7 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
             (format!("a `Clone` type that converts into `{shown}`"), None, body)
         }
     };
-    let message = format!("the parameter `{}` is {sql}, and takes {accepts}, not `{{Self}}`", param.name);
+    let message = type_mismatch(format!("the parameter `{}` is {sql}, and takes {accepts}, not", param.name));
     let text = text.then(|| text_param(index));
     let item = quote! {
         #[doc(hidden)]
@@ -1012,7 +1021,7 @@ fn enum_of(index: usize, name: &str, shape: &types::Shape, written: &syn::Type, 
 fn nesting(index: usize, name: &str, depth: usize, array: bool) -> TokenStream {
     if array {
         let ident = format_ident!("__ReyloArray{}_{}", index, depth);
-        let message = format!("the parameter `{name}` is an array, and takes a `Vec`, not `{{Self}}`");
+        let message = type_mismatch(format!("the parameter `{name}` is an array, and takes a `Vec`, not"));
         quote! {
             #[doc(hidden)]
             #[diagnostic::on_unimplemented(message = #message)]
@@ -1029,7 +1038,7 @@ fn nesting(index: usize, name: &str, depth: usize, array: bool) -> TokenStream {
         }
     } else {
         let ident = format_ident!("__ReyloOption{}_{}", index, depth);
-        let message = format!("the parameter `{name}` may be null, and takes an `Option`, not `{{Self}}`");
+        let message = type_mismatch(format!("the parameter `{name}` may be null, and takes an `Option`, not"));
         quote! {
             #[doc(hidden)]
             #[diagnostic::on_unimplemented(message = #message)]

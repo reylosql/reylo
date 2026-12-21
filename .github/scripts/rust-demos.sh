@@ -285,22 +285,25 @@ echo '::group::a field of the crate'"'"'s own row in a type its column does not 
 # A partial row whose field takes a column that may be null without an Option, and a whole row of
 # the crate's own whose field is narrower than its column: each a type error naming the column.
 row_refuses() {
-  local name=$1 items=$2 expected=$3 refused=0
-  cp "$queries" "${RUNNER_TEMP:-/tmp}/queries.rs"
-  printf '\n%s\n' "$items" >> "$queries"
-  DATABASE_URL="$server/rust_demo" cargo check -q -p demo-reylo --features live 2> "${RUNNER_TEMP:-/tmp}/$name.log" || refused=$?
-  mv "${RUNNER_TEMP:-/tmp}/queries.rs" "$queries"
+  local name=$1 package=$2 url=$3 source=$4 expected=$5 refused=0
+  cp "$source" "${RUNNER_TEMP:-/tmp}/queries.rs"
+  cat >> "$source"
+  DATABASE_URL="$url" cargo check -q -p "$package" --features live 2> "${RUNNER_TEMP:-/tmp}/$name.log" || refused=$?
+  mv "${RUNNER_TEMP:-/tmp}/queries.rs" "$source"
   cat "${RUNNER_TEMP:-/tmp}/$name.log"
-  [ "$refused" -ne 0 ] || { echo "::error::demo-reylo compiled with $name"; exit 1; }
+  [ "$refused" -ne 0 ] || { echo "::error::$package compiled with $name"; exit 1; }
   grep -qE "$expected" "${RUNNER_TEMP:-/tmp}/$name.log" || { echo "::error::$name failed to compile for another reason"; exit 1; }
 }
-row_refuses nullable_into_plain '#[reylo::sql("select id, nickname from users where id = :id::int")]
+row_refuses nullable_into_plain demo-reylo "$server/rust_demo" "$queries" 'the column `nickname` may be null, and reads as `Option<String>`, which doesn'"'"'t convert into `(std::string::)?String`' <<'EOF'
+#[reylo::sql("select id, nickname from users where id = :id::int")]
 pub mod plain_nickname {
     pub struct Row {
         pub nickname: String,
     }
-}' 'the column `nickname` may be null, and reads as `Option<String>`, which doesn'"'"'t convert into `(std::string::)?String`'
-row_refuses whole_row_narrower '#[allow(dead_code)]
+}
+EOF
+row_refuses whole_row_narrower demo-reylo "$server/rust_demo" "$queries" 'the column `id` reads as `i32`, which doesn'"'"'t convert into `i16`' <<'EOF'
+#[allow(dead_code)]
 pub struct NarrowUser {
     pub id: i16,
     pub name: String,
@@ -309,5 +312,13 @@ pub struct NarrowUser {
 #[reylo::sql("select id, name from users where id = :id::int")]
 pub mod narrow_user {
     pub use super::NarrowUser as Row;
-}' 'the column `id` reads as `i32`, which doesn'"'"'t convert into `i16`'
+}
+EOF
+# A shape's braces must not keep rustc from substituting the field's type.
+row_refuses json_into_plain demo-sqlite sqlite:demo.db rust/demo-sqlite/src/main.rs 'the column `profile` is json \{ id: int64 \}, which doesn'"'"'t convert into `(std::string::)?String`' <<'EOF'
+#[reylo::sql("select json_object('id', id) as profile from users")]
+mod plain_profile {
+    pub struct Row { pub profile: String }
+}
+EOF
 echo '::endgroup::'
