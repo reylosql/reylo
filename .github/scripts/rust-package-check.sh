@@ -524,14 +524,25 @@ edition = "2021"
 reylo = { version = "=$version", default-features = false, features = ["sqlx_0_9", "postgres", "jiff"] }
 EOF
   echo 'select now() as at' > queries/event.sql
+  export DATABASE_URL="$server/reylo_fresh_codegen"
+  # With no lockfile, the generator must not silently use the host in place of
+  # Cargo's configured target. The explicit target works before a first fetch.
+  mv Cargo.lock previous.lock
+  printf '%s\n' '[build]' 'target = "x86_64-pc-windows-msvc"' > .cargo/config.toml
+  if env -u CARGO_BUILD_TARGET "$CARGO_TARGET_DIR/debug/fresh-codegen-generator" src/windows.rs 2> diagnostic; then exit 1; fi
+  grep -q 'CARGO_BUILD_TARGET' diagnostic
+  test ! -e src/windows.rs
+  CARGO_BUILD_TARGET=x86_64-pc-windows-msvc "$CARGO_TARGET_DIR/debug/fresh-codegen-generator" src/windows.rs
+  grep -q 'jiff::Timestamp' src/windows.rs
+  test ! -e Cargo.lock
+  mv .cargo/config.toml windows.toml
   cargo generate-lockfile -q
   cargo tree --locked --edges normal --depth 1
-  export DATABASE_URL="$server/reylo_fresh_codegen"
   "$CARGO_TARGET_DIR/debug/fresh-codegen-generator" src/../tests/queries/mod.rs
   grep -q 'chrono::DateTime' tests/queries/mod.rs
   echo 'mod queries;' > tests/check.rs
   cargo test -q --locked -p fresh-codegen --test check
-  printf '%s\n' '[build]' 'target = "x86_64-pc-windows-msvc"' > .cargo/config.toml
+  mv windows.toml .cargo/config.toml
   cargo tree --locked -p fresh-codegen --edges normal --depth 1
   "$CARGO_TARGET_DIR/debug/fresh-codegen-generator" tests/../src/queries.rs
   grep -q 'jiff::Timestamp' src/queries.rs

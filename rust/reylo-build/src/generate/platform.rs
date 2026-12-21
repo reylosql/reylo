@@ -2,6 +2,7 @@
 //! in `metadata --no-deps`. A generator must work offline, even before a first build.
 
 use std::env;
+use std::path::PathBuf;
 use syn::{Expr, Lit};
 
 /// Only the direct dependencies, from Cargo's own feature resolver. A fresh project may
@@ -18,8 +19,20 @@ pub(super) fn resolved(own: &serde_json::Value, edges: &str) -> Option<crate::Fe
         return None;
     }
     let text = std::str::from_utf8(&output.stdout).ok()?;
-    let (_, features) = text.lines().skip(1).find(|s| s.starts_with("reylo v"))?.rsplit_once('|')?;
+    // A resolved graph can legitimately have no reylo on this platform.
+    let Some(dep) = text.lines().skip(1).find(|s| s.starts_with("reylo v")) else { return Some(crate::Features::default()) };
+    let (_, features) = dep.rsplit_once('|')?;
     Some(super::selected_features(&features.split(',').collect::<Vec<_>>()))
+}
+
+// Without a frozen graph, the host is a safe default only if Cargo has no config
+// that could set build.target. Don't try to reproduce Cargo's TOML merge rules.
+fn has_config() -> bool {
+    let Ok(cwd) = env::current_dir() else { return true };
+    let home = env::var_os("CARGO_HOME").filter(|s| !s.is_empty()).map(PathBuf::from).or_else(|| env::home_dir().map(|dir| dir.join(".cargo")));
+    cwd.ancestors().map(|dir| dir.join(".cargo")).chain(home).any(|dir| {
+        ["config", "config.toml"].iter().any(|name| dir.join(name).try_exists().unwrap_or(true))
+    })
 }
 
 pub(super) struct Target {
@@ -29,20 +42,24 @@ pub(super) struct Target {
 }
 
 impl Target {
-    pub(super) fn current(building: bool) -> Self {
+    pub(super) fn current(building: bool) -> Option<Self> {
         if building {
-            return Self { triple: env::var("TARGET").unwrap_or_default(), cfg: None };
+            return Some(Self { triple: env::var("TARGET").ok()?, cfg: None });
         }
         let target = env::var("CARGO_BUILD_TARGET").ok();
+        if target.is_none() && has_config() {
+            return None;
+        }
         let mut rustc = std::process::Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
         rustc.args(["--print", "host-tuple", "--print", "cfg"]);
         if let Some(target) = &target {
             rustc.arg("--target").arg(target);
         }
-        let output = rustc.output().ok().filter(|o| o.status.success()).and_then(|o| String::from_utf8(o.stdout).ok()).unwrap_or_default();
+        let output = rustc.output().ok().filter(|o| o.status.success())?;
+        let output = std::str::from_utf8(&output.stdout).ok()?;
         let mut lines = output.lines();
-        let host = lines.next().unwrap_or_default();
-        Self { triple: target.unwrap_or_else(|| host.to_owned()), cfg: Some(lines.map(str::to_owned).collect()) }
+        let host = lines.next()?;
+        Some(Self { triple: target.unwrap_or_else(|| host.to_owned()), cfg: Some(lines.map(str::to_owned).collect()) })
     }
 
     pub(super) fn matches(&self, target: &str) -> bool {
@@ -91,6 +108,7 @@ mod tests {
         let target = Target { triple: "x86_64-unknown-linux-gnu".into(), cfg: Some(vec!["unix".into(), "target_os=\"linux\"".into()]) };
         assert!(target.matches("x86_64-unknown-linux-gnu"));
         assert!(!target.matches("x86_64-pc-windows-msvc"));
+        assert!(!target.matches("cfg(any())"));
         assert!(target.matches(r#"cfg(all(unix, not(windows), any(target_os = "linux", target_os = "macos")))"#));
         assert!(!target.matches(r#"cfg(any(windows, target_os = "macos"))"#));
     }

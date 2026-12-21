@@ -241,7 +241,7 @@ fn module(file: &Path, shown: &str, base: &Path, options: &mut BTreeMap<PathBuf,
         return Err(diagnostics.iter().map(|d| diagnostic(shown, &sql, d)).collect::<Vec<_>>().join("\n"));
     }
     let options = options.entry(package.clone()).or_insert_with(|| crate_options(&package));
-    let features = options.for_target(&package, file, destination);
+    let features = options.for_target(&package, file, destination).map_err(|e| format!("{shown}: {e}"))?;
     features.module(dialect, &analysis, Span::call_site(), &Overrides::default(), true).map_err(|e| format!("{shown}: {e}"))
 }
 
@@ -311,23 +311,22 @@ fn package_dir(file: &Path) -> PathBuf {
 
 /// Both the package and its workspace can set the dependency's features. A change to either
 /// must regenerate the modules even when the build script's own dependencies haven't changed.
-#[derive(Default)]
 pub struct PackageOptions {
-    features: Features,
-    development: Features,
+    features: Result<(Features, Features), &'static str>,
     manifests: Vec<PathBuf>,
 }
 
 impl PackageOptions {
     // A file generated under src/ is part of the application even if its SQL comes from
     // tests/. For OUT_DIR (build scripts) and analysis, only the SQL has a source path.
-    fn for_target(&self, package: &Path, file: &Path, destination: Option<&Path>) -> Features {
+    fn for_target(&self, package: &Path, file: &Path, destination: Option<&Path>) -> Result<Features, String> {
+        let (normal, development) = self.features?;
         let dev = |path: &Path| match path.strip_prefix(package).ok()?.iter().next()?.to_str()? {
             "tests" | "benches" | "examples" => Some(true),
             "src" => Some(false),
             _ => None,
         };
-        if destination.and_then(dev).or_else(|| dev(file)) == Some(true) { self.development } else { self.features }
+        Ok(if destination.and_then(dev).or_else(|| dev(file)) == Some(true) { development } else { normal })
     }
 }
 
@@ -338,7 +337,7 @@ impl PackageOptions {
 /// (`vector = ["reylo/pgvector"]`), as Cargo says through `CARGO_FEATURE_<NAME>`.
 fn crate_options(package: &Path) -> PackageOptions {
     let manifest = package.join("Cargo.toml");
-    let mut options = PackageOptions::default();
+    let mut options = PackageOptions { features: Ok(Default::default()), manifests: Vec::new() };
     if !manifest.is_file() {
         return options;
     }
@@ -349,23 +348,27 @@ fn crate_options(package: &Path) -> PackageOptions {
     }
     let same = |a: &str| std::fs::canonicalize(a).ok() == std::fs::canonicalize(&manifest).ok();
     let Some(own) = metadata["packages"].as_array().into_iter().flatten().find(|p| p["manifest_path"].as_str().is_some_and(same)) else { return options };
-    let building = std::env::var_os("CARGO_MANIFEST_DIR").is_some_and(|d| std::fs::canonicalize(d).ok() == std::fs::canonicalize(package).ok());
-    (options.features, options.development) = options_from_package(own, building);
+    let building = std::env::var_os("TARGET").is_some() && std::env::var_os("CARGO_MANIFEST_DIR").is_some_and(|d| std::fs::canonicalize(d).ok() == std::fs::canonicalize(package).ok());
+    options.features = options_from_package(own, building);
     options
 }
 
-fn options_from_package(own: &Value, building: bool) -> (Features, Features) {
+fn options_from_package(own: &Value, building: bool) -> Result<(Features, Features), &'static str> {
     let mut reylo: Vec<&Value> = own["dependencies"].as_array().into_iter().flatten().filter(|d| d["name"] == "reylo" && d["kind"] != "build").collect();
     if reylo.iter().any(|d| d["target"].is_string()) {
         // Cargo itself knows the configured build target, including .cargo/config.toml.
         // Never write a lockfile or fetch anything just to generate a module.
         if !building {
             if let Some(normal) = platform::resolved(own, "normal") {
-                let dev = if reylo.iter().any(|d| d["kind"] == "dev") { platform::resolved(own, "normal,dev").unwrap_or(normal) } else { normal };
-                return (normal, dev);
+                if !reylo.iter().any(|d| d["kind"] == "dev") {
+                    return Ok((normal, normal));
+                }
+                if let Some(dev) = platform::resolved(own, "normal,dev") {
+                    return Ok((if reylo.iter().all(|d| d["kind"] == "dev") { dev } else { normal }, dev));
+                }
             }
         }
-        let platform = platform::Target::current(building);
+        let platform = platform::Target::current(building).ok_or("cannot determine the target for platform-specific reylo dependencies offline: set CARGO_BUILD_TARGET to the target triple or run cargo fetch first")?;
         reylo.retain(|d| d["target"].as_str().is_none_or(|t| platform.matches(t)));
     }
     let development = dependency_features(own, building, &reylo);
@@ -373,7 +376,7 @@ fn options_from_package(own: &Value, building: bool) -> (Features, Features) {
     reylo.retain(|d| d["kind"].is_null());
     // If reylo itself is dev-only there are no application queries.
     let normal = if reylo.is_empty() || reylo.len() == all { development } else { dependency_features(own, building, &reylo) };
-    (normal, development)
+    Ok((normal, development))
 }
 
 fn dependency_features(own: &Value, building: bool, reylo: &[&Value]) -> Features {
@@ -460,8 +463,8 @@ fn cargo_metadata(manifest: &Path) -> Option<Value> {
 /// The crates a module may name, for a `.sql` file in `dir`: the features of the nearest crate's
 /// `reylo` dependency, or none where `dir` is in no crate or cargo cannot read it. Each crate's are
 /// read once, into `read`.
-pub fn options_for(dir: &Path, read: &mut BTreeMap<PathBuf, PackageOptions>) -> Features {
-    let Some(package) = dir.ancestors().find(|d| d.join("Cargo.toml").is_file()) else { return Features::default() };
+pub fn options_for(dir: &Path, read: &mut BTreeMap<PathBuf, PackageOptions>) -> Result<Features, String> {
+    let Some(package) = dir.ancestors().find(|d| d.join("Cargo.toml").is_file()) else { return Ok(Features::default()) };
     read.entry(package.to_path_buf()).or_insert_with(|| crate_options(package)).for_target(package, dir, None)
 }
 
@@ -714,7 +717,7 @@ mod tests {
             "cardinality": "one", "params": [], "rewritten": { "sql": "select now() as at", "order": [] }
         });
         for building in [false, true] {
-            let (features, _) = options_from_package(&pkg, building);
+            let (features, _) = options_from_package(&pkg, building).unwrap();
             let module = module_text(crate::Dialect::Postgres, features, &analysis).unwrap();
             assert!(module.contains("jiff::Timestamp") && !module.contains("chrono::"), "{module}");
         }
@@ -730,14 +733,14 @@ mod tests {
             ]
         });
         for building in [false, true] {
-            let (features, development) = options_from_package(&pkg, building);
+            let (features, development) = options_from_package(&pkg, building).unwrap();
             assert_eq!(features.options.dates, Some(Dates::Chrono));
             assert!(!features.jiff && !features.options.uuid);
             assert!(development.jiff && !development.options.uuid);
         }
         pkg["dependencies"].as_array_mut().unwrap().pop();
         for building in [false, true] {
-            let (features, _) = options_from_package(&pkg, building);
+            let (features, _) = options_from_package(&pkg, building).unwrap();
             assert!(features.jiff && !features.options.uuid);
         }
     }
@@ -747,22 +750,20 @@ mod tests {
         let pkg = serde_json::json!({
             "dependencies": [
                 { "name": "reylo", "kind": null, "features": ["postgres"] },
-                { "name": "reylo", "kind": "dev", "features": ["chrono"] },
-                { "name": "reylo", "kind": null, "target": "cfg(any())", "features": ["jiff"] }
+                { "name": "reylo", "kind": "dev", "features": ["chrono"] }
             ]
         });
         let root = Path::new("app");
         for building in [false, true] {
-            let (features, development) = options_from_package(&pkg, building);
-            let package = PackageOptions { features, development, manifests: Vec::new() };
-            assert!(!features.jiff && !development.jiff);
-            assert_eq!(package.for_target(root, Path::new("app/src/q.sql"), None).options.dates, None);
+            let package = PackageOptions { features: options_from_package(&pkg, building), manifests: Vec::new() };
+            let dates = |file: &Path, out: Option<&Path>| package.for_target(root, file, out).unwrap().options.dates;
+            assert_eq!(dates(Path::new("app/src/q.sql"), None), None);
             for folder in ["tests", "benches", "examples"] {
                 let file = root.join(folder).join("q.sql");
                 let out = root.join(folder).join("queries.rs");
-                assert_eq!(package.for_target(root, &file, None).options.dates, Some(Dates::Chrono));
-                assert_eq!(package.for_target(root, Path::new("app/q.sql"), Some(&out)).options.dates, Some(Dates::Chrono));
-                assert_eq!(package.for_target(root, &file, Some(Path::new("app/src/queries.rs"))).options.dates, None);
+                assert_eq!(dates(&file, None), Some(Dates::Chrono));
+                assert_eq!(dates(Path::new("app/q.sql"), Some(&out)), Some(Dates::Chrono));
+                assert_eq!(dates(&file, Some(Path::new("app/src/queries.rs"))), None);
             }
         }
     }
@@ -779,7 +780,7 @@ mod tests {
                 "extra": ["db_reylo/uuid"]
             }
         });
-        let opts = options_from_package(&pkg, false).0.options;
+        let opts = options_from_package(&pkg, false).unwrap().0.options;
         assert!(opts.sqlx_0_8);
         assert_eq!(opts.dates, Some(Dates::Chrono));
         assert!(!opts.uuid);
