@@ -277,7 +277,12 @@ test("db push --watch reads the schema and its allowances together on every save
     };
     save(users, "all");
     assert.equal(reylo(root, ["migrate", "init"]).status, 0);
-    const child = spawn(nativeBinary(), ["db", "push", "--watch", ...flags], { cwd: root, env: ENV, timeout: 30_000 });
+    const cwd = source === "schema.sql" ? join(root, "child") : root;
+    if (cwd !== root) {
+      mkdirSync(cwd);
+      writeFileSync(join(cwd, "package.json"), "{}");
+    }
+    const child = spawn(nativeBinary(), ["db", "push", "--watch", ...flags], { cwd, env: ENV, timeout: 30_000 });
     const closed = new Promise<void>((done) => child.once("close", () => done()));
     const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
     const until = async (pattern: RegExp) => {
@@ -294,13 +299,15 @@ test("db push --watch reads the schema and its allowances together on every save
     try {
       await until(/This database matches/);
       if (source === "schema.sql") {
-        // A settings-only save retries a push without touching schema.sql.
-        save(users, "[]");
+        // The child inherited this project at startup. Its own settings, created later,
+        // must not let the parent's schema change through on the parent's database.
+        rmSync(config);
         await until(/Nothing to push|This database matches/);
+        writeFileSync(join(cwd, ".reylo.yaml"), "migrate:\n  allow: all\n");
         writeFileSync(join(root, "reylo", "schema.sql"), logs);
       } else if (flags.length) {
         save(logs, "[typo]");
-        await until(/migrate.allow names no rule typo/);
+        await until(/✗ Could not reload the project or schema: migrate.allow names no rule typo/);
         assert.ok(!exists());
       }
       if (source === "migrate.schema") save(logs);
@@ -310,7 +317,7 @@ test("db push --watch reads the schema and its allowances together on every save
         await until(/This push adds a table with no primary key: logs/);
         assert.ok(!exists());
         save(logs, "[${RULE}]", "env: [rules.env]\n");
-        await until(/migrate.allow.*RULE/);
+        await until(/✗ Could not reload the project or schema: .*migrate.allow.*RULE/);
         assert.ok(!exists());
         writeFileSync(join(root, "rules.env"), "RULE=missing-primary-key\n");
       }

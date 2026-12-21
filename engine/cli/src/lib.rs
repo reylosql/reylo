@@ -355,19 +355,29 @@ fn check_allow(project: &Project) -> Result<(), String> {
 /// The configuration can appear after the watch starts, or name a different set of env files.
 fn watch_files(project: &Project) -> Vec<PathBuf> {
     let mut files = project.env_files().to_vec();
-    if let Some(file) = &project.file {
-        files.push(file.clone());
+    if std::env::var_os("REYLO_CONFIG").is_some_and(|s| !s.is_empty()) {
+        files.extend(project.file.iter().cloned());
     } else {
         files.extend([".reylo.yaml", ".reylo.yml"].map(|name| project.root.join(name)));
     }
     files
 }
 
+/// A package that starts owning a project during the watch can't supply settings to its
+/// parent's database. Nor may the parent take over if the original project's markers go away.
+fn watched_project(root: &Path, cwd: &Path) -> Result<Project, String> {
+    let project = Project::resolve_from(root, cwd, environment())?;
+    if project.root != root {
+        return Err("settings would now come from another project. Refusing to apply them to the original database; restart the command to reselect the project.".into());
+    }
+    Ok(project)
+}
+
 /// A watch keeps its original database and paths. Read just the schema and its rules together,
 /// validating the rules before even running a schema command.
 fn watched_schema(opts: &Options, files: &mut Vec<PathBuf>) -> Result<(Option<Arc<reylo_migrate::Declared>>, Option<Vec<String>>), String> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let project = Arc::new(Project::resolve(&cwd, environment())?);
+    let project = Arc::new(watched_project(&opts.root, &cwd)?);
     *files = watch_files(&project);
     check_allow(&project)?;
     // A watch of schema.sql doesn't start running shell commands if the settings file changes.
@@ -407,7 +417,7 @@ fn declared(project: &Arc<Project>, cwd: &Path, schema_sql: &Path, mode: SchemaR
     if mode == SchemaRead::Never || (mode == SchemaRead::WithoutCommands && runs) {
         return Ok(Some(Arc::new(reylo_migrate::Declared::unread(file, runs))));
     }
-    let (cwd, project, schema_sql) = (cwd.to_path_buf(), project.clone(), schema_sql.to_path_buf());
+    let (cwd, root, project, schema_sql) = (cwd.to_path_buf(), project.root.clone(), project.clone(), schema_sql.to_path_buf());
     let declared = reylo_migrate::Declared::new(file, runs, move || {
         // A schema.sql that appeared since the command started is refused as at its start.
         if schema_sql.exists() {
@@ -415,7 +425,7 @@ fn declared(project: &Arc<Project>, cwd: &Path, schema_sql: &Path, mode: SchemaR
         }
         project.migrate_schema()?.ok_or_else(|| "The project file no longer sets migrate.schema".to_string())
     })
-    .probed(move || Project::resolve(&cwd, environment()).is_ok_and(|p| p.migrate_schema_runs()));
+    .probed(move || watched_project(&root, &cwd).is_ok_and(|p| p.migrate_schema_runs()));
     Ok(Some(Arc::new(declared)))
 }
 

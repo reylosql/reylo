@@ -15378,15 +15378,18 @@ pub async fn db_push_watch(opts: &Options, in_ci: bool, push: &Push, runs: Optio
     // command writes may come from any file of the project, so all of them are watched for it, and
     // so is schema.sql, which every read refuses beside it.
     let (mut files, reload) = crate::lint::watch().map(|(files, reload)| (files, Some(reload))).unwrap_or_default();
-    let read = |files: &mut Vec<PathBuf>| -> Result<_, Error> {
+    let load = |files: &mut Vec<PathBuf>| -> Result<_, Error> {
         let (declared, rules) = match reload {
             Some(reload) => reload(opts, files).map_err(Error::new)?,
             None => (opts.declared.as_ref().map(|d| std::sync::Arc::new(d.fresh())), None),
         };
-        if let Some(d) = &declared {
+        Ok((Options { declared, ..opts.clone() }, rules))
+    };
+    let read = |(opts, rules): (Options, _)| {
+        if let Some(d) = &opts.declared {
             d.read().map_err(Error::new)?;
         }
-        Ok((Options { declared, ..opts.clone() }, rules))
+        Ok((opts, rules))
     };
     let scans = || opts.declared.as_ref().is_some_and(|d| d.runs_now());
     let snapshot = |files: &[PathBuf]| -> Vec<(PathBuf, Option<std::time::SystemTime>, u64)> {
@@ -15412,11 +15415,19 @@ pub async fn db_push_watch(opts: &Options, in_ci: bool, push: &Push, runs: Optio
     log(&paint("dim", &format!("Watching {watched} and {} (pushes on save, Ctrl-C to stop)", shown(&opts.dir))));
     let mut made = 0;
     let mut last = Vec::new();
-    let mut before = snapshot(&files);
     loop {
+        let mut before = snapshot(&files);
+        let mut next = files.clone();
+        let settings = load(&mut next);
+        // A change in what to watch isn't another save. Stamp the new set before reading
+        // its settings and running a schema command, so a save during the push is still seen.
+        if files != next {
+            files = next;
+            continue;
+        }
         let mut lines: Vec<String> = Vec::new();
         // A database that went away (restarting) is waited out like a refusal: said, then watched.
-        let fresh = read(&mut files);
+        let fresh = settings.and_then(read);
         let result = match &fresh {
             Ok((opts, rules)) => {
                 let asked = Asked::push(true);
@@ -15428,7 +15439,7 @@ pub async fn db_push_watch(opts: &Options, in_ci: bool, push: &Push, runs: Optio
                     run.await
                 }
             }
-            Err(e) => Err(e.clone()),
+            Err(e) => Err(Error::new(format!("Could not reload the project or schema: {e}"))),
         };
         let code = match result {
             Ok(code) => code,
@@ -15460,19 +15471,17 @@ pub async fn db_push_watch(opts: &Options, in_ci: bool, push: &Push, runs: Optio
         // the schema or its rules now read otherwise than the run pushed, or a migration changed.
         let after = snapshot(&files);
         if after != before {
-            let again = !scans() || migrations(&after) != migrations(&before) || match (read(&mut files), fresh) {
+            let again = !scans() || migrations(&after) != migrations(&before) || match (load(&mut files).and_then(read), fresh) {
                 (Ok((now, rules)), Ok((then, previous))) => rules != previous || now.schema_text() != then.schema_text(),
-                (Err(now), Err(then)) => now != then,
+                // A failed command can write a log and print a different error on every run.
+                (Err(_), Err(_)) => false,
                 _ => true,
             };
             if again {
-                before = after;
                 continue;
             }
             // What the comparison's own run of the command left is no reason to run again either.
             before = snapshot(&files);
-        } else {
-            before = after;
         }
         // Until a file changes, and a moment longer, so an editor's save of several files is one run;
         // a scan of the whole project, less often.
@@ -15483,7 +15492,6 @@ pub async fn db_push_watch(opts: &Options, in_ci: bool, push: &Push, runs: Optio
                 break;
             }
         }
-        before = snapshot(&files);
     }
 }
 
@@ -16313,6 +16321,49 @@ mod tests {
         let home = root.join(dir);
         let opts = Options { url: String::new(), shadow_url: None, dir: home.join("migrations"), schema: home.join("schema.sql"), declared: None, lock: home.join(lock::LOCK), cache: home.join(".cache"), root: root.clone(), embedded: None, exclude: Default::default(), strict_checks: true, drift_check: true };
         (opts, Temporary(root))
+    }
+
+    #[cfg(feature = "cli")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn db_push_watch_retries_a_failed_read_only_after_a_save() {
+        for command in [false, true] {
+            let (mut opts, _root) = temporary_project(&[("rules.env", "original")]);
+            if command {
+                opts.declared = Some(std::sync::Arc::new(Declared::unread(opts.root.join(".reylo.yaml"), true)));
+            }
+            // The project adds a new env file to the watch. A command also writes a log and
+            // includes a different run number in every failure. Neither is an edit to retry.
+            let watch: crate::lint::Watch = (vec![], |opts, files| {
+                *files = vec![opts.root.join("rules.env")];
+                let input = std::fs::read_to_string(&files[0]).unwrap();
+                let Some(d) = &opts.declared else { return Err(input) };
+                let path = opts.root.join("build.log");
+                let declared = Declared::new(d.file.clone(), true, move || {
+                    let n = std::fs::read_to_string(&path).unwrap_or_default().len() + 1;
+                    std::fs::write(&path, "x".repeat(n)).unwrap();
+                    Err(format!("{input} {n}"))
+                });
+                Ok((Some(std::sync::Arc::new(declared)), None))
+            });
+            // Only a wait for another save yields to this writer on the single-thread runtime.
+            let mut failures = vec![];
+            let mut saver = None;
+            let mut log = |line: &str| {
+                if line.contains("Could not reload") {
+                    if saver.is_none() {
+                        let path = opts.root.join("rules.env");
+                        saver = Some(tokio::spawn(async move { std::fs::write(path, "edited").unwrap() }));
+                    }
+                    failures.push(line.to_string());
+                }
+            };
+            let push = Push::default();
+            let run = db_push_watch(&opts, false, &push, Some(2), &mut log);
+            let watched = crate::lint::with_schema_rules(Some(vec![]), false, Some(watch), run);
+            assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(10), watched).await.unwrap().unwrap(), 1);
+            saver.unwrap().await.unwrap();
+            assert!(failures[0].contains("original") && failures[1].contains("edited"), "{failures:?}");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
