@@ -43,7 +43,7 @@ permissions:
 
 env:
   # Test and check the same drivers. The sqlx 0.8 compatibility build can't be combined with 0.9.
-  REYLO_RUST_TEST_FEATURES: reylo/mysql,reylo/sqlite,reylo/chrono,reylo/time,reylo-build/mysql,reylo-build/sqlite
+  REYLO_RUST_TEST_FEATURES: reylo/mysql,reylo/sqlite,reylo/chrono,reylo/time,reylo/jiff,reylo-build/mysql,reylo-build/sqlite
 
 # A pull request's new commit cancels the run of its last one, which checked code that is gone. Main's runs
 # queue: one runs at a time, and a newer push takes the place of the one waiting, whose commit it contains, so

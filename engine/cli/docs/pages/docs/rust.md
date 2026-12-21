@@ -42,7 +42,7 @@ ClickHouse and SQL Server work from TypeScript only, since sqlx has no driver fo
 Add Reylo and sqlx to `Cargo.toml`:
 
 ```sh
-cargo add reylo --features chrono,uuid
+cargo add reylo --features jiff,uuid
 cargo add sqlx@0.9 --features runtime-tokio,postgres
 ```
 
@@ -54,7 +54,7 @@ Reylo's features choose the database and the Rust types the macros write:
 features = [
   "sqlx_0_9",      # the default; or "sqlx_0_8"
   "postgres",      # the default; or "mysql" or "sqlite"
-  "chrono",        # dates and times as chrono's types; or "time"
+  "jiff",          # dates and times as jiff's types; or "chrono" or "time"
   "uuid",          # uuid as uuid::Uuid
   "rust_decimal",  # numeric as rust_decimal::Decimal; or "bigdecimal"
   "ipnetwork",     # inet and cidr as ipnetwork::IpNetwork; or "ipnet"
@@ -69,16 +69,26 @@ features = [
 
 A statement that reads a type whose feature is off fails to compile, and says which feature to turn on. A Postgres multirange column or parameter fails to compile: cast it with `::text`, or read it as `array(select unnest(col))`. Reylo's crates need Rust 1.94 or later, the oldest sqlx 0.9 builds on.
 
+When multiple date features are on, macros and codegen prefer `jiff` over `chrono`, then `time`. To name types like `jiff::Timestamp` directly, add the dependency:
+
+```sh
+cargo add jiff@1
+```
+
 On sqlx 0.8, turn off Reylo's default features and turn on `sqlx_0_8`:
 
 ```sh
-cargo add sqlx@0.8 --features runtime-tokio,postgres,chrono
-cargo add reylo --no-default-features --features sqlx_0_8,postgres,macros,migrate,chrono
+cargo add sqlx@0.8 --features runtime-tokio,postgres,time
+cargo add reylo --no-default-features --features sqlx_0_8,postgres,macros,migrate,jiff
 ```
 
 Crates that disable default features must add `macros` for `reylo::query!`, `#[reylo::sql]`, and `#[reylo::reflect]`. That includes sqlx 0.8 setups, even with `migrate` enabled. The feature is not available on 0.13.0.
 
-On sqlx 0.8, enable sqlx's own `json`, `chrono`, `time` and `uuid` features as your types need them (`json` is enabled by default). A MySQL 9 `VECTOR` needs sqlx 0.9: on sqlx 0.8, cast it to `binary`.
+Extra rules on sqlx 0.8:
+
+- Enable sqlx's `time` feature when using Reylo's `time` or `jiff`.
+- Enable sqlx's `chrono` or `uuid` feature when you use them (`json` is on by default).
+- Cast MySQL 9 `VECTOR` values to `binary`, since native support needs sqlx 0.9.
 
 ### Database
 

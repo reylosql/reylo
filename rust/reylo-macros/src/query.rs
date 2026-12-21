@@ -18,7 +18,7 @@ pub(crate) fn inline(input: TokenStream) -> TokenStream {
         }
         let args = input.parse_terminated(syn::Expr::parse, syn::Token![,])?;
         let (dialect, analysis) = analyze(&sql, &sql.value())?;
-        reylo_build::expression(dialect, options(), &analysis, sql.span(), &args, query_inputs())
+        options().expression(dialect, &analysis, sql.span(), &args, query_inputs())
     };
     parse.parse(input).unwrap_or_else(|e| {
         let error = e.to_compile_error();
@@ -176,7 +176,7 @@ fn item_name(item: &Item) -> Option<String> {
 fn items(sql: &LitStr, overrides: &Overrides) -> syn::Result<TokenStream2> {
     let span = sql.span();
     let (dialect, analysis) = analyze(sql, &sql.value())?;
-    Ok(reylo_build::module(dialect, options(), &analysis, span, overrides, false)?.tokens)
+    Ok(options().module(dialect, &analysis, span, overrides, false)?.tokens)
 }
 
 /// The analysis of `text`, which the literal `at` holds: the engine's diagnostics as errors at the
@@ -216,8 +216,8 @@ fn refused<'a>(sql: &LitStr, diagnostics: impl Iterator<Item = (&'a str, usize)>
 }
 
 /// The crates the expansion may name, as `reylo`'s features of the same names turn them on.
-fn options() -> Options {
-    Options {
+fn options() -> reylo_build::Features {
+    let options = Options {
         dates: if cfg!(feature = "chrono") {
             Some(Dates::Chrono)
         } else if cfg!(feature = "time") {
@@ -245,7 +245,8 @@ fn options() -> Options {
         } else {
             None
         },
-    }
+    };
+    reylo_build::Features { options, jiff: cfg!(feature = "jiff") }
 }
 
 pub(crate) fn reflect(attr: TokenStream, item: TokenStream) -> TokenStream {

@@ -107,8 +107,19 @@ mod postgres {
         }
     }
 
-    pub(crate) fn out_of_range(ty: &str) -> BoxDynError {
-        format!("the value is out of {ty}'s range: read the column as text (`x::text`) to keep it").into()
+    #[derive(Debug)]
+    pub(crate) struct OutOfRange(pub(crate) &'static str);
+
+    impl std::fmt::Display for OutOfRange {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "the value is out of {}'s range: read the column as text (`x::text`) to keep it", self.0)
+        }
+    }
+
+    impl std::error::Error for OutOfRange {}
+
+    pub(crate) fn out_of_range(ty: &'static str) -> BoxDynError {
+        OutOfRange(ty).into()
     }
 
     /// The decoders: each reads a binary value itself and hands a text one, once checked, to sqlx's.
@@ -129,6 +140,9 @@ mod postgres {
     }
     pub(super) use exact;
 }
+
+#[cfg(all(feature = "postgres", feature = "jiff"))]
+pub(crate) use postgres::OutOfRange;
 
 #[cfg(all(feature = "postgres", feature = "chrono"))]
 pub(crate) mod chrono {

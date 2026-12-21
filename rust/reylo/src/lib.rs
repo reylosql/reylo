@@ -33,6 +33,8 @@ mod mysql_types;
 mod vector;
 #[cfg(all(feature = "postgres", any(feature = "ipnetwork", feature = "ipnet")))]
 mod network;
+#[cfg(feature = "jiff")]
+mod jiff_codec;
 pub use enums::{Covers, Enum, EnumId, HasLabel, HasLabels, Label, Labels, UnexpectedRow};
 pub use exact::Exact;
 
@@ -85,6 +87,11 @@ pub mod __private {
     pub use crate::vector::{PgHalfVector, PgHalfVectorText, PgVector, PgVectorText};
     #[cfg(all(feature = "postgres", any(feature = "ipnetwork", feature = "ipnet")))]
     pub use crate::network::PgCidr;
+    #[cfg(feature = "jiff")]
+    pub use crate::jiff_codec::{Jiff, ViaTime};
+    /// The crate the expansion names jiff's types by.
+    #[cfg(feature = "jiff")]
+    pub use ::jiff;
 
     /// A Postgres array column, checked by its element `E` as sqlx checks one value, the element's
     /// domains resolved to their base. sqlx checks an array by the array type's oid, and a domain's

@@ -182,7 +182,32 @@ pub fn items(dialect: Dialect, options: Options, analysis: &Value, span: Span) -
 /// `shared`, each Postgres enum type is read from `__reylo_shared_root::<schema>`, which the
 /// generator that writes the file points at its schema modules.
 pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, overrides: &Overrides, shared: bool) -> syn::Result<Generated> {
-    generate_items(dialect, options, analysis, span, overrides, if shared { Target::Shared } else { Target::Module })
+    Features::from(options).module(dialect, analysis, span, overrides, shared)
+}
+
+// A crate's resolved Cargo features. Keep the public Options struct and exhaustive Dates
+// enum source-compatible for callers constructing Options or matching the two sqlx codecs.
+#[doc(hidden)]
+#[derive(Clone, Copy, Default)]
+pub struct Features {
+    pub options: Options,
+    pub jiff: bool,
+}
+
+impl From<Options> for Features {
+    fn from(options: Options) -> Self {
+        Features { options, jiff: false }
+    }
+}
+
+impl Features {
+    pub fn module(self, dialect: Dialect, analysis: &Value, span: Span, overrides: &Overrides, shared: bool) -> syn::Result<Generated> {
+        generate_items(dialect, self, analysis, span, overrides, if shared { Target::Shared } else { Target::Module })
+    }
+
+    pub fn expression(self, dialect: Dialect, analysis: &Value, span: Span, args: &Arguments, inputs: TokenStream) -> syn::Result<TokenStream> {
+        Ok(generate_items(dialect, self, analysis, span, &Overrides::default(), Target::Expression(args, inputs))?.tokens)
+    }
 }
 
 type Arguments = syn::punctuated::Punctuated<syn::Expr, syn::Token![,]>;
@@ -197,7 +222,7 @@ enum Target<'a> {
 /// in call order: Rust checks each expression against its field and evaluates it once.
 #[doc(hidden)]
 pub fn expression(dialect: Dialect, options: Options, analysis: &Value, span: Span, args: &Arguments, inputs: TokenStream) -> syn::Result<TokenStream> {
-    Ok(generate_items(dialect, options, analysis, span, &Overrides::default(), Target::Expression(args, inputs))?.tokens)
+    Features::from(options).expression(dialect, analysis, span, args, inputs)
 }
 
 /// As in `format!`, a name in the literal refers to the local of that name unless
@@ -245,7 +270,8 @@ fn arguments(args: &Arguments, params: &[Param], positional: bool, span: Span) -
     Ok(fields)
 }
 
-fn generate_items(dialect: Dialect, options: Options, analysis: &Value, span: Span, overrides: &Overrides, target: Target<'_>) -> syn::Result<Generated> {
+fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: Span, overrides: &Overrides, target: Target<'_>) -> syn::Result<Generated> {
+    let options = features.options;
     if let Some(diagnostics) = analysis["diagnostics"].as_array().filter(|d| !d.is_empty()) {
         let messages: Vec<&str> = diagnostics.iter().filter_map(|d| d["message"].as_str()).collect();
         return Err(syn::Error::new(span, messages.join("\n")));
@@ -261,7 +287,7 @@ fn generate_items(dialect: Dialect, options: Options, analysis: &Value, span: Sp
     let domains = serde_json::from_value(analysis.get("domains").cloned().unwrap_or(Value::Null)).unwrap_or_default();
     // `/// One user, by id.`: rustdoc reads each line after the space a written comment leaves.
     let doc = analysis["comment"].as_str().map(|c| format!(" {}", c.replace('\n', "\n "))).map(|c| quote!(#[doc = #c]));
-    let mut types = Types::new(dialect, options, domains, span, matches!(target, Target::Shared));
+    let mut types = Types::with_features(dialect, features, domains, span, matches!(target, Target::Shared));
     let mut conversions = Conversions::default();
     let mut column_traits = Vec::new();
 

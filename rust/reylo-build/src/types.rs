@@ -16,7 +16,7 @@
 //! ([`Types::finish`]).
 
 use crate::names;
-use crate::{Dates, Decimals, Dialect, Networks, Options};
+use crate::{Dates, Decimals, Dialect, Features, Networks, Options};
 use proc_macro2::{Ident, Span, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote};
 use reylo_engine_core::types::{Kind, Type};
@@ -73,6 +73,12 @@ impl Codec {
             Codec::HalfVector => quote!(::reylo::__private::PgHalfVector),
         }
     }
+}
+
+/// jiff's type `ty`, read and bound through `reylo::__private::Jiff` as the `time` value it converts to.
+fn via_jiff(ty: TokenStream2) -> (TokenStream2, Leaf) {
+    let codec = quote!(::reylo::__private::Jiff<#ty>);
+    (ty, Leaf::Codec { ty: codec, ctor: quote!(::reylo::__private::Jiff) })
 }
 
 /// An enum the module holds, as a column's or a parameter's value: its name in the module (a
@@ -392,6 +398,7 @@ impl Finished {
 pub struct Types {
     dialect: Dialect,
     options: Options,
+    jiff: bool,
     /// Each domain the statement's types are named by, with its base type's name.
     domains: BTreeMap<String, String>,
     span: Span,
@@ -414,7 +421,12 @@ pub struct Types {
 
 impl Types {
     pub fn new(dialect: Dialect, options: Options, domains: BTreeMap<String, String>, span: Span, shared: bool) -> Types {
-        Types { dialect, options, domains, span, shared, items: Vec::new(), shared_enums: Vec::new(), enums: HashMap::new(), composites: HashMap::new(), codec_wrappers: HashMap::new(), named: Vec::new(), serialize: true, vector_wire: false, halfvec_wire: false }
+        Self::with_features(dialect, options.into(), domains, span, shared)
+    }
+
+    pub(crate) fn with_features(dialect: Dialect, features: Features, domains: BTreeMap<String, String>, span: Span, shared: bool) -> Types {
+        let Features { options, jiff } = features;
+        Types { dialect, options, jiff, domains, span, shared, items: Vec::new(), shared_enums: Vec::new(), enums: HashMap::new(), composites: HashMap::new(), codec_wrappers: HashMap::new(), named: Vec::new(), serialize: true, vector_wire: false, halfvec_wire: false }
     }
 
     /// The items, each named: a name another item, `Row`, `Params`, `Query` or one of `taken` (the
@@ -686,19 +698,19 @@ impl Types {
             Kind::Uuid(_) => (self.uuid(label)?, Leaf::Plain),
             Kind::Json(j) => self.json_column(j, label)?,
             Kind::Xml(_) => (quote!(::std::string::String), simple_codec(quote!(::reylo::__private::PgXml))),
-            Kind::Date(_) => (self.chrono_or_time(label, quote!(NaiveDate), quote!(Date))?, Leaf::Exact),
-            Kind::Time(time) if !time.offset => (self.chrono_or_time(label, quote!(NaiveTime), quote!(Time))?, Leaf::Exact),
+            Kind::Date(_) => self.date_type(label, quote!(NaiveDate), quote!(Date), quote!(civil::Date), Leaf::Exact)?,
+            Kind::Time(time) if !time.offset => self.date_type(label, quote!(NaiveTime), quote!(Time), quote!(civil::Time), Leaf::Exact)?,
             Kind::Time(_) => {
                 self.serialize = false;
-                let ty = match self.options.dates {
-                    Some(Dates::Chrono) => quote!(::reylo::sqlx::postgres::types::PgTimeTz<::reylo::sqlx::types::chrono::NaiveTime, ::reylo::sqlx::types::chrono::FixedOffset>),
-                    Some(Dates::Time) => quote!(::reylo::sqlx::postgres::types::PgTimeTz<::reylo::sqlx::types::time::Time, ::reylo::sqlx::types::time::UtcOffset>),
-                    None => return Err(syn::Error::new(self.span, format!("{label} is a date or time: enable reylo's chrono or time feature"))),
-                };
-                (ty, Leaf::Exact)
+                match self.options.dates {
+                    _ if self.jiff => via_jiff(quote!(::reylo::sqlx::postgres::types::PgTimeTz<::reylo::__private::jiff::civil::Time, ::reylo::__private::jiff::tz::Offset>)),
+                    Some(Dates::Chrono) => (quote!(::reylo::sqlx::postgres::types::PgTimeTz<::reylo::sqlx::types::chrono::NaiveTime, ::reylo::sqlx::types::chrono::FixedOffset>), Leaf::Exact),
+                    Some(Dates::Time) => (quote!(::reylo::sqlx::postgres::types::PgTimeTz<::reylo::sqlx::types::time::Time, ::reylo::sqlx::types::time::UtcOffset>), Leaf::Exact),
+                    None => return Err(self.no_dates(label)),
+                }
             }
-            Kind::DateTime(_) => (self.chrono_or_time(label, quote!(NaiveDateTime), quote!(PrimitiveDateTime))?, Leaf::Exact),
-            Kind::Instant(_) => (self.chrono_or_time(label, quote!(DateTime<::reylo::sqlx::types::chrono::Utc>), quote!(OffsetDateTime))?, Leaf::Exact),
+            Kind::DateTime(_) => self.date_type(label, quote!(NaiveDateTime), quote!(PrimitiveDateTime), quote!(civil::DateTime), Leaf::Exact)?,
+            Kind::Instant(_) => self.date_type(label, quote!(DateTime<::reylo::sqlx::types::chrono::Utc>), quote!(OffsetDateTime), quote!(Timestamp), Leaf::Exact)?,
             // Its months, days and microseconds, as the server sends them.
             Kind::Duration(_) => {
                 self.serialize = false;
@@ -898,9 +910,9 @@ impl Types {
             },
             Kind::Geometry(_) => (quote!(::std::vec::Vec<u8>), Leaf::Codec { ty: quote!(::reylo::__private::MySqlGeometry), ctor: quote!(::reylo::__private::MySqlGeometry) }),
             Kind::Json(j) => self.json_column(j, label)?,
-            Kind::Date(_) => (self.chrono_or_time(label, quote!(NaiveDate), quote!(Date))?, Leaf::Plain),
-            Kind::DateTime(_) => (self.chrono_or_time(label, quote!(NaiveDateTime), quote!(PrimitiveDateTime))?, Leaf::Plain),
-            Kind::Instant(_) => (self.chrono_or_time(label, quote!(DateTime<::reylo::sqlx::types::chrono::Utc>), quote!(OffsetDateTime))?, Leaf::Plain),
+            Kind::Date(_) => self.date_type(label, quote!(NaiveDate), quote!(Date), quote!(civil::Date), Leaf::Plain)?,
+            Kind::DateTime(_) => self.date_type(label, quote!(NaiveDateTime), quote!(PrimitiveDateTime), quote!(civil::DateTime), Leaf::Plain)?,
+            Kind::Instant(_) => self.date_type(label, quote!(DateTime<::reylo::sqlx::types::chrono::Utc>), quote!(OffsetDateTime), quote!(Timestamp), Leaf::Plain)?,
             // A TIME is a signed duration up to 838 hours.
             Kind::Duration(_) => {
                 self.serialize = false;
@@ -1238,7 +1250,11 @@ impl Types {
         let sub = self.value(subtype, label, Use::Column)?;
         let sub_ty = sub.ty();
         let range_ty = quote!(::reylo::sqlx::postgres::types::PgRange<#sub_ty>);
-        if matches!(t.label.as_deref(), Some("int4range" | "int8range" | "numrange" | "daterange" | "tsrange" | "tstzrange")) {
+        // Jiff's bounds need the same conversion inside a range as on their own.
+        let sql_name = t.label.as_deref().unwrap_or("range");
+        let builtin = matches!(sql_name, "int4range" | "int8range" | "numrange" | "daterange" | "tsrange" | "tstzrange");
+        let jiff = self.jiff && matches!(subtype.kind, Kind::Date(_) | Kind::DateTime(_) | Kind::Instant(_));
+        if builtin && !jiff {
             return Ok(Shape::Leaf {
                 ty: range_ty,
                 leaf: Leaf::Codec {
@@ -1248,8 +1264,7 @@ impl Types {
                 enumeration: None,
             });
         }
-        let sql_name = t.label.as_deref().unwrap_or("range");
-        let wrapper = self.pg_custom_range_wrapper(sql_name, &sub);
+        let wrapper = self.pg_range_wrapper(sql_name, builtin, &sub);
         Ok(Shape::Leaf {
             ty: range_ty,
             leaf: Leaf::Codec { ty: quote!(#wrapper), ctor: quote!(#wrapper) },
@@ -1333,9 +1348,9 @@ impl Types {
         ident
     }
 
-    /// Emits a hidden codec wrapper for a user-defined Postgres range type, using
-    /// `PgTypeInfo::with_name(sql_name)` and `PgBinary` / `Encode` for its subtype.
-    fn pg_custom_range_wrapper(&mut self, sql_name: &str, sub: &Shape) -> Ident {
+    /// The bounds go through their own codecs. Resolve only a user's range by name: even a
+    /// temporary table can hide a built-in range type from an unqualified lookup.
+    fn pg_range_wrapper(&mut self, sql_name: &str, builtin: bool, sub: &Shape) -> Ident {
         if let Some(ident) = self.codec_wrappers.get(sql_name) {
             return ident.clone();
         }
@@ -1344,6 +1359,23 @@ impl Types {
         let (_, written) = qualified(sql_name);
         let short = unquoted(written);
         let sub_ty = sub.ty();
+        let (type_info, array_type_info, compatible) = if builtin {
+            let range = quote!(::reylo::__private::PgRangeCodec<<#sub_ty as ::reylo::__private::ViaTime>::Time>);
+            (
+                quote!(<#range as ::reylo::sqlx::Type<::reylo::sqlx::Postgres>>::type_info()),
+                quote!(<#range as ::reylo::sqlx::postgres::PgHasArrayType>::array_type_info()),
+                quote!(<#range as ::reylo::sqlx::Type<::reylo::sqlx::Postgres>>::compatible(ty)),
+            )
+        } else {
+            (
+                quote!(::reylo::sqlx::postgres::PgTypeInfo::with_name(#sql_name)),
+                quote!(::reylo::sqlx::postgres::PgTypeInfo::array_of(#sql_name)),
+                quote! {
+                    let found = ::reylo::sqlx::TypeInfo::name(::reylo::__private::unwrap_domain(ty));
+                    found == #short || found == #written || found == #sql_name
+                },
+            )
+        };
         let (sub_bin, sub_unwrap) = sub.pg_binary(quote!(v));
         let map_range_dec = if sub_unwrap.to_string() == "v" {
             quote!(r)
@@ -1380,17 +1412,15 @@ impl Types {
             struct #ident(#inner_ty);
             impl ::reylo::sqlx::Type<::reylo::sqlx::Postgres> for #ident {
                 fn type_info() -> ::reylo::sqlx::postgres::PgTypeInfo {
-                    ::reylo::sqlx::postgres::PgTypeInfo::with_name(#sql_name)
+                    #type_info
                 }
                 fn compatible(ty: &::reylo::sqlx::postgres::PgTypeInfo) -> bool {
-                    let ty = ::reylo::__private::unwrap_domain(ty);
-                    let found = ::reylo::sqlx::TypeInfo::name(ty);
-                    found == #short || found == #written || found == #sql_name
+                    #compatible
                 }
             }
             impl ::reylo::sqlx::postgres::PgHasArrayType for #ident {
                 fn array_type_info() -> ::reylo::sqlx::postgres::PgTypeInfo {
-                    ::reylo::sqlx::postgres::PgTypeInfo::array_of(#sql_name)
+                    #array_type_info
                 }
                 fn array_compatible(ty: &::reylo::sqlx::postgres::PgTypeInfo) -> bool {
                     match ::reylo::__private::unwrap_domain(ty).kind() {
@@ -1781,12 +1811,19 @@ impl Types {
         }
     }
 
-    fn chrono_or_time(&self, label: &str, chrono: TokenStream2, time: TokenStream2) -> syn::Result<TokenStream2> {
+    /// A date's or a time's type in the crate reylo's features pick, read and bound as `leaf` says,
+    /// or through `reylo::__private::Jiff` for jiff's.
+    fn date_type(&self, label: &str, chrono: TokenStream2, time: TokenStream2, jiff: TokenStream2, leaf: Leaf) -> syn::Result<(TokenStream2, Leaf)> {
         match self.options.dates {
-            Some(Dates::Chrono) => Ok(quote!(::reylo::sqlx::types::chrono::#chrono)),
-            Some(Dates::Time) => Ok(quote!(::reylo::sqlx::types::time::#time)),
-            None => Err(syn::Error::new(self.span, format!("{label} is a date or time: enable reylo's chrono or time feature"))),
+            _ if self.jiff => Ok(via_jiff(quote!(::reylo::__private::jiff::#jiff))),
+            Some(Dates::Chrono) => Ok((quote!(::reylo::sqlx::types::chrono::#chrono), leaf)),
+            Some(Dates::Time) => Ok((quote!(::reylo::sqlx::types::time::#time), leaf)),
+            None => Err(self.no_dates(label)),
         }
+    }
+
+    fn no_dates(&self, label: &str) -> syn::Error {
+        syn::Error::new(self.span, format!("{label} is a date or time: enable reylo's jiff, time or chrono feature"))
     }
 
     fn any_value(&self, label: &str) -> syn::Error {
@@ -2319,10 +2356,53 @@ mod tests {
 
     /// A column of `t` on `dialect` under `options`, as its Rust type and whether the row can derive
     /// `Serialize`; or the error.
-    fn column_with(dialect: Dialect, options: Options, t: &Type) -> Result<(String, bool), String> {
-        let mut types = Types::new(dialect, options, BTreeMap::new(), Span::call_site(), false);
+    fn column_with(dialect: Dialect, options: impl Into<Features>, t: &Type) -> Result<(String, bool), String> {
+        let mut types = Types::with_features(dialect, options.into(), BTreeMap::new(), Span::call_site(), false);
         let shape = types.column(t, false, "c").map_err(|e| e.to_string())?;
         Ok((shape.ty().to_string().replace(' ', ""), types.serialize))
+    }
+
+    #[test]
+    fn dates_are_jiffs_types_behind_its_feature_read_and_bound_through_its_codec() {
+        use reylo_engine_core::types::{RangeType, Slot, TimeType};
+        let jiff = Features { options: Options { dates: Some(Dates::Chrono), ..Options::default() }, jiff: true };
+        let normal = |t: TokenStream2| t.to_string().replace(' ', "");
+        let date = Type::new(Kind::Date(Default::default())).named("date");
+        let time = Type::new(Kind::Time(TimeType::default())).named("time");
+        let timetz = Type::new(Kind::Time(TimeType { offset: true, ..Default::default() })).named("timetz");
+        let stamp = Type::new(Kind::DateTime(Default::default())).named("timestamp");
+        let instant = Type::new(Kind::Instant(Default::default())).named("timestamptz");
+        for (t, ty, serialize) in [
+            (&date, "::reylo::__private::jiff::civil::Date", true),
+            (&time, "::reylo::__private::jiff::civil::Time", true),
+            (&stamp, "::reylo::__private::jiff::civil::DateTime", true),
+            (&instant, "::reylo::__private::jiff::Timestamp", true),
+            (&timetz, "::reylo::sqlx::postgres::types::PgTimeTz<::reylo::__private::jiff::civil::Time,::reylo::__private::jiff::tz::Offset>", false),
+        ] {
+            assert_eq!(column_with(Dialect::Postgres, jiff, t), Ok((ty.into(), serialize)));
+        }
+        let mysql_instant = Type::new(Kind::Instant(Default::default())).named("timestamp");
+        assert_eq!(column_with(Dialect::Mysql, jiff, &mysql_instant), Ok(("::reylo::__private::jiff::Timestamp".into(), true)));
+
+        // A column decodes through the codec, and a parameter, an array's elements included, binds through it.
+        let mut types = Types::with_features(Dialect::Postgres, jiff, BTreeMap::new(), Span::call_site(), false);
+        let column = types.column(&instant, true, "at").unwrap();
+        assert_eq!(normal(column.decode_ty()), "::core::option::Option<::reylo::__private::Jiff<::reylo::__private::jiff::Timestamp>>");
+        let (param, _) = types.param(&Type::array(Slot::non_null(date.clone())).named("_date"), false, "days").unwrap();
+        assert_eq!(normal(param.encode(quote!(&self.days))), "(&self.days).iter().map(|v|::reylo::__private::Jiff(::core::clone::Clone::clone(v))).collect::<::std::vec::Vec<_>>()");
+
+        // A built-in range of jiff's values takes the wrapper whose bounds go through the codec.
+        let tstzrange = Type::new(Kind::Range(RangeType { subtype: Box::new(instant.clone()) })).named("tstzrange");
+        let range = types.column(&tstzrange, false, "during").unwrap();
+        let finished = types.finish(&BTreeSet::new()).unwrap();
+        assert_eq!(normal(finished.named(range.ty())), "::reylo::sqlx::postgres::types::PgRange<::reylo::__private::jiff::Timestamp>");
+        let all: String = finished.items.iter().map(|t| normal(t.clone())).collect();
+        assert!(!all.contains("with_name(") && !all.contains("array_of("), "{all}");
+        assert!(all.contains("decode_pg_range::<::reylo::__private::Jiff<::reylo::__private::jiff::Timestamp>>"), "{all}");
+
+        // The public constructor still infers Options for callers passing Default::default().
+        let mut none = Types::new(Dialect::Postgres, Default::default(), BTreeMap::new(), Span::call_site(), false);
+        assert!(none.column(&date, false, "day").err().unwrap().to_string().contains("enable reylo's jiff, time or chrono feature"));
     }
 
     #[test]

@@ -13,9 +13,10 @@ pg=${REYLO_TEST_PG:?REYLO_TEST_PG names the Postgres server}
 mysql=${REYLO_TEST_MYSQL:?REYLO_TEST_MYSQL names the MySQL server}
 server=${pg%/*}
 
-psql "$pg" -v ON_ERROR_STOP=1 -q -c 'drop database if exists rust_demo' -c 'create database rust_demo' -c 'drop database if exists rust_docs' -c 'create database rust_docs' -c 'drop database if exists rust_docs_migrate' -c 'create database rust_docs_migrate'
+psql "$pg" -v ON_ERROR_STOP=1 -q -c 'drop database if exists rust_demo' -c 'create database rust_demo' -c 'drop database if exists rust_docs' -c 'create database rust_docs' -c 'drop database if exists rust_docs_migrate' -c 'create database rust_docs_migrate' -c 'drop database if exists rust_jiff' -c 'create database rust_jiff'
 psql "$server/rust_demo" -v ON_ERROR_STOP=1 -q -f rust/demo-reylo/schema.sql
 psql "$server/rust_docs" -v ON_ERROR_STOP=1 -q -f rust/demo-docs/schema.sql
+psql "$server/rust_jiff" -v ON_ERROR_STOP=1 -q -f rust/demo-jiff/schema.sql
 mysql_client() {
   if [ -n "${MYSQL_CONTAINER:-}" ]; then
     docker exec -i "$MYSQL_CONTAINER" mysql -uroot "$@"
@@ -26,6 +27,8 @@ mysql_client() {
 }
 mysql_client -e 'drop database if exists rust_demo; create database rust_demo'
 mysql_client rust_demo < rust/demo-mysql/schema.sql
+mysql_client -e 'drop database if exists rust_jiff; create database rust_jiff'
+mysql_client rust_jiff < rust/demo-jiff/schema-mysql.sql
 rm -f rust/demo-sqlite/demo.db
 python3 -c 'import sqlite3, sys; sqlite3.connect(sys.argv[1]).executescript(open(sys.argv[2]).read())' rust/demo-sqlite/demo.db rust/demo-sqlite/schema.sql
 
@@ -77,6 +80,12 @@ echo '::group::demo-mysql, on MySQL'
 DATABASE_URL="$mysql/rust_demo" cargo run -q -p demo-mysql --features live
 SQLX_OFFLINE=1 DATABASE_URL="$server/rust_demo_empty" cargo build -q -p demo-mysql --features live
 echo '::endgroup::'
+echo '::group::demo-jiff, dates and times as jiff'"'"'s types on Postgres and MySQL'
+DATABASE_URL="$server/rust_jiff" cargo run -q -p demo-jiff --features live --bin demo-jiff
+# The cached analysis still gives jiff's types where another dependency enables chrono.
+env -u DATABASE_URL REYLO_OFFLINE=1 cargo build -q -p demo-jiff --features live,reylo/chrono --bin demo-jiff
+DATABASE_URL="$mysql/rust_jiff" cargo run -q -p demo-jiff --features live-mysql --bin demo-jiff-mysql
+echo '::endgroup::'
 echo '::group::demo-sqlite, on SQLite'
 DATABASE_URL=sqlite:demo.db cargo run -q -p demo-sqlite --features live
 REYLO_OFFLINE=true DATABASE_URL="$server/rust_demo_empty" cargo build -q -p demo-sqlite --features live
@@ -113,6 +122,11 @@ codegen_fresh() {
     jq -es --argjson fresh "$1" '[.[] | select(.reason == "compiler-artifact" and .target.name == "demo-codegen") | .fresh] == [$fresh]'
 }
 DATABASE_URL="$server/rust_demo?application_name=other" codegen_fresh true
+# Codegen reads dependency features from both manifests, not just the build script's features.
+for manifest in rust/demo-codegen/Cargo.toml Cargo.toml; do
+  touch "$manifest"
+  DATABASE_URL="$server/rust_demo" codegen_fresh false
+done
 REYLO_REQUIRE_LIVE=1 DATABASE_URL="$server/rust_demo" codegen_fresh false
 DATABASE_URL="$server/rust_demo" codegen_fresh false
 SQLX_OFFLINE=true DATABASE_URL="$server/rust_demo_empty" codegen_fresh false
