@@ -1,3 +1,6 @@
+array_remove.sql: one () -> { remaining: int8?[] }
+outer_join_case.sql: many () -> { title: text(¬NUL), id: int4?, name: text(¬NUL)? }
 outer_join_cast.sql: many () -> { title: text(¬NUL), name: text(¬NUL)? }
 outer_join_cast_eq.sql: many () -> { title: text(¬NUL), name: text(¬NUL)? }
+outer_join_row.sql: many () -> { title: text(¬NUL), id: int4?, name: text(¬NUL)? }
 where_cast.sql: many () -> { flag: bool? }

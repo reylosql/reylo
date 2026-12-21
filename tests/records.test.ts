@@ -89,6 +89,13 @@ test("a row value, a geometric type and a range go back in as they came out, on 
     await assert.rejects(insert.run(client, { ...PLACE, id: 4, spot: "(1,2)" }), /insert_place\.sql: Parameter "spot" is a point, \{ x: number; y: number \}; got "\(1,2\)"\.$/);
     await assert.rejects(insert.run(client, { ...PLACE, id: 4, home: { ...PLACE.home, zipp: 1 } }), /Parameter "home" is public\.address, which has no field "zipp"/);
     await assert.rejects(rows.run(client, { places: [{ id: 4, home: null, spot: { x: 1 }, boxes: null }] }), /a point, \{ x: number; y: number \}; got an object/);
+    // A required address can have a missing zip, or even all its fields null.
+    const required = await built(root, "required", "select id, home from :places::rows(id int not null, home address not null) order by id");
+    const places = [{ id: 1, home: PLACE.homes[0] }, { id: 2, home: { street: null, zip: null, tags: null, at: null, spot: null } }];
+    assert.deepEqual(await required.run(client, { places }), places);
+    const single = await built(root, "single", "insert into places (id, home) select 4, home from :place::row(home address not null)");
+    await single.run(sql, { place: { home: PLACE.homes[0] } });
+    assert.deepEqual((await select.run(client, { id: 4 })).home, PLACE.homes[0]);
     // A range, by its bounds; a discrete range comes back in Postgres's canonical form, [) on both.
     const period = await built(root, "insert_period", "insert into periods values (:id, :seats, :at, :price, :days, :many, :spans)");
     const getPeriod = await built(root, "get_period", "select * from periods where id = :id");

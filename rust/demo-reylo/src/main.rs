@@ -566,7 +566,7 @@ async fn main() -> Result<(), sqlx::Error> {
 
     // A composite field uses Postgres microseconds only on the wire, not in the result's JSON.
     let at: sqlx::types::chrono::NaiveDateTime = "2026-12-31T23:59:59.999999999".parse().unwrap();
-    let data = event_times::S { at: Some(at), label: Some("new year".into()) };
+    let data = event_times::S { at: Some(at), label: None };
     assert_eq!(serde_json::to_value(&data).unwrap()["at"], "2026-12-31T23:59:59.999999999");
     let times = event_times::Query { events: vec![event_times::Event { data }] }.run(&pool).await?;
     let bound: sqlx::types::chrono::NaiveDateTime = sqlx::query_scalar("select $1::timestamp").bind(at).fetch_one(&pool).await?;
@@ -582,9 +582,12 @@ async fn main() -> Result<(), sqlx::Error> {
         score: Some(f64::INFINITY),
         docs: Some(vec![Some(serde_json::json!({"id": 1}))]),
     };
-    let entries = vec![mixed_events::Entry { item: item.clone() }];
+    let mut partial = item.clone();
+    partial.docs = None;
+    let entries = vec![mixed_events::Entry { item: item.clone() }, mixed_events::Entry { item: partial }];
     let mixed = mixed_events::Query { entries }.run(&pool).await?;
-    assert_eq!(mixed.len(), 1);
+    assert_eq!(mixed.len(), 2);
+    assert_eq!(mixed[0], mixed[1]);
     assert_eq!(mixed[0].details.as_ref().unwrap().at, Some(bound));
     assert_eq!(mixed[0].span, Some(sqlx::postgres::types::PgRange::from(bound..)));
     assert_eq!(mixed[0].hours, Some(sqlx::postgres::types::PgRange::from(bound.time()..)));

@@ -1389,13 +1389,16 @@ fn json_type(member: &Member, dialect: Dialect) -> String {
     }
 }
 
-/// ` WHERE t."a" IS NOT NULL AND …` over the `not null` members, or nothing.
+/// Test each required value, not its contents. Postgres's row test checks just the
+/// immediate fields (ExecEvalRowNullInt), so a present composite can have NULL attributes.
 fn not_null_filter(ms: &[Member], table: &str, dialect: Dialect) -> String {
-    let tests: Vec<String> = ms.iter().filter(|m| m.not_null).map(|m| format!("{table}.{} IS NOT NULL", quote(&m.name, dialect))).collect();
-    if tests.is_empty() {
+    let fields: Vec<String> = ms.iter().filter(|m| m.not_null).map(|m| format!("{table}.{}", quote(&m.name, dialect))).collect();
+    if fields.is_empty() {
         String::new()
+    } else if dialect == Dialect::Postgres {
+        format!(" WHERE ROW({}) IS NOT NULL", fields.join(", "))
     } else {
-        format!(" WHERE {}", tests.join(" AND "))
+        format!(" WHERE {} IS NOT NULL", fields.join(" IS NOT NULL AND "))
     }
 }
 
@@ -2860,7 +2863,7 @@ mod tests {
         );
         let sql = "select e.id from :events::rows(id int8 not null, note text) e";
         let e = expand(sql, find(sql, Dialect::Postgres, &Server::default()).unwrap(), Dialect::Postgres, &Server::default());
-        assert_eq!(e.sql, "select e.id from (SELECT \"reylo.r\".\"id\", \"reylo.r\".\"note\" FROM json_to_recordset(:events::json) AS \"reylo.r\"(\"id\" int8, \"note\" text) WHERE \"reylo.r\".\"id\" IS NOT NULL) AS e");
+        assert_eq!(e.sql, "select e.id from (SELECT \"reylo.r\".\"id\", \"reylo.r\".\"note\" FROM json_to_recordset(:events::json) AS \"reylo.r\"(\"id\" int8, \"note\" text) WHERE ROW(\"reylo.r\".\"id\") IS NOT NULL) AS e");
         let sql = "select * from :events::rows(note text)";
         let e = expand(sql, find(sql, Dialect::Postgres, &Server::default()).unwrap(), Dialect::Postgres, &Server::default());
         assert_eq!(e.sql, "select * from json_to_recordset(:events::json) AS \"events\"(\"note\" text)");

@@ -4672,12 +4672,12 @@ fn json_table_columns(columns: &[Node], top: bool) -> Option<Vec<KnownColumn>> {
     Some(out)
 }
 
-/// Whether an argument is NULL as written, cast or not.
+/// For array_remove, the first cast types the NULL and items_nullable checks any
+/// conversion to the array's element type. A second explicit cast can run a user's function.
 fn is_null_literal(node: &Node) -> bool {
     match node.node.as_ref() {
-        Some(NodeEnum::AConst(c)) => c.isnull,
-        Some(NodeEnum::TypeCast(c)) => c.arg.as_deref().is_some_and(is_null_literal),
-        _ => false,
+        Some(NodeEnum::TypeCast(c)) => c.arg.as_deref().is_some_and(is_null_constant),
+        _ => is_null_constant(node),
     }
 }
 
@@ -5483,7 +5483,13 @@ pub(crate) fn strict_all(node: &Node) -> Vec<Strict> {
             Some(_) => b.args.first().map(test_nulls_with).unwrap_or_default(),
             None => Vec::new(),
         },
-        Some(NodeEnum::NullTest(t)) if t.nulltesttype == protobuf::NullTestType::IsNotNull as i32 => t.arg.as_deref().map(answering).unwrap_or_default(),
+        Some(NodeEnum::NullTest(t)) if t.nulltesttype == protobuf::NullTestType::IsNotNull as i32 => match t.arg.as_deref() {
+            // Only columns tested directly, not fields of a nested row or inputs to a conversion.
+            Some(Node { node: Some(NodeEnum::RowExpr(row)) }) => {
+                row.args.iter().filter(|f| matches!(f.node, Some(NodeEnum::ColumnRef(_)))).flat_map(answering).collect()
+            }
+            arg => arg.map(answering).unwrap_or_default(),
+        },
         // `x op ANY (subquery)`, `x IN (subquery)` with `=`: each field of `x` against the
         // subquery's column at its place, whose type no check of a shadowed operator reads here.
         Some(NodeEnum::SubLink(l)) if l.sub_link_type == protobuf::SubLinkType::AnySublink as i32 => {
@@ -5564,22 +5570,36 @@ fn test_nulls_with(node: &Node) -> Vec<Strict> {
 /// a built-in type, every column an operand answers NULL for, and through a CASE, every column
 /// each of its results answers NULL for.
 pub(crate) fn nulls_with(node: &Node) -> Vec<Strict> {
-    answering(node).into_iter().filter(|s| s.expr.is_none()).collect()
+    // For writes, pg_get_expr prints a generated column's NULL with its resolved type.
+    // Keep refusing NULL inputs through those casts: a strict conversion preserves NULL.
+    fn cast_null(node: &Node) -> bool {
+        match node.node.as_ref() {
+            Some(NodeEnum::TypeCast(c)) => c.arg.as_deref().is_some_and(cast_null),
+            _ => is_null_constant(node),
+        }
+    }
+    answering_with(node, cast_null).into_iter().filter(|s| s.expr.is_none()).collect()
 }
 
 /// The columns an expression answers NULL for, as [`nulls_with`] reads them, and the expressions
 /// on the way to them, itself among them: each is NULL wherever the expression is not.
 fn answering(node: &Node) -> Vec<Strict> {
+    // In a query, even a typed NULL can become a value on conversion to the CASE's common type.
+    answering_with(node, is_null_constant)
+}
+
+fn answering_with(node: &Node, null_arm: fn(&Node) -> bool) -> Vec<Strict> {
     let mut out: Vec<Strict> = match node.node.as_ref() {
         Some(NodeEnum::ColumnRef(_) | NodeEnum::AConst(_) | NodeEnum::ParamRef(_)) | None => Vec::new(),
         Some(_) => vec![Strict { column: Vec::new(), expr: Some(node.clone()), calls: Vec::new() }],
     };
-    out.extend(reaching(node));
+    out.extend(reaching(node, null_arm));
     out
 }
 
 /// What [`answering`] reads beneath an expression.
-fn reaching(node: &Node) -> Vec<Strict> {
+fn reaching(node: &Node, null_arm: fn(&Node) -> bool) -> Vec<Strict> {
+    let answering = |arg: &Node| answering_with(arg, null_arm);
     match node.node.as_ref() {
         Some(NodeEnum::ColumnRef(c)) => {
             let fields: Option<Vec<String>> = c.fields.iter().map(|f| match f.node.as_ref() {
@@ -5610,7 +5630,7 @@ fn reaching(node: &Node) -> Vec<Strict> {
                 }
             }
             results.extend(c.defresult.as_deref());
-            let each: Vec<Vec<Strict>> = results.into_iter().filter(|r| !is_null_literal(r)).map(answering).collect();
+            let each: Vec<Vec<Strict>> = results.into_iter().filter(|r| !null_arm(r)).map(answering).collect();
             let Some((first, rest)) = each.split_first() else { return Vec::new() };
             first
                 .iter()
@@ -7963,6 +7983,15 @@ mod tests {
         assert!(!resolve(p.head[2].as_ref().unwrap(), Some(&[col(true, oid::TEXT), col(true, oid::TEXT)])).non_null);
         // Inside a scalar subquery the aggregate may be the outer query's.
         assert!(!first(&pg("SELECT (SELECT jsonb_agg(e.id) FROM events e GROUP BY e.kind LIMIT 1) AS ids")).non_null);
+    }
+
+    #[test]
+    fn row_not_null_requires_its_immediate_fields_only() {
+        let p = pg("SELECT a, b, c FROM t WHERE ROW(a, b, ROW(c)) IS NOT NULL");
+        assert_eq!(p.head, [Some(Expr::NonNull(None)), Some(Expr::NonNull(None)), None]);
+        assert_eq!(pg("SELECT a FROM t WHERE NOT (ROW(a, b) IS NULL)").head[0], None);
+        assert_eq!(pg("SELECT a FROM t WHERE ROW(a) IS NOT NULL OR b").head[0], None);
+        assert_eq!(pg("SELECT a FROM t WHERE ROW(CASE WHEN b THEN a ELSE NULL::bool::int8 END) IS NOT NULL").head[0], None);
     }
 
     #[test]
