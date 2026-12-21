@@ -163,7 +163,14 @@ impl Subject {
     }
 }
 
-pub(crate) type Findings = BTreeMap<(Rule, Subject), String>;
+#[derive(Clone, Default)]
+pub(crate) struct Observation {
+    shown: String,
+    // How SQLite got the target columns, not part of their identity.
+    implicit_pk: bool,
+}
+
+pub(crate) type Findings = BTreeMap<(Rule, Subject), Observation>;
 
 /// Follow only findings that survive each step. None means it was already there before
 /// the first file, not that every object ever made under that name is exempt.
@@ -173,7 +180,7 @@ pub(crate) struct Change {
 
 impl Change {
     pub(crate) fn new(before: Findings) -> Self {
-        Self { current: before.into_iter().map(|(key, shown)| (key, (None, shown))).collect() }
+        Self { current: before.into_iter().map(|(key, row)| (key, (None, row.shown))).collect() }
     }
 
     /// A database-confirmed rename (or a drop, for None) where the catalog has no object ids.
@@ -199,9 +206,19 @@ impl Change {
     }
 
     pub(crate) fn step(&mut self, file: usize, after: Findings) {
-        self.current = after.into_iter().map(|(key, shown)| {
-            let origin = self.current.get(&key).map_or(Some(file), |(origin, _)| *origin);
-            (key, (origin, shown))
+        self.current = after.into_iter().map(|(key, row)| {
+            // SQLite lets a child precede its parent. Only a reference with no
+            // column list can resolve a previously unknown primary key. Once
+            // resolved, a change of target is a new finding as usual.
+            let previous = self.current.get(&key).or_else(|| {
+                if !row.implicit_pk || key.1.referenced.is_empty() {
+                    return None;
+                }
+                let mut forward = key.clone();
+                forward.1.referenced.clear();
+                self.current.get(&forward)
+            });
+            (key, (previous.map_or(Some(file), |(origin, _)| *origin), row.shown))
         }).collect();
     }
 
@@ -296,7 +313,9 @@ pub(crate) async fn read(db: &mut Db, replay: bool) -> Result<Findings, Error> {
                 }
                 copies.entry((key, r.text("attrs").to_string())).or_default().entry(r.text("idx").to_string()).or_default()
             } else {
-                out.entry((rule, key)).or_default()
+                let row = out.entry((rule, key)).or_default();
+                row.implicit_pk |= r.flag("implicit_pk");
+                &mut row.shown
             };
             if entry.is_empty() || shown < *entry {
                 *entry = shown;
@@ -308,7 +327,7 @@ pub(crate) async fn read(db: &mut Db, replay: bool) -> Result<Findings, Error> {
     for ((mut key, attrs), names) in copies {
         for (n, shown) in names.into_values().enumerate() {
             key.index = Some((attrs.clone(), n));
-            out.insert((Rule::DuplicateIndex, key.clone()), shown);
+            out.insert((Rule::DuplicateIndex, key.clone()), Observation { shown, ..Default::default() });
         }
     }
     Ok(out)
@@ -553,13 +572,15 @@ fn sqlite(turso: bool) -> Vec<(Rule, String)> {
         (Rule::MissingPrimaryKey, format!("select name as tbl, name as shown from ({tables}) t where not exists (select 1 from pragma_table_info(t.name) where pk > 0)")),
         (
             Rule::UnindexedForeignKey,
-            // Resolve an omitted parent column list by position in its primary key.
+            // Explicit targets are known even before the parent exists. Keep
+            // the actual lookup separate: it needs the resolved columns.
             format!(
-                "with fk as (select t.name as tbl, f.id, f.\"from\" as col, f.\"table\" as parent, p.name as target
+                "with fk as (select t.name as tbl, f.id, f.\"from\" as col, f.\"table\" as parent, f.\"to\" as declared, p.name as target
                    from ({tables}) t cross join pragma_foreign_key_list(t.name{main}) f
                    left join pragma_table_xinfo(f.\"table\"{main}) p on case when f.\"to\" is null then p.pk = f.seq + 1 else p.name = f.\"to\" collate nocase end
                    order by t.name, f.id, f.seq)
-                 select tbl, json_group_array(col) as cols_json, parent as parent_name, json_group_array(coalesce(target, '')) as ref_json,
+                 select tbl, json_group_array(col) as cols_json, parent as parent_name, count(declared) = 0 as implicit_pk,
+                   case when count(declared) > 0 then json_group_array(declared) when count(target) = count(*) then json_group_array(target) end as ref_json,
                    json_group_array(json_array(col, target)) as pairs,
                    tbl || ' (' || group_concat(col, ', ') || ') → ' || parent as shown from fk group by tbl, id, parent"
             ),
@@ -651,7 +672,7 @@ mod tests {
 
     #[test]
     fn a_change_is_held_to_what_it_adds() {
-        let f = |rule, key: &str| ((rule, Subject { table: key.to_string(), ..Default::default() }), key.to_string());
+        let f = |rule, key: &str| ((rule, Subject { table: key.to_string(), ..Default::default() }), Observation { shown: key.to_string(), ..Default::default() });
         let old = f(Rule::MissingPrimaryKey, "public.logs");
         let new = f(Rule::MissingPrimaryKey, "public.events");
         let temporary = f(Rule::UnindexedForeignKey, "public.events.user_id");

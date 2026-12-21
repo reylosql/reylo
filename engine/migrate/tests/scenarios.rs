@@ -5114,7 +5114,7 @@ on!(Sqlite, sqlite_rules_refuse_unindexed_foreign_keys, sqlite_foreign_key_index
 on!(Sqlserver, sqlserver_rules_refuse_int_keys_and_unindexed_foreign_keys, sqlserver_foreign_key_indexes);
 on!(Sqlserver, schema_rules_skip_temporal_history);
 on!(Postgres, retargeted_foreign_key, duplicate_expressions);
-on!(Sqlite, sqlite_rowid_lookup);
+on!(Sqlite, sqlite_rowid_lookup, forward_foreign_key);
 
 mod on_sqlite {
     use super::*;
@@ -5188,7 +5188,7 @@ mod on_mysql {
 on!(Sqlite, a_rebuild_keeps_every_row_where_foreign_keys_are_on, a_rebuild_keeps_tables_that_reference_each_other, libsqls_own_sql_migrates, a_libsql_history_replays_on_a_branch_without_it, a_table_renamed_keeps_its_rows_key_and_counter, a_turso_engines_own_tables_are_tursos);
 mod on_turso {
     use super::*;
-    on!(Turso, retargeted_foreign_key, duplicate_expressions);
+    on!(Turso, retargeted_foreign_key, duplicate_expressions, forward_foreign_key);
     on!(Turso, sqlite_foreign_key_indexes);
     on!(Turso, a_virtual_tables_own_tables_are_not_in_the_dump, an_external_content_index_is_rebuilt_from_its_rows, a_rebuild_keeps_every_row_where_foreign_keys_are_on, a_rebuild_keeps_tables_that_reference_each_other, a_vector_indexs_own_tables_are_libsqls, libsqls_own_sql_migrates, a_libsql_history_replays_on_a_branch_without_it);
 }
@@ -7157,6 +7157,25 @@ async fn a_change_that_breaks_a_schema_rule_is_refused_until_allowed(mut p: P) {
 
 mod adversarial {
     use super::*;
+
+    pub async fn forward_foreign_key(mut p: P) {
+        p.held_to_every_rule();
+        let parent = "create table accounts (id integer primary key, handle int unique);";
+        let allow = "-- allow: unindexed-foreign-key\n";
+        for target in ["(handle)", ""] {
+            let child = format!("create table logs (id integer primary key, owner_id int references accounts{target});");
+            p.schema(&format!("{child}\n{parent}"));
+            for (first, second, code) in [(allow, "", 0), ("", allow, 1)] {
+                p.file("20261027100000_first.sql", &format!("{first}{child}"));
+                p.file("20261027110000_second.sql", &format!("{second}{parent}"));
+                assert_eq!(p.dry_run().await, code, "{}", p.peek());
+                let out = p.output();
+                assert_has!(&out, r"_first\.sql\n      [!✗] adds a foreign key with no matching index: logs \(owner_id\) → accounts");
+                assert_eq!(out.contains("which it allows"), code == 0, "{out}");
+            }
+        }
+        assert!(p.try_rows("select * from logs").await.is_err());
+    }
 
     pub async fn retargeted_foreign_key(mut p: P) {
         p.held_to_every_rule();
