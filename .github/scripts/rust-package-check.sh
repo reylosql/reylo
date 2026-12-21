@@ -434,7 +434,8 @@ manifest fresh-codegen-generator '[dependencies]
 reylo-build = "='"$version"'"' > "$generator/Cargo.toml"
 cat > "$generator/src/main.rs" <<'EOF'
 fn main() {
-    reylo_build::generate::rust_sqlx().input("queries").out("src/queries.rs").run().expect("the modules");
+    let out = std::env::args().nth(1).unwrap_or_else(|| "src/queries.rs".into());
+    reylo_build::generate::rust_sqlx().input("queries").out(out).run().expect("the modules");
 }
 EOF
 cat > "$project/schema.sql" <<'EOF'
@@ -499,5 +500,40 @@ echo '::group::a new project on the modules a generator wrote, with the macros o
   require reylo-macros
   forbid reylo-build
   for dep in reylo-engine-postgres reylo-engine-mysql reylo-engine-sqlite; do forbid "$dep"; done
+
+  # The root crate has chrono in tests and jiff on Windows. Its workspace's default
+  # member uses jiff everywhere. Generate for the root, with the target set only in
+  # Cargo's config and the output reached through a parent.
+  cat >> Cargo.toml <<EOF
+[workspace]
+members = ["other"]
+default-members = ["other"]
+[dev-dependencies]
+reylo = { version = "=$version", default-features = false, features = ["chrono"] }
+[target.'cfg(windows)'.dependencies]
+reylo = { version = "=$version", default-features = false, features = ["jiff"] }
+EOF
+  mkdir -p tests/queries .cargo other/src
+  touch other/src/lib.rs
+  cat > other/Cargo.toml <<EOF
+[package]
+name = "other"
+version = "0.0.0"
+edition = "2021"
+[dependencies]
+reylo = { version = "=$version", default-features = false, features = ["sqlx_0_9", "postgres", "jiff"] }
+EOF
+  echo 'select now() as at' > queries/event.sql
+  cargo generate-lockfile -q
+  cargo tree --locked --edges normal --depth 1
+  export DATABASE_URL="$server/reylo_fresh_codegen"
+  "$CARGO_TARGET_DIR/debug/fresh-codegen-generator" src/../tests/queries/mod.rs
+  grep -q 'chrono::DateTime' tests/queries/mod.rs
+  echo 'mod queries;' > tests/check.rs
+  cargo test -q --locked -p fresh-codegen --test check
+  printf '%s\n' '[build]' 'target = "x86_64-pc-windows-msvc"' > .cargo/config.toml
+  cargo tree --locked -p fresh-codegen --edges normal --depth 1
+  "$CARGO_TARGET_DIR/debug/fresh-codegen-generator" tests/../src/queries.rs
+  grep -q 'jiff::Timestamp' src/queries.rs
 )
 echo '::endgroup::'
