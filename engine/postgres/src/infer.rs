@@ -3286,7 +3286,9 @@ impl Reader<'_> {
                 let infinite = self.dialect == Dialect::Postgres && ["time", "timetz"].contains(&to) && !finite_time(arg, self.trust);
                 match &coercion {
                     Coercion::Elements { .. } => match self.dialect {
-                        Dialect::Postgres if self.trust.trusts_coercion(&coercion, bounds) => {
+                        // An untyped literal is read by the type's input function, which no cast
+                        // of a user's stands in for.
+                        Dialect::Postgres if self.trust.trusts_coercion(&coercion, bounds) || fixed_operand(arg, self.trust) == Some(Operand::Unknown) => {
                             // Each element is cast as one value is, keeping its nullability but
                             // where a JSON null cast to a number or a boolean is NULL
                             // (`ARRAY['null'::jsonb]::int[]` is `{NULL}`).
@@ -3307,8 +3309,16 @@ impl Reader<'_> {
                             };
                             Expr::Every(operands, ty)
                         }
-                        // Postgres gives ARRAY[] its type directly. No value goes through a user cast.
-                        Dialect::Postgres if bounds && matches!(arg.node, Some(NodeEnum::AArrayExpr(ref a)) if a.elements.is_empty()) => operand,
+                        // `ARRAY[…]::t[]` builds an array of `t[]` itself, casting each element to
+                        // `t` on its own (`transformArrayExpr`), so no cast of the array runs: each
+                        // element is read as a cast of its own is.
+                        Dialect::Postgres if bounds => match self.cast_elements(arg, target) {
+                            Some(items) => {
+                                let ty = POSTGRES_CASTS.iter().find(|(n, _)| *n == name).and_then(|(_, o)| crate::pgtypes::builtin_array_of(*o)).map_or(Ty::Unknown, Ty::Is);
+                                Expr::Every(vec![Expr::Array { non_null: true, items, converted: None }], ty)
+                            }
+                            None => Expr::Unknown,
+                        },
                         Dialect::Postgres | Dialect::Sqlite | Dialect::Mysql | Dialect::Sqlserver | Dialect::Clickhouse => Expr::Unknown,
                     },
                     Coercion::Value { .. } => match self.dialect {
@@ -5271,6 +5281,28 @@ impl Reader<'_> {
         }
     }
 
+    /// Each element of an `ARRAY[…]` cast to the array type `target`, as the server casts it: a
+    /// nested `ARRAY[…]` to `target`, and any other element to the element type. `None` where an
+    /// element may be an array the SQL does not show, which the server casts to `target` whole.
+    fn cast_elements(&mut self, node: &Node, target: &protobuf::TypeName) -> Option<Vec<Expr>> {
+        let Some(NodeEnum::AArrayExpr(a)) = node.node.as_ref() else { return None };
+        if !a.elements.is_empty() && a.elements.iter().all(|e| matches!(e.node, Some(NodeEnum::AArrayExpr(_)))) {
+            return a.elements.iter().map(|e| self.cast_elements(e, target).map(|items| Expr::Array { non_null: true, items, converted: None })).collect();
+        }
+        let element = protobuf::TypeName { array_bounds: Vec::new(), ..target.clone() };
+        a.elements
+            .iter()
+            .map(|e| {
+                let scalar = match fixed_operand(e, self.trust)? {
+                    Operand::Unknown | Operand::Opaque | Operand::Param(None) => true,
+                    Operand::Is(t) | Operand::Param(Some(t)) => crate::pgtypes::builtin_array_of(t).is_some(),
+                };
+                let cast = Node { node: Some(NodeEnum::TypeCast(Box::new(protobuf::TypeCast { arg: Some(Box::new(e.clone())), type_name: Some(element.clone()), location: -1 }))) };
+                scalar.then(|| self.read(&cast))
+            })
+            .collect()
+    }
+
     fn shadowed_call(&self, kind: Kind, name: &str, nodes: &[&Node], args: Vec<Expr>, claim: Claim) -> Expr {
         let operands = nodes.iter().enumerate().map(|(i, n)| self.fixed(n).map_or(Arg::At(i), Arg::Fixed)).collect();
         match self.trust.check(kind, name, operands) {
@@ -7230,13 +7262,17 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_array_constructor_needs_no_element_cast() {
+    fn a_cast_array_constructor_or_literal_runs_no_cast_of_the_array() {
         let trust = Trust { cast_targets: Some(HashSet::new()), ..Trust::default() };
         let non_null = |sql| first(&plan(sql, Dialect::Postgres, &trust)).non_null;
         assert!(non_null("SELECT ARRAY[]::text[]"));
         assert!(non_null("SELECT coalesce(NULL::text[], ARRAY[]::text[])"));
+        assert!(non_null("SELECT ARRAY['a', $1]::text[]"));
+        assert!(non_null("SELECT ARRAY[ARRAY['a'], ARRAY['b']]::text[]"));
+        assert!(non_null("SELECT '{}'::text[]"));
         assert!(!non_null("SELECT NULL::text[]"));
-        assert!(!non_null("SELECT '{}'::text[]"));
+        // An element the SQL does not show to be no array is cast with the array whole.
+        assert!(!non_null("SELECT ARRAY[title]::text[] FROM todos"));
     }
 
     #[test]
@@ -7258,7 +7294,10 @@ mod tests {
         assert!(!first(&pg("SELECT NULL::int[]")).non_null);
         // A user's cast to the array type is listed under the array type's own name.
         let element_only = Trust { cast_targets: Some(["int4".to_string()].into_iter().collect()), ..Default::default() };
-        assert!(!first(&plan("SELECT '{}'::int[]", Dialect::Postgres, &element_only)).non_null);
+        assert!(!first(&plan("SELECT (ARRAY[1]::int8[])::int[]", Dialect::Postgres, &element_only)).non_null);
+        // A literal is read by the input function, and `ARRAY[…]` casts each element itself.
+        assert!(first(&plan("SELECT '{}'::int[]", Dialect::Postgres, &element_only)).non_null);
+        assert!(first(&plan("SELECT ARRAY[1]::int[]", Dialect::Postgres, &element_only)).non_null);
         let both = Trust { cast_targets: Some(["int4".to_string(), "_int4".to_string()].into_iter().collect()), ..Default::default() };
         assert!(first(&plan("SELECT '{}'::int[]", Dialect::Postgres, &both)).non_null);
     }
