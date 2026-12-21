@@ -4436,8 +4436,7 @@ async fn drift(shadows: &mut Shadows<'_>, target: &mut Db, run: &Run<'_>, checkp
     let mut hint = Vec::new();
     for j in 1..=run.pending.len().min(3) {
         let sql = &run.pending[j - 1].sql;
-        let writes = if names_only || renames_not_null(sql, run.d) { order_sensitive(sql, run.d) } else { data_statements(sql, run.d) };
-        if !writes.is_empty() {
+        if unproven_writes(sql, run.d, names_only) {
             break;
         }
         if names_only && !mentions_not_null_name(sql) {
@@ -4681,18 +4680,24 @@ fn ran_shown(live: &[String], before: &[String], after: &[String], end: &[String
     Some(came.iter().any(|l| have.contains(*l)) || gone.iter().any(|l| !have.contains(*l)))
 }
 
+/// Neither a name visible in the portable catalog nor one kept only on the
+/// database proves that a rewrite (like ALTER TYPE USING) ran with the rename.
+#[cfg(feature = "cli")]
+fn unproven_writes(sql: &str, d: Dialect, names_only: bool) -> bool {
+    if d == Dialect::Postgres && (names_only || renames_not_null(sql, d)) {
+        !order_sensitive(sql, d).is_empty()
+    } else {
+        !data_statements(sql, d).is_empty()
+    }
+}
+
 /// Whether nothing on `live` can tell that `m` ran ([`ran_shown`]): it changes data, which no
 /// schema shows, or the database shows none of its change. Such a migration is recorded as run only
 /// where a later one the database does show proves the run past it, and stays pending at the run's
 /// end.
 #[cfg(feature = "cli")]
 fn unseen(live: &[String], before: &[String], after: &[String], end: &[String], m: &Migration, d: Dialect) -> bool {
-    // A type change with USING can rewrite every row while leaving the type unchanged.
-    // Neither a later rename nor a name in that file shows that the rewrite ran.
-    if d == Dialect::Postgres && (before == after || renames_not_null(&m.sql, d)) && !order_sensitive(&m.sql, d).is_empty() {
-        return true;
-    }
-    !data_statements(&m.sql, d).is_empty() || ran_shown(live, before, after, end) == Some(false)
+    unproven_writes(&m.sql, d, before == after) || ran_shown(live, before, after, end) == Some(false)
 }
 
 /// `order` with `order[k]` moved after `order[k + 1..m]`.
@@ -7675,61 +7680,67 @@ fn drops_of(sql: &str, d: Dialect) -> (Vec<Named>, Vec<(Named, String)>) {
     (tables, columns)
 }
 
+/// Each ALTER TABLE action, between commas outside parentheses.
+fn table_actions(tokens: &[crate::sql::Token]) -> impl Iterator<Item = &[crate::sql::Token]> {
+    let mut depth = 0i32;
+    tokens.split(move |t| {
+        match t.text.as_str() {
+            "(" => depth += 1,
+            ")" => depth -= 1,
+            "," if depth == 0 => return true,
+            _ => {}
+        }
+        false
+    })
+}
+
+/// The name in ADD [COLUMN] [IF NOT EXISTS] name, not a table constraint.
+fn added_column(action: &[crate::sql::Token]) -> Option<usize> {
+    if action.first()?.upper() != "ADD" {
+        return None;
+    }
+    let mut c = match action.get(1)?.upper().as_str() {
+        "COLUMN" => 2,
+        "CONSTRAINT" | "INDEX" | "KEY" | "UNIQUE" | "PRIMARY" | "FOREIGN" | "CHECK" | "FULLTEXT" | "SPATIAL" | "PARTITION" | "EXCLUDE" | "NOT" => return None,
+        _ => 1,
+    };
+    if matches!(&action[c..], [i, n, e, ..] if i.upper() == "IF" && n.upper() == "NOT" && e.upper() == "EXISTS") {
+        c += 3;
+    }
+    (c < action.len()).then_some(c)
+}
+
 /// The columns a migration's statements add (`alter table … add [column]`), each by its table's last
 /// name part and its own name as a check compares them, and whether the statement that adds it fills
 /// every row it already has: with a default that can't be null or an identity on Postgres (a `serial`
 /// among them), and on MySQL with any of those or `not null`, which fills the type's own default.
+#[cfg(feature = "cli")]
 fn columns_added(sql: &str, d: Dialect) -> Vec<((String, String), bool)> {
     use crate::sql::TokenKind;
     let mut out = Vec::new();
     for s in split_statements(sql, d) {
-        let t = &s.tokens;
-        let up: Vec<String> = t.iter().map(|x| x.upper()).collect();
-        if up.first().map(String::as_str) != Some("ALTER") || up.get(1).map(String::as_str) != Some("TABLE") {
+        if !crate::sql::alters_table(&s) {
             continue;
         }
-        let symbol = |k: usize, c: &str| t.get(k).is_some_and(|x| x.kind == TokenKind::Symbol && x.text == c);
+        let t = &s.tokens;
         let mut k = 2;
-        while matches!(up.get(k).map(String::as_str), Some("ONLY" | "IF" | "EXISTS")) {
+        while t.get(k).is_some_and(|x| matches!(x.upper().as_str(), "ONLY" | "IF" | "EXISTS")) {
             k += 1;
         }
-        while symbol(k + 1, ".") {
+        while t.get(k + 1).is_some_and(|x| x.text == ".") {
             k += 2;
         }
         let Some(table) = t.get(k).map(|x| folded(&unquoted(&x.text, d), d)) else { continue };
-        // Each action of the statement, between commas outside parentheses.
-        let mut actions = vec![k + 1];
-        let mut depth = 0i32;
-        for j in k + 1..t.len() {
-            if symbol(j, "(") {
-                depth += 1;
-            } else if symbol(j, ")") {
-                depth -= 1;
-            } else if symbol(j, ",") && depth == 0 {
-                actions.push(j + 1);
-            }
-        }
-        actions.push(t.len() + 1);
-        for w in actions.windows(2) {
-            let (a, end) = (w[0], w[1] - 1);
-            if up.get(a).map(String::as_str) != Some("ADD") {
-                continue;
-            }
-            let mut c = a + 1;
-            match up.get(c).map(String::as_str) {
-                Some("COLUMN") => c += 1,
-                Some("CONSTRAINT" | "INDEX" | "KEY" | "UNIQUE" | "PRIMARY" | "FOREIGN" | "CHECK" | "FULLTEXT" | "SPATIAL" | "PARTITION" | "EXCLUDE") | None => continue,
-                _ => {}
-            }
-            while matches!(up.get(c).map(String::as_str), Some("IF" | "NOT" | "EXISTS")) {
-                c += 1;
-            }
-            let Some(column) = t.get(c).map(|x| folded(&unquoted(&x.text, d), d)) else { continue };
+        for action in table_actions(&t[k + 1..]) {
+            let Some(c) = added_column(action) else { continue };
+            let column = folded(&unquoted(&action[c].text, d), d);
+            let up: Vec<String> = action.iter().map(|t| t.upper()).collect();
+            let symbol = |k: usize, c: &str| action.get(k).is_some_and(|x| x.kind == TokenKind::Symbol && x.text == c);
             // Its own words, not a `check (…)`'s or a key's `on delete set default`.
             let mut depth = 0i32;
             let mut words: Vec<&str> = Vec::new();
             let mut defaults: Vec<usize> = Vec::new();
-            for j in c + 1..end.min(up.len()) {
+            for j in c + 1..up.len() {
                 if symbol(j, "(") {
                     depth += 1;
                 } else if symbol(j, ")") {
@@ -7752,7 +7763,7 @@ fn columns_added(sql: &str, d: Dialect) -> Vec<((String, String), bool)> {
                 let mut terms = vec![j + 1];
                 if symbol(k, "(") {
                     let mut depth = 0i32;
-                    for i in k..end.min(up.len()) {
+                    for i in k..up.len() {
                         terms.push(i);
                         if symbol(i, "(") {
                             depth += 1;
@@ -7796,6 +7807,7 @@ fn unquoted(name: &str, d: Dialect) -> String {
 
 /// A name as a check compares it: as Postgres keeps it, where `"Plan"` and `plan` are two columns;
 /// lowercased on MySQL and SQLite, whose column names are the same in any case.
+#[cfg(feature = "cli")]
 fn folded(name: &str, d: Dialect) -> String {
     if d == Dialect::Postgres {
         name.to_string()
@@ -14259,6 +14271,7 @@ async fn missing_rename_source(db: &mut Db, pending: &[Migration]) -> Result<Opt
         source: Option<String>,
         supplied: BTreeSet<String>,
         automatic: Vec<(String, String)>,
+        columns: Option<BTreeMap<String, bool>>,
     }
     let mut tables = BTreeMap::new();
     let schema = db.rows("select current_schema() as schema").await?.first().and_then(|r| r.get("schema")).unwrap_or_default().to_string();
@@ -14302,18 +14315,87 @@ async fn missing_rename_source(db: &mut Db, pending: &[Migration]) -> Result<Opt
                 let sql = format!("select 1 from pg_class t where t.oid = to_regclass({}) and not exists (select from pg_constraint where conrelid = t.oid and conname = {})", literal(source), literal(&name));
                 if !db.rows(&sql).await?.is_empty() {
                     return Ok(Some(Problem::new("missing-rename-source", format!("Pending migration {} renames constraint {old} on {source}, which is missing on this database", m.name))
-                        .note(format!("Earlier development pushes may have left a different automatic constraint name. Rename the constraint on this database to {old} before deploying."))));
+                        .note(format!("Earlier development pushes may have left a different automatic constraint name. Rename the constraint on this database to {old}, run reylo migrate history push on that same database to record its new fingerprint, then deploy."))));
                 }
                 continue;
             }
-            for pair in action.windows(2).filter(|w| w[0].upper() == "CONSTRAINT") {
-                state.supplied.insert(unquoted(&pair[1].text, d));
-            }
-            state.automatic.extend(columns_added(&s.text, d).into_iter().map(|(column, _)| column));
             let bare = unquoted(&crate::sql::last_written(&table), d);
-            for w in action.windows(4) {
-                if w[1].upper() == "SET" && w[2].upper() == "NOT" && w[3].upper() == "NULL" {
-                    state.automatic.push((bare.clone(), unquoted(&w[0].text, d)));
+            for action in table_actions(action) {
+                let Some(first) = action.first() else { continue };
+                let op = first.upper();
+                if !matches!(op.as_str(), "ADD" | "ALTER" | "DROP" | "RENAME") {
+                    continue;
+                }
+                // Neither ADD IF NOT EXISTS on an existing column nor SET NOT NULL
+                // on one already required creates a constraint. Start with the live
+                // columns, then follow the changes earlier in the pending files.
+                if state.columns.is_none() {
+                    let sql = format!("select attname, attnotnull from pg_attribute where attrelid = to_regclass({}) and attnum > 0 and not attisdropped", literal(source));
+                    state.columns = Some(db.rows(&sql).await?.iter().map(|r| (r.text("attname").to_string(), r.flag("attnotnull"))).collect());
+                }
+                let columns = state.columns.as_mut().unwrap();
+                if op == "ADD" {
+                    if let Some(c) = added_column(action) {
+                        let column = unquoted(&action[c].text, d);
+                        if action[c - 1].upper() == "EXISTS" && columns.contains_key(&column) {
+                            continue;
+                        }
+                        let required = action[c + 1..].windows(2).any(|p| matches!((p[0].upper().as_str(), p[1].upper().as_str()), ("NOT", "NULL") | ("PRIMARY", "KEY")))
+                            || action[c + 1..].iter().any(|t| matches!(t.upper().as_str(), "IDENTITY" | "SERIAL" | "BIGSERIAL" | "SMALLSERIAL" | "SERIAL2" | "SERIAL4" | "SERIAL8"));
+                        columns.insert(column.clone(), required);
+                        if required {
+                            state.automatic.push((bare.clone(), column));
+                        }
+                    } else {
+                        // A primary key also makes each formerly nullable column
+                        // NOT NULL. Existing constraints keep their original names.
+                        let def = if matches!(action, [_, c, _, ..] if c.upper() == "CONSTRAINT") { &action[3..] } else { &action[1..] };
+                        let mut require = |name: &crate::sql::Token| {
+                            let column = unquoted(&name.text, d);
+                            if columns.insert(column.clone(), true) == Some(false) {
+                                state.automatic.push((bare.clone(), column));
+                            }
+                        };
+                        match def {
+                            [primary, key, open, rest @ ..] if primary.upper() == "PRIMARY" && key.upper() == "KEY" && open.text == "(" => {
+                                for name in rest.iter().take_while(|t| t.text != ")").filter(|t| t.text != ",") {
+                                    require(name);
+                                }
+                            }
+                            [not, null, name, ..] if not.upper() == "NOT" && null.upper() == "NULL" => require(name),
+                            _ => {}
+                        }
+                    }
+                    for pair in action.windows(2).filter(|w| w[0].upper() == "CONSTRAINT") {
+                        state.supplied.insert(unquoted(&pair[1].text, d));
+                    }
+                    continue;
+                }
+                let mut rest = &action[1..];
+                if rest.first().is_some_and(|t| t.upper() == "COLUMN") {
+                    rest = &rest[1..];
+                }
+                if matches!(rest, [i, e, ..] if i.upper() == "IF" && e.upper() == "EXISTS") {
+                    rest = &rest[2..];
+                }
+                let Some((name, tail)) = rest.split_first() else { continue };
+                let column = unquoted(&name.text, d);
+                match (op.as_str(), tail) {
+                    ("DROP", [] | [_]) if name.upper() != "CONSTRAINT" => {
+                        columns.remove(&column);
+                    }
+                    ("RENAME", [to, new]) if to.upper() == "TO" => {
+                        if let Some(required) = columns.remove(&column) {
+                            columns.insert(unquoted(&new.text, d), required);
+                        }
+                    }
+                    ("ALTER", [how, not, null]) if not.upper() == "NOT" && null.upper() == "NULL" => {
+                        let required = how.upper() == "SET";
+                        if columns.insert(column.clone(), required) == Some(false) && required {
+                            state.automatic.push((bare.clone(), column));
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -14744,11 +14826,21 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
         }
     }
     if (base != at_kept || pushed_names.is_some()) && !pending.is_empty() {
+        // A push may have made just the rename, even when its new name changes
+        // the portable schema. As in history push, neither skip nor rerun the data.
+        if pushed_names.is_some() && pending.iter().any(|m| renames_not_null(&m.sql, d)) && pending.iter().any(|m| !order_sensitive(&m.sql, d).is_empty()) {
+            if let Some(j) = behind(shadows, kept, &pending, db, &base).await? {
+                if let Some(why) = unmovable(shadows, kept, &pending, j, d).await? {
+                    let problem = behind_problem(shadows, db, &opts.url, kept, &pending[j], &pending[..j], &base, Some(why)).await;
+                    return Ok(refuse(&[problem], log));
+                }
+            }
+        }
         // The next migrations, none of which changes data, whose change this database already has
         // (sync, then create, then sync) are recorded rather than run again: each line they add is
         // in the database, and none they remove.
         for j in (1..=pending.len()).rev() {
-            if !pending[..j].iter().all(|m| data_statements(&m.sql, d).is_empty()) {
+            if pending[..j].iter().any(|m| unproven_writes(&m.sql, d, false)) {
                 continue;
             }
             let lane = shadows.lane();
