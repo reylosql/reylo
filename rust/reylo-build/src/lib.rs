@@ -188,7 +188,7 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
 // A crate's resolved Cargo features. Keep the public Options struct and exhaustive Dates
 // enum source-compatible for callers constructing Options or matching the two sqlx codecs.
 #[doc(hidden)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Features {
     pub options: Options,
     pub jiff: bool,

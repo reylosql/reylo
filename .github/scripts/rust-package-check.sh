@@ -501,6 +501,33 @@ echo '::group::a new project on the modules a generator wrote, with the macros o
   forbid reylo-build
   for dep in reylo-engine-postgres reylo-engine-mysql reylo-engine-sqlite; do forbid "$dep"; done
 
+  # With an unrelated Cargo config and no lockfile, a platform-specific driver
+  # must not block a timestamp query, nor may a dev feature change the app.
+  mkdir -p tests/queries .cargo
+  echo 'select now() as at' > queries/event.sql
+  export DATABASE_URL="$server/reylo_fresh_codegen"
+  mv Cargo.lock previous.lock
+  mv Cargo.toml original.toml
+  printf '%s\n' '[build]' 'jobs = 2' > .cargo/config.toml
+  manifest fresh-codegen '[dependencies]
+reylo = { version = "='"$version"'", default-features = false, features = ["sqlx_0_9", "postgres", "chrono"] }' > Cargo.toml
+  cat >> Cargo.toml <<EOF
+[target.'cfg(windows)'.dependencies]
+reylo = { version = "=$version", default-features = false, features = ["mysql"] }
+EOF
+  env -u CARGO_BUILD_TARGET "$CARGO_TARGET_DIR/debug/fresh-codegen-generator" src/app.rs
+  grep -q 'chrono::DateTime' src/app.rs
+  cat >> Cargo.toml <<EOF
+[target.'cfg(windows)'.dev-dependencies]
+reylo = { version = "=$version", default-features = false, features = ["jiff"] }
+EOF
+  env -u CARGO_BUILD_TARGET "$CARGO_TARGET_DIR/debug/fresh-codegen-generator" src/app.rs
+  grep -q 'chrono::DateTime' src/app.rs
+  if env -u CARGO_BUILD_TARGET "$CARGO_TARGET_DIR/debug/fresh-codegen-generator" tests/varies.rs 2> diagnostic; then exit 1; fi
+  grep -q 'CARGO_BUILD_TARGET' diagnostic
+  test ! -e Cargo.lock
+  mv original.toml Cargo.toml
+
   # The root crate has chrono in tests and jiff on Windows. Its workspace's default
   # member uses jiff everywhere. Generate for the root, with the target set only in
   # Cargo's config and the output reached through a parent.
@@ -513,7 +540,7 @@ reylo = { version = "=$version", default-features = false, features = ["chrono"]
 [target.'cfg(windows)'.dependencies]
 reylo = { version = "=$version", default-features = false, features = ["jiff"] }
 EOF
-  mkdir -p tests/queries .cargo other/src
+  mkdir -p other/src
   touch other/src/lib.rs
   cat > other/Cargo.toml <<EOF
 [package]
@@ -523,11 +550,8 @@ edition = "2021"
 [dependencies]
 reylo = { version = "=$version", default-features = false, features = ["sqlx_0_9", "postgres", "jiff"] }
 EOF
-  echo 'select now() as at' > queries/event.sql
-  export DATABASE_URL="$server/reylo_fresh_codegen"
   # With no lockfile, the generator must not silently use the host in place of
   # Cargo's configured target. The explicit target works before a first fetch.
-  mv Cargo.lock previous.lock
   printf '%s\n' '[build]' 'target = "x86_64-pc-windows-msvc"' > .cargo/config.toml
   if env -u CARGO_BUILD_TARGET "$CARGO_TARGET_DIR/debug/fresh-codegen-generator" src/windows.rs 2> diagnostic; then exit 1; fi
   grep -q 'CARGO_BUILD_TARGET' diagnostic

@@ -532,7 +532,7 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
                 // a statement of no file takes the working directory's.
                 let dir = input.path.as_deref().and_then(Path::parent).unwrap_or(&settings.cwd);
                 let options = reylo_build::generate::options_for(dir, &mut crates);
-                match options.and_then(|options| reylo_build::generate::module_text(rust_dialect, options, analysis)) {
+                match reylo_build::generate::module_text(rust_dialect, options, analysis) {
                     Ok(module) => {
                         if gap {
                             println!();
