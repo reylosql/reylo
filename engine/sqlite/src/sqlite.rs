@@ -2078,12 +2078,16 @@ impl Analyzer<'_> {
 
     /// A column reference: through the cursor to a subquery's column, or the table column itself.
     fn column_ref(&self, n: &Node, scope: &ScopeStack) -> Fact {
-        // A column that SQLite 3.54 reads from one table and an app's earlier SQLite from another
-        // of another declared type: neither type holds on both, so it is the value of any type,
-        // and NULL where t has no row.
-        if n.releases_differ {
+        // A column SQLite 3.54 reads from t and an app's earlier SQLite from the columns of
+        // `merged_from`: t's type where each of those is of it, else of either type, unknown.
+        let own = self.own_column(n, scope);
+        if n.merged_from.iter().any(|m| self.own_column(m, scope).ty != own.ty) {
             return Fact::unknown();
         }
+        own
+    }
+
+    fn own_column(&self, n: &Node, scope: &ScopeStack) -> Fact {
         // RETURNING's read of a column the statement wrote a non-null value to in every row it
         // returns, where no BEFORE trigger fires on the write ([`Analyzer::written_non_null`]): no
         // trigger can assign NEW, and RETURNING reports the row before any AFTER trigger runs. A
@@ -5367,6 +5371,9 @@ mod tests {
             "create view star_imports as select accounts.* from accounts right join imports using (id)",
             "create table ledger (id integer primary key, amount int) strict",
             "create table c (account_id integer primary key) strict",
+            "create table orders (ref bigint not null)",
+            "create table payments (ref bigint not null)",
+            "create table sources (ref text not null) strict",
         ]
         .map(String::from);
         let typed = |sql: &str, name: &str| {
@@ -5380,12 +5387,10 @@ mod tests {
             "select accounts.* from accounts natural right join imports",
             "select * from star_imports",
             "select s.id from (select accounts.* from accounts right join imports using (id)) s",
-            // A subquery's, a WITH query's or a view's column types are not known as SQLite
-            // expands the star, so either side being one is taken as of either type.
+            // Through a subquery or a WITH query, by the types the analysis gives their columns.
             "select a.* from (select id from accounts) a right join (select id from imports) b using (id)",
             "select a.* from (select id from accounts) a full join (select id from imports) b using (id)",
             "with a as (select id from accounts), b as (select id from imports) select a.* from a right join b using (id)",
-            "select a.* from (select id from users) a right join (select id from posts) b using (id)",
             "select accounts.* from accounts right join (select id from imports) b using (id)",
             // The merged value comes from the tables SQLite resolves a bare USING column to: a
             // RIGHT JOIN's right table, kept by a LEFT JOIN after it.
@@ -5395,6 +5400,25 @@ mod tests {
             assert_eq!(typed(sql, "id"), ("unknown".into(), true), "{sql}");
         }
         assert_eq!(typed("select a.id from (select id from accounts) a right join (select id from imports) b using (id)", "id"), ("integer".into(), true));
+        assert_eq!(typed("select a.* from (select id from users) a right join (select id from posts) b using (id)", "id"), ("integer".into(), true));
+        // Where every column the merged value may come from is of t's type, it keeps t's, a
+        // BIGINT's included: the type, nullable, of an explicit reference to t's column.
+        let exact = |sql: &str, name: &str| {
+            let a = analyze_ddl(sql, &ddl, &Extras::default()).analysis;
+            assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
+            let c = a.columns.iter().find(|c| c.name == name).unwrap();
+            (serde_json::to_string(&c.ty).unwrap(), c.nullable)
+        };
+        let bigint = exact("select a.ref from (select ref from orders) a full join (select ref from payments) b using (ref)", "ref");
+        for sql in [
+            "select a.* from (select ref from orders) a full join (select ref from payments) b using (ref)",
+            "select a.* from (select ref from orders) a right join (select ref from payments) b using (ref)",
+            "with a as (select ref from orders), b as (select ref from payments) select a.* from a full join b using (ref)",
+            "select orders.* from orders right join payments using (ref)",
+        ] {
+            assert_eq!(exact(sql, "ref"), bigint, "{sql}");
+        }
+        assert_eq!(typed("select sources.* from sources right join payments using (ref)", "ref"), ("unknown".into(), true));
         // Of one declared type, t's own column; an explicit reference and the other columns of
         // `t.*`, which every release reads alike, keep theirs; and a LEFT JOIN reads t's alike.
         assert_eq!(typed("select users.* from users right join posts using (id)", "id"), ("integer".into(), true));
