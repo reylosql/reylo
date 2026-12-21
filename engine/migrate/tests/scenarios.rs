@@ -4983,6 +4983,9 @@ on!(
     a_pushed_not_null_rename_does_not_certify_another_files_rewrite,
     partial_not_null_renames_leave_other_pushed_values_alone,
     a_pushed_column_before_a_not_null_rename_cannot_certify_a_rewrite,
+    dev_applies_the_missing_column_before_a_not_null_backfill,
+    history_push_records_only_the_columns_present_before_a_not_null_backfill,
+    a_not_null_rename_cannot_take_another_columns_constraint,
     a_pushed_not_null_on_a_new_column_cannot_certify_a_write,
     deploy_checks_the_replayed_not_null_name_before_a_column_rename,
     deploy_retains_a_not_null_mismatch_across_renames,
@@ -4990,6 +4993,7 @@ on!(
     a_pending_primary_key_supplies_a_new_not_null,
     a_not_null_supplied_by_the_pending_schema_needs_no_live_name,
     dev_remembers_the_local_not_null_name_after_two_pushes,
+    a_pending_schema_move_preserves_the_not_null_rename_source,
     adding_an_existing_column_does_not_supply_its_not_null_name,
     setting_not_null_again_does_not_supply_its_name,
     a_pending_replacement_table_has_its_own_not_null_names,
@@ -7626,6 +7630,74 @@ mod adversarial {
         }
     }
 
+    pub async fn dev_applies_the_missing_column_before_a_not_null_backfill(p: P) {
+        backfill_after_push(p, false).await;
+    }
+
+    pub async fn history_push_records_only_the_columns_present_before_a_not_null_backfill(p: P) {
+        backfill_after_push(p, true).await;
+    }
+
+    async fn backfill_after_push(mut p: P, record: bool) {
+        p.linear();
+        let files = ["20261027100000_users.sql", "20261027110000_slug.sql", "20261027120000_add.sql", "20261027130000_fill.sql", "20261027140000_required.sql"];
+        p.file(files[0], "create table users (id int primary key);");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.exec("insert into users values (1)").await;
+        p.schema("create table users (id int primary key, slug text);");
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.exec("update users set slug = 'kept'").await;
+        p.file(files[1], "alter table users add column slug text;");
+        p.file(files[2], "alter table users add column first_name text;");
+        p.file(files[3], "update users set first_name = 'before', slug = slug || '!';");
+        p.file(files[4], "alter table users alter column first_name set not null; alter table users rename constraint users_first_name_not_null to customer_required;");
+        p.schema("create table users (id int primary key, slug text, first_name text constraint customer_required not null);");
+        p.lock(&files);
+        if record {
+            assert_eq!(p.history_push().await, 0, "{}", p.peek());
+            assert_eq!(p.history().await, files[..2]);
+            assert_eq!(p.rows("select slug from users").await[0].text("slug"), "kept");
+        }
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.history().await, files);
+        assert_eq!(p.locked(), files);
+        let row = &p.rows("select first_name, slug from users").await[0];
+        assert_eq!((row.text("first_name"), row.text("slug")), ("before", "kept!"));
+        p.exec("comment on constraint customer_required on users is null").await;
+    }
+
+    pub async fn a_not_null_rename_cannot_take_another_columns_constraint(mut p: P) {
+        p.linear();
+        let (users, fill, rename) = ("20261027100000_users.sql", "20261027110000_fill.sql", "20261027120000_rename.sql");
+        p.schema("create table users (first_name text not null, given text not null);");
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.exec("insert into users values ('before', 'kept')").await;
+        p.file(users, "create table users (given text not null); alter table users rename column given to first_name; alter table users add column given text not null;");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.file(fill, "update users set first_name = upper(first_name);");
+        p.file(rename, "alter table users rename constraint users_given_not_null to customer_required;");
+        p.schema("create table users (first_name text constraint customer_required not null, given text not null);");
+        let dev = P::new(p.d).await.unwrap();
+        let live = std::mem::replace(&mut p.url, dev.url.clone());
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.url = live;
+        p.output();
+        let dry = p.dry_run().await;
+        let deploy = p.migrate().await;
+        assert_eq!((dry, deploy), (1, 1), "{}", p.peek());
+        assert_eq!(p.dev().await, 1, "{}", p.peek());
+        let out = p.output();
+        assert!(out.contains("users_given_not_null") && out.contains("users_first_name_not_null") && out.contains("another constraint"), "{out}");
+        assert_eq!(p.history().await, [users]);
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "before");
+        p.exec("alter table users rename constraint users_given_not_null to users_given_not_null1; alter table users rename constraint users_first_name_not_null to users_given_not_null").await;
+        assert_eq!(p.history_push().await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "BEFORE");
+        assert_eq!(p.rows("select conkey[1]::text as col from pg_constraint where conrelid = 'users'::regclass and conname = 'customer_required'").await[0].text("col"), "1");
+    }
+
     pub async fn a_pushed_not_null_on_a_new_column_cannot_certify_a_write(mut p: P) {
         p.linear();
         let (users, change) = ("20261027100000_users.sql", "20261027110000_change.sql");
@@ -7756,18 +7828,22 @@ mod adversarial {
     }
 
     pub async fn dev_remembers_the_local_not_null_name_after_two_pushes(p: P) {
-        after_two_pushes(p, "").await;
+        after_two_pushes(p, "", false).await;
+    }
+
+    pub async fn a_pending_schema_move_preserves_the_not_null_rename_source(p: P) {
+        after_two_pushes(p, "", true).await;
     }
 
     pub async fn adding_an_existing_column_does_not_supply_its_not_null_name(p: P) {
-        after_two_pushes(p, "alter table users add column if not exists first_name text default '' not null;").await;
+        after_two_pushes(p, "alter table users add column if not exists first_name text default '' not null;", false).await;
     }
 
     pub async fn setting_not_null_again_does_not_supply_its_name(p: P) {
-        after_two_pushes(p, "alter table users alter column first_name set not null;").await;
+        after_two_pushes(p, "alter table users alter column first_name set not null;", false).await;
     }
 
-    async fn after_two_pushes(mut p: P, prefix: &str) {
+    async fn after_two_pushes(mut p: P, prefix: &str, move_schema: bool) {
         p.linear();
         p.file("20261027100000_users.sql", "create table users (id int primary key);");
         assert_eq!(p.dev().await, 0, "{}", p.peek());
@@ -7788,9 +7864,14 @@ mod adversarial {
         // A later migration names the replay's constraint. The first migration must
         // not commit its update before the second fails on this database's name.
         let before = p.history().await;
-        p.file("20261027120000_fill.sql", &format!("{prefix} alter table users add column if not exists other text default '' not null, alter column first_name set default 'x'; update users set first_name = upper(first_name); alter table users rename to customers;"));
-        p.file("20261027130000_required.sql", "alter table only public.customers rename constraint users_first_name_not_null to customer_required; alter table public.customers rename constraint users_other_not_null to other_required;");
-        p.schema("create table customers (id int constraint users_pkey primary key, first_name text default 'x' constraint customer_required not null, other text default '' constraint other_required not null);");
+        let (create, moved, table) = if move_schema {
+            ("create schema archive;", "alter table customers set schema archive;", "archive.customers")
+        } else {
+            ("", "", "public.customers")
+        };
+        p.file("20261027120000_fill.sql", &format!("{prefix} alter table users add column if not exists other text default '' not null, alter column first_name set default 'x'; update users set first_name = upper(first_name); alter table users rename to customers; {create} {moved}"));
+        p.file("20261027130000_required.sql", &format!("alter table only {table} rename constraint users_first_name_not_null to customer_required; alter table {table} rename constraint users_other_not_null to other_required;"));
+        p.schema(&format!("{create} create table {table} (id int constraint users_pkey primary key, first_name text default 'x' constraint customer_required not null, other text default '' constraint other_required not null);"));
         let dev = P::new(p.d).await.unwrap();
         let live = std::mem::replace(&mut p.url, dev.url.clone());
         assert_eq!(p.dev().await, 0, "{}", p.peek());
@@ -7814,7 +7895,7 @@ mod adversarial {
         p.exec("alter table users rename constraint users_given_not_null to users_first_name_not_null").await;
         assert_eq!(p.history_push().await, 0, "{}", p.peek());
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
-        assert_eq!(p.rows("select first_name from customers").await[0].text("first_name"), "KEPT");
+        assert_eq!(p.rows(&format!("select first_name from {table}")).await[0].text("first_name"), "KEPT");
     }
 
     pub async fn a_pending_replacement_table_has_its_own_not_null_names(mut p: P) {

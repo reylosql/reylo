@@ -4610,10 +4610,15 @@ async fn behind(shadows: &mut Shadows<'_>, ran: &[Migration], pending: &[Migrati
         let lane = shadows.lane();
         shadows.push(lane, ran.iter().map(Step::of));
         let here = crate::diff::postgres::column_names(target).await?;
+        let mut changes = None;
         let mut prefix = None;
         for (j, m) in pending.iter().enumerate() {
             let rename = renames_not_null(&m.sql, d);
             let Ok(was) = shadows.lines(lane).await? else { break };
+            let (removed, added) = changes.get_or_insert_with(|| {
+                let (here, applied) = crate::catalog::comparable(live, &was);
+                difference(&applied, &here)
+            });
             let names = if rename && shadows.open(lane).await?.is_ok() {
                 crate::diff::postgres::column_names(shadows.db(lane)).await?
             } else {
@@ -4642,9 +4647,13 @@ async fn behind(shadows: &mut Shadows<'_>, ran: &[Migration], pending: &[Migrati
                 let why = unmovable(shadows, ran, pending, j, d).await?;
                 return Ok(Behind::Refused(behind_problem(shadows, target, url, ran, m, &[], live, why).await));
             }
-            // Compare with the last recordable prefix. A later file can remove
-            // something made by an earlier file that never ran here.
-            later |= prefix.as_ref().is_some_and(|before| visible || ran_shown(live, before, &now, &now) == Some(true));
+            // Only count changes also seen between the applied history and
+            // the live database. A pending ADD followed by SET NOT NULL removes
+            // a nullable definition that may never have existed here.
+            if let Some(before) = &prefix {
+                let (gone, came) = difference(before, &now);
+                later |= visible || gone.iter().any(|l| removed.contains(l)) || came.iter().any(|l| added.contains(l));
+            }
         }
     }
     if let Some(j) = ahead_of_order(shadows, ran, pending, target, live).await? {
@@ -14464,28 +14473,37 @@ async fn missing_rename_source(db: &mut Db, pending: &[Migration], replay: Optio
                 continue;
             }
             let source = sources.entry(key.clone()).or_insert(Some(table));
-            if let [rename, to, name] = action {
-                if rename.upper() == "RENAME" && to.upper() == "TO" {
-                    let moved = source.take();
-                    key.pop();
-                    key.push(unquoted(&name.text, d));
-                    sources.insert(key, moved);
-                    continue;
-                }
+            let moved = match action {
+                [rename, to, name] if rename.upper() == "RENAME" && to.upper() == "TO" => Some((key.len() - 1, name)),
+                [set, schema, name] if set.upper() == "SET" && schema.upper() == "SCHEMA" => Some((0, name)),
+                _ => None,
+            };
+            if let Some((part, name)) = moved {
+                key[part] = unquoted(&name.text, d);
+                let moved = source.take();
+                sources.insert(key, moved);
+                continue;
             }
             let (Some(source), Some((old, _))) = (source, constraint_rename(action)) else { continue };
             let name = unquoted(old, d);
             if !differences.iter().any(|diff| diff.expected == name) {
                 continue;
             }
-            let sql = format!("select nn.oid::text as id from pg_constraint nn
-                where nn.conrelid = to_regclass({}) and nn.contype = 'n'
-                and not exists (select from pg_constraint where conrelid = nn.conrelid and conname = {})",
-                literal(source), literal(&name));
-            if db.rows(&sql).await?.iter().any(|r| differences.iter().any(|diff| diff.oid == r.text("id") && diff.expected == name)) {
-                return Ok(Some(Problem::new("missing-rename-source", format!("Pending migration {} renames constraint {old} on {source}, which is missing on this database", m.name))
-                    .note(format!("Earlier development pushes can leave a different generated name on this database. Rename the constraint to {old} first."))
-                    .fix("Record the updated fingerprint, then deploy", &["reylo migrate history push", "reylo migrate deploy"])));
+            // A name may have been reused on a different column. The constraint
+            // the replay names must itself have that name, not just its table.
+            let sql = format!("select oid::text as id, conname from pg_constraint where conrelid = to_regclass({})", literal(source));
+            let constraints = db.rows(&sql).await?;
+            if let Some(diff) = differences.iter().find(|diff| diff.expected == name && constraints.iter().any(|r| r.text("id") == diff.oid)) {
+                let problem = if constraints.iter().any(|r| r.text("conname") == name) {
+                    let column = &diff.column;
+                    let local = crate::db::ident(&diff.local);
+                    Problem::new("missing-rename-source", format!("Migration {} renames {old} on {source}, which belongs to another constraint on this database", m.name))
+                        .note(format!("Migration replay expects {old} to be the NOT NULL constraint on {column}, which is named {local} on this database. Local constraint names must match the replay. Rename the conflicting constraint to its expected name (using an unused temporary name if needed), then rename {local} to {old}."))
+                } else {
+                    Problem::new("missing-rename-source", format!("Pending migration {} renames constraint {old} on {source}, which is missing on this database", m.name))
+                        .note(format!("Earlier development pushes can leave a different generated name on this database. Rename the constraint to {old} first."))
+                };
+                return Ok(Some(problem.fix("Record the updated fingerprint, then deploy", &["reylo migrate history push", "reylo migrate deploy"])));
             }
         }
     }
