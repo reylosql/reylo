@@ -368,7 +368,7 @@ fn options_from_package(own: &Value, building: bool) -> Result<(Features, Featur
                 }
             }
         }
-        let platform = platform::Target::current(building).ok_or("cannot determine the target for platform-specific reylo dependencies offline: set CARGO_BUILD_TARGET to the target triple or run cargo fetch first")?;
+        let platform = platform::Target::current(building).ok_or("cannot determine the build target for platform-specific reylo dependencies offline: set CARGO_BUILD_TARGET to the target triple, or fetch the project's dependencies first")?;
         reylo.retain(|d| d["target"].as_str().is_none_or(|t| platform.matches(t)));
     }
     let development = dependency_features(own, building, &reylo);
