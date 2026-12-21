@@ -1911,6 +1911,11 @@ impl Analyzer<'_> {
         if n.op != "column" {
             return false;
         }
+        // A column an earlier release reads from the columns of `merged_from` is exact only where
+        // each of those is ([`Analyzer::column_ref`]).
+        if !n.merged_from.iter().all(|m| self.exact(m, scope)) {
+            return false;
+        }
         for froms in scope.iter().rev() {
             if let Some(f) = froms.iter().find(|f| f.cursor == n.cursor) {
                 if let Some(sub) = f.subquery.as_deref() {
@@ -1978,6 +1983,9 @@ impl Analyzer<'_> {
             }
             "select" => n.select.as_deref().is_some_and(|sub| self.select_truth(sub, 0, scope, declared)),
             "column" => {
+                if !n.merged_from.iter().all(|m| self.truth(m, scope, declared)) {
+                    return false;
+                }
                 for froms in scope.iter().rev() {
                     if let Some(f) = froms.iter().find(|f| f.cursor == n.cursor) {
                         if let Some(sub) = f.subquery.as_deref() {
@@ -2856,27 +2864,11 @@ impl Analyzer<'_> {
             }
             // A column of a subquery, a view or a WITH query dropped the subtype on 3.53.4
             // (`json_object('a', x) from (select json_array(1) as x)` is `{"a":"[1]"}`), which
-            // a SQLite that flattens the subquery may keep.
+            // a SQLite that flattens the subquery may keep. A column an earlier release reads from
+            // the columns of `merged_from` carries what any of them does.
             "column" => {
-                for froms in scope.iter().rev() {
-                    if let Some(f) = froms.iter().find(|f| f.cursor == n.cursor) {
-                        if let Some(sub) = f.subquery.as_deref() {
-                            return if self.select_carry(sub, n.index.max(0) as usize, scope) == Carry::No { Carry::No } else { Carry::Maybe };
-                        }
-                        // `json_each`'s and `json_tree`'s `value` is an element of the document, which
-                        // may carry the subtype where it is an object or an array: `json_object('k',
-                        // value) from json_each('[{"a":1}]')` is `{"k":{"a":1}}`. So it is where the
-                        // document is given through the hidden `json` column, `from json_each where
-                        // json = …`, which reads the same table without a call.
-                        if (f.tab_func || f.virtual_) && matches!(f.table.as_deref(), Some("json_each" | "json_tree")) && n.column.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("value")) {
-                            return Carry::Maybe;
-                        }
-                        break;
-                    }
-                }
-                // A VIRTUAL generated column is computed where it is read, its expression's
-                // subtype and all; a STORED one is read back from the row, as any column is.
-                if n.subtype { Carry::Maybe } else { Carry::No }
+                let carries: Vec<Carry> = std::iter::once(n).chain(&n.merged_from).map(|m| self.column_carry(m, scope)).collect();
+                combine(&carries)
             }
             _ => Carry::No,
         }
@@ -2895,6 +2887,29 @@ impl Analyzer<'_> {
             s = arm.prior.as_deref();
         }
         combine(&carries)
+    }
+
+    /// Whether a column reference's value carries the subtype, as its own column has it.
+    fn column_carry(&self, n: &Node, scope: &ScopeStack) -> Carry {
+        for froms in scope.iter().rev() {
+            if let Some(f) = froms.iter().find(|f| f.cursor == n.cursor) {
+                if let Some(sub) = f.subquery.as_deref() {
+                    return if self.select_carry(sub, n.index.max(0) as usize, scope) == Carry::No { Carry::No } else { Carry::Maybe };
+                }
+                // `json_each`'s and `json_tree`'s `value` is an element of the document, which
+                // may carry the subtype where it is an object or an array: `json_object('k',
+                // value) from json_each('[{"a":1}]')` is `{"k":{"a":1}}`. So it is where the
+                // document is given through the hidden `json` column, `from json_each where
+                // json = …`, which reads the same table without a call.
+                if (f.tab_func || f.virtual_) && matches!(f.table.as_deref(), Some("json_each" | "json_tree")) && n.column.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("value")) {
+                    return Carry::Maybe;
+                }
+                break;
+            }
+        }
+        // A VIRTUAL generated column is computed where it is read, its expression's
+        // subtype and all; a STORED one is read back from the row, as any column is.
+        if n.subtype { Carry::Maybe } else { Carry::No }
     }
 
     /// Whether one of `arms` is the value, NULL arms aside, carries the subtype.
@@ -5374,6 +5389,7 @@ mod tests {
             "create table orders (ref bigint not null)",
             "create table payments (ref bigint not null)",
             "create table sources (ref text not null) strict",
+            "create table loose (id integer)",
         ]
         .map(String::from);
         let typed = |sql: &str, name: &str| {
@@ -5419,6 +5435,11 @@ mod tests {
             assert_eq!(exact(sql, "ref"), bigint, "{sql}");
         }
         assert_eq!(typed("select sources.* from sources right join payments using (ref)", "ref"), ("unknown".into(), true));
+        // A column of a table that isn't STRICT may hold other than its type, so the merged value
+        // may too: the STRICT table's column is no exact integer there.
+        let star = exact("select accounts.* from accounts right join loose using (id)", "id");
+        assert_ne!(star.0, exact("select accounts.id from accounts right join loose using (id)", "id").0);
+        assert_eq!(star.1, true);
         // Of one declared type, t's own column; an explicit reference and the other columns of
         // `t.*`, which every release reads alike, keep theirs; and a LEFT JOIN reads t's alike.
         assert_eq!(typed("select users.* from users right join posts using (id)", "id"), ("integer".into(), true));
