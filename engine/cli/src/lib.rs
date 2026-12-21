@@ -148,6 +148,8 @@ Commands:
     --rename <old>=<new>   Mark a table or column as renamed
     --blocking             Allow a statement that blocks writes while it reads
                            every row
+    --allow <rules>        Allow comma-separated schema rules for this
+                           change only
     --no-strict-checks     Skip the pre-check before split Postgres check
                            constraints
   dev                      Apply pending migrations, rewinding if needed (may
@@ -177,6 +179,8 @@ Commands:
     --drop <names>         Allow dropping these tables, columns or partitions
     --rename <old>=<new>   Mark a table or column as renamed
     --force                Allow every drop
+    --allow <rules>        Allow comma-separated schema rules for this push
+                           (or every save under --watch)
     --watch                Push again on each save
   reset                    Rebuild this database from the migrations
   wipe                     Delete every row, keeping the schema
@@ -232,8 +236,14 @@ struct Args {
     files: Vec<String>,
     drops: Vec<String>,
     renames: Vec<(String, String)>,
+    allows: Vec<String>,
     switches: Vec<String>,
     rest: Vec<String>,
+}
+
+/// Every schema rule's name, for a message that lists them.
+fn rule_names() -> String {
+    reylo_migrate::lint::Rule::ALL.iter().map(|r| r.name()).collect::<Vec<_>>().join(", ")
 }
 
 /// The names a `--drop` value lists, split at each comma outside a quoted name, as a name with a
@@ -283,6 +293,13 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--schema" => out.schemas.push(value()?),
             "--file" | "-f" => out.files.push(value()?),
             "--drop" => out.drops.extend(drop_names(&value()?)),
+            "--allow" => {
+                for name in value().unwrap_or_default().split(',').map(str::trim) {
+                    if !out.allows.iter().any(|a| a == name) {
+                        out.allows.push(name.to_string());
+                    }
+                }
+            }
             "--rename" => {
                 let v = value()?;
                 let (old, new) = v.split_once('=').ok_or_else(|| format!("--rename takes <old name>=<new name>, a table as users=accounts or a column as users.bio=about, not {v}"))?;
@@ -312,6 +329,10 @@ fn settings(args: &Args, schema: SchemaRead) -> Result<Options, String> {
     let exclude = project.exclude()?;
     reylo_migrate::exclude::check(exclude, dialect)?;
     let shadow_url = project.shadow_url()?.map(str::to_string);
+    let allow = project.config.migrate.allow.clone();
+    if let Some(name) = allow.iter().find(|n| reylo_migrate::lint::Rule::named(n).is_none()) {
+        return Err(format!("migrate.allow names no rule {name}: the rules are {}", rule_names()));
+    }
     // The project's own files, in the directory `dir` names (`reylo`).
     let home = project.home()?;
     let schema_sql = home.join("schema.sql");
@@ -327,6 +348,7 @@ fn settings(args: &Args, schema: SchemaRead) -> Result<Options, String> {
         embedded: None,
         exclude: exclude.clone(),
         strict_checks: project.config.migrate.strict_checks.unwrap_or(true),
+        allow,
         drift_check: true,
     })
 }
@@ -500,6 +522,15 @@ fn group_command_checked(group: &str, args: &[String]) -> Result<i32, String> {
     if !matches!(command, "migrate new" | "db push") && !parsed.renames.is_empty() {
         return refused("--rename");
     }
+    if !parsed.allows.is_empty() {
+        if !matches!(command, "migrate new" | "db push") {
+            return refused("--allow");
+        }
+        if let Some(name) = parsed.allows.iter().find(|n| reylo_migrate::lint::Rule::named(n).is_none()) {
+            let why = if name.is_empty() { "--allow needs a rule name".to_string() } else { format!("--allow names no rule {name}: the rules are {}", rule_names()) };
+            return Ok(usage_error(group, args, &format!("reylo {group}: {why}"), ""));
+        }
+    }
     if !matches!(command, "migrate init" | "db introspect") && !parsed.schemas.is_empty() {
         return refused("--schema");
     }
@@ -604,7 +635,7 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
                 } else {
                     None
                 };
-                let choices = reylo_migrate::Choices { drop: parsed.drops.clone(), rename: parsed.renames.clone(), blocking: has("blocking"), strict_checks };
+                let choices = reylo_migrate::Choices { drop: parsed.drops.clone(), rename: parsed.renames.clone(), blocking: has("blocking"), strict_checks, allow: parsed.allows.clone() };
                 reylo_migrate::create(&opts, parsed.rest.first().map(String::as_str).unwrap_or_default(), &choices, &mut log).await
             }
             "migrate history push" => reylo_migrate::history_push(&opts, &mut log).await,
@@ -616,7 +647,7 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
             "migrate deploy" if has("dry-run") => reylo_migrate::dry_run_then(&opts, then, &mut log).await,
             "migrate deploy" => reylo_migrate::deploy(&opts, &mut log).await,
             "db push" => {
-                let push = reylo_migrate::Push { choices: reylo_migrate::Choices { drop: parsed.drops.clone(), rename: parsed.renames.clone(), ..Default::default() }, force: has("force") };
+                let push = reylo_migrate::Push { choices: reylo_migrate::Choices { drop: parsed.drops.clone(), rename: parsed.renames.clone(), allow: parsed.allows.clone(), ..Default::default() }, force: has("force") };
                 if has("watch") {
                     reylo_migrate::db_push_watch(&opts, in_ci, &push, None, &mut log).await
                 } else {
@@ -835,6 +866,10 @@ fn run_command(args: &[String]) -> Result<i32, String> {
         return Ok(0);
     }
     let parsed = parse(args)?;
+    if !parsed.allows.is_empty() {
+        eprintln!("reylo run doesn't take --allow (reylo run --help)");
+        return Ok(2);
+    }
     if let Some(flag) = parsed.switches.first() {
         eprintln!("reylo run doesn't take --{flag} (reylo run --help)");
         return Ok(2);

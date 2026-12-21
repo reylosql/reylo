@@ -30,6 +30,8 @@ Commands:
     --rename <old>=<new>   Mark a table or column as renamed
     --blocking             Allow a statement that blocks writes while it reads
                            every row
+    --allow <rules>        Allow comma-separated schema rules for this
+                           change only
     --no-strict-checks     Skip the pre-check before split Postgres check
                            constraints
   dev                      Apply pending migrations, rewinding if needed (may
@@ -183,6 +185,7 @@ Pass a flag to confirm [drops](/docs/migrate/usage#drops), [renames](/docs/migra
 | `--drop <names>` | Dropping named tables, columns, or partitions, or a lossy type change |
 | `--rename <old>=<new>` | Marking a table or column as renamed so rows are kept |
 | `--blocking` | Statements that block writes while scanning or copying every row |
+| `--allow <rules>` | Allowing comma-separated schema rules for this change only |
 | `--no-strict-checks` | Skipping the Postgres row pre-check before split `CHECK` and `SET NOT NULL` constraints |
 
 Confirm each change on the command line:
@@ -192,6 +195,36 @@ $ reylo migrate new drop_bio --drop users.bio
 $ reylo migrate new rename_title --rename posts.title=heading
 $ reylo migrate new widen_amount --blocking
 ```
+
+Both `reylo migrate new` and `reylo db push` (including `--watch`) refuse newly introduced schema findings before writing or applying. Allow a rule for one change with `--allow` (comma-separated for several):
+
+```sh
+reylo migrate new events --allow missing-primary-key
+reylo db push --allow missing-primary-key,int-key
+```
+
+When `--allow` permits a rule, `reylo migrate new` writes a leading header line for `deploy --dry-run`:
+
+```sql title="reylo/migrations/20261220120000_events.sql"
+-- allow: missing-primary-key
+create table events (payload text not null);
+```
+
+Hand-written migrations accept the same `-- allow: <rule>` header, one line per rule. The six rules refuse only newly introduced findings:
+
+- **`missing-primary-key`:** Table with no primary key (all migration databases).
+- **`duplicate-index`:** Redundant non-unique index (all migration databases).
+- **`int-key`:** Auto-numbered column narrower than `bigint` (all except SQLite and Turso).
+- **`unindexed-foreign-key`:** Foreign key with no matching index (all except MySQL).
+- **`timestamp-without-time-zone`:** Postgres `timestamp` column without a time zone (Postgres only).
+- **`json-not-jsonb`:** Postgres `json` column instead of `jsonb` (Postgres only).
+
+How schema checks behave across commands:
+
+- **Dry runs:** Calling `reylo migrate deploy --dry-run` checks pending migrations together and reports only findings remaining at the end against the introducing file.
+- **Watch mode:** Passing `--allow` to `reylo db push --watch` permits those rules on every save until the command stops.
+- **Unchanged commands:** Real `reylo migrate deploy` and `reylo migrate dev` skip these checks, pre-existing findings are ignored, and `--force` still accepts only drops.
+- **Project-wide setting:** Silence a rule across every migration under [`migrate.allow`](/docs/configuration#migrateallow) in `.reylo.yaml`.
 
 <DialectRule dialects="Postgres,MySQL,SQLite,SQL Server">
 <Dialect value="Postgres">
@@ -613,6 +646,8 @@ Commands:
     --drop <names>         Allow dropping these tables, columns or partitions
     --rename <old>=<new>   Mark a table or column as renamed
     --force                Allow every drop
+    --allow <rules>        Allow comma-separated schema rules for this push
+                           (or every save under --watch)
     --watch                Push again on each save
   reset                    Rebuild this database from the migrations
   wipe                     Delete every row, keeping the schema

@@ -41,7 +41,7 @@ export type ProjectFile = {
   dir?: string;
   js?: { codecs?: Codecs; drivers?: string[]; brand_ids?: boolean };
   /** Reylo Migrate's settings, which its own code reads. */
-  migrate?: { exclude?: unknown; schema?: string; strict_checks?: boolean };
+  migrate?: { exclude?: unknown; schema?: string; strict_checks?: boolean; allow?: string[] };
   /** Third-party code generators run by `reylo generate`. */
   generators?: Record<string, string[]>;
   /** Each key whose value names a variable nothing sets, with no fallback, and those variables, by name: the value keeps it as written, and is refused where it is read. */

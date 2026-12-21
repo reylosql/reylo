@@ -34,6 +34,8 @@ pub mod libsql;
 pub mod libsql_local;
 pub mod lock;
 #[cfg(feature = "cli")]
+pub mod lint;
+#[cfg(feature = "cli")]
 pub mod locks;
 #[cfg(feature = "cli")]
 mod held;

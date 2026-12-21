@@ -174,6 +174,70 @@ test("the migration commands and reylo run are the binary's, with their output a
   assert.match(reylo(root, ["db", "push", "--help"]).out, /^Usage: reylo db <command> \[flags\]\n/);
 });
 
+test("schema rules can be allowed on one change or for the project, never by --force", () => {
+  const root = project();
+  for (const [args, why] of [
+    [["migrate", "deploy", "--allow", "int-key"], /deploy doesn't take --allow/],
+    [["run", "--allow", "int-key", "select 1"], /run doesn't take --allow/],
+    [["db", "push", "--allow="], /--allow needs a rule name/],
+    [["db", "push", "--allow"], /--allow needs a rule name/],
+    [["migrate", "new", "logs", "--allow", "int-key,typo"], /--allow names no rule typo/],
+  ] as const) {
+    const result = reylo(root, [...args]);
+    assert.equal(result.status, 2, result.err);
+    assert.match(result.err, why);
+  }
+  assert.equal(reylo(root, ["migrate", "init"]).status, 0);
+  const schema = join(root, "reylo", "schema.sql");
+  writeFileSync(schema, readFileSync(schema, "utf8") + "\ncreate table logs (body text);\n");
+  const refused = reylo(root, ["db", "push", "--force"]);
+  assert.equal(refused.status, 1, refused.err + refused.out);
+  assert.match(refused.out, /reylo db push --allow missing-primary-key/);
+  const json = reylo(root, ["migrate", "new", "logs", "--json"]);
+  assert.equal(json.status, 1, json.err + json.out);
+  assert.equal(JSON.parse(json.out).problems[0].code, "breaks-rule");
+  const allowed = reylo(root, ["migrate", "new", "logs", "--allow=int-key,missing-primary-key", "--allow", "missing-primary-key"]);
+  assert.equal(allowed.status, 0, allowed.err + allowed.out);
+  const dir = join(root, "reylo", "migrations");
+  const file = join(dir, readdirSync(dir).find((f) => f.endsWith("_logs.sql"))!);
+  const sql = readFileSync(file, "utf8");
+  assert.deepEqual(sql.match(/^-- allow: .*$/gm), ["-- allow: missing-primary-key"]);
+  // Apply and lock in development, then try the locked files against another database.
+  const dev = reylo(root, ["migrate", "dev"]);
+  assert.equal(dev.status, 0, dev.err + dev.out);
+  const pending = ["migrate", "deploy", "--dry-run", "--url", "file:./other.db"];
+  const accepted = reylo(root, pending);
+  assert.equal(accepted.status, 0, accepted.err + accepted.out);
+  assert.match(accepted.out, /logs, which it allows/);
+  // With no lock, changing the file exercises the rule rather than the checksum check.
+  rmSync(join(root, "reylo", "reylo.lock"));
+  writeFileSync(file, sql.slice(sql.indexOf("\n") + 1));
+  const rejected = reylo(root, pending);
+  assert.equal(rejected.status, 1, rejected.err + rejected.out);
+  assert.match(rejected.out, /-- allow: missing-primary-key/);
+  mkdirSync(join(root, "live", "queries"), { recursive: true });
+  const query = join(root, "live", "queries", "events.sql");
+  writeFileSync(query, "select body from logs");
+  const then = [...pending, "--", process.execPath, CLI, "lint", "live/queries"];
+  const blocked = reylo(root, then);
+  assert.equal(blocked.status, 1, blocked.err + blocked.out);
+  assert.match(blocked.out, /-- allow: missing-primary-key/);
+  assert.doesNotMatch(blocked.out, /events\.sql/);
+  writeFileSync(join(root, ".reylo.yaml"), "migrate:\n  allow: [missing-primary-key]\n");
+  const dry = reylo(root, pending);
+  assert.equal(dry.status, 0, dry.err + dry.out);
+  assert.doesNotMatch(dry.out, /no primary key/);
+  const built = reylo(root, then);
+  assert.equal(built.status, 0, built.err + built.out);
+  assert.match(built.out, /✓ .*events\.sql/);
+  writeFileSync(query, "select removed from logs");
+  const incompatible = reylo(root, then);
+  assert.equal(incompatible.status, 1, incompatible.err + incompatible.out);
+  assert.match(incompatible.out + incompatible.err, /no such column: removed/);
+  writeFileSync(join(root, ".reylo.yaml"), "migrate:\n  allow: [typo]\n");
+  assert.match(reylo(root, ["db", "push"]).err, /migrate.allow names no rule typo/);
+});
+
 test("reylo migrate init starts a project, and needs nothing in the project file", () => {
   const root = project();
   const refused = reylo(root, ["migrate", "deploy"]);

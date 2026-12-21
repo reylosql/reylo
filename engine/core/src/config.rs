@@ -140,11 +140,16 @@ pub struct Migrate {
     /// any constraint is dropped or added when existing rows break it. On when absent.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
     pub strict_checks: Option<bool>,
+    /// The schema rules every migration and push may break, by name (`missing-primary-key`), as
+    /// `--allow` names them for one: each is checked by Reylo Migrate, which refuses a name it
+    /// doesn't know.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "typed_list")]
+    pub allow: Vec<String>,
 }
 
 impl Migrate {
     fn is_empty(&self) -> bool {
-        self.schema.is_none() && self.exclude.is_empty() && self.strict_checks.is_none()
+        self.schema.is_none() && self.exclude.is_empty() && self.strict_checks.is_none() && self.allow.is_empty()
     }
 }
 
@@ -976,6 +981,10 @@ mod tests {
         let on = parse("migrate:\n  strict_checks: true\n").unwrap();
         assert_eq!(on.migrate.strict_checks, Some(true));
         assert!(parse("migrate:\n  strict_checks: always\n").is_err());
+        let rules = parse("migrate:\n  allow: [missing-primary-key, int-key]\n").unwrap();
+        assert_eq!(rules.migrate.allow, ["missing-primary-key", "int-key"]);
+        assert_eq!(serde_json::to_value(&rules).unwrap(), serde_json::json!({ "migrate": { "allow": ["missing-primary-key", "int-key"] } }));
+        assert!(parse("migrate:\n  allow: true\n").is_err());
         assert!(parse("migrate:\n  lock: true\n").is_err(), "the lock is always kept, and needs no setting");
         assert_eq!(parse("shadow_url: null\n").unwrap().shadow_url, None, "null is the default the docs show");
     }

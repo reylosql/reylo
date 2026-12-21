@@ -488,3 +488,16 @@ migrate:
 ```
 
 The pre-check runs before `ADD CONSTRAINT … NOT VALID`, so bad existing rows roll back the migration without blocking writes. Override the setting for one command with `--no-strict-checks` or `--strict-checks`.
+
+## `migrate.allow` (preview)
+
+Schema lint rules to silence project-wide across `reylo migrate new`, `reylo db push`, and `reylo migrate deploy --dry-run`:
+
+`.reylo.yaml`:
+
+```yaml
+migrate:
+  allow: [missing-primary-key]
+```
+
+Pre-existing findings are already ignored. Pass `--allow` to `reylo migrate new` for one migration, or to `reylo db push` for one push or watch session. Hand-written migrations accept a leading `-- allow: <rule>` header, as in [schema checks](https://reylo.dev/docs/migrate/cli#new).

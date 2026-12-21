@@ -45,6 +45,8 @@ pub struct Options {
     /// `check` and `set not null` constraints (`not valid`), from `migrate.strict_checks` (`true`
     /// by default).
     pub strict_checks: bool,
+    /// The schema rules every migration and push may break, from `migrate.allow`.
+    pub allow: Vec<String>,
     /// Whether a deploy compares the database with what its migrations and Reylo's last run left
     /// (`true` but for `deploy --no-drift-check`): off, it runs what is pending on a database that
     /// holds another app's objects too, checking the history against the files alone.
@@ -6657,7 +6659,7 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
         Ok(plan) if plan.ok() && !plan.pending.is_empty() => {
             let texts: Vec<&str> = plan.ran.iter().chain(&plan.pending).map(|f| f.sql.as_str()).collect();
             let mut shadows = Shadows::new(&mut server, &opts.url, &opts.root, &opts.cache, &texts).await;
-            let found = pending_findings(&mut shadows, &mut db, &plan.ran, &plan.pending).await;
+            let found = pending_findings(&mut shadows, &mut db, &plan.ran, &plan.pending, &opts.allow).await;
             shadows.finish().await;
             found?
         }
@@ -6725,7 +6727,7 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
             for m in &plan.pending {
                 log(&format!("    {} {}", paint("dim", "·"), m.name));
                 for (_, f) in findings.iter().filter(|(name, _)| *name == m.name) {
-                    let mark = if f.fails { paint("red", "✗") } else { paint("yellow", "!") };
+                    let mark = if f.fails || f.breaks.is_some() { paint("red", "✗") } else { paint("yellow", "!") };
                     log(&format!("      {mark} {}", f.what));
                     if let Some(query) = &f.query {
                         log(&steps(8, &[("List the rows", &[query.as_str()])]));
@@ -6742,6 +6744,36 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
     }
     for (_, f) in findings.iter().filter(|(name, _)| name.is_empty()) {
         log(&note(&f.what));
+    }
+    // Each broken rule with the pending migrations that break it, and the two ways to settle it.
+    let mut broken: BTreeMap<crate::lint::Rule, BTreeSet<&str>> = BTreeMap::new();
+    for (name, finding) in &findings {
+        if let Some(rule) = finding.breaks {
+            broken.entry(rule).or_default().insert(name);
+        }
+    }
+    let breaks: Vec<Problem> = broken
+        .iter()
+        .map(|(rule, files)| {
+            let (title, lines, place) = if files.len() == 1 {
+                (format!("{} adds {}", files.first().unwrap(), rule.one()), vec![], "the file")
+            } else {
+                (format!("{} pending migrations add {}", files.len(), rule.plural()), files.iter().map(|f| format!("    {f}")).collect(), "each file")
+            };
+            Problem::new("breaks-rule", title)
+                .lines(lines)
+                .note(rule.why())
+                .note(format!("{} before deploying", rule.fix()))
+                .fix(format!("Or allow it at the top of {place}"), &[&crate::lint::allow_line(*rule)])
+        })
+        .collect();
+    if !breaks.is_empty() {
+        log("");
+        print_problems(&breaks, log);
+        if !findings.iter().any(|(_, f)| f.fails) {
+            server.close().await;
+            return Ok(1);
+        }
     }
     if findings.iter().any(|(_, f)| f.fails) {
         log(&then(
@@ -7101,12 +7133,14 @@ struct Finding {
     fails: bool,
     /// The query that lists the rows it is about.
     query: Option<String>,
+    /// The schema rule it breaks, where neither the migration's file nor the project file allows it.
+    breaks: Option<crate::lint::Rule>,
 }
 
 #[cfg(feature = "cli")]
 impl Finding {
     fn said(what: String) -> Finding {
-        Finding { what, fails: false, query: None }
+        Finding { what, fails: false, query: None, breaks: None }
     }
 }
 
@@ -7136,7 +7170,7 @@ const READ_MS: u32 = 5000;
 /// MySQL); what it drops, with what `target` holds of it; and on Postgres and MySQL, each constraint
 /// it adds or validates, checked against `target`'s rows, read only.
 #[cfg(feature = "cli")]
-async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Migration], pending: &[Migration]) -> Result<Vec<(String, Finding)>, Error> {
+async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Migration], pending: &[Migration], allow: &[String]) -> Result<Vec<(String, Finding)>, Error> {
     let lane = shadows.lane();
     shadows.push(lane, ran.iter().map(Step::of));
     // The check replayed this history already, so a shadow that fails to take it now failed for the
@@ -7173,6 +7207,7 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
     let mut filled: Vec<(String, String)> = Vec::new();
     let mut timed = false;
     let mut out = Vec::new();
+    let mut change = crate::lint::Change::new(crate::lint::read(shadows.db(lane), allow).await?);
     for (k, m) in pending.iter().enumerate() {
         let pg_cron = shadows.before(lane, &m.sql).await?;
         let watched = match crate::held::written(&m.sql, d) {
@@ -7200,6 +7235,7 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
             crate::locks::mysql_make_tables(&m.sql, &mut made);
         }
         let watched = watched.without(&made);
+        change.step(k, crate::lint::read(shadows.db(lane), allow).await?);
         out.extend(watched.hazards.into_iter().chain(watched.unknown).map(|h| (m.name.clone(), Finding::said(h.what))));
         let after = crate::diff::read(shadows.db(lane)).await.ok();
         if let (Some(from), Some(to), Some(alterer), Some(here)) = (&before, &after, &alterer, &here) {
@@ -7413,7 +7449,7 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
             if let Some((query, repeats)) = recollated {
                 match read_rows(target, query, repeats).await {
                     RowRead::Clean => {}
-                    RowRead::Broken { n, query, repeats } => out.push((m.name.clone(), Finding { what: format!("fails on this database: {} under its columns' new collation", broke(check, n, repeats, true)), fails: true, query: Some(query) })),
+                    RowRead::Broken { n, query, repeats } => out.push((m.name.clone(), Finding { what: format!("fails on this database: {} under its columns' new collation", broke(check, n, repeats, true)), fails: true, query: Some(query), breaks: None })),
                     RowRead::Unread(why) => out.push((m.name.clone(), unchecked(check, &why))),
                 }
                 continue;
@@ -7452,7 +7488,7 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
             let read = if held { broken_rows(target, shadows.db(lane), check).await } else { RowRead::Clean };
             match (why, read) {
                 (None, RowRead::Clean) => {}
-                (None, RowRead::Broken { n, query, repeats }) => out.push((m.name.clone(), Finding { what: format!("fails on this database: {}", broke(check, n, repeats, true)), fails: true, query: Some(query) })),
+                (None, RowRead::Broken { n, query, repeats }) => out.push((m.name.clone(), Finding { what: format!("fails on this database: {}", broke(check, n, repeats, true)), fails: true, query: Some(query), breaks: None })),
                 (None, RowRead::Unread(why)) => out.push((m.name.clone(), unchecked(check, &why))),
                 (Some(why), RowRead::Broken { n, query, repeats }) => {
                     let mut f = unchecked(check, &format!("{why}; {} as they stand", broke(check, n, repeats, false)));
@@ -7465,6 +7501,12 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
         checks = now;
         before = after;
         tables_before = tables_now;
+    }
+    for (k, f) in change.added() {
+        let m = &pending[k];
+        let allowed = crate::lint::allowed_in(&m.sql).contains(&f.rule);
+        let what = format!("adds {}: {}{}", f.rule.one(), f.shown, if allowed { ", which it allows" } else { "" });
+        out.push((m.name.clone(), Finding { breaks: (!allowed).then_some(f.rule), ..Finding::said(what) }));
     }
     if timed {
         out.push((String::new(), Finding::said(format!("Some reads of this database's rows ran past {} s, so what they would say is left out", READ_MS / 1000))));
@@ -10125,6 +10167,8 @@ pub struct Choices {
     pub blocking: bool,
     /// Override for `migrate.strict_checks` (`--strict-checks` / `--no-strict-checks`).
     pub strict_checks: Option<bool>,
+    /// The schema rules this migration or push may break, by name (`--allow`).
+    pub allow: Vec<String>,
 }
 
 #[cfg(feature = "cli")]
@@ -10697,7 +10741,7 @@ fn reading(choices: &Choices, more_drops: &[String], renames: &[(String, String)
             drop.push(name.clone());
         }
     }
-    Choices { drop, rename: choices.rename.iter().chain(renames).cloned().collect(), blocking: choices.blocking, strict_checks: choices.strict_checks }
+    Choices { drop, rename: choices.rename.iter().chain(renames).cloned().collect(), blocking: choices.blocking, strict_checks: choices.strict_checks, allow: choices.allow.clone() }
 }
 
 /// A table a plan drops to create it again under its name, since the server can't change it in
@@ -10862,6 +10906,9 @@ fn command_line(asked: &Asked, choices: &Choices, more_drops: &[String], renames
     flags.extend(choices.rename.iter().chain(renames).map(|(old, new)| format!("--rename {}={}", shell_word(old), shell_word(new))));
     if choices.blocking {
         flags.push("--blocking".to_string());
+    }
+    if !choices.allow.is_empty() {
+        flags.push(format!("--allow {}", choices.allow.join(",")));
     }
     match choices.strict_checks {
         Some(true) => flags.push("--strict-checks".to_string()),
@@ -11235,6 +11282,49 @@ fn guess_problem(guesses: &[Guess], drops: &[(String, String, Option<String>)], 
     problem.fix("Add the flags you picked to", &[&create_command(asked, stated, &rest, &[])])
 }
 
+/// What `added` breaks that neither `choices` nor the project file allows, one refusal for each rule,
+/// each with the command that allows it; with several, the last also allows them all. `target` is
+/// where the schema is written, `reylo/schema.sql`.
+#[cfg(feature = "cli")]
+fn rule_problems(added: &[crate::lint::Found], asked: &Asked, choices: &Choices, target: &str) -> Vec<Problem> {
+    use crate::lint::Rule;
+    let allowed = |rule: Rule| choices.allow.iter().any(|n| n == rule.name());
+    let mut rules: Vec<Rule> = added.iter().map(|f| f.rule).filter(|r| !allowed(*r)).collect();
+    rules.dedup();
+    let allowing = |more: &[Rule]| {
+        let mut allow = choices.allow.clone();
+        for rule in more {
+            if !allow.iter().any(|n| n == rule.name()) {
+                allow.push(rule.name().to_string());
+            }
+        }
+        create_command(asked, &Choices { allow, ..choices.clone() }, &[], &[])
+    };
+    let mut problems: Vec<Problem> = rules
+        .iter()
+        .map(|rule| {
+            let shown: Vec<&str> = added.iter().filter(|f| f.rule == *rule).map(|f| f.shown.as_str()).collect();
+            let title = match shown.as_slice() {
+                [one] => format!("This {} adds {}: {one}", asked.subject, rule.one()),
+                many => format!("This {} adds {} {}", asked.subject, many.len(), rule.plural()),
+            };
+            let lines = if shown.len() > 1 { shown.iter().map(|s| format!("    {s}")).collect() } else { vec![] };
+            Problem::new("breaks-rule", title).lines(lines).note(rule.why()).fix(format!("{} in {target}, or allow it", rule.fix()), &[&allowing(&[*rule])])
+        })
+        .collect();
+    if problems.len() > 1 {
+        let last = problems.pop().expect("a problem");
+        problems.push(last.fix("Allow them all", &[&allowing(&rules)]));
+    }
+    problems
+}
+
+/// The lines under a written migration or a push for each finding it adds that `--allow` allowed.
+#[cfg(feature = "cli")]
+fn allowed_notes(added: &[crate::lint::Found], choices: &Choices) -> Vec<String> {
+    added.iter().filter(|f| choices.allow.iter().any(|n| n == f.rule.name())).map(|f| format!("  {} adds {}: {}, which --allow {} allows", paint("yellow", "!"), f.rule.one(), f.shown, f.rule.name())).collect()
+}
+
 /// The refusal of a migration that holds a lock blocking writes to a table with rows while it
 /// reads them all, which `--blocking` accepts.
 #[cfg(feature = "cli")]
@@ -11267,7 +11357,7 @@ fn drop_problems(lost: &[String], shown: &[String], narrowed: &[(String, String,
     let mut problems = drop_problems_of(lost, shown, narrowed, guesses, owner, candidates, remade, choices, asked);
     // Where --force can accept them all, the last says so, once nothing but what it accepts is left.
     if asked.offers_force && !problems.is_empty() && problems.iter().all(|p| DESTRUCTIVE.contains(&p.code)) {
-        let stated = Choices { drop: vec![], rename: choices.rename.clone(), strict_checks: choices.strict_checks, ..Default::default() };
+        let stated = Choices { drop: vec![], rename: choices.rename.clone(), strict_checks: choices.strict_checks, allow: choices.allow.clone(), ..Default::default() };
         let last = problems.pop().expect("a problem");
         problems.push(last.fix("Accept all destructive changes", &[&command_line(asked, &stated, &[], &[], true)]));
     }
@@ -11282,7 +11372,7 @@ fn drop_problems_of(lost: &[String], shown: &[String], narrowed: &[(String, Stri
     let mut named: Vec<String> = Vec::new();
     // What --drop states that holds, which a suggested command keeps. It names what is dropped, and
     // a column whose change of type loses what its values hold.
-    let mut stated = Choices { drop: vec![], rename: choices.rename.clone(), strict_checks: choices.strict_checks, ..Default::default() };
+    let mut stated = Choices { drop: vec![], rename: choices.rename.clone(), strict_checks: choices.strict_checks, allow: choices.allow.clone(), ..Default::default() };
     let all: Vec<String> = lost.iter().cloned().chain(narrowed.iter().map(|(id, _, _)| id.clone())).collect();
     for w in &choices.drop {
         match resolve(&all, w) {
@@ -11617,7 +11707,7 @@ async fn settle(db: &mut Db, mut current: crate::diff::Schema, target: &Target, 
                 target.schema.objects.iter().filter(|(new, o)| o.kind == gone.kind && !current.objects.contains_key(*new) && !claimed.contains(*new) && (table || (o.owner.is_some() && o.owner == gone.owner)) && !o.extra.iter().any(|l| l.strip_prefix("partition of ").and_then(|p| p.split_once(' ')).is_some_and(|(p, _)| current.objects.contains_key(&format!("table {p}"))))).map(|(new, _)| shown_name(new)).collect()
             };
             let remade = remade_tables(&lost, &current, &target.schema, &stated);
-            let mut problems = drop_problems(&lost, &shown, &narrowed, &guesses, &guess_owner, &candidates, &remade, &Choices { drop: columns.drop.clone(), rename: choices.rename.clone(), strict_checks: choices.strict_checks, ..Default::default() }, asked);
+            let mut problems = drop_problems(&lost, &shown, &narrowed, &guesses, &guess_owner, &candidates, &remade, &Choices { drop: columns.drop.clone(), rename: choices.rename.clone(), strict_checks: choices.strict_checks, allow: choices.allow.clone(), ..Default::default() }, asked);
             if force {
                 problems.retain(|p| !DESTRUCTIVE.contains(&p.code));
             }
@@ -11920,6 +12010,8 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
         shadows.taint(c);
         // What the migrations make, for the summary of what the new one changes.
         let before = catalog(shadows.db(c)).await?;
+        // What schema.sql breaks of the schema rules that the migrations don't: what the new one adds.
+        let broken = crate::lint::added(crate::lint::read(shadows.db(c), &opts.allow).await?, crate::lint::read(shadows.db(a), &opts.allow).await?);
         let unread = crate::catalog::unmodeled(shadows.db(a), true).await?;
         unmodeled_note("Reylo doesn't fully compare these in schema.sql, so a migration can leave them, or a change to them, out: check them by hand", &unread, log);
         let mut target = match crate::diff::read(shadows.db(a)).await {
@@ -11953,9 +12045,11 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
         let indexes = if d == Dialect::Postgres { crate::diff::postgres::index_names(shadows.db(a)).await? } else { Default::default() };
         let target = Target { schema: target, indexes };
         let asked = Asked::migration(migration, rewrites);
+        let breaks = rule_problems(&broken, &asked, choices, target_name);
         let Settled { renames, mut plan, assumed, tables, after_tables, after_columns } = match settle(shadows.db(c), current, &target, false, choices, Some(&asked), false).await? {
-            Ok(settled) => settled,
-            Err(problems) => return Ok(Err(problems)),
+            Ok(settled) if breaks.is_empty() => settled,
+            Ok(_) => return Ok(Err(breaks)),
+            Err(problems) => return Ok(Err(breaks.into_iter().chain(problems).collect())),
         };
         // The schema the table renames left, for the summary, which shows each as a rename and leaves
         // out what only took its new name.
@@ -12080,6 +12174,17 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
                 plan_files(&plan, if dsql { Dialect::Mysql } else { d })
             }
         };
+        // The allowance is for this plan. Any of its files can introduce the finding, including
+        // a later statement split off for MySQL's implicit commits or a lock-safe Postgres change.
+        let mut allowing: Vec<crate::lint::Rule> = broken.iter().map(|f| f.rule).filter(|r| choices.allow.iter().any(|n| n == r.name())).collect();
+        allowing.dedup();
+        if !allowing.is_empty() {
+            let header = format!("{}\n", allowing.iter().map(|r| crate::lint::allow_line(*r)).collect::<Vec<_>>().join("\n"));
+            for text in &mut texts {
+                text.insert_str(0, &header);
+            }
+        }
+        notes.extend(allowed_notes(&broken, choices));
         for loss in &plan.losses {
             notes.push(format!("  {} drops {loss} and its {}", paint("yellow", "!"), if loss.starts_with("column ") { "data" } else { "rows" }));
         }
@@ -14818,6 +14923,12 @@ async fn db_push_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Optio
     unmodeled_note("Reylo doesn't fully compare these in schema.sql, so a push can leave them, or a change to them, out: check them by hand", &crate::catalog::unmodeled(shadows.db(s_lane), true).await?, log);
     if now != wanted {
         let target = read_target(shadows.db(s_lane), Some(schema_sql)).await?;
+        // What schema.sql breaks of the schema rules that this database doesn't: what the push adds.
+        let broken = crate::lint::added(crate::lint::read(db, &opts.allow).await?, crate::lint::read(shadows.db(s_lane), &opts.allow).await?);
+        let breaks = rule_problems(&broken, asked, &push.choices, &opts.schema_shown());
+        if !breaks.is_empty() {
+            return Ok(refuse(&breaks, log));
+        }
         let counts = table_rows(db).await?;
         let (renames, plan) = match take_to(db, &target, &[], &[], &wanted, Some((push, asked))).await {
             Err(e) => return fail(if commits { "reylo db push failed partway" } else { "reylo db push failed" }, e.message, log),
@@ -14837,6 +14948,9 @@ async fn db_push_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Optio
             statement_row(statement, log);
         }
         dropped_row(&plan, &counts, log);
+        for line in allowed_notes(&broken, &push.choices) {
+            log(&line);
+        }
     }
     // Whether the migrations themselves make schema.sql, or this database holds more than they do.
     let m_lane = shadows.lane();
@@ -15498,7 +15612,7 @@ mod tests {
             std::fs::write(path, text).unwrap();
         }
         let home = root.join(dir);
-        let opts = Options { url: String::new(), shadow_url: None, dir: home.join("migrations"), schema: home.join("schema.sql"), declared: None, lock: home.join(lock::LOCK), cache: home.join(".cache"), root: root.clone(), embedded: None, exclude: Default::default(), strict_checks: true, drift_check: true };
+        let opts = Options { url: String::new(), shadow_url: None, dir: home.join("migrations"), schema: home.join("schema.sql"), declared: None, lock: home.join(lock::LOCK), cache: home.join(".cache"), root: root.clone(), embedded: None, exclude: Default::default(), strict_checks: true, allow: Vec::new(), drift_check: true };
         (opts, Temporary(root))
     }
 
