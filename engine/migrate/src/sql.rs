@@ -615,6 +615,7 @@ pub(crate) fn pg_alter_table(s: &Statement) -> Option<PgAlterTable> {
 
 /// A name Postgres makes from parts (`makeObjectName`): `name1_name2_label`, the longer part
 /// shortened first until it fits in 63 bytes.
+#[cfg(feature = "cli")]
 pub(crate) fn pg_object_name(name1: &str, name2: Option<&str>, label: &str) -> String {
     let overhead = label.len() + 1 + usize::from(name2.is_some());
     let avail = 63usize.saturating_sub(overhead);
