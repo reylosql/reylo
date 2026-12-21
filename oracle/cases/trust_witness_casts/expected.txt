@@ -1,4 +1,5 @@
-array_remove.sql: one () -> { remaining: int8?[] }
+array_remove.sql: one () -> { remaining: int8?[], shadowed: int8?[], filtered: int8[] }
+generated.sql: many (x: int8?, y: int8, z: int8?, other: int8?) -> { norm: int8, checked: int8, shadowed: int8 }
 outer_join_case.sql: many () -> { title: text(¬NUL), id: int4?, name: text(¬NUL)? }
 outer_join_cast.sql: many () -> { title: text(¬NUL), name: text(¬NUL)? }
 outer_join_cast_eq.sql: many () -> { title: text(¬NUL), name: text(¬NUL)? }

@@ -3717,7 +3717,7 @@ impl Reader<'_> {
             // Its array and its value are of `anycompatible`, converted to their common type.
             (Dialect::Postgres, "array_remove", 2) if self.trust.builtin("array_remove") => {
                 let args = self.args(f, projection);
-                let claim = Claim::Removed(is_null_literal(&f.args[1]));
+                let claim = Claim::Removed(null_through_casts(&f.args[1], self.trust));
                 self.converted(Expr::Call(Box::new(Call { check: Check::builtin(), args, claim })), &f.args.iter().collect::<Vec<_>>(), |_| Role::Converted)
             }
             (Dialect::Postgres, "array_append" | "array_prepend", 2) if self.trust.builtin(&name) => Expr::Every(self.args(f, projection), Ty::Appends),
@@ -3828,7 +3828,7 @@ impl Reader<'_> {
             ("percent_rank" | "cume_dist", 0) if window => (Claim::NonNull(Some(oid::FLOAT8)), None),
             ("ntile", 1) if window => (Claim::Every(None, Ty::Is(oid::INT4)), None),
             ("lag" | "lead", 3) if window => (Claim::Every(None, Ty::Unknown), None),
-            ("array_remove", 2) => (Claim::Removed(is_null_literal(&f.args[1])), None),
+            ("array_remove", 2) => (Claim::Removed(null_through_casts(&f.args[1], self.trust)), None),
             ("random", 2) => (Claim::Every(None, Ty::Unknown), None),
             (n, args) if POSTGRES_NEVER_NULL.contains(&n) && (args == 0 || !POSTGRES_NO_ARGUMENT.contains(&n)) => (Claim::NonNull(never_null_type(n)), None),
             ("uuidv7", 0) => (Claim::NonNull(Some(oid::UUID)), None),
@@ -4672,13 +4672,22 @@ fn json_table_columns(columns: &[Node], top: bool) -> Option<Vec<KnownColumn>> {
     Some(out)
 }
 
-/// For array_remove, the first cast types the NULL and items_nullable checks any
-/// conversion to the array's element type. A second explicit cast can run a user's function.
-fn is_null_literal(node: &Node) -> bool {
-    match node.node.as_ref() {
-        Some(NodeEnum::TypeCast(c)) => c.arg.as_deref().is_some_and(is_null_constant),
-        _ => is_null_constant(node),
-    }
+fn builtin_cast(t: &protobuf::TypeCast) -> Option<(&'static str, u32)> {
+    let name = t.type_name.as_ref().filter(|n| n.array_bounds.is_empty() && !n.setof && !n.pct_type).and_then(|n| builtin_name(&n.names))?;
+    POSTGRES_CASTS.iter().copied().find(|(n, _)| *n == name)
+}
+
+/// The first cast types a NULL literal. Each further conversion must resolve to a
+/// built-in: a user's cast can turn NULL into a value, even for a built-in target.
+fn null_through_casts(node: &Node, trust: &Trust) -> bool {
+    let Some(NodeEnum::TypeCast(cast)) = node.node.as_ref() else { return is_null_constant(node) };
+    let Some(arg) = cast.arg.as_deref() else { return false };
+    let Some(NodeEnum::TypeCast(inner)) = arg.node.as_ref() else { return is_null_constant(arg) };
+    let (Some((name, source)), Some((target, _))) = (builtin_cast(inner), builtin_cast(cast)) else { return false };
+    // A domain with the source type's name can put a different cast in play.
+    trust.resolves(Kind::Cast, name, &[Operand::Unknown]).is_some()
+        && trust.resolves(Kind::Cast, target, &[Operand::Is(source)]).is_some()
+        && null_through_casts(arg, trust)
 }
 
 /// The statement that reads a subquery's columns over the FROM items beside it, the query around it
@@ -5569,26 +5578,19 @@ fn test_nulls_with(node: &Node) -> Vec<Strict> {
 /// operator ([`POSTGRES_STRICT_OPERATORS`]), a strict function ([`POSTGRES_STRICT`]) or a cast to
 /// a built-in type, every column an operand answers NULL for, and through a CASE, every column
 /// each of its results answers NULL for.
-pub(crate) fn nulls_with(node: &Node) -> Vec<Strict> {
-    // For writes, pg_get_expr prints a generated column's NULL with its resolved type.
-    // Keep refusing NULL inputs through those casts: a strict conversion preserves NULL.
-    fn cast_null(node: &Node) -> bool {
-        match node.node.as_ref() {
-            Some(NodeEnum::TypeCast(c)) => c.arg.as_deref().is_some_and(cast_null),
-            _ => is_null_constant(node),
-        }
-    }
-    answering_with(node, cast_null).into_iter().filter(|s| s.expr.is_none()).collect()
+pub(crate) fn nulls_with(node: &Node, trust: &Trust) -> Vec<Strict> {
+    // pg_get_expr prints a generated column's NULL with its resolved type.
+    answering_with(node, &|arm| null_through_casts(arm, trust)).into_iter().filter(|s| s.expr.is_none()).collect()
 }
 
 /// The columns an expression answers NULL for, as [`nulls_with`] reads them, and the expressions
 /// on the way to them, itself among them: each is NULL wherever the expression is not.
 fn answering(node: &Node) -> Vec<Strict> {
     // In a query, even a typed NULL can become a value on conversion to the CASE's common type.
-    answering_with(node, is_null_constant)
+    answering_with(node, &is_null_constant)
 }
 
-fn answering_with(node: &Node, null_arm: fn(&Node) -> bool) -> Vec<Strict> {
+fn answering_with(node: &Node, null_arm: &dyn Fn(&Node) -> bool) -> Vec<Strict> {
     let mut out: Vec<Strict> = match node.node.as_ref() {
         Some(NodeEnum::ColumnRef(_) | NodeEnum::AConst(_) | NodeEnum::ParamRef(_)) | None => Vec::new(),
         Some(_) => vec![Strict { column: Vec::new(), expr: Some(node.clone()), calls: Vec::new() }],
@@ -5598,7 +5600,7 @@ fn answering_with(node: &Node, null_arm: fn(&Node) -> bool) -> Vec<Strict> {
 }
 
 /// What [`answering`] reads beneath an expression.
-fn reaching(node: &Node, null_arm: fn(&Node) -> bool) -> Vec<Strict> {
+fn reaching(node: &Node, null_arm: &dyn Fn(&Node) -> bool) -> Vec<Strict> {
     let answering = |arg: &Node| answering_with(arg, null_arm);
     match node.node.as_ref() {
         Some(NodeEnum::ColumnRef(c)) => {
@@ -5639,12 +5641,11 @@ fn reaching(node: &Node, null_arm: fn(&Node) -> bool) -> Vec<Strict> {
                 .collect()
         }
         Some(NodeEnum::TypeCast(t)) => {
-            let target = t.type_name.as_ref().filter(|n| n.array_bounds.is_empty() && !n.setof && !n.pct_type).and_then(|n| builtin_name(&n.names));
-            match (target.filter(|n| POSTGRES_CASTS.iter().any(|(c, _)| c == n)), t.arg.as_deref()) {
-                (Some(target), Some(arg)) => answering(arg)
+            match (builtin_cast(t), t.arg.as_deref()) {
+                (Some((target, _)), Some(arg)) => answering(arg)
                     .into_iter()
                     .map(|mut f| {
-                        f.calls.push(StrictCall { kind: Kind::Cast, name: target.clone(), args: vec![arg.clone()] });
+                        f.calls.push(StrictCall { kind: Kind::Cast, name: target.to_string(), args: vec![arg.clone()] });
                         f
                     })
                     .collect(),

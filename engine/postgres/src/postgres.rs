@@ -4634,7 +4634,7 @@ fn refused_by_generated(expressions: &HashSet<String>, trust: &Trust) -> HashSet
         let Some(N::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|s| s.node.as_ref()) else { return Vec::new() };
         let Some(N::ResTarget(target)) = select.target_list.first().and_then(|t| t.node.as_ref()) else { return Vec::new() };
         let Some(value) = target.val.as_deref() else { return Vec::new() };
-        infer::nulls_with(value)
+        infer::nulls_with(value, trust)
             .into_iter()
             .filter(|s| !s.calls.iter().any(|c| trust.call_checked(c)) && !(trust.null_equals && s.calls.iter().any(infer::StrictCall::null_equality)))
             .filter_map(|s| match s.column.as_slice() {
