@@ -305,6 +305,13 @@ impl Project {
 
     /// [`Project::resolve_from`], saying too whether the file is refused for a variable nothing sets.
     pub fn read_from(from: &Path, cwd: &Path, env: HashMap<String, String>) -> Result<Project, Unread> {
+        Self::read_watching(from, cwd, env, |_, _, _| {})
+    }
+
+    /// Keep the files that can repair a failed substitution, even when there is no
+    /// resolved project to ask for them. The watch and the read use the same paths.
+    #[doc(hidden)]
+    pub fn read_watching(from: &Path, cwd: &Path, env: HashMap<String, String>, watch: impl FnOnce(&Path, Option<&Path>, &[PathBuf])) -> Result<Project, Unread> {
         let file = find(from, cwd, &env);
         if env.get("REYLO_CONFIG").is_none_or(|f| f.is_empty()) {
             if let Some((unread, manifest)) = misplaced(from, &env) {
@@ -340,10 +347,13 @@ impl Project {
             };
             // The files its variables are read from first, which the `env` key names from the environment alone.
             env_files = in_root(config::env_files(&text, &env).map_err(|e| refused(e, &[]))?);
+            watch(&root, Some(path), &env_files);
             let values: Vec<HashMap<String, String>> = env_files.iter().map(|p| read_env_file(p)).collect();
             let files = file_variables(&values);
             (config, migrate_allow) = config::read_with_rules(&text, config::Variables { environment: Some(&env), files: Some(&files) }).map_err(|e| refused(e, &env_files))?;
             env_file_values = Some(values);
+        } else {
+            watch(&root, None, &env_files);
         }
         let env_file_values = env_file_values.unwrap_or_else(|| env_files.iter().map(|p| read_env_file(p)).collect());
         // The files that decide which package is the project: configuration of its own in each

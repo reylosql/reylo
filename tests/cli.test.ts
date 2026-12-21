@@ -314,17 +314,29 @@ test("db push --watch reads the schema and its allowances together on every save
         await until(/✗ Could not reload the project or schema: migrate.allow names no rule typo/);
         assert.ok(!existsSync(join(root, "unexpected")));
         assert.ok(!exists());
+        save(logs);
+      } else {
+        // The first failure rewrites the same declaration. Only the comparison's
+        // command installs its replacement, without changing the lint settings.
+        const command = "$(cat next.yaml > .reylo.yaml && cat replacement.yaml > next.yaml && exit 1)";
+        writeFileSync(join(root, "next.yaml"), `migrate:\n  schema: ${command}\n`);
+        writeFileSync(join(root, "replacement.yaml"), "migrate:\n  schema: $(cat tables.sql)\n");
+        writeFileSync(join(root, "tables.sql"), logs);
+        save(command);
+        await until(/Could not reload the project or schema: .*exited with code 1/);
       }
-      if (source === "migrate.schema") save(logs);
       if (flags.length) {
         await until(/missing-primary-key, allowed by --allow/);
       } else {
         await until(/This push adds a table with no primary key: logs/);
         assert.ok(!exists());
-        save(logs, "[${RULE}]", "env: [rules.env]\n");
+        // A missing whole value fails before the project resolves. Creating the
+        // newly named env file alone must recover that case too.
+        const whole = source === "schema.sql";
+        save(logs, whole ? "${RULES}" : "[${RULE}]", "env: [rules.env]\n");
         await until(/✗ Could not reload the project or schema: .*migrate.allow.*RULE/);
         assert.ok(!exists());
-        writeFileSync(join(root, "rules.env"), "RULE=missing-primary-key\n");
+        writeFileSync(join(root, "rules.env"), whole ? "RULES=all\n" : "RULE=missing-primary-key\n");
       }
       await until(/This database matches/);
       assert.ok(exists());

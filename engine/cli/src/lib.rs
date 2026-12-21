@@ -353,32 +353,38 @@ fn check_allow(project: &Project) -> Result<(), String> {
 }
 
 /// The configuration can appear after the watch starts, or name a different set of env files.
-fn watch_files(project: &Project) -> Vec<PathBuf> {
-    let mut files = project.env_files().to_vec();
+fn watch_files(root: &Path, file: Option<&Path>, env_files: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files = env_files.to_vec();
     if std::env::var_os("REYLO_CONFIG").is_some_and(|s| !s.is_empty()) {
-        files.extend(project.file.iter().cloned());
+        files.extend(file.map(Path::to_path_buf));
     } else {
-        files.extend([".reylo.yaml", ".reylo.yml"].map(|name| project.root.join(name)));
+        files.extend([".reylo.yaml", ".reylo.yml"].map(|name| root.join(name)));
     }
     files
 }
 
 /// A package that starts owning a project during the watch can't supply settings to its
 /// parent's database. Nor may the parent take over if the original project's markers go away.
-fn watched_project(root: &Path, cwd: &Path) -> Result<Project, String> {
-    let project = Project::resolve_from(root, cwd, environment())?;
+fn watched_project(root: &Path, cwd: &Path, files: Option<&mut Vec<PathBuf>>) -> Result<Project, String> {
+    let project = Project::read_watching(root, cwd, environment(), |found, file, env| {
+        if let Some(files) = files.filter(|_| found == root) {
+            *files = watch_files(root, file, env);
+        }
+    }).map_err(|e| e.message)?;
     if project.root != root {
         return Err("settings would now come from another project. Refusing to apply them to the original database; restart the command to reselect the project.".into());
     }
     Ok(project)
 }
 
+// The rules and the declaration as written, with the environment its commands will see.
+type WatchInputs = (Option<Vec<String>>, Option<(String, HashMap<String, String>)>);
+
 /// A watch keeps its original database and paths. Read just the schema and its rules together,
 /// validating the rules before even running a schema command.
-fn watched_schema(opts: &Options, files: &mut Vec<PathBuf>) -> Result<(Option<Arc<reylo_migrate::Declared>>, Option<Vec<String>>), String> {
+fn watched_schema(opts: &Options, files: &mut Vec<PathBuf>) -> Result<(Option<Arc<reylo_migrate::Declared>>, WatchInputs), String> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let project = Arc::new(watched_project(&opts.root, &cwd)?);
-    *files = watch_files(&project);
+    let project = Arc::new(watched_project(&opts.root, &cwd, Some(files))?);
     check_allow(&project)?;
     // A watch of schema.sql doesn't start running shell commands if the settings file changes.
     let mode = if opts.declared.is_some() { SchemaRead::Always } else { SchemaRead::Never };
@@ -386,7 +392,8 @@ fn watched_schema(opts: &Options, files: &mut Vec<PathBuf>) -> Result<(Option<Ar
     if opts.declared.is_some() && schema.is_none() {
         return Err("The project file no longer sets migrate.schema".to_string());
     }
-    Ok((schema, project.migrate_allow.clone()))
+    let inputs = project.config.migrate.schema.as_ref().map(|sql| (sql.clone(), project.resolved_env()));
+    Ok((schema, (project.migrate_allow.clone(), inputs)))
 }
 
 /// How a command reads the project's schema.
@@ -425,7 +432,7 @@ fn declared(project: &Arc<Project>, cwd: &Path, schema_sql: &Path, mode: SchemaR
         }
         project.migrate_schema()?.ok_or_else(|| "The project file no longer sets migrate.schema".to_string())
     })
-    .probed(move || watched_project(&root, &cwd).is_ok_and(|p| p.migrate_schema_runs()));
+    .probed(move || watched_project(&root, &cwd, None).is_ok_and(|p| p.migrate_schema_runs()));
     Ok(Some(Arc::new(declared)))
 }
 
@@ -689,7 +696,7 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
         }
     });
     let result = if check_rules {
-        let watch = has("watch").then(|| (watch_files(&project), watched_schema as fn(&Options, &mut _) -> _));
+        let watch = has("watch").then(|| (watch_files(&project.root, project.file.as_deref(), project.env_files()), watched_schema as fn(&Options, &mut _) -> _));
         rt.block_on(reylo_migrate::with_schema_rules(project.migrate_allow.clone(), has("allow"), watch, run))
     } else {
         rt.block_on(run)

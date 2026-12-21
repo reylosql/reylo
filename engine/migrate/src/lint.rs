@@ -14,7 +14,8 @@ use std::collections::BTreeMap;
 
 // The CLI watches its project files and reads the declaration and the exceptions from one
 // snapshot on each save. The command line's --allow, unlike those exceptions, lasts until exit.
-type Reload = fn(&crate::Options, &mut Vec<std::path::PathBuf>) -> Result<(Option<std::sync::Arc<crate::Declared>>, Option<Vec<String>>), String>;
+type Inputs = (Option<Vec<String>>, Option<(String, std::collections::HashMap<String, String>)>);
+type Reload = fn(&crate::Options, &mut Vec<std::path::PathBuf>) -> Result<(Option<std::sync::Arc<crate::Declared>>, Inputs), String>;
 pub(crate) type Watch = (Vec<std::path::PathBuf>, Reload);
 
 // Only commands the CLI runs opt in. Keep both sources of exceptions out of the public

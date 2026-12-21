@@ -15379,11 +15379,11 @@ pub async fn db_push_watch(opts: &Options, in_ci: bool, push: &Push, runs: Optio
     // so is schema.sql, which every read refuses beside it.
     let (mut files, reload) = crate::lint::watch().map(|(files, reload)| (files, Some(reload))).unwrap_or_default();
     let load = |files: &mut Vec<PathBuf>| -> Result<_, Error> {
-        let (declared, rules) = match reload {
+        let (declared, inputs) = match reload {
             Some(reload) => reload(opts, files).map_err(Error::new)?,
-            None => (opts.declared.as_ref().map(|d| std::sync::Arc::new(d.fresh())), None),
+            None => (opts.declared.as_ref().map(|d| std::sync::Arc::new(d.fresh())), (None, None)),
         };
-        Ok((Options { declared, ..opts.clone() }, rules))
+        Ok((Options { declared, ..opts.clone() }, inputs))
     };
     let scans = || opts.declared.as_ref().is_some_and(|d| d.runs_now());
     let snapshot = |files: &[PathBuf]| -> Vec<(PathBuf, Option<std::time::SystemTime>, u64)> {
@@ -15422,7 +15422,7 @@ pub async fn db_push_watch(opts: &Options, in_ci: bool, push: &Push, runs: Optio
         let mut lines: Vec<String> = Vec::new();
         // Keep the settings result separate: a command that fails can't mask an invalid
         // project file saved while it ran. The declaration caches its own result either way.
-        let fresh = settings.as_ref().map_err(Clone::clone).and_then(|(opts, rules)| {
+        let fresh = settings.as_ref().map_err(Clone::clone).and_then(|(opts, (rules, _))| {
             if let Some(d) = &opts.declared {
                 d.read().map_err(Error::new)?;
             }
@@ -15474,7 +15474,7 @@ pub async fn db_push_watch(opts: &Options, in_ci: bool, push: &Push, runs: Optio
             let again = !scans() || migrations(&after) != migrations(&before) || match (load(&mut files), &settings) {
                 // A command can write a log and print different stderr on every failure.
                 // Compare whether it succeeded and what it produced, not that stderr.
-                (Ok((now, rules)), Ok((then, previous))) => &rules != previous || now.schema_text().ok() != then.schema_text().ok(),
+                (Ok((now, inputs)), Ok((then, previous))) => &inputs != previous || now.schema_text().ok() != then.schema_text().ok(),
                 (Err(now), Err(then)) => &now != then,
                 _ => true,
             };
@@ -15482,11 +15482,11 @@ pub async fn db_push_watch(opts: &Options, in_ci: bool, push: &Push, runs: Optio
                 continue;
             }
             // The comparison can itself run a slow command. Ignore its output files, but
-            // don't swallow a migration or new settings error saved while it ran.
+            // don't swallow edits to the command, its environment, rules or migrations.
             before = snapshot(&files);
             if before != after {
                 let latest = load(&mut files);
-                if migrations(&before) != migrations(&after) || latest.as_ref().map(|(_, rules)| rules) != settings.as_ref().map(|(_, rules)| rules) {
+                if migrations(&before) != migrations(&after) || latest.as_ref().map(|(_, inputs)| inputs) != settings.as_ref().map(|(_, inputs)| inputs) {
                     continue;
                 }
             }
@@ -16351,7 +16351,7 @@ mod tests {
                     std::fs::write(&path, "x".repeat(n)).unwrap();
                     Err(format!("{input} {n}"))
                 });
-                Ok((Some(std::sync::Arc::new(declared)), None))
+                Ok((Some(std::sync::Arc::new(declared)), (None, None)))
             });
             // Only a wait for another save yields to this writer on the single-thread runtime.
             let mut failures = vec![];
