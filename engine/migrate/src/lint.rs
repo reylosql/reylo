@@ -130,7 +130,8 @@ pub(crate) struct Subject {
     table: String,
     columns: Vec<String>,
     parent: Option<String>,
-    index: Option<String>,
+    // The non-column parts of the key and which surplus copy it is, never a name.
+    index: Option<(String, usize)>,
 }
 
 pub(crate) type Findings = BTreeMap<(Rule, Subject), String>;
@@ -225,6 +226,7 @@ pub(crate) async fn read(db: &mut Db, replay: bool) -> Result<Findings, Error> {
         Dialect::Sqlserver => sqlserver(),
     };
     let mut out = Findings::new();
+    let mut copies = BTreeMap::<(Subject, String), BTreeMap<String, String>>::new();
     for (rule, sql) in queries {
         if !enabled(rule) {
             continue;
@@ -250,12 +252,26 @@ pub(crate) async fn read(db: &mut Db, replay: bool) -> Result<Findings, Error> {
                     Some(json) => serde_json::from_str::<Vec<String>>(json).map_err(|e| Error::new(e.to_string()))?.iter().map(|s| name(s)).collect(),
                     None => r.get("col_name").map(name).into_iter().collect(),
                 };
-                Subject { table: table("ns", r.text("tbl")), columns, parent: r.get("parent_name").map(|p| table("parent_ns", p)), index: r.get("idx").map(name) }
+                Subject { table: table("ns", r.text("tbl")), columns, parent: r.get("parent_name").map(|p| table("parent_ns", p)), index: None }
             };
-            let entry = out.entry((rule, key)).or_insert_with(|| shown.clone());
-            if shown < *entry {
+            // An index can match several peers. Count it once, but keep distinct
+            // surplus copies: adding a third index is another finding.
+            let entry = if rule == Rule::DuplicateIndex {
+                copies.entry((key, r.text("attrs").to_string())).or_default().entry(r.text("idx").to_string()).or_default()
+            } else {
+                out.entry((rule, key)).or_default()
+            };
+            if entry.is_empty() || shown < *entry {
                 *entry = shown;
             }
+        }
+    }
+    // Renaming an index can switch which peer sorts last. Only the definition
+    // and the number of redundant indexes survive a change of spelling.
+    for ((mut key, attrs), names) in copies {
+        for (n, shown) in names.into_values().enumerate() {
+            key.index = Some((attrs.clone(), n));
+            out.insert((Rule::DuplicateIndex, key.clone()), shown);
         }
     }
     Ok(out)
@@ -321,8 +337,17 @@ fn postgres() -> Vec<(Rule, String)> {
             // and method, flag a plain one beside a unique one, else the later plain name.
             // Never advise dropping an index enforcing a constraint.
             format!(
-                "select format('%I.%I', n.nspname, c.relname) as tbl, x.relname as idx, i.indexrelid::text as physical, format('%s, as %s', i.indexrelid::regclass, j.indexrelid::regclass) as shown
+                "select format('%I.%I', n.nspname, c.relname) as tbl, x.relname as idx,
+                   format('%s:%s', c.oid, i.indkey) as physical, format('%s, as %s', i.indexrelid::regclass, j.indexrelid::regclass) as shown,
+                   (select json_agg(coalesce(quote_ident(a.attname), '') order by k.pos)::text
+                    from unnest(i.indkey) with ordinality k(num, pos) left join pg_attribute a on a.attrelid = c.oid and a.attnum = k.num) as cols_json,
+                   json_build_array(am.amname, i.indnkeyatts, i.indoption::text, pg_get_expr(i.indexprs, c.oid), pg_get_expr(i.indpred, c.oid),
+                     (select json_agg(json_build_array(ns.nspname, op.opcname, cn.nspname, co.collname) order by k.pos)
+                      from generate_series(0, i.indnkeyatts - 1) k(pos)
+                      join pg_opclass op on op.oid = i.indclass[k.pos] join pg_namespace ns on ns.oid = op.opcnamespace
+                      left join pg_collation co on co.oid = i.indcollation[k.pos] left join pg_namespace cn on cn.oid = co.collnamespace))::text as attrs
                  from pg_index i join pg_class x on x.oid = i.indexrelid join pg_class c on c.oid = i.indrelid join pg_namespace n on n.oid = c.relnamespace
+                 join pg_am am on am.oid = x.relam
                  join pg_index j on j.indrelid = i.indrelid and j.indexrelid <> i.indexrelid
                    and j.indnkeyatts = i.indnkeyatts and j.indkey = i.indkey and j.indclass = i.indclass and j.indcollation = i.indcollation
                    and j.indoption::text = i.indoption::text and not i.indisexclusion and not j.indisexclusion and i.indisvalid and j.indisvalid
@@ -340,10 +365,11 @@ fn mysql(tools: &[String]) -> Vec<(Rule, String)> {
     let own = catalog::mysql_project("table_name", tools);
     // Compare complete key parts, never a prefix truncated at group_concat_max_len.
     let indexes = "select table_name as t, index_name as i, non_unique as nu, index_type as ty,
-           group_concat(concat_ws(':', hex(column_name), coalesce(sub_part, ''), coalesce(collation, '')) order by seq_in_index separator ',') as cols
+           group_concat(json_quote(column_name) order by seq_in_index separator ',') as names,
+           group_concat(concat_ws(':', coalesce(sub_part, ''), coalesce(collation, '')) order by seq_in_index separator ',') as attrs
          from information_schema.statistics where table_schema = database() and is_visible = 'YES' and index_type = 'BTREE'
          group by table_name, index_name, non_unique, index_type
-         having count(column_name) = count(*) and octet_length(cols) < @@group_concat_max_len";
+         having count(column_name) = count(*) and octet_length(names) < @@group_concat_max_len and octet_length(attrs) < @@group_concat_max_len";
     vec![
         (
             Rule::MissingPrimaryKey,
@@ -363,8 +389,8 @@ fn mysql(tools: &[String]) -> Vec<(Rule, String)> {
         (
             Rule::DuplicateIndex,
             format!(
-                "select i.t as tbl, i.i as idx, concat(i.i, ', as ', j.i) as shown from ({indexes}) i join ({indexes}) j
-                   on j.t = i.t and j.i <> i.i and j.cols = i.cols and j.ty = i.ty
+                "select i.t as tbl, i.i as idx, concat('[', i.names, ']') as cols_json, i.attrs, concat(i.i, ', as ', j.i) as shown from ({indexes}) i join ({indexes}) j
+                   on j.t = i.t and j.i <> i.i and cast(j.names as binary) = cast(i.names as binary) and j.attrs = i.attrs and j.ty = i.ty
                  where {} and i.nu = 1 and (j.nu = 0 or i.i > j.i)",
                 catalog::mysql_project("i.t", tools)
             ),
@@ -408,7 +434,8 @@ fn sqlite(turso: bool) -> Vec<(Rule, String)> {
     // Each index's columns in order, by name; an index over an expression, or partial, isn't read.
     let indexes = format!(
         "select t.name as t, l.name as i, l.\"unique\" as u, l.origin as o, l.partial as p,
-           (select group_concat(v, ',') from (select hex(x.name) || ' ' || x.\"desc\" || ' ' || hex(x.coll) as v from pragma_index_xinfo(l.name) x where x.key = 1 order by x.seqno)) as cols,
+           (select json_group_array(v) from (select x.name as v from pragma_index_xinfo(l.name) x where x.key = 1 order by x.seqno)) as names,
+           (select group_concat(v, ',') from (select x.\"desc\" || ' ' || hex(x.coll) as v from pragma_index_xinfo(l.name) x where x.key = 1 order by x.seqno)) as attrs,
            (select count(*) from pragma_index_xinfo(l.name) x where x.key = 1 and x.name is null) as exprs
          from ({tables}) t, pragma_index_list(t.name) l"
     );
@@ -430,7 +457,8 @@ fn sqlite(turso: bool) -> Vec<(Rule, String)> {
             Rule::DuplicateIndex,
             format!(
                 "with ix as ({indexes})
-                 select i.t as tbl, i.i as idx, i.i || ', as ' || j.i as shown from ix i join ix j on j.t = i.t and j.i <> i.i and j.cols = i.cols
+                 select i.t as tbl, i.i as idx, i.names as cols_json, i.attrs, i.i || ', as ' || j.i as shown
+                 from ix i join ix j on j.t = i.t and j.i <> i.i and j.names = i.names and j.attrs = i.attrs
                  where i.p = 0 and j.p = 0 and i.exprs = 0 and j.exprs = 0
                    and i.u = 0 and (j.u = 1 or i.i > j.i)"
             ),
@@ -486,9 +514,14 @@ fn sqlserver() -> Vec<(Rule, String)> {
             Rule::DuplicateIndex,
             format!(
                 "with ix as ({indexes})
-                 select schema_name() as own_schema, s.name as ns, t.name as tbl, i.i as idx, concat(i.o, '.', i.id) as physical, i.i + ', as ' + j.i as shown
+                 select schema_name() as own_schema, s.name as ns, t.name as tbl, i.i as idx, concat(i.o, ':', i.cols, ':', i.inc) as physical,
+                   '[' + parts.names + ']' as cols_json, concat(i.ty, ':', parts.flags, ':', i.f) as attrs, i.i + ', as ' + j.i as shown
                  from ix i join ix j on j.o = i.o and j.id <> i.id and j.cols = i.cols and coalesce(j.inc, '') = coalesce(i.inc, '') and j.f = i.f and j.ty = i.ty
                  join sys.tables t on t.object_id = i.o join sys.schemas s on s.schema_id = t.schema_id
+                 cross apply (select string_agg(cast(N'\"' + string_escape(c.name, 'json') + N'\"' as nvarchar(max)), ',') within group (order by k.is_included_column, k.key_ordinal, c.name) as names,
+                     string_agg(case when k.is_included_column = 1 then 'i' when k.is_descending_key = 1 then 'd' else 'a' end, '') within group (order by k.is_included_column, k.key_ordinal, c.name) as flags
+                   from sys.index_columns k join sys.columns c on c.object_id = k.object_id and c.column_id = k.column_id
+                   where k.object_id = i.o and k.index_id = i.id) parts
                  where {own} and i.u = 0 and (j.u = 1 or i.i > j.i)"
             ),
         ),

@@ -615,6 +615,7 @@ for_each_dialect!(
     a_change_that_breaks_a_schema_rule_is_refused_until_allowed,
     schema_rules_follow_the_finding_not_the_name,
     schema_rules_follow_columns_and_foreign_keys,
+    a_redundant_index_follows_the_key_not_the_index_name,
     dev_that_fails_on_a_locked_migration_keeps_the_lock,
     dev_that_fails_on_a_draft_locks_the_drafts_that_ran,
     the_undo_of_a_change_by_hand_leaves_what_db_push_made,
@@ -6878,6 +6879,74 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
         }
         assert_eq!(p.dev().await, 0, "{}", p.peek());
     }
+}
+
+async fn a_redundant_index_follows_the_key_not_the_index_name(mut p: P) {
+    p.held_to_every_rule();
+    let a = "20261027100000_first.sql";
+    let b = "20261027100001_second.sql";
+    let allow = "-- allow: duplicate-index\n";
+    let base = "create table items (id int primary key, x int, y int); create index ix on items(x); create index iy on items(y);";
+    let first = if p.d == Dialect::Mysql {
+        "create table items (id int primary key, x int, y int, index ix(x), index iy(y), index z(x));".to_string()
+    } else {
+        format!("{base} create index z on items(x);")
+    };
+    let dialect = p.d;
+    let replace = |name: &str| match dialect {
+        Dialect::Mysql => format!("alter table items drop index z, add index {name}(y);"),
+        Dialect::Sqlserver => format!("drop index z on items; create index {name} on items(y);"),
+        _ => format!("drop index z; create index {name} on items(y);"),
+    };
+    for name in ["z", "w"] {
+        p.schema(&format!("{base} create index {name} on items(y);"));
+        for (left, right, exit) in [(allow, "", 1), ("", allow, 0)] {
+            p.file(a, &format!("{left}{first}"));
+            p.file(b, &format!("{right}{}", replace(name)));
+            assert_eq!(p.dry_run().await, exit, "{}", p.peek());
+            let out = p.output();
+            assert!(out.contains(&format!("adds a redundant index: {name}, as iy")), "{out}");
+            assert!(!out.contains("_first.sql adds a redundant index"), "{out}");
+        }
+    }
+    // The reported member switches from z to zz when ix sorts last. No new redundancy.
+    let rename = match p.d {
+        Dialect::Postgres => "alter index ix rename to zz;",
+        Dialect::Mysql => "alter table items rename index ix to zz;",
+        Dialect::Sqlserver => "exec sp_rename N'items.ix', N'zz', N'INDEX';",
+        Dialect::Sqlite => "drop index ix; create index zz on items(x);",
+    };
+    p.schema(&first.replace("index ix", "index zz"));
+    for (left, right, exit) in [(allow, "", 0), ("", allow, 1)] {
+        p.file(a, &format!("{left}{first}"));
+        p.file(b, &format!("{right}{rename}"));
+        assert_eq!(p.dry_run().await, exit, "{}", p.peek());
+        assert_has!(p.output(), r"adds a redundant index: zz, as z");
+    }
+    p.schema(base);
+    p.file(b, if matches!(p.d, Dialect::Mysql | Dialect::Sqlserver) { "drop index z on items;" } else { "drop index z;" });
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    assert!(!p.output().contains("redundant index"));
+    p.schema(&first.replace("y int", "y int, other int null"));
+    p.file(a, &format!("{allow}{first}"));
+    p.file(b, "alter table items add column other int null;");
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"adds a redundant index: z, as ix, which it allows");
+    std::fs::remove_file(p.dir.join("migrations").join(b)).unwrap();
+    p.schema(&first);
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.output();
+    let files = p.files();
+    for sql in [format!("{base} create index z on items(y);"), format!("{first} create index zz on items(x);")] {
+        p.schema(&sql);
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "extra", &Default::default(), log).await).await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"This migration adds a redundant index");
+        assert_eq!(p.files(), files);
+        assert_eq!(p.db_push().await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"This push adds a redundant index");
+    }
+    p.schema(&first);
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
 }
 
 async fn schema_rules_follow_columns_and_foreign_keys(mut p: P) {
