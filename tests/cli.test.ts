@@ -306,8 +306,13 @@ test("db push --watch reads the schema and its allowances together on every save
         writeFileSync(join(cwd, ".reylo.yaml"), "migrate:\n  allow: all\n");
         writeFileSync(join(root, "reylo", "schema.sql"), logs);
       } else if (flags.length) {
-        save(logs, "[typo]");
+        // A settings error saved while a schema command fails is a new refusal, not
+        // another copy of that command's error. Never run the new command on bad settings.
+        writeFileSync(join(root, "next.yaml"), "migrate:\n  schema: $(echo ran > unexpected && cat tables.sql)\n  allow: [typo]\n");
+        save("$(cat next.yaml > .reylo.yaml && exit 1)");
+        await until(/Could not reload the project or schema: .*exited with code 1/);
         await until(/✗ Could not reload the project or schema: migrate.allow names no rule typo/);
+        assert.ok(!existsSync(join(root, "unexpected")));
         assert.ok(!exists());
       }
       if (source === "migrate.schema") save(logs);

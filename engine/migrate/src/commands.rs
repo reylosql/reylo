@@ -15385,12 +15385,6 @@ pub async fn db_push_watch(opts: &Options, in_ci: bool, push: &Push, runs: Optio
         };
         Ok((Options { declared, ..opts.clone() }, rules))
     };
-    let read = |(opts, rules): (Options, _)| {
-        if let Some(d) = &opts.declared {
-            d.read().map_err(Error::new)?;
-        }
-        Ok((opts, rules))
-    };
     let scans = || opts.declared.as_ref().is_some_and(|d| d.runs_now());
     let snapshot = |files: &[PathBuf]| -> Vec<(PathBuf, Option<std::time::SystemTime>, u64)> {
         let mut paths = match &opts.declared {
@@ -15426,9 +15420,15 @@ pub async fn db_push_watch(opts: &Options, in_ci: bool, push: &Push, runs: Optio
             continue;
         }
         let mut lines: Vec<String> = Vec::new();
-        // A database that went away (restarting) is waited out like a refusal: said, then watched.
-        let fresh = settings.and_then(read);
-        let result = match &fresh {
+        // Keep the settings result separate: a command that fails can't mask an invalid
+        // project file saved while it ran. The declaration caches its own result either way.
+        let fresh = settings.as_ref().map_err(Clone::clone).and_then(|(opts, rules)| {
+            if let Some(d) = &opts.declared {
+                d.read().map_err(Error::new)?;
+            }
+            Ok((opts, rules))
+        });
+        let result = match fresh {
             Ok((opts, rules)) => {
                 let asked = Asked::push(true);
                 let mut collect = |l: &str| lines.push(l.to_string());
@@ -15471,17 +15471,25 @@ pub async fn db_push_watch(opts: &Options, in_ci: bool, push: &Push, runs: Optio
         // the schema or its rules now read otherwise than the run pushed, or a migration changed.
         let after = snapshot(&files);
         if after != before {
-            let again = !scans() || migrations(&after) != migrations(&before) || match (load(&mut files).and_then(read), fresh) {
-                (Ok((now, rules)), Ok((then, previous))) => rules != previous || now.schema_text() != then.schema_text(),
-                // A failed command can write a log and print a different error on every run.
-                (Err(_), Err(_)) => false,
+            let again = !scans() || migrations(&after) != migrations(&before) || match (load(&mut files), &settings) {
+                // A command can write a log and print different stderr on every failure.
+                // Compare whether it succeeded and what it produced, not that stderr.
+                (Ok((now, rules)), Ok((then, previous))) => &rules != previous || now.schema_text().ok() != then.schema_text().ok(),
+                (Err(now), Err(then)) => &now != then,
                 _ => true,
             };
             if again {
                 continue;
             }
-            // What the comparison's own run of the command left is no reason to run again either.
+            // The comparison can itself run a slow command. Ignore its output files, but
+            // don't swallow a migration or new settings error saved while it ran.
             before = snapshot(&files);
+            if before != after {
+                let latest = load(&mut files);
+                if migrations(&before) != migrations(&after) || latest.as_ref().map(|(_, rules)| rules) != settings.as_ref().map(|(_, rules)| rules) {
+                    continue;
+                }
+            }
         }
         // Until a file changes, and a moment longer, so an editor's save of several files is one run;
         // a scan of the whole project, less often.
