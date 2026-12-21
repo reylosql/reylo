@@ -595,6 +595,7 @@ function pg_current_xact_id_if_assigned() returns xid8  # not read: NULL before 
 function pg_event_trigger_table_rewrite_oid() returns oid  # no value returned
 function pg_event_trigger_table_rewrite_reason() returns integer  # no value returned
 function pg_export_snapshot() returns text
+function pg_get_multixact_stats() returns record  # not read: returns a row
 function pg_get_wal_replay_pause_state() returns text  # no value returned
 function pg_get_wal_summarizer_state() returns record  # not read: returns a row
 function pg_is_in_backup() returns boolean  # not read: PostgreSQL 14's alone
@@ -637,6 +638,7 @@ function pg_stat_get_checkpointer_slru_written() returns bigint  # not read: a c
 function pg_stat_get_checkpointer_stat_reset_time() returns timestamp with time zone  # not read: a counter of a statistics view, which reads it
 function pg_stat_get_checkpointer_sync_time() returns double precision  # not read: a counter of a statistics view, which reads it
 function pg_stat_get_checkpointer_write_time() returns double precision  # not read: a counter of a statistics view, which reads it
+function pg_stat_get_recovery() returns record, not strict  # not read: returns a row
 function pg_stat_get_snapshot_timestamp() returns timestamp with time zone  # not read: NULL where no statistics snapshot is taken
 function pg_stat_get_wal() returns record, not strict  # not read: returns a row
 function pg_stat_get_wal_receiver() returns record, not strict  # not read: returns a row
