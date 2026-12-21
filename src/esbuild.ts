@@ -11,11 +11,11 @@ import { releaseConnections, tooling } from "./tooling-loader.ts";
 import { migrationsRoot, pluginOptions, type PluginOptions } from "./plugin-options.ts";
 
 type Messages = { warnings?: { text: string }[] };
-type Module = Messages & { contents: string; loader: "js"; watchFiles?: string[]; watchDirs?: string[] };
+type Module = Messages & { contents: string; loader: "js"; errors?: never; watchFiles?: string[]; watchDirs?: string[] };
 // A load that failed, with the files whose edit may fix it.
 type Failed = Messages & { error: Error; watchFiles: string[]; watchDirs?: string[] };
-// The same failure as esbuild takes it.
-type Failure = Messages & { errors: { text: string }[]; watchFiles: string[]; watchDirs?: string[] };
+// The same failure as esbuild takes it, with no module, so that a missing `contents` tells it apart.
+type Failure = Messages & { contents?: never; loader?: never; errors: { text: string }[]; watchFiles: string[]; watchDirs?: string[] };
 
 type Hooks = {
   onStart?(callback: () => void): void;
