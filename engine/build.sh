@@ -55,14 +55,15 @@ if [ ! -f "$SQLITE_DIR/sqlite3.c" ]; then
   # Python's zipfile, which this step needs anyway, rather than unzip, which some runners lack.
   (cd "$SQLITE" && python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall()' "$SQLITE_ZIP")
 fi
-# The patched copy is of the pinned amalgamation and this patcher, which the stamp beside it names:
-# the zip's SHA-256 and the patcher's. A checkout prepared on another pin, or with another patcher,
-# patches again, whichever way the pin moved and whatever the files' dates, since an older
-# release's zip extracts with its own.
-SQLITE_STAMP="$SQLITE_SHA256 $(sha256 sqlite/csrc/patch-sqlite.py)"
-if [ ! -f "$SQLITE/sqlite3-patched.c" ] || [ "$(cat "$SQLITE/sqlite3-patched.stamp" 2>/dev/null)" != "$SQLITE_STAMP" ]; then
+# The patched copy is of the pinned amalgamation and this patcher, which the stamp beside it names
+# with the SHA-256 of the zip, of the patcher and of the copy they made. Another pin, another
+# patcher, or a copy anything else wrote or cut short (an older checkout's build.sh, which knows no
+# stamp, rewrites it from its own pin) patches again, whatever the files' dates.
+SQLITE_INPUTS="$SQLITE_SHA256 $(sha256 sqlite/csrc/patch-sqlite.py)"
+if [ ! -f "$SQLITE/sqlite3-patched.c" ] \
+  || [ "$(cat "$SQLITE/sqlite3-patched.stamp" 2>/dev/null)" != "$SQLITE_INPUTS $(sha256 "$SQLITE/sqlite3-patched.c")" ]; then
   python3 sqlite/csrc/patch-sqlite.py "$SQLITE_DIR/sqlite3.c" "$SQLITE/sqlite3-patched.c"
-  printf '%s\n' "$SQLITE_STAMP" > "$SQLITE/sqlite3-patched.stamp"
+  printf '%s\n' "$SQLITE_INPUTS $(sha256 "$SQLITE/sqlite3-patched.c")" > "$SQLITE/sqlite3-patched.stamp"
 fi
 # libSQL's engine for the migrations (`migrate/csrc/reylo_libsql.c`): the amalgamation Turso's
 # `libsql-ffi` crate carries, fetched from crates.io and checked against its SHA-256, with each
