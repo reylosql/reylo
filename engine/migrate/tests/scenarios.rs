@@ -4995,6 +4995,9 @@ on!(
     dev_remembers_the_local_not_null_name_after_two_pushes,
     a_pending_schema_move_preserves_the_not_null_rename_source,
     an_unqualified_not_null_rename_follows_the_search_path_after_a_move,
+    a_not_null_rename_reads_the_table_name_as_postgres_stores_it,
+    dropping_several_tables_releases_each_not_null_name,
+    a_conditional_replacement_after_a_multi_table_drop_has_its_own_not_null,
     adding_an_existing_column_does_not_supply_its_not_null_name,
     setting_not_null_again_does_not_supply_its_name,
     a_pending_replacement_table_has_its_own_not_null_names,
@@ -7871,6 +7874,59 @@ mod adversarial {
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         p.exec("comment on constraint customer_required on app.users is null").await;
         assert_eq!(p.rows("select first_name from public.users").await[0].text("first_name"), "BEFORE");
+    }
+
+    pub async fn a_not_null_rename_reads_the_table_name_as_postgres_stores_it(mut p: P) {
+        p.linear();
+        let (users, fill, rename) = ("20261027100000_users.sql", "20261027110000_fill.sql", "20261027120000_rename.sql");
+        // The next character takes two bytes and doesn't fit in the remaining byte.
+        let table = "t".repeat(62);
+        let original = "u".repeat(48);
+        let expected = format!("{original}_given_not_null");
+        assert_eq!(expected.len(), 63);
+        p.schema(&format!("create table {table} (first_name text not null);"));
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.exec(&format!("insert into {table} values ('before')")).await;
+        p.file(users, &format!("create table {original} (given text not null); alter table {original} rename column given to first_name; alter table {original} rename to {table};"));
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.file(fill, &format!("update {table} set first_name = upper(first_name);"));
+        p.schema(&format!("create table {table} (first_name text constraint customer_required not null);"));
+        for suffix in ["", "_extra"] {
+            p.file(rename, &format!("alter table public.\"{table}éé\" rename constraint {expected}{suffix} to customer_required;"));
+            p.lock(&[users, fill, rename]);
+            p.output();
+            let dry = p.dry_run().await;
+            let deploy = p.migrate().await;
+            assert_eq!(p.history().await, [users], "{}", p.peek());
+            assert_eq!((dry, deploy), (1, 1), "{}", p.peek());
+            assert!(p.output().contains(&expected));
+            assert_eq!(p.rows(&format!("select first_name from {table}")).await[0].text("first_name"), "before");
+        }
+    }
+
+    pub async fn dropping_several_tables_releases_each_not_null_name(p: P) {
+        replace_after_drop(p, "").await;
+    }
+
+    pub async fn a_conditional_replacement_after_a_multi_table_drop_has_its_own_not_null(p: P) {
+        replace_after_drop(p, "if not exists").await;
+    }
+
+    async fn replace_after_drop(mut p: P, condition: &str) {
+        p.linear();
+        let (users, replace, rename) = ("20261027100000_users.sql", "20261027110000_replace.sql", "20261027120000_rename.sql");
+        p.schema("create table logs (id int); create table users (first_name text not null);");
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.file(users, "create table logs (id int); create table users (given text not null); alter table users rename column given to first_name;");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.file(replace, &format!("drop table if exists logs, public.users; create table {condition} users (given text not null);"));
+        p.file(rename, "alter table users rename constraint users_given_not_null to customer_required;");
+        p.schema("create table users (given text constraint customer_required not null);");
+        p.lock(&[users, replace, rename]);
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.history().await, [users, replace, rename]);
+        p.exec("comment on constraint customer_required on users is null").await;
     }
 
     pub async fn adding_an_existing_column_does_not_supply_its_not_null_name(p: P) {
