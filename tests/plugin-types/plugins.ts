@@ -25,3 +25,11 @@ export const wrapped: BunPlugin = { name: sql.name, setup(build) {
     }),
   });
 } };
+
+// A builder that takes esbuild's initialOptions without Bun's config is esbuild's, whose failures
+// are results: one whose onLoad takes only a module is refused.
+declare const moduleOnly: { onLoad(options: { filter: RegExp }, callback: (args: { path: string }) => Promise<{ contents: string; loader?: "js" } | undefined>): void };
+// @ts-expect-error
+reylo().setup({ initialOptions: {}, onLoad: moduleOnly.onLoad });
+reylo().setup({ initialOptions: {}, config: {}, onLoad: moduleOnly.onLoad });
+reylo().setup({ onLoad: moduleOnly.onLoad });

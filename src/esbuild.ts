@@ -34,11 +34,13 @@ type EsbuildBuild = Hooks & {
  * esbuild's initialOptions too, but before Bun 1.5 answers a result without contents with its own
  * error in place of the failure's. */
 type BunBuild = Hooks & {
-  initialOptions?: { absWorkingDir?: string };
-  /** Bun.build's; Bun's runtime plugin has none. */
-  config?: object;
   onLoad(options: { filter: RegExp }, callback: (args: { path: string }) => Promise<Module | undefined>): void;
-};
+} & (
+  // Bun.plugin's, and Bun.build's as its types declare it.
+  | { initialOptions?: undefined; config?: object }
+  // Bun.build's as it runs, whose config tells it from esbuild's.
+  | { initialOptions: { absWorkingDir?: string }; config: object }
+);
 type Build = EsbuildBuild | BunBuild;
 // One signature per builder, so that each takes the plugin with its own result type, and an object
 // written for either is typed by its signature.
