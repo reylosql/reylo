@@ -16,7 +16,8 @@
 # (`virtualCalls` and `hostTables` in reylo_sqlite.c), as it did when no release asked.
 # And a hook in selectExpander where SQLite 3.54 reads a qualified `t.*`'s column of a later RIGHT
 # or FULL JOIN's USING (or NATURAL) as t's own, which every earlier release reads as the column the
-# USING merges: it names each such expression, which the engine types as what holds on both.
+# USING merges: it names the SELECT and the place of each such result column, which the engine
+# types as what holds on both.
 # Every anchor must occur exactly once, so a SQLite upgrade that moves one fails loudly here.
 import sys
 src_path, out_path = sys.argv[1], sys.argv[2]
@@ -47,7 +48,7 @@ hooks = [
     ("              pExpr = sqlite3PExpr(pParse, TK_DOT, pLeft, pRight);\n",
      "              pExpr = sqlite3PExpr(pParse, TK_DOT, pLeft, pRight);\n"
      "              if( reylo_star_hook && zTName!=0 && (pFrom->fg.jointype & JT_LTORJ)!=0 && (selFlags & SF_NestedFrom)==0\n"
-     "               && inAnyUsingClause(zName, pFrom, pTabList->nSrc-i-1) ) reylo_star_hook(pParse, pExpr, pTabList, i, zName);\n"),
+     "               && inAnyUsingClause(zName, pFrom, pTabList->nSrc-i-1) ) reylo_star_hook(pParse, p, pNew ? pNew->nExpr : 0, pTabList, i, zName);\n"),
 ]
 for old, new in hooks:
     n = src.count(old)

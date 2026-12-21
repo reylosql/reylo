@@ -30,7 +30,7 @@ typedef void (*reylo_delete_fn)(struct Parse*, struct Table*, struct Expr*);
 typedef void (*reylo_returning_fn)(struct Parse*, struct Table*, struct ExprList*);
 typedef void (*reylo_insert_select_fn)(struct Parse*, struct Select*);
 typedef void (*reylo_trigger_fn)(struct Parse*, int, int, struct IdList*, struct SrcList*);
-typedef void (*reylo_star_fn)(struct Parse*, struct Expr*, struct SrcList*, int, const char*);
+typedef void (*reylo_star_fn)(struct Parse*, struct Select*, int, struct SrcList*, int, const char*);
 static reylo_select_fn reylo_select_hook;
 static reylo_insert_fn reylo_insert_hook;
 static reylo_update_fn reylo_update_hook;
@@ -263,10 +263,14 @@ static int callsOrReadsGenerated(Table *pTab, Expr *p){
 /* The expressions a qualified `t.*` yields that SQLite reads, from 3.54, as t's own column, where
 ** every earlier release reads the column a later RIGHT or FULL JOIN's USING (or NATURAL) merges
 ** (selectExpander), and where the tables that USING joins declare the column with different types:
-** an app on an earlier SQLite gets another table's value there, of another type. columnRef marks
-** each, and the analysis types it as what holds on both. Gathered while a statement is prepared. */
-static Expr **gStarDiffers;
+** an app on an earlier SQLite gets another table's value there, of another type. Each is named by
+** its SELECT and its place in the result, since SQLite builds the column's expression again after
+** the star; its column reference says so (columnRef), and the analysis types it as what holds on
+** both. Gathered while a statement is prepared. */
+typedef struct StarItem { Select *pSel; int iCol; } StarItem;
+static StarItem *gStarDiffers;
 static int gnStarDiffers, gnStarAlloc;
+static Expr *gStarExpr; /* the expression of such a result column, as it is written */
 /* An ordinary table's column types are declared; a subquery's, a WITH query's and a view's are
 ** filled in only after SQLite expands the star (selectAddSubqueryTypeInfo), so none is known here. */
 static int typesSettled(Table *p){
@@ -279,7 +283,7 @@ static int columnTypesDiffer(Table *pA, Table *pB, const char *zName){
   if( ((pA->tabFlags ^ pB->tabFlags) & TF_Strict)!=0 ) return 1;
   return sqlite3StrICmp(sqlite3ColumnType(&pA->aCol[a], ""), sqlite3ColumnType(&pB->aCol[b], ""))!=0;
 }
-static void starHook(Parse *pParse, Expr *pExpr, SrcList *pList, int i, const char *zName){
+static void starHook(Parse *pParse, Select *pSel, int iCol, SrcList *pList, int i, const char *zName){
   SrcItem *pFrom = &pList->a[i];
   int k, differ = 0;
   for(k=0; k<pList->nSrc && !differ; k++){
@@ -294,15 +298,16 @@ static void starHook(Parse *pParse, Expr *pExpr, SrcList *pList, int i, const ch
   if( !differ ) return;
   if( gnStarDiffers==gnStarAlloc ){
     int n = gnStarAlloc ? gnStarAlloc*2 : 16;
-    Expr **a = (Expr**)sqlite3_realloc64(gStarDiffers, sizeof(Expr*)*(sqlite3_uint64)n);
+    StarItem *a = (StarItem*)sqlite3_realloc64(gStarDiffers, sizeof(StarItem)*(sqlite3_uint64)n);
     if( a==0 ){ sqlite3OomFault(pParse->db); return; }
     gStarDiffers = a; gnStarAlloc = n;
   }
-  gStarDiffers[gnStarDiffers++] = pExpr;
+  gStarDiffers[gnStarDiffers].pSel = pSel;
+  gStarDiffers[gnStarDiffers++].iCol = iCol;
 }
-static int starDiffers(Expr *p){
+static int starDiffers(Select *pSel, int iCol){
   int i;
-  for(i=0; i<gnStarDiffers; i++) if( gStarDiffers[i]==p ) return 1;
+  for(i=0; i<gnStarDiffers; i++) if( gStarDiffers[i].pSel==pSel && gStarDiffers[i].iCol==iCol ) return 1;
   return 0;
 }
 
@@ -341,7 +346,7 @@ static void columnRef(sqlite3_str *s, Expr *p, Select *pSel){
   kv_bool(s, "outer", ExprHasProperty(p, EP_CanBeNull) || (p->op==TK_COLUMN && outerCursor(pSel, p->iTable)));
   kv_bool(s, "strict", (pTab->tabFlags & TF_Strict)!=0);
   kv_bool(s, "view", IsView(pTab));
-  kv_bool(s, "releasesDiffer", starDiffers(p));
+  kv_bool(s, "releasesDiffer", p==gStarExpr);
 }
 
 /* A row assigned fewer values than it has columns (`SET (a, b, c) = (SELECT x, y)`) is SQLite's
@@ -599,7 +604,9 @@ static Select *armJson(sqlite3_str *s, Select *pTop, int *pnFrames){
     sqlite3_str_appendchar(s, 1, '{');
     kv_str(s, "name", pItem->zEName);
     kv_bool(s, "named", pItem->fg.eEName==ENAME_NAME);
+    gStarExpr = starDiffers(p, i) ? pItem->pExpr : 0;
     key(s, "expr"); expr(s, pItem->pExpr, p); sqlite3_str_appendchar(s, 1, ',');
+    gStarExpr = 0;
     closeObj(s); sqlite3_str_appendchar(s, 1, ',');
   }
   closeArr(s); sqlite3_str_appendchar(s, 1, ',');
