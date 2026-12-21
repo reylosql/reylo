@@ -285,16 +285,27 @@ static int columnTypesDiffer(Table *pA, Table *pB, const char *zName){
 }
 static void starHook(Parse *pParse, Select *pSel, int iCol, SrcList *pList, int i, const char *zName){
   SrcItem *pFrom = &pList->a[i];
-  int k, differ = 0;
-  for(k=0; k<pList->nSrc && !differ; k++){
+  int k, n = 0, differ = 0;
+  u8 *aSupply;
+  /* The tables the merged column's value comes from, as SQLite resolves a bare USING column
+  ** (lookupName): the left-most with the column, which an INNER or LEFT JOIN keeps, a RIGHT JOIN
+  ** replaces with its right table, and a FULL JOIN adds its right table to, as coalesce(). A table
+  ** with the column and no USING naming it makes the name ambiguous there: taken as differing. */
+  aSupply = (u8*)sqlite3DbMallocZero(pParse->db, (u64)pList->nSrc + 1);
+  if( aSupply==0 ) return;
+  for(k=0; k<pList->nSrc; k++){
     SrcItem *pItem = &pList->a[k];
-    /* The tables the merged column reads: each later one whose USING names the column, and,
-    ** where t's own join is a USING that names it, the earlier ones that have it. */
-    int joined = k>i ? pItem->fg.isUsing && pItem->u3.pUsing && sqlite3IdListIndex(pItem->u3.pUsing, zName)>=0
-               : k<i ? pFrom->fg.isUsing && pFrom->u3.pUsing && sqlite3IdListIndex(pFrom->u3.pUsing, zName)>=0
-               : 0;
-    if( joined ) differ = columnTypesDiffer(pFrom->pSTab, pItem->pSTab, zName);
+    if( pItem->pSTab==0 || sqlite3ColumnIndex(pItem->pSTab, zName)<0 ) continue;
+    if( n++==0 ){ aSupply[k] = 1; continue; }
+    if( !pItem->fg.isUsing || pItem->u3.pUsing==0 || sqlite3IdListIndex(pItem->u3.pUsing, zName)<0 ){ differ = 1; break; }
+    if( (pItem->fg.jointype & JT_RIGHT)==0 ) continue;
+    if( (pItem->fg.jointype & JT_LEFT)==0 ) memset(aSupply, 0, (size_t)k);
+    aSupply[k] = 1;
   }
+  for(k=0; k<pList->nSrc && !differ; k++){
+    if( aSupply[k] && k!=i ) differ = columnTypesDiffer(pFrom->pSTab, pList->a[k].pSTab, zName);
+  }
+  sqlite3DbFree(pParse->db, aSupply);
   if( !differ ) return;
   if( gnStarDiffers==gnStarAlloc ){
     int n = gnStarAlloc ? gnStarAlloc*2 : 16;

@@ -5365,6 +5365,8 @@ mod tests {
             "create table users (id integer primary key, name text not null)",
             "create table posts (id integer primary key, title text not null)",
             "create view star_imports as select accounts.* from accounts right join imports using (id)",
+            "create table ledger (id integer primary key, amount int) strict",
+            "create table c (account_id integer primary key) strict",
         ]
         .map(String::from);
         let typed = |sql: &str, name: &str| {
@@ -5385,6 +5387,10 @@ mod tests {
             "with a as (select id from accounts), b as (select id from imports) select a.* from a right join b using (id)",
             "select a.* from (select id from users) a right join (select id from posts) b using (id)",
             "select accounts.* from accounts right join (select id from imports) b using (id)",
+            // The merged value comes from the tables SQLite resolves a bare USING column to: a
+            // RIGHT JOIN's right table, kept by a LEFT JOIN after it.
+            "select accounts.* from accounts left join ledger using (id) right join imports using (id)",
+            "select accounts.* from accounts right join imports using (id) left join ledger using (id)",
         ] {
             assert_eq!(typed(sql, "id"), ("unknown".into(), true), "{sql}");
         }
@@ -5395,6 +5401,9 @@ mod tests {
         assert_eq!(typed("select accounts.id from accounts right join imports using (id)", "id"), ("integer".into(), true));
         assert_eq!(typed("select accounts.* from accounts right join imports using (id)", "name"), ("text".into(), true));
         assert_eq!(typed("select accounts.* from accounts left join imports using (id)", "id"), ("integer".into(), false));
+        // A LEFT JOIN keeps the left table's key, and a RIGHT JOIN on another column takes no part.
+        assert_eq!(typed("select accounts.* from accounts left join imports using (id) right join c on c.account_id = accounts.id", "id"), ("integer".into(), true));
+        assert_eq!(typed("select accounts.* from accounts left join imports using (id) right join ledger using (id)", "id"), ("integer".into(), true));
     }
 
     #[test]
