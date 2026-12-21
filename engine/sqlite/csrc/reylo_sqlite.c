@@ -267,9 +267,15 @@ static int callsOrReadsGenerated(Table *pTab, Expr *p){
 ** each, and the analysis types it as what holds on both. Gathered while a statement is prepared. */
 static Expr **gStarDiffers;
 static int gnStarDiffers, gnStarAlloc;
+/* An ordinary table's column types are declared; a subquery's, a WITH query's and a view's are
+** filled in only after SQLite expands the star (selectAddSubqueryTypeInfo), so none is known here. */
+static int typesSettled(Table *p){
+  return p && IsOrdinaryTable(p) && (p->tabFlags & TF_Ephemeral)==0;
+}
 static int columnTypesDiffer(Table *pA, Table *pB, const char *zName){
   int a = pA ? sqlite3ColumnIndex(pA, zName) : -1, b = pB ? sqlite3ColumnIndex(pB, zName) : -1;
-  if( a<0 || b<0 ) return pB!=0 && b>=0; /* a table the analysis can't compare differs */
+  if( b<0 ) return 0; /* not a table the USING joins on the column */
+  if( a<0 || !typesSettled(pA) || !typesSettled(pB) ) return 1; /* types not known yet: either */
   if( ((pA->tabFlags ^ pB->tabFlags) & TF_Strict)!=0 ) return 1;
   return sqlite3StrICmp(sqlite3ColumnType(&pA->aCol[a], ""), sqlite3ColumnType(&pB->aCol[b], ""))!=0;
 }

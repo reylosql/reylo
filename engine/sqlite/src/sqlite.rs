@@ -5378,9 +5378,17 @@ mod tests {
             "select accounts.* from accounts natural right join imports",
             "select * from star_imports",
             "select s.id from (select accounts.* from accounts right join imports using (id)) s",
+            // A subquery's, a WITH query's or a view's column types are not known as SQLite
+            // expands the star, so either side being one is taken as of either type.
+            "select a.* from (select id from accounts) a right join (select id from imports) b using (id)",
+            "select a.* from (select id from accounts) a full join (select id from imports) b using (id)",
+            "with a as (select id from accounts), b as (select id from imports) select a.* from a right join b using (id)",
+            "select a.* from (select id from users) a right join (select id from posts) b using (id)",
+            "select accounts.* from accounts right join (select id from imports) b using (id)",
         ] {
             assert_eq!(typed(sql, "id"), ("unknown".into(), true), "{sql}");
         }
+        assert_eq!(typed("select a.id from (select id from accounts) a right join (select id from imports) b using (id)", "id"), ("integer".into(), true));
         // Of one declared type, t's own column; an explicit reference and the other columns of
         // `t.*`, which every release reads alike, keep theirs; and a LEFT JOIN reads t's alike.
         assert_eq!(typed("select users.* from users right join posts using (id)", "id"), ("integer".into(), true));
