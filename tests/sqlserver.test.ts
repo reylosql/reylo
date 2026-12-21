@@ -497,7 +497,6 @@ test("SQL Server: a statement the server refuses is a diagnostic at its place, a
 test("SQL Server: an ADO.NET connection string, and a named instance whose port SQL Server Browser gives, type a statement as the URL does", { skip: sqlserverLive, timeout: 120_000 }, async () => {
   const db = await sqlserverDatabase("reylo_sqlserver_connections", "create table t (id int primary key, name nvarchar(10) not null, nick nvarchar(10))");
   // A login whose password a connection string must quote, as it holds a `;` and a `'`.
-  const login = `reylo_ado_${process.pid}`;
   const password = "Semi;colon'q-1A";
   const url = new URL(db.url);
   const port = Number(url.port || 1433);
@@ -513,7 +512,8 @@ test("SQL Server: an ADO.NET connection string, and a named instance whose port 
   });
   const browser = createSocket("udp4");
   try {
-    await db.pool.request().batch(`create login [${login}] with password = N'${password.replaceAll("'", "''")}', check_policy = off; create user [${login}] for login [${login}]; alter role db_owner add member [${login}]`);
+    const login = await db.login(password);
+    await db.pool.request().batch(`alter role db_owner add member [${login}]`);
     await new Promise<void>((done, fail) => {
       relay.once("error", fail);
       relay.listen(0, "127.0.0.1", () => done());
@@ -554,7 +554,6 @@ test("SQL Server: an ADO.NET connection string, and a named instance whose port 
     } catch {}
     relay.close();
     for (const socket of relayedSockets) socket.destroy();
-    await db.pool.request().batch(`drop user if exists [${login}]; if suser_id(N'${login}') is not null drop login [${login}]`);
     await db.drop();
   }
 });

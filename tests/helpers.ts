@@ -378,16 +378,30 @@ export async function sqlserverDatabase(prefix: string, setup?: string, options:
   for (const batch of (setup ?? "").split(/^\s*go\s*$/im)) if (batch.trim()) await pool.request().batch(batch);
   const url = new URL(SQLSERVER!);
   url.pathname = `/${name}`;
+  let madeLogin = false;
   return {
     url: url.href,
     pool,
     mssql,
+    /** A login and user of this test alone, removed with its database. */
+    async login(password: string) {
+      await admin.request().batch(`create login [${name}] with password = N'${password.replaceAll("'", "''")}'`);
+      madeLogin = true;
+      await pool.request().batch(`create user [${name}] for login [${name}]`);
+      return name;
+    },
     /** Another pool of the database, with other options. */
     connect: (other: Record<string, unknown>) => new mssql.ConnectionPool(mssqlConfig(SQLSERVER!, name, other)).connect(),
     async drop() {
-      await pool.close();
-      await admin.request().batch(drop);
-      await admin.close();
+      try {
+        await pool.close();
+        // SINGLE_USER disconnects the database's remaining readers. A list
+        // of session ids can already be stale by the time a KILL runs.
+        await admin.request().batch(drop);
+        if (madeLogin) await admin.request().batch(`drop login [${name}]`);
+      } finally {
+        await admin.close();
+      }
     },
   };
 }
