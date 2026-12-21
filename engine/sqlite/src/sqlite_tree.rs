@@ -821,7 +821,7 @@ pub fn method_index(ddl: &str) -> bool {
     unsafe { reylo_sqlite_method_index(ddl.as_ptr()) != 0 }
 }
 
-/// The version of the embedded SQLite, as `3.53.4`: the one that prepares every statement the
+/// The version of the embedded SQLite, as `3.54.1`: the one that prepares every statement the
 /// engine types, whichever SQLite reads the database file or runs the statement.
 pub fn version() -> &'static str {
     // A string constant of the library.

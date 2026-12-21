@@ -6823,9 +6823,15 @@ mod tests {
     }
 
     #[test]
-    fn the_version_reported_is_the_embedded_sqlites() {
-        // The release the docs name (site/content/docs/sqlite.mdx): a newer amalgamation changes both.
-        assert!(tree::version().starts_with("3.53."), "{}", tree::version());
+    fn the_embedded_sqlite_is_the_release_rusqlite_bundles() {
+        // One SQLite release for the whole program: the engine prepares a statement on its own
+        // amalgamation, while the program reads the database file, Reylo Migrate runs migrations,
+        // the oracle runs every statement and these tests measure the function tables on the
+        // SQLite rusqlite bundles. Where the two differ, the engine refuses or types a statement
+        // as a release the rest of the program doesn't run. A newer libsqlite3-sys moves the
+        // amalgamation `engine/build.sh` fetches with it, and the release the docs name
+        // (site/content/docs/sqlite.mdx and turso.mdx).
+        assert_eq!(tree::version(), rusqlite::version());
     }
 
     #[test]

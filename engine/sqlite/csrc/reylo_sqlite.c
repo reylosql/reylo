@@ -2291,7 +2291,7 @@ int reylo_sqlite_replays(int *pnKept, int *pnOpen, int *pnBuilt){
   return MAX_REPLAYS;
 }
 
-/* The version of this SQLite, as "3.53.4": the one that prepares every statement the engine types. */
+/* The version of this SQLite, as "3.54.1": the one that prepares every statement the engine types. */
 const char *reylo_sqlite_version(void){ return sqlite3_libversion(); }
 
 /* Whether `zDdl` is an index of an access method SQLite doesn't have (methodIndex), for a host that

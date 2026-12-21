@@ -11,7 +11,7 @@
 // - src/error-codes-sqlite.ts: every primary and extended result code of an error and its name, from
 //   the `sqlite3.h` of the amalgamation `engine/build.sh --prepare` fetches.
 // Run it as `nub scripts/error-codes.ts` after moving a tag, and commit what it writes.
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const POSTGRES_TAG = "REL_19_0";
@@ -81,10 +81,13 @@ const mysqlEvery = sorted(every);
 // sqlite3.h: `#define SQLITE_<name> <n>` for a primary code and `(SQLITE_<primary> | (<k><<8))` for an
 // extended one, under "Result Codes" and "Extended Result Codes". SQLITE_OK, SQLITE_ROW and
 // SQLITE_DONE, and the extended codes of SQLITE_OK, are no error.
-const amalgamation = join(root, "engine/sqlite/.sqlite");
-const dir = readdirSync(amalgamation).find((d) => d.startsWith("sqlite-amalgamation-"));
-if (!dir) throw new Error(`${amalgamation} holds no amalgamation: run engine/build.sh --prepare`);
-const header = readFileSync(join(amalgamation, dir, "sqlite3.h"), "utf8");
+// The amalgamation engine/build.sh pins, by its SQLITE_ZIP, not whichever one a prepared checkout
+// also still holds from an earlier pin.
+const pinned = /^SQLITE_ZIP="(sqlite-amalgamation-\d+)\.zip"$/m.exec(readFileSync(join(root, "engine/build.sh"), "utf8"))?.[1];
+if (!pinned) throw new Error("engine/build.sh pins no SQLITE_ZIP this script can read");
+const amalgamation = join(root, "engine/sqlite/.sqlite", pinned);
+if (!existsSync(join(amalgamation, "sqlite3.h"))) throw new Error(`${amalgamation} is missing: run engine/build.sh --prepare`);
+const header = readFileSync(join(amalgamation, "sqlite3.h"), "utf8");
 const sqliteVersion = /#define SQLITE_VERSION\s+"([\d.]+)"/.exec(header)![1]!;
 const section = header.slice(header.indexOf("CAPI3REF: Result Codes"), header.indexOf("CAPI3REF: Flags For File Open Operations"));
 const sqlite = new Map<string, number>();

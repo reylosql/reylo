@@ -1,6 +1,6 @@
-//! SQLite's own tests: the SQL of the TCL scripts in `test/*.test`, the brace-quoted bodies of `do_execsql_test`, `do_catchsql_test`, `do_eqp_test`, `execsql`, `catchsql` and `db eval`, each split into its statements and run in the order the script writes them, on a fresh database file per script and again at each `reset_db`. The suite is read from a checkout at the version of the SQLite the oracle runs statements on (rusqlite's bundled one):
+//! SQLite's own tests: the SQL of the TCL scripts in `test/*.test`, the brace-quoted bodies of `do_execsql_test`, `do_catchsql_test`, `do_eqp_test`, `execsql`, `catchsql` and `db eval`, each split into its statements and run in the order the script writes them, on a fresh database file per script and again at each `reset_db`. The suite is read from a checkout at the version of the SQLite the oracle runs statements on, rusqlite's bundled one, which the engine's own amalgamation matches:
 //!
-//!   git clone --depth 1 --branch version-3.51.3 https://github.com/sqlite/sqlite
+//!   git clone --depth 1 --branch version-3.54.1 https://github.com/sqlite/sqlite
 //!   cargo run -p reylo-oracle -- --replay sqlite sqlite/test
 //!
 //! TCL that the runner does not follow it skips: a script that registers its own functions, collations or modules, or uses test controls or fault simulation, is skipped whole; a body inside a loop runs once; a body for a second connection (`} db2`) is skipped. A `$name` inside a body is a parameter TCL binds, so the statement is not run.

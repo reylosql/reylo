@@ -18,7 +18,7 @@ fn main() {
     build
         .file(root.join("csrc/reylo_sqlite.c"))
         .include(root.join(".sqlite"))
-        .include(root.join(".sqlite/sqlite-amalgamation-3530400"))
+        .include(root.join(".sqlite/sqlite-amalgamation-3540100"))
         .flag("-w")
         .opt_level(2)
         .define("SQLITE_THREADSAFE", "0")
