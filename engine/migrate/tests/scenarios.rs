@@ -4997,6 +4997,7 @@ on!(
     an_unqualified_not_null_rename_follows_the_search_path_after_a_move,
     a_not_null_rename_reads_the_table_name_as_postgres_stores_it,
     dropping_several_tables_releases_each_not_null_name,
+    a_single_drop_resolves_all_not_null_sources_before_removing_any,
     a_conditional_replacement_after_a_multi_table_drop_has_its_own_not_null,
     adding_an_existing_column_does_not_supply_its_not_null_name,
     setting_not_null_again_does_not_supply_its_name,
@@ -7906,6 +7907,32 @@ mod adversarial {
 
     pub async fn dropping_several_tables_releases_each_not_null_name(p: P) {
         replace_after_drop(p, "").await;
+    }
+
+    pub async fn a_single_drop_resolves_all_not_null_sources_before_removing_any(mut p: P) {
+        p.linear();
+        let (users, fill, rename) = ("20261027100000_users.sql", "20261027110000_fill.sql", "20261027120000_rename.sql");
+        p.exec(&format!("alter database {} set search_path = public, app", p.name)).await;
+        p.schema("create schema app; create table public.users (id int); create table app.users (first_name text not null);");
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.exec("insert into app.users values ('before')").await;
+        p.file(users, "create schema app; create table public.users (id int); create table app.users (given text not null); alter table app.users rename column given to first_name;");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.file(fill, "update app.users set first_name = upper(first_name); drop table if exists public.users, users;");
+        p.file(rename, "alter table users rename constraint users_given_not_null to customer_required;");
+        p.schema("create schema app; create table app.users (first_name text constraint customer_required not null);");
+        p.lock(&[users, fill, rename]);
+        p.output();
+        let dry = p.dry_run().await;
+        let deploy = p.migrate().await;
+        assert_eq!(p.history().await, [users], "{}", p.peek());
+        assert_eq!((dry, deploy), (1, 1), "{}", p.peek());
+        assert_has!(p.output(), "users_given_not_null");
+        assert_eq!(p.rows("select first_name from app.users").await[0].text("first_name"), "before");
+        p.exec("alter table app.users rename constraint users_first_name_not_null to users_given_not_null").await;
+        assert_eq!(p.history_push().await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "BEFORE");
     }
 
     pub async fn a_conditional_replacement_after_a_multi_table_drop_has_its_own_not_null(p: P) {

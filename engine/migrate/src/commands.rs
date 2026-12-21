@@ -14466,30 +14466,34 @@ async fn missing_rename_source(db: &mut Db, pending: &[Migration], replay: Optio
         part
     };
     enum Action<'a> {
-        Create { conditional: bool },
-        Drop,
-        Alter(&'a [crate::sql::Token]),
+        Create { key: Vec<String>, conditional: bool },
+        Drop(Vec<Vec<String>>),
+        Alter(Vec<String>, &'a [crate::sql::Token]),
     }
     let statements: Vec<_> = pending.iter().flat_map(|m| split_statements(&m.sql, d).into_iter().map(move |s| (m, s))).collect();
     let mut actions = Vec::new();
+    let mut tables = BTreeSet::new();
+    let mut table_key = |parts: Vec<String>| {
+        let key: Vec<_> = parts.into_iter().map(kept).collect();
+        tables.insert(literal(key.last().unwrap()));
+        key
+    };
     for (m, s) in &statements {
         let kind = crate::sql::head(s, 2);
         match kind.as_str() {
             "DROP TABLE" => {
-                for (schema, table) in drops_of(&s.text, d).0 {
-                    let key = schema.into_iter().chain([table]).map(kept).collect::<Vec<_>>();
-                    actions.push((m, key, Action::Drop));
-                }
+                let keys = drops_of(&s.text, d).0.into_iter().map(|(schema, table)| table_key(schema.into_iter().chain([table]).collect())).collect();
+                actions.push((m, Action::Drop(keys)));
             }
             "CREATE TABLE" | "ALTER TABLE" => {
                 let Some((table, action)) = crate::sql::pg_table_action(s) else { continue };
-                let key = name_parts(&table, d).into_iter().map(kept).collect();
+                let key = table_key(name_parts(&table, d));
                 let change = if kind == "CREATE TABLE" {
-                    Action::Create { conditional: crate::sql::head(s, 5) == "CREATE TABLE IF NOT EXISTS" }
+                    Action::Create { key, conditional: crate::sql::head(s, 5) == "CREATE TABLE IF NOT EXISTS" }
                 } else {
-                    Action::Alter(action)
+                    Action::Alter(key, action)
                 };
-                actions.push((m, key, change));
+                actions.push((m, change));
             }
             _ => {}
         }
@@ -14497,23 +14501,24 @@ async fn missing_rename_source(db: &mut Db, pending: &[Migration], replay: Optio
     // CREATE uses the current schema. ALTER finds the first relation still
     // present on the search path, including after a move. Keep each table's
     // original qualified name; a new table hides later matches.
-    let tables: BTreeSet<_> = actions.iter().filter_map(|(_, key, _)| key.last().map(|name| literal(name))).collect();
     let names = tables.into_iter().collect::<Vec<_>>().join(", ");
     let mut sources: BTreeMap<Vec<String>, Option<String>> = db.rows(&format!("select n.nspname as ns, c.relname as name, format('%I.%I', n.nspname, c.relname) as source
         from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relname in ({names})")).await?.iter()
         .map(|r| (vec![r.text("ns").to_string(), r.text("name").to_string()], Some(r.text("source").to_string()))).collect();
-    for (m, mut key, change) in actions {
-        if key.len() == 1 {
-            let ns = if matches!(change, Action::Create { .. }) {
-                path.iter().find(|r| r.flag("first"))
+    for (m, change) in actions {
+        let resolve = |key: Vec<String>| {
+            if key.len() == 1 {
+                path.iter().map(|r| vec![r.text("ns").to_string(), key[0].clone()]).find(|k| sources.contains_key(k))
             } else {
-                path.iter().find(|r| sources.contains_key(&vec![r.text("ns").to_string(), key[0].clone()]))
-            };
-            let Some(ns) = ns else { continue };
-            key.insert(0, ns.text("ns").to_string());
-        }
-        let action = match change {
-            Action::Create { conditional } => {
+                Some(key)
+            }
+        };
+        let (mut key, action) = match change {
+            Action::Create { mut key, conditional } => {
+                if key.len() == 1 {
+                    let Some(ns) = path.iter().find(|r| r.flag("first")) else { continue };
+                    key.insert(0, ns.text("ns").to_string());
+                }
                 if conditional {
                     sources.entry(key).or_insert(None);
                 } else {
@@ -14521,11 +14526,19 @@ async fn missing_rename_source(db: &mut Db, pending: &[Migration], replay: Optio
                 }
                 continue;
             }
-            Action::Drop => {
-                sources.remove(&key);
+            Action::Drop(keys) => {
+                // Postgres resolves the whole list before dropping anything.
+                // Two spellings of one table must not expose a second table.
+                let dropped: Vec<_> = keys.into_iter().filter_map(resolve).collect();
+                for key in dropped {
+                    sources.remove(&key);
+                }
                 continue;
             }
-            Action::Alter(action) => action,
+            Action::Alter(key, action) => {
+                let Some(key) = resolve(key) else { continue };
+                (key, action)
+            }
         };
         let moved = match action {
             [rename, to, name] if rename.upper() == "RENAME" && to.upper() == "TO" => Some((key.len() - 1, name)),
