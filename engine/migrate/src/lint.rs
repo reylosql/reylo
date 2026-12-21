@@ -12,14 +12,29 @@ use crate::db::Db;
 use crate::{Dialect, Error};
 use std::collections::BTreeMap;
 
+// The CLI watches its project files and reads the declaration and the exceptions from one
+// snapshot on each save. The command line's --allow, unlike those exceptions, lasts until exit.
+type Reload = fn(&crate::Options, &mut Vec<std::path::PathBuf>) -> Result<(Option<std::sync::Arc<crate::Declared>>, Option<Vec<String>>), String>;
+pub(crate) type Watch = (Vec<std::path::PathBuf>, Reload);
+
 // Only commands the CLI runs opt in. Keep both sources of exceptions out of the public
 // Options and Choices literals, including those of hosts built without the CLI.
-tokio::task_local! {
-    static RULES: (Vec<String>, bool);
+struct Rules {
+    project: Option<Vec<String>>,
+    allow: bool,
+    watch: Option<Watch>,
 }
 
-pub async fn with_schema_rules<F: std::future::Future>(project: Vec<String>, allow: bool, run: F) -> F::Output {
-    RULES.scope((project, allow), run).await
+tokio::task_local! {
+    static RULES: Rules;
+}
+
+pub async fn with_schema_rules<F: std::future::Future>(project: Option<Vec<String>>, allow: bool, watch: Option<Watch>, run: F) -> F::Output {
+    RULES.scope(Rules { project, allow, watch }, run).await
+}
+
+pub(crate) fn watch() -> Option<Watch> {
+    RULES.try_with(|rules| rules.watch.clone()).ok().flatten()
 }
 
 pub fn schema_rule_names() -> impl Iterator<Item = &'static str> {
@@ -27,7 +42,7 @@ pub fn schema_rule_names() -> impl Iterator<Item = &'static str> {
 }
 
 pub(crate) fn allowed() -> bool {
-    RULES.try_with(|(_, allow)| *allow).unwrap_or(false)
+    RULES.try_with(|rules| rules.allow).unwrap_or(false)
 }
 
 /// A rule a schema change is held to.
@@ -261,7 +276,7 @@ pub(crate) fn allow_line(rule: Rule) -> String {
 /// Within a single replay Postgres and SQL Server keep object ids over renames and
 /// schema moves. Across databases an id means nothing: use the planner's names.
 pub(crate) async fn read(db: &mut Db, replay: bool) -> Result<Findings, Error> {
-    let enabled = |rule: Rule| RULES.try_with(|(project, _)| !project.iter().any(|name| name == rule.name())).unwrap_or(false);
+    let enabled = |rule: Rule| RULES.try_with(|rules| rules.project.as_ref().is_some_and(|names| !names.iter().any(|name| name == rule.name()))).unwrap_or(false);
     if !Rule::ALL.into_iter().any(enabled) {
         return Ok(Findings::new());
     }

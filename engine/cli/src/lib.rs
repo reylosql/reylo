@@ -44,7 +44,8 @@ use reylo_engine_core::config::BUILTIN_GENERATORS;
 use reylo_migrate::Options;
 use std::collections::HashMap;
 use std::io::IsTerminal;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The top-level help. `engine` is left out: a language's tooling runs it, not a person.
 const USAGE: &str = "Usage: reylo <command> [flags]
@@ -307,9 +308,9 @@ fn parse(args: &[String]) -> Result<Args, String> {
 
 /// The project's settings for these commands, `--url` over the file; each needs a database.
 /// `schema` is how the command reads the project's schema ([`SchemaRead`]).
-fn settings(args: &Args, schema: SchemaRead, check_rules: bool) -> Result<(Options, Option<Vec<String>>), String> {
+fn settings(args: &Args, schema: SchemaRead, check_rules: bool) -> Result<(Options, Arc<Project>), String> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let project = Project::resolve(&cwd, environment())?;
+    let project = Arc::new(Project::resolve(&cwd, environment())?);
     let url = match args.values.get("url") {
         Some(url) => url.clone(),
         None => project.type_check_url().unwrap_or_default().map(|(url, _)| url).unwrap_or_default(),
@@ -322,10 +323,7 @@ fn settings(args: &Args, schema: SchemaRead, check_rules: bool) -> Result<(Optio
     reylo_migrate::exclude::check(exclude, dialect)?;
     let shadow_url = project.shadow_url()?.map(str::to_string);
     if check_rules {
-        project.need("migrate.allow")?;
-        if let Some(name) = project.migrate_allow.iter().flatten().find(|n| !reylo_migrate::schema_rule_names().any(|r| r == n.as_str())) {
-            return Err(format!("migrate.allow names no rule {name}: the rules are {}", rule_names()));
-        }
+        check_allow(&project)?;
     }
     // The project's own files, in the directory `dir` names (`reylo`).
     let home = project.home()?;
@@ -343,7 +341,42 @@ fn settings(args: &Args, schema: SchemaRead, check_rules: bool) -> Result<(Optio
         exclude: exclude.clone(),
         strict_checks: project.config.migrate.strict_checks.unwrap_or(true),
         drift_check: true,
-    }, if check_rules { project.migrate_allow } else { None }))
+    }, project))
+}
+
+fn check_allow(project: &Project) -> Result<(), String> {
+    project.need("migrate.allow")?;
+    if let Some(name) = project.migrate_allow.iter().flatten().find(|n| !reylo_migrate::schema_rule_names().any(|r| r == n.as_str())) {
+        return Err(format!("migrate.allow names no rule {name}: the rules are {}", rule_names()));
+    }
+    Ok(())
+}
+
+/// The configuration can appear after the watch starts, or name a different set of env files.
+fn watch_files(project: &Project) -> Vec<PathBuf> {
+    let mut files = project.env_files().to_vec();
+    if let Some(file) = &project.file {
+        files.push(file.clone());
+    } else {
+        files.extend([".reylo.yaml", ".reylo.yml"].map(|name| project.root.join(name)));
+    }
+    files
+}
+
+/// A watch keeps its original database and paths. Read just the schema and its rules together,
+/// validating the rules before even running a schema command.
+fn watched_schema(opts: &Options, files: &mut Vec<PathBuf>) -> Result<(Option<Arc<reylo_migrate::Declared>>, Option<Vec<String>>), String> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let project = Arc::new(Project::resolve(&cwd, environment())?);
+    *files = watch_files(&project);
+    check_allow(&project)?;
+    // A watch of schema.sql doesn't start running shell commands if the settings file changes.
+    let mode = if opts.declared.is_some() { SchemaRead::Always } else { SchemaRead::Never };
+    let schema = declared(&project, &cwd, &opts.schema, mode)?;
+    if opts.declared.is_some() && schema.is_none() {
+        return Err("The project file no longer sets migrate.schema".to_string());
+    }
+    Ok((schema, project.migrate_allow.clone()))
 }
 
 /// How a command reads the project's schema.
@@ -358,9 +391,9 @@ enum SchemaRead {
 }
 
 /// The schema the project file's `migrate.schema` declares, refused beside a `schema.sql`, so that a
-/// project's schema has one source. Each read resolves the project file again, as it then reads,
-/// which `db push --watch` makes once for each run.
-fn declared(project: &Project, cwd: &Path, schema_sql: &Path, mode: SchemaRead) -> Result<Option<std::sync::Arc<reylo_migrate::Declared>>, String> {
+/// project's schema has one source. Read it lazily from the same snapshot as its rules, once
+/// per command (once per push under `--watch`). Only the probe for what to watch looks ahead.
+fn declared(project: &Arc<Project>, cwd: &Path, schema_sql: &Path, mode: SchemaRead) -> Result<Option<Arc<reylo_migrate::Declared>>, String> {
     if project.config.migrate.schema.is_none() {
         return Ok(None);
     }
@@ -372,25 +405,18 @@ fn declared(project: &Project, cwd: &Path, schema_sql: &Path, mode: SchemaRead) 
     }
     let runs = project.migrate_schema_runs();
     if mode == SchemaRead::Never || (mode == SchemaRead::WithoutCommands && runs) {
-        return Ok(Some(std::sync::Arc::new(reylo_migrate::Declared::unread(file, runs))));
+        return Ok(Some(Arc::new(reylo_migrate::Declared::unread(file, runs))));
     }
-    // A deploy reads the schema of plain SQL the file it parsed declares, never the file as it
-    // reads later, which could run a command.
-    if mode == SchemaRead::WithoutCommands {
-        let read = project.migrate_schema().and_then(|t| t.ok_or_else(|| "The project file no longer sets migrate.schema".to_string()));
-        return Ok(Some(std::sync::Arc::new(reylo_migrate::Declared::new(file, false, move || read.clone()))));
-    }
-    let (cwd, read_cwd, schema_sql) = (cwd.to_path_buf(), cwd.to_path_buf(), schema_sql.to_path_buf());
+    let (cwd, project, schema_sql) = (cwd.to_path_buf(), project.clone(), schema_sql.to_path_buf());
     let declared = reylo_migrate::Declared::new(file, runs, move || {
         // A schema.sql that appeared since the command started is refused as at its start.
         if schema_sql.exists() {
             return Err(both.clone());
         }
-        let project = Project::resolve(&read_cwd, environment())?;
         project.migrate_schema()?.ok_or_else(|| "The project file no longer sets migrate.schema".to_string())
     })
     .probed(move || Project::resolve(&cwd, environment()).is_ok_and(|p| p.migrate_schema_runs()));
-    Ok(Some(std::sync::Arc::new(declared)))
+    Ok(Some(Arc::new(declared)))
 }
 
 /// The process environment, a variable that isn't UTF-8 read lossily, as `reylo analyze` reads it.
@@ -582,7 +608,7 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
         _ => SchemaRead::Never,
     };
     let check_rules = matches!(command, "migrate new" | "db push") || (command == "migrate deploy" && has("dry-run"));
-    let (opts, allow) = settings(parsed, schema, check_rules)?;
+    let (opts, project) = settings(parsed, schema, check_rules)?;
     let opts = Options { drift_check: !has("no-drift-check"), ..opts };
     // A run holds a session, which a transaction pooler shares out; `reylo run` holds none.
     for (url, key) in std::iter::once((&opts.url, "direct_url")).chain(opts.shadow_url.as_ref().map(|u| (u, "shadow_url"))) {
@@ -652,9 +678,11 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
             other => Err(reylo_migrate::Error::new(format!("unknown command {other}"))),
         }
     });
-    let result = match allow {
-        Some(project) => rt.block_on(reylo_migrate::with_schema_rules(project, has("allow"), run)),
-        None => rt.block_on(run),
+    let result = if check_rules {
+        let watch = has("watch").then(|| (watch_files(&project), watched_schema as fn(&Options, &mut _) -> _));
+        rt.block_on(reylo_migrate::with_schema_rules(project.migrate_allow.clone(), has("allow"), watch, run))
+    } else {
+        rt.block_on(run)
     };
     result.map_err(|e| e.message)
 }

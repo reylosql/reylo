@@ -303,7 +303,7 @@ impl P {
         let mut log = |l: &str| lines.push(l.to_string());
         let run = Box::pin(reylo_migrate::exclude::scope(exclude, f(&opts, &mut log)));
         let result = match &self.rules {
-            Some(project) => reylo_migrate::with_schema_rules(project.clone(), std::mem::take(&mut self.allow), run).await,
+            Some(project) => reylo_migrate::with_schema_rules(Some(project.clone()), std::mem::take(&mut self.allow), None, run).await,
             None => run.await,
         };
         let code = result.unwrap_or_else(|e| panic!("refused to start: {e}"));

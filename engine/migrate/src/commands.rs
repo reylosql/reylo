@@ -15377,13 +15377,25 @@ pub async fn db_push_watch(opts: &Options, in_ci: bool, push: &Push, runs: Optio
     // A declared schema is read again for each run, from the project file as it then reads; one a
     // command writes may come from any file of the project, so all of them are watched for it, and
     // so is schema.sql, which every read refuses beside it.
+    let (mut files, reload) = crate::lint::watch().map(|(files, reload)| (files, Some(reload))).unwrap_or_default();
+    let read = |files: &mut Vec<PathBuf>| -> Result<_, Error> {
+        let (declared, rules) = match reload {
+            Some(reload) => reload(opts, files).map_err(Error::new)?,
+            None => (opts.declared.as_ref().map(|d| std::sync::Arc::new(d.fresh())), None),
+        };
+        if let Some(d) = &declared {
+            d.read().map_err(Error::new)?;
+        }
+        Ok((Options { declared, ..opts.clone() }, rules))
+    };
     let scans = || opts.declared.as_ref().is_some_and(|d| d.runs_now());
-    let snapshot = || -> Vec<(PathBuf, Option<std::time::SystemTime>, u64)> {
+    let snapshot = |files: &[PathBuf]| -> Vec<(PathBuf, Option<std::time::SystemTime>, u64)> {
         let mut paths = match &opts.declared {
             Some(d) if d.runs_now() => [vec![d.file.clone(), opts.schema.clone()], project_files(&opts.root)].concat(),
             Some(d) => vec![d.file.clone(), opts.schema.clone()],
             None => vec![opts.schema.clone()],
         };
+        paths.extend_from_slice(files);
         if let Ok(entries) = std::fs::read_dir(&opts.dir) {
             let mut files: Vec<PathBuf> = entries.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "sql")).collect();
             files.sort();
@@ -15400,16 +15412,25 @@ pub async fn db_push_watch(opts: &Options, in_ci: bool, push: &Push, runs: Optio
     log(&paint("dim", &format!("Watching {watched} and {} (pushes on save, Ctrl-C to stop)", shown(&opts.dir))));
     let mut made = 0;
     let mut last = Vec::new();
-    let mut before = snapshot();
+    let mut before = snapshot(&files);
     loop {
         let mut lines: Vec<String> = Vec::new();
         // A database that went away (restarting) is waited out like a refusal: said, then watched.
-        let fresh = Options { declared: opts.declared.as_ref().map(|d| std::sync::Arc::new(d.fresh())), ..opts.clone() };
-        // Read before the database is opened, as each command reads it; a refusal is the push's own.
-        if let Some(d) = &fresh.declared {
-            let _ = d.read();
-        }
-        let code = match db_push_as(&fresh, false, push, &Asked::push(true), &mut |l: &str| lines.push(l.to_string())).await {
+        let fresh = read(&mut files);
+        let result = match &fresh {
+            Ok((opts, rules)) => {
+                let asked = Asked::push(true);
+                let mut collect = |l: &str| lines.push(l.to_string());
+                let run = db_push_as(opts, false, push, &asked, &mut collect);
+                if reload.is_some() {
+                    crate::lint::with_schema_rules(rules.clone(), crate::lint::allowed(), None, run).await
+                } else {
+                    run.await
+                }
+            }
+            Err(e) => Err(e.clone()),
+        };
+        let code = match result {
             Ok(code) => code,
             Err(e) => {
                 lines.push(format!("{} {e}", paint("bold red", "✗")));
@@ -15436,19 +15457,20 @@ pub async fn db_push_watch(opts: &Options, in_ci: bool, push: &Push, runs: Optio
         }
         // A save during the run is pushed at once. A schema's command may write files of the
         // project itself, which are no reason to run again: there a change pushes again only where
-        // the schema now reads otherwise than the run pushed, or a migration changed.
-        let after = snapshot();
+        // the schema or its rules now read otherwise than the run pushed, or a migration changed.
+        let after = snapshot(&files);
         if after != before {
-            let again = !scans() || migrations(&after) != migrations(&before) || {
-                let now = Options { declared: opts.declared.as_ref().map(|d| std::sync::Arc::new(d.fresh())), ..opts.clone() };
-                now.schema_text().ok().flatten() != fresh.schema_text().ok().flatten()
+            let again = !scans() || migrations(&after) != migrations(&before) || match (read(&mut files), fresh) {
+                (Ok((now, rules)), Ok((then, previous))) => rules != previous || now.schema_text() != then.schema_text(),
+                (Err(now), Err(then)) => now != then,
+                _ => true,
             };
             if again {
                 before = after;
                 continue;
             }
             // What the comparison's own run of the command left is no reason to run again either.
-            before = snapshot();
+            before = snapshot(&files);
         } else {
             before = after;
         }
@@ -15456,12 +15478,12 @@ pub async fn db_push_watch(opts: &Options, in_ci: bool, push: &Push, runs: Optio
         // a scan of the whole project, less often.
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(if scans() { 1000 } else { 300 })).await;
-            if snapshot() != before {
+            if snapshot(&files) != before {
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                 break;
             }
         }
-        before = snapshot();
+        before = snapshot(&files);
     }
 }
 

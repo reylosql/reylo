@@ -8,6 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { nativeBinary } from "../src/native.ts";
 import type { TableType } from "../spec/index.ts";
 
 const CLI = join(import.meta.dirname, "..", "src", "cli.ts");
@@ -244,6 +245,83 @@ test("schema rules can be allowed on one change or for the project, never by --f
   assert.match(reylo(root, ["db", "push"]).err, /migrate.allow.*RULE/);
   assert.equal(reylo(root, ["migrate", "deploy"]).status, 0);
   assert.equal(reylo(root, pending, { env: { RULE: "missing-primary-key" } }).status, 0);
+});
+
+test("a push never applies one project's allowances to a later edit of its schema", () => {
+  const root = project();
+  const config = join(root, ".reylo.yaml");
+  const users = "migrate:\n  schema: create table users (id integer primary key, name text not null);";
+  writeFileSync(config, users);
+  assert.equal(reylo(root, ["migrate", "init"]).status, 0);
+  // Change the file after the command reads its settings but before it needs the schema.
+  const next = users + " create table logs (msg text);\n";
+  writeFileSync(join(root, "next.yaml"), next);
+  writeFileSync(config, `direct_url: $(cat next.yaml > .reylo.yaml && echo file:./app.db)\n${users}\n  allow: all\n`);
+  const first = reylo(root, ["db", "push"]);
+  assert.equal(first.status, 0, first.out + first.err);
+  assert.equal(readFileSync(config, "utf8"), next);
+  const second = reylo(root, ["db", "push"]);
+  assert.equal(second.status, 1, second.out + second.err);
+  assert.match(second.out, /This push adds a table with no primary key: logs/);
+});
+
+test("db push --watch reads the schema and its allowances together on every save", async () => {
+  for (const [source, ...flags] of [["migrate.schema"], ["schema.sql"], ["migrate.schema", "-a"]] as const) {
+    const root = project();
+    const config = join(root, ".reylo.yaml");
+    const users = "create table users (id integer primary key, name text not null);";
+    const logs = users + " create table logs (msg text);";
+    const save = (schema: string, allow = "", env = "") => {
+      const declared = source === "schema.sql" ? "" : `  schema: ${schema}\n`;
+      writeFileSync(config, `${env}migrate:\n${declared}${allow ? `  allow: ${allow}\n` : ""}`);
+    };
+    save(users, "all");
+    assert.equal(reylo(root, ["migrate", "init"]).status, 0);
+    const child = spawn(nativeBinary(), ["db", "push", "--watch", ...flags], { cwd: root, env: ENV, timeout: 30_000 });
+    const closed = new Promise<void>((done) => child.once("close", () => done()));
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    const until = async (pattern: RegExp) => {
+      let out = "";
+      for (;;) {
+        const line = await lines.next();
+        assert.ok(!line.done, `${source}: expected ${pattern} in:\n${out}`);
+        out += line.value + "\n";
+        if (pattern.test(line.value)) return;
+      }
+    };
+    const db = new DatabaseSync(join(root, "app.db"));
+    const exists = () => !!db.prepare("select 1 from sqlite_schema where name = 'logs'").get();
+    try {
+      await until(/This database matches/);
+      if (source === "schema.sql") {
+        // A settings-only save retries a push without touching schema.sql.
+        save(users, "[]");
+        await until(/Nothing to push|This database matches/);
+        writeFileSync(join(root, "reylo", "schema.sql"), logs);
+      } else if (flags.length) {
+        save(logs, "[typo]");
+        await until(/migrate.allow names no rule typo/);
+        assert.ok(!exists());
+      }
+      if (source === "migrate.schema") save(logs);
+      if (flags.length) {
+        await until(/missing-primary-key, allowed by --allow/);
+      } else {
+        await until(/This push adds a table with no primary key: logs/);
+        assert.ok(!exists());
+        save(logs, "[${RULE}]", "env: [rules.env]\n");
+        await until(/migrate.allow.*RULE/);
+        assert.ok(!exists());
+        writeFileSync(join(root, "rules.env"), "RULE=missing-primary-key\n");
+      }
+      await until(/This database matches/);
+      assert.ok(exists());
+    } finally {
+      child.kill();
+      await closed;
+      db.close();
+    }
+  }
 });
 
 test("a schema allowance covers only lint, and a generated file names only the rules it needed", () => {
