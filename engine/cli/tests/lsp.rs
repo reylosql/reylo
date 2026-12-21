@@ -649,6 +649,32 @@ fn run_in(dir: &Path, sql: &str) -> String {
     format!("{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr))
 }
 
+#[test]
+fn opening_projects_releases_old_server_connections_but_keeps_their_registration() {
+    let Ok(url) = std::env::var("REYLO_TEST_PG") else { return };
+    let project = Project::new("idle");
+    std::fs::write(project.0.join(".env"), format!("DATABASE_URL={url}\n")).unwrap();
+    let app = format!("idle_editor_{}", std::process::id());
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let mut client = Client::start(&project.0);
+    for i in 0..12 {
+        let dir = project.0.join(format!("part{i}"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), "{}").unwrap();
+        std::fs::write(dir.join(".reylo.yaml"), format!("direct_url: {url}{separator}application_name={app}\n")).unwrap();
+        let uri = project.uri(&format!("part{i}/q.sql"));
+        client.open(&uri, "select missing_column");
+        client.wait_for(&uri, "missing_column");
+    }
+    let first = project.uri("part0/q.sql");
+    client.change(&first, 2, "select another_missing_column");
+    client.wait_for(&first, "another_missing_column");
+    // Both the schema and the analysis pool have two threads and at most two idle connections.
+    let count = run_in(&project.0, &format!("select 'bounded-' || (count(*) between 1 and 8)::text as clients from pg_stat_activity where application_name = '{app}'"));
+    assert!(count.contains("bounded-true"), "{count}");
+    client.finish();
+}
+
 /// A statement whose describe waits on another session's lock until the editor's `lock_timeout`
 /// gets no error over it: the server's log says why, and the statement is analyzed once the lock is
 /// gone. On the server `REYLO_TEST_PG` names, skipped without one.

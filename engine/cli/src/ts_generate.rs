@@ -2,7 +2,7 @@
 //! module of an export each, using the same module emitter (`crate::ts_module`) as every JS
 //! bundler and the same TypeScript type renderer (`crate::typescript`) as `reylo analyze`.
 
-use crate::analyze::{Lease, Session};
+use crate::analyze::{Lease, Session, SessionKey, Sessions};
 use crate::ts_drivers::{
     drivers_problem, geojson_types_problem, installed_drivers, library_problem, normalize_path, package_dir_or_self,
     relative_posix,
@@ -130,17 +130,20 @@ struct Runner {
     env: HashMap<String, String>,
     given_url: Option<String>,
     projects: HashMap<PathBuf, Result<Project, String>>,
-    /// Keyed by `(dialect, url, base)` so every query on one database shares one connection and `AnswerCache`.
-    sessions: HashMap<(Dialect, String, PathBuf, PathBuf), Result<Session, Failure>>,
-    /// Cached live schema fingerprint + stamp per `(dialect, url, base)`, trusted for `SCHEMA_TTL`.
-    schemas: HashMap<(Dialect, String, PathBuf, PathBuf), (Option<reylo_engine::Schema>, SystemTime)>,
-    /// What is known of each database's witness, once one analysis was checked with a read of its schema.
-    witnesses: HashMap<(Dialect, String, PathBuf, PathBuf), Witness>,
+    sessions: Sessions<Cached>,
     /// The connection the last query analyzed its statement through, with the database it reads:
     /// on SQLite, the file's, for a short window of queries that analyze one after another
     /// ([`Lease`]). Every other query lets it go ([`query_of`]).
-    lease: Option<((Dialect, String, PathBuf, PathBuf), Lease)>,
+    lease: Option<(SessionKey, Lease)>,
     warned_unverified: HashSet<String>,
+}
+
+/// A schema read and its witness never outlive the session that read them.
+struct Cached {
+    opened: Result<Session, Failure>,
+    package: PathBuf,
+    schema: Option<(Option<reylo_engine::Schema>, SystemTime)>,
+    witness: Option<Witness>,
 }
 
 impl Runner {
@@ -148,7 +151,7 @@ impl Runner {
         let env: HashMap<String, String> = std::env::vars_os()
             .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
             .collect();
-        Runner { cwd, env, given_url, projects: HashMap::new(), sessions: HashMap::new(), schemas: HashMap::new(), witnesses: HashMap::new(), lease: None, warned_unverified: HashSet::new() }
+        Runner { cwd, env, given_url, projects: HashMap::new(), sessions: Sessions::default(), lease: None, warned_unverified: HashSet::new() }
     }
 }
 
@@ -337,49 +340,59 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
                     return Err(vec![format!("{where_file}: {problem}")]);
                 }
             }
-            let session_key = (dialect, url.clone(), url_base.clone(), package.clone());
+            let session_key = SessionKey::new(url.clone(), dialect, &url_base, project, given);
             // Another database's connection is let go before this one's session opens.
             let mut lease = carried.take().filter(|(leased, _)| *leased == session_key).map_or_else(Lease::default, |(_, lease)| lease);
             let mut analyzed = false;
-            if !runner.sessions.contains_key(&session_key) {
+            let cached = runner.sessions.get_or_open(&session_key, async {
                 let mut opened = Session::open(dialect, &url, &url_base, &package).await;
                 if matches!(opened, Err(Failure::Refused(_))) && !given && url_runs_command {
-                    if let Ok(Some((fresh, _))) = runner.projects.get(dir).and_then(|r| r.as_ref().ok()).map(Project::analysis_url).transpose().map(|o| o.flatten()) {
+                    if let Ok(Some((fresh, _))) = project.analysis_url() {
                         opened = Session::open(dialect, &fresh, &url_base, &package).await;
                     }
                 }
-                runner.sessions.insert(session_key.clone(), opened);
+                Cached { opened, package: package.clone(), schema: None, witness: None }
+            }).await;
+            // Share the connection, not the previous package's permission to read its disk
+            // cache without a fresh fingerprint. The schema may have changed in between.
+            if cached.package != package {
+                cached.package = package;
+                cached.schema = None;
+                cached.witness = None;
+                if let Ok(session) = &mut cached.opened {
+                    session.forget();
+                }
             }
             let stmt_key = statement_key(dialect, &sql);
             let queries_dir = cache_dir.join("queries");
             let server = cache_server_id(dialect, &url, &url_base);
             let own_cache = queries_dir.join(format!("{stmt_key}-{}.json", &sha256_hex(&server)[..16]));
 
-            let analysis_result = match runner.sessions.get_mut(&session_key).unwrap() {
+            let analysis_result = match &mut cached.opened {
                 Err(failure) => Err(failure.clone()),
                 Ok(session) => {
                     let entry = read_entry(&own_cache);
                     let started = SystemTime::now();
                     let mut destination = None;
                     // Read live schema fingerprint + stamp, trusting a cached read for SCHEMA_TTL.
-                    let schema_res: Result<Option<reylo_engine::Schema>, Failure> = match runner.schemas.get(&session_key) {
+                    let schema_res: Result<Option<reylo_engine::Schema>, Failure> = match &cached.schema {
                         Some((cached, at)) if at.elapsed().is_ok_and(|age| age < SCHEMA_TTL)
                             && !cached.as_ref().is_some_and(|s| needs_recheck(&own_cache, entry.as_ref(), &s.fingerprint, *at)) => Ok(cached.clone()),
                         _ => match session.schema(&mut lease).await {
                             Ok(s) => {
                                 destination = Some(own_cache.as_path());
-                                if let Some((Some(prev), _)) = runner.schemas.get(&session_key) {
+                                if let Some((Some(prev), _)) = &cached.schema {
                                     if prev != &s {
                                         session.forget();
                                     }
                                 }
                                 let next = Some(s);
-                                runner.schemas.insert(session_key.clone(), (next.clone(), started));
+                                cached.schema = Some((next.clone(), started));
                                 Ok(next)
                             }
                             Err(Failure::Unreachable(why)) => Err(Failure::Unreachable(why)),
                             Err(_) => {
-                                runner.schemas.insert(session_key.clone(), (None, started));
+                                cached.schema = Some((None, started));
                                 Ok(None)
                             }
                         },
@@ -414,14 +427,14 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
                                             let now_schema = if dialect == Dialect::Clickhouse {
                                                 after.map(|fp| reylo_engine::Schema { fingerprint: fp, stamp: None }).or_else(|| live_schema.clone())
                                             } else if live_schema.is_some() {
-                                                let known = runner.witnesses.remove(&session_key);
+                                                let known = cached.witness.take();
                                                 let seen = if Witness::asked(known.as_ref()) { session.witness(&url).await } else { None };
                                                 if let Some(held) = Witness::held(known.as_ref(), seen.as_deref()) {
-                                                    runner.witnesses.insert(session_key.clone(), held);
+                                                    cached.witness = Some(held);
                                                     live_schema.clone()
                                                 } else {
                                                     let read = session.schema(&mut lease).await.ok();
-                                                    runner.witnesses.insert(session_key.clone(), Witness::after(known, seen, read.is_some()));
+                                                    cached.witness = Some(Witness::after(known, seen, read.is_some()));
                                                     read
                                                 }
                                             } else {
@@ -433,7 +446,7 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
                                                 session.forget();
                                                 if moved {
                                                     live_schema = now_schema;
-                                                    runner.schemas.insert(session_key.clone(), (live_schema.clone(), started));
+                                                    cached.schema = Some((live_schema.clone(), started));
                                                 }
                                                 if attempt < ANALYSES && again {
                                                     continue;
@@ -1019,7 +1032,7 @@ mod tests {
                 let dir = test_project(&root, &format!("{}-between", dialect.name()), &statements);
                 let out = dir.join("query.ts");
                 let mut runner = Runner::new(dir.clone(), Some(url.clone()));
-                let fingerprint = async |runner: &mut Runner| runner.sessions.values_mut().next().unwrap().as_mut().unwrap().schema(&mut Lease::default()).await.unwrap().fingerprint;
+                let fingerprint = async |runner: &mut Runner| runner.sessions.values_mut().next().unwrap().opened.as_mut().unwrap().schema(&mut Lease::default()).await.unwrap().fingerprint;
                 assert!(query_of(&mut runner, "s0", &file(&dir, 0), &dir, &out).await.is_ok(), "{dialect:?}");
                 let before = fingerprint(&mut runner).await;
                 db.exec("create table x (b integer)").await.unwrap();
@@ -1048,7 +1061,14 @@ mod tests {
                 }
                 assert!(results[0].is_err(), "{dialect:?}: {:?}", results[0]);
                 assert_eq!(results[0], results[1], "{dialect:?}");
-                drop((runner, db));
+                // A fresh run reads t in another package. Its fingerprint must not validate the
+                // first package's cached answer when it enters that package after t is gone.
+                let peer = test_project(&root, &format!("{}-peer", dialect.name()), &statements);
+                let mut shared = Runner::new(root.clone(), Some(url.clone()));
+                query_of(&mut shared, "s0", &file(&peer, 0), &root, &out).await.unwrap();
+                db.exec("drop table t").await.unwrap();
+                assert!(query_of(&mut shared, "s0", &file(&dir, 0), &root, &out).await.is_err(), "{dialect:?}: reused a stale answer across packages");
+                drop((runner, shared, db));
                 if let Some((server, name)) = server {
                     let force = if dialect == Dialect::Postgres { " with (force)" } else { "" };
                     Db::connect(&server, &root).await.unwrap().exec(&format!("drop database if exists {name}{force}")).await.unwrap();

@@ -5,9 +5,13 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use tokio::runtime::Runtime;
 
+const WORKERS: usize = 2;
+
 pub(super) trait Job: Send + Sized + 'static {
     type Worker: Send;
     fn worker(events: Sender<Event>) -> Self::Worker;
+    /// Release the server connection, retaining the registration for the project's next job.
+    fn disconnect(worker: &mut Self::Worker);
     fn root(&self) -> &Path;
     fn document(&self) -> Option<&str> {
         None
@@ -33,13 +37,15 @@ struct Project<J: Job> {
 struct Queue<J: Job> {
     projects: HashMap<PathBuf, Project<J>>,
     ready: VecDeque<PathBuf>,
+    /// The most recent projects not running a job, at most one per thread in the pool.
+    idle: VecDeque<PathBuf>,
     documents: HashMap<String, (PathBuf, u64)>,
     next: u64,
 }
 
 impl<J: Job> Queue<J> {
     fn new() -> Self {
-        Self { projects: HashMap::new(), ready: VecDeque::new(), documents: HashMap::new(), next: 0 }
+        Self { projects: HashMap::new(), ready: VecDeque::new(), idle: VecDeque::new(), documents: HashMap::new(), next: 0 }
     }
 
     fn push(&mut self, job: J, events: &Sender<Event>) {
@@ -63,6 +69,7 @@ impl<J: Job> Queue<J> {
 
     fn take(&mut self) -> Option<(PathBuf, J::Worker, J, Turn)> {
         let root = self.ready.pop_front()?;
+        self.idle.retain(|key| key != &root);
         let project = self.projects.get_mut(&root).unwrap();
         let (sent, job) = project.jobs.pop_first().unwrap();
         if let Some(uri) = job.document() {
@@ -72,6 +79,11 @@ impl<J: Job> Queue<J> {
     }
 
     fn finish(&mut self, root: PathBuf, worker: J::Worker) {
+        if self.idle.len() == WORKERS {
+            let oldest = self.idle.pop_front().unwrap();
+            J::disconnect(self.projects.get_mut(&oldest).unwrap().worker.as_mut().unwrap());
+        }
+        self.idle.push_back(root.clone());
         let project = self.projects.get_mut(&root).unwrap();
         project.worker = Some(worker);
         if !project.jobs.is_empty() {
@@ -93,7 +105,7 @@ impl<J: Job> Pool<J> {
 
     pub(super) fn start(runtime: Arc<Runtime>, events: Sender<Event>) -> Arc<Self> {
         let pool = Self::new(events);
-        for _ in 0..2 {
+        for _ in 0..WORKERS {
             let pool = pool.clone();
             let runtime = runtime.clone();
             // Walking an analysis needs the engine's stack, as in the command itself.
@@ -226,6 +238,7 @@ mod tests {
             fn worker(events: Sender<Event>) -> Self::Worker {
                 events
             }
+            fn disconnect(_: &mut Self::Worker) {}
             fn root(&self) -> &Path {
                 Path::new(self.0)
             }
