@@ -45,6 +45,16 @@ export default function reylo(options?: PluginOptions) {
         signalDir = undefined;
         signal = undefined;
       }
+      // Only a build whose onDispose took gets a retry signal, since nothing else would remove it:
+      // Bun.build before Bun 1.5 has an onDispose that throws.
+      let disposable = false;
+      try {
+        build.onDispose?.(() => {
+          if (retry) clearTimeout(retry);
+          clearSignal();
+        });
+        disposable = build.onDispose !== undefined;
+      } catch {}
       build.onStart?.(() => {
         if (retry) clearTimeout(retry);
         retry = undefined;
@@ -58,7 +68,7 @@ export default function reylo(options?: PluginOptions) {
         let retryWarning: { text: string }[] | undefined;
         // An event after onEnd makes esbuild's watch rebuild even when the edit preceded
         // installation of its first set of watches.
-        if (build.onDispose && !signalAttempted) {
+        if (disposable && !signalAttempted) {
           signalAttempted = true;
           let dir: string | undefined;
           try {
@@ -117,10 +127,6 @@ export default function reylo(options?: PluginOptions) {
           }
           throw new Error("reylo: project or package inputs changed during the build; try again.");
         }
-      });
-      build.onDispose?.(() => {
-        if (retry) clearTimeout(retry);
-        clearSignal();
       });
     },
   };

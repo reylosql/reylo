@@ -136,6 +136,36 @@ test("esbuild validates builds when its retry signal cannot be created", async (
   }
 });
 
+test("a build whose onDispose throws, as Bun.build's before Bun 1.5 does, makes no retry signal", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-esbuild-no-dispose-"));
+  writeFileSync(join(root, "package.json"), "{}\n");
+  writeFileSync(join(root, ".reylo.yaml"), "direct_url: file:./app.db\n");
+  writeFileSync(join(root, "q.sql"), "select * from users");
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec("create table users (id integer primary key)");
+  db.close();
+  const make = fs.mkdtempSync;
+  let signals = 0;
+  const mock = t.mock.method(fs, "mkdtempSync", ((...args: Parameters<typeof fs.mkdtempSync>) => {
+    if (String(args[0]) === join(tmpdir(), "reylo-esbuild-")) signals++;
+    return make(...args);
+  }) as typeof fs.mkdtempSync).mock;
+  syncBuiltinESMExports();
+  const wrapped: Plugin = { name: "throwing-dispose", setup(host) {
+    reylo().setup({ ...host, onDispose() { throw new TypeError("On-dispose callbacks is not implemented yet"); } });
+  } };
+  try {
+    const output = await build({ absWorkingDir: root, entryPoints: ["q.sql"], bundle: true, external: ["reylo"], write: false, logLevel: "silent", plugins: [wrapped] });
+    assert.match(output.outputFiles[0]!.text, /users/);
+    assert.equal(signals, 0);
+  } finally {
+    mock.restore();
+    syncBuiltinESMExports();
+    await releaseConnections();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("esbuild retries signal creation on a later build", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "reylo-esbuild-retry-signal-"));
   writeFileSync(join(root, "package.json"), "{}\n");
