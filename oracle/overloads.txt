@@ -380,6 +380,8 @@ function generate_series(timestamp with time zone, timestamp with time zone, int
 function generate_series(timestamp without time zone, timestamp without time zone, interval) returns setof timestamp without time zone
 function generate_subscripts(anyarray, integer) returns setof integer
 function generate_subscripts(anyarray, integer, boolean) returns setof integer
+function hashtext(text) returns integer
+function hashtextextended(text, bigint) returns bigint
 function initcap(text) returns text
 function int4multirange() returns int4multirange
 function int4multirange(int4range) returns int4multirange
