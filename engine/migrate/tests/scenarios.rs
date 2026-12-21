@@ -4980,7 +4980,10 @@ on!(
     a_not_null_hotfix_cannot_stand_in_for_a_row_rewrite,
     a_not_null_rename_cannot_certify_its_own_files_writes,
     a_pushed_not_null_rename_cannot_certify_a_rewrite_in_dev,
+    a_pushed_not_null_rename_does_not_certify_another_files_rewrite,
+    partial_not_null_renames_leave_other_pushed_values_alone,
     a_pending_primary_key_supplies_a_new_not_null,
+    a_not_null_supplied_by_the_pending_schema_needs_no_live_name,
     dev_remembers_the_local_not_null_name_after_two_pushes,
     adding_an_existing_column_does_not_supply_its_not_null_name,
     setting_not_null_again_does_not_supply_its_name,
@@ -7530,6 +7533,74 @@ mod adversarial {
         assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "BEFORE");
     }
 
+    pub async fn a_pushed_not_null_rename_does_not_certify_another_files_rewrite(mut p: P) {
+        p.linear();
+        let users = "20261027100000_users.sql";
+        let (first, second) = ("20261027110000_first.sql", "20261027120000_second.sql");
+        p.file(users, "create table users (first_name text not null);");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.exec("insert into users values ('before')").await;
+        p.schema("create table users (first_name text constraint customer_required not null);");
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        let rename = "alter table users rename constraint users_first_name_not_null to customer_required;";
+        let rewrite = "alter table users alter column first_name type text using first_name || '!';";
+        p.file(first, rewrite);
+        p.file(second, rename);
+        assert_eq!(p.dev().await, 1, "{}", p.peek());
+        assert_eq!(p.history().await, [users]);
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "before");
+        p.file(first, rename);
+        p.file(second, rewrite);
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.history().await, [users, first, second]);
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "before!");
+    }
+
+    pub async fn partial_not_null_renames_leave_other_pushed_values_alone(mut p: P) {
+        p.linear();
+        let users = "20261027100000_users.sql";
+        let (first, second) = ("20261027110000_first.sql", "20261027120000_second.sql");
+        p.file(users, "create table users (first_name text not null);");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.exec("insert into users values ('before')").await;
+        p.schema("create table users (first_name text constraint customer_required not null, slug text);");
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.exec("update users set slug = 'kept'").await;
+        let rewrite = "alter table users alter column first_name type text using upper(first_name);";
+        let rename = "alter table users rename constraint users_first_name_not_null to customer_required;";
+        let mixed = format!("{rewrite} {rename}");
+        let add = "alter table users add column slug text;";
+        let names = [users, first, second, "20261027130000_third.sql"];
+        for files in [vec![mixed.as_str(), add], vec![add, mixed.as_str()], vec![rename, rewrite, add], vec![add, rewrite, rename]] {
+            for (name, sql) in names[1..].iter().zip(&files) {
+                p.file(name, sql);
+            }
+            let locked = &names[..=files.len()];
+            p.lock(locked);
+            for dev in [true, false] {
+                p.output();
+                let code = if dev { p.dev().await } else { p.history_push().await };
+                let out = p.output();
+                let row = &p.rows("select first_name, slug from users").await[0];
+                assert_eq!((row.text("first_name"), row.text("slug")), ("before", "kept"), "{out}");
+                assert_eq!(code, 1, "{out}");
+                assert!(out.contains("rename") && !out.contains("drop column"), "{out}");
+                assert_eq!(p.history().await, [users]);
+                assert_eq!(p.locked(), locked);
+            }
+        }
+    }
+
+    pub async fn a_not_null_supplied_by_the_pending_schema_needs_no_live_name(mut p: P) {
+        p.file("20261027100000_users.sql", "create table users (id int constraint required not null);");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.file("20261027110000_add.sql", "alter table users add column tags int[] default array[1,2] not null; alter table users drop constraint required; alter table users alter column id set not null;");
+        p.file("20261027120000_rename.sql", "alter table users rename constraint users_tags_not_null to tags_required; alter table users rename constraint users_id_not_null to id_required;");
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    }
+
     pub async fn a_pending_primary_key_supplies_a_new_not_null(mut p: P) {
         p.file("20261027100000_users.sql", "create table users (id int, tenant int);");
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
@@ -7581,7 +7652,9 @@ mod adversarial {
         p.url = live;
         p.output();
         let dry = (p.dry_run().await, p.output());
-        let deploy = (p.migrate().await, p.output());
+        let deploy = (p.run(async |o, log| reylo_migrate::named_url(reylo_migrate::NamedUrl::Other, reylo_migrate::deploy(o, log)).await).await, p.output());
+        assert_has!(&deploy.1, "    reylo migrate history push --url <url>");
+        assert_has!(&deploy.1, "    reylo migrate deploy --url <url>");
         assert_eq!(p.history().await, before, "{deploy:?}");
         assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "kept");
         for (code, out) in [dry, deploy] {
