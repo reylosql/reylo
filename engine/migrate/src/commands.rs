@@ -14999,9 +14999,9 @@ async fn db_push_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Optio
     unmodeled_note("Reylo doesn't fully compare these in schema.sql, so a push can leave them, or a change to them, out: check them by hand", &crate::catalog::unmodeled(shadows.db(s_lane), true).await?, log);
     if now != wanted {
         let target = read_target(shadows.db(s_lane), Some(schema_sql)).await?;
-        // What schema.sql breaks of the schema rules that this database doesn't: what the push adds.
-        let before = crate::lint::read(db, false).await?;
+        // A clean target needs no live catalog checks, including key lookups over HTTP.
         let after = crate::lint::read(shadows.db(s_lane), false).await?;
+        let before = if after.is_empty() { Default::default() } else { crate::lint::read(db, false).await? };
         let broken = if before.is_empty() || after.keys().all(|k| before.contains_key(k)) {
             crate::lint::added(before, after, &[], &BTreeMap::new())
         } else {

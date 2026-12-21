@@ -5076,9 +5076,10 @@ on!(
 on!(Mysql, a_migration_that_names_a_database_is_refused);
 on!(Postgres, postgres_rules_refuse_int_keys_and_unindexed_foreign_keys_but_warn_on_types);
 on!(Postgres, schema_rules_warn_on_types_and_follow_schema_moves);
+on!(Postgres, postgres_foreign_key_indexes);
 on!(Mysql, mysql_rules_refuse_int_keys);
-on!(Sqlite, sqlite_rules_refuse_unindexed_foreign_keys);
-on!(Sqlserver, sqlserver_rules_refuse_int_keys_and_unindexed_foreign_keys);
+on!(Sqlite, sqlite_rules_refuse_unindexed_foreign_keys, sqlite_foreign_key_indexes);
+on!(Sqlserver, sqlserver_rules_refuse_int_keys_and_unindexed_foreign_keys, sqlserver_foreign_key_indexes);
 
 mod on_sqlserver {
     use super::*;
@@ -5146,6 +5147,7 @@ mod on_mysql {
 on!(Sqlite, a_rebuild_keeps_every_row_where_foreign_keys_are_on, a_rebuild_keeps_tables_that_reference_each_other, libsqls_own_sql_migrates, a_libsql_history_replays_on_a_branch_without_it, a_table_renamed_keeps_its_rows_key_and_counter, a_turso_engines_own_tables_are_tursos);
 mod on_turso {
     use super::*;
+    on!(Turso, sqlite_foreign_key_indexes);
     on!(Turso, a_virtual_tables_own_tables_are_not_in_the_dump, an_external_content_index_is_rebuilt_from_its_rows, a_rebuild_keeps_every_row_where_foreign_keys_are_on, a_rebuild_keeps_tables_that_reference_each_other, a_vector_indexs_own_tables_are_libsqls, libsqls_own_sql_migrates, a_libsql_history_replays_on_a_branch_without_it);
 }
 on!(Mysql, a_failure_that_leaves_part_of_itself_is_seen_by_the_next_deploy);
@@ -7046,6 +7048,71 @@ async fn a_change_that_breaks_a_schema_rule_is_refused_until_allowed(mut p: P) {
 mod adversarial {
     use super::*;
 
+    // A refusal must come before writing the migration or touching the live table. A file
+    // written by hand is held to the same rule, with no flag or header to allow it.
+    async fn foreign_key_index(p: &mut P, tables: &str, index: &str, indexed: bool) {
+        let sql = format!("{tables} {index}");
+        p.schema(&sql);
+        let check = |code: i32, out: String| {
+            assert_eq!(code, if indexed { 0 } else { 1 }, "{sql}\n{out}");
+            assert_eq!(out.contains("foreign key with no matching index"), !indexed, "{sql}\n{out}");
+        };
+        check(p.run(async |o, log| reylo_migrate::create(o, "profiles", &Default::default(), log).await).await, p.output());
+        assert_eq!(p.files().len(), usize::from(indexed));
+        for file in p.files() {
+            std::fs::remove_file(p.opts().dir.join(file)).unwrap();
+        }
+        let file = "20261027100000_profiles.sql";
+        p.file(file, &sql);
+        check(p.dry_run().await, p.output());
+        std::fs::remove_file(p.opts().dir.join(file)).unwrap();
+        assert!(p.try_rows("select * from profiles").await.is_err());
+        check(p.db_push().await, p.output());
+        assert_eq!(p.try_rows("select * from profiles").await.is_ok(), indexed);
+        if indexed {
+            // Recheck the index on the live side of a push, including libSQL over HTTP.
+            p.schema(tables);
+            assert_eq!(p.db_push().await, 1, "{}", p.peek());
+            assert_has!(p.output(), r"foreign key with no matching index");
+            p.exec("drop table profiles; drop table users;").await;
+        }
+    }
+
+    pub async fn sqlite_foreign_key_indexes(mut p: P) {
+        p.held_to_every_rule();
+        let tables = "create table users (id text primary key); create table profiles (id integer primary key, name text references users(id), active integer);";
+        foreign_key_index(&mut p, tables, "", false).await;
+        foreign_key_index(&mut p, tables, "create index ix on profiles(name);", true).await;
+        foreign_key_index(&mut p, tables, "create index ix on profiles(name) where name is not null;", true).await;
+        foreign_key_index(&mut p, tables, "create index ix on profiles(name) where name is not null and active = 1;", false).await;
+        let nocase = tables.replace("id text", "id text collate nocase");
+        foreign_key_index(&mut p, &nocase, "create index ix on profiles(name);", false).await;
+        foreign_key_index(&mut p, &nocase, "create index ix on profiles(name collate nocase);", true).await;
+        foreign_key_index(&mut p, &nocase, "create index ix on profiles(name collate nocase) where name is not null;", true).await;
+        // An implicit parent key, an index in reverse order, and one that serves only its first part.
+        let pair = r#"create table users ("a""b" text collate nocase, b int, primary key ("a""b", b)); create table profiles (id integer primary key, x text, y int, foreign key (x, y) references users);"#;
+        foreign_key_index(&mut p, pair, "create index ix on profiles(y, x);", false).await;
+        foreign_key_index(&mut p, pair, "create index ix on profiles(y, x collate nocase) where x is not null and y is not null;", true).await;
+    }
+
+    pub async fn postgres_foreign_key_indexes(mut p: P) {
+        p.held_to_every_rule();
+        let tables = r#"create table users (id text collate "C" primary key); create table profiles (id int primary key, name text references users(id), active int);"#;
+        foreign_key_index(&mut p, tables, "create index ix on profiles(name);", true).await;
+        foreign_key_index(&mut p, tables, "create index ix on profiles(name) where name is not null;", true).await;
+        foreign_key_index(&mut p, tables, "create index ix on profiles(name) where name is not null and active = 1;", false).await;
+        foreign_key_index(&mut p, tables, r#"create index ix on profiles(name collate "C");"#, false).await;
+    }
+
+    pub async fn sqlserver_foreign_key_indexes(mut p: P) {
+        p.held_to_every_rule();
+        let tables = "create table users (id varchar(30) primary key); create table profiles (id int primary key, name varchar(30) references users(id), active int);";
+        foreign_key_index(&mut p, tables, "create index ix on profiles(name);", true).await;
+        foreign_key_index(&mut p, tables, "create index ix on profiles(name) where name is not null;", true).await;
+        foreign_key_index(&mut p, tables, "create index ix on profiles(name) where name is not null and active = 1;", false).await;
+        foreign_key_index(&mut p, tables, "create index ix on profiles(name) where active is not null;", false).await;
+    }
+
     pub async fn schema_rules_warn_on_types_and_follow_schema_moves(mut p: P) {
         p.held_to_every_rule();
         let logs = "create table logs (id bigint primary key, at timestamp, doc json);";
@@ -7093,7 +7160,7 @@ mod adversarial {
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "orders", &Default::default(), log).await).await, 1, "{}", p.peek());
         let out = p.output();
         assert_has!(&out, r"✗ This migration adds 2 auto-numbered keys narrower than bigint\n    orders\.id\n    orders\.n\n");
-        assert_has!(&out, r"✗ This migration adds a foreign key with no index: orders \(user_id\) → users\n");
+        assert_has!(&out, r"✗ This migration adds a foreign key with no matching index: orders \(user_id\) → users\n");
         assert_has!(&out, r"! This migration adds 2 timestamps without a time zone\n    orders\.at\n    orders\.seen\n");
         assert_has!(&out, r"! This migration adds a json column: orders\.doc\n");
         assert_has!(&out, r"Allow all new schema lint findings for this change:\n    reylo migrate new orders --allow\n");
@@ -7107,22 +7174,22 @@ mod adversarial {
         // The index the foreign key had, dropped, adds what the schema didn't break before.
         p.schema(&good.replace(" create index orders_user_id on orders (user_id);", ""));
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "unindex", &Default::default(), log).await).await, 1, "{}", p.peek());
-        assert_has!(p.output(), r"✗ This migration adds a foreign key with no index: orders \(user_id\) → users\n");
+        assert_has!(p.output(), r"✗ This migration adds a foreign key with no matching index: orders \(user_id\) → users\n");
         // A later file in the same deploy can restore the index. A line inside a string
         // literal cannot excuse its loss.
         p.file("20991231000000_unindex.sql", "select $$\n-- allow: unindexed-foreign-key\n$$; drop index orders_user_id;");
         assert_eq!(p.dry_run().await, 1, "{}", p.peek());
-        assert_has!(p.output(), r"✗ adds a foreign key with no index");
+        assert_has!(p.output(), r"✗ adds a foreign key with no matching index");
         p.file("20991231000001_reindex.sql", "create index orders_user_id on orders (user_id);");
         p.schema(&good);
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
-        assert!(!p.output().contains("with no index"));
+        assert!(!p.output().contains("with no matching index"));
         // Included columns aren't index keys. A composite foreign key needs all its columns
         // at the front, but they may be in either order.
         let pair = format!("{good} create table pairs (a int, b int, primary key(a,b)); create table refs (id int primary key, a int, b int, foreign key(a,b) references pairs);");
         p.schema(&format!("{pair} create index refs_pair on refs(a) include (b);"));
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "pair", &Default::default(), log).await).await, 1, "{}", p.peek());
-        assert_has!(p.output(), r"foreign key with no index: refs \(a, b\) → pairs");
+        assert_has!(p.output(), r"foreign key with no matching index: refs \(a, b\) → pairs");
         p.schema(&format!("{pair} create index refs_pair on refs(b,a);"));
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "pair", &Default::default(), log).await).await, 0, "{}", p.peek());
     }
@@ -7140,7 +7207,7 @@ mod adversarial {
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "orders", &Default::default(), log).await).await, 1, "{}", p.peek());
         let out = p.output();
         assert_has!(&out, r"✗ This migration adds an auto-numbered key narrower than bigint: orders\.id\n");
-        assert!(!out.contains("foreign key with no index"), "{out}");
+        assert!(!out.contains("foreign key with no matching index"), "{out}");
         p.schema(&format!("{v1} create table orders (id bigint auto_increment primary key, user_id bigint, foreign key (user_id) references users (id));"));
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "orders", &Default::default(), log).await).await, 0, "{}", p.peek());
     }
@@ -7156,7 +7223,7 @@ mod adversarial {
         p.schema(&format!("{v1} create table orders (id integer primary key, user_id integer references users (id)); create table profiles (id integer primary key references users (id));"));
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "orders", &Default::default(), log).await).await, 1, "{}", p.peek());
         let out = p.output();
-        assert_has!(&out, r"✗ This migration adds a foreign key with no index: orders \(user_id\) → users\n");
+        assert_has!(&out, r"✗ This migration adds a foreign key with no matching index: orders \(user_id\) → users\n");
         assert!(!out.contains("profiles"), "{out}");
         p.schema(&format!("{v1} create table orders (id integer primary key, user_id integer references users (id)); create index orders_user_id on orders (user_id); create table profiles (id integer primary key references users (id));"));
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "orders", &Default::default(), log).await).await, 0, "{}", p.peek());
@@ -7174,7 +7241,7 @@ mod adversarial {
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "orders", &Default::default(), log).await).await, 1, "{}", p.peek());
         let out = p.output();
         assert_has!(&out, r"✗ This migration adds an auto-numbered key narrower than bigint: orders\.id\n");
-        assert_has!(&out, r"✗ This migration adds a foreign key with no index: orders \(user_id\) → users\n");
+        assert_has!(&out, r"✗ This migration adds a foreign key with no matching index: orders \(user_id\) → users\n");
         // The server names an unnamed constraint from the table's object id. Creating another
         // table first in the target shadow changes that id, but doesn't add an unindexed key.
         let orders = "create table orders (id bigint identity primary key, user_id bigint references users (id));";
@@ -7184,7 +7251,7 @@ mod adversarial {
         p.output();
         p.schema(&format!("create table items (id int primary key); {v1} {orders}"));
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "items", &Default::default(), log).await).await, 0, "{}", p.peek());
-        assert!(!p.output().contains("with no index"));
+        assert!(!p.output().contains("with no matching index"));
     }
 
     /// A database whose application made a `sys` schema with a `jobs` table and a `wait_for_job`

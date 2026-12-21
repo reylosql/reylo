@@ -214,7 +214,7 @@ Hand-written migrations accept the same `-- allow: <rule>` header, one line per 
 - **`missing-primary-key`:** Table with no primary key (all migration databases).
 - **`duplicate-index`:** Redundant non-unique index (all migration databases).
 - **`int-key`:** Auto-numbered column narrower than `bigint` (all except SQLite and Turso).
-- **`unindexed-foreign-key`:** Foreign key with no matching index (all except MySQL).
+- **`unindexed-foreign-key`:** Foreign key with no matching index (all except MySQL). The key columns must lead the index, in any order. SQLite and libSQL check compatibility with the parent collation, while Postgres checks the child column's collation. Postgres and SQL Server accept a single key-column `IS NOT NULL` filter, not arbitrary predicates.
 - **`timestamp-without-time-zone`:** Postgres `timestamp` column without a time zone (Postgres warning).
 - **`json-not-jsonb`:** Postgres `json` column instead of `jsonb` (Postgres warning).
 

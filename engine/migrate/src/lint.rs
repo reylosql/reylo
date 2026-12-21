@@ -72,7 +72,7 @@ impl Rule {
         match self {
             Rule::MissingPrimaryKey => "a table with no primary key",
             Rule::IntKey => "an auto-numbered key narrower than bigint",
-            Rule::UnindexedForeignKey => "a foreign key with no index",
+            Rule::UnindexedForeignKey => "a foreign key with no matching index",
             Rule::TimestampWithoutTimeZone => "a timestamp without a time zone",
             Rule::JsonNotJsonb => "a json column",
             Rule::DuplicateIndex => "a redundant index",
@@ -83,7 +83,7 @@ impl Rule {
         match self {
             Rule::MissingPrimaryKey => "tables with no primary key",
             Rule::IntKey => "auto-numbered keys narrower than bigint",
-            Rule::UnindexedForeignKey => "foreign keys with no index",
+            Rule::UnindexedForeignKey => "foreign keys with no matching index",
             Rule::TimestampWithoutTimeZone => "timestamps without a time zone",
             Rule::JsonNotJsonb => "json columns",
             Rule::DuplicateIndex => "redundant indexes",
@@ -107,7 +107,7 @@ impl Rule {
         match self {
             Rule::MissingPrimaryKey => "Add a primary key",
             Rule::IntKey => "Use bigint",
-            Rule::UnindexedForeignKey => "Index its columns",
+            Rule::UnindexedForeignKey => "Add a matching index on the key columns",
             Rule::TimestampWithoutTimeZone => "Use timestamptz",
             Rule::JsonNotJsonb => "Use jsonb",
             Rule::DuplicateIndex => "Drop the redundant index",
@@ -221,7 +221,7 @@ pub(crate) async fn read(db: &mut Db, replay: bool) -> Result<Findings, Error> {
     let queries: Vec<(Rule, String)> = match db.dialect() {
         Dialect::Postgres => postgres(),
         Dialect::Mysql => mysql(&catalog::mysql_tool_tables(db).await?),
-        Dialect::Sqlite => sqlite(),
+        Dialect::Sqlite => sqlite(db.is_turso()),
         Dialect::Sqlserver => sqlserver(),
     };
     let mut out = Findings::new();
@@ -230,6 +230,9 @@ pub(crate) async fn read(db: &mut Db, replay: bool) -> Result<Findings, Error> {
             continue;
         }
         for r in db.rows(&sql).await? {
+            if rule == Rule::UnindexedForeignKey && db.dialect() == Dialect::Sqlite && sqlite_lookup(db, &r).await? {
+                continue;
+            }
             let shown = r.text("shown").to_string();
             let name = |s: &str| match db.dialect() {
                 Dialect::Sqlite => s.to_ascii_lowercase(),
@@ -289,18 +292,25 @@ fn postgres() -> Vec<(Rule, String)> {
         ),
         (
             Rule::UnindexedForeignKey,
+            // The equality in a referential check excludes nulls on every key part. Postgres
+            // compares the child column with a parameter, using the child's collation.
             format!(
                 "select format('%I.%I', n.nspname, c.relname) as tbl, cols.cols_json, format('%I.%I', pn.nspname, p.relname) as parent_name,
                    format('%s:%s:%s:%s', c.oid, k.conkey, p.oid, k.confkey) as physical,
                    format('%s (%s) → %s', c.oid::regclass, cols.names, k.confrelid::regclass) as shown
                  from pg_constraint k join pg_class c on c.oid = k.conrelid join pg_namespace n on n.oid = c.relnamespace
                  join pg_class p on p.oid = k.confrelid join pg_namespace pn on pn.oid = p.relnamespace
-                 cross join lateral (select string_agg(quote_ident(a.attname), ', ' order by x.n) as names, json_agg(quote_ident(a.attname) order by x.n)::text as cols_json
+                 cross join lateral (select string_agg(quote_ident(a.attname), ', ' order by x.n) as names, json_agg(quote_ident(a.attname) order by x.n)::text as cols_json,
+                     array_agg(format('(%I IS NOT NULL)', a.attname)) as predicates
                    from unnest(k.conkey) with ordinality x(num, n) join pg_attribute a on a.attrelid = k.conrelid and a.attnum = x.num) cols
                  where k.contype = 'f' and k.conparentid = 0 and {tables}
-                   and not exists (select from pg_index i where i.indrelid = k.conrelid and i.indisvalid and i.indpred is null
+                   and not exists (select from pg_index i where i.indrelid = k.conrelid and i.indisvalid
+                     and (i.indpred is null or pg_get_expr(i.indpred, i.indrelid) = any(cols.predicates))
                      and i.indnkeyatts >= cardinality(k.conkey)
-                     and (i.indkey::int2[])[0:cardinality(k.conkey) - 1] @> k.conkey and (i.indkey::int2[])[0:cardinality(k.conkey) - 1] <@ k.conkey)"
+                     and (i.indkey::int2[])[0:cardinality(k.conkey) - 1] @> k.conkey
+                     and not exists (select from generate_series(0, cardinality(k.conkey) - 1) x(pos)
+                       join pg_attribute a on a.attrelid = i.indrelid and a.attnum = i.indkey[x.pos]
+                       where i.indcollation[x.pos] <> a.attcollation))"
             ),
         ),
         (Rule::TimestampWithoutTimeZone, column("'timestamp'::regtype, 'timestamp[]'::regtype")),
@@ -362,7 +372,38 @@ fn mysql(tools: &[String]) -> Vec<(Rule, String)> {
     ]
 }
 
-fn sqlite() -> Vec<(Rule, String)> {
+// Ask SQLite whether the key comparison can seek, without running it. The parent goes
+// first (its collation wins), CROSS JOIN keeps the child on the inside, and likelihood
+// asks for a selective lookup even if ANALYZE saw only a handful of distinct values.
+// An automatic index, built by scanning the table, or a skip-scan isn't a key lookup.
+async fn sqlite_lookup(db: &mut Db, key: &crate::db::Row) -> Result<bool, Error> {
+    use crate::keys::quoted;
+    let pairs: Vec<(String, Option<String>)> = serde_json::from_str(key.text("pairs")).map_err(|e| Error::new(e.to_string()))?;
+    let mut tests = Vec::new();
+    for (from, to) in &pairs {
+        // A later file may still create the parent.
+        let Some(to) = to else { return Ok(false) };
+        let (parent, child) = (quoted(to), quoted(from));
+        // Turso's own planner needs the non-null condition explicit for a partial index.
+        tests.push(if db.is_turso() { format!("p.{parent} = c.{child} and c.{child} is not null") } else { format!("likelihood(p.{parent} = c.{child}, 0.0)") });
+    }
+    let sql = format!("explain select 1 from main.{} as p not indexed cross join main.{} as c where {}", quoted(key.text("parent_name")), quoted(key.text("tbl")), tests.join(" and "));
+    let ops = db.rows(&sql).await?;
+    if ops.iter().any(|op| matches!(op.text("opcode"), "OpenAutoindex" | "SeekGT" | "SeekLT")) {
+        return Ok(false);
+    }
+    Ok(ops.iter().any(|op| match op.text("opcode") {
+        "SeekRowid" => pairs.len() == 1,
+        // Turso writes the key register range in the comment instead of its width in P4.
+        "SeekGE" | "SeekLE" if db.is_turso() => op.text("p3").parse::<usize>().is_ok_and(|first| op.text("comment") == format!("key=[{first}..{}]", first + pairs.len() - 1)),
+        "SeekGE" | "SeekLE" => op.text("p4").parse() == Ok(pairs.len()),
+        _ => false,
+    }))
+}
+
+fn sqlite(turso: bool) -> Vec<(Rule, String)> {
+    // Turso's own engine doesn't take the optional schema argument to a pragma.
+    let main = if turso { "" } else { ", 'main'" };
     let tables = format!("select name from pragma_table_list where schema = 'main' and type = 'table' and {}", catalog::sqlite_project("name"));
     // Each index's columns in order, by name; an index over an expression, or partial, isn't read.
     let indexes = format!(
@@ -375,16 +416,14 @@ fn sqlite() -> Vec<(Rule, String)> {
         (Rule::MissingPrimaryKey, format!("select name as tbl, name as shown from ({tables}) t where not exists (select 1 from pragma_table_info(t.name) where pk > 0)")),
         (
             Rule::UnindexedForeignKey,
-            // A foreign key's columns, each by its place in it; served by an index that leads with
-            // them all, or by the table's rowid where it is that rowid alone.
+            // Resolve an omitted parent column list by position in its primary key.
             format!(
-                "with fk as (select t.name as t, f.id as id, f.\"from\" as col, f.\"table\" as parent from ({tables}) t, pragma_foreign_key_list(t.name) f order by t.name, f.id, f.seq),
-                 keys as (select t, id, parent, count(*) as n, group_concat(col, ', ') as cols, json_group_array(col) as names from fk group by t, id, parent)
-                 select keys.t as tbl, keys.names as cols_json, keys.parent as parent_name, keys.t || ' (' || keys.cols || ') → ' || keys.parent as shown from keys
-                 where not exists (select 1 from pragma_index_list(keys.t) l where l.partial = 0
-                     and (select count(distinct c.name collate nocase) from pragma_index_info(l.name) c where c.seqno < keys.n and c.name collate nocase in (select col from fk where fk.t = keys.t and fk.id = keys.id)) = keys.n)
-                   and not (keys.n = 1 and exists (select 1 from pragma_table_info(keys.t) p where p.pk = 1 and lower(p.type) = 'integer' and p.name = keys.cols
-                     and (select count(*) from pragma_table_info(keys.t) where pk > 0) = 1))"
+                "with fk as (select t.name as tbl, f.id, f.\"from\" as col, f.\"table\" as parent, p.name as target
+                   from ({tables}) t cross join pragma_foreign_key_list(t.name{main}) f
+                   left join pragma_table_xinfo(f.\"table\"{main}) p on case when f.\"to\" is null then p.pk = f.seq + 1 else p.name = f.\"to\" collate nocase end
+                   order by t.name, f.id, f.seq)
+                 select tbl, json_group_array(col) as cols_json, parent as parent_name, json_group_array(json_array(col, target)) as pairs,
+                   tbl || ' (' || group_concat(col, ', ') || ') → ' || parent as shown from fk group by tbl, id, parent"
             ),
         ),
         (
@@ -434,7 +473,9 @@ fn sqlserver() -> Vec<(Rule, String)> {
                      string_agg(concat(fc.parent_column_id, '.', fc.referenced_column_id), ',') within group (order by fc.constraint_column_id) as pairs,
                      string_agg(cast(c.name as nvarchar(max)), ', ') within group (order by fc.constraint_column_id) as shown
                    from sys.foreign_key_columns fc join sys.columns c on c.object_id = fc.parent_object_id and c.column_id = fc.parent_column_id where fc.constraint_object_id = k.object_id) cols
-                 where {own} and k.is_disabled = 0 and not exists (select 1 from sys.indexes i where i.object_id = k.parent_object_id and i.has_filter = 0 and i.is_disabled = 0 and i.is_hypothetical = 0 and i.type in (1, 2)
+                 where {own} and k.is_disabled = 0 and not exists (select 1 from sys.indexes i where i.object_id = k.parent_object_id and i.is_disabled = 0 and i.is_hypothetical = 0 and i.type in (1, 2)
+                   and (i.has_filter = 0 or exists (select 1 from sys.foreign_key_columns fc join sys.columns c on c.object_id = fc.parent_object_id and c.column_id = fc.parent_column_id
+                        where fc.constraint_object_id = k.object_id and i.filter_definition = N'(' + quotename(c.name) + N' IS NOT NULL)'))
                    and (select count(*) from sys.index_columns ic join sys.foreign_key_columns fc on fc.constraint_object_id = k.object_id and fc.parent_column_id = ic.column_id
                         where ic.object_id = i.object_id and ic.index_id = i.index_id and ic.is_included_column = 0
                           and ic.key_ordinal <= (select count(*) from sys.foreign_key_columns where constraint_object_id = k.object_id))
