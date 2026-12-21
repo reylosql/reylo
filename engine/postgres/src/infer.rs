@@ -5294,8 +5294,9 @@ impl Reader<'_> {
             .iter()
             .map(|e| {
                 let scalar = match fixed_operand(e, self.trust)? {
-                    Operand::Unknown | Operand::Opaque | Operand::Param(None) => true,
+                    Operand::Unknown | Operand::Opaque => true,
                     Operand::Is(t) | Operand::Param(Some(t)) => crate::pgtypes::builtin_array_of(t).is_some(),
+                    Operand::Param(None) => false,
                 };
                 let cast = Node { node: Some(NodeEnum::TypeCast(Box::new(protobuf::TypeCast { arg: Some(Box::new(e.clone())), type_name: Some(element.clone()), location: -1 }))) };
                 scalar.then(|| self.read(&cast))
@@ -7267,7 +7268,7 @@ mod tests {
         let non_null = |sql| first(&plan(sql, Dialect::Postgres, &trust)).non_null;
         assert!(non_null("SELECT ARRAY[]::text[]"));
         assert!(non_null("SELECT coalesce(NULL::text[], ARRAY[]::text[])"));
-        assert!(non_null("SELECT ARRAY['a', $1]::text[]"));
+        assert!(non_null("SELECT ARRAY['a', NULL]::text[]"));
         assert!(non_null("SELECT ARRAY[ARRAY['a'], ARRAY['b']]::text[]"));
         assert!(non_null("SELECT '{}'::text[]"));
         assert!(!non_null("SELECT NULL::text[]"));
