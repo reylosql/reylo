@@ -8,12 +8,12 @@
 # any hook. The last two apply only while the hooks are installed, so the schema replays unchanged.
 # And a hook in sqlite3BeginTrigger, which hands over a CREATE TRIGGER's header as the grammar read it,
 # before SQLite checks what it names and before it reads the body.
-# And one more line that applies only while the hooks are installed: the authorizer is asked of the
+# And two more lines that apply only while the hooks are installed: the authorizer is asked of the
 # functions a statement calls, in the views it reads too, and not of a column's DEFAULT or generated
 # expression. SQLite 3.54 asks it of each such expression wherever it looks one up, a read of a
-# STORED generated column included, which runs nothing; the engine reads what those expressions
-# run from the schema itself (`virtualCalls` and `hostTables` in reylo_sqlite.c), as it did when no
-# release asked.
+# STORED generated column included, which runs nothing, and of a DEFAULT as CREATE TABLE or ALTER
+# TABLE ADD COLUMN reads it; the engine reads what those expressions run from the schema itself
+# (`virtualCalls` and `hostTables` in reylo_sqlite.c), as it did when no release asked.
 # Every anchor must occur exactly once, so a SQLite upgrade that moves one fails loudly here.
 import sys
 src_path, out_path = sys.argv[1], sys.argv[2]
@@ -39,6 +39,8 @@ hooks = [
      "   && reylo_insert_hook==0\n   && xferOptimization(pParse, pTab, pSelect, onError, iDb)\n"),
     ("  if( pParse->db->xAuth!=0 ){\n    sqlite3FuncAuth(pParse, pExpr);\n",
      "  if( pParse->db->xAuth!=0 && reylo_select_hook==0 ){\n    sqlite3FuncAuth(pParse, pExpr);\n"),
+    ("      if( db->init.busy==0 && db->xAuth!=0 ){\n        sqlite3FuncAuth(pParse, pExpr);\n",
+     "      if( db->init.busy==0 && db->xAuth!=0 && reylo_select_hook==0 ){\n        sqlite3FuncAuth(pParse, pExpr);\n"),
 ]
 for old, new in hooks:
     n = src.count(old)

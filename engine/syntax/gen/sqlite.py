@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Writes `src/sqlite/generated.rs` from SQLite's own sources, which are in the public domain.
 
-    curl -fsSLO https://sqlite.org/2026/sqlite-src-3530400.zip && unzip sqlite-src-3530400.zip
-    python3 -I engine/syntax/gen/sqlite.py --sqlite sqlite-src-3530400
+    curl -fsSLO https://sqlite.org/2026/sqlite-src-3540100.zip && unzip sqlite-src-3540100.zip
+    python3 -I engine/syntax/gen/sqlite.py --sqlite sqlite-src-3540100
 
 It builds SQLite's parser generator, Lemon, and its keyword hash generator, runs them on `parse.y`
 as SQLite's build does, and copies out the tables. Those tables are the ones in SQLite's released
@@ -18,8 +18,8 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = "3.53.4"
-PARSE_Y_SHA256 = "19628d51a728421581e9075c7b4fd2c67218c5ad30718c7ae7ab0717c9e93185"
+VERSION = "3.54.1"
+PARSE_Y_SHA256 = "ba52f3a1a8c7500d35fe71b46730ae13f3e5dc3701ae23d854ffbfefae7a449a"
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "..", "src", "sqlite", "generated.rs")
 TABLES = {
