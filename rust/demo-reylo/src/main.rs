@@ -141,6 +141,9 @@ async fn main() -> Result<(), sqlx::Error> {
     assert_eq!(published, PostStatus::Published);
     assert_eq!(by_label.iter().map(|p| p.id).collect::<Vec<_>>(), [1]);
     assert_eq!(by_labels.iter().map(|p| p.id).collect::<Vec<_>>(), [1, 2]);
+    let codes = publication_codes::Query { status: post_statuses::Status::Published, statuses: vec![post_statuses::Status::Draft] }.run(&pool).await?;
+    assert_eq!(codes.code, "P");
+    assert_eq!(codes.codes, [Some(String::from("D"))]);
     println!("14. own param   {changed} changed, now {published:?}, found by its label");
 
     let moods = user_moods::Query.run(&pool).await?;

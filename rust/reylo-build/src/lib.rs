@@ -873,6 +873,17 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
             };
             ("a `Vec` of values serde writes".to_string(), None, body)
         }
+        _ if text => {
+            let body = quote! {
+                impl<T: ::reylo::Enum> #ident for T {
+                    type Bound = ::std::string::String;
+                    fn bound(&self) -> Self::Bound {
+                        ::std::string::String::from(::reylo::Enum::label(*self))
+                    }
+                }
+            };
+            ("a `Clone` type that converts into `String`, or a Reylo enum".to_string(), None, body)
+        }
         _ => {
             let body = quote! {
                 impl<T: ::core::clone::Clone + ::core::convert::Into<#ty>> #ident for T {
@@ -885,7 +896,6 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
             (format!("a `Clone` type that converts into `{shown}`"), None, body)
         }
     };
-    let accepts = if text { format!("{accepts}, or a Reylo enum") } else { accepts };
     let message = format!("the parameter `{}` is {sql}, and takes {accepts}, not `{{Self}}`", param.name);
     let text = text.then(|| text_param(index));
     let item = quote! {
@@ -902,14 +912,12 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
     (item, codec)
 }
 
-/// What binds a text parameter's field the crate declares: a Reylo enum, a `#[reylo::reflect]` one
-/// above all, as its label, else whatever the parameter's trait takes (`declared_param`). No one trait
-/// can take both, since a type may be both an enum and `Into<String>`, so the label is chosen by
-/// method resolution, which tries the impl for `&__ReyloTextN` before the inherent method of
-/// `__ReyloTextN`; that method's bound reports any other type with the parameter's own message.
+/// A Reylo enum may already convert into a different string. Keep binding that string: method
+/// resolution tries the impl for `&__ReyloTextN` before the inherent method of `__ReyloTextN`.
+/// The latter binds an enum as its label and reports other types with the parameter's own message.
 fn text_param(index: usize) -> TokenStream {
     let text = format_ident!("__ReyloText{}", index);
-    let label = format_ident!("__ReyloTextLabel{}", index);
+    let into = format_ident!("__ReyloTextInto{}", index);
     let param = format_ident!("__ReyloParam{}", index);
     quote! {
         #[doc(hidden)]
@@ -917,12 +925,12 @@ fn text_param(index: usize) -> TokenStream {
         struct #text<'v, T>(&'v T);
         #[doc(hidden)]
         #[allow(dead_code)]
-        trait #label {
+        trait #into {
             fn reylo_text(&self) -> ::std::string::String;
         }
-        impl<T: ::reylo::Enum> #label for &#text<'_, T> {
+        impl<T: ::core::clone::Clone + ::core::convert::Into<::std::string::String>> #into for &#text<'_, T> {
             fn reylo_text(&self) -> ::std::string::String {
-                ::std::string::String::from(::reylo::Enum::label(*self.0))
+                ::core::convert::Into::into(::core::clone::Clone::clone(self.0))
             }
         }
         impl<T> #text<'_, T> {
@@ -957,7 +965,7 @@ fn bind_declared(index: usize, name: &str, shape: &types::Shape, v: TokenStream,
             };
             quote!(#array::items(#v).iter().map(|v| #element).collect::<::std::vec::Vec<_>>())
         }
-        // Text takes a Reylo enum's label first (`text_param`), else what the parameter's trait takes.
+        // Text keeps the field's own conversion before falling back to an enum label.
         types::Shape::Leaf { .. } if text => {
             let ident = format_ident!("__ReyloText{}", index);
             quote!((&&#ident(#v)).reylo_text())
@@ -1188,14 +1196,13 @@ mod tests {
         // Each into the Rust type the module writes, text into a `String`, and JSON as sqlx's `Json`.
         assert!(module.contains("trait__ReyloParam0{typeBound;fnbound(&self)->Self::Bound;}"), "{module}");
         assert!(module.contains("impl<T:::core::clone::Clone+::core::convert::Into<i32>>__ReyloParam0forT{typeBound=i32;"), "{module}");
-        assert!(module.contains("impl<T:::core::clone::Clone+::core::convert::Into<::std::string::String>>__ReyloParam1forT"), "{module}");
         assert!(module.contains("impl<T:::core::clone::Clone+::reylo::serde::Serialize>__ReyloParam2forT{typeBound=::reylo::sqlx::types::Json<T>;"), "{module}");
-        assert!(module.contains("impl<T:::core::clone::Clone+::core::convert::Into<::std::string::String>>__ReyloParam3forT"), "{module}");
         // An array is bound as one whatever the field's spelling, each element an `Option` or a value.
         assert!(module.contains(".bind(__ReyloArray1_0::items(&self.names).iter().map(|v|(&&__ReyloAt(v)).reylo_at().map(|v|(&&__ReyloText1(v)).reylo_text())).collect::<::std::vec::Vec<_>>())"), "{module}");
         assert!(module.contains(".bind((&&__ReyloText3(&self.title)).reylo_text())"), "{module}");
         for index in [1, 3] {
-            assert!(module.contains(&format!("impl<T:::reylo::Enum>__ReyloTextLabel{index}for&__ReyloText{index}")), "{module}");
+            assert!(module.contains(&format!("impl<T:::core::clone::Clone+::core::convert::Into<::std::string::String>>__ReyloTextInto{index}for&__ReyloText{index}")), "{module}");
+            assert!(module.contains(&format!("impl<T:::reylo::Enum>__ReyloParam{index}forT")), "{module}");
             assert!(module.contains(&format!("__ReyloParam{index}::bound(self.0)")), "{module}");
         }
         assert!(module.contains("theparameter`names`isanarray,andtakesa`Vec`,not`{Self}`"), "{module}");
