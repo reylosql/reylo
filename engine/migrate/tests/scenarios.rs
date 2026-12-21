@@ -4994,6 +4994,7 @@ on!(
     a_not_null_supplied_by_the_pending_schema_needs_no_live_name,
     dev_remembers_the_local_not_null_name_after_two_pushes,
     a_pending_schema_move_preserves_the_not_null_rename_source,
+    an_unqualified_not_null_rename_follows_the_search_path_after_a_move,
     adding_an_existing_column_does_not_supply_its_not_null_name,
     setting_not_null_again_does_not_supply_its_name,
     a_pending_replacement_table_has_its_own_not_null_names,
@@ -7833,6 +7834,43 @@ mod adversarial {
 
     pub async fn a_pending_schema_move_preserves_the_not_null_rename_source(p: P) {
         after_two_pushes(p, "", true).await;
+    }
+
+    pub async fn an_unqualified_not_null_rename_follows_the_search_path_after_a_move(mut p: P) {
+        p.linear();
+        let (users, fill, rename) = ("20261027100000_users.sql", "20261027110000_fill.sql", "20261027120000_rename.sql");
+        p.exec(&format!("alter database {} set search_path = app, public", p.name)).await;
+        p.schema("create schema app; create table app.users (first_name text not null);");
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.exec("insert into app.users values ('before')").await;
+        p.file(users, "create schema app; create table app.users (given text not null); alter table app.users rename column given to first_name;");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        let moved = "create table if not exists app.users (first_name text not null); update app.users set first_name = upper(first_name); alter table app.users set schema public;";
+        p.file(fill, moved);
+        p.file(rename, "alter table users rename constraint users_given_not_null to customer_required;");
+        p.schema("create schema app; create table public.users (first_name text constraint customer_required not null);");
+        let dev = P::new(p.d).await.unwrap();
+        dev.exec(&format!("alter database {} set search_path = app, public", dev.name)).await;
+        let live = std::mem::replace(&mut p.url, dev.url.clone());
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.url = live;
+        p.output();
+        let dry = p.dry_run().await;
+        let deploy = p.migrate().await;
+        assert_eq!(p.history().await, [users], "{}", p.peek());
+        assert_eq!((dry, deploy), (1, 1), "{}", p.peek());
+        assert_eq!(p.dev().await, 1, "{}", p.peek());
+        assert_has!(p.output(), "users_given_not_null");
+        assert_eq!(p.rows("select first_name from app.users").await[0].text("first_name"), "before");
+
+        // Reusing the vacated name hides the moved table again.
+        p.file(fill, &format!("{moved} create table if not exists users (given text not null);"));
+        p.schema("create schema app; create table public.users (first_name text not null); create table app.users (given text constraint customer_required not null);");
+        p.lock(&[users, fill, rename]);
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("comment on constraint customer_required on app.users is null").await;
+        assert_eq!(p.rows("select first_name from public.users").await[0].text("first_name"), "BEFORE");
     }
 
     pub async fn adding_an_existing_column_does_not_supply_its_not_null_name(p: P) {

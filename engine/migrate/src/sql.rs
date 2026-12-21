@@ -649,11 +649,13 @@ fn pg_identifier(tokens: &[Token]) -> Option<&str> {
     matches!(name.kind, TokenKind::Word | TokenKind::Quoted).then_some(name.text.as_str())
 }
 
-/// The relation and what follows it in ALTER TABLE, also for embedded deploy without the parser.
+/// The relation and what follows it in CREATE, ALTER or DROP TABLE, also for embedded deploy without the parser.
 pub(crate) fn pg_table_action(s: &Statement) -> Option<(String, &[Token])> {
     let mut rest = s.tokens.get(2..)?;
     if matches!(rest, [i, e, ..] if i.upper() == "IF" && e.upper() == "EXISTS") {
         rest = &rest[2..];
+    } else if matches!(rest, [i, n, e, ..] if i.upper() == "IF" && n.upper() == "NOT" && e.upper() == "EXISTS") {
+        rest = &rest[3..];
     }
     if rest.first()?.upper() == "ONLY" {
         rest = &rest[1..];

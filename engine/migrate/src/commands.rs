@@ -14454,57 +14454,77 @@ async fn missing_rename_source(db: &mut Db, pending: &[Migration], replay: Optio
     if differences.is_empty() {
         return Ok(None);
     }
-    let schema = db.rows("select current_schema() as schema").await?.first().and_then(|r| r.get("schema")).unwrap_or_default().to_string();
-    // Follow a renamed table back to its live relation. A replacement is new.
-    let mut sources: BTreeMap<Vec<String>, Option<String>> = BTreeMap::new();
-    for m in pending {
-        for s in split_statements(&m.sql, d) {
-            let create = crate::sql::head(&s, 2) == "CREATE TABLE";
-            if !create && !crate::sql::alters_table(&s) {
-                continue;
-            }
-            let Some((table, action)) = crate::sql::pg_table_action(&s) else { continue };
-            let mut key = name_parts(&table, d);
-            if key.len() == 1 {
-                key.insert(0, schema.clone());
-            }
-            if create {
-                sources.insert(key, None);
-                continue;
-            }
-            let source = sources.entry(key.clone()).or_insert(Some(table));
-            let moved = match action {
-                [rename, to, name] if rename.upper() == "RENAME" && to.upper() == "TO" => Some((key.len() - 1, name)),
-                [set, schema, name] if set.upper() == "SET" && schema.upper() == "SCHEMA" => Some((0, name)),
-                _ => None,
+    let statements: Vec<_> = pending.iter().flat_map(|m| split_statements(&m.sql, d).into_iter().map(move |s| (m, s))).collect();
+    let mut tables = BTreeSet::new();
+    let mut actions = Vec::new();
+    for (m, s) in &statements {
+        let kind = crate::sql::head(s, 2);
+        if !matches!(kind.as_str(), "CREATE TABLE" | "ALTER TABLE" | "DROP TABLE") {
+            continue;
+        }
+        let Some((table, action)) = crate::sql::pg_table_action(s) else { continue };
+        let key = name_parts(&table, d);
+        tables.insert(literal(key.last().unwrap()));
+        actions.push((m, kind, key, action));
+    }
+    // CREATE uses the current schema. ALTER finds the first relation still
+    // present on the search path, including after a move. Keep each table's
+    // original qualified name; a new table hides later matches.
+    let path = db.rows("select s as ns, s = current_schema() as first from unnest(current_schemas(true)) with ordinality p(s, i) order by i").await?;
+    let names = tables.into_iter().collect::<Vec<_>>().join(", ");
+    let mut sources: BTreeMap<Vec<String>, Option<String>> = db.rows(&format!("select n.nspname as ns, c.relname as name, format('%I.%I', n.nspname, c.relname) as source
+        from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relname in ({names})")).await?.iter()
+        .map(|r| (vec![r.text("ns").to_string(), r.text("name").to_string()], Some(r.text("source").to_string()))).collect();
+    for (m, kind, mut key, action) in actions {
+        if key.len() == 1 {
+            let ns = if kind == "CREATE TABLE" {
+                path.iter().find(|r| r.flag("first"))
+            } else {
+                path.iter().find(|r| sources.contains_key(&vec![r.text("ns").to_string(), key[0].clone()]))
             };
-            if let Some((part, name)) = moved {
+            let Some(ns) = ns else { continue };
+            key.insert(0, ns.text("ns").to_string());
+        }
+        if kind == "CREATE TABLE" {
+            sources.entry(key).or_insert(None);
+            continue;
+        }
+        if kind == "DROP TABLE" {
+            sources.remove(&key);
+            continue;
+        }
+        let moved = match action {
+            [rename, to, name] if rename.upper() == "RENAME" && to.upper() == "TO" => Some((key.len() - 1, name)),
+            [set, schema, name] if set.upper() == "SET" && schema.upper() == "SCHEMA" => Some((0, name)),
+            _ => None,
+        };
+        if let Some((part, name)) = moved {
+            if let Some(source) = sources.remove(&key) {
                 key[part] = unquoted(&name.text, d);
-                let moved = source.take();
-                sources.insert(key, moved);
-                continue;
+                sources.insert(key, source);
             }
-            let (Some(source), Some((old, _))) = (source, constraint_rename(action)) else { continue };
-            let name = unquoted(old, d);
-            if !differences.iter().any(|diff| diff.expected == name) {
-                continue;
-            }
-            // A name may have been reused on a different column. The constraint
-            // the replay names must itself have that name, not just its table.
-            let sql = format!("select oid::text as id, conname from pg_constraint where conrelid = to_regclass({})", literal(source));
-            let constraints = db.rows(&sql).await?;
-            if let Some(diff) = differences.iter().find(|diff| diff.expected == name && constraints.iter().any(|r| r.text("id") == diff.oid)) {
-                let problem = if constraints.iter().any(|r| r.text("conname") == name) {
-                    let column = &diff.column;
-                    let local = crate::db::ident(&diff.local);
-                    Problem::new("missing-rename-source", format!("Migration {} renames {old} on {source}, which belongs to another constraint on this database", m.name))
-                        .note(format!("Migration replay expects {old} to be the NOT NULL constraint on {column}, which is named {local} on this database. Local constraint names must match the replay. Rename the conflicting constraint to its expected name (using an unused temporary name if needed), then rename {local} to {old}."))
-                } else {
-                    Problem::new("missing-rename-source", format!("Pending migration {} renames constraint {old} on {source}, which is missing on this database", m.name))
-                        .note(format!("Earlier development pushes can leave a different generated name on this database. Rename the constraint to {old} first."))
-                };
-                return Ok(Some(problem.fix("Record the updated fingerprint, then deploy", &["reylo migrate history push", "reylo migrate deploy"])));
-            }
+            continue;
+        }
+        let (Some(Some(source)), Some((old, _))) = (sources.get(&key), constraint_rename(action)) else { continue };
+        let name = unquoted(old, d);
+        if !differences.iter().any(|diff| diff.expected == name) {
+            continue;
+        }
+        // A name may have been reused on a different column. The constraint
+        // the replay names must itself have that name, not just its table.
+        let sql = format!("select oid::text as id, conname from pg_constraint where conrelid = to_regclass({})", literal(source));
+        let constraints = db.rows(&sql).await?;
+        if let Some(diff) = differences.iter().find(|diff| diff.expected == name && constraints.iter().any(|r| r.text("id") == diff.oid)) {
+            let problem = if constraints.iter().any(|r| r.text("conname") == name) {
+                let column = &diff.column;
+                let local = crate::db::ident(&diff.local);
+                Problem::new("missing-rename-source", format!("Migration {} renames {old} on {source}, which belongs to another constraint on this database", m.name))
+                    .note(format!("Migration replay expects {old} to be the NOT NULL constraint on {column}, which is named {local} on this database. Local constraint names must match the replay. Rename the conflicting constraint to its expected name (using an unused temporary name if needed), then rename {local} to {old}."))
+            } else {
+                Problem::new("missing-rename-source", format!("Pending migration {} renames constraint {old} on {source}, which is missing on this database", m.name))
+                    .note(format!("Earlier development pushes can leave a different generated name on this database. Rename the constraint to {old} first."))
+            };
+            return Ok(Some(problem.fix("Record the updated fingerprint, then deploy", &["reylo migrate history push", "reylo migrate deploy"])));
         }
     }
     Ok(None)
