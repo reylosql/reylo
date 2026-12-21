@@ -5113,7 +5113,7 @@ on!(Mysql, mysql_rules_refuse_int_keys);
 on!(Sqlite, sqlite_rules_refuse_unindexed_foreign_keys, sqlite_foreign_key_indexes);
 on!(Sqlserver, sqlserver_rules_refuse_int_keys_and_unindexed_foreign_keys, sqlserver_foreign_key_indexes);
 on!(Sqlserver, schema_rules_skip_temporal_history);
-on!(Postgres, retargeted_foreign_key, duplicate_expressions);
+on!(Postgres, retargeted_foreign_key, duplicate_expressions, duplicate_index_beside_a_unique_key);
 on!(Sqlite, sqlite_rowid_lookup, forward_foreign_key);
 
 mod on_sqlite {
@@ -7208,6 +7208,32 @@ mod adversarial {
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "rename", &rename, log).await).await, 0, "{}", p.peek());
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
         assert!(!p.output().contains("no matching index"));
+    }
+
+    pub async fn duplicate_index_beside_a_unique_key(mut p: P) {
+        if p.rows("select 1 where current_setting('server_version_num')::int >= 150000").await.is_empty() {
+            return;
+        }
+        p.held_to_every_rule();
+        let table = "create table items (id int primary key, ref int, constraint by_ref unique nulls not distinct (ref));";
+        let sql = format!("{table} create index extra on items(ref);");
+        p.schema(&sql);
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "items", &Default::default(), log).await).await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"This migration adds a redundant index: extra, as by_ref");
+        assert!(p.files().is_empty());
+        assert_eq!(p.db_push().await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"This push adds a redundant index: extra, as by_ref");
+        let file = "20261027100000_items.sql";
+        p.file(file, &sql);
+        assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"adds a redundant index: extra, as by_ref");
+        assert!(p.try_rows("select * from items").await.is_err());
+        // A different order or a second uniqueness constraint isn't a redundant plain index.
+        let distinct = format!("{table} create index extra on items(ref nulls first); create unique index also_unique on items(ref);");
+        p.file(file, &distinct);
+        p.schema(&distinct);
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert!(!p.output().contains("redundant index"));
     }
 
     pub async fn duplicate_expressions(mut p: P) {

@@ -452,7 +452,8 @@ fn postgres() -> Vec<(Rule, String)> {
             Rule::DuplicateIndex,
             // Of two indexes with the same columns, operator classes, order, expressions, predicate
             // and method, flag a plain one beside a unique one, else the later plain name.
-            // Never advise dropping an index enforcing a constraint.
+            // Only the plain one can be redundant. How a unique one treats nulls when
+            // enforcing uniqueness doesn't change which keys it can look up.
             format!(
                 "select format('%I.%I', n.nspname, c.relname) as tbl, x.relname as idx,
                    format('%s:%s', c.oid, i.indkey) as physical, format('%s, as %s', i.indexrelid::regclass, j.indexrelid::regclass) as shown,
@@ -474,7 +475,6 @@ fn postgres() -> Vec<(Rule, String)> {
                    and j.indoption::text = i.indoption::text and not i.indisexclusion and not j.indisexclusion and i.indisvalid and j.indisvalid
                    and coalesce(pg_get_expr(j.indexprs, j.indrelid), '') = coalesce(pg_get_expr(i.indexprs, i.indrelid), '')
                    and coalesce(pg_get_expr(j.indpred, j.indrelid), '') = coalesce(pg_get_expr(i.indpred, i.indrelid), '')
-                   and coalesce(to_jsonb(j) ->> 'indnullsnotdistinct', '') = coalesce(to_jsonb(i) ->> 'indnullsnotdistinct', '')
                  join pg_class y on y.oid = j.indexrelid and y.relam = x.relam
                  where {tables} and not i.indisunique and (j.indisunique or x.relname > y.relname)"
             ),
