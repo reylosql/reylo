@@ -68,6 +68,8 @@ pub struct Project {
     /// The working directory, which paths in messages are written from.
     cwd: PathBuf,
     pub config: config::Project,
+    #[doc(hidden)]
+    pub migrate_allow: Vec<String>,
     env_files: Vec<PathBuf>,
     /// What each of `env_files` set, read once as the project was resolved, so that every value
     /// taken from them, a command's environment included, agrees with the file's.
@@ -318,6 +320,7 @@ impl Project {
             return Err(format!("{} are both project files; keep one.", both.iter().map(|p| shown(cwd, p)).collect::<Vec<_>>().join(" and ")).into());
         }
         let mut config = config::Project::default();
+        let mut migrate_allow = Vec::new();
         let in_root = |files: Option<Vec<String>>| -> Vec<PathBuf> { files.unwrap_or_else(|| DEFAULT_ENV_FILES.iter().map(|s| s.to_string()).collect()).iter().map(|f| root.join(f)).collect() };
         let mut env_files = in_root(None);
         let mut env_file_values = None;
@@ -339,7 +342,7 @@ impl Project {
             env_files = in_root(config::env_files(&text, &env).map_err(|e| refused(e, &[]))?);
             let values: Vec<HashMap<String, String>> = env_files.iter().map(|p| read_env_file(p)).collect();
             let files = file_variables(&values);
-            config = config::read(&text, config::Variables { environment: Some(&env), files: Some(&files) }).map_err(|e| refused(e, &env_files))?;
+            (config, migrate_allow) = config::read_with_rules(&text, config::Variables { environment: Some(&env), files: Some(&files) }).map_err(|e| refused(e, &env_files))?;
             env_file_values = Some(values);
         }
         let env_file_values = env_file_values.unwrap_or_else(|| env_files.iter().map(|p| read_env_file(p)).collect());
@@ -359,7 +362,7 @@ impl Project {
             }
         }
         let package = package_dir(from, &env).unwrap_or_else(|| root.clone());
-        Ok(Project { file, root, package, cwd: cwd.to_path_buf(), config, env_files, env_file_values, markers, env })
+        Ok(Project { file, root, package, cwd: cwd.to_path_buf(), config, migrate_allow, env_files, env_file_values, markers, env })
     }
 
     /// The `.env` files the project reads, in the order a variable is looked up in them.

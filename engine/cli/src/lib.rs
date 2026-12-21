@@ -243,7 +243,7 @@ struct Args {
 
 /// Every schema rule's name, for a message that lists them.
 fn rule_names() -> String {
-    reylo_migrate::lint::Rule::ALL.iter().map(|r| r.name()).collect::<Vec<_>>().join(", ")
+    reylo_migrate::schema_rule_names().collect::<Vec<_>>().join(", ")
 }
 
 /// The names a `--drop` value lists, split at each comma outside a quoted name, as a name with a
@@ -315,7 +315,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
 
 /// The project's settings for these commands, `--url` over the file; each needs a database.
 /// `schema` is how the command reads the project's schema ([`SchemaRead`]).
-fn settings(args: &Args, schema: SchemaRead) -> Result<Options, String> {
+fn settings(args: &Args, schema: SchemaRead, check_rules: bool) -> Result<(Options, Vec<String>), String> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let project = Project::resolve(&cwd, environment())?;
     let url = match args.values.get("url") {
@@ -329,14 +329,16 @@ fn settings(args: &Args, schema: SchemaRead) -> Result<Options, String> {
     let exclude = project.exclude()?;
     reylo_migrate::exclude::check(exclude, dialect)?;
     let shadow_url = project.shadow_url()?.map(str::to_string);
-    let allow = project.config.migrate.allow.clone();
-    if let Some(name) = allow.iter().find(|n| reylo_migrate::lint::Rule::named(n).is_none()) {
-        return Err(format!("migrate.allow names no rule {name}: the rules are {}", rule_names()));
+    if check_rules {
+        project.need("migrate.allow")?;
+        if let Some(name) = project.migrate_allow.iter().find(|n| !reylo_migrate::schema_rule_names().any(|r| r == n.as_str())) {
+            return Err(format!("migrate.allow names no rule {name}: the rules are {}", rule_names()));
+        }
     }
     // The project's own files, in the directory `dir` names (`reylo`).
     let home = project.home()?;
     let schema_sql = home.join("schema.sql");
-    Ok(Options {
+    Ok((Options {
         url,
         shadow_url,
         dir: home.join("migrations"),
@@ -348,9 +350,8 @@ fn settings(args: &Args, schema: SchemaRead) -> Result<Options, String> {
         embedded: None,
         exclude: exclude.clone(),
         strict_checks: project.config.migrate.strict_checks.unwrap_or(true),
-        allow,
         drift_check: true,
-    })
+    }, project.migrate_allow))
 }
 
 /// How a command reads the project's schema.
@@ -526,7 +527,7 @@ fn group_command_checked(group: &str, args: &[String]) -> Result<i32, String> {
         if !matches!(command, "migrate new" | "db push") {
             return refused("--allow");
         }
-        if let Some(name) = parsed.allows.iter().find(|n| reylo_migrate::lint::Rule::named(n).is_none()) {
+        if let Some(name) = parsed.allows.iter().find(|n| !reylo_migrate::schema_rule_names().any(|r| r == n.as_str())) {
             let why = if name.is_empty() { "--allow needs a rule name".to_string() } else { format!("--allow names no rule {name}: the rules are {}", rule_names()) };
             return Ok(usage_error(group, args, &format!("reylo {group}: {why}"), ""));
         }
@@ -597,7 +598,8 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
         "migrate deploy" => SchemaRead::WithoutCommands,
         _ => SchemaRead::Never,
     };
-    let opts = settings(parsed, schema)?;
+    let check_rules = matches!(command, "migrate new" | "db push") || (command == "migrate deploy" && has("dry-run"));
+    let (opts, allow) = settings(parsed, schema, check_rules)?;
     let opts = Options { drift_check: !has("no-drift-check"), ..opts };
     // A run holds a session, which a transaction pooler shares out; `reylo run` holds none.
     for (url, key) in std::iter::once((&opts.url, "direct_url")).chain(opts.shadow_url.as_ref().map(|u| (u, "shadow_url"))) {
@@ -624,7 +626,7 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
     let in_ci = ci(std::env::var_os("CI").as_deref());
     let mut log = log;
     let rt = runtime();
-    let result = rt.block_on(in_scope(&parsed, &opts, matches!(command, "migrate dev" | "migrate new" | "db push" | "db reset" | "db wipe"), async {
+    let run = in_scope(&parsed, &opts, matches!(command, "migrate dev" | "migrate new" | "db push" | "db reset" | "db wipe"), async {
         match command {
             "migrate init" => reylo_migrate::init(&opts, &parsed.schemas, &mut log).await,
             "migrate new" => {
@@ -635,7 +637,7 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
                 } else {
                     None
                 };
-                let choices = reylo_migrate::Choices { drop: parsed.drops.clone(), rename: parsed.renames.clone(), blocking: has("blocking"), strict_checks, allow: parsed.allows.clone() };
+                let choices = reylo_migrate::Choices { drop: parsed.drops.clone(), rename: parsed.renames.clone(), blocking: has("blocking"), strict_checks };
                 reylo_migrate::create(&opts, parsed.rest.first().map(String::as_str).unwrap_or_default(), &choices, &mut log).await
             }
             "migrate history push" => reylo_migrate::history_push(&opts, &mut log).await,
@@ -647,7 +649,7 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
             "migrate deploy" if has("dry-run") => reylo_migrate::dry_run_then(&opts, then, &mut log).await,
             "migrate deploy" => reylo_migrate::deploy(&opts, &mut log).await,
             "db push" => {
-                let push = reylo_migrate::Push { choices: reylo_migrate::Choices { drop: parsed.drops.clone(), rename: parsed.renames.clone(), allow: parsed.allows.clone(), ..Default::default() }, force: has("force") };
+                let push = reylo_migrate::Push { choices: reylo_migrate::Choices { drop: parsed.drops.clone(), rename: parsed.renames.clone(), ..Default::default() }, force: has("force") };
                 if has("watch") {
                     reylo_migrate::db_push_watch(&opts, in_ci, &push, None, &mut log).await
                 } else {
@@ -666,7 +668,8 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
             "db wipe" => reylo_migrate::db_wipe(&opts, in_ci, &mut log).await,
             other => Err(reylo_migrate::Error::new(format!("unknown command {other}"))),
         }
-    }));
+    });
+    let result = if check_rules { rt.block_on(reylo_migrate::with_schema_rules(allow, parsed.allows.clone(), run)) } else { rt.block_on(run) };
     result.map_err(|e| e.message)
 }
 
@@ -887,7 +890,7 @@ fn run_command(args: &[String]) -> Result<i32, String> {
         },
         None => run_output::Format::Table,
     };
-    let opts = settings(&parsed, SchemaRead::Never)?;
+    let (opts, _) = settings(&parsed, SchemaRead::Never, false)?;
     let mut items: Vec<(String, String)> = parsed.rest.iter().map(|sql| (if sql.chars().count() > 60 { format!("{}…", sql.chars().take(57).collect::<String>()) } else { sql.clone() }, sql.clone())).collect();
     for f in &parsed.files {
         let sql = std::fs::read_to_string(Path::new(f)).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { format!("no file {f}") } else { format!("can't read {f}: {}", e.kind()) })?;

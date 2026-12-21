@@ -1125,18 +1125,22 @@ pub fn plan(from: &Schema, to: &Schema, alterer: &dyn Alterer) -> Plan {
     plan_with(from, to, alterer, &[], &BTreeSet::new())
 }
 
-/// The plan from `from` to `to`, with the columns `renames` names (each an old column's id and a new
-/// one's, in one table) renamed whatever their definitions: a rename the person writing the
-/// migration states, which may change the column's type as well; and the columns `dropped` names
-/// dropped, never guessed renamed.
-pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stated: &[(String, String)], dropped: &BTreeSet<String>) -> Plan {
-    if from.grants_unread || to.grants_unread {
-        let without = |s: &Schema| Schema { objects: s.objects.iter().filter(|(_, o)| o.kind != Some(Kind::Grant)).map(|(k, o)| (k.clone(), o.clone())).collect(), grants_unread: false, ..s.clone() };
-        return plan_with(&without(from), &without(to), alterer, renames_stated, dropped);
-    }
-    alterer.know(from, to);
-    let (links_from, links_to) = (Links::of(from), Links::of(to));
-    let (dependents, goers) = (&links_from.dependents, &links_from.goers);
+struct ColumnChoices {
+    decided: BTreeMap<String, (String, bool)>,
+    followers: BTreeSet<String>,
+    stated: BTreeSet<String>,
+    across: Vec<(String, String)>,
+}
+
+/// What the planner will rename, before any statement runs. Schema checks must use
+/// exactly these pairs, not infer a second set from the findings that changed.
+pub(crate) fn column_renames(from: &Schema, to: &Schema, stated: &[(String, String)], dropped: &BTreeSet<String>) -> BTreeMap<String, String> {
+    choose_columns(&Links::of(from), to, stated, dropped).decided.into_iter().map(|(new, (old, _))| (old, new)).collect()
+}
+
+fn choose_columns(links_from: &Links<'_>, to: &Schema, renames_stated: &[(String, String)], dropped: &BTreeSet<String>) -> ColumnChoices {
+    let from = links_from.schema;
+    let dependents = &links_from.dependents;
     // The renames are decided first, once, for this planner and for the alterer, whose table
     // statements (MySQL's alter table, SQLite's rebuild) write them. A column that goes while one of
     // the same definition comes, alone in its table with that definition, is renamed, keeping its
@@ -1224,6 +1228,22 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
         }
     }
     follow(&mut decided, &mut followers);
+    ColumnChoices { decided, followers, stated, across }
+}
+
+/// The plan from `from` to `to`, with the columns `renames` names (each an old column's id and a new
+/// one's, in one table) renamed whatever their definitions: a rename the person writing the
+/// migration states, which may change the column's type as well; and the columns `dropped` names
+/// dropped, never guessed renamed.
+pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stated: &[(String, String)], dropped: &BTreeSet<String>) -> Plan {
+    if from.grants_unread || to.grants_unread {
+        let without = |s: &Schema| Schema { objects: s.objects.iter().filter(|(_, o)| o.kind != Some(Kind::Grant)).map(|(k, o)| (k.clone(), o.clone())).collect(), grants_unread: false, ..s.clone() };
+        return plan_with(&without(from), &without(to), alterer, renames_stated, dropped);
+    }
+    alterer.know(from, to);
+    let (links_from, links_to) = (Links::of(from), Links::of(to));
+    let (dependents, goers) = (&links_from.dependents, &links_from.goers);
+    let ColumnChoices { decided, followers, stated, across } = choose_columns(&links_from, to, renames_stated, dropped);
     alterer.schemas(from, to);
     alterer.decide(&decided.iter().map(|(new, (old, _))| (old.clone(), new.clone())).collect::<Vec<_>>());
 

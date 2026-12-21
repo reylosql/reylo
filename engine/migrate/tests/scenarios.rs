@@ -43,9 +43,9 @@ struct P {
     server: Option<Sqld>,
     /// What the project file's `migrate.exclude` leaves out.
     exclude: reylo_engine_core::config::Exclude,
-    /// The schema rules the project file's `migrate.allow` allows: every one, but in a scenario about
-    /// them ([`P::held_to_every_rule`]).
-    rules: Vec<String>,
+    /// The CLI checks, where a scenario exercises them: project and next-command exceptions.
+    rules: Option<Vec<String>>,
+    allow: Vec<String>,
     /// Its hold of [`SERVER`], for the rest of the scenario.
     holds: Option<Box<dyn Send>>,
 }
@@ -213,7 +213,7 @@ impl P {
             Dialect::Sqlite => Types { id: "integer primary key", text: "text", int: "integer" },
             Dialect::Sqlserver => Types { id: "bigint identity(1, 1) primary key", text: "nvarchar(200)", int: "bigint" },
         };
-        Some(P { d, dir, url, name, lines: vec![], t, strict: false, server: None, exclude: Default::default(), rules: every_rule(), holds: None })
+        Some(P { d, dir, url, name, lines: vec![], t, strict: false, server: None, exclude: Default::default(), rules: None, allow: vec![], holds: None })
     }
 
     /// A project and, fresh, the one database pg_cron makes itself in: the one `cron.database_name`
@@ -267,7 +267,7 @@ impl P {
             Dialect::Sqlite => (format!("sqlite:{}", dir.join("dev.db").display()), None),
             _ => (p.url.clone(), None),
         };
-        P { d: p.d, dir, url, name: p.name.clone(), lines: vec![], t, strict: p.strict, server, exclude: p.exclude.clone(), rules: p.rules.clone(), holds: None }
+        P { d: p.d, dir, url, name: p.name.clone(), lines: vec![], t, strict: p.strict, server, exclude: p.exclude.clone(), rules: p.rules.clone(), allow: vec![], holds: None }
     }
 
     fn opts(&self) -> Options {
@@ -283,7 +283,6 @@ impl P {
             embedded: None,
             exclude: self.exclude.clone(),
             strict_checks: true,
-            allow: self.rules.clone(),
             drift_check: true,
         }
     }
@@ -301,7 +300,13 @@ impl P {
         // build gives each await of it in a scenario a stack slot of its own, so a long scenario's
         // frame outgrew the test thread's 2 MiB.
         let exclude = opts.exclude.clone();
-        let code = Box::pin(reylo_migrate::exclude::scope(exclude, f(&opts, &mut |l: &str| lines.push(l.to_string())))).await.unwrap_or_else(|e| panic!("refused to start: {e}"));
+        let mut log = |l: &str| lines.push(l.to_string());
+        let run = Box::pin(reylo_migrate::exclude::scope(exclude, f(&opts, &mut log)));
+        let result = match &self.rules {
+            Some(project) => reylo_migrate::with_schema_rules(project.clone(), std::mem::take(&mut self.allow), run).await,
+            None => run.await,
+        };
+        let code = result.unwrap_or_else(|e| panic!("refused to start: {e}"));
         self.lines = lines;
         code
     }
@@ -423,7 +428,7 @@ impl P {
 
     /// Holds the scenario to every schema rule, as a project with no `migrate.allow` is.
     fn held_to_every_rule(&mut self) {
-        self.rules.clear();
+        self.rules = Some(vec![]);
     }
 
     fn file(&self, name: &str, sql: &str) {
@@ -533,11 +538,6 @@ fn has(text: &str, pattern: &str) -> bool {
     regex::Regex::new(pattern).unwrap().is_match(text)
 }
 
-/// Every schema rule's name, as `migrate.allow` would list them all.
-fn every_rule() -> Vec<String> {
-    reylo_migrate::lint::Rule::ALL.iter().map(|r| r.name().to_string()).collect()
-}
-
 macro_rules! assert_has {
     ($text:expr, $pattern:expr) => {{
         let text = $text;
@@ -613,6 +613,8 @@ macro_rules! for_each_dialect {
 
 for_each_dialect!(
     a_change_that_breaks_a_schema_rule_is_refused_until_allowed,
+    schema_rules_follow_the_finding_not_the_name,
+    schema_rules_follow_columns_and_foreign_keys,
     dev_that_fails_on_a_locked_migration_keeps_the_lock,
     dev_that_fails_on_a_draft_locks_the_drafts_that_ran,
     the_undo_of_a_change_by_hand_leaves_what_db_push_made,
@@ -5072,7 +5074,8 @@ on!(
     deploy_analyzes_a_retyped_column_under_forced_row_security,
 );
 on!(Mysql, a_migration_that_names_a_database_is_refused);
-on!(Postgres, postgres_rules_refuse_int_keys_unindexed_foreign_keys_timestamps_and_json);
+on!(Postgres, postgres_rules_refuse_int_keys_and_unindexed_foreign_keys_but_warn_on_types);
+on!(Postgres, schema_rules_warn_on_types_and_follow_schema_moves);
 on!(Mysql, mysql_rules_refuse_int_keys);
 on!(Sqlite, sqlite_rules_refuse_unindexed_foreign_keys);
 on!(Sqlserver, sqlserver_rules_refuse_int_keys_and_unindexed_foreign_keys);
@@ -6869,6 +6872,95 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
     }
 }
 
+async fn schema_rules_follow_columns_and_foreign_keys(mut p: P) {
+    p.held_to_every_rule();
+    let (first, second, old, new, rename) = if p.d == Dialect::Mysql {
+        ("create table logs (id int auto_increment primary key);", "create table logs (num int auto_increment primary key);", "logs.id", "num", "alter table logs change column id num int auto_increment;")
+    } else {
+        let rename = if p.d == Dialect::Sqlserver { "exec sp_rename N'logs.owner_id', N'person_id', N'COLUMN';" } else { "alter table logs rename column owner_id to person_id;" };
+        ("create table users (id int primary key); create table logs (id int primary key, owner_id int references users(id));",
+         "create table users (id int primary key); create table logs (id int primary key, person_id int references users(id));", "logs.owner_id", "person_id", rename)
+    };
+    p.schema(first);
+    p.file("20261027100000_create.sql", first);
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.output();
+    let second = if p.d == Dialect::Postgres { second.replace("person_id int references", "person_id int constraint logs_owner_id_fkey references") } else { second.to_string() };
+    p.schema(&second);
+    p.file("20261027100001_rename.sql", rename);
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    p.output();
+    std::fs::remove_file(p.dir.join("migrations/20261027100001_rename.sql")).unwrap();
+    let choices = reylo_migrate::Choices { rename: vec![(old.into(), new.into())], ..Default::default() };
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "rename", &choices, log).await).await, 0, "{}", p.peek());
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    // A push starts at the applied history, without pending files.
+    for file in p.files().into_iter().filter(|f| f != "20261027100000_create.sql") {
+        std::fs::remove_file(p.dir.join("migrations").join(file)).unwrap();
+    }
+    assert_eq!(p.db_push_with(&reylo_migrate::Push { choices, force: false }).await, 0, "{}", p.peek());
+    assert!(p.try_rows(&format!("select {new} from logs")).await.is_ok());
+}
+
+async fn schema_rules_follow_the_finding_not_the_name(mut p: P) {
+    p.held_to_every_rule();
+    let logs = "create table logs (line varchar(40));";
+    let events = "create table events (line varchar(40));";
+    let create = "20261027100000_create.sql";
+    let rename = "20261027100001_move.sql";
+    let allow = "-- allow: missing-primary-key\n";
+    let movement = "alter table logs rename to events;";
+    p.schema(events);
+    for (a, b, exit) in [(allow, "", 0), ("", allow, 1), ("", "", 1)] {
+        p.file(create, &format!("{a}{logs}"));
+        p.file(rename, &format!("{b}{movement}"));
+        assert_eq!(p.dry_run().await, exit, "{}", p.peek());
+        let out = p.output();
+        assert_has!(&out, r"_create\.sql\n      [!✗] adds a table with no primary key: events");
+        assert!(!out.contains("_move.sql adds a table"), "{out}");
+    }
+    // An unrelated replacement, even with the old name and shape, is a new finding.
+    p.file(create, &format!("{allow}{logs}"));
+    p.file(rename, "drop table logs;");
+    p.file("20261027100002_again.sql", logs);
+    p.schema(logs);
+    assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+    assert_has!(p.output(), r"_again\.sql adds a table with no primary key");
+    std::fs::remove_file(p.dir.join("migrations/20261027100002_again.sql")).unwrap();
+    // Even without a catalog object id or a file boundary, a drop ends the old exception.
+    if matches!(p.d, Dialect::Mysql | Dialect::Sqlite) {
+        p.file(rename, &format!("drop table logs; {logs}"));
+        assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+        if p.d == Dialect::Mysql {
+            // MySQL must use the two-file version above: each DDL statement commits.
+            assert_has!(p.output(), r"It has 2 DDL statements, and MySQL commits each on its own");
+        } else {
+            assert_has!(p.output(), r"_move\.sql adds a table with no primary key");
+        }
+    }
+    std::fs::remove_file(p.dir.join("migrations").join(rename)).unwrap();
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.output();
+    p.exec("insert into logs values ('kept');").await;
+    p.file(rename, movement);
+    p.schema(events);
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    assert!(!p.output().contains("no primary key"));
+    std::fs::remove_file(p.dir.join("migrations").join(rename)).unwrap();
+    let choices = reylo_migrate::Choices { rename: vec![("logs".into(), "events".into())], ..Default::default() };
+    let push = reylo_migrate::Push { choices: choices.clone(), force: false };
+    p.schema(&format!("{events} create table unrelated (body int);"));
+    assert_eq!(p.db_push_with(&push).await, 1, "{}", p.peek());
+    assert_has!(p.output(), r"This push adds a table with no primary key: unrelated");
+    assert_eq!(p.rows("select line from logs").await[0].text("line"), "kept");
+    assert!(p.try_rows("select line from events").await.is_err());
+    p.schema(events);
+    assert_eq!(p.db_push_with(&push).await, 0, "{}", p.peek());
+    assert_eq!(p.rows("select line from events").await[0].text("line"), "kept");
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "move", &choices, log).await).await, 0, "{}", p.peek());
+    assert!(!p.output().contains("no primary key"));
+}
+
 /// What a change adds that breaks a schema rule is refused by `migrate new`, `db push` and the dry
 /// run, until `--allow`, a migration's `-- allow:` line or the project file allows it; what the schema
 /// broke before is never held against a change.
@@ -6892,8 +6984,8 @@ async fn a_change_that_breaks_a_schema_rule_is_refused_until_allowed(mut p: P) {
     assert_has!(&out, r"reylo migrate new events --allow missing-primary-key");
     assert!(!out.contains("logs"), "{out}");
     assert!(written(&p, "events").is_empty(), "nothing is written");
-    let allow = |rules: &[&str]| reylo_migrate::Choices { allow: rules.iter().map(|r| r.to_string()).collect(), ..Default::default() };
-    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "events", &allow(&["missing-primary-key"]), log).await).await, 0, "{}", p.peek());
+    p.allow = vec!["missing-primary-key".into()];
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "events", &Default::default(), log).await).await, 0, "{}", p.peek());
     assert_has!(p.output(), r"! adds a table with no primary key: events, which --allow missing-primary-key allows");
     assert!(written(&p, "events")[0].starts_with("-- allow: missing-primary-key\n"), "{:?}", written(&p, "events"));
     // The dry run reads the file's line.
@@ -6906,7 +6998,8 @@ async fn a_change_that_breaks_a_schema_rule_is_refused_until_allowed(mut p: P) {
     p.schema(&v3);
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "email", &Default::default(), log).await).await, 1, "{}", p.peek());
     assert_has!(p.output(), r"✗ This migration adds a redundant index: users_email_b, as users_email_a");
-    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "email", &allow(&["duplicate-index"]), log).await).await, 0, "{}", p.peek());
+    p.allow = vec!["duplicate-index".into()];
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "email", &Default::default(), log).await).await, 0, "{}", p.peek());
     p.output();
     assert_eq!(p.dry_run().await, 0, "{}", p.peek());
     assert_has!(p.output(), r"adds a redundant index: users_email_b, as users_email_a, which it allows");
@@ -6921,7 +7014,7 @@ async fn a_change_that_breaks_a_schema_rule_is_refused_until_allowed(mut p: P) {
     assert_has!(&out, r"_audit\.sql\n      ✗ adds a table with no primary key: audit");
     assert_has!(&out, r"✗ 20991231000000_audit\.sql adds a table with no primary key");
     assert_has!(&out, r"\n    -- allow: missing-primary-key");
-    p.rules = vec!["missing-primary-key".into()];
+    p.rules = Some(vec!["missing-primary-key".into()]);
     assert_eq!(p.dry_run().await, 0, "{}", p.peek());
     assert!(!p.output().contains("no primary key"));
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
@@ -6938,7 +7031,8 @@ async fn a_change_that_breaks_a_schema_rule_is_refused_until_allowed(mut p: P) {
     assert_eq!(p.run(async |o, log| reylo_migrate::db_push_watch(o, false, &Default::default(), Some(1), log).await).await, 1, "{}", p.peek());
     assert_has!(p.output(), r"reylo db push --watch --allow missing-primary-key");
     assert!(p.try_rows("select body from notes").await.is_err());
-    assert_eq!(p.db_push_with(&reylo_migrate::Push { choices: allow(&["missing-primary-key"]), ..Default::default() }).await, 0, "{}", p.peek());
+    p.allow = vec!["missing-primary-key".into()];
+    assert_eq!(p.db_push().await, 0, "{}", p.peek());
     assert_has!(p.output(), r"! adds a table with no primary key: notes, which --allow missing-primary-key allows");
     assert!(p.try_rows("select body from notes").await.is_ok());
 }
@@ -6946,10 +7040,33 @@ async fn a_change_that_breaks_a_schema_rule_is_refused_until_allowed(mut p: P) {
 mod adversarial {
     use super::*;
 
+    pub async fn schema_rules_warn_on_types_and_follow_schema_moves(mut p: P) {
+        p.held_to_every_rule();
+        let logs = "create table logs (id bigint primary key, at timestamp, doc json);";
+        p.schema(logs);
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"! This push adds a json column: logs.doc");
+        p.exec("drop table logs;").await;
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "logs", &Default::default(), log).await).await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"! This migration adds a timestamp without a time zone: logs.at");
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"! adds a json column: logs.doc");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.output();
+        let moved = "create schema audit; create table audit.logs (id bigint primary key, at timestamp, doc json);";
+        p.schema(moved);
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "move", &Default::default(), log).await).await, 0, "{}", p.peek());
+        let out = p.output();
+        assert!(!out.contains("json column") && !out.contains("without a time zone"), "{out}");
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        let out = p.output();
+        assert!(!out.contains("json column") && !out.contains("without a time zone"), "{out}");
+    }
+
     /// Postgres's rules beside a primary key's: a key that counts in a 32-bit integer, by identity or
     /// a sequence's default; a foreign key no index leads with; a timestamp without a time zone; a json
     /// column. Each is held to what a change adds: dropping the index a foreign key had adds one.
-    pub async fn postgres_rules_refuse_int_keys_unindexed_foreign_keys_timestamps_and_json(mut p: P) {
+    pub async fn postgres_rules_refuse_int_keys_and_unindexed_foreign_keys_but_warn_on_types(mut p: P) {
         p.held_to_every_rule();
         let v1 = "create table users (id bigint generated always as identity primary key, email text);";
         p.schema(v1);
@@ -6961,9 +7078,9 @@ mod adversarial {
         let out = p.output();
         assert_has!(&out, r"✗ This migration adds 2 auto-numbered keys narrower than bigint\n    orders\.id\n    orders\.n\n");
         assert_has!(&out, r"✗ This migration adds a foreign key with no index: orders \(user_id\) → users\n");
-        assert_has!(&out, r"✗ This migration adds 2 timestamps without a time zone\n    orders\.at\n    orders\.seen\n");
-        assert_has!(&out, r"✗ This migration adds a json column: orders\.doc\n");
-        assert_has!(&out, r"Allow them all:\n    reylo migrate new orders --allow int-key,unindexed-foreign-key,timestamp-without-time-zone,json-not-jsonb");
+        assert_has!(&out, r"! This migration adds 2 timestamps without a time zone\n    orders\.at\n    orders\.seen\n");
+        assert_has!(&out, r"! This migration adds a json column: orders\.doc\n");
+        assert_has!(&out, r"Allow them all:\n    reylo migrate new orders --allow int-key,unindexed-foreign-key\n");
         let good = format!("{v1} create table orders (id bigint generated always as identity primary key, user_id bigint references users (id), at timestamptz, doc jsonb); create index orders_user_id on orders (user_id);");
         p.schema(&good);
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "orders", &Default::default(), log).await).await, 0, "{}", p.peek());
@@ -10578,7 +10695,7 @@ mod adversarial {
         p.output();
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "generated", &Default::default(), log).await).await, 1);
         assert_has!(p.output(), r"This migration drops the column t\.total and its data");
-        let choices = reylo_migrate::Choices { drop: vec!["t.total".into()], rename: vec![], blocking: true, strict_checks: None, allow: vec![] };
+        let choices = reylo_migrate::Choices { drop: vec!["t.total".into()], rename: vec![], blocking: true, strict_checks: None };
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "generated", &choices, log).await).await, 0, "{}", p.peek());
         p.output();
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
@@ -10591,7 +10708,7 @@ mod adversarial {
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         p.exec("insert into users values (1, 42)").await;
         p.schema(r#"create table users (id int, "Total" bigint);"#);
-        let choices = reylo_migrate::Choices { drop: vec![], rename: vec![("users.n".into(), "Total".into())], blocking: true, strict_checks: None, allow: vec![] };
+        let choices = reylo_migrate::Choices { drop: vec![], rename: vec![("users.n".into(), "Total".into())], blocking: true, strict_checks: None };
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "total", &choices, log).await).await, 0, "{}", p.peek());
         let made = p.files().into_iter().find(|f| f.ends_with("_total.sql")).unwrap();
         let sql = std::fs::read_to_string(p.dir.join("migrations").join(&made)).unwrap();

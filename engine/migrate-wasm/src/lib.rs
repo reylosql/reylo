@@ -215,7 +215,6 @@ fn options(request: &Value) -> Result<(Options, Dialect, Command, bool), String>
         root: PathBuf::new(),
         exclude,
         strict_checks: true,
-        allow: Vec::new(),
         drift_check: request["driftCheck"].as_bool().unwrap_or(true),
         embedded: Some(Arc::new(Embedded { files, lock: text("lock"), schema: text("schema"), old_lock: request["oldLock"].as_bool().unwrap_or(false) })),
     };

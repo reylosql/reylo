@@ -129,7 +129,6 @@ impl Project {
             embedded: None,
             exclude: Default::default(),
             strict_checks: true,
-            allow: Vec::new(),
             drift_check: true,
         }
     }

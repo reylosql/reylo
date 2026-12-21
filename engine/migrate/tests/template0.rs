@@ -70,7 +70,6 @@ async fn check(base: String) {
         embedded: None,
         exclude: Default::default(),
         strict_checks: true,
-        allow: Vec::new(),
         drift_check: true,
     };
     // No replay is cached: a cached shadow made while template0 holds the platform's objects would

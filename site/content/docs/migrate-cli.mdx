@@ -196,7 +196,7 @@ $ reylo migrate new rename_title --rename posts.title=heading
 $ reylo migrate new widen_amount --blocking
 ```
 
-Both `reylo migrate new` and `reylo db push` (including `--watch`) refuse newly introduced schema findings before writing or applying. Allow a rule for one change with `--allow` (comma-separated for several):
+Both `reylo migrate new` and `reylo db push` (including `--watch`) refuse new structural findings and warn on two Postgres types. Allow or silence rules for one change with `--allow` (comma-separated for several):
 
 ```sh
 reylo migrate new events --allow missing-primary-key
@@ -210,18 +210,18 @@ When `--allow` permits a rule, `reylo migrate new` writes a leading header line 
 create table events (payload text not null);
 ```
 
-Hand-written migrations accept the same `-- allow: <rule>` header, one line per rule. The six rules refuse only newly introduced findings:
+Hand-written migrations accept the same `-- allow: <rule>` header, one line per rule. The four structural rules refuse new findings, while the two Postgres type rules warn without failing:
 
 - **`missing-primary-key`:** Table with no primary key (all migration databases).
 - **`duplicate-index`:** Redundant non-unique index (all migration databases).
 - **`int-key`:** Auto-numbered column narrower than `bigint` (all except SQLite and Turso).
 - **`unindexed-foreign-key`:** Foreign key with no matching index (all except MySQL).
-- **`timestamp-without-time-zone`:** Postgres `timestamp` column without a time zone (Postgres only).
-- **`json-not-jsonb`:** Postgres `json` column instead of `jsonb` (Postgres only).
+- **`timestamp-without-time-zone`:** Postgres `timestamp` column without a time zone (Postgres warning).
+- **`json-not-jsonb`:** Postgres `json` column instead of `jsonb` (Postgres warning).
 
 How schema checks behave across commands:
 
-- **Dry runs:** Calling `reylo migrate deploy --dry-run` checks pending migrations together and reports only findings remaining at the end against the introducing file.
+- **Dry runs:** Calling `reylo migrate deploy --dry-run` checks pending migrations together and attributes surviving findings to their introducing file across renames. Structural findings fail the dry run; type rules warn.
 - **Watch mode:** Passing `--allow` to `reylo db push --watch` permits those rules on every save until the command stops.
 - **Unchanged commands:** Real `reylo migrate deploy` and `reylo migrate dev` skip these checks, pre-existing findings are ignored, and `--force` still accepts only drops.
 - **Project-wide setting:** Silence a rule across every migration under [`migrate.allow`](/docs/configuration#migrateallow) in `.reylo.yaml`.

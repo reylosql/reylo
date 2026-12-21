@@ -133,7 +133,6 @@ impl Migrator {
             })),
             exclude: serde_json::from_str(self.exclude).unwrap_or_default(),
             strict_checks: true,
-            allow: Vec::new(),
             drift_check: self.drift_check,
         };
         // A run holds a session, which a transaction pooler shares out: its lock would stay on

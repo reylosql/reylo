@@ -3,8 +3,8 @@
 //! column, and an index that repeats another. Each is read from the database's own catalog, so the
 //! rule says what the database holds, never what a statement's text looks like. A change is held to
 //! what it adds: the findings after it that weren't there before ([`added`]), so a schema that broke
-//! a rule before a project began never blocks one. A finding is refused until the change allows its
-//! rule: `--allow <rule>` for one migration or push, `migrate.allow` in the project file for every
+//! a rule before a project began never blocks one. Structural findings are refused, type preferences
+//! are warnings. Allow a rule with `--allow <rule>` for one migration or push, `migrate.allow` for every
 //! one, and in a migration's file a line `-- allow: <rule>`, which `reylo migrate new --allow` writes
 //! and the dry run reads.
 
@@ -13,9 +13,27 @@ use crate::db::Db;
 use crate::{Dialect, Error};
 use std::collections::BTreeMap;
 
+// Only commands the CLI runs opt in. Keep both sources of exceptions out of the public
+// Options and Choices literals, including those of hosts built without the CLI.
+tokio::task_local! {
+    static RULES: (Vec<String>, Vec<String>);
+}
+
+pub async fn with_schema_rules<F: std::future::Future>(project: Vec<String>, change: Vec<String>, run: F) -> F::Output {
+    RULES.scope((project, change), run).await
+}
+
+pub fn schema_rule_names() -> impl Iterator<Item = &'static str> {
+    Rule::ALL.into_iter().map(Rule::name)
+}
+
+pub(crate) fn allowances() -> Vec<String> {
+    RULES.try_with(|(_, change)| change.clone()).unwrap_or_default()
+}
+
 /// A rule a schema change is held to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Rule {
+pub(crate) enum Rule {
     MissingPrimaryKey,
     IntKey,
     UnindexedForeignKey,
@@ -41,6 +59,13 @@ impl Rule {
 
     pub fn named(name: &str) -> Option<Rule> {
         Rule::ALL.into_iter().find(|r| r.name() == name)
+    }
+
+    pub(crate) fn blocks(self) -> bool {
+        match self {
+            Rule::MissingPrimaryKey | Rule::IntKey | Rule::UnindexedForeignKey | Rule::DuplicateIndex => true,
+            Rule::TimestampWithoutTimeZone | Rule::JsonNotJsonb => false,
+        }
     }
 
     /// What a change adds that breaks it, as a title's object.
@@ -99,39 +124,80 @@ pub(crate) struct Found {
     pub shown: String,
 }
 
-/// Identity is the rule and the qualified catalog name, never how the search path renders it.
-/// Use the referencing columns and the referenced table for a foreign key: a constraint's
-/// name can differ between two shadows even when they hold the same schema.
-pub(crate) type Findings = BTreeMap<(Rule, String), String>;
+/// A cross-database identity, in the diff planner's spelling. Keep components separate:
+/// renaming a table changes both ends of a self-reference, not a column of the same name.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Subject {
+    table: String,
+    columns: Vec<String>,
+    parent: Option<String>,
+    index: Option<String>,
+}
 
-/// Follow a change through its files. A later file can finish an earlier one (a foreign key,
-/// then its index). Only report what remains at the end, against the file that introduced it.
+pub(crate) type Findings = BTreeMap<(Rule, Subject), String>;
+
+/// Follow only findings that survive each step. None means it was already there before
+/// the first file, not that every object ever made under that name is exempt.
 pub(crate) struct Change {
-    before: Findings,
-    introduced: BTreeMap<(Rule, String), (usize, String)>,
+    current: BTreeMap<(Rule, Subject), (Option<usize>, String)>,
 }
 
 impl Change {
     pub(crate) fn new(before: Findings) -> Self {
-        Self { before, introduced: BTreeMap::new() }
+        Self { current: before.into_iter().map(|(key, shown)| (key, (None, shown))).collect() }
+    }
+
+    /// A database-confirmed rename (or a drop, for None) where the catalog has no object ids.
+    pub(crate) fn follow(&mut self, table: &str, column: Option<&str>, new: Option<&str>) {
+        self.current = std::mem::take(&mut self.current).into_iter().filter_map(|((rule, mut key), origin)| {
+            if let Some(column) = column {
+                if key.table == table {
+                    for c in &mut key.columns {
+                        if c == column {
+                            *c = new?.to_string();
+                        }
+                    }
+                }
+            } else {
+                if key.table == table {
+                    key.table = new?.to_string();
+                }
+                if key.parent.as_deref() == Some(table) {
+                    key.parent = Some(new?.to_string());
+                }
+            }
+            Some(((rule, key), origin))
+        }).collect();
     }
 
     pub(crate) fn step(&mut self, file: usize, after: Findings) {
-        self.introduced.retain(|key, _| after.contains_key(key));
-        for (key, shown) in after {
-            if !self.before.contains_key(&key) {
-                self.introduced.entry(key).or_insert_with(|| (file, String::new())).1 = shown;
-            }
-        }
+        self.current = after.into_iter().map(|(key, shown)| {
+            let origin = self.current.get(&key).map_or(Some(file), |(origin, _)| *origin);
+            (key, (origin, shown))
+        }).collect();
     }
 
     pub(crate) fn added(self) -> impl Iterator<Item = (usize, Found)> {
-        self.introduced.into_iter().map(|((rule, _), (file, shown))| (file, Found { rule, shown }))
+        self.current.into_iter().filter_map(|((rule, _), (file, shown))| Some((file?, Found { rule, shown })))
     }
 }
 
-pub(crate) fn added(before: Findings, after: Findings) -> Vec<Found> {
+/// The planner's table renames run before its column renames. Apply both to the old
+/// findings only; a new violation on an otherwise unchanged object must still be caught.
+pub(crate) fn added(before: Findings, after: Findings, tables: &[(String, String, bool)], columns: &BTreeMap<String, String>) -> Vec<Found> {
     let mut change = Change::new(before);
+    for (old, new, _) in tables {
+        change.follow(old.trim_start_matches("table "), None, Some(new.trim_start_matches("table ")));
+    }
+    change.current = change.current.into_iter().map(|((rule, mut key), origin)| {
+        for c in &mut key.columns {
+            let prefix = format!("column {}.", key.table);
+            if let Some(new) = columns.get(&format!("{prefix}{c}")).and_then(|id| id.strip_prefix(&prefix)) {
+                *c = new.to_string();
+            }
+        }
+        ((rule, key), origin)
+    }).collect();
     change.step(0, after);
     change.added().map(|(_, f)| f).collect()
 }
@@ -146,9 +212,10 @@ pub(crate) fn allow_line(rule: Rule) -> String {
     format!("-- allow: {}", rule.name())
 }
 
-/// Every rule the schema `db` holds breaks.
-pub(crate) async fn read(db: &mut Db, allow: &[String]) -> Result<Findings, Error> {
-    let enabled = |rule: Rule| !allow.iter().any(|name| name == rule.name());
+/// Within a single replay Postgres and SQL Server keep object ids over renames and
+/// schema moves. Across databases an id means nothing: use the planner's names.
+pub(crate) async fn read(db: &mut Db, replay: bool) -> Result<Findings, Error> {
+    let enabled = |rule: Rule| RULES.try_with(|(project, _)| !project.iter().any(|name| name == rule.name())).unwrap_or(false);
     if !Rule::ALL.into_iter().any(enabled) {
         return Ok(Findings::new());
     }
@@ -165,7 +232,25 @@ pub(crate) async fn read(db: &mut Db, allow: &[String]) -> Result<Findings, Erro
         }
         for r in db.rows(&sql).await? {
             let shown = r.text("shown").to_string();
-            let entry = out.entry((rule, r.text("key").to_string())).or_insert_with(|| shown.clone());
+            let name = |s: &str| match db.dialect() {
+                Dialect::Sqlite => s.to_ascii_lowercase(),
+                Dialect::Sqlserver => crate::diff::sqlserver::ident(s),
+                _ => s.to_string(),
+            };
+            let table = |schema: &str, t: &str| match r.get(schema) {
+                Some(ns) if ns != r.text("own_schema") => format!("{}.{}", name(ns), name(t)),
+                _ => name(t),
+            };
+            let key = if let Some(id) = r.get("physical").filter(|_| replay) {
+                Subject { table: id.to_string(), ..Default::default() }
+            } else {
+                let columns = match r.get("cols_json") {
+                    Some(json) => serde_json::from_str::<Vec<String>>(json).map_err(|e| Error::new(e.to_string()))?.iter().map(|s| name(s)).collect(),
+                    None => r.get("col_name").map(name).into_iter().collect(),
+                };
+                Subject { table: table("ns", r.text("tbl")), columns, parent: r.get("parent_name").map(|p| table("parent_ns", p)), index: r.get("idx").map(name) }
+            };
+            let entry = out.entry((rule, key)).or_insert_with(|| shown.clone());
             if shown < *entry {
                 *entry = shown;
             }
@@ -181,7 +266,8 @@ fn postgres() -> Vec<(Rule, String)> {
     );
     let column = |types: &str| {
         format!(
-            "select format('%I.%I.%I', n.nspname, c.relname, a.attname) as key, format('%s.%I', c.oid::regclass, a.attname) as shown
+            "select format('%I.%I', n.nspname, c.relname) as tbl, quote_ident(a.attname) as col_name,
+                    format('%s.%s', c.oid, a.attnum) as physical, format('%s.%I', c.oid::regclass, a.attname) as shown
              from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace
              where {tables} and a.attnum > 0 and not a.attisdropped and a.atttypid in ({types})"
         )
@@ -190,7 +276,7 @@ fn postgres() -> Vec<(Rule, String)> {
         (
             Rule::MissingPrimaryKey,
             format!(
-                "select format('%I.%I', n.nspname, c.relname) as key, format('%s', c.oid::regclass) as shown
+                "select format('%I.%I', n.nspname, c.relname) as tbl, c.oid::text as physical, format('%s', c.oid::regclass) as shown
                  from pg_class c join pg_namespace n on n.oid = c.relnamespace
                  where {tables} and not exists (select from pg_constraint k where k.conrelid = c.oid and k.contype = 'p')"
             ),
@@ -205,11 +291,12 @@ fn postgres() -> Vec<(Rule, String)> {
         (
             Rule::UnindexedForeignKey,
             format!(
-                "select format('%I.%I(%s)→%I.%I', n.nspname, c.relname, cols.names, pn.nspname, p.relname) as key,
+                "select format('%I.%I', n.nspname, c.relname) as tbl, cols.cols_json, format('%I.%I', pn.nspname, p.relname) as parent_name,
+                   format('%s:%s:%s:%s', c.oid, k.conkey, p.oid, k.confkey) as physical,
                    format('%s (%s) → %s', c.oid::regclass, cols.names, k.confrelid::regclass) as shown
                  from pg_constraint k join pg_class c on c.oid = k.conrelid join pg_namespace n on n.oid = c.relnamespace
                  join pg_class p on p.oid = k.confrelid join pg_namespace pn on pn.oid = p.relnamespace
-                 cross join lateral (select string_agg(quote_ident(a.attname), ', ' order by x.n) as names
+                 cross join lateral (select string_agg(quote_ident(a.attname), ', ' order by x.n) as names, json_agg(quote_ident(a.attname) order by x.n)::text as cols_json
                    from unnest(k.conkey) with ordinality x(num, n) join pg_attribute a on a.attrelid = k.conrelid and a.attnum = x.num) cols
                  where k.contype = 'f' and k.conparentid = 0 and {tables}
                    and not exists (select from pg_index i where i.indrelid = k.conrelid and i.indisvalid and i.indpred is null
@@ -225,7 +312,7 @@ fn postgres() -> Vec<(Rule, String)> {
             // and method, flag a plain one beside a unique one, else the later plain name.
             // Never advise dropping an index enforcing a constraint.
             format!(
-                "select format('%I.%I', n.nspname, x.relname) as key, format('%s, as %s', i.indexrelid::regclass, j.indexrelid::regclass) as shown
+                "select format('%I.%I', n.nspname, c.relname) as tbl, x.relname as idx, i.indexrelid::text as physical, format('%s, as %s', i.indexrelid::regclass, j.indexrelid::regclass) as shown
                  from pg_index i join pg_class x on x.oid = i.indexrelid join pg_class c on c.oid = i.indrelid join pg_namespace n on n.oid = c.relnamespace
                  join pg_index j on j.indrelid = i.indrelid and j.indexrelid <> i.indexrelid
                    and j.indnkeyatts = i.indnkeyatts and j.indkey = i.indkey and j.indclass = i.indclass and j.indcollation = i.indcollation
@@ -252,7 +339,7 @@ fn mysql(tools: &[String]) -> Vec<(Rule, String)> {
         (
             Rule::MissingPrimaryKey,
             format!(
-                "select t.table_name as `key`, t.table_name as shown from information_schema.tables t
+                "select t.table_name as tbl, t.table_name as shown from information_schema.tables t
                  where t.table_schema = database() and t.table_type = 'BASE TABLE' and {own}
                    and t.table_name not in (select table_name from information_schema.table_constraints where table_schema = database() and constraint_type = 'PRIMARY KEY')"
             ),
@@ -260,14 +347,14 @@ fn mysql(tools: &[String]) -> Vec<(Rule, String)> {
         (
             Rule::IntKey,
             format!(
-                "select concat(hex(table_name), '.', hex(column_name)) as `key`, concat(table_name, '.', column_name) as shown from information_schema.columns
+                "select table_name as tbl, column_name as col_name, concat(table_name, '.', column_name) as shown from information_schema.columns
                  where table_schema = database() and extra like '%auto_increment%' and data_type in ('tinyint', 'smallint', 'mediumint', 'int') and {own}"
             ),
         ),
         (
             Rule::DuplicateIndex,
             format!(
-                "select concat(hex(i.t), '.', hex(i.i)) as `key`, concat(i.i, ', as ', j.i) as shown from ({indexes}) i join ({indexes}) j
+                "select i.t as tbl, i.i as idx, concat(i.i, ', as ', j.i) as shown from ({indexes}) i join ({indexes}) j
                    on j.t = i.t and j.i <> i.i and j.cols = i.cols and j.ty = i.ty
                  where {} and i.nu = 1 and (j.nu = 0 or i.i > j.i)",
                 catalog::mysql_project("i.t", tools)
@@ -286,15 +373,15 @@ fn sqlite() -> Vec<(Rule, String)> {
          from ({tables}) t, pragma_index_list(t.name) l"
     );
     vec![
-        (Rule::MissingPrimaryKey, format!("select name as key, name as shown from ({tables}) t where not exists (select 1 from pragma_table_info(t.name) where pk > 0)")),
+        (Rule::MissingPrimaryKey, format!("select name as tbl, name as shown from ({tables}) t where not exists (select 1 from pragma_table_info(t.name) where pk > 0)")),
         (
             Rule::UnindexedForeignKey,
             // A foreign key's columns, each by its place in it; served by an index that leads with
             // them all, or by the table's rowid where it is that rowid alone.
             format!(
                 "with fk as (select t.name as t, f.id as id, f.\"from\" as col, f.\"table\" as parent from ({tables}) t, pragma_foreign_key_list(t.name) f order by t.name, f.id, f.seq),
-                 keys as (select t, id, parent, count(*) as n, group_concat(col, ', ') as cols, group_concat(hex(col)) as names from fk group by t, id, parent)
-                 select hex(keys.t) || '.' || keys.names || '.' || hex(keys.parent) as key, keys.t || ' (' || keys.cols || ') → ' || keys.parent as shown from keys
+                 keys as (select t, id, parent, count(*) as n, group_concat(col, ', ') as cols, json_group_array(col) as names from fk group by t, id, parent)
+                 select keys.t as tbl, keys.names as cols_json, keys.parent as parent_name, keys.t || ' (' || keys.cols || ') → ' || keys.parent as shown from keys
                  where not exists (select 1 from pragma_index_list(keys.t) l where l.partial = 0
                      and (select count(distinct c.name collate nocase) from pragma_index_info(l.name) c where c.seqno < keys.n and c.name collate nocase in (select col from fk where fk.t = keys.t and fk.id = keys.id)) = keys.n)
                    and not (keys.n = 1 and exists (select 1 from pragma_table_info(keys.t) p where p.pk = 1 and lower(p.type) = 'integer' and p.name = keys.cols
@@ -305,7 +392,7 @@ fn sqlite() -> Vec<(Rule, String)> {
             Rule::DuplicateIndex,
             format!(
                 "with ix as ({indexes})
-                 select hex(i.t) || '.' || hex(i.i) as key, i.i || ', as ' || j.i as shown from ix i join ix j on j.t = i.t and j.i <> i.i and j.cols = i.cols
+                 select i.t as tbl, i.i as idx, i.i || ', as ' || j.i as shown from ix i join ix j on j.t = i.t and j.i <> i.i and j.cols = i.cols
                  where i.p = 0 and j.p = 0 and i.exprs = 0 and j.exprs = 0
                    and i.u = 0 and (j.u = 1 or i.i > j.i)"
             ),
@@ -324,14 +411,14 @@ fn sqlserver() -> Vec<(Rule, String)> {
         (
             Rule::MissingPrimaryKey,
             format!(
-                "select quotename(s.name) + '.' + quotename(t.name) as [key], t.name as shown from sys.tables t join sys.schemas s on s.schema_id = t.schema_id
+                "select schema_name() as own_schema, s.name as ns, t.name as tbl, t.object_id as physical, t.name as shown from sys.tables t join sys.schemas s on s.schema_id = t.schema_id
                  where {own} and not exists (select 1 from sys.key_constraints k where k.parent_object_id = t.object_id and k.type = 'PK')"
             ),
         ),
         (
             Rule::IntKey,
             format!(
-                "select quotename(s.name) + '.' + quotename(t.name) + '.' + quotename(c.name) as [key], t.name + '.' + c.name as shown
+                "select schema_name() as own_schema, s.name as ns, t.name as tbl, c.name as col_name, concat(t.object_id, '.', c.column_id) as physical, t.name + '.' + c.name as shown
                  from sys.identity_columns c join sys.tables t on t.object_id = c.object_id join sys.schemas s on s.schema_id = t.schema_id join sys.types ty on ty.user_type_id = c.user_type_id
                  where {own} and ty.name in ('tinyint', 'smallint', 'int')"
             ),
@@ -339,11 +426,13 @@ fn sqlserver() -> Vec<(Rule, String)> {
         (
             Rule::UnindexedForeignKey,
             format!(
-                "select quotename(s.name) + '.' + quotename(t.name) + '(' + cols.names + ')'
-                     + quotename(object_schema_name(k.referenced_object_id)) + '.' + quotename(object_name(k.referenced_object_id)) as [key],
+                "select schema_name() as own_schema, s.name as ns, t.name as tbl, '[' + cols.names + ']' as cols_json,
+                   concat(t.object_id, ':', cols.pairs, ':', k.referenced_object_id) as physical,
+                   object_schema_name(k.referenced_object_id) as parent_ns, object_name(k.referenced_object_id) as parent_name,
                    t.name + ' (' + cols.shown + N') → ' + object_name(k.referenced_object_id) as shown
                  from sys.foreign_keys k join sys.tables t on t.object_id = k.parent_object_id join sys.schemas s on s.schema_id = t.schema_id
-                 cross apply (select string_agg(cast(quotename(c.name) as nvarchar(max)), ',') within group (order by fc.constraint_column_id) as names,
+                 cross apply (select string_agg(N'\"' + string_escape(c.name, 'json') + N'\"', ',') within group (order by fc.constraint_column_id) as names,
+                     string_agg(concat(fc.parent_column_id, '.', fc.referenced_column_id), ',') within group (order by fc.constraint_column_id) as pairs,
                      string_agg(cast(c.name as nvarchar(max)), ', ') within group (order by fc.constraint_column_id) as shown
                    from sys.foreign_key_columns fc join sys.columns c on c.object_id = fc.parent_object_id and c.column_id = fc.parent_column_id where fc.constraint_object_id = k.object_id) cols
                  where {own} and k.is_disabled = 0 and not exists (select 1 from sys.indexes i where i.object_id = k.parent_object_id and i.has_filter = 0 and i.is_disabled = 0 and i.is_hypothetical = 0 and i.type in (1, 2)
@@ -357,7 +446,7 @@ fn sqlserver() -> Vec<(Rule, String)> {
             Rule::DuplicateIndex,
             format!(
                 "with ix as ({indexes})
-                 select quotename(s.name) + '.' + quotename(t.name) + '.' + quotename(i.i) as [key], i.i + ', as ' + j.i as shown
+                 select schema_name() as own_schema, s.name as ns, t.name as tbl, i.i as idx, concat(i.o, '.', i.id) as physical, i.i + ', as ' + j.i as shown
                  from ix i join ix j on j.o = i.o and j.id <> i.id and j.cols = i.cols and coalesce(j.inc, '') = coalesce(i.inc, '') and j.f = i.f and j.ty = i.ty
                  join sys.tables t on t.object_id = i.o join sys.schemas s on s.schema_id = t.schema_id
                  where {own} and i.u = 0 and (j.u = 1 or i.i > j.i)"
@@ -372,7 +461,7 @@ mod tests {
 
     #[test]
     fn a_change_is_held_to_what_it_adds() {
-        let f = |rule, key: &str| ((rule, key.to_string()), key.to_string());
+        let f = |rule, key: &str| ((rule, Subject { table: key.to_string(), ..Default::default() }), key.to_string());
         let old = f(Rule::MissingPrimaryKey, "public.logs");
         let new = f(Rule::MissingPrimaryKey, "public.events");
         let temporary = f(Rule::UnindexedForeignKey, "public.events.user_id");
@@ -382,6 +471,7 @@ mod tests {
         change.step(2, Findings::from([old, new, f(Rule::JsonNotJsonb, "public.events.payload")]));
         assert_eq!(change.added().collect::<Vec<_>>(), vec![
             (0, Found { rule: Rule::MissingPrimaryKey, shown: "public.events".into() }),
+            (2, Found { rule: Rule::MissingPrimaryKey, shown: "public.logs".into() }),
             (2, Found { rule: Rule::JsonNotJsonb, shown: "public.events.payload".into() }),
         ]);
     }

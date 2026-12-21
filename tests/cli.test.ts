@@ -236,6 +236,10 @@ test("schema rules can be allowed on one change or for the project, never by --f
   assert.match(incompatible.out + incompatible.err, /no such column: removed/);
   writeFileSync(join(root, ".reylo.yaml"), "migrate:\n  allow: [typo]\n");
   assert.match(reylo(root, ["db", "push"]).err, /migrate.allow names no rule typo/);
+  writeFileSync(join(root, ".reylo.yaml"), "migrate:\n  allow: [${RULE}]\n");
+  assert.match(reylo(root, ["db", "push"]).err, /migrate.allow.*RULE/);
+  assert.equal(reylo(root, ["migrate", "deploy"]).status, 0);
+  assert.equal(reylo(root, pending, { env: { RULE: "missing-primary-key" } }).status, 0);
 });
 
 test("reylo migrate init starts a project, and needs nothing in the project file", () => {

@@ -34,7 +34,10 @@ pub mod libsql;
 pub mod libsql_local;
 pub mod lock;
 #[cfg(feature = "cli")]
-pub mod lint;
+mod lint;
+#[cfg(feature = "cli")]
+#[doc(hidden)]
+pub use lint::{schema_rule_names, with_schema_rules};
 #[cfg(feature = "cli")]
 pub mod locks;
 #[cfg(feature = "cli")]
