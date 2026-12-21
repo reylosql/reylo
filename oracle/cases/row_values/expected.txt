@@ -6,6 +6,8 @@ derived.sql: one () -> { rows: jsonb ({ id: int32, title: string, note: string? 
 function.sql: one () -> { o: json { made: { id: int32?, title: string?, note: string? }? } }
 held.sql: one () -> { held: jsonb ({ id: int32?, title: string?, note: string? }?)[]? }
 held_array.sql: one () -> { held_rows: (public.docs{ id: int4?, title: text(¬NUL)?, note: text(¬NUL)? }?)[], held_values: (public.docs{ id: int4?, title: text(¬NUL)?, note: text(¬NUL)? }?)[] }
+nullable_fields.sql: many () -> { h: public.docs{ id: int4?, title: text(¬NUL)?, note: text(¬NUL)? }?, obj: jsonb { doc: { id: int32?, title: string?, note: string? }? } }
+required_fields.sql: many () -> { h: public.docs{ id: int4?, title: text(¬NUL)?, note: text(¬NUL)? }, id: int4, obj: jsonb { doc: { id: int32?, title: string?, note: string? }, id: int32 } } key (id)
 same_named_type.sql: many () -> { wr: other.wr{ a: int4? }?, x: other.wr6{ z: int4? }? }
 scalar.sql: one () -> { o: json { first: { id: int32, title: string, note: string? }? } }
 shadowed_name.sql: one () -> { o: json { x: { id: int32?, title: string?, note: string? }? } }

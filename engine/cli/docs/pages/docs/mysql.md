@@ -96,8 +96,9 @@ In Rust, `#[reylo::sql]` writes these types:
 | `CHAR`, `VARCHAR`, `TEXT` | `String` |
 | `ENUM` | an enum the module holds |
 | `SET` | `String`, its labels joined by commas |
-| `DATE` | `chrono::NaiveDate`, or `time::Date` |
-| `DATETIME`, `TIMESTAMP` | `chrono::NaiveDateTime` or `time::PrimitiveDateTime`; `chrono::DateTime<Utc>` or `time::OffsetDateTime` |
+| `DATE` | `jiff::civil::Date`, `chrono::NaiveDate`, or `time::Date` |
+| `DATETIME` | `jiff::civil::DateTime`, `chrono::NaiveDateTime`, or `time::PrimitiveDateTime` |
+| `TIMESTAMP` | `jiff::Timestamp`, `chrono::DateTime<Utc>`, or `time::OffsetDateTime` |
 | `TIME` | sqlx's `MySqlTime` |
 | `JSON` | `serde_json::Value` |
 | `JSON` a JSON Schema `CHECK` holds | sqlx's `Json` of what the schema admits |
@@ -108,7 +109,7 @@ In Rust, `#[reylo::sql]` writes these types:
 | `GEOMETRY` | `Vec<u8>` |
 | `VECTOR` | `Vec<f32>` (sqlx 0.9; on sqlx 0.8, cast to `binary`) |
 
-The decimal and date types come from the [features you turn on](https://reylo.dev/docs/rust#install).
+The decimal and date types come from the [features you turn on](https://reylo.dev/docs/rust#install). Keep sqlx's UTC session default for `TIMESTAMP`: non-UTC sessions shift the time without sending an offset, and sqlx assumes UTC.
 
 In TypeScript, each example below pairs a SQL value with the value `.run()` returns for it: `select <SQL> as v` returns the row `{ v: <JavaScript> }`.
 
@@ -588,8 +589,8 @@ MySQL has no `::` casts, so Reylo turns `:p::type` into MySQL's `CAST`. It also 
 | `::int`, `::bigint`, `::smallint` | `CAST(? AS SIGNED)` |
 | `::int unsigned` | `CAST(? AS UNSIGNED)` |
 | `::numeric(10,2)`, `::decimal(10,2)` | `CAST(? AS DECIMAL(10,2))` |
-| `::real`, `::float`, `::float(1)` to `::float(24)` | `CAST(? AS FLOAT)` |
-| `::double precision`, `::float(25)` to `::float(53)` | `CAST(? AS DOUBLE)` (`::float(n)` outside 1 to 53 is refused) |
+| `::real`, `::float(1)` to `::float(24)` | `CAST(? AS FLOAT)` |
+| `::double precision`, `::float`, `::float(25)` to `::float(53)` | `CAST(? AS DOUBLE)` (`::float(n)` outside 1 to 53 is refused) |
 | `::text`, `::varchar(20)`, `::uuid` | `?`, typed as text, since it then takes the collation of the column it meets |
 | `::date`, `::time`, `::datetime` | `CAST(? AS DATE)`, `CAST(? AS TIME)`, `CAST(? AS DATETIME(6))` |
 | `::json` | `CAST(? AS JSON)` |

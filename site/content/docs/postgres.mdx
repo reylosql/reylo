@@ -135,10 +135,11 @@ In Rust, `#[reylo::sql]` writes these types:
 | `numeric`, `money` | `rust_decimal::Decimal` or `bigdecimal::BigDecimal`; sqlx's `PgMoney` |
 | `text`, `varchar`, `char`, `citext`, `uuid` | `String`; `uuid::Uuid` |
 | `boolean` | `bool` |
-| `date` | `chrono::NaiveDate`, or `time::Date` |
-| `timestamp` | `chrono::NaiveDateTime`, or `time::PrimitiveDateTime` |
-| `timestamptz` | `chrono::DateTime<Utc>`, or `time::OffsetDateTime` |
-| `time`, `timetz` | `chrono::NaiveTime` or `time::Time`; sqlx's `PgTimeTz` |
+| `date` | `jiff::civil::Date`, `chrono::NaiveDate`, or `time::Date` |
+| `timestamp` | `jiff::civil::DateTime`, `chrono::NaiveDateTime`, or `time::PrimitiveDateTime` |
+| `timestamptz` | `jiff::Timestamp`, `chrono::DateTime<Utc>`, or `time::OffsetDateTime` |
+| `time` | `jiff::civil::Time`, `chrono::NaiveTime`, or `time::Time` |
+| `timetz` | sqlx's `PgTimeTz<jiff::civil::Time, jiff::tz::Offset>` |
 | `interval` | sqlx's `PgInterval` |
 | `json`, `jsonb` | `serde_json::Value` |
 | `json`, `jsonb` a JSON Schema `CHECK` holds | sqlx's `Json` of what the schema admits |

@@ -38,7 +38,7 @@ pub const RULES: &[(&str, &str)] = &[
     ("pg-statistics-column-order", "an extended statistics object's columns are a set Postgres keeps in the table's column order, which a table that starts inheriting, or gains a column, has otherwise"),
     ("pg-event-trigger-tag-order", "an event trigger's tags are a set, kept in the order written"),
     ("pg-acl-order", "an object's privileges are kept in the order they were granted, which pg_dump follows: an ACL entry's lines are compared as a set"),
-    ("pg-not-null-names", "Postgres 18 names each not-null constraint it makes <table>_<column>_not_null, after the names it had when it was made, which a rename leaves behind: a not-null constraint whose name ends in _not_null is read without its name"),
+    ("pg-not-null-names", "Postgres 18 names each not-null constraint it makes <table>_<column>_not_null, after the names it had when it was made, which a rename leaves behind: a not-null constraint whose name has that form, two names joined and _not_null after (reylo_migrate::catalog::MADE_NOT_NULL), is read without its name"),
     ("pg-identity-sequence-names", "an identity column's sequence is named after its table and column when it is made, which a rename leaves behind: the SEQUENCE NAME of an identity, and its entry's name, are read as <seq>"),
     ("my-database-name", "each side is its own database, so its name, where a definition or a grant writes it, is read as <db>"),
     ("my-auto-increment-counter", "a table's AUTO_INCREMENT counter follows its rows: it is left out of a table that holds rows, and kept on an empty one, where it is what the schema set"),
@@ -401,9 +401,9 @@ async fn pg_second(db: &mut Db, url: &str, name: &str) -> Result<Vec<String>, St
 
 fn pg_blocks(text: &str, dbname: &str, inherited: &BTreeMap<String, BTreeSet<String>>) -> Vec<String> {
     static CREATE_TABLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^CREATE (?:UNLOGGED |FOREIGN )?TABLE (\S+)").unwrap());
-    static NN_INLINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"CONSTRAINT (?:"[^"]*_not_null\d*"|[^\s"]*_not_null\d*) NOT NULL"#).unwrap());
-    static NN_ADD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"ADD CONSTRAINT (?:"[^"]*_not_null\d*"|[^\s"]*_not_null\d*) NOT NULL"#).unwrap());
-    static NN_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""[^"]*_not_null\d*"|[^\s";]*_not_null\d*"#).unwrap());
+    static NN_INLINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"CONSTRAINT (?:"[^"]+_[^"]+_not_null\d*"|[^\s"]+_[^\s"]+_not_null\d*) NOT NULL"#).unwrap());
+    static NN_ADD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"ADD CONSTRAINT (?:"[^"]+_[^"]+_not_null\d*"|[^\s"]+_[^\s"]+_not_null\d*) NOT NULL"#).unwrap());
+    static NN_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""[^"]+_[^"]+_not_null\d*"|[^\s";]+_[^\s";]+_not_null\d*"#).unwrap());
     static SEQ_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"SEQUENCE NAME \S+").unwrap());
     let text = text.replace(dbname, "<db>");
     // (header, body, where it goes)

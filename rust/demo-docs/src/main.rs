@@ -183,7 +183,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("json        {author:?}");
 
     let rows = published::Query.run(&pool).await?;
-    let _: Option<sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>> = rows[0].published_at;
+    let _: Option<jiff::Timestamp> = rows[0].published_at;
     println!("dates       {rows:?}");
 
     // Migrations (rust.mdx), on a database of their own, whose `reylo/migrations` are the demo's.

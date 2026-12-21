@@ -18,7 +18,7 @@ pub(crate) fn inline(input: TokenStream) -> TokenStream {
         }
         let args = input.parse_terminated(syn::Expr::parse, syn::Token![,])?;
         let (dialect, analysis) = analyze(&sql, &sql.value())?;
-        reylo_build::expression(dialect, options(), &analysis, sql.span(), &args, query_inputs())
+        options().expression(dialect, &analysis, sql.span(), &args, query_inputs())
     };
     parse.parse(input).unwrap_or_else(|e| {
         let error = e.to_compile_error();
@@ -176,7 +176,7 @@ fn item_name(item: &Item) -> Option<String> {
 fn items(sql: &LitStr, overrides: &Overrides) -> syn::Result<TokenStream2> {
     let span = sql.span();
     let (dialect, analysis) = analyze(sql, &sql.value())?;
-    Ok(reylo_build::module(dialect, options(), &analysis, span, overrides, false)?.tokens)
+    Ok(options().module(dialect, &analysis, span, overrides, false)?.tokens)
 }
 
 /// The analysis of `text`, which the literal `at` holds: the engine's diagnostics as errors at the
@@ -216,8 +216,8 @@ fn refused<'a>(sql: &LitStr, diagnostics: impl Iterator<Item = (&'a str, usize)>
 }
 
 /// The crates the expansion may name, as `reylo`'s features of the same names turn them on.
-fn options() -> Options {
-    Options {
+fn options() -> reylo_build::Features {
+    let options = Options {
         dates: if cfg!(feature = "chrono") {
             Some(Dates::Chrono)
         } else if cfg!(feature = "time") {
@@ -245,7 +245,8 @@ fn options() -> Options {
         } else {
             None
         },
-    }
+    };
+    reylo_build::Features { options, jiff: cfg!(feature = "jiff") }
 }
 
 pub(crate) fn reflect(attr: TokenStream, item: TokenStream) -> TokenStream {
@@ -275,16 +276,15 @@ pub(crate) fn reflect(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
-/// An item that reads `REYLO_ANALYSIS_KEY`, which `reylo migrate deploy --dry-run -- <command>` sets
-/// anew for each run's shadow, so that rustc compiles the crate again, and the macro reads the
-/// database again, when a build moves onto a shadow, off one, or onto another. Changing the live
-/// requirement must also invalidate an offline expansion. Cargo tracks only variables the expanded
-/// code names, not ones the macro reads itself. Neither value holds the database URL.
+/// Items that read `REYLO_ANALYSIS_KEY`, which `reylo migrate deploy --dry-run -- <command>` sets
+/// anew for each run's shadow, and the variables that require a live or an offline build, so rustc
+/// compiles the crate again, and the macro reads the database or the cache again, when a build moves
+/// onto a shadow, off one, or onto another, or offline or back. Cargo tracks no variable a macro
+/// reads itself; it tracks one the expanded code names. None holds a URL, so no credential reaches
+/// Cargo's records.
 fn analysis_key() -> TokenStream2 {
-    quote! {
-        const _: ::core::option::Option<&str> = ::core::option_env!("REYLO_ANALYSIS_KEY");
-        const _: ::core::option::Option<&str> = ::core::option_env!("REYLO_REQUIRE_LIVE");
-    }
+    let names = reylo_build::analysis::BUILD_ENV;
+    quote! { #(const _: ::core::option::Option<&str> = ::core::option_env!(#names);)* }
 }
 
 /// What the database says of a statement written to read what a `reflect` names.

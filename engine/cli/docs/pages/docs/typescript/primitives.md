@@ -45,10 +45,11 @@ Reylo decodes values itself so every driver agrees: 64-bit integers are `bigint`
 | `text`, `varchar`, `char` | `String` |
 | `boolean` | `bool` |
 | `uuid` | `uuid::Uuid` |
-| `date` | `chrono::NaiveDate`, or `time::Date` |
-| `timestamp` | `chrono::NaiveDateTime`, or `time::PrimitiveDateTime` |
-| `timestamptz` | `chrono::DateTime<Utc>`, or `time::OffsetDateTime` |
-| `time`, `timetz` | `chrono::NaiveTime`, or `time::Time`; `timetz` not yet |
+| `date` | `jiff::civil::Date`, `chrono::NaiveDate`, or `time::Date` |
+| `timestamp` | `jiff::civil::DateTime`, `chrono::NaiveDateTime`, or `time::PrimitiveDateTime` |
+| `timestamptz` | `jiff::Timestamp`, `chrono::DateTime<Utc>`, or `time::OffsetDateTime` |
+| `time` | `jiff::civil::Time`, `chrono::NaiveTime`, or `time::Time` |
+| `timetz` | sqlx's `PgTimeTz<jiff::civil::Time, jiff::tz::Offset>` |
 | `interval` | sqlx's `PgInterval` |
 | `json`, `jsonb` | `serde_json::Value`, or sqlx's `Json` of a struct |
 | `bytea` | `Vec<u8>` |
@@ -100,8 +101,9 @@ Reylo decodes values itself so every driver agrees: 64-bit integers are `bigint`
 | `CHAR`, `VARCHAR`, `TEXT` | `String` |
 | `ENUM` | an enum the module holds; a `String` for one label |
 | `SET` | `String`, its labels joined by commas |
-| `DATE` | `chrono::NaiveDate`, or `time::Date` |
-| `DATETIME`, `TIMESTAMP` | `chrono::NaiveDateTime`, `chrono::DateTime<Utc>`; or `time::PrimitiveDateTime`, `time::OffsetDateTime` |
+| `DATE` | `jiff::civil::Date`, `chrono::NaiveDate`, or `time::Date` |
+| `DATETIME` | `jiff::civil::DateTime`, `chrono::NaiveDateTime`, or `time::PrimitiveDateTime` |
+| `TIMESTAMP` | `jiff::Timestamp`, `chrono::DateTime<Utc>`, or `time::OffsetDateTime` |
 | `TIME` | sqlx's `MySqlTime` |
 | `JSON` | `serde_json::Value`, or sqlx's `Json` of a struct |
 | `BINARY`, `VARBINARY`, `BLOB` | `Vec<u8>` |

@@ -13,9 +13,10 @@ pg=${REYLO_TEST_PG:?REYLO_TEST_PG names the Postgres server}
 mysql=${REYLO_TEST_MYSQL:?REYLO_TEST_MYSQL names the MySQL server}
 server=${pg%/*}
 
-psql "$pg" -v ON_ERROR_STOP=1 -q -c 'drop database if exists rust_demo' -c 'create database rust_demo' -c 'drop database if exists rust_docs' -c 'create database rust_docs' -c 'drop database if exists rust_docs_migrate' -c 'create database rust_docs_migrate'
+psql "$pg" -v ON_ERROR_STOP=1 -q -c 'drop database if exists rust_demo' -c 'create database rust_demo' -c 'drop database if exists rust_docs' -c 'create database rust_docs' -c 'drop database if exists rust_docs_migrate' -c 'create database rust_docs_migrate' -c 'drop database if exists rust_jiff' -c 'create database rust_jiff'
 psql "$server/rust_demo" -v ON_ERROR_STOP=1 -q -f rust/demo-reylo/schema.sql
 psql "$server/rust_docs" -v ON_ERROR_STOP=1 -q -f rust/demo-docs/schema.sql
+psql "$server/rust_jiff" -v ON_ERROR_STOP=1 -q -f rust/demo-jiff/schema.sql
 mysql_client() {
   if [ -n "${MYSQL_CONTAINER:-}" ]; then
     docker exec -i "$MYSQL_CONTAINER" mysql -uroot "$@"
@@ -26,6 +27,8 @@ mysql_client() {
 }
 mysql_client -e 'drop database if exists rust_demo; create database rust_demo'
 mysql_client rust_demo < rust/demo-mysql/schema.sql
+mysql_client -e 'drop database if exists rust_jiff; create database rust_jiff'
+mysql_client rust_jiff < rust/demo-jiff/schema-mysql.sql
 rm -f rust/demo-sqlite/demo.db
 python3 -c 'import sqlite3, sys; sqlite3.connect(sys.argv[1]).executescript(open(sys.argv[2]).read())' rust/demo-sqlite/demo.db rust/demo-sqlite/schema.sql
 
@@ -39,19 +42,78 @@ if env -u DATABASE_URL REYLO_ANALYSIS_KEY=offline REYLO_REQUIRE_LIVE=1 cargo bui
   exit 1
 fi
 grep -q 'REYLO_REQUIRE_LIVE=1' "${RUNNER_TEMP:-/tmp}/require-live.log" || { cat "${RUNNER_TEMP:-/tmp}/require-live.log"; exit 1; }
+# An offline build reads the cache with a URL set too, as a CI that sets SQLX_OFFLINE for sqlx's own
+# macros keeps DATABASE_URL for its tests: here a database that can be reached and holds none of the
+# demo's tables, whose own answer would refuse every statement. Each variable is watched, so turning
+# one on or off analyzes again.
+psql "$pg" -v ON_ERROR_STOP=1 -q -c 'drop database if exists rust_demo_empty' -c 'create database rust_demo_empty'
+demo_fresh() {
+  cargo build -q -p demo-reylo --features live --message-format=json |
+    jq -es --argjson fresh "$1" '[.[] | select(.reason == "compiler-artifact" and .target.name == "demo-reylo") | .fresh] == [$fresh]'
+}
+SQLX_OFFLINE=true DATABASE_URL="$server/rust_demo_empty" REYLO_ANALYSIS_KEY=offline demo_fresh false
+REYLO_OFFLINE=1 SQLX_OFFLINE=true DATABASE_URL="$server/rust_demo_empty" REYLO_ANALYSIS_KEY=offline demo_fresh false
+REYLO_OFFLINE=1 DATABASE_URL="$server/rust_demo_empty" REYLO_ANALYSIS_KEY=offline demo_fresh false
+# The same cached build, now with live checks required. Neither policy can silently win.
+conflict() {
+  local log=${RUNNER_TEMP:-/tmp}/conflict.log name=$1
+  shift
+  if REYLO_REQUIRE_LIVE=1 "$@" 2> "$log"; then
+    echo "a live check accepted $name" >&2
+    exit 1
+  fi
+  grep -Fq "REYLO_REQUIRE_LIVE=1 conflicts with $name" "$log" || { cat "$log"; exit 1; }
+}
+REYLO_OFFLINE=1 DATABASE_URL="$server/rust_demo_empty" REYLO_ANALYSIS_KEY=offline conflict REYLO_OFFLINE cargo build -q -p demo-reylo --features live
+REYLO_REQUIRE_LIVE=1 REYLO_OFFLINE=false SQLX_OFFLINE=true DATABASE_URL="$server/rust_demo" REYLO_ANALYSIS_KEY=offline demo_fresh false
+# Reylo's own variable decides over sqlx's: with it off, the empty database answers, and refuses.
+if REYLO_OFFLINE=false SQLX_OFFLINE=true DATABASE_URL="$server/rust_demo_empty" REYLO_ANALYSIS_KEY=offline cargo build -q -p demo-reylo --features live 2> "${RUNNER_TEMP:-/tmp}/empty.log"; then
+  echo "REYLO_OFFLINE=false built from the cache, where the database must answer" >&2
+  exit 1
+fi
+grep -q 'does not exist (42P01)' "${RUNNER_TEMP:-/tmp}/empty.log" || { cat "${RUNNER_TEMP:-/tmp}/empty.log"; exit 1; }
 echo '::endgroup::'
 echo '::group::demo-docs, the docs site'"'"'s snippets'
 DATABASE_URL="$server/rust_docs" MIGRATE_URL="$server/rust_docs_migrate" cargo run -q -p demo-docs --features live
 echo '::endgroup::'
 echo '::group::demo-mysql, on MySQL'
 DATABASE_URL="$mysql/rust_demo" cargo run -q -p demo-mysql --features live
+SQLX_OFFLINE=1 DATABASE_URL="$server/rust_demo_empty" cargo build -q -p demo-mysql --features live
+echo '::endgroup::'
+echo '::group::demo-jiff, dates and times as jiff'"'"'s types on Postgres and MySQL'
+DATABASE_URL="$server/rust_jiff" cargo run -q -p demo-jiff --features live --bin demo-jiff
+# The cached analysis still gives jiff's types where another dependency enables chrono.
+env -u DATABASE_URL REYLO_OFFLINE=1 cargo build -q -p demo-jiff --features live,reylo/chrono --bin demo-jiff
+DATABASE_URL="$mysql/rust_jiff" cargo run -q -p demo-jiff --features live-mysql --bin demo-jiff-mysql
 echo '::endgroup::'
 echo '::group::demo-sqlite, on SQLite'
 DATABASE_URL=sqlite:demo.db cargo run -q -p demo-sqlite --features live
+REYLO_OFFLINE=true DATABASE_URL="$server/rust_demo_empty" cargo build -q -p demo-sqlite --features live
 bash rust/demo-sqlite/refresh.sh
 echo '::endgroup::'
 echo '::group::demo-codegen, reylo generate and reylo-build'
 (cd rust/demo-codegen && DATABASE_URL="$server/rust_demo" ../../target/debug/reylo generate:rust-sqlx src/queries --out src/queries.rs)
+(
+  cd rust/demo-codegen
+  export REYLO_OFFLINE=1 DATABASE_URL="$server/rust_demo_empty"
+  ../../target/debug/reylo generate:rust-sqlx src/queries --out src/queries.rs
+  # Even a valid URL cannot fill in a missing entry. Start with a project with no cache.
+  fresh=$(mktemp -d)
+  trap 'rm -rf "$fresh"' EXIT
+  cp src/queries/get_user.sql "$fresh/"
+  if DATABASE_URL="$server/rust_demo" ../../target/debug/reylo generate:rust-sqlx "$fresh/get_user.sql" --out "$fresh/report.rs" 2> "$fresh/missing.log"; then
+    echo 'offline codegen analyzed an uncached statement' >&2
+    exit 1
+  fi
+  grep -q 'get_user.sql: Offline (REYLO_OFFLINE in the environment)' "$fresh/missing.log" || { cat "$fresh/missing.log"; exit 1; }
+  # Resolution itself would execute this command; a connection failure would be too late.
+  printf '%s\n' 'direct_url: "$(exit 1)"' > "$fresh/.reylo.yaml"
+  generate=(../../target/debug/reylo generate:rust-sqlx "$fresh/get_user.sql" --out "$fresh/report.rs")
+  conflict REYLO_OFFLINE "${generate[@]}"
+  REYLO_REQUIRE_LIVE=1 "${generate[@]}" --url "$server/rust_demo"
+  REYLO_REQUIRE_LIVE=1 REYLO_ANALYSIS_URL="$server/rust_demo" "${generate[@]}"
+  ../../target/debug/reylo generate:rust-sqlx "$fresh/get_user.sql" --out "$fresh/report.rs"
+)
 DATABASE_URL="$server/rust_demo" cargo run -q -p demo-codegen --features live
 # Cargo stores each watched variable's value. A change to the URL alone must leave the
 # build script fresh, but a dry run's opaque key must make it run again.
@@ -60,7 +122,18 @@ codegen_fresh() {
     jq -es --argjson fresh "$1" '[.[] | select(.reason == "compiler-artifact" and .target.name == "demo-codegen") | .fresh] == [$fresh]'
 }
 DATABASE_URL="$server/rust_demo?application_name=other" codegen_fresh true
+# Codegen reads dependency features from both manifests, not just the build script's features.
+for manifest in rust/demo-codegen/Cargo.toml Cargo.toml; do
+  touch "$manifest"
+  DATABASE_URL="$server/rust_demo" codegen_fresh false
+done
 REYLO_REQUIRE_LIVE=1 DATABASE_URL="$server/rust_demo" codegen_fresh false
+DATABASE_URL="$server/rust_demo" codegen_fresh false
+SQLX_OFFLINE=true DATABASE_URL="$server/rust_demo_empty" codegen_fresh false
+SQLX_OFFLINE=true DATABASE_URL="$server/rust_demo_empty" conflict SQLX_OFFLINE cargo build -q -p demo-codegen --features live
+SQLX_OFFLINE=true REYLO_OFFLINE=1 DATABASE_URL="$server/rust_demo_empty" codegen_fresh false
+SQLX_OFFLINE=true REYLO_OFFLINE=false DATABASE_URL="$server/rust_demo" codegen_fresh false
+REYLO_REQUIRE_LIVE=1 SQLX_OFFLINE=true REYLO_OFFLINE=false DATABASE_URL="$server/rust_demo" codegen_fresh false
 DATABASE_URL="$server/rust_demo" codegen_fresh false
 REYLO_ANALYSIS_KEY=shadow DATABASE_URL="$server/rust_demo" codegen_fresh false
 query=rust/demo-codegen/src/queries/get_user.sql
@@ -198,6 +271,8 @@ refuses vector_as_integers 'update items set embedding = :near where id = 1' 'ne
 refuses vector_as_halfvec 'update items set embedding = :near where id = 1' 'near: pgvector::HalfVector' 'the parameter `near` is [a-z_."]*vector, and takes .*, not `(pgvector::)?HalfVector`'
 refuses halfvec_as_values 'update halves set half = :near where id = 1' 'near: Vec<f32>' 'the parameter `near` is [a-z_."]*halfvec, and takes a `pgvector::HalfVector` or its text, not `(std::vec::)?Vec<f32>`'
 refuses halfvec_as_vector 'update halves set half = :near where id = 1' 'near: pgvector::Vector' 'the parameter `near` is [a-z_."]*halfvec, and takes .*, not `(pgvector::)?Vector`'
+# Text takes a Reylo enum as its label, and refuses anything else with the parameter's own message.
+refuses number_as_text 'select id from users where name = :name' 'name: i32' 'the parameter `name` is text, and takes a `Clone` type that converts into `String`, or a Reylo enum, not `i32`'
 refuses rows_as_scalar 'insert into users :users::rows(id int4 not null, name text not null)' 'users: crate::queries::CustomUserRow' 'the parameter `users` is a list of rows, and takes a `Vec` of values serde writes, not `((crate::)?queries::)?CustomUserRow`'
 # Postgres multirange columns/parameters are refused at compile time because sqlx rejects pg_type.typtype = 'm'.
 cp "$queries" "${RUNNER_TEMP:-/tmp}/queries.rs"
@@ -218,4 +293,46 @@ mv "${RUNNER_TEMP:-/tmp}/mysql-main.rs" "$mysql_main"
 cat "${RUNNER_TEMP:-/tmp}/mysql_opt.log"
 [ "$refused" -ne 0 ] || { echo '::error::demo-mysql compiled with ? optional default in ::rows'; exit 1; }
 grep -q 'on MySQL needs the statement written again for each call' "${RUNNER_TEMP:-/tmp}/mysql_opt.log" || { echo '::error::mysql_optional_default failed for another reason'; exit 1; }
+echo '::endgroup::'
+
+echo '::group::a field of the crate'"'"'s own row in a type its column does not convert into fails to compile'
+# A partial row whose field takes a column that may be null without an Option, and a whole row of
+# the crate's own whose field is narrower than its column: each a type error naming the column.
+row_refuses() {
+  local name=$1 package=$2 url=$3 source=$4 expected=$5 refused=0
+  cp "$source" "${RUNNER_TEMP:-/tmp}/queries.rs"
+  cat >> "$source"
+  DATABASE_URL="$url" cargo check -q -p "$package" --features live 2> "${RUNNER_TEMP:-/tmp}/$name.log" || refused=$?
+  mv "${RUNNER_TEMP:-/tmp}/queries.rs" "$source"
+  cat "${RUNNER_TEMP:-/tmp}/$name.log"
+  [ "$refused" -ne 0 ] || { echo "::error::$package compiled with $name"; exit 1; }
+  grep -qE "$expected" "${RUNNER_TEMP:-/tmp}/$name.log" || { echo "::error::$name failed to compile for another reason"; exit 1; }
+}
+row_refuses nullable_into_plain demo-reylo "$server/rust_demo" "$queries" 'the column `nickname` may be null, and reads as `Option<String>`, which doesn'"'"'t convert into `(std::string::)?String`' <<'EOF'
+#[reylo::sql("select id, nickname from users where id = :id::int")]
+pub mod plain_nickname {
+    pub struct Row {
+        pub nickname: String,
+    }
+}
+EOF
+row_refuses whole_row_narrower demo-reylo "$server/rust_demo" "$queries" 'the column `id` reads as `i32`, which doesn'"'"'t convert into `i16`' <<'EOF'
+#[allow(dead_code)]
+pub struct NarrowUser {
+    pub id: i16,
+    pub name: String,
+}
+
+#[reylo::sql("select id, name from users where id = :id::int")]
+pub mod narrow_user {
+    pub use super::NarrowUser as Row;
+}
+EOF
+# A shape's braces must not keep rustc from substituting the field's type.
+row_refuses json_into_plain demo-sqlite sqlite:demo.db rust/demo-sqlite/src/main.rs 'the column `profile` is json \{ id: int64 \}, which doesn'"'"'t convert into `(std::string::)?String`' <<'EOF'
+#[reylo::sql("select json_object('id', id) as profile from users")]
+mod plain_profile {
+    pub struct Row { pub profile: String }
+}
+EOF
 echo '::endgroup::'

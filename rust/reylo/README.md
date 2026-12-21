@@ -28,7 +28,7 @@ Reylo reads your SQL alongside your database catalog at compile time. Each query
 Install `reylo` and `sqlx` 0.9 with Cargo:
 
 ```sh
-cargo add reylo --features chrono,uuid
+cargo add reylo --features jiff,uuid
 cargo add sqlx@0.9 --features runtime-tokio,postgres
 ```
 
@@ -38,12 +38,18 @@ Enable optional features for the databases and types your queries use:
 | --- | --- |
 | Database | `postgres` (default), `mysql`, `sqlite` |
 | sqlx version | `sqlx_0_9` (default), `sqlx_0_8` |
-| Dates and UUIDs | `chrono`, `time`, `uuid` |
+| Dates and UUIDs | `jiff`, `chrono`, `time`, `uuid` |
 | Decimals | `rust_decimal`, `bigdecimal` |
 | Network and bits | `ipnetwork`, `ipnet`, `mac_address`, `bit-vec` |
 | Vectors | `pgvector` |
 | Macros | `macros` (default): `query!`, `#[sql]`, and `#[reflect]` |
 | Migrations | `migrate` (default) |
+
+When multiple date features are enabled, `jiff` takes precedence over `chrono`, then `time`. To name types like `jiff::Timestamp` directly in app code, add the dependency:
+
+```sh
+cargo add jiff@1
+```
 
 For [sqlx 0.8](https://reylo.dev/docs/rust#install), set `default-features = false` and enable `sqlx_0_8` alongside your database and `macros` features.
 

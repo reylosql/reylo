@@ -18,11 +18,17 @@ reylo-engine-build.workspace = true
 # Postgres's grammar, which says whether a colon before a name separates or opens a placeholder.
 syntax = { workspace = true, optional = true }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order", "unbounded_depth"] }
+# Objects keep the order they were written in only where `preserve_order` is on (below): serde_json's
+# feature changes every map of every crate a build links, so a crate that links only this one's
+# dialects, URLs and lexical rules, as an app's `reylo::migrate!()` does, leaves the app's own JSON
+# as it was.
+serde_json = { version = "1", features = ["unbounded_depth"] }
 yaml_serde.workspace = true
 
 [features]
-default = ["postgres"]
+# JSON objects in the order the analysis writes them: a descriptor's, a shape's, a request's. Each
+# engine, the binary and the oracle turn serde_json's own feature on themselves.
+default = ["postgres", "serde_json/preserve_order"]
 # The lexer reads a Postgres statement's colons with Postgres's grammar. A build with no Postgres
 # engine, which lexes no Postgres statement, goes without it.
 postgres = ["dep:syntax"]

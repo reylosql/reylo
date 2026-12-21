@@ -1,0 +1,1 @@
+17 v1 adds a not null not valid, which Postgres 18 added

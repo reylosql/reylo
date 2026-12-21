@@ -1,12 +1,19 @@
 // Streaming is an import, not a query method: an app that never calls it needs no cursor code.
 import type { ParamsArg, Query } from "./index.ts";
-import { checkedOut, isSignal, signalOf, type AbortSignal, type AnyClient as Client, type PgQueryClient, type QueryModule } from "./execute.ts";
+import { checkedOut, isSignal, signalOf, whileRunning, type AbortSignal, type AnyClient as Client, type PgQueryClient, type QueryModule } from "./execute.ts";
 import { appPackage, asText, fits, pgPool, refuseBinary } from "./decode.ts";
 import { errorsAt, MODULE } from "./query-internals.ts";
 
 type PgPool = PgQueryClient & {
   readonly idleCount: number;
   connect(): Promise<{ release(destroy?: boolean): void; readonly neonConfig?: never }>;
+};
+type PostgresJsPool = {
+  (...args: never[]): unknown;
+  readonly CLOSE: {};
+  reserve(): PromiseLike<{ release(): unknown }>;
+  typed(value: string | null, oid: number): unknown;
+  unsafe(text: string): { cursor(size: number): AsyncIterable<unknown>; parsers(...args: never[]): unknown };
 };
 type StreamOptions = { readonly signal?: AbortSignal | undefined; readonly pageSize?: number | undefined };
 // An import declares NO_PARAMS (query-module.ts); defineQuery can know the list is empty
@@ -129,13 +136,99 @@ async function openCursor(client: Client, cursor: Cursor, signal: AbortSignal | 
   };
 }
 
+type JsColumn = { name: string; type: number };
+type JsPage = Page["rows"] & { columns?: JsColumn[] };
+const keepText = (text: string) => text;
+
+/** postgres.js chooses the fetch size once. Its callback can hold a full page until the
+ * consumer asks for more, and the query itself settles once the portal is closed. Its iterator's
+ * return() doesn't wait for that, and doesn't hand back the column metadata on an empty result. */
+async function openJsCursor(sql: Client, text: string, values: readonly (string | null)[], size: number, signal: AbortSignal | undefined, module: QueryModule, named: (error: unknown) => unknown) {
+  // Check the lazy query before reserving. On 3.x even a failed read can leave a partial
+  // page's row index on the connection, corrupting the next borrower's result.
+  if (typeof sql.unsafe(text).parsers !== "function") throw new TypeError("stream() needs postgres.js 4.1 or later.");
+  const lease = sql.reserve();
+  if (signal && typeof lease.signal === "function") lease.signal(signal);
+  const client: Client = await checkedOut<Client>(lease, signal, (c) => c.release());
+  let query: Client;
+  let fields: JsColumn[] | undefined = [];
+  try {
+    if (signal?.aborted) throw signal.reason;
+    if (module.runtime.before) await module.runtime.before(client, module);
+    if (signal?.aborted) throw signal.reason;
+    // The values are already Postgres text, as in .run(): bind them as unknown so the driver's
+    // serializers don't turn JSON into a string or rewrite dates.
+    query = client.unsafe(text, values.map((v) => client.typed(v, 705)), { prepare: true });
+    if (typeof query.cursor !== "function" || typeof query.parsers !== "function") throw new TypeError("stream() needs a postgres.js cursor.");
+    // A suspended page on 4.x may have no columns of its own. The parser factory sees each
+    // field before the first row, including columns whose values are all NULL.
+    const transform = sql.options?.transform;
+    if (typeof query.transform === "function") query.transform(false);
+    else if (transform?.row?.from || transform?.column?.from || transform?.value?.from) {
+      throw new TypeError("stream() needs postgres.js 4.2 or later to leave out the client's result transforms.");
+    }
+    query.values().parsers((field: JsColumn) => {
+      fields?.push(field);
+      return keepText;
+    });
+  } catch (error) {
+    await client.release();
+    throw signal?.aborted ? signal.reason : named(error);
+  }
+
+  let page = Promise.withResolvers<Page>();
+  let resume: ((result: unknown) => void) | undefined;
+  let failure: { error: unknown } | undefined;
+  function check() {
+    if (signal?.aborted) throw signal.reason;
+    if (failure) throw failure.error;
+  }
+  function read(batch: JsPage): Page {
+    const columns = fields && (batch.columns ?? fields);
+    fields = undefined;
+    return { rows: batch, fields: columns?.map(({ name, type }) => ({ name, dataTypeID: type })) };
+  }
+  async function run() {
+    try {
+      const last: JsPage = await query.cursor(size, (batch: JsPage) => {
+        if (signal?.aborted) return sql.CLOSE;
+        // A short page is also the query's result. Release the connection before yielding it.
+        if (batch.length < size) return;
+        page.resolve(read(batch));
+        return new Promise((resolve) => { resume = resolve; });
+      });
+      page.resolve(read(last));
+    } catch (error) {
+      failure = { error };
+      page.reject(signal?.aborted ? signal.reason : error);
+    }
+  }
+  const finished = whileRunning(run(), signal, () => resume ? resume(sql.CLOSE) : query.cancel()).finally(() => client.release());
+  return {
+    check,
+    read() {
+      if (resume) {
+        check();
+        page = Promise.withResolvers<Page>();
+        resume(undefined);
+        resume = undefined;
+      }
+      return page.promise;
+    },
+    async close() {
+      resume?.(sql.CLOSE);
+      await finished;
+    },
+  };
+}
+
 /**
- * Reads a many-row, read-only Postgres query through a cursor on a pg Pool. The app installs
- * pg-cursor alongside pg. Pass `{ pageSize, signal }` after the parameters, or directly after
+ * Reads a many-row, read-only Postgres query through a cursor on a pg Pool (with the app's
+ * pg-cursor) or a postgres.js pool. Pass `{ pageSize, signal }` after the parameters, or directly after
  * the query if it takes none. A break or throw closes the cursor.
  */
 export async function* stream<P, Row, Names extends readonly string[] = readonly string[]>(
-  pool: PgPool,
+  pool: PgPool | PostgresJsPool,
   statement: Pick<Query<P, Row, "many", "postgres">, "dialect" | "cardinality" | "~reylo" | "~standard"> & { readonly params: Names },
   ...args: StreamArgs<NoInfer<P>, NoInfer<Names>>
 ): AsyncIterable<Row> {
@@ -146,9 +239,11 @@ export async function* stream<P, Row, Names extends readonly string[] = readonly
   const named = module.named ?? errorsAt(where);
   const columns = module.columns;
   if (module.readOnly !== true || query.dialect !== "postgres" || query.cardinality !== "many" || !columns) throw new TypeError(`${where}stream() takes a read-only, many-row Postgres query with known columns.`);
-  // The pg Pool alone, not a Client or PoolClient whose other queries would queue behind the portal.
+  // Take a connection of our own: a caller's other statements would queue behind the portal.
   const pg = pgPool(pool);
-  if (!pg) throw new TypeError(`${where}stream() takes a pg Pool.`);
+  if (!pg && !(typeof pool === "function" && typeof pool.reserve === "function" && typeof pool.typed === "function" && typeof pool.unsafe === "function" && pool.CLOSE)) {
+    throw new TypeError(`${where}stream() takes a pg Pool or a postgres.js pool.`);
+  }
   const hasParams = module.params.length > 0;
   if (!hasParams && args.length > 1) throw new TypeError(`${where}For a query without parameters, pass options directly after the query.`);
   const params = hasParams ? args[0] : undefined;
@@ -173,19 +268,25 @@ export async function* stream<P, Row, Names extends readonly string[] = readonly
   } catch (error) {
     throw named(error);
   }
-  Cursor ??= appPackage<CursorClass>("pg-cursor", "Reylo streams on a pg Pool with the app's own pg-cursor package");
-  const cursor = new Cursor(query.text, values, { rowMode: "array", types: asText });
-  if (signal?.aborted) throw signal.reason;
-  const client = await checkedOut(pg.connect(), signal, (c) => c.release());
-  const connection = await openCursor(client, cursor, signal, module, named);
+  let size = pageSize ?? 128;
+  let connection;
+  if (pg) {
+    Cursor ??= appPackage<CursorClass>("pg-cursor", "Reylo streams on a pg Pool with the app's own pg-cursor package");
+    const cursor = new Cursor(query.text, values, { rowMode: "array", types: asText });
+    if (signal?.aborted) throw signal.reason;
+    const client = await checkedOut(pg.connect(), signal, (c) => c.release());
+    connection = await openCursor(client, cursor, signal, module, named);
+  } else {
+    connection = await openJsCursor(pool as Client, query.text, values, size, signal, module, named);
+  }
   try {
-    let size = pageSize ?? 128;
     let first = true;
     for (;;) {
       const { rows, fields } = await connection.read(size);
       // A short page arrives after ReadyForQuery. End the transaction before the consumer can pause.
       const done = rows.length < size;
       if (done) await connection.close();
+      connection.check();
       if (first) {
         // No catalog query can run on this checkout while the portal is open. Refuse a
         // type its oid cannot verify, rather than decode a changed column by its old type.
@@ -207,7 +308,7 @@ export async function* stream<P, Row, Names extends readonly string[] = readonly
       }
       connection.check();
       if (done) return;
-      size = pageSize ?? nextSize(rows);
+      if (pg && pageSize === undefined) size = nextSize(rows);
     }
   } finally {
     await connection.close();

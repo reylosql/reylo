@@ -31,6 +31,9 @@ futures-util = { version = "0.3", default-features = false, features = ["alloc"]
 # The calendar arithmetic of `Exact`, at the versions sqlx's own support for them takes.
 chrono = { version = "0.4", optional = true, default-features = false, features = ["serde"] }
 time = { version = "0.3", optional = true, features = ["serde"] }
+# jiff's dates and times, which reylo reads and binds as the `time` values of the same meaning
+# (src/jiff_codec.rs), since sqlx has no jiff support of its own.
+jiff = { version = "1", optional = true, default-features = false, features = ["std", "serde"] }
 # Only for their serde support, so that a row holding one can derive `Serialize`; sqlx's own
 # features bring the crates themselves.
 uuid = { version = "1.12", optional = true, features = ["serde"] }
@@ -66,10 +69,10 @@ migrate = ["dep:reylo-migrate", "dep:reylo-macros"]
 postgres = ["sqlx?/postgres", "sqlx08?/postgres", "reylo-macros?/postgres"]
 sqlite = ["sqlx?/sqlite", "reylo-macros?/sqlite"]
 mysql = ["sqlx?/mysql", "sqlx08?/mysql", "reylo-macros?/mysql"]
-# Rust types for Postgres's dates and times (chrono or time), uuids, and decimals (rust_decimal
-# or bigdecimal): each turns on sqlx's support for the type and tells the macro to write it.
+# Jiff uses time's sqlx codecs internally, but takes precedence over chrono and time in generated code.
 chrono = ["dep:chrono", "sqlx?/chrono", "reylo-macros?/chrono"]
 time = ["dep:time", "sqlx?/time", "reylo-macros?/time"]
+jiff = ["dep:jiff", "time", "reylo-macros?/jiff"]
 uuid = ["dep:uuid", "sqlx?/uuid", "reylo-macros?/uuid"]
 rust_decimal = ["dep:rust_decimal", "sqlx?/rust_decimal", "sqlx08?/rust_decimal", "reylo-macros?/rust_decimal"]
 bigdecimal = ["dep:bigdecimal", "sqlx?/bigdecimal", "sqlx08?/bigdecimal", "reylo-macros?/bigdecimal"]

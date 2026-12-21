@@ -5,7 +5,6 @@
 //! rest. Without the cache, every lane is a new shadow that runs every step, as it always was.
 
 use crate::cache::{count, snapshot, Cache, Hash};
-use crate::catalog::catalog;
 use crate::commands::{run, Migration};
 use crate::db::{Db, Server, Shadow};
 use crate::terminal::Spinner;
@@ -106,6 +105,12 @@ impl<'s> Shadows<'s> {
 
     /// The catalog's lines after the lane's steps, or the step that failed.
     pub(crate) async fn lines(&mut self, l: usize) -> Result<Result<Vec<String>, Failed>, Error> {
+        Ok(self.observed(l).await?.map(crate::catalog::portable))
+    }
+
+    /// Cache the local names too: development fingerprints the replay, not a database
+    /// that may already hold changes from a push.
+    pub(crate) async fn observed(&mut self, l: usize) -> Result<Result<Vec<String>, Failed>, Error> {
         let n = self.lanes[l].steps.len();
         if let Some((at, lines)) = &self.lanes[l].memo {
             if *at == n {
@@ -139,7 +144,7 @@ impl<'s> Shadows<'s> {
         }
         let lane = &mut self.lanes[l];
         let Some(shadow) = lane.shadow.as_mut() else { return Err(Error::new("a lane with no shadow".into())) };
-        let lines = catalog(&mut shadow.db).await?;
+        let lines = crate::catalog::observed(&mut shadow.db).await?;
         if keep {
             if let Some(cache) = &self.cache {
                 cache.write_lines(&lane.keys[n], &lines);

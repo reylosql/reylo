@@ -182,7 +182,32 @@ pub fn items(dialect: Dialect, options: Options, analysis: &Value, span: Span) -
 /// `shared`, each Postgres enum type is read from `__reylo_shared_root::<schema>`, which the
 /// generator that writes the file points at its schema modules.
 pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, overrides: &Overrides, shared: bool) -> syn::Result<Generated> {
-    generate_items(dialect, options, analysis, span, overrides, if shared { Target::Shared } else { Target::Module })
+    Features::from(options).module(dialect, analysis, span, overrides, shared)
+}
+
+// A crate's resolved Cargo features. Keep the public Options struct and exhaustive Dates
+// enum source-compatible for callers constructing Options or matching the two sqlx codecs.
+#[doc(hidden)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Features {
+    pub options: Options,
+    pub jiff: bool,
+}
+
+impl From<Options> for Features {
+    fn from(options: Options) -> Self {
+        Features { options, jiff: false }
+    }
+}
+
+impl Features {
+    pub fn module(self, dialect: Dialect, analysis: &Value, span: Span, overrides: &Overrides, shared: bool) -> syn::Result<Generated> {
+        generate_items(dialect, self, analysis, span, overrides, if shared { Target::Shared } else { Target::Module })
+    }
+
+    pub fn expression(self, dialect: Dialect, analysis: &Value, span: Span, args: &Arguments, inputs: TokenStream) -> syn::Result<TokenStream> {
+        Ok(generate_items(dialect, self, analysis, span, &Overrides::default(), Target::Expression(args, inputs))?.tokens)
+    }
 }
 
 type Arguments = syn::punctuated::Punctuated<syn::Expr, syn::Token![,]>;
@@ -197,7 +222,7 @@ enum Target<'a> {
 /// in call order: Rust checks each expression against its field and evaluates it once.
 #[doc(hidden)]
 pub fn expression(dialect: Dialect, options: Options, analysis: &Value, span: Span, args: &Arguments, inputs: TokenStream) -> syn::Result<TokenStream> {
-    Ok(generate_items(dialect, options, analysis, span, &Overrides::default(), Target::Expression(args, inputs))?.tokens)
+    Features::from(options).expression(dialect, analysis, span, args, inputs)
 }
 
 /// As in `format!`, a name in the literal refers to the local of that name unless
@@ -245,7 +270,8 @@ fn arguments(args: &Arguments, params: &[Param], positional: bool, span: Span) -
     Ok(fields)
 }
 
-fn generate_items(dialect: Dialect, options: Options, analysis: &Value, span: Span, overrides: &Overrides, target: Target<'_>) -> syn::Result<Generated> {
+fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: Span, overrides: &Overrides, target: Target<'_>) -> syn::Result<Generated> {
+    let options = features.options;
     if let Some(diagnostics) = analysis["diagnostics"].as_array().filter(|d| !d.is_empty()) {
         let messages: Vec<&str> = diagnostics.iter().filter_map(|d| d["message"].as_str()).collect();
         return Err(syn::Error::new(span, messages.join("\n")));
@@ -261,8 +287,9 @@ fn generate_items(dialect: Dialect, options: Options, analysis: &Value, span: Sp
     let domains = serde_json::from_value(analysis.get("domains").cloned().unwrap_or(Value::Null)).unwrap_or_default();
     // `/// One user, by id.`: rustdoc reads each line after the space a written comment leaves.
     let doc = analysis["comment"].as_str().map(|c| format!(" {}", c.replace('\n', "\n "))).map(|c| quote!(#[doc = #c]));
-    let mut types = Types::new(dialect, options, domains, span, matches!(target, Target::Shared));
+    let mut types = Types::with_features(dialect, features, domains, span, matches!(target, Target::Shared));
     let mut conversions = Conversions::default();
+    let mut column_traits = Vec::new();
 
     // The row: one field per column, typed by its descriptor or by the crate's own type for it.
     let row_partial = match &overrides.row {
@@ -299,11 +326,16 @@ fn generate_items(dialect: Dialect, options: Options, analysis: &Value, span: Sp
             gets.push(quote!(let #local: #ty = #decoded;));
         }
         let own = row_partial.and_then(|p| p.fields.iter().find(|f| f.name == column.name));
+        let mut convert = |at: Span| {
+            let ident = format_ident!("__ReyloColumn{}", i, span = at);
+            column_traits.push(column_into(&ident, column, &shape.ty()));
+            quote_spanned!(at=> #ident::__reylo_from(#local))
+        };
         let (ty, value) = if whole_row {
             // The crate's struct: an enum through `reylo::Enum::cast`, whose type the field gives.
             let value = match shape.enumeration() {
                 Some(_) => shape.map_leaves(quote!(#local), &|v| quote!(::reylo::Enum::cast(#v))),
-                None => quote!(::core::convert::Into::into(#local)),
+                None => convert(span),
             };
             (shape.ty(), value)
         } else if let Some(own) = own {
@@ -313,7 +345,8 @@ fn generate_items(dialect: Dialect, options: Options, analysis: &Value, span: Sp
                     let into = conversions.between(e, &shape.leaf_of(written, &column.name)?)?.0;
                     shape.map_leaves(quote!(#local), &|v| quote!(#into(#v)))
                 }
-                None => quote!(::core::convert::Into::into(#local)),
+                // At the field's type as the crate wrote it, where a mismatch is reported.
+                None => convert(syn::spanned::Spanned::span(written)),
             };
             (quote!(#written), value)
         } else {
@@ -391,13 +424,14 @@ fn generate_items(dialect: Dialect, options: Options, analysis: &Value, span: Sp
                     None => {
                         let index = declared_count;
                         declared_count += 1;
-                        let (item, codec) = declared_param(index, param, &shape, borrowed);
+                        let text = types.takes_label(&param.ty);
+                        let (item, codec) = declared_param(index, param, &shape, borrowed, text);
                         if let Some(codec) = codec {
                             vector_binds = true;
                             halfvec_binds |= codec == types::Codec::HalfVector;
                         }
                         declared.push(item);
-                        bind_declared(index, &param.name, &shape, this, 0, &mut declared)
+                        bind_declared(index, &param.name, &shape, this, 0, &mut declared, text)
                     }
                 };
                 (quote!(#written), encode)
@@ -525,6 +559,7 @@ fn generate_items(dialect: Dialect, options: Options, analysis: &Value, span: Sp
     let tokens = quote! {
         #(#nested)*
         #(#converts)*
+        #(#column_traits)*
         #vector_binds
         #vector_wire
         #declared_items
@@ -734,6 +769,49 @@ fn vector_wire_items(halfvec: bool) -> TokenStream {
     }
 }
 
+/// Rust reads `on_unimplemented` as a format string. Braces in a type such as `json { id: int64 }`
+/// are literal; only the field's type at the end is a placeholder for rustc.
+fn type_mismatch(description: String) -> String {
+    let mut message = description.replace('{', "{{").replace('}', "}}");
+    message.push_str(" `{Self}`");
+    message
+}
+
+/// The trait a field of the crate's own row takes `column` through, from `ty`, the column's own Rust
+/// type: implemented for each type `ty` converts into with `Into`, and refusing any other with one
+/// message naming the column, its type and the field's, where Rust's own would name neither.
+fn column_into(ident: &Ident, column: &Column, ty: &TokenStream) -> TokenStream {
+    let shown = ty.to_string().replace(' ', "").replace("::reylo::sqlx::types::", "").replace("::std::string::", "").replace("::std::vec::", "").replace("::core::option::", "");
+    // A type the module itself declares (a built JSON object's struct) is named only once the
+    // module's names are settled, after this message is written: say the column's own type instead.
+    let reads = if shown.contains("__reylo") { format!("is {}", column.ty.label.as_deref().map_or_else(|| column.ty.short(), String::from)) } else { format!("reads as `{shown}`") };
+    let (message, note) = if column.nullable {
+        (
+            format!("the column `{}` may be null, and {reads}, which doesn't convert into", column.name),
+            "a field takes a column that may be null as an `Option`, or as a value once the statement makes it non-null, as with `coalesce` or a `where … is not null` filter",
+        )
+    } else {
+        (format!("the column `{}` {reads}, which doesn't convert into", column.name), "a field of the crate's own `Row` takes its column through `Into`")
+    };
+    let message = type_mismatch(message);
+    quote! {
+        #[doc(hidden)]
+        #[diagnostic::on_unimplemented(message = #message, note = #note)]
+        trait #ident {
+            fn __reylo_from(value: #ty) -> Self;
+        }
+        #[diagnostic::do_not_recommend]
+        impl<__Field> #ident for __Field
+        where
+            #ty: ::core::convert::Into<__Field>,
+        {
+            fn __reylo_from(value: #ty) -> __Field {
+                ::core::convert::Into::into(value)
+            }
+        }
+    }
+}
+
 /// The trait a field the crate declares for `param` is bound through: implemented for each type whose
 /// value converts into the parameter's own type, leaf by leaf (`bind_declared`), and refusing any
 /// other with one message naming the parameter, its type and the field's. An integer, a date or
@@ -741,7 +819,7 @@ fn vector_wire_items(halfvec: bool) -> TokenStream {
 /// JSON takes any value serde writes, as sqlx's `Json`; a cidr converts into its network type
 /// and is declared a cidr; a vector or a halfvec goes through reylo's codec. With the codec the
 /// parameter's kind takes, for `vector_bind_items`.
-fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: bool) -> (TokenStream, Option<types::Codec>) {
+fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: bool, text: bool) -> (TokenStream, Option<types::Codec>) {
     let ident = format_ident!("__ReyloParam{}", index);
     let (ty, leaf) = shape.innermost();
     let ty = if borrowed { quote!(::std::string::String) } else { ty.clone() };
@@ -830,6 +908,17 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
             };
             ("a `Vec` of values serde writes".to_string(), None, body)
         }
+        _ if text => {
+            let body = quote! {
+                impl<T: ::reylo::Enum> #ident for T {
+                    type Bound = ::std::string::String;
+                    fn bound(&self) -> Self::Bound {
+                        ::std::string::String::from(::reylo::Enum::label(*self))
+                    }
+                }
+            };
+            ("a `Clone` type that converts into `String`, or a Reylo enum".to_string(), None, body)
+        }
         _ => {
             let body = quote! {
                 impl<T: ::core::clone::Clone + ::core::convert::Into<#ty>> #ident for T {
@@ -842,7 +931,8 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
             (format!("a `Clone` type that converts into `{shown}`"), None, body)
         }
     };
-    let message = format!("the parameter `{}` is {sql}, and takes {accepts}, not `{{Self}}`", param.name);
+    let message = type_mismatch(format!("the parameter `{}` is {sql}, and takes {accepts}, not", param.name));
+    let text = text.then(|| text_param(index));
     let item = quote! {
         #[doc(hidden)]
         #[diagnostic::on_unimplemented(message = #message)]
@@ -852,8 +942,42 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
         }
         #[diagnostic::do_not_recommend]
         #body
+        #text
     };
     (item, codec)
+}
+
+/// A Reylo enum may already convert into a different string. Keep binding that string: method
+/// resolution tries the impl for `&__ReyloTextN` before the inherent method of `__ReyloTextN`.
+/// The latter binds an enum as its label and reports other types with the parameter's own message.
+fn text_param(index: usize) -> TokenStream {
+    let text = format_ident!("__ReyloText{}", index);
+    let into = format_ident!("__ReyloTextInto{}", index);
+    let param = format_ident!("__ReyloParam{}", index);
+    quote! {
+        #[doc(hidden)]
+        #[allow(dead_code)]
+        struct #text<'v, T>(&'v T);
+        #[doc(hidden)]
+        #[allow(dead_code)]
+        trait #into {
+            fn reylo_text(&self) -> ::std::string::String;
+        }
+        impl<T: ::core::clone::Clone + ::core::convert::Into<::std::string::String>> #into for &#text<'_, T> {
+            fn reylo_text(&self) -> ::std::string::String {
+                ::core::convert::Into::into(::core::clone::Clone::clone(self.0))
+            }
+        }
+        impl<T> #text<'_, T> {
+            #[allow(dead_code)]
+            fn reylo_text(&self) -> ::std::string::String
+            where
+                T: #param<Bound = ::std::string::String>,
+            {
+                #param::bound(self.0)
+            }
+        }
+    }
 }
 
 /// `v`, a reference to the value of a field the crate declares for the parameter `name` of `shape`,
@@ -862,19 +986,24 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
 /// that is no `Vec` fails; each value the parameter may hold as NULL, and each array's element, takes
 /// an `Option` or a value alone (`__ReyloAt`, which tells them apart by the type the compiler
 /// resolved); each value at the bottom converts through the parameter's trait (`declared_param`).
-fn bind_declared(index: usize, name: &str, shape: &types::Shape, v: TokenStream, depth: usize, items: &mut Vec<TokenStream>) -> TokenStream {
+fn bind_declared(index: usize, name: &str, shape: &types::Shape, v: TokenStream, depth: usize, items: &mut Vec<TokenStream>, text: bool) -> TokenStream {
     let maybe = |inner: TokenStream| quote!((&&__ReyloAt(#v)).reylo_at().map(|v| #inner));
     match shape {
-        types::Shape::Option(s) => maybe(bind_declared(index, name, s, quote!(v), depth, items)),
+        types::Shape::Option(s) => maybe(bind_declared(index, name, s, quote!(v), depth, items, text)),
         types::Shape::Vec(element) => {
             let array = format_ident!("__ReyloArray{}_{}", index, depth);
             items.push(nesting(index, name, depth, true));
-            let inner = bind_declared(index, name, element, quote!(v), depth + 1, items);
+            let inner = bind_declared(index, name, element, quote!(v), depth + 1, items, text);
             let element = match &**element {
                 types::Shape::Option(_) => inner,
                 _ => quote!((&&__ReyloAt(v)).reylo_at().map(|v| #inner)),
             };
             quote!(#array::items(#v).iter().map(|v| #element).collect::<::std::vec::Vec<_>>())
+        }
+        // Text keeps the field's own conversion before falling back to an enum label.
+        types::Shape::Leaf { .. } if text => {
+            let ident = format_ident!("__ReyloText{}", index);
+            quote!((&&#ident(#v)).reylo_text())
         }
         types::Shape::Leaf { .. } => {
             let ident = format_ident!("__ReyloParam{}", index);
@@ -918,7 +1047,7 @@ fn enum_of(index: usize, name: &str, shape: &types::Shape, written: &syn::Type, 
 fn nesting(index: usize, name: &str, depth: usize, array: bool) -> TokenStream {
     if array {
         let ident = format_ident!("__ReyloArray{}_{}", index, depth);
-        let message = format!("the parameter `{name}` is an array, and takes a `Vec`, not `{{Self}}`");
+        let message = type_mismatch(format!("the parameter `{name}` is an array, and takes a `Vec`, not"));
         quote! {
             #[doc(hidden)]
             #[diagnostic::on_unimplemented(message = #message)]
@@ -935,7 +1064,7 @@ fn nesting(index: usize, name: &str, depth: usize, array: bool) -> TokenStream {
         }
     } else {
         let ident = format_ident!("__ReyloOption{}_{}", index, depth);
-        let message = format!("the parameter `{name}` may be null, and takes an `Option`, not `{{Self}}`");
+        let message = type_mismatch(format!("the parameter `{name}` may be null, and takes an `Option`, not"));
         quote! {
             #[doc(hidden)]
             #[diagnostic::on_unimplemented(message = #message)]
@@ -1102,11 +1231,15 @@ mod tests {
         // Each into the Rust type the module writes, text into a `String`, and JSON as sqlx's `Json`.
         assert!(module.contains("trait__ReyloParam0{typeBound;fnbound(&self)->Self::Bound;}"), "{module}");
         assert!(module.contains("impl<T:::core::clone::Clone+::core::convert::Into<i32>>__ReyloParam0forT{typeBound=i32;"), "{module}");
-        assert!(module.contains("impl<T:::core::clone::Clone+::core::convert::Into<::std::string::String>>__ReyloParam1forT"), "{module}");
         assert!(module.contains("impl<T:::core::clone::Clone+::reylo::serde::Serialize>__ReyloParam2forT{typeBound=::reylo::sqlx::types::Json<T>;"), "{module}");
-        assert!(module.contains("impl<T:::core::clone::Clone+::core::convert::Into<::std::string::String>>__ReyloParam3forT"), "{module}");
         // An array is bound as one whatever the field's spelling, each element an `Option` or a value.
-        assert!(module.contains(".bind(__ReyloArray1_0::items(&self.names).iter().map(|v|(&&__ReyloAt(v)).reylo_at().map(|v|__ReyloParam1::bound(v))).collect::<::std::vec::Vec<_>>())"), "{module}");
+        assert!(module.contains(".bind(__ReyloArray1_0::items(&self.names).iter().map(|v|(&&__ReyloAt(v)).reylo_at().map(|v|(&&__ReyloText1(v)).reylo_text())).collect::<::std::vec::Vec<_>>())"), "{module}");
+        assert!(module.contains(".bind((&&__ReyloText3(&self.title)).reylo_text())"), "{module}");
+        for index in [1, 3] {
+            assert!(module.contains(&format!("impl<T:::core::clone::Clone+::core::convert::Into<::std::string::String>>__ReyloTextInto{index}for&__ReyloText{index}")), "{module}");
+            assert!(module.contains(&format!("impl<T:::reylo::Enum>__ReyloParam{index}forT")), "{module}");
+            assert!(module.contains(&format!("__ReyloParam{index}::bound(self.0)")), "{module}");
+        }
         assert!(module.contains("theparameter`names`isanarray,andtakesa`Vec`,not`{Self}`"), "{module}");
         assert!(module.contains("\"theparameter`id`isint4,andtakesa`Clone`typethatconvertsinto`i32`,not`{Self}`\""), "{module}");
         assert!(module.contains("#[diagnostic::do_not_recommend]"), "{module}");

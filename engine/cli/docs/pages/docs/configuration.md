@@ -55,7 +55,7 @@ An unset variable with no fallback fails only when a command reads that key. A v
 
 ## `direct_url`
 
-The dev database Reylo reads your schema from. It defaults to `DATABASE_URL`, and its scheme names the dialect:
+The dev database Reylo reads your schema from. It defaults to `DATABASE_URL`, and its scheme names the dialect (an ADO.NET connection string is SQL Server's):
 
 **Postgres**, `.env`:
 
@@ -88,8 +88,9 @@ DATABASE_URL=clickhouse+http://default@localhost:8123/app
 **SQL Server**, `.env`:
 
 ```sh
-# or mssql://
+# sqlserver://, mssql://, or an ADO.NET connection string
 DATABASE_URL=sqlserver://sa:secret@localhost:1433/app?trustServerCertificate=true
+# DATABASE_URL="Server=localhost;Database=app;User ID=sa;Password=secret;TrustServerCertificate=true"
 ```
 
 Point it at a direct connection, not a pooler. A pooler in transaction mode, such as PgBouncer, can fail to describe a query.
@@ -157,7 +158,7 @@ The defaults, and the other settings each reads:
 - With no setting, a Postgres connection is encrypted where the server offers it, a SQL Server connection is encrypted, and a MySQL connection isn't.
 - Postgres also reads libpq's `sslrootcert`, `sslcert`, `sslkey`, and `channel_binding`, and node-postgres's `ssl=true`.
 - MySQL also reads mysql2's `ssl` JSON setting and Prisma's `sslaccept=strict`.
-- SQL Server reads `encrypt=false` (login encrypted only), `trustServerCertificate=true`, and [`authentication=`](https://reylo.dev/docs/sqlserver#entra-id) for Microsoft Entra ID.
+- SQL Server reads `encrypt=false` (login encrypted only, but all of a Microsoft Entra ID sign-in), `encrypt=strict` (TDS 8.0 strict encryption, ignoring `TrustServerCertificate`), `trustServerCertificate=true`, and [`authentication=`](https://reylo.dev/docs/sqlserver#entra-id) for Microsoft Entra ID, in either URL or ADO.NET connection-string spelling.
 - A certificate is also checked against the certificates `NODE_EXTRA_CA_CERTS` names, as Node checks it.
 
 ## `env`

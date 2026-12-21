@@ -482,8 +482,9 @@ fn cast_around(written: &str, dialect: Dialect, spot: Spot, server: &Server) -> 
         b if integer_type(b) => cast("SIGNED"),
         "numeric" | "decimal" | "dec" | "fixed" => cast(&format!("DECIMAL{modifiers}")),
         "float" if !modifiers.is_empty() => cast(if single_float(written, modifiers)? { "FLOAT" } else { "DOUBLE" }),
-        "float4" | "real" | "float" => cast("FLOAT"),
-        "float8" | "double" | "double precision" => cast("DOUBLE"),
+        // A bare `float` is Postgres's double precision, MySQL's DOUBLE.
+        "float4" | "real" => cast("FLOAT"),
+        "float" | "float8" | "double" | "double precision" => cast("DOUBLE"),
         // A CAST to CHAR takes the connection's collation with IMPLICIT coercibility
         // (`utf8mb4_unicode_ci` under mysql2), which a column of another one refuses to compare
         // with ("Illegal mix of collations"), while a bare placeholder is COERCIBLE and takes the
@@ -1389,13 +1390,16 @@ fn json_type(member: &Member, dialect: Dialect) -> String {
     }
 }
 
-/// ` WHERE t."a" IS NOT NULL AND …` over the `not null` members, or nothing.
+/// Test each required value, not its contents. Postgres's row test checks just the
+/// immediate fields (ExecEvalRowNullInt), so a present composite can have NULL attributes.
 fn not_null_filter(ms: &[Member], table: &str, dialect: Dialect) -> String {
-    let tests: Vec<String> = ms.iter().filter(|m| m.not_null).map(|m| format!("{table}.{} IS NOT NULL", quote(&m.name, dialect))).collect();
-    if tests.is_empty() {
+    let fields: Vec<String> = ms.iter().filter(|m| m.not_null).map(|m| format!("{table}.{}", quote(&m.name, dialect))).collect();
+    if fields.is_empty() {
         String::new()
+    } else if dialect == Dialect::Postgres {
+        format!(" WHERE ROW({}) IS NOT NULL", fields.join(", "))
     } else {
-        format!(" WHERE {}", tests.join(" AND "))
+        format!(" WHERE {} IS NOT NULL", fields.join(" IS NOT NULL AND "))
     }
 }
 
@@ -2685,10 +2689,10 @@ mod tests {
     #[test]
     fn a_float_cast_keeps_the_precision_written() {
         // `float(n)` is single precision to 24 bits and double to 53, as Postgres reads it, in each
-        // dialect's own spelling; a bare `float` keeps the dialect's own meaning.
+        // dialect's own spelling; a bare `float` is double precision, as on Postgres.
         let expanded = |sql: &str, dialect: Dialect| expand(sql, find(sql, dialect, &Server::default()).unwrap(), dialect, &Server::default()).sql;
         let sql = "select :a::float(24), :b::float(25), :c::float(53), :d::float, :e::real";
-        assert_eq!(expanded(sql, Dialect::Mysql), "select CAST(:a AS FLOAT), CAST(:b AS DOUBLE), CAST(:c AS DOUBLE), CAST(:d AS FLOAT), CAST(:e AS FLOAT)");
+        assert_eq!(expanded(sql, Dialect::Mysql), "select CAST(:a AS FLOAT), CAST(:b AS DOUBLE), CAST(:c AS DOUBLE), CAST(:d AS DOUBLE), CAST(:e AS FLOAT)");
         assert_eq!(expanded(sql, Dialect::Sqlserver), "select CAST(:a AS real), CAST(:b AS float), CAST(:c AS float), CAST(:d AS float), CAST(:e AS real)");
         assert_eq!(expanded("select :a::FLOAT ( 24 ), :b::float(053)", Dialect::Sqlserver), "select CAST(:a AS real), CAST(:b AS float)");
         // SQLite has one floating-point type, REAL, of 53 bits.
@@ -2860,7 +2864,7 @@ mod tests {
         );
         let sql = "select e.id from :events::rows(id int8 not null, note text) e";
         let e = expand(sql, find(sql, Dialect::Postgres, &Server::default()).unwrap(), Dialect::Postgres, &Server::default());
-        assert_eq!(e.sql, "select e.id from (SELECT \"reylo.r\".\"id\", \"reylo.r\".\"note\" FROM json_to_recordset(:events::json) AS \"reylo.r\"(\"id\" int8, \"note\" text) WHERE \"reylo.r\".\"id\" IS NOT NULL) AS e");
+        assert_eq!(e.sql, "select e.id from (SELECT \"reylo.r\".\"id\", \"reylo.r\".\"note\" FROM json_to_recordset(:events::json) AS \"reylo.r\"(\"id\" int8, \"note\" text) WHERE ROW(\"reylo.r\".\"id\") IS NOT NULL) AS e");
         let sql = "select * from :events::rows(note text)";
         let e = expand(sql, find(sql, Dialect::Postgres, &Server::default()).unwrap(), Dialect::Postgres, &Server::default());
         assert_eq!(e.sql, "select * from json_to_recordset(:events::json) AS \"events\"(\"note\" text)");

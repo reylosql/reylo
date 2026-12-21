@@ -42,7 +42,7 @@ ClickHouse and SQL Server work from TypeScript only, since sqlx has no driver fo
 Add Reylo and sqlx to `Cargo.toml`:
 
 ```sh
-cargo add reylo --features chrono,uuid
+cargo add reylo --features jiff,uuid
 cargo add sqlx@0.9 --features runtime-tokio,postgres
 ```
 
@@ -54,7 +54,7 @@ Reylo's features choose the database and the Rust types the macros write:
 features = [
   "sqlx_0_9",      # the default; or "sqlx_0_8"
   "postgres",      # the default; or "mysql" or "sqlite"
-  "chrono",        # dates and times as chrono's types; or "time"
+  "jiff",          # dates and times as jiff's types; or "chrono" or "time"
   "uuid",          # uuid as uuid::Uuid
   "rust_decimal",  # numeric as rust_decimal::Decimal; or "bigdecimal"
   "ipnetwork",     # inet and cidr as ipnetwork::IpNetwork; or "ipnet"
@@ -69,16 +69,26 @@ features = [
 
 A statement that reads a type whose feature is off fails to compile, and says which feature to turn on. A Postgres multirange column or parameter fails to compile: cast it with `::text`, or read it as `array(select unnest(col))`. Reylo's crates need Rust 1.94 or later, the oldest sqlx 0.9 builds on.
 
+When multiple date features are on, macros and codegen prefer `jiff` over `chrono`, then `time`. To name types like `jiff::Timestamp` directly, add the dependency:
+
+```sh
+cargo add jiff@1
+```
+
 On sqlx 0.8, turn off Reylo's default features and turn on `sqlx_0_8`:
 
 ```sh
-cargo add sqlx@0.8 --features runtime-tokio,postgres,chrono
-cargo add reylo --no-default-features --features sqlx_0_8,postgres,macros,migrate,chrono
+cargo add sqlx@0.8 --features runtime-tokio,postgres,time
+cargo add reylo --no-default-features --features sqlx_0_8,postgres,macros,migrate,jiff
 ```
 
 Crates that disable default features must add `macros` for `reylo::query!`, `#[reylo::sql]`, and `#[reylo::reflect]`. That includes sqlx 0.8 setups, even with `migrate` enabled. The feature is not available on 0.13.0.
 
-On sqlx 0.8, enable sqlx's own `json`, `chrono`, `time` and `uuid` features as your types need them (`json` is enabled by default). A MySQL 9 `VECTOR` needs sqlx 0.9: on sqlx 0.8, cast it to `binary`.
+Extra rules on sqlx 0.8:
+
+- Enable sqlx's `time` feature when using Reylo's `time` or `jiff`.
+- Enable sqlx's `chrono` or `uuid` feature when you use them (`json` is on by default).
+- Cast MySQL 9 `VECTOR` values to `binary`, since native support needs sqlx 0.9.
 
 ### Database
 
@@ -181,6 +191,7 @@ let other = reylo::query!("select name from users where id = :id", id = id + 1)
 - **SQL literal only.** The first argument must be a string literal. Values are bound, not interpolated.
 - **One placeholder style.** Use `$1` on Postgres, `?` on MySQL and SQLite, or `?1` on SQLite. All three accept `:name`. Don't mix positional and named parameters or leave gaps in the numbering.
 - **Arguments by value.** Text parameters take `&str`. Owned arguments move into the query.
+- **Enum parameters.** Unlike `#[reylo::sql]` with declared `Params`, inline `query!` can't name its own enum. Import `reylo::Enum` to pass `kind.cast()` for an enum parameter, or pass `kind.label()` for text.
 - **Results.** Calling `.run()` returns `Row`, `Option<Row>`, `Vec<Row>` or a `u64` affected count. Multi-row queries also support `.stream(&pool)`.
 - **Local row types.** Each `reylo::query!` expansion defines its own row type. Use `#[reylo::sql]` to return a named `Row` from a function, supply custom types or add an `impl` block.
 - **Constructing inputs from Rust fields.** Structured `::row(…)`/`::rows(…)`, Postgres composite and typed JSON object inputs need `#[reylo::sql]`. A `query!` call site can't name those generated types.
@@ -242,6 +253,20 @@ pub mod posts_by {
 let ada_s = posts_by::Query { user_id: UserId(1) }.run(&pool).await?;
 ```
 
+For text or text-array parameters, a `#[reylo::reflect]` or query enum binds its label unless it already converts into `String`:
+
+```rust
+#[reylo::reflect("posts.status")]
+pub enum Publication {} // filled in: Draft, Published
+
+#[reylo::sql("select id from posts where status = :status order by id")]
+pub mod posts_by_publication {
+    pub struct Params { pub status: crate::Publication }
+}
+
+let published = posts_by_publication::Query { status: Publication::Published }.run(&pool).await?;
+```
+
 A type that doesn't convert fails to compile, and the error names the parameter. A JSON parameter takes any value serde writes.
 
 ### Results
@@ -270,6 +295,8 @@ pub mod find_member {
     pub use crate::Member as Row;
 }
 ```
+
+An `Into` conversion failure on a field stops compilation and names the column; enum casts report separately. For a nullable column, use an `Option` field or make it non-null in SQL with `coalesce` or `where … is not null`.
 
 To add a method to the row, implement it inside the module, which sees the items of the one around it:
 
@@ -403,6 +430,12 @@ A JSON column a JSON Schema `CHECK` holds is typed by what the schema admits, in
 
 A JSON number that may be an integer or a float becomes `serde_json::Number`, keeping whichever was written. Examples include SQLite `BIGINT` columns (which may hold a `REAL`) and `sum()`. Any other JSON becomes `serde_json::Value`, including unions like string-or-number. A decimal in JSON whose shape Reylo infers fails to compile because no Rust float represents it exactly. That holds even when read as `serde_json::Value`, narrowed to listed values, or beside Postgres's `"NaN"` text. JSON Reylo can't type compiles, and `serde_json` rounds its decimals to `f64`. Cast decimals to text inside the JSON in either case.
 
+In Postgres `::row` and `::rows` inputs, elements of `json[]` and `jsonb[]` can't be arrays, even inside composites. Postgres would read them as another SQL array dimension. Wrap each array in an object, or store the whole value in one `jsonb` column:
+
+```rust
+let payloads = vec![Some(serde_json::json!({ "items": [1, 2] }))];
+```
+
 ### Errors
 
 A mistake in a statement or its parameters fails to compile, where it is.
@@ -442,11 +475,21 @@ Offline, the macro matches exact SQL against [cached analyses](https://reylo.dev
 - **No URL set:** The macro tries Postgres, then SQLite, then MySQL. It skips dialects that are not enabled. It reads the newest compatible entry per statement in the first matching dialect.
 - **Unreachable database:** With an unreachable server URL, the macro reads only that database's entries. If a SQLite file is missing, the macro checks its entry first, then the newest compatible entry.
 
+Export `REYLO_OFFLINE=1` or `SQLX_OFFLINE=true` to read only `reylo/.cache/`, even when `DATABASE_URL` is reachable. Both accept 1 or true in any case, so test jobs with an empty database compile offline:
+
+```sh
+SQLX_OFFLINE=true DATABASE_URL=postgres://postgres@localhost/test cargo test
+```
+
+- **Precedence and sources:** Both variables load from the process environment only, never `.env` files. An empty `REYLO_OFFLINE` defers to `SQLX_OFFLINE`; any non-empty value wins, so `REYLO_OFFLINE=false` stays online beside `SQLX_OFFLINE=true`.
+- **Cache lookup and Cargo:** Macros, `reylo-build`, and `reylo generate:rust-sqlx` use the no-URL lookup above and skip `direct_url`. Missing entries fail. Cargo watches both variables for macros and build scripts, not cached query files, while the CLI rereads them each run. If cached entries change while offline, clean the affected package or use a fresh target directory.
+- **Overrides:** Passing `--url` or running inside `reylo migrate deploy --dry-run` ignores the offline variables and uses normal database resolution. Setting both offline mode and `REYLO_REQUIRE_LIVE=1` fails before URL lookup unless `--url` or a dry run overrides it.
+
 Query macros watch existing `reylo/schema.sql` and `reylo/reylo.lock`. Manual schema edits or URL changes can require cleaning the package ([Database](https://reylo.dev/docs/rust#database)).
 
 Because `reylo/.cache/` is git-ignored, offline CI or container builds have two options:
 
-- Commit `reylo/.cache/` after building against your dev database. The `reylo analyze` command does not discover inline Rust macros.
+- Build fresh against a migrated dev database from an empty cache. Stage only `reylo/.cache/queries/*.json` under that crate with `git add -f`, and review the files before committing. Lock files and other cache entries aren't needed; `reylo analyze` doesn't discover inline Rust macros.
 - Move inline queries into `.sql` files and generate `src/queries.rs` with [`reylo generate:rust-sqlx`](https://reylo.dev/docs/rust#codegen), then commit both.
 
 In CI, export [`REYLO_REQUIRE_LIVE=1`](https://reylo.dev/docs/deployment#offline-builds) to fail when Reylo cannot check the database:

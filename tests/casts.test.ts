@@ -155,6 +155,10 @@ test("MySQL: a cast is MySQL's own, LIMIT and a text cast take the bare placehol
     const narrow = await built(root, url.href, "narrow", "select id from bill where id = :v::float(24)");
     assert.equal(narrow.text, "select id from bill where id = CAST(? AS FLOAT)");
     assert.deepEqual(plain(await narrow.query.run(db, { v: 16777217 })), [{ id: 16777216 }]);
+    // A bare `float` is Postgres's double precision.
+    const bare = await built(root, url.href, "bare", "select id from bill where id = :v::float");
+    assert.equal(bare.text, "select id from bill where id = CAST(? AS DOUBLE)");
+    assert.deepEqual(plain(await bare.query.run(db, { v: 16777217 })), [{ id: 16777217 }]);
     await assert.rejects(built(root, url.href, "flag", "select :b::bool as b"), /MySQL has no boolean type/);
     await assert.rejects(built(root, url.href, "zone", "select :t::timestamptz as t"), /drops the zone/);
   } finally {

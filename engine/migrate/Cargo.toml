@@ -20,8 +20,8 @@ default = ["cli"]
 # rusqlite and tiberius, through the engine's connection code), shadow databases, and the diff engine that
 # writes a migration from a change to schema.sql, over Postgres's parser. Without it, deploy and
 # status run on a database a host connects (`db::Session`), as a Rust app's `reylo::migrate!()` does,
-# and nothing else is built.
-cli = ["dep:reylo-engine", "dep:rusqlite", "dep:tokio-postgres", "dep:mysql_async", "dep:tiberius", "dep:ureq", "dep:futures-util", "tokio/process", "tokio/io-util", "tokio/sync", "tokio/signal", "tokio/macros"]
+# and nothing else is built, nor serde_json's `preserve_order`, which would order every map of the app.
+cli = ["dep:reylo-engine", "dep:rusqlite", "dep:tokio-postgres", "dep:mysql_async", "dep:tiberius", "dep:ureq", "dep:futures-util", "tokio/process", "tokio/io-util", "tokio/sync", "tokio/signal", "tokio/macros", "serde_json/preserve_order"]
 
 [dependencies]
 # Each dialect's lexical rules (`lexical`), which the statement splitter and the highlighter read.
@@ -36,7 +36,10 @@ serde = { version = "1", features = ["derive"] }
 yaml_serde.workspace = true
 sha2 = "0.10"
 rusqlite = { version = "0.43", features = ["bundled"], optional = true }
-serde_json = { version = "1", features = ["preserve_order", "unbounded_depth"] }
+# `preserve_order` comes with `cli` alone, where the commands write JSON in the order they build it:
+# serde_json's feature orders every map in the build, so deploy and status on an app's own
+# connection must leave the app's JSON as it was.
+serde_json = { version = "1", features = ["unbounded_depth"] }
 tokio = { version = "1", features = ["rt", "time"] }
 tokio-postgres = { version = "0.7", optional = true }
 # Postgres's rows as a stream, so that `reylo run` keeps only those it shows.

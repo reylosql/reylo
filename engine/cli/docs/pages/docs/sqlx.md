@@ -21,7 +21,7 @@ Reylo runs on your existing sqlx pool, connections, and transactions. Both macro
 2. **Keep your pool, tests, and migrations untouched.** Existing pools and `#[sqlx::test]` databases work unchanged beside `sqlx::migrate!()`.
 3. **Convert queries incrementally.** Swap `sqlx::query!` for `reylo::query!` or move reusable queries to `#[reylo::sql]` ([Queries](https://reylo.dev/docs/sqlx#queries)).
 4. **Remove `AS "col!"` overrides and adjust call sites.** Drop redundant overrides and update callers from `.fetch_*()` to `.run()` ([Nullability and overrides](https://reylo.dev/docs/sqlx#nullability-and-overrides)).
-5. **Update offline builds and CI.** Keep `cargo sqlx prepare` for remaining sqlx macros. Point converted queries at a migrated database or generated files ([Offline builds and CI](https://reylo.dev/docs/sqlx#offline-builds-and-ci)).
+5. **Update offline builds and CI.** Keep `cargo sqlx prepare` for remaining sqlx macros. Configure `SQLX_OFFLINE=true` for offline builds or `REYLO_REQUIRE_LIVE=1` for live CI checks ([Offline builds and CI](https://reylo.dev/docs/sqlx#offline-builds-and-ci)).
 6. **Move migrations when ready.** Stay on `sqlx::migrate!()` or baseline [Reylo Migrate](https://reylo.dev/docs/sqlx#migrations) with `reylo migrate init`.
 
 Converted and legacy queries share the same sqlx transaction:
@@ -51,19 +51,19 @@ tx.commit().await?;
 
 ## Setup
 
-Add `reylo` beside `sqlx` in `Cargo.toml`. Keep default features off when staying on sqlx migrations so Cargo skips `reylo-migrate` and preserves `serde_json` key order:
+Add `reylo` beside `sqlx` in `Cargo.toml`:
 
 `Cargo.toml`:
 
 ```toml
 [dependencies]
-reylo = { version = "0.13", default-features = false, features = ["sqlx_0_9", "postgres", "macros", "chrono", "uuid"] }
+reylo = { version = "0.13", features = ["chrono", "uuid"] }
 sqlx = { version = "0.9", features = ["runtime-tokio", "postgres", "chrono", "uuid"] }
 ```
 
-Enable `macros` plus the database and type features your queries use ([Rust setup](https://reylo.dev/docs/rust#install)). Postgres and MySQL work on sqlx 0.8 with `sqlx_0_8`, while SQLite requires sqlx 0.9.1 or later. Reylo requires Rust 1.94 or later.
+Enable the database and type features your queries use ([Rust setup](https://reylo.dev/docs/rust#install)). To skip building `reylo-migrate`, set `default-features = false` and include `macros` with your sqlx version and database.
 
-Reylo reads `DATABASE_URL` from the environment or a `.env` file beside `Cargo.toml` ([Database](https://reylo.dev/docs/rust#database)). Everything else carries over unchanged:
+Postgres and MySQL also work on sqlx 0.8, while SQLite requires sqlx 0.9.1 or later. Reylo requires Rust 1.94 or later and reads `DATABASE_URL` from the environment or a crate-local `.env` file ([Database](https://reylo.dev/docs/rust#database)). Everything else carries over unchanged:
 
 - **Pools and connections:** Pass `&pool`, `&mut *tx`, or a generic `Acquire` connection straight to `.run()`.
 - **Tests and migrations:** Keep `#[sqlx::test]` databases and `sqlx::migrate!()` unchanged while converting queries.
@@ -113,7 +113,7 @@ let count = reylo::query!(
 .n;
 ```
 
-Replace `sqlx::query_as!` with a `#[reylo::sql]` module that re-exports your struct as `Row`. Each field converts from its column through `Into`, so wrapper types implementing `From<T>` work directly:
+Replace `sqlx::query_as!` with a `#[reylo::sql]` module that re-exports your struct as `Row`. Each field converts from its column through `Into`, and any mismatch names the column at compile time:
 
 **sqlx**:
 
@@ -255,15 +255,32 @@ Three inferred types tighten when moving from sqlx:
 - **Typed JSON and `jsonb` columns.** Expressions like `jsonb_build_object()` and `jsonb_agg()` infer generated structs inside `sqlx::types::Json<T>` instead of `serde_json::Value` ([JSON](https://reylo.dev/docs/rust#json)). A `jsonb` column with a JSON Schema `CHECK` infers its schema struct, and `CHECK (jsonb_typeof(col) = 'object')` infers `Json<BTreeMap<String, Value>>`.
 - **Outer-joined `array_agg`.** Calling `array_agg(p.title)` over a `left join` infers `Vec<Option<String>>`. SQL emits a `[NULL]` element when no joined row matches.
 
-When comparing a `CHECK`-listed `text` column in a `where` clause, the parameter takes `&str` rather than the generated enum. Pass `reylo::Enum::label(status)` there:
+Declared `Params` bind reflected or query enum labels for text and text-array parameters unless the type already converts to `String`.
+
+Inline `reylo::query!` cannot name its own enum. Import `reylo::Enum` to pass `.label()` for text or `.cast()` for enum parameters:
+
+**Named module**:
 
 ```rust
 #[reylo::reflect("posts.status")]
 pub enum PostStatus {}
 
+#[reylo::sql("select id, title from posts where status = :status")]
+mod posts_by_status {
+    pub struct Params { pub status: crate::PostStatus }
+}
+
+let posts = posts_by_status::Query { status }.run(&pool).await?;
+```
+
+**Inline query!**:
+
+```rust
+use reylo::Enum;
+
 let posts = reylo::query!(
     "select id, title from posts where status = $1",
-    reylo::Enum::label(status)
+    status.label()
 )
 .run(&pool)
 .await?;
@@ -271,7 +288,7 @@ let posts = reylo::query!(
 
 ## Migrations
 
-Reylo reads the schema from your database regardless of which tool applied it. Keep `sqlx::migrate!()` with `default-features = false` in `Cargo.toml`, or move to [Reylo Migrate](https://reylo.dev/docs/migrate) for declarative schema diffing and shadow dry runs.
+Reylo reads the schema from your database regardless of which tool applied it. Keep `sqlx::migrate!()` unchanged, or move to [Reylo Migrate](https://reylo.dev/docs/migrate) for declarative schema diffing and shadow dry runs.
 
 To switch from sqlx migrations, baseline a database sqlx already migrated and record it on production:
 
@@ -294,18 +311,33 @@ Once baselined, retire sqlx migrations:
 
 Keep `cargo sqlx prepare` and `.sqlx/` for any sqlx macros left in the crate. Converted Reylo queries cache their analyses in `reylo/.cache/` instead of `.sqlx/` ([Offline builds](https://reylo.dev/docs/rust#offline-builds)).
 
-Check two differences when adapting CI or Docker builds:
-
-- **Reachable `DATABASE_URL` wins over the cache.** If CI points `DATABASE_URL` at an empty test database, Reylo queries it instead of reading `reylo/.cache/`. Apply migrations first or unset `DATABASE_URL` when building offline.
-- **Unreachable URLs match one database.** An unreachable `DATABASE_URL` only reads entries cached for that same server identity ([Offline builds and cache](https://reylo.dev/docs/deployment#offline-builds)). With no URL set at all, the macro reads the newest cached entry per statement.
-
-For CI and container builds, choose one of two setups:
-
-- **Compile against a migrated database in CI.** Start your database service, run migrations, and run `cargo check` or `cargo test`. This verifies every query against the live schema.
-- **Generate a module for zero-database builds.** Move queries into `.sql` files and commit `src/queries.rs` generated by [`reylo generate:rust-sqlx`](https://reylo.dev/docs/rust#codegen). Check freshness in CI against your migrated database:
+Export `REYLO_OFFLINE=1` or `SQLX_OFFLINE=true` to read only `reylo/.cache/`, even when `DATABASE_URL` points at a reachable empty test database:
 
 ```sh
-reylo generate:rust-sqlx --out src/queries.rs && git diff --exit-code
+SQLX_OFFLINE=true DATABASE_URL=postgres://postgres@localhost/test cargo test
+```
+
+How offline mode interacts with Cargo and live overrides:
+
+- **Environment only:** Both flags accept `1` or case-insensitive `true` from the process environment, never `.env`. Empty `REYLO_OFFLINE` defers to `SQLX_OFFLINE`, while any non-empty `REYLO_OFFLINE` wins.
+- **No-URL cache lookup:** Offline mode skips `direct_url` and fails on missing entries. Cargo tracks these flags rather than cache file edits, so rebuild fresh when cached entries change offline.
+- **Overrides and conflicts:** Passing `--url` or running inside `reylo migrate deploy --dry-run` ignores offline mode. Combining active offline mode with `REYLO_REQUIRE_LIVE=1` fails before URL evaluation unless overridden.
+
+For zero-database Docker or CI builds, choose one of two setups:
+
+- **Commit crate cache files:** Build fresh against a migrated dev database from an empty cache. Stage only `reylo/.cache/queries/*.json` under that crate with `git add -f`, and review before committing.
+- **Generate a module:** Move queries into `.sql` files and commit `src/queries.rs` via [`reylo generate:rust-sqlx`](https://reylo.dev/docs/rust#codegen).
+
+Ordinary `cargo check` does not guarantee live verification, because cached results or an inherited `SQLX_OFFLINE=true` can bypass the database. To verify migrations live in CI, compile fresh against a migrated database with `REYLO_REQUIRE_LIVE=1`:
+
+```sh
+REYLO_OFFLINE=0 REYLO_REQUIRE_LIVE=1 cargo check
+```
+
+If you commit generated modules, regenerate them against the migrated database instead and fail on drift:
+
+```sh
+REYLO_OFFLINE=0 REYLO_REQUIRE_LIVE=1 reylo generate:rust-sqlx --out src/queries.rs && git diff --exit-code
 ```
 
 ## Subtle differences
@@ -318,7 +350,7 @@ Audit converted code for these differences that change runtime behavior or types
 | Multi-row query on `.fetch_optional()` | Non-unique queries return `Vec<Row>` instead of discarding extra rows. Add `limit 1` if one row is intended |
 | Extra row on a single-row query | Returning a second row where cardinality allows one produces `reylo::UnexpectedRow` inside `sqlx::Error` |
 | Parameter references and nulls | Pass owned values (`*id` for `&Uuid`) and `&str` for text. Nullable writes take `Option<T>` unless cast like `:name::text` |
-| `CHECK` enum in `WHERE` | Output columns and writes use the generated enum, while `WHERE` comparisons take `&str` via `reylo::Enum::label(val)` |
+| `CHECK` enum in `WHERE` | Declared `Params` in `#[reylo::sql]` bind reflected or query enum labels for `text` and `text[]` unless the type already converts into `String`. Inline `reylo::query!` needs `.label()` for text or `.cast()` for enums after importing `reylo::Enum` |
 | Unnamed columns | Expressions such as `select count(*)` require an alias (`as total`) in Rust |
-| `serde_json` map key order | Enabling the default `migrate` feature turns on `serde_json/preserve_order` across the crate. Keep `default-features = false` if you stay on `sqlx::migrate!()` and expect sorted JSON keys |
+| `serde_json` map key order | Default `migrate` no longer changes runtime `serde_json` key order on Cargo resolver 2 or 3. Resolver 1 can still unify host dependencies; set `default-features = false` if affected |
 | Error matching | `.run()` returns `sqlx::Result<T>`, so `sqlx::Error` and database error code checks work unchanged |

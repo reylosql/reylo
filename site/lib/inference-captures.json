@@ -340,7 +340,7 @@
           }
         },
         "rust": {
-          "params": "Query { since: chrono::DateTime<chrono::Utc> }",
+          "params": "Query { since: jiff::Timestamp }",
           "returns": "{ newUsers: i32, newPosts: i32, drafts: i32 }"
         }
       }
@@ -1020,7 +1020,7 @@
         },
         "rust": {
           "params": "Query { name: &'a str }",
-          "returns": "{\n    id: i32,\n    name: String,\n    created_at: chrono::DateTime<chrono::Utc>,\n}"
+          "returns": "{\n    id: i32,\n    name: String,\n    created_at: jiff::Timestamp,\n}"
         }
       }
     },
@@ -1711,7 +1711,7 @@
           }
         },
         "rust": {
-          "params": "Query { since: chrono::DateTime<chrono::Utc> }",
+          "params": "Query { since: jiff::Timestamp }",
           "returns": "Vec<{ name: String, posts: Json<Vec<PostsItem>> }>\n\npub struct PostsItem {\n    pub id: i32,\n    pub title: String,\n}"
         }
       }
@@ -1906,8 +1906,8 @@
           }
         },
         "rust": {
-          "params": "Query {\n    ships_on: chrono::NaiveDate,\n    receipt: Vec<u8>,\n    id: i64,\n}",
-          "returns": "Option<{\n    id: i64,\n    ships_on: chrono::NaiveDate,\n    receipt: Vec<u8>,\n}>"
+          "params": "Query {\n    ships_on: jiff::civil::Date,\n    receipt: Vec<u8>,\n    id: i64,\n}",
+          "returns": "Option<{\n    id: i64,\n    ships_on: jiff::civil::Date,\n    receipt: Vec<u8>,\n}>"
         }
       }
     },
@@ -2258,7 +2258,7 @@
           }
         },
         "rust": {
-          "params": "Query {\n    from: chrono::DateTime<chrono::Utc>,\n    to: chrono::DateTime<chrono::Utc>,\n}",
+          "params": "Query { from: jiff::Timestamp, to: jiff::Timestamp }",
           "returns": "Vec<{ day: String, orders: i32 }>"
         }
       }
@@ -2306,7 +2306,7 @@
           }
         },
         "rust": {
-          "params": "Query {\n    user_id: i32,\n    total: rust_decimal::Decimal,\n    ships_on: Option<chrono::NaiveDate>,\n}",
+          "params": "Query {\n    user_id: i32,\n    total: rust_decimal::Decimal,\n    ships_on: Option<jiff::civil::Date>,\n}",
           "returns": "u64"
         }
       }
@@ -2814,7 +2814,7 @@
         },
         "rust": {
           "params": "Query { id: i32 }",
-          "returns": "Option<{\n    id: i32,\n    published_at: chrono::DateTime<chrono::Utc>,\n}>"
+          "returns": "Option<{ id: i32, published_at: jiff::Timestamp }>"
         }
       }
     },
@@ -3569,7 +3569,7 @@
         },
         "rust": {
           "params": "pub struct Query;",
-          "returns": "Vec<{\n    name: String,\n    post_count: i32,\n    last_posted_at: Option<chrono::DateTime<chrono::Utc>>,\n}>"
+          "returns": "Vec<{\n    name: String,\n    post_count: i32,\n    last_posted_at: Option<jiff::Timestamp>,\n}>"
         }
       }
     },
@@ -4660,7 +4660,7 @@
           }
         },
         "rust": {
-          "params": "Query { since: chrono::NaiveDateTime }",
+          "params": "Query { since: jiff::civil::DateTime }",
           "returns": "Vec<{ name: String, posts: Json<Vec<PostsItem>> }>\n\npub struct PostsItem {\n    pub id: i32,\n    pub title: String,\n}"
         }
       }
@@ -4857,7 +4857,7 @@
           }
         },
         "rust": {
-          "params": "Query {\n    user_id: i32,\n    total: rust_decimal::Decimal,\n    ships_on: Option<chrono::NaiveDate>,\n}",
+          "params": "Query {\n    user_id: i32,\n    total: rust_decimal::Decimal,\n    ships_on: Option<jiff::civil::Date>,\n}",
           "returns": "u64"
         }
       }
@@ -5410,7 +5410,7 @@
         },
         "rust": {
           "params": "pub struct Query;",
-          "returns": "Vec<{\n    name: String,\n    post_count: i64,\n    last_posted_at: Option<chrono::NaiveDateTime>,\n}>"
+          "returns": "Vec<{\n    name: String,\n    post_count: i64,\n    last_posted_at: Option<jiff::civil::DateTime>,\n}>"
         }
       }
     },
