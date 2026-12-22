@@ -58,9 +58,10 @@ test("sqlite: a migration between reads of a statement on node:sqlite is read on
       ["alter table items add column qty integer default 7", same],
       // A declared column whose name is gone, beside one the type doesn't know: which one it became nothing says.
       ["alter table items rename column name to label", same.map((row) => ({ ...row, name: undefined }))],
-      // As many columns as declared, one of them of another name: the driver may name a column as it likes, so it is that one.
-      ["alter table items drop column qty", same],
+      // As many columns as declared, one of them of another name: still another column.
+      ["alter table items drop column qty", same.map((row) => ({ ...row, name: undefined }))],
       ["alter table items rename column label to name", same],
+      // Names that SQLite writes as it likes (`items.name`) are the columns in their places.
       ["pragma full_column_names = on; pragma short_column_names = off", same],
       ["pragma full_column_names = off; pragma short_column_names = on", same],
       ["create table moved (id integer primary key, price real, name text); insert into moved select id, price, name from items; drop table items; alter table moved rename to items", same],

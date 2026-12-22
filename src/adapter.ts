@@ -162,6 +162,7 @@ async function inTurn<T>(level: Level, alone: boolean, run: () => Promise<T>, si
   }
   try {
     alive(level);
+    if (signal?.aborted) throw signal.reason;
     if (queue.undone !== undone) throw queue.undone;
     const app = level.app ?? (before.length && inside ? level : undefined);
     // Nothing is awaited between the last look and the statement: sent after the app's rollback, it would commit by itself.

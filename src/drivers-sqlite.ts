@@ -25,7 +25,7 @@ function read(q: Q, rows: unknown[], names: () => readonly string[] | undefined,
     rows = rows.map((row) => keys.map((k) => (row as Record<string, unknown>)[k]));
     at = keys;
   } else if (moves(q)) at = names();
-  return rowsOf(q, rows as unknown[][], at, true, exact, q.row ? undefined : { row: rowBy(q, at!), read: at!.map(() => q.untyped!) });
+  return rowsOf(q, rows as unknown[][], at, "label", exact, q.row ? undefined : { row: rowBy(q, at!), read: at!.map(() => q.untyped!) });
 }
 
 /** A client whose prepare() makes a statement and which has none of `others`, a wrapper's or another driver's. */

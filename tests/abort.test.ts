@@ -35,6 +35,16 @@ test("an aborted signal rejects with its reason and touches nothing: .run() and 
   await assert.rejects(async () => on(untouchable).run(one, {}, { signal: AbortSignal.abort() }), { name: "AbortError" });
 });
 
+test("in a transaction, a call whose signal has aborted sends nothing, a savepoint included, and the transaction goes on", async () => {
+  const sent: string[] = [], signal = AbortSignal.abort(new Error("gone"));
+  const client = { ...pgPool(async (text) => (sent.push(text), { rows: [] })), release() {} };
+  const pool = { ...client, connect: async () => client };
+  await on(pool).transaction(async (tx: any) => {
+    for (const call of [() => tx.try(sleep, { s: 1 }, { signal }), () => tx.run(sleep, { s: 1 }, { signal })]) await assert.rejects(call, (e) => e === signal.reason);
+  });
+  assert.deepEqual(sent, ["begin", "commit"]);
+});
+
 test("a signal passed where the call would not see it is refused before the statement runs: as the options themselves, and among the parameters", async () => {
   const signal = new AbortController().signal, refused = { name: "TypeError", message: "A signal goes in the options, after the parameters: db.run(query, {}, { signal })." };
   await assert.rejects(async () => on(untouchable).run(one, {}, signal as never), refused);
