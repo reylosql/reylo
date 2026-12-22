@@ -1797,7 +1797,7 @@ mod tests {
         // where it opens both, neither is named, and the index's first column decides.
         let two = SqliteCatalog { leading: HashMap::new(), ..keyed(vec![key("models", Some(false)), key("workspaces", Some(false))]) };
         assert_eq!(said(&main, &two), ["SQLite reads every row of calls: no index serves its foreign key to workspaces on workspace_id"]);
-        let opens_both: Vec<Op> = std::iter::once(op(1, "OpenRead", 5, 4, 0)).chain(main.iter().cloned()).collect();
+        let opens_both: Vec<Op> = main[..1].iter().cloned().chain(std::iter::once(op(1, "OpenRead", 5, 4, 0))).chain(main[1..].iter().cloned()).collect();
         assert_eq!(said(&opens_both, &two), ["SQLite reads every row of calls: no index serves its filter on workspace_id"]);
         // A key names its table and columns in any case, and is said as the tables name them.
         let cased = keyed(vec![SqliteKey { columns: vec!["Workspace_ID".into()], references: "WORKSPACES".into(), lookup: Some(false) }]);
