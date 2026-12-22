@@ -61,15 +61,18 @@ export type Columns = readonly (readonly [name: string, kind: Kind, delimiter?: 
  * the codec `js.codecs.decimal` gives one (`decimal:number`, `decimal:decimal.js`, …); for an
  * array, `items` for its elements (`false` where they need nothing), the first of them by place in
  * `elements` where they differ, through nested arrays where `deep`, and `flat` where it is held to
- * one level; and `keys` for an object's fields, `others` for every key they don't name. A null
- * element or named field skips the reading that applies everywhere else.
+ * one level; `keys` for an object's fields, `others` for every key they don't name; and `either`
+ * where a place may hold values of different kinds, one reading for each (a number or text, an
+ * array, an object), the value's own kind picking it. A null element or named field skips the
+ * reading that applies everywhere else.
  */
 export type JsonNumbers =
   | "integer"
   | "unsigned"
   | JsonDecimal
   | { readonly items: JsonNumbers | false; readonly elements?: readonly (JsonNumbers | null)[]; readonly deep?: true; readonly flat?: true; readonly nested?: readonly Parameters<typeof validate>[0][] }
-  | { readonly keys: readonly (readonly [key: string, at: JsonNumbers | null])[]; readonly others?: JsonNumbers };
+  | { readonly keys: readonly (readonly [key: string, at: JsonNumbers | null])[]; readonly others?: JsonNumbers }
+  | { readonly either: readonly JsonNumbers[] };
 
 /** A decimal inside a JSON value: its digits, or the codec `js.codecs.decimal` gives it (src/codecs.ts). */
 export type JsonDecimal = "decimal" | `decimal:${string}`;
@@ -85,6 +88,7 @@ export const isDecimal = (at: JsonNumbers | false | null | undefined): at is Jso
  */
 export function holdsDecimal(at: JsonNumbers | false | null): boolean {
   if (at === null || at === false || typeof at === "string") return isDecimal(at);
+  if ("either" in at) return at.either.some(holdsDecimal);
   if ("items" in at) return holdsDecimal(at.items) || (at.elements ?? []).some(holdsDecimal);
   return at.keys.some(([, inner]) => holdsDecimal(inner)) || (at.others !== undefined && holdsDecimal(at.others));
 }
@@ -272,6 +276,11 @@ export function numbersInJson(v: unknown, at: JsonNumbers, column = "", codec?: 
 
 /** The value at `at` inside a document, which `holder` holds at `key` (none at the document's root). */
 function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefined, key: string): unknown {
+  if (typeof at === "object" && "either" in at) {
+    const kind = v === null || typeof v !== "object" ? "string" : Array.isArray(v) ? "items" : "keys";
+    const fits = at.either.find((inner) => (typeof inner === "string" ? kind === "string" : kind in inner));
+    return fits === undefined ? v : read(v, fits, walk, holder, key);
+  }
   if (at === "integer" || at === "unsigned") {
     if (typeof v === "number" && Math.abs(v) > Number.MAX_SAFE_INTEGER && Math.abs(v) <= (at === "integer" ? SIGNED_64 : UNSIGNED_64)) throw new Refused(v);
     return v;

@@ -477,14 +477,53 @@ fn agreement(alternatives: &[&Value], plans: &[Option<Value>], named: bool) -> O
 }
 
 /// Two readings of one value as one (src/render.ts, `joined`), `None` where none reads both: the
-/// same reader (`same_reader`), or a 64-bit integer beside an unsigned one as the unsigned, which
-/// refuses every number the signed one's does.
+/// same reader (`same_reader`); a 64-bit integer beside an unsigned one as the unsigned, which
+/// refuses every number the signed one's does; and readings of values of different kinds as
+/// `either`, the value's own kind picking its reading (src/values.ts), each kind's readings joined
+/// as one.
 fn joined(mut a: Value, b: &Value) -> Option<Value> {
     if same_reader(&mut a, b) {
         return Some(a);
     }
     let integer = |at: &Value| at == "integer" || at == "unsigned";
-    (integer(&a) && integer(b)).then(|| Value::String("unsigned".into()))
+    if integer(&a) && integer(b) {
+        return Some(Value::String("unsigned".into()));
+    }
+    if kind_of(&a) == kind_of(b) && kind_of(&a) != "either" {
+        return None;
+    }
+    let mut parts: Vec<(&str, Value)> = Vec::new();
+    for at in parts_of(&a).into_iter().chain(parts_of(b)) {
+        match parts.iter_mut().find(|(kind, _)| *kind == kind_of(at)) {
+            Some((_, had)) => *had = joined(had.clone(), at)?,
+            None => parts.push((kind_of(at), at.clone())),
+        }
+    }
+    let either: Vec<Value> = KINDS.iter().filter_map(|kind| parts.iter().find(|(k, _)| k == kind).map(|(_, at)| at.clone())).collect();
+    Some(json!({ "either": either }))
+}
+
+/// The kind of value a reading reads (src/render.ts, `kindOf`; src/values.ts, `read`): a number or
+/// text, an array, an object, or several (`either`).
+fn kind_of(at: &Value) -> &'static str {
+    match at {
+        Value::String(_) => "string",
+        _ if at.get("either").is_some() => "either",
+        _ if at.get("items").is_some() => "items",
+        _ => "keys",
+    }
+}
+
+/// The kinds an `either` reading holds a reading for, in the order it holds them (src/render.ts,
+/// `KINDS`).
+const KINDS: [&str; 3] = ["string", "items", "keys"];
+
+/// A reading's reading of each kind of value (src/render.ts, `partsOf`).
+fn parts_of(at: &Value) -> Vec<&Value> {
+    match at.get("either").and_then(Value::as_array) {
+        Some(parts) => parts.iter().collect(),
+        None => vec![at],
+    }
 }
 
 /// A union's objects whose keys are known, or its arrays of one form (src/render.ts, `composite`).
@@ -661,6 +700,15 @@ fn shared_guards(at: &mut Value, schema: &Value, strays: &Cell<bool>, own: bool)
     if let Some(branches) = schema["anyOf"].as_array() {
         return branches.iter().all(|branch| shared_guards(at, branch, strays, own));
     }
+    if let Some(parts) = at.get_mut("either").and_then(Value::as_array_mut) {
+        parts.retain_mut(|inner| shared_guards(inner, schema, strays, own));
+        if parts.len() > 1 {
+            return true;
+        }
+        let Some(only) = parts.pop() else { return false };
+        *at = only;
+        return true;
+    }
     if let Some(leaf) = at.as_str() {
         if !is_decimal_leaf(leaf) {
             return true;
@@ -746,6 +794,7 @@ pub(crate) fn plan_holds_decimal(at: &Value) -> bool {
         Value::Object(m) => {
             [m.get("items"), m.get("others")].into_iter().flatten().any(plan_holds_decimal)
                 || items(m.get("elements").unwrap_or(&Value::Null)).iter().any(plan_holds_decimal)
+                || items(m.get("either").unwrap_or(&Value::Null)).iter().any(plan_holds_decimal)
                 || items(m.get("keys").unwrap_or(&Value::Null)).iter().any(|pair| plan_holds_decimal(&pair[1]))
         }
         _ => false,
@@ -834,7 +883,7 @@ fn json_plan_codecs<'v>(at: &'v Value, into: &mut Vec<&'v str>) {
             for inner in [m.get("items"), m.get("others")].into_iter().flatten() {
                 json_plan_codecs(inner, into);
             }
-            for e in items(m.get("elements").unwrap_or(&Value::Null)) {
+            for e in items(m.get("elements").unwrap_or(&Value::Null)).iter().chain(items(m.get("either").unwrap_or(&Value::Null))) {
                 json_plan_codecs(e, into);
             }
             for pair in items(m.get("keys").unwrap_or(&Value::Null)) {

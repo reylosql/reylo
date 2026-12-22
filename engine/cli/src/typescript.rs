@@ -2503,7 +2503,7 @@ mod tests {
         assert_eq!(schema_type(&decimal, false, false, Some(DecimalReading { type_: "number", at: "decimal:number", dialect: Dialect::Postgres })), "{ n: number; d: number | null }");
         // A union reads a decimal only where nothing beside it may be another number, and types it so.
         let mixed = json!({ "type": "array", "items": { "anyOf": [{ "type": "object", "properties": { "p": { "type": "number", "format": "decimal" } }, "required": ["p"], "additionalProperties": false }, { "type": "number", "format": "decimal" }] } });
-        assert_eq!(schema_type(&mixed, false, false, digits), "({ p: number } | number)[]");
+        assert_eq!(schema_type(&mixed, false, false, digits), "({ p: string } | string)[]");
         let beside = json!({ "type": "array", "items": { "anyOf": [{ "type": "number", "format": "decimal" }, { "type": "integer", "format": "int32" }] } });
         assert_eq!(schema_type(&beside, false, false, digits), "number[]");
         let objects = json!({ "type": "array", "items": { "anyOf": [{ "type": "object", "properties": { "p": { "type": "number", "format": "decimal" } }, "required": ["p"], "additionalProperties": false }, { "type": "object", "properties": { "p": { "type": "integer", "format": "int32" } }, "required": ["p"], "additionalProperties": false }, { "type": "string" }] } });

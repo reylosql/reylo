@@ -315,15 +315,33 @@ const copied = <T>(at: T): T =>
   (Array.isArray(at) ? at.map(copied) : at !== null && typeof at === "object" ? Object.fromEntries(Object.entries(at).map(([k, v]) => [k, k === "nested" ? v : copied(v)])) : at) as T;
 
 /**
- * Two readings of one value as one, null where none reads both: the same reader (`sameReader`), or
- * a 64-bit integer beside an unsigned one as the unsigned, which refuses every number the signed
- * one's does.
+ * Two readings of one value as one, null where none reads both: the same reader (`sameReader`); a
+ * 64-bit integer beside an unsigned one as the unsigned, which refuses every number the signed
+ * one's does; and readings of values of different kinds as `either`, the value's own kind picking
+ * its reading (src/values.ts), each kind's readings joined as one.
  */
 function joined(a: JsonNumbers, b: JsonNumbers): JsonNumbers | null {
   if (sameReader(a, b)) return a;
   const integer = (at: JsonNumbers) => at === "integer" || at === "unsigned";
-  return integer(a) && integer(b) ? "unsigned" : null;
+  if (integer(a) && integer(b)) return "unsigned";
+  if (kindOf(a) === kindOf(b) && kindOf(a) !== "either") return null;
+  const parts = new Map<string, JsonNumbers>();
+  for (const at of [...partsOf(a), ...partsOf(b)]) {
+    const had = parts.get(kindOf(at)), kept = had === undefined ? at : joined(had, at);
+    if (kept === null) return null;
+    parts.set(kindOf(at), kept);
+  }
+  return { either: KINDS.flatMap((kind) => parts.get(kind) ?? []) };
 }
+
+/** The kind of value a reading reads (src/values.ts, `read`): a number or text, an array, an object, or several (`either`). */
+const kindOf = (at: JsonNumbers) => (typeof at === "string" ? "string" : "either" in at ? "either" : "items" in at ? "items" : "keys");
+
+/** The kinds an `either` reading holds a reading for, in the order it holds them. */
+const KINDS = ["string", "items", "keys"];
+
+/** A reading's reading of each kind of value. */
+const partsOf = (at: JsonNumbers): readonly JsonNumbers[] => (typeof at === "object" && "either" in at ? at.either : [at]);
 
 /**
  * A union's objects whose keys are known (`closedProperties`), or its arrays of one form
@@ -450,6 +468,10 @@ function sharedGuards(at: JsonNumbers, schema: unknown, strays: Strays, own = fa
   const m = (schema !== null && typeof schema === "object" ? schema : {}) as Record<string, unknown>;
   if (isFalseSchema(schema)) return at;
   if (Array.isArray(m.anyOf)) return m.anyOf.reduce<JsonNumbers | undefined>((guard, s) => guard && sharedGuards(guard, s, strays, own), at);
+  if (typeof at === "object" && "either" in at) {
+    const parts = at.either.flatMap((inner) => sharedGuards(inner, schema, strays, own) ?? []);
+    return parts.length > 1 ? { either: parts } : parts[0];
+  }
   if (typeof at === "string") {
     if (!own && at.startsWith("decimal:") && admitsNonFiniteText(schema)) strays.found = true;
     return isDecimal(at) && admitsNumber(schema) ? undefined : at;

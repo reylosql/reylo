@@ -358,6 +358,9 @@ test("Postgres: JSON alternatives that hold their numbers under different keys e
     "deep.sql": either("jsonb_build_object('extra', jsonb_build_object('due', cost))", "jsonb_build_object('extra', jsonb_build_object('recommended', cost * 2))"),
     // A key both objects hold, the one a numeric and the other an int4, is read as neither, and typed so.
     "shared.sql": either("jsonb_build_object('price', cost)", "jsonb_build_object('price', id)"),
+    // Values of different kinds at one place are each read as their own: an object by its keys, an array by its items.
+    "kinds.sql": either("jsonb_build_object('val', qty, 'cost', cost)", "jsonb_build_array(id::bigint)"),
+    "kindsDecimal.sql": either("jsonb_build_object('cost', cost)", "jsonb_build_array(cost * 2)"),
   };
   const pg = driver("pg");
   const client = new pg.Client({ connectionString: own.url });
@@ -368,6 +371,8 @@ test("Postgres: JSON alternatives that hold their numbers under different keys e
     assert.deepEqual(types(declared["money.sql"]!).slice(-1), ["export type Row = { doc: ({ money: string } | { other: string })[] };"]);
     assert.deepEqual(types(declared["deep.sql"]!).slice(-1), ["export type Row = { doc: ({ extra: { due: string } } | { extra: { recommended: string } })[] };"]);
     assert.deepEqual(types(declared["shared.sql"]!).slice(-1), ['export type Row = { doc: ({ price: number | "NaN" } | { price: number })[] };']);
+    assert.deepEqual(types(declared["kinds.sql"]!).slice(-1), ["export type Row = { doc: ({ val: number | null; cost: string } | [number])[] };"]);
+    assert.deepEqual(types(declared["kindsDecimal.sql"]!).slice(-1), ["export type Row = { doc: ({ cost: string } | [string])[] };"]);
     await closeSessions();
     const read = Object.fromEntries(await Promise.all(Object.entries(statements).map(async ([file, sql]) => [file, await built(root, file.replace(".sql", ""), sql)] as const)));
     for (const db of [own.sql, client]) {
@@ -383,6 +388,12 @@ test("Postgres: JSON alternatives that hold their numbers under different keys e
         [{ extra: { due: "0.100000000000" } }, { extra: { recommended: "0.200000000000" } }],
       ]);
       assert.deepEqual(((await read["shared.sql"]!.run(db)) as { doc: unknown }[]).map((row) => row.doc), [[{ price: 1234567890123456 }, { price: 1 }], [{ price: 2 }], [{ price: 0.1 }, { price: 3 }]]);
+      await assert.rejects(read["kinds.sql"]!.run(db), /Column "doc" holds, inside its JSON at \/0\/val, the integer 9007199254740992, which is past 2\^53 - 1/);
+      assert.deepEqual(((await read["kindsDecimal.sql"]!.run(db)) as { doc: unknown }[]).map((row) => row.doc), [
+        [{ cost: "1234567890123456.123456789012" }, ["2469135780246912.246913578024"]],
+        [["30.000000000002"]],
+        [{ cost: "0.100000000000" }, ["0.200000000000"]],
+      ]);
     }
   } finally {
     await client.end();
