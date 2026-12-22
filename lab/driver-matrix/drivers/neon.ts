@@ -1,8 +1,9 @@
 // @neondatabase/serverless through a local Neon proxy (porg-dm-neon-proxy, in front of the
-// porg-dm-neon-pg container): Pool, Client and PoolClient over WebSocket, and the neon() HTTP
-// function, with and without fullResults.
+// porg-dm-neon-pg container): Pool, Client and PoolClient over WebSocket, through reylo/pg
+// (db.stream() on a Pool of one among them), and the neon() HTTP function, with and without
+// fullResults, through reylo/neon.
 import ws from "ws";
-import { args, lazy, manualTx, notRun, requireFrom, runJob } from "../lib/harness.ts";
+import { args, lazy, manualTx, notRun, oneConnection, requireFrom, runJob } from "../lib/harness.ts";
 
 const a = args();
 const meta = { pkg: "@neondatabase/serverless", version: a.version!, target: "Postgres 14 via local Neon proxy" };
@@ -41,6 +42,7 @@ await runJob(meta, async () => {
   return {
     ...meta,
     dialect: "postgres",
+    adapter: "pg",
     count: async (tag) => (await pool.query("select count(*)::int as n from driver_matrix.scratch where tag = $1", [tag])).rows[0].n,
     shapes: [
       { name: "Pool (WebSocket)", kind: "async", scope: (fn) => fn(pool) },
@@ -82,8 +84,12 @@ await runJob(meta, async () => {
           exec: (c, sql) => c.query(sql),
         }),
       },
-      { name: "neon() HTTP function", kind: "async", batch: true, scope: (fn) => fn(http), skip: { S7: noTx } },
-      { name: "neon(url, { fullResults: true })", kind: "async", batch: true, scope: (fn) => fn(httpFull) },
+      oneConnection(() => {
+        const one = new Pool({ connectionString: url, max: 1 });
+        return { client: one, close: () => one.end() };
+      }),
+      { name: "neon() HTTP function", adapter: "neon", kind: "async", batch: true, noTransaction: noTx, scope: (fn) => fn(http) },
+      { name: "neon(url, { fullResults: true })", adapter: "neon", kind: "async", batch: true, noTransaction: noTx, scope: (fn) => fn(httpFull) },
     ],
     close: async () => {
       await pool.end();

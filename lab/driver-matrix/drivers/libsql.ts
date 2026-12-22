@@ -42,6 +42,7 @@ await runJob(meta, async () => {
   return {
     ...meta,
     dialect: "sqlite",
+    adapter: "libsql",
     count: async (tag) => Number((await client.execute({ sql: "select count(*) as n from scratch where tag = ?", args: [tag] })).rows[0].n),
     shapes: [
       { name: "Client", kind: "async", batch: true, scope: (fn) => fn(client) },

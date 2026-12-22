@@ -1,12 +1,15 @@
 # Driver matrix
 
-A live test of the client dispatch in [src/execute.ts](../../src/execute.ts): every driver version and every client object a user can hold, run through `defineQuery(...).run(client, params)` against real servers. The matrix imports the runtime by relative path, so it tests whatever `src/` holds when it runs.
+A live test of Reylo's adapters ([src/adapters/](../../src/adapters/)): every driver version and every client object a user can hold, run through the adapter its package goes to, `reylo(client).run(query, params)`, against real servers. Each job names its adapter, and none is tried in turn. The matrix imports the run time by relative path, so it tests whatever `src/` holds when it runs.
 
 ```sh
 ./run.sh                    # servers, type check, every job; writes results.json and RESULTS.md
 ./run.sh --only mysql2      # only the jobs whose id contains "mysql2" (the result files are not rewritten)
 node typecheck/check.ts     # the type check alone; writes typecheck/results.json and typecheck/RESULTS.md
+node compare.ts [file]      # the last run's rows beside RESULTS.md's, or an earlier one's: git show <commit>:lab/driver-matrix/RESULTS.md > .out/before.md
 ```
+
+`node runner.ts` with no `--only` rewrites RESULTS.md, so take the earlier one from git before comparing.
 
 Each job runs in its own process: Node 26.7.0 by default, Node 24.19.0 for the second node:sqlite job, Bun 1.4.4 for Bun.sql and bun:sqlite. The jobs call those binaries directly rather than through nub, because nub adds polyfills (a global `WebSocket`, for one) that a user's plain Node does not have. The binaries can be changed with `DM_NODE26`, `DM_NODE24` and `DM_BUN`.
 
@@ -16,16 +19,17 @@ Each job runs in its own process: Node 26.7.0 by default, Node 24.19.0 for the s
 | --- | --- | --- | --- |
 | pg | 8.23.0, 7.18.2 | Postgres 14 (local) | Pool, connected Client, PoolClient from `pool.connect()`, PoolClient inside BEGIN/COMMIT |
 | postgres | 4.2.0, 4.1.1, 3.4.9 | Postgres 14 (local) | `sql`, `sql.begin(tx)`, `tx.savepoint(sp)`, `sql.reserve()` |
-| @electric-sql/pglite | 0.6.3, 0.5.8, 0.4.6, 0.3.16, 0.2.17 | in-process | PGlite, `db.transaction(tx)` |
+| @electric-sql/pglite | 0.6.3, 0.5.8, 0.4.6, 0.3.16, 0.2.17 | in-process | PGlite, `db.transaction(tx)`, PGlite inside BEGIN/COMMIT by hand |
 | @neondatabase/serverless | 1.1.0, 0.10.4, 0.9.5 | Postgres 14 behind a local Neon proxy | Pool, Client, PoolClient, PoolClient inside BEGIN/COMMIT (all over WebSocket), `neon()` over HTTP, `neon(url, { fullResults: true })` |
-| pg-promise | 12.7.1 | Postgres 14 (local) | `db`, `db.task(t)`, `db.tx(t)`, nested `t.tx(t2)` (a savepoint) |
+| pg-promise | 12.7.1 | Postgres 14 (local) | `db`, `db.task(t)`, `db.tx(t)`, nested `t.tx(t2)` (a savepoint), a task inside BEGIN/COMMIT by hand |
 | slonik | 49.12.0 | Postgres 14 (local), with Slonik's own type parsers | the pool, a connection from `pool.connect(c)`, `pool.transaction(tx)`, nested `tx.transaction(sp)` (a savepoint) |
 | @vercel/postgres | 0.10.0, over its own @neondatabase/serverless 0.9.5 | Postgres 14 behind a local Neon proxy | `sql` (also exported as `db`), `createPool()`, a connected `createClient()`, a client from `pool.connect()`, that client inside BEGIN/COMMIT |
 | knex | 3.3.0, 2.5.1, over pg 8.23.0 | Postgres 14 (local) | the instance, `knex.transaction(trx)`, the savepoint `trx.transaction(sp)`, the transaction `await knex.transaction()` hands out, committed or rolled back by hand |
-| Bun.sql | Bun 1.4.4 | Postgres 14, MySQL 8.4, MySQL 8.0, SQLite file | `sql`, `sql.begin(tx)`, `tx.savepoint(sp)`, `sql.reserve()` (not on SQLite) |
+| Bun.sql | Bun 1.4.4 | Postgres 14, MySQL 8.4, MySQL 8.0, SQLite file | `sql`, `sql.begin(tx)`, `tx.savepoint(sp)`, `sql.reserve()` (not on SQLite), and on SQLite `sql` inside BEGIN/COMMIT by hand |
 | mysql2 | 3.24.5, 3.15.3, 2.3.3 | MySQL 8.4, MySQL 8.0 | promise Pool, Connection, PoolConnection, PoolConnection inside `beginTransaction()`; callback Pool, Connection and PoolConnection passed without `.promise()` |
-| mariadb (a MySQL client) | 3.5.4, 3.4.5, 2.5.6 | MySQL 8.4 | Pool, Connection, PoolConnection, PoolConnection inside `beginTransaction()`; `mariadb/callback` Connection, Pool, and PoolConnection inside `beginTransaction()` |
-| @planetscale/database | 2.0.0, 1.20.2 | MySQL 8.4 behind ps-http-sim | `connect()` Connection, Client, `conn.transaction(tx)` |
+| mariadb (a MySQL client) | 3.5.4, 3.4.5, 2.5.6 | MySQL 8.4 | Pool, Connection, PoolConnection, PoolConnection inside `beginTransaction()`; `mariadb/callback` Connection, Pool, and PoolConnection inside `beginTransaction()`. 2.5.6 runs through `reylo/mariadb-hyperdrive`, and `reylo/mariadb` refuses it (S9) |
+| mysql2 and mariadb through `reylo/mysql2-hyperdrive` and `reylo/mariadb-hyperdrive` | 3.24.5, 3.5.4 | MySQL 8.4 | the shapes of the two rows above |
+| @planetscale/database | 2.0.0, 1.20.2 | MySQL 8.4 behind ps-http-sim | `connect()` Connection, Client, `conn.transaction(tx)`; 2.0.0, which Reylo refuses (S9) |
 | better-sqlite3 | 13.0.3, 12.11.1; 11.10.0 on Node 24 from a source build (9.6.0, 8.7.0: see below) | SQLite file | Database, `db.transaction(fn)` |
 | node:sqlite | Node 26.7.0, Node 24.19.0 | SQLite file | DatabaseSync, DatabaseSync inside BEGIN/COMMIT, `db.createTagStore()`, `db.createTagStore().db` |
 | bun:sqlite | Bun 1.4.4 | SQLite file | Database, `db.transaction(fn)` |
@@ -39,15 +43,17 @@ Each job runs in its own process: Node 26.7.0 by default, Node 24.19.0 for the s
 | drizzle-orm/postgres/client | 1.0.0-rc.6 | Postgres 14 (local), and Postgres 14 behind a local Neon proxy through `neon-ws` | Pool, Connection from `connect()` and from `pool.acquire()`, `pool.transaction(tx)` and the savepoint `tx.transaction(sp)` inside it, `drizzle({ client: pool })` from `drizzle-orm/postgres` and its `db.transaction(tx)`; the client of `neon-http`, which Reylo refuses |
 | drizzle-orm | 0.45.4, over pg, postgres.js, mysql2, better-sqlite3 and @libsql/client | Postgres 14 (local), MySQL 8.4, SQLite file | `drizzle(client)`, `db.transaction(tx)`, the savepoint `tx.transaction(sp)` inside it (not on better-sqlite3, whose transaction is synchronous) |
 
+On `pg`, `postgres`, Neon's and @vercel/postgres's pools, and Drizzle over pg and postgres.js, a pool of one connection runs `db.stream()` (S15).
+
 The packages are installed side by side under npm aliases (`"pg-7": "npm:pg@7.18.2"`) in [package.json](package.json); nub wrote the lockfile as pnpm-lock.yaml. The three old better-sqlite3 lines live in [native-old/](native-old/package.json), a project of their own, because their source build must not block the rest.
 
 ## Scenarios
 
-Every scenario asserts its result. Each call also checks Reylo's return contract: `run` returns a promise on every client and never throws synchronously. S0 checks `runSync` as well: it returns the value itself and throws on a synchronous SQLite client (better-sqlite3, node:sqlite, bun:sqlite, Turso's compat Database, SQLite Wasm's oo1 Database), and on any other client it throws Reylo's TypeError before it calls the client.
+Every scenario asserts its result. Each call also checks the adapter's return contract, `run()`, `try()`, `batch()` and `transaction()` alike: an adapter whose client answers at once (better-sqlite3, node:sqlite, bun:sqlite, Turso's compat Database, SQLite Wasm's oo1 Database, sql.js) returns the value itself and throws, and every other returns a promise and never throws at once.
 
 | Id | Checks |
 | --- | --- |
-| S0 | The return contract of `run` and `runSync` on a select and on a syntax error, and which client method Reylo called |
+| S0 | The return contract of `run()` and `try()` on a select, and of `run()` on a syntax error, and which client method Reylo called |
 | S1a | Integer, text, boolean and null parameters; the returned row (SQLite gets 1 for the boolean, since it has no boolean type) |
 | S1b | An omitted (undefined) parameter binds NULL |
 | S1c | A plain `Uint8Array` and a view into a larger buffer, neither a Buffer, bind as their bytes (`hex` of each) |
@@ -57,17 +63,17 @@ Every scenario asserts its result. Each call also checks Reylo's return contract
 | S1g | Postgres and MySQL: a string with a quote, a number, a boolean, JSON text, an object, an array and `[]` bound to JSON parameters (`:s::jsonb`, `json_extract(:s, '$')`) are stored as their JSON, and null as NULL; the stored text is parsed, since each database spaces it its own way |
 
 S1d to S1g give each statement the `inputs` the loader writes from the analysis (each parameter's type), since Reylo converts an array by it and converts none for a query without it.
-| S2a–S2e | Three rows for `many`; the row for `one`; null for `maybeOne` on zero rows; Reylo's "Expected at most one row, got 2" on two; `with(client)(params)` |
+| S2a–S2d | Three rows for `many`; the row for `one`; null for `maybeOne` on zero rows; Reylo's "Expected at most one row, got 2" on two |
 | S3 | An INSERT without RETURNING (cardinality `none`) resolves undefined; the row is read back through Reylo and counted through the driver |
 | S3n | The same with the values written into the SQL, so Reylo passes no parameters |
 | S4 | INSERT ... RETURNING (Postgres and SQLite) |
 | S5a, S5b | One named parameter used twice, through the runtime lexer and through the mapper's `text` and `order` |
 | S6a, S6b | A syntax error and a unique violation reject with the driver's own error and code (SQLSTATE 42601 and 23505, ER_PARSE_ERROR and ER_DUP_ENTRY, SQLITE_ERROR and SQLITE_CONSTRAINT), never Reylo's TypeError |
-| S6c, S6d | `try` resolves to `{ value }` for the rows and rejects with Reylo's own row-count error; and it resolves to `{ error }` for the two errors above, read into its dialect's fields whichever driver ran them (SQLSTATE, schema, table and constraint; MySQL's number, state and key; SQLite's most specific code the driver gives and its number, and the table and columns its message names), the cause the driver's own error. On a synchronous client `trySync` must give the same |
-| S7a–S7d, S7n | On a transaction: a committed write is visible; a rolled-back write is not; a savepoint rollback keeps the outer write; a failing statement rolls the whole transaction back and its error reaches the caller; a write without parameters commits |
-| S7e | On better-sqlite3 and bun:sqlite `db.transaction(fn)`, where S7a–S7d call `runSync`: a row read inside the function is usable synchronously |
+| S6c, S6d | `try` resolves to `{ value }` for the rows and rejects with Reylo's own row-count error; and it resolves to `{ error }` for the two errors above, read into its dialect's fields whichever driver ran them (SQLSTATE, schema, table and constraint; MySQL's number, state and key; SQLite's most specific code the driver gives and its number, and the table and columns its message names), the cause the driver's own error. On a client that answers at once each is returned or thrown |
+| S7a–S7d, S7n | On a transaction of the driver's own, whose object is passed to `reylo()`: a committed write is visible; a rolled-back write is not; a savepoint rollback keeps the outer write; a failing statement rolls the whole transaction back and its error reaches the caller; a write without parameters commits |
+| S7e | On better-sqlite3 and bun:sqlite `db.transaction(fn)`, where S7a–S7d call `reylo(db).run()` inside it: a row read inside the function is usable synchronously |
 | S8 | 20 queries in flight on the shape resolve with the right rows |
-| S9 | An unsupported client: `run` rejects with Reylo's own TypeError |
+| S9 | An unsupported client or version: `reylo(client)` throws Reylo's own TypeError, or each statement is refused with it, on a read and a write, with parameters and without, and nothing is written |
 | S10 | Reylo's one representation per SQL type (decided 2026-10-20, `src/values.ts`): the `typed` fixture's row, read through a statement with the `columns` a build step writes, has every value of its exact JavaScript type and value (an int8 or BIGINT, signed and unsigned, a BigInt, a decimal its text, a timestamp or DATETIME its text with `T`, a date its text, a timestamptz its ISO 8601 text in UTC, JSON parsed, binary a Uint8Array, an array of enums, of text with a NULL and a `"NULL"`, and of int4 parsed, a SET as `x,z`, a MySQL TINYINT(1) and BIT(1) and a SQLite truth value a boolean, a MySQL BIT(8) and BIT(64) their bytes), a float's -0, NaN and -Infinity, a time with a shorter fraction than its six digits, a Postgres domain over bytea, and a SQLite REAL's infinity and -0 in a column with no type, compared with types, not normalized (D1 gets each row as JSON from its binding, so the infinity as null and -0 as 0); and an int8 past 2^53 is a BigInt, or on SQLite an INTEGER past 2^53 is refused, with Reylo's error naming the column or libSQL's own RangeError at its default `intMode` |
 | S10j | SQLite only: JSON a statement builds (`json_object` nesting `json_object` and a correlated `json_group_array`, an empty `json_group_array`, a `json_array` tuple), read through the `columns` the loader writes for it (`json`), is the object, the empty list and the tuple, compared with types; a column built and then concatenated (`json_object(…) \|\| ''`) and a TEXT column holding JSON stay strings |
 | S10k | Postgres only: a float or a numeric that is not finite inside JSON a statement builds (`json_build_object` of `'NaN'::float8`, `'Infinity'::numeric`, `'-Infinity'::float4` and a `float8[]` holding NaN), which Postgres writes there as text, read through the `columns` and `nonFinite` the loader writes for it, stays the text `"NaN"`, `"Infinity"` or `"-Infinity"`, as its type names it |
@@ -77,9 +83,17 @@ S1d to S1g give each statement the `inputs` the loader writes from the analysis 
 | S11d | MySQL: the BIT(8) and BIT(64) S10 returns go back in through an insert and an update, each read back as the bytes it came out as, and find the row they are in; so does a BIT(64) past 2^53 with its top and bottom bits set, which Reylo refuses on mysql2's `execute()` |
 | S11e | MySQL: a LIMIT's placeholder takes a number, and a BIGINT and a BIGINT UNSIGNED compared with a parameter find their row past 2^53 after the statement ran with a small number. mysql2 before 3.24 binds a number as a DOUBLE, which LIMIT refuses and through which MySQL then reads a later BigInt's digits, so Reylo gives mysql2 every integer as a BigInt |
 | S12 | Postgres only: under `nestedArrays`, an array of segments, polygons, multiranges, boxes, points, ranges and integers, each at depths 1 to 3, comes back from `run` and goes back in as a parameter of its type, the server's text of it equal to the literal's |
-| S13 | `batch()`: on a client whose driver has a batch of its own (Neon's `neon()`, libSQL's Client and Transaction, Turso's from 0.7, D1, and Drizzle over them; the shape's `batch`), a literal insert and the three-row read run as one batch and resolve to each result, and a batch whose second statement is a syntax error rejects with the driver's error and writes nothing; on every other client, `batch()` rejects with Reylo's TypeError before calling the client |
+| S13 | `db.batch()`: on a client whose driver has a batch of its own (Neon's `neon()`, libSQL's Client and Transaction, Turso's from 0.7, D1, and Drizzle over them; the shape's `batch`), two inserts, one with parameters, and two reads run as one batch and resolve to each result, and a batch whose last statement is a syntax error rejects with the driver's error and writes nothing; on Turso 0.6, whose driver has none, Reylo's TypeError; and any other adapter has no `batch()` |
+| S14a, S14b | `db.transaction()` on every client whose adapter has one, what is stored read back outside through the driver: a commit keeps the writes and resolves to what the callback returned; a throw undoes them and passes the callback's own error on, and the client runs a write after it. D1 and `neon()` have no `transaction()`, which S14a checks |
+| S14c | A nested `tx.transaction()` whose statement fails undoes itself alone, and the one around it writes before it, after it and in two more nested levels, all kept |
+| S14d | `tx.try()` of a unique violation and of a syntax error gives the database's error, and the transaction carries on and commits |
+| S14e | A failing `tx.run()` the callback caught: on Postgres `transaction()` rejects with Reylo's TransactionError and keeps nothing; elsewhere the rest commits |
+| S14f | `db.transaction()` on a client already inside the app's own transaction, the driver's or one opened by hand with BEGIN: the app's rollback undoes it, and the app's commit keeps it |
+| S15a–S15c | `db.stream()` on a pool of one connection: every row `run()` gives, at page sizes 1, 4, 5, 100 and the default; a break after three rows; an abort between two rows and one in the middle of a fetch that would take a minute. A write runs on the same pool after each, and is read back outside |
 
-Visibility is always checked with a raw count through the driver, never through Reylo. A raw count also runs before each job as a preflight, so a driver that cannot reach its server at all is reported once as "not run" instead of failing every scenario. [drivers/control.ts](drivers/control.ts) holds the failing controls: a proxy over PGlite whose `query()` binds every integer plus one and a plain `Uint8Array` as its JSON (as mariadb does); a client of Bun.sql's shape over PGlite whose `unsafe()` binds an array as its elements joined by commas (as Bun.sql does), running the statements without their `inputs`, so that Reylo converts no array; one whose `unsafe()` binds every array as its array literal, a JSON parameter's too, as Reylo did on Bun.sql at 0d82fea; a transaction whose rollback commits; a synchronous database declared asynchronous; and a `db.transaction(fn)` whose statements answer through a promise. Reylo refuses an object of no driver's shape before it runs anything, so each broken Postgres client keeps the shape of the driver it fakes: the proxy is taken for PGlite, and the other two have Bun.sql's `commitDistributed()` and read a date, a timestamp and a timestamptz as Bun.sql does, in UTC whatever the machine's zone, so that only their binding fails. 31 of their 120 rows fail, the same in every time zone, and each of the 89 that pass is a scenario that the breakage does not touch. Since `run` returns a promise on every client, a synchronous database declared asynchronous changes only what S0 expects of `runSync`, so 22 of the 89 are its rows.
+S2e, `query.bindClient(client)(params)`, went with that method: `const db = reylo(client)` is the client bound once. S0's `runSync()` and `trySync()` went with those methods: the adapters of the clients that answer at once return the value from `run()` and `try()`.
+
+Visibility is always checked with a raw count through the driver, never through Reylo. A raw count also runs before each job as a preflight, so a driver that cannot reach its server at all is reported once as "not run" instead of failing every scenario. [drivers/control.ts](drivers/control.ts) holds the failing controls: a proxy over PGlite whose `query()` binds every integer plus one and a plain `Uint8Array` as its JSON (as mariadb does); a client of Bun.sql's shape over PGlite whose `unsafe()` binds an array as its elements joined by commas (as Bun.sql does), running the statements without their `inputs`, so that Reylo converts no array; one whose `unsafe()` binds every array as its array literal, a JSON parameter's too, as Reylo did on Bun.sql at 0d82fea; a transaction whose rollback commits; a synchronous database declared asynchronous, on which every scenario fails; and a `db.transaction(fn)` whose statements answer through a promise. Reylo refuses an object of no driver's shape before it runs anything, so each broken Postgres client keeps the shape of the driver it fakes: the proxy is taken for PGlite, and the other two have Bun.sql's `commitDistributed()` and read a date, a timestamp and a timestamptz as Bun.sql does, in UTC whatever the machine's zone, so that only their binding fails. Two more hold S14 and S15: a PGlite whose own `transaction()` commits what its callback threw on, and a pg Pool of one connection that never takes it back. 73 of their 187 rows fail, and each that passes is a scenario the breakage does not touch.
 
 ## Servers
 
@@ -95,6 +109,27 @@ Visibility is always checked with a raw count through the driver, never through 
 | porg-dm-ps-sim (ghcr.io/mattrobenolt/ps-http-sim:latest) | 127.0.0.1:38080 | @planetscale/database |
 
 The Neon proxy creates a `neon_control_plane` schema in the database it fronts, so it has a Postgres container of its own instead of the shared server. The connection string names the host `db.localtest.me`, which the proxy uses as the endpoint name. That host does not resolve here, and it does not need to, because `fetchEndpoint` and `wsProxy` send every request to 127.0.0.1:54444.
+
+## Run (2026-12-21): the adapters
+
+A query holds no client any more, and each client shape runs through its own adapter. S14 and S15 are new, and so are the two Hyperdrive jobs. The whole matrix ran against src/ at 0a891bd72, on Node 26.13.1 and 24.22.3, Bun 1.4.4 and Miniflare 4.20260730.0, with the containers in colima and a throwaway Postgres 18.7 standing in for the shared Postgres 14 (`DM_PG_URL`), whose jobs keep that label: 8575 rows, 8455 pass, 105 fail, 9 unsupported, 3 skip and 3 not run. The old run time, run the same evening on the same servers and versions, gave 7032 pass and 60 fail, the committed results but for one better-sqlite3 11.10.0 row they lacked.
+
+| Rows | Result | Diagnosis |
+| --- | --- | --- |
+| Bun.sql `sql.reserve()` on Postgres and MySQL, PGlite (every version) and a pg-promise task, S14f | fail (9 rows) | Reylo. Inside a transaction the app opened by hand with BEGIN, `db.transaction()` calls the driver's own transaction, whose COMMIT ends the app's: the app's rollback then undoes nothing, and nothing says so |
+| Bun.sql on a SQLite file, S14f | fail (1 row) | Reylo, by the same call. SQLite refuses the second BEGIN: "cannot start a transaction within a transaction" |
+| Turso 0.8.3 and 0.7.2 inside BEGIN/COMMIT by hand, S14a to S14f | fail (12 rows) | Reylo. `transactionAsync()` sends a BEGIN, with the same error; on 0.6.1, which has none, Reylo opens a savepoint, and the rows pass |
+| mariadb 3.5.4 and 3.4.5, Pool and callback Pool, S11d | fail (4 rows) | Reylo. A BIT(64) with its top bit set is a BigInt of 2^63 or more, which goes as its digits: "Data too long for column 'b64'". It passes on a connection that ran the statement with a small value before |
+| PGlite 0.3.16 and 0.2.17 `db.transaction(tx)`, S10 and S11 | fail (4 rows) | Reylo. A transaction shows no parser table, and `text[]` is not among the types Reylo names for it, so those versions parse the array themselves and a NULL comes back as the string "NULL" |
+| mariadb 2.5.6 callback Pool | fail (13 rows) | Reylo. That pool hands its callback no column metadata, and a query defined by hand without `columns` has no names without it: each row is `{}`. The queries with columns pass |
+| Turso 0.6.1, S13 | fail (2 rows) | Reylo. The driver has no `batch()`, and `db.batch()` rejects with "c.batch is not a function" rather than a refusal of Reylo's |
+| mysql2 3.15.3 and 2.3.3, S10 and S11; @planetscale/database 1.20.2 and Drizzle over it, S8 | fail (60 rows) | Not Reylo, as before: a TIME's fraction, and the simulator's session lock |
+| @planetscale/database 2.0.0 | unsupported (3 rows, S9) | Refused by name at each statement, one without parameters too, which ran before |
+| mariadb 2.5.6 on `reylo/mariadb` | unsupported (1 row, S9) | It has no `execute()`, and the refusal names `reylo/mariadb-hyperdrive` |
+
+The Bun jobs also ran on Bun 1.4.3, whose values Reylo writes back to text: the same rows fail as on 1.4.4, and S11b on Postgres, whose instant before 1 AD that Bun cannot decode, as with the old run time.
+
+The runs below are of the run time before the adapters, when a query had `run(client, params)`, `runSync()`, `bindClient()` and `trySync()` of its own.
 
 ## First run
 
@@ -206,7 +241,7 @@ The Turso jobs are new, since Reylo's run time supports Turso's new engine, `@tu
 | every release, the compat Database | `runSync` refused it | It has `batch()`, which Reylo took for D1's |
 | every release, any statement that reads a table | "The database changed after …: t.id was INTEGER … and is now integer" | Turso's engine gives a declared type as written, where SQLite's `pragma_table_xinfo` upper-cases the names it knows, and the freshness check compared the text exactly (S2) |
 
-Reylo now tells Turso's Database by its `connect()` beside `maxWriteReplicationIndex()`, which every release has, and its Transaction by `all()` beside `batch()`, which sqlite3's database lacks, prepares a statement per call, sets its integer mode as on better-sqlite3 and awaits it (`runTurso` in [src/decode-sqlite.ts](../../src/decode-sqlite.ts)); it runs the compat Database as better-sqlite3, with a new statement per call, since a 0.4 statement with a subquery returned no rows the second time it ran (S5b, which reuses S5a's text), and a `reader` it cannot read is taken as unknown; and the run-time schema check this row hit, which compared a SQLite type's text, has since been removed. Two scenarios are skipped for Turso's own reasons: S7c on 0.4, which has no SAVEPOINT ("SAVEPOINT not supported yet"), and S7c on every compat `db.transaction(fn)`, whose nested call fails ("cannot start a transaction within a transaction") where better-sqlite3's runs as a savepoint. And the SQLite syntax error S6a expects matches Turso 0.4's wording, "unexpected token 'selec' at offset 0", as well. The run after the fix, on Node 26.11.1 and 24.22.0, Bun 1.4.3 and Miniflare 4.20260730.0, with the containers in colima and a throwaway Postgres 18.6, wrote [RESULTS.md](RESULTS.md): 4210 rows over eight more jobs, with 4145 pass, 2 fail (PlanetScale's simulator, as before), 51 unsupported, 9 skip and 3 not run, and 36 of 104 control rows failing as designed. All 316 Turso rows pass but the five skipped, and every row that was in RESULTS.md before has the result it had ([compare.ts](compare.ts)). The type check takes the ten Turso client types too ([typecheck/RESULTS.md](typecheck/RESULTS.md), 612 cases over 104 client types, all as expected).
+Reylo now tells Turso's Database by its `connect()` beside `maxWriteReplicationIndex()`, which every release has, and its Transaction by `all()` beside `batch()`, which sqlite3's database lacks, prepares a statement per call, sets its integer mode as on better-sqlite3 and awaits it (`runTurso` in src/decode-sqlite.ts); it runs the compat Database as better-sqlite3, with a new statement per call, since a 0.4 statement with a subquery returned no rows the second time it ran (S5b, which reuses S5a's text), and a `reader` it cannot read is taken as unknown; and the run-time schema check this row hit, which compared a SQLite type's text, has since been removed. Two scenarios are skipped for Turso's own reasons: S7c on 0.4, which has no SAVEPOINT ("SAVEPOINT not supported yet"), and S7c on every compat `db.transaction(fn)`, whose nested call fails ("cannot start a transaction within a transaction") where better-sqlite3's runs as a savepoint. And the SQLite syntax error S6a expects matches Turso 0.4's wording, "unexpected token 'selec' at offset 0", as well. The run after the fix, on Node 26.11.1 and 24.22.0, Bun 1.4.3 and Miniflare 4.20260730.0, with the containers in colima and a throwaway Postgres 18.6, wrote [RESULTS.md](RESULTS.md): 4210 rows over eight more jobs, with 4145 pass, 2 fail (PlanetScale's simulator, as before), 51 unsupported, 9 skip and 3 not run, and 36 of 104 control rows failing as designed. All 316 Turso rows pass but the five skipped, and every row that was in RESULTS.md before has the result it had ([compare.ts](compare.ts)). The type check takes the ten Turso client types too ([typecheck/RESULTS.md](typecheck/RESULTS.md), 612 cases over 104 client types, all as expected).
 
 ## Re-run (2026-10-20): mariadb on MySQL alone
 
@@ -218,11 +253,11 @@ S10j is new, after the engine typed the JSON a SQLite statement builds as that J
 
 ## Run (2026-10-22): Drizzle
 
-Reylo now takes a Drizzle database and the transactions it hands out, and runs on the driver client Drizzle's session holds: `session.client`, the pool for a database and the transaction's own connection inside one, or `session.tx` inside a libSQL transaction, where `client` stays the base client ([src/execute.ts](../../src/execute.ts)). Run on `session.client` there, the libSQL job failed 13 rows with `SQLITE_BUSY`, the base client waiting on the transaction's lock. Over postgres.js, Drizzle replaces the client's `json` and `jsonb` serializers with ones that pass a value through, so Reylo now gives every postgres.js client a JSON parameter as its JSON text declared `unknown` (`sql.typed(text, 705)`). The harness takes libSQL's own `RangeError` in S10 on Drizzle's libSQL job as on libSQL's. The five Drizzle jobs, on Node 26.11.1 against a throwaway Postgres 18 (`DM_PG_URL`) and MySQL 8.4 (`DM_MYSQL_URL`), add 310 rows to [RESULTS.md](RESULTS.md), all of which pass; every other job's rows are as they were, and the gates run them again.
+Reylo now takes a Drizzle database and the transactions it hands out, and runs on the driver client Drizzle's session holds: `session.client`, the pool for a database and the transaction's own connection inside one, or `session.tx` inside a libSQL transaction, where `client` stays the base client (src/execute.ts). Run on `session.client` there, the libSQL job failed 13 rows with `SQLITE_BUSY`, the base client waiting on the transaction's lock. Over postgres.js, Drizzle replaces the client's `json` and `jsonb` serializers with ones that pass a value through, so Reylo now gives every postgres.js client a JSON parameter as its JSON text declared `unknown` (`sql.typed(text, 705)`). The harness takes libSQL's own `RangeError` in S10 on Drizzle's libSQL job as on libSQL's. The five Drizzle jobs, on Node 26.11.1 against a throwaway Postgres 18 (`DM_PG_URL`) and MySQL 8.4 (`DM_MYSQL_URL`), add 310 rows to [RESULTS.md](RESULTS.md), all of which pass; every other job's rows are as they were, and the gates run them again.
 
 ## Re-run (2026-11-16): Bun 1.4.4
 
-The Bun jobs ran alone (`./run.sh --only bun`) on Bun 1.4.4, with Node 26.11.1 for the runner, the MySQL containers in colima and a throwaway Postgres 18 standing in for the shared Postgres 14 (`DM_PG_URL`). Bun 1.4.4 reads a timestamptz before 1 AD, which 1.4.3 decoded as an Invalid Date, so the S11b skip on Bun.sql and on Drizzle over Bun.sql is gone. The run was against src/ where Reylo reads Bun 1.4.4's `.raw()` bytes on Postgres and decodes them itself, and its result columns on MySQL ([src/decode.ts](../../src/decode.ts)): 7 jobs and 567 rows, all of them passing. [compare.ts](compare.ts) against the RESULTS.md before it: the 7 rows that differ are S11b's, from skip to pass, on Bun.sql's four shapes and Drizzle's three. RESULTS.md has those rows and the Bun jobs' version changed by hand; every other job's rows are as the last full run wrote them.
+The Bun jobs ran alone (`./run.sh --only bun`) on Bun 1.4.4, with Node 26.11.1 for the runner, the MySQL containers in colima and a throwaway Postgres 18 standing in for the shared Postgres 14 (`DM_PG_URL`). Bun 1.4.4 reads a timestamptz before 1 AD, which 1.4.3 decoded as an Invalid Date, so the S11b skip on Bun.sql and on Drizzle over Bun.sql is gone. The run was against src/ where Reylo reads Bun 1.4.4's `.raw()` bytes on Postgres and decodes them itself, and its result columns on MySQL (src/decode.ts): 7 jobs and 567 rows, all of them passing. [compare.ts](compare.ts) against the RESULTS.md before it: the 7 rows that differ are S11b's, from skip to pass, on Bun.sql's four shapes and Drizzle's three. RESULTS.md has those rows and the Bun jobs' version changed by hand; every other job's rows are as the last full run wrote them.
 
 ## Run (2026-11-22): @vercel/postgres and Knex
 
@@ -268,23 +303,16 @@ The MySQL jobs ran on Node 26.13.1 and Bun 1.4.3, with the containers in colima 
 
 ## Type check
 
-[typecheck/check.ts](typecheck/check.ts) generates [typecheck/cases.ts](typecheck/cases.ts), which declares one value of each client type and passes it to `run` on a Postgres, a MySQL and a SQLite query. It also checks the type `run`, `bindClient(...)(...)` and `runSync` return (a promise from `run` and `with` on every client, the value from `runSync` on a synchronous SQLite client) and that `runSync` rejects every other client, then runs the repository's tsc and maps each diagnostic back to its line. Against the final src (src/execute.ts 332f629f3f63), all 552 cases over 94 client types are as expected: none is wrongly accepted and none is wrongly rejected; with the ten Turso client types of 2026-10-20, all 612 over 104 are. Turso's shape needs `exec()` beside `prepare()`, because postgres.js's TransactionSql has a `prepare(name)` whose result is of any type, which the first try at the type took for Turso's. [typecheck/RESULTS.md](typecheck/RESULTS.md) lists every case.
+[typecheck/check.ts](typecheck/check.ts) generates [typecheck/cases.ts](typecheck/cases.ts), which declares one value of each client type and passes it to its own adapter and to each of the other 24. On its own it runs a Postgres, a MySQL and a SQLite query, checks that `run()`, `try()` and `transaction()` are typed as a promise or, on a client that answers at once, as the value, that such a client's `transaction()` refuses an async callback, and that `batch()` and `stream()` are there where the driver has them and nowhere else. Every other adapter must refuse it, but the ones over drivers of one API: better-sqlite3's, node:sqlite's and bun:sqlite's, and each MySQL driver's Hyperdrive twin. tsc runs over the cases, and [typecheck/RESULTS.md](typecheck/RESULTS.md) has each one.
 
-Against the re-run's src (c46b8b73fe74), 21 were wrongly accepted. Each was closed with a property that only the right client has, used in the type alone: `PgQueryClient` has `escapeId?: never` (mariadb has `escapeId()`), `LibsqlClient` requires `executeMultiple()` (libSQL 0.14 to 0.18 have it, mariadb does not), and the MySQL and SQLite unions take `BunSqlClient`, which requires Bun's `commitDistributed()` beside `unsafe()` (postgres.js has no such method).
+4178 cases over 131 client types: 4054 as expected, 114 wrongly accepted and 10 wrongly rejected.
 
-| Wrongly accepted before the fix | Why the type admitted it | At run time |
+| Cases | Verdict | At run time |
 | --- | --- | --- |
-| postgres 3.4.9 `Sql`, `TransactionSql` and `ReservedSql` on a MySQL or a SQLite query (6 cases) | `UnsafeClient` is in all three unions for Bun.sql, whose one class serves every adapter. postgres.js has `unsafe` too, and the two cannot be told apart by shape | The MySQL or SQLite text reaches Postgres: "PostgresError: syntax error at end of input" ([probes/cross-dialect.ts](probes/cross-dialect.ts), with postgres 3.4.9) |
-| mariadb 3.5.4, 3.4.5 and 2.5.6 Pool, Connection and PoolConnection on a Postgres query (9 cases) | mariadb types `query<T = any>(...): Promise<T>`, so it satisfies `PgQueryClient`'s `query(...): PromiseLike<{ rows: unknown[] }>` | "Unknown column '$1' in 'where clause'" (SqlError 1054, the same probe with mariadb 3.5.4 on MySQL 8.4) |
-| mariadb 3.5.4 and 3.4.5 Pool, Connection and PoolConnection on a SQLite query (6 cases) | mariadb 3 has `execute<T = any>(sql: string \| QueryOptions, ...)`, which satisfies `LibsqlClient`'s `execute({ sql, args })` (2.5.6 has no `execute`) | "Parameter at position 0 is not set" (SqlError 45016) |
-
-These were checked as expected:
-
-- mysql2/promise Pool, Connection and PoolConnection are rejected on a Postgres query, though pg's query type now admits a rows array.
-- @planetscale/database 2.0.0's Connection, Client and Transaction are rejected on every dialect.
-- The `mariadb/callback` Pool, Connection and PoolConnection are accepted on MySQL only.
-- node:sqlite's `SQLTagStore` is rejected everywhere.
-- On better-sqlite3's Database, node:sqlite's DatabaseSync and bun:sqlite's Database, `run` and `bindClient(...)(...)` are typed as the row. On every other accepted client they are typed as a promise.
+| mysql2 3.15.3's callback Pool and 2.3.3's promise Pool on `reylo/mysql2` and its Hyperdrive twin (10) | wrongly rejected: `Client` in [src/adapters/mysql2.ts](../../src/adapters/mysql2.ts) requires `format()`, which those types leave out | Both run, and pass every scenario but the TIME fraction's |
+| Drizzle's transaction types, on the adapters of other drivers (99) | wrongly accepted: `Drizzle<Client>` takes anything with `rollback()` and `select()`, so a Postgres transaction passes `reylo/mysql2`'s types | Refused by `reylo()`, on each adapter tried with a transaction over pg |
+| @planetscale/database 2.0.0's three types on `reylo/planetscale` (3) | wrongly accepted | Refused at the first statement |
+| mariadb 3's three types on `reylo/planetscale` (6), pg-promise's database (1) and Drizzle's own Postgres driver's Pool and Connection and its database (3) on `reylo/pg`, and the sqlite package's Database on `reylo/turso` and `reylo/sqlite3` (2) | wrongly accepted | Refused by `reylo()` |
 
 ## Not tested
 
@@ -294,7 +322,8 @@ These were checked as expected:
 - **The real Neon and PlanetScale services.** Both are live against local stand-ins: Neon's proxy image (built 2026-03-27) and ps-http-sim. The real services could differ in details such as PlanetScale's session concurrency.
 - **Neon's HTTP `transaction()`** takes an array of queries built by the `sql` function, not a client, so a Reylo query cannot join it. D1 has no interactive transaction either (`batch()` takes prepared statements).
 - **Other server and driver pairs:** @libsql/client against a sqld server (`http:` or `ws:` URLs), Turso's `@tursodatabase/serverless`, `@tursodatabase/sync` and `@tursodatabase/database-wasm`, PGlite through `PGliteWorker`, `pg-native`, Neon's `arrayMode`, and better-sqlite3 or the npm drivers under Bun.
-- **Other runtimes:** Deno, and a Cloudflare Worker's own D1 binding.
+- **Other runtimes:** Deno, a Cloudflare Worker's own D1 binding, and a Durable Object's storage, which the type check alone passes to `reylo/durable-objects`.
+- **`reylo/clickhouse`, `reylo/mssql` and `reylo/kybersql`**, and Knex over any driver but pg, have no job here. The Hyperdrive adapters run against MySQL itself, not Hyperdrive.
 
 ## Layout
 
@@ -307,5 +336,5 @@ These were checked as expected:
 | [lib/tagged.ts](lib/tagged.ts) | The shapes shared by postgres.js and Bun.sql |
 | [drivers/](drivers/) | One file per driver family |
 | [typecheck/](typecheck/) | The type check |
-| [probes/](probes/) | The controls behind two diagnoses: PlanetScale's session lock and the cross-dialect run-time errors |
+| [probes/](probes/) | PlanetScale's session lock without Reylo, the refusal of another database's query and another driver's client, and what a Durable Object's storage gives |
 | .out/, .data/ | Per-job logs and JSON Lines, the SQLite files (gitignored) |

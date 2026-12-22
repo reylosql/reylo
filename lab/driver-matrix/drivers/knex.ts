@@ -29,6 +29,7 @@ await runJob(meta, async () => {
   return {
     ...meta,
     dialect: "postgres",
+    adapter: "knex",
     count: async (tag) => (await db.raw("select count(*)::int as n from driver_matrix.scratch where tag = ?", [tag])).rows[0].n,
     shapes: [
       { name: "knex instance", kind: "async", scope: (fn) => fn(db) },

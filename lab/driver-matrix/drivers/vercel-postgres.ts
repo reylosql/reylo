@@ -1,9 +1,9 @@
 // @vercel/postgres through the local Neon proxy (porg-dm-neon-proxy, in front of the porg-dm-neon-pg
 // container): its `sql` (also exported as `db`), the pool of createPool(), a connected client of
-// createClient(), and a client checked out of the pool, alone and inside BEGIN/COMMIT. It runs on its
+// createClient(), and a client checked out of the pool, alone and inside BEGIN/COMMIT, through reylo/pg. It runs on its
 // own copy of @neondatabase/serverless (0.9), whose neonConfig points it at the proxy.
 import { createRequire } from "node:module";
-import { args, lazy, manualTx, notRun, requireFrom, runJob } from "../lib/harness.ts";
+import { args, lazy, manualTx, notRun, oneConnection, requireFrom, runJob } from "../lib/harness.ts";
 
 const a = args();
 const meta = { pkg: "@vercel/postgres", version: a.version!, target: "Postgres 14 via local Neon proxy" };
@@ -44,6 +44,7 @@ await runJob(meta, async () => {
   return {
     ...meta,
     dialect: "postgres",
+    adapter: "pg",
     count: async (tag) => (await pool.query("select count(*)::int as n from driver_matrix.scratch where tag = $1", [tag])).rows[0].n,
     shapes: [
       { name: "sql (also exported as db)", kind: "async", scope: (fn) => fn(sql) },
@@ -86,6 +87,10 @@ await runJob(meta, async () => {
           exec: (c, text) => c.query(text),
         }),
       },
+      oneConnection(() => {
+        const one = createPool({ connectionString: pooled, max: 1 });
+        return { client: one, close: () => one.end() };
+      }),
     ],
     close: async () => {
       await pool.end();

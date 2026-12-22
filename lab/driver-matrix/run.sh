@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the whole driver matrix: starts and seeds the servers (setup.sh), type-checks every client
-# against ClientFor<D> (typecheck/check.ts), then runs every driver job in its own process
+# against the adapters (typecheck/check.ts), then runs every driver job in its own process
 # (runner.ts) and writes results.json and RESULTS.md. Extra arguments go to runner.ts
 # (--only <substring>, --jobs <n>).
 set -uo pipefail

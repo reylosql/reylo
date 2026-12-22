@@ -20,21 +20,22 @@ await runJob(meta, async () => {
   const begin = (fn: (tx: any) => Promise<unknown>) => conn.transaction(fn);
   // 2.0 takes no query parameters at all, so the raw count inlines the tag as a literal.
   const literal = (s: string) => `'${s.replace(/'/g, "''")}'`;
-  // 2.0 binds no parameters by design; reylo refuses a statement with parameters on it, with its own
-  // TypeError whose cause is PlanetScale's error, and runs a statement without them.
-  const paramsRefused = a.version!.startsWith("2.") ? /binds no parameters/ : undefined;
+  // 2.0 binds no parameters by design, and reylo refuses it by name at each statement, with its own
+  // TypeError whose cause is PlanetScale's error.
+  const refused = a.version!.startsWith("2.") ? { refused: /@planetscale\/database 2\.0 binds no parameters: use its 1\.x line/ } : {};
   return {
     ...meta,
     dialect: "mysql",
+    adapter: "planetscale",
     count: async (tag) => Number((await conn.execute(`select count(*) as n from scratch where tag = ${literal(tag)}`)).rows[0].n),
     shapes: [
-      { name: "connect() Connection", kind: "async", scope: (fn) => fn(conn), paramsRefused },
-      { name: "Client", kind: "async", scope: (fn) => fn(client), paramsRefused },
+      { name: "connect() Connection", kind: "async", scope: (fn) => fn(conn), ...refused },
+      { name: "Client", kind: "async", scope: (fn) => fn(client), ...refused },
       {
         name: "conn.transaction(tx)",
         kind: "async",
         inTransaction: true,
-        paramsRefused,
+        ...refused,
         scope: (fn) => begin((tx) => fn(tx)),
         tx: callbackTx(
           begin,

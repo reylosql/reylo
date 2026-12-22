@@ -1,6 +1,6 @@
-// PGlite, in-process: the database, and db.transaction(tx => ...) (a savepoint by hand inside it,
-// since its API has none).
-import { args, callbackTx, notRun, rawSavepoint, requireFrom, runJob, seedSql } from "../lib/harness.ts";
+// PGlite, in-process, through reylo/pglite: the database, db.transaction(tx => ...) (a savepoint by
+// hand inside it, since its API has none), and the database inside BEGIN/COMMIT by hand.
+import { args, callbackTx, manualTx, notRun, rawSavepoint, requireFrom, runJob, seedSql } from "../lib/harness.ts";
 
 const a = args();
 const meta = { pkg: "@electric-sql/pglite", version: a.version!, target: "PGlite (in-process)" };
@@ -20,6 +20,7 @@ await runJob(meta, async () => {
   return {
     ...meta,
     dialect: "postgres",
+    adapter: "pglite",
     count: async (tag) => (await db.query("select count(*)::int as n from driver_matrix.scratch where tag = $1", [tag])).rows[0].n,
     shapes: [
       { name: "PGlite", kind: "async", scope: (fn) => fn(db) },
@@ -32,6 +33,17 @@ await runJob(meta, async () => {
           begin,
           rawSavepoint((tx, sql) => tx.query(sql)),
         ),
+      },
+      {
+        name: "PGlite in BEGIN/COMMIT (exec)",
+        kind: "async",
+        tx: manualTx({
+          open: async () => ({ client: db }),
+          begin: (c) => c.exec("BEGIN"),
+          commit: (c) => c.exec("COMMIT"),
+          rollback: (c) => c.exec("ROLLBACK"),
+          exec: (c, sql) => c.exec(sql),
+        }),
       },
     ],
     close: () => db.close(),

@@ -38,7 +38,7 @@ try {
 await runJob(meta, async () => {
   const db = open(new Uint8Array(readFileSync(a.file!)));
   const [major, minor] = a.version!.split(".").map(Number);
-  const refused = !wasm && major! === 1 && minor! < 17 ? /reylo takes sql\.js 1\.17\.0 or later/ : undefined;
+  const refused = !wasm && major! === 1 && minor! < 17 ? /Reylo takes sql\.js 1\.17\.0 or later/ : undefined;
   const name = wasm ? "oo1.DB" : "Database";
   const shapes: Shape[] = [
     { name, kind: "sync", scope: (fn) => fn(db), ...(refused && { refused }) },
@@ -68,5 +68,5 @@ await runJob(meta, async () => {
     },
   );
   const count = wasm ? async (tag: string) => Number(db.selectValue("select count(*) from scratch where tag = ?", [tag])) : async (tag: string) => Number(db.exec("select count(*) from scratch where tag = ?", [tag])[0].values[0][0]);
-  return { ...meta, dialect: "sqlite", count, shapes, close: async () => db.close() };
+  return { ...meta, dialect: "sqlite", adapter: wasm ? "sqlite-wasm" : "sql.js", count, shapes, close: async () => db.close() };
 });
