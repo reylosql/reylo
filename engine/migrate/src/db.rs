@@ -1923,7 +1923,7 @@ pub const LEFT_OUT: &str = "Shadow databases leave out";
 
 /// How the note opens that says what every shadow may leave out of the target, where what a new
 /// shadow holds couldn't be read.
-pub const MAY_LEAVE_OUT: &str = "Shadow databases may leave out";
+pub(crate) const MAY_LEAVE_OUT: &str = "Shadow databases may leave out";
 
 /// Runs `statements` in the new shadow `name` as `bare`, a role the connection may become, which may
 /// create schemas in it and has `privileges` on every schema for the while it makes them, given back
@@ -3059,9 +3059,13 @@ impl Server {
         Ok(Shadow { db, name })
     }
 
-    /// What every shadow leaves out of the target, and why, for the command to say once, with what
-    /// lets them make it, where something can.
-    pub fn note(&self) -> Option<(&str, Option<&(String, Vec<String>)>)> {
+    /// What every shadow leaves out of the target, and why.
+    pub fn note(&self) -> Option<&str> {
+        self.note_with_fix().map(|(text, _)| text)
+    }
+
+    /// The note with the commands that let shadows make what they leave out, where possible.
+    pub(crate) fn note_with_fix(&self) -> Option<(&str, Option<&(String, Vec<String>)>)> {
         match self {
             Server::Postgres { owned, .. } => owned.note.as_deref().map(|note| (note, owned.fix.as_ref())),
             _ => None,

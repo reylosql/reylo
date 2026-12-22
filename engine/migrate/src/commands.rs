@@ -5909,7 +5909,7 @@ fn swept_note(server: &Server, swept: usize, log: Log<'_>) {
 
 #[cfg(feature = "cli")]
 fn left_out_note(server: &Server, log: Log<'_>) {
-    let Some((text, fix)) = server.note() else { return };
+    let Some((text, fix)) = server.note_with_fix() else { return };
     // One message, which init says again whole after its first run.
     let lines = text.lines().map(note).collect::<Vec<_>>().join("\n");
     match fix {
