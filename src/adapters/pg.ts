@@ -8,7 +8,7 @@ import type { Streams } from "../stream.ts";
 import { streamPg } from "../stream-pg.ts";
 
 /** A `pg` Pool or Client, a client the pool lent, or one of its shape: Neon's and `@vercel/postgres`'s. */
-export type Client = { query(text: string, values?: any[]): PromiseLike<{ rows: unknown[] }>; connect(...args: any[]): unknown; on(...args: any[]): unknown };
+export type Client = { query(text: string, values?: any[]): PromiseLike<{ rows: unknown[] }>; connect(...args: any[]): unknown; on(...args: any[]): unknown; begin?: never };
 
 const say = (c: AnyClient) => (sql: string) => c.query(sql);
 const ignore = () => {};
