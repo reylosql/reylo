@@ -660,6 +660,8 @@ await db.transaction(addPair);
 How transactions behave:
 
 - Run each query on the `tx` your function is given, and await it. A call after the transaction has ended throws.
+- Calls started together on one transaction run in start order on every driver. With `Promise.all()` or a nested transaction beside a query, a rollback never undoes the sibling query.
+- Calling `db.run()` inside `db.transaction()` throws on single-connection clients such as `pg.Client` or SQLite, saying to use `tx`. On a pool, it runs on another connection outside the transaction.
 - On synchronous SQLite drivers, pass a synchronous function rather than `async`.
 - ClickHouse has no transactions. D1 and Neon's `neon()` run several queries as one [batch](#batch).
 

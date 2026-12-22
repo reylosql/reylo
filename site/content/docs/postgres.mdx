@@ -1038,6 +1038,8 @@ const user = await db.run(getUser, { id: 1 });
 
 Reylo's queries get their own values, whatever type parsers the pool has. This needs Slonik 49.12.0 or later. Reylo loads the app's own `slonik` at run time, so a bundled server keeps `slonik` external. An interceptor that rewrites rows, with `transformRow`, isn't supported.
 
+Slonik's `transactionRetryLimit` retries a transaction callback up to five times on serialization failures by default. Calling `db.transaction()` ignores that setting, runs the callback once, and rejects with the error like every other driver.
+
 ### `Bun.sql`
 
 Pass the client, or a transaction, savepoint or reserved connection taken from it:
