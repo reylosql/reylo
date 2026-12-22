@@ -20,6 +20,8 @@ pub(crate) struct File {
 
 struct Statement {
     kind: Kind,
+    /// The one table whose every row it takes, in whatever order and so by whatever scan ([`copied`]).
+    copies: Option<String>,
     /// The line of the file it starts on.
     line: usize,
 }
@@ -152,11 +154,13 @@ impl File {
                     continue;
                 }
                 let mut kind = raw.stmt.as_ref().and_then(|s| s.node.as_ref()).map_or(Kind::Block, kind);
+                let mut copies = None;
                 if let Kind::Rows(names) = &mut kind {
                     let tree = serde_json::to_value(&raw.stmt).unwrap_or_default();
                     names.retain(|name| times_named(&tree, name) == 1);
+                    copies = raw.stmt.as_ref().and_then(|s| s.node.as_ref()).and_then(query_of).and_then(copied).filter(|name| names.contains(name));
                 }
-                statements.push(Statement { kind, line: sql[..at].matches('\n').count() });
+                statements.push(Statement { kind, copies, line: sql[..at].matches('\n').count() });
                 noted.push_str(&format!("{}\n", note(statements.len())));
             }
             noted.push_str("deallocate reylo_note;\n");
@@ -210,7 +214,12 @@ impl File {
                 None => Some((m, true)),
                 Some(was) => (!was.valid).then_some((m, false)),
             }).collect();
-            for table in after.held.keys().filter(|table| scanned(table).0) {
+            for table in after.held.keys() {
+                let (whole, keyed) = scanned(table);
+                let copied = || before.held.get(table).is_some_and(|h| statement.copies.as_ref().is_some_and(|name| h.names.contains(name)));
+                if !whole && !(keyed && copied()) {
+                    continue;
+                }
                 // One that built an index, or added a check, read the table under the lock that takes.
                 let for_it = made.iter().any(|(m, new)| *new && m.table == *table && m.parent.is_none());
                 match &statement.kind {
@@ -253,15 +262,9 @@ fn writes_out(node: &N) -> bool {
 
 fn kind(node: &N) -> Kind {
     let of = |r: &Option<RangeVar>| r.iter().map(|r| r.relname.clone()).collect::<Vec<_>>();
-    let query = |q: &Option<Box<Node>>| match q.as_ref().and_then(|q| q.node.as_ref()) {
-        Some(N::SelectStmt(s)) => queried(s),
-        _ => vec![],
-    };
     match node {
         N::DoStmt(_) | N::CallStmt(_) | N::ExecuteStmt(_) | N::ExplainStmt(_) => Kind::Block,
-        N::SelectStmt(s) => Kind::Rows(queried(s)),
-        N::InsertStmt(i) => Kind::Rows(query(&i.select_stmt)),
-        N::CreateTableAsStmt(c) => Kind::Rows(query(&c.query)),
+        N::SelectStmt(_) | N::InsertStmt(_) | N::CreateTableAsStmt(_) => Kind::Rows(query_of(node).map(queried).unwrap_or_default()),
         N::RefreshMatViewStmt(_) => Kind::Rows(vec![]),
         N::UpdateStmt(u) => Kind::Rows(of(&u.relation).into_iter().chain(joined(&u.from_clause)).collect()),
         N::DeleteStmt(d) => Kind::Rows(of(&d.relation).into_iter().chain(joined(&d.using_clause)).collect()),
@@ -304,6 +307,37 @@ fn times_named(tree: &serde_json::Value, name: &str) -> usize {
         serde_json::Value::Object(o) => usize::from(o.get("relname").and_then(|r| r.as_str()) == Some(name)) + o.values().map(|v| times_named(v, name)).sum::<usize>(),
         serde_json::Value::Array(a) => a.iter().map(|v| times_named(v, name)).sum(),
         _ => 0,
+    }
+}
+
+/// The query a statement is, or takes its rows from.
+fn query_of(node: &N) -> Option<&SelectStmt> {
+    let from = match node {
+        N::SelectStmt(s) => return Some(s),
+        N::InsertStmt(i) => &i.select_stmt,
+        N::CreateTableAsStmt(c) => &c.query,
+        _ => return None,
+    };
+    query_of(from.as_ref()?.node.as_ref()?)
+}
+
+/// The one table a query takes every row of: named alone in its `from`, with no filter, no limit and
+/// nothing that makes one row of many. A function or a query among its columns could, so one with either
+/// is left out.
+fn copied(s: &SelectStmt) -> Option<String> {
+    let narrows = s.where_clause.is_some() || s.limit_count.is_some() || s.limit_offset.is_some() || s.having_clause.is_some() || s.with_clause.is_some();
+    let groups = [&s.distinct_clause, &s.group_clause, &s.window_clause, &s.values_lists].iter().any(|clause| !clause.is_empty());
+    let calls = |clause: &Vec<Node>| serde_json::to_value(clause).map_or(true, |tree| names_a(&tree, &["FuncCall", "SubLink"]));
+    let [Node { node: Some(N::RangeVar(table)) }] = s.from_clause.as_slice() else { return None };
+    (!narrows && !groups && s.larg.is_none() && !calls(&s.target_list) && !calls(&s.sort_clause)).then(|| table.relname.clone())
+}
+
+/// Whether a tree holds a node of one of these kinds.
+fn names_a(tree: &serde_json::Value, kinds: &[&str]) -> bool {
+    match tree {
+        serde_json::Value::Object(o) => o.iter().any(|(key, v)| kinds.contains(&key.as_str()) || names_a(v, kinds)),
+        serde_json::Value::Array(a) => a.iter().any(|v| names_a(v, kinds)),
+        _ => false,
     }
 }
 
@@ -406,6 +440,36 @@ mod tests {
         assert!(waits(&format!("{add} update u set n = 1;"), &[none(), locked(), at(&[("1", true)], &[("2", (1, 0))], &[])]).is_empty());
         // A partition's reads are told by the parse.
         assert!(waits("create table p partition of t for values in (1);", &[none(), at(&[("1", true)], &[("1", (1, 0))], &[])]).is_empty());
+    }
+
+    #[test]
+    fn a_table_copied_in_a_keys_order_is_read_whole_by_its_index() {
+        let locked = || at(&[("1", true)], &[], &[]);
+        let then = |second: &str| waits(&format!("alter table t add column c int; {second}"), &[at(&[], &[], &[]), locked(), at(&[("1", true)], &[("1", (0, 1))], &[])]);
+        for copy in ["insert into u select id, n + 1 from t order by id;", "create table w as select * from only public.t order by id desc;", "select id from t order by id;"] {
+            assert_eq!(then(copy), ["1<1^"], "{copy}");
+        }
+        for part in [
+            "insert into u select id from t order by id limit 10;",
+            "insert into u select id from t order by id offset 10;",
+            "insert into u select id from t where id > 5 order by id;",
+            "insert into u select max(id) from t;",
+            "insert into u select distinct id from t;",
+            "insert into u select id from t group by id;",
+            "insert into u select (select max(id) from u) from t;",
+            "insert into u select t.id from t join w on w.id = t.id;",
+            "insert into u select id from t, w;",
+            "insert into u select id from (select id from t order by id limit 5) s;",
+            "insert into u select id from t union select 1;",
+            "with x as (select 1) insert into u select id from t where id in (select * from x);",
+            "insert into t select id + 100 from t order by id;",
+            "update t set c = 1 where id = 1;",
+            "do $$ begin perform 1; end $$;",
+        ] {
+            assert!(then(part).is_empty(), "{part}: {:?}", then(part));
+        }
+        // The copy before the lock.
+        assert!(waits("insert into u select id from t order by id; alter table t add column c int;", &[at(&[], &[], &[]), at(&[], &[("1", (0, 1))], &[]), at(&[("1", true)], &[("1", (0, 1))], &[])]).is_empty());
     }
 
     #[test]

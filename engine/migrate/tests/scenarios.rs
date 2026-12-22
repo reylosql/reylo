@@ -6695,6 +6695,16 @@ async fn a_dry_run_asks_of_every_lock_postgres_holds_while_it_reads_a_table() {
         ("alter table users add column active boolean;\ndo $$ begin if exists (select 1 from orders where total > 0) then null; end if; end $$;", active.clone(), vec![]),
         ("update users set n = 1;\nalter table users add column active boolean;", active.clone(), vec![]),
         ("alter table users add column active boolean;\ninsert into orders select id + 100, id, 1 from users;", active.clone(), vec!["users"]),
+        // In the order of a key, by its index: every row all the same. A limit, a filter or a first value
+        // read by the index reads fewer, and a copy made before the lock holds none.
+        ("alter table users add column active boolean;\ninsert into orders select id + 100, id, 1 from users order by id;", active.clone(), vec!["users"]),
+        ("lock table users in share row exclusive mode;\ncreate table kept as select id, n from users order by id desc;", format!("{base}\ncreate table kept (id bigint, n int);"), vec!["users"]),
+        ("alter table users add column active boolean;\ninsert into orders select id + 100, id, 1 from users order by id limit 10;", active.clone(), vec![]),
+        ("alter table users add column active boolean;\ninsert into orders select id + 100, id, 1 from users where id > 90 order by id;", active.clone(), vec![]),
+        ("alter table users add column active boolean;\ninsert into orders select coalesce(max(id), 0) + 100, min(id), 1 from users;", active.clone(), vec![]),
+        ("alter table users add column active boolean;\ninsert into orders select s.id + 100, s.id, 1 from (select id from users order by id limit 5) s;", active.clone(), vec![]),
+        ("alter table users add column active boolean;\ninsert into orders select o.id + 100, u.id, 1 from orders o join users u on u.id = o.user_id where o.id = 1;", active.clone(), vec![]),
+        ("insert into orders select id + 100, id, 1 from users order by id;\nalter table users add column active boolean;", active.clone(), vec![]),
         ("alter table users add column active boolean;\nalter table orders add constraint total_ok check (total >= 0) not valid;", active.replace("total int);", "total int);\nalter table orders add constraint total_ok check (total >= 0) not valid;"), vec![]),
         ("lock table users in exclusive mode;\ncreate table users_rows as select * from users;\ndrop table users;\ncreate table users (id bigint primary key, n int) partition by hash (id);\ncreate table users_all partition of users for values with (modulus 1, remainder 0);\ninsert into users select * from users_rows;\ndrop table users_rows;", parted, vec!["users"]),
         ("create table notes (id bigint primary key, user_id bigint);\nalter table notes add foreign key (user_id) references users (id);", format!("{base}\ncreate table notes (id bigint primary key, user_id bigint references users (id));"), vec![]),
