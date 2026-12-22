@@ -6310,6 +6310,30 @@ async fn a_dry_run_reads_postgres_tables_by_schema_and_partition() {
     assert!(!out.contains("nulls in m.v"), "the detached partition's rows aren't m's: {out}");
 }
 
+/// An index made on its own is held to what MySQL answers for the `alter table` that makes it: a full-text
+/// one, and one that names a copy or a lock, blocks writes, and a plain one lets them through.
+#[tokio::test(flavor = "current_thread")]
+async fn a_mysql_index_made_on_its_own_says_what_it_blocks() {
+    let Some(mut p) = P::new(Dialect::Mysql).await else { return };
+    let table = |key: &str| format!("create table notes (id int primary key, n int, body text{key});");
+    p.file("20261027100000_notes.sql", &table(""));
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.exec("insert into notes values (1, 2, 'a')").await;
+    for (sql, key, blocks) in [
+        ("create fulltext index notes_body on notes (body);", ", fulltext key notes_body (body)", true),
+        ("create index notes_n on notes (n) algorithm=copy;", ", key notes_n (n)", true),
+        ("create index notes_n on `notes` (n) lock=shared;", ", key notes_n (n)", true),
+        ("create index notes_n on notes (n);", ", key notes_n (n)", false),
+    ] {
+        p.file("20261027110000_index.sql", sql);
+        p.schema(&table(key));
+        p.output();
+        assert_eq!(p.dry_run().await, i32::from(blocks), "{sql}: {}", p.peek());
+        assert_eq!(p.output().contains("    -- blocks writes: notes"), blocks, "{sql}");
+        assert_eq!(p.dry_run_saying().await, 0, "{sql}: {}", p.peek());
+    }
+}
+
 /// A trigger swapped under a lock with a change to its table: the change runs first, so one that
 /// fails on a row leaves the old trigger as it was; and one MySQL can't make by changing the
 /// table's definition alone blocks reads and writes under the lock, so it needs `--blocking`, as
@@ -6484,7 +6508,7 @@ async fn a_dry_run_fails_on_a_migration_that_blocks_writes_unsaid() {
         let out = p.output();
         if d == Dialect::Postgres {
             assert!(out.contains("✗ Migration 20261027100001_z_first.sql blocks writes to 2 tables while it reads every row"), "{out}");
-            assert!(out.contains("make the change in reylo/schema.sql") || out.contains("schema.sql and let Reylo write its migration:\n    reylo migrate new <name>"), "{out}");
+            assert!(out.contains("delete it, then take it off development and let Reylo write one that keeps writes running:\n    reylo migrate dev\n    reylo migrate new <name>\n    reylo migrate dev"), "{out}");
             assert!(out.contains("say so at the top of the file:\n    -- blocks writes: orders\n    -- blocks writes: users"), "{out}");
             p.file("20261027100001_z_first.sql", &format!("-- blocks writes: orders\n-- blocks writes: users\n{first}"));
         } else {
@@ -6499,6 +6523,20 @@ async fn a_dry_run_fails_on_a_migration_that_blocks_writes_unsaid() {
         p.file(file, &format!("-- blocks writes: orders\n{second}"));
         p.relock();
         assert_eq!(p.dry_run().await, 0, "{d:?}: {}", p.peek());
+        // A constraint written with its column holds the same lock.
+        if d == Dialect::Postgres {
+            let had = std::fs::read_to_string(p.dir.join("schema.sql")).unwrap();
+            p.file("20261027100003_qty.sql", "alter table orders add column qty int default 1 check (qty > 0);");
+            p.schema(&had.replace("total bigint)", "total bigint, qty int default 1 check (qty > 0))"));
+            p.relock();
+            p.output();
+            assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+            let out = p.output();
+            assert!(out.contains("✗ checks every row of orders against column qty's constraints") && out.contains("    -- blocks writes: orders"), "{out}");
+            std::fs::remove_file(p.dir.join("migrations").join("20261027100003_qty.sql")).unwrap();
+            p.schema(&had);
+            p.relock();
+        }
         // The line is a comment, so what `deploy` runs is the same.
         assert_eq!(p.dev().await, 0, "{d:?}: {}", p.peek());
     }
@@ -6640,6 +6678,17 @@ async fn what_migrate_new_writes_passes_its_own_dry_run() {
             assert_eq!(p.dry_run().await, 0, "{d:?} {name}: {}\n{texts:?}", p.peek());
             let out = p.output();
             assert!(out.contains(" every row") && !out.contains('✗'), "{d:?} {name}: {out}");
+            assert_eq!(p.dev().await, 0, "{d:?} {name}: {}", p.peek());
+        }
+        // What it writes without asking passes too, naming what it blocks where it blocks.
+        let n = if d == Dialect::Postgres { "n numeric" } else { "n decimal(20,2)" };
+        let people = |rest: &str| changes.last().unwrap().1.replace(&format!("{n})"), &format!("{n}, {rest})"));
+        for (name, columns) in [("code", "code int unique"), ("qty", "code int unique, qty int not null default 1 check (qty > 0)"), ("twice", "code int unique, qty int not null default 1 check (qty > 0), twice int generated always as (qty * 2) stored")] {
+            p.schema(&people(columns));
+            let code = p.run(async |o, log| reylo_migrate::create(o, name, &blocking, log).await).await;
+            assert_eq!(code, 0, "{d:?} {name}: {}", p.peek());
+            p.output();
+            assert_eq!(p.dry_run().await, 0, "{d:?} {name}: {}", p.peek());
             assert_eq!(p.dev().await, 0, "{d:?} {name}: {}", p.peek());
         }
     }
@@ -11848,7 +11897,9 @@ mod adversarial {
             // statement wherever that writes it, nor before it is validated, last in its own.
             ("alter table gated validate constraint gated_n;\nalter table gated drop constraint gated_n, alter column n set not null;", vec!["checks every row of gated for a null in n while it blocks reads and writes to it"]),
             ("alter table gated validate constraint gated_n;\nalter table gated alter column n set not null, drop constraint gated_n;", vec!["checks every row of gated for a null in n while it blocks reads and writes to it"]),
-            ("alter table gated validate constraint gated_n, alter column n set not null;", vec!["checks every row of gated for a null in n while it blocks reads and writes to it"]),
+            ("alter table gated validate constraint gated_n, alter column n set not null;", vec!["checks every row of gated while it blocks reads and writes to it", "checks every row of gated for a null in n while it blocks reads and writes to it"]),
+            ("alter table gated add column note text, validate constraint gated_n;", vec!["checks every row of gated while it blocks reads and writes to it"]),
+            ("alter table gated validate constraint gated_n;", vec![]),
             // One name, two tables, one of them there before.
             ("alter table app.logs set schema public;\ncreate table app.logs (n int);\ncreate index i on logs (n);", vec!["builds an index on app.logs while it blocks writes to it"]),
             ("alter table app.logs set schema public;\ncreate table app.logs (n int);\ncreate index i on public.logs (n);", vec!["builds an index on app.logs while it blocks writes to it"]),

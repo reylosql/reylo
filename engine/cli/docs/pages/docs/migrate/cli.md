@@ -399,8 +399,10 @@ $ reylo migrate deploy --dry-run
 
 ✗ Migration 20261027110000_more.sql blocks writes to events while it reads every row
   On a large table, writes wait until it finishes.
-  To keep writes running, make the change in reylo/schema.sql and let Reylo write its migration:
+  If only development ran it, delete it, then take it off development and let Reylo write one that keeps writes running:
+    reylo migrate dev
     reylo migrate new <name>
+    reylo migrate dev
   If the table is small, say so at the top of the file:
     -- blocks writes: events
 ```

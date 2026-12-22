@@ -7012,7 +7012,7 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
                 .fix(format!("Allow this rule at the top of {place}"), &[&crate::lint::allow_line(*rule)]))
         })
         .collect();
-    refused.extend(plan.pending.iter().filter_map(|m| unsaid_problem(opts, m, &findings)));
+    refused.extend(plan.pending.iter().filter_map(|m| unsaid_problem(m, &findings)));
     if !refused.is_empty() {
         log("");
         print_problems(&refused, log);
@@ -7394,7 +7394,7 @@ impl Finding {
 /// The refusal of a pending migration that blocks writes to a table while it reads every row, where
 /// its file doesn't say so.
 #[cfg(feature = "cli")]
-fn unsaid_problem(opts: &Options, m: &Migration, findings: &[(String, Finding)]) -> Option<Problem> {
+fn unsaid_problem(m: &Migration, findings: &[(String, Finding)]) -> Option<Problem> {
     let unsaid: Vec<(&str, &str)> = findings.iter().filter(|(name, _)| *name == m.name).filter_map(|(_, f)| Some((f.unsaid.as_deref()?, f.what.as_str()))).collect();
     let lines = crate::locks::blocks_lines(unsaid.iter().map(|(table, _)| *table));
     let title = match lines.len() {
@@ -7405,7 +7405,7 @@ fn unsaid_problem(opts: &Options, m: &Migration, findings: &[(String, Finding)])
     let problem = Problem::new("blocks-writes", title).note(WRITES_WAIT);
     let problem = match unsaid.iter().any(|(_, what)| copies(what)) {
         true => problem.note(COPY_BY_HAND),
-        false => problem.fix(format!("To keep writes running, make the change in {} and let Reylo write its migration", opts.schema_shown()), &["reylo migrate new <name>"]),
+        false => problem.fix("If only development ran it, delete it, then take it off development and let Reylo write one that keeps writes running", &["reylo migrate dev", "reylo migrate new <name>", "reylo migrate dev"]),
     };
     Some(problem.fix("If the table is small, say so at the top of the file", &lines.iter().map(String::as_str).collect::<Vec<_>>()))
 }
@@ -7454,7 +7454,7 @@ async fn run_on(shadows: &mut Shadows<'_>, l: usize, locks: &mut crate::locks::F
 /// The locks each of `texts`, the files a plan is about to be written as, holds as a dry run would
 /// say, run after a replay of `files`; none of one that fails, nor of those after it.
 #[cfg(feature = "cli")]
-async fn blocked_by(shadows: &mut Shadows<'_>, files: &[Migration], texts: &[String]) -> Result<Vec<Vec<crate::locks::Hazard>>, Error> {
+async fn blocked_by(shadows: &mut Shadows<'_>, files: &[Migration], texts: &[String]) -> Result<Vec<crate::locks::Watched>, Error> {
     let lane = shadows.lane();
     shadows.push(lane, files.iter().map(Step::of));
     if let Err((name, why)) = shadows.open(lane).await? {
@@ -7466,7 +7466,7 @@ async fn blocked_by(shadows: &mut Shadows<'_>, files: &[Migration], texts: &[Str
     for sql in texts {
         let file = Migration { name: "plan".into(), time: String::new(), path: PathBuf::new(), sql: sql.clone() };
         match run_on(shadows, lane, &mut locks, &file).await? {
-            Ok(found) => out.push(found.hazards),
+            Ok(found) => out.push(found),
             Err(_) => break,
         }
     }
@@ -7528,7 +7528,7 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
         };
         let names = name_changes(&m.sql, d);
         let mut rebuilt = Vec::new();
-        out.extend(watched.hazards.into_iter().map(|h| (m.name.clone(), Finding { unsaid: Some(h.table).filter(|t| watched.unsaid.contains(t)), ..Finding::said(h.what) })));
+        out.extend(watched.hazards.into_iter().chain(watched.told).map(|h| (m.name.clone(), Finding { unsaid: Some(h.table).filter(|t| watched.unsaid.contains(t)), ..Finding::said(h.what) })));
         out.extend(watched.unknown.into_iter().map(|h| (m.name.clone(), Finding::said(h.what))));
         let after = crate::diff::read(shadows.db(lane)).await.ok();
         if let (Some(from), Some(to), Some(alterer), Some(here)) = (&before, &after, &alterer, &here) {
@@ -12500,6 +12500,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
                 match locks.run(db, &file).await {
                     Ok(found) => {
                         watched.hazards.extend(found.hazards);
+                        watched.told.extend(found.told);
                         watched.unknown.extend(found.unknown);
                     }
                     Err(e) => return Ok((Some(e.message), watched)),
@@ -12584,22 +12585,23 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
         };
         // Each file says at its top what it blocks, for who reviews it and for the dry run, which holds
         // it to that: so what it blocks is read here as the dry run reads it, off the files themselves.
-        if renames_first || (choices.blocking && !watched.hazards.is_empty()) {
+        if renames_first || !watched.told.is_empty() || (choices.blocking && !watched.hazards.is_empty()) {
             let blocked = blocked_by(&mut shadows, files, &texts).await?;
-            let hazards: Vec<_> = blocked.iter().flatten().cloned().collect();
+            let hazards: Vec<_> = blocked.iter().flat_map(|found| found.hazards.iter().cloned()).collect();
             if refuses && !hazards.is_empty() {
                 return Ok(Err(vec![lock_problem(&hazards, &asked, choices)]));
             }
-            if choices.blocking {
-                for (text, hazards) in texts.iter_mut().zip(&blocked) {
-                    text.insert_str(0, &crate::locks::blocks_lines(hazards.iter().map(|h| h.table.as_str())).iter().map(|l| format!("{l}\n")).collect::<String>());
-                }
+            for (text, found) in texts.iter_mut().zip(&blocked) {
+                let tables = found.hazards.iter().filter(|_| choices.blocking).chain(&found.told).map(|h| h.table.as_str());
+                text.insert_str(0, &crate::locks::blocks_lines(tables).iter().map(|l| format!("{l}\n")).collect::<String>());
             }
-            if !hazards.is_empty() {
+            // One that fails partway leaves the rest unread, as the run before it said them.
+            if blocked.len() == texts.len() {
                 watched.hazards = hazards;
+                watched.told = blocked.into_iter().flat_map(|found| found.told).collect();
             }
         }
-        for h in watched.hazards.iter().chain(&watched.unknown) {
+        for h in watched.hazards.iter().chain(&watched.told).chain(&watched.unknown) {
             notes.push(format!("  {} {}", paint("yellow", "!"), h.what));
         }
         // The allowance is for this plan. Any of its files can introduce the finding, including

@@ -1684,17 +1684,20 @@ fn unsaid(sql: &str, blocked: Vec<(&str, Table)>, d: Dialect) -> BTreeSet<String
 pub(crate) struct Watched {
     /// The locks it holds on a table with rows for as long as it reads them all.
     pub hazards: Vec<Hazard>,
-    /// Those it may hold: where the database couldn't be asked, or where Postgres may skip the read
-    /// or a refusal would stop what passed before. Said, never refused.
+    /// Those it holds as surely, which `migrate new` writes without asking: said there, and named at
+    /// the file's top all the same.
+    pub told: Vec<Hazard>,
+    /// Those it may hold: where the database couldn't be asked, or where Postgres may skip the read.
+    /// Said, never refused.
     pub unknown: Vec<Hazard>,
-    /// The tables of `hazards` its file names in no `-- blocks writes:` line ([`Files::run`]).
+    /// The tables of `hazards` and `told` its file names in no `-- blocks writes:` line ([`Files::run`]).
     pub unsaid: BTreeSet<String>,
 }
 
 impl Watched {
     /// Leaves out what it says of the tables `made`, where no write waits.
     fn without(mut self, made: &BTreeSet<String>, d: Dialect) -> Watched {
-        for found in [&mut self.hazards, &mut self.unknown] {
+        for found in [&mut self.hazards, &mut self.told, &mut self.unknown] {
             found.retain(|h| !made.contains(&if d == Dialect::Mysql { h.table.to_lowercase() } else { h.table.clone() }));
         }
         self
@@ -1755,7 +1758,7 @@ impl Files {
             // One the file renamed before it blocked it has the name the file gives it.
             before.get(&name).cloned().unwrap_or(Table { name, ..Table::default() })
         };
-        let blocked = found.hazards.iter().map(|h| (h.table.as_str(), table(&h.table))).collect();
+        let blocked = found.hazards.iter().chain(&found.told).map(|h| (h.table.as_str(), table(&h.table))).collect();
         found.unsaid = unsaid(&m.sql, blocked, d);
         Ok(found)
     }
@@ -1855,24 +1858,25 @@ fn unchecked_locks(e: &Error) -> Hazard {
     Hazard { table: String::new(), what: format!("couldn't be checked for what it blocks: {}", e.message.lines().next().unwrap_or_default()) }
 }
 
-/// [`mysql_watched`]'s try of a file of one `alter table`, on its table, with `lock=none`, then
+/// [`mysql_watched`]'s try of a file of one `alter table`, or one index made or dropped, on its table, with `lock=none`, then
 /// `lock=shared`: one MySQL takes runs the statement itself.
 async fn single_try(db: &mut Tries<'_>, statements: &[crate::sql::Statement], found: &mut Watched) -> Result<Runs, Ended> {
-    let tried = match statements {
-        [one] if crate::sql::alters_table(one) => with_option(&one.text, "lock=none"),
-        _ => None,
-    };
+    let [one] = statements else { return Ok(Runs::AsWritten) };
+    // An index made or dropped on its own is the `alter table` that makes or drops it.
+    let as_alter = index_as_alter(&one.tokens);
+    let one = as_alter.as_ref().unwrap_or(one);
+    let tried = if crate::sql::alters_table(one) { with_option(&one.text, "lock=none") } else { None };
     let Some((table, _)) = tried else { return Ok(Runs::AsWritten) };
     // A table it makes or renames has no rows.
     if !mysql_tables(db).await?.contains(&table.to_lowercase()) {
         return Ok(Runs::AsWritten);
     }
-    let written = &statements[0].text;
+    let written = &one.text;
     // A statement that names its own lock takes the last it names: a lock that blocks writes is
     // the author's, said as it is, and so is `lock=none`, which runs as written; `lock=default` is
     // tried with each lock in its place.
     let named = named_lock(written);
-    let quoted = statements[0].tokens[2].text.starts_with('"');
+    let quoted = one.tokens[2].text.starts_with('"');
     match &named {
         Some((lock, ..)) if lock == "SHARED" || lock == "EXCLUSIVE" => {
             let exclusive = lock == "EXCLUSIVE";
@@ -3406,8 +3410,15 @@ async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, Error> {
         Keyed(String, String, BTreeSet<String>, BTreeSet<(String, String)>, BTreeSet<(String, String)>),
     }
     let mut named_events: Vec<Named> = Vec::new();
-    // What reads every row with writes blocked but that a refusal would newly stop, said rather than
-    // refused: (table, what).
+    // What reads every row with writes blocked but that `migrate new` writes without asking.
+    let mut told: Vec<Hazard> = Vec::new();
+    let mut tell = |table: &str, what: String| {
+        let hazard = Hazard { table: table.to_string(), what };
+        if !told.contains(&hazard) {
+            told.push(hazard);
+        }
+    };
+    // What may read every row so, said rather than refused: (table, what).
     let mut unknown: Vec<Hazard> = Vec::new();
     let mut warn = |table: &str, what: String| {
         let hazard = Hazard { table: table.to_string(), what };
@@ -3461,6 +3472,8 @@ async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, Error> {
                     // Postgres runs a statement's drops before its other changes and its validations
                     // after them, in whatever order it writes them.
                     let proving = validated.clone();
+                    // A validation beside another change runs under the lock that one takes.
+                    let beside = a.cmds.iter().any(|c| matches!(&c.node, Some(N::AlterTableCmd(c)) if !is(c.subtype, At::AtValidateConstraint)));
                     for cmd in &a.cmds {
                         if let Some(N::AlterTableCmd(cmd)) = &cmd.node {
                             if is(cmd.subtype, At::AtDropConstraint) {
@@ -3483,6 +3496,8 @@ async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, Error> {
                                 // already holds it reads every row with writes blocked.
                                 if locked.contains(&table) {
                                     add(&table, format!("checks every row of {table} while an earlier statement's lock blocks writes to it"));
+                                } else if beside {
+                                    add(&table, format!("checks every row of {table} while it blocks reads and writes to it"));
                                 }
                                 if sure {
                                     validated.insert((table.clone(), cmd.name.clone()));
@@ -3559,7 +3574,7 @@ async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, Error> {
                                             || (is(c.contype, ConstrType::ConstrNotnull) && virtual_column))
                                 });
                                 if reads {
-                                    warn(&table, format!("checks every row of {table} against column {}'s constraints while it blocks reads and writes to it", quote_ident(&def.colname)));
+                                    tell(&table, format!("checks every row of {table} against column {}'s constraints while it blocks reads and writes to it", quote_ident(&def.colname)));
                                 }
                             }
                             // A foreign key made enforced again checks every row; a not null made
@@ -3714,7 +3729,7 @@ async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, Error> {
         if identified.contains(&(table.clone(), column)) {
             add(&table, what);
         } else {
-            warn(&table, what);
+            tell(&table, what);
         }
     }
     // The default partition a table there before became earlier in the file, by its parent as written.
@@ -3746,7 +3761,7 @@ async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, Error> {
     // (a rename after it changes no constraint): its own checks and foreign keys, and those of the
     // tables whose foreign keys reference it; a virtual not null column's new expression. Said
     // where the table the read is of wasn't copied, which says that already.
-    let mut column_reads: Vec<Hazard> = Vec::new();
+    let (mut column_reads, mut null_reads): (Vec<Hazard>, Vec<Hazard>) = (Vec::new(), Vec::new());
     for (table, column) in &retyped {
         let literal = |s: &str| format!("'{}'", s.replace('\'', "''"));
         let rows = db
@@ -3777,7 +3792,7 @@ async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, Error> {
             .and_then(|r| r.first().map(|r| r.text("read") == "true"))
             .unwrap_or(false);
         if read {
-            column_reads.push(Hazard { table: table.clone(), what: format!("checks every row of {table} for a null in {} while it blocks reads and writes to it", quote_ident(column)) });
+            null_reads.push(Hazard { table: table.clone(), what: format!("checks every row of {table} for a null in {} while it blocks reads and writes to it", quote_ident(column)) });
         }
     }
     // Which index each name the file has moved names, by its schema as the catalog resolves it: the
@@ -3967,9 +3982,11 @@ async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, Error> {
             hazards.push(Hazard { table: table.clone(), what: format!("rewrites {table}, copying every row while it blocks reads and writes to it") });
         }
     }
-    for hazard in column_reads {
-        if !copied.contains(&hazard.table) && !unknown.contains(&hazard) {
-            unknown.push(hazard);
+    for (reads, list) in [(column_reads, &mut unknown), (null_reads, &mut told)] {
+        for hazard in reads {
+            if !copied.contains(&hazard.table) && !list.contains(&hazard) {
+                list.push(hazard);
+            }
         }
     }
     // Postgres builds an index again under its name with a new oid, so an index is followed by its
@@ -3985,7 +4002,7 @@ async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, Error> {
             }
         }
     }
-    Ok(Watched { hazards, unknown, ..Watched::default() })
+    Ok(Watched { hazards, told, unknown, ..Watched::default() })
 }
 
 #[cfg(test)]
@@ -4343,7 +4360,7 @@ mod tests {
 
     /// What a watched run says, each line as the dry run and `migrate new` print it under the migration.
     fn said(watched: &Watched) -> Vec<String> {
-        watched.hazards.iter().chain(&watched.unknown).map(|h| h.what.clone()).collect()
+        watched.hazards.iter().chain(&watched.told).chain(&watched.unknown).map(|h| h.what.clone()).collect()
     }
 
     /// A try MySQL stops ends the file's tries, never a verdict: an instant try killed on a copy that took
