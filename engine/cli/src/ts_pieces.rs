@@ -529,11 +529,11 @@ fn declared(input: &Value) -> Option<String> {
 }
 
 /// The type a ClickHouse placeholder names, `{id:UInt64}`, at its mark in the compiled text.
-fn placeholder_type(text: &str, mark: [usize; 2]) -> Option<String> {
+fn placeholder(text: &str, mark: [usize; 2]) -> Option<(String, String)> {
     let units: Vec<u16> = text.encode_utf16().skip(mark[0]).take(mark[1].checked_sub(mark[0])?).collect();
     let written = String::from_utf16(&units).ok()?;
-    let (_, t) = written.strip_prefix('{')?.strip_suffix('}')?.split_once(':')?;
-    Some(js_string(t.trim()))
+    let (name, t) = written.strip_prefix('{')?.strip_suffix('}')?.split_once(':')?;
+    Some((name.trim().to_string(), t.trim().to_string()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -633,7 +633,11 @@ pub(crate) fn module_statement(m: &ModuleInput<'_>, sql: &str, prefix: &str, mul
     });
     let declare = match dialect {
         Dialect::Sqlserver => sparse(order.iter().map(|name| inputs.get(*name).and_then(declared)).collect()),
-        Dialect::Clickhouse => sparse(m.marks.iter().flatten().map(|mark| placeholder_type(&text, *mark)).collect()),
+        // One for each name, as each is bound, however many places it has.
+        Dialect::Clickhouse => {
+            let places: Vec<(String, String)> = m.marks.iter().flatten().filter_map(|mark| placeholder(&text, *mark)).collect();
+            sparse(order.iter().map(|name| places.iter().find(|(n, _)| n == name).map(|(_, t)| js_string(t))).collect())
+        }
         _ => None,
     };
     let described = (dialect == Dialect::Clickhouse).then(|| sparse(columns.iter().map(|c| c["described"].as_str().map(js_string)).collect())).flatten();

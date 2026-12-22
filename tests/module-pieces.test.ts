@@ -164,6 +164,15 @@ test("MySQL, SQLite and SQL Server: each type's reader and writer are the ones a
   await agree({ dialect: "sqlserver", columns: columnsOf(SQLSERVER), params: paramsOf(SQLSERVER).map((p) => ((p.type as { label?: string }).label === "nvarchar" ? { ...p, bindLength: 7 } : p)) });
 });
 
+test("a parameter used twice, before another of its own type, is declared and bound alike in both, on every database", async () => {
+  const types = {
+    postgres: [pg("int4"), pg("text")], mysql: [my("int"), my("varchar")], sqlite: [lite("integer"), lite("text")],
+    sqlserver: [{ kind: "integer", bits: 32, label: "int" }, { kind: "string", encoding: "UTF-16", size: { max: 20 }, label: "nvarchar" }],
+    clickhouse: [{ kind: "integer", bits: 8, unsigned: true, label: "UInt8" }, { kind: "string", label: "String" }],
+  };
+  for (const [dialect, [n, s]] of Object.entries(types) as [Case["dialect"], EngineType[]][]) await agree({ dialect, columns: [], params: [{ name: "n", type: n! }, { name: "s", type: s! }], uses: [0, 0, 1] });
+});
+
 test("a schema, a cast, a structured parameter and js.codecs each put the same piece around a parameter and a column in both", async () => {
   const schema = { type: "object", properties: { a: { type: "integer" }, b: { default: 3 } }, required: ["a"] } as JsonSchema;
   const rows = array(record([field("a", pg("int4")), field("b", pg("int4"), true, true)]), false);
