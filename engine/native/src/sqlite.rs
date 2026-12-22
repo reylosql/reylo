@@ -548,16 +548,20 @@ impl ReadableFile {
         self.0.open()
     }
 
-    /// How the file stands now: while it stands so, no commit has changed its schema and no other
-    /// file is in its place, so SQLite need not parse the schema again. None where that can't be
-    /// told: another connection holds the file locked, or the system keeps no change time (Windows),
-    /// where a file put in its place with its size, modification time and count would pass for it.
-    /// SQLite is asked over a connection of its own, closed at once, since a commit in WAL mode is
-    /// one by the log's index, which no file's times tell. Internal to `reylo-build`.
+    /// How the file stands at `now`, the time it is asked: while it stands so, no commit has
+    /// changed its schema and no other file is in its place, so SQLite need not parse the schema
+    /// again. None where that can't be told: another connection holds the file locked, or a file
+    /// put in its place with its size, modification time and count would pass for it, as one can
+    /// where the system keeps no change time (Windows) and while the file's own is as recent as the
+    /// clock it is read from is coarse. SQLite is asked over a connection of its own, closed at
+    /// once, since a commit in WAL mode is one by the log's index, which no file's times tell.
+    /// Internal to `reylo-build`.
     #[doc(hidden)]
     #[cfg(not(target_family = "wasm"))]
-    pub fn stands(&self) -> Option<Stands> {
-        let file = self.0.leads().filter(|(_, stood)| stood.is_some_and(|(_, _, changed)| changed.is_some()))?;
+    pub fn stands(&self, now: std::time::SystemTime) -> Option<Stands> {
+        let now = now.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+        // More than two seconds, the coarsest a file system keeps.
+        let file = self.0.leads().filter(|(_, stood)| stood.is_some_and(|(_, _, changed)| changed.is_some_and(|(seconds, _)| now - seconds > 2)))?;
         let db = self.0.connect().ok()?;
         db.busy_timeout(std::time::Duration::ZERO).ok()?;
         // Read from the file's header, which leaves the schema unparsed.

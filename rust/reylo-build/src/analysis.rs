@@ -520,7 +520,7 @@ fn sqlite(located: &Located, queries: &Path, url: &str, sql: &str, session: &mut
     let own = queries.join(format!("{statement}-{}.json", &sha256(&server)[..16]));
     let entry = read_entry(&own);
     let file = reylo_engine::sqlite::ReadableFile::new(&session.url);
-    let stands = file.stands();
+    let stands = file.stands(now);
     if stands.is_some() && session.conn == stands {
         if let Some(Ok(schema)) = session.fresh(&own, entry.as_ref(), now) {
             if let Some(hit) = matching(None, entry.as_ref(), reylo_engine::Dialect::Sqlite, &schema.fingerprint) {
@@ -1080,11 +1080,13 @@ mod tests {
         located: super::Located,
         session: super::Session<super::Sqlite, reylo_engine::clients::rusqlite::Describe>,
         now: std::time::SystemTime,
+        /// Whether `now` is long after every change to the file, rather than before them.
+        settled: bool,
     }
 
     #[cfg(feature = "sqlite")]
     impl OnSqlite {
-        fn new(name: &str, require_live: bool) -> OnSqlite {
+        fn new(name: &str, require_live: bool, settled: bool) -> OnSqlite {
             let dir = std::env::temp_dir().join(format!("reylo-build-sqlite-{name}-{require_live}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
@@ -1094,7 +1096,7 @@ mod tests {
             assert_eq!(located.require_live, require_live);
             let target = reylo_engine::project::sqlite_target(located.url.as_ref().unwrap(), &located.root).unwrap();
             let session = super::Session { url: target, require_live, conn: None, schema: None, answers: super::AnswerCache::default() };
-            OnSqlite { file: dir.join("app.db"), located, session, now: std::time::SystemTime::now() }
+            OnSqlite { file: dir.join("app.db"), located, session, now: std::time::SystemTime::now() + super::Duration::from_secs(if settled { 60 } else { 0 }), settled }
         }
 
         fn ask(&mut self, sql: &str) -> Result<serde_json::Value, String> {
@@ -1108,11 +1110,13 @@ mod tests {
             (column["type"]["label"].as_str().unwrap().to_string(), column["nullable"].as_bool() == Some(true))
         }
 
-        /// Dates `file` an hour ago, as fixtures restored with one date for all are. On Unix, returns once the clock its change time is read from has moved on.
+        /// Dates `file` an hour ago, as fixtures restored with one date for all are. Where `now` is
+        /// long after, returns once the clock the file's change time is read from has moved on, as
+        /// it has by then.
         fn date(&self, file: &std::path::Path) {
             std::fs::File::options().write(true).open(file).unwrap().set_modified(self.now - super::Duration::from_secs(3600)).unwrap();
             #[cfg(unix)]
-            {
+            if self.settled {
                 use std::os::unix::fs::MetadataExt;
                 let changed = |file: &std::path::Path| std::fs::metadata(file).map(|m| (m.ctime(), m.ctime_nsec())).unwrap();
                 let probe = file.with_file_name("probe");
@@ -1156,7 +1160,7 @@ mod tests {
     #[test]
     fn on_sqlite_a_cached_statement_reads_no_schema_while_the_file_stands() {
         for require_live in [false, true] {
-            let mut on = OnSqlite::new("stands", require_live);
+            let mut on = OnSqlite::new("stands", require_live, true);
             let app = database(&on.file, "create table t (a integer not null) strict");
             let sql = "select a from t";
             assert_eq!(on.column(sql), ("INTEGER".into(), false));
@@ -1182,14 +1186,16 @@ mod tests {
         }
     }
 
-    /// The same statement, asked for again at once, is typed from the database as it is then: another
-    /// file in its place, whose size, date and schema count are the same, a table made again by a writer whose commits
-    /// are in its log alone, or a file that is no database any more.
+    /// The same statement, asked for again at once, is typed from the database as it is then:
+    /// another file in its place, whose size, date and schema count are the same, a table made
+    /// again by a writer whose commits are in its log alone, or a file that is no database any
+    /// more. Where the file has only just changed, one put in its place may have its every time, so
+    /// none stands.
     #[cfg(feature = "sqlite")]
     #[test]
     fn on_sqlite_a_cached_statement_is_typed_from_the_database_as_it_is() {
-        for require_live in [false, true] {
-            let mut on = OnSqlite::new("replaced", require_live);
+        for (require_live, settled) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut on = OnSqlite::new("replaced", require_live, settled);
             let sql = "select a from t";
             let integer = "create table t (a integer not null) strict";
             let text = "create table t (a text) strict";
@@ -1200,7 +1206,7 @@ mod tests {
                 for _ in 0..2 {
                     assert_eq!(on.column(sql), ("INTEGER".into(), false));
                 }
-                assert_eq!(on.session.conn.is_some(), cfg!(unix));
+                assert_eq!(on.session.conn.is_some(), cfg!(unix) && settled);
             };
             let next = on.file.with_file_name("next.db");
             let count = |file: &std::path::Path| reylo_engine::sqlite::schema(&rusqlite::Connection::open(file).unwrap()).unwrap().stamp;
@@ -1251,7 +1257,7 @@ mod tests {
                 for _ in 0..2 {
                     assert_eq!(on.column(sql), ("INTEGER".into(), false));
                 }
-                assert!(on.session.conn.is_some());
+                assert_eq!(on.session.conn.is_some(), settled);
                 app.execute_batch("drop table t; create table t (a text) strict").unwrap();
                 assert!(!on.file.with_extension("db-wal").exists());
                 assert_eq!(on.column(sql), ("TEXT".into(), true));
