@@ -453,6 +453,8 @@ mod tests {
         assert!(held("select m.nick from orgs o left join members m on m.id = o.id").is_empty());
         assert_eq!(held("select t.name from orgs o left join tokens t on t.org_id = o.id where t.kind = 'service'"), ["t.name"]);
         assert!(held("select name from Tokens where kind = 'service'").is_empty());
+        // A WITH query may go by a table's name under a collation that folds case or accents past ASCII.
+        assert!(held("with Tokens2 as (select 1 as id) select name from tokens where kind = 'service'").is_empty());
         // History rows, which no CHECK checked, and a derived table whose name differs in case alone.
         assert!(held("select name from tokens for system_time as of '2015-01-01' where kind = 'service'").is_empty());
         assert!(held("select T.name from tokens t join (select id, kind, name from orgs) T on T.id = t.id where T.kind = 'service'").is_empty());
@@ -726,7 +728,9 @@ fn checked_items(q: &Query, s: &Select) -> Vec<(String, Option<String>, bool)> {
                 TableFactor::Table { name, alias, args, version, .. } => {
                     let last = name.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone()).unwrap_or_default();
                     let named = alias.as_ref().map_or(last.clone(), |a| a.name.value.clone());
-                    let with = name.0.len() == 1 && ctes.iter().any(|c| c.eq_ignore_ascii_case(&last));
+                    // A database's collation may fold case and accents in names past ASCII (`Äpfel`
+                    // and `apfel`), so under any WITH query a one-part name may be one.
+                    let with = name.0.len() == 1 && !ctes.is_empty();
                     let read = args.is_none() && version.is_none() && name.0.len() <= 2 && !with && alias.as_ref().is_none_or(|a| a.columns.is_empty());
                     out.push((named, read.then(|| name.to_string()), nullable));
                 }

@@ -1,3 +1,4 @@
+collated_list.sql: many () -> { name: varchar(≤10)? }
 drafts_not_enforced.sql: many () -> { title: varchar(≤20)? }
 labels_binary.sql: many () -> { tag: varchar(≤10)? }
 labels_case.sql: many () -> { tag: varchar(≤10) }

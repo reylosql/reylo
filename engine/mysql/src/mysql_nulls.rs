@@ -1563,6 +1563,11 @@ mod tests {
         assert!(held("select m.nick from tokens t left join members m on m.id = t.id").is_empty());
         assert!(held("with tokens as (select 'service' as kind, null as name) select name from tokens where kind = 'service'").is_empty());
         assert!(held("select name from Tokens where kind = 'service'").is_empty());
+        // A list's one collation is any element's COLLATE, and a WITH query may go by a table's name
+        // in another case past ASCII.
+        let collated = crate::mysql::parse_expr("(`kind` not in (_utf8mb4'user',(_utf8mb4'x' collate utf8mb4_bin)))").unwrap();
+        assert_eq!(Atom::read(&collated), Atom::Other);
+        assert!(checked_tables(&query("with Äpfel as (select 'service' as kind, null as name) select name from äpfel where kind = 'service'")).is_empty());
         // A list that reads no column asks for no CHECK.
         assert!(checked_tables(&query("select count(*) from tokens where kind = 'service'")).is_empty());
         assert_eq!(checked_tables(&query("select name from tokens t join perks p on p.id = t.id")), ["perks", "tokens"]);
@@ -2194,7 +2199,10 @@ fn checked_items(q: &Query, select: &ast::Select) -> Vec<(String, String)> {
         .filter_map(|factor| match factor {
             TableFactor::Table { name, alias, args: None, .. } => {
                 let [ast::ObjectNamePart::Identifier(table)] = name.0.as_slice() else { return None };
-                if declared(q).any(|(cte, _)| cte.alias.name.value.eq_ignore_ascii_case(&table.value)) {
+                // A table, for certain: no WITH query in scope may go by its name, as the server
+                // compares names.
+                let ctes: Vec<&str> = declared(q).map(|(cte, _)| cte.alias.name.value.as_str()).collect();
+                if crate::mysql_names::with_query(ctes, &table.value) != crate::mysql_names::Reads::Table {
                     return None;
                 }
                 Some((alias.as_ref().map_or(&table.value, |a| &a.name.value).to_ascii_lowercase(), table.value.clone()))
@@ -2256,7 +2264,9 @@ impl Atom {
                     (None, Some(c)) => Atom::Is(c, checked_integer(left)?),
                     _ => return None,
                 },
-                Expr::InList { expr, list, negated: true } => Atom::Differs(checked_column(expr)?, list.iter().map(|v| strip(v).clone()).collect()),
+                // A list is compared under one collation, which any element's COLLATE or binary
+                // string sets: each must be a literal read under the column's.
+                Expr::InList { expr, list, negated: true } if list.iter().all(plain_literal) => Atom::Differs(checked_column(expr)?, list.iter().map(|v| strip(v).clone()).collect()),
                 Expr::UnaryOp { op: UnaryOperator::Not, expr } => match strip(expr) {
                     Expr::BinaryOp { left, op: BinaryOperator::Eq, right } => Atom::Differs(checked_column(left)?, vec![strip(right).clone()]),
                     other => Atom::Unless(checked_column(other)?, true),
@@ -2313,6 +2323,16 @@ fn checked_literal(e: &Expr) -> Option<(Option<String>, &ast::Value)> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// Whether a literal is compared under the column's collation: a number, or a string with no
+/// introducer or one of a character set ASCII is the same characters in, never a binary string.
+fn plain_literal(e: &Expr) -> bool {
+    match checked_literal(e) {
+        Some((None, _)) => true,
+        Some((Some(prefix), _)) => matches!(prefix.as_str(), "_utf8mb4" | "_utf8mb3" | "_utf8" | "_latin1" | "_ascii"),
+        None => false,
     }
 }
 

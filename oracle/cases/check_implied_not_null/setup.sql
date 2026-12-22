@@ -96,3 +96,8 @@ insert into notices values (1, 'x', null);
 -- An integer the WHERE equates is no other integer.
 create table perks (id int primary key, tier int not null, perk text, check (tier = 0 or perk is not null));
 insert into perks values (1, 0, null), (2, 2, 'p');
+
+-- One element's COLLATE is the collation the column is compared with every element under.
+create collation ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+create table cis (id int primary key, kind text collate ci not null, name text, check (kind not in ('service', 'other' collate "C") or name is not null));
+insert into cis values (1, 'SERVICE', null);

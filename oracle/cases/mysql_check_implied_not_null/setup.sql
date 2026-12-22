@@ -49,3 +49,7 @@ create view service_tokens as select * from tokens;
 -- An integer the WHERE equates is no other integer.
 create table perks (id int primary key, tier int not null, perk varchar(10), check (tier = 0 or perk is not null));
 insert into perks values (1, 0, null), (2, 2, 'p');
+
+-- One element's COLLATE is the collation the column is compared with every element under.
+create table cis (id int primary key, kind varchar(10) collate utf8mb4_0900_ai_ci not null, name varchar(10), check (kind not in ('service', 'other' collate utf8mb4_bin) or name is not null));
+insert into cis values (1, 'SERVICE', null);

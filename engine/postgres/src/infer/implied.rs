@@ -166,7 +166,10 @@ impl Atom {
             NodeEnum::AExpr(e) if e.kind == AExprKind::AexprOpAll as i32 => {
                 let (operator, l, r) = infix(e)?;
                 let Some(NodeEnum::AArrayExpr(array)) = r.node.as_ref() else { return None };
-                if operator != "<>" {
+                // The array's one collation is any element's a COLLATE gives (`ARRAY['a', 'b' COLLATE
+                // "C"]`), under which the column is compared with every element: each must be a
+                // plain literal.
+                if operator != "<>" || !array.elements.iter().all(|v| literal(v).is_some()) {
                     return None;
                 }
                 Atom::Differs { column: side(l)?.to_string(), side: l.clone(), operator, values: array.elements.clone() }
@@ -602,6 +605,9 @@ mod tests {
         assert_eq!(held("SELECT y FROM cmp WHERE t"), [false]);
         // An enum's labels are one value everywhere.
         assert_eq!(held("SELECT z FROM cmp WHERE e = 'paid'"), [true]);
+        // One element's COLLATE is the whole array's collation, under which `'user'` may match otherwise.
+        let collated = super::Clause::read("kind <> ALL (ARRAY['user'::text, ('refresh'::text COLLATE \"C\")]) OR user_id IS NOT NULL");
+        assert!(matches!(collated.as_slice(), [super::Clause(branches)] if branches[0] == [super::Atom::Other]));
         // A virtual generated column is what the reading session computes, not what the CHECK read.
         assert_eq!(held("SELECT w, vv FROM cmp WHERE v = 'a'"), [false, false]);
     }

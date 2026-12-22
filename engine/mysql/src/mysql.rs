@@ -1100,8 +1100,9 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dia
     // joins inner whose null-extended rows it rejects, which every probe below reads in its place.
     let mut not_null: Vec<usize> = crate::mysql_nulls::tested(q, &definitions);
     // What the tables' enforced CHECKs hold to a value in the rows the WHERE keeps
-    // (`mysql_nulls::checked`); a server before 8.0.16 has none, and its error is no CHECK.
-    let checked = crate::mysql_nulls::checked_tables(q);
+    // (`mysql_nulls::checked`); a server before 8.0.16 has none, and its error is no CHECK. Only the
+    // statement's own query, where every WITH query a name may read is its own to see.
+    let checked = if depth == 0 { crate::mysql_nulls::checked_tables(q) } else { Vec::new() };
     if !checked.is_empty() {
         match answered_by_table(host, CHECKS_QUERY, &checked) {
             Some(Ok((checks, named))) => not_null.extend(crate::mysql_nulls::checked(q, &checks, &named)),

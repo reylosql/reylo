@@ -1,3 +1,4 @@
+collated_list.sql: many () -> { name: text(¬NUL)? }
 delete_returning.sql: many () -> { name: text(¬NUL), secret: text(¬NUL) }
 drafts_not_valid.sql: many () -> { title: text(¬NUL)? }
 drafts_snapshot.sql: many () -> { title: text(¬NUL)? }
