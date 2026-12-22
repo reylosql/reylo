@@ -217,7 +217,7 @@ queries/broken.sql:4:7: column u.emial does not exist (42703)
 
 If Reylo cannot reach the database or read the input, it exits with 2.
 
-Filters or joins with no serving index print a warning on stderr without changing stdout or the exit code:
+Unindexed filters, joins, and foreign key checks print a warning on stderr without changing stdout or the exit code:
 
 ```terminal
 $ reylo analyze q > types.json

@@ -461,7 +461,8 @@ impl Connection {
                         let placeholders = crate::scans::placeholders(sql, &analysis.rewritten);
                         let reads = reads.then(|| crate::reads::postgres(&plan, &placeholders, catalog)).flatten();
                         let mut planned = crate::scans::Planned { scans: crate::scans::postgres(&plan, &placeholders, catalog), unchecked: None, reads };
-                        self.key_checks(&mut planned, analysis, &plan, catalog, &mut relations).await.map(|()| planned)
+                        self.key_checks(&mut planned, analysis, &plan, catalog, &mut relations).await;
+                        Ok(planned)
                     }
                     Ok(Err(unread)) => Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with its indexes unread: {unread}")), reads: None }),
                     Err(failure) => Err(failure.clone()),
@@ -480,7 +481,11 @@ impl Connection {
     /// of the tables it reads, `catalog` holding those of `read` and taking the rest. A check the
     /// session can't plan as Postgres runs it, or that the server won't say anything of, leaves the
     /// statement unchecked, with its reason.
-    async fn key_checks(&mut self, planned: &mut crate::scans::Planned, analysis: &Analysis, plan: &Value, catalog: &mut crate::scans::PgCatalog, read: &mut Vec<(String, String)>) -> Result<(), Value> {
+    async fn key_checks(&mut self, planned: &mut crate::scans::Planned, analysis: &Analysis, plan: &Value, catalog: &mut crate::scans::PgCatalog, read: &mut Vec<(String, String)>) {
+        // A round that fails, at a lock on a table the statement doesn't name or at a lost
+        // connection, which the next request meets, leaves the checks unchecked and the plan's own
+        // findings as they are.
+        let failed = |failure: Value| failure["message"].as_str().map_or_else(|| failure.to_string(), String::from);
         let (deletes, updates, set) = reylo_engine_postgres::capabilities::changes(&analysis.rewritten.sql);
         let writes = crate::scans::postgres_writes(plan, deletes, updates);
         // With no row deleted or changed of a table a foreign key refers to, as the catalog of the
@@ -489,29 +494,29 @@ impl Connection {
             let key = (w.schema.clone(), w.name.clone());
             catalog.leading.contains_key(&key) && !catalog.referenced.contains(&key)
         }) {
-            return Ok(());
+            return;
         }
-        let keys = match self.round(async |client, _, _| client.keys(&writes, &set).await.map_err(ReplayError::Host)).await? {
-            Ok(keys) => keys,
-            Err(message) => {
+        let keys = match self.round(async |client, _, _| client.keys(&writes, &set).await.map_err(ReplayError::Host)).await.map_err(failed) {
+            Ok(Ok(keys)) => keys,
+            Ok(Err(message)) | Err(message) => {
                 planned.unchecked.get_or_insert(format!("with an error: {message}"));
-                return Ok(());
+                return;
             }
         };
         let (keys, unplannable): (Vec<Key>, Vec<Key>) = keys.into_iter().partition(|key| key.plannable);
         if let Some(key) = unplannable.first() {
-            planned.unchecked.get_or_insert(format!("at the foreign key from {} to {}, whose check reads {} as its owner, with no row-level security", key.table, key.references, key.table));
+            planned.unchecked.get_or_insert(format!("for the foreign key from {} to {}: connect as a role that can read {} without row-level security, such as its owner", key.table, key.references, key.table));
         }
         if keys.is_empty() {
-            return Ok(());
+            return;
         }
         let bounded = self.setup.is_some();
         let queries: Vec<(&str, String, usize)> = keys.iter().map(|key| (key.query.as_str(), format!("({})", key.types.join(", ")), key.types.len())).collect();
-        let plans = match self.round(async |client, _, _| client.explain(&queries, bounded, false).await.map(|(plans, _)| plans).map_err(ReplayError::Host)).await? {
-            Ok(plans) => plans,
-            Err(message) => {
+        let plans = match self.round(async |client, _, _| client.explain(&queries, bounded, false).await.map(|(plans, _)| plans).map_err(ReplayError::Host)).await.map_err(failed) {
+            Ok(Ok(plans)) => plans,
+            Ok(Err(message)) | Err(message) => {
                 planned.unchecked.get_or_insert(format!("with an error: {message}"));
-                return Ok(());
+                return;
             }
         };
         let mut missing = Vec::new();
@@ -521,14 +526,14 @@ impl Connection {
             }
         }
         if !missing.is_empty() {
-            match self.round(async |client, _, _| client.plan_catalog(&missing).await.map_err(ReplayError::Host)).await? {
-                Ok(more) => {
+            match self.round(async |client, _, _| client.plan_catalog(&missing).await.map_err(ReplayError::Host)).await.map_err(failed) {
+                Ok(Ok(more)) => {
                     catalog.extend(more);
                     read.extend(missing);
                 }
-                Err(unread) => {
+                Ok(Err(unread)) | Err(unread) => {
                     planned.unchecked.get_or_insert(format!("with its indexes unread: {unread}"));
-                    return Ok(());
+                    return;
                 }
             }
         }
@@ -538,7 +543,6 @@ impl Connection {
                 planned.scans.push(scan);
             }
         }
-        Ok(())
     }
 
     /// The tables the statement `sql` reads every row of where an index could narrow the read, and
@@ -574,7 +578,7 @@ impl Connection {
         }
         let placeholders = crate::scans::placeholders(sql, &analysis.rewritten);
         let mut planned = crate::scans::Planned { scans: crate::scans::postgres(&plan, &placeholders, &known.catalog), unchecked: None, reads: crate::reads::postgres(&plan, &placeholders, &known.catalog) };
-        self.key_checks(&mut planned, analysis, &plan, &mut known.catalog, &mut known.read).await?;
+        self.key_checks(&mut planned, analysis, &plan, &mut known.catalog, &mut known.read).await;
         Ok(planned)
     }
 
@@ -871,8 +875,9 @@ macro_rules! key_changed {
 /// own equality operator between a parameter of the referenced column's type and the column, each
 /// side cast to the operator's type where it differs. A cascade's delete and a `SET NULL`'s update
 /// read the table by the same condition. Postgres runs it as the table's owner, with no row-level
-/// security, so the session plans it as Postgres runs it only where it may read the key's columns
-/// and no row-level security applies to it there, which the key says (`plannable`).
+/// security, so the session plans it as Postgres runs it only where it may reach the table's schema
+/// and read the key's columns, and no row-level security applies to it there, which the key says
+/// (`plannable`).
 const KEYS_QUERY: &str = concat!(
     "WITH RECURSIVE \
     top(oid, deletes, updates) AS (SELECT c.oid, t.d, t.u \
@@ -911,8 +916,8 @@ const KEYS_QUERY: &str = concat!(
           JOIN pg_catalog.pg_attribute pa ON pa.attrelid OPERATOR(pg_catalog.=) k.confrelid AND pa.attnum OPERATOR(pg_catalog.=) u.p \
           JOIN pg_catalog.pg_operator o ON o.oid OPERATOR(pg_catalog.=) u.op \
           JOIN pg_catalog.pg_namespace onsp ON onsp.oid OPERATOR(pg_catalog.=) o.oprnamespace), \
-      NOT pg_catalog.row_security_active(k.conrelid) AND NOT EXISTS (SELECT 1 FROM pg_catalog.unnest(k.conkey) AS a(n) \
-        WHERE NOT pg_catalog.has_column_privilege(k.conrelid, a.n, 'SELECT'::pg_catalog.text)) \
+      pg_catalog.has_schema_privilege(c.relnamespace, 'USAGE'::pg_catalog.text) AND NOT pg_catalog.row_security_active(k.conrelid) \
+        AND NOT EXISTS (SELECT 1 FROM pg_catalog.unnest(k.conkey) AS a(n) WHERE NOT pg_catalog.has_column_privilege(k.conrelid, a.n, 'SELECT'::pg_catalog.text)) \
     FROM pg_catalog.pg_constraint k \
     JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) k.conrelid JOIN pg_catalog.pg_namespace cn ON cn.oid OPERATOR(pg_catalog.=) c.relnamespace \
     JOIN pg_catalog.pg_class r ON r.oid OPERATOR(pg_catalog.=) k.confrelid \
@@ -2064,10 +2069,18 @@ mod tests {
                 }
             }
             // Postgres checks a key as its table's owner, with no row-level security: a role that
-            // can't read a key's columns, or that row-level security applies to there, plans no
-            // check of it, which the statement says, and the other keys are checked as before.
+            // can't reach a key's table, can't read its columns, or that row-level security applies
+            // to there, plans no check of it, which the statement says, and the other keys are
+            // checked as before.
             let role = format!("{s}_app");
-            setup.batch_execute(&format!("drop index {s}.children_user_id_idx; create role {role} login; grant usage on schema {s} to {role}; grant select, delete on {s}.users to {role}; grant select on {s}.children, {s}.posts, {s}.comments, {s}.sparse, {s}.codes to {role}; alter table {s}.codes enable row level security")).await.unwrap();
+            setup
+                .batch_execute(&format!(
+                    "drop index {s}.children_user_id_idx; create role {role} login; grant usage on schema {s} to {role}; grant select, delete on {s}.users to {role}; \
+                     grant select on {s}.children, {s}.posts, {s}.comments, {s}.sparse, {s}.codes to {role}; alter table {s}.codes enable row level security; \
+                     create schema {s}_audit; create table {s}_audit.audit (id int8 primary key, user_id int8 references {s}.users); grant select on {s}_audit.audit to {role}"
+                ))
+                .await
+                .unwrap();
             let (scheme, rest) = base.split_once("://").unwrap();
             let url = format!("{scheme}://{role}@{}", rest.split_once('@').map_or(rest, |(_, host)| host));
             let mut session = super::Session::open(&url).await.expect("the test server, as the role");
@@ -2075,9 +2088,9 @@ mod tests {
             let analysis = session.analyze(&sql).await.expect("analyzed");
             let planned = session.scans(&sql, &analysis).await.expect("planned");
             assert_eq!(messages(&planned), [key("children", "user_id", "users")]);
-            assert_eq!(planned.unchecked.as_deref(), Some("at the foreign key from codes to users, whose check reads codes as its owner, with no row-level security"));
+            assert_eq!(planned.unchecked.as_deref(), Some("for the foreign key from audit to users: connect as a role that can read audit without row-level security, such as its owner"));
             drop(session);
-            setup.batch_execute(&format!("drop schema {s} cascade; drop owned by {role}; drop role {role}")).await.unwrap();
+            setup.batch_execute(&format!("drop schema {s}_audit cascade; drop schema {s} cascade; drop owned by {role}; drop role {role}")).await.unwrap();
         });
     }
 

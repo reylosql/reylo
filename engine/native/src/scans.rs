@@ -173,17 +173,17 @@ pub struct PgWrite {
 }
 
 /// The tables a Postgres plan writes ([`PgWrite`]): each `ModifyTable` node's, a partition it
-/// names among its targets included, wherever it stands, a WITH query's and a rule's too. A `MERGE` may delete
-/// and update, an `INSERT` updates only through its `ON CONFLICT DO UPDATE`, and `deletes` and
-/// `updates` say whether the statement's text deletes or updates anywhere at all, which the plan
-/// doesn't say of a `MERGE`.
+/// names among its targets included, wherever it stands, a WITH query's and a rule's too. A node
+/// says whether it deletes or updates, an `INSERT` updating only through its `ON CONFLICT DO
+/// UPDATE`, but a `MERGE`'s says neither: `deletes` and `updates` say whether the statement's text
+/// has a `MERGE` action that does.
 pub fn postgres_writes(plan: &Value, deletes: bool, updates: bool) -> Vec<PgWrite> {
     let mut out: Vec<PgWrite> = Vec::new();
     fn walk(node: &Value, deletes: bool, updates: bool, out: &mut Vec<PgWrite>) {
         if node["Node Type"] == "ModifyTable" {
             let operation = node["Operation"].as_str().unwrap_or_default();
-            let d = deletes && matches!(operation, "Delete" | "Merge");
-            let u = updates && (matches!(operation, "Update" | "Merge") || operation == "Insert" && node["Conflict Resolution"] == "UPDATE");
+            let d = operation == "Delete" || deletes && operation == "Merge";
+            let u = operation == "Update" || updates && operation == "Merge" || operation == "Insert" && node["Conflict Resolution"] == "UPDATE";
             let targets = node["Target Tables"].as_array().map(Vec::as_slice).unwrap_or_default();
             for table in std::iter::once(node).chain(targets).filter(|_| d || u) {
                 if let (Some(schema), Some(name)) = (table["Schema"].as_str(), table["Relation Name"].as_str()) {
@@ -1018,8 +1018,12 @@ fn sqlite_program<E>(ops: &[Op], built: usize, automatic: &Lazy<Vec<Vec<String>>
         // A loop that counts the rows it keeps against the statement's foreign keys is a key's
         // check: SQLite looks up the rows that refer to a row the statement deletes, or whose key
         // it changes, by the key's columns, which name the key among the table's.
-        let foreign_key = ops.iter().filter(own).any(|o| o.opcode == "FkCounter").then(|| catalog.foreign_keys.get(&read.table)?.iter().find(|(from, _)| from.len() == columns.len() && from.iter().all(|c| columns.contains(c))).map(|(_, parent)| parent.clone())).flatten();
-        out.push(Scan { table: read.table.clone(), alias: None, join: join && foreign_key.is_none(), condition: None, columns, foreign_key });
+        let key = ops.iter().filter(own).any(|o| o.opcode == "FkCounter").then(|| catalog.foreign_keys.get(&read.table)?.iter().find(|(from, _)| from.len() == columns.len() && from.iter().all(|c| columns.contains(c)))).flatten();
+        match key {
+            // The key's columns, in the order it declares them.
+            Some((from, parent)) => out.push(Scan { table: read.table.clone(), alias: None, join: false, condition: None, columns: from.clone(), foreign_key: Some(parent.clone()) }),
+            None => out.push(Scan { table: read.table.clone(), alias: None, join, condition: None, columns, foreign_key: None }),
+        }
     }
     Ok(out)
 }
@@ -1764,7 +1768,7 @@ mod tests {
         // An insert updates only through its ON CONFLICT DO UPDATE, and a MERGE as its actions say.
         assert_eq!(postgres_writes(&node("Insert", "users", json!({})), false, false), []);
         assert_eq!(postgres_writes(&node("Insert", "users", json!({"Conflict Resolution": "NOTHING"})), false, true), []);
-        assert_eq!(postgres_writes(&node("Insert", "users", json!({"Conflict Resolution": "UPDATE"})), false, true), [write("public", "users", false, true)]);
+        assert_eq!(postgres_writes(&node("Insert", "users", json!({"Conflict Resolution": "UPDATE"})), false, false), [write("public", "users", false, true)]);
         assert_eq!(postgres_writes(&node("Merge", "users", json!({})), true, false), [write("public", "users", true, false)]);
         assert_eq!(postgres_writes(&node("Merge", "users", json!({})), false, false), []);
         // A partitioned table's partitions, the plan's targets, and a WITH query's write beneath a select.
@@ -1772,9 +1776,10 @@ mod tests {
         assert_eq!(postgres_writes(&parted, true, false), [write("public", "orgs", true, false), write("public", "orgs_1", true, false), write("public", "orgs_2", true, false)]);
         let nested = json!([{"Plan": {"Node Type": "CTE Scan", "Plans": [node("Delete", "users", json!({}))[0]["Plan"].clone(), node("Update", "users", json!({}))[0]["Plan"].clone()]}}]);
         assert_eq!(postgres_writes(&nested, true, true), [write("public", "users", true, true)]);
-        // A rule's statement, planned before the statement's own.
+        // A rule's statements, planned beside the statement's own, which the statement's text
+        // doesn't hold: an `UPDATE` a rule turns into a `DELETE` deletes.
         let ruled = json!([node("Insert", "users_log", json!({}))[0].clone(), node("Delete", "users", json!({}))[0].clone()]);
-        assert_eq!(postgres_writes(&ruled, true, false), [write("public", "users", true, false)]);
+        assert_eq!(postgres_writes(&ruled, false, true), [write("public", "users", true, false)]);
     }
 
     #[test]
