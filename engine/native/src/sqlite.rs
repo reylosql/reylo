@@ -592,6 +592,38 @@ impl ReadableFile {
     pub fn open(&self) -> rusqlite::Result<rusqlite::Connection> {
         self.0.open()
     }
+
+    /// How the file stands at `now`, the time it is asked: while it stands so, no commit has
+    /// changed its schema and no other file is in its place, so SQLite need not parse the schema
+    /// again. None where that can't be told: another connection holds the file locked, or a file
+    /// put in its place with its size, modification time and count would pass for it, as one can
+    /// where the system keeps no change time (Windows) and while the file's own is as recent as the
+    /// clock it is read from is coarse. SQLite is asked over a connection of its own, closed at
+    /// once, since a commit in WAL mode is one by the log's index, which no file's times tell.
+    /// Internal to `reylo-build`.
+    #[doc(hidden)]
+    #[cfg(not(target_family = "wasm"))]
+    pub fn stands(&self, now: std::time::SystemTime) -> Option<Stands> {
+        let now = now.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+        // More than two seconds, the coarsest a file system keeps.
+        let file = self.0.leads().filter(|(_, stood)| stood.is_some_and(|(_, _, changed)| changed.is_some_and(|((seconds, _), _)| now - seconds > 2)))?;
+        let db = self.0.connect().ok()?;
+        db.busy_timeout(std::time::Duration::ZERO).ok()?;
+        // Read from the file's header, which leaves the schema unparsed.
+        let version = db.query_row(crate::engines::sqlite::schema_fingerprint::STAMP_QUERY, [], |row| row.get(0)).ok()?;
+        Some(Stands { file, version })
+    }
+}
+
+/// How a database file stood ([`ReadableFile::stands`]).
+#[doc(hidden)]
+#[cfg(not(target_family = "wasm"))]
+#[derive(PartialEq, Eq)]
+pub struct Stands {
+    /// Where the path led and how the file there stood, since a file put in its place may count as many changes.
+    file: (std::path::PathBuf, Stood),
+    /// SQLite's count of the changes to the file's schema.
+    version: i64,
 }
 
 impl File {
@@ -612,6 +644,19 @@ impl File {
             #[cfg(not(target_family = "wasm"))]
             led: std::cell::RefCell::new(None),
         }
+    }
+
+    /// A new connection to the file itself, read-only, over which nothing was read yet.
+    fn connect(&self) -> rusqlite::Result<Db> {
+        Db::open_with_flags(self.uri.as_deref().unwrap_or(&self.path), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI)
+    }
+
+    /// Where the path leads, its links resolved, and how the file there stands ([`stood`]).
+    #[cfg(not(target_family = "wasm"))]
+    fn leads(&self) -> Option<(std::path::PathBuf, Stood)> {
+        let led = std::fs::canonicalize(&self.path).ok()?;
+        let stood = stood(&led);
+        Some((led, stood))
     }
 
     /// The database, read-only; `:memory:` is an empty one.
@@ -643,11 +688,8 @@ impl File {
             None => {
                 // Read before the open, so that a link pointed elsewhere meanwhile costs an open and no more.
                 #[cfg(not(target_family = "wasm"))]
-                self.led.replace(std::fs::canonicalize(&self.path).ok().map(|led| {
-                    let stood = stood(&led);
-                    (led, stood)
-                }));
-                Db::open_with_flags(self.uri.as_deref().unwrap_or(&self.path), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI)?
+                self.led.replace(self.leads());
+                self.connect()?
             }
         };
         // A database in WAL mode keeps its index in shared memory, the `-shm` file mapped, which
@@ -836,16 +878,20 @@ fn tolerate_turso(db: &Db) -> rusqlite::Result<()> {
 type Stamp = Vec<Stood>;
 
 /// A file as it stood, where it exists: its size, its modification time, and on Unix its change
-/// time, which a write moves too and nothing but the system clock sets back.
+/// time, which a write moves too and nothing but the system clock sets back, and which file it is,
+/// by its device and inode, since another whose directory took its own's place keeps its own times.
 #[cfg(not(target_family = "wasm"))]
-type Stood = Option<(u64, Option<std::time::SystemTime>, Option<(i64, i64)>)>;
+type Stood = Option<(u64, Option<std::time::SystemTime>, Option<((i64, i64), (u64, u64))>)>;
 
 /// How the file at `path` stands now.
 #[cfg(not(target_family = "wasm"))]
 fn stood(path: &std::path::Path) -> Stood {
     std::fs::metadata(path).ok().map(|m| {
         #[cfg(unix)]
-        let changed = Some((std::os::unix::fs::MetadataExt::ctime(&m), std::os::unix::fs::MetadataExt::ctime_nsec(&m)));
+        let changed = {
+            use std::os::unix::fs::MetadataExt;
+            Some(((m.ctime(), m.ctime_nsec()), (m.dev(), m.ino())))
+        };
         #[cfg(not(unix))]
         let changed = None;
         (m.len(), m.modified().ok(), changed)
@@ -1099,6 +1145,36 @@ mod tests {
         assert!(!dir.join("missing.db").exists());
         // An option SQLite reads reaches it: a VFS it lacks is refused by name.
         assert!(open("sqlite:./my%20app.db?vfs=no-such-vfs").unwrap_err().to_string().contains("no-such-vfs"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Another file is told from the one whose place it took with its directory, which moves neither
+    /// one's times: here two with the same size and count of changes, given the same times.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_whose_directory_took_anothers_place_does_not_stand_as_it() {
+        let dir = std::env::temp_dir().join(format!("reylo-swapped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (name, ddl) in [("current", "create table t (a integer not null) strict"), ("next", "create table t (a text) strict")] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            Db::open(dir.join(name).join("app.db")).unwrap().execute_batch(ddl).unwrap();
+        }
+        let file = ReadableFile::new(dir.join("current/app.db").to_str().unwrap());
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        let before = file.stands(later).unwrap();
+        assert!(before == file.stands(later).unwrap());
+        std::fs::rename(dir.join("current"), dir.join("old")).unwrap();
+        std::fs::rename(dir.join("next"), dir.join("current")).unwrap();
+        let mut after = file.stands(later).unwrap();
+        let (_, modified, changed) = before.file.1.unwrap();
+        let (times, identity) = changed.unwrap();
+        let stood = after.file.1.as_mut().unwrap();
+        stood.1 = modified;
+        stood.2.as_mut().unwrap().0 = times;
+        assert!(before != after);
+        // Nothing else tells them apart.
+        after.file.1.as_mut().unwrap().2.as_mut().unwrap().1 = identity;
+        assert!(before == after);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
