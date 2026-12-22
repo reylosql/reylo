@@ -3436,7 +3436,6 @@ async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, Error> {
     let mut places = Places::read(db, &before).await?;
     let mut hazards: Vec<Hazard> = Vec::new();
     let mut truncated: BTreeSet<String> = BTreeSet::new();
-    let mut copies_files = false;
     // Each table truncated, with the line of the file the truncate starts on: a read after it
     // reads no row.
     let mut truncated_at: Vec<(String, usize)> = Vec::new();
@@ -3709,8 +3708,7 @@ async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, Error> {
                             }
                             // Rewrites, which the storage after the file says: the table's
                             // persistence, access method or tablespace.
-                            At::AtSetTableSpace => copies_files = true,
-                            At::AtSetLogged | At::AtSetUnLogged | At::AtSetAccessMethod => {}
+                            At::AtSetLogged | At::AtSetUnLogged | At::AtSetAccessMethod | At::AtSetTableSpace => {}
                             // Kinds Postgres makes for itself as it runs a statement, never parsed
                             // from one.
                             At::Undefined | At::AtCookedColumnDefault | At::AtAddIndex | At::AtReAddIndex | At::AtReAddConstraint | At::AtReAddDomainConstraint | At::AtAddIndexConstraint | At::AtReAddComment | At::AtReAddStatistics => {}
@@ -3758,7 +3756,6 @@ async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, Error> {
                         named_events.push(Named::Renamed(named(was), was.relname.clone(), r.newname.clone()));
                     }
                 }
-                Some(N::RepackStmt(_)) => copies_files = true,
                 Some(N::TruncateStmt(t)) => {
                     let line = m.sql.get(..raw.stmt_location.max(0) as usize).map_or(0, |s| s.matches('\n').count());
                     for r in &t.relations {
@@ -4059,12 +4056,11 @@ async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, Error> {
     // built again, reading every row while its table's lock blocks reads and writes.
     let after = storage(db).await?;
     let moved = |s: &Stored| after.values().any(|a| a.oid == s.oid && a.file != s.file);
-    // A table emptied with its partitioned table, or by a cascade, gets new storage and is read by
-    // nothing; only a move to another tablespace copies one it doesn't read as rows.
-    let unread = |oid: &str| !copies_files && seen.as_ref().is_some_and(|seen| !seen.read.contains(oid));
+    // A table emptied with its partitioned table, or by a cascade, gets new storage with no row copied.
+    let emptied = |oid: &str| seen.as_ref().is_some_and(|seen| seen.emptied.contains(oid));
     let mut copied: BTreeSet<String> = BTreeSet::new();
     for (table, s) in before.iter().filter(|(_, s)| s.kind == "r" || s.kind == "m") {
-        if !truncated.contains(table) && moved(s) && !(s.kind == "r" && unread(&s.oid)) {
+        if !truncated.contains(table) && moved(s) && !emptied(&s.oid) {
             copied.insert(table.clone());
             let table = whole(table);
             hazards.retain(|h| h.table != table);
@@ -4084,7 +4080,7 @@ async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, Error> {
     let kept = |table: &str| before.get(table).is_some_and(|b| after.values().any(|a| a.oid == b.oid));
     let rebuilt = |name: &str, s: &Stored| after.get(name).is_some_and(|a| a.kind == "i" && (a.oid != s.oid || a.file != s.file)) && kept(&s.table);
     for (index, s) in before.iter().filter(|(_, s)| s.kind == "i") {
-        if !truncated.contains(&s.table) && !copied.contains(&s.table) && !reindexed.contains(&s.table) && !made.contains(&s.name) && rebuilt(index, s) && !before.get(&s.table).is_some_and(|t| t.kind == "r" && unread(&t.oid)) {
+        if !truncated.contains(&s.table) && !copied.contains(&s.table) && !reindexed.contains(&s.table) && !made.contains(&s.name) && rebuilt(index, s) && !before.get(&s.table).is_some_and(|t| emptied(&t.oid)) {
             let table = whole(&s.table);
             let hazard = Hazard { what: format!("builds {index} again, reading every row of {table} while it blocks reads and writes to it"), table };
             if !hazards.contains(&hazard) {

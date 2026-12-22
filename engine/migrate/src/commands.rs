@@ -4429,23 +4429,19 @@ async fn check_in_shadows(shadows: &mut Shadows<'_>, target: &mut Db, run: &mut 
     schema_problems(shadows, b_lane, &b, schema_sql, &run.schema).await
 }
 
-/// Gives lane `l`, a replay of `target`'s history, the children (partitions and inheriting children)
-/// `target` has, or says why a shadow can't take them, which leaves it as it was.
+/// Gives lane `l`, a replay of a database's history, the children (partitions and inheriting children)
+/// the database has, by its schema, or says why a shadow can't take them, which leaves it as it was.
 #[cfg(feature = "cli")]
-async fn give_children(shadows: &mut Shadows<'_>, l: usize, target: &mut Db) -> Result<Result<(), String>, Error> {
+async fn give_children(shadows: &mut Shadows<'_>, l: usize, theirs: &crate::diff::Schema) -> Result<Result<(), String>, Error> {
     let made = match crate::diff::read(shadows.db(l)).await {
         Ok(made) => made,
-        Err(e) => return Ok(Err(e.message)),
-    };
-    let theirs = match crate::diff::read(target).await {
-        Ok(theirs) => theirs,
         Err(e) => return Ok(Err(e.message)),
     };
     let alterer = match crate::diff::alterer(shadows.db(l)).await {
         Ok(alterer) => alterer,
         Err(e) => return Ok(Err(e.message)),
     };
-    let plan = crate::diff::plan(&made, &crate::diff::with_children_of(&made, &theirs), alterer.as_ref());
+    let plan = crate::diff::plan(&made, &crate::diff::with_children_of(&made, theirs), alterer.as_ref());
     let script: Vec<String> = plan.statements.iter().filter(|s| !s.starts_with("--") && *s != crate::diff::COMMIT).map(|s| format!("{};", s.trim_end().trim_end_matches(';'))).collect();
     Ok(match script.is_empty() {
         true => Ok(()),
@@ -4473,7 +4469,11 @@ async fn fails_on_children(shadows: &mut Shadows<'_>, target: &mut Db, run: &Run
         return Ok(Err(Err(format!("{m}: {e}"))));
     }
     shadows.taint(lane);
-    if let Err(why) = give_children(shadows, lane, target).await? {
+    let theirs = match crate::diff::read(target).await {
+        Ok(theirs) => theirs,
+        Err(e) => return Ok(Err(Err(e.message))),
+    };
+    if let Err(why) = give_children(shadows, lane, &theirs).await? {
         return Ok(Err(Err(why)));
     }
     for m in &run.pending {
@@ -7446,10 +7446,19 @@ fn untried(pending: &[Migration], why: &str) -> Vec<(String, Finding)> {
 #[cfg(feature = "cli")]
 const READ_MS: u32 = 5000;
 
-/// Each table of a Postgres database with the one it is a partition or a child of, by name.
+/// The schema of a Postgres database whose partitions aren't those of `replay`, what its migrations make.
 #[cfg(feature = "cli")]
-async fn partitions(db: &mut Db) -> Result<BTreeSet<String>, Error> {
-    Ok(db.rows("select inhrelid::regclass::text || ' of ' || inhparent::regclass::text as c from pg_inherits i join pg_class c on c.oid = i.inhrelid where c.relkind in ('r', 'p')").await?.iter().map(|r| r.text("c").to_string()).collect())
+async fn own_partitions(target: &mut Db, replay: &mut Db) -> Option<crate::diff::Schema> {
+    if target.dialect() != Dialect::Postgres {
+        return None;
+    }
+    let sql = "select inhrelid::regclass::text || ' of ' || inhparent::regclass::text as c from pg_inherits i join pg_class c on c.oid = i.inhrelid where c.relkind in ('r', 'p') order by 1";
+    let names = |rows: Vec<crate::db::Row>| rows.iter().map(|r| r.text("c").to_string()).collect::<Vec<_>>();
+    let theirs = names(target.rows(sql).await.ok()?);
+    if theirs.is_empty() || theirs == names(replay.rows(sql).await.ok()?) {
+        return None;
+    }
+    crate::diff::read(target).await.ok()
 }
 
 /// Runs `m` on lane `l` as `deploy` runs it, with what it blocks: how a dry run reads each pending
@@ -7473,15 +7482,20 @@ async fn run_on(shadows: &mut Shadows<'_>, l: usize, locks: &mut crate::locks::F
 }
 
 /// The locks each of `texts`, the files a plan is about to be written as, holds as a dry run would
-/// say, run after a replay of `files`; none of one that fails, nor of those after it.
+/// say, run after a replay of `files`, with the partitions of the database's own in `theirs`; none of
+/// one that fails, nor of those after it.
 #[cfg(feature = "cli")]
-async fn blocked_by(shadows: &mut Shadows<'_>, files: &[Migration], texts: &[String]) -> Result<Vec<crate::locks::Watched>, Error> {
+async fn blocked_by(shadows: &mut Shadows<'_>, files: &[Migration], texts: &[String], theirs: Option<&crate::diff::Schema>) -> Result<Vec<crate::locks::Watched>, Error> {
     let lane = shadows.lane();
     shadows.push(lane, files.iter().map(Step::of));
     if let Err((name, why)) = shadows.open(lane).await? {
         return Err(Error::new(format!("Migration {name} fails when the migrations run from scratch: {why}")));
     }
     shadows.taint(lane);
+    if let Some(theirs) = theirs {
+        // Without them it reads the locks as the migrations alone give them.
+        let _ = give_children(shadows, lane, theirs).await?;
+    }
     let mut locks = crate::locks::Files::new(shadows.db(lane)).await?;
     let mut out = Vec::new();
     for sql in texts {
@@ -7513,13 +7527,12 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
     // Where the database has partitions its migrations don't make, as an app makes them at run time,
     // the locks are read on a replay that has them, since a lock on their table reads their rows.
     let mut parted: Option<(usize, crate::locks::Files)> = None;
-    let theirs = if d == Dialect::Postgres { partitions(target).await.unwrap_or_default() } else { Default::default() };
-    if !theirs.is_empty() && partitions(shadows.db(lane)).await.is_ok_and(|made| made != theirs) {
+    if let Some(theirs) = own_partitions(target, shadows.db(lane)).await {
         let l = shadows.lane();
         shadows.push(l, ran.iter().map(Step::of));
         if shadows.open(l).await?.is_ok() {
             shadows.taint(l);
-            if give_children(shadows, l, target).await?.is_ok() {
+            if give_children(shadows, l, &theirs).await?.is_ok() {
                 parted = Some((l, crate::locks::Files::new(shadows.db(l)).await?));
             }
         }
@@ -12450,7 +12463,6 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
     server.leave_extensions(left_extensions(&server, opts).into_iter().chain(added.iter().cloned()).collect());
     server.leave_schemas(created_schemas(opts));
     left_out_note(&server, log);
-    db.close().await;
     let texts: Vec<&str> = files.iter().map(|f| f.sql.as_str()).chain([schema_sql]).collect();
     let mut shadows = Shadows::new(&mut server, &opts.url, &opts.root, &opts.cache, &texts).await;
     let result = async {
@@ -12468,6 +12480,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
             return Ok(Err(vec![Problem::new("replay-fails", format!("Migration {m} fails when the migrations run from scratch")).note(e)]));
         }
         shadows.taint(c);
+        let theirs = own_partitions(&mut db, shadows.db(c)).await;
         // What the migrations make, for the summary of what the new one changes.
         let before = catalog(shadows.db(c)).await?;
         let unread = crate::catalog::unmodeled(shadows.db(a), true).await?;
@@ -12633,8 +12646,8 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
         };
         // Each file says at its top what it blocks, for who reviews it and for the dry run, which holds
         // it to that: so what it blocks is read here as the dry run reads it, off the files themselves.
-        if renames_first || !watched.told.is_empty() || (choices.blocking && !watched.hazards.is_empty()) {
-            let blocked = blocked_by(&mut shadows, files, &texts).await?;
+        if renames_first || theirs.is_some() || !watched.told.is_empty() || (choices.blocking && !watched.hazards.is_empty()) {
+            let blocked = blocked_by(&mut shadows, files, &texts, theirs.as_ref()).await?;
             let hazards: Vec<_> = blocked.iter().flat_map(|found| found.hazards.iter().cloned()).collect();
             if refuses && !hazards.is_empty() {
                 return Ok(Err(vec![lock_problem(&hazards, &asked, choices)]));
@@ -12708,6 +12721,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
     }
     .await;
     shadows.finish().await;
+    db.close().await;
     // On Supabase, a grant to the Data API's roles that schema.sql states is written even where the
     // target's default privileges give it too: a database whose settings give less needs it. Not to
     // a migration left empty to write by hand, which runs no plan.

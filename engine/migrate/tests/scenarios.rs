@@ -6719,6 +6719,15 @@ async fn a_dry_run_asks_of_every_lock_postgres_holds_while_it_reads_a_table() {
     p.schema(&format!("{base}\ncreate table notes (id bigint primary key, user_id bigint references users (id));"));
     p.output();
     assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    // Beside a key on a table there before, in either order, the parent waits for that one.
+    let (on_notes, on_orders) = ("alter table notes add foreign key (user_id) references users (id);", "alter table orders add foreign key (user_id) references users (id);");
+    for file in [format!("{on_notes}\n{on_orders}"), format!("{on_orders}\n{on_notes}"), format!("do $$ begin {on_notes} {on_orders} end $$;")] {
+        p.file("20261027110001_key.sql", &file);
+        p.schema(&format!("{keyed}\ncreate table notes (id bigint primary key, user_id bigint references users (id));"));
+        p.output();
+        assert_eq!(p.dry_run().await, 1, "{file}: {}", p.peek());
+        assert_eq!(asked(&p.output()), ["orders", "users"], "{file}");
+    }
     std::fs::remove_file(p.dir.join("migrations").join("20261027110001_key.sql")).unwrap();
     // A file the notes can't be taken of leaves the next one's as they were.
     p.file("20261027110000_step.sql", "deallocate all;\ninsert into orders values (1000, 1, 1);");
@@ -6777,10 +6786,22 @@ async fn a_dry_run_asks_of_the_partitions_only_the_database_has() {
     assert!(out.contains("✗ rewrites events, copying every row") && out.contains("    -- blocks writes: events\n") || out.ends_with("    -- blocks writes: events"), "{out}");
     assert!(!out.contains("-- blocks writes: events_"), "{out}");
     assert_eq!(p.dry_run_saying().await, 0, "{}", p.peek());
-    // Emptied, no partition has a row to read.
-    p.file("20261027110000_widen.sql", "truncate events;");
-    p.schema(&events("int"));
+    // Emptied, once their rows are kept elsewhere, no partition has a row to copy.
+    let kept = "create table kept (id int not null, at int not null);";
+    p.file("20261027110000_widen.sql", &format!("{kept}\ninsert into kept select * from events;\ntruncate events;"));
+    p.schema(&format!("{}\n{kept}", events("int")));
     p.output();
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    // `migrate new` reads the locks on the partitions its own database has, so what it writes passes there.
+    std::fs::remove_file(p.dir.join("migrations").join("20261027110000_widen.sql")).unwrap();
+    p.schema(&events("bigint"));
+    p.output();
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "widen", &Default::default(), log).await).await, 1, "{}", p.peek());
+    assert_has!(p.output(), r"✗ This migration rewrites events, copying every row");
+    let blocking = reylo_migrate::Choices { blocking: true, ..Default::default() };
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "widen", &blocking, log).await).await, 0, "{}", p.peek());
+    let sql = std::fs::read_to_string(p.dir.join("migrations").join(p.files().last().unwrap())).unwrap();
+    assert!(sql.starts_with("-- blocks writes: events\nalter table events "), "{sql}");
     assert_eq!(p.dry_run().await, 0, "{}", p.peek());
 }
 

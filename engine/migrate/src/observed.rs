@@ -40,8 +40,8 @@ enum Kind {
     Block,
     /// A table given a partition, whose reads the parse tells: one Postgres may skip.
     Partition,
-    /// Tables emptied, and the ones that reference them where it cascades: their indexes are built again
-    /// on no row.
+    /// Tables emptied, and the ones that reference them where it cascades: each gets new storage, and its
+    /// indexes are built again on no row.
     Truncate,
 }
 
@@ -54,8 +54,9 @@ struct Note {
     scans: BTreeMap<String, (u64, u64)>,
     /// The valid indexes and the checks and foreign keys, by oid.
     made: BTreeMap<String, Made>,
-    /// How many columns each table has had.
+    /// How many columns each table has had, and the file its rows are in.
     columns: BTreeMap<String, u64>,
+    files: BTreeMap<String, u64>,
 }
 
 #[derive(Clone)]
@@ -89,12 +90,12 @@ pub(crate) struct Wait {
     pub line: usize,
 }
 
-/// What a file's run showed: the tables whose writes it blocked, those it read from end to end, and
-/// what waited.
+/// What a file's run showed: the tables whose writes it blocked, those whose storage only a truncate
+/// made new, which copied no row, and what waited.
 #[derive(Default)]
 pub(crate) struct Seen {
     pub held: BTreeSet<String>,
-    pub read: BTreeSet<String>,
+    pub emptied: BTreeSet<String>,
     pub waits: Vec<Wait>,
 }
 
@@ -124,7 +125,8 @@ select pg_catalog.set_config($1, pg_catalog.json_build_object(
   'held', (select pg_catalog.json_object_agg(h.o::text, pg_catalog.json_build_array(h.m = 5, c.relname, r.relname)) from held h join pg_catalog.pg_class c on c.oid = h.o join pg_catalog.pg_class r on r.oid = coalesce(pg_catalog.pg_partition_root(h.o)::oid, h.o) where h.m > 1),
   'scans', (select pg_catalog.json_object_agg(o::text, pg_catalog.json_build_array(whole, keyed)) from scans where whole + keyed > 0),
   'made', (select pg_catalog.json_agg(pg_catalog.json_build_array(o, t::text, p, v, c)) from made),
-  'columns', (select pg_catalog.json_object_agg(c.oid::text, c.relnatts) from looked h join pg_catalog.pg_class c on c.oid = h.o)
+  'columns', (select pg_catalog.json_object_agg(c.oid::text, c.relnatts) from looked h join pg_catalog.pg_class c on c.oid = h.o),
+  'files', (select pg_catalog.json_object_agg(c.oid::text, c.relfilenode::bigint) from looked h join pg_catalog.pg_class c on c.oid = h.o)
 )::text, false);";
 
 impl File {
@@ -171,18 +173,25 @@ impl File {
         if notes.len() != self.statements.len() + 1 {
             return None;
         }
-        let whole = |n: &Note, table: &String| n.scans.get(table).map_or(0, |s| s.0);
-        let reading = self.statements.iter().zip(notes.windows(2)).filter(|(s, _)| s.kind != Kind::Truncate).map(|(_, pair)| pair);
+        // Each table's file as the statements so far left it: one not noted since wasn't locked, so kept its own.
+        let (mut files, mut emptied, mut copied) = (notes[0].files.clone(), BTreeSet::new(), BTreeSet::new());
+        for (statement, note) in self.statements.iter().zip(&notes[1..]) {
+            for (table, file) in &note.files {
+                if files.insert(table.clone(), *file).is_some_and(|was| was != *file) {
+                    if statement.kind == Kind::Truncate { &mut emptied } else { &mut copied }.insert(table.clone());
+                }
+            }
+        }
         Some(Seen {
             held: notes.iter().flat_map(|n| n.held.keys().cloned()).collect(),
-            read: reading.flat_map(|pair| pair[1].scans.keys().filter(|table| whole(&pair[1], table) > whole(&pair[0], table)).cloned()).collect(),
+            emptied: emptied.difference(&copied).cloned().collect(),
             waits: self.between(&notes),
         })
     }
 
     fn between(&self, notes: &[Note]) -> Vec<Wait> {
         // What is known first, then a table's own rows before a child's.
-        let mut waits: BTreeMap<(bool, bool, String), Wait> = BTreeMap::new();
+        let mut waits: BTreeMap<(bool, bool, String, String), Wait> = BTreeMap::new();
         let (mut known, mut columns) = (notes[0].made.clone(), notes[0].columns.clone());
         for (statement, pair) in self.statements.iter().zip(notes.windows(2)) {
             let (before, after) = (&pair[0], &pair[1]);
@@ -194,7 +203,7 @@ impl File {
                 let Some(reads_too) = after.held.get(table).map(|h| h.reads_too) else { return };
                 let locked = before.held.get(table);
                 let sure = sure(locked);
-                waits.entry((!sure, table != read, table.clone())).or_insert_with(|| Wait { table: table.clone(), read: read.clone(), earlier: locked.is_some(), reads_too, sure, line: statement.line });
+                waits.entry((!sure, table != read, table.clone(), read.clone())).or_insert_with(|| Wait { table: table.clone(), read: read.clone(), earlier: locked.is_some(), reads_too, sure, line: statement.line });
             };
             // What it made valid: new, or there before and only now checked.
             let made: Vec<(&Made, bool)> = after.made.iter().filter(|(_, m)| m.valid).filter_map(|(o, m)| match known.get(o) {
@@ -336,6 +345,7 @@ impl Note {
                 .filter_map(|m| Some((string(m, 0)?, Made { table: string(m, 1)?, parent: string(m, 2).filter(|p| !p.is_empty()), valid: m.get(3)?.as_bool()?, column: count(m, 4) })))
                 .collect(),
             columns: object("columns").map(|(table, n)| (table.clone(), n.as_u64().unwrap_or(0))).collect(),
+            files: object("files").map(|(table, n)| (table.clone(), n.as_u64().unwrap_or(0))).collect(),
         })
     }
 }
@@ -350,12 +360,13 @@ mod tests {
             held: held.iter().map(|(t, a)| (t.to_string(), Held { reads_too: *a, names: vec![if *t == "1" { "t" } else { "u" }.into()] })).collect(),
             scans: scans.iter().map(|(t, n)| (t.to_string(), *n)).collect(),
             made: made.iter().map(|(o, t, p, valid, column)| (o.to_string(), Made { table: t.to_string(), parent: Some(p.to_string()).filter(|p| !p.is_empty()), valid: *valid, column: *column })).collect(),
-            columns: [("1".to_string(), 3), ("2".to_string(), 3)].into(),
+            columns: ["1", "2", "3"].map(|t| (t.to_string(), 3)).into(),
+            files: BTreeMap::new(),
         }
     }
 
     fn file(sql: &str) -> File {
-        File::of(sql, &["1", "2"]).unwrap()
+        File::of(sql, &["1", "2", "3"]).unwrap()
     }
 
     /// Each wait as `table<read`, with `^` for a lock taken earlier and `?` for one not known to be
@@ -411,6 +422,10 @@ mod tests {
         assert!(waits(add, &[none(), at(both, &[], &key(true, 2))]).is_empty());
         assert!(waits(add, &[at(&[], &[], &key(true, 2)), at(both, &[("1", (1, 0))], &key(true, 2))]).is_empty());
         assert!(waits("alter table t add column p int unique references u;", &[none(), at(both, &[("1", (1, 0))], &key(true, 4))]).is_empty());
+        // Two children of one parent, each its own: which of them holds rows is for the caller to say, and
+        // what is known of a table stands before what may be.
+        let two = [("c8", "3", "2", true, 2), ("c9", "1", "2", true, 2)];
+        assert_eq!(waits(block, &[none(), at(&[("1", false), ("2", false), ("3", false)], &[("1", (1, 0)), ("3", (1, 0))], &two)]), ["1<1", "3<3", "2<1", "2<3", "1<1?", "3<3?"]);
         // One validated in a statement of its own, under the lock that added it.
         let validate = format!("{add} alter table t validate constraint k;");
         assert_eq!(waits(&validate, &[none(), at(both, &[], &key(false, 2)), at(both, &[("1", (1, 0))], &key(true, 2))]), ["1<1^", "2<1^"]);
