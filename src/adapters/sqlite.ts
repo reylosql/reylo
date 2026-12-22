@@ -7,7 +7,8 @@ import { sqlite } from "../sqlite-kind.ts";
 /** The database the `sqlite` package's `open()` resolves to. */
 export type Client = { all(sql: string, ...params: any[]): Promise<unknown>; exec(sql: string): Promise<void>; getDatabaseInstance(): unknown };
 
-const kind: Kind = { ...sqlite((c, sql) => c.exec(sql)), driver };
+/** Its database wraps the sqlite3 one, which reylo/sqlite3 takes. */
+const kind: Kind = { ...sqlite((c, sql) => c.exec(sql)), driver, connection: (c) => c.getDatabaseInstance() ?? c };
 
 /** Reylo on a `sqlite` package database. */
 export interface Reylo extends AsyncTransaction<"sqlite"> {}

@@ -1,5 +1,5 @@
 // What the MySQL adapters share: a transaction's statements, and what a failed one ends.
-import { between, savepoint, TRANSACTION, type Around, type Kind, type Lost } from "./adapter.ts";
+import { between, savepoint, TRANSACTION, TransactionError, type Around, type Kind, type Lost } from "./adapter.ts";
 import type { AnyClient } from "./definition.ts";
 import { answer, isPool, promised } from "./drivers-mysql.ts";
 import { readMysqlError } from "./query-error.ts";
@@ -8,7 +8,7 @@ import type { Driver } from "./statement.ts";
 /** A statement of Reylo's own on a connection. */
 export type Say = (c: AnyClient, sql: string) => PromiseLike<unknown>;
 
-/** Whether the connection is in a transaction. The server alone knows, and it keeps a savepoint only inside one, so asking for one back tells. */
+/** Whether the connection is in a transaction. The server alone knows, and it keeps a savepoint only inside one, so asking for one back tells. Under `autocommit = 0` it says yes to any session, whose next statement opens one. */
 async function inside(say: Say, c: AnyClient): Promise<boolean> {
   await say(c, "savepoint reylo");
   try {
@@ -20,17 +20,23 @@ async function inside(say: Say, c: AnyClient): Promise<boolean> {
   }
 }
 
+/** The refusal of what waited behind a deadlock, or a full lock table: each undoes the whole transaction. */
+const undone = (error: unknown) => {
+  if ([1213, 1206].includes(Number(readMysqlError(error)?.errno))) return new TransactionError("This was not sent: a statement started before it on the same connection failed with an error that undoes a whole transaction, outside which this one would have committed by itself.", { cause: error });
+};
+
 /**
- * MySQL's half of an adapter. A failed statement undoes itself alone, but for a deadlock, a full
- * lock table and, where the server is set to, a lock waited for too long, which undo the whole
- * transaction and leave the connection outside one, where each statement after it would commit by
- * itself. So after any failed statement the server is asked. Where it can't answer, its connection
- * lost, the transaction's end says so.
+ * MySQL's half of an adapter. A failed statement undoes itself alone, but for a deadlock and a few
+ * more, such as a procedure that rolls back, or a lock waited for too long where the server is set
+ * to: they undo the whole transaction and leave the connection outside one, where each statement
+ * after it would commit by itself. So after any other failed statement the server is asked. Where it
+ * can't answer, its connection lost, the transaction's end says so.
  */
 export const mysql = (say: Say) =>
   ({
     readError: readMysqlError,
-    lost: async (c, _): Promise<Lost> => ((await inside(say, c).catch(() => true)) ? 0 : 2),
+    undone,
+    lost: async (c, error): Promise<Lost> => (undone(error) || !(await inside(say, c).catch(() => true)) ? 2 : 0),
     nest: (c, f, gone) => between((sql) => say(c, sql), savepoint(), () => f(c), gone),
   }) satisfies Partial<Kind>;
 

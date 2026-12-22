@@ -1,6 +1,6 @@
 // reylo/knex: a Knex instance over pg, mysql2, mariadb, better-sqlite3 or sqlite3. The instance
 // says which, so this adapter holds them all.
-import { adapt, type Around, type Kind } from "../adapter.ts";
+import { adapt, between, OPEN, type Around, type Kind } from "../adapter.ts";
 import type { AsyncTransaction } from "../adapter-types.ts";
 import { checkedOut } from "../cancel.ts";
 import { mariadb, mysql2 } from "../drivers-mysql.ts";
@@ -36,12 +36,19 @@ const lent = (driver: Driver, name: string): Driver => ({
 const around: Around = (c, f) => c.transaction(f, { doNotRejectOnRollback: false });
 const own = { pool: (c: AnyClient) => !c.isTransaction, begin: around, nest: around };
 const say = (c: AnyClient, sql: string): PromiseLike<unknown> => c.raw(sql);
+const onSqlite = sqlite(say);
+/** Where a commit fails, as while another process reads the file, Knex gives the connection back with its transaction still open. So this one ends inside Knex's, which is left an empty one to commit. */
+const sqliteKind: Partial<Kind> & typeof onSqlite = {
+  ...onSqlite,
+  ...own,
+  begin: (c, f, gone) => (c.isTransaction ? around(c, f, gone) : around(c, (tx) => between((sql) => say(tx, sql), OPEN, () => f(tx), gone, () => {}).finally(() => say(tx, "begin")), gone)),
+};
 const KINDS: Readonly<Record<string, Kind>> = {
   pg: { ...postgres, driver: lent(pg, "pg"), ...own },
   mysql2: { ...mysql(say), driver: lent(mysql2, "mysql2"), ...own },
   mariadb: { ...mysql(say), driver: lent(mariadb, "mariadb"), ...own },
-  "better-sqlite3": { ...sqlite(say), driver: lent(syncSqlite, "better-sqlite3"), ...own },
-  sqlite3: { ...sqlite(say), driver: lent(sqlite3, "sqlite3"), ...own },
+  "better-sqlite3": { ...sqliteKind, driver: lent(syncSqlite, "better-sqlite3") },
+  sqlite3: { ...sqliteKind, driver: lent(sqlite3, "sqlite3") },
 };
 
 /** Reylo on a Knex instance. It takes a query for the instance's own database. */

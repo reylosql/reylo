@@ -44,14 +44,23 @@ export type Kind = {
   readonly pipelines?: true;
   /** What a failed statement on `c` ended, on any other database. */
   readonly lost?: (c: Client, error: any) => Lost | Promise<Lost>;
+  /** Where the error alone says that it undid the whole of any transaction its statement was in, as a deadlock's does, the refusal of the statements that were waiting behind it. */
+  readonly undone?: (error: unknown) => TransactionError | undefined;
 };
 
-/** The calls on one connection that have not ended, and the last of them that runs alone. */
-type Queue = { readonly calls: Set<Promise<void>>; alone?: Promise<void> | undefined };
+type Queue = {
+  /** The calls on one connection that have not ended, and the last of them that later ones wait for. */
+  readonly calls: Set<Promise<void>>;
+  last?: Promise<void> | undefined;
+  /** The last such refusal, where the app may have opened the transaction itself. */
+  undone?: TransactionError | undefined;
+};
 
 type Level = {
   readonly client: Client;
   readonly parent?: Level | undefined;
+  /** The transaction whose callback opened it, where that is not its parent: one on another connection. */
+  readonly caller?: Level | undefined;
   /** The order of its calls; none where each runs on a connection the client picks. */
   readonly queue?: Queue | undefined;
   /** A transaction's calls that have not settled. */
@@ -93,6 +102,10 @@ export function alive(level: Pick<Level, "ended" | "dead">): void {
 
 const INSIDE = "This call was made inside a transaction on its own connection. Make it on the tx that transaction's callback is given.";
 
+/** Whether a call on `queue` made while `own` runs would wait for `own` itself, or for the one it was opened in. */
+const waitsForItself = (own: Level | undefined, queue: Queue): boolean =>
+  !!own && ((own.parent?.queue === queue && !own.ended) || waitsForItself(own.parent, queue) || (own.caller !== own.parent && waitsForItself(own.caller, queue)));
+
 /**
  * `run`, in its turn on the level's connection: an `alone` one once every call made before it has
  * ended, and any other once the last alone has. The wait lasts no longer than `signal` does. With
@@ -102,15 +115,17 @@ const INSIDE = "This call was made inside a transaction on its own connection. M
 async function inTurn<T>(level: Level, alone: boolean, run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   const { queue } = level;
   if (!queue) return run();
-  for (let own = storage?.getStore(); own; own = own.parent) if (own.parent?.queue === queue && !own.ended) throw new TransactionError(INSIDE);
-  const before = alone ? [...queue.calls] : queue.alone ? [queue.alone] : [];
+  if (waitsForItself(storage?.getStore(), queue)) throw new TransactionError(INSIDE);
+  const before = alone ? [...queue.calls] : queue.last ? [queue.last] : [];
+  const { undone } = queue;
   let end!: () => void;
   const mine = new Promise<void>((resolve) => (end = resolve));
   queue.calls.add(mine);
-  if (alone) queue.alone = mine;
+  // One that has to wait is waited for too, or a call made just as it may start would overtake it.
+  if (alone || before.length) queue.last = mine;
   const leave = () => {
     queue.calls.delete(mine);
-    if (queue.alone === mine) queue.alone = undefined;
+    if (queue.last === mine) queue.last = undefined;
     end();
   };
   if (before.length) {
@@ -125,6 +140,7 @@ async function inTurn<T>(level: Level, alone: boolean, run: () => Promise<T>, si
   }
   try {
     alive(level);
+    if (queue.undone !== undone) throw queue.undone;
     return await run();
   } finally {
     leave();
@@ -237,6 +253,7 @@ function methods(kind: Kind, level: Level): any {
             } catch (error) {
               // Reylo's own refusals are TypeErrors, of a value before it is sent or of a row the statement has returned.
               if (level.parent && sent && (!(error instanceof TypeError) || error === signal?.reason)) await fail(kind, level, error);
+              else if (level.queue) level.queue.undone = kind.undone?.(error) ?? level.queue.undone;
               throw error;
             }
           }, signal));
@@ -269,10 +286,11 @@ async function fail(kind: Kind, level: Level, error: unknown): Promise<void> {
 }
 
 /** `f` in a transaction on the level's connection; where `trying`, one statement, which needs none on a connection that is in no transaction. */
-function open<T>(kind: Kind, level: Level, f: (tx: any) => Promise<T>, trying: boolean): Promise<T> {
+async function open<T>(kind: Kind, level: Level, f: (tx: any) => Promise<T>, trying: boolean): Promise<T> {
   let tx: Level | undefined;
+  const caller = running()?.getStore();
   const work = async (client: Client): Promise<T> => {
-    const own: Level = (tx = { client, parent: level, queue: { calls: new Set() }, busy: new Set() });
+    const own: Level = (tx = { client, parent: level, caller, queue: { calls: new Set() }, busy: new Set() });
     const body = async () => await f(methods(kind, own));
     try {
       const result = await (running()?.run(own, body) ?? body());
@@ -285,7 +303,12 @@ function open<T>(kind: Kind, level: Level, f: (tx: any) => Promise<T>, trying: b
       await Promise.allSettled(own.busy);
     }
   };
-  return (level.parent ? kind.nest! : kind.begin!)(level.client, work, () => tx?.dead?.gone === true, trying ? () => work(level.client) : undefined);
+  try {
+    return await (level.parent ? kind.nest! : kind.begin!)(level.client, work, () => tx?.dead?.gone === true, trying ? () => work(level.client) : undefined);
+  } catch (error) {
+    if (level.parent && leftIn.has(error as object)) level.dead ??= { error, gone: false };
+    throw error;
+  }
 }
 
 let savepoints = 0;
@@ -299,8 +322,13 @@ export const savepoint = (): readonly string[] => {
   return [`savepoint ${name}`, `release savepoint ${name}`, `rollback to savepoint ${name}`, `release savepoint ${name}`];
 };
 
-/** The refusal of a nested transaction that could not be undone: the transaction around it would carry on over its work. */
-const notUndone = (failed: unknown, error: unknown) => new TransactionError(`This nested transaction failed, and undoing it failed too: ${(failed as Error)?.message}`, { cause: error });
+/** The errors of nested transactions whose work is still there, which end the transaction around them: it would commit that work. */
+const leftIn = /* @__PURE__ */ new WeakSet<object>();
+const notUndone = (failed: unknown, error: unknown) => {
+  const own = new TransactionError(`This nested transaction failed, and undoing it failed too, so the one around it is over: ${(failed as Error)?.message}`, { cause: error });
+  leftIn.add(own);
+  return own;
+};
 
 /** `f` between the statements that open a transaction, unless one is open, and keep or undo it. `broken` is told where the connection may be left inside it, its first statement or its last having failed; without it, a transaction that could not be undone is the call's error. */
 export async function between<T>(say: (sql: string) => PromiseLike<unknown>, [start, keep, ...undo]: readonly (string | undefined)[], f: () => Promise<T>, gone: () => boolean, broken?: () => void): Promise<T> {
@@ -454,7 +482,11 @@ function syncMethods(kind: SyncKind, client: Client, level: SyncLevel): any {
         try {
           if (!tx.dead?.gone) for (const sql of undo) say!(client, sql!);
         } catch (failed) {
-          if (!outermost) throw notUndone(failed, error);
+          if (!outermost) {
+            const own = notUndone(failed, error);
+            if (level.parent) level.dead ??= { error: own, gone: false };
+            throw own;
+          }
         }
         throw error;
       }

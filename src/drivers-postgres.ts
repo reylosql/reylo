@@ -281,7 +281,7 @@ async function onPglite(db: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
 }
 
 /** A client of Drizzle's own Postgres driver, by the global symbol each of its classes carries. */
-const isDrizzle = (c: AnyClient, ...classes: string[]) => classes.some((name) => (c as unknown as Record<symbol, unknown>)[Symbol.for(`@drizzle/postgres:${name}`)] === true);
+export const isDrizzle = (c: AnyClient, ...classes: string[]) => classes.some((name) => (c as unknown as Record<symbol, unknown>)[Symbol.for(`@drizzle/postgres:${name}`)] === true);
 
 /** Drizzle's Postgres driver's Pool and Connection, whose `buffer` mode hands over each value as the bytes of its text, and whose `debug` names each column's type. */
 export const drizzlePostgres: Driver<"postgres"> = {

@@ -403,7 +403,7 @@ test("a nested transaction whose rollback fails is a TransactionError, with the 
       throw check;
     },
   };
-  await assert.rejects(async () => on(failing).transaction((tx) => tx.run(add)), (e: any) => e.name === "TransactionError" && /This nested transaction failed, and undoing it failed too: Connection terminated/.test(e.message) && e.cause === check);
+  await assert.rejects(async () => on(failing).transaction((tx) => tx.run(add)), (e: any) => e.name === "TransactionError" && /This nested transaction failed, and undoing it failed too, so the one around it is over: Connection terminated/.test(e.message) && e.cause === check);
   assert.deepEqual(sent, ["savepoint", "select", "rollback"]);
 });
 
