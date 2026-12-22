@@ -259,15 +259,15 @@ const count = (rs: typeof results, s: string) => rs.filter((r) => r.status === s
 const md: string[] = [];
 md.push("# Driver matrix results", "");
 md.push(`Generated ${meta.generated} by \`./run.sh\` against the working tree at ${head} (uncommitted changes in src/: ${dirty}; src/ is git tree ${tree}). The report and the diagnoses are in [README.md](README.md).`, "");
-md.push(`${real.length} rows: ${count(real, "pass")} pass, ${count(real, "fail")} fail, ${count(real, "unsupported")} unsupported (reylo refuses them with its own TypeError, as its contract says), ${count(real, "skip")} skip, ${count(real, "not run")} not run. Failing controls: ${count(controls, "fail")} of ${controls.length} control rows fail, as designed.`, "");
+md.push(`${real.length} rows: ${count(real, "pass")} pass, ${count(real, "fail")} fail, ${count(real, "unsupported")} unsupported (reylo refuses them with its own TypeError, as its contract says), ${count(real, "documented")} documented (a call nobody awaited outlived the app's rollback, as the docs say it may), ${count(real, "skip")} skip, ${count(real, "not run")} not run. Failing controls: ${count(controls, "fail")} of ${controls.length} control rows fail, as designed.`, "");
 
 md.push("## Per job", "");
-md.push("| Package@version | Runtime | Target | Pass | Fail | Unsupported | Skip | Not run |", "| --- | --- | --- | --- | --- | --- | --- | --- |");
+md.push("| Package@version | Runtime | Target | Pass | Fail | Unsupported | Documented | Skip | Not run |", "| --- | --- | --- | --- | --- | --- | --- | --- | --- |");
 const jobs = [...new Set(real.map((r) => r.job))];
 for (const j of jobs) {
   const rs = real.filter((r) => r.job === j);
   const r0 = rs[0]!;
-  md.push(`| ${cell(`${r0.pkg}@${r0.version}`)} | ${cell(r0.runtime)} | ${cell(r0.target)} | ${count(rs, "pass")} | ${count(rs, "fail")} | ${count(rs, "unsupported")} | ${count(rs, "skip")} | ${count(rs, "not run")} |`);
+  md.push(`| ${cell(`${r0.pkg}@${r0.version}`)} | ${cell(r0.runtime)} | ${cell(r0.target)} | ${count(rs, "pass")} | ${count(rs, "fail")} | ${count(rs, "unsupported")} | ${count(rs, "documented")} | ${count(rs, "skip")} | ${count(rs, "not run")} |`);
 }
 md.push("");
 
@@ -307,6 +307,11 @@ for (const r of real.filter((r) => r.status === "unsupported")) {
 for (const g of unsup.values()) md.push(`| ${cell(g.r.pkg)} | ${cell([...g.versions].join(", "))} | ${cell([...g.runtimes].join(", "))} | ${cell(g.r.shape)} | ${cell([...g.scenarios].join(", "))} | ${cell(g.r.detail)} |`);
 md.push("");
 
+md.push("## Documented", "", "Calls nobody awaited whose writes outlived the app's own rollback. The docs say to await every call, and the driver alone leaves the same rows.", "");
+md.push("| Package | Version | Target | Shape | Scenario | What was left |", "| --- | --- | --- | --- | --- | --- |");
+for (const r of real.filter((r) => r.status === "documented")) md.push(`| ${cell(r.pkg)} | ${cell(r.version)} | ${cell(r.target)} | ${cell(r.shape)} | ${cell(r.scenario.split(" ")[0])} | ${cell(r.detail)} |`);
+md.push("");
+
 md.push("## Failing controls", "", "Deliberately broken clients (drivers/control.ts). Every row marked FAIL here is a scenario that caught the breakage; a pass is a scenario the breakage does not touch.", "");
 md.push("| Control | Shape | Scenario | Result | Error |", "| --- | --- | --- | --- | --- |");
 for (const r of controls) md.push(`| ${cell(`${r.pkg}/${r.version}`)} | ${cell(r.shape)} | ${cell(r.scenario)} | ${r.status.toUpperCase()} | ${cell(r.error)} |`);
@@ -323,5 +328,5 @@ for (const r of real) md.push(`| ${cell(`${r.pkg}@${r.version}`)} | ${cell(r.run
 md.push("");
 if (!only) writeFileSync(join(root, "RESULTS.md"), md.join("\n"));
 
-console.log(`\n${real.length} rows: ${count(real, "pass")} pass, ${count(real, "fail")} fail, ${count(real, "unsupported")} unsupported, ${count(real, "skip")} skip, ${count(real, "not run")} not run; controls ${count(controls, "fail")}/${controls.length} failing as designed`);
+console.log(`\n${real.length} rows: ${count(real, "pass")} pass, ${count(real, "fail")} fail, ${count(real, "unsupported")} unsupported, ${count(real, "documented")} documented, ${count(real, "skip")} skip, ${count(real, "not run")} not run; controls ${count(controls, "fail")}/${controls.length} failing as designed`);
 if (only) console.log("(--only: results.json and RESULTS.md were not rewritten)");

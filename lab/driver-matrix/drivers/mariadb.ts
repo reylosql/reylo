@@ -93,10 +93,6 @@ await runJob(meta, async () => {
         name: "callback Pool (mariadb/callback)",
         kind: "async",
         scope: (fn) => fn(cbPool),
-        // mariadb 2's callback pool hands its callback no column metadata, so a query with neither
-        // `columns` nor names of its own has no names for its values. A value that has Reylo read the
-        // session's sql_mode first goes on a connection of the pool's, which does describe them.
-        ...(two && { refuses: { scenarios: ["S0", "S1a", "S1b", "S1c", "S1i", "S1h", "S2a", "S2b", "S2d", "S3", "S5a", "S5b", "S6d", "S8"], message: /names no column of its result/ } }),
       },
       {
         name: "callback PoolConnection in beginTransaction() (mariadb/callback)",

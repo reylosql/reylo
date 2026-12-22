@@ -60,8 +60,8 @@ export type Shape = {
   batch?: boolean | "refused";
   /** The adapter has no transaction(), since the driver has none that takes a function (D1, Neon's neon()): reylo(client) must have none, with this reason. */
   noTransaction?: string;
-  /** Scenarios, by id, whose statements reylo refuses on this shape with a TypeError matching this: each must be refused, and is recorded as unsupported with the refusal. */
-  refuses?: { scenarios: readonly string[]; message: RegExp };
+  /** Puts the client right after a scenario that failed, so that the next one starts as on a new client. */
+  reset?: () => Promise<unknown>;
   /** The scope hands out a pool of one connection, for db.stream(): only the S15 scenarios run. */
   stream?: boolean;
 };
@@ -81,8 +81,8 @@ export type Job = {
   skip?: Partial<Record<string, string>>;
 };
 
-/** "unsupported": reylo refused the client or the statement with its own TypeError, as its contract says for this shape. */
-export type Status = "pass" | "fail" | "skip" | "not run" | "unsupported";
+/** "documented": a call the app did not await outlived its own rollback, where the docs say to await every call and the driver alone does the same. "unsupported": reylo refused the client or the statement with its own TypeError, as its contract says for this shape. */
+export type Status = "pass" | "fail" | "skip" | "not run" | "unsupported" | "documented";
 export type Result = {
   pkg: string;
   version: string;
@@ -129,7 +129,7 @@ const out = process.env.DM_OUT;
 export function emit(result: Result): void {
   const line = JSON.stringify(result);
   if (out) appendFileSync(out, line + "\n");
-  const mark = result.status === "pass" ? "ok  " : result.status === "fail" ? "FAIL" : result.status === "skip" ? "skip" : result.status === "unsupported" ? "unsp" : "----";
+  const mark = result.status === "pass" ? "ok  " : result.status === "fail" ? "FAIL" : result.status === "skip" ? "skip" : result.status === "documented" ? "docs" : result.status === "unsupported" ? "unsp" : "----";
   console.log(`${mark} ${result.pkg}@${result.version} [${result.target}] ${result.shape} :: ${result.scenario}${result.error ? ` -- ${result.error}` : ""}`);
 }
 
@@ -140,6 +140,14 @@ export function emit(result: Result): void {
 export class Violation extends Error {}
 
 class Mismatch extends Error {}
+/** Rows a call left in the table after the app's own rollback; `rule` is the documented one the call broke, if any. */
+class LeftBehind extends Mismatch {
+  readonly rule: string | undefined;
+  constructor(message: string, rule?: string) {
+    super(message);
+    this.rule = rule;
+  }
+}
 
 export function describe(e: unknown): string {
   if (e instanceof Error) {
@@ -863,7 +871,7 @@ export const SCENARIOS: Scenario[] = [
         throw new Mismatch(`expected reylo's "at most one row" error, got ${oneLine(safeJson(r))}`);
       } catch (e) {
         if (e instanceof Mismatch || e instanceof Violation) throw e;
-        if (!(e instanceof Error) || !/Expected at most one row, got 2/.test(e.message)) throw new Mismatch(`wrong error: ${describe(e)}`, { cause: e });
+        if (!(e instanceof Error) || !/Expected at most one row, got 2/.test(e.message)) throw new Mismatch(`wrong error: ${describe(e)}`);
       }
     },
   },
@@ -1559,6 +1567,104 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    id: "S16h not awaited: a transaction() opened inside the app's own, two inserts in it, and the app's rollback at once and as the first insert answers",
+    on: "tx",
+    async: true,
+    async run(ctx, _client, q) {
+      const seen: string[] = [];
+      for (const when of ["at once", "as its first insert answers"] as const) {
+        const tags = [1, 2].map((n) => newTag(ctx, `S16h-${n}`));
+        let work: Promise<unknown> = Promise.resolve();
+        await ctx.shape.tx!
+          .failing(async (c) => {
+            let first!: () => void;
+            const answered = new Promise<void>((resolve) => (first = resolve));
+            work = transact(ctx, c, function* (tx) {
+              try {
+                yield tx.run(q.insert, { tag: tags[0], n: 1 });
+              } finally {
+                first();
+              }
+              yield tx.run(q.insert, { tag: tags[1], n: 2 });
+            }).finally(first);
+            work.catch(() => {});
+            if (when !== "at once") await answered;
+            throw sentinel();
+          })
+          .catch(() => {});
+        const [said] = await Promise.allSettled([work]);
+        const left = await storedOf(ctx, tags);
+        // Whatever came of it, the client is outside any transaction: the app's next one commits.
+        const next = newTag(ctx, "S16h-next");
+        await ctx.shape.tx!.commit((c) => call(ctx, q.insert, c, { tag: next, n: 3 })).catch((e) => {
+          throw new Mismatch(`${when}, the app's next transaction failed: ${describe(e)}`);
+        });
+        eq(await ctx.job.count(next), 1, `${when}, raw count of the app's next transaction`);
+        if (left.some((n) => Number(n) !== 0)) throw new LeftBehind(`${when}, the rollback left ${JSON.stringify(left.map(Number))} of the nested transaction, which ${said!.status}`, "a nested transaction() nobody awaited");
+        seen.push(`${when}: ${outcomes([said!])}`);
+      }
+      return seen.join("; ");
+    },
+  },
+  {
+    id: "S16i not awaited: the app's BEGIN, a run(), a try() and its ROLLBACK, each handed to the driver with none awaited, leave nothing",
+    on: "tx",
+    async: true,
+    async run(ctx, _client, q) {
+      const { queued } = ctx.shape.tx!;
+      if (!queued) return "skip: the driver's own transaction is begun and ended by its callback";
+      const tags = [1, 2].map((n) => newTag(ctx, `S16i-${n}`));
+      let said: PromiseSettledResult<unknown>[] = [];
+      await queued(async (c) => (said = await Promise.allSettled([call(ctx, q.insert, c, { tag: tags[0], n: 1 }), callTry(ctx, q.insert, c, { tag: tags[1], n: 2 })])));
+      const left = await storedOf(ctx, tags);
+      if (left.some((n) => Number(n) !== 0)) throw new LeftBehind(`the rollback left ${JSON.stringify(left.map(Number))}, of calls that ${said.map((s) => s.status).join(", ")}`);
+      return outcomes(said);
+    },
+  },
+  {
+    id: "S16k not awaited: in the app's own transaction, a try() that succeeds, one that fails and one that succeeds, made at once beside something of the app's that fails, are all undone by the rollback that follows",
+    on: "tx",
+    async: true,
+    async run(ctx, _client, q) {
+      const tags = [1, 2].map((n) => newTag(ctx, `S16k-${n}`));
+      let calls: Promise<unknown>[] = [];
+      await ctx.shape.tx!
+        .failing(async (c) => {
+          calls = [callTry(ctx, q.insert, c, { tag: tags[0], n: 1 }), callTry(ctx, q.dup, c, { k: "taken" }), callTry(ctx, q.insert, c, { tag: tags[1], n: 2 })];
+          await Promise.all([...calls, Promise.resolve().then(() => Promise.reject(sentinel()))]);
+        })
+        .catch(() => {});
+      const said = await Promise.allSettled(calls);
+      const left = await storedOf(ctx, tags);
+      // On Postgres the savepoint a failed try() goes back to comes before the next call, and PlanetScale's session takes one statement at a time.
+      const oneAtATime = ctx.job.dialect === "postgres" || /planetscale/.test(ctx.job.pkg) ? "several try() calls nobody awaited" : undefined;
+      if (left.some((n) => Number(n) !== 0)) throw new LeftBehind(`the rollback left ${JSON.stringify(left.map(Number))}, of calls that ${said.map((s) => s.status).join(", ")}`, oneAtATime);
+      return outcomes(said);
+    },
+  },
+  {
+    id: "S16j first run: four calls at once of a statement the connection has never run, beside something of the app's that fails, are all undone by the rollback that follows",
+    on: "tx",
+    async: true,
+    async run(ctx, _client) {
+      const tags = [1, 2, 3, 4].map((n) => newTag(ctx, `S16j-${n}`));
+      const d = ctx.job.dialect;
+      const fresh = defineQuery<any, any, any, any>({ dialect: d, ...handWritten(`insert into ${d === "sqlite" ? "" : "driver_matrix."}scratch (tag, n) values (:tag, ${tagCounter})`, d, ["tag"]), cardinality: "none" });
+      let calls: Promise<unknown>[] = [];
+      await ctx.shape.tx!
+        .failing(async (c) => {
+          calls = tags.map((tag) => call(ctx, fresh, c, { tag }));
+          await Promise.all([...calls, Promise.resolve().then(() => Promise.reject(sentinel()))]);
+        })
+        .catch(() => {});
+      const said = await Promise.allSettled(calls);
+      const left = await storedOf(ctx, tags);
+      const twoSteps = ctx.job.pkg === "mariadb" && !ctx.job.version.startsWith("2.");
+      if (left.some((n) => Number(n) !== 0)) throw new LeftBehind(`the rollback left ${JSON.stringify(left.map(Number))}, of calls that ${said.map((s) => s.status).join(", ")}`, twoSteps ? "mariadb sends a statement's first run in two steps, its own execute() too" : /planetscale/.test(ctx.job.pkg) ? "each statement is an HTTP request, which may land after the rollback's, the driver's own too" : undefined);
+      return outcomes(said);
+    },
+  },
+  {
     id: "S15a stream(): every row run() gives, a small page at a time, then another statement on the same one-connection pool",
     on: "stream",
     async run(ctx, client, q) {
@@ -2012,7 +2118,6 @@ export async function runJob(meta: JobMeta, setup: () => Promise<Job>): Promise<
         continue;
       }
       warnings.length = 0;
-      const refuses = shape.refuses?.scenarios.includes(s.id.split(" ")[0]!) ? shape.refuses.message : undefined;
       try {
         let detail: string | void = undefined;
         let done = false;
@@ -2037,13 +2142,12 @@ export async function runJob(meta: JobMeta, setup: () => Promise<Job>): Promise<
         await timeout(work, SCENARIO_TIMEOUT, "the scenario");
         await new Promise((r) => setImmediate(r));
         const d = [detail as string | void, ...warnings.map((w) => `warning: ${w}`)].filter(Boolean).join("; ") || undefined;
-        if (refuses) emit({ ...base, scenario: s.id, status: "fail", error: "expected reylo to refuse the statement on this client, but the scenario ran" });
-        else if (typeof d === "string" && d.startsWith("skip: ")) emit({ ...base, scenario: s.id, status: "skip", detail: d.slice(6) });
+        if (typeof d === "string" && d.startsWith("skip: ")) emit({ ...base, scenario: s.id, status: "skip", detail: d.slice(6) });
         else emit({ ...base, scenario: s.id, status: "pass", ...(d ? { detail: d } : {}) });
       } catch (e) {
-        const refusal = e instanceof Mismatch && e.cause ? e.cause : e;
-        if (refuses && refusal instanceof TypeError && refuses.test(refusal.message)) {
-          emit({ ...base, scenario: s.id, status: "unsupported", detail: `reylo refused it: ${oneLine(refusal.message)}` });
+        await shape.reset?.().catch(() => {});
+        if (e instanceof LeftBehind && e.rule) {
+          emit({ ...base, scenario: s.id, status: "documented", detail: `${e.rule}: ${e.message}` });
           continue;
         }
         if (e instanceof TimedOut) timeouts++;

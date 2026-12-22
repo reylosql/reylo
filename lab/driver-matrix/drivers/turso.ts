@@ -36,7 +36,7 @@ await runJob(meta, async () => {
     {
       name: "Database in BEGIN/COMMIT (exec)",
       kind: "async",
-      skip: { S16g: "Turso's engine prepares a statement before it runs it, so its own run() follows a ROLLBACK called after it, without reylo too" },
+      skip: Object.fromEntries(["S16g", "S16i"].map((id) => [id, "Turso's engine prepares a statement before it runs it, so its own run() follows a ROLLBACK called after it, without reylo too"])),
       batch,
       inTransaction: true,
       scope: async (fn) => {
@@ -66,6 +66,7 @@ await runJob(meta, async () => {
       batch: true,
       inTransaction: true,
       scope: (fn) => begin(fn),
+      reset: async () => db.inTransaction && (await db.exec("ROLLBACK")),
       tx: callbackTx(begin, rawSavepoint((tx, sql) => tx.exec(sql))),
     });
   }

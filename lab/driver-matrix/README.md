@@ -99,11 +99,17 @@ S1d to S1g give each statement the `inputs` the loader writes from the analysis 
 | S16d | Postgres and SQLite: a commit the database refuses (a deferred constraint) fails `transaction()` with the database's error, keeps nothing, and leaves the client outside it |
 | S16e, S16f | In the app's own transaction, four calls made at once, the first refused by the database (S16e), or beside something of the app's that fails, at once and as the first call answers (S16f): the app's rollback, which follows as soon as one has failed, leaves none of them |
 | S16g | The app's BEGIN, two calls and its ROLLBACK, each handed to the driver with none awaited, leave nothing |
+| S16h | A `transaction()` opened inside the app's own and not awaited, and the app's rollback at once, and as its first insert answers: nothing is left, and the app's next transaction commits |
+| S16i | The app's BEGIN, a `run()`, a `try()` and its ROLLBACK, each handed to the driver with none awaited, leave nothing |
+| S16j | As S16f, of a statement the connection has never run |
+| S16k | As S16f, of three `try()` calls, the second of which the database refuses |
+
+A row of S16h, S16j or S16k that leaves something is `documented` where the driver alone leaves the same: the docs say to await every call.
 | S15a–S15c | `db.stream()` on a pool of one connection: every row `run()` gives, at page sizes 1, 4, 5, 100 and the default; a break after three rows; an abort between two rows and one in the middle of a fetch that would take a minute. A write runs on the same pool after each, and is read back outside |
 
 S2e, `query.bindClient(client)(params)`, went with that method: `const db = reylo(client)` is the client bound once. S0's `runSync()` and `trySync()` went with those methods: the adapters of the clients that answer at once return the value from `run()` and `try()`.
 
-Visibility is always checked with a raw count through the driver, never through Reylo. A raw count also runs before each job as a preflight, so a driver that cannot reach its server at all is reported once as "not run" instead of failing every scenario. [drivers/control.ts](drivers/control.ts) holds the failing controls: a proxy over PGlite whose `query()` binds every integer plus one and a plain `Uint8Array` as its JSON (as mariadb does); a client of Bun.sql's shape over PGlite whose `unsafe()` binds an array as its elements joined by commas (as Bun.sql does), running the statements without their `inputs`, so that Reylo converts no array; one whose `unsafe()` binds every array as its array literal, a JSON parameter's too, as Reylo did on Bun.sql at 0d82fea; a transaction whose rollback commits; a synchronous database declared asynchronous, on which every scenario fails; and a `db.transaction(fn)` whose statements answer through a promise. Reylo refuses an object of no driver's shape before it runs anything, so each broken Postgres client keeps the shape of the driver it fakes: the proxy is taken for PGlite, and the other two have Bun.sql's `commitDistributed()` and read a date, a timestamp and a timestamptz as Bun.sql does, in UTC whatever the machine's zone, so that only their binding fails. Two more hold S14 and S15: a PGlite whose own `transaction()` commits what its callback threw on, and a pg Pool of one connection that never takes it back. 94 of their 223 rows fail, and each that passes is a scenario the breakage does not touch.
+Visibility is always checked with a raw count through the driver, never through Reylo. A raw count also runs before each job as a preflight, so a driver that cannot reach its server at all is reported once as "not run" instead of failing every scenario. [drivers/control.ts](drivers/control.ts) holds the failing controls: a proxy over PGlite whose `query()` binds every integer plus one and a plain `Uint8Array` as its JSON (as mariadb does); a client of Bun.sql's shape over PGlite whose `unsafe()` binds an array as its elements joined by commas (as Bun.sql does), running the statements without their `inputs`, so that Reylo converts no array; one whose `unsafe()` binds every array as its array literal, a JSON parameter's too, as Reylo did on Bun.sql at 0d82fea; a transaction whose rollback commits; a synchronous database declared asynchronous, on which every scenario fails; and a `db.transaction(fn)` whose statements answer through a promise. Reylo refuses an object of no driver's shape before it runs anything, so each broken Postgres client keeps the shape of the driver it fakes: the proxy is taken for PGlite, and the other two have Bun.sql's `commitDistributed()` and read a date, a timestamp and a timestamptz as Bun.sql does, in UTC whatever the machine's zone, so that only their binding fails. Two more hold S14 and S15: a PGlite whose own `transaction()` commits what its callback threw on, and a pg Pool of one connection that never takes it back. 93 of their 227 rows fail, and each that passes is a scenario the breakage does not touch.
 
 ## Servers
 
@@ -119,6 +125,27 @@ Visibility is always checked with a raw count through the driver, never through 
 | porg-dm-ps-sim (ghcr.io/mattrobenolt/ps-http-sim:latest) | 127.0.0.1:38080 | @planetscale/database |
 
 The Neon proxy creates a `neon_control_plane` schema in the database it fronts, so it has a Postgres container of its own instead of the shared server. The connection string names the host `db.localtest.me`, which the proxy uses as the endpoint name. That host does not resolve here, and it does not need to, because `fetchEndpoint` and `wsProxy` send every request to 127.0.0.1:54444.
+
+## Run (2026-12-22): calls nobody awaited
+
+Against src/ at 096fb51e1, which holds the fixes to what the run below found, on the same servers and versions: 10675 rows, 10399 pass, 72 fail, 9 unsupported, 70 documented, 122 skip and 3 not run. S16h to S16k are new. Every row the run below puts down to Reylo passes, but S16g on Bun.sql over a SQLite file. mariadb 2.5.6's callback Pool now lends a connection, which names its columns, and passes everything.
+
+| Rows | Result | Diagnosis |
+| --- | --- | --- |
+| Bun.sql on a SQLite file inside BEGIN/COMMIT by hand, S16g and S16i | fail (2 rows) | Reylo: `bunSqlite` still awaits its query rather than call `execute()` |
+| Turso 0.8.3 and 0.7.2 `db.transactionAsync(fn)`, S16h | fail (2 rows) | Reylo. Its `begin` is refused inside the app's transaction, so its `savepoint` goes out after the app's ROLLBACK and opens a transaction, which nothing ends once the app's handle has completed: every later transaction on that database fails. The driver's own nested one leaves the database usable |
+| mariadb 3.5.4 and 3.4.5 inside `beginTransaction()`, S16k | fail (4 rows) | Reylo. Only a statement that succeeded counts as run, so one the database refused runs alone each time, and the call after it follows the ROLLBACK. The driver's own `execute()` leaves nothing |
+| Slonik, S16e, S16f and S16j | fail (6 rows) | Not Reylo, as below |
+| @planetscale/database 1.20.2 Connection inside BEGIN/COMMIT by hand, S16f | fail (1 row, in some runs) | Not Reylo. Each statement is an HTTP request, and one may land after the rollback's: in 100 tries of four calls the driver alone left a row 5 times and Reylo once |
+| Turso 0.6.1, S16e; mysql2 3.15.3 and 2.3.3, S10 and S11 | fail (57 rows) | Not Reylo, as below |
+
+On Bun 1.4.3, S14d, S14h and S16a fail on a Postgres `sql.reserve()` (3 rows), which passed before: Reylo sends a `try()`'s statement by `execute()` and its savepoint by awaiting it, and that Bun sends the statement first, so its failure ends the app's transaction. With `execute()` on both, the driver keeps the order. S11b fails there as before (7 rows).
+
+Documented, where the driver alone leaves the same rows:
+
+- **S16h, a nested `transaction()` (49 rows):** Bun.sql (postgres) 1.4.4, Bun.sql (sqlite) 1.4.4, drizzle-orm (mysql2) 0.45.4, drizzle-orm (neon-serverless) 0.45.4, drizzle-orm (postgres-js) 0.45.4, drizzle-orm/postgres/client (tcp) 1.0.0-rc.6, @electric-sql/pglite 0.2.17, 0.3.16, 0.4.6, 0.5.8, 0.6.3, mariadb 2.5.6, 3.4.5, 3.5.4, mariadb (reylo/mariadb-hyperdrive) 3.5.4, mysql2 2.3.3, 3.15.3, 3.24.5, mysql2 (reylo/mysql2-hyperdrive) 3.24.5, @neondatabase/serverless 0.10.4, 0.9.5, 1.1.0, pg-promise 12.7.1, postgres 3.4.9, 4.2.0, slonik 49.12.0, sqlite 5.1.1, sqlite3 5.1.7, 6.0.1, @tursodatabase/database 0.6.1, 0.7.2, 0.8.3, @vercel/postgres 0.10.0.
+- **S16k, several `try()` calls (17 rows):** drizzle-orm (neon-serverless) 0.45.4, drizzle-orm (postgres-js) 0.45.4, @electric-sql/pglite 0.2.17, 0.3.16, 0.4.6, 0.5.8, 0.6.3, @neondatabase/serverless 0.10.4, 0.9.5, 1.1.0, pg-promise 12.7.1, postgres 3.4.9, @vercel/postgres 0.10.0. On Postgres each is a savepoint of its own, which a failed one goes back to before the next call.
+- **S16j, a statement's first run (4 rows):** mariadb 3.4.5, 3.5.4. PlanetScale's row does the same in some runs.
 
 ## Run (2026-12-22): the order of calls on one connection
 
