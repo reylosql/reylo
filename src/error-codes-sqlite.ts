@@ -1,4 +1,4 @@
-// Written by scripts/error-codes.ts from the sqlite3.h of SQLite 3.53.4; run it again rather than editing this file.
+// Written by scripts/error-codes.ts from the sqlite3.h of SQLite 3.54.1; run it again rather than editing this file.
 
 /** Every primary and extended result code of an error, by name. */
 export const SQLITE_CODES = {

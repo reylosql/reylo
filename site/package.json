@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "node scripts/playground-engine.ts && vite",
-    "build": "node scripts/playground-engine.ts && tsc && vite build && vite build --config vite.api.config.ts && vite build --config vite.share.config.ts && darjeeling-check-links build/client --site https://reylo.dev --redirect-anchors / --ignore /play/api/ && darjeeling-check-headings build/client && darjeeling-check-routes build/client --lock routes.lock --vercel vercel.json && node scripts/check-sections.mjs",
+    "build": "node scripts/playground-engine.ts && tsc && vite build && vite build --config vite.api.config.ts && vite build --config vite.share.config.ts && darjeeling-check-links build/client --site https://reylo.dev --redirect-anchors / --ignore /play/api/ && darjeeling-check-headings build/client && darjeeling-check-routes build/client --lock routes.lock --vercel vercel.json && node scripts/check-sections.mjs && node scripts/check-blog-markdown.mjs",
     "start": "vite preview --outDir build/client --port 3311",
     "capture": "nub scripts/capture-types.ts",
     "capture-typedefs": "nub scripts/capture-typedefs.ts",

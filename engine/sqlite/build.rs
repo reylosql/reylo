@@ -10,15 +10,26 @@ fn main() {
     reylo_engine_build::emit("REYLO_ENGINE_SQLITE_HASH", &["build.rs", "src", "csrc"]);
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let patched = root.join(".sqlite/sqlite3-patched.c");
+    let pinned = root.join(".sqlite/sqlite-amalgamation-3540100");
     if !patched.exists() {
         panic!("{} is missing: run `engine/build.sh --prepare` (fetches the SQLite amalgamation and applies csrc/patch-sqlite.py)", patched.display());
+    }
+    // The patched copy is of the release this script compiles against: a checkout prepared on
+    // another pin, then switched without preparing again, would otherwise compile that release.
+    let release = |file: PathBuf| {
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        text.lines().find(|l| l.starts_with("#define SQLITE_VERSION ")).map(str::to_owned)
+    };
+    let (copy, pin) = (release(patched.clone()), release(pinned.join("sqlite3.h")));
+    if pin.is_none() || copy != pin {
+        panic!("{} is not of the release {} holds: run `engine/build.sh --prepare`", patched.display(), pinned.display());
     }
     let target = env::var("TARGET").unwrap();
     let mut build = cc::Build::new();
     build
         .file(root.join("csrc/reylo_sqlite.c"))
         .include(root.join(".sqlite"))
-        .include(root.join(".sqlite/sqlite-amalgamation-3530400"))
+        .include(&pinned)
         .flag("-w")
         .opt_level(2)
         .define("SQLITE_THREADSAFE", "0")

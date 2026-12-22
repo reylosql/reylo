@@ -289,18 +289,12 @@ test("analyze says what a SQL Server batch may do: the tables it reaches, and wh
     assert.deepEqual(hinted!.capabilities, { tables: tables({ users: "readlock" }) });
     // A login that may not see every definition sees no security policy and no body: any table,
     // and anything a body may reach.
-    const login = `reylo_reader_${process.pid}`;
-    await db.pool.request().batch(`create login [${login}] with password = 'Pw-Reader-2026x'; create user [${login}] for login [${login}]; grant select on users to [${login}];`);
-    try {
-      const reader = new URL(db.url);
-      reader.username = login;
-      reader.password = "Pw-Reader-2026x";
-      const [unseen] = await same(reader.href, ["select id from users"]);
-      assert.deepEqual(unseen!.capabilities, { tables: "unknown", external: true });
-    } finally {
-      // A session the analysis left open on the login would refuse the drop.
-      await db.pool.request().batch(`declare @k nvarchar(max) = N''; select @k += concat(N'kill ', session_id, N'; ') from sys.dm_exec_sessions where login_name = N'${login}'; exec (@k); drop user [${login}]; drop login [${login}];`);
-    }
+    const reader = new URL(db.url);
+    reader.password = "Pw-Reader-2026x";
+    reader.username = await db.login(reader.password);
+    await db.pool.request().batch(`grant select on users to [${reader.username}]`);
+    const [unseen] = await same(reader.href, ["select id from users"]);
+    assert.deepEqual(unseen!.capabilities, { tables: "unknown", external: true });
   } finally {
     await db.drop();
   }

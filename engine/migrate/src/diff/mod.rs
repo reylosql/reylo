@@ -180,6 +180,15 @@ impl Schema {
 /// cannot be and is replaced.
 pub trait Alterer: Send {
     fn alter(&self, from: &Object, to: &Object) -> Option<Vec<String>>;
+    /// A target can explicitly request a name the server otherwise chooses, which isn't part
+    /// of the definition used to pair up columns for a rename.
+    fn changes(&self, from: &Object, to: &Object) -> bool {
+        from.def != to.def
+    }
+    /// Evidence that distinguishes one pair among several otherwise identical columns.
+    fn same_column(&self, _from: &Object, _to: &Object) -> bool {
+        false
+    }
     /// Whether changing `from` to `to` in place has the server read its stored expressions again
     /// from their text, as a default set again does, where a cast may now read them another way.
     fn reads_again(&self, from: &Object, to: &Object) -> bool {
@@ -1125,18 +1134,23 @@ pub fn plan(from: &Schema, to: &Schema, alterer: &dyn Alterer) -> Plan {
     plan_with(from, to, alterer, &[], &BTreeSet::new())
 }
 
-/// The plan from `from` to `to`, with the columns `renames` names (each an old column's id and a new
-/// one's, in one table) renamed whatever their definitions: a rename the person writing the
-/// migration states, which may change the column's type as well; and the columns `dropped` names
-/// dropped, never guessed renamed.
-pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stated: &[(String, String)], dropped: &BTreeSet<String>) -> Plan {
-    if from.grants_unread || to.grants_unread {
-        let without = |s: &Schema| Schema { objects: s.objects.iter().filter(|(_, o)| o.kind != Some(Kind::Grant)).map(|(k, o)| (k.clone(), o.clone())).collect(), grants_unread: false, ..s.clone() };
-        return plan_with(&without(from), &without(to), alterer, renames_stated, dropped);
-    }
+struct ColumnChoices {
+    decided: BTreeMap<String, (String, bool)>,
+    followers: BTreeSet<String>,
+    stated: BTreeSet<String>,
+    across: Vec<(String, String)>,
+}
+
+/// What the planner will rename, before any statement runs. Schema checks must use
+/// exactly these pairs, not infer a second set from the findings that changed.
+pub(crate) fn column_renames(from: &Schema, to: &Schema, alterer: &dyn Alterer, stated: &[(String, String)], dropped: &BTreeSet<String>) -> BTreeMap<String, String> {
+    choose_columns(&Links::of(from), to, alterer, stated, dropped).decided.into_iter().map(|(new, (old, _))| (old, new)).collect()
+}
+
+fn choose_columns(links_from: &Links<'_>, to: &Schema, alterer: &dyn Alterer, renames_stated: &[(String, String)], dropped: &BTreeSet<String>) -> ColumnChoices {
+    let from = links_from.schema;
     alterer.know(from, to);
-    let (links_from, links_to) = (Links::of(from), Links::of(to));
-    let (dependents, goers) = (&links_from.dependents, &links_from.goers);
+    let dependents = &links_from.dependents;
     // The renames are decided first, once, for this planner and for the alterer, whose table
     // statements (MySQL's alter table, SQLite's rebuild) write them. A column that goes while one of
     // the same definition comes, alone in its table with that definition, is renamed, keeping its
@@ -1203,6 +1217,8 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
         let rivals = gone.iter().filter(|(id, (t, d))| t == table && d == def && !dropped.contains(id) && !stated.contains(id)).count();
         if same.len() == 1 && rivals == 1 {
             decided.insert(same[0].clone(), (old_id.clone(), false));
+        } else if let [new_id] = same.into_iter().filter(|id| alterer.same_column(&from.objects[old_id], &to.objects[*id])).collect::<Vec<_>>().as_slice() {
+            decided.insert((*new_id).clone(), (old_id.clone(), false));
         }
     }
     // Then a table where one column goes and one comes, of one family of types (numbers, strings,
@@ -1224,6 +1240,21 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
         }
     }
     follow(&mut decided, &mut followers);
+    ColumnChoices { decided, followers, stated, across }
+}
+
+/// The plan from `from` to `to`, with the columns `renames` names (each an old column's id and a new
+/// one's, in one table) renamed whatever their definitions: a rename the person writing the
+/// migration states, which may change the column's type as well; and the columns `dropped` names
+/// dropped, never guessed renamed.
+pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stated: &[(String, String)], dropped: &BTreeSet<String>) -> Plan {
+    if from.grants_unread || to.grants_unread {
+        let without = |s: &Schema| Schema { objects: s.objects.iter().filter(|(_, o)| o.kind != Some(Kind::Grant)).map(|(k, o)| (k.clone(), o.clone())).collect(), grants_unread: false, ..s.clone() };
+        return plan_with(&without(from), &without(to), alterer, renames_stated, dropped);
+    }
+    let (links_from, links_to) = (Links::of(from), Links::of(to));
+    let (dependents, goers) = (&links_from.dependents, &links_from.goers);
+    let ColumnChoices { decided, followers, stated, across } = choose_columns(&links_from, to, alterer, renames_stated, dropped);
     alterer.schemas(from, to);
     alterer.decide(&decided.iter().map(|(new, (old, _))| (old.clone(), new.clone())).collect::<Vec<_>>());
 
@@ -1311,7 +1342,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
             None => {
                 drops.insert(id.clone());
             }
-            Some(b) if a.def != b.def => match (&b.change, alterer.alter(a, b)) {
+            Some(b) if alterer.changes(a, b) => match (&b.change, alterer.alter(a, b)) {
                 (Change::Alter { blocks }, Some(statements)) => {
                     let remakes = alterer.remakes(a, b);
                     if (*blocks && alterer.blocks(a, b)) || remakes {
@@ -1377,13 +1408,13 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
         }
         if followers.contains(new_id) {
             // Renamed with its parent's, it changes as itself after.
-            let statements = if from.objects[old_id].def != to.objects[new_id].def { alterer.alter(&from.objects[old_id], &to.objects[new_id]).unwrap_or_default() } else { vec![] };
+            let statements = if alterer.changes(&from.objects[old_id], &to.objects[new_id]) { alterer.alter(&from.objects[old_id], &to.objects[new_id]).unwrap_or_default() } else { vec![] };
             renames.insert(new_id.clone(), (old_id.clone(), statements));
             continue;
         }
         let Some(mut statements) = alterer.rename(&from.objects[old_id], &to.objects[new_id]) else { continue };
         let _ = was_stated;
-        if from.objects[old_id].def != to.objects[new_id].def {
+        if alterer.changes(&from.objects[old_id], &to.objects[new_id]) {
             // What the rename already did, such as a Postgres not null renamed with its column, the
             // change would do again, on a name no longer there.
             match alterer.alter(&from.objects[old_id], &to.objects[new_id]) {

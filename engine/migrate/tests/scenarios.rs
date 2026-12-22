@@ -43,6 +43,9 @@ struct P {
     server: Option<Sqld>,
     /// What the project file's `migrate.exclude` leaves out.
     exclude: reylo_engine_core::config::Exclude,
+    /// The CLI checks, where a scenario exercises them: project and next-command exceptions.
+    rules: Option<Vec<String>>,
+    allow: bool,
     /// Its hold of [`SERVER`], for the rest of the scenario.
     holds: Option<Box<dyn Send>>,
 }
@@ -210,7 +213,7 @@ impl P {
             Dialect::Sqlite => Types { id: "integer primary key", text: "text", int: "integer" },
             Dialect::Sqlserver => Types { id: "bigint identity(1, 1) primary key", text: "nvarchar(200)", int: "bigint" },
         };
-        Some(P { d, dir, url, name, lines: vec![], t, strict: false, server: None, exclude: Default::default(), holds: None })
+        Some(P { d, dir, url, name, lines: vec![], t, strict: false, server: None, exclude: Default::default(), rules: None, allow: false, holds: None })
     }
 
     /// A project and, fresh, the one database pg_cron makes itself in: the one `cron.database_name`
@@ -264,7 +267,7 @@ impl P {
             Dialect::Sqlite => (format!("sqlite:{}", dir.join("dev.db").display()), None),
             _ => (p.url.clone(), None),
         };
-        P { d: p.d, dir, url, name: p.name.clone(), lines: vec![], t, strict: p.strict, server, exclude: p.exclude.clone(), holds: None }
+        P { d: p.d, dir, url, name: p.name.clone(), lines: vec![], t, strict: p.strict, server, exclude: p.exclude.clone(), rules: p.rules.clone(), allow: false, holds: None }
     }
 
     fn opts(&self) -> Options {
@@ -297,7 +300,13 @@ impl P {
         // build gives each await of it in a scenario a stack slot of its own, so a long scenario's
         // frame outgrew the test thread's 2 MiB.
         let exclude = opts.exclude.clone();
-        let code = Box::pin(reylo_migrate::exclude::scope(exclude, f(&opts, &mut |l: &str| lines.push(l.to_string())))).await.unwrap_or_else(|e| panic!("refused to start: {e}"));
+        let mut log = |l: &str| lines.push(l.to_string());
+        let run = Box::pin(reylo_migrate::exclude::scope(exclude, f(&opts, &mut log)));
+        let result = match &self.rules {
+            Some(project) => reylo_migrate::with_schema_rules(Some(project.clone()), std::mem::take(&mut self.allow), None, run).await,
+            None => run.await,
+        };
+        let code = result.unwrap_or_else(|e| panic!("refused to start: {e}"));
         self.lines = lines;
         code
     }
@@ -368,6 +377,42 @@ impl P {
         off
     }
 
+    /// The dry run once each pending file names the tables it blocks writes to, where a first one asks for
+    /// that: the lines it prints, at the top of the files it names. They are all it needs, so the second
+    /// asks for none.
+    async fn dry_run_saying(&mut self) -> i32 {
+        let at = self.lines.len();
+        let code = self.dry_run().await;
+        let asks = |lines: &[String]| -> Vec<(String, String)> {
+            let (mut file, mut asked) = (String::new(), Vec::new());
+            for line in lines.join("\n").lines() {
+                if let Some((name, _)) = line.strip_prefix("✗ Migration ").and_then(|l| l.split_once(" blocks writes to ")) {
+                    file = name.to_string();
+                } else if line.starts_with("    -- blocks writes: ") {
+                    asked.push((file.clone(), line.trim().to_string()));
+                }
+            }
+            asked
+        };
+        let asked = asks(&self.lines[at..]);
+        if asked.is_empty() {
+            return code;
+        }
+        assert_eq!(code, 1, "{}", self.peek());
+        for (file, line) in asked {
+            let path = self.dir.join("migrations").join(file);
+            let sql = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, format!("{line}\n{sql}")).unwrap();
+        }
+        self.lines.truncate(at);
+        if !self.strict {
+            self.relock();
+        }
+        let code = self.dry_run().await;
+        assert_eq!(asks(&self.lines[at..]), [], "{}", self.peek());
+        code
+    }
+
     /// The lock as development leaves it, listing every file by name, for a test that isn't about the
     /// lock (a test that is sets `strict`, and keeps it itself). What it holds of schema.sql stays where
     /// its lines do.
@@ -415,6 +460,11 @@ impl P {
 
     async fn status(&mut self) -> i32 {
         self.run(async |o, log| reylo_migrate::status(o, log).await).await
+    }
+
+    /// Holds the scenario to every schema rule, as a project with no `migrate.allow` is.
+    fn held_to_every_rule(&mut self) {
+        self.rules = Some(vec![]);
     }
 
     fn file(&self, name: &str, sql: &str) {
@@ -598,6 +648,10 @@ macro_rules! for_each_dialect {
 }
 
 for_each_dialect!(
+    a_change_that_breaks_a_schema_rule_is_refused_until_allowed,
+    schema_rules_follow_the_finding_not_the_name,
+    schema_rules_follow_columns_and_foreign_keys,
+    a_redundant_index_follows_the_key_not_the_index_name,
     dev_that_fails_on_a_locked_migration_keeps_the_lock,
     dev_that_fails_on_a_draft_locks_the_drafts_that_ran,
     the_undo_of_a_change_by_hand_leaves_what_db_push_made,
@@ -3096,7 +3150,7 @@ async fn cached_and_uncached_checks_print_the_same_lines(mut p: P) {
     assert_eq!(code, 0);
     assert_has!(out, "Nothing is pending");
     // One more migration, pending on a history the cache holds.
-    p.file("20261027120000_index.sql", "create index users_email on users (email);");
+    p.file("20261027120000_index.sql", "-- blocks writes: users\ncreate index users_email on users (email);");
     p.schema(&format!("{users} create index users_email on users (email);"));
     assert_eq!(p.check_every_way().await.0, 0);
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
@@ -4013,8 +4067,8 @@ async fn create_renames_a_not_null_column_with_its_table(mut p: P) {
         }
     };
     // With the table's rename stated, its not null column replaced by one just like it is renamed
-    // too, as in a table that kept its name: on Postgres its not null, named after the table, takes
-    // the new table's name with it.
+    // too, as in a table that kept its name: on Postgres its not null keeps the name Postgres made it
+    // under, which no migration names.
     let choices = reylo_migrate::Choices { rename: vec![("accounts".into(), "members".into())], ..Default::default() };
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "members", &choices, log).await).await, 0, "{}", p.peek());
     assert_has!(p.output(), r"  ~ renamed column members\.email → address(?:\n|$)");
@@ -4026,7 +4080,7 @@ async fn create_renames_a_not_null_column_with_its_table(mut p: P) {
         let out = p.output();
         assert!(!out.contains("doesn't reach"), "{out}");
         let sql = made(&p).iter().map(|f| std::fs::read_to_string(p.dir.join("migrations").join(f)).unwrap()).collect::<String>();
-        assert!(sql.matches("_not_null to members_address_not_null").count() <= 1, "the not null is renamed once: {sql}");
+        assert!(!sql.contains("_not_null"), "no not null Postgres named is renamed: {sql}");
         if old == "members.email" {
             take_back(&p);
         }
@@ -4973,6 +5027,37 @@ on!(
     a_table_renamed_keeps_the_counter_its_column_draws_from,
     a_suggested_command_says_blocking_where_its_migration_needs_it,
     a_column_renamed_with_its_declared_not_null_renames_it_once,
+    not_nulls_named_before_a_rename_are_left_as_postgres_named_them,
+    a_replay_must_reach_a_declared_not_null_name,
+    history_push_records_a_not_null_rename_only_where_it_ran,
+    a_not_null_hotfix_cannot_stand_in_for_a_backfill,
+    a_not_null_hotfix_cannot_stand_in_for_a_row_rewrite,
+    a_not_null_rename_cannot_certify_its_own_files_writes,
+    a_pushed_not_null_rename_cannot_certify_a_rewrite_in_dev,
+    a_pushed_not_null_rename_does_not_certify_another_files_rewrite,
+    partial_not_null_renames_leave_other_pushed_values_alone,
+    a_pushed_column_before_a_not_null_rename_cannot_certify_a_rewrite,
+    dev_applies_the_missing_column_before_a_not_null_backfill,
+    history_push_records_only_the_columns_present_before_a_not_null_backfill,
+    a_not_null_rename_cannot_take_another_columns_constraint,
+    a_pushed_not_null_on_a_new_column_cannot_certify_a_write,
+    deploy_checks_the_replayed_not_null_name_before_a_column_rename,
+    deploy_retains_a_not_null_mismatch_across_renames,
+    dev_checks_not_null_names_of_the_prefix_it_would_record,
+    a_pending_primary_key_supplies_a_new_not_null,
+    a_not_null_supplied_by_the_pending_schema_needs_no_live_name,
+    dev_remembers_the_local_not_null_name_after_two_pushes,
+    a_pending_schema_move_preserves_the_not_null_rename_source,
+    an_unqualified_not_null_rename_follows_the_search_path_after_a_move,
+    a_not_null_rename_reads_the_table_name_as_postgres_stores_it,
+    dropping_several_tables_releases_each_not_null_name,
+    a_single_drop_resolves_all_not_null_sources_before_removing_any,
+    a_conditional_replacement_after_a_multi_table_drop_has_its_own_not_null,
+    adding_an_existing_column_does_not_supply_its_not_null_name,
+    setting_not_null_again_does_not_supply_its_name,
+    a_pending_replacement_table_has_its_own_not_null_names,
+    an_unexplained_not_null_name_cannot_erase_recorded_history,
+    not_null_names_disambiguate_rewinds_and_are_checked_on_push,
     a_suggested_blocking_names_the_rewrite_it_accepts,
     a_not_null_renamed_with_its_table_leaves_a_held_name_alone,
     a_database_search_path_resolves_names_as_the_target_does,
@@ -5057,9 +5142,24 @@ on!(
     deploy_analyzes_a_retyped_column_under_forced_row_security,
 );
 on!(Mysql, a_migration_that_names_a_database_is_refused);
+on!(Postgres, postgres_rules_refuse_int_keys_and_unindexed_foreign_keys_but_warn_on_types);
+on!(Postgres, schema_rules_warn_on_types_and_follow_schema_moves, schema_rules_follow_columns_by_their_not_null_names);
+on!(Postgres, postgres_foreign_key_indexes, postgres_foreign_key_actions);
+on!(Mysql, mysql_rules_refuse_int_keys);
+on!(Sqlite, sqlite_rules_refuse_unindexed_foreign_keys, sqlite_foreign_key_indexes);
+on!(Sqlserver, sqlserver_rules_refuse_int_keys_and_unindexed_foreign_keys, sqlserver_foreign_key_indexes);
+on!(Sqlserver, schema_rules_skip_temporal_history);
+on!(Postgres, retargeted_foreign_key, duplicate_expressions, duplicate_index_beside_a_unique_key);
+on!(Sqlite, sqlite_rowid_lookup, forward_foreign_key);
+
+mod on_sqlite {
+    use super::*;
+    on!(Sqlite, retargeted_foreign_key, duplicate_expressions);
+}
 
 mod on_sqlserver {
     use super::*;
+    on!(Sqlserver, retargeted_foreign_key);
     on!(Sqlserver, deploy_waits_out_a_lock_another_session_holds);
     on!(Sqlserver, a_role_that_cannot_create_databases_is_told_of_shadow_url);
 }
@@ -5124,6 +5224,8 @@ mod on_mysql {
 on!(Sqlite, a_rebuild_keeps_every_row_where_foreign_keys_are_on, a_rebuild_keeps_tables_that_reference_each_other, libsqls_own_sql_migrates, a_libsql_history_replays_on_a_branch_without_it, a_table_renamed_keeps_its_rows_key_and_counter, a_turso_engines_own_tables_are_tursos);
 mod on_turso {
     use super::*;
+    on!(Turso, retargeted_foreign_key, duplicate_expressions, forward_foreign_key);
+    on!(Turso, sqlite_foreign_key_indexes);
     on!(Turso, a_virtual_tables_own_tables_are_not_in_the_dump, an_external_content_index_is_rebuilt_from_its_rows, a_rebuild_keeps_every_row_where_foreign_keys_are_on, a_rebuild_keeps_tables_that_reference_each_other, a_vector_indexs_own_tables_are_libsqls, libsqls_own_sql_migrates, a_libsql_history_replays_on_a_branch_without_it);
 }
 on!(Mysql, a_failure_that_leaves_part_of_itself_is_seen_by_the_next_deploy);
@@ -5632,7 +5734,7 @@ async fn a_dry_run_says_what_blocks_a_table_renamed_before() {
     p.file("20261027120000_narrow.sql", "alter table accounts modify column n int;");
     p.schema("create table accounts (id int primary key, n int);");
     p.output();
-    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    assert_eq!(p.dry_run_saying().await, 0, "{}", p.peek());
     assert_has!(p.output(), r"_narrow\.sql\n      ! rewrites accounts, copying every row while it blocks writes to it");
 }
 
@@ -5783,7 +5885,7 @@ async fn a_dry_run_says_what_a_types_change_converts_and_what_it_cant_follow() {
     p.file("20991231000001_rename.sql", "alter table v rename to w;\nupdate w set id = id + 1;");
     p.schema(&schema("w"));
     p.output();
-    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    assert_eq!(p.dry_run_saying().await, 0, "{}", p.peek());
     let out = p.output();
     assert_has!(&out, r"_labels\.sql\n(      ! [^\n]*\n)*      ! converts u\.plan as the type plan changes, which can't be tried here: a value the new type can't hold fails the deploy\n");
     assert_has!(&out, r"_labels\.sql\n(      ! [^\n]*\n)*      ! converts v\.nick as the type nick changes, which can't be tried here: a value the new type can't hold fails the deploy\n");
@@ -5854,7 +5956,7 @@ async fn a_dry_run_checks_new_constraints_against_this_databases_rows() {
         p.file("20261027110003_email_not_null.sql", not_null);
         p.schema("create table teams (id int primary key);\ncreate table users (id int primary key, email varchar(100) not null, plan varchar(10), team_id int, constraint users_plan check (plan in ('free', 'pro')), constraint users_team foreign key (team_id) references teams (id));\ncreate unique index users_email on users (email);\n");
         p.output();
-        assert_eq!(p.dry_run().await, 1, "{d:?}: {}", p.peek());
+        assert_eq!(p.dry_run_saying().await, 1, "{d:?}: {}", p.peek());
         let out = p.output();
         assert_has!(&out, r"_plan\.sql\n(      ! [^\n]*\n)*      ✗ fails on this database: 1 row breaks users_plan\n        List the rows:\n          select \* from [^\n]+\n");
         assert_has!(&out, r"_email\.sql\n(      ! [^\n]*\n)*      ✗ fails on this database: 1 value repeats in users_email\n");
@@ -5866,7 +5968,7 @@ async fn a_dry_run_checks_new_constraints_against_this_databases_rows() {
         // database can say, so the dry run says it can't check them.
         p.file("20261027105959_backfill.sql", "update users set plan = 'free', email = concat('u', id, '@x'), team_id = 1;");
         p.output();
-        assert_eq!(p.dry_run().await, 0, "{d:?}: {}", p.peek());
+        assert_eq!(p.dry_run_saying().await, 0, "{d:?}: {}", p.peek());
         let out = p.output();
         assert!(!out.contains("✗"), "{d:?}: the backfill changes the rows first: {out}");
         assert_has!(&out, r"_plan\.sql\n(      ! [^\n]*\n)*      ! holds rows to users_plan, which can't be checked here: \d+_backfill\.sql changes those rows first; 1 row breaks it as they stand\n        List the rows:\n          select \* from [^\n]+\n");
@@ -5897,7 +5999,7 @@ async fn a_dry_run_checks_constraints_a_data_change_before_them_cant_reach() {
         }
         p.schema("create table t (id int primary key, n int, plan varchar(10), constraint t_plan check (plan in ('free', 'pro')));\ncreate table audit (id int primary key);\n");
         p.output();
-        assert_eq!(p.dry_run().await, 1, "{d:?}: {}", p.peek());
+        assert_eq!(p.dry_run_saying().await, 1, "{d:?}: {}", p.peek());
         let out = p.output();
         assert_has!(&out, r"_plan_validate\.sql\n(      ! [^\n]*\n)*      ✗ fails on this database: 1 row breaks t_plan\n");
         assert_has!(&out, r"✗ The deploy would fail on rows in this database\n");
@@ -5905,7 +6007,7 @@ async fn a_dry_run_checks_constraints_a_data_change_before_them_cant_reach() {
         // A change whose words don't say what it writes may reach the rows the check reads.
         p.file("20261027110000_fill_n.sql", "with s as (select 1 as x) update t set n = (select x from s) where n is null;");
         p.output();
-        assert_eq!(p.dry_run().await, 0, "{d:?}: {}", p.peek());
+        assert_eq!(p.dry_run_saying().await, 0, "{d:?}: {}", p.peek());
         let out = p.output();
         assert!(!out.contains("✗"), "{d:?}: {out}");
         assert_has!(&out, r"_plan_validate\.sql\n(      ! [^\n]*\n)*      ! holds rows to t_plan, which can't be checked here: \d+_fill_n\.sql changes data first, which may reach them; 1 row breaks it as they stand\n");
@@ -5926,7 +6028,10 @@ async fn a_dry_run_says_a_table_made_again_loses_its_rows() {
         p.schema(logs);
         p.output();
         assert_eq!(p.dry_run().await, 0, "{d:?}: {}", p.peek());
-        assert_has!(p.output(), r"_reset_logs\.sql\n(      ! [^\n]*\n)*      ! drops the table logs and its 2 rows on this database");
+        let out = p.output();
+        assert_has!(&out, r"_reset_logs\.sql\n(      ! [^\n]*\n)*      ! drops the table logs and its 2 rows on this database");
+        // The one made again has no rows for its key to read.
+        assert!(!out.contains("while it blocks"), "{out}");
     }
 }
 
@@ -5959,7 +6064,7 @@ async fn a_dry_run_checks_composite_keys_and_waits_on_a_parent_filled_first() {
         p.file("20261027110002_members_team.sql", "alter table members add constraint members_team foreign key (team_id) references teams (id);");
         p.schema("create table pairs (id int primary key, a int, b int);\ncreate unique index pairs_ab on pairs (a, b);\ncreate table teams (id int primary key);\ncreate table members (id int primary key, team_id int, constraint members_team foreign key (team_id) references teams (id));\ncreate table tags (id int primary key, status varchar(20) not null default 'active');\ncreate table codes (id int primary key, code varchar(10) not null default 'x', constraint codes_code unique (code));\ncreate table holders (id int primary key, code varchar(10), constraint holders_code foreign key (code) references codes (code));\n");
         p.output();
-        assert_eq!(p.dry_run().await, 1, "{d:?}: {}", p.peek());
+        assert_eq!(p.dry_run_saying().await, 1, "{d:?}: {}", p.peek());
         let out = p.output();
         assert_has!(&out, r"_pairs_ab\.sql\n(      ! [^\n]*\n)*      ✗ fails on this database: 1 value repeats in pairs_ab\n");
         assert!(!out.contains("nulls in tags.status"), "{d:?}: the column added again holds none of the old values: {out}");
@@ -5995,7 +6100,7 @@ async fn a_dry_run_reads_a_mysql_key_under_its_columns_new_collation() {
     p.file("20261128110006_gens_ci.sql", "alter table gens modify column g varchar(20) collate utf8mb4_0900_ai_ci generated always as (concat(raw, id)) stored;");
     p.schema("create table p (code varchar(10) collate utf8mb4_bin not null, primary key (code));\ncreate table c (id int primary key, code varchar(10) collate utf8mb4_bin, constraint c_code foreign key (code) references p (code));\ncreate table tags (name varchar(10) collate utf8mb4_0900_ai_ci, unique key tags_name (name));\ncreate table names (n varchar(10) collate latin1_bin, unique key names_n (n));\ncreate table gens (id int primary key, raw varchar(10), g varchar(20) collate utf8mb4_0900_ai_ci generated always as (concat(raw, id)) stored, unique key gens_g (g));\n");
     p.output();
-    assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+    assert_eq!(p.dry_run_saying().await, 1, "{}", p.peek());
     let out = p.output();
     assert_has!(&out, r"_bin_4\.sql\n(      ! [^\n]*\n)*      ✗ fails on this database: 1 row breaks c_code under its columns' new collation\n");
     assert_has!(&out, r"_tags_ci\.sql\n(      ! [^\n]*\n)*      ✗ fails on this database: 1 value repeats in tags_name under its columns' new collation\n");
@@ -6003,7 +6108,7 @@ async fn a_dry_run_reads_a_mysql_key_under_its_columns_new_collation() {
     assert_has!(&out, r"_names_latin1\.sql\n(      ! [^\n]*\n)*      ! holds rows to names_n, which can't be checked here: it converts their values\n");
     assert_has!(&out, r"_gens_ci\.sql\n(      ! [^\n]*\n)*      ! holds rows to gens_g, which can't be checked here: it converts their values\n");
     p.exec("update c set code = 'a' where id = 10; delete from tags where name = 'A'").await;
-    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    assert_eq!(p.dry_run_saying().await, 0, "{}", p.peek());
     let out = p.output();
     assert!(!out.contains("c_code") && !out.contains("tags_name"), "every row meets both keys under their new collation: {out}");
 }
@@ -6020,7 +6125,7 @@ async fn a_dry_run_reads_a_mysql_key_added_back_under_a_lock() {
     p.file("20261128110000_bin.sql", "lock tables c write, p write;\nalter table c drop foreign key c_code;\nalter table c modify column code varchar(10) collate utf8mb4_bin;\nalter table p modify column code varchar(10) collate utf8mb4_bin not null;\nalter table c add constraint c_code foreign key (code) references p (code);\nunlock tables;\n");
     p.schema("create table p (code varchar(10) collate utf8mb4_bin not null, primary key (code));\ncreate table c (id int primary key, code varchar(10) collate utf8mb4_bin, constraint c_code foreign key (code) references p (code));\n");
     p.output();
-    assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+    assert_eq!(p.dry_run_saying().await, 1, "{}", p.peek());
     assert_has!(&p.output(), r"_bin\.sql\n(      ! [^\n]*\n)*      ✗ fails on this database: 1 row breaks c_code under its columns' new collation\n");
 }
 
@@ -6046,7 +6151,7 @@ async fn a_dry_run_reads_postgres_rows_only_as_the_deploy_meets_them() {
     }
     p.schema(&schema);
     p.output();
-    let code = p.dry_run().await;
+    let code = p.dry_run_saying().await;
     let out = p.output();
     assert_eq!(p.rows("select count(*) as n from audit").await[0].text("n"), "0", "the target is left as it was: {out}");
     assert_has!(&out, r"_plan_ok\.sql\n(      ! [^\n]*\n)*      ! holds rows to users_plan_ok, which can't be checked here: reading the rows would write to this database\n");
@@ -6085,7 +6190,7 @@ async fn a_dry_run_says_which_constraints_it_cant_check() {
     p.file("20261027110011_rename_logs.sql", "alter table logs rename to journal;");
     p.schema("create table plans (code text primary key);\ncreate table users (id int primary key, nick text not null, plan text, full_name text not null, tier text not null default 'free', constraint users_plan_fk foreign key (plan) references plans (code));\ncreate table events (id int, kind text not null) partition by list (id);\ncreate table e1 partition of events for values in (1);\ncreate table journal (id int constraint logs_id_not_null not null, note text constraint logs_note_not_null not null, constraint logs_pkey primary key (id));\n");
     p.output();
-    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    assert_eq!(p.dry_run_saying().await, 0, "{}", p.peek());
     let out = p.output();
     assert!(!out.contains("✗"), "{out}");
     assert_has!(&out, r"_full_name_not_null\.sql\n(      ! [^\n]*\n)*      ! holds rows to the NOT NULL on users\.full_name, which can't be checked here: \d+_fill_full_name\.sql changes those rows first\n");
@@ -6117,7 +6222,7 @@ async fn a_dry_run_leaves_unchecked_what_moved_rows_and_defaults_reach() {
     p.file("20261027110005_users_plan.sql", "alter table users add constraint users_plan check (plan in ('free', 'pro'));");
     p.schema(&format!("{base}\nalter table users add constraint users_plan check (plan in ('free', 'pro'));\nalter table events_old add constraint events_old_payload check (payload > 0);\nalter table members add column plan text not null;\n"));
     p.output();
-    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    assert_eq!(p.dry_run_saying().await, 0, "{}", p.peek());
     let out = p.output();
     assert!(!out.contains("✗"), "{out}");
     assert_has!(&out, r"_users_plan\.sql\n(      ! [^\n]*\n)*      ! holds rows to users_plan, which can't be checked here: \d+_audit_row\.sql changes data first, which may reach them; 1 row breaks it as they stand\n");
@@ -6130,7 +6235,7 @@ async fn a_dry_run_leaves_unchecked_what_moved_rows_and_defaults_reach() {
     p.file("20261027110006_events_id.sql", "alter table events add constraint events_id check (id > 1);");
     p.schema(&format!("{base}\nalter table users add constraint users_plan check (plan in ('free', 'pro'));\nalter table events_old add constraint events_old_payload check (payload > 0);\nalter table members add column plan text not null;\nalter table events add constraint events_id check (id > 1);\n"));
     p.output();
-    assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+    assert_eq!(p.dry_run_saying().await, 1, "{}", p.peek());
     let out = p.output();
     assert_has!(&out, r"_users_plan\.sql\n(      [^\n]*\n)*?      ✗ fails on this database: 1 row breaks users_plan\n");
     assert_has!(&out, r"_events_id\.sql\n(      [^\n]*\n)*?      ✗ fails on this database: 1 row breaks events_id\n");
@@ -6156,7 +6261,7 @@ async fn a_dry_run_checks_a_constraint_beside_a_drop() {
         }
         p.schema("create table users (id int primary key, plan varchar(10), constraint users_plan_check check (plan in ('free', 'pro', '`code`')));\n");
         p.output();
-        assert_eq!(p.dry_run().await, 1, "{d:?}: {}", p.peek());
+        assert_eq!(p.dry_run_saying().await, 1, "{d:?}: {}", p.peek());
         assert_has!(p.output(), r"_plan_check\.sql\n(      ! [^\n]*\n)*      ✗ fails on this database: 1 row breaks users_plan_check\n");
     }
 }
@@ -6176,7 +6281,7 @@ async fn a_dry_run_reads_postgres_columns_as_postgres_names_them() {
     p.file("20261027110002_plan_lower.sql", "alter table plans alter column \"Plan\" type varchar(10) using lower(\"Plan\");\nalter table plans add constraint plans_plan_lower check (\"Plan\" = lower(\"Plan\"));");
     p.schema("create table accounts (id int primary key, flag boolean, constraint accounts_flag check (id > 0 and to_jsonb(accounts.*) ? 'flag'));\ncreate table plans (id int primary key, \"Plan\" varchar(10), plan text, constraint plans_plan_lower check (\"Plan\" = lower(\"Plan\")));\n");
     p.output();
-    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    assert_eq!(p.dry_run_saying().await, 0, "{}", p.peek());
     let out = p.output();
     assert!(!out.contains("✗"), "{out}");
 }
@@ -6197,12 +6302,36 @@ async fn a_dry_run_reads_postgres_tables_by_schema_and_partition() {
     p.file("20261027110003_v_not_null.sql", "alter table m alter column v set not null;");
     p.schema("create schema billing;\ncreate schema analytics;\ncreate table billing.logs (id int primary key);\ncreate table analytics.logs (id int primary key);\ncreate table users (id int primary key, plan text, constraint users_plan_free check (plan = 'free') no inherit);\ncreate table m (id int, k int, v int not null) partition by list (k);\ncreate table m1 (id int, k int, v int);\ncreate table m2 partition of m for values in (2);\n");
     p.output();
-    assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+    assert_eq!(p.dry_run_saying().await, 1, "{}", p.peek());
     let out = p.output();
     assert_has!(&out, r"_reset_billing_logs\.sql\n(      ! [^\n]*\n)*      ! drops the table billing\.logs and its 2 rows on this database\n");
     assert!(!out.contains("analytics.logs"), "{out}");
     assert_has!(&out, r"_plan_free\.sql\n(      ! [^\n]*\n)*      ✗ fails on this database: 1 row breaks users_plan_free\n        List the rows:\n          select \* from only users ");
     assert!(!out.contains("nulls in m.v"), "the detached partition's rows aren't m's: {out}");
+}
+
+/// An index made on its own is held to what MySQL answers for the `alter table` that makes it: a full-text
+/// one, and one that names a copy or a lock, blocks writes, and a plain one lets them through.
+#[tokio::test(flavor = "current_thread")]
+async fn a_mysql_index_made_on_its_own_says_what_it_blocks() {
+    let Some(mut p) = P::new(Dialect::Mysql).await else { return };
+    let table = |key: &str| format!("create table notes (id int primary key, n int, body text{key});");
+    p.file("20261027100000_notes.sql", &table(""));
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.exec("insert into notes values (1, 2, 'a')").await;
+    for (sql, key, blocks) in [
+        ("create fulltext index notes_body on notes (body);", ", fulltext key notes_body (body)", true),
+        ("create index notes_n on notes (n) algorithm=copy;", ", key notes_n (n)", true),
+        ("create index notes_n on `notes` (n) lock=shared;", ", key notes_n (n)", true),
+        ("create index notes_n on notes (n);", ", key notes_n (n)", false),
+    ] {
+        p.file("20261027110000_index.sql", sql);
+        p.schema(&table(key));
+        p.output();
+        assert_eq!(p.dry_run().await, i32::from(blocks), "{sql}: {}", p.peek());
+        assert_eq!(p.output().contains("    -- blocks writes: notes"), blocks, "{sql}");
+        assert_eq!(p.dry_run_saying().await, 0, "{sql}: {}", p.peek());
+    }
 }
 
 /// A trigger swapped under a lock with a change to its table: the change runs first, so one that
@@ -6236,7 +6365,7 @@ async fn a_trigger_swapped_with_a_change_to_its_table() {
     // A change that fails on the row: the old trigger stays, and still runs.
     p.schema(&table("n int not null, mood enum('a') not null default 'a', hits int not null default 0", "hits").replace("old.hits + 1", "old.hits + 2"));
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "drop_b", &blocking, log).await).await, 0, "{}", p.peek());
-    assert!(read(&p).starts_with("lock tables users write;\nalter table users modify column mood enum('a')"), "{}", read(&p));
+    assert!(read(&p).starts_with("-- blocks writes: users\nlock tables users write;\nalter table users modify column mood enum('a')"), "{}", read(&p));
     p.output();
     assert_eq!(p.dev().await, 1);
     assert_has!(p.output(), r"Data truncated for column 'mood' at row 1");
@@ -6260,7 +6389,7 @@ async fn a_trigger_swapped_with_a_key_added_to_its_table() {
     let blocking = reylo_migrate::Choices { blocking: true, ..Default::default() };
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "key", &blocking, log).await).await, 0, "{}", p.peek());
     let sql = std::fs::read_to_string(p.dir.join("migrations").join(p.files().last().unwrap())).unwrap();
-    assert!(sql.starts_with("lock tables users write, accounts read;\n") && sql.contains("\nalter table users add constraint users_ibfk_1 foreign key (account_id) references accounts (id);\n") && sql.ends_with("drop trigger users_touch;\ncreate trigger users_touch before update on users for each row set new.touches = old.touches + 2;\nunlock tables;\n"), "{sql}");
+    assert!(sql.starts_with("-- blocks writes: users\n-- blocks writes: accounts\nlock tables users write, accounts read;\n") && sql.contains("\nalter table users add constraint users_ibfk_1 foreign key (account_id) references accounts (id);\n") && sql.ends_with("drop trigger users_touch;\ncreate trigger users_touch before update on users for each row set new.touches = old.touches + 2;\nunlock tables;\n"), "{sql}");
     p.output();
     assert_eq!(p.dev().await, 1);
     assert_has!(p.output(), r"foreign key constraint fails");
@@ -6322,6 +6451,505 @@ async fn a_drop_that_names_a_column_and_a_partition_alike_is_refused() {
     assert_eq!(p.rows("select count(*) as n from t").await[0].text("n"), "2");
 }
 
+/// A migration written by hand that blocks writes to a table while it reads every row fails the dry
+/// run until its file names the table, each table it blocks, with a schema or without.
+#[tokio::test(flavor = "current_thread")]
+async fn a_dry_run_fails_on_a_migration_that_blocks_writes_unsaid() {
+    for d in [Dialect::Postgres, Dialect::Mysql] {
+        let Some(mut p) = P::new(d).await else { continue };
+        p.file("20261027100000_orders.sql", "create table orders (id int primary key, total int);");
+        p.file("20261027100001_users.sql", "create table users (id int primary key, plan int);");
+        p.relock();
+        assert_eq!(p.dev().await, 0, "{d:?}: {}", p.peek());
+        p.exec("insert into orders values (1, 2); insert into users values (1, 2)").await;
+        let (widen, blocks) = match d {
+            Dialect::Postgres => ("alter column total type bigint", "reads and writes"),
+            _ => ("modify column total bigint", "writes"),
+        };
+        let file = "20261027100002_widen.sql";
+        let change = format!("alter table orders {widen};");
+        p.schema(&format!("create table orders (id int primary key, total bigint);\ncreate table users (id int primary key, plan int);\n"));
+        let mut tries = vec![("", false), ("-- blocks writes: users\n", false), ("-- blocks writes: orders\n", true), ("-- widens a total\n\n--   blocks writes: orders\n-- blocks writes: ORDERS\n", true)];
+        tries.extend(match d {
+            Dialect::Postgres => [("-- blocks writes: public.\"orders\"\n", true), ("-- blocks writes: orders_old\n", false)],
+            _ => [("-- blocks writes: `orders`\n", true), ("/* it\n-- blocks writes: orders\n*/\n", false)],
+        });
+        for (top, says) in tries {
+            p.file(file, &format!("{top}{change}"));
+            p.relock();
+            p.output();
+            assert_eq!(p.dry_run().await, i32::from(!says), "{d:?} {top}: {}", p.peek());
+            let out = p.output();
+            let mark = if says { "!" } else { "✗" };
+            assert!(out.contains(&format!("{file}\n      {mark} rewrites orders, copying every row while it blocks {blocks} to it")), "{d:?} {top}: {out}");
+            assert_eq!(out.contains(&format!("✗ Migration {file} blocks writes to orders while it reads every row")), !says, "{d:?} {top}: {out}");
+            assert_eq!(out.contains("say so at the top of the file:\n    -- blocks writes: orders"), !says, "{d:?} {top}: {out}");
+        }
+        // A setting a person writes at the top leaves the line below it read.
+        if d == Dialect::Postgres {
+            p.file(file, &format!("set time zone 'UTC';\n-- blocks writes: orders\n{change}"));
+            p.relock();
+            assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        }
+
+        // Two files, one of which blocks two tables on Postgres: each is held to its own.
+        let index = "create index orders_total on orders (total);";
+        let narrow = if d == Dialect::Postgres { "alter table users add constraint plans check (plan > 0);" } else { "alter table users modify column plan bigint;" };
+        let (first, second) = if d == Dialect::Postgres { (format!("{index}\n{narrow}"), change.clone()) } else { (narrow.to_string(), change.clone()) };
+        p.file("20261027100001_z_first.sql", &first);
+        p.file(file, &second);
+        p.schema(&match d {
+            Dialect::Postgres => "create table orders (id int primary key, total bigint);\ncreate index orders_total on orders (total);\ncreate table users (id int primary key, plan int, constraint plans check (plan > 0));\n",
+            _ => "create table orders (id int primary key, total bigint);\ncreate table users (id int primary key, plan bigint);\n",
+        });
+        p.relock();
+        p.output();
+        assert_eq!(p.dry_run().await, 1, "{d:?}: {}", p.peek());
+        let out = p.output();
+        if d == Dialect::Postgres {
+            assert!(out.contains("✗ Migration 20261027100001_z_first.sql blocks writes to 2 tables while it reads every row"), "{out}");
+            assert!(out.contains("delete it, then take it off development and let Reylo write one that keeps writes running:\n    reylo migrate dev\n    reylo migrate new <name>\n    reylo migrate dev"), "{out}");
+            assert!(out.contains("say so at the top of the file:\n    -- blocks writes: orders\n    -- blocks writes: users"), "{out}");
+            p.file("20261027100001_z_first.sql", &format!("-- blocks writes: orders\n-- blocks writes: users\n{first}"));
+        } else {
+            assert!(out.contains("✗ Migration 20261027100001_z_first.sql blocks writes to users while it reads every row"), "{out}");
+            p.file("20261027100001_z_first.sql", &format!("-- blocks writes: users\n{first}"));
+        }
+        assert!(out.contains(&format!("✗ Migration {file} blocks writes to orders")), "{out}");
+        p.relock();
+        assert_eq!(p.dry_run().await, 1, "{d:?}: {}", p.peek());
+        let out = p.output();
+        assert!(!out.contains("Migration 20261027100001_z_first.sql blocks") && out.contains(&format!("✗ Migration {file} blocks writes to orders")), "{out}");
+        p.file(file, &format!("-- blocks writes: orders\n{second}"));
+        p.relock();
+        assert_eq!(p.dry_run().await, 0, "{d:?}: {}", p.peek());
+        // A constraint written with its column holds the same lock.
+        if d == Dialect::Postgres {
+            let had = std::fs::read_to_string(p.dir.join("schema.sql")).unwrap();
+            p.file("20261027100003_qty.sql", "alter table orders add column qty int default 1 check (qty > 0);");
+            p.schema(&had.replace("total bigint)", "total bigint, qty int default 1 check (qty > 0))"));
+            p.relock();
+            p.output();
+            assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+            let out = p.output();
+            assert!(out.contains("✗ checks every row of orders against column qty's constraints") && out.contains("    -- blocks writes: orders"), "{out}");
+            std::fs::remove_file(p.dir.join("migrations").join("20261027100003_qty.sql")).unwrap();
+            p.schema(&had);
+            p.relock();
+        }
+        // The line is a comment, so what `deploy` runs is the same.
+        assert_eq!(p.dev().await, 0, "{d:?}: {}", p.peek());
+    }
+}
+
+/// A table an earlier pending migration makes has no rows, so a first deploy's dry run asks nothing of
+/// the files that index or change it after: neither on an empty database nor on one that has others.
+#[tokio::test(flavor = "current_thread")]
+async fn a_dry_run_asks_nothing_of_a_table_a_pending_migration_makes() {
+    for d in [Dialect::Postgres, Dialect::Mysql] {
+        let Some(mut p) = P::new(d).await else { continue };
+        let changes: &[&str] = match d {
+            Dialect::Postgres => &["create index orders_total on orders (total);", "alter table orders rename to sales;", "alter table sales alter column total type bigint;", "alter table sales alter column total set not null;", "alter table \"Tags\" alter column n type bigint;"],
+            _ => &["alter table orders modify column total bigint;", "alter table `Tags` modify column n bigint;", "create table if not exists notes (id int primary key, n int);", "alter table notes modify column n bigint;", "alter table notes rename to memos;", "alter table memos modify column n int;", "alter table memos modify column n bigint, rename to papers;"],
+        };
+        p.file("20261027100000_orders.sql", "create table orders (id int primary key, total int);");
+        p.file("20261027100001_tags.sql", if d == Dialect::Postgres { "create table \"Tags\" (id int primary key, n int);" } else { "create table `Tags` (id int primary key, n int);" });
+        for (k, change) in changes.iter().enumerate() {
+            p.file(&format!("2026102710001{k}_change.sql"), change);
+        }
+        p.schema(match d {
+            Dialect::Postgres => "create table sales (id int constraint orders_pkey primary key, total bigint not null);\ncreate index orders_total on sales (total);\ncreate table \"Tags\" (id int primary key, n bigint);\n",
+            _ => "create table orders (id int primary key, total bigint);\ncreate table `Tags` (id int primary key, n bigint);\ncreate table papers (id int primary key, n bigint);\n",
+        });
+        p.relock();
+        p.output();
+        assert_eq!(p.dry_run().await, 0, "{d:?}: {}", p.peek());
+        let out = p.output();
+        assert!(!out.contains("every row"), "{d:?}: {out}");
+    }
+}
+
+/// A table the pending files make under the name of one there takes its writes, so what a later file
+/// blocks on it is asked for: one swapped for it, one made again, and on Postgres one partitioned in its
+/// place, by itself or by its partitions. One under a name of its own isn't, however it is filled. On
+/// Postgres, an index or a key made on a partitioned table alone reads no row.
+#[tokio::test(flavor = "current_thread")]
+async fn a_dry_run_asks_of_a_table_that_takes_a_live_ones_name() {
+    let table = |name: &str, n: &str| format!("create table {name} (id int not null, total {n});");
+    for d in [Dialect::Postgres, Dialect::Mysql] {
+        let Some(mut p) = P::new(d).await else { continue };
+        // What stays beside `orders`: a view with its table, and on Postgres a partitioned table.
+        let beside = format!("{}\ncreate view live as select id, total from held;", table("held", "int"));
+        let parted = "create table parted (id int not null, total int) partition by range (id);";
+        p.file("20261027100000_orders.sql", &table("orders", "int"));
+        p.file("20261027100001_held.sql", &table("held", "int"));
+        p.file("20261027100002_live.sql", "create view live as select id, total from held;");
+        if d == Dialect::Postgres {
+            p.file("20261027100003_parted.sql", parted);
+        }
+        assert_eq!(p.migrate().await, 0, "{d:?}: {}", p.peek());
+        p.exec("insert into orders values (1, 2)").await;
+        let widen = |table: &str| if d == Dialect::Postgres { format!("alter table {table} alter column total type bigint;") } else { format!("alter table {table} modify column total bigint;") };
+        let away = "alter table orders rename to was;".to_string();
+        let swapped = format!("{}\n{}", table("orders", "bigint"), table("was", "int"));
+        let mut tries = vec![
+            (vec![table("fresh", "int"), "insert into fresh select id, total from orders;".into(), away.clone(), "alter table fresh rename to orders;".into(), widen("orders")], swapped.clone(), vec!["orders"]),
+            (vec![away.clone(), table("orders", "int"), "insert into orders select id, total from was;".into(), widen("orders")], swapped, vec!["orders"]),
+            (vec![table("fresh", "int"), "insert into fresh select id, total from orders;".into(), widen("fresh")], format!("{}\n{}", table("fresh", "bigint"), table("orders", "int")), vec![]),
+        ];
+        tries.push((
+            vec![table("fresh", "int"), "insert into fresh select id, total from held;".into(), "drop view live;".into(), "alter table fresh rename to live;".into(), widen("live")],
+            format!("{}\n{}", table("orders", "int"), table("live", "bigint")),
+            vec!["live"],
+        ));
+        if d == Dialect::Postgres {
+            let one = "create table sales_1 partition of sales for values from (0) to (10);";
+            tries.push((
+                vec!["alter table parted rename to sales;".into(), one.into(), "create index on sales_1 (total);".into()],
+                format!("{}\n{}\n{one}\ncreate index sales_1_total_idx on sales_1 (total);", table("orders", "int"), parted.replace("parted", "sales")),
+                vec!["sales_1"],
+            ));
+            let parted = "create table orders (id int not null, total int) partition by range (id);";
+            tries.push((
+                vec![format!("{away}\n{parted}\nalter table orders attach partition was default;"), "create index orders_total on orders (total);".into()],
+                format!("{parted}\ncreate table was partition of orders default;\ncreate index orders_total on orders (total);"),
+                vec!["orders"],
+            ));
+            let part = "create table orders_all partition of orders default;";
+            tries.push((
+                vec![format!("{away}\n{parted}\n{part}\ninsert into orders select id, total from was;"), widen("orders")],
+                format!("{}\n{part}\n{}", parted.replace("total int", "total bigint"), table("was", "int")),
+                vec!["orders", "orders"],
+            ));
+            for alone in ["create index orders_total on only orders (total);", "alter table only orders add constraint orders_id unique (id);"] {
+                tries.push((vec![format!("{away}\n{parted}\n{part}"), alone.into()], format!("{parted}\n{part}\n{alone}\n{}", table("was", "int")), vec![]));
+            }
+        }
+        for (files, schema, says) in tries {
+            for f in p.files().iter().filter(|f| !f.starts_with("2026102710")) {
+                std::fs::remove_file(p.dir.join("migrations").join(f)).unwrap();
+            }
+            for (k, sql) in files.iter().enumerate() {
+                p.file(&format!("2026102711000{k}_step.sql"), sql);
+            }
+            let beside = if schema.contains("table live ") { table("held", "int") } else { beside.clone() };
+            let parted = if d == Dialect::Postgres && !schema.contains("table sales ") { parted } else { "" };
+            p.schema(&format!("{schema}\n{beside}\n{parted}"));
+            p.output();
+            let code = p.dry_run().await;
+            let out = p.output();
+            let asked: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("    -- blocks writes: ")).collect();
+            assert_eq!((code, asked), (i32::from(!says.is_empty()), says), "{d:?} {files:?}: {out}");
+        }
+    }
+}
+
+/// What a file blocks however it is written: in a `do` block or a function, through a domain, by a
+/// statement that reads every row under a lock an earlier one took, and at both ends of a foreign key.
+/// A lock with no such read, a read before the lock and a row found by its key ask for nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_dry_run_asks_of_every_lock_postgres_holds_while_it_reads_a_table() {
+    let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+    let users = "create table users (id bigint primary key, n int);";
+    let orders = "create table orders (id bigint primary key, user_id bigint, total int);\ncreate index orders_user on orders (user_id);";
+    let contacts = "create domain email as text;\ncreate table contacts (id bigint primary key, address email);";
+    let function = "create function check_totals() returns void language plpgsql as $f$ begin alter table orders add constraint total_ok check (total >= 0); end $f$;";
+    let base = format!("{users}\n{orders}\n{contacts}\n{function}");
+    p.file("20261027100000_base.sql", &base);
+    p.schema(&base);
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    p.exec("insert into users select g, g from generate_series(1, 100) g; insert into orders select g, g, g from generate_series(1, 100) g; insert into contacts values (1, 'a@b')").await;
+    let keyed = base.replace("user_id bigint,", "user_id bigint constraint orders_user_id_fkey references users (id),");
+    let active = base.replace("(id bigint primary key, n int)", "(id bigint primary key, n int, active boolean)");
+    let domain = |rest: &str| base.replace("create domain email as text;", &format!("create domain email as text{rest};"));
+    let checked = domain(" constraint at check (value like '%@%')");
+    let totals = base.replace("total int);", "total int, constraint total_ok check (total >= 0));");
+    let parted = base.replace(users, "create table users (id bigint primary key, n int) partition by hash (id);\ncreate table users_all partition of users for values with (modulus 1, remainder 0);");
+    let tries: Vec<(&str, String, Vec<&str>)> = vec![
+        ("alter table orders add foreign key (user_id) references users (id);", keyed.clone(), vec!["orders", "users"]),
+        ("do $$ begin alter table orders add foreign key (user_id) references users (id); exception when duplicate_object then null; end $$;", keyed.clone(), vec!["orders", "users"]),
+        ("do $$ begin execute 'create index orders_total on orders (total)'; end $$;", format!("{base}\ncreate index orders_total on orders (total);"), vec!["orders"]),
+        ("select check_totals();", totals, vec!["orders"]),
+        ("do $$ begin create type mood as enum ('ok'); exception when duplicate_object then null; end $$;", format!("{base}\ncreate type mood as enum ('ok');"), vec![]),
+        ("do $$ begin alter table users add column active boolean; end $$;", active.clone(), vec![]),
+        ("alter domain email add constraint at check (value like '%@%');", checked.clone(), vec!["contacts"]),
+        ("alter domain email add constraint at check (value like '%@%') not valid;\nalter domain email validate constraint at;", checked, vec!["contacts"]),
+        ("alter domain email set not null;", domain(" not null"), vec!["contacts"]),
+        ("alter domain email set default 'a@b';", domain(" default 'a@b'"), vec![]),
+        ("alter table users add column active boolean;\nupdate users set active = true;", active.clone(), vec!["users"]),
+        ("alter table users add column active boolean;\nupdate users set active = true where id = 5;", active.clone(), vec![]),
+        // A new column's key, which has no value to check, and a longer varchar's, made again as it was.
+        ("alter table orders add column buyer_id bigint references users (id);\ncreate index orders_buyer on orders (buyer_id);\n-- blocks writes: orders", base.replace("total int);", "total int, buyer_id bigint references users (id));\ncreate index orders_buyer on orders (buyer_id);"), vec![]),
+        ("do $$ begin alter table contacts add column user_id bigint references users (id); end $$;\ncreate index contacts_user on contacts (user_id);\n-- blocks writes: contacts", base.replace("address email);", "address email, user_id bigint references users (id));\ncreate index contacts_user on contacts (user_id);"), vec![]),
+        // A required column with no value, which a table with rows refuses at the first, and a key of one row each.
+        ("alter table users add column org bigint not null;", base.replace("(id bigint primary key, n int)", "(id bigint primary key, n int, org bigint not null)"), vec![]),
+        ("-- blocks writes: contacts\nalter table contacts add column user_id bigint unique references users (id);", base.replace("address email);", "address email, user_id bigint unique references users (id));"), vec![]),
+        // A block that reads a table, then adds a column to it with a key.
+        ("do $$ begin update orders set total = 0 where total is null; alter table orders add column buyer_id bigint references users (id); end $$;\ncreate index orders_buyer on orders (buyer_id);\n-- blocks writes: orders", base.replace("total int);", "total int, buyer_id bigint references users (id));\ncreate index orders_buyer on orders (buyer_id);"), vec![]),
+        // Rows written a batch at a time, and tables emptied, one by a cascade.
+        ("alter table users add column active boolean;\nupdate users set active = true where id in (select id from users limit 10);", active.clone(), vec![]),
+        ("alter table orders add constraint o_u foreign key (user_id) references users (id) not valid;\ntruncate users cascade;\nalter table orders drop constraint o_u;", base.clone(), vec![]),
+        // Another table read under the lock, and one that stops at its first row.
+        ("alter table users add column active boolean;\nupdate orders set total = 1;", active.clone(), vec![]),
+        ("alter table users add column active boolean;\ninsert into orders select 1000, 1, 1 where not exists (select 1 from users);", active.clone(), vec![]),
+        ("alter table users add column active boolean;\ndo $$ begin if exists (select 1 from orders where total > 0) then null; end if; end $$;", active.clone(), vec![]),
+        ("update users set n = 1;\nalter table users add column active boolean;", active.clone(), vec![]),
+        ("alter table users add column active boolean;\ninsert into orders select id + 100, id, 1 from users;", active.clone(), vec!["users"]),
+        // In the order of a key, by its index: every row all the same. A limit, a filter or a first value
+        // read by the index reads fewer, and a copy made before the lock holds none.
+        ("alter table users add column active boolean;\ninsert into orders select id + 100, id, 1 from users order by id;", active.clone(), vec!["users"]),
+        ("lock table users in share row exclusive mode;\ncreate table kept as select id, n from users order by id desc;", format!("{base}\ncreate table kept (id bigint, n int);"), vec!["users"]),
+        ("alter table users add column active boolean;\ninsert into orders select id + 100, id, 1 from users order by id limit 10;", active.clone(), vec![]),
+        ("alter table users add column active boolean;\ninsert into orders select id + 100, id, 1 from users where id > 90 order by id;", active.clone(), vec![]),
+        ("alter table users add column active boolean;\ninsert into orders select coalesce(max(id), 0) + 100, min(id), 1 from users;", active.clone(), vec![]),
+        ("alter table users add column active boolean;\ninsert into orders select s.id + 100, s.id, 1 from (select id from users order by id limit 5) s;", active.clone(), vec![]),
+        ("alter table users add column active boolean;\ninsert into orders select o.id + 100, u.id, 1 from orders o join users u on u.id = o.user_id where o.id = 1;", active.clone(), vec![]),
+        ("insert into orders select id + 100, id, 1 from users order by id;\nalter table users add column active boolean;", active.clone(), vec![]),
+        // Into a table of its name in another schema, and from a view of its name that reads part of it.
+        ("create schema archive;\ncreate table archive.users (id bigint);\nalter table users add column active boolean;\ninsert into archive.users select id from public.users order by id;", format!("{active}\ncreate schema archive;\ncreate table archive.users (id bigint);"), vec!["users"]),
+        ("create schema archive;\ncreate table archive.users (id bigint);\nalter table users add column active boolean;\ninsert into archive.users select id from users order by id;", format!("{active}\ncreate schema archive;\ncreate table archive.users (id bigint);"), vec!["users"]),
+        ("create schema archive;\nalter table users add column active boolean;\ncreate table archive.users as select id from users order by id;", format!("{active}\ncreate schema archive;\ncreate table archive.users (id bigint);"), vec!["users"]),
+        ("create schema archive;\ncreate table archive.users (id bigint);\nalter table users add column active boolean;\nset local search_path = archive, public;\ninsert into users select id from public.users order by id;", format!("{active}\ncreate schema archive;\ncreate table archive.users (id bigint);"), vec!["users"]),
+        ("alter table users add column active boolean;\ninsert into users (id) select id + 1000 from users order by id limit 5;", active.clone(), vec![]),
+        ("create schema api;\ncreate view api.users as select id from public.users where id > 90;\nalter table users add column active boolean;\ninsert into orders select id + 100, id, 1 from api.users order by id;", format!("{active}\ncreate schema api;\ncreate view api.users as select id from public.users where id > 90;"), vec![]),
+        ("alter table users add column active boolean;\nalter table orders add constraint total_ok check (total >= 0) not valid;", active.replace("total int);", "total int);\nalter table orders add constraint total_ok check (total >= 0) not valid;"), vec![]),
+        ("lock table users in exclusive mode;\ncreate table users_rows as select * from users;\ndrop table users;\ncreate table users (id bigint primary key, n int) partition by hash (id);\ncreate table users_all partition of users for values with (modulus 1, remainder 0);\ninsert into users select * from users_rows;\ndrop table users_rows;", parted, vec!["users"]),
+        ("create table notes (id bigint primary key, user_id bigint);\nalter table notes add foreign key (user_id) references users (id);", format!("{base}\ncreate table notes (id bigint primary key, user_id bigint references users (id));"), vec![]),
+    ];
+    let asked = |out: &str| -> Vec<String> {
+        let mut asked: Vec<String> = out.lines().filter_map(|l| l.strip_prefix("    -- blocks writes: ")).map(String::from).collect();
+        asked.sort();
+        asked
+    };
+    for (sql, schema, says) in tries {
+        p.file("20261027110000_step.sql", sql);
+        p.schema(&schema);
+        p.output();
+        let code = p.dry_run().await;
+        let out = p.output();
+        assert_eq!((code, asked(&out)), (i32::from(!says.is_empty()), says.iter().map(|s| s.to_string()).collect()), "{sql}: {out}");
+        assert_eq!(p.dry_run_saying().await, 0, "{sql}: {}", p.peek());
+    }
+    // Two pending files, the first of which makes the table the key is on: it has no row to check.
+    p.file("20261027110000_step.sql", "create table notes (id bigint primary key, user_id bigint);");
+    p.file("20261027110001_key.sql", "alter table notes add foreign key (user_id) references users (id);");
+    p.schema(&format!("{base}\ncreate table notes (id bigint primary key, user_id bigint references users (id));"));
+    p.output();
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    // Beside a key on a table there before, in either order, the parent waits for that one.
+    let (on_notes, on_orders) = ("alter table notes add foreign key (user_id) references users (id);", "alter table orders add foreign key (user_id) references users (id);");
+    for file in [format!("{on_notes}\n{on_orders}"), format!("{on_orders}\n{on_notes}"), format!("do $$ begin {on_notes} {on_orders} end $$;")] {
+        p.file("20261027110001_key.sql", &file);
+        p.schema(&format!("{keyed}\ncreate table notes (id bigint primary key, user_id bigint references users (id));"));
+        p.output();
+        assert_eq!(p.dry_run().await, 1, "{file}: {}", p.peek());
+        assert_eq!(asked(&p.output()), ["orders", "users"], "{file}");
+    }
+    std::fs::remove_file(p.dir.join("migrations").join("20261027110001_key.sql")).unwrap();
+    // A file the notes can't be taken of leaves the next one's as they were.
+    p.file("20261027110000_step.sql", "deallocate all;\ninsert into orders values (1000, 1, 1);");
+    p.file("20261027110001_key.sql", "alter domain email set not null;");
+    p.schema(&domain(" not null"));
+    p.output();
+    assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+    let out = p.output();
+    assert_eq!(asked(&out), ["contacts"], "{out}");
+    std::fs::remove_file(p.dir.join("migrations").join("20261027110001_key.sql")).unwrap();
+    // A block that may have read before it locked is said, and asks for nothing.
+    p.file("20261027110000_step.sql", "do $$ begin update users set n = 1; alter table users add column active boolean; end $$;");
+    p.schema(&active);
+    p.output();
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"! may read every row of users while it blocks reads and writes to it");
+    std::fs::remove_file(p.dir.join("migrations").join("20261027110000_step.sql")).unwrap();
+    // What `migrate new` writes names the table a domain's check reads, unasked.
+    p.schema(&domain(" constraint at check (value like '%@%')"));
+    p.output();
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "at", &Default::default(), log).await).await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"! reads every row of contacts while it blocks writes to it");
+    let sql = std::fs::read_to_string(p.dir.join("migrations").join(p.files().last().unwrap())).unwrap();
+    assert!(sql.starts_with("-- blocks writes: contacts\nalter domain email "), "{sql}");
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    // A key and a not null added together: the last file validates each under a lock no write waits for,
+    // so what `migrate new` writes names no table.
+    std::fs::remove_file(p.dir.join("migrations").join(p.files().last().unwrap())).unwrap();
+    p.schema(&base.replace("user_id bigint,", "user_id bigint not null constraint orders_user_id_fkey references users (id),"));
+    p.output();
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "keyed", &Default::default(), log).await).await, 0, "{}", p.peek());
+    assert!(!p.output().contains("every row"));
+    for f in p.files().iter().skip(1) {
+        let sql = std::fs::read_to_string(p.dir.join("migrations").join(f)).unwrap();
+        assert!(!sql.contains("blocks writes"), "{f}: {sql}");
+    }
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+}
+
+/// A partition the app made at run time, which no migration does, is read with its table: what a change
+/// to the table blocks there is asked for by the table's name.
+#[tokio::test(flavor = "current_thread")]
+async fn a_dry_run_asks_of_the_partitions_only_the_database_has() {
+    let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+    let events = |id: &str| format!("create table events (id {id} not null, at int not null) partition by range (at);");
+    p.file("20261027100000_events.sql", &events("int"));
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.file("20261027110000_widen.sql", "alter table events alter column id type bigint;");
+    p.schema(&events("bigint"));
+    p.output();
+    assert_eq!(p.dry_run().await, 0, "with no partition there is no row to copy: {}", p.peek());
+    p.exec("create table events_1 partition of events for values from (0) to (100); create table events_2 partition of events for values from (100) to (200); insert into events values (1, 1), (2, 101)").await;
+    p.output();
+    assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+    let out = p.output();
+    assert!(out.contains("✗ rewrites events, copying every row") && out.contains("    -- blocks writes: events\n") || out.ends_with("    -- blocks writes: events"), "{out}");
+    assert!(!out.contains("-- blocks writes: events_"), "{out}");
+    assert_eq!(p.dry_run_saying().await, 0, "{}", p.peek());
+    // Emptied, once their rows are kept elsewhere, no partition has a row to copy.
+    let kept = "create table kept (id int not null, at int not null);";
+    p.file("20261027110000_widen.sql", &format!("{kept}\ninsert into kept select * from events;\ntruncate events;"));
+    p.schema(&format!("{}\n{kept}", events("int")));
+    p.output();
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    // `migrate new` reads the locks on the partitions its own database has, so what it writes passes there.
+    std::fs::remove_file(p.dir.join("migrations").join("20261027110000_widen.sql")).unwrap();
+    p.schema(&events("bigint"));
+    p.output();
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "widen", &Default::default(), log).await).await, 1, "{}", p.peek());
+    assert_has!(p.output(), r"✗ This migration rewrites events, copying every row");
+    let blocking = reylo_migrate::Choices { blocking: true, ..Default::default() };
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "widen", &blocking, log).await).await, 0, "{}", p.peek());
+    let sql = std::fs::read_to_string(p.dir.join("migrations").join(p.files().last().unwrap())).unwrap();
+    assert!(sql.starts_with("-- blocks writes: events\nalter table events "), "{sql}");
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    // Beside a pending file: one that makes another table's first partition, and one whose partition
+    // overlaps the database's own, which the locks of the file after it are still read past.
+    let sales = |id: &str| format!("create table sales (id {id} not null, at int not null) partition by range (at);");
+    let users = |n: &str| format!("create table users (id int primary key, n {n});");
+    let first = "create table sales_1 partition of sales for values from (0) to (100);";
+    let overlaps = "create table events_2 partition of events for values from (50) to (150);";
+    for (pending, sales_id, users_n, table) in [(first, "bigint", "int", "sales"), (overlaps, "int", "bigint", "users")] {
+        let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+        p.file("20261027100000_tables.sql", &format!("{}\n{}\n{}", events("int"), sales("int"), users("int")));
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("create table events_1 partition of events for values from (0) to (100)").await;
+        p.file("20261027110000_pending.sql", pending);
+        p.schema(&format!("{}\n{}\n{}\n{pending}", events("int"), sales(sales_id), users(users_n)));
+        p.output();
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "widen", &blocking, log).await).await, 0, "{pending}: {}", p.peek());
+        let sql = std::fs::read_to_string(p.dir.join("migrations").join(p.files().last().unwrap())).unwrap();
+        assert!(sql.starts_with(&format!("-- blocks writes: {table}\nalter table {table} ")), "{pending}: {sql}");
+        p.output();
+        assert_eq!(p.dry_run().await, i32::from(pending == overlaps), "{pending}: {}", p.peek());
+    }
+    // Where the app rotates partitions, each file names what it blocks on the ones the migrations make
+    // and on the ones the database has: `logs` has one only in the first, `events` only in the second.
+    // An index on the partition the app dropped is a file that fails on the database's own.
+    let logs = |id: &str| format!("create table logs (id {id} not null, at int not null) partition by range (at);");
+    let old = "create table logs_2025 partition of logs for values from (2025) to (2026);";
+    let index = "create index logs_2025_id on logs_2025 (id);";
+    for (logs_id, events_id, index, tables) in [("int", "bigint", index, vec!["events"]), ("bigint", "int", "", vec!["logs"]), ("bigint", "bigint", "", vec!["logs", "events"]), ("bigint", "bigint", index, vec!["logs", "events"])] {
+        let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+        p.file("20261027100000_tables.sql", &format!("{}\n{}\n{old}", events("int"), logs("int")));
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("create table events_1 partition of events for values from (0) to (100); drop table logs_2025").await;
+        p.schema(&format!("{}\n{}\n{old}\n{index}", events(events_id), logs(logs_id)));
+        p.output();
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "rotate", &Default::default(), log).await).await, 1, "{tables:?}: {}", p.peek());
+        assert_eq!(p.files().len(), 1, "nothing was written");
+        p.output();
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "rotate", &blocking, log).await).await, 0, "{tables:?}: {}", p.peek());
+        let said = p.output();
+        let texts: Vec<String> = p.files()[1..].iter().map(|f| std::fs::read_to_string(p.dir.join("migrations").join(f)).unwrap()).collect();
+        assert_eq!(texts.len(), if index.is_empty() { 1 } else { 2 }, "{texts:?}");
+        for table in ["logs", "events"] {
+            let asks = usize::from(tables.contains(&table));
+            assert_eq!(said.matches(&format!("! rewrites {table}, copying every row")).count(), asks, "{tables:?}: {said}");
+            assert_eq!(texts[0].matches(&format!("-- blocks writes: {table}\n")).count(), asks, "{tables:?}: {texts:?}");
+        }
+        assert!(!texts[1..].concat().contains("blocks writes"), "{texts:?}");
+        // On a database that still has it, as one the app hasn't rotated yet does.
+        p.exec(old).await;
+        assert_eq!(p.dry_run().await, 0, "{tables:?}: {}", p.peek());
+    }
+}
+
+/// MySQL lets no row into a foreign key's parent while it checks the child's.
+#[tokio::test(flavor = "current_thread")]
+async fn a_dry_run_asks_of_a_mysql_foreign_keys_parent() {
+    let Some(mut p) = P::new(Dialect::Mysql).await else { return };
+    let base = |n: &str, key: &str| format!("create table parent (id int primary key);\ncreate table other (id int primary key);\ncreate table child (id int primary key, parent_id int, n {n}, key parent_id (parent_id){key});");
+    for (k, table) in base("int", "").split('\n').enumerate() {
+        p.file(&format!("2026102710000{k}_base.sql"), table);
+    }
+    p.schema(&base("int", ""));
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    p.exec("insert into parent values (1); insert into child values (1, 1, 1)").await;
+    for (sql, schema, says) in [
+        ("alter table child add constraint child_parent foreign key (parent_id) references parent (id);", base("int", ", constraint child_parent foreign key (parent_id) references parent (id)"), vec!["child", "parent"]),
+        ("alter table child modify column n bigint;", base("bigint", ""), vec!["child"]),
+        ("lock tables child write, `other` write;\nalter table child modify column n bigint;\nunlock tables;", base("bigint", ""), vec!["child"]),
+    ] {
+        p.file("20261027110000_step.sql", sql);
+        p.schema(&schema);
+        p.output();
+        assert_eq!(p.dry_run().await, 1, "{sql}: {}", p.peek());
+        let out = p.output();
+        let mut asked: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("    -- blocks writes: ")).collect();
+        asked.sort();
+        assert_eq!(asked, says, "{sql}: {out}");
+        assert_eq!(p.dry_run_saying().await, 0, "{sql}: {}", p.peek());
+    }
+}
+
+/// Each file `migrate new --blocking` writes names what it blocks as the dry run reads it, so that its
+/// own dry run passes: a table with a schema or in quotes, one the same file renames first, and on
+/// MySQL, where each statement is a file, each in its own.
+#[tokio::test(flavor = "current_thread")]
+async fn what_migrate_new_writes_passes_its_own_dry_run() {
+    let blocking = reylo_migrate::Choices { blocking: true, ..Default::default() };
+    let renaming = reylo_migrate::Choices { rename: vec![("users".into(), "people".into())], ..blocking.clone() };
+    let postgres: &[(&str, &str, &reylo_migrate::Choices, &[&str])] = &[
+        ("widen", "create schema billing;\ncreate table billing.\"Order Lines\" (id int primary key, n bigint);\ncreate table users (id int primary key, n bigint);\ncreate table logs (id int8 not null, msg text);\n", &blocking, &["-- blocks writes: billing.\"Order Lines\"", "-- blocks writes: users"]),
+        ("rename", "create schema billing;\ncreate table billing.\"Order Lines\" (id int primary key, n bigint);\ncreate table people (id int constraint users_pkey primary key, n numeric);\ncreate table logs (id int8 not null, msg text);\n", &renaming, &["-- blocks writes: users"]),
+        ("identity", "create schema billing;\ncreate table billing.\"Order Lines\" (id int primary key, n bigint);\ncreate table people (id int constraint users_pkey primary key, n numeric);\ncreate table billing.logs (id int8 not null generated always as identity, msg text);\n", &blocking, &["-- blocks writes: logs"]),
+    ];
+    let mysql: &[(&str, &str, &reylo_migrate::Choices, &[&str])] = &[
+        ("widen", "create table `Order Lines` (id int primary key, n bigint);\ncreate table users (id int primary key, n bigint);\n", &blocking, &["-- blocks writes: Order Lines", "-- blocks writes: users"]),
+        ("rename", "create table `Order Lines` (id int primary key, n bigint);\ncreate table people (id int primary key, n decimal(20,2));\n", &renaming, &["-- blocks writes: people"]),
+    ];
+    for (d, changes) in [(Dialect::Postgres, postgres), (Dialect::Mysql, mysql)] {
+        let Some(mut p) = P::new(d).await else { continue };
+        p.schema(&changes[0].1.replace("bigint", "int"));
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "tables", &Default::default(), log).await).await, 0, "{}", p.peek());
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        for (name, schema, choices, lines) in changes {
+            p.schema(schema);
+            let had = p.files().len();
+            let unasked = reylo_migrate::Choices { blocking: false, ..(*choices).clone() };
+            assert_eq!(p.run(async |o, log| reylo_migrate::create(o, name, &unasked, log).await).await, 1, "{d:?} {name}: {}", p.peek());
+            assert_eq!(p.run(async |o, log| reylo_migrate::create(o, name, choices, log).await).await, 0, "{d:?} {name}: {}", p.peek());
+            let texts: Vec<String> = p.files()[had..].iter().map(|f| std::fs::read_to_string(p.dir.join("migrations").join(f)).unwrap()).collect();
+            let said: Vec<&str> = texts.iter().flat_map(|t| t.lines().take_while(|l| l.starts_with("--"))).filter(|l| l.starts_with("-- blocks writes: ")).collect();
+            assert_eq!(&said, lines, "{d:?} {name}: {texts:?}");
+            p.output();
+            assert_eq!(p.dry_run().await, 0, "{d:?} {name}: {}\n{texts:?}", p.peek());
+            let out = p.output();
+            assert!(out.contains(" every row") && !out.contains('✗'), "{d:?} {name}: {out}");
+            assert_eq!(p.dev().await, 0, "{d:?} {name}: {}", p.peek());
+        }
+        // What it writes without asking passes too, naming what it blocks where it blocks.
+        let n = if d == Dialect::Postgres { "n numeric" } else { "n decimal(20,2)" };
+        let people = |rest: &str| changes.last().unwrap().1.replace(&format!("{n})"), &format!("{n}, {rest})"));
+        for (name, columns) in [("code", "code int unique"), ("qty", "code int unique, qty int not null default 1 check (qty > 0)"), ("twice", "code int unique, qty int not null default 1 check (qty > 0), twice int generated always as (qty * 2) stored")] {
+            p.schema(&people(columns));
+            let code = p.run(async |o, log| reylo_migrate::create(o, name, &blocking, log).await).await;
+            assert_eq!(code, 0, "{d:?} {name}: {}", p.peek());
+            p.output();
+            assert_eq!(p.dry_run().await, 0, "{d:?} {name}: {}", p.peek());
+            assert_eq!(p.dev().await, 0, "{d:?} {name}: {}", p.peek());
+        }
+    }
+}
+
 /// A MySQL change that copies its table while it blocks writes is refused until `--blocking`
 /// accepts it, as MySQL itself answers for the statement: a removed enum value, a column's new
 /// type, a table partitioned anew. One MySQL makes letting writes through (a value added at an
@@ -6343,6 +6971,12 @@ async fn a_mysql_change_that_copies_its_table_is_refused_until_blocking() {
         p.output();
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, name, &Default::default(), log).await).await, 1, "{name}: {}", p.peek());
         assert_has!(p.output(), &format!(r"✗ This migration {what}\n[^✗]*Allow blocking writes if the table is small:\n    reylo migrate new {name} --blocking"));
+        if name == "widen_n" {
+            p.held_to_every_rule();
+            p.allow = true;
+            assert_eq!(p.run(async |o, log| reylo_migrate::create(o, name, &Default::default(), log).await).await, 1, "{}", p.peek());
+            assert_has!(p.output(), r"✗ This migration rewrites users[\s\S]*--blocking[\s\S]*--allow");
+        }
         assert!(p.files().iter().all(|f| !f.contains(name)), "{name}: nothing is written");
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, name, &blocking, log).await).await, 0, "{name}: {}", p.peek());
         assert_has!(p.output(), &format!("! {what}"));
@@ -6358,7 +6992,7 @@ async fn a_mysql_change_that_copies_its_table_is_refused_until_blocking() {
         p.file(&format!("20991231000000_{name}.sql"), &format!("alter table users modify column n int, {lock};"));
         p.relock();
         p.output();
-        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_eq!(p.dry_run_saying().await, 0, "{}", p.peek());
         assert_has!(p.output(), &format!(r"_{name}\.sql\n      ! {what}"));
         std::fs::remove_file(p.dir.join("migrations").join(format!("20991231000000_{name}.sql"))).unwrap();
     }
@@ -6369,7 +7003,7 @@ async fn a_mysql_change_that_copies_its_table_is_refused_until_blocking() {
     p.file("20991231000000_by_hand_rename.sql", "alter table users rename to people;");
     p.relock();
     p.output();
-    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    assert_eq!(p.dry_run_saying().await, 0, "{}", p.peek());
     let said = p.output();
     assert!(said.contains("_by_hand_rename.sql") && !said.contains("_by_hand_rename.sql\n      !"), "{said}");
     std::fs::remove_file(p.dir.join("migrations").join("20991231000000_by_hand_rename.sql")).unwrap();
@@ -6400,7 +7034,7 @@ async fn a_mysql_change_that_copies_its_table_is_refused_until_blocking() {
         p.file(&file, &change);
         p.relock();
         p.output();
-        assert_eq!(p.dry_run().await, 0, "{name}: {}", p.peek());
+        assert_eq!(p.dry_run_saying().await, 0, "{name}: {}", p.peek());
         let said = p.output();
         assert!(said.contains(&file), "{name}: {said}");
         match warns {
@@ -6431,7 +7065,7 @@ async fn a_mysql_change_past_the_instant_limits_blocks_under_lock_tables() {
         p.file(&file, &format!("lock tables {table} write;\nalter table {table} {change};\nunlock tables;"));
         p.relock();
         p.output();
-        assert_eq!(p.dry_run().await, 0, "{table}: {}", p.peek());
+        assert_eq!(p.dry_run_saying().await, 0, "{table}: {}", p.peek());
         let said = p.output();
         assert!(said.contains(&format!("! blocks reads and writes to {table} while it reads every row")), "{table}: {said}");
         std::fs::remove_file(p.dir.join("migrations").join(&file)).unwrap();
@@ -6496,7 +7130,7 @@ async fn lock_tables_tries(base: &[String], tries: Vec<(String, String, String, 
                         p.file("20991231000001_next.sql", "alter table posts modify column v bigint;");
                         p.relock();
                         p.output();
-                        let code = p.dry_run().await;
+                        let code = p.dry_run_saying().await;
                         let said = p.output();
                         let locked: Vec<&str> = said.split("_locked.sql\n").nth(1).and_then(|s| s.split("20991231000001").next()).unwrap_or_default().lines().filter_map(|l| l.trim().strip_prefix("! ")).collect();
                         let next = said.contains("_next.sql\n      ! rewrites posts, copying every row while it blocks writes to it");
@@ -6752,7 +7386,7 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
     p.file("20991231000001_next.sql", "alter table fresh modify column v bigint;");
     p.relock();
     p.output();
-    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    assert_eq!(p.dry_run_saying().await, 0, "{}", p.peek());
     let said = p.output();
     assert!(said.contains("_next.sql") && !said.contains("\n      ! "), "{said}");
     // A name it makes that a table with rows then takes is that table's.
@@ -6763,7 +7397,7 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
         p.file("20991231000001_next.sql", &format!("lock tables users write, people write;\ndrop table people;\n{change};\nunlock tables;"));
         p.relock();
         p.output();
-        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_eq!(p.dry_run_saying().await, 0, "{}", p.peek());
         let said = p.output();
         assert!(said.contains(&format!("! {says}")), "{change}: {said}");
     }
@@ -6850,8 +7484,703 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
     }
 }
 
+async fn a_redundant_index_follows_the_key_not_the_index_name(mut p: P) {
+    p.held_to_every_rule();
+    let a = "20261027100000_first.sql";
+    let b = "20261027100001_second.sql";
+    let allow = "-- allow: duplicate-index\n";
+    let base = "create table items (id int primary key, x int, y int); create index ix on items(x); create index iy on items(y);";
+    let first = if p.d == Dialect::Mysql {
+        "create table items (id int primary key, x int, y int, index ix(x), index iy(y), index z(x));".to_string()
+    } else {
+        format!("{base} create index z on items(x);")
+    };
+    let dialect = p.d;
+    let replace = |name: &str| match dialect {
+        Dialect::Mysql => format!("alter table items drop index z, add index {name}(y);"),
+        Dialect::Sqlserver => format!("drop index z on items; create index {name} on items(y);"),
+        _ => format!("drop index z; create index {name} on items(y);"),
+    };
+    for name in ["z", "w"] {
+        p.schema(&format!("{base} create index {name} on items(y);"));
+        for (left, right, exit) in [(allow, "", 1), ("", allow, 0)] {
+            p.file(a, &format!("{left}{first}"));
+            p.file(b, &format!("{right}{}", replace(name)));
+            assert_eq!(p.dry_run().await, exit, "{}", p.peek());
+            let out = p.output();
+            assert!(out.contains(&format!("adds a redundant index: {name}, as iy")), "{out}");
+            assert!(!out.contains("_first.sql adds a redundant index"), "{out}");
+        }
+    }
+    // The reported member switches from z to zz when ix sorts last. No new redundancy.
+    let rename = match p.d {
+        Dialect::Postgres => "alter index ix rename to zz;",
+        Dialect::Mysql => "alter table items rename index ix to zz;",
+        Dialect::Sqlserver => "exec sp_rename N'items.ix', N'zz', N'INDEX';",
+        Dialect::Sqlite => "drop index ix; create index zz on items(x);",
+    };
+    p.schema(&first.replace("index ix", "index zz"));
+    for (left, right, exit) in [(allow, "", 0), ("", allow, 1)] {
+        p.file(a, &format!("{left}{first}"));
+        p.file(b, &format!("{right}{rename}"));
+        assert_eq!(p.dry_run().await, exit, "{}", p.peek());
+        assert_has!(p.output(), r"adds a redundant index: zz, as z");
+    }
+    p.schema(base);
+    p.file(b, if matches!(p.d, Dialect::Mysql | Dialect::Sqlserver) { "drop index z on items;" } else { "drop index z;" });
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    assert!(!p.output().contains("redundant index"));
+    p.schema(&first.replace("y int", "y int, other int null"));
+    p.file(a, &format!("{allow}{first}"));
+    p.file(b, "alter table items add column other int null;");
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"adds a redundant index: z, as ix, which it allows");
+    std::fs::remove_file(p.dir.join("migrations").join(b)).unwrap();
+    p.schema(&first);
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.output();
+    let files = p.files();
+    for sql in [format!("{base} create index z on items(y);"), format!("{first} create index zz on items(x);")] {
+        p.schema(&sql);
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "extra", &Default::default(), log).await).await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"This migration adds a redundant index");
+        assert_eq!(p.files(), files);
+        assert_eq!(p.db_push().await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"This push adds a redundant index");
+    }
+    p.schema(&first);
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+}
+
+async fn schema_rules_follow_columns_and_foreign_keys(mut p: P) {
+    p.held_to_every_rule();
+    let (first, second, old, new, rename) = if p.d == Dialect::Mysql {
+        ("create table logs (id int auto_increment primary key);", "create table logs (num int auto_increment primary key);", "logs.id", "num", "alter table logs change column id num int auto_increment;")
+    } else {
+        let rename = if p.d == Dialect::Sqlserver { "exec sp_rename N'logs.owner_id', N'person_id', N'COLUMN';" } else { "alter table logs rename column owner_id to person_id;" };
+        ("create table users (id int primary key); create table logs (id int primary key, owner_id int references users(id));",
+         "create table users (id int primary key); create table logs (id int primary key, person_id int references users(id));", "logs.owner_id", "person_id", rename)
+    };
+    p.schema(first);
+    p.file("20261027100000_create.sql", first);
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.output();
+    let second = if p.d == Dialect::Postgres { second.replace("person_id int references", "person_id int constraint logs_owner_id_fkey references") } else { second.to_string() };
+    p.schema(&second);
+    p.file("20261027100001_rename.sql", rename);
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    p.output();
+    std::fs::remove_file(p.dir.join("migrations/20261027100001_rename.sql")).unwrap();
+    let choices = reylo_migrate::Choices { rename: vec![(old.into(), new.into())], ..Default::default() };
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "rename", &choices, log).await).await, 0, "{}", p.peek());
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    // A push starts at the applied history, without pending files.
+    for file in p.files().into_iter().filter(|f| f != "20261027100000_create.sql") {
+        std::fs::remove_file(p.dir.join("migrations").join(file)).unwrap();
+    }
+    assert_eq!(p.db_push_with(&reylo_migrate::Push { choices, force: false }).await, 0, "{}", p.peek());
+    assert!(p.try_rows(&format!("select {new} from logs")).await.is_ok());
+}
+
+async fn schema_rules_follow_the_finding_not_the_name(mut p: P) {
+    p.held_to_every_rule();
+    let logs = "create table logs (line varchar(40));";
+    let events = "create table events (line varchar(40));";
+    let create = "20261027100000_create.sql";
+    let rename = "20261027100001_move.sql";
+    let allow = "-- allow: missing-primary-key\n";
+    let movement = "alter table logs rename to events;";
+    p.schema(events);
+    for (a, b, exit) in [(allow, "", 0), ("", allow, 1), ("", "", 1)] {
+        p.file(create, &format!("{a}{logs}"));
+        p.file(rename, &format!("{b}{movement}"));
+        assert_eq!(p.dry_run().await, exit, "{}", p.peek());
+        let out = p.output();
+        assert_has!(&out, r"_create\.sql\n      [!✗] adds a table with no primary key: events");
+        assert!(!out.contains("_move.sql adds a table"), "{out}");
+    }
+    // An unrelated replacement, even with the old name and shape, is a new finding.
+    p.file(create, &format!("{allow}{logs}"));
+    p.file(rename, "drop table logs;");
+    p.file("20261027100002_again.sql", logs);
+    p.schema(logs);
+    assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+    assert_has!(p.output(), r"_again\.sql adds a table with no primary key");
+    std::fs::remove_file(p.dir.join("migrations/20261027100002_again.sql")).unwrap();
+    // Even without a catalog object id or a file boundary, a drop ends the old exception.
+    if matches!(p.d, Dialect::Mysql | Dialect::Sqlite) {
+        p.file(rename, &format!("drop table logs; {logs}"));
+        assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+        if p.d == Dialect::Mysql {
+            // MySQL must use the two-file version above: each DDL statement commits.
+            assert_has!(p.output(), r"It has 2 DDL statements, and MySQL commits each on its own");
+        } else {
+            assert_has!(p.output(), r"_move\.sql adds a table with no primary key");
+        }
+    }
+    std::fs::remove_file(p.dir.join("migrations").join(rename)).unwrap();
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.output();
+    p.exec("insert into logs values ('kept');").await;
+    p.file(rename, movement);
+    p.schema(events);
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    assert!(!p.output().contains("no primary key"));
+    std::fs::remove_file(p.dir.join("migrations").join(rename)).unwrap();
+    let choices = reylo_migrate::Choices { rename: vec![("logs".into(), "events".into())], ..Default::default() };
+    let push = reylo_migrate::Push { choices: choices.clone(), force: false };
+    p.schema(&format!("{events} create table unrelated (body int);"));
+    assert_eq!(p.db_push_with(&push).await, 1, "{}", p.peek());
+    assert_has!(p.output(), r"This push adds a table with no primary key: unrelated");
+    assert_eq!(p.rows("select line from logs").await[0].text("line"), "kept");
+    assert!(p.try_rows("select line from events").await.is_err());
+    p.schema(events);
+    assert_eq!(p.db_push_with(&push).await, 0, "{}", p.peek());
+    assert_eq!(p.rows("select line from events").await[0].text("line"), "kept");
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "move", &choices, log).await).await, 0, "{}", p.peek());
+    assert!(!p.output().contains("no primary key"));
+}
+
+/// What a change adds that breaks a schema rule is refused by `migrate new`, `db push` and the dry
+/// run, until `--allow`, a migration's `-- allow:` line or the project file allows it; what the schema
+/// broke before is never held against a change.
+async fn a_change_that_breaks_a_schema_rule_is_refused_until_allowed(mut p: P) {
+    p.held_to_every_rule();
+    let users = "create table users (id int primary key, email varchar(100));";
+    let logs = "create table logs (line varchar(100));";
+    let v1 = format!("{users} {logs}");
+    p.schema(&v1);
+    p.file("20261027100000_users.sql", users);
+    p.file("20261027100001_logs.sql", logs);
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.output();
+    let written = |p: &P, name: &str| -> Vec<String> { p.files().into_iter().filter(|f| f.contains(&format!("_{name}"))).map(|f| std::fs::read_to_string(p.dir.join("migrations").join(f)).unwrap()).collect() };
+    // A table with no primary key beside one that had none before: only the new one is refused.
+    let v2 = format!("{v1} create table events (id int, kind varchar(20));");
+    p.schema(&v2);
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "events", &Default::default(), log).await).await, 1, "{}", p.peek());
+    let out = p.output();
+    assert_has!(&out, r"✗ This migration adds a table with no primary key: events\n");
+    assert_has!(&out, r"reylo migrate new events --allow\n");
+    assert!(!out.contains("logs"), "{out}");
+    assert!(written(&p, "events").is_empty(), "nothing is written");
+    p.allow = true;
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "events", &Default::default(), log).await).await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"! adds a table with no primary key: events \(missing-primary-key, allowed by --allow\)");
+    assert!(written(&p, "events")[0].starts_with("-- allow: missing-primary-key\n"), "{:?}", written(&p, "events"));
+    // The dry run reads the file's line.
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"adds a table with no primary key: events, which it allows");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.output();
+    // An index that repeats another.
+    let v3 = format!("{v2} create index users_email_a on users (email); create index users_email_b on users (email);");
+    p.schema(&v3);
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "email", &Default::default(), log).await).await, 1, "{}", p.peek());
+    assert_has!(p.output(), r"✗ This migration adds a redundant index: users_email_b, as users_email_a");
+    p.allow = true;
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "email", &Default::default(), log).await).await, 0, "{}", p.peek());
+    p.output();
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"adds a redundant index: users_email_b, as users_email_a, which it allows");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.output();
+    // Written by hand with no line, the dry run refuses it; the project file can allow it.
+    let v4 = format!("{v3} create table audit (at varchar(20));");
+    p.schema(&v4);
+    p.file("20991231000000_audit.sql", "create table audit (at varchar(20));");
+    assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+    let out = p.output();
+    assert_has!(&out, r"_audit\.sql\n      ✗ adds a table with no primary key: audit");
+    assert_has!(&out, r"✗ Migration 20991231000000_audit\.sql adds a table with no primary key");
+    assert_has!(&out, r"Allow this rule at the top of the file:\n    -- allow: missing-primary-key");
+    p.rules = Some(vec!["missing-primary-key".into()]);
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    assert!(!p.output().contains("no primary key"));
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.output();
+    p.held_to_every_rule();
+    // A push is held to them too, and --force, which accepts what it drops, doesn't allow them.
+    p.schema(&format!("{v4} create table notes (body varchar(100));"));
+    assert_eq!(p.db_push().await, 1, "{}", p.peek());
+    let out = p.output();
+    assert_has!(&out, r"✗ This push adds a table with no primary key: notes");
+    assert_has!(&out, r"reylo db push --allow\n");
+    assert_eq!(p.db_push_with(&reylo_migrate::Push { force: true, ..Default::default() }).await, 1, "{}", p.peek());
+    p.output();
+    assert_eq!(p.run(async |o, log| reylo_migrate::db_push_watch(o, false, &Default::default(), Some(1), log).await).await, 1, "{}", p.peek());
+    assert_has!(p.output(), r"reylo db push --watch --allow\n");
+    assert!(p.try_rows("select body from notes").await.is_err());
+    p.allow = true;
+    assert_eq!(p.db_push().await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"! adds a table with no primary key: notes \(missing-primary-key, allowed by --allow\)");
+    assert!(p.try_rows("select body from notes").await.is_ok());
+}
+
 mod adversarial {
     use super::*;
+
+    pub async fn forward_foreign_key(mut p: P) {
+        p.held_to_every_rule();
+        let parent = "create table accounts (id integer primary key, handle int unique);";
+        let allow = "-- allow: unindexed-foreign-key\n";
+        for target in ["(handle)", ""] {
+            let child = format!("create table logs (id integer primary key, owner_id int references accounts{target});");
+            p.schema(&format!("{child}\n{parent}"));
+            for (first, second, code) in [(allow, "", 0), ("", allow, 1)] {
+                p.file("20261027100000_first.sql", &format!("{first}{child}"));
+                p.file("20261027110000_second.sql", &format!("{second}{parent}"));
+                assert_eq!(p.dry_run().await, code, "{}", p.peek());
+                let out = p.output();
+                assert_has!(&out, r"_first\.sql\n      [!✗] adds a foreign key with no matching index: logs \(owner_id\) → accounts");
+                assert_eq!(out.contains("which it allows"), code == 0, "{out}");
+            }
+        }
+        assert!(p.try_rows("select * from logs").await.is_err());
+    }
+
+    pub async fn retargeted_foreign_key(mut p: P) {
+        p.held_to_every_rule();
+        let first = "create table accounts (id int primary key, external_id int not null unique);
+            create table logs (id int primary key, owner_id int, constraint owner_fk foreign key (owner_id) references accounts(id));";
+        p.file("20261027100000_first.sql", first);
+        p.schema(first);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.output();
+        let changed = first.replace("references accounts(id)", "references accounts(external_id)");
+        p.schema(&changed);
+        let choices = reylo_migrate::Choices { blocking: true, ..Default::default() };
+        assert_eq!(p.db_push().await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"This push adds a foreign key with no matching index");
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "move", &choices, log).await).await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"This migration adds a foreign key with no matching index");
+        assert_eq!(p.files().len(), 1);
+        p.allow = true;
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "move", &choices, log).await).await, 0, "{}", p.peek());
+        assert!(p.files().iter().any(|f| std::fs::read_to_string(p.opts().dir.join(f)).unwrap().starts_with("-- allow: unindexed-foreign-key\n")));
+        p.output();
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"foreign key with no matching index: logs \(owner_id\) → accounts, which it allows");
+        // Renaming the referenced column, unlike changing the target, needs no header.
+        for file in p.files().into_iter().filter(|f| f.contains("_move")) {
+            std::fs::remove_file(p.opts().dir.join(file)).unwrap();
+        }
+        p.schema(&first.replacen("id int primary", "account_id int primary", 1).replace("accounts(id)", "accounts(account_id)"));
+        let rename = reylo_migrate::Choices { rename: vec![("accounts.id".into(), "account_id".into())], ..Default::default() };
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "rename", &rename, log).await).await, 0, "{}", p.peek());
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert!(!p.output().contains("no matching index"));
+    }
+
+    pub async fn duplicate_index_beside_a_unique_key(mut p: P) {
+        if p.rows("select 1 where current_setting('server_version_num')::int >= 150000").await.is_empty() {
+            return;
+        }
+        p.held_to_every_rule();
+        let table = "create table items (id int primary key, ref int, constraint by_ref unique nulls not distinct (ref));";
+        let sql = format!("{table} create index extra on items(ref);");
+        p.schema(&sql);
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "items", &Default::default(), log).await).await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"This migration adds a redundant index: extra, as by_ref");
+        assert!(p.files().is_empty());
+        assert_eq!(p.db_push().await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"This push adds a redundant index: extra, as by_ref");
+        let file = "20261027100000_items.sql";
+        p.file(file, &sql);
+        assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"adds a redundant index: extra, as by_ref");
+        assert!(p.try_rows("select * from items").await.is_err());
+        // A different order or a second uniqueness constraint isn't a redundant plain index.
+        let distinct = format!("{table} create index extra on items(ref nulls first); create unique index also_unique on items(ref);");
+        p.file(file, &distinct);
+        p.schema(&distinct);
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert!(!p.output().contains("redundant index"));
+    }
+
+    pub async fn duplicate_expressions(mut p: P) {
+        p.held_to_every_rule();
+        let table = "create table people (id int primary key, email text);";
+        let indexes = "create index a on people(lower(email)); create index b on people(lower(email));
+            create index c on people(id) where email <> 'email'; create index d on people(id) where email <> 'email';";
+        let original = format!("{table} {indexes}");
+        p.schema(&original);
+        assert_eq!(p.db_push().await, 1, "{}", p.peek());
+        let out = p.output();
+        assert_has!(&out, r"adds 2 redundant indexes");
+        assert!(out.contains("b, as a") && out.contains("d, as c"), "{out}");
+        assert!(p.try_rows("select * from people").await.is_err());
+        p.file("20261027100000_first.sql", &original);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.output();
+        let renamed = original.replace("email", "contact").replace("'contact'", "'email'");
+        p.schema(&renamed);
+        let choices = reylo_migrate::Choices { rename: vec![("people.email".into(), "contact".into())], ..Default::default() };
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "rename", &choices, log).await).await, 0, "{}", p.peek());
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert!(!p.output().contains("redundant index"));
+        for file in p.files().into_iter().filter(|f| f.contains("_rename")) {
+            std::fs::remove_file(p.opts().dir.join(file)).unwrap();
+        }
+        assert_eq!(p.db_push_with(&reylo_migrate::Push { choices, force: false }).await, 0, "{}", p.peek());
+        // A changed function and a changed literal are not column renames.
+        p.schema(&renamed.replace("lower(", "upper(").replace("'email'", "'contact'"));
+        assert_eq!(p.db_push().await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"adds 2 redundant indexes");
+        p.schema(&renamed.replacen("lower(", "upper(", 1).replacen("'email'", "'contact'", 1));
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+    }
+
+    pub async fn schema_rules_skip_temporal_history(mut p: P) {
+        p.held_to_every_rule();
+        let sql = include_str!("diff/sqlserver/ss24_system_versioned/v1.sql");
+        p.schema(sql);
+        p.file("20261027100000_prices.sql", sql);
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert!(!p.output().contains("no primary key"));
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select temporal_type from sys.tables where name = 'prices_history'").await[0].text("temporal_type"), "1");
+        p.schema(&format!("{sql}\ncreate table other_history (price int);"));
+        assert_eq!(p.db_push().await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"adds a table with no primary key: other_history");
+    }
+
+    pub async fn sqlite_rowid_lookup(mut p: P) {
+        p.held_to_every_rule();
+        let sql = "create table users (id integer primary key);
+            create table profiles (id integer primary key references users(id)); create index ix on profiles(id);";
+        p.schema(sql);
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "profiles", &Default::default(), log).await).await, 0, "{}", p.peek());
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        for file in p.files() {
+            std::fs::remove_file(p.opts().dir.join(file)).unwrap();
+        }
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+    }
+
+    // A refusal must come before writing the migration or touching the live table. A file
+    // written by hand is held to the same rule, with no flag or header to allow it.
+    async fn foreign_key_index(p: &mut P, tables: &str, index: &str, indexed: bool) {
+        let sql = format!("{tables} {index}");
+        p.schema(&sql);
+        let check = |code: i32, out: String| {
+            assert_eq!(code, if indexed { 0 } else { 1 }, "{sql}\n{out}");
+            assert_eq!(out.contains("foreign key with no matching index"), !indexed, "{sql}\n{out}");
+        };
+        check(p.run(async |o, log| reylo_migrate::create(o, "profiles", &Default::default(), log).await).await, p.output());
+        assert_eq!(p.files().len(), usize::from(indexed));
+        for file in p.files() {
+            std::fs::remove_file(p.opts().dir.join(file)).unwrap();
+        }
+        let file = "20261027100000_profiles.sql";
+        p.file(file, &sql);
+        check(p.dry_run().await, p.output());
+        std::fs::remove_file(p.opts().dir.join(file)).unwrap();
+        assert!(p.try_rows("select * from profiles").await.is_err());
+        check(p.db_push().await, p.output());
+        assert_eq!(p.try_rows("select * from profiles").await.is_ok(), indexed);
+        if indexed {
+            // Recheck the index on the live side of a push, including libSQL over HTTP.
+            p.schema(tables);
+            assert_eq!(p.db_push().await, 1, "{}", p.peek());
+            assert_has!(p.output(), r"foreign key with no matching index");
+            p.exec("drop table profiles; drop table users;").await;
+        }
+    }
+
+    pub async fn sqlite_foreign_key_indexes(mut p: P) {
+        p.held_to_every_rule();
+        let tables = "create table users (id text primary key); create table profiles (id integer primary key, name text references users(id), active integer);";
+        foreign_key_index(&mut p, tables, "", false).await;
+        foreign_key_index(&mut p, tables, "create index ix on profiles(name);", true).await;
+        foreign_key_index(&mut p, tables, "create index ix on profiles(name) where name is not null;", true).await;
+        foreign_key_index(&mut p, tables, "create index ix on profiles(name) where name is not null and active = 1;", false).await;
+        let nocase = tables.replace("id text", "id text collate nocase");
+        foreign_key_index(&mut p, &nocase, "create index ix on profiles(name);", false).await;
+        foreign_key_index(&mut p, &nocase, "create index ix on profiles(name collate nocase);", true).await;
+        foreign_key_index(&mut p, &nocase, "create index ix on profiles(name collate nocase) where name is not null;", true).await;
+        // An implicit parent key, an index in reverse order, and one that serves only its first part.
+        let pair = r#"create table users ("a""b" text collate nocase, b int, primary key ("a""b", b)); create table profiles (id integer primary key, x text, y int, foreign key (x, y) references users);"#;
+        foreign_key_index(&mut p, pair, "create index ix on profiles(y, x);", false).await;
+        foreign_key_index(&mut p, pair, "create index ix on profiles(y, y);", false).await;
+        foreign_key_index(&mut p, pair, "create index ix on profiles(y, x collate nocase) where x is not null and y is not null;", true).await;
+    }
+
+    pub async fn postgres_foreign_key_indexes(mut p: P) {
+        p.held_to_every_rule();
+        let tables = r#"create table users (id text collate "C" primary key); create table profiles (id int primary key, name text references users(id), active int);"#;
+        foreign_key_index(&mut p, tables, "create index ix on profiles(name);", true).await;
+        foreign_key_index(&mut p, tables, "create index ix on profiles(name) where name is not null;", true).await;
+        foreign_key_index(&mut p, tables, "create index ix on profiles(name) where name is not null and active = 1;", false).await;
+        foreign_key_index(&mut p, tables, r#"create index ix on profiles(name collate "C");"#, false).await;
+
+        // A name parameter supplies C even for a default-collated text column.
+        // For varchar, Postgres casts the column to name instead of searching it.
+        let names = tables.replace("text collate \"C\"", "name");
+        let plain = "create index ix on profiles(name);";
+        let c = r#"create index ix on profiles(name collate "C");"#;
+        foreign_key_index(&mut p, &names, plain, false).await;
+        foreign_key_index(&mut p, &names, c, true).await;
+        let varchar = names.replace("name text", "name varchar(20)");
+        foreign_key_index(&mut p, &varchar, plain, false).await;
+        foreign_key_index(&mut p, &varchar, c, false).await;
+        foreign_key_index(&mut p, &tables.replace("name text", "name varchar(20)"), plain, true).await;
+
+        // Postgres compares int and bigint in one index family, but casts the bigint
+        // to numeric for a numeric parent. The index order needn't be the key order.
+        let pair = "create table users (id int, name text, primary key (id, name));
+            create table profiles (id int primary key, uid bigint, name text, foreign key (uid, name) references users);";
+        let index = "create index ix on profiles(name, uid);";
+        foreign_key_index(&mut p, pair, index, true).await;
+        foreign_key_index(&mut p, &pair.replace("users (id int", "users (id numeric"), index, false).await;
+
+        let parts = "create table users (id int primary key);
+            create table profiles (id int primary key, uid int references users) partition by range (id);
+            create table low partition of profiles for values from (minvalue) to (10);
+            create table high (uid int, id int not null); alter table profiles attach partition high default;";
+        let low = "create index lo on low(uid);";
+        foreign_key_index(&mut p, parts, low, false).await;
+        foreign_key_index(&mut p, parts, &format!("{low} create index hi on high(uid) where uid is not null;"), true).await;
+        foreign_key_index(&mut p, parts, "create index ix on profiles(uid);", true).await;
+        let local = "create table users (id int primary key); create table profiles (id int primary key, uid int) partition by range (id);
+            create table high partition of profiles default; alter table high add foreign key (uid) references users;";
+        foreign_key_index(&mut p, local, "", false).await;
+    }
+
+    pub async fn postgres_foreign_key_actions(mut p: P) {
+        p.held_to_every_rule();
+        let tables = "create table users (id int primary key); create table profiles (id int primary key, uid int);
+            alter table profiles add constraint fk foreign key (uid) references users";
+        foreign_key_index(&mut p, tables, "not valid;", false).await;
+        if !p.rows("select 1 where current_setting('server_version_num')::int >= 180000").await.is_empty() {
+            foreign_key_index(&mut p, tables, "not enforced;", true).await;
+        }
+        let file = "20261027100000_profiles.sql";
+        // On a self-reference the insert and update checks are on the same table as
+        // the actions. Only the latter can make Postgres search the referencing rows.
+        let tree = "create table profiles (id int primary key, uid int references profiles);";
+        p.schema(tree);
+        for (mode, code) in [("replica", 0), ("always", 1)] {
+            p.file(file, &format!(r#"{tree}
+                do $$ declare t name; begin
+                  for t in select tgname from pg_trigger where tgrelid = 'profiles'::regclass
+                    and tgfoid in ('"RI_FKey_noaction_del"'::regproc, '"RI_FKey_noaction_upd"'::regproc)
+                  loop execute format('alter table profiles enable {mode} trigger %I', t); end loop;
+                end $$;"#));
+            assert_eq!(p.dry_run().await, code, "{}", p.peek());
+            assert_eq!(p.output().contains("foreign key with no matching index"), code == 1);
+        }
+        // The partitioned table holds no rows. A single referenced leaf with actions
+        // still enabled suffices, including beneath another partitioned table.
+        let parts = "create table users (id int primary key) partition by range (id);
+            create table low partition of users for values from (minvalue) to (10);
+            create table rest partition of users default partition by range (id);
+            create table high partition of rest default;
+            create table profiles (id int primary key, uid int references users);";
+        p.schema(parts);
+        let one = format!("{parts} alter table low disable trigger all;");
+        p.file(file, &one);
+        assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"foreign key with no matching index");
+        p.file(file, &format!("{one} alter table high disable trigger all;"));
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        std::fs::remove_file(p.opts().dir.join(file)).unwrap();
+        // Disabling the child's own checks doesn't disable the parent's actions.
+        // Internal trigger state is replayed from handwritten files, not generated by a diff.
+        let active = format!("{tables};");
+        let disabled = format!("{active} alter table users disable trigger all;");
+        p.schema(&disabled);
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "profiles", &Default::default(), log).await).await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"foreign key with no matching index");
+        assert!(p.files().is_empty());
+        assert_eq!(p.db_push().await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"foreign key with no matching index");
+        p.schema(&active);
+        p.file(file, &format!("{active} alter table profiles disable trigger all;"));
+        assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"foreign key with no matching index");
+        p.file(file, &disabled);
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        p.file("20261027110000_enable.sql", "alter table users enable trigger all;");
+        assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"_enable\.sql\n      ✗ adds a foreign key with no matching index");
+        assert!(p.try_rows("select * from profiles").await.is_err());
+    }
+
+    pub async fn sqlserver_foreign_key_indexes(mut p: P) {
+        p.held_to_every_rule();
+        let tables = "create table users (id varchar(30) primary key); create table profiles (id int primary key, name varchar(30) references users(id), active int);";
+        foreign_key_index(&mut p, tables, "create index ix on profiles(name);", true).await;
+        foreign_key_index(&mut p, tables, "create index ix on profiles(name) where name is not null;", true).await;
+        foreign_key_index(&mut p, tables, "create index ix on profiles(name) where name is not null and active = 1;", false).await;
+        foreign_key_index(&mut p, tables, "create index ix on profiles(name) where active is not null;", false).await;
+    }
+
+    pub async fn schema_rules_follow_columns_by_their_not_null_names(mut p: P) {
+        if p.rows("select 1 where current_setting('server_version_num')::int >= 180000").await.is_empty() {
+            return;
+        }
+        p.held_to_every_rule();
+        let original = "create table logs (id int primary key, a json constraint left_doc not null, b json constraint right_doc not null);";
+        p.file("20261027100000_first.sql", original);
+        p.schema(original);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.output();
+        p.exec("insert into logs values (1, '1', '2')").await;
+        p.schema("create table logs (id int primary key, x json constraint left_doc not null, y json constraint right_doc not null);");
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "rename", &Default::default(), log).await).await, 0, "{}", p.peek());
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        let out = p.output();
+        assert!(!out.contains("json column"), "{out}");
+        let rename = p.files().into_iter().find(|f| f.ends_with("_rename.sql")).unwrap();
+        std::fs::remove_file(p.opts().dir.join(rename)).unwrap();
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        let out = p.output();
+        assert!(!out.contains("json column"), "{out}");
+        let rows = p.rows("select x::text as x, y::text as y from logs").await;
+        assert_eq!((rows[0].text("x"), rows[0].text("y")), ("1", "2"));
+    }
+
+    pub async fn schema_rules_warn_on_types_and_follow_schema_moves(mut p: P) {
+        p.held_to_every_rule();
+        let logs = "create table logs (id bigint primary key, at timestamp, doc json);";
+        p.schema(logs);
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"! This push adds a json column: logs.doc");
+        p.exec("drop table logs;").await;
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "logs", &Default::default(), log).await).await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"! This migration adds a timestamp without a time zone: logs.at");
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"! adds a json column: logs.doc");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.output();
+        let moved = "create schema audit; create table audit.logs (id bigint primary key, at timestamp, doc json);";
+        p.schema(moved);
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "move", &Default::default(), log).await).await, 0, "{}", p.peek());
+        let out = p.output();
+        assert!(!out.contains("json column") && !out.contains("without a time zone"), "{out}");
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        let out = p.output();
+        assert!(!out.contains("json column") && !out.contains("without a time zone"), "{out}");
+        p.schema(&format!("{moved} create table events (at timestamp, updated timestamp, doc json);"));
+        p.allow = true;
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "events", &Default::default(), log).await).await, 0, "{}", p.peek());
+        let out = p.output();
+        assert!(!out.contains("json column") && !out.contains("without a time zone"), "{out}");
+        let sql = std::fs::read_to_string(p.dir.join("migrations").join(p.files().last().unwrap())).unwrap();
+        assert_eq!(sql.lines().filter(|l| l.starts_with("-- allow:")).collect::<Vec<_>>(), ["-- allow: missing-primary-key", "-- allow: timestamp-without-time-zone", "-- allow: json-not-jsonb"]);
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        let out = p.output();
+        assert!(!out.contains("json column") && !out.contains("without a time zone"), "{out}");
+    }
+
+    /// Postgres's rules beside a primary key's: a key that counts in a 32-bit integer, by identity or
+    /// a sequence's default; a foreign key no index leads with; a timestamp without a time zone; a json
+    /// column. Each is held to what a change adds: dropping the index a foreign key had adds one.
+    pub async fn postgres_rules_refuse_int_keys_and_unindexed_foreign_keys_but_warn_on_types(mut p: P) {
+        p.held_to_every_rule();
+        let v1 = "create table users (id bigint generated always as identity primary key, email text);";
+        p.schema(v1);
+        p.file("20261027100000_v1.sql", v1);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.output();
+        p.schema(&format!("{v1} create table orders (id serial primary key, n int generated always as identity, user_id bigint references users (id), at timestamp, doc json, seen timestamp[]);"));
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "orders", &Default::default(), log).await).await, 1, "{}", p.peek());
+        let out = p.output();
+        assert_has!(&out, r"✗ This migration adds 2 auto-numbered keys narrower than bigint\n    orders\.id\n    orders\.n\n");
+        assert_has!(&out, r"✗ This migration adds a foreign key with no matching index: orders \(user_id\) → users\n");
+        assert_has!(&out, r"! This migration adds 2 timestamps without a time zone\n    orders\.at\n    orders\.seen\n");
+        assert_has!(&out, r"! This migration adds a json column: orders\.doc\n");
+        assert_has!(&out, r"Allow all new schema lint findings for this change:\n    reylo migrate new orders --allow\n");
+        assert_eq!(out.matches("reylo migrate new orders --allow").count(), 1);
+        let good = format!("{v1} create table orders (id bigint generated always as identity primary key, user_id bigint references users (id), at timestamptz, doc jsonb); create index orders_user_id on orders (user_id);");
+        p.schema(&good);
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "orders", &Default::default(), log).await).await, 0, "{}", p.peek());
+        p.output();
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.output();
+        // The index the foreign key had, dropped, adds what the schema didn't break before.
+        p.schema(&good.replace(" create index orders_user_id on orders (user_id);", ""));
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "unindex", &Default::default(), log).await).await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"✗ This migration adds a foreign key with no matching index: orders \(user_id\) → users\n");
+        // A later file in the same deploy can restore the index. A line inside a string
+        // literal cannot excuse its loss.
+        p.file("20991231000000_unindex.sql", "select $$\n-- allow: unindexed-foreign-key\n$$; drop index orders_user_id;");
+        assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"✗ adds a foreign key with no matching index");
+        p.file("20991231000001_reindex.sql", "create index orders_user_id on orders (user_id);");
+        p.schema(&good);
+        assert_eq!(p.dry_run_saying().await, 0, "{}", p.peek());
+        assert!(!p.output().contains("with no matching index"));
+        // Included columns aren't index keys. A composite foreign key needs all its columns
+        // at the front, but they may be in either order.
+        let pair = format!("{good} create table pairs (a int, b int, primary key(a,b)); create table refs (id int primary key, a int, b int, foreign key(a,b) references pairs);");
+        p.schema(&format!("{pair} create index refs_pair on refs(a) include (b);"));
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "pair", &Default::default(), log).await).await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"foreign key with no matching index: refs \(a, b\) → pairs");
+        p.schema(&format!("{pair} create index refs_pair on refs(b,a);"));
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "pair", &Default::default(), log).await).await, 0, "{}", p.peek());
+    }
+
+    /// MySQL's: a key that counts in a 32-bit integer; a foreign key always has an index there, which
+    /// InnoDB makes.
+    pub async fn mysql_rules_refuse_int_keys(mut p: P) {
+        p.held_to_every_rule();
+        let v1 = "create table users (id bigint auto_increment primary key, email varchar(100));";
+        p.schema(v1);
+        p.file("20261027100000_v1.sql", v1);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.output();
+        p.schema(&format!("{v1} create table orders (id int auto_increment primary key, user_id bigint, foreign key (user_id) references users (id));"));
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "orders", &Default::default(), log).await).await, 1, "{}", p.peek());
+        let out = p.output();
+        assert_has!(&out, r"✗ This migration adds an auto-numbered key narrower than bigint: orders\.id\n");
+        assert!(!out.contains("foreign key with no matching index"), "{out}");
+        p.schema(&format!("{v1} create table orders (id bigint auto_increment primary key, user_id bigint, foreign key (user_id) references users (id));"));
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "orders", &Default::default(), log).await).await, 0, "{}", p.peek());
+    }
+
+    /// SQLite's: a foreign key no index leads with, but for one that is the table's rowid.
+    pub async fn sqlite_rules_refuse_unindexed_foreign_keys(mut p: P) {
+        p.held_to_every_rule();
+        let v1 = "create table users (id integer primary key, email text);";
+        p.schema(v1);
+        p.file("20261027100000_v1.sql", v1);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.output();
+        p.schema(&format!("{v1} create table orders (id integer primary key, user_id integer references users (id)); create table profiles (id integer primary key references users (id));"));
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "orders", &Default::default(), log).await).await, 1, "{}", p.peek());
+        let out = p.output();
+        assert_has!(&out, r"✗ This migration adds a foreign key with no matching index: orders \(user_id\) → users\n");
+        assert!(!out.contains("profiles"), "{out}");
+        p.schema(&format!("{v1} create table orders (id integer primary key, user_id integer references users (id)); create index orders_user_id on orders (user_id); create table profiles (id integer primary key references users (id));"));
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "orders", &Default::default(), log).await).await, 0, "{}", p.peek());
+    }
+
+    /// SQL Server's: a key that counts in a 32-bit integer, and a foreign key no index leads with.
+    pub async fn sqlserver_rules_refuse_int_keys_and_unindexed_foreign_keys(mut p: P) {
+        p.held_to_every_rule();
+        let v1 = "create table users (id bigint identity primary key, email varchar(100));";
+        p.schema(v1);
+        p.file("20261027100000_v1.sql", v1);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.output();
+        p.schema(&format!("{v1} create table orders (id int identity primary key, user_id bigint references users (id));"));
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "orders", &Default::default(), log).await).await, 1, "{}", p.peek());
+        let out = p.output();
+        assert_has!(&out, r"✗ This migration adds an auto-numbered key narrower than bigint: orders\.id\n");
+        assert_has!(&out, r"✗ This migration adds a foreign key with no matching index: orders \(user_id\) → users\n");
+        // The server names an unnamed constraint from the table's object id. Creating another
+        // table first in the target shadow changes that id, but doesn't add an unindexed key.
+        let orders = "create table orders (id bigint identity primary key, user_id bigint references users (id));";
+        p.file("20261027100001_orders.sql", orders);
+        p.schema(&format!("{v1} {orders}"));
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.output();
+        p.schema(&format!("create table items (id int primary key); {v1} {orders}"));
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "items", &Default::default(), log).await).await, 0, "{}", p.peek());
+        assert!(!p.output().contains("with no matching index"));
+    }
 
     /// A database whose application made a `sys` schema with a `jobs` table and a `wait_for_job`
     /// procedure, as Aurora DSQL's catalog has, is migrated as any Postgres database is, since DSQL is
@@ -7269,6 +8598,829 @@ mod adversarial {
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         assert_eq!(p.rows("select conname from pg_constraint where conrelid = 'users'::regclass and contype = 'n'").await.iter().filter(|r| r.text("conname") == "address_required").count(), 1);
         assert_eq!(p.rows("select address from users").await[0].text("address"), "a");
+    }
+
+    /// Not nulls Postgres 18 named after a table and a column that migrations since renamed, which
+    /// keep those names where a table made from schema.sql has them under the new ones: a migration
+    /// written from schema.sql leaves them, and their columns' defaults, as they are, and so does one
+    /// that renames a table or a column itself. A not null of that form is Postgres's, and Postgres
+    /// 17 and older keep none by name, so a migration that named one would fail on theirs.
+    pub async fn not_nulls_named_before_a_rename_are_left_as_postgres_named_them(mut p: P) {
+        p.file("20261027100000_t.sql", r#"create table t_old (id integer primary key, "createdAt" timestamptz not null default now(), note text not null default '', kept integer not null);"#);
+        p.file("20261027100001_t.sql", "alter table t_old rename to t_new; alter index t_old_pkey rename to t_new_pkey; alter table t_new rename column kept to held;");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("insert into t_new (id, held) values (1, 7)").await;
+        assert_eq!(p.rows("select count(*)::text as n from pg_constraint where conrelid = 't_new'::regclass and contype = 'n' and conname like 't_old_%'").await[0].text("n"), "4");
+        p.output();
+        let written = |p: &P, name: &str| p.files().into_iter().filter(|f| f.contains(name)).map(|f| std::fs::read_to_string(p.dir.join("migrations").join(f)).unwrap()).collect::<String>();
+        let tags = "create table tags (id integer primary key, name text not null);";
+        p.schema(&format!(r#"create table t_new (id integer primary key, "createdAt" timestamptz not null default now(), note text not null default '', held integer not null); {tags}"#));
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "tags", &Default::default(), log).await).await, 0, "{}", p.peek());
+        let out = p.output();
+        assert!(!out.contains("changed column") && !out.contains("doesn't reach"), "{out}");
+        let sql = written(&p, "_tags");
+        assert!(sql.contains("create table tags") && !sql.contains("t_new"), "only the new table is made: {sql}");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.output();
+        // A table and a column the plan renames itself.
+        p.schema(&format!(r#"create table t_newest (id integer primary key, "createdAt" timestamptz not null default now(), note text not null default '', grip integer not null); {tags}"#));
+        let choices = reylo_migrate::Choices { rename: vec![("t_new".into(), "t_newest".into()), ("t_new.held".into(), "grip".into())], ..Default::default() };
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "newest", &choices, log).await).await, 0, "{}", p.peek());
+        let out = p.output();
+        assert!(!out.contains("doesn't reach"), "{out}");
+        let sql = written(&p, "_newest");
+        assert!(sql.contains("rename to t_newest") && sql.contains("rename column held to grip") && !sql.contains("_not_null") && !sql.contains("set default"), "{sql}");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select grip::text as g from t_newest").await[0].text("g"), "7");
+    }
+
+    pub async fn a_replay_must_reach_a_declared_not_null_name(mut p: P) {
+        p.linear();
+        p.file("20261027100000_users.sql", "create table users (given text not null);");
+        p.file("20261027110000_rename.sql", "alter table users rename column given to first_name;");
+        p.schema("create table users (first_name text not null);");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        p.output();
+
+        // The same catalog lines, but now the schema requests a particular name.
+        p.schema("create table users (first_name text constraint first_name_not_null not null);");
+        let (code, out) = p.check_every_way().await;
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("The schema is ahead of the migrations") && out.contains("rename constraint users_given_not_null to first_name_not_null"), "{out}");
+        assert_eq!(p.history_push().await, 1, "{}", p.peek());
+        assert_has!(p.output(), "rename constraint users_given_not_null to first_name_not_null");
+        assert_eq!(p.migrate().await, 1, "{}", p.peek());
+
+        p.file("20261027120000_name.sql", "alter table users rename constraint users_given_not_null to first_name_not_null;");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    }
+
+    pub async fn history_push_records_a_not_null_rename_only_where_it_ran(mut p: P) {
+        p.linear();
+        let (users, name) = ("20261027100000_users.sql", "20261027110000_name.sql");
+        let rename = "alter table users rename constraint users_first_name_not_null to first_name_not_null;";
+        let base = "create table users (first_name text not null);";
+        p.file(users, base);
+        p.schema(base);
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        let pending = P::new(p.d).await.unwrap();
+        let hotfix = P::new(p.d).await.unwrap();
+        let dev = p.url.clone();
+        for target in [&pending, &hotfix] {
+            p.url = target.url.clone();
+            assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        }
+        p.url = dev;
+        p.file(name, rename);
+        p.schema("create table users (first_name text constraint first_name_not_null not null);");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+
+        p.url = pending.url.clone();
+        assert_eq!(p.history_push().await, 0, "{}", p.peek());
+        assert_eq!(p.history().await, [users]);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("comment on constraint first_name_not_null on users is null").await;
+
+        p.url = hotfix.url.clone();
+        p.exec(rename).await;
+        assert_eq!(p.history_push().await, 0, "{}", p.peek());
+        assert_eq!(p.history().await, [users, name]);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+
+        // An index alone cannot prove a later migration ran early when its rename is missing.
+        let (notes, later) = ("20261027120000_notes.sql", "20261027130000_later.sql");
+        let index = "create index by_name on users (first_name);";
+        let again = "alter table users rename constraint first_name_not_null to given_name_not_null;";
+        p.file(notes, "create table notes (id int);");
+        p.file(later, &format!("{index} {again}"));
+        p.lock(&[users, name, notes, later]);
+        p.schema(&format!("create table users (first_name text constraint given_name_not_null not null); create table notes (id int); {index}"));
+        p.exec(index).await;
+        assert_eq!(p.history_push().await, 1, "{}", p.peek());
+        assert_eq!(p.history().await, [users, name]);
+        assert_eq!(p.locked(), [users, name, notes, later]);
+        p.exec(again).await;
+        assert_eq!(p.history_push().await, 0, "{}", p.peek());
+        assert_eq!(p.history().await, [users, name, later]);
+        assert_eq!(p.locked(), [users, name, later, notes]);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    }
+
+    pub async fn a_not_null_hotfix_cannot_stand_in_for_a_backfill(mut p: P) {
+        p.linear();
+        let (users, fill, name) = ("20261027100000_users.sql", "20261027110000_fill.sql", "20261027120000_name.sql");
+        p.file(users, "create table users (first_name text not null);");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.exec("insert into users values ('before')").await;
+        let rename = "alter table users rename constraint users_first_name_not_null to first_name_not_null;";
+        p.file(fill, "update users set first_name = 'after';");
+        p.file(name, rename);
+        p.schema("create table users (first_name text constraint first_name_not_null not null);");
+        let dev = P::new(p.d).await.unwrap();
+        let live = std::mem::replace(&mut p.url, dev.url.clone());
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.url = live;
+        p.exec(rename).await;
+        p.output();
+        let (code, dry) = p.check_every_way().await;
+        assert_eq!(code, 1, "{dry}");
+        assert_eq!(p.migrate().await, 1, "{}", p.peek());
+        assert_has!(p.output(), "This database was changed outside its migrations");
+        assert_eq!(p.history().await, [users]);
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "before");
+        assert_eq!(p.history_push().await, 1, "{}", p.peek());
+        let out = p.output();
+        assert_has!(&out, "changes data, which can run differently");
+        assert_eq!(undo_on(&dry), undo_on(&out));
+        assert_eq!(p.history().await, [users]);
+        assert_eq!(p.locked(), [users, fill, name]);
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "before");
+        p.exec(&undo_on(&out)).await;
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "after");
+
+        // A later name alone can show that the hotfix ran, even though the catalog lines
+        // also match the run before the first rename. Keep that earlier migration recorded.
+        let (notes, later) = ("20261027130000_notes.sql", "20261027140000_later.sql");
+        let again = "alter table users rename constraint first_name_not_null to given_name_not_null;";
+        p.file(notes, "create table notes (id int);");
+        p.file(later, again);
+        p.lock(&[users, fill, name, notes, later]);
+        p.schema("create table users (first_name text constraint given_name_not_null not null); create table notes (id int);");
+        p.exec(again).await;
+        assert_eq!(p.history_push().await, 0, "{}", p.peek());
+        assert_eq!(p.history().await, [users, fill, name, later]);
+        assert_eq!(p.locked(), [users, fill, name, later, notes]);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("comment on constraint given_name_not_null on users is null").await;
+    }
+
+    pub async fn a_not_null_hotfix_cannot_stand_in_for_a_row_rewrite(mut p: P) {
+        p.linear();
+        let (users, fill, name) = ("20261027100000_users.sql", "20261027110000_fill.sql", "20261027120000_name.sql");
+        p.file(users, "create table users (first_name text not null);");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.exec("insert into users values ('before')").await;
+        let rename = "alter table users rename constraint users_first_name_not_null to first_name_not_null;";
+        p.file(fill, "alter table users alter column first_name type text using upper(first_name);");
+        p.file(name, rename);
+        p.lock(&[users, fill, name]);
+        p.exec(rename).await;
+        p.output();
+        assert_eq!(p.history_push().await, 1, "{}", p.peek());
+        let out = p.output();
+        assert_has!(&out, "changes data, which can run differently");
+        assert_eq!(p.history().await, [users]);
+        p.exec(&undo_on(&out)).await;
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "BEFORE");
+    }
+
+    pub async fn a_not_null_rename_cannot_certify_its_own_files_writes(mut p: P) {
+        p.linear();
+        let users = "20261027100000_users.sql";
+        p.file(users, "create table users (first_name text constraint first_name_not_null not null, last_name text not null);");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.exec("insert into users values ('before', 'before')").await;
+        let mut files = vec![users];
+        for (col, old, new, file, full) in [
+            ("first_name", "first_name_not_null", "given_name_not_null", "20261027110000_first.sql", false),
+            ("last_name", "users_last_name_not_null", "family_name_not_null", "20261027120000_last.sql", true),
+            ("first_name", "given_name_not_null", "customer_required", "20261027130000_required.sql", false),
+        ] {
+            p.exec(&format!("update users set {col} = 'before'")).await;
+            let rewrite = format!("alter table users alter column {col} type text using upper({col});");
+            let rename = format!("alter table users rename constraint {old} to {new};");
+            p.file(file, &format!("{rewrite} {rename}"));
+            let mut locked = files.clone();
+            locked.push(file);
+            p.lock(&locked);
+            if full {
+                p.exec(&rewrite).await;
+            }
+            p.exec(&rename).await;
+            p.output();
+            assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+            let dry = p.output();
+            assert_eq!(p.history_push().await, 1, "{}", p.peek());
+            let out = p.output();
+            assert!(out.contains(file) && out.contains("data changes"), "{out}");
+            assert_eq!(undo_on(&dry), undo_on(&out));
+            assert_eq!(p.history().await, files);
+            assert_eq!(p.locked(), locked);
+            assert_eq!(p.rows(&format!("select {col} from users")).await[0].text(col), if full { "BEFORE" } else { "before" });
+            if full {
+                p.exec(&format!("update users set {col} = 'before'")).await;
+            }
+            p.exec(&undo_on(&out)).await;
+            assert_eq!(p.migrate().await, 0, "{}", p.peek());
+            assert_eq!(p.rows(&format!("select {col} from users")).await[0].text(col), "BEFORE");
+            files = locked;
+        }
+    }
+
+    pub async fn a_pushed_not_null_rename_cannot_certify_a_rewrite_in_dev(mut p: P) {
+        p.linear();
+        let users = "20261027100000_users.sql";
+        let change = "20261027110000_change.sql";
+        p.file(users, "create table users (first_name text not null);");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.exec("insert into users values ('before')").await;
+        p.schema("create table users (first_name text constraint customer_required not null);");
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.file(change, "alter table users alter column first_name type text using upper(first_name); alter table users rename constraint users_first_name_not_null to customer_required;");
+        p.output();
+        assert_eq!(p.dev().await, 1, "{}", p.peek());
+        let out = p.output();
+        assert!(out.contains(change) && out.contains("data changes"), "{out}");
+        assert_eq!(p.history().await, [users]);
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "before");
+        p.exec(&undo_on(&out)).await;
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.history().await, [users, change]);
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "BEFORE");
+    }
+
+    pub async fn a_pushed_not_null_rename_does_not_certify_another_files_rewrite(mut p: P) {
+        p.linear();
+        let users = "20261027100000_users.sql";
+        let (first, second) = ("20261027110000_first.sql", "20261027120000_second.sql");
+        p.file(users, "create table users (first_name text not null);");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.exec("insert into users values ('before')").await;
+        p.schema("create table users (first_name text constraint customer_required not null);");
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        let rename = "alter table users rename constraint users_first_name_not_null to customer_required;";
+        let rewrite = "alter table users alter column first_name type text using first_name || '!';";
+        p.file(first, rewrite);
+        p.file(second, rename);
+        assert_eq!(p.dev().await, 1, "{}", p.peek());
+        assert_eq!(p.history().await, [users]);
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "before");
+        p.file(first, rename);
+        p.file(second, rewrite);
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.history().await, [users, first, second]);
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "before!");
+    }
+
+    pub async fn partial_not_null_renames_leave_other_pushed_values_alone(mut p: P) {
+        p.linear();
+        let users = "20261027100000_users.sql";
+        let (first, second) = ("20261027110000_first.sql", "20261027120000_second.sql");
+        p.file(users, "create table users (first_name text not null);");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.exec("insert into users values ('before')").await;
+        p.schema("create table users (first_name text constraint customer_required not null, slug text);");
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.exec("update users set slug = 'kept'").await;
+        let rewrite = "alter table users alter column first_name type text using upper(first_name);";
+        let rename = "alter table users rename constraint users_first_name_not_null to customer_required;";
+        let mixed = format!("{rewrite} {rename}");
+        let add = "alter table users add column slug text;";
+        let names = [users, first, second, "20261027130000_third.sql"];
+        let with_add = format!("{rewrite} {add}");
+        for files in [vec![mixed.as_str(), add], vec![add, mixed.as_str()], vec![rename, with_add.as_str()], vec![rename, rewrite, add], vec![add, rewrite, rename]] {
+            for (name, sql) in names[1..].iter().zip(&files) {
+                p.file(name, sql);
+            }
+            let locked = &names[..=files.len()];
+            p.lock(locked);
+            for dev in [true, false] {
+                p.output();
+                let code = if dev { p.dev().await } else { p.history_push().await };
+                let out = p.output();
+                let row = &p.rows("select first_name, slug from users").await[0];
+                assert_eq!((row.text("first_name"), row.text("slug")), ("before", "kept"), "{out}");
+                assert_eq!(code, 1, "{out}");
+                assert!(out.contains("rename") && !out.contains("drop column"), "{out}");
+                assert_eq!(p.history().await, [users]);
+                assert_eq!(p.locked(), locked);
+            }
+        }
+    }
+
+    pub async fn a_pushed_column_before_a_not_null_rename_cannot_certify_a_rewrite(mut p: P) {
+        p.linear();
+        let (users, change, rename) = ("20261027100000_users.sql", "20261027110000_change.sql", "20261027120000_rename.sql");
+        p.file(users, "create table users (first_name text not null);");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.exec("insert into users values ('before')").await;
+        p.schema("create table users (first_name text not null, slug text);");
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.exec("update users set slug = 'kept'").await;
+        p.schema("create table users (first_name text constraint customer_required not null, slug text);");
+        let rewrite = "alter table users alter column first_name type text using upper(first_name); alter table users add column slug text;";
+        let required = "alter table users rename constraint users_first_name_not_null to customer_required;";
+        p.file(change, rewrite);
+        p.file(rename, required);
+        p.lock(&[users, change, rename]);
+        for dev in [false, true] {
+            p.output();
+            let code = if dev { p.dev().await } else { p.history_push().await };
+            let out = p.output();
+            assert_eq!(code, 1, "{out}");
+            assert!(out.contains(change) && !out.contains("drop column"), "{out}");
+            let row = &p.rows("select first_name, slug from users").await[0];
+            assert_eq!((row.text("first_name"), row.text("slug")), ("before", "kept"), "{out}");
+            assert_eq!(p.history().await, [users]);
+            assert_eq!(p.locked(), [users, change, rename]);
+        }
+    }
+
+    pub async fn dev_applies_the_missing_column_before_a_not_null_backfill(p: P) {
+        backfill_after_push(p, false).await;
+    }
+
+    pub async fn history_push_records_only_the_columns_present_before_a_not_null_backfill(p: P) {
+        backfill_after_push(p, true).await;
+    }
+
+    async fn backfill_after_push(mut p: P, record: bool) {
+        p.linear();
+        let files = ["20261027100000_users.sql", "20261027110000_slug.sql", "20261027120000_add.sql", "20261027130000_fill.sql", "20261027140000_required.sql"];
+        p.file(files[0], "create table users (id int primary key);");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.exec("insert into users values (1)").await;
+        p.schema("create table users (id int primary key, slug text);");
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.exec("update users set slug = 'kept'").await;
+        p.file(files[1], "alter table users add column slug text;");
+        p.file(files[2], "alter table users add column first_name text;");
+        p.file(files[3], "update users set first_name = 'before', slug = slug || '!';");
+        p.file(files[4], "alter table users alter column first_name set not null; alter table users rename constraint users_first_name_not_null to customer_required;");
+        p.schema("create table users (id int primary key, slug text, first_name text constraint customer_required not null);");
+        p.lock(&files);
+        if record {
+            assert_eq!(p.history_push().await, 0, "{}", p.peek());
+            assert_eq!(p.history().await, files[..2]);
+            assert_eq!(p.rows("select slug from users").await[0].text("slug"), "kept");
+        }
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.history().await, files);
+        assert_eq!(p.locked(), files);
+        let row = &p.rows("select first_name, slug from users").await[0];
+        assert_eq!((row.text("first_name"), row.text("slug")), ("before", "kept!"));
+        p.exec("comment on constraint customer_required on users is null").await;
+    }
+
+    pub async fn a_not_null_rename_cannot_take_another_columns_constraint(mut p: P) {
+        p.linear();
+        let (users, fill, rename) = ("20261027100000_users.sql", "20261027110000_fill.sql", "20261027120000_rename.sql");
+        p.schema("create table users (first_name text not null, given text not null);");
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.exec("insert into users values ('before', 'kept')").await;
+        p.file(users, "create table users (given text not null); alter table users rename column given to first_name; alter table users add column given text not null;");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.file(fill, "update users set first_name = upper(first_name);");
+        p.file(rename, "alter table users rename constraint users_given_not_null to customer_required;");
+        p.schema("create table users (first_name text constraint customer_required not null, given text not null);");
+        let dev = P::new(p.d).await.unwrap();
+        let live = std::mem::replace(&mut p.url, dev.url.clone());
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.url = live;
+        p.output();
+        let dry = p.dry_run().await;
+        let deploy = p.migrate().await;
+        assert_eq!((dry, deploy), (1, 1), "{}", p.peek());
+        assert_eq!(p.dev().await, 1, "{}", p.peek());
+        let out = p.output();
+        assert!(out.contains("users_given_not_null") && out.contains("users_first_name_not_null") && out.contains("another constraint"), "{out}");
+        assert_eq!(p.history().await, [users]);
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "before");
+        p.exec("alter table users rename constraint users_given_not_null to users_given_not_null1; alter table users rename constraint users_first_name_not_null to users_given_not_null").await;
+        assert_eq!(p.history_push().await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "BEFORE");
+        assert_eq!(p.rows("select conkey[1]::text as col from pg_constraint where conrelid = 'users'::regclass and conname = 'customer_required'").await[0].text("col"), "1");
+    }
+
+    pub async fn a_pushed_not_null_on_a_new_column_cannot_certify_a_write(mut p: P) {
+        p.linear();
+        let (users, change) = ("20261027100000_users.sql", "20261027110000_change.sql");
+        p.file(users, "create table users (first_name text not null);");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.exec("insert into users values ('before')").await;
+        p.schema("create table users (first_name text not null, slug text default '' constraint slug_required not null);");
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.exec("update users set slug = 'kept'").await;
+        p.file(change, "alter table users add column slug text default '' not null; alter table users rename constraint users_slug_not_null to slug_required; update users set first_name = upper(first_name);");
+        p.lock(&[users, change]);
+        for dev in [true, false] {
+            p.output();
+            let code = if dev { p.dev().await } else { p.history_push().await };
+            let out = p.output();
+            let row = &p.rows("select first_name, slug from users").await[0];
+            assert_eq!((row.text("first_name"), row.text("slug")), ("before", "kept"), "{out}");
+            assert_eq!(code, 1, "{out}");
+            assert!(out.contains(change) && !out.contains("drop column"), "{out}");
+            assert_eq!(p.history().await, [users]);
+        }
+    }
+
+    pub async fn deploy_checks_the_replayed_not_null_name_before_a_column_rename(mut p: P) {
+        p.linear();
+        let (users, fill, rename) = ("20261027100000_users.sql", "20261027110000_fill.sql", "20261027120000_rename.sql");
+        p.schema("create table users (first_name text not null);");
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.exec("insert into users values ('before')").await;
+        p.file(users, "create table users (given text not null); alter table users rename column given to first_name;");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.file(fill, "update users set first_name = upper(first_name);");
+        p.file(rename, "alter table users rename constraint users_given_not_null to customer_required;");
+        p.schema("create table users (first_name text constraint customer_required not null);");
+        let dev = P::new(p.d).await.unwrap();
+        let live = std::mem::replace(&mut p.url, dev.url.clone());
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.url = live;
+        p.output();
+        let dry = p.dry_run().await;
+        let deploy = p.migrate().await;
+        assert_eq!(p.history().await, [users], "{}", p.peek());
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "before");
+        assert_eq!((dry, deploy), (1, 1), "{}", p.peek());
+        assert_has!(p.output(), "users_given_not_null");
+        p.exec("alter table users rename constraint users_first_name_not_null to users_given_not_null").await;
+        assert_eq!(p.history_push().await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "BEFORE");
+    }
+
+    pub async fn deploy_retains_a_not_null_mismatch_across_renames(mut p: P) {
+        p.linear();
+        let (users, moved, fill, rename) = ("20261027100000_users.sql", "20261027110000_moved.sql", "20261027120000_fill.sql", "20261027130000_rename.sql");
+        p.schema("create table users (first_name text not null);");
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.exec("insert into users values ('before')").await;
+        p.file(users, "create table users (given text not null); alter table users rename column given to first_name;");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.file(moved, "alter table users rename column first_name to full_name; alter table users rename to customers;");
+        p.schema("create table customers (full_name text not null);");
+        let dev = P::new(p.d).await.unwrap();
+        let live = std::mem::replace(&mut p.url, dev.url.clone());
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.url = live.clone();
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.file(fill, "update customers set full_name = upper(full_name);");
+        p.file(rename, "alter table customers rename constraint users_given_not_null to customer_required;");
+        p.schema("create table customers (full_name text constraint customer_required not null);");
+        p.url = dev.url.clone();
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.url = live;
+        p.output();
+        let dry = p.dry_run().await;
+        let deploy = p.migrate().await;
+        assert_eq!(p.history().await, [users, moved], "{}", p.peek());
+        assert_eq!(p.rows("select full_name from customers").await[0].text("full_name"), "before");
+        assert_eq!((dry, deploy), (1, 1), "{}", p.peek());
+        assert_has!(p.output(), "users_given_not_null");
+        p.exec("alter table customers rename constraint users_first_name_not_null to users_given_not_null").await;
+        assert_eq!(p.history_push().await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select full_name from customers").await[0].text("full_name"), "BEFORE");
+    }
+
+    pub async fn dev_checks_not_null_names_of_the_prefix_it_would_record(mut p: P) {
+        p.linear();
+        let users = "20261027100000_users.sql";
+        p.file(users, "create table users (id int primary key);");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.schema("create table users (id int primary key, given text default '' not null);");
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.exec("insert into users values (1, 'before')").await;
+        p.schema("create table users (id int primary key, first_name text default '' not null);");
+        assert_eq!(p.db_push_with(&push(&[], &[("users.given", "first_name")], false)).await, 0, "{}", p.peek());
+        p.file("20261027110000_add.sql", "alter table users add column first_name text default '' not null;");
+        p.file("20261027120000_fill.sql", "update users set first_name = upper(first_name);");
+        p.file("20261027130000_required.sql", "alter table users rename constraint users_first_name_not_null to person_name_not_null;");
+        p.schema("create table users (id int primary key, first_name text default '' constraint person_name_not_null not null);");
+        let locked = p.locked();
+        p.output();
+        assert_eq!(p.dev().await, 1, "{}", p.peek());
+        assert_eq!(p.history().await, [users], "{}", p.peek());
+        assert_eq!(p.locked(), locked);
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "before");
+        assert_has!(p.output(), "users_first_name_not_null");
+        p.exec("alter table users rename constraint users_given_not_null to users_first_name_not_null").await;
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "BEFORE");
+    }
+
+    pub async fn a_not_null_supplied_by_the_pending_schema_needs_no_live_name(mut p: P) {
+        p.file("20261027100000_users.sql", "create table users (id int constraint required not null);");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.file("20261027110000_add.sql", "alter table users add column tags int[] default array[1,2] not null; alter table users drop constraint required; alter table users alter column id set not null;");
+        p.file("20261027120000_rename.sql", "alter table users rename constraint users_tags_not_null to tags_required; alter table users rename constraint users_id_not_null to id_required;");
+        assert_eq!(p.dry_run_saying().await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    }
+
+    pub async fn a_pending_primary_key_supplies_a_new_not_null(mut p: P) {
+        p.file("20261027100000_users.sql", "create table users (id int, tenant int);");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.file("20261027110000_key.sql", "alter table users add primary key (id, tenant); alter table users rename constraint users_id_not_null to required; alter table users rename constraint users_tenant_not_null to tenant_required;");
+        assert_eq!(p.dry_run_saying().await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("comment on constraint required on users is null").await;
+    }
+
+    pub async fn dev_remembers_the_local_not_null_name_after_two_pushes(p: P) {
+        after_two_pushes(p, "", false).await;
+    }
+
+    pub async fn a_pending_schema_move_preserves_the_not_null_rename_source(p: P) {
+        after_two_pushes(p, "", true).await;
+    }
+
+    pub async fn an_unqualified_not_null_rename_follows_the_search_path_after_a_move(mut p: P) {
+        p.linear();
+        let (users, fill, rename) = ("20261027100000_users.sql", "20261027110000_fill.sql", "20261027120000_rename.sql");
+        p.exec(&format!("alter database {} set search_path = app, public", p.name)).await;
+        p.schema("create schema app; create table app.users (first_name text not null);");
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.exec("insert into app.users values ('before')").await;
+        p.file(users, "create schema app; create table app.users (given text not null); alter table app.users rename column given to first_name;");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        let moved = "create table if not exists app.users (first_name text not null); update app.users set first_name = upper(first_name); alter table app.users set schema public;";
+        p.file(fill, moved);
+        p.file(rename, "alter table users rename constraint users_given_not_null to customer_required;");
+        p.schema("create schema app; create table public.users (first_name text constraint customer_required not null);");
+        let dev = P::new(p.d).await.unwrap();
+        dev.exec(&format!("alter database {} set search_path = app, public", dev.name)).await;
+        let live = std::mem::replace(&mut p.url, dev.url.clone());
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.url = live;
+        p.output();
+        let dry = p.dry_run().await;
+        let deploy = p.migrate().await;
+        assert_eq!(p.history().await, [users], "{}", p.peek());
+        assert_eq!((dry, deploy), (1, 1), "{}", p.peek());
+        assert_eq!(p.dev().await, 1, "{}", p.peek());
+        assert_has!(p.output(), "users_given_not_null");
+        assert_eq!(p.rows("select first_name from app.users").await[0].text("first_name"), "before");
+
+        // Reusing the vacated name hides the moved table again.
+        p.file(fill, &format!("{moved} create table if not exists users (given text not null);"));
+        p.schema("create schema app; create table public.users (first_name text not null); create table app.users (given text constraint customer_required not null);");
+        p.lock(&[users, fill, rename]);
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("comment on constraint customer_required on app.users is null").await;
+        assert_eq!(p.rows("select first_name from public.users").await[0].text("first_name"), "BEFORE");
+    }
+
+    pub async fn a_not_null_rename_reads_the_table_name_as_postgres_stores_it(mut p: P) {
+        p.linear();
+        let (users, fill, rename) = ("20261027100000_users.sql", "20261027110000_fill.sql", "20261027120000_rename.sql");
+        // The next character takes two bytes and doesn't fit in the remaining byte.
+        let table = "t".repeat(62);
+        let original = "u".repeat(48);
+        let expected = format!("{original}_given_not_null");
+        assert_eq!(expected.len(), 63);
+        p.schema(&format!("create table {table} (first_name text not null);"));
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.exec(&format!("insert into {table} values ('before')")).await;
+        p.file(users, &format!("create table {original} (given text not null); alter table {original} rename column given to first_name; alter table {original} rename to {table};"));
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.file(fill, &format!("update {table} set first_name = upper(first_name);"));
+        p.schema(&format!("create table {table} (first_name text constraint customer_required not null);"));
+        for suffix in ["", "_extra"] {
+            p.file(rename, &format!("alter table public.\"{table}éé\" rename constraint {expected}{suffix} to customer_required;"));
+            p.lock(&[users, fill, rename]);
+            p.output();
+            let dry = p.dry_run().await;
+            let deploy = p.migrate().await;
+            assert_eq!(p.history().await, [users], "{}", p.peek());
+            assert_eq!((dry, deploy), (1, 1), "{}", p.peek());
+            assert!(p.output().contains(&expected));
+            assert_eq!(p.rows(&format!("select first_name from {table}")).await[0].text("first_name"), "before");
+        }
+    }
+
+    pub async fn dropping_several_tables_releases_each_not_null_name(p: P) {
+        replace_after_drop(p, "").await;
+    }
+
+    pub async fn a_single_drop_resolves_all_not_null_sources_before_removing_any(mut p: P) {
+        p.linear();
+        let (users, fill, rename) = ("20261027100000_users.sql", "20261027110000_fill.sql", "20261027120000_rename.sql");
+        p.exec(&format!("alter database {} set search_path = public, app", p.name)).await;
+        p.schema("create schema app; create table public.users (id int); create table app.users (first_name text not null);");
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.exec("insert into app.users values ('before')").await;
+        p.file(users, "create schema app; create table public.users (id int); create table app.users (given text not null); alter table app.users rename column given to first_name;");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.file(fill, "update app.users set first_name = upper(first_name); drop table if exists public.users, users;");
+        p.file(rename, "alter table users rename constraint users_given_not_null to customer_required;");
+        p.schema("create schema app; create table app.users (first_name text constraint customer_required not null);");
+        p.lock(&[users, fill, rename]);
+        p.output();
+        let dry = p.dry_run().await;
+        let deploy = p.migrate().await;
+        assert_eq!(p.history().await, [users], "{}", p.peek());
+        assert_eq!((dry, deploy), (1, 1), "{}", p.peek());
+        assert_has!(p.output(), "users_given_not_null");
+        assert_eq!(p.rows("select first_name from app.users").await[0].text("first_name"), "before");
+        p.exec("alter table app.users rename constraint users_first_name_not_null to users_given_not_null").await;
+        assert_eq!(p.history_push().await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "BEFORE");
+    }
+
+    pub async fn a_conditional_replacement_after_a_multi_table_drop_has_its_own_not_null(p: P) {
+        replace_after_drop(p, "if not exists").await;
+    }
+
+    async fn replace_after_drop(mut p: P, condition: &str) {
+        p.linear();
+        let (users, replace, rename) = ("20261027100000_users.sql", "20261027110000_replace.sql", "20261027120000_rename.sql");
+        p.schema("create table logs (id int); create table users (first_name text not null);");
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.file(users, "create table logs (id int); create table users (given text not null); alter table users rename column given to first_name;");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.file(replace, &format!("drop table if exists logs, public.users; create table {condition} users (given text not null);"));
+        p.file(rename, "alter table users rename constraint users_given_not_null to customer_required;");
+        p.schema("create table users (given text constraint customer_required not null);");
+        p.lock(&[users, replace, rename]);
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.history().await, [users, replace, rename]);
+        p.exec("comment on constraint customer_required on users is null").await;
+    }
+
+    pub async fn adding_an_existing_column_does_not_supply_its_not_null_name(p: P) {
+        after_two_pushes(p, "alter table users add column if not exists first_name text default '' not null;", false).await;
+    }
+
+    pub async fn setting_not_null_again_does_not_supply_its_name(p: P) {
+        after_two_pushes(p, "alter table users alter column first_name set not null;", false).await;
+    }
+
+    async fn after_two_pushes(mut p: P, prefix: &str, move_schema: bool) {
+        p.linear();
+        p.file("20261027100000_users.sql", "create table users (id int primary key);");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.schema("create table users (id int primary key, given text default '' not null);");
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.exec("insert into users values (1, 'kept')").await;
+        p.schema("create table users (id int primary key, first_name text default '' not null);");
+        assert_eq!(p.db_push_with(&push(&[], &[("users.given", "first_name")], false)).await, 0, "{}", p.peek());
+        p.exec("comment on constraint users_given_not_null on users is null").await;
+        // The migration adds the column under its final name, unlike the two pushes.
+        p.file("20261027110000_add.sql", "alter table users add column first_name text default '' not null;");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        assert_eq!(p.status().await, 0, "{}", p.peek());
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "kept");
+
+        // A later migration names the replay's constraint. The first migration must
+        // not commit its update before the second fails on this database's name.
+        let before = p.history().await;
+        let (create, moved, table) = if move_schema {
+            ("create schema archive;", "alter table customers set schema archive;", "archive.customers")
+        } else {
+            ("", "", "public.customers")
+        };
+        p.file("20261027120000_fill.sql", &format!("{prefix} alter table users add column if not exists other text default '' not null, alter column first_name set default 'x'; update users set first_name = upper(first_name); alter table users rename to customers; {create} {moved}"));
+        p.file("20261027130000_required.sql", &format!("alter table only {table} rename constraint users_first_name_not_null to customer_required; alter table {table} rename constraint users_other_not_null to other_required;"));
+        p.schema(&format!("{create} create table {table} (id int constraint users_pkey primary key, first_name text default 'x' constraint customer_required not null, other text default '' constraint other_required not null);"));
+        let dev = P::new(p.d).await.unwrap();
+        let live = std::mem::replace(&mut p.url, dev.url.clone());
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.url = live;
+        p.output();
+        let dry = (p.dry_run().await, p.output());
+        let deploy = (p.run(async |o, log| reylo_migrate::named_url(reylo_migrate::NamedUrl::Other, reylo_migrate::deploy(o, log)).await).await, p.output());
+        assert_has!(&deploy.1, "    reylo migrate history push --url <url>");
+        assert_has!(&deploy.1, "    reylo migrate deploy --url <url>");
+        assert_eq!(p.history().await, before, "{deploy:?}");
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "kept");
+        for (code, out) in [dry, deploy] {
+            assert_eq!(code, 1, "{out}");
+            assert_has!(&out, "users_first_name_not_null");
+            assert_has!(out, "reylo migrate history push");
+        }
+        assert_eq!(p.dev().await, 1, "{}", p.peek());
+        assert_has!(p.output(), "users_first_name_not_null");
+        assert_eq!(p.history().await, before);
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "kept");
+        p.exec("alter table users rename constraint users_given_not_null to users_first_name_not_null").await;
+        assert_eq!(p.history_push().await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.rows(&format!("select first_name from {table}")).await[0].text("first_name"), "KEPT");
+    }
+
+    pub async fn a_pending_replacement_table_has_its_own_not_null_names(mut p: P) {
+        p.file("20261027100000_users.sql", "create table users (id int);");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.file("20261027110000_archive.sql", "alter table users alter column id set not null; alter table users rename constraint users_id_not_null to id_required; alter table users rename to archived_users; create table users (first_name text not null);");
+        p.file("20261027120000_required.sql", "alter table users rename constraint users_first_name_not_null to required;");
+        assert_eq!(p.dry_run_saying().await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("comment on constraint required on users is null").await;
+    }
+
+    pub async fn an_unexplained_not_null_name_cannot_erase_recorded_history(mut p: P) {
+        p.linear();
+        let (users, name, fill) = ("20261027100000_users.sql", "20261027110000_name.sql", "20261027120000_fill.sql");
+        p.file(users, "create table users (first_name text not null);");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.exec("insert into users values ('before')").await;
+        p.file(name, "alter table users rename constraint users_first_name_not_null to first_name_not_null;");
+        p.file(fill, "update users set first_name = first_name || '!';");
+        p.schema("create table users (first_name text constraint first_name_not_null not null);");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        assert_eq!(p.status().await, 0, "{}", p.peek());
+        let rename = "alter table users rename constraint first_name_not_null to given_name_not_null;";
+        p.exec(rename).await;
+        p.output();
+        assert_eq!(p.status().await, 1, "{}", p.peek());
+        let out = p.output();
+        assert!(out.contains("first_name_not_null") && out.contains("given_name_not_null"), "{out}");
+        assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+        assert_has!(p.output(), "This database was changed outside its migrations");
+        assert_eq!(p.history_push().await, 1, "{}", p.peek());
+        let out = p.output();
+        assert!(out.contains("first_name_not_null") && out.contains("given_name_not_null"), "{out}");
+        assert_eq!(p.history().await, [users, name, fill]);
+        assert_eq!(p.locked(), [users, name, fill]);
+
+        // Renaming a file doesn't take away the evidence of what ran.
+        let renamed = "20261027110000_renamed.sql";
+        std::fs::rename(p.dir.join("migrations").join(name), p.dir.join("migrations").join(renamed)).unwrap();
+        p.lock(&[users, renamed, fill]);
+        assert_eq!(p.history_push().await, 1, "{}", p.peek());
+        assert_eq!(p.history().await, [users, name, fill]);
+        std::fs::rename(p.dir.join("migrations").join(renamed), p.dir.join("migrations").join(name)).unwrap();
+
+        // A future migration naming it but also making an index that's missing isn't a match.
+        let later = "20261027130000_later.sql";
+        let index = "create index by_name on users (first_name);";
+        p.file(later, &format!("{rename} {index}"));
+        p.lock(&[users, name, fill, later]);
+        p.schema(&format!("create table users (first_name text constraint given_name_not_null not null); {index}"));
+        assert_eq!(p.history_push().await, 1, "{}", p.peek());
+        assert_eq!(p.history().await, [users, name, fill]);
+        assert_eq!(p.locked(), [users, name, fill, later]);
+        p.exec(index).await;
+        assert_eq!(p.history_push().await, 0, "{}", p.peek());
+        assert_eq!(p.history().await, [users, name, fill, later]);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select first_name from users").await[0].text("first_name"), "before!");
+    }
+
+    pub async fn not_null_names_disambiguate_rewinds_and_are_checked_on_push(mut p: P) {
+        let base = "create table users (id int primary key, f text default '' constraint first_name_not_null not null, l text default '' not null, email text, bio text, status text);";
+        let edit = "20261027110000_names.sql";
+        p.file("20261027100000_users.sql", base);
+        p.file(edit, "alter table users rename column f to given; alter table users rename column l to family;");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.exec("insert into users values (1, 'one', 'two')").await;
+        std::fs::remove_file(p.dir.join("migrations").join(edit)).unwrap();
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        let rows = p.rows("select f, l from users").await;
+        assert_eq!((rows[0].text("f"), rows[0].text("l")), ("one", "two"));
+
+        // Even the two names change. The recorded column renames still leave both values intact.
+        p.file(edit, "alter table users rename to members; alter table members rename column f to given; alter table members rename column l to family; alter table members rename constraint first_name_not_null to given_name_not_null; alter table members rename constraint users_l_not_null to members_family_not_null;");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        std::fs::remove_file(p.dir.join("migrations").join(edit)).unwrap();
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        let rows = p.rows("select f, l from users").await;
+        assert_eq!((rows[0].text("f"), rows[0].text("l")), ("one", "two"));
+
+        p.file(edit, "alter table users rename constraint first_name_not_null to given_name_not_null;");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.file(edit, "alter table users rename constraint first_name_not_null to full_name_not_null;");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.schema(&base.replace("first_name_not_null", "display_name_not_null"));
+        p.output();
+        assert_eq!(p.dev_then_push().await, 0, "{}", p.peek());
+        let out = p.output();
+        assert!(out.contains("rename constraint full_name_not_null to display_name_not_null") && !out.contains("and its migrations"), "{out}");
+        p.exec("comment on constraint display_name_not_null on users is null").await;
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "display", &Default::default(), log).await).await, 0, "{}", p.peek());
+        p.output();
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        assert_has!(p.output(), "recorded: already in place");
+
+        // A pushed column may already hold data before its migration gives the not null a name.
+        let pushed = base.replace("first_name_not_null", "display_name_not_null").replace("status text", "status text, note text default '' not null");
+        p.schema(&pushed);
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.exec("update users set note = 'keep'").await;
+        p.schema(&pushed.replace("note text default '' not null", "note text default '' constraint note_text_not_null not null"));
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "note", &Default::default(), log).await).await, 0, "{}", p.peek());
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.exec("comment on constraint note_text_not_null on users is null").await;
+        assert_eq!(p.rows("select note from users").await[0].text("note"), "keep");
     }
 
     /// The role a hosted Postgres gives (Neon's, Supabase's): it may create databases and is no
@@ -8031,6 +10183,14 @@ mod adversarial {
         // command that lets them make it, which this role, which may create roles, may run itself.
         let said = p.output();
         assert_has!(said.clone(), r"(?m)^» Shadow databases leave out the schema timescale_functions and public\.create_playground\(\), owned here by \S+ \(a role madv_rolemaker can't act as\)\. This matters only to a migration that uses one of them, which fails in a shadow database\.$");
+        // A Rust caller gets the text alone, even where the command also prints a fix.
+        let mut target = Db::connect(&p.url, &p.dir).await.unwrap();
+        let server = Server::open(&mut target, &p.url, None).await.unwrap();
+        let text: Option<&str> = server.note();
+        let line = format!("» {}", text.unwrap());
+        assert!(said.lines().any(|l| l == line), "{said}");
+        server.close().await;
+        target.close().await;
         if made {
             assert_has!(said.clone(), r"(?m)^    reylo run (--url <url> )?'grant reylo_platform to madv_rolemaker( with set true)?'$");
         } else {
@@ -10043,7 +12203,7 @@ mod adversarial {
             create table a.w (id int not null, constraint w_pk primary key (id));",
         );
         p.output();
-        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_eq!(p.dry_run_saying().await, 0, "{}", p.peek());
         let out = p.output();
         assert_has!(&out, r"_key\.sql\n      ! checks every row of t for a null in id while it blocks reads and writes to it");
         assert_has!(&out, r"_r_key\.sql\n      ! checks every row of r for a null in id while it blocks reads and writes to it");
@@ -10084,6 +12244,20 @@ mod adversarial {
             // A table the file makes, under a name none there has.
             ("create table app.users (id int, n int);\ncreate index i on app.users (n);", vec![]),
             ("create table public.logs (n int);\ncreate index i on public.logs (n);", vec![]),
+            // One made under the name of one there takes its writes, whatever it holds.
+            ("drop table orders;\ncreate table orders (id int, n int);\ncreate index i on orders (n);", vec!["builds an index on orders while it blocks writes to it"]),
+            ("drop table orders;\ncreate table orders as select id, n from users;\ncreate index i on orders (n);", vec!["builds an index on orders while it blocks writes to it"]),
+            ("create table fresh as select id, n from orders;\ndrop table orders;\nalter table fresh rename to orders;\ncreate index i on orders (n);", vec!["builds an index on orders while it blocks writes to it"]),
+            ("create table fresh as select id, n from orders;\nalter table orders rename to was;\ndrop table was;\nalter table fresh rename to orders;\ncreate index i on orders (n);", vec!["builds an index on orders while it blocks writes to it"]),
+            // The check that proves a column not null proves nothing once it is dropped, first in its
+            // statement wherever that writes it, nor before it is validated, last in its own.
+            ("alter table gated validate constraint gated_n;\nalter table gated drop constraint gated_n, alter column n set not null;", vec!["checks every row of gated for a null in n while it blocks reads and writes to it"]),
+            ("alter table gated validate constraint gated_n;\nalter table gated alter column n set not null, drop constraint gated_n;", vec!["checks every row of gated for a null in n while it blocks reads and writes to it"]),
+            ("alter table gated validate constraint gated_n, alter column n set not null;", vec!["checks every row of gated while it blocks reads and writes to it", "checks every row of gated for a null in n while it blocks reads and writes to it"]),
+            ("alter table gated add column note text, validate constraint gated_n;", vec!["checks every row of gated while it blocks reads and writes to it"]),
+            ("alter table gated validate constraint gated_n;", vec![]),
+            ("alter table orders add column qty int default 1 check (qty > 0);", vec!["checks every row of orders against column qty's constraints while it blocks reads and writes to it"]),
+            ("alter table orders add column qty int default 1 check (qty > 0) not enforced;", vec![]),
             // One name, two tables, one of them there before.
             ("alter table app.logs set schema public;\ncreate table app.logs (n int);\ncreate index i on logs (n);", vec!["builds an index on app.logs while it blocks writes to it"]),
             ("alter table app.logs set schema public;\ncreate table app.logs (n int);\ncreate index i on public.logs (n);", vec!["builds an index on app.logs while it blocks writes to it"]),
@@ -10123,7 +12297,7 @@ mod adversarial {
             ("set local search_path = app, public;\ncreate table events_1 partition of events for values from (1) to (10);", vec!["may read every row of app.events_rest, the default partition, for rows of the new bound while it blocks reads and writes to app.events and its partitions"]),
             // Said on a doubt, though nothing blocks: the statement is on a table the file made, whose
             // name one there before has or had, or on one there before whose name the file gave another.
-            ("create table public.logs (n int);\nset local search_path = app, public;\ntruncate logs;", vec!["rewrites app.logs, copying every row while it blocks reads and writes to it"]),
+            ("create table public.logs (n int);\nset local search_path = app, public;\ntruncate logs;", vec![]),
             ("alter table app.logs set schema public;\ncreate table app.logs (n int);\ncreate index i on app.logs (n);", vec!["builds an index on app.logs while it blocks writes to it"]),
             ("create table public.logs (n int);\nset local search_path = public, app;\ncreate index i on logs (n);", vec!["builds an index on app.logs while it blocks writes to it"]),
             ("create temp table users (n int) on commit drop;\ncreate index i on users (n);", vec!["builds an index on users while it blocks writes to it"]),
@@ -10159,7 +12333,7 @@ mod adversarial {
             }
             p.file("20261027110000_hand.sql", sql);
             p.output();
-            p.dry_run().await;
+            p.dry_run_saying().await;
             let out = p.output();
             let said: Vec<&str> = out.lines().filter(|l| l.contains("while it blocks") || l.contains("while an earlier")).map(|l| l.trim().trim_start_matches("! ")).collect();
             assert_eq!(said, says, "{sql}\n{out}");
@@ -10220,12 +12394,12 @@ mod adversarial {
         p.file("20261027110000_reindex.sql", "reindex index concurrently users_n;");
         p.file("20261027120000_reindex_table.sql", "reindex table concurrently users;");
         p.output();
-        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_eq!(p.dry_run_saying().await, 0, "{}", p.peek());
         let out = p.output();
         assert!(out.contains("2 pending") && !out.contains(" It "), "{out}");
         // One that turns the option off builds the index again under a lock that blocks writes.
         p.file("20261027130000_reindex_off.sql", "reindex (concurrently false) index users_n;");
-        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_eq!(p.dry_run_saying().await, 0, "{}", p.peek());
         assert_has!(p.output(), r"_reindex_off\.sql\n      ! builds users_n again");
     }
 
@@ -10540,7 +12714,7 @@ mod adversarial {
         p.exec(&format!("insert into __reylo_migrations (name, sql, applied_at) values ('20261027110000_index.sql', '{build}', null)")).await;
         p.exec(build).await;
         p.output();
-        p.dry_run().await;
+        p.dry_run_saying().await;
         let out = p.output();
         assert_has!(&out, r"! Postgres finished 20261027110000_index\.sql after the run that started it was interrupted");
         assert_has!(&out, r"20261027130000_y\.sql\n(      ! [^\n]*\n)*      ✗ fails on this database: 1 row has nulls in t\.y\n");
@@ -10686,13 +12860,15 @@ mod adversarial {
             assert!(sql.contains(part), "{part} in:\n{sql}");
         }
         assert!(!sql.lines().any(|l| !l.starts_with("--") && (l.contains("create") || l.contains("drop"))), "{sql}");
+        // But not its columns' not nulls, which Postgres 18 names after the table too: those names are
+        // Postgres's, and Postgres 17 and older keep none, so a rename of one would fail there.
+        assert!(!sql.contains("_not_null"), "{sql}");
         p.output();
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         p.exec("insert into accounts (email) values ('d')").await;
         assert_eq!(p.rows("select id from accounts where email = 'd'").await[0].text("id"), "4");
-        // And its columns' not nulls, which Postgres 18 names after the table too.
         for r in p.rows("select conname from pg_constraint where conrelid = 'accounts'::regclass and contype = 'n'").await {
-            assert!(r.text("conname").starts_with("accounts_"), "{} kept the old table's name", r.text("conname"));
+            assert!(r.text("conname").starts_with("users_"), "{} was renamed", r.text("conname"));
         }
         p.output();
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
@@ -10856,18 +13032,18 @@ mod adversarial {
         // One that names the partition retention dropped fails as the deploy would.
         p.file("20261027110000_more.sql", "create index events_2024_id on events_2024 (id);");
         p.output();
-        assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+        assert_eq!(p.dry_run_saying().await, 1, "{}", p.peek());
         assert_has!(p.output(), r#"Migration 20261027110000_more\.sql fails on this database's partitions[\s\S]*relation "events_2024" does not exist"#);
         // So does one whose partition overlaps one the app made.
         p.file("20261027110000_more.sql", "create table events_mid_2025 partition of events for values from ('2025-06-01') to ('2025-07-01');");
         p.output();
-        assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+        assert_eq!(p.dry_run_saying().await, 1, "{}", p.peek());
         assert_has!(p.output(), r"fails on this database's partitions[\s\S]*overlap");
         // And one that doesn't depend on them is tried and passes.
         p.schema(&format!("{schema} create index events_at on events (at);"));
         p.file("20261027110000_more.sql", "create index events_at on events (at);");
         p.output();
-        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_eq!(p.dry_run_saying().await, 0, "{}", p.peek());
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
     }
 
@@ -11399,7 +13575,7 @@ create trigger kids_note after insert on kids begin update parents set name = na
         p.schema(hashed);
         let out = keep_the_rows(&mut p, "partition_users", &[]).await;
         kept(&mut p).await;
-        assert_has!(&out, r"✗ Postgres can't make users a partitioned table in place\n  A table is partitioned only when it's created, so this migration drops users and its rows to create it again\.\n  To keep the rows, add this SQL to the generated migration:\n    -- at the top\n    lock table users in exclusive mode;\n    create table users_rows as select \* from users;\n    -- right after it creates users and its partitions\n    insert into users \(id, name\) overriding system value select id, name from users_rows;\n    select setval\(pg_get_serial_sequence\('users', 'id'\), coalesce\(\(select max\(id\)::numeric \+ 1 from users having max\(id\)::numeric \+ 1 between seqmin and seqmax and max\(id\)::numeric \+ 1 > seqstart\), seqstart\)::bigint, false\) from pg_sequence where seqrelid = pg_get_serial_sequence\('users', 'id'\)::regclass;\n    drop table users_rows;\n  To write it, dropping the rows:\n    reylo migrate new partition_users --drop users\n");
+        assert_has!(&out, r"✗ Postgres can't make users a partitioned table in place\n  A table is partitioned only when it's created, so this migration drops users and its rows to create it again\.\n  To keep the rows, add this SQL to the generated migration:\n    -- at the top\n    -- blocks writes: users\n    lock table users in exclusive mode;\n    create table users_rows as select \* from users;\n    -- right after it creates users and its partitions\n    insert into users \(id, name\) overriding system value select id, name from users_rows;\n    select setval\(pg_get_serial_sequence\('users', 'id'\), coalesce\(\(select max\(id\)::numeric \+ 1 from users having max\(id\)::numeric \+ 1 between seqmin and seqmax and max\(id\)::numeric \+ 1 > seqstart\), seqstart\)::bigint, false\) from pg_sequence where seqrelid = pg_get_serial_sequence\('users', 'id'\)::regclass;\n    drop table users_rows;\n  To write it, dropping the rows:\n    reylo migrate new partition_users --drop users\n");
         // Made plain again: its partitions go first, so the copy at the top is what keeps the rows.
         p.schema(plain);
         let out = keep_the_rows(&mut p, "unpartition", &[]).await;
@@ -11577,6 +13753,12 @@ create trigger kids_note after insert on kids begin update parents set name = na
         p.output();
         let q = P::new(p.d).await.unwrap();
         p.url = q.url.clone();
+        // That database has the table, whose rows the check reads.
+        let moving = std::fs::read_to_string(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(p.migrate_unchecked().await, 0, "{}", p.peek());
+        std::fs::write(&file, moving).unwrap();
+        p.output();
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
         assert_has!(p.output(), r"reads every row of log while it blocks writes to it, to move a sequence past them");
     }

@@ -93,6 +93,8 @@ How Reylo uses your client:
 
 Reylo asks your live ClickHouse server to [`DESCRIBE`](https://clickhouse.com/docs/sql-reference/statements/describe-table) each query and reads every column's exact type without executing it. ClickHouse evaluates scalar subqueries during `DESCRIBE`, so Reylo also describes queries with every table treated as empty. Each column takes whichever type holds both results, or `unknown` if neither does.
 
+Each type-check request times out after 60 seconds, with no setting to change it. If a slow scalar subquery hits that limit, only that file fails while the rest still type-check. Make the subquery read fewer rows, or type-check against a database with the same schema and less data.
+
 ClickHouse folds constant calls during type checking. Reylo types executable, WebAssembly and AI functions only when an argument cannot fold to a constant. In a statement, use ClickHouse's built-in `materialize(…)`:
 
 ```sql dialect="clickhouse"

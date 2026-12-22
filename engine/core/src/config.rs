@@ -21,9 +21,14 @@ use std::collections::{BTreeMap, HashMap};
 /// when its command is `[reylo, generate:<name>, ...]`.
 pub const BUILTIN_GENERATORS: &[&str] = &["typescript", "rust-sqlx"];
 
+pub type Project = ProjectSettings<Migrate>;
+
+// The file also carries settings only the migration CLI consumes. Keep them off the
+// public Migrate literal, without a second parse or a second list of project keys.
+#[doc(hidden)]
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Project {
+pub struct ProjectSettings<M: Default + PartialEq> {
     /// The published schema an editor validates the file against; no host reads it.
     #[serde(rename = "$schema", default, skip_serializing)]
     pub schema: Option<yaml_serde::Value>,
@@ -68,8 +73,8 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "Js::is_empty")]
     pub js: Js,
     /// Reylo Migrate's settings.
-    #[serde(default, skip_serializing_if = "Migrate::is_empty")]
-    pub migrate: Migrate,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub migrate: M,
     /// Third-party code generators run by `reylo generate`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "deserialize_generators")]
     pub generators: BTreeMap<String, Vec<String>>,
@@ -123,10 +128,37 @@ impl Js {
     }
 }
 
-/// Reylo Migrate's settings.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Migrate {
+// The CLI reads one extra key. Keep the other fields identical and deserialize them
+// directly: serde's flatten buffers their values and loses the YAML path and source
+// position of a bad variable (including those in migrate.exclude).
+macro_rules! migrate_settings {
+    ($($field:tt)*) => {
+        /// Reylo Migrate's settings.
+        #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct Migrate {
+            $($field)*
+        }
+
+        #[derive(Default, PartialEq, Deserialize, Serialize)]
+        #[serde(deny_unknown_fields)]
+        struct MigrationFile {
+            $($field)*
+            #[serde(default, skip_serializing, deserialize_with = "typed")]
+            allow: Option<RuleExceptions>,
+        }
+    };
+}
+
+#[derive(PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase", expecting = "all or a list of rule names")]
+enum RuleExceptions {
+    All,
+    #[serde(untagged)]
+    Names(Vec<String>),
+}
+
+migrate_settings! {
     /// The schema the migrations are to reach, as SQL, in place of `schema.sql`: each `${VAR}` in it
     /// replaced as in `direct_url`, and each `$(command)` by what the command prints, so that a
     /// command can write the schema (`$(npx drizzle-kit export)`, `$(cat a.sql b.sql)`). Kept here as
@@ -142,10 +174,8 @@ pub struct Migrate {
     pub strict_checks: Option<bool>,
 }
 
-impl Migrate {
-    fn is_empty(&self) -> bool {
-        self.schema.is_none() && self.exclude.is_empty() && self.strict_checks.is_none()
-    }
+fn is_default<M: Default + PartialEq>(value: &M) -> bool {
+    value == &M::default()
 }
 
 /// Deserializes `generators:` as `name -> argv list`, each command read where it stands, so that an
@@ -436,15 +466,22 @@ pub fn parse(text: &str) -> Result<Project, ConfigError> {
 /// written and is named in [`Project::unset`], so that a host refuses it only where it reads the
 /// key; a value that isn't text can't keep it so, and the file is refused, naming the variable.
 pub fn read(text: &str, variables: Variables) -> Result<Project, ConfigError> {
+    read_with_rules(text, variables).map(|(project, _)| project)
+}
+
+/// The same read, also keeping the CLI's schema rule exceptions. An empty list
+/// checks every rule; `None` disables the checks (`migrate.allow: all`).
+#[doc(hidden)]
+pub fn read_with_rules(text: &str, variables: Variables) -> Result<(Project, Option<Vec<String>>), ConfigError> {
     if blank(text) {
-        return Ok(Project::default());
+        return Ok((Project::default(), Some(Vec::new())));
     }
-    let (masked, project) = Masked::parse::<Project>(text, variables)?;
+    let (masked, project) = Masked::parse::<ProjectSettings<MigrationFile>>(text, variables)?;
     // The generators as the file writes them, so that a variable set empty refuses only the command that runs it.
     validate_generators(text, &project.generators).map_err(|e| ConfigError { message: masked.written(&e.message), ..e })?;
-    let mut project = masked.substituted(project, variables)?;
+    let (mut project, allow) = masked.substituted(project, variables)?;
     project.unset.retain(|_, names| !names.is_empty());
-    Ok(project)
+    Ok((project, allow))
 }
 
 /// The `.env` files the file names under `env`, each `${VAR}` in them read from the environment
@@ -857,7 +894,7 @@ impl Masked {
     /// only other hosts read: the environment's, then the files', and for `env` the environment's
     /// alone; a command key's left as written for its host. The keys of a mapping are given back as
     /// written.
-    fn substituted(&self, project: Project, variables: Variables) -> Result<Project, ConfigError> {
+    fn substituted(&self, project: ProjectSettings<MigrationFile>, variables: Variables) -> Result<(Project, Option<Vec<String>>), ConfigError> {
         fn walk(value: &mut yaml_serde::Value, key: &str, text: &mut dyn FnMut(&str, &str) -> String, name: &dyn Fn(&str) -> String) {
             use yaml_serde::Value;
             match value {
@@ -905,10 +942,16 @@ impl Masked {
                 walk(value, key, &mut text, &name);
             }
         }
+        let mut project = project;
+        let allow = match project.migrate.allow.take() {
+            None => Some(Vec::new()),
+            Some(RuleExceptions::All) => None,
+            Some(RuleExceptions::Names(rules)) => Some(rules.iter().map(|rule| text("migrate.allow", rule)).collect()),
+        };
         let mut value = yaml_serde::to_value(&project).expect("the project serializes");
         walk(&mut value, "", &mut text, &name);
         let own: Project = yaml_serde::from_value(value).map_err(|e| ConfigError { message: message(&e), start: 0, end: 0, unset: None })?;
-        Ok(Project { schema, rest, api, unset, ..own })
+        Ok((Project { schema, rest, api, unset, ..own }, allow))
     }
 }
 
@@ -976,6 +1019,19 @@ mod tests {
         let on = parse("migrate:\n  strict_checks: true\n").unwrap();
         assert_eq!(on.migrate.strict_checks, Some(true));
         assert!(parse("migrate:\n  strict_checks: always\n").is_err());
+        let (_, rules) = read_with_rules("migrate:\n  allow: [missing-primary-key, int-key]\n", Variables::default()).unwrap();
+        assert_eq!(rules.unwrap(), ["missing-primary-key", "int-key"]);
+        let (project, rules) = read_with_rules("migrate:\n  allow: [${RULE:-int-key}]\n  strict_checks: true\n", Variables::default()).unwrap();
+        assert_eq!(rules.unwrap(), ["int-key"]);
+        assert_eq!(project.migrate, Migrate { schema: None, exclude: Exclude::default(), strict_checks: Some(true) });
+        assert!(parse("migrate:\n  allow: true\n").is_err());
+        assert!(parse("migrate: { allow: any }").is_err());
+        for text in ["", "migrate: {}", "migrate: { allow: [] }"] {
+            assert_eq!(read_with_rules(text, Variables::default()).unwrap().1, Some(vec![]));
+        }
+        for text in ["migrate: { allow: all }", "migrate:\n  allow: ${RULES:-all}\n"] {
+            assert_eq!(read_with_rules(text, Variables::default()).unwrap().1, None);
+        }
         assert!(parse("migrate:\n  lock: true\n").is_err(), "the lock is always kept, and needs no setting");
         assert_eq!(parse("shadow_url: null\n").unwrap().shadow_url, None, "null is the default the docs show");
     }
@@ -1173,7 +1229,7 @@ mod tests {
 
     #[test]
     fn a_value_that_is_not_text_is_refused_naming_the_variable_it_needs() {
-        for (text, key) in [("migrate:\n  strict_checks: ${STRICT}\n", "migrate.strict_checks"), ("js:\n  codecs:\n    decimal: ${DECIMAL}\n", "js.codecs.decimal"), ("migrate:\n  exclude: { tables: ${TABLES} }\n", "migrate.exclude.tables"), ("allow_untyped_params: ${A:-${B}}\n", "allow_untyped_params")] {
+        for (text, key) in [("migrate:\n  strict_checks: ${STRICT}\n", "migrate.strict_checks"), ("js:\n  codecs:\n    decimal: ${DECIMAL}\n", "js.codecs.decimal"), ("migrate:\n  exclude: { tables: ${TABLES} }\n", "migrate.exclude.tables"), ("migrate:\n  allow: ${RULES}\n", "migrate.allow"), ("allow_untyped_params: ${A:-${B}}\n", "allow_untyped_params")] {
             let e = parse(text).unwrap_err();
             assert!(text[e.start..e.end].starts_with("${"), "{text}: {}", &text[e.start..e.end]);
             assert_eq!(e.unset.map(|u| u.key), Some(key.to_string()), "{text}");

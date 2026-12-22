@@ -20,7 +20,7 @@ import { refusedLogin, Unreachable } from "../src/connection.ts";
 import { defineQuery } from "../src/index.ts";
 import { nativeBinary } from "../src/native.ts";
 import { moduleTypes } from "../src/module-types.ts";
-import { DRIVERS, PG, clickhouseAccount, clickhouseDatabase, clickhouseLive, mysqlAccount, mysqlDatabase, mysqlLive, postgresDatabase } from "./helpers.ts";
+import { DRIVERS, PG, clickhouseAccount, clickhouseDatabase, clickhouseLive, mysqlAccount, mysqlDatabase, mysqlLive, pgLive, postgresDatabase } from "./helpers.ts";
 
 // A throwaway Postgres server for the tests that need one, never a database anyone uses: each such
 // test makes a database of its own there and drops it after. The driver is the labs', never the
@@ -1467,6 +1467,35 @@ test("a parameter written more than once is one parameter, bound at each use; a 
     for (const session of Session.opened()) await session.close();
   }
 });
+
+// Each client refuses, or can't read the server's answer to, one statement: mysql_async one that
+// holds a `:name` beside a `?`, tokio-postgres one that holds a NUL, and ClickHouse quotes a value's
+// bytes in its error. The server never went away, so the next file is analyzed as ever.
+for (const { on, skip, database, file, refused } of [
+  { on: "MySQL", skip: mysqlLive, database: () => mysqlDatabase("reylo_refused", "create table comments (post_id bigint not null, body text not null)"), file: "insert into comments (post_id, body)\nvalues ::rows(:comments);", refused: { message: /near '::rows\(\?\)' at line 2 \(ER_PARSE_ERROR\)$/, at: "::rows" } },
+  { on: "Postgres", skip: pgLive, database: () => postgresDatabase("reylo_refused"), file: "select 'a\0b' as x", refused: { message: /embedded null/ } },
+  { on: "ClickHouse", skip: clickhouseLive, database: () => clickhouseDatabase("reylo_refused"), file: "select toInt32(unhex('ffc3')) as n", refused: { message: /Cannot parse string/ } },
+]) {
+  test(`on ${on}, a statement the engine's client refuses fails alone, and the next is analyzed`, { skip }, async () => {
+    const own = await database();
+    const root = mkdtempSync(join(tmpdir(), "reylo-refused-"));
+    writeFileSync(join(root, "package.json"), "{}");
+    const session = await Session.open(root, { DATABASE_URL: own.url });
+    try {
+      const outcome = await session.analyze(file);
+      const { message, start, length } = outcome.ok ? outcome.analysis.diagnostics[0]! : { message: outcome.message, start: 0, length: 0 };
+      assert.match(message, refused.message);
+      assert.doesNotMatch(message, /Cannot connect/);
+      if ("at" in refused) assert.equal(file.slice(start, start + length), refused.at);
+      const next = await session.analyze("select 1 as one");
+      assert.ok(next.ok, next.ok ? "" : next.message);
+      assert.deepEqual(next.analysis.diagnostics, []);
+    } finally {
+      await session.close();
+      await own.drop();
+    }
+  });
+}
 
 test("on MySQL, a parameter written more than once is a ? at each use, each bound with its value, and its uses must agree", { skip: mysqlLive }, async () => {
   const own = await mysqlDatabase("reylo_repeated", "create table users (id int primary key, name varchar(20) not null, nick varchar(20)); insert into users values (1, 'ada', 'countess'), (2, 'bob', null)");

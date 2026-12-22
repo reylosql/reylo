@@ -258,6 +258,55 @@ static int callsOrReadsGenerated(Table *pTab, Expr *p){
   return 0;
 }
 
+/* The expression being written where it is a result column of a qualified `t.*` that SQLite reads,
+** from 3.54, as t's own column, and every earlier release as the column a later RIGHT or FULL JOIN's
+** USING (or NATURAL) merges. selectExpander marks the result column itself (ExprList_item's bOwnStar,
+** patch-sqlite.py), and what the mark means is read off the resolved SELECT as it is written, never
+** kept from the expansion: SQLite also expands copies it frees, as to name a view's columns. The
+** column reference lists the columns an earlier release reads instead (starSuppliers), and the
+** analysis types it as what holds on both. */
+static Expr *gStarExpr;
+/* The columns an earlier release reads the merged value from, as SQLite resolves a bare USING
+** column (lookupName): the left-most table with the column, which an INNER or LEFT JOIN keeps, a RIGHT
+** JOIN replaces with its right table, and a FULL JOIN adds its right table to, as coalesce(). Each is
+** written as a column reference of its own, t's left out, once SQLite has typed every FROM item. A
+** table with the column and no USING naming it makes the bare name ambiguous, which an earlier
+** release refuses: nothing is listed then. */
+static void starSuppliers(sqlite3_str *s, Expr *pStar, Select *pSel){
+  SrcList *pList = pSel->pSrc;
+  Table *pOwn = pStar->y.pTab;
+  int iField = pStar->iColumn<0 ? pOwn->iPKey : pStar->iColumn;
+  u8 aSupply[SQLITE_MAX_SRCLIST];
+  const char *zName;
+  int k, n = 0;
+  if( iField<0 || pList->nSrc>SQLITE_MAX_SRCLIST ) return;
+  zName = pOwn->aCol[iField].zCnName;
+  memset(aSupply, 0, sizeof(aSupply));
+  for(k=0; k<pList->nSrc; k++){
+    SrcItem *pItem = &pList->a[k];
+    if( pItem->pSTab==0 || sqlite3ColumnIndex(pItem->pSTab, zName)<0 ) continue;
+    if( n++==0 ){ aSupply[k] = 1; continue; }
+    if( !pItem->fg.isUsing || pItem->u3.pUsing==0 || sqlite3IdListIndex(pItem->u3.pUsing, zName)<0 ) return;
+    if( (pItem->fg.jointype & JT_RIGHT)==0 ) continue;
+    if( (pItem->fg.jointype & JT_LEFT)==0 ) memset(aSupply, 0, (size_t)k);
+    aSupply[k] = 1;
+  }
+  key(s, "mergedFrom"); sqlite3_str_appendchar(s, 1, '[');
+  for(k=0; k<pList->nSrc; k++){
+    Table *pTab = pList->a[k].pSTab;
+    Expr e;
+    if( !aSupply[k] || pList->a[k].iCursor==pStar->iTable ) continue;
+    memset(&e, 0, sizeof(e));
+    e.op = TK_COLUMN;
+    e.iTable = pList->a[k].iCursor;
+    e.iColumn = (ynVar)sqlite3ColumnIndex(pTab, zName);
+    if( e.iColumn==pTab->iPKey ) e.iColumn = -1;
+    e.y.pTab = pTab;
+    expr(s, &e, pSel); sqlite3_str_appendchar(s, 1, ',');
+  }
+  closeArr(s); sqlite3_str_appendchar(s, 1, ',');
+}
+
 /* The provenance members of a column reference (the object is already open). One SQLite resolved
 ** to no Table has a null "table" and no member after it. */
 static void columnRef(sqlite3_str *s, Expr *p, Select *pSel){
@@ -293,6 +342,7 @@ static void columnRef(sqlite3_str *s, Expr *p, Select *pSel){
   kv_bool(s, "outer", ExprHasProperty(p, EP_CanBeNull) || (p->op==TK_COLUMN && outerCursor(pSel, p->iTable)));
   kv_bool(s, "strict", (pTab->tabFlags & TF_Strict)!=0);
   kv_bool(s, "view", IsView(pTab));
+  if( p==gStarExpr ) starSuppliers(s, p, pSel);
 }
 
 /* A row assigned fewer values than it has columns (`SET (a, b, c) = (SELECT x, y)`) is SQLite's
@@ -550,7 +600,9 @@ static Select *armJson(sqlite3_str *s, Select *pTop, int *pnFrames){
     sqlite3_str_appendchar(s, 1, '{');
     kv_str(s, "name", pItem->zEName);
     kv_bool(s, "named", pItem->fg.eEName==ENAME_NAME);
+    gStarExpr = pItem->fg.bOwnStar ? pItem->pExpr : 0;
     key(s, "expr"); expr(s, pItem->pExpr, p); sqlite3_str_appendchar(s, 1, ',');
+    gStarExpr = 0;
     closeObj(s); sqlite3_str_appendchar(s, 1, ',');
   }
   closeArr(s); sqlite3_str_appendchar(s, 1, ',');
@@ -2291,7 +2343,7 @@ int reylo_sqlite_replays(int *pnKept, int *pnOpen, int *pnBuilt){
   return MAX_REPLAYS;
 }
 
-/* The version of this SQLite, as "3.53.4": the one that prepares every statement the engine types. */
+/* The version of this SQLite, as "3.54.1": the one that prepares every statement the engine types. */
 const char *reylo_sqlite_version(void){ return sqlite3_libversion(); }
 
 /* Whether `zDdl` is an index of an access method SQLite doesn't have (methodIndex), for a host that

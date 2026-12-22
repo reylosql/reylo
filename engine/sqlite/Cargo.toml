@@ -16,8 +16,8 @@ include = [
   "src/**/*.rs",
   "csrc/**",
   ".sqlite/sqlite3-patched.c",
-  ".sqlite/sqlite-amalgamation-3530400/sqlite3.h",
-  ".sqlite/sqlite-amalgamation-3530400/sqlite3ext.h",
+  ".sqlite/sqlite-amalgamation-3540100/sqlite3.h",
+  ".sqlite/sqlite-amalgamation-3540100/sqlite3ext.h",
 ]
 description = "Reylo's analysis engine for SQLite: SQLite's own resolved tree, from an amalgamation patched with the engine's hooks, the function tables and the row-count proof, over the core's protocol."
 

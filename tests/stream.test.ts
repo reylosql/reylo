@@ -18,11 +18,107 @@ const list = defineQuery<Record<string, never>, { id: number }, "many", "postgre
   dialect: "postgres", sql: "select id from items order by id desc", params: [], columns: [["id", "int"]], cardinality: "many", readOnly: true,
 });
 
+test("postgres.js cursor pages are raw, pull-driven and release the only connection", { skip: pgLive, timeout: 15000 }, async (t) => {
+  const own = await postgresDatabase("reylo_js_stream", setup);
+  const sql = driver("postgres")(own.url, { max: 1 });
+  const read = defineQuery<{ after: number }, { id: number; label: string | null }, "many", "postgres">({
+    dialect: "postgres", sql: "select id, nullif(id, 8)::text as label from items where id > $1 order by id desc", params: ["after"],
+    columns: [["id", "int"], ["label", "text"]], cardinality: "many", readOnly: true,
+  });
+  try {
+    for (const after of [9, 8, 3, 2]) {
+      const rows = await Array.fromAsync(stream(sql, read, { after }, { pageSize: 3 }));
+      assert.deepEqual(rows, await read.run(own.sql, { after }));
+    }
+    const late = defineQuery<{}, { n: number }, "many", "postgres">({
+      dialect: "postgres", sql: "select 10 / (i-4) as n from generate_series(1,5) g(i)", params: [], columns: [["n", "int"]], cardinality: "many", readOnly: true,
+    });
+    const next = () => stream(sql, late, { pageSize: 2 })[Symbol.asyncIterator]();
+    const rows = next();
+    assert.deepEqual((await rows.next()).value, { n: -3 });
+    await rows.return!();
+    const all = next();
+    assert.deepEqual((await all.next()).value, { n: -3 });
+    assert.deepEqual((await all.next()).value, { n: -5 });
+    await assert.rejects(all.next(), /division by zero/);
+    assert.equal((await sql.unsafe("select 1 as n"))[0].n, 1);
+
+    const paused = new AbortController();
+    const held = stream(sql, list, { signal: paused.signal, pageSize: 2 })[Symbol.asyncIterator]();
+    assert.deepEqual((await held.next()).value, { id: 9 });
+    paused.abort();
+    assert.equal((await sql.unsafe("select 1 as n"))[0].n, 1);
+    await assert.rejects(held.next(), (e) => e === paused.signal.reason);
+    assert.equal(getEventListeners(paused.signal, "abort").length, 0);
+    const [{ pid }] = await sql.unsafe("select pg_backend_pid() as pid");
+    await own.sql.begin(async (tx: any) => {
+      await tx.unsafe("lock table items in access exclusive mode");
+      const blocked = new AbortController();
+      const pending = Array.fromAsync(stream(sql, list, { signal: blocked.signal }));
+      const deadline = Date.now() + 5000;
+      while (!(await tx`select 1 where pg_backend_pid() = any(pg_blocking_pids(${pid}))`).length) {
+        assert.ok(Date.now() < deadline, "the cursor never reached the lock");
+        await delay(10);
+      }
+      blocked.abort();
+      await assert.rejects(pending, (e) => e === blocked.signal.reason);
+      assert.equal((await sql.unsafe("select 1 as n"))[0].n, 1);
+    });
+    const reserved = await sql.reserve();
+    try {
+      await assert.rejects(Array.fromAsync(stream(reserved, list)), /pool/);
+      const queued = new AbortController();
+      const pending = Array.fromAsync(stream(sql, list, { signal: queued.signal }));
+      await delay(0);
+      assert.equal(sql.stats.waiting, 1);
+      queued.abort();
+      await assert.rejects(pending, (e) => e === queued.signal.reason);
+      assert.equal(sql.stats.waiting, 0);
+    } finally {
+      await reserved.release();
+    }
+    const last = stream(sql, list, { pageSize: 10 })[Symbol.asyncIterator]();
+    assert.deepEqual((await last.next()).value, { id: 9 });
+    assert.equal((await sql.unsafe("select 1 as n"))[0].n, 1);
+    await last.return!();
+    const transformed = driver("postgres")(own.url, { max: 1, transform: { value: { from: () => "not raw" } } });
+    try {
+      const raw = Array.fromAsync(stream(transformed, list, { pageSize: 2 }));
+      assert.deepEqual(await raw, await list.run(own.sql));
+    } finally {
+      await transformed.end();
+    }
+    // Abort as the empty result closes, after the server can no longer cancel the query.
+    const eof = new AbortController();
+    const reserve = sql.reserve;
+    const mock = t.mock.method(sql, "reserve", async () => {
+      const client = await reserve();
+      const release = client.release;
+      client.release = () => { eof.abort(); return release(); };
+      return client;
+    });
+    await assert.rejects(Array.fromAsync(stream(sql, read, { after: 9 }, { signal: eof.signal })), (e) => e === eof.signal.reason);
+    mock.mock.restore();
+    await own.sql.unsafe("alter table items alter column id type text using id::text");
+    for (const after of [0, 9]) {
+      const changed = defineQuery<{}, { id: number }, "many", "postgres">({
+        dialect: "postgres", sql: `select id from items where id::int > ${after}`, params: [], columns: [["id", "int"]], cardinality: "many", readOnly: true,
+      });
+      await assert.rejects(Array.fromAsync(stream(sql, changed, { pageSize: 2 })), /unchanged columns/);
+    }
+  } finally {
+    await sql.end({ timeout: 1 });
+    await own.drop();
+  }
+});
+
 test("unsupported clients, cardinalities and invalid options run nothing", { skip: pgLive }, async () => {
   const pg = driver("pg");
   const pool = new pg.Pool({ connectionString: "postgres://127.0.0.1:1/postgres" });
   const client = new pg.Client();
+  const old = driver("postgres-3")("postgres://127.0.0.1:1/postgres", { fetch_types: false });
   try {
+    await assert.rejects(Array.fromAsync(stream(old, list)), /postgres.js 4.1/);
     assert.equal("stream" in list, false);
     assert.equal("stream" in list.bindClient(pool), false);
     await assert.rejects(Array.fromAsync(stream(client, list)), /pg Pool/);
@@ -42,6 +138,7 @@ test("unsupported clients, cardinalities and invalid options run nothing", { ski
     }
     assert.equal(pool.totalCount, 0);
   } finally {
+    await old.end();
     await pool.end();
   }
 });
@@ -74,6 +171,7 @@ test("a Postgres import streams the same rows as .run(), with its own codecs and
       const expected = await read.run(pool, params);
       assert.deepEqual(expected.map((row: { id: number }) => row.id), Array.from({ length: 9 - after }, (_, i) => 9 - i));
       assert.deepEqual(await Array.fromAsync(stream(pool, read, params, options)), expected);
+      assert.deepEqual(await Array.fromAsync(stream(own.sql, read, params, options)), expected);
     }
     await assert.rejects(Array.fromAsync(stream(pool, read, { after: 1, ratio: 2, bytes: "%" })), /export\.sql: Parameter "bytes"/);
     const plain = await built("plain", "select id from items");

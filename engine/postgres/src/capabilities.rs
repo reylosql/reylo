@@ -402,9 +402,11 @@ fn tables_params(sql: &str, node: &NodeEnum, parsed: &analyze::Analysis) -> (Vec
 
 /// Whether the statement may delete a row and whether it may update one, in itself, a WITH query,
 /// a MERGE's actions or an ON CONFLICT, and the columns its updates set, as its tree says, read
-/// whole: what decides which foreign key actions it may set off. A statement that does not parse
-/// may do either, to any column, which no column name ever is.
-fn changes(sql: &str) -> (bool, bool, Vec<String>) {
+/// whole: what decides which foreign key actions it may set off, and which keys' checks `reylo
+/// lint` plans. A statement that does not parse may do either, to any column, which no column name
+/// ever is.
+#[doc(hidden)]
+pub fn changes(sql: &str) -> (bool, bool, Vec<String>) {
     let anything = || (true, true, vec!["*".to_string()]);
     let Ok(view) = crate::stack::view(sql) else { return anything() };
     let Ok(tree) = view.json() else { return anything() };

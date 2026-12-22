@@ -347,6 +347,50 @@ test("Postgres: JSON beside or around a window function reads by its types, a nu
   }
 });
 
+test("Postgres: JSON alternatives that hold their numbers under different keys each read them by their own type, a numeric its exact digits and a bigint past 2^53 - 1 refused, on every driver", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_json_alternatives", "create table amounts (id int primary key, cost numeric(30,12) not null, qty bigint); insert into amounts values (1, 1234567890123456.123456789012, 9007199254740993), (2, 15.000000000001, null), (3, 0.100000000000, 2)");
+  const root = project(own.url, "pg");
+  // ABSENT ON NULL leaves no element in place, so each element is either object.
+  const either = (a: string, b: string) => `select json_array(case when id % 2 = 1 then ${a} end, ${b} absent on null) as doc from amounts order by id\n`;
+  const statements = {
+    "wide.sql": either("jsonb_build_object('val', qty)", "jsonb_build_object('ok', id::bigint)"),
+    "money.sql": either("jsonb_build_object('money', cost)", "jsonb_build_object('other', cost * 2)"),
+    "deep.sql": either("jsonb_build_object('extra', jsonb_build_object('due', cost))", "jsonb_build_object('extra', jsonb_build_object('recommended', cost * 2))"),
+    // A key both objects hold, the one a numeric and the other an int4, is read as neither, and typed so.
+    "shared.sql": either("jsonb_build_object('price', cost)", "jsonb_build_object('price', id)"),
+  };
+  const pg = driver("pg");
+  const client = new pg.Client({ connectionString: own.url });
+  await client.connect();
+  try {
+    const declared = await declarations(root, statements);
+    assert.deepEqual(types(declared["wide.sql"]!).slice(-1), ["export type Row = { doc: ({ val: number | null } | { ok: number })[] };"]);
+    assert.deepEqual(types(declared["money.sql"]!).slice(-1), ["export type Row = { doc: ({ money: string } | { other: string })[] };"]);
+    assert.deepEqual(types(declared["deep.sql"]!).slice(-1), ["export type Row = { doc: ({ extra: { due: string } } | { extra: { recommended: string } })[] };"]);
+    assert.deepEqual(types(declared["shared.sql"]!).slice(-1), ['export type Row = { doc: ({ price: number | "NaN" } | { price: number })[] };']);
+    await closeSessions();
+    const read = Object.fromEntries(await Promise.all(Object.entries(statements).map(async ([file, sql]) => [file, await built(root, file.replace(".sql", ""), sql)] as const)));
+    for (const db of [own.sql, client]) {
+      await assert.rejects(read["wide.sql"]!.run(db), /Column "doc" holds, inside its JSON at \/0\/val, the integer 9007199254740992, which is past 2\^53 - 1/);
+      assert.deepEqual(((await read["money.sql"]!.run(db)) as { doc: unknown }[]).map((row) => row.doc), [
+        [{ money: "1234567890123456.123456789012" }, { other: "2469135780246912.246913578024" }],
+        [{ other: "30.000000000002" }],
+        [{ money: "0.100000000000" }, { other: "0.200000000000" }],
+      ]);
+      assert.deepEqual(((await read["deep.sql"]!.run(db)) as { doc: unknown }[]).map((row) => row.doc), [
+        [{ extra: { due: "1234567890123456.123456789012" } }, { extra: { recommended: "2469135780246912.246913578024" } }],
+        [{ extra: { recommended: "30.000000000002" } }],
+        [{ extra: { due: "0.100000000000" } }, { extra: { recommended: "0.200000000000" } }],
+      ]);
+      assert.deepEqual(((await read["shared.sql"]!.run(db)) as { doc: unknown }[]).map((row) => row.doc), [[{ price: 1234567890123456 }, { price: 1 }], [{ price: 2 }], [{ price: 0.1 }, { price: 3 }]]);
+    }
+  } finally {
+    await client.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 test("Postgres: a JSON parameter keeps the -0 `.run()` returns from JSON a statement builds, which `json` keeps as written, and the text it holds for NaN and the infinities, and refuses a NaN, which JSON holds no number for, on every driver", { skip: pgLive }, async () => {
   const own = await postgresDatabase("reylo_json_back", "create table docs (id int primary key, j json not null, b jsonb not null)");
   const root = project(own.url, "pg");
@@ -581,7 +625,7 @@ test("Postgres: an object aggregate's values are typed as its value is, under an
       assert.deepEqual(doc.present, { alpha: [alpha], beta: [beta] });
       assert.deepEqual(doc.total, { cost: "1234567890123471.123456789013" });
       assert.deepEqual({ ...((await withRepeat.run(db)) as object) }, { doc: { cost, by_tag: { alpha: { n: 2 } } } });
-      assert.deepEqual({ ...((await withFloat.run(db)) as object) }, { doc: { alpha: [{ v: 1 }, { v: 1e16 }] } });
+      await assert.rejects(withFloat.run(db), /at \/alpha\/1\/v, the integer 10000000000000000/);
       await assert.rejects(withMap.run(db), /at \/0\/alpha, the integer 9007199254740992/);
       await assert.rejects(withList.run(db), /at \/0\/1, the integer 9007199254740992/);
       await assert.rejects(withNested.run(db), /at \/0\/0\/alpha, the integer 9007199254740992/);

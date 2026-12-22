@@ -861,7 +861,7 @@ pub(crate) fn is_decimal_schema(schema: &Value) -> bool {
 }
 
 /// The text Postgres writes inside a document for a decimal's NaN and infinities (src/values.ts, `NON_FINITE_TEXT`).
-const NON_FINITE_TEXT: [&str; 3] = ["NaN", "Infinity", "-Infinity"];
+pub(crate) const NON_FINITE_TEXT: [&str; 3] = ["NaN", "Infinity", "-Infinity"];
 
 /// Whether a schema is that text, which the run time reads with the decimal beside it.
 fn non_finite_text(schema: &Value) -> bool {
@@ -2508,9 +2508,13 @@ mod tests {
         assert_eq!(schema_type(&beside, false, false, digits), "number[]");
         let objects = json!({ "type": "array", "items": { "anyOf": [{ "type": "object", "properties": { "p": { "type": "number", "format": "decimal" } }, "required": ["p"], "additionalProperties": false }, { "type": "object", "properties": { "p": { "type": "integer", "format": "int32" } }, "required": ["p"], "additionalProperties": false }, { "type": "string" }] } });
         assert_eq!(schema_type(&objects, false, false, digits), "({ p: number } | string)[]");
-        let guarded = json!({ "type": "array", "items": { "anyOf": [{ "type": "object", "properties": { "p": { "type": "number", "format": "decimal" }, "id": { "type": "integer", "format": "int64" } }, "required": ["p", "id"], "additionalProperties": false }, { "type": "object", "properties": { "n": { "type": "integer", "format": "int32" } }, "required": ["n"], "additionalProperties": false }, { "type": "string" }] } });
-        assert_eq!(schema_type(&guarded, false, false, digits), "({ p: number; id: number } | { n: number } | string)[]");
+        let guarded = json!({ "type": "array", "items": { "anyOf": [{ "type": "object", "properties": { "p": { "type": "number", "format": "decimal" }, "id": { "type": "integer", "format": "int64" } }, "required": ["p", "id"], "additionalProperties": false }, { "type": "object", "properties": { "p": { "type": "integer", "format": "int32" } }, "required": ["p"], "additionalProperties": false }, { "type": "string" }] } });
+        assert_eq!(schema_type(&guarded, false, false, digits), "({ p: number; id: number } | { p: number } | string)[]");
         assert_eq!(crate::ts_module::union_plan(items(&guarded["items"]["anyOf"]), Dialect::Postgres, Some("decimal"), false), (Some(json!({ "keys": [["id", "integer"]] })), false));
+        // An object that never holds the decimal's key leaves it read.
+        let apart = json!({ "type": "array", "items": { "anyOf": [{ "type": "object", "properties": { "p": { "type": "number", "format": "decimal" }, "id": { "type": "integer", "format": "int64" } }, "required": ["p", "id"], "additionalProperties": false }, { "type": "object", "properties": { "n": { "type": "integer", "format": "int32" } }, "required": ["n"], "additionalProperties": false }, { "type": "string" }] } });
+        assert_eq!(schema_type(&apart, false, false, digits), "({ p: string; id: number } | { n: number } | string)[]");
+        assert_eq!(crate::ts_module::union_plan(items(&apart["items"]["anyOf"]), Dialect::Postgres, Some("decimal"), false), (Some(json!({ "keys": [["p", "decimal"], ["id", "integer"]] })), true));
         let alone = json!({ "type": "array", "items": { "anyOf": [{ "type": "number", "format": "decimal" }, { "type": "null" }, { "type": "string" }] } });
         assert_eq!(schema_type(&alone, false, false, digits), "(string | null)[]");
         assert_eq!(schema_type(&decimal, false, false, None), r#"{ n: number | "NaN" | "Infinity" | "-Infinity"; d: number | null }"#);

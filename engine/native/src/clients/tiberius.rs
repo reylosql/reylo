@@ -94,7 +94,12 @@ const ERROR_NUMBER: usize = 13;
 fn failed<T>(e: ::tiberius::error::Error, sql: &str) -> Result<Result<T, DbError>, HostError> {
     match e {
         ::tiberius::error::Error::Server(e) => raised(e.code(), e.message()).map(Err),
-        other => Err(HostError::new(Kind::Lost, format!("the query did not reach the server: {other}\n    {sql}"))),
+        // The connection's failure, or the client's own, as a value it can't read, over a connection
+        // that goes on.
+        other => {
+            let kind = if matches!(other, ::tiberius::error::Error::Io { .. } | ::tiberius::error::Error::Tls(_)) { Kind::Lost } else { Kind::Host };
+            Err(HostError::new(kind, format!("the query failed before the server's answer was read: {other}\n    {sql}")))
+        }
     }
 }
 
@@ -139,6 +144,13 @@ pub fn value(v: &ColumnData<'_>) -> Value {
 mod tests {
     use super::*;
     use std::borrow::Cow;
+
+    #[test]
+    fn what_the_client_cannot_read_is_not_a_lost_connection() {
+        let kind = |e| failed::<()>(e, "select 1").unwrap_err().kind;
+        assert_eq!(kind(::tiberius::error::Error::Conversion("cannot read a value".into())), Kind::Host);
+        assert_eq!(kind(::tiberius::error::Error::Io { kind: std::io::ErrorKind::ConnectionReset, message: "reset".to_string() }), Kind::Lost);
+    }
 
     #[test]
     fn values_as_json() {

@@ -14,7 +14,6 @@ alter table a drop column x;
 create table q2 (
   y integer
 );
-alter table d rename constraint a2_x_not_null to d_x_not_null;
 alter table d add column y integer;
 alter table d inherit q2;
 alter table c inherit a;

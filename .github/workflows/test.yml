@@ -630,6 +630,19 @@ jobs:
           --health-interval 3s
           --health-timeout 10s
           --health-retries 60
+      # Postgres 17, on which the diff corpus runs each plan it made on the Postgres 18 above too, as a
+      # migration written on a newer development server deploys to an older one (engine/migrate/tests/diff.rs).
+      postgres-older:
+        image: ${{ startsWith(matrix.part, 'diff') && 'postgres:17' || '' }}
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 25436:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
       clickhouse:
         image: ${{ matrix.part == 'crates' && 'clickhouse/clickhouse-server:26.8' || '' }}
         env:
@@ -725,6 +738,7 @@ jobs:
         if: startsWith(matrix.part, 'scenarios') || startsWith(matrix.part, 'diff')
         env:
           PART: ${{ matrix.part }}
+          REYLO_TEST_PG_OLDER: ${{ startsWith(matrix.part, 'diff') && 'postgres://postgres@127.0.0.1:25436/postgres' || '' }}
         run: .github/scripts/test-shard.sh reylo-migrate "${PART%-*}" "${PART##*-}" 2
       # Each demo's statements typed by the macro as it compiles, and the modules reylo generate and
       # reylo-build write, built and run, on these servers: the engine's every change reaches them.
@@ -1005,6 +1019,19 @@ jobs:
       fail-fast: false
       matrix:
         part: [oracle-1, oracle-2, scenarios, diff]
+    # Postgres 18, on which the diff corpus runs each plan it made on 19 too.
+    services:
+      postgres-older:
+        image: ${{ matrix.part == 'diff' && 'postgres:18' || '' }}
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 25436:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
     env:
       CARGO_INCREMENTAL: "0"
       REYLO_TEST_PG: postgres://postgres@127.0.0.1:25432/postgres
@@ -1027,6 +1054,7 @@ jobs:
         if: matrix.part == 'scenarios' || matrix.part == 'diff'
         env:
           PART: ${{ matrix.part }}
+          REYLO_TEST_PG_OLDER: ${{ matrix.part == 'diff' && 'postgres://postgres@127.0.0.1:25436/postgres' || '' }}
         # With 19's own pg_dump.
         run: PGBIN="$PG_BIN" cargo test -p reylo-migrate --test "$PART"
       - name: Print Postgres 19's logs

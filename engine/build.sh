@@ -16,7 +16,7 @@
 #
 # Inputs: rustup's `wasm32-wasip2` target, wasi-sdk 34 (set WASI_SDK_PATH, or unpack it under
 # `.wasi-sdk/`) and jco from the root's install, for the playground's engine only. SQLite is the
-# 3.53.4 amalgamation fetched into `sqlite/.sqlite/` and checked against a SHA-256, with the hooks of
+# 3.54.1 amalgamation fetched into `sqlite/.sqlite/` and checked against a SHA-256, with the hooks of
 # `sqlite/csrc/patch-sqlite.py` applied. tiberius 0.13.0, SQL Server's client, is fetched from
 # crates.io into `native/.patched/` with the patch beside it, which makes ring its TLS fallback, as
 # every other connection of the binary, for aws-lc-rs.
@@ -43,19 +43,27 @@ fetch() {
     exit 1
   fi
 }
-SQLITE_ZIP="sqlite-amalgamation-3530400.zip"
+SQLITE_ZIP="sqlite-amalgamation-3540100.zip"
 SQLITE_URL="https://sqlite.org/2026/$SQLITE_ZIP"
-SQLITE_SHA256=1e71ddf93849c6a6ecf58b827c0692073d2dd7ee40196158068f7b29f422e87d
+SQLITE_SHA256=0a9c8e34352dad46006aa82836d5383bff9dc6bc9ce5a60553c05aa30e6ad1f9
 SQLITE=sqlite/.sqlite
-if [ ! -f "$SQLITE/sqlite-amalgamation-3530400/sqlite3.c" ]; then
+SQLITE_DIR="$SQLITE/${SQLITE_ZIP%.zip}"
+if [ ! -f "$SQLITE_DIR/sqlite3.c" ]; then
   mkdir -p "$SQLITE"
   echo "fetching $SQLITE_URL"
   fetch "$SQLITE_URL" "$SQLITE/$SQLITE_ZIP" "$SQLITE_SHA256"
   # Python's zipfile, which this step needs anyway, rather than unzip, which some runners lack.
   (cd "$SQLITE" && python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall()' "$SQLITE_ZIP")
 fi
-if [ ! -f "$SQLITE/sqlite3-patched.c" ] || [ sqlite/csrc/patch-sqlite.py -nt "$SQLITE/sqlite3-patched.c" ]; then
-  python3 sqlite/csrc/patch-sqlite.py "$SQLITE/sqlite-amalgamation-3530400/sqlite3.c" "$SQLITE/sqlite3-patched.c"
+# The patched copy is of the pinned amalgamation and this patcher, which the stamp beside it names
+# with the SHA-256 of the zip, of the patcher and of the copy they made. Another pin, another
+# patcher, or a copy anything else wrote or cut short (an older checkout's build.sh, which knows no
+# stamp, rewrites it from its own pin) patches again, whatever the files' dates.
+SQLITE_INPUTS="$SQLITE_SHA256 $(sha256 sqlite/csrc/patch-sqlite.py)"
+if [ ! -f "$SQLITE/sqlite3-patched.c" ] \
+  || [ "$(cat "$SQLITE/sqlite3-patched.stamp" 2>/dev/null)" != "$SQLITE_INPUTS $(sha256 "$SQLITE/sqlite3-patched.c")" ]; then
+  python3 sqlite/csrc/patch-sqlite.py "$SQLITE_DIR/sqlite3.c" "$SQLITE/sqlite3-patched.c"
+  printf '%s\n' "$SQLITE_INPUTS $(sha256 "$SQLITE/sqlite3-patched.c")" > "$SQLITE/sqlite3-patched.stamp"
 fi
 # libSQL's engine for the migrations (`migrate/csrc/reylo_libsql.c`): the amalgamation Turso's
 # `libsql-ffi` crate carries, fetched from crates.io and checked against its SHA-256, with each

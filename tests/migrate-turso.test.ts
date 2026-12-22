@@ -36,6 +36,26 @@ const { connect } = driver("@tursodatabase/database");
 const ok = (r: { status: number | null; out: string }) => assert.equal(r.status, 0, r.out);
 const migration = (root: string, name: string) => readFileSync(join(root, "reylo", "migrations", readdirSync(join(root, "reylo", "migrations")).find((f) => f.endsWith(`_${name}.sql`))!), "utf8");
 
+test("schema lint checks a foreign key on Turso's own engine", async () => {
+  const root = project("reylo-migrate-turso-keys-");
+  const made = await connect(join(root, "dev.db"));
+  await made.close();
+  ok(reylo(root, ["migrate", "init"]));
+  const schema = join(root, "reylo", "schema.sql");
+  const tables = "create table users (id integer primary key); create table docs (id integer primary key, body text, user_id integer references users(id)); create index docs_fts on docs using fts (body);";
+  for (const index of ["", " create index docs_user on docs(user_id) where body is not null;"]) {
+    writeFileSync(schema, tables + index);
+    const refused = reylo(root, ["migrate", "new", "docs"]);
+    assert.equal(refused.status, 1, refused.out);
+    assert.match(refused.out, /foreign key with no matching index: docs \(user_id\) → users/);
+  }
+  writeFileSync(schema, tables + " create index docs_user on docs(user_id) where user_id is not null;");
+  ok(reylo(root, ["migrate", "new", "docs"]));
+  rmSync(join(root, "reylo", "reylo.lock"), { force: true });
+  ok(reylo(root, ["migrate", "deploy", "--dry-run"]));
+  rmSync(root, { recursive: true, force: true });
+});
+
 test("reylo migrate adds a full-text index to a file on Turso's engine, and keeps running on it, through the project's own Turso", async () => {
   const root = project("reylo-migrate-turso-");
   const made = await connect(join(root, "dev.db"));

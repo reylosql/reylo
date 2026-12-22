@@ -20,7 +20,8 @@ use std::time::Duration;
 /// What a ClickHouse describe is answered with: never anything, its describe being a query.
 pub type Describe = <Clickhouse as Database>::Describe;
 
-/// How long a connection attempt may take, as the other programs'.
+/// How long a connection attempt may take, as the other programs', and the lookup of the host's name
+/// before it, which the client counts apart.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long one of the engine's queries may take. None reads a table's rows but through a scalar
@@ -98,6 +99,11 @@ impl Server {
     /// `pathname` a path in front of the interface, behind a proxy. The client's other parameters
     /// are its own.
     pub fn of(url: &str) -> Result<Server, String> {
+        Server::within(url, QUERY_TIMEOUT)
+    }
+
+    /// [`Server::of`], each query given up on after `timeout`.
+    pub(crate) fn within(url: &str, timeout: Duration) -> Result<Server, String> {
         let (scheme, rest) = url.split_once("://").ok_or("cannot read the URL: it has no scheme")?;
         let scheme = scheme.to_ascii_lowercase();
         let scheme = scheme.strip_prefix("clickhouse+").unwrap_or(&scheme);
@@ -146,7 +152,7 @@ impl Server {
         }
         // No redirect is followed, as `@clickhouse/client` follows none: one would carry the login's
         // headers to whatever host it names. Its answer is then one the interface does not give.
-        let config = ureq::Agent::config_builder().http_status_as_error(false).max_redirects(0).timeout_connect(Some(CONNECT_TIMEOUT)).timeout_global(Some(QUERY_TIMEOUT)).build();
+        let config = ureq::Agent::config_builder().http_status_as_error(false).max_redirects(0).timeout_resolve(Some(CONNECT_TIMEOUT)).timeout_connect(Some(CONNECT_TIMEOUT)).timeout_global(Some(timeout)).build();
         // A value of this connection's alone, so that ClickHouse Cloud sends its requests to one replica.
         let tag = (!headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(REPLICA_TAG))).then(|| {
             use std::hash::BuildHasher;
@@ -181,9 +187,16 @@ impl Server {
         }
     }
 
-    /// One query's outcome, or why no answer came: the server cannot be reached, or went away.
+    /// One query's outcome, or why no answer came: the server cannot be reached, went away, or did
+    /// not answer in time.
     pub fn ask(&self, sql: &str) -> Result<Outcome, String> {
-        Ok(match self.ask_typed(sql, &[])? {
+        self.answer(sql).map_err(|e| e.message)
+    }
+
+    /// [`Server::ask`], the failure by its kind: a server that cannot be reached or went away
+    /// ([`Kind::Lost`]), or one that did not answer in time ([`Kind::Unanswered`]).
+    pub(crate) fn answer(&self, sql: &str) -> Result<Outcome, HostError> {
+        Ok(match self.answer_typed(sql, &[])? {
             Outcome::Typed(_, rows) => Outcome::Rows(rows),
             other => other,
         })
@@ -193,6 +206,10 @@ impl Server {
     /// beside the connection's own: a statement's parameters (`param_<name>`) and settings, as the
     /// soundness oracle runs a statement.
     pub fn ask_typed(&self, sql: &str, fields: &[(String, String)]) -> Result<Outcome, String> {
+        self.answer_typed(sql, fields).map_err(|e| e.message)
+    }
+
+    fn answer_typed(&self, sql: &str, fields: &[(String, String)]) -> Result<Outcome, HostError> {
         use std::io::Read;
         let mut request = self.agent.post(self.endpoint.as_str()).query("default_format", "JSONCompact");
         for (name, value) in self.parameters.iter().chain(fields) {
@@ -204,7 +221,7 @@ impl Server {
         if let Some(tag) = &self.tag {
             request = request.header(REPLICA_TAG, tag.as_str());
         }
-        let mut response = request.send(sql.as_bytes()).map_err(|e| e.to_string())?;
+        let mut response = request.send(sql.as_bytes()).map_err(no_answer)?;
         let status = response.status().as_u16();
         let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).map(String::from);
         self.answered.lock().unwrap_or_else(|e| e.into_inner()).insert(header("x-clickhouse-server-display-name").filter(|name| !name.is_empty()));
@@ -216,15 +233,15 @@ impl Server {
             // An error raised once the answer had begun: the server writes it after the rows it
             // sent, in a block its tag marks, and breaks the answer's framing, so no client reads
             // those rows as whole.
-            let text = String::from_utf8_lossy(&bytes);
-            return tag.as_deref().and_then(|tag| raised(&text, tag)).map(|message| refused(&message, code, status)).ok_or_else(|| e.to_string());
+            return tag.as_deref().and_then(|tag| raised(&bytes, tag)).map(|message| refused(&message, code, status)).ok_or_else(|| no_answer(e.into()));
         }
-        let body = String::from_utf8(bytes).map_err(|e| e.to_string())?;
         // The same block, where something between the server and the client closed the answer's
         // framing after it.
-        if let Some(message) = tag.as_deref().and_then(|tag| raised(&body, tag)) {
+        if let Some(message) = tag.as_deref().and_then(|tag| raised(&bytes, tag)) {
             return Ok(refused(&message, code, status));
         }
+        // An error quotes a value as its bytes, which need not be UTF-8: `toInt32(unhex('ff'))`.
+        let body = String::from_utf8_lossy(&bytes).into_owned();
         if status != 200 {
             return Ok(if ours { refused(body.trim(), code, status) } else { Outcome::Foreign(format!("HTTP {status}")) });
         }
@@ -248,15 +265,29 @@ impl Server {
     }
 }
 
+/// Why no answer came to a request: the server was reached and did not answer in time, as while it
+/// computes a scalar subquery to describe the statement that holds it, or the connection failed. A
+/// timeout met as the answer's body is read comes wrapped in an `io::Error`, which ureq's `From`
+/// unwraps.
+fn no_answer(e: ureq::Error) -> HostError {
+    match e {
+        ureq::Error::Timeout(met) if !matches!(met, ureq::Timeout::Connect | ureq::Timeout::Resolve) => HostError::new(Kind::Unanswered, format!("the server did not answer within {} seconds", QUERY_TIMEOUT.as_secs())),
+        e => HostError::new(Kind::Lost, e.to_string()),
+    }
+}
+
 /// The error an answer whose framing broke ends with, in the block ClickHouse writes it in:
 /// `__exception__`, the tag, the message and a line break, their length and the tag again, and
-/// `__exception__`. A block whose length is not its message's was cut, and is not read.
-fn raised(body: &str, tag: &str) -> Option<String> {
+/// `__exception__`. A block whose length is not its message's was cut, and is not read. The length
+/// counts the message's bytes, which need not be UTF-8, so it is read before they are decoded.
+fn raised(body: &[u8], tag: &str) -> Option<String> {
+    let last = |bytes: &[u8], mark: &str| bytes.windows(mark.len()).rposition(|w| w == mark.as_bytes());
     let opening = format!("__exception__\r\n{tag}\r\n");
-    let rest = &body[body.rfind(&opening)? + opening.len()..];
-    let block = &rest[..rest.rfind(&format!(" {tag}\r\n__exception__"))?];
-    let (message, length) = block.rsplit_once('\n')?;
-    (length.parse::<usize>().ok()? == message.len() + 1).then(|| message.trim().to_string())
+    let rest = &body[last(body, &opening)? + opening.len()..];
+    let block = &rest[..last(rest, &format!(" {tag}\r\n__exception__"))?];
+    let end = last(block, "\n")?;
+    let (message, length) = (&block[..end], std::str::from_utf8(&block[end + 1..]).ok()?);
+    (length.parse::<usize>().ok()? == message.len() + 1).then(|| String::from_utf8_lossy(message).trim().to_string())
 }
 
 /// A refusal, its code the header's or else the one its message opens with.
@@ -298,7 +329,7 @@ impl Answerer<Describe> for Answers<'_> {
     }
 
     fn query(&mut self, sql: &str, _params: &[Value]) -> Result<Result<Vec<Vec<Value>>, DbError>, HostError> {
-        match self.0.ask(sql) {
+        match self.0.answer(sql) {
             Ok(Outcome::Rows(rows) | Outcome::Typed(_, rows)) => Ok(Ok(rows)),
             // Another session's lock on a table the statement names ([`lock`]).
             Ok(Outcome::Refused { code, .. }) if lock(code.as_deref()).is_some() => Err(lock(code.as_deref()).expect("matched")),
@@ -314,7 +345,8 @@ impl Answerer<Describe> for Answers<'_> {
                 Err(HostError { code, ..error })
             }
             Ok(Outcome::Foreign(what)) => Err(HostError::new(Kind::Host, format!("the server at {} answered with {what}, which ClickHouse's HTTP interface does not", self.0.place()))),
-            Err(e) => Err(HostError::new(Kind::Lost, format!("the query did not reach the server: {e}"))),
+            Err(e) if e.kind == Kind::Unanswered => Err(HostError::new(e.kind, format!("ClickHouse did not finish the analysis of this statement: {e}. It computes a scalar subquery as it describes the statement that holds it, so one that reads many rows may take that long"))),
+            Err(e) => Err(HostError::new(e.kind, format!("the query did not reach the server: {e}"))),
         }
     }
 }
@@ -375,8 +407,9 @@ mod tests {
     }
 
     /// A stand-in for the HTTP interface that answers one request with `response`, and the URL it listens at.
-    fn answering(response: String) -> (String, std::thread::JoinHandle<()>) {
+    fn answering(response: impl Into<Vec<u8>>) -> (String, std::thread::JoinHandle<()>) {
         use std::io::{Read, Write};
+        let response = response.into();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let serving = std::thread::spawn(move || {
@@ -391,7 +424,7 @@ mod tests {
                 }
                 request.extend_from_slice(&chunk[..read]);
             }
-            stream.write_all(response.as_bytes()).unwrap();
+            stream.write_all(&response).unwrap();
         });
         (url, serving)
     }
@@ -451,11 +484,45 @@ mod tests {
     #[test]
     fn an_error_block_is_read_only_whole() {
         let whole = format!("[[1],{}", block("Code: 241. DB::Exception: Memory limit (total) exceeded. (MEMORY_LIMIT_EXCEEDED)"));
-        assert_eq!(raised(&whole, TAG).as_deref(), Some("Code: 241. DB::Exception: Memory limit (total) exceeded. (MEMORY_LIMIT_EXCEEDED)"));
+        assert_eq!(raised(whole.as_bytes(), TAG).as_deref(), Some("Code: 241. DB::Exception: Memory limit (total) exceeded. (MEMORY_LIMIT_EXCEEDED)"));
         // A message cut short, a block with no end, another tag's.
-        assert_eq!(raised(&whole.replace("(total) ", ""), TAG), None);
-        assert_eq!(raised(&whole[..whole.len() - 20], TAG), None);
-        assert_eq!(raised(&whole, "anotheranothertg"), None);
+        assert_eq!(raised(whole.replace("(total) ", "").as_bytes(), TAG), None);
+        assert_eq!(raised(&whole.as_bytes()[..whole.len() - 20], TAG), None);
+        assert_eq!(raised(whole.as_bytes(), "anotheranothertg"), None);
+    }
+
+    /// An error block's length counts the message's bytes as the server wrote them, a value it quotes
+    /// that is not UTF-8 among them, whether or not the answer's framing ends after it.
+    #[test]
+    fn an_error_block_that_is_not_utf8_is_read_by_its_own_length() {
+        let begun = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-ClickHouse-Query-Id: q\r\nX-ClickHouse-Exception-Tag: {TAG}\r\nConnection: close\r\n\r\n{}{}", chunk("{\"meta\": [{\"name\": \"n\", \"type\": \"Int32\"}], \"data\": [[1],"), chunk(&block("Code: 6. DB::Exception: Cannot parse string '~' as Int32. (CANNOT_PARSE_TEXT)")));
+        for response in [begun.clone(), format!("{begun}0\r\n\r\n")] {
+            let (url, serving) = answering(response.bytes().map(|b| if b == b'~' { 0xff } else { b }).collect::<Vec<u8>>());
+            let answered = Answers(&Server::of(&url).unwrap()).query("SELECT 1", &[]);
+            serving.join().unwrap();
+            let Ok(Err(e)) = &answered else { panic!("{answered:?}") };
+            assert_eq!((e.code.as_deref(), e.message.as_str()), (Some("6"), "Code: 6. DB::Exception: Cannot parse string '\u{fffd}' as Int32. (CANNOT_PARSE_TEXT)"));
+        }
+    }
+
+    /// A lookup of the host's name has a deadline of its own, before the query's: a server whose name
+    /// never resolves was not reached.
+    #[test]
+    fn a_name_that_does_not_resolve_in_time_is_a_lost_server() {
+        use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
+        use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
+        /// A lookup that never ends, given up on at the deadline it is given.
+        #[derive(Debug)]
+        struct Stalled;
+        impl Resolver for Stalled {
+            fn resolve(&self, _: &ureq::http::Uri, _: &ureq::config::Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
+                Err(ureq::Error::Timeout(timeout.reason))
+            }
+        }
+        let mut server = Server::of("http://db.example:8123").unwrap();
+        server.agent = ureq::Agent::with_parts(server.agent.config().clone(), DefaultConnector::default(), Stalled);
+        let e = Answers(&server).query("SELECT 1", &[]).unwrap_err();
+        assert_eq!(e.kind, Kind::Lost, "{e}");
     }
 
     #[test]
@@ -484,6 +551,38 @@ mod tests {
                 (Err(HostError { kind: Kind::Transient, message, .. }), None) => assert!(message.starts_with("The server failed the analysis of this statement for a reason of its own, so run it again: ") && !message.contains("Code: ") && message.ends_with(')'), "{message}"),
                 (other, _) => panic!("{other:?}"),
             }
+        }
+    }
+
+    /// A server that takes the request and never answers, or stops partway through its answer's body,
+    /// was reached: the statement's analysis ends, and the server is not lost.
+    #[test]
+    fn a_query_unanswered_in_time_is_not_a_lost_server() {
+        use std::io::{Read, Write};
+        let asked = |url: &str| Answers(&Server::within(url, Duration::from_millis(300)).unwrap()).query("SELECT 1", &[]).unwrap_err();
+        // A connection waits in the listener's queue, taken by none.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", silent.local_addr().unwrap());
+        let e = asked(&url);
+        assert_eq!(e.kind, Kind::Unanswered, "{e}");
+        assert!(e.message.contains("did not answer within 60 seconds"), "{e}");
+        // Nothing listens there any more.
+        drop(silent);
+        assert_eq!(asked(&url).kind, Kind::Lost);
+        let partway = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", partway.local_addr().unwrap());
+        let serving = std::thread::spawn(move || {
+            let (mut stream, _) = partway.accept().unwrap();
+            stream.write_all(b"HTTP/1.1 200 OK\r\nX-ClickHouse-Query-Id: q\r\nContent-Length: 100\r\n\r\n{\"meta\": [").unwrap();
+            // Held open until the client gives up on it.
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            while stream.read(&mut [0u8; 1024]).is_ok_and(|n| n > 0) {}
+        });
+        let e = asked(&url);
+        assert_eq!(e.kind, Kind::Unanswered, "{e}");
+        serving.join().unwrap();
+        for met in [ureq::Timeout::Connect, ureq::Timeout::Resolve] {
+            assert_eq!(no_answer(ureq::Error::Timeout(met)).kind, Kind::Lost);
         }
     }
 

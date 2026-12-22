@@ -12,7 +12,7 @@ Turso Cloud runs libSQL, a fork of SQLite, so everything on the [SQLite](/docs/s
 | Turso Cloud | `@libsql/client`, with `.run()` |
 | Turso's own engine | `@tursodatabase/database` 0.6.1 or later, with `.run()`, and `.runSync()` on its compat `Database` |
 | Migrations | [`reylo migrate`](/docs/migrate) on Turso Cloud through its `libsql://` URL, and `migrate(db)` on Turso's own engine |
-| SQLite versions | Reylo's 3.53, plus each driver your `package.json` lists: 3.45.1 for `@libsql/client` and your installed `@tursodatabase/database` |
+| SQLite versions | Reylo's 3.54, plus each driver your `package.json` lists: 3.45.1 for `@libsql/client` and your installed `@tursodatabase/database` |
 | libSQL's own SQL | Vector columns and indexes, the vector functions, `vector_top_k` and `alter table … alter column` ([Vectors](#vectors)) |
 | Extensions | The functions of the sqlean extensions Turso Cloud loads ([Extensions](#extensions)) |
 | Turso's own engine's SQL | Full-text search, string UUIDs and time functions ([Turso's own engine](#turso-engine)) |
@@ -139,7 +139,7 @@ Migrations on Turso:
 
 ## SQLite version
 
-The SQLite in `@libsql/client` is 3.45.1, older than Reylo's 3.53. With `@libsql/client` in your `package.json`, the type check also runs each query on it:
+The SQLite in `@libsql/client` is 3.45.1, older than Reylo's 3.54. With `@libsql/client` in your `package.json`, the type check also runs each query on it:
 
 ```json title="package.json"
 {

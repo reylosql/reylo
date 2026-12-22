@@ -280,8 +280,7 @@ pub(crate) struct Target {
 /// One project, and the database it names.
 pub(crate) struct Database {
     pub(crate) project: Project,
-    /// The database's URL, and where it came from, which a message about it names as the type check does.
-    pub(crate) url: String,
+    key: SessionKey,
     /// Whether `--url` gave the URL.
     pub(crate) given: bool,
     pub(crate) dialect: Dialect,
@@ -380,13 +379,14 @@ impl Database {
                 return Err(format!("Cannot read the SQLite URL {url} ({source}): {why}."));
             }
         }
-        Ok(Database { project, url, given, dialect, base })
+        let key = SessionKey::new(url, dialect, &base, &project, given);
+        Ok(Database { project, key, given, dialect, base })
     }
 
     /// A session on the database. A command in `direct_url` that makes a short-lived token is run
     /// again once the token is refused, as the type check runs it again.
     pub(crate) async fn open(&self) -> Result<Session, String> {
-        match Session::open(self.dialect, &self.url, &self.base, &self.project.package).await {
+        match Session::open(self.dialect, &self.key.url, &self.base, &self.project.package).await {
             Ok(session) => Ok(session),
             Err(Failure::Refused(_)) if !self.given && self.project.url_runs_command() => match self.project.analysis_url() {
                 Ok(Some((fresh, _))) => Session::open(self.dialect, &fresh, &self.base, &self.project.package).await.map_err(|f| f.to_string()),
@@ -398,27 +398,58 @@ impl Database {
     }
 }
 
-/// The sessions a run has opened, one for each database, so that the statements of one share it,
-/// opened as the first statement of each needs it.
-#[derive(Default)]
-pub(crate) struct Sessions(Vec<(usize, Session)>);
+/// A server session depends on the whole URL, not which directory a query came from. SQLite
+/// also resolves a file against a base and checks the package's drivers. Keep a command's URL
+/// local to its project too: on refusal it can be replaced by a fresh one from that command.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SessionKey {
+    url: String,
+    local: Option<(PathBuf, PathBuf)>,
+}
+
+impl SessionKey {
+    pub(crate) fn new(url: String, dialect: Dialect, base: &Path, project: &Project, given: bool) -> Self {
+        let local = dialect == Dialect::Sqlite || (!given && project.url_runs_command());
+        Self { url, local: local.then(|| (base.to_path_buf(), project.package.clone())) }
+    }
+}
+
+/// Each command reads one statement or window at a time. Keep a few recent sessions for
+/// interleaved projects, closing the oldest before opening another even on a long-running watch.
+pub(crate) struct Sessions<T = Result<Session, String>>(Vec<(SessionKey, T)>);
+
+impl<T> Default for Sessions<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T> Sessions<T> {
+    pub(crate) async fn get_or_open(&mut self, key: &SessionKey, open: impl std::future::Future<Output = T>) -> &mut T {
+        if let Some(i) = self.0.iter().position(|(k, _)| k == key) {
+            self.0[i..].rotate_left(1);
+        } else {
+            if self.0.len() == 4 {
+                self.0.remove(0);
+            }
+            self.0.push((key.clone(), open.await));
+        }
+        &mut self.0.last_mut().unwrap().1
+    }
+
+    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.0.iter_mut().map(|(_, value)| value)
+    }
+}
 
 impl Sessions {
-    /// The session on the `at`-th of `target`'s databases, opened where it isn't yet.
-    pub(crate) async fn of(&mut self, target: &Target, at: usize) -> Result<&mut Session, String> {
-        let index = match self.0.iter().position(|(d, _)| *d == at) {
-            Some(index) => index,
-            None => {
-                self.0.push((at, target.databases[at].open().await?));
-                self.0.len() - 1
-            }
-        };
-        Ok(&mut self.0[index].1)
+    pub(crate) async fn of(&mut self, database: &Database) -> Result<&mut Session, String> {
+        self.get_or_open(&database.key, database.open()).await.as_mut().map_err(|e| e.clone())
     }
 
     /// Drops what each session remembers of the schema.
     pub(crate) fn forget(&mut self) {
-        for (_, session) in &mut self.0 {
+        for session in self.values_mut().flatten() {
             session.forget();
         }
     }
@@ -455,7 +486,7 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
     for (at, input) in target.inputs.iter().enumerate() {
         let database = target.database(input);
         let (dialect, project) = (database.dialect, &database.project);
-        let session = match sessions.of(target, input.database).await {
+        let session = match sessions.of(database).await {
             Ok(session) => session,
             Err(message) => return fail(&message),
         };
@@ -581,7 +612,7 @@ impl Window {
         self.planned = None;
         if self.slots.len() == 0 {
             self.known = Default::default();
-            let sql: Vec<_> = target.inputs[at..].iter().take(reylo_engine::WINDOW).take_while(|i| i.database == input.database).map(|i| i.sql.as_str()).collect();
+            let sql: Vec<_> = target.inputs[at..].iter().take(reylo_engine::WINDOW).take_while(|i| target.database(i).key == database.key).map(|i| i.sql.as_str()).collect();
             let slots: Vec<_> = match session {
                 Session::Postgres(pg) if sql.len() > 1 => pg.analyze_window(&sql).await.into_iter().map(|slot| slot.map(|result| result.map(|analysis| (analysis, None)))).collect(),
                 Session::Sqlite(sqlite) => sqlite.analyze_window(&sql).into_iter().map(Some).collect(),
@@ -789,6 +820,22 @@ fn fail(message: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_session_leaves_before_the_next_opens_and_a_hit_keeps_it_recent() {
+        let mut sessions = Sessions::default();
+        let key = |i| SessionKey { url: format!("postgres://localhost/db?application_name={i}"), local: None };
+        let held = std::rc::Rc::new(());
+        let mut opened = Vec::new();
+        for i in [1, 2, 3, 4, 1, 5, 1, 2] {
+            sessions.get_or_open(&key(i), async {
+                assert!(std::rc::Rc::strong_count(&held) <= 4);
+                opened.push(i);
+                held.clone()
+            }).await;
+        }
+        assert_eq!(opened, [1, 2, 3, 4, 5, 2]);
+    }
 
     #[test]
     fn a_report_counts_every_line_end() {

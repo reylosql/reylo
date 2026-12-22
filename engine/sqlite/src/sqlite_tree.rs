@@ -571,6 +571,11 @@ pub struct Node {
     /// The column is a view's, as a write through the view's INSTEAD OF trigger reads it.
     #[serde(default)]
     pub view: bool,
+    /// Where the column is one a qualified `t.*` yields beside a later RIGHT or FULL JOIN's USING
+    /// (or NATURAL), which SQLite reads as t's own from 3.54: the columns every earlier release
+    /// reads the merged value from instead, each a column reference of its own.
+    #[serde(default)]
+    pub merged_from: Vec<Node>,
     /// The column of the row the statement wrote, as its RETURNING reads it: from the registers
     /// that hold the row, with no cursor (`cursor` is a register's number).
     #[serde(default)]
@@ -821,7 +826,7 @@ pub fn method_index(ddl: &str) -> bool {
     unsafe { reylo_sqlite_method_index(ddl.as_ptr()) != 0 }
 }
 
-/// The version of the embedded SQLite, as `3.53.4`: the one that prepares every statement the
+/// The version of the embedded SQLite, as `3.54.1`: the one that prepares every statement the
 /// engine types, whichever SQLite reads the database file or runs the statement.
 pub fn version() -> &'static str {
     // A string constant of the library.
