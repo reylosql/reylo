@@ -1,4 +1,0 @@
-j.sql: many () -> { id: int, note2: varchar(≤10)? }
-j_false.sql: many () -> { id: int, note: varchar(≤10)? }
-j_true.sql: many () -> { id: int, note2: varchar(≤10)? }
-not_j.sql: many () -> { id: int, note: varchar(≤10)? }
