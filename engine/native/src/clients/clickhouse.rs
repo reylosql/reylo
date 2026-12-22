@@ -222,16 +222,15 @@ impl Server {
             // An error raised once the answer had begun: the server writes it after the rows it
             // sent, in a block its tag marks, and breaks the answer's framing, so no client reads
             // those rows as whole.
-            let text = String::from_utf8_lossy(&bytes);
-            return tag.as_deref().and_then(|tag| raised(&text, tag)).map(|message| refused(&message, code, status)).ok_or_else(|| no_answer(e.into()));
+            return tag.as_deref().and_then(|tag| raised(&bytes, tag)).map(|message| refused(&message, code, status)).ok_or_else(|| no_answer(e.into()));
+        }
+        // The same block, where something between the server and the client closed the answer's
+        // framing after it.
+        if let Some(message) = tag.as_deref().and_then(|tag| raised(&bytes, tag)) {
+            return Ok(refused(&message, code, status));
         }
         // An error quotes a value as its bytes, which need not be UTF-8: `toInt32(unhex('ff'))`.
         let body = String::from_utf8_lossy(&bytes).into_owned();
-        // The same block, where something between the server and the client closed the answer's
-        // framing after it.
-        if let Some(message) = tag.as_deref().and_then(|tag| raised(&body, tag)) {
-            return Ok(refused(&message, code, status));
-        }
         if status != 200 {
             return Ok(if ours { refused(body.trim(), code, status) } else { Outcome::Foreign(format!("HTTP {status}")) });
         }
@@ -268,13 +267,16 @@ fn no_answer(e: ureq::Error) -> HostError {
 
 /// The error an answer whose framing broke ends with, in the block ClickHouse writes it in:
 /// `__exception__`, the tag, the message and a line break, their length and the tag again, and
-/// `__exception__`. A block whose length is not its message's was cut, and is not read.
-fn raised(body: &str, tag: &str) -> Option<String> {
+/// `__exception__`. A block whose length is not its message's was cut, and is not read. The length
+/// counts the message's bytes, which need not be UTF-8, so it is read before they are decoded.
+fn raised(body: &[u8], tag: &str) -> Option<String> {
+    let last = |bytes: &[u8], mark: &str| bytes.windows(mark.len()).rposition(|w| w == mark.as_bytes());
     let opening = format!("__exception__\r\n{tag}\r\n");
-    let rest = &body[body.rfind(&opening)? + opening.len()..];
-    let block = &rest[..rest.rfind(&format!(" {tag}\r\n__exception__"))?];
-    let (message, length) = block.rsplit_once('\n')?;
-    (length.parse::<usize>().ok()? == message.len() + 1).then(|| message.trim().to_string())
+    let rest = &body[last(body, &opening)? + opening.len()..];
+    let block = &rest[..last(rest, &format!(" {tag}\r\n__exception__"))?];
+    let end = last(block, "\n")?;
+    let (message, length) = (&block[..end], std::str::from_utf8(&block[end + 1..]).ok()?);
+    (length.parse::<usize>().ok()? == message.len() + 1).then(|| String::from_utf8_lossy(message).trim().to_string())
 }
 
 /// A refusal, its code the header's or else the one its message opens with.
@@ -394,8 +396,9 @@ mod tests {
     }
 
     /// A stand-in for the HTTP interface that answers one request with `response`, and the URL it listens at.
-    fn answering(response: String) -> (String, std::thread::JoinHandle<()>) {
+    fn answering(response: impl Into<Vec<u8>>) -> (String, std::thread::JoinHandle<()>) {
         use std::io::{Read, Write};
+        let response = response.into();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let serving = std::thread::spawn(move || {
@@ -410,7 +413,7 @@ mod tests {
                 }
                 request.extend_from_slice(&chunk[..read]);
             }
-            stream.write_all(response.as_bytes()).unwrap();
+            stream.write_all(&response).unwrap();
         });
         (url, serving)
     }
@@ -470,11 +473,25 @@ mod tests {
     #[test]
     fn an_error_block_is_read_only_whole() {
         let whole = format!("[[1],{}", block("Code: 241. DB::Exception: Memory limit (total) exceeded. (MEMORY_LIMIT_EXCEEDED)"));
-        assert_eq!(raised(&whole, TAG).as_deref(), Some("Code: 241. DB::Exception: Memory limit (total) exceeded. (MEMORY_LIMIT_EXCEEDED)"));
+        assert_eq!(raised(whole.as_bytes(), TAG).as_deref(), Some("Code: 241. DB::Exception: Memory limit (total) exceeded. (MEMORY_LIMIT_EXCEEDED)"));
         // A message cut short, a block with no end, another tag's.
-        assert_eq!(raised(&whole.replace("(total) ", ""), TAG), None);
-        assert_eq!(raised(&whole[..whole.len() - 20], TAG), None);
-        assert_eq!(raised(&whole, "anotheranothertg"), None);
+        assert_eq!(raised(whole.replace("(total) ", "").as_bytes(), TAG), None);
+        assert_eq!(raised(&whole.as_bytes()[..whole.len() - 20], TAG), None);
+        assert_eq!(raised(whole.as_bytes(), "anotheranothertg"), None);
+    }
+
+    /// An error block's length counts the message's bytes as the server wrote them, a value it quotes
+    /// that is not UTF-8 among them, whether or not the answer's framing ends after it.
+    #[test]
+    fn an_error_block_that_is_not_utf8_is_read_by_its_own_length() {
+        let begun = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-ClickHouse-Query-Id: q\r\nX-ClickHouse-Exception-Tag: {TAG}\r\nConnection: close\r\n\r\n{}{}", chunk("{\"meta\": [{\"name\": \"n\", \"type\": \"Int32\"}], \"data\": [[1],"), chunk(&block("Code: 6. DB::Exception: Cannot parse string '~' as Int32. (CANNOT_PARSE_TEXT)")));
+        for response in [begun.clone(), format!("{begun}0\r\n\r\n")] {
+            let (url, serving) = answering(response.bytes().map(|b| if b == b'~' { 0xff } else { b }).collect::<Vec<u8>>());
+            let answered = Answers(&Server::of(&url).unwrap()).query("SELECT 1", &[]);
+            serving.join().unwrap();
+            let Ok(Err(e)) = &answered else { panic!("{answered:?}") };
+            assert_eq!((e.code.as_deref(), e.message.as_str()), (Some("6"), "Code: 6. DB::Exception: Cannot parse string '\u{fffd}' as Int32. (CANNOT_PARSE_TEXT)"));
+        }
     }
 
     #[test]
