@@ -502,8 +502,8 @@ test("Postgres: statements a host sends at once are analyzed together, their pla
     });
     assert.deepEqual(during.answers.map((answer: any) => answer.status), ["analysis", "locked", "analysis"]);
     assert.deepEqual([during.answers[0], during.answers[2]], [alone.answers[0], alone.answers[1]].map((answer, at) => ({ ...answer, id: [1, 3][at] })));
-    // What shows that a command line's window may keep its catalog is never asked here.
-    assert.equal(proxy.count("txid_current_snapshot"), 0);
+    // What shows that a command line's window may keep its catalog is never asked here: the call, since the built-ins the engine looks up by name include it.
+    assert.equal(proxy.count("pg_catalog.txid_current_snapshot()"), 0);
   } finally {
     proxy.close();
     await drop();
