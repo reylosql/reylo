@@ -187,10 +187,16 @@ impl Server {
         }
     }
 
-    /// One query's outcome, or why no answer came: the server cannot be reached or went away
-    /// ([`Kind::Lost`]), or did not answer in time ([`Kind::Unanswered`]).
-    pub fn ask(&self, sql: &str) -> Result<Outcome, HostError> {
-        Ok(match self.ask_typed(sql, &[])? {
+    /// One query's outcome, or why no answer came: the server cannot be reached, went away, or did
+    /// not answer in time.
+    pub fn ask(&self, sql: &str) -> Result<Outcome, String> {
+        self.answer(sql).map_err(|e| e.message)
+    }
+
+    /// [`Server::ask`], the failure by its kind: a server that cannot be reached or went away
+    /// ([`Kind::Lost`]), or one that did not answer in time ([`Kind::Unanswered`]).
+    pub(crate) fn answer(&self, sql: &str) -> Result<Outcome, HostError> {
+        Ok(match self.answer_typed(sql, &[])? {
             Outcome::Typed(_, rows) => Outcome::Rows(rows),
             other => other,
         })
@@ -199,7 +205,11 @@ impl Server {
     /// One query's outcome with its columns' names and types, the request's URL carrying `fields`
     /// beside the connection's own: a statement's parameters (`param_<name>`) and settings, as the
     /// soundness oracle runs a statement.
-    pub fn ask_typed(&self, sql: &str, fields: &[(String, String)]) -> Result<Outcome, HostError> {
+    pub fn ask_typed(&self, sql: &str, fields: &[(String, String)]) -> Result<Outcome, String> {
+        self.answer_typed(sql, fields).map_err(|e| e.message)
+    }
+
+    fn answer_typed(&self, sql: &str, fields: &[(String, String)]) -> Result<Outcome, HostError> {
         use std::io::Read;
         let mut request = self.agent.post(self.endpoint.as_str()).query("default_format", "JSONCompact");
         for (name, value) in self.parameters.iter().chain(fields) {
@@ -319,7 +329,7 @@ impl Answerer<Describe> for Answers<'_> {
     }
 
     fn query(&mut self, sql: &str, _params: &[Value]) -> Result<Result<Vec<Vec<Value>>, DbError>, HostError> {
-        match self.0.ask(sql) {
+        match self.0.answer(sql) {
             Ok(Outcome::Rows(rows) | Outcome::Typed(_, rows)) => Ok(Ok(rows)),
             // Another session's lock on a table the statement names ([`lock`]).
             Ok(Outcome::Refused { code, .. }) if lock(code.as_deref()).is_some() => Err(lock(code.as_deref()).expect("matched")),

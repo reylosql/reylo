@@ -103,7 +103,7 @@ impl Connection {
             Ok(Outcome::Rows(rows)) => Ok(rows),
             Ok(outcome) => Err(failure(&self.server, outcome)),
             // A server that doesn't answer even this in time is one that cannot be reached.
-            Err(e) => Err(json!({ "status": "unreachable", "message": e.message })),
+            Err(message) => Err(json!({ "status": "unreachable", "message": message })),
         };
         // The fingerprint is the row's first two columns; the third is the server's UUID.
         let of = |rows: Vec<Vec<Value>>| {
@@ -263,7 +263,7 @@ impl Session {
 
     /// Runs a catalog query on this server and returns its rows as JSON values.
     pub fn query(&mut self, sql: &str) -> Result<Vec<Vec<Value>>, Failure> {
-        match self.connection.server.ask(sql) {
+        match self.connection.server.answer(sql) {
             Ok(Outcome::Rows(rows)) => Ok(rows),
             Ok(outcome) => Err(Failure::of(&failure(&self.connection.server, outcome))),
             Err(e) => Err(Failure::of(&crate::failed(&ReplayError::Host(e), false))),
@@ -309,7 +309,7 @@ impl Program for Clickhouse {
             // writes them.
             crate::Op::Query => match self.connections.get(&id) {
                 None => closed(id),
-                Some(c) => match c.server.ask(sql) {
+                Some(c) => match c.server.answer(sql) {
                     Ok(Outcome::Rows(rows)) => json!({ "status": "rows", "rows": rows }),
                     Ok(outcome) => failure(&c.server, outcome),
                     Err(e) => crate::failed(&ReplayError::Host(e), false),
@@ -371,7 +371,7 @@ fn connect(url: &str) -> Result<(Server, String), Value> {
             }
         }
         Ok(outcome) => Err(failure(&server, outcome)),
-        Err(e) => Err(json!({ "status": "unreachable", "message": e.message })),
+        Err(message) => Err(json!({ "status": "unreachable", "message": message })),
     }
 }
 
