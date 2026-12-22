@@ -33,6 +33,9 @@ function writerOf({ type, kind }: Inputs[string]): Write | undefined {
   return undefined;
 }
 
+/** The code page of a text type: its name where it writes a character in one byte (`Declared`). */
+const page = (t: Inputs[string]["type"]): Declared[4] => (t.kind !== "string" ? undefined : t.encoding === undefined ? 2 : /^(?:windows-|IBM)/.test(t.encoding) ? t.encoding : undefined);
+
 /** A parameter's declaration, from the type the analysis deduced for it. */
 function declared({ type: t, bindLength }: Inputs[string]): Declared | undefined {
   const name = bareName(t);
@@ -58,15 +61,15 @@ function declared({ type: t, bindLength }: Inputs[string]): Declared | undefined
     case "varchar":
     case "binary":
     case "varbinary": {
-      const encoding = t.kind === "string" ? t.encoding : undefined;
-      const bytes = t.kind !== "string" || !name.includes("char") || name.startsWith("n") ? undefined : encoding === undefined ? 2 : /^(?:windows-|IBM)/.test(encoding) ? 1 : undefined;
-      return [name === "sysname" ? "nvarchar" : name, bindLength ?? size?.exact ?? size?.max, undefined, bindLength === undefined ? undefined : 1, bytes];
+      return [name === "sysname" ? "nvarchar" : name, bindLength ?? size?.exact ?? size?.max, undefined, bindLength === undefined ? undefined : 1, name.includes("char") && !name.startsWith("n") ? page(t) : undefined];
     }
+    case "text":
+      return [name, undefined, undefined, undefined, page(t)];
     case "json":
     case "jsonb":
       return ["nvarchar"];
   }
-  return /^(?:bit|(?:tiny|small|big)?int|(?:small)?money|float|real|n?text|image|uniqueidentifier|date|(?:small)?datetime|xml)$/.test(name) ? [name] : undefined;
+  return /^(?:bit|(?:tiny|small|big)?int|(?:small)?money|float|real|ntext|image|uniqueidentifier|date|(?:small)?datetime|xml)$/.test(name) ? [name] : undefined;
 }
 
 /** The statement `q` defines. */

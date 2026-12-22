@@ -24,10 +24,11 @@ type Q = Statement<"sqlserver">;
 /**
  * A placeholder's SQL type, its length or precision, and its scale. Of a text or a binary one,
  * `held` says a longer declaration could change the result's type, so a value past the length is
- * refused; and `bytes` how its code page writes a character: 1 in one byte, 2 in as many as UTF-8
- * at most, on a page the engine can't name. Without it, one writes UTF-8 or UTF-16.
+ * refused; and `page` its code page, by name where it writes a character in one byte, or 2 where
+ * the engine can't name it and a character takes as many bytes as in UTF-8 at most. Without it, one
+ * writes UTF-8 or UTF-16.
  */
-export type Declared = readonly [type: string, size?: number | undefined, scale?: number | undefined, held?: 1 | undefined, bytes?: 1 | 2 | undefined];
+export type Declared = readonly [type: string, size?: number | undefined, scale?: number | undefined, held?: 1 | undefined, page?: string | 2 | undefined];
 
 /** The `TYPES` of `mssql`: each SQL type's factory, `Decimal(precision, scale)`, by its name in any case. */
 type Types = Readonly<Record<string, ((...args: number[]) => unknown) | undefined>> & { readonly MAX?: number };
@@ -51,15 +52,26 @@ function utf8Length(s: string): number {
   return bytes;
 }
 
-/** `mssql`'s driver on the `TYPES` of the app's own `mssql`. */
-export const mssql = (types: Types): Driver<"sqlserver"> => ({
+/** Whether each character of `text` is the one its own low byte is on the code page, as ASCII's are on every one. A page no decoder knows (IBM437, 850 and 852), or that takes more bytes, keeps none but those. */
+function lowBytesKeep(text: string, page: string | 2 | undefined): boolean {
+  if (/^[\x00-\x7f]*$/.test(text)) return true;
+  try {
+    const decoder = new (globalThis as any).TextDecoder(page);
+    return [...text].every((c) => decoder.decode(Uint8Array.of(c.charCodeAt(0))) === c);
+  } catch {
+    return false;
+  }
+}
+
+/** `mssql`'s driver on the `TYPES` of the app's own `mssql`, and whether that one writes a varchar as each character's low byte (`lowBytes`). */
+export const mssql = (types: Types, lowBytes: boolean): Driver<"sqlserver"> => ({
   dialect: "sqlserver",
   label: "an mssql ConnectionPool or Transaction",
   is: (c) => typeof c.request === "function" && (typeof c.connect === "function" || typeof c.begin === "function"),
-  run: (c, q, bound) => onMssql(types, c, c.request(), q, bound),
+  run: (c, q, bound) => onMssql(types, lowBytes, c, c.request(), q, bound),
 });
 
-async function onMssql(types: Types, c: AnyClient, request: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
+async function onMssql(types: Types, lowBytes: boolean, c: AnyClient, request: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
   let at: AnyClient | undefined = request;
   while (at && !at.config?.options) at = at.parent;
   if (at?.config.options.useUTC === false) throw new TypeError("Reylo reads SQL Server's dates and times in UTC, and this pool reads them in the process's time zone: create it with options.useUTC left on, its default.");
@@ -72,8 +84,8 @@ async function onMssql(types: Types, c: AnyClient, request: AnyClient, q: Q, bou
   // On a code page the engine can't name (CP932), a text may fit though its UTF-8 would not: the server measures those together.
   const measured: number[] = [];
   const unsure = values.flatMap((v, i) => {
-    const [, size = 0, , held, bytes] = declare[i] ?? [""];
-    return held && bytes === 2 && typeof v === "string" && v.length <= size && utf8Length(v) > size ? [i] : [];
+    const [, size = 0, , held, page] = declare[i] ?? [""];
+    return held && page === 2 && typeof v === "string" && v.length <= size && utf8Length(v) > size ? [i] : [];
   });
   if (unsure.length && typeof request.parent?.request === "function") {
     const probe = request.parent.request();
@@ -86,6 +98,7 @@ async function onMssql(types: Types, c: AnyClient, request: AnyClient, q: Q, bou
   for (const [i, v] of values.entries()) {
     const d = declare[i];
     if (d && DECIMAL.test(d[0]) && typeof v === "string" && !floatKeeps(v, d) && !going(await writesDecimals(c))) refuseAt(q, i, `a SQL Server ${d[0]}, which tedious would write as ${parseFloat(v)}: Reylo binds its exact text, which tedious writes with the pool's options.decimalAsString set to true.`);
+    if (lowBytes && d && /^(?:(?:var)?char|text)$/.test(d[0]) && typeof v === "string" && !lowBytesKeep(v, d[4])) refuseAt(q, i, `text for a SQL Server ${d[0]} with a character that mssql before version 8 writes as another: upgrade it, to 11 or later.`);
     inputs.push(d ? [typed(types, d, v, (why) => refuseAt(q, i, why), measured[i]), bindable(d[0], v, (why) => refuseAt(q, i, why))] : [bindable("", v)]);
   }
   inputs.forEach((input, i) => request.input(`p_${i + 1}`, ...input));
@@ -104,13 +117,13 @@ const SIZED = /^n?(?:var)?(?:char|binary)$/;
 const DECIMAL = /^(?:decimal|numeric|(?:small)?money)$/;
 
 /** A placeholder's type as `mssql`'s factory makes it, for the value `v` it binds. */
-function typed(types: Types, [type, size, scale, held, bytes]: Declared, v: unknown, refuse?: (why: string) => never, measured?: number): unknown {
+function typed(types: Types, [type, size, scale, held, page]: Declared, v: unknown, refuse?: (why: string) => never, measured?: number): unknown {
   const make = (name: string, ...args: number[]) => types[NAMES[name]!]?.(...args);
   if (!SIZED.test(type)) return size === undefined ? make(type) : make(type, size, ...(scale === undefined ? [] : [scale]));
   const unicode = type.startsWith("n"), binary = type.endsWith("binary");
   // tedious sends a stream as MAX even with an explicit length.
   if (held && v !== null && (binary ? !(v instanceof Uint8Array) || Symbol.asyncIterator in v : typeof v !== "string")) refuse!(`a ${type} of a known length, which takes a ${binary ? "Uint8Array" : "string"}, not ${describe(v)}.`);
-  const length = measured ?? (typeof v === "string" ? (unicode || bytes === 1 ? v.length : utf8Length(v)) : v instanceof Uint8Array ? v.byteLength : 0);
+  const length = measured ?? (typeof v === "string" ? (unicode || typeof page === "string" ? v.length : utf8Length(v)) : v instanceof Uint8Array ? v.byteLength : 0);
   const wide = `${unicode ? "n" : ""}var${binary ? "binary" : "char"}`;
   if (held && length > size!) refuse!(`longer than ${type}(${size}), and a longer declaration could change the result type: cast the parameter to ${wide}(max) in the query.`);
   if (length <= (size ?? 1) && !type.includes("var")) return make(type, size ?? 1);

@@ -13,9 +13,10 @@ export type Client = { request(): unknown } & ({ connect(...args: any[]): unknow
 let savepoints = 0;
 const say = (c: AnyClient) => (text: string) => c.request().batch(text);
 const kind: Kind = {
-  driver: driver((sql as { TYPES: never }).TYPES),
+  // Before version 8, which brought valueHandler, its tedious writes a varchar as the low byte of each character.
+  driver: driver((sql as { TYPES: never }).TYPES, !(sql as { valueHandler?: unknown }).valueHandler),
   readError,
-  serial: true,
+  serial: () => true,
   pool: (c) => typeof c.transaction === "function",
   async begin(c, f, gone) {
     if (typeof c.transaction !== "function") return kind.nest!(c, f, gone);
