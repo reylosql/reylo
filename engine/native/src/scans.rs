@@ -799,12 +799,24 @@ pub struct Btree {
 }
 
 /// What a SQLite program's cursors read, by database and root page, the first column of each
-/// index on each table, and each table's foreign keys: their columns, and the table each refers to.
+/// index on each table, and each table's foreign keys.
 #[derive(Clone, Debug, Default)]
 pub struct SqliteCatalog {
     pub roots: HashMap<(i64, i64), Btree>,
     pub leading: HashMap<String, Vec<String>>,
-    pub foreign_keys: HashMap<String, Vec<(Vec<String>, String)>>,
+    pub foreign_keys: HashMap<String, Vec<SqliteKey>>,
+}
+
+/// A SQLite foreign key: its columns, in the order it declares them, the table it refers to, and
+/// whether SQLite can look the rows that refer to a row up by an index, as the key's check does
+/// (none where that couldn't be asked). An index whose first column is the key's needn't serve the
+/// check: SQLite compares by the referenced column's collation and affinity, which the index's must
+/// match, so SQLite is asked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SqliteKey {
+    pub columns: Vec<String>,
+    pub references: String,
+    pub lookup: Option<bool>,
 }
 
 /// The tests that skip a row unless a comparison an index serves holds: `Ne` skips the rows not
@@ -1015,17 +1027,27 @@ fn sqlite_program<E>(ops: &[Op], built: usize, automatic: &Lazy<Vec<Vec<String>>
                 parts.push(arms.iter().all(|cols| served(cols)));
             }
         }
-        let is_served = parts.is_empty() || parts.iter().any(|served| *served);
+        // A loop that counts the rows it keeps against the statement's foreign keys is a key's
+        // check: SQLite looks up the rows that refer to a row the statement deletes, or whose key
+        // it changes, by the key's columns, which name the key among the table's, and the program
+        // opens the table it refers to. A key it can't name so, as one of two on the same columns
+        // whose tables both stand in the program, is read as a filter.
+        let key = ops.iter().filter(own).any(|o| o.opcode == "FkCounter").then(|| {
+            let parents: Vec<&String> = opened.values().map(|b| &b.table).collect();
+            let mut keys = catalog.foreign_keys.get(&read.table)?.iter().filter(|k| k.columns.len() == columns.len() && k.columns.iter().all(|c| columns.contains(c)) && parents.contains(&&k.references));
+            keys.next().filter(|_| keys.next().is_none())
+        }).flatten();
+        // Whether an index serves the key's check is SQLite's word where it was asked.
+        let is_served = match key.and_then(|k| k.lookup) {
+            Some(lookup) => lookup,
+            None => parts.is_empty() || parts.iter().any(|served| *served),
+        };
         if columns.is_empty() || is_served {
             continue;
         }
-        // A loop that counts the rows it keeps against the statement's foreign keys is a key's
-        // check: SQLite looks up the rows that refer to a row the statement deletes, or whose key
-        // it changes, by the key's columns, which name the key among the table's.
-        let key = ops.iter().filter(own).any(|o| o.opcode == "FkCounter").then(|| catalog.foreign_keys.get(&read.table)?.iter().find(|(from, _)| from.len() == columns.len() && from.iter().all(|c| columns.contains(c)))).flatten();
         match key {
             // The key's columns, in the order it declares them.
-            Some((from, parent)) => out.push(Scan { table: read.table.clone(), alias: None, join: false, condition: None, columns: from.clone(), foreign_key: Some(parent.clone()) }),
+            Some(key) => out.push(Scan { table: read.table.clone(), alias: None, join: false, condition: None, columns: key.columns.clone(), foreign_key: Some(key.references.clone()) }),
             None => out.push(Scan { table: read.table.clone(), alias: None, join, condition: None, columns, foreign_key: None }),
         }
     }
@@ -1661,7 +1683,7 @@ mod tests {
         SqliteCatalog {
             roots: [((0, 2), Btree { table: "workspaces".into(), columns: cols(&["id", "name"]), index: false }), ((0, 4), Btree { table: "models".into(), columns: cols(&["name", "provider"]), index: false }), ((0, 5), Btree { table: "calls".into(), columns: cols(&["id", "workspace_id", "model", "status", "at"]), index: false })].into_iter().collect(),
             leading: leading.iter().map(|(t, c)| (t.to_string(), cols(c))).collect(),
-            foreign_keys: [("calls".to_string(), vec![(cols(&["workspace_id"]), "workspaces".to_string())])].into_iter().collect(),
+            foreign_keys: [("calls".to_string(), vec![SqliteKey { columns: cols(&["workspace_id"]), references: "workspaces".into(), lookup: None }])].into_iter().collect(),
         }
     }
 
@@ -1756,7 +1778,20 @@ mod tests {
         assert_eq!(messages(&listing, &[("calls", &["workspace_id"])]), Vec::<String>::new());
         // A check by columns no key of the table has is said as a filter.
         let unnamed = SqliteCatalog { foreign_keys: HashMap::new(), ..sample(&[]) };
-        assert_eq!(sqlite(&main, &[], &unnamed).iter().map(|s| s.message("SQLite")).collect::<Vec<_>>(), ["SQLite reads every row of calls: no index serves its filter on workspace_id"]);
+        let said = |ops: &[Op], catalog: &SqliteCatalog| sqlite(ops, &[], catalog).iter().map(|s| s.message("SQLite")).collect::<Vec<_>>();
+        assert_eq!(said(&main, &unnamed), ["SQLite reads every row of calls: no index serves its filter on workspace_id"]);
+        // SQLite's word on whether an index serves the key's lookup decides, whatever index's
+        // first column is the key's: one under another collation serves no check.
+        let key = |references: &str, lookup: Option<bool>| SqliteKey { columns: vec!["workspace_id".into()], references: references.into(), lookup };
+        let keyed = |keys: Vec<SqliteKey>| SqliteCatalog { foreign_keys: [("calls".to_string(), keys)].into_iter().collect(), ..sample(&[("calls", &["workspace_id"])]) };
+        assert_eq!(said(&listing, &keyed(vec![key("workspaces", Some(false))])), ["SQLite reads every row of calls: no index serves its foreign key to workspaces on workspace_id"]);
+        assert_eq!(said(&listing, &keyed(vec![key("workspaces", Some(true))])), Vec::<String>::new());
+        // Two keys on the same column: the check is the key whose table the program opens, and
+        // where it opens both, neither is named, and the index's first column decides.
+        let two = SqliteCatalog { leading: HashMap::new(), ..keyed(vec![key("models", Some(false)), key("workspaces", Some(false))]) };
+        assert_eq!(said(&main, &two), ["SQLite reads every row of calls: no index serves its foreign key to workspaces on workspace_id"]);
+        let opens_both: Vec<Op> = std::iter::once(op(1, "OpenRead", 5, 4, 0)).chain(main.iter().cloned()).collect();
+        assert_eq!(said(&opens_both, &two), ["SQLite reads every row of calls: no index serves its filter on workspace_id"]);
     }
 
     #[test]
