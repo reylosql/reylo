@@ -112,26 +112,29 @@ Over TCP, use the pooled connection string. Make a `pg` pool, a postgres.js clie
 
 ```ts twoslash tab="pg"
 import pg from "pg";
+import { reylo } from "reylo/pg";
 import getUser from "./get_user.sql";
 
-const db = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
-const user = await getUser.run(db, { id: 1 });
+const db = reylo(new pg.Pool({ connectionString: process.env.DATABASE_URL! }));
+const user = await db.run(getUser, { id: 1 });
 ```
 
 ```ts twoslash tab="postgres.js"
 import postgres from "postgres";
+import { reylo } from "reylo/postgres";
 import getUser from "./get_user.sql";
 
-const db = postgres(process.env.DATABASE_URL!);
-const user = await getUser.run(db, { id: 1 });
+const db = reylo(postgres(process.env.DATABASE_URL!));
+const user = await db.run(getUser, { id: 1 });
 ```
 
 ```ts twoslash tab="Drizzle Postgres"
 import { Pool } from "drizzle-orm/postgres/client";
+import { reylo } from "reylo/drizzle";
 import getUser from "./get_user.sql";
 
-const db = new Pool({ url: process.env.DATABASE_URL! });
-const user = await getUser.run(db, { id: 1 });
+const db = reylo(new Pool({ url: process.env.DATABASE_URL! }));
+const user = await db.run(getUser, { id: 1 });
 ```
 
 <Rust>

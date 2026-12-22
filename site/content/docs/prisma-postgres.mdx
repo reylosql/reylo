@@ -60,19 +60,21 @@ Run queries with `pg` or postgres.js through the pooled connection string:
 
 ```ts twoslash tab="pg"
 import pg from "pg";
+import { reylo } from "reylo/pg";
 import getUser from "./get_user.sql";
 
-const db = new pg.Pool({ connectionString: process.env.DATABASE_URL });
-const user = await getUser.run(db, { id: 1 });
+const db = reylo(new pg.Pool({ connectionString: process.env.DATABASE_URL }));
+const user = await db.run(getUser, { id: 1 });
 //    ^?
 ```
 
 ```ts twoslash tab="postgres.js"
 import postgres from "postgres";
+import { reylo } from "reylo/postgres";
 import getUser from "./get_user.sql";
 
-const db = postgres(process.env.DATABASE_URL);
-const user = await getUser.run(db, { id: 1 });
+const db = reylo(postgres(process.env.DATABASE_URL));
+const user = await db.run(getUser, { id: 1 });
 ```
 
 ```sql tab="get_user.sql" dialect="postgres"

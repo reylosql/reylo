@@ -163,13 +163,14 @@ Reylo types libSQL's vector SQL. Declare a vector column, index it with `libsql_
 
 ```ts twoslash tab="main.ts"
 import { createClient } from "@libsql/client";
+import { reylo } from "reylo/libsql";
 import addDoc from "./add_doc.sql";
 import nearestDocs from "./nearest_docs.sql";
 
-const db = createClient({ url: "file:dev.db" });
+const db = reylo(createClient({ url: "file:dev.db" }));
 
-await addDoc.run(db, { title: "Ada", embedding: "[0.1,0.2,0.3]" });
-const docs = await nearestDocs.run(db, { q: "[0.1,0.2,0.3]" });
+await db.run(addDoc, { title: "Ada", embedding: "[0.1,0.2,0.3]" });
+const docs = await db.run(nearestDocs, { q: "[0.1,0.2,0.3]" });
 ```
 
 ```sql tab="nearest_docs.sql" dialect="sqlite"
@@ -198,14 +199,15 @@ Reylo types the functions of the sqlean extensions Turso Cloud loads: uuid, cryp
 
 ```ts twoslash tab="main.ts"
 import { createClient } from "@libsql/client";
+import { reylo } from "reylo/libsql";
 import similarUsers from "./similar_users.sql";
 
-const db = createClient({
+const db = reylo(createClient({
   url: process.env.TURSO_DATABASE_URL!, // libsql://…
   authToken: process.env.TURSO_AUTH_TOKEN,
-});
+}));
 
-const users = await similarUsers.run(db, { name: "Ada" });
+const users = await db.run(similarUsers, { name: "Ada" });
 ```
 
 ```sql tab="similar_users.sql" dialect="sqlite"

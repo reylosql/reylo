@@ -6,10 +6,11 @@ Reylo imports `.sql` files as typed TypeScript modules via TypeScript 7.1 [conte
 
 ```ts twoslash tab="main.ts" dialect="postgres"
 import postgres from "postgres";
+import { reylo } from "reylo/postgres";
 import getUser from "./get_user.sql";
 
-const db = postgres(process.env.DATABASE_URL!);
-const user = await getUser.run(db, { id: 1 });
+const db = reylo(postgres(process.env.DATABASE_URL!));
+const user = await db.run(getUser, { id: 1 });
 //    ^?
 ```
 
@@ -420,9 +421,9 @@ where id = :id::int
 import getUser from "./get_user.sql";
 import listPosts from "./list_posts.sql";
 
-const user = await getUser.run(db, { id: "1" });
+const user = await db.run(getUser, { id: "1" });
 
-const posts = await listPosts.run(db);
+const posts = await db.run(listPosts);
 for (const post of posts) console.log(post.body);
 ```
 

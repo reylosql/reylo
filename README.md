@@ -42,11 +42,12 @@ You can import it directly from a TypeScript file like this:
 ```ts
 // main.ts
 import postgres from "postgres";
+import { reylo } from "reylo/postgres";
 import getAuthor from "./get_author.sql";
 
-const db = postgres(process.env.DATABASE_URL!);
+const db = reylo(postgres(process.env.DATABASE_URL!));
 
-const author = await getAuthor.run(db, { id: 1 });
+const author = await db.run(getAuthor, { id: 1 });
 // { id: number; name: string; post_count: number } | null
 ```
 
@@ -131,7 +132,7 @@ select id, name, email from users where id = :id::int
 ```ts
 import getUser from "./get_user.sql";
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 // { id: number; name: string; email: string | null } | null
 ```
 

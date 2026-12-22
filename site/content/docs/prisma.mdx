@@ -28,10 +28,11 @@ Write a query in a `.sql` file, import it, and run it against the same `DATABASE
 
 ```ts twoslash tab="main.ts"
 import pg from "pg";
+import { reylo } from "reylo/pg";
 import getUser from "./get_user.sql";
 
-const db = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
-const user = await getUser.run(db, { id: "u_1" });
+const db = reylo(new pg.Pool({ connectionString: process.env.DATABASE_URL! }));
+const user = await db.run(getUser, { id: "u_1" });
 //    ^?
 ```
 

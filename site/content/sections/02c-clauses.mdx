@@ -76,7 +76,7 @@ if (since !== undefined) {
   posts = posts.extend(where`${userPosts.$published_at} >= ${since}`);
 }
 
-const rows = await posts.run(db, { user_id: 3 });
+const rows = await db.run(posts, { user_id: 3 });
 ```
 
 Multiple `where` filters join with `and`, each wrapped in parentheses so an `or` keeps its precedence. Values you interpolate must be bindable data:

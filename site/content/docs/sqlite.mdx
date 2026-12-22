@@ -111,7 +111,7 @@ Reylo follows [SQLite's affinity rules](https://sqlite.org/datatype3.html#determ
 ```ts twoslash tab="main.ts"
 import loose from "./lite_loose.sql";
 
-const rows = await loose.run(db);
+const rows = await db.run(loose);
 //    ^?
 ```
 
@@ -179,7 +179,7 @@ A column declared `BIGINT`, `INT8` or `UNSIGNED BIG INT` comes back as a JavaScr
 ```ts twoslash tab="main.ts"
 import userOrders from "./lite_user_orders.sql";
 
-const rows = await userOrders.run(db);
+const rows = await db.run(userOrders);
 //    ^?
 ```
 
@@ -249,7 +249,7 @@ SQLite has no date or time type: a date is whatever you store, typed by its colu
 ```ts twoslash tab="main.ts"
 import orderDates from "./lite_order_dates.sql";
 
-const order = await orderDates.run(db, { id: 1 });
+const order = await db.run(orderDates, { id: 1 });
 //    ^?
 ```
 
@@ -283,7 +283,7 @@ SQLite has no boolean type, and a comparison returns 1 or 0. Reylo types every c
 ```ts twoslash tab="main.ts"
 import userFlags from "./lite_user_flags.sql";
 
-const rows = await userFlags.run(db);
+const rows = await db.run(userFlags);
 //    ^?
 ```
 
@@ -334,7 +334,7 @@ SQLite has no JSON type, so a stored document is `TEXT`, typed `string`. JSON yo
 ```ts twoslash tab="main.ts"
 import orderSummaries from "./lite_order_summaries.sql";
 
-const rows = await orderSummaries.run(db);
+const rows = await db.run(orderSummaries);
 //    ^?
 ```
 
@@ -657,13 +657,14 @@ Pass the connection `new Database()` opens. It's synchronous, so `.runSync()` wo
 
 ```ts twoslash tab="main.ts"
 import Database from "better-sqlite3";
+import { reylo } from "reylo/better-sqlite3";
 import getUser from "./lite_get_user.sql";
 
-const db = new Database("app.db");
-const user = await getUser.run(db, { id: 1 });
+const db = reylo(new Database("app.db"));
+const user = db.run(getUser, { id: 1 });
 
 const userById = db.transaction((id: number) =>
-  getUser.runSync(db, { id }),
+  db.run(getUser, { id }),
 );
 const sameUser = userById(1);
 ```
@@ -676,13 +677,14 @@ Pass a `DatabaseSync`. It's synchronous, so `.runSync()` works too:
 
 ```ts twoslash tab="main.ts"
 import { DatabaseSync } from "node:sqlite";
+import { reylo } from "reylo/node-sqlite";
 import getUser from "./lite_get_user.sql";
 
-const db = new DatabaseSync("app.db");
-const user = await getUser.run(db, { id: 1 });
+const db = reylo(new DatabaseSync("app.db"));
+const user = db.run(getUser, { id: 1 });
 
 db.exec("begin");
-const sameUser = getUser.runSync(db, { id: 1 });
+const sameUser = db.run(getUser, { id: 1 });
 db.exec("commit");
 ```
 
@@ -694,13 +696,14 @@ Pass the connection `new Database()` opens. It's synchronous, so `.runSync()` wo
 
 ```ts twoslash tab="main.ts"
 import { Database } from "bun:sqlite";
+import { reylo } from "reylo/bun-sqlite";
 import getUser from "./lite_get_user.sql";
 
-const db = new Database("app.db");
-const user = await getUser.run(db, { id: 1 });
+const db = reylo(new Database("app.db"));
+const user = db.run(getUser, { id: 1 });
 
 const userById = db.transaction((id: number) =>
-  getUser.runSync(db, { id }),
+  db.run(getUser, { id }),
 );
 const sameUser = userById(1);
 ```
@@ -756,14 +759,15 @@ Pass an `oo1` database of `@sqlite.org/sqlite-wasm`, such as an `OpfsDb` in a wo
 
 ```ts twoslash tab="main.ts"
 import sqlite3InitModule from "@sqlite.org/sqlite-wasm";
+import { reylo } from "reylo/sqlite-wasm";
 import getUser from "./lite_get_user.sql";
 
 const sqlite3 = await sqlite3InitModule();
-const db = new sqlite3.oo1.OpfsDb("/app.db");
-const user = await getUser.run(db, { id: 1 });
+const db = reylo(new sqlite3.oo1.OpfsDb("/app.db"));
+const user = db.run(getUser, { id: 1 });
 
 const sameUser = db.transaction(() =>
-  getUser.runSync(db, { id: 1 }),
+  db.run(getUser, { id: 1 }),
 );
 ```
 
@@ -775,13 +779,14 @@ Pass a `Database` of `sql.js` 1.17.0 or later. It's synchronous, so `.runSync()`
 
 ```ts twoslash tab="main.ts"
 import initSqlJs from "sql.js";
+import { reylo } from "reylo/sql.js";
 import getUser from "./lite_get_user.sql";
 
 const SQL = await initSqlJs();
-const db = new SQL.Database();
-const user = await getUser.run(db, { id: 1 });
+const db = reylo(new SQL.Database());
+const user = db.run(getUser, { id: 1 });
 
-const sameUser = getUser.runSync(db, { id: 1 });
+const sameUser = db.run(getUser, { id: 1 });
 ```
 
 An integer past 2^53 comes back exact. Earlier releases bind a BigInt as text and throw SQLite's errors without a code, so Reylo refuses them.
@@ -837,10 +842,11 @@ Pass the connection `new sqlite3.Database()` opens:
 
 ```ts twoslash tab="main.ts"
 import sqlite3 from "sqlite3";
+import { reylo } from "reylo/sqlite3";
 import getUser from "./lite_get_user.sql";
 
-const db = new sqlite3.Database("app.db");
-const user = await getUser.run(db, { id: 1 });
+const db = reylo(new sqlite3.Database("app.db"));
+const user = await db.run(getUser, { id: 1 });
 ```
 
 The driver rounds an integer past 2^53, so Reylo throws rather than return one, even from a `BIGINT` column. A whole number from 2^53 to 2^63 in a column with no type throws too, since it may be such an integer. It can't bind a `bigint` parameter past 2^53 either. Reylo rejects one unless it's written to a `BIGINT` column.
@@ -852,13 +858,14 @@ Pass the connection `open()` resolves to, which can run a transaction:
 ```ts twoslash tab="main.ts"
 import { open } from "sqlite";
 import sqlite3 from "sqlite3";
+import { reylo } from "reylo/sqlite";
 import getUser from "./lite_get_user.sql";
 
-const db = await open({ filename: "app.db", driver: sqlite3.Database });
-const user = await getUser.run(db, { id: 1 });
+const db = reylo(await open({ filename: "app.db", driver: sqlite3.Database }));
+const user = await db.run(getUser, { id: 1 });
 
 await db.exec("begin");
-await getUser.run(db, { id: 1 });
+await db.run(getUser, { id: 1 });
 await db.exec("commit");
 ```
 

@@ -132,7 +132,7 @@ A `BIGINT`, signed or unsigned, comes back as a JavaScript `bigint`. So do `COUN
 ```ts twoslash tab="main.ts"
 import countOrders from "./my_count_orders.sql";
 
-const counts = await countOrders.run(db);
+const counts = await db.run(countOrders);
 //    ^?
 ```
 
@@ -171,7 +171,7 @@ No value comes back as a `Date`. Each is the text MySQL writes, with a `T` betwe
 ```ts twoslash tab="main.ts"
 import orderDates from "./my_order_dates.sql";
 
-const order = await orderDates.run(db, { id: 1 });
+const order = await db.run(orderDates, { id: 1 });
 //    ^?
 ```
 
@@ -207,7 +207,7 @@ MySQL has no boolean type: a `BOOLEAN` column is a `TINYINT(1)`, and a compariso
 ```ts twoslash tab="main.ts"
 import userFlags from "./my_user_flags.sql";
 
-const rows = await userFlags.run(db);
+const rows = await db.run(userFlags);
 //    ^?
 ```
 
@@ -267,7 +267,7 @@ A constrained column gets its schema's type:
 ```ts twoslash tab="main.ts"
 import events from "./my_events.sql";
 
-const rows = await events.run(db);
+const rows = await db.run(events);
 //    ^?
 ```
 
@@ -280,7 +280,7 @@ JSON your query builds with `json_object`, `json_array`, `json_arrayagg`, and `j
 ```ts twoslash tab="main.ts"
 import orderSummaries from "./my_order_summaries.sql";
 
-const rows = await orderSummaries.run(db);
+const rows = await db.run(orderSummaries);
 //    ^?
 ```
 
@@ -298,7 +298,7 @@ A schema's type carries through `json_arrayagg`:
 ```ts twoslash tab="main.ts"
 import eventsByKind from "./my_events_by_kind.sql";
 
-const groups = await eventsByKind.run(db);
+const groups = await db.run(eventsByKind);
 //    ^?
 ```
 
@@ -515,7 +515,7 @@ A date or time parameter takes the text, never a `Date`, since drivers convert a
 ```ts twoslash tab="main.ts"
 import ordersSince from "./my_orders_since.sql";
 
-await ordersSince.run(db, { since: "2026-10-12 19:06:48" });
+await db.run(ordersSince, { since: "2026-10-12 19:06:48" });
 ```
 
 ```sql tab="my_orders_since.sql" dialect="mysql"

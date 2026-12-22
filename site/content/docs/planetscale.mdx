@@ -125,10 +125,11 @@ Pass a Drizzle connection made over a `Client` from `@planetscale/database`:
 ```ts twoslash tab="main.ts"
 import { Client } from "@planetscale/database";
 import { drizzle } from "drizzle-orm/planetscale-serverless";
+import { reylo } from "reylo/planetscale";
 import getUser from "./get_user.sql";
 
-const db = drizzle(new Client({ url: process.env.DATABASE_URL! }));
-const user = await getUser.run(db, { id: 1 });
+const db = reylo(drizzle(new Client({ url: process.env.DATABASE_URL! })));
+const user = await db.run(getUser, { id: 1 });
 ```
 
 ```sql tab="get_user.sql" dialect="mysql"

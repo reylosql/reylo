@@ -55,20 +55,21 @@ Pass a `pg` pool whose password is a function. Each new connection then signs a 
 ```ts tab="main.ts"
 import { DsqlSigner } from "@aws-sdk/dsql-signer";
 import pg from "pg";
+import { reylo } from "reylo/pg";
 import getUser from "./get_user.sql";
 
 const hostname = "abc123.dsql.us-east-1.on.aws";
 const signer = new DsqlSigner({ hostname, region: "us-east-1" });
 
-const db = new pg.Pool({
+const db = reylo(new pg.Pool({
   host: hostname,
   user: "admin",
   database: "postgres",
   ssl: true,
   password: () => signer.getDbConnectAdminAuthToken(),
-});
+}));
 
-const user = await getUser.run(db, { id });
+const user = await db.run(getUser, { id });
 ```
 
 ```sql tab="get_user.sql"

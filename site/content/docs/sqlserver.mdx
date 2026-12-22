@@ -182,7 +182,7 @@ Decimals and money come back as their exact text, with their scale:
 ```ts twoslash tab="main.ts"
 import totals from "./ss_totals.sql";
 
-const sums = await totals.run(db);
+const sums = await db.run(totals);
 //    ^?
 ```
 
@@ -201,7 +201,7 @@ A date or a time comes back as its ISO 8601 text, with as many digits as its typ
 ```ts twoslash tab="main.ts"
 import recentOrders from "./ss_recent_orders.sql";
 
-const recent = await recentOrders.run(db, { since: "2026-10-01T00:00:00Z" });
+const recent = await db.run(recentOrders, { since: "2026-10-01T00:00:00Z" });
 //    ^?
 ```
 
@@ -229,7 +229,7 @@ Compare non-null expressions with columns from a `left join`:
 ```ts twoslash tab="main.ts"
 import usersWithOrders from "./ss_users_with_orders.sql";
 
-const rows = await usersWithOrders.run(db);
+const rows = await db.run(usersWithOrders);
 //    ^?
 ```
 
@@ -255,7 +255,7 @@ Inserting one row with `output` returns that single row:
 ```ts twoslash tab="main.ts"
 import addUser from "./ss_add_user.sql";
 
-const user = await addUser.run(db, { name: "Ada", email: "ada@example.com" });
+const user = await db.run(addUser, { name: "Ada", email: "ada@example.com" });
 //    ^?
 ```
 
@@ -348,7 +348,7 @@ A file can hold a whole T-SQL batch:
 ```ts twoslash tab="main.ts"
 import recentByDays from "./ss_recent_by_days.sql";
 
-const recent = await recentByDays.run(db, { days: 7 });
+const recent = await db.run(recentByDays, { days: 7 });
 //    ^?
 ```
 
@@ -376,7 +376,7 @@ A subquery that ends in `for json path` is typed as the array it builds, and `.r
 ```ts twoslash tab="main.ts"
 import ordersByUser from "./ss_orders_by_user.sql";
 
-const users = await ordersByUser.run(db);
+const users = await db.run(ordersByUser);
 //    ^?
 ```
 
