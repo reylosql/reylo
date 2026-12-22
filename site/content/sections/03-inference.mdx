@@ -1659,12 +1659,10 @@ cross join jsonb_to_recordset(u.posts) as p(title text)
 On MySQL, a `with` only reads. So the users and the posts are two statements in one transaction:
 
 ```ts twoslash tab="main.ts"
-import mysql from "mysql2/promise";
 import insertUsers, { type Params } from "./insert_users.sql";
 //                         ^?
 import insertPosts from "./insert_posts.sql";
 
-const db = mysql.createPool(process.env.DATABASE_URL!);
 const users = [
   {
     name: "Ada",
@@ -1673,18 +1671,10 @@ const users = [
   },
 ];
 
-const conn = await db.getConnection();
-try {
-  await conn.beginTransaction();
-  await insertUsers.run(conn, { users });
-  await insertPosts.run(conn, { users });
-  await conn.commit();
-} catch (error) {
-  await conn.rollback();
-  throw error;
-} finally {
-  conn.release();
-}
+await db.transaction(async (tx) => {
+  await tx.run(insertUsers, { users });
+  await tx.run(insertPosts, { users });
+});
 ```
 
 ```sql tab="insert_users.sql"
@@ -1761,10 +1751,10 @@ const users = [
   },
 ];
 
-db.transaction(() => {
-  db.run(insertUsers, { users });
-  db.run(insertPosts, { users });
-})();
+db.transaction((tx) => {
+  tx.run(insertUsers, { users });
+  tx.run(insertPosts, { users });
+});
 ```
 
 ```sql tab="insert_users.sql"
@@ -1821,7 +1811,6 @@ join json_each(u.value -> 'posts') as p
 On SQL Server, a `with` only reads, so the users and the posts are two statements, run in one transaction:
 
 ```ts twoslash tab="main.ts"
-import sql from "mssql";
 import insertUsers, { type Params } from "./insert_users.sql";
 //                         ^?
 import insertPosts from "./insert_posts.sql";
@@ -1834,16 +1823,10 @@ const users = [
   },
 ];
 
-const tx = new sql.Transaction(db);
-await tx.begin();
-try {
-  await insertUsers.run(tx, { users });
-  await insertPosts.run(tx, { users });
-  await tx.commit();
-} catch (error) {
-  await tx.rollback();
-  throw error;
-}
+await db.transaction(async (tx) => {
+  await tx.run(insertUsers, { users });
+  await tx.run(insertPosts, { users });
+});
 ```
 
 ```sql tab="insert_users.sql"

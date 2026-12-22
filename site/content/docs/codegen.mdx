@@ -35,7 +35,7 @@ const db = reylo(postgres(process.env.DATABASE_URL!));
 const user = await db.run(getUser, { id: 1 });
 ```
 
-The generated file needs no TypeScript 7.1, content mapper, bundler plugin, or preload. It includes only the drivers declared in your package or workspace, or listed in [`js.drivers`](/docs/configuration#jsdrivers). Generate it again when your drivers change.
+The generated file needs no TypeScript 7.1, content mapper, bundler plugin, or preload. Generate it again when you upgrade Reylo.
 
 <Rust>
 For Rust, run `reylo generate:rust-sqlx` to generate a single `sqlx` module ([Codegen](/docs/rust#codegen)):

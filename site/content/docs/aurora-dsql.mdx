@@ -86,17 +86,11 @@ DSQL's transactions are optimistic. A transaction that conflicts with another fa
 
 ```ts tab="main.ts"
 for (let attempt = 1; ; attempt++) {
-  const client = await db.connect();
   try {
-    await client.query("begin");
-    await moveCredits.run(client, { from, to, amount });
-    await client.query("commit");
+    await db.transaction((tx) => tx.run(moveCredits, { from, to, amount }));
     break;
   } catch (error) {
-    await client.query("rollback");
     if (error.code !== "40001" || attempt === 5) throw error;
-  } finally {
-    client.release();
   }
 }
 ```

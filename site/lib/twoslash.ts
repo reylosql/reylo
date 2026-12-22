@@ -1,3 +1,4 @@
+import { readdirSync } from 'node:fs';
 import path from 'node:path';
 import type { DocsTwoslashOptions } from 'darjeeling/mdx';
 
@@ -13,9 +14,10 @@ import type { DocsTwoslashOptions } from 'darjeeling/mdx';
 export function reyloTwoslash(): DocsTwoslashOptions {
   // The build runs in site/; the reylo package is the repository root above it.
   const repo = path.resolve(process.cwd(), '..');
+  const adapters = readdirSync(path.join(repo, 'src/adapters')).map((file) => `src/adapters/${file}`);
   return {
-    // `reylo/effect` and `reylo/clauses` too, which the docs tabs import.
-    packages: [{ name: 'reylo', root: repo, entries: ['src/index.ts', 'src/clauses.ts', 'src/effect.ts'] }],
+    // Each driver's entry point too, and `reylo/effect` and `reylo/clauses`, which the examples import.
+    packages: [{ name: 'reylo', root: repo, entries: ['src/index.ts', 'src/clauses.ts', 'src/effect.ts', ...adapters] }],
     compilerOptions: {
       // `process.env` and node:sqlite in the examples; @types/node is a dev dependency of the
       // site. A block that uses Bun or Cloudflare D1 references their types itself
