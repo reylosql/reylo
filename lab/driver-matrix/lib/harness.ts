@@ -1,9 +1,10 @@
 // The scenario runner every driver job shares. A job describes one driver version against one
 // server: the client shapes it offers (pool, connection, checked-out connection, transaction,
 // savepoint, reserved connection, ...) and a raw row count that reads through the driver
-// itself, never through reylo. Each scenario runs a statement through reylo's
-// defineQuery(...).run(client, params) and asserts the result; a record per scenario is appended
-// to the JSON Lines file named by DM_OUT.
+// itself, never through reylo. A job names the adapter its package goes to (`reylo/pg`), and a shape
+// another one where it needs it (Neon's neon() function, reylo/neon). Each scenario runs a statement
+// through that adapter, `reylo(client).run(query, params)`, and asserts the result; a record per
+// scenario is appended to the JSON Lines file named by DM_OUT.
 //
 // Everything here is erasable TypeScript, so Node runs it with its built-in type stripping and
 // Bun runs it as is. The runtime under test is imported by relative path.
@@ -11,12 +12,12 @@ import { appendFileSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import type { EngineType } from "../../../src/engine-type.ts";
-import { batch, defineQuery } from "../../../src/index.ts";
+import { defineQuery, TransactionError } from "../../../src/index.ts";
 import { columnKind } from "../../../src/values.ts";
 import { handWritten } from "./hand-written.ts";
 
 export type Dialect = "postgres" | "mysql" | "sqlite";
-/** How `run` must answer on this client: the value itself (better-sqlite3, node:sqlite, bun:sqlite) or a promise. */
+/** How every method of this client's adapter must answer: the value itself, throwing at once (better-sqlite3, node:sqlite, bun:sqlite, SQLite Wasm, sql.js), or a promise, never throwing at once. */
 export type Kind = "sync" | "async";
 export type Client = any;
 export type Body = (client: Client) => Promise<unknown>;
@@ -36,6 +37,8 @@ export type TxOps = {
 export type Shape = {
   name: string;
   kind: Kind;
+  /** The adapter this shape goes to, by subpath, where it is another than the job's. */
+  adapter?: string;
   /** Runs fn with a fresh client object of this shape, and cleans up after it. Omitted for a shape that only has transaction scenarios. */
   scope?: (fn: (client: Client) => Promise<void>) => Promise<void>;
   tx?: TxOps;
@@ -47,14 +50,16 @@ export type Shape = {
   live?: boolean;
   /** The scope runs inside an open transaction, so a write is not visible to the raw count until it ends. */
   inTransaction?: boolean;
-  /** reylo does not support this client: run() must reject with its own TypeError matching this. Only S9 runs. */
+  /** reylo does not support this client: reylo(client), or else each statement, must be refused with its own TypeError matching this. Only S9 runs. */
   refused?: RegExp;
   /** The statements without their `inputs`, as a query defined by hand or built before 2026-10-12 has them (a failing control). */
   untyped?: boolean;
-  /** reylo refuses any statement with parameters on this client, with a TypeError matching this whose cause is the driver's error. */
-  paramsRefused?: RegExp;
-  /** The client has a batch of its own that `batch()` runs (S12); on any other, `batch()` must refuse it before calling it. */
-  batch?: boolean;
+  /** The adapter has a batch(), which runs the driver's own (S13); on any other, reylo(client) must have none. "refused": the adapter has one and this version of the driver does not, so batch() must be refused. */
+  batch?: boolean | "refused";
+  /** The adapter has no transaction(), since the driver has none that takes a function (D1, Neon's neon()): reylo(client) must have none, with this reason. */
+  noTransaction?: string;
+  /** The scope hands out a pool of one connection, for db.stream(): only the S15 scenarios run. */
+  stream?: boolean;
 };
 
 export type Job = {
@@ -62,6 +67,8 @@ export type Job = {
   version: string;
   target: string;
   dialect: Dialect;
+  /** The adapter the package goes to, by subpath: `pg` for `reylo/pg`. */
+  adapter: string;
   shapes: Shape[];
   /** Rows in the scratch table with this tag, read through the driver without reylo. */
   count(tag: string): Promise<number>;
@@ -78,6 +85,8 @@ export type Result = {
   runtime: string;
   target: string;
   shape: string;
+  /** The adapter the shape ran through, by subpath. */
+  adapter?: string;
   scenario: string;
   status: Status;
   live: boolean;
@@ -251,60 +260,119 @@ function expectQueryError(r: any, job: Job, which: "syntax" | "dup"): string {
 // ---------------------------------------------------------------------------------------------
 // Calling reylo, with its return discipline checked on every call
 
-type Ctx = { job: Job; shape: Shape; kind: Kind; refusals: unknown[] };
+type Ctx = { job: Job; shape: Shape; kind: Kind; /** The shape's adapter. */ reylo: (client: Client) => any; /** reylo(client), made once for each client, as an app makes it. */ db(client: Client): any };
+
+const adapters = new Map<string, (client: Client) => any>();
+/** The reylo() of a subpath, imported once. */
+async function adapter(subpath: string): Promise<(client: Client) => any> {
+  let reylo = adapters.get(subpath);
+  if (!reylo) adapters.set(subpath, (reylo = (await import(`../../../src/adapters/${subpath}.ts`)).reylo as (client: Client) => any));
+  return reylo;
+}
+
+async function context(job: Job, shape: Shape): Promise<Ctx> {
+  const reylo = await adapter(shape.adapter ?? job.adapter);
+  const made = new WeakMap<object, any>();
+  const db = (client: Client) => {
+    let own = made.get(client);
+    if (!own) made.set(client, (own = reylo(client)));
+    return own;
+  };
+  return { job, shape, kind: shape.kind, reylo, db };
+}
 
 function isThenable(v: unknown): v is PromiseLike<unknown> {
   return v != null && (typeof v === "object" || typeof v === "function") && typeof (v as any).then === "function";
 }
 
-/** q.run(client, params), or q.bindClient(client)(params) when via is "with". */
-export async function call(ctx: Ctx, q: any, client: Client, params?: Record<string, unknown>, via: "run" | "with" = "run"): Promise<any> {
+/** What a method of an adapter answered, held to its kind: a value or a throw on a client that answers at once, and a promise on every other, which never throws at once. */
+function answered(ctx: Ctx, method: string, f: () => unknown): any {
   let r: unknown;
   try {
-    if (via === "with") r = params === undefined ? q.bindClient(client)() : q.bindClient(client)(params);
-    else r = params === undefined ? q.run(client) : q.run(client, params);
+    r = f();
   } catch (e) {
-    throw new Violation(`run threw synchronously: ${describe(e)}`);
+    if (ctx.kind === "sync") throw e;
+    throw new Violation(`${method} threw synchronously: ${describe(e)}`);
   }
-  if (!isThenable(r)) throw new Violation(`run returned ${r === null ? "null" : typeof r} instead of a promise`);
-  try {
-    return await r;
-  } catch (e) {
-    if (ctx.shape.paramsRefused && e instanceof TypeError && ctx.shape.paramsRefused.test(e.message)) ctx.refusals.push(e);
-    throw e;
+  if (ctx.kind === "sync" && isThenable(r)) {
+    r.then(() => {}, () => {});
+    throw new Violation(`${method} returned a promise on a client that answers at once`);
   }
+  if (ctx.kind === "async" && !isThenable(r)) throw new Violation(`${method} returned ${r === null ? "null" : typeof r} instead of a promise`);
+  return r;
 }
 
-/** A `.try()` result as plain data: the value, or the error's message and fields without its cause. */
+/** db.run(q, params) on reylo(client). It is called before this function's first await, so a caller that queues statements by hand (sqlite3's serialize()) keeps their order. */
+export async function call(ctx: Ctx, q: any, client: Client, params?: Record<string, unknown>): Promise<any> {
+  const db = ctx.db(client);
+  return await answered(ctx, "run()", () => (params === undefined ? db.run(q) : db.run(q, params)));
+}
+
+/** A `try()` result as plain data: the value, or the error's message and fields without its cause. */
 function plainResult(r: any): unknown {
   if (!r || typeof r !== "object" || !r.error) return r;
   const { cause: _cause, ...fields } = r.error;
   return { error: { message: r.error.message, ...fields } };
 }
 
-/** q.try(client, params), with run's return discipline; on a synchronous client q.trySync too, which must give the same. */
+/** db.try(q, params), held to its adapter's kind as run() is. */
 export async function callTry(ctx: Ctx, q: any, client: Client, params?: Record<string, unknown>): Promise<any> {
-  let r: unknown;
+  const db = ctx.db(client);
+  return await answered(ctx, "try()", () => (params === undefined ? db.try(q) : db.try(q, params)));
+}
+
+/**
+ * A transaction's callback written once for both kinds, as a generator that yields each call's
+ * answer: on a client that answers at once it runs through with no promise, and on any other each
+ * answer is awaited, and its rejection thrown where the call was made.
+ */
+type Steps = (tx: Tx) => Generator<unknown, unknown, any>;
+/** The transaction's methods, each held to its adapter's kind. */
+type Tx = { run(q: any, params?: object): unknown; try(q: any, params?: object): unknown; transaction(f: Steps): unknown };
+function stepped(ctx: Ctx, f: Steps): (tx: any) => unknown {
+  const steps = (tx: any) =>
+    f({
+      run: (q, params) => answered(ctx, "tx.run()", () => tx.run(q, params)),
+      try: (q, params) => answered(ctx, "tx.try()", () => tx.try(q, params)),
+      transaction: (inner) => answered(ctx, "tx.transaction()", () => tx.transaction(stepped(ctx, inner))),
+    });
+  if (ctx.kind === "sync")
+    return (tx) => {
+      const g = steps(tx);
+      let s = g.next();
+      while (!s.done) s = g.next(s.value);
+      return s.value;
+    };
+  return async (tx) => {
+    const g = steps(tx);
+    let s = g.next();
+    while (!s.done) {
+      let v: unknown;
+      try {
+        v = await s.value;
+      } catch (e) {
+        s = g.throw(e);
+        continue;
+      }
+      s = g.next(v);
+    }
+    return s.value;
+  };
+}
+/** db.transaction() on reylo(client), its result held to the adapter's kind. */
+async function transact(ctx: Ctx, client: Client, f: Steps): Promise<any> {
+  const db = ctx.db(client);
+  return await answered(ctx, "transaction()", () => db.transaction(stepped(ctx, f)));
+}
+/** What a call threw or rejected with. */
+async function thrownBy(f: () => Promise<unknown>, what: string): Promise<unknown> {
   try {
-    r = params === undefined ? q.try(client) : q.try(client, params);
+    await f();
   } catch (e) {
-    throw new Violation(`try threw synchronously: ${describe(e)}`);
+    if (e instanceof Violation || e instanceof Mismatch) throw e;
+    return e;
   }
-  if (!isThenable(r)) throw new Violation(`try returned ${r === null ? "null" : typeof r} instead of a promise`);
-  let result: any;
-  try {
-    result = await r;
-  } catch (e) {
-    if (ctx.shape.paramsRefused && e instanceof TypeError && ctx.shape.paramsRefused.test(e.message)) ctx.refusals.push(e);
-    throw e;
-  }
-  if (ctx.kind === "sync") {
-    const sync = params === undefined ? q.trySync(client) : q.trySync(client, params);
-    if (isThenable(sync)) throw new Violation("trySync returned a promise on a synchronous SQLite client");
-    const [a, b] = [safeJson(plainResult(sync)), safeJson(plainResult(result))];
-    if (a !== b) throw new Mismatch(`trySync gave ${oneLine(a, 300)}, and try ${oneLine(b, 300)}`);
-  }
-  return result;
+  throw new Mismatch(`${what} did not fail`);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -432,6 +500,8 @@ export function queries(d: Dialect, typed = true) {
     // MySQL: -0 inside a JSON parameter, which MySQL's JSON reads as the DOUBLE -0 from `-0e0` and as the integer 0 from `-0`.
     zeroBack: q(`select cast(json_extract(:doc, '$.z') as char) = '-0.0' as doc`, ["doc"], "one", { inputs: { doc: { type: T.json } }, columns: [["doc", "bool"]] }),
     dup: q(`insert into ${t("uniq")} (k) values (:k)`, ["k"], "none"),
+    // Postgres: a list of rows for db.stream(), each after `:wait` seconds.
+    counted: q(`select i as id, i::int8 * 10000000000 as big, 'row ' || i as name from generate_series(1, :n::int) i where pg_sleep(:wait::float8) is not null order by i`, ["n", "wait"], "many", { readOnly: true, inputs: { n: { type: T.int4, nullable: false }, wait: { type: T.float8, nullable: false } }, columns: [["id", "int"], ["big", "int8"], ["name", "text"]] }),
   };
 }
 
@@ -536,11 +606,9 @@ function newTag(ctx: Ctx, scenario: string): string {
 
 type Scenario = {
   id: string;
-  /** "client" scenarios run inside shape.scope; "tx" ones use shape.tx; "syncTx" ones use shape.syncTx. */
-  on: "client" | "tx" | "syncTx";
+  /** "client" scenarios run inside shape.scope; "tx" ones use shape.tx; "syncTx" ones use shape.syncTx; "scoped" ones open shape.scope themselves, so as to read what is stored once it has ended; "stream" ones run inside the scope of a pool of one connection. */
+  on: "client" | "tx" | "syncTx" | "scoped" | "stream";
   dialects?: Dialect[];
-  /** false for a scenario whose statements take no parameters. */
-  params?: false;
   run(ctx: Ctx, client: Client, q: ReturnType<typeof queries>): Promise<string | void>;
 };
 
@@ -596,58 +664,34 @@ function literalInsert(d: Dialect, tag: string, n: number) {
   return defineQuery<any, any, any, any>({ dialect: d, ...handWritten(`insert into ${table} (tag, n) values ('${tag.replace(/'/g, "''")}', ${n})`, d, []), cardinality: "none" });
 }
 
-const S9 = "S9 unsupported client: run() rejects with reylo's TypeError";
+const S9 = "S9 unsupported client: reylo(client) or each statement is refused with reylo's TypeError, and nothing is written";
 
 export const SCENARIOS: Scenario[] = [
   {
-    id: "S0 run() returns a promise on every client; runSync() returns the value on a sync client and is refused elsewhere",
+    id: "S0 run() and try() return the value and throw on a client that answers at once, and return a promise and reject on every other",
     on: "client",
-    params: false,
     async run(ctx, client, q) {
-      let r: unknown;
-      let threw: unknown = null;
+      const db = ctx.db(client);
       const via = spy(client);
-      try {
-        r = q.many.run(client);
-      } catch (e) {
-        threw = e;
-      }
-      if (threw) throw new Violation(`run threw synchronously: ${describe(threw)}`);
-      if (!isThenable(r)) throw new Violation(`run returned ${r === null ? "null" : typeof r}; expected a promise`);
-      await r;
+      const rows = answered(ctx, "run()", () => db.run(q.many));
+      eq(await rows, PEOPLE, "rows");
       const dispatched = via.stop();
-      let errThrew = false;
-      let e2: unknown;
+      eq(await answered(ctx, "try()", () => db.try(q.many)), { value: PEOPLE }, "try()'s value");
+      // The syntax error last: on Postgres it aborts the transaction a shape runs in. On a client that answers at once, run() throws it here and now.
+      let failed: unknown;
       try {
-        e2 = q.syntax.run(client);
-      } catch {
-        errThrew = true;
-      }
-      if (errThrew) throw new Violation("run threw synchronously on a failing statement; expected a rejected promise");
-      await (e2 as Promise<unknown>).then(() => {}, () => {});
-      if (ctx.kind === "sync") {
-        const rows = q.many.runSync(client);
-        if (isThenable(rows)) throw new Violation("runSync returned a promise on a synchronous SQLite client");
-        let syncThrew = false;
-        try {
-          q.syntax.runSync(client);
-        } catch {
-          syncThrew = true;
-        }
-        if (!syncThrew) throw new Violation("runSync did not throw on a failing statement");
-        return `reylo called ${dispatched}; run returned a promise and rejected on a failing statement; runSync returned the value and threw`;
-      }
-      const sent = spy(client);
-      let refused: unknown = null;
-      try {
-        q.many.runSync(client);
+        failed = db.run(q.syntax);
       } catch (e) {
-        refused = e;
+        if (ctx.kind === "async") throw new Violation(`run() threw synchronously on a failing statement; expected a rejected promise: ${describe(e)}`);
+        return `reylo called ${dispatched}; run returned the value and threw on a failing statement`;
       }
-      const calledByRunSync = sent.stop();
-      if (!(refused instanceof TypeError) || !/^\.runSync\(\) takes a synchronous SQLite client/.test(refused.message)) throw new Violation(`runSync on an asynchronous client did not throw reylo's TypeError: ${describe(refused)}`);
-      if (!calledByRunSync.startsWith("no method") && !calledByRunSync.startsWith("the client as a function")) throw new Violation(`runSync called ${calledByRunSync} before refusing the client`);
-      return `reylo called ${dispatched}; run returned a promise and rejected on a failing statement; runSync refused the client before calling it`;
+      if (ctx.kind === "sync") {
+        if (isThenable(failed)) failed.then(() => {}, () => {});
+        throw new Violation("run() did not throw on a failing statement");
+      }
+      if (!isThenable(failed)) throw new Violation(`run() returned ${typeof failed} on a failing statement; expected a rejected promise`);
+      await thrownBy(async () => failed, "a statement with a syntax error");
+      return `reylo called ${dispatched}; run returned a promise and rejected on a failing statement`;
     },
   },
   {
@@ -741,7 +785,7 @@ export const SCENARIOS: Scenario[] = [
       eq({ ...row, tz: Boolean(Number(row.tz)) }, { tz: true, at: ctx.job.dialect === "postgres" ? at : `${at}000`, day: "2026-01-02" }, "row");
       // A Date is refused for a date and, since 2026-10-20, for a
       // timestamptz too, which takes the zoned text run returns for one.
-      const refusals: [Record<string, unknown>, RegExp][] = [[{ tz: "1970-01-01T00:00:00Z", named: "2026-01-02T03:04:05Z", at, day: new Date(Date.UTC(2026, 0, 2)) }, /^Parameter "day" is a date without a time zone/]];
+      const refusals: [Record<string, unknown>, RegExp][] = [[{ tz: "1970-01-01T00:00:00Z", named: "2026-01-02T03:04:05Z", at, day: new Date(Date.UTC(2026, 0, 2)) }, /^Parameter "day" has no time zone, so it takes the wall-clock text .*not a Date/]];
       if (ctx.job.dialect === "postgres") refusals.push([{ tz: new Date(0), named: "2026-01-02T03:04:05Z", at, day: "2026-01-02" }, /^Parameter "tz" is a timestamptz, .*not a Date: pass date\.toISOString\(\)/]);
       for (const [params, message] of refusals) {
         const sent = spy(client);
@@ -770,7 +814,6 @@ export const SCENARIOS: Scenario[] = [
   {
     id: "S2a many: 3 rows",
     on: "client",
-    params: false,
     async run(ctx, client, q) {
       eq(await call(ctx, q.many, client), PEOPLE, "rows");
     },
@@ -804,13 +847,6 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
-    id: "S2e with(client)(params)",
-    on: "client",
-    async run(ctx, client, q) {
-      eq(await call(ctx, q.one, client, { id: 3 }, "with"), PEOPLE[2], "row");
-    },
-  },
-  {
     id: "S3 write without RETURNING (none), then a separate read",
     on: "client",
     async run(ctx, client, q) {
@@ -823,43 +859,37 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
-    id: "S13 batch(): on a client with a batch of its own, one batch that writes all of it or none; on any other, refused before the client is called",
+    id: "S13 batch(): where the driver has a batch of its own, one batch that writes all of it or none; elsewhere reylo(client) has none",
     on: "client",
-    params: false,
     async run(ctx, client, q) {
+      const db = ctx.db(client);
+      if (!ctx.shape.batch) {
+        if (db.batch !== undefined) throw new Violation("reylo(client) has a batch() the driver has nothing to run with");
+        return "not offered";
+      }
       const tag = newTag(ctx, "S13");
-      const via = spy(client);
-      let results: unknown;
-      try {
-        results = await batch(client, [literalInsert(ctx.job.dialect, tag, 13).bindParams(), q.many.bindParams()]);
-      } catch (e) {
-        const called = via.stop();
-        if (ctx.shape.batch) throw e;
-        if (!(e instanceof TypeError) || !/batch\(\) (takes|runs no)/.test(e.message)) throw new Violation(`batch() on a client with no batch of its own did not reject with reylo's TypeError: ${describe(e)}`);
-        if (!called.startsWith("no method") && !called.startsWith("the client as a function")) throw new Violation(`batch() called ${called} before refusing the client`);
+      if (ctx.shape.batch === "refused") {
+        const e = await thrownBy(async () => answered(ctx, "batch()", () => db.batch([q.insert.bindParams({ tag, n: 13 })])), "batch() on a client with no batch of its own");
+        if (!(e instanceof TypeError) || !/batch\(\)/.test(e.message) || /is not a function/.test(e.message)) throw new Violation(`batch() on a client with no batch of its own was not refused with reylo's TypeError: ${describe(e)}`);
         return `refused: ${oneLine(e.message, 200)}`;
       }
+      const via = spy(client);
+      const results = await answered(ctx, "batch()", () => db.batch([literalInsert(ctx.job.dialect, tag, 13).bindParams(), q.insert.bindParams({ tag, n: 14 }), q.many.bindParams(), q.one.bindParams({ id: 2 })]));
       const called = via.stop();
-      if (!ctx.shape.batch) throw new Violation(`batch() ran on a client it should refuse (reylo called ${called})`);
-      eq(results, [undefined, PEOPLE], "each result");
+      eq(results, [undefined, undefined, PEOPLE, PEOPLE[1]], "each result");
       // Inside a transaction the batch is the transaction's, which decides what is kept.
       if (ctx.shape.inTransaction) return `reylo called ${called}`;
-      eq(await ctx.job.count(tag), 1, "raw count");
+      eq(await ctx.job.count(tag), 2, "raw count");
       const failed = newTag(ctx, "S13f");
-      try {
-        await batch(client, [literalInsert(ctx.job.dialect, failed, 1).bindParams(), q.syntax.bindParams()]);
-      } catch (e) {
-        expectDriverError(e, ctx.job.dialect, "syntax");
-        eq(await ctx.job.count(failed), 0, "raw count after a batch whose second statement failed");
-        return `reylo called ${called}; a failing statement left the batch unwritten`;
-      }
-      throw new Mismatch("expected the batch to reject with a syntax error");
+      const e = await thrownBy(async () => answered(ctx, "batch()", () => db.batch([literalInsert(ctx.job.dialect, failed, 1).bindParams(), q.insert.bindParams({ tag: failed, n: 2 }), q.syntax.bindParams()])), "a batch whose last statement has a syntax error");
+      expectDriverError(e, ctx.job.dialect, "syntax");
+      eq(await ctx.job.count(failed), 0, "raw count after a batch whose last statement failed");
+      return `reylo called ${called}; a failing statement left the batch unwritten`;
     },
   },
   {
     id: "S3n write without parameters (none), then a separate read",
     on: "client",
-    params: false,
     async run(ctx, client) {
       const tag = newTag(ctx, "S3n");
       const r = await call(ctx, literalInsert(ctx.job.dialect, tag, 7), client);
@@ -893,7 +923,6 @@ export const SCENARIOS: Scenario[] = [
   {
     id: "S6a syntax error rejects with the driver's error",
     on: "client",
-    params: false,
     async run(ctx, client, q) {
       try {
         const r = await call(ctx, q.syntax, client);
@@ -925,7 +954,6 @@ export const SCENARIOS: Scenario[] = [
   {
     id: "S6d try: rows resolve to the value; Reylo's own error rejects; a syntax error resolves to the database's error",
     on: "client",
-    params: false,
     async run(ctx, client, q) {
       // The error last: on Postgres it aborts the transaction a shape runs in.
       const ok = await callTry(ctx, q.many, client);
@@ -996,7 +1024,6 @@ export const SCENARIOS: Scenario[] = [
   {
     id: "S7n tx: a write without parameters, then commit, is visible",
     on: "tx",
-    params: false,
     async run(ctx, _client) {
       const tag = newTag(ctx, "S7n");
       await ctx.shape.tx!.commit((c) => call(ctx, literalInsert(ctx.job.dialect, tag, 1), c));
@@ -1007,10 +1034,11 @@ export const SCENARIOS: Scenario[] = [
     id: "S7a tx: write then commit is visible",
     on: "syncTx",
     async run(ctx, db, q) {
+      const on = ctx.db(db);
       const tag = newTag(ctx, "S7a");
       const trap = promiseTrap();
       db.transaction(() => {
-        trap.check(q.insert.runSync(db, { tag, n: 1 }));
+        trap.check(on.run(q.insert, { tag, n: 1 }));
       })();
       trap.assertNone();
       eq(await ctx.job.count(tag), 1, "raw count after commit");
@@ -1020,11 +1048,12 @@ export const SCENARIOS: Scenario[] = [
     id: "S7b tx: write then rollback is not visible",
     on: "syncTx",
     async run(ctx, db, q) {
+      const on = ctx.db(db);
       const tag = newTag(ctx, "S7b");
       const trap = promiseTrap();
       try {
         db.transaction(() => {
-          trap.check(q.insert.runSync(db, { tag, n: 1 }));
+          trap.check(on.run(q.insert, { tag, n: 1 }));
           throw sentinel();
         })();
       } catch (e) {
@@ -1038,15 +1067,16 @@ export const SCENARIOS: Scenario[] = [
     id: "S7c tx: savepoint rollback keeps the outer write",
     on: "syncTx",
     async run(ctx, db, q) {
+      const on = ctx.db(db);
       const outer = newTag(ctx, "S7c-outer");
       const inner = newTag(ctx, "S7c-inner");
       const trap = promiseTrap();
       db.transaction(() => {
-        trap.check(q.insert.runSync(db, { tag: outer, n: 1 }));
+        trap.check(on.run(q.insert, { tag: outer, n: 1 }));
         try {
           // A transaction function called inside another runs as a savepoint.
           db.transaction(() => {
-            trap.check(q.insert.runSync(db, { tag: inner, n: 2 }));
+            trap.check(on.run(q.insert, { tag: inner, n: 2 }));
             throw sentinel();
           })();
         } catch (e) {
@@ -1061,13 +1091,14 @@ export const SCENARIOS: Scenario[] = [
     id: "S7d tx: a failing statement rolls the transaction back",
     on: "syncTx",
     async run(ctx, db, q) {
+      const on = ctx.db(db);
       const tag = newTag(ctx, "S7d");
       const trap = promiseTrap();
       let err: unknown = null;
       try {
         db.transaction(() => {
-          trap.check(q.insert.runSync(db, { tag, n: 1 }));
-          trap.check(q.dup.runSync(db, { k: "taken" }));
+          trap.check(on.run(q.insert, { tag, n: 1 }));
+          trap.check(on.run(q.dup, { k: "taken" }));
         })();
       } catch (e) {
         err = e;
@@ -1075,7 +1106,7 @@ export const SCENARIOS: Scenario[] = [
       const leaked = await trap.settle();
       const count = await ctx.job.count(tag);
       if (err === null) {
-        throw new Mismatch(`transaction() did not throw, so it committed (raw count ${count})${leaked.length ? `; runSync returned promises and the error arrived as a rejection instead: ${leaked.join("; ")}` : ""}`);
+        throw new Mismatch(`transaction() did not throw, so it committed (raw count ${count})${leaked.length ? `; run() returned promises and the error arrived as a rejection instead: ${leaked.join("; ")}` : ""}`);
       }
       const seen = expectDriverError(err, ctx.job.dialect, "dup");
       eq(count, 0, "raw count after the failed transaction");
@@ -1086,10 +1117,11 @@ export const SCENARIOS: Scenario[] = [
     id: "S7e tx: a read inside transaction(fn) is usable synchronously",
     on: "syncTx",
     async run(ctx, db, q) {
+      const on = ctx.db(db);
       const tag = newTag(ctx, "S7e");
       const got = db.transaction(() => {
-        q.insert.runSync(db, { tag, n: 5 });
-        const row = q.byTag.runSync(db, { tag });
+        on.run(q.insert, { tag, n: 5 });
+        const row = on.run(q.byTag, { tag });
         if (isThenable(row)) {
           (row as Promise<unknown>).then(
             () => {},
@@ -1099,14 +1131,209 @@ export const SCENARIOS: Scenario[] = [
         }
         return row;
       })();
-      if (got === "a promise") throw new Violation("runSync returned a promise inside transaction(fn); the row is not usable there");
+      if (got === "a promise") throw new Violation("run() returned a promise inside transaction(fn); the row is not usable there");
       eq(got, { n: 5 }, "row read inside the transaction");
+    },
+  },
+  {
+    id: "S14a transaction(): a commit keeps the writes, and resolves to what the callback returned",
+    on: "scoped",
+    async run(ctx, scope, q) {
+      const tag = newTag(ctx, "S14a");
+      const got = await scope((client) =>
+        transact(ctx, client, function* (tx) {
+          yield tx.run(q.insert, { tag, n: 14 });
+          const row = yield tx.run(q.byTag, { tag });
+          const people = yield tx.run(q.many);
+          return { row, people };
+        }),
+      );
+      eq(got, { row: { n: 14 }, people: PEOPLE }, "what the callback returned");
+      eq(await ctx.job.count(tag), 1, "raw count after commit");
+    },
+  },
+  {
+    id: "S14b transaction(): a throw undoes the writes and passes on, and the client goes on after it",
+    on: "scoped",
+    async run(ctx, scope, q) {
+      const [undone, after] = [newTag(ctx, "S14b"), newTag(ctx, "S14b-after")];
+      await scope(async (client) => {
+        const own = sentinel();
+        const e = await thrownBy(
+          () =>
+            transact(ctx, client, function* (tx) {
+              yield tx.run(q.insert, { tag: undone, n: 1 });
+              throw own;
+            }),
+          "a transaction whose callback throws",
+        );
+        if (e !== own) throw new Mismatch(`the transaction failed with another error than the callback's own: ${describe(e)}`);
+        await call(ctx, q.insert, client, { tag: after, n: 2 });
+      });
+      eq([await ctx.job.count(undone), await ctx.job.count(after)], [0, 1], "raw counts [undone, written after it]");
+    },
+  },
+  {
+    id: "S14c transaction(): a nested one that fails undoes itself alone, and the one around it commits",
+    on: "scoped",
+    async run(ctx, scope, q) {
+      const [before, failed, kept, deep, after] = ["before", "failed", "kept", "deep", "after"].map((n) => newTag(ctx, `S14c-${n}`)) as [string, string, string, string, string];
+      let inner: unknown;
+      await scope((client) =>
+        transact(ctx, client, function* (tx) {
+          yield tx.run(q.insert, { tag: before, n: 1 });
+          try {
+            yield tx.transaction(function* (own) {
+              yield own.run(q.insert, { tag: failed, n: 2 });
+              yield own.run(q.dup, { k: "taken" });
+            });
+          } catch (e) {
+            inner = e;
+          }
+          yield tx.transaction(function* (own) {
+            yield own.run(q.insert, { tag: kept, n: 3 });
+            yield own.transaction(function* (last) {
+              yield last.run(q.insert, { tag: deep, n: 4 });
+            });
+          });
+          yield tx.run(q.insert, { tag: after, n: 5 });
+        }),
+      );
+      if (inner === undefined) throw new Mismatch("the nested transaction whose statement failed did not fail");
+      const seen = expectDriverError(inner, ctx.job.dialect, "dup");
+      const counts: number[] = [];
+      for (const tag of [before, failed, kept, deep, after]) counts.push(await ctx.job.count(tag));
+      eq(counts, [1, 0, 1, 1, 1], "raw counts [before, in the one that failed, in one that did not, in one inside that, after]");
+      return seen;
+    },
+  },
+  {
+    id: "S14d transaction(): tx.try() of a failing statement gives the database's error, and the transaction carries on",
+    on: "scoped",
+    async run(ctx, scope, q) {
+      const [before, after] = [newTag(ctx, "S14d-before"), newTag(ctx, "S14d-after")];
+      const [dup, syntax, ok] = (await scope((client) =>
+        transact(ctx, client, function* (tx) {
+          yield tx.run(q.insert, { tag: before, n: 1 });
+          const dup = yield tx.try(q.dup, { k: "taken" });
+          const syntax = yield tx.try(q.syntax);
+          const ok = yield tx.try(q.one, { id: 2 });
+          yield tx.run(q.insert, { tag: after, n: 2 });
+          return [dup, syntax, ok];
+        }),
+      )) as [unknown, unknown, unknown];
+      const seen = expectQueryError(dup, ctx.job, "dup");
+      expectQueryError(syntax, ctx.job, "syntax");
+      eq(ok, { value: PEOPLE[1] }, "a later try()");
+      eq([await ctx.job.count(before), await ctx.job.count(after)], [1, 1], "raw counts [before, after]");
+      return seen;
+    },
+  },
+  {
+    id: "S14e transaction(): a failing tx.run() the callback caught ends it on Postgres, which keeps nothing and says so, and nothing but itself elsewhere",
+    on: "scoped",
+    async run(ctx, scope, q) {
+      const [before, after] = [newTag(ctx, "S14e-before"), newTag(ctx, "S14e-after")];
+      let ended: unknown;
+      await scope(async (client) => {
+        const work = () =>
+          transact(ctx, client, function* (tx) {
+            yield tx.run(q.insert, { tag: before, n: 1 });
+            try {
+              yield tx.run(q.dup, { k: "taken" });
+            } catch {}
+            if (ctx.job.dialect !== "postgres") yield tx.run(q.insert, { tag: after, n: 2 });
+          });
+        if (ctx.job.dialect === "postgres") ended = await thrownBy(work, "a Postgres transaction in which a statement failed");
+        else await work();
+      });
+      eq([await ctx.job.count(before), await ctx.job.count(after)], ctx.job.dialect === "postgres" ? [0, 0] : [1, 1], "raw counts [before, after]");
+      if (ctx.job.dialect !== "postgres") return;
+      if (!(ended instanceof TransactionError)) throw new Mismatch(`expected reylo's TransactionError, got ${describe(ended)}`);
+      return `TransactionError: ${oneLine(ended.message, 120)}`;
+    },
+  },
+  {
+    id: "S14f transaction(): one opened inside the app's own transaction is undone with it, and kept with it",
+    on: "tx",
+    async run(ctx, _client, q) {
+      if (ctx.shape.noTransaction) return `skip: ${ctx.shape.noTransaction}`;
+      const [undone, kept, inner] = [newTag(ctx, "S14f-undone"), newTag(ctx, "S14f-kept"), newTag(ctx, "S14f-inner")];
+      const write = (tag: string) => (c: Client) =>
+        transact(ctx, c, function* (tx) {
+          yield tx.run(q.insert, { tag, n: 1 });
+        });
+      await ctx.shape.tx!
+        .failing(async (c) => {
+          await write(undone)(c);
+          throw sentinel();
+        })
+        .catch(ignoreSentinel);
+      eq(await ctx.job.count(undone), 0, "raw count after the app rolled its own transaction back");
+      await ctx.shape.tx!.commit(async (c) => {
+        await call(ctx, q.insert, c, { tag: kept, n: 1 });
+        await write(inner)(c);
+      });
+      eq([await ctx.job.count(kept), await ctx.job.count(inner)], [1, 1], "raw counts after the app committed its own [written in it, in one inside it]");
+    },
+  },
+  {
+    id: "S15a stream(): every row run() gives, a small page at a time, then another statement on the same one-connection pool",
+    on: "stream",
+    async run(ctx, client, q) {
+      const params = { n: 25, wait: 0 };
+      const want = await call(ctx, q.counted, client, params);
+      if (want.length !== 25 || typeof want[24].big !== "bigint") throw new Mismatch(`run() gave ${want.length} rows, the last ${oneLine(safeJson(want[24]))}`);
+      for (const pageSize of [1, 4, 5, 100, undefined]) {
+        const got: unknown[] = [];
+        for await (const row of ctx.db(client).stream(q.counted, params, { pageSize })) got.push(row);
+        typedEq(got, want, `the rows at pageSize ${pageSize}`);
+      }
+      await stillWorks(ctx, client, q, "S15a");
+    },
+  },
+  {
+    id: "S15b stream(): a break after three rows, then another statement on the same one-connection pool",
+    on: "stream",
+    async run(ctx, client, q) {
+      const got: number[] = [];
+      for await (const row of ctx.db(client).stream(q.counted, { n: 1000, wait: 0 }, { pageSize: 2 })) {
+        got.push(row.id);
+        if (got.length === 3) break;
+      }
+      eq(got, [1, 2, 3], "the rows before the break");
+      await stillWorks(ctx, client, q, "S15b");
+    },
+  },
+  {
+    id: "S15c stream(): an abort between two rows and one in the middle of a fetch each end it with the signal's reason, then another statement on the same one-connection pool",
+    on: "stream",
+    async run(ctx, client, q) {
+      for (const [when, n, wait] of [["between two rows", 1000, 0], ["in the middle of a fetch", 60, 1]] as const) {
+        const own = sentinel();
+        const abort = new AbortController();
+        const got: number[] = [];
+        const started = Date.now();
+        // One row a second, so a fetch of 60 is under way for a minute unless the abort stops it.
+        const timer = wait ? setTimeout(() => abort.abort(own), 500) : undefined;
+        const e = await thrownBy(async () => {
+          for await (const row of ctx.db(client).stream(q.counted, { n, wait }, { pageSize: wait ? 60 : 2, signal: abort.signal })) {
+            got.push(row.id);
+            if (got.length === 3) abort.abort(own);
+          }
+        }, `a stream aborted ${when}`);
+        clearTimeout(timer);
+        if (e !== own) throw new Mismatch(`the stream aborted ${when} failed with another error than the signal's reason: ${describe(e)}`);
+        eq(got, wait ? [] : [1, 2, 3], `the rows before the abort ${when}`);
+        await stillWorks(ctx, client, q, "S15c");
+        const ms = Date.now() - started;
+        if (ms > 10000) throw new Mismatch(`the pool's one connection came back ${ms} ms after a stream aborted ${when}, which is no cancel`);
+      }
     },
   },
   {
     id: "S10 representation: every value is Reylo's one type for its SQL type, whatever the driver gives by itself",
     on: "client",
-    params: false,
     async run(ctx, client, q) {
       const d = ctx.job.dialect;
       typedEq(await call(ctx, q.typed, client), d1Json(ctx) ? { ...TYPED[d], ...D1_JSON } : TYPED[d], "row");
@@ -1151,7 +1378,6 @@ export const SCENARIOS: Scenario[] = [
   {
     id: "S10j built JSON: SQLite's text of the JSON a statement builds is parsed into the object its type says, other JSON text stays a string",
     on: "client",
-    params: false,
     dialects: ["sqlite"],
     async run(ctx, client, q) {
       typedEq(
@@ -1164,7 +1390,6 @@ export const SCENARIOS: Scenario[] = [
   {
     id: "S10k non-finite JSON: Postgres's text for a float or a numeric that is not finite, inside JSON a statement builds, stays that text, as its type names it",
     on: "client",
-    params: false,
     dialects: ["postgres"],
     async run(ctx, client, q) {
       typedEq(await call(ctx, q.nonFiniteJson, client), { doc: { nan: "NaN", inf: "Infinity", neg: "-Infinity", n: 1.5, xs: ["NaN", 2] }, raw: { s: "NaN" } }, "row");
@@ -1250,7 +1475,7 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
-    id: "S11d round trip into a write: the BIT(8) and BIT(64) S10 returns go back in through an insert and an update, which store their bits, and find the row they are in; so does a BIT(64) past 2^53, which Reylo refuses on mysql2's execute()",
+    id: "S11d round trip into a write: the BIT(8) and BIT(64) S10 returns go back in through an insert and an update, which store their bits, and find the row they are in; so does a BIT(64) past 2^53, which Reylo refuses on mysql2",
     on: "client",
     dialects: ["mysql"],
     async run(ctx, client, q) {
@@ -1262,17 +1487,17 @@ export const SCENARIOS: Scenario[] = [
       const zeros = { b8: Uint8Array.of(0), b64: new Uint8Array(8) };
       await call(ctx, q.bitsUpdate, client, { tag, ...zeros });
       typedEq(await call(ctx, q.bitsByTag, client, { tag }), zeros, "the zeros an update stored");
-      // Past 2^53, with its top and bottom bits set: mysql2's execute() would bind it as its digits,
+      // Past 2^53, with its top and bottom bits set: mysql2 would bind it as its digits,
       // which MySQL stores in a BIT as text, so Reylo refuses it there.
       const wide = { b8: bit8, b64: Uint8Array.of(0xff, 0, 0, 0, 0, 0, 0, 1) };
       if (/^(mysql2|drizzle-orm \(mysql2\))$/.test(ctx.job.pkg)) {
         try {
           await call(ctx, q.bitsUpdate, client, { tag, ...wide });
         } catch (e) {
-          if (e instanceof TypeError && /Parameter "b64" is a BIT holding 2\^53 or more, which mysql2's execute\(\) binds as its digits/.test(e.message)) return "a BIT(64) past 2^53 refused";
+          if (e instanceof TypeError && /Parameter "b64" is a BIT holding 2\^53 or more, which mysql2 binds as its digits/.test(e.message)) return "a BIT(64) past 2^53 refused";
           throw new Mismatch(`not Reylo's refusal of a BIT past 2^53: ${describe(e)}`);
         }
-        throw new Mismatch("mysql2's execute() took a BIT past 2^53");
+        throw new Mismatch("mysql2 took a BIT past 2^53");
       }
       await call(ctx, q.bitsUpdate, client, { tag, ...wide });
       typedEq(await call(ctx, q.bitsByTag, client, { tag }), { b8: TYPED.mysql.bit8, b64: wide.b64 }, "the bits past 2^53 an update stored");
@@ -1321,9 +1546,16 @@ export const SCENARIOS: Scenario[] = [
   },
 ];
 
+/** A statement that writes on the pool the stream had its one connection from, and is committed: the connection came back, out of the stream's read-only transaction. */
+async function stillWorks(ctx: Ctx, client: Client, q: ReturnType<typeof queries>, scenario: string): Promise<void> {
+  const tag = newTag(ctx, scenario);
+  await timeout(call(ctx, q.insert, client, { tag, n: 15 }), 8000, "a statement after the stream, on its one-connection pool,");
+  eq(await ctx.job.count(tag), 1, "raw count of a write after the stream");
+}
+
 /** Records which of the client's methods reylo calls, by shadowing them with own properties until stop(). */
 function spy(client: Client): { stop(): string } {
-  const names = ["query", "unsafe", "execute", "all", "prepare", "batch", "transaction", "promise", "manyOrNone"];
+  const names = ["query", "unsafe", "execute", "all", "prepare", "batch", "transaction", "promise", "result", "exec", "connect", "getConnection", "reserve"];
   const calls: string[] = [];
   const restore: (() => void)[] = [];
   for (const name of names) {
@@ -1355,7 +1587,7 @@ function spy(client: Client): { stop(): string } {
   };
 }
 
-/** Collects promises that runSync() returned inside a synchronous transaction(fn), where it must return values. */
+/** Collects promises that run() returned inside a synchronous transaction(fn), where it must return values. */
 function promiseTrap() {
   const promises: Promise<unknown>[] = [];
   return {
@@ -1364,7 +1596,7 @@ function promiseTrap() {
     },
     assertNone() {
       for (const p of promises) p.then(() => {}, () => {});
-      if (promises.length) throw new Violation(`runSync returned ${promises.length} promise(s) inside transaction(fn); expected values`);
+      if (promises.length) throw new Violation(`run() returned ${promises.length} promise(s) inside transaction(fn); expected values`);
     },
     async settle(): Promise<string[]> {
       const out: string[] = [];
@@ -1442,18 +1674,20 @@ export async function runJob(meta: JobMeta, setup: () => Promise<Job>): Promise<
   const typed = queries(job.dialect);
   for (const shape of job.shapes) {
     const q = shape.untyped ? queries(job.dialect, false) : typed;
-    const ctx: Ctx = { job, shape, kind: shape.kind, refusals: [] };
-    const base = { pkg: job.pkg, version: job.version, runtime, target: job.target, shape: shape.name, live: shape.live ?? meta.live ?? true };
+    const ctx = await context(job, shape);
+    const base = { pkg: job.pkg, version: job.version, runtime, target: job.target, shape: shape.name, adapter: shape.adapter ?? job.adapter, live: shape.live ?? meta.live ?? true };
     if (shape.refused) {
-      emit({ ...base, scenario: S9, ...(await checkRefused(shape, q)) });
+      emit({ ...base, scenario: S9, ...(await checkRefused(ctx, q)) });
       continue;
     }
     let timeouts = 0;
     for (const s of SCENARIOS) {
       if (s.dialects && !s.dialects.includes(job.dialect)) continue;
-      if (s.on === "client" && !shape.scope) continue;
+      if (!!shape.stream !== (s.on === "stream")) continue;
+      if ((s.on === "client" || s.on === "scoped" || s.on === "stream") && !shape.scope) continue;
       if (s.on === "tx" && !shape.tx) continue;
       if (s.on === "syncTx" && !shape.syncTx) continue;
+      if (s.on === "scoped" && shape.noTransaction && !s.id.startsWith("S14a ")) continue;
       const reason = shape.skip?.[s.id.split(" ")[0]!] ?? job.skip?.[s.id.split(" ")[0]!];
       if (reason) {
         emit({ ...base, scenario: s.id, status: "skip", detail: reason });
@@ -1464,13 +1698,11 @@ export async function runJob(meta: JobMeta, setup: () => Promise<Job>): Promise<
         continue;
       }
       warnings.length = 0;
-      ctx.refusals.length = 0;
-      const refusalExpected = !!shape.paramsRefused && s.params !== false;
       try {
         let detail: string | void = undefined;
         let done = false;
         const work =
-          s.on === "client"
+          s.on === "client" || s.on === "stream"
             ? shape.scope!(async (client) => {
                 detail = await s.run(ctx, client, q);
                 done = true;
@@ -1484,20 +1716,15 @@ export async function runJob(meta: JobMeta, setup: () => Promise<Job>): Promise<
                 }
                 throw new Error(`the scenario passed, then the shape's teardown failed: ${describe(e)}`);
               })
-            : s.run(ctx, s.on === "syncTx" ? shape.syncTx : null, q).then((d) => {
+            : (s.on === "scoped" ? scoped(ctx, s, q) : s.run(ctx, s.on === "syncTx" ? shape.syncTx : null, q)).then((d) => {
                 detail = d;
               });
         await timeout(work, SCENARIO_TIMEOUT, "the scenario");
         await new Promise((r) => setImmediate(r));
         const d = [detail as string | void, ...warnings.map((w) => `warning: ${w}`)].filter(Boolean).join("; ") || undefined;
-        if (refusalExpected) emit({ ...base, scenario: s.id, ...refusalResult(ctx, null) });
-        else if (typeof d === "string" && d.startsWith("skip: ")) emit({ ...base, scenario: s.id, status: "skip", detail: d.slice(6) });
+        if (typeof d === "string" && d.startsWith("skip: ")) emit({ ...base, scenario: s.id, status: "skip", detail: d.slice(6) });
         else emit({ ...base, scenario: s.id, status: "pass", ...(d ? { detail: d } : {}) });
       } catch (e) {
-        if (refusalExpected) {
-          emit({ ...base, scenario: s.id, ...refusalResult(ctx, e) });
-          continue;
-        }
         if (e instanceof TimedOut) timeouts++;
         const msg = e instanceof Mismatch || e instanceof TimedOut ? e.message : e instanceof Violation ? `reylo contract: ${e.message}` : describe(e);
         emit({ ...base, scenario: s.id, status: "fail", error: msg, ...(warnings.length ? { detail: warnings.map((w) => `warning: ${w}`).join("; ") } : {}) });
@@ -1512,32 +1739,49 @@ export async function runJob(meta: JobMeta, setup: () => Promise<Job>): Promise<
   finish(0);
 }
 
-/** A statement with parameters on a client that binds none: reylo must refuse it with its TypeError, carrying the driver's error as cause. */
-function refusalResult(ctx: Ctx, e: unknown): { status: Status; error?: string; detail?: string } {
-  const refusal = ctx.refusals[0] as (TypeError & { cause?: unknown }) | undefined;
-  if (refusal) {
-    if (!(refusal.cause instanceof Error)) return { status: "fail", error: `reylo refused the statement, but its TypeError carries no driver error as cause: ${describe(refusal)}` };
-    return { status: "unsupported", detail: `reylo refused it: ${oneLine(refusal.message, 160)} (cause: ${describe(refusal.cause)})` };
+/** A "scoped" scenario, given shape.scope with the result of what ran in it. On a shape whose adapter has no transaction(), S14a alone runs, and holds that reylo(client) has none. */
+async function scoped(ctx: Ctx, s: Scenario, q: ReturnType<typeof queries>): Promise<string | void> {
+  const open = async <T>(fn: (client: Client) => Promise<T>): Promise<T> => {
+    let result: { value: T } | undefined;
+    await ctx.shape.scope!(async (client) => {
+      result = { value: await fn(client) };
+    });
+    return result!.value;
+  };
+  if (ctx.shape.noTransaction) {
+    if (await open(async (client) => ctx.db(client).transaction !== undefined)) throw new Violation(`reylo(client) has a transaction() the driver has nothing to run with: ${ctx.shape.noTransaction}`);
+    return `not offered: ${ctx.shape.noTransaction}`;
   }
-  if (e === null) return { status: "fail", error: "expected reylo to refuse a statement with parameters on this client, but the scenario ran" };
-  return { status: "fail", error: `expected reylo's refusal of a statement with parameters, got: ${e instanceof Mismatch || e instanceof TimedOut ? e.message : describe(e)}` };
+  return await s.run(ctx, open, q);
 }
 
-async function checkRefused(shape: Shape, q: ReturnType<typeof queries>): Promise<{ status: Status; error?: string; detail?: string }> {
-  let r: unknown;
+/** A client or a version of a driver reylo does not take: reylo(client) refuses it, or else each statement does, one that writes among them, which must write nothing. */
+async function checkRefused(ctx: Ctx, q: ReturnType<typeof queries>): Promise<{ status: Status; error?: string; detail?: string }> {
+  const { shape, job } = ctx;
+  const refusal = (e: unknown) => e instanceof TypeError && shape.refused!.test(e.message);
+  const client = shape.scope ? await captureClient(shape) : null;
+  let db: any;
   try {
-    r = q.many.run(shape.scope ? await captureClient(shape) : null);
+    db = ctx.reylo(client);
   } catch (e) {
-    return { status: "fail", error: `run threw synchronously instead of rejecting: ${describe(e)}` };
-  }
-  if (!isThenable(r)) return { status: "fail", error: `run returned ${typeof r}, not a rejected promise` };
-  try {
-    const rows = await timeout(Promise.resolve(r), SCENARIO_TIMEOUT, "run");
-    return { status: "fail", error: `reylo ran the statement on an unsupported client and resolved ${oneLine(safeJson(rows))}` };
-  } catch (e) {
-    if (e instanceof TypeError && shape.refused!.test(e.message)) return { status: "unsupported", detail: `reylo refused it: ${oneLine(e.message, 1000)}` };
+    if (refusal(e)) return { status: "unsupported", detail: `reylo(client) refused it: ${oneLine((e as Error).message, 1000)}` };
     return { status: "fail", error: `not reylo's refusal: ${describe(e)}` };
   }
+  const tag = newTag(ctx, "S9");
+  let said = "";
+  for (const [what, query, params] of [["a read", q.many, undefined], ["a read with a parameter", q.one, { id: 1 }], ["a write", literalInsert(job.dialect, tag, 9), undefined], ["a write with parameters", q.insert, { tag, n: 9 }]] as const) {
+    try {
+      const rows = await timeout(Promise.resolve(answered(ctx, "run()", () => db.run(query, params))), SCENARIO_TIMEOUT, "run()");
+      return { status: "fail", error: `reylo ran ${what} on an unsupported client, which gave ${oneLine(safeJson(rows))}` };
+    } catch (e) {
+      if (!refusal(e)) return { status: "fail", error: `not reylo's refusal of ${what}: ${e instanceof Violation ? e.message : describe(e)}` };
+      const { cause } = e as { cause?: unknown };
+      said = `${oneLine((e as Error).message, 1000)}${cause instanceof Error ? ` (cause: ${describe(cause)})` : ""}`;
+    }
+  }
+  const written = await job.count(tag);
+  if (Number(written) !== 0) return { status: "fail", error: `reylo refused each statement, and ${written} rows were written` };
+  return { status: "unsupported", detail: `reylo refused each statement: ${said}` };
 }
 
 /** The client object a shape's scope hands out, for a check that runs outside it. */
@@ -1604,6 +1848,24 @@ export function manualTx(opts: {
       });
   }
   return ops;
+}
+
+/** db.stream()'s shape: each scenario on a pool of one connection of its own, which a stream that kept it would leave without one. */
+export function oneConnection(open: () => Promise<{ client: Client; close(): unknown }> | { client: Client; close(): unknown }, adapter?: string): Shape {
+  return {
+    name: "a pool of one connection",
+    kind: "async",
+    stream: true,
+    ...(adapter && { adapter }),
+    scope: async (fn) => {
+      const { client, close } = await open();
+      try {
+        await fn(client);
+      } finally {
+        await close();
+      }
+    },
+  };
 }
 
 /** A driver whose transaction takes a callback and commits when it resolves (postgres.js begin, PGlite transaction, pg-promise tx, PlanetScale transaction). */

@@ -21,6 +21,7 @@ await runJob(meta, async () => {
   return {
     ...meta,
     dialect: "postgres",
+    adapter: "slonik",
     count: async (tag) => pool.oneFirst(sql.unsafe`select count(*)::int as n from driver_matrix.scratch where tag = ${tag}`),
     shapes: [
       { name: "pool", kind: "async", scope: (fn) => fn(pool) },

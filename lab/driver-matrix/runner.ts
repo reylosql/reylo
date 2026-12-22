@@ -2,7 +2,6 @@
 // node:sqlite row, Bun for Bun.sql and bun:sqlite), a few at a time, and writes results.json and
 // RESULTS.md. Usage: node runner.ts [--only <substring>] [--jobs <n>]
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -57,8 +56,11 @@ for (const [alias, v] of [["mysql2-3", "3.24.5"], ["mysql2-315", "3.15.3"], ["my
   for (const [port, target] of mysqlServers) add({ id: `mysql2@${v}/${target}`, bin: NODE26, file: "drivers/mysql2.ts", args: ["--pkg", alias, "--version", v, "--port", port!, "--target", target!], meta: { pkg: "mysql2", version: v, target: target!, runtime: n26 } });
 }
 for (const [alias, v] of [["mariadb-3", "3.5.4"], ["mariadb-34", "3.4.5"], ["mariadb-2", "2.5.6"]]) {
-  for (const [port, target] of [["33406", "MySQL 8.4"]]) add({ id: `mariadb@${v}/${target}`, bin: NODE26, file: "drivers/mariadb.ts", args: ["--pkg", alias, "--version", v, "--port", port!, "--target", target!], meta: { pkg: "mariadb", version: v, target: target!, runtime: n26 } });
+  // mariadb 2 has no execute(), so it goes to the adapter that writes each value into the text.
+  for (const [port, target] of [["33406", "MySQL 8.4"]]) add({ id: `mariadb@${v}/${target}`, bin: NODE26, file: "drivers/mariadb.ts", args: ["--pkg", alias, "--version", v, "--port", port!, "--target", target!, "--adapter", v!.startsWith("2.") ? "mariadb-hyperdrive" : "mariadb"], meta: { pkg: "mariadb", version: v, target: target!, runtime: n26 } });
 }
+// The current mysql2 and mariadb through the adapters for a server that takes no prepared statement.
+for (const [driver, alias, v] of [["mysql2", "mysql2-3", "3.24.5"], ["mariadb", "mariadb-3", "3.5.4"]] as const) add({ id: `${driver}-hyperdrive@${v}/MySQL 8.4`, bin: NODE26, file: `drivers/${driver}.ts`, args: ["--pkg", alias, "--version", v, "--port", "33406", "--target", "MySQL 8.4", "--adapter", `${driver}-hyperdrive`], meta: { pkg: `${driver} (reylo/${driver}-hyperdrive)`, version: v, target: "MySQL 8.4", runtime: n26 } });
 for (const [port, target] of mysqlServers) add({ id: `bun-sql-mysql/${target}`, bin: BUN, file: "drivers/bunsql.ts", args: ["--adapter", "mysql", "--url", `mysql://root:porg@127.0.0.1:${port}/driver_matrix`, "--target", target!], meta: { pkg: "Bun.sql (mysql)", version: "1.4.4", target: target!, runtime: "bun" } });
 for (const [alias, v] of [["planetscale-2", "2.0.0"], ["planetscale-1", "1.20.2"]]) add({ id: `planetscale@${v}`, bin: NODE26, file: "drivers/planetscale.ts", args: ["--pkg", alias, "--version", v], meta: { pkg: "@planetscale/database", version: v, target: "MySQL 8.4 via ps-http-sim", runtime: n26 } });
 
@@ -106,7 +108,7 @@ add({ id: "sql.js@1.15.2", bin: NODE26, file: "drivers/wasm-sqlite.ts", args: ["
 add({ id: "d1/miniflare@4.20260730.0", bin: NODE26, file: "drivers/d1.ts", args: ["--pkg", "miniflare-4", "--version", "4.20260730.0"], meta: { pkg: "miniflare D1", version: "4.20260730.0", target: "D1 (Miniflare, local workerd)", runtime: n26 } });
 
 // Failing controls
-for (const c of ["pg", "sqlite"]) add({ id: `control/${c}`, bin: NODE26, file: "drivers/control.ts", args: ["--case", c], control: true, meta: { pkg: "control", version: c, target: "", runtime: n26 } });
+for (const c of ["pg", "sqlite", "stream"]) add({ id: `control/${c}`, bin: NODE26, file: "drivers/control.ts", args: ["--case", c], control: true, meta: { pkg: "control", version: c, target: "", runtime: n26 } });
 
 // ---------------------------------------------------------------------------------------------
 
@@ -212,18 +214,19 @@ for (const [i, spec] of selected.entries()) {
 // ---------------------------------------------------------------------------------------------
 // results.json
 
-const hash = (p: string) => createHash("sha256").update(readFileSync(join(repo, p))).digest("hex").slice(0, 12);
 let head = "?";
 let dirty = "?";
+let tree = "?";
 try {
   head = execFileSync("git", ["-C", repo, "rev-parse", "--short", "HEAD"], { encoding: "utf8" }).trim();
+  tree = execFileSync("git", ["-C", repo, "rev-parse", "--short", "HEAD:src"], { encoding: "utf8" }).trim();
   dirty = execFileSync("git", ["-C", repo, "status", "--porcelain", "--", "src"], { encoding: "utf8" }).trim() ? "yes" : "no";
 } catch {}
 const typecheckFile = join(root, "typecheck/results.json");
 const typecheck = existsSync(typecheckFile) ? JSON.parse(readFileSync(typecheckFile, "utf8")) : null;
 const meta = {
   generated: new Date().toISOString(),
-  src: { head, uncommittedChangesInSrc: dirty, "execute.ts": hash("src/execute.ts"), "index.ts": hash("src/index.ts") },
+  src: { head, uncommittedChangesInSrc: dirty, tree },
   runtimes: { node26: NODE26, node24: NODE24, bun: BUN },
 };
 if (!only) writeFileSync(join(root, "results.json"), JSON.stringify({ ...meta, jobs: runs, results, typecheck }, null, 2) + "\n");
@@ -237,7 +240,7 @@ const controls = results.filter((r) => r.control);
 const count = (rs: typeof results, s: string) => rs.filter((r) => r.status === s).length;
 const md: string[] = [];
 md.push("# Driver matrix results", "");
-md.push(`Generated ${meta.generated} by \`./run.sh\` against the working tree at ${head} (uncommitted changes in src/: ${dirty}; src/execute.ts ${meta.src["execute.ts"]}, src/index.ts ${meta.src["index.ts"]}). The report and the diagnoses are in [README.md](README.md).`, "");
+md.push(`Generated ${meta.generated} by \`./run.sh\` against the working tree at ${head} (uncommitted changes in src/: ${dirty}; src/ is git tree ${tree}). The report and the diagnoses are in [README.md](README.md).`, "");
 md.push(`${real.length} rows: ${count(real, "pass")} pass, ${count(real, "fail")} fail, ${count(real, "unsupported")} unsupported (reylo refuses them with its own TypeError, as its contract says), ${count(real, "skip")} skip, ${count(real, "not run")} not run. Failing controls: ${count(controls, "fail")} of ${controls.length} control rows fail, as designed.`, "");
 
 md.push("## Per job", "");
@@ -272,7 +275,7 @@ const list = (s: Set<string>) => [...s].join(", ");
 for (const g of merged.values()) md.push(`| ${cell(g.r.pkg)} | ${cell(list(g.versions))} | ${cell(list(g.runtimes))} | ${cell(list(g.targets))} | ${cell(g.r.shape)} | ${cell(g.scenarios)} | ${cell(g.r.status === "not run" ? `not run: ${g.r.error}` : g.r.error)} |`);
 md.push("");
 
-md.push("## Unsupported by design", "", "Rows where reylo refuses the client or the statement with its own TypeError, which is its contract for that shape: the row checks the refusal (its message, and for PlanetScale 2.0 that its cause is the driver's error).", "");
+md.push("## Unsupported by design", "", "Rows where reylo refuses the client, or each statement on it, with its own TypeError, which is its contract for that shape: the row checks the refusal's message, on reads and on writes, with parameters and without, and that nothing was written.", "");
 md.push("| Package | Versions | Runtimes | Shape | Scenarios | reylo's refusal |", "| --- | --- | --- | --- | --- | --- |");
 const unsup = new Map<string, { r: Result; scenarios: Set<string>; versions: Set<string>; runtimes: Set<string> }>();
 for (const r of real.filter((r) => r.status === "unsupported")) {
@@ -292,13 +295,13 @@ for (const r of controls) md.push(`| ${cell(`${r.pkg}/${r.version}`)} | ${cell(r
 md.push("");
 
 if (typecheck) {
-  md.push("## Type check", "", `\`tsc\` ${cell(typecheck.tsc)} over typecheck/cases.ts: every client and transaction object passed to a query's run (ClientFor<D>), and the type run returns. Details in [typecheck/RESULTS.md](typecheck/RESULTS.md).`, "");
+  md.push("## Type check", "", `\`tsc\` ${cell(typecheck.tsc)} over typecheck/cases.ts: every client and transaction object passed to its own adapter and to others, and the types the adapter's methods take and return. Details in [typecheck/RESULTS.md](typecheck/RESULTS.md).`, "");
   md.push(`${typecheck.summary}`, "");
 }
 
 md.push("## Every row", "");
-md.push("| Package@version | Runtime | Target | Shape | Scenario | Result | Error or detail |", "| --- | --- | --- | --- | --- | --- | --- |");
-for (const r of real) md.push(`| ${cell(`${r.pkg}@${r.version}`)} | ${cell(r.runtime)} | ${cell(r.target)} | ${cell(r.shape)} | ${cell(r.scenario)} | ${r.status === "pass" ? "pass" : r.status.toUpperCase()} | ${cell(r.error ?? r.detail ?? "")} |`);
+md.push("| Package@version | Runtime | Target | Shape | Adapter | Scenario | Result | Error or detail |", "| --- | --- | --- | --- | --- | --- | --- | --- |");
+for (const r of real) md.push(`| ${cell(`${r.pkg}@${r.version}`)} | ${cell(r.runtime)} | ${cell(r.target)} | ${cell(r.shape)} | ${r.adapter ? `reylo/${r.adapter}` : ""} | ${cell(r.scenario)} | ${r.status === "pass" ? "pass" : r.status.toUpperCase()} | ${cell(r.error ?? r.detail ?? "")} |`);
 md.push("");
 if (!only) writeFileSync(join(root, "RESULTS.md"), md.join("\n"));
 

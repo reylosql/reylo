@@ -1,5 +1,5 @@
 // What a SQLite-backed Durable Object's SQL storage, `ctx.storage.sql`, takes and gives, in workerd
-// through Miniflare: the facts Reylo's Durable Object path (src/execute.ts, src/decode-sqlite.ts)
+// through Miniflare: the facts Reylo's Durable Object path (src/adapters/durable-objects.ts, src/drivers-sqlite.ts)
 // and the fake in tests/execute.test.ts rest on. Run with ./setup.sh done: node probes/durable-object.mjs
 //
 // Measured with miniflare 4.20260730.0:

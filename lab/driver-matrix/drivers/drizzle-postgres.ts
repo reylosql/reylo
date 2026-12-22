@@ -38,6 +38,7 @@ await runJob(meta, async () => {
   return {
     ...meta,
     dialect: "postgres",
+    adapter: "drizzle",
     // Outside any transaction of the pool's, whose guard refuses the pool inside its own callback.
     count: (tag) => pool.outsideTransaction(async () => (await pool.query("select count(*)::int as n from driver_matrix.scratch where tag = $1", [tag], { mode: "object" })).rows[0].n),
     shapes: [

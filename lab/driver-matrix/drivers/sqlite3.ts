@@ -25,6 +25,7 @@ await runJob(meta, async () => {
     return {
       ...meta,
       dialect: "sqlite",
+      adapter: "sqlite",
       count: async (tag) => (await db.get("select count(*) as n from scratch where tag = ?", [tag])).n,
       shapes: [
         { name: "Database (open())", kind: "async", scope: (fn) => fn(db) },
@@ -90,6 +91,7 @@ await runJob(meta, async () => {
   return {
     ...meta,
     dialect: "sqlite",
+    adapter: "sqlite3",
     count: (tag) => new Promise((resolve, reject) => db.get("select count(*) as n from scratch where tag = ?", [tag], (e: unknown, row: any) => (e ? reject(e) : resolve(row.n)))),
     shapes: [
       { name: "Database", kind: "async", scope: (fn) => fn(db) },
