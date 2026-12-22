@@ -50,6 +50,7 @@ export const floatText = (f: number): string => (Object.is(f, -0) ? "-0" : Math.
 
 /** A float4 as Postgres writes it: the shortest text that reads back as the same 32-bit float. */
 function float4Text(f: number): string {
+  if (!f) return floatText(f);
   for (let p = 1; p <= 9; p++) {
     const n = +f.toPrecision(p);
     if (Math.fround(n) === f) return floatText(n);

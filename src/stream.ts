@@ -8,7 +8,7 @@ import { fromTexts } from "./drivers-postgres.ts";
 import type { AbortSignal, AnyClient } from "./definition.ts";
 import type { Load } from "./postgres-live.ts";
 import type { Given, Query } from "./query.ts";
-import { encode, sent, type Driver } from "./statement.ts";
+import { encode, sent, type Driver, type Statement } from "./statement.ts";
 
 /** What `db.stream()` takes after the parameters. */
 export type StreamOptions = RunOptions & {
@@ -29,7 +29,7 @@ export interface Streams {
   stream<Params, Row>(query: Query<Params, Row, "many", "postgres", any>, ...args: {} extends Params ? [params?: Given<Params>, options?: StreamOptions] : [params: Given<Params>, options?: StreamOptions]): AsyncIterable<Row>;
 }
 
-type Page = { rows: (string | null)[][]; fields: { name: string; dataTypeID: number }[] };
+type Page = { rows: (string | null)[][]; fields: { name: string; dataTypeID: number }[]; /** Whether the client may name a column otherwise than the server does. */ renamed?: boolean };
 /** A connection of the stream's own: a statement on it, each value the server's text, the cancel of the one it runs, and what gives it back. */
 export type Lease = { ask(text: string, values?: unknown[]): Promise<Page>; cancel(): unknown; release(broken: boolean): unknown };
 
@@ -41,7 +41,7 @@ const nextSize = (rows: Page["rows"]): number => {
 };
 
 /** `stream()` on the connections `lend` takes from `client`, and `load`, which reads the catalog on another once the stream has given its own back. */
-export const streaming = (driver: Driver, client: AnyClient, lend: (signal?: AbortSignal) => Promise<Lease>, load: Load) =>
+export const streaming = (driver: Driver, client: AnyClient, lend: (q: Statement<"postgres">, signal?: AbortSignal) => Promise<Lease>, load: Load) =>
   async function* stream(query: unknown, params?: unknown, options: Options & StreamOptions = {}): AsyncGenerator<any, void, undefined> {
     const q = statementOf(query, driver), { signal, pageSize } = options;
     if (!q.readOnly || q.count !== undefined) throw new TypeError(`${q.source ?? "This query"}: stream() takes a query that only reads and returns a list of rows.`);
@@ -72,18 +72,18 @@ export const streaming = (driver: Driver, client: AnyClient, lend: (signal?: Abo
     const abort = () => void (on && !asking && close());
     try {
       const bound = encode(q, params);
-      on = await lend(signal);
+      on = await lend(q, signal);
       signal?.addEventListener("abort", abort, { once: true });
       await q.before?.(async (text) => (await ask(text)).rows[0]![0], client);
       await ask("begin read only");
       await ask(`declare reylo no scroll cursor for ${sent(q, bound.text)}`, bound.values);
       for (let size = pageSize ?? 128; ; ) {
-        const { rows, fields } = await ask(`fetch ${size} from reylo`);
+        const { rows, fields, renamed } = await ask(`fetch ${size} from reylo`);
         const last = rows.length < size;
         // The connection goes back before the last page is read, which may take the app any time.
         if (last) await close();
         else if (!pageSize) size = nextSize(rows);
-        for (const row of await fromTexts(q, rows, fields, client, async (text) => (closing ? load(text) : (await ask(text)).rows), bound)) {
+        for (const row of await fromTexts(q, rows, fields, client, async (text) => (closing ? load(text) : (await ask(text)).rows), bound, renamed)) {
           going();
           yield row;
         }

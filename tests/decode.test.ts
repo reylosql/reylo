@@ -539,6 +539,7 @@ test("Bun.sql 1.4.4 on Postgres: .raw()'s binary and text forms give the same ro
     ["f8", 701, "3ff8000000000000", "1.5"],
     ["wide", 701, "4341c37937e08000", "1e+16"],
     ["f4", 700, "3f8ccccd", "1.1"],
+    ["minus", 700, "80000000", "-0"],
     ["bytes", 17, "01ff", "\\x01ff"],
     ["bounded", 1007, "00000001000000010000001700000002000000000000000400000001ffffffff", "[0:1]={1,NULL}"],
     ["grid", 1021, "0000000200000000000002bc00000002000000010000000200000001000000043fc00000000000044000000000000004404000000000000440800000", "{{1.5,2},{3,4}}"],
@@ -589,7 +590,7 @@ test("Bun.sql 1.4.4 on Postgres: .raw()'s binary and text forms give the same ro
     const nineText = { ...client(false), unsafe: () => query(async () => Object.assign([[Buffer.from("1.13657604e+33")]], { columns: [{ name: "r", type: 700, table: 0, number: 0 }] })) };
     assert.deepEqual(await execute(nine, probe, { id: 1 }), await execute(nineText, probe, { id: 1 }));
     assert.deepEqual(fromBinary, [{
-      n: 1234, ok: true, f8: 1.5, wide: 1e16, f4: 1.1, bytes: Buffer.of(1, 255), bounded: [1, null], grid: [[1.5, 2], [3, 4]], midnight: "24:00:00", noon: "12:00:00.05",
+      n: 1234, ok: true, f8: 1.5, wide: 1e16, f4: 1.1, minus: -0, bytes: Buffer.of(1, 255), bounded: [1, null], grid: [[1.5, 2], [3, 4]], midnight: "24:00:00", noon: "12:00:00.05",
       price: "-12.5", nan: "NaN", small: "0.000012", far: "+010000-01-01T00:00:00.000000", bc: "-000001-06-01T12:00:00.000000", at: "2026-01-02T03:04:05.123456Z", forever: "infinity",
     }]);
     // A value whose length is not its type's binary form is refused, not misread.

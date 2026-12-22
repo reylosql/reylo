@@ -8,14 +8,14 @@ import { kindReader, literalWriter, liveColumns, liveRows, moneyCheck, vectorWri
 import { arrayReader, arrayWriter, numericWriter, writeDate, writeFloat, writeInterval, writeJsonText, writeTimestamptz } from "./postgres-values.ts";
 import { resolved, wrapped } from "./resolve.ts";
 import type { Read, Statement, Write } from "./statement.ts";
-import { allReaders, elementKind, holdsDecimal, isRareKind, isRowKind, wholeArrayKind, type JsonNumbers, type Kind } from "./values.ts";
+import { allReaders, elementKind, holdsDecimal, isRareKind, isRowKind, wholeArrayKind, type Kind } from "./values.ts";
 import { writeBytes } from "./writers.ts";
 
 type Module = QueryDefinition<"postgres">;
 
 /** The reader of a column of `kind`, from the text the server writes; none where the text is its value. */
 function readerOf(q: Module, i: number): Read | undefined {
-  const [, kind, delim] = q.columns![i]!, plan = q.nonFinite?.[i] as JsonNumbers | null | undefined, exact = plan ? holdsDecimal(plan) : false;
+  const [, kind, delim] = q.columns![i]!, plan = q.nonFinite?.[i], exact = plan ? holdsDecimal(plan) : false;
   const element = elementKind(kind);
   if (isRareKind(element) || wholeArrayKind(element) !== undefined) return kindReader(kind, delim, exact, q.nestedArrays);
   const scalar = exact && element === "json" ? readExactJson : (allReaders[element] as Read | undefined);

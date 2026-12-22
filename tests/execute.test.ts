@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { arrayLiteral } from "../src/postgres-values.ts";
 import { columnKind } from "../src/values.ts";
 import { execute, executeSync, on, onSync, reyloFor, through, type QueryModule } from "./run.ts";
-import { defineQuery } from "../src/index.ts";
+import { defineQuery, type QueryDefinition } from "../src/index.ts";
 import type { EngineType, JsonSchema } from "../src/engine-type.ts";
 import { array, checked, field, lite as liteType, my as myType, oneOf, pg as pgType, record } from "./descriptors.ts";
 import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
@@ -64,6 +64,25 @@ test("defineQuery keeps its own copy of the columns and JSON numbers it is given
   cleared.nonFinite[0] = null;
   for (const { q } of [renamed, cleared]) for (let i = 0; i < 2; i++) assert.deepEqual(await on(db).run(q), [{ doc: { a: "1.25" } }]);
 });
+
+/** What `nonFinite` takes, which only the type check runs: a plan the run time reads, nested or none, and nothing it would fail on. */
+function plans(q: QueryDefinition<"postgres">) {
+  const of = (nonFinite: NonNullable<QueryDefinition<"postgres">["nonFinite"]>) => defineQuery({ dialect: "postgres", sql: "select '{}'::json as doc", params: [], columns: [["doc", "json"]], nonFinite });
+  of([null]);
+  of(["integer"]);
+  of([{ keys: [["amount", "decimal"], ["lines", { items: { keys: [["id", "integer"]], others: "decimal" }, elements: [null], flat: true }]] }]);
+  // @ts-expect-error no plan at all
+  of([{}]);
+  // @ts-expect-error a number
+  of([1]);
+  // @ts-expect-error a key with no name
+  of([{ keys: [["decimal"]] }]);
+  // A reader of a definition narrows a plan to its keys.
+  const p = q.nonFinite?.[0];
+  if (p == null || typeof p === "string" || "items" in p) return;
+  return p.keys.map(([key]): string => key);
+}
+void plans;
 
 test("postgres: a query() that resolves to the rows, as Neon's neon() from 1.0 and pg-promise do", async () => {
   const neon = neonSql(() => [row], {

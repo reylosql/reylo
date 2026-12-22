@@ -6,7 +6,7 @@ import { streaming } from "./stream.ts";
 
 /** `db.stream()` on a pg Pool. */
 export const streamPg = (pool: AnyClient) =>
-  streaming(pg, pool, async (signal) => {
+  streaming(pg, pool, async (_, signal) => {
     if (!isPgPool(pool)) throw new TypeError("stream() takes a connection of its own for each query, and this is a single client: pass reylo() a Pool.");
     readsText(pool);
     const own = await checkedOut<AnyClient>(pool.connect(), signal, giveBack);

@@ -625,7 +625,7 @@ test("mariadb: every option per query, metaAsArray off, a SET joined and a DATET
   assert.deepEqual([sent.bigIntAsNumber, sent.supportBigNumbers, sent.decimalAsNumber, sent.supportBigInt, sent.bigNumberStrings], [false, false, false, true, true]);
   await execute(conn as never, { dialect: "mysql", sql: "select 1", params: [], columns: [["tags", "text"], ["at", "timestamp"], ["id", "int"]] });
   assert.equal(sent.typeCast, undefined, "an app's typeCast is switched off");
-  await execute(conn as never, { dialect: "mysql", sql: "select 1", params: [], columns: [["shape", "unknown"]] });
+  await execute(conn as never, { dialect: "mysql", sql: "select 1", params: [], columns: [["tags", "text"], ["at", "unknown"], ["id", "int"]] });
   assert.equal(typeof sent.typeCast, "function");
 });
 

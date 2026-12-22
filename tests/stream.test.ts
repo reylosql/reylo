@@ -315,6 +315,26 @@ test("an abort gives the connection back before checkout, while queued, at a row
   });
 });
 
+test("a stream reads each column by the statement's name for it, whatever the driver's transform names it", { skip: pgLive, timeout: 60_000 }, async () => {
+  const own = await postgresDatabase("reylo_stream_names", "create table cam (user_id int not null, a_b bigint not null); insert into cam values (1, 2)");
+  const q = defineQuery<Record<string, never>, { user_id: number; a_b: bigint }, "many", "postgres">({ dialect: "postgres", sql: "select user_id, a_b from cam", params: [], columns: [["user_id", "int"], ["a_b", "int8"]], cardinality: "many", readOnly: true });
+  try {
+    for (const name of ["postgres", "postgres-3"]) {
+      const postgres = driver(name), sql = postgres(own.url, { max: 1, onnotice() {}, transform: postgres.camel });
+      const db = reyloPostgres(sql);
+      try {
+        assert.deepEqual(await Array.fromAsync(db.stream(q)), [{ user_id: 1, a_b: 2n }], name);
+        assert.deepEqual(await db.run(q), [{ user_id: 1, a_b: 2n }], name);
+      } finally {
+        await sql.end({ timeout: 1 });
+      }
+    }
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 async function types(db: Reylo) {
   const q = null! as Query<{ after: number }, { id: bigint }, "many", "postgres">;
   const one = null! as Query<{}, number, "one", "postgres">;

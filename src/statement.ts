@@ -10,7 +10,7 @@ import type { AbortSignal, AnyClient, Dialect, Marks } from "./definition.ts";
 import type { SqlMode } from "./engine-core.ts";
 import { withSqlcommenter } from "./sqlcommenter.ts";
 import { rowOf } from "./row.ts";
-import { ParameterError } from "./values.ts";
+import { DecodeError, ParameterError } from "./values.ts";
 
 /** A parameter's value as its database's drivers bind it, or a refusal of it (`ParameterError`). `bound` is the statement being bound, whose text a structured insert writes again. */
 export type Write = (v: any, name: string, bound: Bound) => unknown;
@@ -164,14 +164,17 @@ const PLACES = /* @__PURE__ */ new Proxy([] as number[], { get: (_, at) => Numbe
  * A result's rows as `.run()` gives them, from arrays of its values in the result's order.
  * `names` are the result's columns: where a migration since the build moved them (under
  * `select *` or `table t`), each column is read from the one of its name, and is undefined where
- * none is left.
+ * none is left. A result that has none of them all is refused. One value has no name of its own.
  * `loose` is for a database that names a column with no alias as it likes: a name found nowhere in
  * the result is then its column in its place.
  */
 export function rowsOf(q: Statement, rows: unknown[][], names?: readonly string[], loose = false, exact?: boolean, { row, read = [] }: Pick<Statement, "row" | "read"> = q): unknown[] {
   const mine = columnNames(q);
   let at: number[] | undefined;
-  if (names?.length && mine.length && row === q.row && !(mine.length === names.length && mine.every((n, i) => n === names[i] || (loose && !names.includes(n))))) at = mine.map((n) => names.lastIndexOf(n));
+  if (names?.length && mine.length && row === q.row && !(mine.length === names.length && mine.every((n, i) => n === names[i] || (loose && !names.includes(n)))) && !(names.length === 1 && oneValue(q))) {
+    at = mine.map((n) => names.lastIndexOf(n));
+    if (at.every((i) => i < 0)) throw new DecodeError(`The result has none of the statement's columns (${mine.join(", ")}): it has ${names.join(", ")}.`);
+  }
   // Of two columns of one name, a row holds the last one's value, so the first is never read.
   const reads = read.flatMap((f, i) => (f && (row !== q.row || !q.names || q.names.lastIndexOf(q.names[i]!) === i) ? [[i, f, mine[i] ?? names?.[i] ?? ""] as const] : []));
   // A plain array, whatever class of its own the driver's result is.

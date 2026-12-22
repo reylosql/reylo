@@ -15,6 +15,7 @@ import type { Statement } from "../src/statement.ts";
 import { DecodeError } from "../src/values.ts";
 import { closeSessions, driver, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, retypedWarnings } from "./helpers.ts";
 import { on } from "./run.ts";
+import { pgPool } from "./stand-ins.ts";
 
 // Each test here runs a module on a schema a migration changed under it, and checks the warnings it emits itself.
 retypedWarnings.expected = true;
@@ -471,6 +472,13 @@ test("mysql: a migration between two runs of a module on one client is read on t
   } finally {
     await own.drop();
   }
+});
+
+test("postgres: a result with none of the statement's columns is refused, and one value is read whatever its name", async () => {
+  const pool = pgPool(async () => ({ rows: [{ count: "3" }] }));
+  const count = { dialect: "postgres", sql: "select count(*) from t", params: [], cardinality: "one" } as const;
+  await assert.rejects(async () => on(pool).run(defineQuery({ ...count, columns: [["n", "int8"]] })), /The result has none of the statement's columns \(n\): it has count\./);
+  assert.equal(await on(pool).run(defineQuery({ ...count, columns: [["n", "int8"]], value: true })), 3n);
 });
 
 test("a statement that lists a table's columns with no `*`, `table t`, is read by name after a migration, on every driver", { skip: pgLive || mysqlLive, timeout: 60_000 }, async () => {

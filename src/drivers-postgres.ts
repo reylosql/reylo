@@ -191,12 +191,19 @@ export async function jsTexts(query: AnyClient): Promise<JsRows> {
 }
 
 async function jsRows(c: AnyClient, on: AnyClient, q: Q, bound: Bound, pending: AnyClient): Promise<unknown[]> {
-  const rows = await jsTexts(pending);
-  // Before 4.2 a `transform.column` renames the result's columns, and the statement's names are found under it, first in their own places. A transaction shows no options.
-  const rename = ownParsers(pending) ? undefined : c.options?.transform?.column?.from;
-  const mine = rename ? columnNames(q) : [], columns = rows.columns ?? [];
-  const names = new Map(mine.filter((n, i) => rename(n) !== columns[i]?.name).map((n) => [rename(n), n]));
-  return fromTexts(q, rows, columns.map((f, i) => ({ name: mine[i] !== undefined && rename(mine[i]) === f.name ? mine[i] : (names.get(f.name) ?? f.name), dataTypeID: f.type })), c, async (sql) => await jsTexts(on.unsafe(sql)), bound, !ownParsers(pending) && !c.options);
+  const rows = await jsTexts(pending), { fields, renamed } = jsFields(c, q, pending, rows);
+  return fromTexts(q, rows, fields, c, async (sql) => await jsTexts(on.unsafe(sql)), bound, renamed);
+}
+
+/** The columns of `query`'s result, by the statement's names. Before 4.2 a `transform.column` renames them, and the statement's names are found under it, first in their own places. A transaction shows no options, so there any may be `renamed`. */
+export function jsFields(c: AnyClient, q: Q, query: AnyClient, { columns }: JsRows): { fields: Field[]; renamed: boolean } {
+  const own = ownParsers(query), rename = own ? undefined : c.options?.transform?.column?.from;
+  const mine = rename ? columnNames(q) : [];
+  const names = new Map(mine.filter((n, i) => rename(n) !== columns?.[i]?.name).map((n) => [rename(n), n]));
+  return {
+    fields: (columns ?? []).map((f, i) => ({ name: mine[i] !== undefined && rename(mine[i]) === f.name ? mine[i] : (names.get(f.name) ?? f.name), dataTypeID: f.type })),
+    renamed: !own && !c.options,
+  };
 }
 
 /** An HTTP client's options for each value as its text: Neon's neon(), whose rows a transaction() reads only once the server has committed. */
