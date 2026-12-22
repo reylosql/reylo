@@ -14,10 +14,10 @@ Drizzle types queries from a TypeScript schema, while [Reylo](https://reylo.dev/
 
 ## Migrating from Drizzle
 
-Pass your Drizzle `db`, `tx`, or nested savepoint straight to `.run()` to migrate incrementally without replacing your database client. Follow these steps in order:
+Wrap your Drizzle `db`, `tx`, or nested savepoint with `reylo()` to migrate incrementally without replacing your database client. Follow these steps in order:
 
 1. **Install Reylo alongside Drizzle.** Keep your existing Drizzle `db` connection and driver ([Setup](https://reylo.dev/docs/drizzle#setup)).
-2. **Convert queries into `.sql` files incrementally.** Pass `db` or `tx` to `.run()` so Drizzle and Reylo queries share transactions ([Queries](https://reylo.dev/docs/drizzle#queries)).
+2. **Convert queries into `.sql` files incrementally.** Wrap `db` or `tx` with `reylo()` so Drizzle and Reylo queries share transactions ([Queries](https://reylo.dev/docs/drizzle#queries)).
 3. **Move TypeScript-only schema rules into SQL.** Enforce defaults and `CHECK` constraints in SQL before deleting Drizzle writes ([Schema](https://reylo.dev/docs/drizzle#schema)).
 4. **Choose your migration workflow.** Keep Drizzle Kit, generate from `drizzle-kit export`, or baseline [Reylo Migrate](https://reylo.dev/docs/drizzle#migrations) with `reylo migrate init` and `reylo migrate history push`.
 5. **Update CI and production builds.** Point every type check and build environment at a migrated database ([Deployment](https://reylo.dev/docs/drizzle#deployment)).
@@ -30,13 +30,14 @@ Converted queries run inside your existing Drizzle transactions:
 ```ts
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
+import { reylo } from "reylo/pg";
 import { users } from "./schema";
 import renameUser from "./rename_user.sql";
 
 const db = drizzle(process.env.DATABASE_URL!);
 
 await db.transaction(async (tx) => {
-  const user = await renameUser.run(tx, { id: "u_1", name: "Bob" });
+  const user = await reylo(tx).run(renameUser, { id: "u_1", name: "Bob" });
   //    ^? const user: {
   //           id: Id<string, "public.users.id">;
   //           name: string | null;
@@ -125,7 +126,7 @@ If you convert queries with a coding agent, install Reylo's skills:
 npx skills add reylosql/reylo --skill reylo --skill reylo-migrate
 ```
 
-Reylo runs on Drizzle connections across Postgres, MySQL and SQLite:
+Import the `reylo()` of the driver under Drizzle, such as `reylo/pg` for `drizzle-orm/node-postgres`. Reylo runs on Drizzle connections across Postgres, MySQL and SQLite:
 
 | Database | Supported Drizzle drivers | Transactions |
 | --- | --- | --- |
@@ -133,35 +134,20 @@ Reylo runs on Drizzle connections across Postgres, MySQL and SQLite:
 | [MySQL](https://reylo.dev/docs/mysql#drizzle) | `mysql2`, PlanetScale | `tx` and nested savepoints |
 | [SQLite](https://reylo.dev/docs/sqlite#drizzle) | `better-sqlite3`, `node:sqlite`, `bun:sqlite`, libSQL, Turso engine, sql.js, D1, Durable Objects | `tx` (no transactions over D1) |
 
-On synchronous SQLite drivers such as `better-sqlite3`, `.runSync()` works inside `db.transaction()` too:
+On a synchronous SQLite driver such as `better-sqlite3`, `.run()` is synchronous too:
 
 `sqlite.ts`:
 
 ```ts
 import { drizzle } from "drizzle-orm/better-sqlite3";
+import { reylo } from "reylo/better-sqlite3";
 import createUser from "./create_user.sql";
 
 const db = drizzle("app.db");
 
 const user = db.transaction((tx) => {
-  return createUser.runSync(tx, { id: "u_1", email: "ada@example.com" });
-  //     ^? const createUser: Query<{
-  //            id: string;
-  //            email: string;
-  //        }, {
-  //            id: string;
-  //            email: string;
-  //            active: boolean;
-  //        }, "one", "sqlite", QueryError> & {
-  //            readonly $id: Column<"id", string>;
-  //            readonly $email: Column<"email", string>;
-  //            readonly $active: Column<"active", boolean>;
-  //        } & {
-  //            readonly sql: string;
-  //            readonly raw: typeof raw;
-  //            readonly source: string;
-  //            readonly "~standard": StandardQuery;
-  //        }
+  return reylo(tx).run(createUser, { id: "u_1", email: "ada@example.com" });
+  //     ^? function reylo(client: Client | Drizzle<Client, "sync">): Reylo
 });
 ```
 
@@ -423,7 +409,7 @@ Other Drizzle patterns and their SQL equivalents:
 | `.onConflictDoUpdate({ target, set }).returning()` | `insert … on conflict (email) do update … returning …` |
 | `db.update(users).set({ name }).where(eq(users.id, id)).returning()` | `update users set name = :name where id = :id returning …` |
 | `db.delete(posts).where(eq(posts.id, id)).returning()` | `delete from posts where id = :id returning …` |
-| `db.transaction(async (tx) => …)` | Keep it and pass `tx` or nested savepoints to `.run()` |
+| `db.transaction(async (tx) => …)` | Keep it and run queries on `reylo(tx)`, or use [`.transaction()`](https://reylo.dev/docs/typescript/api#transactions) |
 | `db.execute(sql\`…\`)` | Move the query into a `.sql` file |
 | `typeof users.$inferSelect` | `import type { Row, Params } from "./get_user.sql"` |
 | Catching unique or serialization errors | [`.try()`](https://reylo.dev/docs/typescript/api#try) and the error's `code` |
@@ -703,4 +689,4 @@ TypeScript can't catch these runtime differences, so audit converted code for ea
 | String timestamps | For `timestamp({ mode: "string" })`, Drizzle returns `"2026-11-30 12:00:00"`, while Reylo returns `"2026-11-30T12:00:00.000000"`. Avoid raw string comparison against old values |
 | Timestamps inside JSON | A `timestamptz` inside `jsonb_build_object()` uses the session offset (`-08:00`), while columns end in `"Z"`. Compare `Date.parse()` or sort in SQL |
 | SQLite Unix seconds | For `integer({ mode: "timestamp" })`, Reylo returns Unix seconds, so `new Date(n)` gives 1970. Multiply by `1000` or format with `strftime()` |
-| Catching database errors | Drizzle wraps failures in `DrizzleQueryError` with the driver error as `cause`, while `.run()` and `.runSync()` throw the driver's error unchanged (for example, `ERR_SQLITE_ERROR` and `errcode: 2067` on `node:sqlite`). Checks for `instanceof DrizzleQueryError` or `error.cause` stop matching; inspect the driver error directly or use [`.try()`](https://reylo.dev/docs/typescript/api#try), which returns `{ error }` with uniform fields and the driver error as `cause` |
+| Catching database errors | Drizzle wraps failures in `DrizzleQueryError` with the driver error as `cause`, while `.run()` throws the driver's error unchanged (for example, `ERR_SQLITE_ERROR` and `errcode: 2067` on `node:sqlite`). Checks for `instanceof DrizzleQueryError` or `error.cause` stop matching; inspect the driver error directly or use [`.try()`](https://reylo.dev/docs/typescript/api#try), which returns `{ error }` with uniform fields and the driver error as `cause` |
