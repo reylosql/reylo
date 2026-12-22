@@ -314,7 +314,7 @@ What changes inside JSON:
 
 **Values inside a document**
 
-Inside JSON, a `DECIMAL` keeps its exact digits as a string, or uses your [`decimal` codec](/docs/configuration#jscodecs). A `BIGINT` past 2^53 throws an error naming its column, since `JSON.parse` rounds it. Numbers past 2^53 in untyped JSON are rounded. A `DATETIME` is MySQL's text, and a boolean may be `true` or `1`.
+Inside JSON, a `DECIMAL` keeps its exact digits as a string, or uses your [`decimal` codec](/docs/configuration#jscodecs). An object union reads every `DECIMAL` or none, returning `number` for all of them if any key conflicts. A conflict is another number, or plain text under a `decimal` codec; cast them to text. A `BIGINT` past 2^53 throws an error naming its column, since `JSON.parse` rounds it. Where a `BIGINT` shares a place with another number, magnitudes of 2^53–2^63 or 2^53–2^64 for `BIGINT UNSIGNED` throw; cast to text. Numbers past 2^53 in untyped JSON are rounded. A `DATETIME` is MySQL's text, and a boolean may be `true` or `1`.
 
 <Pairs>
 

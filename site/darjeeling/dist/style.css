@@ -1964,6 +1964,8 @@ html #nd-page .prose table {
    The name scrolls with the pages, so the top padding is the scroller's own, and the name leaves past
    the window's edge rather than under a band of the column's padding. */
 .dk-pages-scroll {
+  --dk-pages-pad: 0.625rem;
+  --dk-pages-bar: 2px;
   flex: 1;
   min-height: 0;
   margin-inline-start: -0.75rem;
@@ -1981,7 +1983,8 @@ html #nd-page .prose table {
   height: 1.5rem;
   display: flex;
   align-items: center;
-  padding-inline: 0.625rem;
+  /* Align label text with .dk-pages-item / .dk-pages-link text (inline padding + left accent bar). */
+  padding-inline: calc(var(--dk-pages-pad, 0.625rem) + var(--dk-pages-bar, 2px)) var(--dk-pages-pad, 0.625rem);
   font-variant-caps: all-petite-caps;
   font-size: 0.8125rem;
   font-weight: 500;
@@ -2004,9 +2007,9 @@ html #nd-page .prose table {
   align-items: center;
   gap: 0.375rem;
   min-height: 2rem;
-  padding-inline: 0.625rem;
+  padding-inline: var(--dk-pages-pad, 0.625rem);
   border-radius: 0;
-  border-inline-start: 2px solid transparent;
+  border-inline-start: var(--dk-pages-bar, 2px) solid transparent;
   font-size: 0.875rem;
   line-height: 1.25rem;
   color: var(--color-fd-muted-foreground);
@@ -2016,7 +2019,7 @@ html #nd-page .prose table {
 button.dk-pages-item {
   width: 100%;
   border: 0;
-  border-inline-start: 2px solid transparent;
+  border-inline-start: var(--dk-pages-bar, 2px) solid transparent;
   background: transparent;
   text-align: start;
   font-family: inherit;
@@ -2156,9 +2159,10 @@ button.dk-pages-item {
   transform: translateY(0.5px) rotate(90deg);
 }
 
-/* Nested pages sit a level in beside a quiet hairline. */
+/* Nested pages sit a level in beside a quiet hairline aligned under the parent row's text. */
 .dk-pages-sub {
-  margin: 0.1875rem 0 0.375rem 0.625rem;
+  margin-block: 0.1875rem 0.375rem;
+  margin-inline: calc(var(--dk-pages-pad, 0.625rem) + var(--dk-pages-bar, 2px)) 0;
   padding-inline-start: 0.5rem;
   border-inline-start: 1px solid var(--color-fd-border);
 }

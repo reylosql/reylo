@@ -1,7 +1,7 @@
 //! `reylo lint`: each error in a project's statements, as `reylo analyze` reports it, and each
 //! table they read every row of where an index could narrow the read, from the database's own plan
-//! of each statement ([`reylo_engine::scans`]), with an exit of 1 when there is one, for CI; and
-//! with `--watch`, again on each save.
+//! of each statement and of the foreign keys' checks its writes run ([`reylo_engine::scans`]), with
+//! an exit of 1 when there is one, for CI; and with `--watch`, again on each save.
 
 use crate::analyze::{failed, reported, Input, Sessions, Target, Window};
 use reylo_engine::Failure;
@@ -17,9 +17,10 @@ pub const USAGE: &str = "Usage: reylo lint <file.sql | directory | 'glob' | -> .
 
 Checks each statement against the database, marking the files that pass with ✓
 and printing each error as reylo analyze does. On Postgres, MySQL, and SQLite,
-it also plans each statement with EXPLAIN and reports filters or joins that read
-a whole table without an index. Nothing executes and no rows are needed, so a
-development database works.
+it also plans each statement with EXPLAIN and reports filters, joins, and
+foreign key checks (on Postgres and SQLite writes) that read a whole table
+without an index. Nothing executes and no rows are needed, so a development
+database works.
 
 Directories are searched for .sql files, quoted globs are expanded by Reylo, and
 - reads one statement from standard input. ClickHouse and SQL Server are checked
@@ -32,7 +33,7 @@ Flags:
 
 Exit codes:
   0  No errors or missing indexes
-  1  At least one error or unindexed filter or join
+  1  At least one error or missing index
   2  Cannot reach the database or read the input";
 
 pub fn run(args: &[String]) -> i32 {

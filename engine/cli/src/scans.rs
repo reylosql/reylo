@@ -38,8 +38,10 @@ pub fn grammar(dialect: Engine) -> Dialect {
 }
 
 /// The byte range in `sql` of the table a scan reads: the first reference the plan's name for it
-/// answers to (its alias, where the plan gives one), else the first that names the table. A scan
-/// no reference answers to, as in a view's body, is placed at the statement's first word.
+/// answers to (its alias, where the plan gives one), else the first that names the table. A
+/// foreign key's check reads a table the statement doesn't name, for the rows it writes of the
+/// table the key references, so it is placed on that table. A scan no reference answers to, as in
+/// a view's body or a cascade's, is placed at the statement's first word.
 pub fn located(dialect: Dialect, sql: &str, scan: &Scan) -> (usize, usize) {
     let text = for_grammar(dialect, sql);
     let tree = syntax::parse(dialect, &text);
@@ -50,7 +52,11 @@ pub fn located(dialect: Dialect, sql: &str, scan: &Scan) -> (usize, usize) {
     let by_alias = scan.alias.as_deref().and_then(|alias| sources.clone().find(|s| s.alias.as_deref().is_some_and(|a| same(a, alias))));
     let by_name = || sources.clone().find(|s| same(&s.name, &scan.table) && s.alias.as_deref().is_none_or(|a| scan.alias.is_none() || same(a, scan.named())));
     let by_table = || sources.clone().find(|s| same(&s.name, &scan.table));
-    match by_alias.or_else(by_name).or_else(by_table) {
+    let found = match &scan.foreign_key {
+        Some(references) => sources.clone().find(|s| same(&s.name, references)),
+        None => by_alias.or_else(by_name).or_else(by_table),
+    };
+    match found {
         Some(source) => (source.at.0 as usize, source.at.1 as usize),
         None => toks.first().map_or((0, sql.len()), |t| (t.start as usize, t.end as usize)),
     }
@@ -61,7 +67,7 @@ mod tests {
     use super::*;
 
     fn scan(table: &str, alias: Option<&str>) -> Scan {
-        Scan { table: table.into(), alias: alias.map(String::from), join: false, condition: None, columns: vec![] }
+        Scan { table: table.into(), alias: alias.map(String::from), join: false, condition: None, columns: vec![], foreign_key: None }
     }
 
     fn at<'s>(dialect: Dialect, sql: &'s str, s: &Scan) -> &'s str {
@@ -83,5 +89,15 @@ mod tests {
             let table = if sql.contains("\"Calls\"") { "Calls" } else { "calls" };
             assert!(at(dialect, sql, &scan(table, None)).trim_matches('"') == table, "{sql}");
         }
+    }
+
+    #[test]
+    fn a_foreign_keys_check_is_placed_on_the_table_the_key_references() {
+        let key = |references: &str| Scan { foreign_key: Some(references.into()), columns: vec!["user_id".into()], ..scan("children", None) };
+        for (dialect, sql) in [(Dialect::Postgres, "delete from users where id = :id"), (Dialect::Sqlite, "update users u set id = :new where id = :id"), (Dialect::Postgres, "merge into users u using (select :id::int8 as id) s on u.id = s.id when matched then delete")] {
+            assert_eq!(at(dialect, sql, &key("users")), "users", "{sql}");
+        }
+        // A cascade's check, of a table the statement doesn't name, is placed at its first word.
+        assert_eq!(at(Dialect::Postgres, "delete from users where id = :id", &key("posts")), "delete");
     }
 }

@@ -48,6 +48,17 @@ $ reylo lint q
 ✓ No errors or missing indexes in 4 statements
 ```
 
+On Postgres and SQLite, Reylo also flags writes whose foreign key check scans every row of a referencing table:
+
+```terminal
+$ reylo lint q
+q/delete_user.sql:1:13: Postgres reads every row of children: no index serves its foreign key to users on user_id
+  delete from users where id = :id
+              ^^^^^
+
+✗ Missing indexes: 1 of 1 statement reads every row of a table
+```
+
 Missing-index warnings also appear in your editor hover and generated TypeScript doc comments without failing the type check. If a table is locked when it's planned, those omit the warning rather than wait more than a second.
 
 ## Watch mode and CI
@@ -105,6 +116,7 @@ How `reylo lint` checks your queries:
 
 - **Errors.** Checks every statement against the database, including untyped parameters, using the same diagnostics as `reylo analyze`.
 - **Filters and joins.** Reports unindexed filters and joins from `EXPLAIN`, including Postgres and SQLite expression filters like `lower(name) = :name`. Unfiltered reads, `order by` sorts, `<>`, and the preserved side of an outer join aren't flagged. An `and` passes if any term is indexed, while `or` needs every branch indexed.
+- **Foreign keys.** On Postgres and SQLite, writes to a referenced table check referencing foreign keys rather than flagging unused schema keys. Postgres checks `delete` and `merge` writes, `insert … on conflict do update`, and updates affecting referenced columns. It follows foreign-key actions, checks every partition, and honors partial indexes like `where user_id is not null`. SQLite plans with `pragma foreign_keys = on`; MySQL InnoDB already indexes every foreign key.
 - **Empty databases.** Postgres plans inside a rolled-back transaction with `enable_seqscan`, partition pruning, and custom plans off, then checks `pg_catalog`. MySQL binds typed stand-in values and checks `information_schema.statistics`. SQLite reads `EXPLAIN` and `EXPLAIN QUERY PLAN` against its index pragmas.
 - **Dialects.** Checks errors on every dialect. Index checks run on Postgres, MySQL, and SQLite; ClickHouse and SQL Server check errors only.
 - **MySQL lookups.** MySQL plans with parameter values filled in. When an earlier key lookup finds no row, MySQL stops planning and skips joined tables after it.

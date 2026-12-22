@@ -216,15 +216,33 @@ impl Driven {
     /// holds ([`WITNESS`]) is asked right behind the batch, a request of its own in the same round
     /// trip: a server that can't give one plans as ever, with none.
     async fn plan(&self, analysis: &Analysis, bounded: bool, witness: bool) -> Result<(Plan, Option<String>), HostError> {
+        let (plans, witness) = self.explain(&[(analysis.rewritten.sql.as_str(), String::new(), analysis.rewritten.order.len())], bounded, witness).await?;
+        let plan = match plans {
+            Ok(plans) => plans.into_iter().next().map_or_else(|| Plan::Unread(Default::default()), Plan::Read),
+            Err(message) => Plan::Unread(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {message}")), reads: None }),
+        };
+        Ok((plan, witness))
+    }
+
+    /// The plans [`Driven::plan`] makes, of each of `statements` in turn, in its one batch: each a
+    /// statement's text, its parameters' types as `prepare` takes them (`(int8, text)`, or nothing
+    /// for Postgres to infer them), and how many parameters it takes. A statement Postgres won't
+    /// plan stops the batch, and its error is the answer, in place of the plans.
+    async fn explain(&self, statements: &[(&str, String, usize)], bounded: bool, witness: bool) -> Result<(Result<Vec<Value>, String>, Option<String>), HostError> {
         let client = &self.client;
-        let values = if analysis.rewritten.order.is_empty() { String::new() } else { format!("({})", vec!["null"; analysis.rewritten.order.len()].join(", ")) };
-        // The statement's text ends on a line of its own, so a `--` comment at its end ends there.
         // A name of its own each time, so that a statement a failed batch leaves on a pooled
         // session never stops a later one from being prepared.
         static PLANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let name = format!("reylo_scans_{}_{}", std::process::id(), PLANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let base = format!("reylo_scans_{}_{}", std::process::id(), PLANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let names: Vec<String> = (0..statements.len()).map(|k| format!("{base}_{k}")).collect();
         let bound = if bounded { PLAN_LOCK_WAIT } else { "" };
-        let batch = format!("begin; {bound}set local enable_seqscan = off; set local enable_partition_pruning = off; set local plan_cache_mode = force_generic_plan; prepare {name} as {}\n; explain (verbose, format json, costs off) execute {name}{values}; deallocate {name}; rollback", analysis.rewritten.sql);
+        let mut batch = format!("begin; {bound}set local enable_seqscan = off; set local enable_partition_pruning = off; set local plan_cache_mode = force_generic_plan;");
+        for ((sql, types, count), name) in statements.iter().zip(&names) {
+            let values = if *count == 0 { String::new() } else { format!("({})", vec!["null"; *count].join(", ")) };
+            // The statement's text ends on a line of its own, so a `--` comment at its end ends there.
+            batch.push_str(&format!(" prepare {name}{types} as {sql}\n; explain (verbose, format json, costs off) execute {name}{values}; deallocate {name};"));
+        }
+        batch.push_str(" rollback");
         let asked = async { if bounded && witness { client.query_typed(WITNESS, &[]).await.ok() } else { None } };
         let (rows, witness) = both(client.simple_query(&batch), asked).await;
         let witness = witness.as_ref().and_then(|rows| rows.first()?.try_get::<_, Option<String>>(0).ok().flatten());
@@ -233,23 +251,45 @@ impl Driven {
             Err(e) => {
                 let failed = self.session_error(&e);
                 // The batch stopped at its error inside its transaction: on a session that goes on,
-                // end that, then let go of the statement if it was prepared, which a rollback leaves.
+                // end that, then let go of each statement it prepared, which a rollback leaves.
                 if !self.retired() && !client.is_closed() {
                     let _ = client.batch_execute("rollback").await;
-                    let _ = client.batch_execute(&format!("deallocate {name}")).await;
+                    for name in &names {
+                        let _ = client.batch_execute(&format!("deallocate {name}")).await;
+                    }
                 }
                 return match failed {
                     Some(e) => Err(e),
-                    None => Ok((Plan::Unread(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string()))), reads: None }), None)),
+                    None => Ok((Err(e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string())), None)),
                 };
             }
         };
-        let plan = rows.iter().find_map(|m| match m {
-            // `explain (format json)`'s answer, an array: the setting the batch opens with is a row too.
-            tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0).and_then(|text| serde_json::from_str::<Value>(text).ok()).filter(Value::is_array),
-            _ => None,
-        });
-        Ok((plan.map_or_else(|| Plan::Unread(Default::default()), Plan::Read), witness))
+        let plans = rows
+            .iter()
+            .filter_map(|m| match m {
+                // `explain (format json)`'s answer, an array: the setting the batch opens with is a row too.
+                tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0).and_then(|text| serde_json::from_str::<Value>(text).ok()).filter(Value::is_array),
+                _ => None,
+            })
+            .collect();
+        Ok((Ok(plans), witness))
+    }
+
+    /// The foreign keys whose checks the statement's `writes` run ([`KEYS_QUERY`]), its updates
+    /// setting the columns `set` (`*` for any), or the server's reason for not saying.
+    async fn keys(&self, writes: &[crate::scans::PgWrite], set: &[String]) -> Result<Result<Vec<Key>, String>, HostError> {
+        let text_array = tokio_postgres::types::Type::TEXT_ARRAY;
+        let bool_array = tokio_postgres::types::Type::BOOL_ARRAY;
+        let schemas: Vec<&str> = writes.iter().map(|w| w.schema.as_str()).collect();
+        let names: Vec<&str> = writes.iter().map(|w| w.name.as_str()).collect();
+        let deletes: Vec<bool> = writes.iter().map(|w| w.deletes).collect();
+        let updates: Vec<bool> = writes.iter().map(|w| w.updates).collect();
+        let any: Vec<bool> = writes.iter().map(|w| w.any).collect();
+        let asked = self.client.query_typed(KEYS_QUERY, &[(&schemas, text_array.clone()), (&names, text_array.clone()), (&deletes, bool_array.clone()), (&updates, bool_array.clone()), (&any, bool_array), (&set, text_array)]).await;
+        match asked {
+            Ok(rows) => Ok(Ok(rows.iter().map(|row| Key { references: row.get(0), table: row.get(1), columns: row.get(2), types: row.get(3), query: row.get(4), plannable: row.get(5) }).collect())),
+            Err(e) => self.session_error(&e).map_or_else(|| Ok(Err(e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string()))), Err),
+        }
     }
 
     /// The catalog's word on the relations plans read ([`scan_catalog`]), or the server's reason
@@ -390,7 +430,8 @@ impl Connection {
     /// The tables each statement reads every row of where an index could narrow the read, in their
     /// order: each statement's plan ([`Driven::plan`]) a round of its own, in a transaction of its
     /// own, so that a lock one meets is that statement's alone, then the catalog of every relation
-    /// the plans read, read once for them all ([`Driven::plan_catalog`]). Without the catalog no
+    /// the plans read, read once for them all ([`Driven::plan_catalog`]), then the checks of the
+    /// foreign keys each statement's writes run ([`Connection::key_checks`]). Without the catalog no
     /// candidate is confirmed, so none is reported. With `reads`, each plan's reads too
     /// ([`crate::reads`]), which a partial index of the catalog's is part of.
     async fn scans(&mut self, statements: &[(&str, &Analysis)], reads: bool) -> Vec<Result<crate::scans::Planned, Value>> {
@@ -410,30 +451,119 @@ impl Connection {
             }
         }
         // With no relation to read, no round: one would open again a session a plan's lock retired.
-        let catalog = if relations.is_empty() { Ok(Ok(Default::default())) } else { self.round(async |client, _, _| client.plan_catalog(&relations).await.map_err(ReplayError::Host)).await };
-        plans
-            .into_iter()
-            .zip(statements)
-            .map(|(plan, (sql, analysis))| match plan? {
-                Plan::Unread(planned) => Ok(planned),
-                Plan::Read(plan) => match &catalog {
+        let mut catalog = if relations.is_empty() { Ok(Ok(Default::default())) } else { self.round(async |client, _, _| client.plan_catalog(&relations).await.map_err(ReplayError::Host)).await };
+        let mut out = Vec::with_capacity(statements.len());
+        for (plan, (sql, analysis)) in plans.into_iter().zip(statements) {
+            out.push(match plan {
+                Err(failure) => Err(failure),
+                Ok(Plan::Unread(planned)) => Ok(planned),
+                Ok(Plan::Read(plan)) => match &mut catalog {
                     Ok(Ok(catalog)) => {
                         let placeholders = crate::scans::placeholders(sql, &analysis.rewritten);
                         let reads = reads.then(|| crate::reads::postgres(&plan, &placeholders, catalog)).flatten();
-                        Ok(crate::scans::Planned { scans: crate::scans::postgres(&plan, &placeholders, catalog), unchecked: None, reads })
+                        let mut planned = crate::scans::Planned { scans: crate::scans::postgres(&plan, &placeholders, catalog), unchecked: None, reads };
+                        self.key_checks(&mut planned, analysis, &plan, catalog, &mut relations).await.map(|()| planned)
                     }
                     Ok(Err(unread)) => Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with its indexes unread: {unread}")), reads: None }),
                     Err(failure) => Err(failure.clone()),
                 },
-            })
-            .collect()
+            });
+        }
+        out
+    }
+
+    /// Adds to `planned` each table the foreign keys' checks that the statement analyzed as
+    /// `analysis` runs read every row of, where an index on the key's columns could narrow the
+    /// read: the checks of the keys that refer to a table its `plan` writes, which run outside the
+    /// plan, for each row it deletes or whose key it changes ([`KEYS_QUERY`]). Each key's own query
+    /// is planned as the statement was ([`Driven::explain`]), and a plan of it that reads its table
+    /// whole is one no index serves ([`crate::scans::postgres_reads_whole`]), read with the catalog
+    /// of the tables it reads, `catalog` holding those of `read` and taking the rest. A check the
+    /// session can't plan as Postgres runs it, or that the server won't say anything of, leaves the
+    /// statement unchecked, with its reason. A lock or a lost connection is the statement's, as on
+    /// its own plan.
+    async fn key_checks(&mut self, planned: &mut crate::scans::Planned, analysis: &Analysis, plan: &Value, catalog: &mut crate::scans::PgCatalog, read: &mut Vec<(String, String)>) -> Result<(), Value> {
+        let (deletes, updates, set) = reylo_engine_postgres::capabilities::changes(&analysis.rewritten.sql);
+        let writes = crate::scans::postgres_writes(plan, deletes, updates);
+        // With no row deleted or changed of a table a foreign key refers to, as the catalog of the
+        // plan's tables says, no round.
+        if writes.iter().all(|w| {
+            let key = (w.schema.clone(), w.name.clone());
+            catalog.leading.contains_key(&key) && !catalog.referenced.contains(&key)
+        }) {
+            return Ok(());
+        }
+        let keys = match self.round(async |client, _, _| client.keys(&writes, &set).await.map_err(ReplayError::Host)).await? {
+            Ok(keys) => keys,
+            Err(message) => {
+                planned.unchecked.get_or_insert(format!("with an error: {message}"));
+                return Ok(());
+            }
+        };
+        let (keys, unplannable): (Vec<Key>, Vec<Key>) = keys.into_iter().partition(|key| key.plannable);
+        if let Some(key) = unplannable.first() {
+            planned.unchecked.get_or_insert(format!("for the foreign key from {} to {}: connect as a role that can read {} without row-level security, such as its owner", key.table, key.references, key.table));
+        }
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let bounded = self.setup.is_some();
+        let queries: Vec<(&str, String, usize)> = keys.iter().map(|key| (key.query.as_str(), format!("({})", key.types.join(", ")), key.types.len())).collect();
+        let plans: Vec<Result<Value, String>> = match self.round(async |client, _, _| client.explain(&queries, bounded, false).await.map(|(plans, _)| plans).map_err(ReplayError::Host)).await? {
+            Ok(plans) => plans.into_iter().map(Ok).collect(),
+            // The batch stops at the first key's query Postgres won't plan, as one that names a
+            // table, a type or an operator the session may not use: each is planned alone, so
+            // that the error is that key's, and the others are read.
+            Err(_) if queries.len() > 1 => {
+                let mut each = Vec::with_capacity(queries.len());
+                for query in &queries {
+                    let alone = self.round(async |client, _, _| client.explain(std::slice::from_ref(query), bounded, false).await.map(|(plans, _)| plans).map_err(ReplayError::Host)).await?;
+                    each.push(alone.and_then(|plans| plans.into_iter().next().ok_or_else(|| "no plan".to_string())));
+                }
+                each
+            }
+            Err(message) => vec![Err(message)],
+        };
+        let mut missing = Vec::new();
+        for relation in plans.iter().flatten().flat_map(crate::scans::postgres_relations) {
+            if !read.contains(&relation) && !missing.contains(&relation) {
+                missing.push(relation);
+            }
+        }
+        if !missing.is_empty() {
+            match self.round(async |client, _, _| client.plan_catalog(&missing).await.map_err(ReplayError::Host)).await? {
+                Ok(more) => {
+                    catalog.extend(more);
+                    read.extend(missing);
+                }
+                Err(unread) => {
+                    planned.unchecked.get_or_insert(format!("with its indexes unread: {unread}"));
+                    return Ok(());
+                }
+            }
+        }
+        for (key, plan) in keys.into_iter().zip(&plans) {
+            match plan {
+                Ok(plan) => {
+                    let scan = crate::scans::Scan { table: key.table, alias: None, join: false, condition: None, columns: key.columns, foreign_key: Some(key.references) };
+                    if crate::scans::postgres_reads_whole(plan, catalog) && !planned.scans.contains(&scan) {
+                        planned.scans.push(scan);
+                    }
+                }
+                Err(message) => {
+                    planned.unchecked.get_or_insert(format!("for the foreign key from {} to {}: {message}", key.table, key.references));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The tables the statement `sql` reads every row of where an index could narrow the read, and
     /// each read its plan makes ([`crate::reads`]): its plan ([`Driven::plan`]), then the catalog of
     /// each relation it reads that `known` doesn't hold yet ([`Driven::plan_catalog`]), read before
     /// anything else is sent, as when each statement is planned alone, and kept in `known` for the
-    /// statements after it.
+    /// statements after it; then the checks of the foreign keys its writes run
+    /// ([`Connection::key_checks`]).
     async fn scan(&mut self, sql: &str, analysis: &Analysis, known: &mut Known) -> Result<crate::scans::Planned, Value> {
         let bounded = self.setup.is_some();
         // Aurora DSQL's transactions are its own, so its snapshot shows nothing of another's.
@@ -460,7 +590,9 @@ impl Connection {
             }
         }
         let placeholders = crate::scans::placeholders(sql, &analysis.rewritten);
-        Ok(crate::scans::Planned { scans: crate::scans::postgres(&plan, &placeholders, &known.catalog), unchecked: None, reads: crate::reads::postgres(&plan, &placeholders, &known.catalog) })
+        let mut planned = crate::scans::Planned { scans: crate::scans::postgres(&plan, &placeholders, &known.catalog), unchecked: None, reads: crate::reads::postgres(&plan, &placeholders, &known.catalog) };
+        self.key_checks(&mut planned, analysis, &plan, &mut known.catalog, &mut known.read).await?;
+        Ok(planned)
     }
 
     /// Statements analyzed over the connection with their needs asked together
@@ -708,8 +840,127 @@ fn server_version(reported: &str) -> String {
     reported.split_whitespace().next().unwrap_or_default().to_string()
 }
 
+/// A foreign key whose check a statement runs ([`KEYS_QUERY`]): the table it references and its
+/// own, each by name, its columns, the query its trigger looks the rows that refer to a row up
+/// with, whose parameters take the types `types`, and whether the session plans that query as
+/// Postgres runs it.
+struct Key {
+    references: String,
+    table: String,
+    columns: Vec<String>,
+    types: Vec<String>,
+    query: String,
+    plannable: bool,
+}
+
+/// Whether the write `w` may change a column of the key `$k` refers to: an update that sets one, or
+/// a column a stored generated one of them is computed from, or any update where the statement sets
+/// columns no name says (`cols` null) ([`KEYS_QUERY`]). `$k` is the key's row, with its `confrelid`
+/// and `confkey`. Postgres records a generated column's inputs on the column itself before 15, and
+/// on its expression from 15 on.
+macro_rules! key_changed {
+    ($k:literal) => {
+        concat!(
+            "(w.updates AND (w.cols IS NULL OR ", $k, ".confkey OPERATOR(pg_catalog.&&) w.cols OR EXISTS (SELECT 1 FROM pg_catalog.pg_attribute g JOIN pg_catalog.pg_depend d \
+              ON d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass AND d.refobjid OPERATOR(pg_catalog.=) g.attrelid \
+              AND d.refobjsubid::pg_catalog.int2 OPERATOR(pg_catalog.=) ANY (w.cols) \
+              AND (d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid OPERATOR(pg_catalog.=) g.attrelid AND d.objsubid::pg_catalog.int2 OPERATOR(pg_catalog.=) g.attnum \
+                OR d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_attrdef'::pg_catalog.regclass AND d.objid OPERATOR(pg_catalog.=) ANY (ARRAY(SELECT ad.oid FROM pg_catalog.pg_attrdef ad \
+                  WHERE ad.adrelid OPERATOR(pg_catalog.=) g.attrelid AND ad.adnum OPERATOR(pg_catalog.=) g.attnum))) \
+              WHERE g.attrelid OPERATOR(pg_catalog.=) ", $k, ".confrelid AND g.attnum OPERATOR(pg_catalog.=) ANY (", $k, ".confkey) AND g.attgenerated OPERATOR(pg_catalog.=) 's'::pg_catalog.\"char\")))"
+        )
+    };
+}
+
+/// Whether the key `k` has a trigger on the table it refers to for the event `$event` (`8` a delete,
+/// `16` an update, of `pg_trigger.tgtype`) that fires in a session whose replication role is the
+/// default: one enabled for it (`O`) or always (`A`) ([`KEYS_QUERY`]).
+macro_rules! key_fires {
+    ($event:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t WHERE t.tgconstraint OPERATOR(pg_catalog.=) k.oid AND t.tgrelid OPERATOR(pg_catalog.=) k.confrelid \
+              AND (t.tgtype OPERATOR(pg_catalog.&) '", $event, "'::pg_catalog.int2) OPERATOR(pg_catalog.<>) '0'::pg_catalog.int2 \
+              AND t.tgenabled OPERATOR(pg_catalog.=) ANY ('{O,A}'::pg_catalog.\"char\"[]))"
+        )
+    };
+}
+
+/// The foreign keys whose checks a statement's writes run, `$1` to `$5` naming each table it writes
+/// by schema and name, and saying whether it may delete its rows, whether it may change them and
+/// whether its updates may set any column, and `$6` the columns its updates set (`*` for any). A
+/// key is checked where a row of the table it references is deleted, or has a column of the key
+/// changed: one the update sets, or one stored and generated from a column it sets. Postgres checks
+/// it in the triggers it gives the referenced table for the key, one for its deletes and one for its
+/// updates, so a key whose trigger for the write is missing, as a `NOT ENFORCED` key's, or doesn't
+/// fire in an ordinary session, is never checked by it ([`key_fires`]). A partitioned table's key is
+/// copied onto each partition, and each copy has triggers of its own: a copy is checked as the key
+/// it was copied from, read once. A key's action writes its own table in turn, whose keys are
+/// checked as well: a cascade deletes its rows, and `SET NULL`, `SET DEFAULT` and an update's cascade
+/// change its key, a delete's `SET NULL (…)` and `SET DEFAULT (…)` only the columns they name, which
+/// Postgres keeps from 15 on (`confdelsetcols`, read from the row as JSON, which before 15 has none).
+///
+/// Each key comes with the query `RI_FKey_noaction_del` in `ri_triggers.c` runs for a row, written
+/// as it writes it: the key's table read `ONLY` unless partitioned, and for each column the key's
+/// own equality operator between a parameter of the referenced column's type and the column, each
+/// side cast to the operator's type where it differs. A cascade's delete and a `SET NULL`'s update
+/// read the table by the same condition. Postgres runs it as the table's owner, with no row-level
+/// security, so the session plans it as Postgres runs it only where no row-level security applies
+/// to it there, which the key says (`plannable`); a privilege the session lacks is an error of the
+/// query's own.
+const KEYS_QUERY: &str = concat!(
+    "WITH RECURSIVE \
+    top(oid, deletes, updates, wide) AS (SELECT c.oid, t.d, t.u, t.a \
+      FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.text[]), pg_catalog.unnest($2::pg_catalog.text[]), pg_catalog.unnest($3::pg_catalog.bool[]), pg_catalog.unnest($4::pg_catalog.bool[]), \
+        pg_catalog.unnest($5::pg_catalog.bool[])) AS t(s, n, d, u, a) \
+      JOIN pg_catalog.pg_namespace ns ON ns.nspname OPERATOR(pg_catalog.=) t.s \
+      JOIN pg_catalog.pg_class c ON c.relnamespace OPERATOR(pg_catalog.=) ns.oid AND c.relname OPERATOR(pg_catalog.=) t.n), \
+    declared(oid, root) AS (SELECT k.oid, k.oid FROM pg_catalog.pg_constraint k \
+        WHERE k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" AND k.conparentid OPERATOR(pg_catalog.=) '0'::pg_catalog.oid \
+      UNION ALL SELECT k.oid, d.root FROM pg_catalog.pg_constraint k JOIN declared d ON k.conparentid OPERATOR(pg_catalog.=) d.oid), \
+    fk(root, confrelid, confkey, on_delete, on_update) AS (SELECT d.root, k.confrelid, k.confkey, ", key_fires!("8"), ", ", key_fires!("16"), " \
+      FROM pg_catalog.pg_constraint k JOIN declared d ON d.oid OPERATOR(pg_catalog.=) k.oid), \
+    write(oid, deletes, updates, cols) AS ( \
+      SELECT top.oid, top.deletes, top.updates, CASE WHEN top.wide OR '*'::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($6::pg_catalog.text[]) THEN NULL \
+        ELSE ARRAY(SELECT a.attnum FROM pg_catalog.pg_attribute a WHERE a.attrelid OPERATOR(pg_catalog.=) top.oid AND a.attname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($6::pg_catalog.text[])) END FROM top \
+      UNION SELECT r.conrelid, v.deletes, v.updates, v.cols FROM write w JOIN fk k ON k.confrelid OPERATOR(pg_catalog.=) w.oid \
+        JOIN pg_catalog.pg_constraint r ON r.oid OPERATOR(pg_catalog.=) k.root \
+        CROSS JOIN LATERAL (VALUES \
+          (w.deletes AND k.on_delete AND r.confdeltype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\", true, false, '{}'::pg_catalog.int2[]), \
+          (w.deletes AND k.on_delete AND r.confdeltype OPERATOR(pg_catalog.=) ANY ('{n,d}'::pg_catalog.\"char\"[]), false, true, \
+            CASE WHEN pg_catalog.jsonb_typeof(pg_catalog.to_jsonb(r) OPERATOR(pg_catalog.->) 'confdelsetcols'::pg_catalog.text) OPERATOR(pg_catalog.=) 'array'::pg_catalog.text \
+              AND pg_catalog.jsonb_array_length(pg_catalog.to_jsonb(r) OPERATOR(pg_catalog.->) 'confdelsetcols'::pg_catalog.text) OPERATOR(pg_catalog.>) 0 \
+            THEN ARRAY(SELECT x::pg_catalog.int2 FROM pg_catalog.jsonb_array_elements_text(pg_catalog.to_jsonb(r) OPERATOR(pg_catalog.->) 'confdelsetcols'::pg_catalog.text) AS x) \
+            ELSE r.conkey END), \
+          (k.on_update AND ", key_changed!("k"), " AND r.confupdtype OPERATOR(pg_catalog.=) ANY ('{c,n,d}'::pg_catalog.\"char\"[]), false, true, r.conkey)) AS v(acts, deletes, updates, cols) \
+        WHERE v.acts) \
+    SELECT r.relname::pg_catalog.text, c.relname::pg_catalog.text, \
+      ARRAY(SELECT a.attname::pg_catalog.text FROM pg_catalog.unnest(k.conkey) WITH ORDINALITY AS u(n, i) \
+        JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) k.conrelid AND a.attnum OPERATOR(pg_catalog.=) u.n ORDER BY u.i), \
+      ARRAY(SELECT pg_catalog.format_type(a.atttypid, NULL) FROM pg_catalog.unnest(k.confkey) WITH ORDINALITY AS u(n, i) \
+        JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) k.confrelid AND a.attnum OPERATOR(pg_catalog.=) u.n ORDER BY u.i), \
+      'select 1 from ' OPERATOR(pg_catalog.||) CASE WHEN c.relkind OPERATOR(pg_catalog.=) 'p'::pg_catalog.\"char\" THEN '' ELSE 'only ' END \
+        OPERATOR(pg_catalog.||) pg_catalog.quote_ident(cn.nspname) OPERATOR(pg_catalog.||) '.' OPERATOR(pg_catalog.||) pg_catalog.quote_ident(c.relname) OPERATOR(pg_catalog.||) ' x where ' \
+        OPERATOR(pg_catalog.||) (SELECT pg_catalog.string_agg(pg_catalog.format('$%s%s OPERATOR(%I.%s) x.%I%s', u.i, \
+            CASE WHEN pa.atttypid OPERATOR(pg_catalog.=) o.oprleft THEN '' ELSE '::' OPERATOR(pg_catalog.||) pg_catalog.format_type(o.oprleft, NULL) END, \
+            onsp.nspname, o.oprname, fa.attname, \
+            CASE WHEN fa.atttypid OPERATOR(pg_catalog.=) o.oprright THEN '' ELSE '::' OPERATOR(pg_catalog.||) pg_catalog.format_type(o.oprright, NULL) END), ' and ' ORDER BY u.i) \
+          FROM ROWS FROM (pg_catalog.unnest(k.conkey), pg_catalog.unnest(k.confkey), pg_catalog.unnest(k.conpfeqop)) WITH ORDINALITY AS u(f, p, op, i) \
+          JOIN pg_catalog.pg_attribute fa ON fa.attrelid OPERATOR(pg_catalog.=) k.conrelid AND fa.attnum OPERATOR(pg_catalog.=) u.f \
+          JOIN pg_catalog.pg_attribute pa ON pa.attrelid OPERATOR(pg_catalog.=) k.confrelid AND pa.attnum OPERATOR(pg_catalog.=) u.p \
+          JOIN pg_catalog.pg_operator o ON o.oid OPERATOR(pg_catalog.=) u.op \
+          JOIN pg_catalog.pg_namespace onsp ON onsp.oid OPERATOR(pg_catalog.=) o.oprnamespace), \
+      NOT pg_catalog.row_security_active(k.conrelid) \
+    FROM pg_catalog.pg_constraint k \
+    JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) k.conrelid JOIN pg_catalog.pg_namespace cn ON cn.oid OPERATOR(pg_catalog.=) c.relnamespace \
+    JOIN pg_catalog.pg_class r ON r.oid OPERATOR(pg_catalog.=) k.confrelid \
+    WHERE k.oid OPERATOR(pg_catalog.=) ANY (ARRAY(SELECT f.root FROM write w JOIN fk f ON f.confrelid OPERATOR(pg_catalog.=) w.oid \
+      WHERE w.deletes AND f.on_delete OR f.on_update AND ", key_changed!("f"), ")) \
+    ORDER BY r.relname, c.relname, k.conname"
+);
+
 /// The catalog's word on the relations a plan reads ([`crate::scans::PgCatalog`]): each one's
-/// partitioned table, and the first column of each index on it, by schema and name.
+/// partitioned table, the first column of each index on it, and whether a foreign key refers to it,
+/// by schema and name.
 async fn scan_catalog(client: &Client, relations: &[(String, String)]) -> Result<crate::scans::PgCatalog, tokio_postgres::Error> {
     let mut catalog = crate::scans::PgCatalog::default();
     if relations.is_empty() {
@@ -723,7 +974,8 @@ async fn scan_catalog(client: &Client, relations: &[(String, String)]) -> Result
             "select n.nspname::pg_catalog.text, c.relname::pg_catalog.text, rn.nspname::pg_catalog.text, r.relname::pg_catalog.text, i.relname::pg_catalog.text, a.attname::pg_catalog.text, \
              coalesce(am.amname OPERATOR(pg_catalog.=) 'btree' and x.indisvalid and x.indpred is null, false), \
              coalesce(a.atttypid OPERATOR(pg_catalog.=) ANY ('{text,varchar,bpchar,name}'::pg_catalog.regtype[]::pg_catalog.oid[]), false), \
-             pg_catalog.pg_get_expr(x.indpred, x.indrelid) \
+             pg_catalog.pg_get_expr(x.indpred, x.indrelid), \
+             exists (select from pg_catalog.pg_constraint k where k.confrelid operator(pg_catalog.=) c.oid and k.contype operator(pg_catalog.=) 'f'::pg_catalog.\"char\") \
              from pg_catalog.pg_class c \
              join pg_catalog.pg_namespace n on n.oid OPERATOR(pg_catalog.=) c.relnamespace \
              left join pg_catalog.pg_class r on r.oid OPERATOR(pg_catalog.=) pg_catalog.pg_partition_root(c.oid)::pg_catalog.oid \
@@ -738,6 +990,9 @@ async fn scan_catalog(client: &Client, relations: &[(String, String)]) -> Result
         .await?;
     for row in rows {
         let key = (row.get::<_, String>(0), row.get::<_, String>(1));
+        if row.get::<_, bool>(9) {
+            catalog.referenced.insert(key.clone());
+        }
         if let (Some(schema), Some(root)) = (row.get::<_, Option<String>>(2), row.get::<_, Option<String>>(3)) {
             catalog.roots.insert(key.clone(), (schema, root));
         }
@@ -1756,6 +2011,157 @@ mod tests {
         // A mode the URL states is kept, and any other server is no DSQL endpoint.
         assert_eq!(read("postgres://abc123.dsql.us-east-1.on.aws/postgres?sslmode=require", &no_env).1, Check::Nothing);
         assert_eq!(read("postgres://u@db.example.com/postgres", &no_env), (SslMode::Prefer, Check::Nothing, Some("u".to_string()), None));
+    }
+
+    /// On the server `REYLO_TEST_PG` names: a write reads every row of each table whose foreign key
+    /// it checks, where no index on the key's columns serves the check, through cascades and
+    /// partitions, as the window's plans and a plan alone both say.
+    #[test]
+    fn a_write_reads_every_row_of_each_table_whose_foreign_key_it_checks_unless_an_index_serves_the_key() {
+        let Ok(base) = std::env::var("REYLO_TEST_PG") else {
+            eprintln!("skipped: REYLO_TEST_PG is not set");
+            return;
+        };
+        let s = format!("reylo_keys_{}", std::process::id());
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let (setup, _) = super::open(&base).await.expect("the test server");
+            setup
+                .batch_execute(&format!(
+                    "drop schema if exists {s} cascade; create schema {s}; set search_path = {s}; \
+                     create table users (id int8 primary key, email text not null unique, handle text unique, code int8 generated always as (id * 10) stored unique); \
+                     create table children (id int8 primary key, user_id int8 references users); \
+                     create table posts (id int8 primary key, author text references users (email) on delete cascade on update cascade); \
+                     create index on posts (author); \
+                     create table comments (id int8 primary key, post_id int8 references posts); \
+                     create table sparse (id int8 primary key, user_id int8 references users); \
+                     create index on sparse (user_id) where user_id is not null; \
+                     create table handles (id int8 primary key, handle text references users (handle)); \
+                     create table codes (id int8 primary key, code int8 references users (code)); \
+                     create table orgs (id int8 primary key) partition by range (id); \
+                     create table orgs_1 partition of orgs for values from (0) to (100); \
+                     create table orgs_2 partition of orgs for values from (100) to (200); \
+                     create table events (id int8, org_id int8 references orgs) partition by range (id); \
+                     create table events_1 partition of events for values from (0) to (100); \
+                     create table events_2 partition of events for values from (100) to (200); \
+                     create index on events_1 (org_id); \
+                     create table regions (id int8 primary key) partition by range (id); \
+                     create table regions_a partition of regions for values from (0) to (100) partition by hash (id); \
+                     create table regions_a1 partition of regions_a for values with (modulus 2, remainder 0); \
+                     create table regions_a2 partition of regions_a for values with (modulus 2, remainder 1); \
+                     create table regions_b partition of regions for values from (100) to (200); \
+                     create table stores (id int8 primary key, region_id int8 references regions); \
+                     create table tags (id int8 primary key, name text); create table retired (id int8 primary key); \
+                     create table retired_uses (id int8 primary key, retired_id int8 references retired); \
+                     create rule tags_renamed as on update to tags do also delete from retired where id = old.id; \
+                     create table gifts (id int8 primary key); create table gift_uses (id int8 primary key, gift_id int8 references gifts on update cascade); \
+                     create view open_gifts as select * from gifts; \
+                     create rule gifts_reissued as on delete to open_gifts do instead update gifts set id = -id where id = old.id; \
+                     create table flags (id int8 primary key); create table flag_uses (id int8 primary key, flag_id int8 references flags); \
+                     create view people as select id as uid, email, handle from users"
+                ))
+                .await
+                .unwrap();
+            // A key Postgres never checks, which it takes from Postgres 18 on.
+            let enforces = setup.query_one("select current_setting('server_version_num')::int >= 180000", &[]).await.unwrap().get::<_, bool>(0);
+            if enforces {
+                setup.batch_execute(&format!("create table {s}.unchecked (id int8 primary key, user_id int8 references {s}.users not enforced)")).await.unwrap();
+            }
+            // A key whose trigger for deletes is disabled, which still checks its updates.
+            setup
+                .batch_execute(&format!(
+                    "do $$ declare t name; begin select tgname into t from pg_catalog.pg_trigger where tgrelid = '{s}.flags'::regclass and tgfoid = '\"RI_FKey_noaction_del\"'::regproc; \
+                     execute format('alter table {s}.flags disable trigger %I', t); end $$"
+                ))
+                .await
+                .unwrap();
+            // A delete's `SET NULL (…)`, from Postgres 15 on, changes only the columns it names.
+            let partial = setup.query_one("select current_setting('server_version_num')::int >= 150000", &[]).await.unwrap().get::<_, bool>(0);
+            if partial {
+                setup
+                    .batch_execute(&format!(
+                        "create table {s}.members (tenant_id int8, id int8, primary key (tenant_id, id)); \
+                         create table {s}.notes (id int8 primary key, tenant_id int8 unique, author_id int8, foreign key (tenant_id, author_id) references {s}.members on delete set null (author_id)); \
+                         create table {s}.note_tags (id int8 primary key, tenant_id int8 references {s}.notes (tenant_id))"
+                    ))
+                    .await
+                    .unwrap();
+            }
+            let key = |table: &str, columns: &str, references: &str| format!("Postgres reads every row of {table}: no index serves its foreign key to {references} on {columns}");
+            let deleted = vec![key("comments", "post_id", "posts"), key("children", "user_id", "users"), key("codes", "code", "users"), key("handles", "handle", "users")];
+            let mut cases: Vec<(String, Vec<String>)> = vec![
+                (format!("delete from {s}.flags where id = $1"), vec![]),
+                (format!("update {s}.flags set id = $1 where id = $2"), vec![key("flag_uses", "flag_id", "flags")]),
+                // Every key referring to the table, the one a partial index on the key serves and
+                // the indexed one aside, and the key of the table a cascade deletes from.
+                (format!("delete from {s}.users where id = $1"), deleted.clone()),
+                (format!("merge into {s}.users u using (select $1::int8 as id) v on u.id = v.id when matched then delete"), deleted),
+                // An update checks the keys on the columns it changes, a generated one's included,
+                // and an update's cascade changes the key of its own table's rows in turn.
+                (format!("update {s}.users set email = $1 where id = $2"), vec![]),
+                (format!("update {s}.users set id = $1 where id = $2"), vec![key("children", "user_id", "users"), key("codes", "code", "users")]),
+                (format!("insert into {s}.users (id, email) values ($1, $2) on conflict (email) do update set handle = excluded.handle"), vec![key("handles", "handle", "users")]),
+                // An update through a view sets the table's columns its own name.
+                (format!("update {s}.people set handle = $1 where uid = $2"), vec![key("handles", "handle", "users")]),
+                (format!("insert into {s}.users (id, email) values ($1, $2) on conflict (email) do nothing"), vec![]),
+                (format!("select id from {s}.users where id = $1"), vec![]),
+                // A rule's delete, which the statement's own text doesn't hold.
+                (format!("update {s}.tags set name = $1 where id = $2"), vec![key("retired_uses", "retired_id", "retired")]),
+                // A rule's update, whose columns the statement's text doesn't name, may change any key.
+                (format!("delete from {s}.open_gifts where id = $1"), vec![key("gift_uses", "gift_id", "gifts")]),
+                // A partitioned table's key, checked in each partition of the table that refers to
+                // it, one of which has no index; and the copy of the key on each partition of the
+                // table it refers to, at every level, which is that key.
+                (format!("delete from {s}.orgs where id = $1"), vec![key("events", "org_id", "orgs")]),
+                (format!("delete from {s}.orgs_2 where id = $1"), vec![key("events", "org_id", "orgs")]),
+                (format!("delete from {s}.regions where id = $1"), vec![key("stores", "region_id", "regions")]),
+                (format!("delete from {s}.regions_a2 where id = $1"), vec![key("stores", "region_id", "regions")]),
+            ];
+            if partial {
+                // The notes' tenant stays, so the note tags' key, on it alone, is never checked.
+                cases.push((format!("delete from {s}.members where tenant_id = $1 and id = $2"), vec![]));
+            }
+            let messages = |planned: &crate::scans::Planned| planned.scans.iter().map(|scan| scan.message("Postgres")).collect::<Vec<_>>();
+            for indexed in [false, true] {
+                if indexed {
+                    setup.batch_execute(&format!("create index on {s}.children (user_id); create index on {s}.comments (post_id); create index on {s}.handles (handle); create index on {s}.codes (code); create index on {s}.events_2 (org_id); create index on {s}.stores (region_id); create index on {s}.retired_uses (retired_id); create index on {s}.gift_uses (gift_id); create index on {s}.flag_uses (flag_id)")).await.unwrap();
+                }
+                let mut session = super::Session::open(&base).await.expect("the test server");
+                let mut known = super::Known::default();
+                for (sql, found) in &cases {
+                    let analysis = session.analyze(sql).await.expect("analyzed");
+                    assert!(analysis.diagnostics.is_empty(), "{sql}: {:?}", analysis.diagnostics);
+                    let expected: &[String] = if indexed { &[] } else { found };
+                    let alone = session.scans(sql, &analysis).await.expect("planned");
+                    assert_eq!((messages(&alone).as_slice(), alone.unchecked.as_deref()), (expected, None), "{sql}");
+                    let windowed = session.scans_known(sql, &analysis, &mut known).await.expect("planned");
+                    assert_eq!(messages(&windowed), messages(&alone), "{sql}");
+                }
+            }
+            // Postgres checks a key as its table's owner, with no row-level security: a role that
+            // row-level security applies to on a key's table plans no check of it, and one that may
+            // not read a key's table or reach its schema gets an error of that key's own; each is
+            // said of the statement, and its other keys are checked as before.
+            let role = format!("{s}_app");
+            setup
+                .batch_execute(&format!(
+                    "drop index {s}.children_user_id_idx; create role {role} login; grant usage on schema {s} to {role}; grant select, delete on {s}.users to {role}; \
+                     grant select on {s}.children, {s}.posts, {s}.comments, {s}.sparse, {s}.codes to {role}; alter table {s}.codes enable row level security; \
+                     create schema {s}_audit; create table {s}_audit.audit (id int8 primary key, user_id int8 references {s}.users); grant select on {s}_audit.audit to {role}"
+                ))
+                .await
+                .unwrap();
+            let (scheme, rest) = base.split_once("://").unwrap();
+            let url = format!("{scheme}://{role}@{}", rest.split_once('@').map_or(rest, |(_, host)| host));
+            let mut session = super::Session::open(&url).await.expect("the test server, as the role");
+            let sql = format!("delete from {s}.users where id = $1");
+            let analysis = session.analyze(&sql).await.expect("analyzed");
+            let planned = session.scans(&sql, &analysis).await.expect("planned");
+            assert_eq!(messages(&planned), [key("children", "user_id", "users")]);
+            assert_eq!(planned.unchecked.as_deref(), Some("for the foreign key from codes to users: connect as a role that can read codes without row-level security, such as its owner"));
+            drop(session);
+            setup.batch_execute(&format!("drop schema {s}_audit cascade; drop schema {s} cascade; drop owned by {role}; drop role {role}")).await.unwrap();
+        });
     }
 
     #[cfg(unix)]

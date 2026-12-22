@@ -351,15 +351,20 @@ fn sqlite_scans(db: &Db, sql: &str) -> rusqlite::Result<Vec<crate::scans::Scan>>
         Ok(crate::scans::sqlite_automatic(&details.into_iter().flatten().collect::<Vec<_>>()))
     };
     let opened: std::collections::HashSet<(i64, i64)> = ops.iter().filter(|o| o.opcode == "OpenRead" || o.opcode == "OpenWrite").map(|o| (o.p3, o.p2)).collect();
-    crate::scans::sqlite_reading(&ops, automatic, || scan_catalog(db, &opened))
+    // A foreign key's check, in any program, is a loop that counts against the statement's keys.
+    let checks_keys = ops.iter().any(|o| o.opcode == "FkCounter");
+    crate::scans::sqlite_reading(&ops, automatic, || scan_catalog(db, &opened, checks_keys))
 }
 
 /// What each root page of each database holds ([`crate::scans::SqliteCatalog`]), its columns in
 /// the order its records keep them: an index's as `pragma_index_xinfo` lists them; a table's in
 /// their order but for the columns it computes on read (`VIRTUAL`), which no record holds, and a
-/// table `WITHOUT ROWID`'s as its primary key's index keeps them, the key first. Only the tables
-/// the program opens, by database and root page (`opened`), and their indexes, are read.
-fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>) -> rusqlite::Result<crate::scans::SqliteCatalog> {
+/// table `WITHOUT ROWID`'s as its primary key's index keeps them, the key first; and where the
+/// programs check a foreign key (`checks_keys`), each table's keys, asked of SQLite whether an index serves
+/// each one's check where the programs open the table it refers to ([`key_lookup`]). Only the
+/// tables the program opens, by database and root page (`opened`), and their indexes and keys, are
+/// read.
+fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>, checks_keys: bool) -> rusqlite::Result<crate::scans::SqliteCatalog> {
     let mut catalog = crate::scans::SqliteCatalog::default();
     let databases: Vec<(i64, String)> = db.prepare("select seq, name from pragma_database_list")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
     let index_columns = |index: &str, schema: &str| -> rusqlite::Result<Vec<String>> { db.prepare("select coalesce(name, '') from pragma_index_xinfo(?1, ?2) order by seqno")?.query_map([index, schema], |r| r.get(0))?.collect() };
@@ -391,8 +396,48 @@ fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>) -> rusq
             };
             catalog.roots.insert((seq, root), crate::scans::Btree { table, columns, index: kind == "index" });
         }
+        for table in tables.iter().copied().filter(|_| checks_keys) {
+            let mut keys: Vec<(i64, Vec<String>, String, Vec<Option<String>>)> = Vec::new();
+            for row in db.prepare("select id, \"table\", \"from\", \"to\" from pragma_foreign_key_list(?1, ?2) order by id, seq")?.query_map([table, &schema], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?)))? {
+                let (id, parent, from, to) = row?;
+                match keys.last_mut().filter(|(at, _, _, _)| *at == id) {
+                    Some((_, columns, _, targets)) => {
+                        columns.push(from);
+                        targets.push(to);
+                    }
+                    None => keys.push((id, vec![from], parent, vec![to])),
+                }
+            }
+            let keys = keys.into_iter().map(|(_, columns, references, targets)| {
+                let lookup = tables.iter().any(|t| t.eq_ignore_ascii_case(&references)).then(|| key_lookup(db, &schema, table, &columns, &references, &targets)).flatten();
+                crate::scans::SqliteKey { columns, references, lookup }
+            });
+            catalog.foreign_keys.insert(table.clone(), keys.collect());
+        }
     }
     Ok(catalog)
+}
+
+/// Whether SQLite can look the rows of `child` that refer to a row of `parent` up by an index, as
+/// the check of the key on `columns` does, with the parent's columns `targets` (none for its
+/// primary key's), in the database `schema`: asked of SQLite's own plan of the lookup,
+/// with the parent first, whose collation and affinity the check compares by, and the lookup
+/// made selective, so that an index that can serve it is used whatever the table's statistics.
+/// An index SQLite builds for the statement, or a skip-scan, is no lookup. None where the key
+/// can't be asked of, as one whose parent is gone.
+fn key_lookup(db: &Db, schema: &str, child: &str, columns: &[String], parent: &str, targets: &[Option<String>]) -> Option<bool> {
+    let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
+    let targets: Vec<String> = match targets.iter().cloned().collect::<Option<Vec<_>>>() {
+        Some(targets) => targets,
+        None => db.prepare("select name from pragma_table_info(?1, ?2) where pk > 0 order by pk").ok()?.query_map([parent, schema], |r| r.get(0)).ok()?.collect::<rusqlite::Result<_>>().ok()?,
+    };
+    if targets.len() != columns.len() {
+        return None;
+    }
+    let tests: Vec<String> = columns.iter().zip(&targets).map(|(column, target)| format!("likelihood(p.{} = c.{}, 0.0)", quote(target), quote(column))).collect();
+    let sql = format!("explain query plan select 1 from {}.{} as p not indexed cross join {0}.{} as c where {}", quote(schema), quote(parent), quote(child), tests.join(" and "));
+    let details: Vec<String> = db.prepare(&sql).ok()?.query_map([], |r| r.get(3)).ok()?.collect::<rusqlite::Result<_>>().ok()?;
+    Some(details.iter().any(|d| d.starts_with("SEARCH c USING ") && !d.contains(" AUTOMATIC ") && !d.contains("ANY(")))
 }
 
 /// What names this program's analyses in `reylo/.cache/` beside the statement and the schema
@@ -935,18 +980,18 @@ mod tests {
         )
         .unwrap();
         let read_on = |db: &Db, sql: &str| {
-            let mut found: Vec<String> = sqlite_scans(db, sql).unwrap().iter().map(|s| format!("{}{}: {}", s.table, if s.join { " (join)" } else { "" }, s.columns.join(", "))).collect();
+            let mut found: Vec<String> = sqlite_scans(db, sql).unwrap().iter().map(|s| format!("{}{}: {}", s.table, s.foreign_key.as_ref().map_or(if s.join { " (join)".to_string() } else { String::new() }, |to| format!(" (key to {to})")), s.columns.join(", "))).collect();
             found.sort();
             found
         };
         let read = |sql: &str| read_on(&db, sql);
-        // Each child's foreign key, which the delete counts and acts on (cascade, set null) in programs
-        // of their own, and the trigger the cascade into users fires; projects' is indexed. The
-        // statement finds orgs by its rowid.
-        assert_eq!(read("delete from orgs where id = ?1"), ["invoices: org_id", "notes: body", "users: org_id"]);
-        // A key that changes is counted in each child, by the old key and by the new, which is one
+        // Each child's foreign key, which the delete checks in its own program and acts on (cascade,
+        // set null) in programs of their own, and the trigger the cascade into users fires;
+        // projects' is indexed. The statement finds orgs by its rowid.
+        assert_eq!(read("delete from orgs where id = ?1"), ["invoices (key to orgs): org_id", "notes: body", "users (key to orgs): org_id"]);
+        // A key that changes is checked in each child, by the old key and by the new, which is one
         // finding a child, and cascades into invoices.
-        assert_eq!(read("update orgs set id = ?1 where id = ?2"), ["invoices: org_id", "users: org_id"]);
+        assert_eq!(read("update orgs set id = ?1 where id = ?2"), ["invoices (key to orgs): org_id", "users (key to orgs): org_id"]);
         // An `after` and a `before` trigger, and an `instead of` trigger on a view, whose update
         // fires the `after` trigger. An insert that writes more than one row (its trigger's, or a
         // second row) has a loop for the children a new key repairs, which never runs where
@@ -983,19 +1028,60 @@ mod tests {
         .unwrap();
         // The delete's own check joins members to the team's row, and the cascade filters the
         // same rows by the key it is passed: one finding. The deferred key is checked too.
-        assert_eq!(read_on(&db, "delete from teams where slug = ?1"), ["members (join): slug, region", "tags (join): team"]);
+        assert_eq!(read_on(&db, "delete from teams where slug = ?1"), ["members (key to teams): slug, region", "tags (key to teams): team"]);
         // A new team ends a deferred violation a tag written before it left. A second row makes
         // the insert look for the members a new key repairs, which no row of it breaks.
-        assert_eq!(read_on(&db, "insert into teams (slug, region) values (?1, ?2)"), ["tags: team"]);
-        assert_eq!(read_on(&db, "insert into teams (slug, region) values (?1, ?2), (?3, ?4)"), ["tags: team"]);
+        assert_eq!(read_on(&db, "insert into teams (slug, region) values (?1, ?2)"), ["tags (key to teams): team"]);
+        assert_eq!(read_on(&db, "insert into teams (slug, region) values (?1, ?2), (?3, ?4)"), ["tags (key to teams): team"]);
         // A new region changes members' key, not tags', and the trigger filters by `old` and `new`.
-        assert_eq!(read_on(&db, "update teams set region = ?1 where slug = ?2"), ["a: x", "a: y", "b: x", "members (join): slug, region"]);
+        assert_eq!(read_on(&db, "update teams set region = ?1 where slug = ?2"), ["a: x", "a: y", "b: x", "members (key to teams): slug, region"]);
         // A row written before its parent, in one statement, breaks the key until the parent's row
         // comes, which looks for the children it repairs.
-        assert_eq!(read_on(&db, "insert into nodes values (?1, ?2), (?3, ?4)"), ["nodes: parent_id"]);
+        assert_eq!(read_on(&db, "insert into nodes values (?1, ?2), (?3, ?4)"), ["nodes (key to nodes): parent_id"]);
         // A trigger's joins that SQLite builds an automatic index for, each on its own columns,
         // after another trigger's automatic index of a subquery's rows, which is no table's.
         assert_eq!(read_on(&db, "insert into people (email, phone) values (?1, ?2)"), ["lookup (join): by_email", "lookup (join): by_phone"]);
+        // An index whose first column is the key's serves the key's check only where SQLite can
+        // look the key up in it, by the referenced column's collation and affinity, which a
+        // NOCASE index, a NOCASE parent and an integer parent of a text key each break; and it
+        // serves it whatever the table's statistics, which make SQLite read kids whole here. A
+        // column that refers to two tables is the key of the table the statement deletes from.
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch(
+            "create table parents (id text primary key) strict;
+             create table nocase_kids (id integer primary key, pid text references parents) strict;
+             create index nocase_kids_pid on nocase_kids (pid collate nocase);
+             create table kids (id integer primary key, pid text references parents) strict;
+             create index kids_pid on kids (pid);
+             insert into parents values ('a');
+             with recursive n(i) as (select 1 union all select i + 1 from n where i < 5000) insert into kids (pid) select 'a' from n;
+             analyze;
+             create table folded (id text collate nocase primary key) strict;
+             create table folded_kids (id integer primary key, fid text references folded) strict;
+             create index folded_kids_fid on folded_kids (fid);
+             create table numbered (id integer primary key) strict;
+             create table numbered_kids (id integer primary key, nid text references numbered) strict;
+             create index numbered_kids_nid on numbered_kids (nid);
+             create table a (id text primary key) strict;
+             create table b (id text primary key) strict;
+             create table both_kids (id integer primary key, pid text references a references b) strict;
+             create table Accounts (id text primary key) strict;
+             create table logs (id integer primary key, accountId text references accounts (id)) strict;
+             create index logs_folded on logs (accountId collate nocase);",
+        )
+        .unwrap();
+        assert_eq!(read_on(&db, "delete from parents where id = ?1"), ["nocase_kids (key to parents): pid"]);
+        assert_eq!(read_on(&db, "delete from folded where id = ?1"), ["folded_kids (key to folded): fid"]);
+        assert_eq!(read_on(&db, "delete from numbered where id = ?1"), ["numbered_kids (key to numbered): nid"]);
+        assert_eq!(read_on(&db, "delete from a where id = ?1"), ["both_kids (key to a): pid"]);
+        assert_eq!(read_on(&db, "delete from b where id = ?1"), ["both_kids (key to b): pid"]);
+        // A key that names its table in another case than the table's own is that table's.
+        assert_eq!(read_on(&db, "delete from Accounts where id = ?1"), ["logs (key to Accounts): accountId"]);
+        assert_eq!(read_on(&db, "update Accounts set id = ?1 where id = ?2"), ["logs (key to Accounts): accountId"]);
+        db.execute_batch("create index nocase_kids_pid_binary on nocase_kids (pid); create index folded_kids_fid_nocase on folded_kids (fid collate nocase); create index both_kids_pid on both_kids (pid); create index logs_account on logs (accountId)").unwrap();
+        for sql in ["delete from parents where id = ?1", "delete from folded where id = ?1", "delete from a where id = ?1", "delete from Accounts where id = ?1"] {
+            assert_eq!(read_on(&db, sql), Vec::<String>::new(), "{sql}");
+        }
     }
 
     #[test]
@@ -1412,7 +1498,7 @@ mod tests {
             // SQLite refuses one statement, which has no plan; the commands have none to refuse, and each is planned.
             let refused = |at: usize| first[at]["analysis"]["diagnostics"].as_array().is_some_and(|d| !d.is_empty());
             assert_eq!([2, 4, 7, 8].map(refused), [false, false, true, false], "{first:?}");
-            for (at, read) in [(1, "users: no index serves its filter"), (3, "users: no index serves its filter"), (5, ": no index serves its join"), (6, "audit: no index serves its filter"), (10, "users: no index serves its filter")] {
+            for (at, read) in [(1, "users: no index serves its filter"), (3, "users: no index serves its foreign key to orgs on org_id"), (5, ": no index serves its join"), (6, "audit: no index serves its filter"), (10, "users: no index serves its filter")] {
                 assert!(notes(&first, at).iter().any(|n| n.contains(read)), "{}: {:?}", window[at], notes(&first, at));
             }
             // The next window opens the file afresh: an index made since serves its filter.

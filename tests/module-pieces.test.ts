@@ -1,8 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { Decimal } from "decimal.js";
 import { planOf, type Codecs } from "../src/codecs.ts";
-import type { QueryDefinition } from "../src/definition.ts";
+import type { Dialect, QueryDefinition } from "../src/definition.ts";
 import { engine } from "../src/engine.ts";
 import { analysisWithNestedArrays, type EngineType, type JsonSchema } from "../src/engine-type.ts";
 import { defineQuery } from "../src/index.ts";
@@ -97,12 +98,12 @@ function writes(name: string, a: Write | undefined, b: Write | undefined, values
   }
 }
 
-async function agree(of: Case & Required<Pick<Case, "columns" | "params">>) {
+async function agree(of: Case & Required<Pick<Case, "columns" | "params">>, more: string[] = []) {
   const m = inputOf(of), a = await written(m), b = byHand(m), columns = of.columns.length;
   assert.deepEqual(said(a, columns), said(b, columns));
   const shown = (type: EngineType) => `${of.dialect} ${JSON.stringify(type).slice(0, 160)}`;
   // Postgres hands over text alone, and every other database's drivers JavaScript values.
-  const values = of.dialect === "postgres" ? TEXTS : HANDED;
+  const values = [...(of.dialect === "postgres" ? TEXTS : HANDED), ...more];
   of.columns.forEach((c, i) => reads(shown(c.type), a.read?.[i], b.read?.[i], values));
   if (a.live) {
     const fields = of.columns.map((c, i) => ({ name: c.name, oid: 20000 + i }));
@@ -200,6 +201,19 @@ test("each type is checked alike in both as a structured parameter's member and 
     const json = { kind: "json" } as EngineType;
     await agree({ dialect, columns: [], params: schemas.flatMap((schema, i): Param[] => [{ name: `d${i}`, type: json, schema }, { name: `r${i}`, type: record([field("v", json)]), members: [{ written: "json", schema }] }]) });
   }
+});
+
+test("each union of JSON alternatives is read alike in both, key by key and position by position", async () => {
+  type Union = { dialect: Dialect; codecs: Codecs; type: EngineType };
+  const unions: Union[] = JSON.parse(readFileSync(new URL("./json-union-plans.json", import.meta.url), "utf8"));
+  const alike = Map.groupBy(unions, (u) => `${u.dialect} ${JSON.stringify(u.codecs)}`);
+  // Documents of the keys and the places those unions name, each number one that a wrong reader rounds.
+  const numbers = ["9007199254740993", "1234567890123456.123456789012", "2", `"NaN"`, "null"];
+  const documents = unions.flatMap(({ type }) => {
+    const keys = [...new Set([...JSON.stringify(type).matchAll(/"(\w+)":\{(?="|\})/g)].map((m) => m[1]!))].filter((k) => !["schema", "items", "properties", "additionalProperties"].includes(k));
+    return numbers.flatMap((n) => [`[${n}, [${n}]]`, `{"k": ${n}}`, ...keys.flatMap((k) => [`{"${k}": ${n}}`, `[{"${k}": ${n}}, {"${k}": [${n}]}]`, `[{"${k}": {"${k}": ${n}}}]`])]);
+  });
+  for (const of of alike.values()) await agree({ dialect: of[0]!.dialect, codecs: of[0]!.codecs, columns: columnsOf(of.map((u) => u.type)), params: [] }, [...new Set(documents)]);
 });
 
 test("a statement's row, cardinality, key, order, clauses and names are the same in both", async () => {
