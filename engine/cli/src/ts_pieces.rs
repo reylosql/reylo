@@ -493,6 +493,13 @@ fn declared(input: &Value) -> Option<String> {
         Some(tick) => tick.strip_prefix("1/1").filter(|zeros| !zeros.is_empty() && zeros.bytes().all(|b| b == b'0')).map_or(7, str::len),
         None => 7,
     };
+    let text = kind(t) == "string";
+    // The code page of a text type: its name where it writes a character in one byte.
+    let page = || match t["encoding"].as_str() {
+        _ if !text => None,
+        None => Some("2".to_string()),
+        Some(page) => (page.starts_with("windows-") || page.starts_with("IBM")).then(|| js_string(page)),
+    };
     let one = json!([name]);
     Some(
         match name.as_str() {
@@ -500,26 +507,20 @@ fn declared(input: &Value) -> Option<String> {
             "time" | "datetime2" | "datetimeoffset" => json!([name, scale()]),
             // A name is an nvarchar, and a JSON parameter its text, which the statement reads as an nvarchar(max).
             "sysname" | "nchar" | "nvarchar" | "char" | "varchar" | "binary" | "varbinary" => {
-                let text = kind(t) == "string";
                 let size = if text || kind(t) == "bytes" { t["size"]["exact"].as_u64().or_else(|| t["size"]["max"].as_u64()) } else { None };
                 let held = input["bindLength"].as_u64();
-                let bytes = match t["encoding"].as_str() {
-                    _ if !text || !name.contains("char") || name.starts_with('n') => None,
-                    None => Some(2),
-                    Some(page) if page.starts_with("windows-") || page.starts_with("IBM") => Some(1),
-                    Some(_) => None,
-                };
                 let parts = vec![
                     Some(js_string(if name == "sysname" { "nvarchar" } else { &name })),
                     held.or(size).map(|n| n.to_string()),
                     None,
                     held.map(|_| "1".to_string()),
-                    bytes.map(|n: u8| n.to_string()),
+                    page().filter(|_| name.contains("char") && !name.starts_with('n')),
                 ];
                 return sparse(parts);
             }
+            "text" => return sparse(vec![Some(js_string(&name)), None, None, None, page()]),
             "json" | "jsonb" => json!(["nvarchar"]),
-            "bit" | "tinyint" | "smallint" | "int" | "bigint" | "money" | "smallmoney" | "float" | "real" | "text" | "ntext" | "image" | "uniqueidentifier" | "date" | "datetime"
+            "bit" | "tinyint" | "smallint" | "int" | "bigint" | "money" | "smallmoney" | "float" | "real" | "ntext" | "image" | "uniqueidentifier" | "date" | "datetime"
             | "smalldatetime" | "xml" => one,
             _ => return None,
         }

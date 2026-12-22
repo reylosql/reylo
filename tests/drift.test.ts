@@ -15,7 +15,7 @@ import type { Statement } from "../src/statement.ts";
 import { DecodeError } from "../src/values.ts";
 import { closeSessions, driver, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, retypedWarnings } from "./helpers.ts";
 import { on } from "./run.ts";
-import { pgPool } from "./stand-ins.ts";
+import { bunSql, pgPool } from "./stand-ins.ts";
 
 // Each test here runs a module on a schema a migration changed under it, and checks the warnings it emits itself.
 retypedWarnings.expected = true;
@@ -558,4 +558,11 @@ test("postgres: a value of another type than its column was built with is read a
       assert.deepEqual(value, type in expected ? expected[type as keyof typeof texts] : text, `${kind} from ${type}`);
     }
   }
+});
+
+test("Bun.sql on Postgres before 1.4.4, which names a result's columns only as its rows' keys: each is found by its name, and a result with none of the statement's is refused", async () => {
+  const q = defineQuery({ dialect: "postgres", sql: "select * from t", params: [], columns: [["a", "text"], ["b", "text"]], cardinality: "one" });
+  const answering = (row: object) => on(bunSql("postgres", () => [row])).run(q);
+  assert.deepEqual(await answering({ b: "B", extra: "x", a: "A" }), { a: "A", b: "B" });
+  await assert.rejects(answering({ c: "C", d: "D" }), /The result has none of the statement's columns \(a, b\): it has c, d\./);
 });

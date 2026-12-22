@@ -62,3 +62,6 @@ export function checkedOut<T>(getting: PromiseLike<T>, signal: AbortSignal | und
     );
   });
 }
+
+/** A query of postgres.js's or Bun.sql's, sent now. Either sends one only once it is awaited, which could be after a rollback the app sends at once. */
+export const going = (query: any): PromiseLike<any> => (query.execute?.(), query);

@@ -12,7 +12,7 @@ import type { Cardinality, Query } from "./query.ts";
 export type QueryTrace = {
   /** The query: its `source`, `sql` and `dialect` name it in a span. */
   readonly query: Query<unknown, unknown, Cardinality, Dialect>;
-  /** The client it runs on, as the call passed it. */
+  /** The client it runs on: the one its adapter was given, the driver's own under a Drizzle database, or the connection of the transaction it is in. */
   readonly client: unknown;
   /** The parameters, as the call passed them: `{}` for none. */
   readonly params: Readonly<Record<string, unknown>>;

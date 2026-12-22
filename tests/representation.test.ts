@@ -365,7 +365,7 @@ test("SQLite: one row on every driver, whatever its integer setting; an integer 
     client.close();
   }
   // Turso's new engine on the same file: its promise API through run, in transactionAsync too, and
-  // its compat Database through runSync. At its defaults it rounds an integer past 2^53 silently.
+  // its compat Database, which answers at once. At its defaults it rounds an integer past 2^53 silently.
   const turso = await import(pathToFileURL(require.resolve("@tursodatabase/database")).href);
   const { Database: TursoCompat } = await import(pathToFileURL(require.resolve("@tursodatabase/database/compat")).href);
   for (const safe of [false, true]) {

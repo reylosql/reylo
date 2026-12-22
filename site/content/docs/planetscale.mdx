@@ -150,7 +150,7 @@ direct_url: mysql://root@127.0.0.1:3306/app
 Why a local server:
 
 - Set it in `.reylo.yaml`, so that `DATABASE_URL` stays your app's PlanetScale connection string. Without it, the type check reads `DATABASE_URL`.
-- Your queries still run on PlanetScale, through the client you pass to `.run()`.
+- Your queries still run on PlanetScale, through the client you pass to `reylo()`.
 
 ## Schema
 

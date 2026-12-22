@@ -15,13 +15,25 @@ const ignore = () => {};
 /** Whether the client says it is in no transaction (pg 8.18 and later), which it knows once the server has answered all it was sent. */
 const outsideOne = (c: AnyClient) => !c.pipeline && c.readyForQuery === true && c.getTransactionStatus?.() === "I";
 
+const within = (c: AnyClient) => ["T", "E"].includes(c.getTransactionStatus?.());
+
 const kind: Kind = {
   ...postgres,
   driver,
   pool: isPgPool,
-  within: (c) => ["T", "E"].includes(c.getTransactionStatus?.()),
-  async begin(c, f, gone, outside = () => begin(say(c), () => f(c), gone)) {
-    if (!isPgPool(c)) return outsideOne(c) ? outside() : beginOrNest(say(c), () => f(c), gone, outside);
+  within,
+  settled: (c) =>
+    c.readyForQuery !== false || !c.getTransactionStatus
+      ? undefined
+      : new Promise((resolve) => {
+          const answered = () => {
+            c.off("drain", answered).off("end", answered);
+            resolve(within(c));
+          };
+          c.on("drain", answered).on("end", answered);
+        }),
+  async begin(c, f, gone, trying) {
+    if (!isPgPool(c)) return !outsideOne(c) ? beginOrNest(say(c), () => f(c), gone, trying) : trying ? f(c) : begin(say(c), () => f(c), gone);
     const own = await c.connect();
     let broken = false;
     // A client whose connection ends while the pool lends it says so in an event, which ends the process where nothing listens.

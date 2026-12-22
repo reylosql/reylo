@@ -4,6 +4,7 @@
 // text, a GEOMETRY as its bytes. The statement's own readers do the rest (src/mysql-values.ts).
 import { columnNames, refuseAt, rowBy, rowsOf, sent, take, type Bound, type Driver, type Read, type Statement } from "./statement.ts";
 import { describesColumns } from "./bun-version.ts";
+import { going } from "./cancel.ts";
 import { DecodeError, utf8 } from "./values.ts";
 import { readBigInteger, readDocument, readTimestamp } from "./mysql-values.ts";
 import type { AnyClient } from "./definition.ts";
@@ -198,7 +199,7 @@ async function onBun(c: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
   const query = c.unsafe(sent(q, bound.text), bound.values);
   // Before 1.4.4 Bun names a result's columns only as each row's keys.
   const byName = !q.row || !describesColumns();
-  const result = await (byName ? query : query.values());
+  const result = await going(byName ? query : query.values());
   if (!Array.isArray(result) || !result.length) return [];
   // From 1.4.4 it describes each column, a DATETIME's length telling its fraction digits.
   const columns = (result as { columns?: { name: string; type: number; length?: number }[] }).columns;

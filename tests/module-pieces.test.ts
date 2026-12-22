@@ -152,7 +152,7 @@ const SQLITE = [
 ];
 const SQLSERVER = [
   { kind: "integer", bits: 32, label: "int" }, { kind: "integer", bits: 64, label: "bigint" }, { kind: "integer", bits: 8, unsigned: true, label: "tinyint" }, { kind: "boolean", label: "bit" }, { kind: "decimal", precision: 10, min_scale: 2, max_scale: 2, label: "decimal" }, { kind: "decimal", precision: 19, min_scale: 4, max_scale: 4, label: "money" },
-  { kind: "float", exponent_bits: 11, mantissa_bits: 52, label: "float" }, { kind: "string", encoding: "UTF-16", size: { max: 20 }, label: "nvarchar" }, { kind: "string", encoding: "windows-1252", size: { max: 20 }, label: "varchar" }, { kind: "bytes", size: { max: 20 }, label: "varbinary" }, { kind: "uuid", label: "uniqueidentifier" },
+  { kind: "float", exponent_bits: 11, mantissa_bits: 52, label: "float" }, { kind: "string", encoding: "UTF-16", size: { max: 20 }, label: "nvarchar" }, { kind: "string", encoding: "windows-1252", size: { max: 20 }, label: "varchar" }, { kind: "string", encoding: "IBM850", size: { max: 20 }, label: "varchar" }, { kind: "string", size: { max: 20 }, label: "varchar" }, { kind: "string", encoding: "windows-1252", label: "text" }, { kind: "string", encoding: "windows-1251", label: "text" }, { kind: "bytes", size: { max: 20 }, label: "varbinary" }, { kind: "uuid", label: "uniqueidentifier" },
   { kind: "date", label: "date" }, { kind: "time", tick: "1/10000000", label: "time" }, { kind: "datetime", tick: "1/1000", label: "datetime2" }, { kind: "zoned_datetime", tick: "1/10000000", label: "datetimeoffset" }, { kind: "json" }, { kind: "unknown" },
 ] as EngineType[];
 

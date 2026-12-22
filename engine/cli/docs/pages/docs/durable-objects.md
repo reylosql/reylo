@@ -64,26 +64,28 @@ About that file:
 
 ## Queries
 
-Pass the object's `ctx.storage.sql`. It's synchronous, so `.runSync()` works on it:
+Pass the object's `ctx.storage`. Calls are synchronous, so there is no promise to await:
 
 `worker.ts`:
 
 ```ts
 import { DurableObject } from "cloudflare:workers";
+import { reylo } from "reylo/durable-objects";
 import createUser from "./create_user.sql";
 import getUser from "./get_user.sql";
 
 export class Board extends DurableObject {
+  db = reylo(this.ctx.storage);
+
   user(id: number) {
-    return getUser.runSync(this.ctx.storage.sql, { id });
+    return this.db.run(getUser, { id });
   }
 
   // both inserts land, or neither
   addPair() {
-    const sql = this.ctx.storage.sql;
-    this.ctx.storage.transactionSync(() => {
-      createUser.runSync(sql, { name: "Ada" });
-      createUser.runSync(sql, { name: "Grace" });
+    this.db.transaction((tx) => {
+      tx.run(createUser, { name: "Ada" });
+      tx.run(createUser, { name: "Grace" });
     });
   }
 }

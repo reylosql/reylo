@@ -106,7 +106,7 @@ try {
   db.exec("create table users (id integer primary key, name text not null); insert into users values (1, 'ada')");
   db.close();
   writeFileSync(join(project, "user.sql"), "select id, name from users where id = :id");
-  writeFileSync(join(project, "main.ts"), `import { DatabaseSync } from "node:sqlite";\nimport user from "./user.sql";\nconsole.log(JSON.stringify(await user.run(new DatabaseSync("app.db"), { id: 1 })));\n`);
+  writeFileSync(join(project, "main.ts"), `import { DatabaseSync } from "node:sqlite";\nimport { reylo } from "reylo/node-sqlite";\nimport user from "./user.sql";\nconsole.log(JSON.stringify(reylo(new DatabaseSync("app.db")).run(user, { id: 1 })));\n`);
   const env = { ...process.env, DATABASE_URL: "file:./app.db" };
   // npm's own shim for reylo's bin, which starts the launcher (src/cli.ts), which runs the binary.
   const command = join(project, "node_modules", ".bin", windows ? "reylo.cmd" : "reylo");

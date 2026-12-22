@@ -423,7 +423,7 @@ export function queries(d: Dialect, typed = true) {
       "one",
       { inputs: Object.fromEntries(["s", "n", "b", "t", "o", "a", "e", "z"].map((p) => [p, { type: T.json }])) },
     ),
-    // A JSON parameter the statement takes no null for: its null is JSON's null (src/execute.ts).
+    // A JSON parameter the statement takes no null for: its null is JSON's null (src/pieces.ts, `schemaWriter`, and each dialect's own writer).
     jsonNull: q(d === "postgres" ? "select (:z::jsonb)::text as z" : d === "mysql" ? "select cast(json_extract(:z, '$') as char) as z" : "select json(:z) as z", ["z"], "one", { inputs: { z: { type: T.json, nullable: false } } }),
     // A timestamptz is an instant and takes a Date; a timestamp or a date has no zone and takes its text (MySQL has no timestamptz).
     times: q(

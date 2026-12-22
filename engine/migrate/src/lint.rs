@@ -264,14 +264,26 @@ pub(crate) fn added(before: Findings, after: Findings, tables: &[(String, String
     change.added().map(|(_, f)| f).collect()
 }
 
-/// The rules a migration's file allows, one `-- allow: <rule>` line each.
-pub(crate) fn allowed_in(sql: &str) -> Vec<Rule> {
-    sql.lines().map(str::trim).take_while(|l| l.is_empty() || l.starts_with("--")).filter_map(|l| l.strip_prefix("-- allow:")).filter_map(|r| Rule::named(r.trim())).collect()
+/// What a migration's file states in its comments, one `-- <key>: <value>` line each: the rules it
+/// allows, the tables it blocks writes to. Reylo writes each at the file's top, and one is read
+/// wherever it stands, since a `set` a person adds goes above it.
+pub(crate) fn stated<'a>(sql: &'a str, key: &str, d: Dialect) -> Vec<&'a str> {
+    crate::sql::line_comments(sql, d).into_iter().filter_map(|l| l.strip_prefix("-- ")?.strip_prefix(key)?.strip_prefix(':')).map(str::trim).collect()
+}
+
+/// The line that states it.
+pub(crate) fn stating(key: &str, value: &str) -> String {
+    format!("-- {key}: {value}")
+}
+
+/// The rules a migration's file allows.
+pub(crate) fn allowed_in(sql: &str, d: Dialect) -> Vec<Rule> {
+    stated(sql, "allow", d).into_iter().filter_map(Rule::named).collect()
 }
 
 /// The line that allows `rule` in a migration's file.
 pub(crate) fn allow_line(rule: Rule) -> String {
-    format!("-- allow: {}", rule.name())
+    stating("allow", rule.name())
 }
 
 /// Within a single replay Postgres and SQL Server keep object ids over renames and
@@ -706,9 +718,13 @@ mod tests {
     #[test]
     fn a_file_allows_a_rule_by_its_name() {
         let sql = "-- allow: missing-primary-key\n--allow: int-key\n  -- allow:  json-not-jsonb  \n-- allow: no-such-rule\ncreate table t (n int);";
+        let allowed_in = |sql: &str| super::allowed_in(sql, Dialect::Postgres);
         assert_eq!(allowed_in(sql), vec![Rule::MissingPrimaryKey, Rule::JsonNotJsonb]);
         assert!(allowed_in("select $$\n-- allow: missing-primary-key\n$$;").is_empty());
+        assert!(allowed_in("select '\n-- allow: missing-primary-key\n';").is_empty());
         assert!(allowed_in("/*\n-- allow: missing-primary-key\n*/").is_empty());
+        // A setting written above the line leaves it read.
+        assert_eq!(allowed_in("set local lock_timeout = '5s'; -- waits\r\n/* longer */ -- allow: int-key\r\ncreate table t (n int);"), vec![Rule::IntKey]);
         for rule in Rule::ALL {
             assert_eq!(allowed_in(&allow_line(rule)), vec![rule]);
             assert_eq!(Rule::named(rule.name()), Some(rule));

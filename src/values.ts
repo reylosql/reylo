@@ -87,9 +87,6 @@ export function holdsDecimal(at: JsonNumbers | false | null): boolean {
   return at.keys.some(([, inner]) => holdsDecimal(inner)) || (at.others !== undefined && holdsDecimal(at.others));
 }
 
-/** Whether a query's columns' plans (`nonFinite`, by position) hold a decimal, so that the run time reads its documents with `exactJson`. */
-export const readsExactJson = (plans: readonly (JsonNumbers | null)[] | undefined): boolean => plans?.some(holdsDecimal) === true;
-
 /**
  * Each array and object `exactJson` read, with the text of each number in it whose text JSON.parse
  * changes (more digits than a double holds, a decimal's trailing zeros, an exponent, -0), by its key

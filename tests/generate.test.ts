@@ -127,7 +127,7 @@ test("reylo generate:typescript writes the same file whatever drivers the packag
   writeFileSync(join(root, ".reylo.yaml"), "js:\n  drivers: [d1]\n");
   const refused = generate();
   assert.equal(refused.status, 1, refused.out);
-  assert.match(refused.err, /unknown field `drivers`: a query runs on the adapter its app imports, such as reylo\/pg, since 1\.0/);
+  assert.match(refused.err, /unknown field `drivers`: a query runs on the adapter its app imports, such as reylo\/pg, so a bundle holds that driver's code alone/);
 });
 
 test("the first line names the paths from the package's directory, so the command runs again from there, wherever it ran", () => {

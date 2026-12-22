@@ -56,20 +56,21 @@ Pass a `pg` pool whose password is a function. Each new connection then signs a 
 ```ts
 import { DsqlSigner } from "@aws-sdk/dsql-signer";
 import pg from "pg";
+import { reylo } from "reylo/pg";
 import getUser from "./get_user.sql";
 
 const hostname = "abc123.dsql.us-east-1.on.aws";
 const signer = new DsqlSigner({ hostname, region: "us-east-1" });
 
-const db = new pg.Pool({
+const db = reylo(new pg.Pool({
   host: hostname,
   user: "admin",
   database: "postgres",
   ssl: true,
   password: () => signer.getDbConnectAdminAuthToken(),
-});
+}));
 
-const user = await getUser.run(db, { id });
+const user = await db.run(getUser, { id });
 ```
 
 `get_user.sql`:
@@ -90,22 +91,18 @@ DSQL's transactions are optimistic. A transaction that conflicts with another fa
 
 ```ts
 for (let attempt = 1; ; attempt++) {
-  const client = await db.connect();
   try {
-    await client.query("begin");
-    await moveCredits.run(client, { from, to, amount });
-    await client.query("commit");
+    await db.transaction((tx) => tx.run(moveCredits, { from, to, amount }));
     break;
   } catch (error) {
-    await client.query("rollback");
     if (error.code !== "40001" || attempt === 5) throw error;
-  } finally {
-    client.release();
   }
 }
 ```
 
 A transaction changes 3,000 rows at most. Split a larger write into batches.
+
+DSQL has no savepoints, so nested transactions and `tx.try()` fail there. Catch errors around the whole transaction instead.
 
 ## Migrations
 

@@ -9,7 +9,7 @@
 // Each clause carries its own `assemble`, so an app that imports no clause bundles no SQL writer.
 import * as mysql from "./mysql-values.ts";
 import { writeFloat } from "./postgres-values.ts";
-import { MODULE } from "./query-internals.ts";
+import { CLAUSE, isClause, MODULE } from "./query-internals.ts";
 import { query as queryOf, type Query } from "./query.ts";
 import * as sqlite from "./sqlite-values.ts";
 import { columnNames, oneValue, type Param, type Statement, type Write } from "./statement.ts";
@@ -22,8 +22,6 @@ import { ParameterError } from "./values.ts";
 export const COLUMN: unique symbol = Symbol.for("reylo.column");
 /** The key of a fragment's text and values. */
 export const FRAGMENT: unique symbol = Symbol.for("reylo.fragment");
-/** The key of a clause's body. */
-export const CLAUSE: unique symbol = Symbol.for("reylo.clause");
 
 /**
  * A column of a query's rows, the query's `$` and the column's name, which a fragment writes as the column's name.
@@ -146,9 +144,6 @@ export function count<Params, Row, D extends "postgres" | "mysql" | "sqlite", E>
   if (!q) throw new TypeError("count() takes a query and counts the rows it returns: count(posts), or count(posts.extend(where`…`)).");
   return queryOf(assemble(q, [{ [CLAUSE]: { stage: "count", assemble } }]), query.raw) as never;
 }
-
-/** Whether a value is a clause: what `.extend` takes. */
-export const isClause = (v: unknown): v is Clause => v !== null && typeof v === "object" && CLAUSE in v;
 
 const isColumn = (v: unknown): v is Column => v !== null && typeof v === "object" && COLUMN in v;
 const isFragment = (v: unknown): v is Fragment => v !== null && typeof v === "object" && FRAGMENT in v;

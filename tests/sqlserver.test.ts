@@ -555,3 +555,25 @@ test("SQL Server: an ADO.NET connection string, and a named instance whose port 
     await db.drop();
   }
 });
+
+test("SQL Server: a driver that writes a varchar as each character's low byte is refused the ones it would store as others, and nothing is sent", async () => {
+  const { mssql } = await import("../src/drivers-sqlserver.ts");
+  const { MODULE } = await import("../src/query-internals.ts");
+  const types = { VarChar: (n: number) => ["varchar", n], NVarChar: (n: number) => ["nvarchar", n], Text: () => ["text"] } as never;
+  const sent: unknown[] = [];
+  const pool = { connect() {}, request: () => ({ input: (_: string, ...rest: unknown[]) => void sent.push(rest.at(-1)), query: async () => ({ recordsets: [], columns: [] }) }) };
+  // The page of a column's text: one byte a character, one the engine can't name, and UTF-8.
+  const text = (label: string, encoding?: string) => ({ kind: "string", label, size: { max: 20 }, ...(encoding && { encoding }) });
+  const run = async (lowBytes: boolean, type: object, value: string) => {
+    sent.length = 0;
+    const q = defineQuery({ dialect: "sqlserver", sql: "insert into t values (@x)", params: ["x"], inputs: { x: { type, nullable: false } }, columns: [] } as never);
+    await mssql(types, lowBytes).run!(pool as never, (q as any)[MODULE], { text: "insert into t values (@p_1)", values: [value], marks: undefined });
+    return sent;
+  };
+  for (const [encoding, value] of [["windows-1252", "\u20ac"], ["windows-1251", "\u0416"], ["IBM850", "caf\u00e9"], ["windows-1257", "\u00c6"], [undefined, "\u3042"], [undefined, "\u00e9"], ["utf-8", "\u00e9"]] as const) {
+    await assert.rejects(run(true, text("varchar", encoding), value), /mssql before version 8 writes as another/, `${value} in ${encoding}`);
+    assert.deepEqual(sent, []);
+    assert.deepEqual(await run(false, text("varchar", encoding), value), [value]);
+  }
+  for (const [type, value] of [[text("varchar", "windows-1252"), "\u00e9\u00e0"], [text("varchar", "windows-1250"), "caf\u00e9"], [text("varchar", "windows-1257"), "caf\u00e9"], [text("text", "windows-1254"), "caf\u00e9"], [text("varchar", "IBM850"), "cafe"], [text("varchar", "utf-8"), "cafe"], [text("nvarchar"), "\u3042"]] as const) assert.deepEqual(await run(true, type, value), [value]);
+});

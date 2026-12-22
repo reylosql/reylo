@@ -379,11 +379,40 @@ $ reylo migrate deploy --dry-run
     · 20261104140347_add_bio.sql
 ```
 
-It says what each pending migration blocks and drops, written by hand or not. A constraint your rows already break fails it:
+It reports what each pending migration blocks and drops, written by hand or not. On Postgres and MySQL, blocking writes while reading every row fails without a [`-- blocks writes:`](https://reylo.dev/docs/migrate/usage#table-rewrites) comment:
+
+`20261027110000_more.sql`:
+
+```sql
+create index events_kind_idx on events (kind);
+```
+
+Run the dry run:
+
+```terminal
+$ reylo migrate deploy --dry-run
+✓ This database matches its migrations
+✓ The migrations match reylo/schema.sql
+✓ Tested 1 pending migration:
+    · 20261027110000_more.sql
+      ✗ builds an index on events while it blocks writes to it
+
+✗ Migration 20261027110000_more.sql blocks writes to events while it reads every row
+  On a large table, writes wait until it finishes.
+  If only development ran it and it changes no rows, delete it, then take it off development and let Reylo write one that keeps writes running:
+    reylo migrate dev
+    reylo migrate new <name>
+    reylo migrate dev
+  If the table is small, say so at the top of the file:
+    -- blocks writes: events
+```
+
+A constraint your rows already break also fails the dry run:
 
 `20261124235900_tidy_users.sql`:
 
 ```sql
+-- blocks writes: users
 alter table users drop column bio;
 alter table users add constraint users_plan_check check (plan in ('free', 'pro'));
 ```
@@ -436,6 +465,7 @@ The shadow database holds no rows, so a dry run can't try a type conversion or a
 `20261202120000_short_codes.sql`:
 
 ```sql
+-- blocks writes: products
 alter table products alter column code type varchar(5);
 ```
 

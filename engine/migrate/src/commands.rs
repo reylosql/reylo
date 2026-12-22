@@ -6888,9 +6888,10 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
         }
         other => other,
     };
-    // What each pending migration blocks while it reads every row of a table, and what it drops:
-    // said, not refused, since `migrate new` asked when it was written, and a hand-written one is
-    // its author's to judge. And the rows here that a constraint it adds refuses, which fail it.
+    // What each pending migration blocks while it reads every row of a table, and what it drops.
+    // `migrate new` asked of both when it wrote the file, which says what was accepted. A drop
+    // written by hand says what it does; a lock doesn't, so the dry run fails on one the file
+    // doesn't say. And the rows here that a constraint it adds refuses, which fail it.
     let findings = match &result {
         Ok(plan) if plan.ok() && !plan.pending.is_empty() => {
             let texts: Vec<&str> = plan.ran.iter().chain(&plan.pending).map(|f| f.sql.as_str()).collect();
@@ -6963,7 +6964,7 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
             for m in &plan.pending {
                 log(&format!("    {} {}", paint("dim", "·"), m.name));
                 for (_, f) in findings.iter().filter(|(name, _)| *name == m.name) {
-                    let mark = if f.fails || f.breaks.is_some_and(crate::lint::Rule::blocks) { paint("red", "✗") } else { paint("yellow", "!") };
+                    let mark = if f.fails || f.unsaid.is_some() || f.breaks.is_some_and(crate::lint::Rule::blocks) { paint("red", "✗") } else { paint("yellow", "!") };
                     log(&format!("      {mark} {}", f.what));
                     if let Some(query) = &f.query {
                         log(&steps(8, &[("List the rows", &[query.as_str()])]));
@@ -6988,7 +6989,7 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
             broken.entry(rule).or_default().insert(name);
         }
     }
-    let breaks: Vec<Problem> = broken
+    let mut refused: Vec<Problem> = broken
         .iter()
         .filter_map(|(rule, files)| {
             let (title, lines, place) = if files.len() == 1 {
@@ -7011,19 +7012,19 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
                 .fix(format!("Allow this rule at the top of {place}"), &[&crate::lint::allow_line(*rule)]))
         })
         .collect();
-    if !breaks.is_empty() {
+    refused.extend(plan.pending.iter().filter_map(|m| unsaid_problem(m, &findings)));
+    if !refused.is_empty() {
         log("");
-        print_problems(&breaks, log);
-        if !findings.iter().any(|(_, f)| f.fails) {
-            server.close().await;
-            return Ok(1);
-        }
+        print_problems(&refused, log);
     }
-    if findings.iter().any(|(_, f)| f.fails) {
+    let fails = findings.iter().any(|(_, f)| f.fails);
+    if fails {
         log(&then(
             format!("\n{} The deploy would fail on rows in this database", paint("red", "✗")),
             &[("Fix the rows, or the migration if no database has run it, then try again", &["reylo migrate deploy --dry-run"])],
         ));
+    }
+    if fails || !refused.is_empty() {
         server.close().await;
         return Ok(1);
     }
@@ -7379,13 +7380,34 @@ struct Finding {
     query: Option<String>,
     /// The schema rule it breaks, where neither the migration's file nor the project file allows it.
     breaks: Option<crate::lint::Rule>,
+    /// The table it blocks writes to while it reads every row, where its file doesn't say so.
+    unsaid: Option<String>,
 }
 
 #[cfg(feature = "cli")]
 impl Finding {
     fn said(what: String) -> Finding {
-        Finding { what, fails: false, query: None, breaks: None }
+        Finding { what, fails: false, query: None, breaks: None, unsaid: None }
     }
+}
+
+/// The refusal of a pending migration that blocks writes to a table while it reads every row, where
+/// its file doesn't say so.
+#[cfg(feature = "cli")]
+fn unsaid_problem(m: &Migration, findings: &[(String, Finding)]) -> Option<Problem> {
+    let unsaid: Vec<(&str, &str)> = findings.iter().filter(|(name, _)| *name == m.name).filter_map(|(_, f)| Some((f.unsaid.as_deref()?, f.what.as_str()))).collect();
+    let lines = crate::locks::blocks_lines(unsaid.iter().map(|(table, _)| *table));
+    let title = match lines.len() {
+        0 => return None,
+        1 => format!("Migration {} blocks writes to {} while it reads every row", m.name, unsaid[0].0),
+        n => format!("Migration {} blocks writes to {n} tables while it reads every row", m.name),
+    };
+    let problem = Problem::new("blocks-writes", title).note(WRITES_WAIT);
+    let problem = match unsaid.iter().any(|(_, what)| copies(what)) {
+        true => problem.note(COPY_BY_HAND),
+        false => problem.fix("If only development ran it and it changes no rows, delete it, then take it off development and let Reylo write one that keeps writes running", &["reylo migrate dev", "reylo migrate new <name>", "reylo migrate dev"]),
+    };
+    Some(problem.fix("If the table is small, say so at the top of the file", &lines.iter().map(String::as_str).collect::<Vec<_>>()))
 }
 
 /// How many rows a count reads before it stops: past it, a table is only said to have more.
@@ -7409,6 +7431,48 @@ fn untried(pending: &[Migration], why: &str) -> Vec<(String, Finding)> {
 #[cfg(feature = "cli")]
 const READ_MS: u32 = 5000;
 
+/// Runs `m` on lane `l` as `deploy` runs it, with what it blocks: how a dry run reads each pending
+/// migration, and how `migrate new` reads the files it writes.
+#[cfg(feature = "cli")]
+async fn run_on(shadows: &mut Shadows<'_>, l: usize, locks: &mut crate::locks::Files, m: &Migration) -> Result<Result<crate::locks::Watched, Error>, Error> {
+    let pg_cron = shadows.before(l, &m.sql).await?;
+    let db = shadows.db(l);
+    let ran = match crate::held::written(&m.sql, db.dialect()) {
+        Ok(()) => match crate::held::readable(db).await {
+            Ok(()) => locks.run(db, m).await,
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    };
+    let (found, ended) = match ran {
+        Ok(found) => (found, Ok(())),
+        Err(e) => (Default::default(), Err(e)),
+    };
+    Ok(shadows.after(l, pg_cron, ended).await?.map(|()| found))
+}
+
+/// The locks each of `texts`, the files a plan is about to be written as, holds as a dry run would
+/// say, run after a replay of `files`; none of one that fails, nor of those after it.
+#[cfg(feature = "cli")]
+async fn blocked_by(shadows: &mut Shadows<'_>, files: &[Migration], texts: &[String]) -> Result<Vec<crate::locks::Watched>, Error> {
+    let lane = shadows.lane();
+    shadows.push(lane, files.iter().map(Step::of));
+    if let Err((name, why)) = shadows.open(lane).await? {
+        return Err(Error::new(format!("Migration {name} fails when the migrations run from scratch: {why}")));
+    }
+    shadows.taint(lane);
+    let mut locks = crate::locks::Files::new(shadows.db(lane)).await?;
+    let mut out = Vec::new();
+    for sql in texts {
+        let file = Migration { name: "plan".into(), time: String::new(), path: PathBuf::new(), sql: sql.clone() };
+        match run_on(shadows, lane, &mut locks, &file).await? {
+            Ok(found) => out.push(found),
+            Err(_) => break,
+        }
+    }
+    Ok(out)
+}
+
 /// What each pending migration does, run on a replay of what the database ran, then each in turn:
 /// the locks it holds that block writes to a table with rows while it reads them all (Postgres and
 /// MySQL); what it drops, with what `target` holds of it; and on Postgres and MySQL, each constraint
@@ -7424,8 +7488,7 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
     }
     shadows.taint(lane);
     let d = shadows.db(lane).dialect();
-    // On MySQL, where a change is a migration per statement, a table a pending one made has no rows.
-    let mut made = BTreeSet::new();
+    let mut locks = crate::locks::Files::new(shadows.db(lane)).await?;
     let alterer = crate::diff::alterer(shadows.db(lane)).await.ok();
     let mut before = crate::diff::read(shadows.db(lane)).await.ok();
     // The schema the target has, the one its migrations left: what is not in it has no rows there.
@@ -7453,19 +7516,7 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
     let mut out = Vec::new();
     let mut change = crate::lint::Change::new(crate::lint::read(shadows.db(lane), true).await?);
     for (k, m) in pending.iter().enumerate() {
-        let pg_cron = shadows.before(lane, &m.sql).await?;
-        let watched = match crate::held::written(&m.sql, d) {
-            Ok(()) => match crate::held::readable(shadows.db(lane)).await {
-                Ok(()) => crate::locks::run_watched(shadows.db(lane), m).await,
-                Err(e) => Err(e),
-            },
-            Err(e) => Err(e),
-        };
-        let watched = match watched {
-            Ok(found) => shadows.after(lane, pg_cron, Ok(())).await?.map(|()| found),
-            Err(e) => shadows.after(lane, pg_cron, Err(e)).await?.map(|()| Default::default()),
-        };
-        let watched = match watched {
+        let watched = match run_on(shadows, lane, &mut locks, m).await? {
             Ok(found) => found,
             // The check already ran each pending migration, so one that fails here failed for the
             // moment (another session's lock, a lost connection): it and the ones after it, which
@@ -7475,13 +7526,10 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
                 break;
             }
         };
-        if d == Dialect::Mysql {
-            crate::locks::mysql_make_tables(&m.sql, &mut made);
-        }
-        let watched = watched.without(&made);
         let names = name_changes(&m.sql, d);
         let mut rebuilt = Vec::new();
-        out.extend(watched.hazards.into_iter().chain(watched.unknown).map(|h| (m.name.clone(), Finding::said(h.what))));
+        out.extend(watched.hazards.into_iter().chain(watched.told).map(|h| (m.name.clone(), Finding { unsaid: Some(h.table).filter(|t| watched.unsaid.contains(t)), ..Finding::said(h.what) })));
+        out.extend(watched.unknown.into_iter().map(|h| (m.name.clone(), Finding::said(h.what))));
         let after = crate::diff::read(shadows.db(lane)).await.ok();
         if let (Some(from), Some(to), Some(alterer), Some(here)) = (&before, &after, &alterer, &here) {
             let (lost, narrowed, kept) = losses(from, to, alterer.as_ref(), &m.sql, d, &names);
@@ -7706,7 +7754,7 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
             if let Some((query, repeats)) = recollated {
                 match read_rows(target, query, repeats).await {
                     RowRead::Clean => {}
-                    RowRead::Broken { n, query, repeats } => out.push((m.name.clone(), Finding { what: format!("fails on this database: {} under its columns' new collation", broke(check, n, repeats, true)), fails: true, query: Some(query), breaks: None })),
+                    RowRead::Broken { n, query, repeats } => out.push((m.name.clone(), Finding { what: format!("fails on this database: {} under its columns' new collation", broke(check, n, repeats, true)), fails: true, query: Some(query), breaks: None, unsaid: None })),
                     RowRead::Unread(why) => out.push((m.name.clone(), unchecked(check, &why))),
                 }
                 continue;
@@ -7745,7 +7793,7 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
             let read = if held { broken_rows(target, shadows.db(lane), check).await } else { RowRead::Clean };
             match (why, read) {
                 (None, RowRead::Clean) => {}
-                (None, RowRead::Broken { n, query, repeats }) => out.push((m.name.clone(), Finding { what: format!("fails on this database: {}", broke(check, n, repeats, true)), fails: true, query: Some(query), breaks: None })),
+                (None, RowRead::Broken { n, query, repeats }) => out.push((m.name.clone(), Finding { what: format!("fails on this database: {}", broke(check, n, repeats, true)), fails: true, query: Some(query), breaks: None, unsaid: None })),
                 (None, RowRead::Unread(why)) => out.push((m.name.clone(), unchecked(check, &why))),
                 (Some(why), RowRead::Broken { n, query, repeats }) => {
                     let mut f = unchecked(check, &format!("{why}; {} as they stand", broke(check, n, repeats, false)));
@@ -7761,7 +7809,7 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
     }
     for (k, f) in change.added() {
         let m = &pending[k];
-        let allowed = crate::lint::allowed_in(&m.sql).contains(&f.rule);
+        let allowed = crate::lint::allowed_in(&m.sql, d).contains(&f.rule);
         if allowed && !f.rule.blocks() {
             continue;
         }
@@ -8107,7 +8155,7 @@ fn folded(name: &str, d: Dialect) -> String {
 }
 
 /// A dotted name's parts, each as the database keeps it: `billing."Logs"` is `billing` and `Logs`.
-fn name_parts(name: &str, d: Dialect) -> Vec<String> {
+pub(crate) fn name_parts(name: &str, d: Dialect) -> Vec<String> {
     let (mut parts, mut at, mut quote) = (Vec::new(), 0, None);
     for (k, ch) in name.char_indices() {
         match quote {
@@ -11622,6 +11670,19 @@ fn allowed_notes(added: &[crate::lint::Found]) -> Vec<String> {
     added.iter().filter(|f| f.rule.blocks()).map(|f| format!("  {} adds {}: {} ({}, allowed by --allow)", paint("yellow", "!"), f.rule.one(), f.shown, f.rule.name())).collect()
 }
 
+/// What a lock that blocks writes costs, and how to change a column's type without the copy: said by
+/// `migrate new`'s refusal and a dry run's alike.
+#[cfg(feature = "cli")]
+const WRITES_WAIT: &str = "On a large table, writes wait until it finishes.";
+#[cfg(feature = "cli")]
+const COPY_BY_HAND: &str = "To avoid copying the table, add a new column, fill it in batches, then swap the two, each in its own migration.";
+
+/// Whether what a lock is held for (a [`Hazard`](crate::locks::Hazard)'s `what`) copies the table.
+#[cfg(feature = "cli")]
+fn copies(what: &str) -> bool {
+    what.starts_with("rewrites ")
+}
+
 /// The refusal of a migration that holds a lock blocking writes to a table with rows while it
 /// reads them all, which `--blocking` accepts.
 #[cfg(feature = "cli")]
@@ -11635,9 +11696,9 @@ fn lock_problem(hazards: &[crate::locks::Hazard], asked: &Asked, choices: &Choic
     if hazards.len() > 1 {
         problem = problem.lines(hazards.iter().map(|h| format!("    It {}", h.what)));
     }
-    problem = problem.note("On a large table, writes wait until it finishes.");
-    if hazards.iter().any(|h| h.what.starts_with("rewrites ")) {
-        problem = problem.note("To avoid copying the table, add a new column, fill it in batches, then swap the two, each in its own migration.");
+    problem = problem.note(WRITES_WAIT);
+    if hazards.iter().any(|h| copies(&h.what)) {
+        problem = problem.note(COPY_BY_HAND);
     }
     let blocking = Choices { blocking: true, ..choices.clone() };
     problem.fix("Allow blocking writes if the table is small", &[&create_command(asked, &blocking, &[], &[])])
@@ -12433,11 +12494,13 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
         };
         let run_pieces = async |db: &mut Db, sqls: Vec<String>| -> Result<(Option<String>, crate::locks::Watched), Error> {
             let mut watched = crate::locks::Watched::default();
+            let mut locks = crate::locks::Files::new(db).await?;
             for sql in sqls {
                 let file = Migration { name: "plan".into(), time: String::new(), path: PathBuf::new(), sql };
-                match crate::locks::run_watched(db, &file).await {
+                match locks.run(db, &file).await {
                     Ok(found) => {
                         watched.hazards.extend(found.hazards);
+                        watched.told.extend(found.told);
                         watched.unknown.extend(found.unknown);
                     }
                     Err(e) => return Ok((Some(e.message), watched)),
@@ -12449,11 +12512,6 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
         let pg_cron = shadows.before(c, &planned).await?;
         let (mut failed, mut watched) = run_pieces(shadows.db(c), pieces(&split, &plan)).await?;
         failed = shadows.after(c, pg_cron, failed.map_or(Ok(()), |e| Err(Error::new(e)))).await?.err().map(|e| e.message);
-        // On MySQL each statement is a file of its own: a table an earlier one made has no rows.
-        if d == Dialect::Mysql {
-            let made = crate::locks::mysql_tables_made(plan.runnable().map(String::as_str));
-            watched = watched.without(&made);
-        }
         let wanted = match shadows.lines(a).await? {
             Ok(lines) => lines,
             Err((_, e)) => return Ok(Err(vec![fails_problem(target_name, e)])),
@@ -12498,12 +12556,12 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
                 }
             }
         }
-        if !watched.hazards.is_empty() && !choices.blocking && failed.is_none() && reached == wanted {
+        let refuses = !choices.blocking && failed.is_none() && reached == wanted;
+        if refuses && !watched.hazards.is_empty() {
             return Ok(Err(vec![lock_problem(&watched.hazards, &asked, choices)]));
         }
-        for h in watched.hazards.iter().chain(&watched.unknown) {
-            notes.push(format!("  {} {}", paint("yellow", "!"), h.what));
-        }
+        // A table renamed on Postgres holds its lock through the file the rename heads.
+        let renames_first = d == Dialect::Postgres && !dsql && !moves.is_empty();
         let mut texts = match split {
             Some(mut files) => {
                 // The moves first, in a file of their own where the first is an index built
@@ -12525,6 +12583,27 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
                 plan_files(&plan, if dsql { Dialect::Mysql } else { d })
             }
         };
+        // Each file says at its top what it blocks, for who reviews it and for the dry run, which holds
+        // it to that: so what it blocks is read here as the dry run reads it, off the files themselves.
+        if renames_first || !watched.told.is_empty() || (choices.blocking && !watched.hazards.is_empty()) {
+            let blocked = blocked_by(&mut shadows, files, &texts).await?;
+            let hazards: Vec<_> = blocked.iter().flat_map(|found| found.hazards.iter().cloned()).collect();
+            if refuses && !hazards.is_empty() {
+                return Ok(Err(vec![lock_problem(&hazards, &asked, choices)]));
+            }
+            for (text, found) in texts.iter_mut().zip(&blocked) {
+                let tables = found.hazards.iter().filter(|_| choices.blocking).chain(&found.told).map(|h| h.table.as_str());
+                text.insert_str(0, &crate::locks::blocks_lines(tables).iter().map(|l| format!("{l}\n")).collect::<String>());
+            }
+            // One that fails partway leaves the rest unread, as the run before it said them.
+            if blocked.len() == texts.len() {
+                watched.hazards = hazards;
+                watched.told = blocked.into_iter().flat_map(|found| found.told).collect();
+            }
+        }
+        for h in watched.hazards.iter().chain(&watched.told).chain(&watched.unknown) {
+            notes.push(format!("  {} {}", paint("yellow", "!"), h.what));
+        }
         // The allowance is for this plan. Any of its files can introduce the finding, including
         // a later statement split off for MySQL's implicit commits or a lock-safe Postgres change.
         if crate::lint::allowed() && !broken.is_empty() {

@@ -4,7 +4,7 @@
 import { appPackage } from "./app-package.ts";
 import { BUN_BINARY, binaryText, floatText } from "./bun-binary.ts";
 import { describesColumns } from "./bun-version.ts";
-import { checkedOut, whileRunning } from "./cancel.ts";
+import { checkedOut, going, whileRunning } from "./cancel.ts";
 import { EFFECT_SQL, type AbortSignal, type AnyClient, type EffectSql } from "./definition.ts";
 import type { Load } from "./postgres-live.ts";
 import { textOf } from "./postgres-values.ts";
@@ -180,8 +180,8 @@ async function onPostgresJs(c: AnyClient, q: Q, bound: Bound): Promise<unknown[]
 
 /** A postgres.js query's rows, each value the server's text. */
 export async function jsTexts(query: AnyClient): Promise<JsRows> {
-  if (ownParsers(query)) return await query.values().parsers(() => keepText).transform(false);
-  const raw = await query.raw();
+  if (ownParsers(query)) return await going(query.values().parsers(() => keepText).transform(false));
+  const raw = await going(query.raw());
   for (const row of raw) {
     // A row transform runs on `.raw()` rows too, and may leave them no array of each value's bytes.
     if (!Array.isArray(row) || row.some((v) => v !== null && !(v instanceof Uint8Array))) throw new TypeError("Reylo cannot read this postgres.js client's rows: its transform.row rewrites every row. Run Reylo's queries on a postgres() instance without transform.row, or on postgres.js 4.2 or later.");
@@ -422,19 +422,17 @@ async function onBun(c: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
   const text = sent(q, bound.text);
   const pending = c.unsafe(text, values);
   if (!reads || typeof pending?.raw !== "function") {
-    const rows: Record<string, unknown>[] = await pending;
+    const rows: Record<string, unknown>[] = await going(pending);
     if (!rows.length) return [];
-    // One value per row has a name the server made up.
-    const mine = columnNames(q);
-    const names = mine.length ? mine : Object.keys(rows[0]!);
+    const mine = columnNames(q), names = Object.keys(rows[0]!);
     // A query defined by hand without its columns gets each value as Bun gave it, since nothing names its type.
-    if (!q.row) return rows.map((row) => rowBy(q, names as string[])(names.map((n) => row[n!])));
-    return fromTexts(q, rows.map((row) => names.map((n, i) => bunText(row[n!], q.oids?.[i], n))), names.map((name) => ({ name: name!, dataTypeID: 0 })), c, async () => [], bound, false, true);
+    if (!q.row) return rows.map((row) => rowBy(q, names)(names.map((n) => row[n])));
+    return fromTexts(q, rows.map((row) => names.map((n) => bunText(row[n], q.oids?.[mine.length > 1 ? mine.lastIndexOf(n) : 0], n))), names.map((name) => ({ name, dataTypeID: 0 })), c, async () => [], bound, false, true);
   }
   const ask = async (query: AnyClient, binary: boolean) => {
     // A query without parameters runs as a simple query, whose results are text on every run.
     if (!binary) query.simple?.();
-    const raw: (Uint8Array | null)[][] & { columns?: { name: string; type: number }[] } = await query.raw();
+    const raw: (Uint8Array | null)[][] & { columns?: { name: string; type: number }[] } = await going(query.raw());
     if (!Array.isArray(raw.columns)) throw new TypeError("Reylo cannot read this Bun.sql client's rows: its .raw() result describes no columns, which Bun 1.4.4 and later do.");
     const fields = raw.columns.map((f) => ({ name: f.name, dataTypeID: f.type }));
     return { fields, rows: raw.map((row) => row.map((v, i) => v && (binary && BUN_BINARY.has(fields[i]!.dataTypeID) ? binaryText(fields[i]!.dataTypeID, v, fields[i]!.name) : utf8(v)))) };

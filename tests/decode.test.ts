@@ -6,7 +6,7 @@ import { bunSql, pgPool as textPool } from "./stand-ins.ts";
 import { arrayReader } from "../src/postgres-values.ts";
 import type { EngineType } from "../src/engine-type.ts";
 import { jsonNumbers } from "../src/render.ts";
-import { readsExactJson, type Columns } from "../src/values.ts";
+import { holdsDecimal, type Columns } from "../src/values.ts";
 import { checked } from "./descriptors.ts";
 
 // Fakes of the Postgres drivers that decode as the real ones do (checked against
@@ -93,7 +93,7 @@ const columns: Columns = [
   ["big", "int8"], ["at", "timestamptz"], ["wall", "timestamp"], ["day", "date"], ["doc", "json"], ["bytes", "bytes"], ["flag", "bool"], ["boxes", "box[]", ";"], ["shapes", "text[]", ":"], ["embedding", "vector"], ["embeddings", "vector[]"], ["prefs", "hstore"], ["history", "hstore[]"], ["nothing", "text[]"],
 ];
 
-// The catalog, as decode.ts reads it: [array oid, element's base oid, a row type's array (kept as
+// The catalog, as src/postgres-live.ts reads it: [array oid, element's base oid, a row type's array (kept as
 // text), delimiter, element oid, base type's name], for a type or an array type it asks about.
 function database() {
   const db = {
@@ -520,7 +520,7 @@ test("Bun.sql: a whole float past 2^53 is a number, and a decimal in a document 
   const doc = checked({ type: "object", properties: { total: { type: "number", format: "decimal" }, note: { type: "string" } } });
   for (const [type, value] of [[doc, { total: 12345678901234567890.1, note: "5" }], [{ kind: "array", element: { type: doc }, label: "_json" } as EngineType, [{ total: 19.9 }]]] as const) {
     const of: QueryModule<"postgres"> = { ...probe, columns: [["doc", type === doc ? "json" : "json[]"]], nonFinite: [jsonNumbers(type)!] };
-    assert.ok(readsExactJson([jsonNumbers(type)!]), "the plan reads a decimal");
+    assert.ok(holdsDecimal(jsonNumbers(type)!), "the plan reads a decimal");
     await assert.rejects(async () => execute(bunSql("postgres", () => [{ doc: value }]), of, { id: 1 }), /holds, inside its JSON at \/(0\/)?total, the decimal [\d.]+, whose digits were read as a JavaScript number before Reylo could read their text/);
   }
   // Beside it, a document with no decimal is as Bun gave it, a string that reads as another value too.

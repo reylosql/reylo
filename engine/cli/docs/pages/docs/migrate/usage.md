@@ -621,6 +621,21 @@ $ reylo migrate new widen_amount --blocking
   ! rewrites payments, copying every row while it blocks reads and writes to it
 ```
 
+Passing `--blocking` writes a `-- blocks writes:` line at the top of the file:
+
+`20261104150000_widen_amount.sql`:
+
+```sql
+-- blocks writes: payments
+alter table payments alter column amount type bigint;
+```
+
+Without that line, `reylo migrate deploy --dry-run` exits 1 on Postgres and MySQL when a migration blocks writes while reading every row:
+
+- For small tables, add one comment per table for table copies, plain indexes, or checks added without `not valid`.
+- Table names may be schema-qualified or bare, quoted or unquoted, and sit in any `--` comment.
+- Real deploys, uncertain locks, and tables created by earlier pending migrations never ask. If a new table takes an existing table's name, blocking it still fails. Adding comments leaves the lock checksum unchanged.
+
 On a large table, writes wait for as long as the copy takes. To avoid copying the table, add a new column and backfill it in batches. Swap the two in a later migration.
 
 ### Partitioning a table

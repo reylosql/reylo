@@ -5,7 +5,7 @@ import type { Codecs } from "../src/codecs.ts";
 import type { EngineType } from "../src/engine.ts";
 import { analysisWithNestedArrays } from "../src/engine-type.ts";
 import { jsonNumbers, orNull, renderParamType, renderType } from "../src/render.ts";
-import { columnKind, exactJson, numbersInJson, readsExactJson, type Dialect, type JsonNumbers } from "../src/values.ts";
+import { columnKind, exactJson, holdsDecimal, numbersInJson, type Dialect, type JsonNumbers } from "../src/values.ts";
 import { array, checked, enumOf, field, lite, my, oneOf, pg, record } from "./descriptors.ts";
 
 // A table's row type as the engine renders it once the catalog gave its columns.
@@ -365,9 +365,8 @@ test("a decimal inside JSON is typed and read as a decimal column is, its digits
   assert.ok(Array.isArray(exactJson(deep)));
   assert.throws(() => numbersInJson(exactJson(`{"n" : 1.50, "deep" : ${deep}}`), { keys: [["n", "decimal"]] }, "doc"), /the decimal 1\.5, whose digits were read as a JavaScript number/);
   // Only a query whose documents hold a decimal reads them with their numbers' texts.
-  assert.equal(readsExactJson([null, at]), true);
-  assert.equal(readsExactJson([null, { keys: [["big", "integer"]] }]), false);
-  assert.equal(readsExactJson(undefined), false);
+  assert.equal(holdsDecimal(at), true);
+  assert.equal(holdsDecimal({ keys: [["big", "integer"]] }), false);
 });
 
 // JSON alternatives' plans and types, which the Rust emitter (engine/cli/src/ts_module.rs) holds to the same file.
