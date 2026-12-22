@@ -176,7 +176,7 @@ await migrate(pool, { driftCheck: false });
 How `migrate()` runs:
 
 - **WebAssembly engine:** Passing a client runs the same deploy as the CLI in WebAssembly for Node, Bun, and Deno ([Postgres](https://reylo.dev/docs/migrate/postgres#programmatic-api), [MySQL](https://reylo.dev/docs/migrate/mysql#programmatic-api), and [SQLite](https://reylo.dev/docs/migrate/sqlite#programmatic-api)). Connect directly on Postgres and MySQL, never through a transaction pooler. On Postgres, known transaction poolers (Neon `-pooler`, Supabase port 6543, Prisma Postgres `pooled.db.prisma.io`, PlanetScale port 6432, and Xata `-pooler`) are refused before connecting, and a run through any other that keeps its lock fails at the end and names the `pg_terminate_backend` query to clear it.
-- **Bundled vs. on-disk migrations:** Reylo's Vite, Rollup, Rolldown, esbuild, Next.js (`withReylo`), webpack, and Rspack plugins bundle your migrations when you pass a client. Unbundled setups, externalized `reylo`, and `migrate()` / `migrate({ url })` read `reylo/` or [`dir`](https://reylo.dev/docs/configuration#dir) from disk at run time across all dialects, including SQL Server (preview).
+- **Bundled vs. on-disk migrations:** Reylo's Vite, Rollup, Rolldown, esbuild, Bun, Next.js (`withReylo`), webpack, and Rspack plugins bundle your migrations when you pass a client. Unbundled setups, externalized `reylo`, and `migrate()` / `migrate({ url })` read `reylo/` or [`dir`](https://reylo.dev/docs/configuration#dir) from disk at run time across all dialects, including SQL Server (preview).
 
 A bundle embeds migrations from the project it's built in. To bundle another package's migrations in a monorepo, pass `project` to the plugin:
 
