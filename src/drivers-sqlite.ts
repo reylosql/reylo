@@ -2,6 +2,7 @@
 // class as a JavaScript value, by place where it can, and the statement's own readers hold it to
 // its column's type. A driver never mutates the app's database or changes its other statements.
 import { withoutEmptyStatements } from "./empty-statements.ts";
+import { going } from "./cancel.ts";
 import { EFFECT_SQL, type AnyClient, type EffectSql } from "./definition.ts";
 import { columnNames, refuseAt, rowBy, rowsOf, sent, type Batcher, type Bound, type Driver, type Statement } from "./statement.ts";
 import { DecodeError } from "./values.ts";
@@ -298,7 +299,7 @@ export const bunSqlite: Driver<"sqlite"> = {
   dialect: "sqlite",
   label: "a Bun.sql client",
   is: (c) => typeof c.unsafe === "function" && typeof c.commitDistributed === "function",
-  run: async (c, q, bound) => read(q, await c.unsafe(sent(q, bound.text), bound.values), () => undefined),
+  run: async (c, q, bound) => read(q, await going(c.unsafe(sent(q, bound.text), bound.values)), () => undefined),
 };
 
 /** Effect SQL's SQLite clients, as effect(query, params) from reylo/effect passes them (src/effect.ts). */

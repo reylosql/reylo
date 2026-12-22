@@ -9,10 +9,12 @@ import { sqlite } from "../sqlite-kind.ts";
 export type Client = { prepare(sql: string): unknown; exec(sql: string): Promise<unknown>; all(...args: any[]): Promise<unknown[]>; readonly reconnect?: never; getDatabaseInstance?: never };
 
 const own = sqlite((c, sql) => c.exec(sql));
+/** Whether a transaction is open: a database says so, and the handle transactionAsync() gives says whether its own still is. */
+const within = (c: AnyClient) => !!(c.inTransaction ?? c.open);
 const kind: Kind = {
   ...own,
   driver,
-  within: (c) => !!c.inTransaction,
+  within,
   // Its own transaction (0.8 and later) keeps the database's other calls waiting, one the app makes on
   // the database itself included. It waits for the app's own transactionAsync(), and refuses to open
   // inside a transaction the app opened in SQL.
@@ -23,7 +25,8 @@ const kind: Kind = {
     } catch (error) {
       if (started || !/within a transaction/.test((error as Error)?.message)) throw error;
     }
-    return own.begin(c, f, gone);
+    // Inside one, the savepoint goes at once: after a rollback of the app's, it would open a transaction that nothing ends.
+    return (within(c) ? own.nest : own.begin)(c, f, gone);
   },
 };
 

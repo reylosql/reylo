@@ -486,6 +486,34 @@ test("pg: once the app has rolled back, a call that waited and the rest of a nes
   }
 });
 
+test("Turso: a nested transaction nobody awaited, which the app's rollback went ahead of, leaves none open on the database", async () => {
+  const { reylo } = await import("../src/adapters/turso.ts");
+  const { connect } = await import(createRequire(join(DRIVERS, "x.js")).resolve("@tursodatabase/database"));
+  const db = await connect(":memory:");
+  await db.exec(SCHEMA);
+  const { add } = queries("sqlite");
+  // The app's own fails at once, and as the nested one's first statement answers.
+  for (const early of [true, false]) {
+    let nested: Promise<unknown> | undefined;
+    await assert.rejects(db.transactionAsync(async (tx: any) => {
+      await new Promise<void>((answered) => {
+        nested = reylo(tx).transaction(async (t) => {
+          await t.run(add, { id: 1, name: "left" }).finally(answered);
+          await t.run(add, { id: 2, name: "left" });
+        });
+        nested.catch(() => {});
+        if (early) answered();
+      });
+      throw boom;
+    })(), boom);
+    await Promise.allSettled([nested]);
+    await db.transactionAsync((tx: any) => reylo(tx).run(add, { id: 3, name: "kept" }))();
+    assert.equal((await db.all("select name from t where id = 3")).length, 1);
+    await db.exec("delete from t");
+  }
+  await db.close();
+});
+
 for (const name of ["postgres", "postgres-3"]) {
   test(`${name}: on a reserved connection a call is sent as it is made, ahead of a rollback the app sends at once`, { skip: pgLive }, async () => {
     const db = await postgresDatabase("reylo_adapters_reserved", SCHEMA);

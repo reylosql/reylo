@@ -15,11 +15,15 @@ const held = (c: AnyClient): object => c.info ?? c;
 const driver: Driver<"mysql"> = {
   ...mariadb,
   async run(c, q, bound) {
-    const rows = await mariadb.run!(c, q, bound), key = held(c);
-    let texts = ran.get(key);
-    if (!texts || texts.size > 255) ran.set(key, (texts = new Set()));
-    texts.add(sent(q, bound.text));
-    return rows;
+    try {
+      return await mariadb.run!(c, q, bound);
+    } finally {
+      // One that failed as it ran is prepared too.
+      const key = held(c);
+      let texts = ran.get(key);
+      if (!texts || texts.size > 255) ran.set(key, (texts = new Set()));
+      texts.add(sent(q, bound.text));
+    }
   },
 };
 /** mariadb sends a statement it holds prepared at once, and any other's EXECUTE only when its PREPARE answers, so that a later one could overtake it. */
