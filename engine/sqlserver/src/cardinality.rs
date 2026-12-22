@@ -39,12 +39,23 @@ use sqlparser::ast::{BinaryOperator, DataType, ExactNumberInfo, Expr, FromTable,
 /// hypothetical, its included columns left out. Only a user table of this database has keys here:
 /// a view or a synonym has none of its own, and a name with a database part has an object id of
 /// that database's.
-pub const UNIQUE_KEYS: &str = "select i.index_id, c.name, type_name(c.system_type_id), c.collation_name from sys.indexes i \
+///
+/// Then, with no index's id, each CHECK of the table that holds of every row it holds
+/// ([`crate::nulls::checked`]): enabled, trusted (not added or enabled again `WITH NOCHECK`, which
+/// leaves the rows there unchecked) and enforced on a replication agent's writes too. Its row is
+/// NULL, its definition, and the table's columns with their system types' names as JSON, which say
+/// what its comparisons mean.
+pub const UNIQUE_KEYS: &str = "select x.index_id, x.name, x.type, x.collation from ( \
+    select i.index_id, ic.key_ordinal, convert(nvarchar(max), c.name) collate database_default as name, convert(nvarchar(max), type_name(c.system_type_id)) collate database_default as type, c.collation_name as collation from sys.indexes i \
     join sys.index_columns ic on ic.object_id = i.object_id and ic.index_id = i.index_id \
     join sys.columns c on c.object_id = ic.object_id and c.column_id = ic.column_id \
     where i.object_id = object_id(@P1) and parsename(@P1, 3) is null and parsename(@P1, 4) is null and objectproperty(i.object_id, 'IsUserTable') = 1 \
     and i.is_unique = 1 and i.has_filter = 0 and i.is_disabled = 0 and i.is_hypothetical = 0 and ic.is_included_column = 0 \
-    order by i.index_id, ic.key_ordinal";
+    union all select null, null, k.definition collate database_default, \
+      (select c.name as n, type_name(c.system_type_id) as t from sys.columns c where c.object_id = k.parent_object_id for json path) collate database_default, null from sys.check_constraints k \
+    where k.parent_object_id = object_id(@P1) and parsename(@P1, 3) is null and parsename(@P1, 4) is null and objectproperty(k.parent_object_id, 'IsUserTable') = 1 \
+    and k.is_disabled = 0 and k.is_not_trusted = 0 and k.is_not_for_replication = 0 \
+    ) x order by x.index_id, x.key_ordinal";
 
 /// Whether an INSERT into the table `@P1` names may be left with no row: its table has a unique
 /// index that ignores a duplicate rather than refuse it, or the name is no user table of this
@@ -111,6 +122,13 @@ fn lone_select(q: &Query) -> Option<&Select> {
     }
 }
 
+/// The table a lookup reads or writes, as the statement names it, which [`UNIQUE_KEYS`] is
+/// asked of: one its WHERE may bound by a key.
+pub(crate) fn looked_up(statement: &Statement) -> Option<String> {
+    let (TableFactor::Table { name, args: None, .. }, Some(_)) = lookup_table(statement)? else { return None };
+    (!is_cte(statement, name)).then(|| name.to_string())
+}
+
 /// The unique keys of the table a lookup reads, and whether the table an INSERT writes ignores
 /// duplicates, asked where the statement is one.
 pub fn keys(statement: &Statement, host: &Host) -> Lazy<Keys> {
@@ -123,11 +141,8 @@ pub fn keys(statement: &Statement, host: &Host) -> Lazy<Keys> {
         };
         return Some(Keys { keys: Vec::new(), ignores_duplicates: ignores });
     }
-    let Some((TableFactor::Table { name, args: None, .. }, Some(_))) = lookup_table(statement) else { return Some(Keys::default()) };
-    if is_cte(statement, name) {
-        return Some(Keys::default());
-    }
-    let rows = match host.query(UNIQUE_KEYS, vec![json!(name.to_string())], Scope::Statement)? {
+    let Some(table) = looked_up(statement) else { return Some(Keys::default()) };
+    let rows = match host.query(UNIQUE_KEYS, vec![json!(table)], Scope::Statement)? {
         Ok(rows) => rows,
         Err(_) => return Some(Keys::default()),
     };

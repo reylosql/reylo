@@ -1,0 +1,5 @@
+collation.sql: many () -> { name: varchar(≤10)? }
+exchanged_boolean.sql: many () -> { name: varchar(≤10)? }
+exchanged_integer.sql: many () -> { name: varchar(≤10)? }
+exchanged_not_null.sql: many () -> { nick: varchar(≤10)? }
+exchanged_null_test.sql: many () -> { name: varchar(≤10)? }

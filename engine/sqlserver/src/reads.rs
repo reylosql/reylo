@@ -26,6 +26,17 @@ use sqlparser::ast::{DeclareType, Expr, FromTable, FunctionArg, FunctionArgExpr,
 /// lock's grain (`rowlock`), skip locked rows (`readpast`) or take no lock (`nolock`).
 pub(crate) const HELD: &[&str] = &["holdlock", "serializable", "repeatableread", "updlock", "xlock", "tablockx"];
 
+/// Whether a table's hints read rows no transaction has committed: SQL Server writes a row before it
+/// tests a CHECK, so one the CHECK refuses is there to read until the write that made it is undone.
+pub(crate) fn uncommitted(hints: &[Expr]) -> bool {
+    hints.iter().filter_map(named).any(|hint| ["nolock", "readuncommitted"].iter().any(|h| hint.value.eq_ignore_ascii_case(h)))
+}
+
+/// Whether a statement sets the isolation level every read after it reads such rows under.
+pub(crate) fn sets_uncommitted(statement: &Statement) -> bool {
+    matches!(statement, Statement::Set(Set::SetTransaction { modes, .. }) if modes.contains(&TransactionMode::IsolationLevel(TransactionIsolationLevel::ReadUncommitted)))
+}
+
 /// The table functions that read another server's data or a file.
 pub(crate) const OUTSIDE: &[&str] = &["openquery", "openrowset", "opendatasource"];
 

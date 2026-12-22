@@ -39,3 +39,6 @@ alter table notes nocheck constraint notes_body;
 insert into notes values (1, 'x', null);
 create table pairs (id int not null primary key, kind varchar(10) not null, extra varchar(10) null, val varchar(10) null, check (kind <> 'a' or extra <> 'x' or val is not null));
 insert into pairs values (1, 'a', null, null), (2, 'a', 'y', null);
+-- A table with no key.
+create table events (kind varchar(10) not null, name nvarchar(20) null, constraint events_name check (kind <> 'service' or name is not null));
+insert into events values ('service', N'e'), ('other', null);
