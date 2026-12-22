@@ -380,8 +380,8 @@ struct AnalysisPlace {
     database: Option<(String, Engine)>,
     base: PathBuf,
     project: Option<Box<Project>>,
-    /// A session for each package whose files it has analyzed, opened on the SQLite engines that
-    /// package's app runs on, as packages that take one project from above share its place.
+    /// One server session at the project's root. Only SQLite needs a session per package,
+    /// since packages sharing one project can run different SQLite engines.
     sessions: HashMap<PathBuf, Opened>,
 }
 
@@ -471,6 +471,14 @@ impl Job for AnalyzeJob {
         Analyzer { events, place: None }
     }
 
+    fn disconnect(worker: &mut Analyzer) {
+        if let Some(place) = &mut worker.place {
+            if !matches!(place.database, Some((_, Engine::Sqlite))) {
+                place.sessions.clear();
+            }
+        }
+    }
+
     fn root(&self) -> &Path {
         match self {
             Self::Register { place, .. } | Self::Statement { place, .. } => &place.root,
@@ -514,9 +522,12 @@ impl Analyzer {
     fn analyze(&mut self, runtime: &tokio::runtime::Runtime, uri: String, key: PlaceId, text: String, epoch: u64, turn: Turn) {
         let Some(place) = self.place.as_mut().filter(|p| p.id == key) else { return };
         let Some((url, name)) = place.database.clone() else { return };
-        // The package of the file, whose app's SQLite engines its statements are read with.
-        let env: HashMap<String, String> = std::env::vars_os().map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned())).collect();
-        let app = path_of(&uri).and_then(|path| project::package_dir(path.parent()?, &env)).unwrap_or_else(|| place.base.clone());
+        let app = if name == Engine::Sqlite {
+            let env: HashMap<String, String> = std::env::vars_os().map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned())).collect();
+            path_of(&uri).and_then(|path| project::package_dir(path.parent()?, &env)).unwrap_or_else(|| place.base.clone())
+        } else {
+            place.base.clone()
+        };
         if !place.sessions.contains_key(&app) {
             let opened = runtime.block_on(async { tokio::time::timeout(TIMEOUT, Session::open(name, &url, &place.base, &app)).await });
             match opened {
@@ -681,6 +692,12 @@ impl Job for ReadJob {
 
     fn worker(events: Sender<Event>) -> Reader {
         Reader { events, place: None }
+    }
+
+    fn disconnect(worker: &mut Reader) {
+        if let Some(place) = &mut worker.place {
+            place.db = None;
+        }
     }
 
     fn root(&self) -> &Path {

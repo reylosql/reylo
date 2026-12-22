@@ -1,0 +1,12 @@
+create table users (address text not null);
+comment on constraint users_address_not_null on users is 'required';
+create table labels (value text not null);
+alter table labels rename constraint labels_value_not_null to label_name_not_null;
+create table serials (user_id integer generated always as identity (sequence name user_seq) constraint user_id_not_null not null);
+create type record_t as (a text);
+create table more of record_t (a with options constraint first_name_not_null not null);
+create table before_move (b text constraint before_move_not_null not null);
+alter table before_move rename to moved;
+create table p (id int, data int) partition by range(id);
+create table p1 partition of p default;
+alter table p1 add constraint special_name_not_null not null data;

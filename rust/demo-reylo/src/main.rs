@@ -135,9 +135,16 @@ async fn main() -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     let changed = set_post_status::Query { status: PostStatus::Published, id: 1 }.run(&mut *tx).await?;
     let published = get_post::Query { id: 1 }.run(&mut *tx).await?.expect("hello").status;
+    let by_label = posts_by_publication::Query { status: Publication::Published }.run(&mut *tx).await?;
+    let by_labels = posts_by_publications::Query { statuses: vec![Publication::Draft, Publication::Published] }.run(&mut *tx).await?;
     tx.rollback().await?;
     assert_eq!(published, PostStatus::Published);
-    println!("14. own param   {changed} changed, now {published:?}");
+    assert_eq!(by_label.iter().map(|p| p.id).collect::<Vec<_>>(), [1]);
+    assert_eq!(by_labels.iter().map(|p| p.id).collect::<Vec<_>>(), [1, 2]);
+    let codes = publication_codes::Query { status: post_statuses::Status::Published, statuses: vec![post_statuses::Status::Draft] }.run(&pool).await?;
+    assert_eq!(codes.code, "P");
+    assert_eq!(codes.codes, [Some(String::from("D"))]);
+    println!("14. own param   {changed} changed, now {published:?}, found by its label");
 
     let moods = user_moods::Query.run(&pool).await?;
     let mood: Option<Mood> = moods[1].mood;
@@ -563,6 +570,38 @@ async fn main() -> Result<(), sqlx::Error> {
     assert_eq!(ups[0].posts.len(), 2);
     assert_eq!(ups[0].posts[0].title.as_str(), "hello");
     assert!(ups[1].posts.is_empty());
+
+    // A composite field uses Postgres microseconds only on the wire, not in the result's JSON.
+    let at: sqlx::types::chrono::NaiveDateTime = "2026-12-31T23:59:59.999999999".parse().unwrap();
+    let data = event_times::S { at: Some(at), label: None };
+    assert_eq!(serde_json::to_value(&data).unwrap()["at"], "2026-12-31T23:59:59.999999999");
+    let times = event_times::Query { events: vec![event_times::Event { data }] }.run(&pool).await?;
+    let bound: sqlx::types::chrono::NaiveDateTime = sqlx::query_scalar("select $1::timestamp").bind(at).fetch_one(&pool).await?;
+    assert_eq!(times.len(), 1);
+    assert_eq!(times[0].at, Some(bound));
+
+    // Every member of a composite uses its row codec, even beside a range without Serialize.
+    let mut item = mixed_events::EventSlot {
+        details: Some(mixed_events::S { at: Some(at), label: None }),
+        span: Some(sqlx::postgres::types::PgRange::from(at..)),
+        hours: Some(sqlx::postgres::types::PgRange::from(at.time()..)),
+        raw: Some(vec![0, 255]),
+        score: Some(f64::INFINITY),
+        docs: Some(vec![Some(serde_json::json!({"id": 1}))]),
+    };
+    let mut partial = item.clone();
+    partial.docs = None;
+    let entries = vec![mixed_events::Entry { item: item.clone() }, mixed_events::Entry { item: partial }];
+    let mixed = mixed_events::Query { entries }.run(&pool).await?;
+    assert_eq!(mixed.len(), 2);
+    assert_eq!(mixed[0], mixed[1]);
+    assert_eq!(mixed[0].details.as_ref().unwrap().at, Some(bound));
+    assert_eq!(mixed[0].span, Some(sqlx::postgres::types::PgRange::from(bound..)));
+    assert_eq!(mixed[0].hours, Some(sqlx::postgres::types::PgRange::from(bound.time()..)));
+    assert_eq!(mixed[0].raw, item.raw);
+    assert_eq!(mixed[0].score, item.score);
+    item.docs = Some(vec![Some(serde_json::json!([1, 2]))]);
+    assert!(serde_json::to_string(&mixed_events::Entry { item }).unwrap_err().to_string().contains("array dimension"));
 
     // Extra types inside `::rows(…)`, including a multirange bound via JSON text.
     let ex_rows = read_extra_rows::Query {

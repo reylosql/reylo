@@ -49,6 +49,33 @@ async function analyze(root: string, env: Record<string, string>, sql: string, o
 
 const SELECT = "select id, name from users where id = :id";
 
+test("REYLO_REQUIRE_LIVE keeps verified cache hits but refuses both offline paths", async () => {
+  const { root, env } = project();
+  const live = { ...env, REYLO_REQUIRE_LIVE: "1" };
+  const first = await analyze(root, live, SELECT);
+  assert.ok(first.ok && first.source === "database");
+  const build = await Session.for(root, live);
+  const hit = await build.analyze(SELECT);
+  assert.ok(hit.ok && hit.source === "cache" && !hit.unverified);
+  await build.release();
+  const invalid = await analyze(root, { ...env, REYLO_REQUIRE_LIVE: "typo" }, SELECT);
+  assert.ok(!invalid.ok && invalid.message.includes("REYLO_REQUIRE_LIVE"));
+  renameSync(join(root, "app.db"), join(root, "gone.db"));
+  const next = await (await Session.for(root, live)).analyze(SELECT);
+  assert.ok(!next.ok && next.message.includes("REYLO_REQUIRE_LIVE"));
+  await build.close();
+  for (const url of [env, {}]) {
+    const normal = await Session.for(root, { ...url, REYLO_REQUIRE_LIVE: "0" });
+    const cached = await normal.analyze(SELECT);
+    assert.ok(cached.ok && cached.unverified);
+    const strict = await Session.for(root, { ...url, REYLO_REQUIRE_LIVE: "1" });
+    const refused = await strict.analyze(SELECT);
+    assert.ok(!refused.ok && refused.message.includes("REYLO_REQUIRE_LIVE"));
+    await normal.close();
+    await strict.close();
+  }
+});
+
 // A project file's command runs in the system's shell, cmd.exe on Windows, and these tests write theirs for a POSIX shell.
 const posixShell = process.platform === "win32" && "its command is written for a POSIX shell, and Windows runs it in cmd.exe";
 
@@ -962,8 +989,9 @@ test("an entry is named by its server and the URL's parameters that choose the d
     { case: "a ClickHouse database header before a bearer token", url: "clickhouse+http://127.0.0.1:8123/?http_header_X-ClickHouse-Database=analytics&access_token=secret", server: "clickhouse+http://@127.0.0.1:8123/?http_header_X-ClickHouse-Database=analytics" },
     { case: "a ClickHouse database header after a bearer token", url: "clickhouse+http://127.0.0.1:8123/?access_token=secret&http_header_X-ClickHouse-Database=analytics", server: "clickhouse+http://@127.0.0.1:8123/?http_header_X-ClickHouse-Database=analytics" },
     { case: "a bearer token alone", url: "clickhouse+http://127.0.0.1:8123/?access_token=secret", server: "clickhouse+http://@127.0.0.1:8123/" },
-    // SQL Server's database setting, in any case, as the engine reads it, which reylo-build reads no URL of either; its password never reaches a name.
-    { case: "a SQL Server database setting", url: "sqlserver://sa:secret@127.0.0.1:1433?Database=app&encrypt=true", server: "sqlserver://sa@127.0.0.1:1433?Database=app" },
+    // A SQL Server connection, named by the engine's reader of it the same in either spelling, which reylo-build reads neither of; its password never reaches a name.
+    { case: "a SQL Server database setting", url: "sqlserver://sa:secret@127.0.0.1:1433?Database=app&encrypt=true", server: "sqlserver://sa@127.0.0.1:1433/app" },
+    { case: "a SQL Server connection string", url: "Server=tcp:127.0.0.1,1433;Initial Catalog=app;User ID=sa;Password=secret", server: "sqlserver://sa@127.0.0.1:1433/app" },
   );
   const root = mkdtempSync(join(tmpdir(), "reylo-entry-names-"));
   writeFileSync(join(root, "package.json"), "{}");

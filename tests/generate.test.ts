@@ -46,8 +46,8 @@ function typecheck(root: string): string {
   return (r.stdout + r.stderr).trim();
 }
 
-function reylo(cwd: string, args: string[]) {
-  const r = spawnSync(process.execPath, [CLI, ...args], { cwd, encoding: "utf8", env: ENV });
+function reylo(cwd: string, args: string[], env: NodeJS.ProcessEnv = ENV) {
+  const r = spawnSync(process.execPath, [CLI, ...args], { cwd, encoding: "utf8", env });
   return { status: r.status, out: r.stdout, err: r.stderr };
 }
 
@@ -444,6 +444,33 @@ test("reylo generate:typescript omits EXPLAIN scan notes while keeping them in t
 });
 
 const GENERATORS = [["generate:typescript", "src/queries.ts"], ["generate:rust-sqlx", "src/queries.rs"]] as const;
+
+test("both generators require a live database only when requested", () => {
+  const root = project({ "src/q.sql": "select id from users" }, { sqlite: SQLITE });
+  const strict = { ...ENV, REYLO_REQUIRE_LIVE: "1" };
+  for (const [command, out] of GENERATORS) {
+    const args = [command, "src", "--out", out];
+    const run = reylo(root, args, strict);
+    assert.equal(run.status, 0, run.err);
+    const invalid = reylo(root, args, { ...ENV, REYLO_REQUIRE_LIVE: "typo" });
+    assert.equal(invalid.status, 1);
+    assert.match(invalid.err, /REYLO_REQUIRE_LIVE/);
+  }
+  for (const file of ["app.db", ".env"]) {
+    rmSync(join(root, file));
+    for (const [command, out] of GENERATORS) {
+      const args = [command, "src", "--out", out];
+      rmSync(join(root, out));
+      const failed = reylo(root, args, strict);
+      assert.equal(failed.status, 1, failed.err);
+      assert.match(failed.err, /REYLO_REQUIRE_LIVE/);
+      assert.equal(existsSync(join(root, out)), false);
+      const offline = reylo(root, args);
+      assert.equal(offline.status, 0, offline.err);
+      assert.match(offline.err, /building from reylo\/\.cache\//);
+    }
+  }
+});
 
 test("the generators and the type check keep one entry for a SQLite statement, however each spells the project", async () => {
   for (const url of ["file:./app.db", "sqlite:app.db", "file:./.data//db/app.db"]) {

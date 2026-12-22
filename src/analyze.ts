@@ -75,15 +75,15 @@ const BUILD_IDLE = 250;
  * host and path, as each dialect's engine reads them (engine/native/src/): libpq's, among them
  * `user`, which names the role as the URL's user part does, and `options`, which may set the
  * search path a name is read through; mysql2's socket; and ClickHouse's database, the header that
- * names it, and the path in front of its interface; and SQL Server's database, a name the engine reads
- * in any case. They name a session's entries with its server (`#server`), as `server` in
- * rust/reylo-build/src/analysis.rs names them.
+ * names it, and the path in front of its interface. They name a session's entries with its server
+ * (`#server`), as `server` in rust/reylo-build/src/analysis.rs names them.
  */
 const CHOOSING: Record<Dialect, readonly string[]> = {
   postgres: ["dbname", "host", "hostaddr", "options", "port", "user"],
   mysql: ["socket", "socketPath"],
   clickhouse: ["ch_database", "clickhouse_setting_database", "http_header_x-clickhouse-database", "pathname"],
-  sqlserver: ["database"],
+  // A SQL Server connection is named by the engine's reader of it (`#server`).
+  sqlserver: [],
   sqlite: [],
 };
 
@@ -176,7 +176,13 @@ export class Session {
     // no part of the key.
     const key = JSON.stringify([project, engine instanceof MissingEngine ? engine.message : null]);
     let session = sessions.get(key);
-    if (!session) sessions.set(key, (session = new Session(engine, project, BUILD_IDLE, dir, env, url, from)));
+    // Each compilation has one environment snapshot (buildEnvironment). A new strict build must
+    // open the database even if the previous build has not released its connection yet.
+    if (!session || (project.requireLive && session.#env !== env)) {
+      const previous = session;
+      sessions.set(key, (session = new Session(engine, project, BUILD_IDLE, dir, env, url, from)));
+      if (previous && !previous.#busy) await previous.release();
+    }
     return session;
   }
 
@@ -410,6 +416,7 @@ export class Session {
     // With no URL, `reylo/.cache/` answers as it does where the database cannot be reached (the dialect
     // is the one its entries record, src/project.ts), and a statement it lacks needs a URL.
     if (!this.project.url) {
+      if (project.requireLive) return { ok: false, message: `REYLO_REQUIRE_LIVE=1: ${project.missingUrl}`, code: DIAGNOSTIC.noDatabase };
       const hit = canRead && !(this.#engine instanceof MissingEngine) ? this.#offlineEntry(sql) : undefined;
       return hit ? { ok: true, analysis: hit.entry.analysis, source: "cache", entry: hit.file, unverified: this.#unverified(hit.entry, undefined, project) } : { ok: false, message: project.missingUrl, code: DIAGNOSTIC.noDatabase };
     }
@@ -434,6 +441,7 @@ export class Session {
     }
     if (schema.fatal) return { ok: false, message: schema.notMysql ? this.notMysql(schema.notMysql, project) : schema.error!, code: DIAGNOSTIC.unreachable };
     if (schema.value === null) {
+      if (project.requireLive) return { ok: false, message: `REYLO_REQUIRE_LIVE=1: ${this.cannotConnect(schema.error, project)}`, code: DIAGNOSTIC.unreachable };
       if (options.store === false) return { ok: false, message: this.cannotConnect(schema.error, project), code: DIAGNOSTIC.unreachable };
       const hit = canRead ? this.#offlineEntry(sql) : undefined;
       if (hit) return { ok: true, analysis: hit.entry.analysis, source: "cache", entry: hit.file, unverified: this.#unverified(hit.entry, schema.error, project) };
@@ -643,13 +651,33 @@ export class Session {
     const { dialect, url, root } = this.project;
     if (!url) return "";
     if (dialect === "sqlite") return sqliteName(url, root);
+    if (dialect === "sqlserver") return this.#sqlserver(url).name;
     return serverName(url, dialect);
   }
 
-  /** The database as a person names it: host, port and database, or the SQLite file. */
+  /**
+   * A SQL Server connection, in either spelling, as the engine reads it (engine/core/src/url/sqlserver.rs):
+   * the name the cache keeps its analyses under, and how a message shows it. Where the engine can't name
+   * it, nothing is named, so that no two databases share an entry's name.
+   */
+  #sqlserver(url: string): { name: string; shown: string } {
+    if (this.#engine instanceof MissingEngine) throw new Error(this.#engine.message);
+    const read = this.#engine.call({ op: "connection", url });
+    if (read.status !== "connection") throw new Error(`Cannot read the SQL Server connection (${this.project.urlSource}): ${read.status === "error" ? read.message : `unexpected ${read.status}`}`);
+    return read;
+  }
+
+  /** The database as a person names it: host, port and database, the SQLite file, or a SQL Server connection with no password. */
   where(): string {
     const { dialect, url, root } = this.project;
     if (dialect === "sqlite") return sqlitePath(url ?? "", root);
+    if (dialect === "sqlserver") {
+      try {
+        return this.#sqlserver(url ?? "").shown;
+      } catch {
+        return "the database";
+      }
+    }
     try {
       const u = new URL(url ?? "");
       // A database `?dbname=` names, whatever the path says, the last as the engine reads it.
@@ -677,6 +705,8 @@ export class Session {
   async #release(): Promise<void> {
     const io = this.#io;
     this.#io = undefined;
+    // The next live-only build needs a fingerprint of its own, even within SCHEMA_TTL.
+    if (this.project.requireLive) this.#schema = undefined;
     if (io) await io.then((i) => i.close()).catch(() => {});
   }
 
@@ -836,7 +866,7 @@ function serverName(url: string, dialect: Dialect): string {
   const [authority, path] = p < 0 ? [rest, ""] : [rest.slice(0, p), rest.slice(p)];
   const a = authority.lastIndexOf("@");
   const [user, host] = a < 0 ? ["", authority] : [authority.slice(0, a).split(":")[0]!, authority.slice(a + 1)];
-  const chosen = query ? query.split("&").filter((pair) => CHOOSING[dialect].includes(dialect === "sqlserver" ? listed(pair).toLowerCase() : listed(pair))) : [];
+  const chosen = query ? query.split("&").filter((pair) => CHOOSING[dialect].includes(listed(pair))) : [];
   return `${scheme}://${user}@${host}${path}${chosen.length ? `?${chosen.join("&")}` : ""}`;
 }
 

@@ -178,6 +178,11 @@
           "slug": "/docs/prisma",
           "title": "Prisma",
           "file": "pages/docs/prisma.md"
+        },
+        {
+          "slug": "/docs/sqlx",
+          "title": "sqlx",
+          "file": "pages/docs/sqlx.md"
         }
       ]
     },

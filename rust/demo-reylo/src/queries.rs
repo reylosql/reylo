@@ -110,6 +110,40 @@ pub enum Mood {}
 #[derive(Debug, PartialEq)]
 pub enum Publication {}
 
+/// The crate's reflected enum for a text parameter a WHERE compares with the column, bound as its label.
+#[reylo::sql("select id from posts where status = :status order by id")]
+pub mod posts_by_publication {
+    pub struct Params {
+        pub status: crate::queries::Publication,
+    }
+}
+
+/// The same for an array of text: each enum bound as its label.
+#[reylo::sql("select id from posts where status = any(:statuses) order by id")]
+pub mod posts_by_publications {
+    pub struct Params {
+        pub statuses: Vec<crate::queries::Publication>,
+    }
+}
+
+// A query enum with a conversion of its own: the codes, not the labels, are bound as text.
+impl From<post_statuses::Status> for String {
+    fn from(status: post_statuses::Status) -> Self {
+        match status {
+            post_statuses::Status::Draft => "D".into(),
+            post_statuses::Status::Published => "P".into(),
+        }
+    }
+}
+
+#[reylo::sql("select :status::text as code, :statuses::text[] as codes")]
+pub mod publication_codes {
+    pub struct Params {
+        pub status: crate::queries::post_statuses::Status,
+        pub statuses: Vec<crate::queries::post_statuses::Status>,
+    }
+}
+
 /// The crate's own struct as the whole row: the mood cast to the crate's enum.
 #[derive(Debug)]
 pub struct UserMood {
@@ -448,6 +482,12 @@ pub mod user_post_records {}
 /// timetz, int2vector, oidvector, ltree and cube.
 #[reylo::sql("select r.span, array(select unnest(r.spans)) as spans, r.clock, r.i2v, r.oidv, r.path, r.cb from :rows::rows(span int4range not null, spans int4multirange not null, clock timetz not null, i2v int2vector not null, oidv oidvector not null, path ltree not null, cb cube not null) as r")]
 pub mod read_extra_rows {}
+
+#[reylo::sql("select (r.data).at as at from :events::rows(data s not null) as r")]
+pub mod event_times {}
+
+#[reylo::sql("select (r.item).details, (r.item).span, (r.item).hours, (r.item).raw, (r.item).score from :entries::rows(item event_slot not null) as r")]
+pub mod mixed_events {}
 
 /// Case-insensitive `citext` equality: binds via its schema-qualified wrapper so Postgres selects
 /// `citext_eq` rather than case-sensitive `texteq`.

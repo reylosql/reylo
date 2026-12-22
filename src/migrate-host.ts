@@ -138,15 +138,15 @@ async function instance() {
 
 /**
  * The project file's reader where no engine is installed: the deploy's module answers the engine's
- * `config` and `envFiles` requests with the same code (`reylo_engine_core::api::project_file`), so
- * that the migrations are read from the directory the file names.
+ * `config`, `envFiles` and `connection` requests with the same code (`reylo_engine_core::api::project_file`),
+ * so that the migrations are read from the directory the file names.
  */
 export async function projectFileReader(): Promise<{ call(request: object): unknown }> {
   const { x, put, read } = await instance();
   return {
     call: (request: object) => {
       const { op } = request as { op?: string };
-      if (op !== "config" && op !== "envFiles") return { status: "error", message: `the deploy's module answers no ${op} request` };
+      if (op !== "config" && op !== "envFiles" && op !== "connection") return { status: "error", message: `the deploy's module answers no ${op} request` };
       return JSON.parse(read(x.reylo_config(...put(JSON.stringify(request))))) as unknown;
     },
   };

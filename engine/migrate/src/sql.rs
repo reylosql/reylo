@@ -613,33 +613,72 @@ pub(crate) fn pg_alter_table(s: &Statement) -> Option<PgAlterTable> {
     })
 }
 
-/// Embedded status has no Postgres parser. Read ordinary names, never the U of an escaped name.
-/// A host connection is never DSQL, so `async` here is always a name.
-#[cfg(not(feature = "cli"))]
-pub(crate) fn pg_alter_table(s: &Statement) -> Option<PgAlterTable> {
-    fn identifier(tokens: &[Token]) -> Option<&str> {
-        let (name, tail) = tokens.split_first()?;
-        if matches!(tail, [amp, quoted, ..] if name.upper() == "U" && amp.text == "&" && quoted.kind == TokenKind::Quoted && name.end == amp.start && amp.end == quoted.start) {
-            return None;
+/// A name Postgres makes from parts (`makeObjectName`): `name1_name2_label`, the longer part
+/// shortened first until it fits in 63 bytes.
+#[cfg(feature = "cli")]
+pub(crate) fn pg_object_name(name1: &str, name2: Option<&str>, label: &str) -> String {
+    let overhead = label.len() + 1 + usize::from(name2.is_some());
+    let avail = 63usize.saturating_sub(overhead);
+    let (mut a, mut b) = (name1.len(), name2.map_or(0, str::len));
+    while a + b > avail {
+        if a > b {
+            a -= 1
+        } else {
+            b -= 1
         }
-        matches!(name.kind, TokenKind::Word | TokenKind::Quoted).then_some(name.text.as_str())
     }
+    let clip = |s: &str, n: usize| -> String {
+        let mut end = n.min(s.len());
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s[..end].to_string()
+    };
+    match name2 {
+        Some(n2) => format!("{}_{}_{label}", clip(name1, a), clip(n2, b)),
+        None => format!("{}_{label}", clip(name1, a)),
+    }
+}
 
+/// Read ordinary names, never the U of an escaped name.
+fn pg_identifier(tokens: &[Token]) -> Option<&str> {
+    let (name, tail) = tokens.split_first()?;
+    if matches!(tail, [amp, quoted, ..] if name.upper() == "U" && amp.text == "&" && quoted.kind == TokenKind::Quoted && name.end == amp.start && amp.end == quoted.start) {
+        return None;
+    }
+    matches!(name.kind, TokenKind::Word | TokenKind::Quoted).then_some(name.text.as_str())
+}
+
+/// The relation and what follows it in CREATE, ALTER or DROP TABLE, also for embedded deploy without the parser.
+pub(crate) fn pg_table_action(s: &Statement) -> Option<(String, &[Token])> {
     let mut rest = s.tokens.get(2..)?;
     if matches!(rest, [i, e, ..] if i.upper() == "IF" && e.upper() == "EXISTS") {
         rest = &rest[2..];
+    } else if matches!(rest, [i, n, e, ..] if i.upper() == "IF" && n.upper() == "NOT" && e.upper() == "EXISTS") {
+        rest = &rest[3..];
     }
     if rest.first()?.upper() == "ONLY" {
         rest = &rest[1..];
     }
-    let mut table = identifier(rest)?.to_string();
+    let mut table = pg_identifier(rest)?.to_string();
     rest = &rest[1..];
     while rest.first().is_some_and(|t| t.text == ".") {
         table.push('.');
-        table.push_str(identifier(&rest[1..])?);
+        table.push_str(pg_identifier(&rest[1..])?);
         rest = &rest[2..];
     }
-    let validation = rest.windows(2).position(|w| w[0].upper() == "VALIDATE" && w[1].upper() == "CONSTRAINT").and_then(|v| identifier(&rest[v + 2..])).map(|name| {
+    if rest.first().is_some_and(|t| t.text == "*") {
+        rest = &rest[1..];
+    }
+    Some((table, rest))
+}
+
+/// Embedded status has no Postgres parser. A host connection is never DSQL, so
+/// `async` here is always a name.
+#[cfg(not(feature = "cli"))]
+pub(crate) fn pg_alter_table(s: &Statement) -> Option<PgAlterTable> {
+    let (table, rest) = pg_table_action(s)?;
+    let validation = rest.windows(2).position(|w| w[0].upper() == "VALIDATE" && w[1].upper() == "CONSTRAINT").and_then(|v| pg_identifier(&rest[v + 2..])).map(|name| {
         match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
             Some(n) => n.replace("\"\"", "\""),
             None => name.to_ascii_lowercase(),

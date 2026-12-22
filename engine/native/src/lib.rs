@@ -293,6 +293,8 @@ pub mod sqlite;
 pub mod entra;
 #[cfg(feature = "sqlserver")]
 pub mod sqlserver;
+#[cfg(feature = "sqlserver")]
+pub mod sqlserver_net;
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 mod tls;
 

@@ -13,5 +13,6 @@
     "noEmit": true,
     "skipLibCheck": true
   },
-  "include": ["src", "tests", "spec"]
+  "include": ["src", "tests", "spec"],
+  "exclude": ["tests/plugin-types"]
 }

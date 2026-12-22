@@ -98,12 +98,13 @@ function project(columns: string): { root: string; migrate(columns: string): voi
 }
 
 /** The loader run as webpack runs it: the module's code, and what it told the host about caching. */
-function run(root: string, host: { cacheable?: true } = { cacheable: true }): Promise<{ code: string; cacheable: boolean[] }> {
+function run(root: string, host: { cacheable?: true; compilation?: object } = { cacheable: true }): Promise<{ code: string; cacheable: boolean[] }> {
   const cacheable: boolean[] = [];
   return new Promise((done, fail) =>
     loader.call(
       {
         resourcePath: join(root, "q.sql"),
+        ...(host.compilation && { _compilation: host.compilation }),
         addDependency() {},
         ...(host.cacheable ? { cacheable: (flag: boolean) => void cacheable.push(flag) } : {}),
         async: () => (error, code) => (error ? fail(error) : done({ code: code!, cacheable })),
@@ -112,6 +113,21 @@ function run(root: string, host: { cacheable?: true } = { cacheable: true }): Pr
     ),
   );
 }
+
+test("REYLO_REQUIRE_LIVE reads the schema in each webpack compilation without waiting for the session to close", async () => {
+  const { root, migrate } = project("id integer primary key, email text");
+  const previous = process.env.REYLO_REQUIRE_LIVE;
+  try {
+    process.env.REYLO_REQUIRE_LIVE = "1";
+    await run(root, { compilation: {} });
+    migrate("id integer primary key, name text");
+    await assert.rejects(run(root, { compilation: {} }), /no such column: email/);
+  } finally {
+    if (previous === undefined) delete process.env.REYLO_REQUIRE_LIVE; else process.env.REYLO_REQUIRE_LIVE = previous;
+    await closeSessions();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 // webpack keeps a loader's result while the files it depends on are unchanged, on disk across
 // builds where its cache is. A migration changes no such file, so a kept module would decode the

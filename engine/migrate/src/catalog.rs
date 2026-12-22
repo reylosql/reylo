@@ -541,8 +541,13 @@ pub async fn keep_turso_sequences(db: &mut Db) -> Result<(), Error> {
     keep_turso_sequences_as(db, turso).await
 }
 
-/// The database's schema as sorted lines.
+/// The portable schema, for comparing a replay to a declaration or planning a migration.
 pub async fn catalog(db: &mut Db) -> Result<Vec<String>, Error> {
+    Ok(portable(observed(db).await?))
+}
+
+/// The schema as sorted lines, including local names that a fingerprint must remember.
+pub(crate) async fn observed(db: &mut Db) -> Result<Vec<String>, Error> {
     let lines = match db.dialect() {
         Dialect::Postgres => postgres(db).await?,
         Dialect::Mysql => mysql(db).await?,
@@ -550,6 +555,11 @@ pub async fn catalog(db: &mut Db) -> Result<Vec<String>, Error> {
         Dialect::Sqlserver => sqlserver(db).await?,
     };
     Ok(lines.into_iter().collect::<BTreeSet<_>>().into_iter().collect())
+}
+
+pub(crate) fn portable(mut lines: Vec<String>) -> Vec<String> {
+    lines.retain(|line| !line.starts_with(LOCAL_NOT_NULL));
+    lines
 }
 
 /// The child tables the lines hold (a partition, or a table that inherits another, as TimescaleDB's
@@ -625,7 +635,7 @@ fn of_table(line: &str, name: &str) -> bool {
         // <table>.<partition> …` and `subpartition options <table>.<partition>.<subpartition> …`.
         "partition" | "subpartition" => rest.strip_prefix("options ").is_some_and(|on| name_at(on).strip_prefix(name).is_some_and(|tail| tail.is_empty() || tail.starts_with('.'))),
         "table" | "policy" | "replica" | "owner" => first == name,
-        "column" => column,
+        "column" | "not-null" => column,
         "grant" | "comment" => first == name || column,
         "index" | "trigger" => after_word(rest, " ON ").is_some_and(|on| name_at(on.strip_prefix("ONLY ").unwrap_or(on)) == name),
         "rule" => after_word(rest, " TO ").is_some_and(|on| name_at(on) == name),
@@ -680,6 +690,28 @@ pub fn without_extra_children(live: &[String], reference: &[String]) -> Vec<Stri
 pub fn without_children(lines: &[String]) -> Vec<String> {
     let kids: Vec<String> = children(lines).into_iter().map(|(name, _)| name).collect();
     lines.iter().filter(|l| !l.starts_with(DEFAULT_PRIVILEGES) && !l.starts_with(EXTENSION_GRANT) && !kids.iter().any(|name| of_table(l, name))).cloned().collect()
+}
+
+/// The form of every name Postgres 18 gives a not null it makes, as a pattern: its table's name and
+/// its column's, each cut short where the whole is past 63 bytes, then `not_null`, numbered where the
+/// name was taken (`users_email_not_null`, `users_email_not_null1`). Each is the name the table and
+/// the column had when it was made, which their renames leave behind, so a name of this form is
+/// left out of the portable schema. A target can still explicitly ask for that name. One of
+/// another form (`a_required`, `email_not_null`, with no table's name before its column's) can only
+/// have been declared, and is the schema's. Postgres 17 and older keep no not null by name, so a plan
+/// made on a newer server that renamed one of Postgres's would fail on theirs.
+pub const MADE_NOT_NULL: &str = "^.+_.+_not_null[0-9]*$";
+
+/// The local name of a column's not null, on its own line so no SQL has to be parsed to omit it.
+pub(crate) const LOCAL_NOT_NULL: &str = "not-null ";
+
+pub(crate) fn local_not_null(column: &str, name: &str) -> String {
+    format!("{LOCAL_NOT_NULL}{column} named {}", json(name))
+}
+
+pub(crate) fn made_not_null(name: &str) -> bool {
+    static MADE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(&format!("(?s){MADE_NOT_NULL}")).expect("a valid pattern"));
+    MADE.is_match(name)
 }
 
 /// How a default privilege's line begins: the statement that makes it, without its `alter`.
@@ -1175,7 +1207,7 @@ async fn postgres(db: &mut Db) -> Result<Vec<String>, Error> {
     let restore = set(&mut pinned.iter().enumerate().map(|(i, (name, _))| (*name, now.as_ref().and_then(|r| r.get(&format!("s{i}"))).unwrap_or_default().to_string())));
     let lines = in_flights(db, &[pin], &[restore], usize::MAX, |reads| postgres_lines(reads, version, dsql)).await?;
     // A comment's line holds its text as JSON, which is no SQL.
-    Ok(lines.iter().map(|l| if l.starts_with("comment ") { l.clone() } else { pg_reread(l) }).collect())
+    Ok(lines.iter().map(|l| if l.starts_with("comment ") || l.starts_with(LOCAL_NOT_NULL) { l.clone() } else { pg_reread(l) }).collect())
 }
 
 /// The answers to a catalog's reads. The code that reads a catalog asks for each statement here, and
@@ -1590,9 +1622,8 @@ fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<Str
                 case when coalesce(a.attstattarget, -1) >= 0 then 'statistics=' || a.attstattarget end, 'options=' || (select string_agg(o, ',' order by o) from unnest(a.attoptions) o where left(o, 10) = 'n_distinct')) as settings,
               exists (select 1 from pg_constraint nn where nn.conrelid = c.oid and nn.contype = 'n' and nn.connoinherit and nn.conkey = array[a.attnum]) as noinherit,
               exists (select 1 from pg_constraint nn where nn.conrelid = c.oid and nn.contype = 'n' and not nn.convalidated and nn.conkey = array[a.attnum]) as nn_invalid,
-              (select nn.conname from pg_constraint nn where nn.conrelid = c.oid and nn.contype = 'n' and nn.conislocal and nn.coninhcount = 0 and nn.conkey = array[a.attnum]
-                and not (left(nn.conname, length(left(c.relname || '_' || a.attname || '_not_null', 63))) = left(c.relname || '_' || a.attname || '_not_null', 63)
-                  and substr(nn.conname, length(left(c.relname || '_' || a.attname || '_not_null', 63)) + 1) ~ '^[0-9]*$')) as nn_named,
+              (select nn.conname from pg_constraint nn where nn.conrelid = c.oid and nn.contype = 'n' and nn.conislocal and nn.coninhcount = 0 and nn.conkey = array[a.attnum]) as nn_named,
+              format('%I', a.attname) as quoted_name,
               (select string_agg(distinct format('%s:%s%s', case when x.grantee = 0 then 'PUBLIC' else pg_get_userbyid(x.grantee) end, x.privilege_type, case when x.is_grantable then '*' else '' end), ',')
                  from aclexplode(a.attacl) x where x.grantee <> c.relowner) as acl
             from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace join pg_type t on t.oid = a.atttypid
@@ -1609,13 +1640,16 @@ fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<Str
         let mut parts = vec![format!("column {column} {}", r.text("type"))];
         if r.flag("notnull") {
             parts.push(if r.flag("noinherit") { "not null no inherit".into() } else { "not null".into() });
-            // Postgres 18's not null left unvalidated against the rows, and one named otherwise than
-            // Postgres would name it.
+            // Postgres 18's not null left unvalidated against the rows, and its local name.
             if r.flag("nn_invalid") {
                 parts.push("not valid".into());
             }
             if let Some(n) = r.get("nn_named") {
-                parts.push(format!("named {n}"));
+                if made_not_null(n) {
+                    lines.push(local_not_null(&format!("{}.{}", r.text("rel"), r.text("quoted_name")), n));
+                } else {
+                    parts.push(format!("named {n}"));
+                }
             }
         }
         let options = r.get("identity_options").map(|o| format!(" ({o})")).unwrap_or_default();

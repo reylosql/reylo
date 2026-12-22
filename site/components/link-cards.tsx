@@ -25,6 +25,7 @@ export type CardIconName =
   | 'aws'
   | 'prisma'
   | 'drizzle'
+  | 'sqlx'
   | 'nextjs'
   | 'vercel'
   | 'render'
@@ -77,6 +78,14 @@ function CardIcon({ name }: { name: CardIconName }) {
     return (
       <svg viewBox="0 0 24 24" className="is-stroke">
         <path d="M7 17 11 7M13 17l4-10" />
+      </svg>
+    );
+  }
+  if (name === 'sqlx') {
+    return (
+      <svg viewBox="0 0 24 24" className="is-stroke">
+        <path d="M6.5 7.5 11 12l-4.5 4.5" />
+        <path d="M13 7.5 18 16.5M18 7.5 13 16.5" />
       </svg>
     );
   }

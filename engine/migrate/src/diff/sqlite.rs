@@ -92,7 +92,7 @@ fn unquote(t: &Token) -> String {
 }
 
 /// The name a word or a quoted name says, folded; None for any other token.
-fn name_of(t: &Token) -> Option<String> {
+pub(crate) fn name_of(t: &Token) -> Option<String> {
     matches!(t.kind, TokenKind::Word | TokenKind::Quoted).then(|| fold(&unquote(t)))
 }
 

@@ -9,8 +9,7 @@ use proc_macro2::Span;
 use quote::ToTokens;
 use serde_json::Value;
 
-/// The crates the shown types name: chrono's dates, uuid and rust_decimal, as a crate with those of
-/// `reylo`'s features on writes them.
+/// Base sqlx options. The docs and playground also enable jiff, as in the install example.
 pub const OPTIONS: Options = Options { dates: Some(Dates::Chrono), uuid: true, decimals: Some(Decimals::RustDecimal), pgvector: false, networks: None, mac_address: false, bit_vec: false, sqlx_0_8: false };
 
 /// A statement's parameters, `Query { id: i32 }`, and what `.run()` returns, each followed by the
@@ -25,7 +24,8 @@ pub struct Shown {
 /// or the message the attribute fails with: for a database the crate types none of, why.
 pub fn shown(dialect: reylo_engine_core::dialect::Dialect, analysis: &Value) -> Result<Shown, String> {
     let dialect = Dialect::of_engine(dialect)?;
-    let tokens = crate::items(dialect, OPTIONS, analysis, Span::call_site()).map_err(|e| e.to_string())?;
+    let features = crate::Features { options: OPTIONS, jiff: true };
+    let tokens = features.module(dialect, analysis, Span::call_site(), &crate::Overrides::default(), false).map_err(|e| e.to_string())?.tokens;
     let file = syn::parse2(tokens).map_err(|e| format!("the generated items do not parse: {e}"))?;
     let (params, returns) = split(file)?;
     Ok(Shown { params, returns })
@@ -169,6 +169,7 @@ fn shorten(text: String) -> String {
         ("::std::vec::", ""),
         ("::std::string::", ""),
         ("::reylo::sqlx::types::chrono::", "chrono::"),
+        ("::reylo::__private::jiff::", "jiff::"),
         ("::reylo::sqlx::types::Decimal", "rust_decimal::Decimal"),
         ("::reylo::sqlx::types::BigDecimal", "bigdecimal::BigDecimal"),
         ("::reylo::sqlx::types::Uuid", "uuid::Uuid"),
@@ -216,7 +217,7 @@ mod tests {
         let got = shown(reylo_engine_core::dialect::Dialect::Postgres, &analysis).unwrap();
         assert!(got.params.starts_with("Query { events: Vec<Event> }"), "{}", got.params);
         assert!(got.params.contains("pub struct Event"), "{}", got.params);
-        assert!(got.params.contains("pub at: chrono::DateTime<chrono::Utc>"), "{}", got.params);
+        assert!(got.params.contains("pub at: jiff::Timestamp"), "{}", got.params);
         assert!(got.params.contains("pub status: Option<String>"), "{}", got.params);
         assert!(!got.params.contains("serde"), "{}", got.params);
     }
@@ -246,7 +247,7 @@ mod tests {
         });
         let got = shown(reylo_engine_core::dialect::Dialect::Postgres, &analysis).unwrap();
         assert!(got.returns.contains("span: sqlx::postgres::types::PgRange<i32>"), "{}", got.returns);
-        assert!(got.returns.contains("at: sqlx::postgres::types::PgTimeTz<chrono::NaiveTime, chrono::FixedOffset>"), "{}", got.returns);
+        assert!(got.returns.contains("at: sqlx::postgres::types::PgTimeTz<jiff::civil::Time, jiff::tz::Offset>"), "{}", got.returns);
         assert!(got.returns.contains("buyer: Users"), "{}", got.returns);
         assert!(got.returns.contains("pub struct Users"), "{}", got.returns);
         assert!(!got.returns.contains("__Reylo"), "{}", got.returns);

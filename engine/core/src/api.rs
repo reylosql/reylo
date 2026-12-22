@@ -603,6 +603,9 @@ pub enum Response {
     ConfigError { error: crate::config::ConfigError },
     /// The `.env` files the project file names, `None` where it names none.
     EnvFiles { env: Option<Vec<String>> },
+    /// A SQL Server connection, in either spelling ([`crate::url::sqlserver`]): the name the cache
+    /// keeps its analyses under, and how a message shows it.
+    Connection { name: String, shown: String },
     Need { needs: Vec<Need> },
     Analysis { analysis: Analysis },
     Error { message: String },
@@ -632,7 +635,7 @@ pub fn call<D: Database>(request: &str) -> String {
 fn call_here<D: Database>(request: &str) -> String {
     let head = serde_json::from_str::<Head>(request).ok();
     let response = match head {
-        Some(Head { op, .. }) if op == "config" || op == "envFiles" => return project_file(request),
+        Some(Head { op, .. }) if op == "config" || op == "envFiles" || op == "connection" => return project_file(request),
         Some(Head { op, dialect: Some(other) }) if op == "analyze" && other != D::DIALECT => {
             Response::Error { message: format!("this engine reads {} statements, not {} ones", D::DIALECT.name(), other.name()) }
         }
@@ -669,10 +672,12 @@ enum ProjectFile {
         #[serde(default)]
         environment: HashMap<String, String>,
     },
+    /// A SQL Server connection its `DATABASE_URL` or `direct_url` holds, in either spelling.
+    Connection { url: String },
 }
 
 /// One request about the project file in, one response out, both JSON text: what [`call`] answers
-/// `config` and `envFiles` with, and what the migrations' WebAssembly host answers them with.
+/// `config`, `envFiles` and `connection` with, and what the migrations' WebAssembly host answers them with.
 pub fn project_file(request: &str) -> String {
     let response = match serde_json::from_str::<ProjectFile>(request) {
         Ok(ProjectFile::Config { text, environment, files }) => match crate::config::read(&text, crate::config::Variables { environment: Some(&environment), files: Some(&files) }) {
@@ -682,6 +687,10 @@ pub fn project_file(request: &str) -> String {
         Ok(ProjectFile::EnvFiles { text, environment }) => match crate::config::env_files(&text, &environment) {
             Ok(env) => Response::EnvFiles { env },
             Err(error) => Response::ConfigError { error },
+        },
+        Ok(ProjectFile::Connection { url }) => match crate::url::sqlserver::Connection::parse(&url) {
+            Ok(connection) => Response::Connection { name: connection.name(), shown: connection.shown() },
+            Err(message) => Response::Error { message },
         },
         Err(e) => Response::Error { message: format!("bad request: {e}") },
     };

@@ -16,6 +16,15 @@ The engine is the SQL analysis: parsing, placeholders, types, nullability, neste
 | `reylo` | `cli/` | The binary: `reylo engine <database> [call]`, which serves the engine's program over stdin and stdout, the long-lived form and a one-shot one, and `reylo analyze`, which prints each statement's type descriptor from the project's database (`analyze`, `project`), and the commands of `migrate/` |
 | `reylo-engine-wasip2` | `wasip2/` | Postgres's program built to a `wasm32-wasip2` component for the docs site's playground, exporting `call` (the pure requests) and `serve` (the connection's). A Cargo workspace of its own, for its release profile (small code, no LTO), built with tokio's `--cfg tokio_unstable` for WASI's sockets |
 
+For Rust hosts, `reylo_engine_core::config::Project` holds `Option<yaml_serde::Value>` instead of `Option<serde_yaml::Value>` for its `schema, rest, api` fields.
+
+Existing calls such as `serde_yaml::from_value` keep compiling if you rename the dependency in `Cargo.toml`:
+
+```toml
+[dependencies]
+serde_yaml = { package = "yaml_serde", version = "0.10.7" }
+```
+
 The `.sql` loader hosts it: [src/engine.ts](../src/engine.ts) runs the `reylo` binary as `reylo engine <database>`, one child for the database and one for each connection, speaking JSON lines, and [src/native.ts](../src/native.ts) finds the binary: `REYLO_ENGINE_PATH`, else the platform package `@reylosql/engine-<platform>` the install holds, else the newer of a checkout's `target/release/reylo` and `target/debug/reylo`. The docs site's playground runs the WebAssembly component in the reader's tab and answers its needs from PGlite.
 
 ## Building

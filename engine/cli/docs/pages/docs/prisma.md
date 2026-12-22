@@ -12,9 +12,16 @@ Prisma generates a client from `schema.prisma`, while [Reylo](https://reylo.dev/
 | JSON Schema columns | Typed and validated directly from `CHECK` JSON Schema constraints | Untyped `JsonValue` unless cast manually |
 | Migrations | [Reylo Migrate](https://reylo.dev/docs/migrate): diffs views, functions, triggers, RLS, partial/expression indexes, and non-blocking Postgres DDL | Prisma Migrate: tables and basic indexes; manual SQL for views, triggers, RLS, and concurrent indexes |
 
-## Adopting incrementally
+## Migrating from Prisma
 
-Run a database driver alongside Prisma Client to adopt [Reylo](https://reylo.dev/) without a full rewrite.
+Run a database driver alongside Prisma Client to migrate to [Reylo](https://reylo.dev/) without a full rewrite. Follow these steps in order:
+
+1. **Install Reylo alongside Prisma Client.** Open a native driver pool against the same `DATABASE_URL` ([Setup](https://reylo.dev/docs/prisma#setup)).
+2. **Move Prisma-only schema rules into SQL.** Retype `timestamp(3)` columns and add SQL defaults and triggers before converting writes ([Schema](https://reylo.dev/docs/prisma#schema)).
+3. **Convert queries into `.sql` files incrementally.** Replace Prisma Client calls route by route. Move every call inside one `$transaction` together ([Queries](https://reylo.dev/docs/prisma#queries)).
+4. **Choose your migration workflow.** Keep Prisma Migrate during the move, or baseline [Reylo Migrate](https://reylo.dev/docs/prisma#migrations) with `reylo migrate init` and `reylo migrate history push`.
+5. **Update CI and production builds.** Run migrations before every type check and build ([Deployment](https://reylo.dev/docs/prisma#deployment)).
+6. **Remove Prisma once no files import it.** Audit [Subtle differences](https://reylo.dev/docs/prisma#subtle-differences), delete `@prisma/client` and `schema.prisma`, and drop `_prisma_migrations`.
 
 Write a query in a `.sql` file, import it, and run it against the same `DATABASE_URL`:
 

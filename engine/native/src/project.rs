@@ -68,6 +68,8 @@ pub struct Project {
     /// The working directory, which paths in messages are written from.
     cwd: PathBuf,
     pub config: config::Project,
+    #[doc(hidden)]
+    pub migrate_allow: Option<Vec<String>>,
     env_files: Vec<PathBuf>,
     /// What each of `env_files` set, read once as the project was resolved, so that every value
     /// taken from them, a command's environment included, agrees with the file's.
@@ -189,14 +191,10 @@ fn misplaced(from: &Path, env: &HashMap<String, String>) -> Option<(PathBuf, Pat
     Some((file, MANIFESTS.iter().map(|m| dir.join(m)).find(|m| m.exists())?))
 }
 
-/// The database a URL's scheme names, as the type check reads it (`dialectOf` in src/project.ts;
-/// both are held to url-dialect-cases.json).
+/// The database a connection setting names, as the type check reads it: [`Dialect::of_url`]
+/// (`dialectOf` in src/project.ts; both are held to url-dialect-cases.json).
 pub fn dialect_of(url: &str) -> Option<Dialect> {
-    let scheme = url.split_once(':')?.0;
-    if !scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) || !scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')) {
-        return None;
-    }
-    Dialect::of_scheme(scheme)
+    Dialect::of_url(url)
 }
 
 /// The file a SQLite URL names, what an analysis opens for it, and the name its entries are kept by: [`reylo_engine_core::url`].
@@ -307,6 +305,13 @@ impl Project {
 
     /// [`Project::resolve_from`], saying too whether the file is refused for a variable nothing sets.
     pub fn read_from(from: &Path, cwd: &Path, env: HashMap<String, String>) -> Result<Project, Unread> {
+        Self::read_watching(from, cwd, env, |_, _, _| {})
+    }
+
+    /// Keep the files that can repair a failed substitution, even when there is no
+    /// resolved project to ask for them. The watch and the read use the same paths.
+    #[doc(hidden)]
+    pub fn read_watching(from: &Path, cwd: &Path, env: HashMap<String, String>, watch: impl FnOnce(&Path, Option<&Path>, &[PathBuf])) -> Result<Project, Unread> {
         let file = find(from, cwd, &env);
         if env.get("REYLO_CONFIG").is_none_or(|f| f.is_empty()) {
             if let Some((unread, manifest)) = misplaced(from, &env) {
@@ -322,6 +327,7 @@ impl Project {
             return Err(format!("{} are both project files; keep one.", both.iter().map(|p| shown(cwd, p)).collect::<Vec<_>>().join(" and ")).into());
         }
         let mut config = config::Project::default();
+        let mut migrate_allow = Some(Vec::new());
         let in_root = |files: Option<Vec<String>>| -> Vec<PathBuf> { files.unwrap_or_else(|| DEFAULT_ENV_FILES.iter().map(|s| s.to_string()).collect()).iter().map(|f| root.join(f)).collect() };
         let mut env_files = in_root(None);
         let mut env_file_values = None;
@@ -341,10 +347,13 @@ impl Project {
             };
             // The files its variables are read from first, which the `env` key names from the environment alone.
             env_files = in_root(config::env_files(&text, &env).map_err(|e| refused(e, &[]))?);
+            watch(&root, Some(path), &env_files);
             let values: Vec<HashMap<String, String>> = env_files.iter().map(|p| read_env_file(p)).collect();
             let files = file_variables(&values);
-            config = config::read(&text, config::Variables { environment: Some(&env), files: Some(&files) }).map_err(|e| refused(e, &env_files))?;
+            (config, migrate_allow) = config::read_with_rules(&text, config::Variables { environment: Some(&env), files: Some(&files) }).map_err(|e| refused(e, &env_files))?;
             env_file_values = Some(values);
+        } else {
+            watch(&root, None, &env_files);
         }
         let env_file_values = env_file_values.unwrap_or_else(|| env_files.iter().map(|p| read_env_file(p)).collect());
         // The files that decide which package is the project: configuration of its own in each
@@ -363,7 +372,7 @@ impl Project {
             }
         }
         let package = package_dir(from, &env).unwrap_or_else(|| root.clone());
-        Ok(Project { file, root, package, cwd: cwd.to_path_buf(), config, env_files, env_file_values, markers, env })
+        Ok(Project { file, root, package, cwd: cwd.to_path_buf(), config, migrate_allow, env_files, env_file_values, markers, env })
     }
 
     /// The `.env` files the project reads, in the order a variable is looked up in them.
@@ -412,6 +421,16 @@ impl Project {
         match self.env.get(ANALYSIS_URL).filter(|url| !url.is_empty()) {
             Some(url) => Ok(Some((url.clone(), "the shadow database of reylo migrate deploy --dry-run".into()))),
             None => self.type_check_url(),
+        }
+    }
+
+    /// A build may reuse an analysis checked against a live fingerprint, but not an offline one.
+    #[doc(hidden)]
+    pub fn require_live(&self) -> Result<bool, String> {
+        match self.env.get("REYLO_REQUIRE_LIVE").map(String::as_str) {
+            None | Some("0") => Ok(false),
+            Some("1") => Ok(true),
+            _ => Err("REYLO_REQUIRE_LIVE must be 0 or 1.".into()),
         }
     }
 
@@ -495,6 +514,7 @@ impl Project {
         let Some(written) = &self.config.direct_url else { return Ok(self.found("DATABASE_URL")) };
         let parts = url_parts(written).map_err(|open| format!("{}: \"direct_url\" opens $( at column {} and never closes it.", self.shown_file(), written[..open].chars().count() + 1))?;
         let encoded = in_userinfo(&parts);
+        let values = whole_values(&parts);
         // Every `${VAR}` of the text first: a project that cannot be used anyway runs no command,
         // so that it asks for no password.
         let mut missing = Vec::new();
@@ -519,7 +539,13 @@ impl Project {
                             format!("{}: \"direct_url\" runs `{c}`, {why}.", self.shown_file())
                         }
                     })?;
-                    url.push_str(&if encoded.contains(&k) { percent_encode(&value) } else { value });
+                    url.push_str(&if encoded.contains(&k) {
+                        percent_encode(&value)
+                    } else if values.contains(&k) {
+                        reylo_engine_core::url::sqlserver::quoted(&value)
+                    } else {
+                        value
+                    });
                 }
             }
         }
@@ -806,6 +832,28 @@ fn in_userinfo(parts: &[Part]) -> Vec<usize> {
     placed.into_iter().filter(|(at, _)| *at >= start && *at < userinfo_end).map(|(_, k)| k).collect()
 }
 
+/// The commands that are the whole of a value of an ADO.NET connection string, between its `=` and
+/// the `;` after it: their output is written as a value there, quoted where it holds a `;` or a
+/// quote ([`reylo_engine_core::url::sqlserver::quoted`]), as a password with a `;` in it would
+/// otherwise end the value early. (`wholeValues` in src/project.ts reads them the same way.)
+fn whole_values(parts: &[Part]) -> Vec<usize> {
+    let mut skeleton = String::new();
+    let mut placed = Vec::new();
+    for (k, part) in parts.iter().enumerate() {
+        match part {
+            Part::Text(t) => skeleton.push_str(t),
+            Part::Command(_) => {
+                placed.push((skeleton.len(), k));
+                skeleton.push('\0');
+            }
+        }
+    }
+    if !reylo_engine_core::url::sqlserver::is_connection_string(&skeleton) {
+        return vec![];
+    }
+    placed.into_iter().filter(|(at, _)| skeleton[..*at].trim_end().ends_with('=') && skeleton[at + 1..].trim_start().chars().next().is_none_or(|c| c == ';')).map(|(_, k)| k).collect()
+}
+
 fn percent_encode(text: &str) -> String {
     text.bytes()
         .map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')') { (b as char).to_string() } else { format!("%{b:02X}") })
@@ -822,6 +870,8 @@ mod tests {
         assert_eq!(url_parts("x$(echo ')')y").unwrap(), vec![Part::Text("x".into()), Part::Command("echo ')'".into()), Part::Text("y".into())]);
         assert_eq!(url_parts("x$(echo").unwrap_err(), 1);
         assert_eq!(in_userinfo(&url_parts("postgres://u:$(p)@h/$(d)").unwrap()), vec![1]);
+        assert_eq!(whole_values(&url_parts("Server=$(h);User ID=sa;Password= $(p) ;Database=x$(d)").unwrap()), vec![1, 3]);
+        assert_eq!(whole_values(&url_parts("sqlserver://sa:$(p)@h/app").unwrap()), Vec::<usize>::new());
         assert_eq!(percent_encode("a/b@c"), "a%2Fb%40c");
     }
 

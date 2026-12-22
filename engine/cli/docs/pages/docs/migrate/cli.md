@@ -25,6 +25,7 @@ Commands:
     --rename <old>=<new>   Mark a table or column as renamed
     --blocking             Allow a statement that blocks writes while it reads
                            every row
+    -a, --allow            Allow new schema lint findings for this change
     --no-strict-checks     Skip the pre-check before split Postgres check
                            constraints
   dev                      Apply pending migrations, rewinding if needed (may
@@ -184,6 +185,7 @@ Pass a flag to confirm [drops](https://reylo.dev/docs/migrate/usage#drops), [ren
 | `--drop <names>` | Dropping named tables, columns, or partitions, or a lossy type change |
 | `--rename <old>=<new>` | Marking a table or column as renamed so rows are kept |
 | `--blocking` | Statements that block writes while scanning or copying every row |
+| `-a`, `--allow` | Allowing new schema lint findings for this change only |
 | `--no-strict-checks` | Skipping the Postgres row pre-check before split `CHECK` and `SET NOT NULL` constraints |
 
 Confirm each change on the command line:
@@ -193,6 +195,38 @@ $ reylo migrate new drop_bio --drop users.bio
 $ reylo migrate new rename_title --rename posts.title=heading
 $ reylo migrate new widen_amount --blocking
 ```
+
+Both `migrate new` and `db push` refuse new structural findings and warn on two Postgres types. Pass `--allow` (or `-a`) to allow all new schema lint findings and silence warnings for one change:
+
+```sh
+reylo migrate new events --allow
+reylo db push --allow
+```
+
+When `--allow` accepts findings, `reylo migrate new` writes one named header line per triggered rule for `deploy --dry-run`:
+
+`reylo/migrations/20261220120000_events.sql`:
+
+```sql
+-- allow: missing-primary-key
+create table events (payload text not null);
+```
+
+Hand-written migrations accept the same `-- allow: <rule>` header, one line per rule. The four structural rules refuse new findings, while the two Postgres type rules warn without failing:
+
+- **`missing-primary-key`:** Table with no primary key (all migration databases).
+- **`duplicate-index`:** Redundant non-unique index (all migration databases). SQLite and libSQL compare ordinary indexes and matching stored expression or partial index definitions, not all equivalent SQL. MySQL compares visible `BTREE` indexes with named columns.
+- **`int-key`:** Auto-numbered column narrower than `bigint` (all except SQLite and Turso).
+- **`unindexed-foreign-key`:** Foreign key with no matching index (all except MySQL). The key columns must lead the index, in any order. SQLite and libSQL check compatibility with the parent collation, while Postgres checks the child column's collation. Postgres and SQL Server accept a single key-column `IS NOT NULL` filter, not arbitrary predicates.
+- **`timestamp-without-time-zone`:** Postgres `timestamp` column without a time zone (Postgres warning).
+- **`json-not-jsonb`:** Postgres `json` column instead of `jsonb` (Postgres warning).
+
+How schema checks behave across commands:
+
+- **Dry runs:** Calling `reylo migrate deploy --dry-run` checks pending migrations together and attributes surviving findings to their introducing file across renames. Structural findings fail the dry run, type rules warn, and `deploy` has no lint bypass flag.
+- **Watch mode:** Passing `--allow` to `reylo db push --watch` allows new findings on every save until the command stops.
+- **Scope and unchanged commands:** Real `deploy` and `migrate dev` skip these checks, and pre-existing findings are ignored. Passing `--allow` never authorizes drops or blocking writes, and `--force` still accepts only drops.
+- **Project-wide setting:** List rule names or set `all` under [`migrate.allow`](https://reylo.dev/docs/configuration#migrateallow) in `.reylo.yaml` to silence rules across every migration.
 
 **Postgres**
 
@@ -588,6 +622,8 @@ Commands:
     --drop <names>         Allow dropping these tables, columns or partitions
     --rename <old>=<new>   Mark a table or column as renamed
     --force                Allow every drop
+    -a, --allow            Allow new schema lint findings for this push
+                           (or every save under --watch)
     --watch                Push again on each save
   reset                    Rebuild this database from the migrations
   wipe                     Delete every row, keeping the schema

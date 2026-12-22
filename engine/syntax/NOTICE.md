@@ -100,7 +100,7 @@ SOFTWARE.
 
 ## SQLite
 
-The tables and scanner in `src/sqlite/` are generated or ported from SQLite 3.53.4's `parse.y`, `tokenize.c` and `global.c`, which are in the public domain.
+The tables and scanner in `src/sqlite/` are generated or ported from SQLite 3.54.1's `parse.y`, `tokenize.c` and `global.c`, which are in the public domain.
 
 ## sqlparser
 

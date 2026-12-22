@@ -45,17 +45,16 @@ function warnUnverified(line: string): void {
  * (src/installed-drivers.ts); with no app named, as for a module no bundler builds (Node's preload,
  * Jest), it passes every driver.
  */
-export async function sqlModule(path: string, sql: string, app?: string | null): Promise<SqlModule> {
-  const result = await bundledModule(path, sql, app);
+export async function sqlModule(path: string, sql: string, app?: string | null, env?: NodeJS.ProcessEnv): Promise<SqlModule> {
+  const result = await bundledModule(path, sql, app, undefined, env);
   if ("error" in result) throw result.error;
   return result;
 }
 
 /** Even a failed build watches the files that chose the project, so correcting a bad URL or
  * removing a conflicting project file rebuilds the module without an edit to the SQL. */
-export async function bundledModule(path: string, sql: string, app: string | null = null, build?: object): Promise<SqlModule | (ModuleWatches & { error: Error })> {
+export async function bundledModule(path: string, sql: string, app: string | null = null, build?: object, env = buildEnvironment(build)): Promise<SqlModule | (ModuleWatches & { error: Error })> {
   const compilation = build;
-  const env = buildEnvironment(compilation);
   for (let attempt = 0; ; attempt++) {
     const observed: BuildInputs = new Map();
     const candidates = [...new Set(ownershipCandidates(dirname(path), env, true))];

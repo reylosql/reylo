@@ -1,28 +1,29 @@
-diff -ru a/Cargo.toml b/Cargo.toml
---- a/Cargo.toml
-+++ b/Cargo.toml
-@@ -12,8 +12,12 @@
+diff -ruN a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml	2026-12-20 15:04:58
++++ b/Cargo.toml	2026-12-20 15:04:58
+@@ -12,8 +12,13 @@
  [package]
  edition = "2021"
  rust-version = "1.88"
 -name = "tiberius"
 -version = "0.13.0"
 +# tiberius 0.13.0 (tiberius-rs/tiberius) with ring as its TLS fallback in place of aws-lc-rs, so
-+# that a build compiles no C for TLS, and with tiberius-rs/tiberius#461's `exact-money` feature,
-+# published under a name of its own so that Reylo's crates build from crates.io. Its library keeps
-+# the name `tiberius`.
++# that a build compiles no C for TLS, with tiberius-rs/tiberius#461's `exact-money` feature, its
++# encryption negotiated as the TDS specification has it, and on Windows a sign-in as the Windows user
++# through SSPI's Negotiate package, published under a name of its own so that Reylo's crates build
++# from crates.io. Its library keeps the name `tiberius`.
 +name = "reylo-tiberius"
-+version = "0.13.1"
++version = "0.13.2"
  authors = [
      "Steffen Butzer <steffen.butzer@outlook.com>",
      "Julius de Bruijn <bruijn@prisma.io>",
-@@ -26,16 +30,16 @@
+@@ -26,16 +31,16 @@
  autoexamples = false
  autotests = false
  autobenches = false
 -description = "A TDS (MSSQL) driver"
 -documentation = "https://docs.rs/tiberius/"
-+description = "tiberius 0.13.0, the TDS (SQL Server) driver, with ring as its TLS fallback in place of aws-lc-rs and money decoded exactly, for Reylo's engine."
++description = "tiberius 0.13.0, the TDS (SQL Server) driver, with ring as its TLS fallback in place of aws-lc-rs, money decoded exactly, and Windows sign-in through SSPI's Negotiate package, for Reylo's engine."
  readme = "README.md"
  keywords = [
      "tds",
@@ -37,13 +38,13 @@ diff -ru a/Cargo.toml b/Cargo.toml
  
  [package.metadata.docs.rs]
  features = ["all"]
-@@ -45,31 +49,28 @@
+@@ -45,31 +50,32 @@
  ]
  
  [features]
 +# The features of tiberius's that this copy builds: TDS 7.3 and 8.0, TLS over rustls, and its value
-+# types. Windows and Kerberos sign-in, native-tls, OpenSSL and the smol SQL Browser are left out, with
-+# the dependencies only they take.
++# types. Its Windows sign-in (`winauth`, NTLM alone), Kerberos sign-in off Windows, native-tls, OpenSSL
++# and the smol SQL Browser are left out, with the dependencies only they take.
  all = [
      "chrono",
      "time",
@@ -75,10 +76,14 @@ diff -ru a/Cargo.toml b/Cargo.toml
 +# `money` and `smallmoney` as an exact scale-4 `Numeric` rather than an `f64`, which loses digits past
 +# 2^53 (tiberius-rs/tiberius#461).
 +exact-money = []
++# On Windows, `AuthMethod::Integrated` signs in as the Windows user through SSPI's Negotiate package,
++# Kerberos where the domain offers it and NTLM otherwise, as Microsoft.Data.SqlClient does, in place
++# of `winauth`'s NTLM alone.
++negotiate = ["dep:windows-sys"]
  rustls = [
      "tokio-rustls",
      "tokio-util",
-@@ -85,102 +86,21 @@
+@@ -85,102 +91,21 @@
      "dep:serde",
      "uuid/serde",
  ]
@@ -185,7 +190,7 @@ diff -ru a/Cargo.toml b/Cargo.toml
  [dependencies.async-trait]
  version = "0.1"
  
-@@ -212,10 +132,6 @@
+@@ -212,10 +137,6 @@
  [dependencies.enumflags2]
  version = "0.7"
  
@@ -196,7 +201,7 @@ diff -ru a/Cargo.toml b/Cargo.toml
  [dependencies.futures-timer]
  version = "3"
  
-@@ -229,18 +145,11 @@
+@@ -229,18 +150,11 @@
  
  [dependencies.num-traits]
  version = "0.2"
@@ -216,7 +221,7 @@ diff -ru a/Cargo.toml b/Cargo.toml
  [dependencies.pin-project-lite]
  version = "0.2"
  
-@@ -296,6 +205,12 @@
+@@ -296,6 +210,12 @@
  [dependencies.tokio-rustls]
  version = "0.26.4"
  optional = true
@@ -229,7 +234,7 @@ diff -ru a/Cargo.toml b/Cargo.toml
  
  [dependencies.tokio-util]
  version = "0.7"
-@@ -316,82 +231,10 @@
+@@ -316,82 +236,19 @@
  [dependencies.zeroize]
  version = "1.8.2"
  
@@ -297,9 +302,16 @@ diff -ru a/Cargo.toml b/Cargo.toml
  
 -[target."cfg(unix)".dependencies.libgssapi]
 -version = "0.11"
--optional = true
++[target."cfg(windows)".dependencies.windows-sys]
++version = "0.59"
++features = [
++    "Win32_Foundation",
++    "Win32_Security_Authentication_Identity",
++    "Win32_Security_Credentials",
++]
+ optional = true
 -default-features = false
--
+ 
 -[target."cfg(unix)".dependencies.sspi]
 -version = "0.18"
 -optional = true
@@ -316,9 +328,380 @@ diff -ru a/Cargo.toml b/Cargo.toml
 +# cfgs of the features this copy leaves out read as unknown.
 +[lints.rust]
 +warnings = "allow"
-diff -ru a/src/client/tls_stream/rustls_tls_stream.rs b/src/client/tls_stream/rustls_tls_stream.rs
---- a/src/client/tls_stream/rustls_tls_stream.rs
-+++ b/src/client/tls_stream/rustls_tls_stream.rs
+diff -ruN a/src/client/auth.rs b/src/client/auth.rs
+--- a/src/client/auth.rs	2026-12-20 15:04:58
++++ b/src/client/auth.rs	2026-12-20 15:04:58
+@@ -79,7 +79,7 @@
+     /// Authenticate as the currently logged in user. On Windows uses SSPI and
+     /// Kerberos on Unix platforms.
+     #[cfg(any(
+-        all(windows, feature = "winauth"),
++        all(windows, feature = "negotiate"),
+         all(unix, feature = "integrated-auth-gssapi"),
+         doc
+     ))]
+@@ -105,7 +105,7 @@
+             #[cfg(any(all(windows, feature = "winauth"), all(unix, feature = "sspi-rs"), doc))]
+             (Self::Windows(a), Self::Windows(b)) => a == b,
+             #[cfg(any(
+-                all(windows, feature = "winauth"),
++                all(windows, feature = "negotiate"),
+                 all(unix, feature = "integrated-auth-gssapi"),
+                 doc
+             ))]
+@@ -239,7 +239,7 @@
+     }
+ 
+     #[cfg(any(
+-        all(windows, feature = "winauth"),
++        all(windows, feature = "negotiate"),
+         all(unix, feature = "integrated-auth-gssapi")
+     ))]
+     #[test]
+diff -ruN a/src/client/config.rs b/src/client/config.rs
+--- a/src/client/config.rs	2026-12-20 15:04:58
++++ b/src/client/config.rs	2026-12-20 15:04:58
+@@ -58,6 +58,7 @@
+     pub(crate) readonly: bool,
+     pub(crate) packet_size: Option<u32>,
+     pub(crate) hostname_in_certificate: Option<String>,
++    pub(crate) service_principal_name: Option<String>,
+     pub(crate) client_name: Option<String>,
+     pub(crate) multi_subnet_failover: bool,
+     pub(crate) handshake_timeout: Option<Duration>,
+@@ -251,6 +252,7 @@
+             readonly: false,
+             packet_size: None,
+             hostname_in_certificate: None,
++            service_principal_name: None,
+             client_name: None,
+             multi_subnet_failover: false,
+             handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
+@@ -508,6 +510,12 @@
+         self.hostname_in_certificate = Some(hostname.to_string());
+     }
+ 
++    /// The service principal name an integrated sign-in asks Kerberos for, in place of
++    /// `MSSQLSvc/<host>:<port>`, as Microsoft.Data.SqlClient's `Server SPN` names it.
++    pub fn service_principal_name(&mut self, spn: impl ToString) {
++        self.service_principal_name = Some(spn.to_string());
++    }
++
+     /// Sets the client / workstation name reported to the server in the login
+     /// record (queryable with `HOST_NAME()`).
+     ///
+@@ -1316,6 +1324,10 @@
+                 (None, None) => Ok(AuthMethod::Integrated),
+                 _ => Ok(AuthMethod::windows(user.unwrap_or(""), pw.unwrap_or(""))),
+             },
++            // As Microsoft.Data.SqlClient reads it: integrated security signs in as the Windows
++            // user, whatever user and password the string also names.
++            #[cfg(all(windows, feature = "negotiate", not(feature = "winauth")))]
++            Some(val) if Self::is_sspi_or_truthy(val)? => Ok(AuthMethod::Integrated),
+             // On Unix with `sspi-rs`, `IntegratedSecurity=SSPI` (or a truthy
+             // value) uses NTLM when a username/password is supplied, and falls
+             // back to Kerberos (`Integrated`) only if `integrated-auth-gssapi`
+@@ -1471,6 +1483,7 @@
+     /// integrated-auth backend do not warn about it being unused.
+     #[cfg(any(
+         all(windows, feature = "winauth"),
++        all(windows, feature = "negotiate"),
+         all(unix, feature = "sspi-rs"),
+         feature = "integrated-auth-gssapi"
+     ))]
+diff -ruN a/src/client/connection.rs b/src/client/connection.rs
+--- a/src/client/connection.rs	2026-12-20 15:04:58
++++ b/src/client/connection.rs	2026-12-20 15:04:58
+@@ -46,7 +46,9 @@
+ use task::Poll;
+ use tracing::{event, Level};
+ #[cfg(all(windows, feature = "winauth"))]
+-use winauth::{windows::NtlmSspiBuilder, NextBytes};
++use winauth::NextBytes;
++#[cfg(all(windows, feature = "negotiate"))]
++use super::negotiate::Negotiate;
+ use zeroize::{Zeroize, Zeroizing};
+ 
+ /// A `Connection` is an abstraction between the [`Client`] and the server. It
+@@ -131,7 +133,10 @@
+ 
+         let context = {
+             let mut context = Context::new();
+-            context.set_spn(config.get_host(), config.get_port());
++            match &config.service_principal_name {
++                Some(spn) => context.set_spn_text(spn),
++                None => context.set_spn(config.get_host(), config.get_port()),
++            }
+             // Row-decode preference; unrelated to handshake timing, so set it up
+             // front alongside the SPN.
+             context.set_lossy_utf16(config.lossy_utf16_decoding);
+@@ -198,7 +203,7 @@
+         let connection = connection.tls_handshake(&config, encryption).await?;
+ 
+         event!(Level::DEBUG, "Handshake stage: sending login");
+-        let mut connection = connection
++        let (mut connection, login_done) = connection
+             .login(
+                 config.auth,
+                 encryption,
+@@ -212,7 +217,9 @@
+             )
+             .await?;
+ 
+-        connection.flush_done().await?;
++        if !login_done {
++            connection.flush_done().await?;
++        }
+         event!(Level::DEBUG, "Handshake stage: login complete");
+ 
+         // The handshake is done; arm the per-response command timeout now so it
+@@ -235,6 +242,17 @@
+         TokenStream::new(self).flush_sspi().await
+     }
+ 
++    #[cfg(all(windows, feature = "negotiate"))]
++    /// Flush the incoming token stream until an `SSPI` token, or the login's `DONE`.
++    async fn flush_sspi_or_done(&mut self) -> crate::Result<Option<TokenSspi>> {
++        // The final SSPI token may end a message of its own. With no reply to send,
++        // send() won't start the next read. Keep the end marker if DONE is buffered.
++        if self.is_eof() {
++            self.flushed = false;
++        }
++        TokenStream::new(self).flush_sspi_or_done().await
++    }
++
+     #[cfg(any(
+         feature = "rustls",
+         feature = "native-tls",
+@@ -560,8 +578,11 @@
+         readonly: bool,
+         packet_size: Option<u32>,
+         prelogin: PreloginMessage,
+-    ) -> crate::Result<Self> {
++    ) -> crate::Result<(Self, bool)> {
+         let mut login_message = LoginMessage::new();
++        // Whether the login's DONE was already read, as a Negotiate sign-in reads it.
++        #[allow(unused_mut)]
++        let mut login_done = false;
+ 
+         if let Some(db) = db {
+             login_message.db_name(db);
+@@ -586,37 +607,32 @@
+         }
+ 
+         match auth {
+-            #[cfg(all(windows, feature = "winauth"))]
++            #[cfg(all(windows, feature = "negotiate"))]
+             AuthMethod::Integrated => {
+-                let mut client = NtlmSspiBuilder::new()
+-                    .target_spn(self.context.spn())
+-                    .build()?;
++                let mut negotiate = Negotiate::new(self.context.spn())?;
+ 
+-                login_message.integrated_security(client.next_bytes(None)?);
++                login_message.integrated_security(Some(negotiate.step(None)?.0));
+ 
+                 let id = self.context.next_packet_id();
+                 self.send(PacketHeader::login(id), login_message).await?;
+ 
+                 self = self.post_login_encryption(encryption);
+ 
+-                let sspi_bytes = self.flush_sspi().await?;
+-
+-                match client.next_bytes(Some(sspi_bytes.as_ref()))? {
+-                    Some(sspi_response) => {
+-                        event!(Level::TRACE, sspi_response_len = sspi_response.len());
+-
+-                        let id = self.context.next_packet_id();
+-                        let header = PacketHeader::sspi(id);
+-
+-                        let token = TokenSspi::new(sspi_response);
+-                        self.send(header, token).await?;
++                // Each token the server sends is answered until the login's DONE: NTLM's challenge
++                // with the client's response, and a round SSPI says needs the server's reply. A
++                // context the server's token completed, as Kerberos's mutual authentication
++                // completes it, has nothing to send, and the login's DONE follows that token.
++                while let Some(token) = self.flush_sspi_or_done().await? {
++                    let (answer, more) = negotiate.step(Some(token.as_ref()))?;
++                    event!(Level::TRACE, sspi_response_len = answer.len());
++                    if answer.is_empty() && !more {
++                        continue;
+                     }
+-                    None => {
+-                        return Err(crate::Error::Protocol(
+-                            "NTLM handshake produced no response to the server challenge".into(),
+-                        ))
+-                    }
++
++                    let id = self.context.next_packet_id();
++                    self.send(PacketHeader::sspi(id), TokenSspi::new(answer)).await?;
+                 }
++                login_done = true;
+             }
+             #[cfg(all(unix, feature = "integrated-auth-gssapi"))]
+             AuthMethod::Integrated => {
+@@ -836,7 +852,7 @@
+             }
+         }
+ 
+-        Ok(self)
++        Ok((self, login_done))
+     }
+ 
+     /// Implements the TLS handshake with the SQL Server.
+@@ -878,6 +894,20 @@
+                     command_desync,
+                     ..
+                 } = self;
++                // Login-only encryption (`Off`) checks no certificate, as Microsoft.Data.SqlClient
++                // makes it: a server that forces encryption negotiates `On`, which does, and so
++                // does a sign-in with an access token.
++                let login_only;
++                let config = if matches!(encryption, EncryptionLevel::Off) && !matches!(config.auth, AuthMethod::AADToken(_)) {
++                    login_only = {
++                        let mut relaxed = config.clone();
++                        relaxed.trust.bypass = true;
++                        relaxed
++                    };
++                    &login_only
++                } else {
++                    config
++                };
+                 let mut stream = match transport.into_inner() {
+                     MaybeTlsStream::Raw(tcp) => {
+                         create_tls_stream(config, TlsPreloginWrapper::new(tcp)).await?
+diff -ruN a/src/client/negotiate.rs b/src/client/negotiate.rs
+--- a/src/client/negotiate.rs	1969-12-31 16:00:00
++++ b/src/client/negotiate.rs	2026-12-20 15:04:58
+@@ -0,0 +1,125 @@
++//! A sign-in as the Windows user through SSPI's Negotiate package: Kerberos where the domain offers a
++//! ticket for the server's service principal name, and NTLM otherwise, as Microsoft.Data.SqlClient
++//! signs in with `Integrated Security=true`.
++
++use std::{io, ptr, slice};
++
++use windows_sys::Win32::Foundation::{SEC_E_OK, SEC_I_COMPLETE_AND_CONTINUE, SEC_I_COMPLETE_NEEDED, SEC_I_CONTINUE_NEEDED};
++use windows_sys::Win32::Security::Authentication::Identity::{
++    AcquireCredentialsHandleW, CompleteAuthToken, DeleteSecurityContext, FreeContextBuffer, FreeCredentialsHandle,
++    InitializeSecurityContextW, SecBuffer, SecBufferDesc, ISC_REQ_ALLOCATE_MEMORY, ISC_REQ_CONFIDENTIALITY,
++    ISC_REQ_CONNECTION, ISC_REQ_MUTUAL_AUTH, ISC_REQ_REPLAY_DETECT, ISC_REQ_SEQUENCE_DETECT, SECBUFFER_TOKEN,
++    SECBUFFER_VERSION, SECPKG_CRED_OUTBOUND, SECURITY_NATIVE_DREP,
++};
++use windows_sys::Win32::Security::Credentials::SecHandle;
++
++const FLAGS: u32 = ISC_REQ_CONFIDENTIALITY
++    | ISC_REQ_REPLAY_DETECT
++    | ISC_REQ_SEQUENCE_DETECT
++    | ISC_REQ_CONNECTION
++    | ISC_REQ_MUTUAL_AUTH
++    | ISC_REQ_ALLOCATE_MEMORY;
++
++fn wide(text: &str) -> Vec<u16> {
++    text.encode_utf16().chain([0]).collect()
++}
++
++fn failed(what: &str, status: i32) -> crate::Error {
++    crate::Error::Protocol(format!("{what} failed: {}", io::Error::from_raw_os_error(status)).into())
++}
++
++/// One Negotiate sign-in: the current user's credentials, and the security context the server's
++/// tokens build.
++pub(crate) struct Negotiate {
++    credentials: SecHandle,
++    context: Option<SecHandle>,
++    target: Vec<u16>,
++}
++
++impl Negotiate {
++    /// The current user's credentials, to sign in to the server `spn` names, as `MSSQLSvc/host:port`.
++    pub(crate) fn new(spn: &str) -> crate::Result<Self> {
++        let mut credentials = SecHandle { dwLower: 0, dwUpper: 0 };
++        let package = wide("Negotiate");
++        let status = unsafe {
++            AcquireCredentialsHandleW(
++                ptr::null(),
++                package.as_ptr(),
++                SECPKG_CRED_OUTBOUND,
++                ptr::null(),
++                ptr::null(),
++                None,
++                ptr::null(),
++                &mut credentials,
++                ptr::null_mut(),
++            )
++        };
++        if status != SEC_E_OK {
++            return Err(failed("Acquiring the Windows user's credentials", status));
++        }
++        Ok(Self { credentials, context: None, target: wide(spn) })
++    }
++
++    /// The token to send next: the first, for the login, when `input` is none, and the answer to
++    /// the server's token otherwise; and whether the server's answer to it is needed, as
++    /// `SEC_I_CONTINUE_NEEDED` says. A context complete with no token has nothing to send.
++    pub(crate) fn step(&mut self, input: Option<&[u8]>) -> crate::Result<(Vec<u8>, bool)> {
++        let mut input_buffer = SecBuffer {
++            cbBuffer: input.map_or(0, |bytes| bytes.len() as u32),
++            BufferType: SECBUFFER_TOKEN,
++            pvBuffer: input.map_or(ptr::null_mut(), |bytes| bytes.as_ptr() as *mut _),
++        };
++        let input_desc = SecBufferDesc { ulVersion: SECBUFFER_VERSION, cBuffers: 1, pBuffers: &mut input_buffer };
++        let mut output_buffer = SecBuffer { cbBuffer: 0, BufferType: SECBUFFER_TOKEN, pvBuffer: ptr::null_mut() };
++        let mut output_desc = SecBufferDesc { ulVersion: SECBUFFER_VERSION, cBuffers: 1, pBuffers: &mut output_buffer };
++        let mut next = self.context.unwrap_or(SecHandle { dwLower: 0, dwUpper: 0 });
++        let mut attributes = 0u32;
++        let status = unsafe {
++            InitializeSecurityContextW(
++                &self.credentials,
++                self.context.as_ref().map_or(ptr::null(), |context| context as *const _),
++                self.target.as_ptr(),
++                FLAGS,
++                0,
++                SECURITY_NATIVE_DREP,
++                if input.is_some() { &input_desc } else { ptr::null() },
++                0,
++                &mut next,
++                &mut output_desc,
++                &mut attributes,
++                ptr::null_mut(),
++            )
++        };
++        if !matches!(status, SEC_E_OK | SEC_I_CONTINUE_NEEDED | SEC_I_COMPLETE_NEEDED | SEC_I_COMPLETE_AND_CONTINUE) {
++            // A first call that fails leaves no context to delete, and SSPI allocates no token.
++            return Err(failed("Signing in as the Windows user", status));
++        }
++        self.context = Some(next);
++        let completed = match status {
++            SEC_I_COMPLETE_NEEDED | SEC_I_COMPLETE_AND_CONTINUE => unsafe { CompleteAuthToken(&next, &output_desc) },
++            _ => SEC_E_OK,
++        };
++        let token = if output_buffer.pvBuffer.is_null() {
++            Vec::new()
++        } else {
++            let bytes = unsafe { slice::from_raw_parts(output_buffer.pvBuffer as *const u8, output_buffer.cbBuffer as usize) }.to_vec();
++            unsafe { FreeContextBuffer(output_buffer.pvBuffer) };
++            bytes
++        };
++        if completed != SEC_E_OK {
++            return Err(failed("Completing the Windows sign-in", completed));
++        }
++        Ok((token, matches!(status, SEC_I_CONTINUE_NEEDED | SEC_I_COMPLETE_AND_CONTINUE)))
++    }
++}
++
++impl Drop for Negotiate {
++    fn drop(&mut self) {
++        unsafe {
++            if let Some(context) = &self.context {
++                DeleteSecurityContext(context);
++            }
++            FreeCredentialsHandle(&self.credentials);
++        }
++    }
++}
+diff -ruN a/src/client/tls_stream/rustls_tls_stream.rs b/src/client/tls_stream/rustls_tls_stream.rs
+--- a/src/client/tls_stream/rustls_tls_stream.rs	2026-12-20 15:04:58
++++ b/src/client/tls_stream/rustls_tls_stream.rs	2026-12-20 15:04:58
 @@ -21,7 +21,7 @@
              danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
              WantsClientCert,
@@ -381,7 +764,19 @@ diff -ru a/src/client/tls_stream/rustls_tls_stream.rs b/src/client/tls_stream/ru
          let verifier = tokio_rustls::rustls::client::WebPkiServerVerifier::builder_with_provider(
              Arc::new(roots),
              provider,
-diff -ru a/src/from_sql.rs b/src/from_sql.rs
+diff -ruN a/src/client.rs b/src/client.rs
+--- a/src/client.rs	2026-12-20 15:04:58
++++ b/src/client.rs	2026-12-20 15:04:58
+@@ -1,6 +1,8 @@
+ pub(crate) mod auth;
+ mod config;
+ mod connection;
++#[cfg(all(windows, feature = "negotiate"))]
++mod negotiate;
+ 
+ mod tls;
+ #[cfg(any(
+diff -ruN a/src/from_sql.rs b/src/from_sql.rs
 --- a/src/from_sql.rs
 +++ b/src/from_sql.rs
 @@ -14,13 +14,14 @@
@@ -410,7 +805,7 @@ diff -ru a/src/from_sql.rs b/src/from_sql.rs
  /// [`XmlData`]: xml/struct.XmlData.html
  /// [`NaiveDateTime`]: time/chrono/struct.NaiveDateTime.html
  /// [`NaiveDate`]: time/chrono/struct.NaiveDate.html
-diff -ru a/src/row.rs b/src/row.rs
+diff -ruN a/src/row.rs b/src/row.rs
 --- a/src/row.rs
 +++ b/src/row.rs
 @@ -140,6 +140,10 @@
@@ -585,9 +980,9 @@ diff -ru a/src/row.rs b/src/row.rs
          }
      }
  }
-diff -ru a/src/tds/codec/column_data/money.rs b/src/tds/codec/column_data/money.rs
---- a/src/tds/codec/column_data/money.rs
-+++ b/src/tds/codec/column_data/money.rs
+diff -ruN a/src/tds/codec/column_data/money.rs b/src/tds/codec/column_data/money.rs
+--- a/src/tds/codec/column_data/money.rs	2026-12-20 15:04:58
++++ b/src/tds/codec/column_data/money.rs	2026-12-20 15:04:58
 @@ -213,6 +213,42 @@
      put_scaled(dst, max_len, scaled, &num, length_prefixed)
  }
@@ -979,9 +1374,9 @@ diff -ru a/src/tds/codec/column_data/money.rs b/src/tds/codec/column_data/money.
          }
      }
  
-diff -ru a/src/tds/codec/column_data/var_len.rs b/src/tds/codec/column_data/var_len.rs
---- a/src/tds/codec/column_data/var_len.rs
-+++ b/src/tds/codec/column_data/var_len.rs
+diff -ruN a/src/tds/codec/column_data/var_len.rs b/src/tds/codec/column_data/var_len.rs
+--- a/src/tds/codec/column_data/var_len.rs	2026-12-20 15:04:58
++++ b/src/tds/codec/column_data/var_len.rs	2026-12-20 15:04:58
 @@ -110,6 +110,9 @@
  
          let ctx = VarLenContext::new(VarLenType::Money, 8, None);
@@ -992,9 +1387,9 @@ diff -ru a/src/tds/codec/column_data/var_len.rs b/src/tds/codec/column_data/var_
          assert_eq!(data, ColumnData::F64(None));
      }
  
-diff -ru a/src/tds/codec/column_data.rs b/src/tds/codec/column_data.rs
---- a/src/tds/codec/column_data.rs
-+++ b/src/tds/codec/column_data.rs
+diff -ruN a/src/tds/codec/column_data.rs b/src/tds/codec/column_data.rs
+--- a/src/tds/codec/column_data.rs	2026-12-20 15:04:58
++++ b/src/tds/codec/column_data.rs	2026-12-20 15:04:58
 @@ -13,7 +13,7 @@
  mod guid;
  mod image;
@@ -1116,9 +1511,53 @@ diff -ru a/src/tds/codec/column_data.rs b/src/tds/codec/column_data.rs
      }
  
      // ----- Numeric rescale on encode (lines 859-879) -----
-diff -ru a/src/tds/codec/token/token_col_metadata.rs b/src/tds/codec/token/token_col_metadata.rs
---- a/src/tds/codec/token/token_col_metadata.rs
-+++ b/src/tds/codec/token/token_col_metadata.rs
+diff -ruN a/src/tds/codec/header.rs b/src/tds/codec/header.rs
+--- a/src/tds/codec/header.rs	2026-12-20 15:04:58
++++ b/src/tds/codec/header.rs	2026-12-20 15:04:58
+@@ -103,7 +103,7 @@
+     // Only the Windows integrated-auth (winauth) login path sends a standalone
+     // SSPI packet; every other auth path (including unix GSSAPI) wraps the token
+     // in a login packet. Gate the constructor so it compiles only there.
+-    #[cfg(all(windows, feature = "winauth"))]
++    #[cfg(all(windows, feature = "negotiate"))]
+     pub fn sspi(id: u8) -> Self {
+         Self {
+             ty: PacketType::Sspi,
+@@ -302,7 +302,7 @@
+ 
+     // The `sspi` constructor only exists on the Windows integrated-auth path, so
+     // its test must be gated identically to the constructor itself.
+-    #[cfg(all(windows, feature = "winauth"))]
++    #[cfg(all(windows, feature = "negotiate"))]
+     #[test]
+     fn sspi_constructor() {
+         let header = PacketHeader::sspi(9);
+@@ -544,7 +544,7 @@
+     }
+ 
+     // `PacketHeader::sspi` only exists on the Windows integrated-auth path.
+-    #[cfg(all(windows, feature = "winauth"))]
++    #[cfg(all(windows, feature = "negotiate"))]
+     #[test]
+     fn sspi_header_type_and_status() {
+         let header = PacketHeader::sspi(7);
+diff -ruN a/src/tds/codec/pre_login.rs b/src/tds/codec/pre_login.rs
+--- a/src/tds/codec/pre_login.rs	2026-12-20 15:04:58
++++ b/src/tds/codec/pre_login.rs	2026-12-20 15:04:58
+@@ -105,6 +105,10 @@
+                 EncryptionLevel::NotSupported
+             }
+             (EncryptionLevel::Off, EncryptionLevel::Off) => EncryptionLevel::Off,
++            // A server that supports no encryption, as LocalDB, and a client that doesn't
++            // require it: nothing is encrypted, as the TDS specification has it (MS-TDS 2.2.6.5).
++            (EncryptionLevel::Off, EncryptionLevel::NotSupported)
++            | (EncryptionLevel::NotSupported, EncryptionLevel::Off) => EncryptionLevel::NotSupported,
+             (EncryptionLevel::On, EncryptionLevel::Off)
+             | (EncryptionLevel::On, EncryptionLevel::NotSupported) => {
+                 return Err(Error::Protocol(
+diff -ruN a/src/tds/codec/token/token_col_metadata.rs b/src/tds/codec/token/token_col_metadata.rs
+--- a/src/tds/codec/token/token_col_metadata.rs	2026-12-20 15:04:58
++++ b/src/tds/codec/token/token_col_metadata.rs	2026-12-20 15:04:58
 @@ -1,7 +1,9 @@
  use std::{borrow::Cow, fmt::Display};
  
@@ -1212,3 +1651,57 @@ diff -ru a/src/tds/codec/token/token_col_metadata.rs b/src/tds/codec/token/token
          assert_eq!(vprec_null(Datetimen), ColumnData::DateTime(None));
          assert_eq!(vprec_null(BigVarBin), ColumnData::Binary(None));
          assert_eq!(vprec_null(BigVarChar), ColumnData::String(None));
+diff -ruN a/src/tds/context.rs b/src/tds/context.rs
+--- a/src/tds/context.rs	2026-12-20 15:04:58
++++ b/src/tds/context.rs	2026-12-20 15:04:58
+@@ -137,6 +137,10 @@
+         self.spn = Some(format!("MSSQLSvc/{}:{}", host.as_ref(), port));
+     }
+ 
++    pub fn set_spn_text(&mut self, spn: &str) {
++        self.spn = Some(spn.to_string());
++    }
++
+     #[cfg(any(
+         windows,
+         all(unix, any(feature = "integrated-auth-gssapi", feature = "sspi-rs"))
+diff -ruN a/src/tds/stream/token.rs b/src/tds/stream/token.rs
+--- a/src/tds/stream/token.rs	2026-12-20 15:04:58
++++ b/src/tds/stream/token.rs	2026-12-20 15:04:58
+@@ -262,6 +262,36 @@
+         }
+     }
+ 
++    /// The server's answer to a Negotiate token: its next `SSPI` token, or none once the login is
++    /// done, its `DONE` read as [`flush_done`](Self::flush_done) reads it.
++    #[cfg(all(windows, feature = "negotiate"))]
++    pub(crate) async fn flush_sspi_or_done(self) -> crate::Result<Option<TokenSspi>> {
++        let mut stream = self.try_unfold();
++        let mut last_error = None;
++        let mut routing = None;
++
++        loop {
++            match stream.try_next().await? {
++                Some(ReceivedToken::Error(error)) => {
++                    if last_error.is_none() {
++                        last_error = Some(error);
++                    }
++                }
++                Some(ReceivedToken::Sspi(token)) if last_error.is_none() => return Ok(Some(token)),
++                Some(ReceivedToken::Done(_)) => match (last_error, routing) {
++                    (Some(error), _) => return Err(Error::Server(error)),
++                    (_, Some(routing)) => return Err(routing),
++                    (_, _) => return Ok(None),
++                },
++                Some(ReceivedToken::EnvChange(TokenEnvChange::Routing { host, port })) => {
++                    routing = Some(Error::Routing { host, port });
++                }
++                Some(_) => (),
++                None => return Err(crate::Error::Protocol("Never got an SSPI or DONE token.".into())),
++            }
++        }
++    }
++
+     async fn get_col_metadata(&mut self) -> crate::Result<ReceivedToken> {
+         let meta = Arc::new(TokenColMetaData::decode(self.conn).await?);
+         self.conn.context_mut().set_last_meta(meta.clone());

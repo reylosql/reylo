@@ -1911,6 +1911,11 @@ impl Analyzer<'_> {
         if n.op != "column" {
             return false;
         }
+        // A column an earlier release reads from the columns of `merged_from` is exact only where
+        // each of those is ([`Analyzer::column_ref`]).
+        if !n.merged_from.iter().all(|m| self.exact(m, scope)) {
+            return false;
+        }
         for froms in scope.iter().rev() {
             if let Some(f) = froms.iter().find(|f| f.cursor == n.cursor) {
                 if let Some(sub) = f.subquery.as_deref() {
@@ -1978,6 +1983,9 @@ impl Analyzer<'_> {
             }
             "select" => n.select.as_deref().is_some_and(|sub| self.select_truth(sub, 0, scope, declared)),
             "column" => {
+                if !n.merged_from.iter().all(|m| self.truth(m, scope, declared)) {
+                    return false;
+                }
                 for froms in scope.iter().rev() {
                     if let Some(f) = froms.iter().find(|f| f.cursor == n.cursor) {
                         if let Some(sub) = f.subquery.as_deref() {
@@ -2078,6 +2086,16 @@ impl Analyzer<'_> {
 
     /// A column reference: through the cursor to a subquery's column, or the table column itself.
     fn column_ref(&self, n: &Node, scope: &ScopeStack) -> Fact {
+        // A column SQLite 3.54 reads from t and an app's earlier SQLite from the columns of
+        // `merged_from`: t's type where each of those is of it, else of either type, unknown.
+        let own = self.own_column(n, scope);
+        if n.merged_from.iter().any(|m| self.own_column(m, scope).ty != own.ty) {
+            return Fact::unknown();
+        }
+        own
+    }
+
+    fn own_column(&self, n: &Node, scope: &ScopeStack) -> Fact {
         // RETURNING's read of a column the statement wrote a non-null value to in every row it
         // returns, where no BEFORE trigger fires on the write ([`Analyzer::written_non_null`]): no
         // trigger can assign NEW, and RETURNING reports the row before any AFTER trigger runs. A
@@ -2846,27 +2864,11 @@ impl Analyzer<'_> {
             }
             // A column of a subquery, a view or a WITH query dropped the subtype on 3.53.4
             // (`json_object('a', x) from (select json_array(1) as x)` is `{"a":"[1]"}`), which
-            // a SQLite that flattens the subquery may keep.
+            // a SQLite that flattens the subquery may keep. A column an earlier release reads from
+            // the columns of `merged_from` carries what any of them does.
             "column" => {
-                for froms in scope.iter().rev() {
-                    if let Some(f) = froms.iter().find(|f| f.cursor == n.cursor) {
-                        if let Some(sub) = f.subquery.as_deref() {
-                            return if self.select_carry(sub, n.index.max(0) as usize, scope) == Carry::No { Carry::No } else { Carry::Maybe };
-                        }
-                        // `json_each`'s and `json_tree`'s `value` is an element of the document, which
-                        // may carry the subtype where it is an object or an array: `json_object('k',
-                        // value) from json_each('[{"a":1}]')` is `{"k":{"a":1}}`. So it is where the
-                        // document is given through the hidden `json` column, `from json_each where
-                        // json = …`, which reads the same table without a call.
-                        if (f.tab_func || f.virtual_) && matches!(f.table.as_deref(), Some("json_each" | "json_tree")) && n.column.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("value")) {
-                            return Carry::Maybe;
-                        }
-                        break;
-                    }
-                }
-                // A VIRTUAL generated column is computed where it is read, its expression's
-                // subtype and all; a STORED one is read back from the row, as any column is.
-                if n.subtype { Carry::Maybe } else { Carry::No }
+                let carries: Vec<Carry> = std::iter::once(n).chain(&n.merged_from).map(|m| self.column_carry(m, scope)).collect();
+                combine(&carries)
             }
             _ => Carry::No,
         }
@@ -2885,6 +2887,29 @@ impl Analyzer<'_> {
             s = arm.prior.as_deref();
         }
         combine(&carries)
+    }
+
+    /// Whether a column reference's value carries the subtype, as its own column has it.
+    fn column_carry(&self, n: &Node, scope: &ScopeStack) -> Carry {
+        for froms in scope.iter().rev() {
+            if let Some(f) = froms.iter().find(|f| f.cursor == n.cursor) {
+                if let Some(sub) = f.subquery.as_deref() {
+                    return if self.select_carry(sub, n.index.max(0) as usize, scope) == Carry::No { Carry::No } else { Carry::Maybe };
+                }
+                // `json_each`'s and `json_tree`'s `value` is an element of the document, which
+                // may carry the subtype where it is an object or an array: `json_object('k',
+                // value) from json_each('[{"a":1}]')` is `{"k":{"a":1}}`. So it is where the
+                // document is given through the hidden `json` column, `from json_each where
+                // json = …`, which reads the same table without a call.
+                if (f.tab_func || f.virtual_) && matches!(f.table.as_deref(), Some("json_each" | "json_tree")) && n.column.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("value")) {
+                    return Carry::Maybe;
+                }
+                break;
+            }
+        }
+        // A VIRTUAL generated column is computed where it is read, its expression's
+        // subtype and all; a STORED one is read back from the row, as any column is.
+        if n.subtype { Carry::Maybe } else { Carry::No }
     }
 
     /// Whether one of `arms` is the value, NULL arms aside, carries the subtype.
@@ -5349,6 +5374,84 @@ mod tests {
     }
 
     #[test]
+    fn a_qualified_star_beside_a_right_or_full_using_holds_on_every_release() {
+        // SQLite 3.54 reads `t.*`'s column of a later RIGHT or FULL JOIN's USING (or NATURAL) as
+        // t's own, NULL where t has no row; every earlier release reads the column the USING
+        // merges. Where the joined tables declare it with different types it is either: unknown.
+        let ddl = [
+            "create table accounts (id integer primary key, name text not null) strict",
+            "create table imports (id text not null primary key, note text) strict",
+            "create table users (id integer primary key, name text not null)",
+            "create table posts (id integer primary key, title text not null)",
+            "create view star_imports as select accounts.* from accounts right join imports using (id)",
+            "create table ledger (id integer primary key, amount int) strict",
+            "create table c (account_id integer primary key) strict",
+            "create table orders (ref bigint not null)",
+            "create table payments (ref bigint not null)",
+            "create table sources (ref text not null) strict",
+            "create table loose (id integer)",
+        ]
+        .map(String::from);
+        let typed = |sql: &str, name: &str| {
+            let a = analyze_ddl(sql, &ddl, &Extras::default()).analysis;
+            assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
+            col(&a, name)
+        };
+        for sql in [
+            "select accounts.* from accounts right join imports using (id)",
+            "select accounts.* from accounts full join imports using (id)",
+            "select accounts.* from accounts natural right join imports",
+            "select * from star_imports",
+            "select s.id from (select accounts.* from accounts right join imports using (id)) s",
+            // Through a subquery or a WITH query, by the types the analysis gives their columns.
+            "select a.* from (select id from accounts) a right join (select id from imports) b using (id)",
+            "select a.* from (select id from accounts) a full join (select id from imports) b using (id)",
+            "with a as (select id from accounts), b as (select id from imports) select a.* from a right join b using (id)",
+            "select accounts.* from accounts right join (select id from imports) b using (id)",
+            // The merged value comes from the tables SQLite resolves a bare USING column to: a
+            // RIGHT JOIN's right table, kept by a LEFT JOIN after it.
+            "select accounts.* from accounts left join ledger using (id) right join imports using (id)",
+            "select accounts.* from accounts right join imports using (id) left join ledger using (id)",
+        ] {
+            assert_eq!(typed(sql, "id"), ("unknown".into(), true), "{sql}");
+        }
+        assert_eq!(typed("select a.id from (select id from accounts) a right join (select id from imports) b using (id)", "id"), ("integer".into(), true));
+        assert_eq!(typed("select a.* from (select id from users) a right join (select id from posts) b using (id)", "id"), ("integer".into(), true));
+        // Where every column the merged value may come from is of t's type, it keeps t's, a
+        // BIGINT's included: the type, nullable, of an explicit reference to t's column.
+        let exact = |sql: &str, name: &str| {
+            let a = analyze_ddl(sql, &ddl, &Extras::default()).analysis;
+            assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
+            let c = a.columns.iter().find(|c| c.name == name).unwrap();
+            (serde_json::to_string(&c.ty).unwrap(), c.nullable)
+        };
+        let bigint = exact("select a.ref from (select ref from orders) a full join (select ref from payments) b using (ref)", "ref");
+        for sql in [
+            "select a.* from (select ref from orders) a full join (select ref from payments) b using (ref)",
+            "select a.* from (select ref from orders) a right join (select ref from payments) b using (ref)",
+            "with a as (select ref from orders), b as (select ref from payments) select a.* from a full join b using (ref)",
+            "select orders.* from orders right join payments using (ref)",
+        ] {
+            assert_eq!(exact(sql, "ref"), bigint, "{sql}");
+        }
+        assert_eq!(typed("select sources.* from sources right join payments using (ref)", "ref"), ("unknown".into(), true));
+        // A column of a table that isn't STRICT may hold other than its type, so the merged value
+        // may too: the STRICT table's column is no exact integer there.
+        let star = exact("select accounts.* from accounts right join loose using (id)", "id");
+        assert_ne!(star.0, exact("select accounts.id from accounts right join loose using (id)", "id").0);
+        assert_eq!(star.1, true);
+        // Of one declared type, t's own column; an explicit reference and the other columns of
+        // `t.*`, which every release reads alike, keep theirs; and a LEFT JOIN reads t's alike.
+        assert_eq!(typed("select users.* from users right join posts using (id)", "id"), ("integer".into(), true));
+        assert_eq!(typed("select accounts.id from accounts right join imports using (id)", "id"), ("integer".into(), true));
+        assert_eq!(typed("select accounts.* from accounts right join imports using (id)", "name"), ("text".into(), true));
+        assert_eq!(typed("select accounts.* from accounts left join imports using (id)", "id"), ("integer".into(), false));
+        // A LEFT JOIN keeps the left table's key, and a RIGHT JOIN on another column takes no part.
+        assert_eq!(typed("select accounts.* from accounts left join imports using (id) right join c on c.account_id = accounts.id", "id"), ("integer".into(), true));
+        assert_eq!(typed("select accounts.* from accounts left join imports using (id) right join ledger using (id)", "id"), ("integer".into(), true));
+    }
+
+    #[test]
     fn a_cast_parameter_is_its_casts_type_and_a_bare_one_its_columns() {
         // A `:name::type` cast compiles to `CAST(? AS type)`, and `::json` to `json(?)`: the
         // parameter is the cast's type and takes no NULL, written whole or not. A bare one written whole (an INSERT's values, every row of a
@@ -6823,9 +6926,15 @@ mod tests {
     }
 
     #[test]
-    fn the_version_reported_is_the_embedded_sqlites() {
-        // The release the docs name (site/content/docs/sqlite.mdx): a newer amalgamation changes both.
-        assert!(tree::version().starts_with("3.53."), "{}", tree::version());
+    fn the_embedded_sqlite_is_the_release_rusqlite_bundles() {
+        // One SQLite release for the whole program: the engine prepares a statement on its own
+        // amalgamation, while the program reads the database file, Reylo Migrate runs migrations,
+        // the oracle runs every statement and these tests measure the function tables on the
+        // SQLite rusqlite bundles. Where the two differ, the engine refuses or types a statement
+        // as a release the rest of the program doesn't run. A newer libsqlite3-sys moves the
+        // amalgamation `engine/build.sh` fetches with it, and the release the docs name
+        // (site/content/docs/sqlite.mdx and turso.mdx).
+        assert_eq!(tree::version(), rusqlite::version());
     }
 
     #[test]

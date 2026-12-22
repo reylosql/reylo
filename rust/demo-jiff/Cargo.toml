@@ -1,0 +1,29 @@
+[package]
+name = "demo-jiff"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Dates and times as jiff's types, on Postgres and on MySQL. Its statements are typed against a
+# database as it compiles, so a build of the workspace leaves it out: `cargo run -p demo-jiff
+# --features live` builds and runs the Postgres half, and `--features live-mysql --bin
+# demo-jiff-mysql` the MySQL half, as .github/scripts/rust-demos.sh does in CI.
+[features]
+live = []
+live-mysql = []
+
+[[bin]]
+name = "demo-jiff"
+path = "src/main.rs"
+required-features = ["live"]
+
+[[bin]]
+name = "demo-jiff-mysql"
+path = "src/mysql.rs"
+required-features = ["live-mysql"]
+
+[dependencies]
+reylo = { workspace = true, features = ["sqlx_0_9", "macros", "postgres", "mysql", "jiff"] }
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "mysql", "runtime-tokio", "json"] }
+jiff = { version = "1", default-features = false, features = ["std"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

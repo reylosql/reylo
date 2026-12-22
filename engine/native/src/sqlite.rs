@@ -174,7 +174,7 @@ struct File {
 /// ([`Connection::run`]), which keeps the engine's answers between them.
 pub struct Session {
     connection: Connection,
-    /// The version of the SQLite that types the statements, as `3.53.4`: the engine's own, not
+    /// The version of the SQLite that types the statements, as `3.54.1`: the engine's own, not
     /// the one that reads the file here.
     pub version: String,
     /// Which session of the process this is, from 1, which a [`Lease`] holds a connection for.

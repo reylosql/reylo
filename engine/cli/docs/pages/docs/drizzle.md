@@ -12,9 +12,18 @@ Drizzle types queries from a TypeScript schema, while [Reylo](https://reylo.dev/
 | Cardinality | Inferred from primary keys, unique constraints, and `returning` (`Row`, `Row \| null`, `Row[]`) | Always `Row[]` from `select()` and `.returning()` |
 | Migrations | [Reylo Migrate](https://reylo.dev/docs/migrate): diffs views, triggers, functions, RLS, expression/partial indexes, non-blocking Postgres DDL | Drizzle Kit: covers core tables/indexes; manual SQL for views, triggers, functions, and concurrent indexes |
 
-## Adopting incrementally
+## Migrating from Drizzle
 
-Pass your Drizzle `db`, `tx`, or nested savepoint straight to `.run()` to adopt [Reylo](https://reylo.dev/) without replacing your database client:
+Pass your Drizzle `db`, `tx`, or nested savepoint straight to `.run()` to migrate incrementally without replacing your database client. Follow these steps in order:
+
+1. **Install Reylo alongside Drizzle.** Keep your existing Drizzle `db` connection and driver ([Setup](https://reylo.dev/docs/drizzle#setup)).
+2. **Convert queries into `.sql` files incrementally.** Pass `db` or `tx` to `.run()` so Drizzle and Reylo queries share transactions ([Queries](https://reylo.dev/docs/drizzle#queries)).
+3. **Move TypeScript-only schema rules into SQL.** Enforce defaults and `CHECK` constraints in SQL before deleting Drizzle writes ([Schema](https://reylo.dev/docs/drizzle#schema)).
+4. **Choose your migration workflow.** Keep Drizzle Kit, generate from `drizzle-kit export`, or baseline [Reylo Migrate](https://reylo.dev/docs/drizzle#migrations) with `reylo migrate init` and `reylo migrate history push`.
+5. **Update CI and production builds.** Point every type check and build environment at a migrated database ([Deployment](https://reylo.dev/docs/drizzle#deployment)).
+6. **Remove Drizzle once no files import it.** Switch to the underlying driver and audit [Subtle differences](https://reylo.dev/docs/drizzle#subtle-differences). Then delete `drizzle-orm`, `schema.ts`, and `__drizzle_migrations`.
+
+Converted queries run inside your existing Drizzle transactions:
 
 `main.ts`:
 

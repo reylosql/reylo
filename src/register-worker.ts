@@ -8,13 +8,14 @@ import type { MessagePort } from "node:worker_threads";
 import { dirname } from "node:path";
 import { tooling } from "./tooling-loader.ts";
 
-type Request = { path: string; source: string; port: MessagePort; done: Int32Array };
+type Request = { path: string; source: string; requireLive: string | undefined; port: MessagePort; done: Int32Array };
 
-parentPort!.on("message", async ({ path, source, port, done }: Request) => {
+parentPort!.on("message", async ({ path, source, requireLive, port, done }: Request) => {
   let reply: { code: string } | { error: string };
   try {
-    // No bundler builds it, so it passes every driver.
-    reply = { code: (await (await tooling(dirname(path))).sqlModule(path, source, null)).code };
+    // The worker's environment was copied at startup, before the caller may have required live analysis.
+    const env = requireLive === process.env.REYLO_REQUIRE_LIVE ? process.env : { ...process.env, REYLO_REQUIRE_LIVE: requireLive };
+    reply = { code: (await (await tooling(dirname(path))).sqlModule(path, source, null, env)).code };
   } catch (e) {
     reply = { error: (e as Error).message };
   }

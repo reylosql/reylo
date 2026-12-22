@@ -97,7 +97,7 @@ pub fn run(args: &[String]) -> i32 {
         });
     }
     runtime.block_on(async {
-        match lint_all(&target, &mut Sessions::default(), &mut |line: String| println!("{line}")).await {
+        match lint_all(&target, &mut Sessions::default(), false, &mut |line: String| println!("{line}")).await {
             Ok(code) => code,
             Err(message) => fail(&message),
         }
@@ -118,7 +118,7 @@ fn unplanned(dialect: Dialect) -> Option<&'static str> {
 /// Checks every statement, writing each line to `out` as it is found, and returns the exit code;
 /// or a failure no later statement can be read past, which exits with 2, after the lines of the
 /// statements before it.
-async fn lint_all(target: &Target, sessions: &mut Sessions, out: &mut dyn FnMut(String)) -> Result<i32, String> {
+async fn lint_all(target: &Target, sessions: &mut Sessions, watching: bool, out: &mut dyn FnMut(String)) -> Result<i32, String> {
     let total = target.inputs.len();
     // Whether every statement was read with a database whose plans are read, which a run with no
     // errors says it checked the indexes of.
@@ -129,7 +129,14 @@ async fn lint_all(target: &Target, sessions: &mut Sessions, out: &mut dyn FnMut(
         let database = target.database(input);
         let dialect = database.dialect;
         let plans = unplanned(dialect).is_none();
-        let session = sessions.of(target, input.database).await?;
+        // Open only what this pass reads. A watch bounds the wait even when returning to a
+        // database whose session has since been evicted.
+        let open = sessions.of(database);
+        let session = if watching {
+            tokio::time::timeout(PATIENCE, open).await.map_err(|_| format!("The database took more than {} seconds to connect", PATIENCE.as_secs()))??
+        } else {
+            open.await?
+        };
         let version = DialectVersion { name: dialect.name().to_string(), version: session.version().to_string() };
         let (descriptor, analysis) = window.check(session, target, at, &version).await.map_err(|failure| failed(input, &failure))?;
         // A statement the database refuses has no plan to read.
@@ -212,7 +219,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 async fn watch_all(mut target: Target, paths: &[String], url: Option<String>) -> i32 {
     println!("{}", paint("dim", &format!("Watching {} (checks on save, Ctrl-C to stop)", listed(paths))));
     let cwd = target.cwd.clone();
-    let mut sessions: Option<Sessions> = None;
+    let mut sessions = Sessions::default();
     // Why a project can't be read, kept until it reads again; and why a path can't, each.
     let mut unreadable: Option<String> = None;
     let mut unread: Vec<String> = Vec::new();
@@ -228,15 +235,10 @@ async fn watch_all(mut target: Target, paths: &[String], url: Option<String>) ->
             println!("{} {message}", paint("red", "✗"));
         }
         if unreadable.is_none() && !target.inputs.is_empty() {
-            if sessions.is_none() {
-                sessions = opened(&target).await;
-            }
-            if let Some(open) = sessions.as_mut() {
-                open.forget();
-                if let Err(message) = lint_all(&target, open, &mut |line: String| println!("{line}")).await {
-                    println!("{} {message}", paint("red", "✗"));
-                    sessions = None;
-                }
+            sessions.forget();
+            if let Err(message) = lint_all(&target, &mut sessions, true, &mut |line: String| println!("{line}")).await {
+                println!("{} {message}", paint("red", "✗"));
+                sessions = Sessions::default();
             }
         }
         // Until a file changes, and a moment longer, so an editor's save of several files is one
@@ -277,7 +279,7 @@ async fn watch_all(mut target: Target, paths: &[String], url: Option<String>) ->
         unreadable = read.add(inputs).err();
         target = read;
         if fresh || target.databases.len() > known {
-            sessions = None;
+            sessions = Sessions::default();
         }
         // A project read for the first time has its files watched from now; one that can't be read
         // leaves those of the projects read before it watched.
@@ -303,35 +305,6 @@ fn watched(paths: &[String], cwd: &std::path::Path, tracked: &[PathBuf]) -> Vec<
         }
     }
     files
-}
-
-/// A session on each database a statement is read from, or none where one can't be opened, which
-/// is said.
-async fn opened(target: &Target) -> Option<Sessions> {
-    let mut sessions = Sessions::default();
-    // Only the databases of the statements read now: a project whose last file was removed is no
-    // longer read, and its database, reachable or not, keeps no other project's statements from
-    // being checked.
-    let mut used: Vec<usize> = Vec::new();
-    for at in target.inputs.iter().map(|input| input.database) {
-        if !used.contains(&at) {
-            used.push(at);
-        }
-    }
-    for at in used {
-        match tokio::time::timeout(PATIENCE, sessions.of(target, at)).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(message)) => {
-                println!("{} {message}", paint("red", "✗"));
-                return None;
-            }
-            Err(_) => {
-                println!("{} The database took more than {} seconds to connect", paint("red", "✗"), PATIENCE.as_secs());
-                return None;
-            }
-        }
-    }
-    Some(sessions)
 }
 
 /// When each file was last written, and its length; nothing for a file that isn't there.

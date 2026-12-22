@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { promisify } from "node:util";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { connect, createServer, type AddressInfo, type Server } from "node:net";
@@ -517,6 +517,42 @@ const PLAN = "explain (verbose, format json, costs off)";
 const CATALOG = "x.indkey[0]";
 
 type Recording = Awaited<ReturnType<typeof recording>>;
+
+test("Postgres: a tree of SQL files shares one connection per URL, not one per directory", { skip: pgLive }, async () => {
+  const { url, drop } = await postgresDatabase("reylo_cli_tree");
+  const proxy = await recording(`${url}?sslmode=disable`);
+  const cwd = mkdtempSync(join(tmpdir(), "reylo-cli-tree-"));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== "DATABASE_URL" && name !== "REYLO_CONFIG"));
+  try {
+    // Without a manifest or project file, each directory is a project of its own.
+    for (let n = 0; n < 12; n++) {
+      const dir = join(cwd, `part${n}`);
+      mkdirSync(dir);
+      writeFileSync(join(dir, `query${n}.sql`), `select ${n} as n`);
+    }
+    for (const args of [["analyze", "."], ["lint", "."], ["generate:typescript", ".", "--out", "queries.ts"]] as const) {
+      const before = proxy.opened();
+      const { stdout } = await promisify(execFile)(nativeBinary(), [...args, "--url", proxy.url], { cwd, env });
+      assert.equal(proxy.opened() - before, 1, args[0]);
+      if (args[0] === "analyze") assert.equal(stdout.trim().split("\n").length, 12);
+    }
+    // The same session can serve different projects without sharing their type settings.
+    for (const n of [0, 1]) {
+      const dir = join(cwd, `part${n}`);
+      writeFileSync(join(dir, "package.json"), "{}");
+      writeFileSync(join(dir, ".reylo.yaml"), `direct_url: ${proxy.url}\n${n ? "js:\n  codecs:\n    bytes: string\n" : ""}`);
+      writeFileSync(join(dir, "bytes.sql"), "select 'a'::bytea as data");
+    }
+    const before = proxy.opened();
+    const { stdout } = await promisify(execFile)(nativeBinary(), ["analyze", "part0/bytes.sql", "part1/bytes.sql", "--format", "typescript"], { cwd, env });
+    assert.equal(proxy.opened() - before, 1);
+    assert.match(stdout, /data: Uint8Array[^]*data: string/);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+    proxy.close();
+    await drop();
+  }
+});
 
 /**
  * `reylo <command>` over `files`, written to a directory of their own, against the server `proxy` stands in front of:

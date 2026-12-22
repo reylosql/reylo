@@ -36,6 +36,7 @@ members = [
   "rust/demo-mysql",
   "rust/demo-docs",
   "rust/demo-codegen",
+  "rust/demo-jiff",
 ]
 
 # reylo's version, which the engine reports on ping and the npm package `reylo` must equal, and every
@@ -68,7 +69,9 @@ reylo = { path = "rust/reylo", version = "=0.13.0", default-features = false }
 reylo-build = { path = "rust/reylo-build", version = "=0.13.0", default-features = false }
 syntax = { package = "reylo-sql", path = "engine/syntax", version = "=0.13.0" }
 # `exact-money`: money and smallmoney as exact decimals, not floats that lose digits past 2^53.
-tiberius = { package = "reylo-tiberius", path = "engine/native/.patched/tiberius", version = "=0.13.1", default-features = false, features = ["exact-money"] }
+tiberius = { package = "reylo-tiberius", path = "engine/native/.patched/tiberius", version = "=0.13.2", default-features = false, features = ["exact-money"] }
+# One YAML reader for the project file, migration locks and the CLI's round-trip tests.
+yaml_serde = "0.10.7"
 
 [profile.release]
 # 3 rather than "s": 7 µs less CPU on a 50-row read (71 against 78 with the other fixes), for a

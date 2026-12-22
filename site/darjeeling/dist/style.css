@@ -768,11 +768,13 @@ code {
   text-decoration-color: currentColor;
 }
 
-/* ── Standalone fenced code blocks & code-tab plates ─────────────────────────
-   Non-clickable code plates carry sharp 0px hairlines, recessed plate surfaces, and steady neutral
-   6px L-corner brackets (opacity 0.72) that stay neutral on hover. Blocks nested inside code-tab
-   groups, Twoslash popovers/queries, or `.dk-plain-code` containers stay flat with no extra ticks. */
-#nd-page figure.shiki:not(.dk-code-tabs figure.shiki, .fd-twoslash-popover figure.shiki, .twoslash-query-line figure.shiki, .dk-plain-code figure.shiki) {
+/* ── Standalone fenced code blocks, `<Tabs>` & code-tab plates ───────────────
+   Non-clickable code and tab plates carry sharp 0px hairlines, recessed plate surfaces, and steady
+   neutral 6px L-corner brackets (opacity 0.72) that stay neutral on hover. Blocks nested inside
+   code-tab groups, tabbed `<Tabs>` / `<VariantTabs>`, Twoslash popovers/queries, or `.dk-plain-code`
+   containers stay flat with no extra seam ticks; `<VariantTabs follow>` (`.dk-variant-follow`) has
+   no outer card, so its blocks keep their own standalone corner brackets. */
+#nd-page figure.shiki:not(.dk-code-tabs figure.shiki, .dk-tabs:not(.dk-variant-follow) figure.shiki, .fd-twoslash-popover figure.shiki, .twoslash-query-line figure.shiki, .dk-plain-code figure.shiki) {
   position: relative;
   border-radius: 0;
   border-color: var(--color-fd-border);
@@ -786,7 +788,7 @@ code {
   border-radius: 0;
 }
 
-#nd-page figure.shiki:not(.dk-code-tabs figure.shiki, .fd-twoslash-popover figure.shiki, .twoslash-query-line figure.shiki, .dk-plain-code figure.shiki)::before {
+#nd-page figure.shiki:not(.dk-code-tabs figure.shiki, .dk-tabs:not(.dk-variant-follow) figure.shiki, .fd-twoslash-popover figure.shiki, .twoslash-query-line figure.shiki, .dk-plain-code figure.shiki)::before {
   content: '';
   position: absolute;
   inset: -1px;
@@ -805,7 +807,8 @@ code {
     linear-gradient(currentColor, currentColor) 100% 100% / 1.5px 6px no-repeat;
 }
 
-#nd-page .dk-code-tabs {
+#nd-page .dk-code-tabs,
+#nd-page .dk-tabs:not(.dk-variant-follow) {
   position: relative;
   border-radius: 0;
   border-color: var(--color-fd-border);
@@ -813,7 +816,8 @@ code {
   overflow: visible;
 }
 
-#nd-page .dk-code-tabs::before {
+#nd-page .dk-code-tabs::before,
+#nd-page .dk-tabs:not(.dk-variant-follow)::before {
   content: '';
   position: absolute;
   inset: -1px;
@@ -832,7 +836,14 @@ code {
     linear-gradient(currentColor, currentColor) 100% 100% / 1.5px 6px no-repeat;
 }
 
-#nd-page .dk-code-tabs figure.shiki {
+#nd-page .dk-tabs:not(.dk-variant-follow) > [role='tablist'] {
+  background: var(--dk-plate-bar);
+  border-bottom: 1px solid var(--color-fd-border);
+  border-radius: 0;
+}
+
+#nd-page .dk-code-tabs figure.shiki,
+#nd-page .dk-tabs:not(.dk-variant-follow) figure.shiki {
   border-radius: 0;
   background: var(--dk-plate);
   box-shadow: none;

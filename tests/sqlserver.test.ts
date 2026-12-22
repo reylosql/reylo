@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createSocket } from "node:dgram";
 import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { connect, createServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -488,6 +490,70 @@ test("SQL Server: a statement the server refuses is a diagnostic at its place, a
     assert.match(error.constraint, /^PK__t__/);
     assert.match(error.message, /^Violation of PRIMARY KEY constraint 'PK__t__\w+'\. Cannot insert duplicate key in object 'dbo\.t'\. The duplicate key value is \(1\)\.$/);
   } finally {
+    await db.drop();
+  }
+});
+
+test("SQL Server: an ADO.NET connection string, and a named instance whose port SQL Server Browser gives, type a statement as the URL does", { skip: sqlserverLive, timeout: 120_000 }, async () => {
+  const db = await sqlserverDatabase("reylo_sqlserver_connections", "create table t (id int primary key, name nvarchar(10) not null, nick nvarchar(10))");
+  // A login whose password a connection string must quote, as it holds a `;` and a `'`.
+  const password = "Semi;colon'q-1A";
+  const url = new URL(db.url);
+  const port = Number(url.port || 1433);
+  // A relay on this machine to the test server, wherever that runs, and a stand-in SQL Server Browser
+  // on this machine's UDP 1434, which gives every instance the relay's port.
+  const relayedSockets = new Set<Socket>();
+  const relay = createServer((client) => {
+    const server = connect(port, url.hostname);
+    relayedSockets.add(client).add(server);
+    client.on("error", () => server.destroy());
+    server.on("error", () => client.destroy());
+    client.pipe(server).pipe(client);
+  });
+  const browser = createSocket("udp4");
+  try {
+    const login = await db.login(password);
+    await db.pool.request().batch(`alter role db_owner add member [${login}]`);
+    await new Promise<void>((done, fail) => {
+      relay.once("error", fail);
+      relay.listen(0, "127.0.0.1", () => done());
+    });
+    const relayed = (relay.address() as AddressInfo).port;
+    await new Promise<void>((done, fail) => {
+      browser.once("error", fail);
+      browser.bind(1434, "127.0.0.1", () => done());
+    });
+    browser.on("message", (ask, from) => {
+      const text = `ServerName;TEST;InstanceName;${ask.subarray(1).toString("latin1").replace(/\0+$/, "")};IsClustered;No;Version;16.0;tcp;${relayed};;`;
+      const head = Buffer.from([0x05, 0, 0]);
+      head.writeUInt16LE(text.length, 1);
+      browser.send(Buffer.concat([head, Buffer.from(text, "latin1")]), from.port, from.address);
+    });
+    const database = url.pathname.slice(1);
+    const tls = `Encrypt=${url.searchParams.get("encrypt") !== "false"};TrustServerCertificate=${url.searchParams.get("trustServerCertificate") === "true"}`;
+    const signIn = `User ID=${login};Password="${password}"`;
+    const connections = {
+      "the URL": db.url,
+      "a connection string": `Server=tcp:${url.hostname},${port};Initial Catalog=${database};${signIn};${tls}`,
+      "a connection string naming an instance": `Data Source=127.0.0.1\\SQLEXPRESS;Database=${database};${signIn};${tls};Application Name=reylo-test`,
+      "a URL naming an instance": `sqlserver://${login}:${encodeURIComponent(password)}@127.0.0.1/SQLEXPRESS/${database}${url.search}`,
+      // Encryption of the login alone checks no certificate, as SqlClient's does: the test server's is self-signed.
+      "a connection string encrypting the login alone": `Server=${url.hostname},${port};Database=${database};${signIn};Encrypt=False`,
+    };
+    for (const [label, connection] of Object.entries(connections)) {
+      const out = await declarations(project(connection), { "row.sql": "select id, name, nick from t where id = :id" });
+      assert.deepEqual(types(out["row.sql"]!), { params: "{ id: number }", row: "{ id: number; name: string; nick: string | null }" }, label);
+    }
+    // A keyword that changes where the connection goes, which Reylo can't honor, is refused by name.
+    const out = await transform(project(`${connections["a connection string"]};Failover Partner=elsewhere`), { "row.sql": "select 1 as a" });
+    assert.match(out["row.sql"]!.diagnostics[0]!.messageText, /Failover Partner=elsewhere is not a setting Reylo can connect with/);
+    assert.doesNotMatch(out["row.sql"]!.diagnostics[0]!.messageText, /colon/);
+  } finally {
+    try {
+      browser.close();
+    } catch {}
+    relay.close();
+    for (const socket of relayedSockets) socket.destroy();
     await db.drop();
   }
 });

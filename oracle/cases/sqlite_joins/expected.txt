@@ -14,6 +14,8 @@ distinct_pinned.sql: at_most_one (u: int64) -> { user_id: INTEGER(int64 | float(
 except_pinned.sql: at_most_one (id: int64) -> { id: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
 except_unpinned.sql: many (id: int64) -> { user_id: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
 full_join_keyed.sql: many (id: int64) -> { title: TEXT(string(UTF-8, ill-formed) | bytes), name: TEXT(string(UTF-8, ill-formed) | bytes)? }
+full_join_using_star.sql: many () -> { id: INTEGER?, name: TEXT(string(UTF-8, ill-formed) | bytes)?, email: TEXT(string(UTF-8, ill-formed) | bytes)? }
+full_join_using_star_mixed.sql: many () -> { id: unknown?, name: TEXT(UTF-8, ill-formed)? }
 group_pinned.sql: at_most_one (u: int64) -> { user_id: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), n: int64 }
 group_unpinned.sql: many (u: int64) -> { title: TEXT(string(UTF-8, ill-formed) | bytes), n: int64 }
 inner_join.sql: at_most_one (id: int64) -> { title: TEXT(string(UTF-8, ill-formed) | bytes), name: TEXT(string(UTF-8, ill-formed) | bytes) }
@@ -25,7 +27,10 @@ replace_empty_pattern.sql: many () -> { name: TEXT(string(UTF-8, ill-formed) | b
 replace_null_pattern.sql: many () -> { name: TEXT(string(UTF-8, ill-formed) | bytes), email: TEXT(string(UTF-8, ill-formed) | bytes) }
 replace_null_replacement.sql: many () -> { name: TEXT(string(UTF-8, ill-formed) | bytes), email: TEXT(string(UTF-8, ill-formed) | bytes) }
 right_after_inner.sql: many () -> { email: TEXT(string(UTF-8, ill-formed) | bytes)?, title: TEXT(string(UTF-8, ill-formed) | bytes)? }
+right_join_using_star.sql: many () -> { id: INTEGER?, name: TEXT(string(UTF-8, ill-formed) | bytes)?, email: TEXT(string(UTF-8, ill-formed) | bytes)? }
+right_join_using_star_mixed.sql: many () -> { id: unknown?, name: TEXT(UTF-8, ill-formed)? }
 self_join.sql: at_most_one (id: int64) -> { name: TEXT(string(UTF-8, ill-formed) | bytes) }
+subquery_join_using_star_mixed.sql: many () -> { id: unknown? }
 subquery_pinned.sql: at_most_one (id: int64) -> { name: TEXT(string(UTF-8, ill-formed) | bytes) }
 volatile.sql: many () -> { name: TEXT(string(UTF-8, ill-formed) | bytes) }
 with_key.sql: at_most_one (id: int64) -> { id: INTEGER, name: TEXT(string(UTF-8, ill-formed) | bytes) }

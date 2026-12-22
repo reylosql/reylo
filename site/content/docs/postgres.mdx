@@ -135,10 +135,11 @@ In Rust, `#[reylo::sql]` writes these types:
 | `numeric`, `money` | `rust_decimal::Decimal` or `bigdecimal::BigDecimal`; sqlx's `PgMoney` |
 | `text`, `varchar`, `char`, `citext`, `uuid` | `String`; `uuid::Uuid` |
 | `boolean` | `bool` |
-| `date` | `chrono::NaiveDate`, or `time::Date` |
-| `timestamp` | `chrono::NaiveDateTime`, or `time::PrimitiveDateTime` |
-| `timestamptz` | `chrono::DateTime<Utc>`, or `time::OffsetDateTime` |
-| `time`, `timetz` | `chrono::NaiveTime` or `time::Time`; sqlx's `PgTimeTz` |
+| `date` | `jiff::civil::Date`, `chrono::NaiveDate`, or `time::Date` |
+| `timestamp` | `jiff::civil::DateTime`, `chrono::NaiveDateTime`, or `time::PrimitiveDateTime` |
+| `timestamptz` | `jiff::Timestamp`, `chrono::DateTime<Utc>`, or `time::OffsetDateTime` |
+| `time` | `jiff::civil::Time`, `chrono::NaiveTime`, or `time::Time` |
+| `timetz` | sqlx's `PgTimeTz<jiff::civil::Time, jiff::tz::Offset>` |
 | `interval` | sqlx's `PgInterval` |
 | `json`, `jsonb` | `serde_json::Value` |
 | `json`, `jsonb` a JSON Schema `CHECK` holds | sqlx's `Json` of what the schema admits |
@@ -1088,7 +1089,7 @@ From Bun 1.4.4, Reylo decodes the bytes Bun receives itself, so each type comes 
 
 ### PGlite
 
-Pass the `PGlite` instance, or the transaction it hands its callback:
+Pass the [`PGlite`](https://www.npmjs.com/package/@electric-sql/pglite) instance, or the transaction it hands its callback:
 
 ```ts twoslash tab="main.ts"
 import { PGlite } from "@electric-sql/pglite";

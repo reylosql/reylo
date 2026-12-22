@@ -1,0 +1,25 @@
+{
+  "name": "reylo-example-nestjs",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "setup": "node --env-file-if-exists=.env src/setup.ts",
+    "typecheck": "tsc --noEmit --runExternalCode",
+    "build": "tsc --runExternalCode && node -e \"require('node:fs').cpSync('src/queries', 'dist/queries', { recursive: true })\"",
+    "start": "node --env-file-if-exists=.env --import reylo/register dist/main.js"
+  },
+  "dependencies": {
+    "@nestjs/common": "^12.6.3",
+    "@nestjs/core": "^12.6.3",
+    "@nestjs/platform-express": "^12.6.3",
+    "pg": "^8.23.1",
+    "reflect-metadata": "^0.2.2",
+    "reylo": "link:../../dist/reylo",
+    "rxjs": "^7.8.2"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/pg": "^8.23.1",
+    "typescript": "7.1.2"
+  }
+}

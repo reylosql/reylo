@@ -13,7 +13,7 @@ assert_eq!(tree.errors[0].message, "syntax error at end of input");
 | Dialect | Read with | Errors |
 | --- | --- | --- |
 | Postgres | Tables from Postgres 19.0's `gram.y`, a port of `scan.l` | Postgres's own |
-| SQLite | Tables from SQLite 3.53.4's `parse.y`, a port of `tokenize.c` | SQLite's own |
+| SQLite | Tables from SQLite 3.54.1's `parse.y`, a port of `tokenize.c` | SQLite's own |
 | MySQL | Tables from TiDB's `parser.y`, with the MySQL 8.4 syntax it lacks, a port of TiDB's lexer | MySQL's wording |
 | ClickHouse, SQL Server | The dialect's lexer, with statements, clauses and parentheses | What doesn't end or balance |
 
@@ -37,7 +37,7 @@ Each `generated` file comes from a pinned upstream version, and is never edited.
 ```sh
 python3 -I engine/syntax/gen/postgres.py --postgres <postgres> --libpg-query <libpg_query> --pg-query <pg_query.rs>
 python3 -I engine/syntax/gen/plpgsql.py --postgres <postgres> --libpg-query <libpg_query>
-python3 -I engine/syntax/gen/sqlite.py --sqlite <sqlite-src-3530400> --amalgamation engine/sqlite/.sqlite/sqlite-amalgamation-3530400/sqlite3.c
+python3 -I engine/syntax/gen/sqlite.py --sqlite <sqlite-src-3540100> --amalgamation engine/sqlite/.sqlite/sqlite-amalgamation-3540100/sqlite3.c
 python3 -I engine/syntax/gen/mysql.py --tidb <tidb>
 ```
 

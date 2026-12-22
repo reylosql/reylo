@@ -1021,9 +1021,9 @@ How cancellation behaves:
 
 ## `stream()`
 
-To stream rows from a Postgres cursor, install `pg-cursor` alongside `pg`:
+Stream finite rows from one Postgres query on demand:
 
-```ts twoslash dialect="postgres"
+```ts twoslash tab="pg" dialect="postgres"
 import pg from "pg";
 import { stream } from "reylo";
 import userPosts from "./user_posts.sql";
@@ -1034,7 +1034,20 @@ for await (const post of stream(pool, userPosts, { user_id: 1 })) {
 }
 ```
 
-Reylo fetches 128 rows first, then aims for 4 MiB per page. To set a fixed page size or a timeout, pass options after the parameters:
+```ts twoslash tab="postgres.js" dialect="postgres"
+import postgres from "postgres";
+import { stream } from "reylo";
+import userPosts from "./user_posts.sql";
+
+const sql = postgres(process.env.DATABASE_URL!);
+for await (const post of stream(sql, userPosts, { user_id: 1 })) {
+  console.log(post);
+}
+```
+
+Pass a `pg.Pool` with `pg-cursor`, or a postgres.js 4.1+ or compatible `kybersql` pool with no extra package. Streaming reads one result set, not a live subscription like [`.watch()`](#watch).
+
+By default, postgres.js fetches 128 rows per page. On `pg`, Reylo fetches 128 rows first and then aims for 4 MiB per page. Pass options after the parameters to set a fixed page size or timeout:
 
 ```ts twoslash dialect="postgres"
 import pg from "pg";
@@ -1053,9 +1066,10 @@ Each cursor holds a pool connection until it closes. Don't wait for another quer
 
 - Use a read-only query with `many` cardinality and built-in Postgres column types. Reylo rejects unsupported queries rather than buffering the result.
 - For a query without parameters, use `stream(pool, query)` or `stream(pool, query, options)`.
-- Leave `pg-cursor` external when bundling. Use a pool without pipelining or `query_timeout`.
 - A page holds 1 to 8192 rows. Reylo requests the next page only after you consume the current one.
-- A `break` or `throw` closes the cursor. Aborting rejects with `signal.reason` and discards the connection if the cursor is still open. A signal requires a server that supports `client_connection_check_interval`.
+- Leaving the loop with `break` or `throw` closes the cursor.
+- With `pg`, leave `pg-cursor` external when bundling and use a pool without pipelining or `query_timeout`. Aborting rejects with `signal.reason`, discards an active checkout, and needs `client_connection_check_interval` on the server.
+- With postgres.js, streaming needs 4.1 or later for per-query cursor parsers (4.2 or later with result transforms). Aborting cancels a running query or closes a paused cursor and releases the reserved connection.
 
 ## `.runSync()`
 

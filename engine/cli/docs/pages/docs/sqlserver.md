@@ -7,7 +7,7 @@
 | | |
 | --- | --- |
 | SQL Server versions | 2019 or later, and Azure SQL; tested on 2022 |
-| Connection | A `sqlserver://` or `mssql://` URL in `DATABASE_URL` or [`direct_url`](https://reylo.dev/docs/configuration#direct_url) |
+| Connection | A `sqlserver://` or `mssql://` URL, or an ADO.NET connection string (`Server=…;Database=…`), in `DATABASE_URL` or [`direct_url`](https://reylo.dev/docs/configuration#direct_url) |
 | Driver | `mssql` ([Driver](https://reylo.dev/docs/sqlserver#driver)) |
 | Type checking | Reylo's engine connects to SQL Server itself, so your project needs no driver for it |
 
@@ -38,20 +38,105 @@ create table orders (
 
 ## Connection
 
-Name the database with a `sqlserver://` (or `mssql://`) URL:
+Name the database with a `sqlserver://` URL or an ADO.NET connection string:
 
-`.env`:
+**URL**, `.env`:
 
 ```sh
+# or mssql://
 DATABASE_URL="sqlserver://reylo:secret@localhost:1433/app?trustServerCertificate=true"
 ```
 
-The connection is encrypted unless the URL says `encrypt=false`, which encrypts the login alone. Add `trustServerCertificate=true` for a server whose certificate your machine doesn't trust, such as one in Docker.
+**Connection string**, `.env`:
 
-Put the database in the URL's path, or set `database=` to override it. Reylo refuses two URL forms:
+```sh
+DATABASE_URL="Server=localhost;Database=app;User ID=sa;Password=secret;TrustServerCertificate=true"
+```
 
-- **Semicolon `;key=value` strings** like Prisma's and ADO.NET's (`sqlserver://localhost:1433;database=app;user=sa;password=…`). Use `sqlserver://user:password@host:port/database` instead; the error prints only the host, never the password.
-- **Named instances** like `mssql://sa:x@host/SQLEXPRESS/app` or `instanceName=SQLEXPRESS`. Reylo doesn't query SQL Server Browser, so pass the instance's port instead.
+Connections are encrypted by default. Set `encrypt=false` to encrypt the login alone, or `encrypt=strict` for TDS 8.0 strict encryption. Strict encryption ignores `TrustServerCertificate`. Add `trustServerCertificate=true` for a server whose certificate your machine doesn't trust, such as one in Docker. With `encrypt=false`, the certificate is checked only where the server forces encryption. A Microsoft Entra ID sign-in encrypts the whole session and checks the certificate, even with `encrypt=false`. In a URL, put the database in the path or override it with `database=`.
+
+### Named instances
+
+Named instances look up their port through SQL Server Browser on UDP 1434:
+
+**Connection string**, `.env`:
+
+```sh
+DATABASE_URL="Server=localhost\SQLEXPRESS;Database=app;User ID=sa;Password=secret;TrustServerCertificate=true"
+```
+
+**URL**, `.env`:
+
+```sh
+# or ?instanceName=SQLEXPRESS
+DATABASE_URL="sqlserver://sa:secret@localhost/SQLEXPRESS/app?trustServerCertificate=true"
+```
+
+To skip the lookup, pass the port directly as `host\instance,port`.
+
+### Windows sign-in, named pipes, and LocalDB
+
+Windows installs also support SSPI integrated authentication, named pipes, and LocalDB:
+
+**Windows sign-in**, `.env`:
+
+```sh
+# or Trusted_Connection=yes, SSPI, or ?integratedSecurity=true in a URL
+DATABASE_URL="Server=localhost;Database=app;Integrated Security=true;TrustServerCertificate=true"
+```
+
+**Named pipe**, `.env`:
+
+```sh
+# or Server=np:. or \\host\pipe\sql\query
+DATABASE_URL="Server=np:localhost\SQLEXPRESS;Database=app;Integrated Security=true;TrustServerCertificate=true"
+```
+
+**LocalDB**, `.env`:
+
+```sh
+# starts the instance if stopped; name the database with Database=
+DATABASE_URL="Server=(localdb)\MSSQLLocalDB;Database=app;Trusted_Connection=True"
+```
+
+Windows sign-in uses Kerberos when the domain offers it and NTLM otherwise. Integrated sign-in requires Windows; on Linux and macOS, use a SQL login or [Microsoft Entra ID](https://reylo.dev/docs/sqlserver#entra-id). Setting `Encrypt=true` connects to LocalDB without encryption, matching `SqlClient`.
+
+### Connection-string keywords
+
+Keywords follow `Microsoft.Data.SqlClient` without regard to case, and the last repeated keyword wins. Quote values with single or double quotes, doubling any inner quote. A `$(…)` command in `direct_url` quotes its output automatically when it holds a semicolon or quote.
+
+Supported keywords:
+
+| Keyword | Synonyms | Effect |
+| --- | --- | --- |
+| `Server` | `Data Source`, `Address` | Host, `host\instance`, `host,port`, named pipe, or `(localdb)\…` |
+| `Database` | `Initial Catalog` | Target database name |
+| `User ID` | `UID` | SQL login or Entra ID client ID |
+| `Password` | `PWD` | SQL login password or Entra ID client secret |
+| `Integrated Security` | `Trusted_Connection` | `true`, `yes`, or `SSPI` for Windows integrated sign-in |
+| `Server SPN` | `ServerSPN` | Kerberos service principal name for Windows sign-in (URL `serverSpn=`), replacing `MSSQLSvc/<host>:<port>` |
+| `Encrypt` | — | `true` (default), `false` (login only, but all of an Entra ID sign-in), or `strict` (TDS 8.0) |
+| `TrustServerCertificate` | — | Skip certificate verification (ignored when `Encrypt=strict`) |
+| `Authentication` | — | Same values as URL [`authentication=`](https://reylo.dev/docs/sqlserver#entra-id) |
+| `Connect Timeout` | — | Connection timeout in seconds |
+| `Application Name` | — | Application name reported to SQL Server |
+| `ApplicationIntent` | — | Set `ReadOnly` for read-only routing |
+| `MultiSubnetFailover` | — | Parallel multi-subnet connection |
+| `IP Address Preference` | — | IPv4/IPv6 connection preference |
+| `Host Name In Certificate` | — | Expected hostname when verifying TLS certificates |
+| `Packet Size` | — | TDS packet size |
+| `Workstation ID` | — | Workstation name reported to SQL Server |
+| `Pooling`, `Max Pool Size`, `MultipleActiveResultSets`, `Command Timeout` | — | Accepted and ignored |
+
+Keywords Reylo cannot honor are refused by name, and no error prints the password:
+
+| Refused keyword | Reason |
+| --- | --- |
+| `AttachDbFilename` | Name the database with `Database=` instead |
+| `Failover Partner`, `Server Certificate` | Unsupported connection target or TLS override |
+| `Column Encryption Setting=Enabled`, `User Instance=true` | Unsupported SQL Server features |
+| Non-TCP `Network Library`, ODBC `Driver` | Unsupported transport or driver keyword |
+| Non-SQL-Server keys (such as `Host=`) | Other databases take their own URL format |
 
 ## Microsoft Entra ID
 
@@ -451,6 +536,7 @@ What Reylo can't type or run on SQL Server yet, and what to do instead:
 | A cursor | A `select`, into a table variable where the batch reads the rows in steps |
 | `rows(…)` and `row(…)` parameters | A parameter per value |
 | An interactive, device-code, or password sign-in with Microsoft Entra ID | `az login`, then `authentication=ActiveDirectoryAzureCli` |
+| Kerberos / Windows integrated sign-in on Linux and macOS | Use a SQL Server login or [Microsoft Entra ID](https://reylo.dev/docs/sqlserver#entra-id) |
 | A statement that ends in `for json`, which SQL Server sends as text split over several rows | Select it as a subquery: `select (select … for json path) as rows` |
 | `migrate.exclude` in `.reylo.yaml` and `migrate(pool)` in code | Not yet supported in preview; run migrations with `reylo migrate` or `migrate({ url })` |
 | Lock warnings for blocking rewrites (in `reylo migrate new` and `--dry-run`) and dry-run counts of rows that break a new check, foreign key, or unique constraint | Not yet reported in preview; check a large table's lock cost before deploying (such as `alter column` to a narrower type) and verify rows with a `select` first, or the deploy fails and rolls the file back |

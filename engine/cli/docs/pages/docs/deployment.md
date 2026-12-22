@@ -265,7 +265,15 @@ Reylo chooses cache entries from your resolved URL (`direct_url` precedes `DATAB
 
 Fresh hosts have no git-ignored `reylo/.cache/`, so [run the build on a deploy dry run](https://reylo.dev/docs/deployment#build-before-migrate) instead.
 
-To validate migrations in [CI](https://reylo.dev/docs/deployment#github-actions), point the job at a migrated database without restoring `reylo/.cache/`. Running `reylo analyze` checks `.sql` files (or `--sql` and stdin) against a live database.
+To validate migrations in [CI](https://reylo.dev/docs/deployment#github-actions), point the job at a migrated database. Export `REYLO_REQUIRE_LIVE=1` to fail when Reylo cannot check the database:
+
+```sh
+REYLO_REQUIRE_LIVE=1 tsc --noEmit --runExternalCode
+```
+
+Export this variable in the process environment instead of `.env` or `.reylo.yaml`. Only 0 and 1 are valid, with 0 as the default. It covers TypeScript checks and builds, Rust macros and build scripts, and both generators. You can still keep `reylo/.cache/` across runs when the schema matches.
+
+Running `reylo analyze` checks `.sql` files (or `--sql` and stdin) against a live database.
 
 ## Errors
 

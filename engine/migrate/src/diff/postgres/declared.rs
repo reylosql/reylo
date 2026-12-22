@@ -13,6 +13,7 @@
 
 use super::{bare, parse_column, render_column, AROUND, SEP};
 use crate::diff::{Kind, Schema};
+pub(super) use crate::sql::pg_object_name as object_name;
 use syntax::postgres::protobuf::{self, node::Node as N, AlterDomainType as Ad, AlterTableType as At, ConstrType, ObjectType};
 use syntax::postgres::Node;
 use std::collections::{BTreeMap, BTreeSet};
@@ -75,32 +76,6 @@ fn find(node: &impl serde::Serialize, kind: &str) -> Vec<serde_json::Value> {
 /// The columns an expression names, each once: the last field of each column reference.
 fn columns_named(node: &Node) -> BTreeSet<String> {
     find(node, "ColumnRef").iter().filter_map(|r| r["fields"].as_array()?.last()?.pointer("/node/String/sval")?.as_str().map(String::from)).collect()
-}
-
-/// A name Postgres makes from parts (`makeObjectName`): `name1_name2_label`, the longer part
-/// shortened first until it fits in 63 bytes.
-pub(super) fn object_name(name1: &str, name2: Option<&str>, label: &str) -> String {
-    let overhead = label.len() + 1 + usize::from(name2.is_some());
-    let avail = 63usize.saturating_sub(overhead);
-    let (mut a, mut b) = (name1.len(), name2.map_or(0, str::len));
-    while a + b > avail {
-        if a > b {
-            a -= 1
-        } else {
-            b -= 1
-        }
-    }
-    let clip = |s: &str, n: usize| -> String {
-        let mut end = n.min(s.len());
-        while !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        s[..end].to_string()
-    };
-    match name2 {
-        Some(n2) => format!("{}_{}_{label}", clip(name1, a), clip(n2, b)),
-        None => format!("{}_{label}", clip(name1, a)),
-    }
 }
 
 /// The names Postgres tries in turn for an unnamed object (`ChooseConstraintName`,
@@ -181,6 +156,9 @@ pub(super) struct Declared {
     /// Expressions: `default <column id>`, `generated <column id>`, `check <constraint id>`,
     /// `default <domain id>` and `check <domain id> <name>`.
     pub expressions: BTreeMap<String, String>,
+    /// Constraint names explicitly given to a table's not nulls, including names that look
+    /// like the result of an earlier table or column rename.
+    pub not_nulls: BTreeSet<(String, String)>,
     /// Tables whose expressions are not followed: a column's type changed after its declaration,
     /// which casts what the server stores, or columns copied with `like`.
     pub untrusted: BTreeSet<String>,
@@ -327,6 +305,16 @@ impl Reader<'_> {
         self.expression(format!("check {id}"), Some(expr));
     }
 
+    fn constraint(&mut self, table: &str, relname: &str, c: &protobuf::Constraint) {
+        match ConstrType::try_from(c.contype) {
+            Ok(ConstrType::ConstrCheck) => self.check(table, relname, c),
+            Ok(ConstrType::ConstrNotnull) if !c.conname.is_empty() => {
+                self.out.not_nulls.insert((format!("table {table}"), c.conname.clone()));
+            }
+            _ => {}
+        }
+    }
+
     fn column(&mut self, table: &str, relname: &str, def: &protobuf::ColumnDef) {
         let column = format!("column {table}.{}", quote_ident(&def.colname));
         for c in &def.constraints {
@@ -334,14 +322,14 @@ impl Reader<'_> {
             match ConstrType::try_from(c.contype) {
                 Ok(ConstrType::ConstrDefault) => self.expression(format!("default {column}"), c.raw_expr.as_deref()),
                 Ok(ConstrType::ConstrGenerated) => self.expression(format!("generated {column}"), c.raw_expr.as_deref()),
-                Ok(ConstrType::ConstrCheck) => self.check(table, relname, c),
-                _ => {}
+                _ => self.constraint(table, relname, c),
             }
         }
     }
 
     /// Forgets what is declared of a table: its columns' and constraints' expressions.
     fn forget_table(&mut self, table: &str) {
+        self.out.not_nulls.retain(|(owner, _)| owner.strip_prefix("table ") != Some(table));
         let column = format!(" column {table}.");
         let constraint = format!(" constraint {table}.");
         self.out.expressions.retain(|k, _| !k.contains(&column) && !k.contains(&constraint));
@@ -350,6 +338,13 @@ impl Reader<'_> {
         }
         let owned = |k: &String| k.split_once(' ').is_some_and(|(_, rest)| rest.strip_prefix(table).is_some_and(|r| r.starts_with('.')));
         self.out.statements.retain(|k, _| !(k.starts_with("trigger ") || k.starts_with("policy ") || k.starts_with("rule ")) || !owned(k));
+    }
+
+    fn move_not_nulls(&mut self, old: &str, new: String) {
+        let old = format!("table {old}");
+        let names: Vec<_> = self.out.not_nulls.iter().filter(|(t, _)| t == &old).map(|(_, n)| n.clone()).collect();
+        self.out.not_nulls.retain(|(t, _)| t != &old);
+        self.out.not_nulls.extend(names.into_iter().map(|n| (format!("table {new}"), n)));
     }
 
     fn function(&mut self, parts: &[String], parameters: &[Node], text: Option<String>) {
@@ -450,20 +445,20 @@ impl Reader<'_> {
         match node {
             N::CreateStmt(c) => {
                 let Some(r) = &c.relation else { return };
-                if r.relpersistence == "t" || c.partbound.is_some() || c.of_typename.is_some() {
+                if r.relpersistence == "t" || c.partbound.is_some() {
                     return;
                 }
                 let Some(schema) = self.creation(&r.schemaname) else { return };
                 let table = qualified(&schema, &r.relname);
                 self.forget_table(&table);
                 self.out.untrusted.remove(&format!("table {table}"));
-                if c.table_elts.iter().any(|e| matches!(e.node, Some(N::TableLikeClause(_)))) {
+                if c.of_typename.is_some() || c.table_elts.iter().any(|e| matches!(e.node, Some(N::TableLikeClause(_)))) {
                     self.out.untrusted.insert(format!("table {table}"));
                 }
                 for e in &c.table_elts {
                     match &e.node {
                         Some(N::ColumnDef(d)) => self.column(&table, &r.relname, d),
-                        Some(N::Constraint(k)) if k.contype == ConstrType::ConstrCheck as i32 => self.check(&table, &r.relname, k),
+                        Some(N::Constraint(k)) => self.constraint(&table, &r.relname, k),
                         _ => {}
                     }
                 }
@@ -497,12 +492,13 @@ impl Reader<'_> {
                         Ok(At::AtDropExpression) => self.expression(format!("generated {column}"), None),
                         Ok(At::AtAddConstraint) => {
                             if let Some(N::Constraint(k)) = def.and_then(|d| d.node.as_ref()) {
-                                if k.contype == ConstrType::ConstrCheck as i32 {
-                                    self.check(&table, &relname, k);
-                                }
+                                self.constraint(&table, &relname, k);
                             }
                         }
-                        Ok(At::AtDropConstraint) => self.expression(format!("check constraint {table}.{}", quote_ident(&cmd.name)), None),
+                        Ok(At::AtDropConstraint) => {
+                            self.out.not_nulls.remove(&(format!("table {table}"), cmd.name.clone()));
+                            self.expression(format!("check constraint {table}.{}", quote_ident(&cmd.name)), None);
+                        }
                         Ok(At::AtDropColumn) => {
                             self.expression(format!("default {column}"), None);
                             self.expression(format!("generated {column}"), None);
@@ -654,6 +650,25 @@ impl Reader<'_> {
             // A rename, or a move to another schema, leaves the text declared before it naming
             // what is no longer there: only what is declared after it is followed.
             N::RenameStmt(_) | N::AlterObjectSchemaStmt(_) => {
+                // A constraint name is an identifier, not expression text: it survives a move.
+                match node {
+                    N::RenameStmt(r) => {
+                        if let Some((table, _)) = r.relation.as_ref().and_then(|t| self.relation(t)) {
+                            if r.rename_type == ObjectType::ObjectTabconstraint as i32 {
+                                self.out.not_nulls.remove(&(format!("table {table}"), r.subname.clone()));
+                                self.out.not_nulls.insert((format!("table {table}"), r.newname.clone()));
+                            } else if r.rename_type == ObjectType::ObjectTable as i32 {
+                                self.move_not_nulls(&table, format!("{}.{}", super::split_last(&table).0, quote_ident(&r.newname)));
+                            }
+                        }
+                    }
+                    N::AlterObjectSchemaStmt(o) if o.object_type == ObjectType::ObjectTable as i32 => {
+                        if let Some((table, name)) = o.relation.as_ref().and_then(|t| self.relation(t)) {
+                            self.move_not_nulls(&table, qualified(&o.newschema, &name));
+                        }
+                    }
+                    _ => {}
+                }
                 self.out.statements.clear();
                 self.out.expressions.clear();
             }
@@ -736,22 +751,40 @@ pub(super) fn apply(schema: &mut Schema, declared: &Declared) {
     }
     // Column definitions and check constraints, then the tables that write them inline.
     let mut inline: Vec<(String, String, String)> = Vec::new();
+    let mut later = Vec::new();
     for o in schema.objects.values_mut() {
         let Some(owner) = o.owner.clone() else { continue };
-        if declared.untrusted.contains(&owner) || !owner.starts_with("table ") {
+        if !owner.starts_with("table ") {
             continue;
         }
+        let trusted = !declared.untrusted.contains(&owner);
         match o.kind {
             Some(Kind::Column) => {
                 // As the column's statements write it: an unvalidated not null is the table's to say.
                 let old = bare(&o.def).trim_end_matches(" not valid").to_string();
                 let mut c = parse_column(&old);
                 let mut extra = Vec::new();
-                if let (Some(_), Some(text)) = (&c.default, declared.expressions.get(&format!("default {}", o.id))) {
+                let name = crate::sql::last_written(&o.id);
+                let requested = super::not_null_name(o).filter(|n| {
+                    super::made_not_null(n) && declared.not_nulls.contains(&(owner.clone(), super::unquoted(n)))
+                });
+                if let Some(nn) = &requested {
+                    extra.push(super::REQUESTED_NOT_NULL.to_string());
+                    if bare(&o.def).ends_with(" not valid") {
+                        let table = owner.trim_start_matches("table ");
+                        let was = format!("alter table {table} add not null {name} not valid");
+                        let now = format!("alter table {table} add constraint {nn} not null {name} not valid");
+                        if let Some(sql) = o.create.iter_mut().find(|s| **s == was) {
+                            *sql = now.clone();
+                        }
+                        later.push((owner.clone(), was, now));
+                    }
+                }
+                if let (true, Some(_), Some(text)) = (trusted, &c.default, declared.expressions.get(&format!("default {}", o.id))) {
                     c.default = Some(column_default(text));
                     extra.push(format!("default {text}"));
                 }
-                if let (Some(g), Some(text)) = (c.generated.clone(), declared.expressions.get(&format!("generated {}", o.id))) {
+                if let (true, Some(g), Some(text)) = (trusted, c.generated.clone(), declared.expressions.get(&format!("generated {}", o.id))) {
                     let kind = g.rsplit(' ').next().unwrap_or("stored");
                     c.generated = Some(format!("generated always as ({text}) {kind}"));
                     extra.push(format!("generated {text}"));
@@ -759,8 +792,15 @@ pub(super) fn apply(schema: &mut Schema, declared: &Declared) {
                 if extra.is_empty() {
                     continue;
                 }
-                let def = render_column(&c);
-                let name = o.id.rsplit('.').next().unwrap_or_default().to_string();
+                let def = super::name_not_null(render_column(&c), requested.as_deref());
+                let (old, def) = if let Some(seq) = super::identity_sequence(o) {
+                    (super::named_identity(&old, &seq), super::named_identity(&def, &seq))
+                } else if o.extra.iter().any(|s| s == super::TYPED) {
+                    let options = |text: &str| format!("with options {}", text.strip_prefix(&c.ty).unwrap_or(text).trim());
+                    (options(&old), options(&def))
+                } else {
+                    (old, def)
+                };
                 if let Some(first) = o.create.first_mut() {
                     if let Some(head) = first.strip_suffix(old.as_str()) {
                         *first = format!("{head}{def}");
@@ -769,7 +809,7 @@ pub(super) fn apply(schema: &mut Schema, declared: &Declared) {
                 inline.push((owner, format!("{name} {old}"), format!("{name} {def}")));
                 o.extra.extend(extra);
             }
-            Some(Kind::Constraint) => {
+            Some(Kind::Constraint) if trusted => {
                 let Some(text) = declared.expressions.get(&format!("check {}", o.id)) else { continue };
                 let old = bare(&o.def).to_string();
                 let Some(close) = old.strip_prefix("CHECK ").and_then(|_| closing(&old, 6)) else { continue };
@@ -785,6 +825,11 @@ pub(super) fn apply(schema: &mut Schema, declared: &Declared) {
                 }
             }
             _ => {}
+        }
+    }
+    for (table, old, new) in later {
+        if let Some(sql) = schema.objects.get_mut(&table).and_then(|o| o.create.iter_mut().find(|s| **s == old)) {
+            *sql = new;
         }
     }
     for (table, old, new) in inline {

@@ -30,6 +30,7 @@ typedef void (*reylo_delete_fn)(struct Parse*, struct Table*, struct Expr*);
 typedef void (*reylo_returning_fn)(struct Parse*, struct Table*, struct ExprList*);
 typedef void (*reylo_insert_select_fn)(struct Parse*, struct Select*);
 typedef void (*reylo_trigger_fn)(struct Parse*, int, int, struct IdList*, struct SrcList*);
+typedef void (*reylo_star_fn)(struct Parse*, struct Select*, int, struct SrcList*, int, const char*);
 static reylo_select_fn reylo_select_hook;
 static reylo_insert_fn reylo_insert_hook;
 static reylo_update_fn reylo_update_hook;
@@ -37,6 +38,7 @@ static reylo_delete_fn reylo_delete_hook;
 static reylo_returning_fn reylo_returning_hook;
 static reylo_insert_select_fn reylo_insert_select_hook;
 static reylo_trigger_fn reylo_trigger_hook;
+static reylo_star_fn reylo_star_hook;
 
 #include "sqlite3-patched.c"
 
@@ -258,6 +260,76 @@ static int callsOrReadsGenerated(Table *pTab, Expr *p){
   return 0;
 }
 
+/* The result columns a qualified `t.*` yields that SQLite reads, from 3.54, as t's own column, where
+** every earlier release reads the column a later RIGHT or FULL JOIN's USING (or NATURAL) merges
+** (selectExpander). Each is named by its SELECT and its place in the result, since SQLite builds the
+** column's expression again after the star, with its FROM list and the column it reads. Its column
+** reference lists the columns an earlier release reads instead (starSuppliers), and the analysis
+** types it as what holds on both. Gathered while a statement is prepared. */
+typedef struct StarItem { Select *pSel; int iCol; SrcList *pList; int iFrom; int iField; } StarItem;
+static StarItem *gStars;
+static int gnStars, gnStarAlloc;
+static StarItem *gStar;    /* the entry of the result column being written */
+static Expr *gStarExpr;    /* and its expression, as it is written */
+static void starHook(Parse *pParse, Select *pSel, int iCol, SrcList *pList, int i, const char *zName){
+  if( gnStars==gnStarAlloc ){
+    int n = gnStarAlloc ? gnStarAlloc*2 : 16;
+    StarItem *a = (StarItem*)sqlite3_realloc64(gStars, sizeof(StarItem)*(sqlite3_uint64)n);
+    if( a==0 ){ sqlite3OomFault(pParse->db); return; }
+    gStars = a; gnStarAlloc = n;
+  }
+  gStars[gnStars].pSel = pSel;
+  gStars[gnStars].iCol = iCol;
+  gStars[gnStars].pList = pList;
+  gStars[gnStars].iFrom = i;
+  gStars[gnStars].iField = sqlite3ColumnIndex(pList->a[i].pSTab, zName);
+  gnStars++;
+}
+static StarItem *starAt(Select *pSel, int iCol){
+  int i;
+  for(i=0; i<gnStars; i++) if( gStars[i].pSel==pSel && gStars[i].iCol==iCol ) return &gStars[i];
+  return 0;
+}
+/* The columns an earlier release reads the merged value from, as SQLite resolves a bare USING
+** column (lookupName): the left-most table with the column, which an INNER or LEFT JOIN keeps, a RIGHT
+** JOIN replaces with its right table, and a FULL JOIN adds its right table to, as coalesce(). Each is
+** written as a column reference of its own, t's left out, once SQLite has typed every FROM item. A
+** table with the column and no USING naming it makes the bare name ambiguous, which an earlier
+** release refuses: nothing is listed then. */
+static void starSuppliers(sqlite3_str *s, StarItem *pStar, Select *pSel){
+  SrcList *pList = pStar->pList;
+  Table *pOwn = pList->a[pStar->iFrom].pSTab;
+  u8 aSupply[SQLITE_MAX_SRCLIST];
+  const char *zName;
+  int k, n = 0;
+  if( pOwn==0 || pStar->iField<0 || pList->nSrc>SQLITE_MAX_SRCLIST ) return;
+  zName = pOwn->aCol[pStar->iField].zCnName;
+  memset(aSupply, 0, sizeof(aSupply));
+  for(k=0; k<pList->nSrc; k++){
+    SrcItem *pItem = &pList->a[k];
+    if( pItem->pSTab==0 || sqlite3ColumnIndex(pItem->pSTab, zName)<0 ) continue;
+    if( n++==0 ){ aSupply[k] = 1; continue; }
+    if( !pItem->fg.isUsing || pItem->u3.pUsing==0 || sqlite3IdListIndex(pItem->u3.pUsing, zName)<0 ) return;
+    if( (pItem->fg.jointype & JT_RIGHT)==0 ) continue;
+    if( (pItem->fg.jointype & JT_LEFT)==0 ) memset(aSupply, 0, (size_t)k);
+    aSupply[k] = 1;
+  }
+  key(s, "mergedFrom"); sqlite3_str_appendchar(s, 1, '[');
+  for(k=0; k<pList->nSrc; k++){
+    Table *pTab = pList->a[k].pSTab;
+    Expr e;
+    if( !aSupply[k] || k==pStar->iFrom ) continue;
+    memset(&e, 0, sizeof(e));
+    e.op = TK_COLUMN;
+    e.iTable = pList->a[k].iCursor;
+    e.iColumn = (ynVar)sqlite3ColumnIndex(pTab, zName);
+    if( e.iColumn==pTab->iPKey ) e.iColumn = -1;
+    e.y.pTab = pTab;
+    expr(s, &e, pSel); sqlite3_str_appendchar(s, 1, ',');
+  }
+  closeArr(s); sqlite3_str_appendchar(s, 1, ',');
+}
+
 /* The provenance members of a column reference (the object is already open). One SQLite resolved
 ** to no Table has a null "table" and no member after it. */
 static void columnRef(sqlite3_str *s, Expr *p, Select *pSel){
@@ -293,6 +365,7 @@ static void columnRef(sqlite3_str *s, Expr *p, Select *pSel){
   kv_bool(s, "outer", ExprHasProperty(p, EP_CanBeNull) || (p->op==TK_COLUMN && outerCursor(pSel, p->iTable)));
   kv_bool(s, "strict", (pTab->tabFlags & TF_Strict)!=0);
   kv_bool(s, "view", IsView(pTab));
+  if( p==gStarExpr && gStar ) starSuppliers(s, gStar, pSel);
 }
 
 /* A row assigned fewer values than it has columns (`SET (a, b, c) = (SELECT x, y)`) is SQLite's
@@ -550,7 +623,10 @@ static Select *armJson(sqlite3_str *s, Select *pTop, int *pnFrames){
     sqlite3_str_appendchar(s, 1, '{');
     kv_str(s, "name", pItem->zEName);
     kv_bool(s, "named", pItem->fg.eEName==ENAME_NAME);
+    gStar = starAt(p, i);
+    gStarExpr = gStar ? pItem->pExpr : 0;
     key(s, "expr"); expr(s, pItem->pExpr, p); sqlite3_str_appendchar(s, 1, ',');
+    gStarExpr = 0; gStar = 0;
     closeObj(s); sqlite3_str_appendchar(s, 1, ',');
   }
   closeArr(s); sqlite3_str_appendchar(s, 1, ',');
@@ -1129,6 +1205,7 @@ static void installHooks(int on){
   reylo_delete_hook = on ? deleteHook : 0;
   reylo_returning_hook = on ? returningHook : 0;
   reylo_insert_select_hook = on ? insertSelectHook : 0;
+  reylo_star_hook = on ? starHook : 0;
 }
 
 /* A host function's stand-in: the replay only prepares, so it is never called. Its code is the
@@ -2188,7 +2265,7 @@ char *reylo_sqlite_analyze(
     return sqlite3_str_finish(out);
   }
   gStmt = sqlite3_str_new(0); gDml = sqlite3_str_new(0); gReturning = sqlite3_str_new(0); gUpdateFrom = sqlite3_str_new(0); gDdlSelect = sqlite3_str_new(0);
-  gCaptured = 0; gInsertSelect = 0; gUpdateFromNext = 0; gTables.n = 0; gVirtual.n = 0; gViews.n = 0; gHostCall = 0; gnUnsafe = 0; gTooDeep = 0; gTooTall = 0; gDepth = 0; gFrames = 0; gInView = 0; gArm = 0; gnArms = 0;
+  gCaptured = 0; gInsertSelect = 0; gUpdateFromNext = 0; gTables.n = 0; gVirtual.n = 0; gViews.n = 0; gHostCall = 0; gnStars = 0; gnUnsafe = 0; gTooDeep = 0; gTooTall = 0; gDepth = 0; gFrames = 0; gInView = 0; gArm = 0; gnArms = 0;
   gHost = azHost; gnHost = nHost; gExtra = azFn; gnExtra = nFn; gnDenied = 0; gDeniedView = 0; gDeniedFn = 0; gPragma = 0;
   sqlite3_set_authorizer(gDb, statementAuth, 0);
   installHooks(1);
@@ -2291,7 +2368,7 @@ int reylo_sqlite_replays(int *pnKept, int *pnOpen, int *pnBuilt){
   return MAX_REPLAYS;
 }
 
-/* The version of this SQLite, as "3.53.4": the one that prepares every statement the engine types. */
+/* The version of this SQLite, as "3.54.1": the one that prepares every statement the engine types. */
 const char *reylo_sqlite_version(void){ return sqlite3_libversion(); }
 
 /* Whether `zDdl` is an index of an access method SQLite doesn't have (methodIndex), for a host that
