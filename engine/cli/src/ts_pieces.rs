@@ -493,10 +493,6 @@ pub(crate) fn module_statement(m: &ModuleInput<'_>, sql: &str, prefix: &str, mul
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            // A column a later one of its name hides from the row is never read.
-            if names[i + 1..].contains(&names[i]) {
-                return None;
-            }
             let own = reader(&mut p, m, c, plan(i));
             wrapped(&mut p, &kinds[i], own, plan(i), codecs.get(&names[i]), &handed)
         })

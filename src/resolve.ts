@@ -25,10 +25,9 @@ function paramOf(q: QueryDefinition, name: string, { writerOf, json, untyped }: 
   return [name, !strict || (type.kind === "unknown" && !members) ? 1 : type.kind === "json" ? 2 : 0, write];
 }
 
-/** A column's reader with what the project's codecs and its document's numbers put around `read`, its kind's own. `exact` reads a document with its numbers' texts. A column a later one of its name hides from the row has none. */
+/** A column's reader with what the project's codecs and its document's numbers put around `read`, its kind's own. `exact` reads a document with its numbers' texts. */
 export function wrapped(q: QueryDefinition, i: number, read: Read | undefined, exact: Read): Read | undefined {
   const [name, kind] = q.columns![i]!, plan = q.nonFinite?.[i], codec = q.codecs?.[name];
-  if (q.columns!.some(([other], at) => at > i && other === name)) return undefined;
   if (plan) read = codedNumbersReader(kind === "json" && holdsDecimal(plan) ? exact : (read ?? ((v) => v)), plan, q.libraries);
   return codec ? codedReader(read, codec, q.libraries) : read;
 }

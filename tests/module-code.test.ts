@@ -53,10 +53,8 @@ test("a Postgres module imports the piece each of its columns and parameters nee
   const rows = (type: EngineType) => ({ type: array(record([field("amount", type)])), members: [{ written: "amount" }] });
   assert.deepEqual(await pieces([], [rows(pg("text"))]), ["rowsWriter", "writeJsonText"]);
   assert.deepEqual(await pieces([], [rows(pg("money"))]), ["moneyCheck", "rowsWriter", "writeJsonText"]);
-  // A column a later one of its name replaces is never returned, so it is never read.
-  const shadowed = (types: [string, EngineType][]) => piecesOf({ dialect: "postgres", columns: types.map(([name, type]) => ({ name, type })) });
-  assert.deepEqual(await shadowed([["v", array(pg("int4"))], ["v", pg("text")]]), []);
-  assert.deepEqual(await shadowed([["v", pg("text")], ["v", array(pg("int4"))]]), ["arrayReader", "readNumber"]);
+  // A column a later one of its name hides from the row keeps its reader, which a Standard Query's columns hand over by place.
+  assert.deepEqual(await piecesOf({ dialect: "postgres", columns: [{ name: "v", type: array(pg("int4")) }, { name: "v", type: pg("text") }] }), ["arrayReader", "readNumber"]);
 });
 
 test("the renderer and the emitted module agree on integer and dimension checks across JSON alternatives", async () => {
