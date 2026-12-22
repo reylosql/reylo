@@ -118,8 +118,8 @@ async function agree(of: Case & Required<Pick<Case, "columns" | "params">>) {
 const paramsOf = (types: EngineType[]): Param[] => columnsOf(types).flatMap(({ name, ...c }) => [{ name: `${name}n`, ...c, nullable: true }, { name: `${name}s`, ...c }]);
 
 const document = checked({ type: "object", properties: { a: { type: "number", format: "decimal" }, n: { type: "integer", format: "int64" }, d: { type: "string", format: "date" } }, additionalProperties: false });
-/** An array of integers beside a tuple that holds one of strings, which only the tuple's schema tells from a second dimension. */
-const tuples = checked({ anyOf: [{ type: "array", items: { type: "integer", format: "int64" } }, { type: "array", prefixItems: [{ type: "array", items: { type: "string" } }, { type: "string" }], items: false }] });
+/** An array of integers beside a tuple that holds another, which only the tuple's schema tells from a second dimension. */
+const tuples = checked({ anyOf: [{ type: "array", items: { type: "integer", format: "int64" } }, { type: "array", prefixItems: [{ type: "array", prefixItems: [{ type: "string" }], items: false }, { type: "string" }], items: false }] });
 const pair = record([field("a", pg("int4"), true), field("b", array(pg("int4")), true)], "public.pair");
 const POSTGRES = [
   ..."bool int2 int4 int8 oid float4 float8 numeric text varchar bytea uuid date timestamp timestamptz time timetz interval json jsonb xml point line lseg box path polygon circle int4range int8range numrange tstzrange daterange int4multirange bit macaddr inet vector halfvec sparsevec hstore geometry citext money tsvector mood".split(" ").map(pg),
