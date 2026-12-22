@@ -11,7 +11,6 @@ import type { AbortSignal, AnyClient } from "./definition.ts";
 import { MODULE } from "./query-internals.ts";
 import { encode, materialize, paramNames, type Batcher, type Bound, type Driver, type Statement } from "./statement.ts";
 import { listening, type QueryTrace } from "./trace.ts";
-import { DecodeError, ParameterError } from "./values.ts";
 
 /** A transaction that did not do what its code reads as: one that rolled back where its callback returned, one used after it ended, or a nested one whose savepoint failed. `cause` holds the error behind it. */
 export class TransactionError extends Error {
@@ -78,12 +77,12 @@ const running = (): Storage | undefined => {
 /** Refuses a call on a level that has ended, or that a failed statement ended. */
 export function alive(level: Pick<Level, "ended" | "dead">): void {
   if (level.ended) throw new TransactionError("This transaction has ended: await each call on it inside its callback.");
-  if (level.dead) throw new TransactionError("A statement failed in this transaction, which ended it: run one that may fail with tx.try(), or in a transaction of its own inside this one, tx.transaction().", { cause: level.dead.error });
+  if (level.dead) throw new TransactionError("A statement failed in this transaction, which ended it. Run a statement that may fail with tx.try().", { cause: level.dead.error });
 }
 
 /** `run` once the transaction open under `level` has ended, waited for no longer than `signal` lasts; at once where there is none. */
 async function inTurn<T>(level: Level, run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (level.open) for (let own = storage?.getStore(); own; own = own.parent) if (own.parent === level && !own.ended) throw new TransactionError("This call would wait for the transaction it is made in: call the transaction its callback is given.");
+  if (level.open) for (let own = storage?.getStore(); own; own = own.parent) if (own.parent === level && !own.ended) throw new TransactionError("This call would wait for the transaction it is made in. Call it on the tx the callback is given.");
   while (level.open) await checkedOut(level.open, signal, () => {});
   alive(level);
   return run();
@@ -99,7 +98,7 @@ export function statementOf(query: unknown, d: Driver): Statement {
 
 /** Puts the query's file before the message of an error of Reylo's own. */
 export function named(q: Statement, error: unknown): unknown {
-  if (q.source && (error instanceof ParameterError || error instanceof DecodeError) && !error.message.startsWith(q.source)) {
+  if (q.source && error instanceof Error && "~reylo" in error && !error.message.startsWith(q.source)) {
     const { message, stack } = error;
     error.message = `${q.source}: ${message}`;
     // V8 writes the stack when it is first read, with the message as it is then; one written earlier still has the old message in its first line.
@@ -118,17 +117,18 @@ export function traced<T>(query: unknown, client: unknown, params: unknown, sync
 
 export type Options = { readonly signal?: AbortSignal | undefined };
 
-/** Refuses a signal passed where the call would not see it, which the types let through for a statement that takes no parameters. */
-function placed(q: Statement, params: any, options: any): void {
+/** Refuses an option passed where the call would not see it, which the types let through for a statement that takes no parameters: a signal, and what a method takes beside it (`also`, stream()'s pageSize). */
+export function placed(q: Statement, params: any, options: any, also?: string): void {
   const signal = (v: any) => typeof v?.aborted === "boolean";
-  if (signal(options) || (signal(params?.signal) && !paramNames(q).includes("signal"))) throw new TypeError("A signal goes in the options, after the parameters: db.run(query, {}, { signal }).");
+  const option = signal(options) || signal(params?.signal) ? "signal" : also && params?.[also] !== undefined ? also : undefined;
+  if (option && (signal(options) || !paramNames(q).includes(option))) throw new TypeError(`A ${option} goes in the options, after the parameters: db.${option === "signal" ? "run" : "stream"}(query, {}, { ${option} }).`);
 }
 
 /** The refusal of a client that is not the adapter's. */
 export function check(d: Driver, client: any): void {
   if (client && d.is(client)) return;
   const took = client?.constructor?.name;
-  throw new TypeError(`This reylo() takes ${d.label}, and was given ${took ? `a ${took}` : String(client)}. Import the one for its driver, such as reylo/pg or reylo/mysql2, and pass the driver's own client.`);
+  throw new TypeError(`This reylo() takes ${d.label}, and was given ${took ? `a ${took}` : String(client)}. Import the reylo() of its driver, such as reylo/pg, and pass the driver's own client.`);
 }
 
 /** A statement's rows on `client`. `sent` is called once it may have reached the database. */
@@ -234,7 +234,7 @@ function open<T>(kind: Kind, level: Level, f: (tx: any) => Promise<T>): Promise<
         const result = await (running()?.run(own, body) ?? body());
         // A call the callback did not await is part of the transaction, and so is its failure.
         while (own.busy.size) for (const call of await Promise.allSettled(own.busy)) if (call.status === "rejected") throw call.reason;
-        if (own.dead) throw new TransactionError("This transaction was rolled back: a statement failed in it, which ended it, and its callback went on to return. Run a statement that may fail with tx.try(), or in a transaction of its own inside this one, tx.transaction().", { cause: own.dead.error });
+        if (own.dead) throw new TransactionError("This transaction was rolled back: a statement in it failed, and its callback still returned. Run a statement that may fail with tx.try().", { cause: own.dead.error });
         return result;
       } finally {
         own.ended = true;

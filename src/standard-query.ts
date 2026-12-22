@@ -130,7 +130,7 @@ export declare namespace StandardQueryV1 {
 export function standardQuery<D extends Dialect>(q: Statement<D>): StandardQueryV1.Query<any, D> {
   const of = q.source ? `${q.source}: ` : "", postgres = q.dialect === "postgres", names = columnNames(q);
   const unmapped = (): never => {
-    throw new TypeError(`${of}A Standard Query maps no values on ClickHouse, whose parameters are named in the statement and whose result comes in its binary format: run the query with reylo/clickhouse.`);
+    throw new TypeError(`${of}A Standard Query maps no values on ClickHouse: run the query with reylo/clickhouse.`);
   };
   const mapped = q.dialect !== "clickhouse";
   const text = (v: unknown, name: string) => (!postgres || typeof v === "string" ? v : (() => {
@@ -144,7 +144,7 @@ export function standardQuery<D extends Dialect>(q: Statement<D>): StandardQuery
     encode(input = {}) {
       if (!mapped) unmapped();
       const { text, values } = encode(q, input);
-      if (text !== q.sql) throw new TypeError(`${of}This statement's text depends on its input (a structured parameter in an insert names the keys it carries), so an adapter runs it, not a Standard Query.`);
+      if (text !== q.sql) throw new TypeError(`${of}This statement's text depends on its input, so an adapter runs it, not a Standard Query.`);
       return (postgres ? values.map(textOf) : values) as never;
     },
     decode(rows) {

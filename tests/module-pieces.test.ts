@@ -12,30 +12,13 @@ import { jsonNumbers } from "../src/render.ts";
 import type { Bound, Read, Statement, Write } from "../src/statement.ts";
 import { columnKind } from "../src/values.ts";
 import { array, checked, enumOf, field, lite, my, oneOf, pg, record } from "./descriptors.ts";
+import { columnsOf, inputOf, type Case, type Column, type Param } from "./emitted.ts";
 import { ROOT } from "./helpers.ts";
 
 // A module a build step writes names each column's reader and each parameter's writer
 // (engine/cli/src/ts_pieces.rs), and a query defined by hand resolves its own at run time
 // (src/resolve*.ts). Here every type of every database goes through both, and each pair gives
 // every value the same result or the same refusal, so neither choice can move without the other.
-
-type Column = { name: string; type: EngineType; delimiter?: string; described?: string };
-type Param = { name: string; type: EngineType; nullable?: boolean; delimiter?: string; schema?: JsonSchema; cast?: string; members?: { written: string }[]; bindLength?: number };
-type Case = { dialect: Dialect; columns: Column[]; params: Param[]; codecs?: Codecs; allowNestedArrays?: boolean; analysis?: object };
-
-const placeholder = (dialect: Dialect, i: number) => (dialect === "postgres" ? `$${i + 1}` : dialect === "sqlserver" ? `@P${i + 1}` : "?");
-
-function inputOf({ dialect, columns, params, codecs = {}, allowNestedArrays = false, analysis = {} }: Case): ModuleInput {
-  let sql = "select ";
-  const marks = params.map((_, i): [number, number] => {
-    const start = (sql += i ? ", " : "").length;
-    return [start, (sql += placeholder(dialect, i)).length];
-  });
-  return {
-    dialect, codecs, allowNestedArrays, sqlcommenter: true, source: "all.sql", raw: sql, params: params.map((p) => p.name), marks,
-    analysis: { kind: "select", params, columns, cardinality: "many", readOnly: true, rewritten: { sql, order: params.map((p) => p.name), spans: [] }, diagnostics: [], unresolved: [], ...analysis } as unknown as ModuleInput["analysis"],
-  };
-}
 
 /** The statement of the module the engine writes for `m`, imported. */
 async function written(m: ModuleInput): Promise<Statement> {
@@ -112,7 +95,7 @@ function writes(name: string, a: Write | undefined, b: Write | undefined) {
   }
 }
 
-async function agree(of: Case) {
+async function agree(of: Case & Required<Pick<Case, "columns" | "params">>) {
   const m = inputOf(of), a = await written(m), b = byHand(m), columns = of.columns.length;
   assert.deepEqual(said(a, columns), said(b, columns));
   const shown = (type: EngineType) => `${of.dialect} ${JSON.stringify(type).slice(0, 160)}`;
@@ -128,7 +111,6 @@ async function agree(of: Case) {
   of.params.forEach((p, i) => writes(shown(p.type), writer(a, i), writer(b, i)));
 }
 
-const columnsOf = (types: EngineType[]): Column[] => types.map((type, i) => ({ name: `c${i}`, type, ...(type.kind === "array" && (type.element.type as { label?: string }).label === "box" ? { delimiter: ";" } : {}) }));
 /** Each type as a parameter the statement takes null for, and as one it doesn't. */
 const paramsOf = (types: EngineType[]): Param[] => columnsOf(types).flatMap(({ name, ...c }) => [{ name: `${name}n`, ...c, nullable: true }, { name: `${name}s`, ...c }]);
 

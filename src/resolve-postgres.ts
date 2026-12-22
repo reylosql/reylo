@@ -64,7 +64,7 @@ function writerOf({ type, kind = "text", delimiter }: Inputs[string]): Write | u
 const holdsMoney = (t: EngineType): boolean => (t.kind === "opaque" ? bareName(t) === "money" : t.kind === "array" ? holdsMoney(t.element.type) : t.kind === "struct" && t.fields.some((f) => holdsMoney(f.type)));
 
 /** A built-in type of each kind whose values are converted. */
-const OIDS = new Map([...Object.keys(SCALAR_OIDS).map(Number), ...ARRAY_OIDS.keys()].flatMap((oid) => (/^(?:text|decimal)/.test(builtin(oid)!.kind) ? [] : [[builtin(oid)!.kind, oid] as const])));
+const OIDS = /* @__PURE__ */ (() => new Map([...Object.keys(SCALAR_OIDS).map(Number), ...ARRAY_OIDS.keys()].flatMap((oid) => (/^(?:text|decimal)/.test(builtin(oid)!.kind) ? [] : [[builtin(oid)!.kind, oid] as const]))))();
 
 /** The statement `q` defines. */
 export function resolvePostgres(q: Module): Statement<"postgres"> {

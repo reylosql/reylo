@@ -103,7 +103,7 @@ const numberTexts = new WeakMap<object, Record<string, string> | null>();
  * Bun, Deno, workerd); on a runtime whose JSON.parse doesn't, `exactJson` keeps no texts, and a
  * decimal inside JSON is refused.
  */
-const SOURCE_TEXT = (JSON.parse as (text: string, reviver: (key: string, value: unknown, context?: { source?: string }) => unknown) => unknown)("1.50", (_key, _value, context) => context?.source) === "1.50";
+const SOURCE_TEXT = /* @__PURE__ */ (JSON.parse as (text: string, reviver: (key: string, value: unknown, context?: { source?: string }) => unknown) => unknown)("1.50", (_key, _value, context) => context?.source) === "1.50";
 
 /**
  * A document read from its text with each number's text kept where JSON.parse would change it,
@@ -237,8 +237,8 @@ class Refused {
  * a document is a float, which JSON.parse reads exactly, as a non-STRICT SQLite INTEGER column may
  * store one.
  */
-const SIGNED_64 = 2 ** 63;
-const UNSIGNED_64 = 2 ** 64;
+const SIGNED_64 = 9223372036854775808;
+const UNSIGNED_64 = 18446744073709551616;
 
 /** How a decimal's text inside a document becomes the value its codec gives it (src/codecs.ts, `decodeCodec`). */
 export type DecimalCodec = (codec: string, text: string) => unknown;
@@ -419,8 +419,8 @@ export function writeJson(v: unknown, dialect: Dialect, fail: (message: string) 
 
 /** The 64-bit integers MySQL and SQLite read from JSON as integers: SQLite's signed ones, and MySQL's signed and unsigned ones. */
 const JSON_INTEGERS: Partial<Record<Dialect, readonly [bigint, bigint]>> = {
-  sqlite: [-(BigInt(2) ** BigInt(63)), BigInt(2) ** BigInt(63) - BigInt(1)],
-  mysql: [-(BigInt(2) ** BigInt(63)), BigInt(2) ** BigInt(64) - BigInt(1)],
+  sqlite: [/* @__PURE__ */ BigInt("-9223372036854775808"), /* @__PURE__ */ BigInt("9223372036854775807")],
+  mysql: [/* @__PURE__ */ BigInt("-9223372036854775808"), /* @__PURE__ */ BigInt("18446744073709551615")],
 };
 
 /** A BigInt inside a document as its digits (`writeJson`), which a schema's `integer` takes (src/json-schema.ts); on MySQL and SQLite, one their JSON reads as a float is refused through `fail`. */
@@ -431,7 +431,7 @@ function bigintText(n: bigint, at: string, dialect: Dialect, fail: (message: str
 }
 
 /** JSON.rawJSON, which JSON.stringify writes as its text, where the runtime has it (Node 21 and later, Bun, Deno, workerd). */
-const rawJson = (JSON as { rawJSON?: (text: string) => unknown }).rawJSON;
+const rawJson = /* @__PURE__ */ (() => (JSON as { rawJSON?: (text: string) => unknown }).rawJSON)();
 
 /** A number inside a document as the database reads it (`writeJson`). */
 function jsonNumber(n: number, at: string, dialect: Dialect, fail: (message: string) => never): string {
@@ -927,7 +927,7 @@ export function instant(x: string): string {
 }
 
 /** `00` to `99`, by number. */
-const TWO = Array.from({ length: 100 }, (_, i) => pad(i));
+const TWO = /* @__PURE__ */ Array.from({ length: 100 }, (_, i) => pad(i));
 const isDigit = (x: string, i: number) => {
   const c = x.charCodeAt(i);
   return c >= 48 && c <= 57;
@@ -1011,10 +1011,10 @@ export function postgresInterval(text: string): string {
 }
 
 type BufferClass = { from(data: string, encoding: string): Uint8Array; isBuffer(v: unknown): boolean };
-const NodeBuffer = (globalThis as { Buffer?: BufferClass }).Buffer;
+const NodeBuffer = /* @__PURE__ */ (() => (globalThis as { Buffer?: BufferClass }).Buffer)();
 // TextDecoder is a global in every runtime Reylo supports; it is typed here rather than through
 // the DOM lib or Node's, which a project that type-checks Reylo's sources need not have.
-const Utf8 = (globalThis as unknown as { TextDecoder: new (label?: string, options?: { ignoreBOM?: boolean }) => { decode(bytes: Uint8Array): string } }).TextDecoder;
+const Utf8 = /* @__PURE__ */ (() => (globalThis as unknown as { TextDecoder: new (label?: string, options?: { ignoreBOM?: boolean }) => { decode(bytes: Uint8Array): string } }).TextDecoder)();
 let utf8Decoder: { decode(bytes: Uint8Array): string } | undefined;
 
 /** UTF-8 bytes as text: a Buffer's own toString where the bytes are one, and either way a leading U+FEFF is the value's, kept. */
@@ -1705,10 +1705,18 @@ const RARE_KIND = /^(?:point|line|lseg|box|path|polygon|circle|hstore|money)$/;
 // Reylo's form as it is.
 
 /** Why a value cannot be given its kind: Reylo's error, naming the column. */
-export class DecodeError extends TypeError {}
+export class DecodeError extends TypeError {
+  get "~reylo"(): true {
+    return true;
+  }
+}
 
 /** Why a parameter's value cannot be bound: Reylo's error, naming the parameter. */
-export class ParameterError extends TypeError {}
+export class ParameterError extends TypeError {
+  get "~reylo"(): true {
+    return true;
+  }
+}
 
 /**
  * A string for a `timestamptz` names its zone: without one the server reads it in the session's

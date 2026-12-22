@@ -17,7 +17,7 @@ export const TIMESTAMP = 7, LONGLONG = 8, DATE = 10, TIME = 11, DATETIME = 12, J
 export type Field = { readonly name: string; readonly type: number; readonly digits?: number };
 
 /** Each type's own reader, for a statement defined by hand without its columns. */
-const BY_TYPE: Readonly<Record<number, Read>> = { [LONGLONG]: readBigInteger, [DATETIME]: readTimestamp, [TIMESTAMP]: readTimestamp, [JSON_TYPE]: readDocument };
+const BY_TYPE: Readonly<Record<number, Read>> = /* @__PURE__ */ (() => ({ [LONGLONG]: readBigInteger, [DATETIME]: readTimestamp, [TIMESTAMP]: readTimestamp, [JSON_TYPE]: readDocument }))();
 
 /** A time's text with `digits` of fraction: the zeros a driver dropped written back, and those it added left off. */
 function fraction(text: string, digits: number): string {

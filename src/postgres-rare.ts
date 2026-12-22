@@ -21,8 +21,8 @@ export const liveRows = (columns: readonly (readonly [name: string, kind: Kind, 
   const kinds = await liveKindsOf(columns.map(([, kind]) => kind), key, load, columns.map(([name]) => oid.get(name)));
   return {
     row: q.row!,
-    read: columns.map(([, kind, delim], i) => {
-      if (!isRowKind(elementKind(kind))) return q.read?.[i];
+    read: columns.map(([name, kind, delim], i) => {
+      if (!isRowKind(elementKind(kind)) || columns.some(([other], at) => at > i && other === name)) return q.read?.[i];
       const read = kindReader(kinds[i]!, delim, false, nested);
       return wrap[i] ? wrap[i](read) : read;
     }),

@@ -1,6 +1,5 @@
 // reylo/postgres: postgres.js.
-import { adapt, type Around, type Kind } from "../adapter.ts";
-import { under } from "../adapter.ts";
+import { adapt, under, type Around, type Kind } from "../adapter.ts";
 import type { Drizzle, Transaction } from "../adapter-types.ts";
 import { postgresJs as driver } from "../drivers-postgres.ts";
 import { beginOrNest, postgres } from "../postgres-kind.ts";

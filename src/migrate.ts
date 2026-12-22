@@ -48,7 +48,7 @@ type Words = { database: string; any: string; source: string; sourceOrder: strin
 const OBJECT: Words = { database: "this Durable Object", any: "an object", source: "this build", sourceOrder: "this build's order", restore: "deploy a build whose migrations include it" };
 
 // In the order they ran, as reylo migrate reads its history (`read_history`).
-const HISTORY_ROWS = `select name, sql from ${HISTORY} order by applied_at is null, applied_at, rowid, case when name = 'init.sql' then '' else name end`;
+const HISTORY_ROWS = /* @__PURE__ */ (() => `select name, sql from ${HISTORY} order by applied_at is null, applied_at, rowid, case when name = 'init.sql' then '' else name end`)();
 
 /**
  * The names of `ran`, the history, once it's held against `list`: each a migration of `list`, with

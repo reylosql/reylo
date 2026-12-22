@@ -35,14 +35,12 @@ export type Structured = { readonly name: string; readonly lists: readonly Struc
 
 // BigInt calls, not literals: a project that type-checks these sources for a target below ES2020
 // refuses a literal (TS2737), as lab/nextjs's ES2017 does.
-const TWO_63 = BigInt(2) ** BigInt(63);
-const INTEGERS: Record<string, readonly [bigint, bigint]> = {
-  int2: [BigInt(-32768), BigInt(32767)],
-  int4: [BigInt(-2147483648), BigInt(2147483647)],
-  int8: [-TWO_63, TWO_63 - BigInt(1)],
-  // SQLite's INTEGER is a 64-bit integer.
-  integer: [-TWO_63, TWO_63 - BigInt(1)],
-};
+const span = (from: number | string, to: number | string): readonly [bigint, bigint] => [BigInt(from), BigInt(to)];
+const INT16 = /* @__PURE__ */ span(-32768, 32767);
+const INT32 = /* @__PURE__ */ span(-2147483648, 2147483647);
+const INT64 = /* @__PURE__ */ span("-9223372036854775808", "9223372036854775807");
+// SQLite's INTEGER is a 64-bit integer.
+const INTEGERS: Record<string, readonly [bigint, bigint]> = { int2: INT16, int4: INT32, int8: INT64, integer: INT64 };
 
 /**
  * Checks a structured parameter's value against its column list, and gives the value to bind:
@@ -393,16 +391,16 @@ function integer(range: readonly [bigint, bigint], digits: boolean, written: str
 
 /** MySQL's integer types as a `::` cast names them, each with its range; `unsigned` doubles it from 0. */
 const MYSQL_INTEGERS: Record<string, readonly [bigint, bigint]> = {
-  tinyint: [BigInt(-128), BigInt(127)],
-  smallint: INTEGERS.int2!,
-  int2: INTEGERS.int2!,
-  mediumint: [BigInt(-8388608), BigInt(8388607)],
-  int: INTEGERS.int4!,
-  integer: INTEGERS.int4!,
-  int4: INTEGERS.int4!,
-  bigint: INTEGERS.int8!,
-  int8: INTEGERS.int8!,
-  signed: INTEGERS.int8!,
+  tinyint: /* @__PURE__ */ span(-128, 127),
+  smallint: INT16,
+  int2: INT16,
+  mediumint: /* @__PURE__ */ span(-8388608, 8388607),
+  int: INT32,
+  integer: INT32,
+  int4: INT32,
+  bigint: INT64,
+  int8: INT64,
+  signed: INT64,
 };
 
 /**

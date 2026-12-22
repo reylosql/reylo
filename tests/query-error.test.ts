@@ -479,7 +479,8 @@ test("a hover names each dialect's error type, as the module's QueryError or the
   }
   const main = [
     ...modules.map(([name]) => `import ${name} from "./${name}.sql";`),
-    ...modules.map(([name]) => `export const ${name}_error = (await ${name}.try(null!, { id: 1 })).error;`),
+    ...["pg", "mysql2", "node-sqlite"].map((name, i) => `import { reylo as reylo${i} } from "reylo/${name}";\nconst db${i} = reylo${i}(null!);`),
+    ...modules.map(([name, dialect]) => `export const ${name}_error = (await db${["postgres", "mysql", "sqlite"].indexOf(dialect)}.try(${name}, { id: 1 })).error;`),
     // Every code but the one the narrowing lists.
     `export const pg_other = pg_insert_error?.code === "23505" ? undefined : pg_insert_error;`,
     `export const lite_other = lite_insert_error?.code === "SQLITE_CONSTRAINT_UNIQUE" ? undefined : lite_insert_error;`,

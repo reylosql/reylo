@@ -46,7 +46,7 @@ export function builtin(oid: number): { readonly kind: Kind; readonly delim: str
   if (b === undefined) builtins[oid] = b = builtinOf(oid) ?? null;
   return b ?? undefined;
 }
-const builtins = new Array<{ readonly kind: Kind; readonly delim: string } | null | undefined>(FIRST_USER_OID).fill(undefined);
+const builtins = /* @__PURE__ */ new Array<{ readonly kind: Kind; readonly delim: string } | null | undefined>(FIRST_USER_OID).fill(undefined);
 
 function builtinOf(oid: number): { kind: Kind; delim: string } | undefined {
   const scalar = SCALAR_OIDS[oid];
@@ -58,8 +58,8 @@ function builtinOf(oid: number): { kind: Kind; delim: string } | undefined {
 
 // By oid, which every built-in type has below FIRST_USER_OID: an index rather than a hash, since
 // every field of every result looks one up.
-const builtinDecoders = new Array<Decoder | undefined>(FIRST_USER_OID).fill(undefined);
-const exactDecoders = new Array<Decoder | undefined>(FIRST_USER_OID).fill(undefined);
+const builtinDecoders = /* @__PURE__ */ new Array<Decoder | undefined>(FIRST_USER_OID).fill(undefined);
+const exactDecoders = /* @__PURE__ */ new Array<Decoder | undefined>(FIRST_USER_OID).fill(undefined);
 /** A built-in type's decoder by its oid; `exact`, whether JSON is read with its numbers' texts (`exactJson`). */
 export function builtinDecoder(oid: number, exact = false): Decoder | undefined {
   const cache = exact ? exactDecoders : builtinDecoders;

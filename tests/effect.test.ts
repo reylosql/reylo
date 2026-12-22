@@ -9,13 +9,13 @@ import { PgClient } from "@effect/sql-pg";
 import { defineQuery } from "../src/index.ts";
 import { effect } from "../src/effect.ts";
 import type { Columns } from "../src/values.ts";
-import type { Inputs } from "../src/execute.ts";
+import type { Inputs } from "../src/definition.ts";
 import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handWritten, mysqlDatabase, mysqlLive, pgLive, postgresDatabase } from "./helpers.ts";
-import { on } from "./run.ts";
+import { on, reyloFor } from "./run.ts";
 import { array, pg } from "./descriptors.ts";
 
 // Reylo's queries inside Effect SQL: on the SqlClient the Effect's context provides, on the open
@@ -132,7 +132,7 @@ test("a SQLite query reads Effect's rows by the driver's names, as .run() does, 
     const direct = [await on(db).run(declared), await on(db).run(bare)];
     const viaEffect = await Effect.runPromise(Effect.all([effect(declared), effect(bare)]).pipe(Effect.provide(SqliteClient.layer({ filename: file }))));
     assert.deepStrictEqual(viaEffect, direct);
-    assert.deepEqual(viaEffect.map((rows) => rows.map((r) => ({ ...(r as object) }))), [[{ b: 2, a: 1, c: "x" }], [{ a: 1, next: 2 }]]);
+    assert.deepEqual(viaEffect.map((rows) => rows.map((r) => ({ ...(r as object) }))), [[{ a: 1, b: 2 }], [{ a: 1, next: 2 }]]);
   } finally {
     db.close();
   }
@@ -144,15 +144,9 @@ test("a query for another database is a defect, naming the clients its database 
   assert.match(String((defect(exit) as Error).message), /cannot run a mysql statement on Effect's sqlite-node client: it runs mysql statements on Effect's mysql2/);
 });
 
-test(".run() refuses an Effect SQL client, whose unsafe() hands back an Effect rather than rows", async () => {
-  const q = sqlite<{}, unknown>("select 1 as one", [["one", "int"]]);
-  const rejected = await Effect.runPromise(
-    Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      return yield* Effect.promise(() => on(sql as never).run(q).then(() => undefined, (error: unknown) => error));
-    }).pipe(Effect.provide(sqliteLayer())),
-  );
-  assert.match(String((rejected as Error).message), /an Effect SQL client: \.run\(\) takes a driver's own client\. Inside an Effect, run the query with effect\(query, params\) from reylo\/effect\./);
+test("an adapter refuses an Effect SQL client, whose unsafe() hands back an Effect rather than rows", async () => {
+  const sql = await Effect.runPromise(SqlClient.SqlClient.pipe(Effect.provide(sqliteLayer())));
+  for (const database of ["postgres", "mysql", "sqlite"] as const) assert.throws(() => reyloFor(sql, database), /pass the driver's own client\./);
 });
 
 

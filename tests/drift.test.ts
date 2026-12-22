@@ -376,12 +376,12 @@ test("postgres: a column a migration retyped since the build is read as the type
     // One warning per query in a process, whichever client runs it, and none for a query whose columns kept their types.
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(warnings, [
-      `all_users.sql: the type of "cm_id", "created_at", "fee" changed since the query was built. Until the next build, their values may not match the query's types.`,
-      `some_users.sql: the type of "cm_id" changed since the query was built. Until the next build, its values may not match the query's types.`,
-      `times.sql: the type of "at" changed since the query was built. Until the next build, its values may not match the query's types.`,
-      `moved.sql: the type of "value" changed since the query was built. Until the next build, its values may not match the query's types.`,
-      `pair.sql: the type of "id" changed since the query was built. Until the next build, its values may not match the query's types.`,
-      `people.sql: the type of "display_name" changed since the query was built. Until the next build, its values may not match the query's types.`,
+      `all_users.sql: the type of "cm_id", "created_at", "fee" changed since the query was built, so values may not match the query's types until the next build.`,
+      `some_users.sql: the type of "cm_id" changed since the query was built, so values may not match the query's types until the next build.`,
+      `times.sql: the type of "at" changed since the query was built, so values may not match the query's types until the next build.`,
+      `moved.sql: the type of "value" changed since the query was built, so values may not match the query's types until the next build.`,
+      `pair.sql: the type of "id" changed since the query was built, so values may not match the query's types until the next build.`,
+      `people.sql: the type of "display_name" changed since the query was built, so values may not match the query's types until the next build.`,
     ]);
   } finally {
     seen.stop();

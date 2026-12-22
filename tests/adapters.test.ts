@@ -374,7 +374,7 @@ test("pg: a commit Postgres answers with a rollback is an error, where the app's
       await client.query("select 1 / 0").catch(() => {});
     }));
     assert.ok(error instanceof TransactionError);
-    assert.match(error.message, /rolled this transaction back rather than commit it/);
+    assert.match(error.message, /rolled this transaction back, since a statement in it had failed/);
     assert.deepEqual(await own.rows(), []);
   } finally {
     await own.close();

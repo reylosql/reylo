@@ -19,7 +19,7 @@ const keepText = (x: string) => x;
 export const asText = { getTypeParser: () => keepText };
 
 const refuseClient = () =>
-  new TypeError("Reylo cannot read this pg client's results: it is pg's native client, or one set up with binary: true, or a wrapper that converts each value itself, and Reylo reads every value from the server's text. Pass pg's own JavaScript Client or Pool, with binary off.");
+  new TypeError("Reylo reads each value from the server's text, and this pg client gives none: it is pg-native, has binary: true or converts values itself. Pass pg's own Client or Pool, with binary off.");
 
 /** A result's rows from each value's text: read as the statement's columns are, or as the live database says where the build can't. `renamed` says the client may name a column otherwise than the server does. */
 export async function fromTexts(q: Q, rows: Texts, fields: readonly Field[], key: object, load: Load, bound: Bound, renamed = false): Promise<unknown[]> {
@@ -303,7 +303,7 @@ async function onDrizzle(c: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
 }
 
 /** The types whose text Slonik's tag asks for: those pg's parsers or Slonik's own convert, arrays of them following. pg leaves every other type as its text. */
-const SLONIK_TEXT = "bool bytea int2 int4 int8 oid float4 float8 numeric money date timestamp timestamptz interval json jsonb point circle int4range int8range numrange tsrange tstzrange daterange".split(" ");
+const SLONIK_TEXT = /* @__PURE__ */ "bool bytea int2 int4 int8 oid float4 float8 numeric money date timestamp timestamptz interval json jsonb point circle int4range int8range numrange tsrange tstzrange daterange".split(" ");
 /** The types a conversion may have rounded, and their arrays: numeric, date, timestamp, timestamptz and interval. */
 const SLONIK_STRICT = new Set([1700, 1231, 1082, 1182, 1114, 1115, 1184, 1185, 1186, 1187]);
 type SlonikTag = { unsafe(strings: TemplateStringsArray): { typeParsers?: unknown } };

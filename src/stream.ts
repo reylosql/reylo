@@ -1,7 +1,7 @@
 // `db.stream()`: a query's rows a page at a time, through a cursor on a connection of its own. The
 // cursor is SQL's (`declare`, then a `fetch` for each page) in a read-only transaction, so it asks
 // nothing of a driver but a connection to itself.
-import { named, statementOf, type Options } from "./adapter.ts";
+import { named, placed, statementOf, type Options } from "./adapter.ts";
 import type { RunOptions } from "./adapter-types.ts";
 import { whileRunning } from "./cancel.ts";
 import { fromTexts } from "./drivers-postgres.ts";
@@ -40,12 +40,14 @@ const nextSize = (rows: Page["rows"]): number => {
   return Math.max(1, Math.min(8192, Math.floor((4194304 * rows.length) / width)));
 };
 
-/** `stream()` on the connections `lend` takes from `client`, and `load`, which reads the catalog on another. */
+/** `stream()` on the connections `lend` takes from `client`, and `load`, which reads the catalog on another once the stream has given its own back. */
 export const streaming = (driver: Driver, client: AnyClient, lend: (signal?: AbortSignal) => Promise<Lease>, load: Load) =>
-  async function* stream(query: unknown, params?: unknown, { signal, pageSize }: Options & StreamOptions = {}): AsyncGenerator<any, void, undefined> {
-    const q = statementOf(query, driver);
+  async function* stream(query: unknown, params?: unknown, options: Options & StreamOptions = {}): AsyncGenerator<any, void, undefined> {
+    const q = statementOf(query, driver), { signal, pageSize } = options;
     if (!q.readOnly || q.count !== undefined) throw new TypeError(`${q.source ?? "This query"}: stream() takes a query that only reads and returns a list of rows.`);
-    if (pageSize !== undefined && !(Number.isInteger(pageSize) && pageSize > 0)) throw new RangeError(`pageSize is a whole number of rows, 1 or more; got ${pageSize}.`);
+    placed(q, params, options, "pageSize");
+    // Postgres's fetch counts rows in 32 bits.
+    if (pageSize !== undefined && !(Number.isInteger(pageSize) && pageSize > 0 && pageSize < 2 ** 31)) throw new RangeError(`pageSize is a whole number of rows, 1 or more; got ${pageSize}.`);
     const going = () => {
       if (signal?.aborted) throw signal.reason;
     };
@@ -81,7 +83,7 @@ export const streaming = (driver: Driver, client: AnyClient, lend: (signal?: Abo
         // The connection goes back before the last page is read, which may take the app any time.
         if (last) await close();
         else if (!pageSize) size = nextSize(rows);
-        for (const row of await fromTexts(q, rows, fields, client, load, bound)) {
+        for (const row of await fromTexts(q, rows, fields, client, async (text) => (closing ? load(text) : (await ask(text)).rows), bound)) {
           going();
           yield row;
         }

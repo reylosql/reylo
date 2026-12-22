@@ -39,7 +39,7 @@ export type Statement<D extends Dialect = any> = {
   readonly params: readonly Param[];
   /** Each row from its values in the statement's order; one column with no name gives its value. Absent for a statement that returns no rows, and for one defined by hand without its columns. */
   readonly row?: ((values: readonly any[]) => unknown) | undefined;
-  /** Each column's reader, by place; none where the driver's value is the column's. */
+  /** Each column's reader, by place; none where the driver's value is the column's, or where a later column of its name hides it from the row. */
   readonly read?: readonly (Read | undefined)[] | undefined;
   /** The columns' names, by place, where `row` can't tell them: a statement of one value, and one with two columns of a name. */
   readonly names?: readonly string[] | undefined;
@@ -171,8 +171,7 @@ export function rowsOf(q: Statement, rows: unknown[][], names?: readonly string[
   const mine = columnNames(q);
   let at: number[] | undefined;
   if (names?.length && mine.length && row === q.row && !(mine.length === names.length && mine.every((n, i) => n === names[i] || (loose && !names.includes(n))))) at = mine.map((n) => names.lastIndexOf(n));
-  // Of two columns of one name, a row holds the last one's value, so the first is never read.
-  const reads = read.flatMap((f, i) => (f && (row !== q.row || !q.names || q.names.lastIndexOf(q.names[i]!) === i) ? [[i, f, mine[i] ?? names?.[i] ?? ""] as const] : []));
+  const reads = read.flatMap((f, i) => (f ? [[i, f, mine[i] ?? names?.[i] ?? ""] as const] : []));
   // A plain array, whatever class of its own the driver's result is.
   const out = new Array<unknown>(rows.length);
   for (let k = 0; k < rows.length; k++) {
@@ -220,7 +219,7 @@ export function retyped(q: Statement, bound: Bound, names: readonly string[]): v
   if (bound.trace) bound.trace.changed = names;
   if (warned.has(q)) return;
   warned.add(q);
-  const message = `${q.source ?? "A query"}: the type of ${names.map((n) => JSON.stringify(n)).join(", ")} changed since the query was built. Until the next build, ${names.length > 1 ? "their" : "its"} values may not match the query's types.`;
+  const message = `${q.source ?? "A query"}: the type of ${names.map((n) => JSON.stringify(n)).join(", ")} changed since the query was built, so values may not match the query's types until the next build.`;
   const g = globalThis as { process?: { emitWarning?(message: string, type: string, code: string): void }; console?: { warn?(message: string): void } };
   // A warning never fails the call it is about, whatever a runtime's stand-in for Node's does.
   try {

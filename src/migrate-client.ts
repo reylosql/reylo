@@ -52,7 +52,7 @@ const globals = globalThis as unknown as {
   setTimeout(done: () => void, ms: number): unknown;
   clearTimeout(timer: unknown): void;
 };
-const decoder = new globals.TextDecoder();
+const decoder = /* @__PURE__ */ (() => new globals.TextDecoder())();
 
 /** The URL of a connection string, for `shown`, with no password; undefined where it isn't one. */
 function parsed(url: unknown): { user: string; host: string; port: string; database: string } | undefined {

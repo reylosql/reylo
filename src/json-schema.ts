@@ -485,10 +485,10 @@ function regex(pattern: string): RegExp {
   let re = regexes.get(pattern);
   if (re) return re;
   try {
-    re = new RegExp(pattern, "u");
+    re = /* @__PURE__ */ new RegExp(pattern, "u");
   } catch (unicode) {
     try {
-      re = new RegExp(pattern);
+      re = /* @__PURE__ */ new RegExp(pattern);
     } catch {
       throw unicode;
     }
@@ -562,7 +562,7 @@ function format(name: string, v: string): boolean {
 // RFC 5321's mailbox, in ASCII: a dot-string or a quoted string, `@`, and a domain of letter,
 // digit and hyphen labels or an address literal.
 const ATOM = "[A-Za-z0-9!#$%&'*+\\-/=?^_`{|}~]+";
-const DOT_STRING = new RegExp(`^${ATOM}(?:\\.${ATOM})*$`);
+const DOT_STRING = /* @__PURE__ */ (() => new RegExp(`^${ATOM}(?:\\.${ATOM})*$`))();
 const QUOTED = /^"(?:[\x20\x21\x23-\x5b\x5d-\x7e]|\\[\x20-\x7e])*"$/;
 const LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/;
 
@@ -584,10 +584,10 @@ function email(v: string): boolean {
 const UNRESERVED = "A-Za-z0-9\\-._~";
 const SUB_DELIMS = "!$&'()*+,;=";
 const PCT = "%[0-9A-Fa-f]{2}";
-const PCHAR = `(?:[${UNRESERVED}${SUB_DELIMS}:@]|${PCT})`;
-const URI = new RegExp(`^([A-Za-z][A-Za-z0-9+.-]*):(?://([^/?#]*))?((?:/|${PCHAR})*)(?:\\?((?:${PCHAR}|[/?])*))?(?:#((?:${PCHAR}|[/?])*))?$`);
-const USERINFO = new RegExp(`^(?:[${UNRESERVED}${SUB_DELIMS}:]|${PCT})*$`);
-const REG_NAME = new RegExp(`^(?:[${UNRESERVED}${SUB_DELIMS}]|${PCT})*$`);
+const PCHAR = /* @__PURE__ */ (() => `(?:[${UNRESERVED}${SUB_DELIMS}:@]|${PCT})`)();
+const URI = /* @__PURE__ */ (() => new RegExp(`^([A-Za-z][A-Za-z0-9+.-]*):(?://([^/?#]*))?((?:/|${PCHAR})*)(?:\\?((?:${PCHAR}|[/?])*))?(?:#((?:${PCHAR}|[/?])*))?$`))();
+const USERINFO = /* @__PURE__ */ (() => new RegExp(`^(?:[${UNRESERVED}${SUB_DELIMS}:]|${PCT})*$`))();
+const REG_NAME = /* @__PURE__ */ (() => new RegExp(`^(?:[${UNRESERVED}${SUB_DELIMS}]|${PCT})*$`))();
 
 function uri(v: string): boolean {
   const m = URI.exec(v);

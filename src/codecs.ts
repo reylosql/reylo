@@ -388,14 +388,16 @@ function sameDecimal(text: string, n: number): boolean {
 // without an error (measured on Node 26.11: `23:59:60` is read as `23:59:59`, `08:00:00+02:00` as
 // `08:00:00`, `2016-12-31T10:00` as the date `2016-12-31`, `20161231` as a date), so a value the
 // driver gives in another form is refused rather than changed; the text src/values.ts writes always fits.
-const DAY = String.raw`(?:\d{4}|[+-]\d{6})-\d\d-\d\d`;
-const CLOCK = String.raw`\d\d:\d\d(?::[0-5]\d(?:\.\d{1,9})?)?`;
-const SHAPE: Partial<Record<Codec, RegExp>> = {
-  date: new RegExp(`^${DAY}$`),
-  time: new RegExp(`^${CLOCK}$`),
-  datetime: new RegExp(`^${DAY}[T ]${CLOCK}$`),
-  instant: new RegExp(`^${DAY}[T ]${CLOCK}(?:Z|[+-]\\d\\d(?::?\\d\\d)?)$`, "i"),
-};
+const SHAPE: Partial<Record<Codec, RegExp>> = /* @__PURE__ */ (() => {
+  const day = String.raw`(?:\d{4}|[+-]\d{6})-\d\d-\d\d`;
+  const clock = String.raw`\d\d:\d\d(?::[0-5]\d(?:\.\d{1,9})?)?`;
+  return {
+    date: new RegExp(`^${day}$`),
+    time: new RegExp(`^${clock}$`),
+    datetime: new RegExp(`^${day}[T ]${clock}$`),
+    instant: new RegExp(`^${day}[T ]${clock}(?:Z|[+-]\\d\\d(?::?\\d\\d)?)$`, "i"),
+  };
+})();
 
 /** The value a position of `codec` holds, from the one src/values.ts decoded; null stays null, and an array is decoded element by element. `libraries`: the classes the module imports. */
 export function decodeCodec(codec: Codec, v: unknown, column: string, libraries?: Libraries): unknown {
@@ -661,7 +663,7 @@ export const codecRuntime = { bindingOf, writerOf };
  * MySQL keeps no instant (its TIMESTAMP is the session's wall-clock time), no time of day (its
  * TIME is a duration) and no network address.
  */
-export const CLASS_TYPES: Readonly<Partial<Record<Codec, Readonly<Partial<Record<Dialect, EngineType>>>>>> = {
+export const CLASS_TYPES: Readonly<Partial<Record<Codec, Readonly<Partial<Record<Dialect, EngineType>>>>>> = /* @__PURE__ */ (() => ({
   date: { postgres: { kind: "date", label: "date" }, mysql: { kind: "date", label: "date" } },
   time: { postgres: { kind: "time", label: "time" } },
   datetime: { postgres: { kind: "datetime", label: "timestamp" }, mysql: { kind: "datetime", label: "datetime" } },
@@ -674,7 +676,7 @@ export const CLASS_TYPES: Readonly<Partial<Record<Codec, Readonly<Partial<Record
   },
   "vector:float16": { postgres: { kind: "array", label: "halfvec", element: { type: { kind: "float", exponent_bits: 5, mantissa_bits: 10 } } } },
   "inet:ip-address": { postgres: { kind: "union", label: "inet", members: [{ kind: "string", format: "ipv4" }, { kind: "string", format: "ipv6" }] } as EngineType },
-};
+}))();
 
 /** The codec whose class `v` is a value of, told as a parameter of the codec tells it: a Temporal value, a decimal library's, a vector's typed array, an ip-address; undefined for any other value. */
 function classCodec(v: unknown): Codec | undefined {
@@ -766,7 +768,7 @@ export function encodePlan(plan: Plan, v: unknown, name: string, dialect: Dialec
 type B64 = { prototype: { toBase64?: (this: Uint8Array) => string }; fromBase64?: (s: string) => Uint8Array };
 type BufferClass = { from(data: Uint8Array | string, encoding?: string): Uint8Array & { toString(encoding: string): string } };
 const U8 = Uint8Array as unknown as B64;
-const NodeBuffer = (globalThis as { Buffer?: BufferClass }).Buffer;
+const NodeBuffer = /* @__PURE__ */ (() => (globalThis as { Buffer?: BufferClass }).Buffer)();
 const g = globalThis as unknown as { btoa(s: string): string; atob(s: string): string };
 
 function base64(bytes: Uint8Array): string {

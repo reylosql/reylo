@@ -10,7 +10,7 @@ type Say = (sql: string) => Promise<{ command?: string } | void>;
 /** Postgres answers a COMMIT with ROLLBACK where a statement failed in the transaction, the app's own on the connection included. */
 const kept = (say: Say) => async (sql: string) => {
   const result = await say(sql);
-  if (sql === "commit" && result?.command === "ROLLBACK") throw new TransactionError("Postgres rolled this transaction back rather than commit it, since a statement had failed in it.");
+  if (sql === "commit" && result?.command === "ROLLBACK") throw new TransactionError("Postgres rolled this transaction back, since a statement in it had failed.");
 };
 
 /** `f` in a transaction on a connection of its own, which the pool lent. */

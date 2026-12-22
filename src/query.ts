@@ -55,13 +55,19 @@ export type ReyloTypes<Params, Row, C extends Cardinality, E = unknown> = {
 export type TryResult<Value, E> = { readonly value: Value; readonly error?: undefined } | { readonly error: E; readonly value?: undefined };
 
 /**
+ * `Materialize`, from which no `Row` is inferred: `~reylo` alone says it. A list's type would infer
+ * the elements of an index signature, so a row typed `Record<string, unknown>` would come to `unknown`.
+ */
+type Result<Row, C extends Cardinality> = Materialize<NoInfer<Row>, C>;
+
+/**
  * A query: its statement, its parameters and result types (`Params`, `Row`), and the error its
  * database may raise (`E`). Its members are plain names, so none is a column's: an imported query,
  * and one `defineQuery` returns, also has each column of its rows as `$` and the column's name
  * (`QueryColumns`), for a filter or a sort: `where\`${posts.$title} ilike ${pattern}\``.
  */
 export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E = QueryError<D>>
-  extends StandardTypedV1<Params, Materialize<Row, C>>, StandardQueryV1<Params, Materialize<Row, C>, D> {
+  extends StandardTypedV1<Params, Result<Row, C>>, StandardQueryV1<Params, Result<Row, C>, D> {
   readonly dialect: D;
   // `sql` and `raw` carry no doc comment: each module declares `raw` as its own text, which a
   // hover shows, and `sql` a string, which a query with clauses (`.extend`) writes again. `sql` is the base text: a structured parameter (`::rows`, `::row`, src/rows.ts) in a
@@ -84,7 +90,7 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
    */
   readonly readOnly: boolean;
   /** Standard Query's `query`: a driver that supports Standard Query runs the import with the same input and output as an adapter does. A ClickHouse query maps no values, and runs through reylo/clickhouse alone (src/standard-query.ts). */
-  readonly "~standard": StandardQueryV1.Props<Params, Materialize<Row, C>, D> & { readonly query: { readonly cardinality: C; output(rows: readonly Record<string, unknown>[]): Materialize<Row, C> } };
+  readonly "~standard": StandardQueryV1.Props<Params, Result<Row, C>, D> & { readonly query: { readonly cardinality: C; output(rows: readonly Record<string, unknown>[]): Result<Row, C> } };
   readonly "~reylo": ReyloTypes<Params, Row, C, E>;
   /**
    * The query with clauses, a new query that leaves this one as it is: `posts = posts.extend(where\`${posts.$points} > ${7}\`)`.
@@ -95,7 +101,7 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
    *
    * @preview A new release may change it.
    */
-  extend(...clauses: C extends "many" ? (D extends "postgres" | "mysql" | "sqlite" ? readonly [Clause<Row>, ...Clause<Row>[]] : never) : never): this;
+  extend(...clauses: C extends "many" ? (D extends "postgres" | "mysql" | "sqlite" ? readonly [Clause<NoInfer<Row>>, ...Clause<NoInfer<Row>>[]] : never) : never): this;
   /** The query with its parameters bound, which an adapter's `batch()` runs: `await db.batch([getUser.bindParams({ id: 1 }), …])`. */
   bindParams(...params: ParamsArg<Params>): BoundQuery<Params, Row, C, D>;
 }

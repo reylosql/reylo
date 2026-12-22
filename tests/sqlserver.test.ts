@@ -8,7 +8,8 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Session } from "../src/analyze.ts";
 import { sqlModule } from "../src/loader.ts";
-import { sqlserver } from "../src/decode-sqlserver.ts";
+import { defineQuery } from "../src/index.ts";
+import { mssqlWriteWhole } from "../src/module.ts";
 import { DRIVERS, INDEX, ROOT, declarations, sqlserverDatabase, sqlserverLive, transform } from "./helpers.ts";
 import { on } from "./run.ts";
 
@@ -105,7 +106,8 @@ test("SQL Server: a select of every type is typed from the server, and runs on m
       await tx.begin();
       assert.deepEqual(plain(await on(tx).run(q, { id: 1 })), ROW_1, "in a transaction");
       await tx.rollback();
-      assert.deepEqual(plain(await on(new db.mssql.Request(db.pool)).run(q, { id: 1 })), ROW_1, "on a request");
+      // A request is one statement's, so it is no client.
+      await assert.rejects(async () => on(new db.mssql.Request(db.pool)).run(q, { id: 1 }), /takes an mssql ConnectionPool or Transaction, and was given a Request/);
     } else {
       await assert.rejects(async () => on(db.pool).run(q, { id: 1 }), /Column "amount" is a SQL Server decimal, which tedious gave as 12345678\.1234: Reylo returns its exact text, which tedious gives with the pool's options\.decimalAsString set to true\./);
     }
@@ -130,21 +132,24 @@ test("SQL Server: a select of every type is typed from the server, and runs on m
 });
 
 test("SQL Server: an int, smallint or tinyint parameter takes a whole number or a bigint, which tedious binds as it is, and refuses what it would truncate", () => {
-  const int = (label: string) => ({ kind: "integer", bits: 32, label }) as never;
-  for (const label of ["int", "smallint", "tinyint"]) {
-    for (const v of [3, -0, 3n]) assert.equal(sqlserver.encode(int(label), "int4", v, "id"), v);
-    for (const v of [3.5, "3", "", true, Number.NaN]) assert.throws(() => sqlserver.encode(int(label), "int4", v, "id"), { name: "TypeError", message: `Parameter "id" is a SQL Server ${label}, which takes a whole number; got ${typeof v === "string" ? JSON.stringify(v) : String(v)}.` });
+  const bound = { text: "", values: [], marks: undefined };
+  for (const v of [3, -0, 3n]) assert.equal(mssqlWriteWhole(v, "id", bound), v);
+  for (const v of [3.5, "3", "", true, Number.NaN]) assert.throws(() => mssqlWriteWhole(v, "id", bound), { name: "TypeError", message: /^Parameter "id" is a SQL Server integer, which takes a whole number; got / });
+  for (const label of ["int", "smallint", "tinyint", "bigint"]) {
+    const q = defineQuery({ dialect: "sqlserver", sql: "select 1 as a where 1 = @id", params: ["id"], inputs: { id: { type: { kind: "integer", bits: 32, label }, nullable: false } }, columns: [["a", "int"]] });
+    const encode = (id: unknown) => q["~standard"].query.encode({ id } as never);
+    // A bigint's own BigInt() refuses a fraction.
+    if (label === "bigint") assert.deepEqual(encode(3.5), [3.5]);
+    else assert.throws(() => encode(3.5), /takes a whole number; got 3\.5/);
   }
-  // A bigint's own BigInt() refuses a fraction, and every other type binds as before.
-  assert.equal(sqlserver.encode(int("bigint"), "int8", 3.5, "id"), 3.5);
 });
 
 test("SQL Server: a fixed-width parameter that affects the result cannot switch to a variable-width declaration", async () => {
-  const request = { input: assert.fail, query: assert.fail, batch: assert.fail };
+  const pool = { connect: assert.fail, request: () => ({ input: assert.fail, query: assert.fail, batch: assert.fail }) };
   for (const [label, value, target] of [["char", "abcd", "varchar"], ["nchar", "😀😀", "nvarchar"], ["binary", new Uint8Array(4), "varbinary"]] as const) {
-    const type = { kind: label === "binary" ? "bytes" : "string", label, size: { exact: 3 } };
-    const query = { inputs: { x: { type, bindLength: 3 } }, libraries: { mssql: {} } };
-    await assert.rejects(async () => on(request as never).run(sqlserver, query as never, { names: ["x"], values: [value], text: "", marks: undefined }), new RegExp(`${label}\\(3\\).*${target}\\(max\\)`));
+    const type = { kind: label === "binary" ? "bytes" : "string", label, size: { exact: 3 } } as never;
+    const q = defineQuery({ dialect: "sqlserver", sql: "select @x as x", params: ["x"], inputs: { x: { type, nullable: false, bindLength: 3 } }, columns: [["x", "text"]] });
+    await assert.rejects(async () => on(pool).run(q, { x: value }), new RegExp(`${label}\\(3\\).*${target}\\(max\\)`));
   }
 });
 

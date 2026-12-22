@@ -45,7 +45,7 @@ type Tracing = {
   tracePromise<T>(fn: () => Promise<T>, context: QueryTrace): Promise<T>;
 };
 
-const tracing = ((): Tracing | undefined => {
+const tracing = /* @__PURE__ */ ((): Tracing | undefined => {
   try {
     const host = (globalThis as { process?: { getBuiltinModule?(id: string): unknown } }).process;
     const dc = host?.getBuiltinModule?.("node:diagnostics_channel") as { tracingChannel?(name: string): Tracing } | undefined;
