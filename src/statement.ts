@@ -154,7 +154,8 @@ export function rowsOf(q: Statement, rows: unknown[][], names?: readonly string[
   let at: number[] | undefined;
   if (names && mine.length && row === q.row && !(mine.length === names.length && mine.every((n, i) => n === names[i] || (loose && !names.includes(n!))))) at = mine.map((n) => names.lastIndexOf(n!));
   const reads = read.flatMap((f, i) => (f ? [[i, f, mine[i] ?? names?.[i] ?? ""] as const] : []));
-  const out: unknown[] = rows;
+  // A plain array, whatever class of its own the driver's result is.
+  const out = new Array<unknown>(rows.length);
   for (let k = 0; k < rows.length; k++) {
     const values = at ? at.map((i) => rows[k]![i]) : rows[k]!;
     for (const [i, f, name] of reads) {

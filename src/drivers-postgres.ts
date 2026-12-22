@@ -167,3 +167,105 @@ async function jsRows(c: AnyClient, on: AnyClient, q: Q, pending: AnyClient): Pr
   const names = rename && new Map(columnNames(q).map((n) => [rename(n), n!]));
   return fromTexts(q, rows, (rows.columns ?? []).map((f) => ({ name: names?.get(f.name) ?? f.name, dataTypeID: f.type })), c, async (sql) => await texts(on.unsafe(sql)));
 }
+
+/** An HTTP client's options for each value as its text: Neon's neon(), whose rows a transaction() reads only once the server has committed. */
+const neonOptions = (types: object, signal?: AbortSignal) => ({ arrayMode: true, fullResults: true, types, ...(signal ? { fetchOptions: { signal } } : {}) });
+// A function with unsafe() and no query() is a wrapper around postgres.js or Bun.sql, and one with
+// raw() a Knex instance, whose call starts a query builder: never Neon's.
+const isNeon = (c: AnyClient) => typeof c === "function" && typeof c.transaction === "function" && typeof c.typed !== "function" && typeof c.commitDistributed !== "function" && (typeof c.query === "function" || (typeof c.unsafe !== "function" && typeof c.raw !== "function"));
+/** From 1.0 neon()'s query(text, values, options); before, the function itself, which sends a Buffer as JSON, so binary data goes as its hex text. */
+const askNeon = (c: AnyClient, text: string, values: unknown[], options: object): any => (typeof c.query === "function" ? c.query(text, values, options) : c(text, values.map((v) => (v instanceof Uint8Array ? textOf(v) : v)), options));
+const neonLoad = (c: AnyClient): Load => async (text) => (await askNeon(c, text, [], neonOptions(asText))).rows;
+
+/** Neon's neon() function. */
+export const neon: Driver<"postgres"> = {
+  label: "Neon's neon() function",
+  run(c, q, bound) {
+    if (!isNeon(c)) return undefined;
+    // Its HTTP request rejects the moment the signal aborts, before the database answers.
+    const signal = take(q, bound, true);
+    return asking(q, c, neonLoad(c), (types) => askNeon(c, sent(q, bound.text), bound.values, neonOptions(types, signal)));
+  },
+  // transaction() runs the queries as one transaction, in one request: all of them or none. A query
+  // of Neon's runs when it is awaited, so it is held in an object nothing awaits until then.
+  batch: (c) =>
+    isNeon(c)
+      ? {
+          statement: (q, bound) => ({ query: askNeon(c, sent(q, bound.text), bound.values, neonOptions(asText)) }),
+          run: (statements) => c.transaction((statements as { query: unknown }[]).map((s) => s.query)),
+          rows: (q, r: any) => fromTexts(q, r.rows, r.fields, c, neonLoad(c)),
+        }
+      : undefined,
+};
+
+const refuseReceive = () =>
+  new TypeError("Reylo cannot run on this pg-promise database: its receive event rewrites every result, Reylo's rows too, so they would not have the types the query declares. Run Reylo's queries on a database initialized without receive, or on its pool (db.$pool).");
+
+/** pg-promise's database, tasks and transactions, which send a { text, values } object to pg as it is. */
+export const pgPromise: Driver<"postgres"> = {
+  label: "a pg-promise database, task or transaction",
+  run: (c, q, bound) => (typeof c.manyOrNone === "function" ? onPgPromise(c, q, bound) : undefined),
+};
+
+async function onPgPromise(db: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
+  if (typeof db.$config?.options?.receive === "function") throw refuseReceive();
+  if (db.$config?.options?.pgNative === true) throw refuseClient();
+  // query() resolves to the rows alone, with no columns to name.
+  const ask = async (text: string, values: unknown[] | undefined, types: object) => {
+    const r = await (typeof db.result === "function" ? db.result({ text, values, rowMode: "array", types }) : db.query({ text, values, rowMode: "array", types }));
+    const result = Array.isArray(r) ? { rows: r } : r;
+    // A task exposes no options, so a receive event there is known by the rows it rewrote.
+    if (result.rows.some((row: unknown) => !Array.isArray(row))) throw refuseReceive();
+    return result;
+  };
+  return asking(q, db, async (text) => (await ask(text, undefined, asText)).rows, (types) => ask(sent(q, bound.text), bound.values, types));
+}
+
+/** The built-in types PGlite parses itself, and its parsers for their arrays: the one that runs a statement is asked to keep each value's text. */
+const PGLITE_TYPES = [16, 17, 20, 21, 23, 26, 114, 199, 700, 701, 1000, 1001, 1005, 1007, 1016, 1021, 1022, 1028, 1082, 1114, 1115, 1182, 1184, 1185, 1231, 3802, 3807];
+
+/** PGlite and its transactions. */
+export const pglite: Driver<"postgres"> = {
+  label: "PGlite or its transaction",
+  run: (c, q, bound) => (typeof c.query === "function" && typeof c.exec === "function" && (typeof c.refreshArrayTypes === "function" || (typeof c.rollback === "function" && "closed" in c)) ? onPglite(c, q, bound) : undefined),
+};
+
+async function onPglite(db: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
+  // Every type the instance has a parser for, the app's own included. A transaction has no table to
+  // read, so there an array of a type the database created comes as an array of its elements' texts.
+  const parsers = Object.fromEntries([...PGLITE_TYPES, ...Object.keys(db.parsers ?? {})].map((oid) => [oid, keepText]));
+  const ask = async (text: string, values: unknown[]) => {
+    const { rows, fields } = await db.query(text, values, { rowMode: "array", parsers });
+    for (const row of rows) for (let i = 0; i < row.length; i++) if (row[i] !== null && typeof row[i] !== "string") row[i] = textOf(row[i]);
+    return { rows: rows as Texts, fields: fields as Field[] };
+  };
+  // PGlite picks a parameter's serializer by the oid the server describes, which for a domain over
+  // bytea has none, and sends the value's toString() (electric-sql/pglite#1244): binary data goes as
+  // a view whose toString() is bytea's hex text, which leaves the parameter's type the domain's.
+  const { rows, fields } = await ask(sent(q, bound.text), bound.values.map((v) => (v instanceof Uint8Array ? Object.defineProperty(v.subarray(0), "toString", { value: (...args: []) => (args.length ? Object.getPrototypeOf(v).toString.apply(v, args) : textOf(v)) }) : v)));
+  return fromTexts(q, rows, fields, db, async (text) => (await ask(text, [])).rows);
+}
+
+/** A client of Drizzle's own Postgres driver, by the global symbol each of its classes carries. */
+const isDrizzle = (c: AnyClient, ...classes: string[]) => classes.some((name) => (c as unknown as Record<symbol, unknown>)[Symbol.for(`@drizzle/postgres:${name}`)] === true);
+
+/** Drizzle's Postgres driver's Pool and Connection, whose `buffer` mode hands over each value as the bytes of its text, and whose `debug` names each column's type. */
+export const drizzlePostgres: Driver<"postgres"> = {
+  label: "Drizzle's Postgres driver's Pool or Connection",
+  run(c, q, bound) {
+    if (isDrizzle(c, "NeonHttpClient", "HttpClient", "AuroraClient")) throw new TypeError("Reylo cannot read the results of Drizzle's HTTP clients (neon-http, http and aurora), which name no column's type. Pass Drizzle's Pool or a Connection, from neon-ws for Neon.");
+    return isDrizzle(c, "Pool", "Connection") ? onDrizzle(c, q, bound) : undefined;
+  },
+};
+
+async function onDrizzle(c: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
+  // Its cancel rejects at once, before it lands, and only on a pooled connection.
+  const signal = c.isPooled !== false ? take(q, bound, true) : undefined;
+  const ask = async (text: string, values: unknown[], own?: AbortSignal) => {
+    const { rows, debug } = await c.query(text, values, { mode: "buffer", debug: true, ...(own ? { signal: own } : {}) });
+    for (const row of rows) for (let i = 0; i < row.length; i++) row[i] &&= utf8(row[i]);
+    return { rows: rows as Texts, fields: ((debug?.columns ?? []) as { name: string; oid: number }[]).map((f) => ({ name: f.name, dataTypeID: f.oid })) };
+  };
+  const { rows, fields } = await ask(sent(q, bound.text), bound.values, signal);
+  return fromTexts(q, rows, fields, c, async (text) => (await ask(text, [])).rows);
+}
