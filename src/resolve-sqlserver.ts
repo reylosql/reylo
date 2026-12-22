@@ -3,29 +3,16 @@
 import type { Declared } from "./drivers-sqlserver.ts";
 import type { Inputs, QueryDefinition } from "./definition.ts";
 import { bareName } from "./engine-type.ts";
-import { resolved } from "./resolve.ts";
+import { readExactJson } from "./pieces.ts";
+import { resolved, wrapped } from "./resolve.ts";
 import { readBigInteger, readDecimal, readDocument, writeDocument, writeNumber, writeWhole } from "./sqlserver-values.ts";
 import type { Read, Statement, Write } from "./statement.ts";
-import { exactJson, holdsDecimal, numbersInJson, type Kind } from "./values.ts";
+import type { Kind } from "./values.ts";
 import { writeBytes, writeInstant, writeWallClock } from "./writers.ts";
 
 type Module = QueryDefinition<"sqlserver">;
 
 const READERS: Readonly<Record<Kind, Read>> = { int8: readBigInteger, decimal: readDecimal, json: readDocument };
-
-function readerOf(q: Module, i: number): Read | undefined {
-  const [name, kind] = q.columns![i]!;
-  let read = READERS[kind];
-  const plan = q.nonFinite?.[i];
-  if (plan) {
-    const parse: Read = kind === "json" && holdsDecimal(plan) ? (v) => (typeof v === "string" ? exactJson(v) : v) : (read ?? ((v) => v));
-    read = (v, column) => numbersInJson(parse(v, column), plan, column, (codec, text) => q.codecRuntime!.decodePlan(codec as never, text, column, q.libraries));
-  }
-  const codec = q.codecs?.[name];
-  if (codec === undefined) return read;
-  const inner = read;
-  return (v, column) => q.codecRuntime!.decodePlan(codec, inner ? inner(v, column) : v, column, q.libraries);
-}
 
 function writerOf({ type, kind }: Inputs[string]): Write | undefined {
   if (type.kind === "json") return writeDocument;
@@ -87,7 +74,7 @@ export function resolveSqlserver(q: Module): Statement<"sqlserver"> {
   const { order = q.params } = q;
   return {
     ...resolved(q, { writerOf, json: writeDocument }),
-    read: q.columns?.map((_, i) => readerOf(q, i)),
+    read: q.columns?.map(([, kind], i) => wrapped(q, i, READERS[kind], readExactJson)),
     declare: order.map((name) => q.inputs?.[name] && declared(q.inputs[name]!)),
   };
 }

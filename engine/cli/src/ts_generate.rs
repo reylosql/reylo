@@ -3,14 +3,9 @@
 //! bundler and the same TypeScript type renderer (`crate::typescript`) as `reylo analyze`.
 
 use crate::analyze::{Lease, Session, SessionKey, Sessions};
-use crate::ts_drivers::{
-    drivers_problem, geojson_types_problem, installed_drivers, library_problem, normalize_path, package_dir_or_self,
-    relative_posix,
-};
-use crate::ts_module::{
-    compiled_text, define_fn, marks_of, module_definition, module_imports, module_libraries, place, DefinitionNames,
-    ModuleInput,
-};
+use crate::ts_module::{compiled_text, marks_of, module_imports, module_libraries, place, ModuleInput};
+use crate::ts_packages::{geojson_types_problem, library_problem, normalize_path, package_dir_or_self, relative_posix};
+use crate::ts_pieces::module_statement;
 use crate::typescript::{
     analysis_with_bases, cardinality_type, export_name, full_doc_comment, full_module_types, items, js_string,
     leading_comment, reylo_import, standard_query, statement_after, strip_comments, without_mark, TypeOptions, RESERVED, UNTYPED,
@@ -45,8 +40,7 @@ git ignores, unless the directory named is one of them. A glob in quotes is
 expanded by Reylo.
 
 The module imports reylo's run time and needs no build step or content mapper.
-It takes the drivers the package it is written into, or any other package of its
-workspace, declares, or those js.drivers names in the project file. Exits with 1
+Run its queries on the adapter for your driver, such as reylo/pg. Exits with 1
 when any statement fails, writing nothing.";
 
 /// The first line of the file the generator writes, checked before overwriting an existing file.
@@ -279,12 +273,9 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
     // Extract project settings we need before mutably borrowing `runner.sessions`.
     let project_root = project.root.clone();
     let package = project.package.clone();
-    let project_file_path = project.file.clone();
     let project_file_shown = project.file.as_deref().map(|f| relative_posix(base, f)).unwrap_or_else(|| ".reylo.yaml".into());
     let cache_dir = project.home().map_err(|msg| vec![format!("{where_file}: {msg}")])?.join(".cache");
     let options = TypeOptions::new(&project.config);
-    project.need("js.drivers").map_err(|msg| vec![format!("{where_file}: {msg}")])?;
-    let configured_drivers = project.config.js.drivers.clone();
     let strict_params = project.strict_params();
     let sqlcommenter = project.config.sqlcommenter.unwrap_or(true);
     let has_geometry_codec = project.config.js.codecs.geometry.is_some();
@@ -314,12 +305,6 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
             let Some((d, entry)) = offline_any_dialect(&cache_dir, &sql) else {
                 return Err(vec![format!("{where_file}: {missing_url}")]);
             };
-            if let Some(drivers) = &configured_drivers {
-                let raw_yaml = project_file_path.as_deref().and_then(|p| std::fs::read_to_string(p).ok());
-                if let Some(problem) = drivers_problem(drivers, d, &project_file_shown, raw_yaml.as_deref()) {
-                    return Err(vec![format!("{where_file}: {problem}")]);
-                }
-            }
             warn_unverified(&mut runner.warned_unverified, "no database URL is set", &project_root, &cache_dir, &entry);
             (d, entry["analysis"].clone())
         }
@@ -331,13 +316,6 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
             if dialect == Dialect::Sqlite {
                 if let Err(why) = project::sqlite_path(&url, &url_base) {
                     return Err(vec![format!("{where_file}: Cannot read the SQLite URL {url} ({url_source}): {why}.")]);
-                }
-            }
-            // Validate `js.drivers` if declared.
-            if let Some(drivers) = &configured_drivers {
-                let raw_yaml = project_file_path.as_deref().and_then(|p| std::fs::read_to_string(p).ok());
-                if let Some(problem) = drivers_problem(drivers, dialect, &project_file_shown, raw_yaml.as_deref()) {
-                    return Err(vec![format!("{where_file}: {problem}")]);
                 }
             }
             let session_key = SessionKey::new(url.clone(), dialect, &url_base, project, given);
@@ -539,7 +517,6 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
     let compiled = compiled_text(&analysis);
     let marks = marks_of(&analysis, &compiled, dialect);
     let source = relative_posix(&project_root, file);
-    let drivers = installed_drivers(dialect, Some(out), Some(dir), configured_drivers.as_deref(), true);
     let input = ModuleInput {
         analysis: &analysis,
         raw: &sql,
@@ -550,7 +527,6 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
         codecs: &options.codecs,
         sqlcommenter,
         allow_nested_arrays: options.allow_nested_arrays,
-        drivers: drivers.as_deref(),
     };
     let libs = module_libraries(&input);
     for lib in &libs {
@@ -573,14 +549,10 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
         return Err(types.diagnostics.iter().map(|d| format!("{where_file}:{}: {}", place(&sql, d.start), d.message)).collect());
     }
 
-    let mi = module_imports(&input);
-    let def_names = DefinitionNames {
-        raw: js_string(&sql),
-        sql: js_string(&compiled),
-        params: json!(params).to_string(),
-        piece_prefix: "reylo.",
-    };
-    let definition = module_definition(&input, &def_names, true);
+    let (mut statement, _) = module_statement(&input, &js_string(&compiled), "reylo.", true);
+    if sql != compiled {
+        statement = format!("{statement}, {}", js_string(&sql));
+    }
     let standard = standard_query(types.columns.as_deref(), analysis["ordered"].as_bool() == Some(true));
     let count = cardinality_type(types.cardinality.as_deref());
     let mut query_type_lines = vec![
@@ -614,7 +586,7 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
     );
 
     let mut export_lines = vec![
-        format!("{doc}export const {name} = /* @__PURE__ */ reylo.{}({definition}) as {query_type};", define_fn(dialect)),
+        format!("{doc}export const {name} = /* @__PURE__ */ reylo.query({statement}) as {query_type};"),
         format!("export declare namespace {name} {{"),
         format!("  type Params = {};", indent(&types.params)),
         format!("  type Row = {};", indent(&types.row)),
@@ -635,7 +607,7 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
     Ok(GeneratedQuery {
         text: export_lines.join("\n"),
         types: type_list,
-        imports: mi.imports,
+        imports: module_imports(&libs),
         libraries: libs,
         geojson,
     })

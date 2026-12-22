@@ -2,10 +2,12 @@
 // functions a build step's module names outright (src/statement.ts): the half every database
 // shares. Each database's own (src/resolve-*.ts) gives the readers of its columns and the writers
 // of its parameters.
+import { codecRuntime } from "./codecs.ts";
 import type { Dialect, Inputs, QueryDefinition } from "./definition.ts";
 import { rowOf } from "./row.ts";
-import { required, type Param, type Statement, type Write } from "./statement.ts";
-import { ParameterError } from "./values.ts";
+import { castWriter, codedNumbersReader, codedReader, codedWriter, rowsWriter, schemaWriter } from "./pieces.ts";
+import type { Param, Read, Statement, Write } from "./statement.ts";
+import { holdsDecimal } from "./values.ts";
 
 /** How a database binds a parameter: the writer of its type, none where every driver binds the value as it is, of a JSON document, and of a value given no type. */
 export type Writers = { writerOf(input: Inputs[string]): Write | undefined; readonly json: Write; readonly untyped?: Write };
@@ -14,48 +16,19 @@ export type Writers = { writerOf(input: Inputs[string]): Write | undefined; read
 function paramOf(q: QueryDefinition, name: string, { writerOf, json, untyped }: Writers): Param {
   const input = q.inputs?.[name];
   if (input === undefined) return [name, 1, untyped];
-  const { type, schema, codec, members, cast } = input;
-  const strict = input.nullable === false;
-  if (schema !== undefined) {
-    const { cloneJson, validate, withDefaults } = q.checks!;
-    return [name, 2, (v, _, bound) => {
-      if (v === undefined && schema !== null && typeof schema === "object" && "default" in schema) v = cloneJson((schema as { default: unknown }).default);
-      if (v === undefined || v === null) return strict ? (v === undefined || validate(schema, null) ? required(name, v) : "null") : null;
-      v = withDefaults(schema, v);
-      const failure = validate(schema, v);
-      if (failure) throw new ParameterError(`Parameter "${name}"${failure.path ? ` at ${failure.path}` : ""} ${failure.message}.`);
-      return json(v, name, bound);
-    }];
-  }
-  let write: Write | undefined;
-  if (members !== undefined) {
-    const structured = q.structured?.find((s) => s.name === name);
-    write = (v, _, bound) => {
-      const { prepareRows, rowsOf, variant } = q.checks!;
-      const rows = rowsOf(type, members);
-      const { value, present } = prepareRows(name, rows, v, q.dialect, structured !== undefined);
-      // A key every row leaves out takes its column's default: the insert names the columns the rows give.
-      if (structured) Object.assign(bound, variant(bound.text, bound.marks, structured, rows.fields, present));
-      return q.dialect === "postgres" ? json(value, name, bound) : value;
-    };
-  } else {
-    write = writerOf(input);
-    if (cast !== undefined) {
-      const inner = write;
-      write = (v, _, bound) => {
-        q.checks!.checkCast(name, cast, type, v, q.dialect);
-        return inner ? inner(v, name, bound) : v;
-      };
-    }
-  }
-  if (codec !== undefined) {
-    const inner = write;
-    write = (v, _, bound) => {
-      const coded = q.codecRuntime!.encodePlan(codec, v, name, q.dialect, q.libraries);
-      return inner ? inner(coded, name, bound) : coded;
-    };
-  }
-  return [name, !strict || (type.kind === "unknown" && members === undefined) ? 1 : type.kind === "json" ? 2 : 0, write];
+  const { type, schema, codec, members, cast } = input, strict = input.nullable === false;
+  if (schema !== undefined) return [name, 2, schemaWriter(json, schema, strict)];
+  let write = members ? rowsWriter(q.dialect, type, members, q.dialect === "postgres" ? json : undefined, q.structured?.find((s) => s.name === name)) : writerOf(input);
+  if (!members && cast !== undefined) write = castWriter(q.dialect, write, cast, type);
+  if (codec !== undefined) write = codedWriter(write, codec, q.dialect, q.libraries);
+  return [name, !strict || (type.kind === "unknown" && !members) ? 1 : type.kind === "json" ? 2 : 0, write];
+}
+
+/** A column's reader with what the project's codecs and its document's numbers put around `read`, its kind's own. `exact` reads a document with its numbers' texts. */
+export function wrapped(q: QueryDefinition, i: number, read: Read | undefined, exact: Read): Read | undefined {
+  const [name, kind] = q.columns![i]!, plan = q.nonFinite?.[i], codec = q.codecs?.[name];
+  if (plan) read = codedNumbersReader(kind === "json" && holdsDecimal(plan) ? exact : (read ?? ((v) => v)), plan, q.libraries);
+  return codec ? codedReader(read, codec, q.libraries) : read;
 }
 
 const COUNT = { none: 0, one: 1, maybeOne: 2, many: undefined } as const;
@@ -84,6 +57,6 @@ export function resolved<D extends Dialect>(q: QueryDefinition<D>, writers: Writ
     ...(q.ordered ? { ordered: 1 as const } : {}),
     outer: q.outer,
     marks: q.marks,
-    codecRuntime: q.codecs && q.codecRuntime,
+    codecRuntime,
   };
 }

@@ -74,7 +74,7 @@ export type Statement<D extends Dialect = any> = {
 };
 
 /** What reads a result's columns where the build can't: a query defined by hand without its columns, and a row value whose fields the live database orders. */
-export type Live = (key: object, fields: readonly { name: string; oid: number }[], load: (sql: string) => Promise<(string | null)[][]>) => Promise<{ readonly row: NonNullable<Statement["row"]>; readonly read: readonly (Read | undefined)[] }>;
+export type Live = (q: Statement, key: object, fields: readonly { name: string; oid: number }[], load: (sql: string) => Promise<(string | null)[][]>) => Promise<{ readonly row: NonNullable<Statement["row"]>; readonly read: readonly (Read | undefined)[] }>;
 
 /** A driver's way of running a statement on its own clients. */
 export type Driver<D extends Dialect = any> = {

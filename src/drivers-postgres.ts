@@ -27,7 +27,7 @@ export async function fromTexts(q: Q, rows: Texts, fields: readonly Field[], key
   const changed = retypedColumns(q, fields);
   if (changed.length) retyped(q, bound, changed);
   if (!rows.length) return [];
-  const live = await q.live?.(key, fields.map((f) => ({ name: f.name, oid: f.dataTypeID })), load);
+  const live = await q.live?.(q, key, fields.map((f) => ({ name: f.name, oid: f.dataTypeID })), load);
   return rowsOf(q, rows, fields.map((f) => f.name), false, undefined, live);
 }
 

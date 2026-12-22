@@ -1,8 +1,6 @@
 // The object behind `import query from "./file.sql"`: the statement as data, for an adapter to run
 // (src/adapter.ts), with its Standard Query and its columns for clauses. Its types come from the
 // content mapper, and its values from the module a build step writes.
-import { checks } from "./checks.ts";
-import { codecRuntime } from "./codecs.ts";
 import { CLAUSE, isClause, type Clause, type Column } from "./clauses-core.ts";
 import type { Dialect, QueryDefinition } from "./definition.ts";
 import { MODULE } from "./query-internals.ts";
@@ -175,5 +173,5 @@ type HandDefinition<C, D extends Dialect> = QueryDefinition<D> & { cardinality?:
 export function defineQuery<Params, Row, C extends Cardinality, D extends Dialect>(def: HandDefinition<C, D> & { params: readonly never[] }): Query<Params, Row, C, D> & QueryColumns<Row> & { readonly params: readonly [] };
 export function defineQuery<Params, Row, C extends Cardinality, D extends Dialect>(def: HandDefinition<C, D>): Query<Params, Row, C, D> & QueryColumns<Row>;
 export function defineQuery<Params, Row, C extends Cardinality, D extends Dialect>(def: HandDefinition<C, D>): Query<Params, Row, C, D> & QueryColumns<Row> {
-  return query((RESOLVE[def.dialect] as (def: QueryDefinition<D>) => Statement<D>)({ ...def, codecRuntime: def.codecRuntime ?? codecRuntime, checks: def.checks ?? checks }), def.sql);
+  return query((RESOLVE[def.dialect] as (def: QueryDefinition<D>) => Statement<D>)(def), def.sql);
 }

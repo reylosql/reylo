@@ -4,9 +4,10 @@ import { DATE, DATETIME, GEOMETRY, JSON_TYPE, LONGLONG } from "./drivers-mysql.t
 import type { Inputs, QueryDefinition } from "./definition.ts";
 import { bareName, isMysqlBits, isMysqlSet, membersOf } from "./engine-type.ts";
 import { bitWriter, readBigInteger, readDocument, readFloats, readGeometry, readLabel, readSet, readTimestamp, readTruth, setWriter, writeAny, writeDocument, writeInteger, writeValue, writeVector } from "./mysql-values.ts";
-import { resolved } from "./resolve.ts";
+import { readExactJson } from "./pieces.ts";
+import { resolved, wrapped } from "./resolve.ts";
 import type { Read, Statement, Write } from "./statement.ts";
-import { exactJson, holdsDecimal, numbersInJson, type Kind } from "./values.ts";
+import type { Kind } from "./values.ts";
 import { writeBytes, writeWallClock } from "./writers.ts";
 
 type Module = QueryDefinition<"mysql">;
@@ -14,21 +15,6 @@ type Module = QueryDefinition<"mysql">;
 const READERS: Readonly<Record<Kind, Read>> = { int8: readBigInteger, bool: readTruth, timestamp: readTimestamp, json: readDocument, set: readSet, enum: readLabel, "float[]": readFloats, geometry: readGeometry };
 /** The columns a driver is told the type of, by kind. */
 const TYPES: Readonly<Record<Kind, number>> = { date: DATE, timestamp: DATETIME, json: JSON_TYPE, geometry: GEOMETRY, unknown: GEOMETRY };
-
-/** A column's reader; none where every driver gives its value. */
-function readerOf(q: Module, i: number): Read | undefined {
-  const [name, kind] = q.columns![i]!;
-  let read = READERS[kind];
-  const plan = q.nonFinite?.[i];
-  if (plan) {
-    const parse: Read = kind === "json" && holdsDecimal(plan) ? (v, column, parsed) => (typeof v === "string" && !parsed ? exactJson(v) : v) : (read ?? ((v) => v));
-    read = (v, column, parsed) => numbersInJson(parse(v, column, parsed), plan, column, (codec, text) => q.codecRuntime!.decodePlan(codec as never, text, column, q.libraries));
-  }
-  const codec = q.codecs?.[name];
-  if (codec === undefined) return read;
-  const inner = read;
-  return (v, column, parsed) => q.codecRuntime!.decodePlan(codec, inner ? inner(v, column, parsed) : v, column, q.libraries);
-}
 
 /** The writer of a value of a parameter's type. */
 function writerOf({ type, kind }: Inputs[string]): Write {
@@ -57,7 +43,7 @@ function writerOf({ type, kind }: Inputs[string]): Write {
 export function resolveMysql(q: Module): Statement<"mysql"> {
   return {
     ...resolved(q, { writerOf, json: writeDocument, untyped: writeAny }),
-    read: q.columns?.map((_, i) => readerOf(q, i)),
+    read: q.columns?.map(([, kind], i) => wrapped(q, i, READERS[kind], readExactJson)),
     oids: q.columns?.map(([, kind]) => TYPES[kind] ?? (/\bint8\|/.test(`${kind}|`) && kind !== "int8" ? LONGLONG : undefined)),
     sqlMode: q.sqlMode,
   };

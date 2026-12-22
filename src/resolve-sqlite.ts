@@ -3,30 +3,16 @@
 // runs, and a module or a file an earlier reylo wrote.
 import type { Inputs, QueryDefinition } from "./definition.ts";
 import { membersOf, type EngineType } from "./engine-type.ts";
-import { resolved } from "./resolve.ts";
+import { readExactJson } from "./pieces.ts";
+import { resolved, wrapped } from "./resolve.ts";
 import { classReader, readBigInteger, readDocument, readInteger, readText, readTruth, writeBigInteger, writeDocument, writeInteger, writeValue } from "./sqlite-values.ts";
 import type { Read, Statement, Write } from "./statement.ts";
-import { exactJson, holdsDecimal, numbersInJson, type Kind } from "./values.ts";
+import type { Kind } from "./values.ts";
 import { writeBytes, writeWallClock } from "./writers.ts";
 
 type Module = QueryDefinition<"sqlite">;
 
 const READERS: Readonly<Record<Kind, Read>> = { int: readInteger, int8: readBigInteger, text: readText, bool: readTruth, json: readDocument };
-
-/** A column's reader. */
-function readerOf(q: Module, i: number): Read {
-  const [name, kind] = q.columns![i]!;
-  let read = READERS[kind] ?? classReader(kind);
-  const plan = q.nonFinite?.[i];
-  if (plan) {
-    const parse = kind === "json" && holdsDecimal(plan) ? ((v, column) => (typeof v === "string" ? exactJson(v) : readDocument(v, column))) as Read : read;
-    read = (v, column, exact) => numbersInJson(parse(v, column, exact), plan, column, (codec, text) => q.codecRuntime!.decodePlan(codec as never, text, column, q.libraries));
-  }
-  const codec = q.codecs?.[name];
-  if (codec === undefined) return read;
-  const inner = read;
-  return (v, column, exact) => q.codecRuntime!.decodePlan(codec, inner(v, column, exact), column, q.libraries);
-}
 
 /** Whether every value a type holds that JavaScript gives as a number is a whole one. */
 function integersOnly(type: EngineType): boolean {
@@ -54,7 +40,7 @@ export function resolveSqlite(q: Module): Statement<"sqlite"> {
   return {
     // A query defined by hand without its parameters' types binds each value as it is given.
     ...resolved(q, { writerOf, json: writeDocument, untyped: (v, n, b) => (typeof v === "boolean" ? v : writeValue(v, n, b)) }),
-    read: columns?.map((_, i) => readerOf(q, i)),
+    read: columns?.map(([, kind], i) => wrapped(q, i, READERS[kind] ?? classReader(kind), readExactJson)),
     untyped: columns ? undefined : classReader("unknown"),
     ...(!columns?.length || columns.some(([, kind]) => kind === "unknown" || kind === "int|float" || kind.split("|").includes("int8")) ? { bigints: 1 as const } : {}),
   };

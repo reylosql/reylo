@@ -1,7 +1,6 @@
 // A query's definition as it is written by hand (`defineQuery`): its text, its columns' kinds and its
 // parameters' types, which src/resolve-*.ts resolves to the statement the run time runs.
-import type { Checks } from "./checks.ts";
-import type { CodecRuntime, Libraries, Plan } from "./codecs.ts";
+import type { Libraries, Plan } from "./codecs.ts";
 import type { SqlMode } from "./engine-core.ts";
 import type { EngineType, JsonSchema } from "./engine-type.ts";
 import type { Cardinality } from "./query.ts";
@@ -75,8 +74,6 @@ export type QueryDefinition<D extends Dialect = Dialect> = {
   codecs?: Readonly<Record<string, Plan>>;
   /** The classes the codecs build values with (`decimal`, the class of `js.codecs.decimal`'s library), which a build step's module imports from the app's install where a codec needs one. */
   libraries?: Libraries;
-  /** `js.codecs` at run time, `codecRuntime` from "reylo": a build step passes it where `codecs` or a parameter names a codec, so that an app none of whose statements holds such a value bundles none of it. A query defined with `defineQuery` has it. */
-  codecRuntime?: CodecRuntime;
   /** Each structured parameter in a MySQL insert, with the lists of `text` the run time writes again for the keys a call carries (a Postgres or SQLite insert copies its defaults instead). */
   structured?: readonly Structured[];
   /** The `.sql` file, relative to the project's root and written with `/`: the query's `source`. Every build step puts it in the module. */
@@ -90,8 +87,6 @@ export type QueryDefinition<D extends Dialect = Dialect> = {
   value?: boolean;
   /** Whether the statement writes nothing: the engine's verdict in a module a build step writes, and the author's own word in a query defined by hand, which the run time trusts as given. The query's `readOnly`. */
   readOnly?: boolean;
-  /** The checks of a typed JSON, structured or cast parameter, `checks` from "reylo": a build step passes them where the statement has one, so that an app none of whose statements has one bundles none of them. */
-  checks?: Checks;
 };
 
 /** Where the client `effect` from `reylo/effect` passes to `.run()` for a SQLite or Postgres statement keeps the Effect SQL client it reads through (src/effect.ts). */
