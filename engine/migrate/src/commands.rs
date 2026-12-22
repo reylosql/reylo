@@ -7528,8 +7528,7 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
         };
         let names = name_changes(&m.sql, d);
         let mut rebuilt = Vec::new();
-        let unsaid = crate::locks::unsaid(&m.sql, &watched.hazards.iter().map(|h| h.table.as_str()).collect::<Vec<_>>(), d);
-        out.extend(watched.hazards.into_iter().map(|h| (m.name.clone(), Finding { unsaid: Some(h.table).filter(|t| unsaid.contains(t)), ..Finding::said(h.what) })));
+        out.extend(watched.hazards.into_iter().map(|h| (m.name.clone(), Finding { unsaid: Some(h.table).filter(|t| watched.unsaid.contains(t)), ..Finding::said(h.what) })));
         out.extend(watched.unknown.into_iter().map(|h| (m.name.clone(), Finding::said(h.what))));
         let after = crate::diff::read(shadows.db(lane)).await.ok();
         if let (Some(from), Some(to), Some(alterer), Some(here)) = (&before, &after, &alterer, &here) {

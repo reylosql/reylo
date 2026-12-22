@@ -6024,14 +6024,13 @@ async fn a_dry_run_says_a_table_made_again_loses_its_rows() {
         p.file("20261027100000_logs.sql", logs);
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         p.exec("insert into logs values (1, 'a'); insert into logs values (2, 'b')").await;
-        let index = "create index logs_note on logs (note);";
-        p.file("20261027110000_reset_logs.sql", &format!("drop table logs;\n{logs}\n{index}"));
-        p.schema(&format!("{logs}\n{index}"));
+        p.file("20261027110000_reset_logs.sql", &format!("drop table logs;\n{logs}"));
+        p.schema(logs);
         p.output();
         assert_eq!(p.dry_run().await, 0, "{d:?}: {}", p.peek());
         let out = p.output();
         assert_has!(&out, r"_reset_logs\.sql\n(      ! [^\n]*\n)*      ! drops the table logs and its 2 rows on this database");
-        // The one made again has no rows for its key or its index to read.
+        // The one made again has no rows for its key to read.
         assert!(!out.contains("while it blocks"), "{out}");
     }
 }
@@ -6513,7 +6512,7 @@ async fn a_dry_run_asks_nothing_of_a_table_a_pending_migration_makes() {
         let Some(mut p) = P::new(d).await else { continue };
         let changes: &[&str] = match d {
             Dialect::Postgres => &["create index orders_total on orders (total);", "alter table orders rename to sales;", "alter table sales alter column total type bigint;", "alter table sales alter column total set not null;", "alter table \"Tags\" alter column n type bigint;"],
-            _ => &["alter table orders modify column total bigint;", "alter table `Tags` modify column n bigint;", "create table if not exists notes (id int primary key, n int);", "alter table notes modify column n bigint;"],
+            _ => &["alter table orders modify column total bigint;", "alter table `Tags` modify column n bigint;", "create table if not exists notes (id int primary key, n int);", "alter table notes modify column n bigint;", "alter table notes rename to memos;", "alter table memos modify column n int;"],
         };
         p.file("20261027100000_orders.sql", "create table orders (id int primary key, total int);");
         p.file("20261027100001_tags.sql", if d == Dialect::Postgres { "create table \"Tags\" (id int primary key, n int);" } else { "create table `Tags` (id int primary key, n int);" });
@@ -6522,7 +6521,7 @@ async fn a_dry_run_asks_nothing_of_a_table_a_pending_migration_makes() {
         }
         p.schema(match d {
             Dialect::Postgres => "create table sales (id int constraint orders_pkey primary key, total bigint not null);\ncreate index orders_total on sales (total);\ncreate table \"Tags\" (id int primary key, n bigint);\n",
-            _ => "create table orders (id int primary key, total bigint);\ncreate table `Tags` (id int primary key, n bigint);\ncreate table notes (id int primary key, n bigint);\n",
+            _ => "create table orders (id int primary key, total bigint);\ncreate table `Tags` (id int primary key, n bigint);\ncreate table memos (id int primary key, n int);\n",
         });
         p.relock();
         p.output();
@@ -6532,55 +6531,58 @@ async fn a_dry_run_asks_nothing_of_a_table_a_pending_migration_makes() {
     }
 }
 
-/// A table filled from the live one and swapped for it, over several pending files, has its rows and its
-/// writers: what a later file blocks on it is asked for. One given its rows as they are written out, or
-/// filled under a name of its own, isn't. On Postgres, an index on a partitioned table alone reads no row.
+/// A table the pending files make under the name of one there takes its writes, so what a later file
+/// blocks on it is asked for: one swapped for it, one made again, and on Postgres one partitioned in its
+/// place, by itself or by its partitions. One under a name of its own isn't, however it is filled. On
+/// Postgres, an index or a key made on a partitioned table alone reads no row.
 #[tokio::test(flavor = "current_thread")]
-async fn a_dry_run_asks_of_a_table_swapped_for_a_live_one() {
+async fn a_dry_run_asks_of_a_table_that_takes_a_live_ones_name() {
+    let table = |name: &str, n: &str| format!("create table {name} (id int not null, total {n});");
     for d in [Dialect::Postgres, Dialect::Mysql] {
         let Some(mut p) = P::new(d).await else { continue };
-        p.file("20261027100000_orders.sql", "create table orders (id int, total int);");
+        p.file("20261027100000_orders.sql", &table("orders", "int"));
         assert_eq!(p.migrate().await, 0, "{d:?}: {}", p.peek());
         p.exec("insert into orders values (1, 2)").await;
         let widen = |table: &str| if d == Dialect::Postgres { format!("alter table {table} alter column total type bigint;") } else { format!("alter table {table} modify column total bigint;") };
-        let blocked = |out: &str| -> Vec<String> { out.lines().filter(|l| l.trim_start().starts_with("✗ rewrites ")).map(|l| l.trim().split([' ', ',']).nth(2).unwrap().to_string()).collect() };
-        let pending = |p: &P, files: &[String]| {
+        let away = "alter table orders rename to was;".to_string();
+        let swapped = format!("{}\n{}", table("orders", "bigint"), table("was", "int"));
+        let mut tries = vec![
+            (vec![table("fresh", "int"), "insert into fresh select id, total from orders;".into(), away.clone(), "alter table fresh rename to orders;".into(), widen("orders")], swapped.clone(), vec!["orders"]),
+            (vec![away.clone(), table("orders", "int"), "insert into orders select id, total from was;".into(), widen("orders")], swapped, vec!["orders"]),
+            (vec![table("fresh", "int"), "insert into fresh select id, total from orders;".into(), widen("fresh")], format!("{}\n{}", table("fresh", "bigint"), table("orders", "int")), vec![]),
+        ];
+        if d == Dialect::Postgres {
+            let parted = "create table orders (id int not null, total int) partition by range (id);";
+            tries.push((
+                vec![format!("{away}\n{parted}\nalter table orders attach partition was default;"), "create index orders_total on orders (total);".into()],
+                format!("{parted}\ncreate table was partition of orders default;\ncreate index orders_total on orders (total);"),
+                vec!["orders"],
+            ));
+            let part = "create table orders_all partition of orders default;";
+            tries.push((
+                vec![format!("{away}\n{parted}\n{part}\ninsert into orders select id, total from was;"), widen("orders")],
+                format!("{}\n{part}\n{}", parted.replace("total int", "total bigint"), table("was", "int")),
+                vec!["orders_all"],
+            ));
+            for alone in ["create index orders_total on only orders (total);", "alter table only orders add constraint orders_id unique (id);"] {
+                tries.push((vec![format!("{away}\n{parted}\n{part}"), alone.into()], format!("{parted}\n{part}\n{alone}\n{}", table("was", "int")), vec![]));
+            }
+        }
+        for (files, schema, says) in tries {
             for f in p.files().iter().filter(|f| *f != "20261027100000_orders.sql") {
                 std::fs::remove_file(p.dir.join("migrations").join(f)).unwrap();
             }
             for (k, sql) in files.iter().enumerate() {
                 p.file(&format!("2026102711000{k}_step.sql"), sql);
             }
-        };
-        let make = "create table fresh (id int, total int);".to_string();
-        let fill = "insert into fresh select id, total from orders;".to_string();
-        let swap = ["alter table orders rename to was;".to_string(), "alter table fresh rename to orders;".to_string()];
-        let tries = [
-            (vec![make.clone(), fill.clone(), swap[0].clone(), swap[1].clone(), widen("orders")], vec!["orders"]),
-            (vec![make.clone(), fill, widen("fresh")], vec![]),
-            (vec!["alter table orders rename to was;".into(), "create table orders (id int, total int);".into(), "insert into orders values (1, 2);".into(), widen("orders")], vec![]),
-            (vec!["alter table orders rename to was;".into(), "create table orders (id int, total int);".into(), "insert into orders select id, total from was;".into(), widen("orders")], vec!["orders"]),
-        ];
-        for (files, says) in tries {
-            pending(&p, &files);
-            let (widened, other) = if files[0] == make && files.len() == 3 { ("fresh", "orders") } else { ("orders", "was") };
-            p.schema(&format!("create table {widened} (id int, total bigint);\ncreate table {other} (id int, total int);\n"));
+            p.schema(&schema);
             p.output();
             let code = p.dry_run().await;
             let out = p.output();
-            assert_eq!(blocked(&out), says, "{d:?} {files:?}: {out}");
-            assert_eq!(code, i32::from(!says.is_empty()), "{d:?} {files:?}: {out}");
+            let asked: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("    -- blocks writes: ")).collect();
+            assert_eq!((code, asked), (i32::from(!says.is_empty()), says), "{d:?} {files:?}: {out}");
         }
     }
-    let Some(mut p) = P::new(Dialect::Postgres).await else { return };
-    let events = "create table events (id int, at int) partition by range (at); create table events_1 partition of events for values from (0) to (10);";
-    p.file("20261027100000_events.sql", events);
-    assert_eq!(p.migrate().await, 0, "{}", p.peek());
-    p.file("20261027110000_index.sql", "create index events_at on only events (at);");
-    p.schema(&format!("{events} create index events_at on only events (at);"));
-    p.output();
-    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
-    assert!(!p.output().contains("builds an index"));
 }
 
 /// Each file `migrate new --blocking` writes names what it blocks as the dry run reads it, so that its
@@ -11815,16 +11817,16 @@ mod adversarial {
             // A table the file makes, under a name none there has.
             ("create table app.users (id int, n int);\ncreate index i on app.users (n);", vec![]),
             ("create table public.logs (n int);\ncreate index i on public.logs (n);", vec![]),
-            // One made again under a dropped one's name is empty, unless the file fills it, which it reads
-            // while the drop's lock is held.
-            ("drop table orders;\ncreate table orders (id int, n int);\ncreate index i on orders (n);\nalter table orders add primary key (id);", vec![]),
-            ("drop table orders;\ncreate table orders (id int, n int);\ninsert into orders select id, n from users;\ncreate index i on orders (n);", vec!["builds an index on orders while it blocks writes to it"]),
+            // One made under the name of one there takes its writes, whatever it holds.
+            ("drop table orders;\ncreate table orders (id int, n int);\ncreate index i on orders (n);", vec!["builds an index on orders while it blocks writes to it"]),
             ("drop table orders;\ncreate table orders as select id, n from users;\ncreate index i on orders (n);", vec!["builds an index on orders while it blocks writes to it"]),
-            ("drop table orders;\ncreate table orders (id int, n int);\ninsert into orders values (1, 2);\ncreate index i on orders (n);", vec![]),
             ("create table fresh as select id, n from orders;\ndrop table orders;\nalter table fresh rename to orders;\ncreate index i on orders (n);", vec!["builds an index on orders while it blocks writes to it"]),
             ("create table fresh as select id, n from orders;\nalter table orders rename to was;\ndrop table was;\nalter table fresh rename to orders;\ncreate index i on orders (n);", vec!["builds an index on orders while it blocks writes to it"]),
-            // The check that proves a column not null proves nothing once it is dropped.
+            // The check that proves a column not null proves nothing once it is dropped, first in its
+            // statement wherever that writes it, nor before it is validated, last in its own.
             ("alter table gated validate constraint gated_n;\nalter table gated drop constraint gated_n, alter column n set not null;", vec!["checks every row of gated for a null in n while it blocks reads and writes to it"]),
+            ("alter table gated validate constraint gated_n;\nalter table gated alter column n set not null, drop constraint gated_n;", vec!["checks every row of gated for a null in n while it blocks reads and writes to it"]),
+            ("alter table gated validate constraint gated_n, alter column n set not null;", vec!["checks every row of gated for a null in n while it blocks reads and writes to it"]),
             // One name, two tables, one of them there before.
             ("alter table app.logs set schema public;\ncreate table app.logs (n int);\ncreate index i on logs (n);", vec!["builds an index on app.logs while it blocks writes to it"]),
             ("alter table app.logs set schema public;\ncreate table app.logs (n int);\ncreate index i on public.logs (n);", vec!["builds an index on app.logs while it blocks writes to it"]),
