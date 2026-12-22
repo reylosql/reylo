@@ -2,7 +2,7 @@
 title: "Usage"
 ---
 
-{/* Usage is basic usage only: the first example, the drivers, then one h2 per method of reylo() (.run(), .try(), .transaction(), .stream(), .batch(), .watch()), then one per member of an imported query (.sql, .readOnly, .bindParams()). Anything else, such as tracing, goes in a section of its own, never here. */}
+{/* Usage is basic usage only: the first example, the drivers, then one h2 per method of reylo() (.run() and its cancellation, .try(), .transaction(), .stream(), .batch(), .watch() and the Standard Watch a client implements), then one per member of an imported query (.sql, .readOnly, .bindParams()). Anything else, such as tracing, goes in a section of its own, never here. */}
 
 Write a query in a `.sql` file, import it, and run it with your database driver. The query is your database's own SQL: any function, operator or syntax it supports works.
 
@@ -465,7 +465,7 @@ Synchronous drivers:
 - SQLite Wasm and `sql.js`
 - Cloudflare Durable Objects storage
 
-### Cancellation [preview]
+## Cancellation [preview]
 
 Pass `{ signal }` after the parameters to cancel a query or set a timeout:
 
@@ -805,7 +805,7 @@ Reylo has no live-query engine of its own. The client decides the options, retur
 - Paged queries and `count()` queries are supported.
 - Polling clients refuse filters or sorts from `.extend()`, since Reylo hasn't analyzed that SQL.
 
-### Implementing a client
+## Standard Watch [preview] [#implementing-a-client]
 
 Implement `StandardWatchV1` from `reylo` on a client's `"~standard"` object. Like Standard Schema, `StandardWatchV1` is type-only, so a library can copy it with no runtime dependency:
 
