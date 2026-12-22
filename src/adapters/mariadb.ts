@@ -7,6 +7,9 @@ import { mariadbKind } from "../mysql-kind.ts";
 /** A `mariadb` pool or connection, from `mariadb` or `mariadb/callback`. */
 export type Client = { query(...args: any[]): unknown; batch(...args: any[]): unknown; escapeId(id: string): string };
 
+/** mariadb sends a statement's EXECUTE once its PREPARE answers, and at once where it has the statement prepared, so one run could overtake another. */
+const kind = { ...mariadbKind(mariadb), serial: true } as const;
+
 /** Reylo on a `mariadb` pool or connection. */
 export interface Reylo extends AsyncTransaction<"mysql"> {}
 export type Transaction = AsyncTransaction<"mysql">;
@@ -19,4 +22,4 @@ export type Transaction = AsyncTransaction<"mysql">;
  * const user = await db.run(getUser, { id: 1 });
  * ```
  */
-export const reylo = (client: Client): Reylo => adapt(mariadbKind(mariadb), client as never);
+export const reylo = (client: Client): Reylo => adapt(kind, client as never);

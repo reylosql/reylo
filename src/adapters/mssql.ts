@@ -15,6 +15,7 @@ const say = (c: AnyClient) => (text: string) => c.request().batch(text);
 const kind: Kind = {
   driver: driver((sql as { TYPES: never }).TYPES),
   readError,
+  serial: true,
   pool: (c) => typeof c.transaction === "function",
   async begin(c, f, gone) {
     if (typeof c.transaction !== "function") return kind.nest!(c, f, gone);

@@ -10,4 +10,4 @@ const around: Around = (c, f, gone, outside) => {
 };
 
 /** A transaction's client has savepoint(), and a reserved connection's release(). */
-export const postgresJsKind = (): Kind => ({ ...postgres, driver, pipelines: true, pool: (c) => typeof c.savepoint !== "function" && typeof c.release !== "function", begin: around, nest: around });
+export const postgresJsKind = (): Kind => ({ ...postgres, driver, pipelines: true, within: (c) => typeof c.savepoint === "function", pool: (c) => typeof c.savepoint !== "function" && typeof c.release !== "function", begin: around, nest: around });

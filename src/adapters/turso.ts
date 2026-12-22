@@ -12,6 +12,7 @@ const own = sqlite((c, sql) => c.exec(sql));
 const kind: Kind = {
   ...own,
   driver,
+  within: (c) => !!c.inTransaction,
   // Its own transaction (0.8 and later) keeps the database's other calls waiting, one the app makes on
   // the database itself included. It waits for the app's own transactionAsync(), and refuses to open
   // inside a transaction the app opened in SQL.
