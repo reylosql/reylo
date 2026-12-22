@@ -1032,13 +1032,17 @@ fn sqlite_program<E>(ops: &[Op], built: usize, automatic: &Lazy<Vec<Vec<String>>
         // it changes, by the key's columns, which name the key among the table's, and the program
         // opens the table it refers to. A key it can't name so, as one of two on the same columns
         // whose tables both stand in the program, is read as a filter.
+        // SQLite's names are the same in any case of ASCII letters.
+        let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
         let key = ops.iter().filter(own).any(|o| o.opcode == "FkCounter").then(|| {
-            let parents: Vec<&String> = opened.values().map(|b| &b.table).collect();
-            let mut keys = catalog.foreign_keys.get(&read.table)?.iter().filter(|k| k.columns.len() == columns.len() && k.columns.iter().all(|c| columns.contains(c)) && parents.contains(&&k.references));
+            let mut keys = catalog.foreign_keys.get(&read.table)?.iter().filter_map(|key| {
+                let parent = opened.values().map(|b| &b.table).find(|t| same(t, &key.references))?;
+                (key.columns.len() == columns.len() && key.columns.iter().all(|c| columns.iter().any(|d| same(c, d)))).then_some((key, parent))
+            });
             keys.next().filter(|_| keys.next().is_none())
         }).flatten();
         // Whether an index serves the key's check is SQLite's word where it was asked.
-        let is_served = match key.and_then(|k| k.lookup) {
+        let is_served = match key.and_then(|(key, _)| key.lookup) {
             Some(lookup) => lookup,
             None => parts.is_empty() || parts.iter().any(|served| *served),
         };
@@ -1046,8 +1050,11 @@ fn sqlite_program<E>(ops: &[Op], built: usize, automatic: &Lazy<Vec<Vec<String>>
             continue;
         }
         match key {
-            // The key's columns, in the order it declares them.
-            Some(key) => out.push(Scan { table: read.table.clone(), alias: None, join: false, condition: None, columns: key.columns.clone(), foreign_key: Some(key.references.clone()) }),
+            // The key's columns, in the order it declares them, as the tables name them.
+            Some((key, parent)) => {
+                let columns = key.columns.iter().map(|c| columns.iter().find(|d| same(c, d)).unwrap_or(c).clone()).collect();
+                out.push(Scan { table: read.table.clone(), alias: None, join: false, condition: None, columns, foreign_key: Some(parent.clone()) });
+            }
             None => out.push(Scan { table: read.table.clone(), alias: None, join, condition: None, columns, foreign_key: None }),
         }
     }
@@ -1792,6 +1799,9 @@ mod tests {
         assert_eq!(said(&main, &two), ["SQLite reads every row of calls: no index serves its foreign key to workspaces on workspace_id"]);
         let opens_both: Vec<Op> = std::iter::once(op(1, "OpenRead", 5, 4, 0)).chain(main.iter().cloned()).collect();
         assert_eq!(said(&opens_both, &two), ["SQLite reads every row of calls: no index serves its filter on workspace_id"]);
+        // A key names its table and columns in any case, and is said as the tables name them.
+        let cased = keyed(vec![SqliteKey { columns: vec!["Workspace_ID".into()], references: "WORKSPACES".into(), lookup: Some(false) }]);
+        assert_eq!(said(&main, &cased), ["SQLite reads every row of calls: no index serves its foreign key to workspaces on workspace_id"]);
     }
 
     #[test]

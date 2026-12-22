@@ -351,16 +351,20 @@ fn sqlite_scans(db: &Db, sql: &str) -> rusqlite::Result<Vec<crate::scans::Scan>>
         Ok(crate::scans::sqlite_automatic(&details.into_iter().flatten().collect::<Vec<_>>()))
     };
     let opened: std::collections::HashSet<(i64, i64)> = ops.iter().filter(|o| o.opcode == "OpenRead" || o.opcode == "OpenWrite").map(|o| (o.p3, o.p2)).collect();
-    crate::scans::sqlite_reading(&ops, automatic, || scan_catalog(db, &opened))
+    // A foreign key's check, in any program, is a loop that counts against the statement's keys.
+    let checks_keys = ops.iter().any(|o| o.opcode == "FkCounter");
+    crate::scans::sqlite_reading(&ops, automatic, || scan_catalog(db, &opened, checks_keys))
 }
 
 /// What each root page of each database holds ([`crate::scans::SqliteCatalog`]), its columns in
 /// the order its records keep them: an index's as `pragma_index_xinfo` lists them; a table's in
 /// their order but for the columns it computes on read (`VIRTUAL`), which no record holds, and a
-/// table `WITHOUT ROWID`'s as its primary key's index keeps them, the key first; and each table's
-/// foreign keys. Only the tables the program opens, by database and root page (`opened`), and
-/// their indexes and keys, are read.
-fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>) -> rusqlite::Result<crate::scans::SqliteCatalog> {
+/// table `WITHOUT ROWID`'s as its primary key's index keeps them, the key first; and where the
+/// programs check a foreign key (`checks_keys`), each table's keys, asked of SQLite whether an index serves
+/// each one's check where the programs open the table it refers to ([`key_lookup`]). Only the
+/// tables the program opens, by database and root page (`opened`), and their indexes and keys, are
+/// read.
+fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>, checks_keys: bool) -> rusqlite::Result<crate::scans::SqliteCatalog> {
     let mut catalog = crate::scans::SqliteCatalog::default();
     let databases: Vec<(i64, String)> = db.prepare("select seq, name from pragma_database_list")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
     let index_columns = |index: &str, schema: &str| -> rusqlite::Result<Vec<String>> { db.prepare("select coalesce(name, '') from pragma_index_xinfo(?1, ?2) order by seqno")?.query_map([index, schema], |r| r.get(0))?.collect() };
@@ -392,7 +396,7 @@ fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>) -> rusq
             };
             catalog.roots.insert((seq, root), crate::scans::Btree { table, columns, index: kind == "index" });
         }
-        for table in tables {
+        for table in tables.iter().copied().filter(|_| checks_keys) {
             let mut keys: Vec<(i64, Vec<String>, String, Vec<Option<String>>)> = Vec::new();
             for row in db.prepare("select id, \"table\", \"from\", \"to\" from pragma_foreign_key_list(?1, ?2) order by id, seq")?.query_map([table, &schema], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?)))? {
                 let (id, parent, from, to) = row?;
@@ -405,7 +409,7 @@ fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>) -> rusq
                 }
             }
             let keys = keys.into_iter().map(|(_, columns, references, targets)| {
-                let lookup = key_lookup(db, &schema, table, &columns, &references, &targets);
+                let lookup = tables.iter().any(|t| t.eq_ignore_ascii_case(&references)).then(|| key_lookup(db, &schema, table, &columns, &references, &targets)).flatten();
                 crate::scans::SqliteKey { columns, references, lookup }
             });
             catalog.foreign_keys.insert(table.clone(), keys.collect());
@@ -1060,7 +1064,10 @@ mod tests {
              create index numbered_kids_nid on numbered_kids (nid);
              create table a (id text primary key) strict;
              create table b (id text primary key) strict;
-             create table both_kids (id integer primary key, pid text references a references b) strict;",
+             create table both_kids (id integer primary key, pid text references a references b) strict;
+             create table Accounts (id text primary key) strict;
+             create table logs (id integer primary key, accountId text references accounts (id)) strict;
+             create index logs_folded on logs (accountId collate nocase);",
         )
         .unwrap();
         assert_eq!(read_on(&db, "delete from parents where id = ?1"), ["nocase_kids (key to parents): pid"]);
@@ -1068,8 +1075,11 @@ mod tests {
         assert_eq!(read_on(&db, "delete from numbered where id = ?1"), ["numbered_kids (key to numbered): nid"]);
         assert_eq!(read_on(&db, "delete from a where id = ?1"), ["both_kids (key to a): pid"]);
         assert_eq!(read_on(&db, "delete from b where id = ?1"), ["both_kids (key to b): pid"]);
-        db.execute_batch("create index nocase_kids_pid_binary on nocase_kids (pid); create index folded_kids_fid_nocase on folded_kids (fid collate nocase); create index both_kids_pid on both_kids (pid)").unwrap();
-        for sql in ["delete from parents where id = ?1", "delete from folded where id = ?1", "delete from a where id = ?1"] {
+        // A key that names its table in another case than the table's own is that table's.
+        assert_eq!(read_on(&db, "delete from Accounts where id = ?1"), ["logs (key to Accounts): accountId"]);
+        assert_eq!(read_on(&db, "update Accounts set id = ?1 where id = ?2"), ["logs (key to Accounts): accountId"]);
+        db.execute_batch("create index nocase_kids_pid_binary on nocase_kids (pid); create index folded_kids_fid_nocase on folded_kids (fid collate nocase); create index both_kids_pid on both_kids (pid); create index logs_account on logs (accountId)").unwrap();
+        for sql in ["delete from parents where id = ?1", "delete from folded where id = ?1", "delete from a where id = ?1", "delete from Accounts where id = ?1"] {
             assert_eq!(read_on(&db, sql), Vec::<String>::new(), "{sql}");
         }
     }
