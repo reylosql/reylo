@@ -52,7 +52,7 @@ function utf8Length(s: string): number {
   return bytes;
 }
 
-/** Whether each character of `text` is the one its own low byte is on the code page, as ASCII's are on every one. A page no decoder knows (IBM437, 850 and 852), or that takes more bytes, keeps none but those. */
+/** Whether each character of `text` is the one its own low byte is on the code page, as ASCII's are on every one. A page the engine or the decoder can't name, or that takes more bytes, is held to keep no other: on Shift JIS that also refuses the control character U+0080, which it would. */
 function lowBytesKeep(text: string, page: string | 2 | undefined): boolean {
   if (/^[\x00-\x7f]*$/.test(text)) return true;
   try {

@@ -689,7 +689,7 @@ const db = reylo(mariadb.createPool(process.env.DATABASE_URL!));
 const user = await db.run(getUser, { id: 1 });
 ```
 
-Reylo runs each query through the driver's `execute()`, which binds each value. Connect with utf8mb4: the driver writes text in the connection's charset, and stores a character that charset lacks as another. In a transaction opened with `beginTransaction()`, await each `.run()` in turn or use `db.transaction()`. The driver sends prepared statements in two steps, so a concurrent call can run after a rollback and commit.
+Reylo runs each query through the driver's `execute()`, which binds each value. Connect with utf8mb4: the driver writes text in the connection's charset, and stores a character that charset lacks as another. In a transaction your app opened, await every call before ending it or use [`db.transaction()`](https://reylo.dev/docs/typescript/api#transactions).
 
 For a server that refuses prepared statements, such as [Cloudflare Hyperdrive](https://reylo.dev/docs/hyperdrive), use `reylo/mariadb-hyperdrive`. Use it for `mariadb` 2 as well, which has no `execute()`:
 

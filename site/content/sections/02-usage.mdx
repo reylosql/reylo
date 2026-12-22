@@ -680,7 +680,10 @@ await sql.begin(async (client) => {
 });
 ```
 
-On a driver-opened MySQL transaction, await each call in turn and throw if `.try()` returns a deadlock. After a deadlock, concurrent or later calls commit on their own, unlike in `db.transaction()`.
+Inside `db.transaction()`, Reylo waits for every call before ending and stops after a MySQL deadlock. When your own code manages the transaction:
+
+- Await every Reylo call before beginning, committing, or rolling back on that connection. For concurrent calls, use `Promise.allSettled()` instead of `Promise.all()`. If one rejects early, unfinished calls or nested transactions can run after rollback and commit.
+- On MySQL, await each call in turn and throw if `.try()` returns a deadlock. The server has already rolled back the transaction, so concurrent or later calls commit on their own.
 
 ## `.stream()`
 

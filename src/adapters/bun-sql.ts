@@ -6,6 +6,7 @@ import { bunMysql } from "../drivers-mysql.ts";
 import { bunPostgres } from "../drivers-postgres.ts";
 import { bunSqlite } from "../drivers-sqlite.ts";
 import type { AnyClient } from "../definition.ts";
+import { going } from "../cancel.ts";
 import { beginOrNest as beginOrNestMysql, mysql } from "../mysql-kind.ts";
 import { beginOrNest, postgres } from "../postgres-kind.ts";
 import { sqlite } from "../sqlite-kind.ts";
@@ -21,7 +22,7 @@ const own = (asked: Around) => {
   const around: Around = (c, f, gone, trying) => (inside(c) ? c.savepoint(f) : held(c) ? asked(c, f, gone, trying) : c.begin(f));
   return { pool: (c: AnyClient) => !inside(c) && !held(c), begin: around, nest: around };
 };
-const say = (c: AnyClient, sql: string): PromiseLike<unknown[]> => c.unsafe(sql);
+const say = (c: AnyClient, sql: string): PromiseLike<unknown[]> => going(c.unsafe(sql));
 const KINDS: Readonly<Record<string, Kind>> = {
   postgres: { ...postgres, driver: bunPostgres, ...own((c, f, gone, trying) => beginOrNest((sql) => say(c, sql), () => f(c), gone, trying)) },
   mysql: { ...mysql(say), driver: bunMysql, ...own(beginOrNestMysql(say)) },
