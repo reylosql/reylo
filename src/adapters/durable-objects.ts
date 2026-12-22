@@ -1,5 +1,5 @@
 // reylo/durable-objects: a Cloudflare Durable Object's own SQLite database.
-import { adaptSync, type SyncKind } from "../adapter.ts";
+import { adaptSync, under, type SyncKind } from "../adapter.ts";
 import type { Drizzle, SyncTransaction } from "../adapter-types.ts";
 import { durableObject as driver } from "../drivers-sqlite.ts";
 import { readSqliteError as readError } from "../query-error.ts";
@@ -21,4 +21,4 @@ export type Transaction = SyncTransaction<"sqlite">;
  * const user = db.run(getUser, { id: 1 });
  * ```
  */
-export const reylo = (client: Client | Drizzle<Client>): Reylo => adaptSync(kind, "$client" in client ? (client.$client as never) : (client as never));
+export const reylo = (client: Client | Drizzle<Client>): Reylo => adaptSync(kind, under(client));

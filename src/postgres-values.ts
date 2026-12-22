@@ -1,7 +1,7 @@
 // Postgres's readers of a column's text and writers of a parameter's value, each its own export, so
 // that a module imports the ones its statement uses (src/module.ts). A query defined by hand gets
 // the same ones by its columns' and parameters' types (src/resolve.ts).
-import type { Read, Write } from "./statement.ts";
+import type { Bound, Read, Write } from "./statement.ts";
 import { DecodeError, isLevel, postgresInterval, postgresYear, writeJson, type Kind } from "./values.ts";
 import { refuse, writeInstant, writeWallClock } from "./writers.ts";
 
@@ -78,12 +78,13 @@ export const writeJsonText: Write = (v, name, bound) => {
 export const arrayWriter = (write?: Write, delim?: string, element: Kind = "text"): Write => (v, name, bound) => {
   if (!Array.isArray(v)) return v;
   // An element is part of the array's text, never a value of its own.
-  const part = { ...bound };
+  // What an element's writer notes of its own parameter says nothing of the array's.
+  const part: Bound = { text: bound.text, values: bound.values, marks: bound.marks };
   const level = (a: unknown[], path: string): unknown[] =>
     Array.from(a, (e, i) => {
       const at = `${path}[${i}]`;
       if (e === null || e === undefined) return refuse(name, `is an array whose elements may not be null, and the element at ${at} is. Leave it out of the array.`);
-      return Array.isArray(e) && isLevel(element, e) ? level(e, at) : write ? write(e, name, part) : e;
+      return Array.isArray(e) && isLevel(element, e) ? level(e, at) : write ? write(e, name + at, part) : e;
     });
   return arrayLiteral(level(v, ""), delim);
 };
@@ -101,13 +102,11 @@ export const textOf = (v: any): string | null =>
     ? null
     : v instanceof Uint8Array
       ? hexText(v)
-      : typeof v === "boolean"
-        ? v ? "t" : "f"
-        : Array.isArray(v)
-          ? arrayLiteral(v)
-          : typeof v === "object"
-            ? v instanceof Date ? v.toISOString() : JSON.stringify(v)
-            : Object.is(v, -0) ? "-0" : String(v);
+      : Array.isArray(v)
+        ? arrayLiteral(v)
+        : typeof v === "object"
+          ? v instanceof Date ? v.toISOString() : JSON.stringify(v)
+          : Object.is(v, -0) ? "-0" : String(v);
 
 /**
  * A Postgres array literal, written as pg writes one (`arrayString` in pg/lib/utils.js): a nested

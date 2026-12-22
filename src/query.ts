@@ -14,6 +14,7 @@ import type { StandardTypedV1 } from "./standard.ts";
 import { standardQuery, type StandardQueryV1 } from "./standard-query.ts";
 import type { StandardWatchV1 } from "./standard-watch.ts";
 import { columnNames, oneValue, paramNames, type Statement } from "./statement.ts";
+import { withKinds } from "./values.ts";
 
 /** How many rows a statement returns: `none` is a data-modifying statement without RETURNING. */
 export type Cardinality = "many" | "one" | "maybeOne" | "none";
@@ -38,10 +39,12 @@ export type NestedArray<T> = (T | NestedArray<T>)[];
  */
 export type JsonInput = string | number | boolean | null | { toJSON(key: string): unknown } | { readonly [key: string]: JsonInput | undefined } | readonly JsonInput[];
 
-export type ReyloTypes<Params, Row, C extends Cardinality> = {
+/** A query's types, which its values alone don't show: what an adapter infers the result of `run()` and the error of `try()` from. */
+export type ReyloTypes<Params, Row, C extends Cardinality, E = unknown> = {
   readonly element: Row;
   readonly cardinality: C;
   readonly input: Params;
+  readonly error: E;
 };
 
 /**
@@ -82,7 +85,7 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
   readonly readOnly: boolean;
   /** Standard Query's `query`: a driver that supports Standard Query runs the import with the same input and output as an adapter does. A ClickHouse query maps no values, and runs through reylo/clickhouse alone (src/standard-query.ts). */
   readonly "~standard": StandardQueryV1.Props<Params, Materialize<Row, C>, D> & { readonly query: { readonly cardinality: C; output(rows: readonly Record<string, unknown>[]): Materialize<Row, C> } };
-  readonly "~reylo": ReyloTypes<Params, Row, C>;
+  readonly "~reylo": ReyloTypes<Params, Row, C, E>;
   /**
    * The query with clauses, a new query that leaves this one as it is: `posts = posts.extend(where\`${posts.$points} > ${7}\`)`.
    * The statement runs as its file writes it, inside a query that filters, sorts or pages its rows,
@@ -173,5 +176,5 @@ type HandDefinition<C, D extends Dialect> = QueryDefinition<D> & { cardinality?:
 export function defineQuery<Params, Row, C extends Cardinality, D extends Dialect>(def: HandDefinition<C, D> & { params: readonly never[] }): Query<Params, Row, C, D> & QueryColumns<Row> & { readonly params: readonly [] };
 export function defineQuery<Params, Row, C extends Cardinality, D extends Dialect>(def: HandDefinition<C, D>): Query<Params, Row, C, D> & QueryColumns<Row>;
 export function defineQuery<Params, Row, C extends Cardinality, D extends Dialect>(def: HandDefinition<C, D>): Query<Params, Row, C, D> & QueryColumns<Row> {
-  return query((RESOLVE[def.dialect] as (def: QueryDefinition<D>) => Statement<D>)(def), def.sql);
+  return query((RESOLVE[def.dialect] as (def: QueryDefinition<D>) => Statement<D>)({ ...def, ...(def.inputs && { inputs: withKinds(def.inputs, def.dialect)! }) }), def.sql);
 }

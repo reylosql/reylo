@@ -23,6 +23,9 @@ export interface Runner<D extends Dialect> {
    * Runs the query as `run` does, and resolves to `{ value }`, or to `{ error }` where the database
    * raised an error: its code from the database's own list, and the constraint, table or column it
    * names. Any other error rejects, as from `run`.
+   *
+   * Inside a transaction, that transaction carries on after the error: on Postgres, where a failed
+   * statement would end it, the statement runs on a savepoint.
    */
   try<Params, Row, C extends Cardinality, E>(query: Query<Params, Row, C, D, E>, ...args: RunArgs<Params>): Promise<TryResult<Materialize<Row, C>, E>>;
 }
@@ -38,7 +41,7 @@ export interface Transaction<D extends Dialect> extends Runner<D> {
    * and await it.
    *
    * Inside a transaction it opens one within it, on a savepoint: where that one fails, the
-   * transaction around it carries on, which on Postgres is how to run a statement that may fail.
+   * transaction around it carries on.
    */
   transaction<T>(f: (tx: Transaction<D>) => Promise<T>): Promise<T>;
 }

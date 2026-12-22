@@ -9,7 +9,7 @@
 import type { AbortSignal, AnyClient, Dialect, Marks } from "./definition.ts";
 import type { SqlMode } from "./engine-core.ts";
 import { withSqlcommenter } from "./sqlcommenter.ts";
-import { DecodeError, ParameterError } from "./values.ts";
+import { ParameterError } from "./values.ts";
 
 /** A parameter's value as its database's drivers bind it, or a refusal of it (`ParameterError`). `bound` is the statement being bound, whose text a structured insert writes again. */
 export type Write = (v: any, name: string, bound: Bound) => unknown;
@@ -113,6 +113,8 @@ export function encode(q: Statement, params: unknown = {}): Bound {
   const bound: Bound = { text: q.sql, values, marks: q.marks };
   for (const p of q.params) {
     if (typeof p === "number") {
+      // What the writer noted of the value holds at each of its places.
+      if (bound.wide?.includes(p)) bound.wide.push(values.length);
       values.push(values[p]);
       continue;
     }
@@ -162,7 +164,7 @@ const PLACES = /* @__PURE__ */ new Proxy([] as number[], { get: (_, at) => Numbe
 export function rowsOf(q: Statement, rows: unknown[][], names?: readonly string[], loose = false, exact?: boolean, { row, read = [] }: Pick<Statement, "row" | "read"> = q): unknown[] {
   const mine = columnNames(q);
   let at: number[] | undefined;
-  if (names && mine.length && row === q.row && !(mine.length === names.length && mine.every((n, i) => n === names[i] || (loose && !names.includes(n))))) at = mine.map((n) => names.lastIndexOf(n));
+  if (names?.length && mine.length && row === q.row && !(mine.length === names.length && mine.every((n, i) => n === names[i] || (loose && !names.includes(n))))) at = mine.map((n) => names.lastIndexOf(n));
   const reads = read.flatMap((f, i) => (f ? [[i, f, mine[i] ?? names?.[i] ?? ""] as const] : []));
   // A plain array, whatever class of its own the driver's result is.
   const out = new Array<unknown>(rows.length);
@@ -195,7 +197,7 @@ export function materialize(q: Statement, rows: unknown[]): unknown {
   const { count } = q;
   if (count === undefined) return rows;
   if (count === 0) return undefined;
-  if (rows.length > 1 || (count === 1 && !rows.length)) throw new DecodeError(`Expected ${count === 1 ? "exactly" : "at most"} one row, got ${rows.length}`);
+  if (rows.length > 1 || (count === 1 && !rows.length)) throw new Error(`${q.source ? `${q.source}: ` : ""}Expected ${count === 1 ? "exactly" : "at most"} one row, got ${rows.length}`);
   return rows.length ? rows[0] : null;
 }
 

@@ -1406,6 +1406,9 @@ export function postgresLiteral(t: EngineType, v: unknown, fail: (message: strin
     case "bigint":
       return String(v);
     case "string":
+      // What a parameter of the type alone refuses (src/writers.ts), its parts do too.
+      if (kind === "bytes") return fail(`binary data, so it takes a Uint8Array (a Buffer is one); got ${describe(v)}.`);
+      if (kind === "timestamptz" && !zoned.test(v.trim())) return fail(`a timestamptz, an instant, so a string for it names its zone ("2026-10-12T19:06:48.282Z", "2026-10-12 19:06:48+09"); got ${JSON.stringify(v)}, which the server would read in the session's time zone.`);
       if (kind === "date" || kind === "timestamp" || kind === "timestamptz") return postgresYear(v);
       return kind === "interval" ? postgresInterval(v) : v;
   }
@@ -1416,7 +1419,7 @@ export function postgresLiteral(t: EngineType, v: unknown, fail: (message: strin
 const members = (x: string): Set<string> => new Set(x === "" ? [] : x.split(","));
 
 /** Postgres's readers of the kinds whose text is not the value itself, each its own export, so that a module imports the ones its columns read (src/loader.ts, `moduleReaders`). */
-export const readBool: Decoder = (x) => x === "t";
+export const readBool: Decoder = (x) => x[0] === "t";
 export const readNumber: Decoder = number;
 export const readInt8: Decoder = (x) => BigInt(x);
 export const readDate: Decoder = date;

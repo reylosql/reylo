@@ -3,7 +3,7 @@ import { between, savepoint, TRANSACTION, TransactionError, type Kind } from "./
 import { readPostgresError } from "./query-error.ts";
 
 /** Postgres's half of an adapter: a failed statement ends the level of the transaction it ran in. */
-export const postgres = { readError: readPostgresError, lost: () => 1 } satisfies Partial<Kind>;
+export const postgres = { readError: readPostgresError, aborts: true } satisfies Partial<Kind>;
 
 type Say = (sql: string) => Promise<{ command?: string } | void>;
 

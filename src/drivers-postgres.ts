@@ -232,17 +232,16 @@ const refuseReceive = () =>
 export const pgPromise: Driver<"postgres"> = {
   dialect: "postgres",
   label: "a pg-promise database, task or transaction",
-  is: (c) => typeof c.manyOrNone === "function",
+  is: (c) => typeof c.manyOrNone === "function" && typeof c.result === "function",
   run: onPgPromise,
 };
 
 async function onPgPromise(db: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
   if (typeof db.$config?.options?.receive === "function") throw refuseReceive();
   if (db.$config?.options?.pgNative === true) throw refuseClient();
-  // query() resolves to the rows alone, with no columns to name.
+  // Its query() resolves to the rows alone, with no columns to name.
   const ask = async (text: string, values: unknown[] | undefined, types: object) => {
-    const r = await (typeof db.result === "function" ? db.result({ text, values, rowMode: "array", types }) : db.query({ text, values, rowMode: "array", types }));
-    const result = Array.isArray(r) ? { rows: r } : r;
+    const result = await db.result({ text, values, rowMode: "array", types });
     // A task exposes no options, so a receive event there is known by the rows it rewrote.
     if (result.rows.some((row: unknown) => !Array.isArray(row))) throw refuseReceive();
     return result;
@@ -414,6 +413,8 @@ async function onBun(c: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
     // One value per row has a name the server made up.
     const mine = columnNames(q);
     const names = mine.length ? mine : Object.keys(rows[0]!);
+    // A query defined by hand without its columns gets each value as Bun gave it, since nothing names its type.
+    if (!q.row) return rows.map((row) => rowOf(names as string[])(names.map((n) => row[n!])));
     return fromTexts(q, rows.map((row) => names.map((n, i) => bunText(row[n!], q.oids?.[i], n))), names.map((name) => ({ name: name!, dataTypeID: 0 })), c, async () => [], bound);
   }
   const ask = async (query: AnyClient, binary: boolean) => {

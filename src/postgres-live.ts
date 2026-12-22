@@ -122,7 +122,7 @@ where e.typarray = any(${list}) or (e.oid = any(${list}) and e.typcategory <> 'A
  * by its fields, each field's type read the same way where the client has not met it either, and
  * an array of one its element's kind.
  */
-async function learn(key: object, oids: Iterable<number>, load: Load): Promise<void> {
+export async function learn(key: object, oids: Iterable<number>, load: Load): Promise<void> {
   const known = learnedOf(key);
   const missing = new Set([...oids].filter((oid) => !known.has(oid)));
   if (!missing.size) return;
@@ -158,44 +158,27 @@ async function learn(key: object, oids: Iterable<number>, load: Load): Promise<v
 }
 
 /**
- * The catalog's answer for the types a database created, which only a query with no columns of its
- * own needs: a query defined by hand with `defineQuery` installs it (`postgresCatalog`). A module
- * a build step writes declares every column's kind, so a value of a created type no column declares
- * (one a migration added under `select *`) is read as its text.
- */
-export let catalog: typeof learn | undefined;
-
-/** The catalog's reading of the types a database created, for queries without columns (`catalog`). */
-export const postgresCatalog = { learn };
-
-/** The catalog's reading for every query of the process, as `defineQuery` installs it. */
-export function installPostgresCatalog(c: typeof postgresCatalog): void {
-  catalog = c.learn;
-}
-
-/**
  * The decoder of each field a result named: a row value's by the module's column, a built-in type's
  * by its oid, a created type's by what the catalog said or by the module's column, which `declared` gives by place.
  * A module's kind is its column's, so it is read off each result's own fields and never kept by
  * oid: on a database whose columns differ from the ones the query was built against (in another
  * order, or one a migration added of the same type), it would decode another column's values.
  */
-export async function fieldDecoders(fields: readonly Field[], declared: readonly (Columns[number] | undefined)[], key: object, load: Load, exact = false): Promise<Decoder[]> {
+export async function fieldDecoders(fields: readonly Field[], declared: readonly (Columns[number] | undefined)[], key: object, load: Load, ask?: typeof learn): Promise<Decoder[]> {
   const created = fields.map((f, i) => [f, i] as const).filter(([f]) => f.oid >= FIRST_USER_OID);
   const known = learnedOf(key);
-  // A created type no column of the module's declares (one a migration added under `select *`), or
-  // any for a query defined by hand with no columns: the catalog says, where `defineQuery` installed it.
+  // A created type no column declares is its text, unless `ask` reads the catalog, as it does for a query defined by hand with no columns.
   const unmet = created.filter(([f, i]) => !known.has(f.oid) && !declared[i]).map(([f]) => f.oid);
-  if (unmet.length) await catalog?.(key, unmet, load);
+  if (unmet.length) await ask?.(key, unmet, load);
   // A declared row value, each named row type it holds in its live order.
   const kinds = await liveKindsOf(declared.map((c) => c?.[1]), key, load, fields.map((f) => f.oid));
   return fields.map((f, i) => {
     const column = declared[i];
-    if (column && (byModule(column[1]) || (f.oid >= FIRST_USER_OID && !known.has(f.oid)))) return textDecoder(kinds[i]!, column[2], exact);
-    const b = builtinDecoder(f.oid, exact);
+    if (column && (byModule(column[1]) || (f.oid >= FIRST_USER_OID && !known.has(f.oid)))) return textDecoder(kinds[i]!, column[2]);
+    const b = builtinDecoder(f.oid);
     if (b) return b;
     const k = known.get(f.oid) ?? { kind: "text", delim: "," };
-    return textDecoder(k.kind, k.delim, exact);
+    return textDecoder(k.kind, k.delim);
   });
 }
 

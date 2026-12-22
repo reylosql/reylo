@@ -3,7 +3,7 @@
 // a module imports the ones its statement uses.
 import { EFFECT_SQL, type EffectSql } from "./definition.ts";
 import type { EngineType } from "./engine-type.ts";
-import { fieldDecoders, liveKindsOf } from "./postgres-live.ts";
+import { fieldDecoders, learn, liveKindsOf } from "./postgres-live.ts";
 import { arrayWriter } from "./postgres-values.ts";
 import { rowOf } from "./row.ts";
 import type { Live, Read, Statement, Write } from "./statement.ts";
@@ -31,7 +31,7 @@ export const liveRows = (columns: readonly (readonly [name: string, kind: Kind, 
 };
 
 /** The readers of a query defined by hand without its columns, by the types of its result. */
-export const liveColumns = (value = false): Live => async (_, key, fields, load) => ({ row: value ? (v) => v[0] : rowOf(fields.map((f) => f.name)), read: (await fieldDecoders(fields, [], key, load)) as Read[] });
+export const liveColumns = (value = false): Live => async (_, key, fields, load) => ({ row: value ? (v) => v[0] : rowOf(fields.map((f) => f.name)), read: (await fieldDecoders(fields, [], key, load, learn)) as Read[] });
 
 /** A pgvector `vector` or `halfvec`, `type`, from its floats. */
 export const vectorWriter = (type: string): Write => (v, name) => {

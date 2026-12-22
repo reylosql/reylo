@@ -313,14 +313,15 @@ fn mysql_writer(p: &mut Pieces<'_>, t: &Value, k: &str) -> String {
     if kind(t) == "array" && bare_name(t) == "vector" {
         return p.name("mysqlWriteVector");
     }
+    if let Some(bits) = members_of(t).into_iter().find(|t| is_mysql_bits(t)) {
+        let width = bits["size"]["exact"].as_u64().map_or(NONE.into(), |width| width.to_string());
+        return if k == "bytes" { p.call("mysqlBitWriter", &[width]) } else { p.call("mysqlBitWriter", &[width, "true".into()]) };
+    }
     match k {
         // MySQL reads the text 0 as the YEAR 2000, and the number 0 as 0000.
         "int" | "int8" if bare_name(t) != "year" => p.name("mysqlWriteInteger"),
         "date" | "timestamp" => p.name("writeWallClock"),
-        "bytes" => match members_of(t).into_iter().find(|t| is_mysql_bits(t)) {
-            Some(bits) => p.call("mysqlBitWriter", &[bits["size"]["exact"].as_u64().map_or(NONE.into(), |width| width.to_string())]),
-            None => p.name("writeBytes"),
-        },
+        "bytes" => p.name("writeBytes"),
         "unknown" => p.name("mysqlWriteAny"),
         _ => p.name("mysqlWriteValue"),
     }

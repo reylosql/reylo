@@ -46,6 +46,7 @@ function literal(v: unknown, conn: AnyClient, escapes: boolean): string {
       return Object.is(v, -0) ? "-0e0" : Number.isSafeInteger(v) || String(v).includes("e") ? String(v) : `${v}e0`;
   }
   if (v === null || v === undefined) return "NULL";
+  if (typeof (v as { pipe?: unknown }).pipe === "function") return refuse("a statement's text can't hold a stream. Pass its bytes.");
   // `_binary`, since MySQL reads two bare hex literals in a bitwise operator as numbers.
   if (v instanceof Uint8Array) return `(_binary X'${Array.from(v, (b) => b.toString(16).padStart(2, "0")).join("")}')`;
   // In the connection's time zone, as a prepared statement binds one; its text holds no quote or backslash.

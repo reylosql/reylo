@@ -6,9 +6,10 @@
 // apart: a level's own work waits for the transaction open under it, since both would run on one
 // connection. So two nested transactions started at once take turns, and neither's rollback undoes
 // the other's work. A pool runs each statement on whichever connection is free, and has nothing to wait for.
+import { checkedOut } from "./cancel.ts";
 import type { AbortSignal, AnyClient, Dialect } from "./definition.ts";
 import { MODULE } from "./query-internals.ts";
-import { encode, materialize, type Batcher, type Bound, type Driver, type Statement } from "./statement.ts";
+import { encode, materialize, paramNames, type Batcher, type Bound, type Driver, type Statement } from "./statement.ts";
 import { listening, type QueryTrace } from "./trace.ts";
 import { DecodeError, ParameterError } from "./values.ts";
 
@@ -33,7 +34,9 @@ export type Kind = {
   /** A transaction on `c`, and one inside another on its connection `c`. */
   readonly begin?: Around;
   readonly nest?: Around;
-  /** What a failed statement on `c` ended. */
+  /** Whether a failed statement ends the level it ran in, as on Postgres. */
+  readonly aborts?: true;
+  /** What a failed statement on `c` ended, on any other database. */
   readonly lost?: (c: Client, error: any) => Lost | Promise<Lost>;
 };
 
@@ -75,13 +78,13 @@ const running = (): Storage | undefined => {
 /** Refuses a call on a level that has ended, or that a failed statement ended. */
 export function alive(level: Pick<Level, "ended" | "dead">): void {
   if (level.ended) throw new TransactionError("This transaction has ended: await each call on it inside its callback.");
-  if (level.dead) throw new TransactionError("A statement failed in this transaction, which ended it: run one that may fail in a transaction of its own inside this one, tx.transaction().", { cause: level.dead.error });
+  if (level.dead) throw new TransactionError("A statement failed in this transaction, which ended it: run one that may fail with tx.try(), or in a transaction of its own inside this one, tx.transaction().", { cause: level.dead.error });
 }
 
-/** `run` once the transaction open under `level` has ended; at once where there is none. */
-async function inTurn<T>(level: Level, run: () => Promise<T>): Promise<T> {
+/** `run` once the transaction open under `level` has ended, waited for no longer than `signal` lasts; at once where there is none. */
+async function inTurn<T>(level: Level, run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   if (level.open) for (let own = storage?.getStore(); own; own = own.parent) if (own.parent === level && !own.ended) throw new TransactionError("This call would wait for the transaction it is made in: call the transaction its callback is given.");
-  while (level.open) await level.open;
+  while (level.open) await checkedOut(level.open, signal, () => {});
   alive(level);
   return run();
 }
@@ -115,11 +118,17 @@ export function traced<T>(query: unknown, client: unknown, params: unknown, sync
 
 export type Options = { readonly signal?: AbortSignal | undefined };
 
+/** Refuses a signal passed where the call would not see it, which the types let through for a statement that takes no parameters. */
+function placed(q: Statement, params: any, options: any): void {
+  const signal = (v: any) => typeof v?.aborted === "boolean";
+  if (signal(options) || (signal(params?.signal) && !paramNames(q).includes("signal"))) throw new TypeError("A signal goes in the options, after the parameters: db.run(query, {}, { signal }).");
+}
+
 /** The refusal of a client that is not the adapter's. */
 export function check(d: Driver, client: any): void {
   if (client && d.is(client)) return;
   const took = client?.constructor?.name;
-  throw new TypeError(`This reylo() takes ${d.label}, and was given ${took ? `a ${took}` : String(client)}. Import the one for its driver, such as reylo/pg or reylo/mysql2.`);
+  throw new TypeError(`This reylo() takes ${d.label}, and was given ${took ? `a ${took}` : String(client)}. Import the one for its driver, such as reylo/pg or reylo/mysql2, and pass the driver's own client.`);
 }
 
 /** A statement's rows on `client`. `sent` is called once it may have reached the database. */
@@ -166,11 +175,13 @@ function methods(kind: Kind, level: Level): any {
     }
     return call;
   };
-  const run = (query: unknown, params?: unknown, { signal }: Options = {}): Promise<any> =>
+  const run = (query: unknown, params?: unknown, options: Options = {}): Promise<any> =>
     kept(
       traced(query, level.client, params, false, async (trace) => {
         const q = statementOf(query, driver);
+        const { signal } = options;
         try {
+          placed(q, params, options);
           const bound = encode(q, params);
           Object.assign(bound, { signal, trace });
           return materialize(q, await inTurn(level, async () => {
@@ -182,30 +193,32 @@ function methods(kind: Kind, level: Level): any {
               if (level.parent && sent && (!(error instanceof TypeError) || error === signal?.reason)) await fail(kind, level, error);
               throw error;
             }
-          }));
+          }, signal));
         } catch (error) {
           throw named(q, error);
         }
       }),
     );
+  const transaction = <T>(f: (tx: any) => Promise<T>, signal?: AbortSignal): Promise<T> => kept(inTurn(level, () => open(kind, level, f), signal));
   return {
     run,
     async try(query: unknown, params?: unknown, options?: Options) {
       try {
-        return { value: await run(query, params, options) };
+        // Where a failed statement ends its transaction, one whose error is handed back runs in a transaction of its own inside it, so that its caller can go on.
+        return { value: await (level.parent && kind.aborts ? transaction((tx) => tx.run(query, params, options), options?.signal) : run(query, params, options)) };
       } catch (error) {
         const read = options?.signal?.aborted && error === options.signal.reason ? undefined : kind.readError(error);
         if (!read) throw error;
         return { error: read };
       }
     },
-    ...(kind.begin && { transaction: (f: (tx: any) => Promise<unknown>) => kept(inTurn(level, () => open(kind, level, f))) }),
+    ...(kind.begin && { transaction: (f: (tx: any) => Promise<unknown>) => transaction(f) }),
   };
 }
 
 /** Marks what a failed statement ended, so that nothing runs outside the transaction it was meant for: a MySQL deadlock undoes it whole, and what follows would commit by itself. */
 async function fail(kind: Kind, level: Level, error: unknown): Promise<void> {
-  const lost = (await kind.lost?.(level.client, error)) ?? 0;
+  const lost = kind.aborts ? 1 : ((await kind.lost?.(level.client, error)) ?? 0);
   for (let at: Level | undefined = level; at?.parent && lost; at = lost === 2 ? at.parent : undefined) at.dead ??= { error, gone: lost === 2 };
 }
 
@@ -220,7 +233,7 @@ function open<T>(kind: Kind, level: Level, f: (tx: any) => Promise<T>): Promise<
         const result = await (running()?.run(own, body) ?? body());
         // A call the callback did not await is part of the transaction, and so is its failure.
         while (own.busy.size) for (const call of await Promise.allSettled(own.busy)) if (call.status === "rejected") throw call.reason;
-        if (own.dead) throw new TransactionError("This transaction was rolled back: a statement failed in it, which ended it, and its callback went on to return. Run a statement that may fail in a transaction of its own inside this one, tx.transaction().", { cause: own.dead.error });
+        if (own.dead) throw new TransactionError("This transaction was rolled back: a statement failed in it, which ended it, and its callback went on to return. Run a statement that may fail with tx.try(), or in a transaction of its own inside this one, tx.transaction().", { cause: own.dead.error });
         return result;
       } finally {
         own.ended = true;

@@ -60,12 +60,13 @@ export const writeVector: Write = (v, name) =>
     ? (v.forEach((e, i) => typeof e === "number" && Number.isFinite(e) || refuse(name, `is a VECTOR, an array of finite numbers, and the element at [${i}] is ${typeof e === "string" ? JSON.stringify(e) : typeof e === "number" ? e : typeof e}.`)), vectorText(v))
     : v;
 
-/** A BIT's bytes as the integer their bits make, which MySQL reads alike in a comparison and a write. One of 2^53 or more is a BigInt, whose place a driver that binds one as its digits asks for (mysql2). */
-export const bitWriter = (width = 64): Write => (v, name, bound) => {
+/** A BIT's bytes as the integer their bits make, which MySQL reads alike in a comparison and a write. One of 2^53 or more is a BigInt, whose place a driver that binds one as its digits asks for (mysql2). `mixed` says the parameter takes values of another type too, as one compared with a BIT(1) does. */
+export const bitWriter = (width = 64, mixed = false): Write => (v, name, bound) => {
+  if (mixed && !(v instanceof Uint8Array)) return writeValue(v, name, bound);
   const n = bitsInteger(writeBytes(v, name, bound) as Uint8Array, width) ?? refuse(name, `is a BIT(${width}), and its bytes hold more than ${width} bits.`);
   if (typeof n === "bigint") (bound.wide ??= []).push(bound.values.length);
   return n;
 };
 
-/** A value of a parameter with no type: a document as its JSON text, which each driver writes its own way (as a list of values, or as `key` = value pairs). */
-export const writeAny: Write = (v, name, bound) => (typeof v === "object" && !(v instanceof Uint8Array || v instanceof Date) ? JSON.stringify(v) : writeValue(v, name, bound));
+/** A value of a parameter with no type: a document as its JSON text, which each driver writes its own way (as a list of values, or as `key` = value pairs). A stream is the driver's to send. */
+export const writeAny: Write = (v, name, bound) => (typeof v === "object" && !(v instanceof Uint8Array || v instanceof Date || typeof (v as { pipe?: unknown }).pipe === "function") ? JSON.stringify(v) : writeValue(v, name, bound));

@@ -21,6 +21,8 @@ function writerOf({ type, kind }: Inputs[string]): Write {
   if (type.kind === "json") return writeDocument;
   if (type.kind === "array" && isMysqlSet(type)) return setWriter(type.element.type.kind === "enum" ? type.element.type.values.map((v) => v.value as string) : undefined);
   if (type.kind === "array" && bareName(type) === "vector") return writeVector;
+  const bits = membersOf(type).find(isMysqlBits);
+  if (bits) return bitWriter((bits.kind === "array" && bits.size?.exact) || 64, kind !== "bytes");
   switch (kind) {
     case "int":
     case "int8":
@@ -29,10 +31,8 @@ function writerOf({ type, kind }: Inputs[string]): Write {
     case "date":
     case "timestamp":
       return writeWallClock;
-    case "bytes": {
-      const bits = membersOf(type).find(isMysqlBits);
-      return bits ? bitWriter((bits.kind === "array" && bits.size?.exact) || 64) : writeBytes;
-    }
+    case "bytes":
+      return writeBytes;
     case "unknown":
       return writeAny;
   }

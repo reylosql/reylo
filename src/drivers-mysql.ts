@@ -168,8 +168,12 @@ export const planetscale: Driver<"mysql"> = {
     if (q.sqlMode && bound.values.length && (!q.sqlMode.backslashEscapes || q.sqlMode.ansiQuotes)) throw new Error("This statement's strings were read under a sql_mode with NO_BACKSLASH_ESCAPES or ANSI_QUOTES when it was built, and @planetscale/database reads them without either, so it could write a value inside a string. Build against a server whose sql_mode has neither, or run the statement through mysql2.");
     // It writes an array as a list of values.
     bound.values.forEach((v, i) => Array.isArray(v) && refuseAt(q, i, "an array, which @planetscale/database writes into the statement as a list of values. Pass one value, or the array's JSON text."));
-    return c.execute(sent(q, bound.text), bound.values, { as: "array", cast: castPlanetscale }).then((r: { rows: unknown[][]; fields: { name: string; type: string }[] }) =>
-      read(q, r.rows, r.fields.map((f) => ({ name: f.name, type: PLANETSCALE[f.type] ?? 0 }))));
+    return c.execute(sent(q, bound.text), bound.values, { as: "array", cast: castPlanetscale }).then(
+      (r: { rows: unknown[][]; fields: { name: string; type: string }[] }) => read(q, r.rows, r.fields.map((f) => ({ name: f.name, type: PLANETSCALE[f.type] ?? 0 }))),
+      (error: unknown) => {
+        throw /^Query parameters are not supported/.test((error as Error)?.message) ? new TypeError("@planetscale/database 2.0 binds no parameters: use its 1.x line, or mysql2 on PlanetScale's MySQL endpoint.", { cause: error }) : error;
+      },
+    );
   },
 };
 

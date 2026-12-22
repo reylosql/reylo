@@ -6,7 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { setTimeout as sleep } from "node:timers/promises";
-import { defineQuery, TransactionError } from "../src/index.ts";
+import { reylo as reyloSqlite } from "../src/adapters/node-sqlite.ts";
+import { reylo as reyloPg, type Client as PgClient } from "../src/adapters/pg.ts";
+import { defineQuery, TransactionError, type PostgresQueryError, type Query, type QueryColumns, type SqliteQueryError } from "../src/index.ts";
 import type { Dialect } from "../src/definition.ts";
 import { driver, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, sqliteWasm, DRIVERS } from "./helpers.ts";
 
@@ -240,11 +242,11 @@ each("a nested transaction that fails undoes itself alone, and the one around it
   assert.deepEqual(await rows(), ["a", "b", "d", "e"]);
 });
 
-each("a failed statement the callback goes on past: Postgres keeps nothing and says so, and the others keep the rest", async ({ db, q, rows, sync, dialect }) => {
+each("a failed statement the callback goes on past: after try() the transaction keeps the rest, and after a caught run() Postgres keeps nothing and says so", async ({ db, q, rows, sync, dialect }) => {
   await db.run(q.add, { id: 1, name: "a" });
   for (const [id, fail] of [[2, (tx: any) => tx.try(q.add, { id: 1, name: "again" })], [3, (tx: any) => { try { return Promise.resolve(tx.run(q.add, { id: 1, name: "again" })).catch(() => {}); } catch {} }]] as const) {
     const run = () => db.transaction(sync ? (tx: any) => { tx.run(q.add, { id, name: `n${id}` }); fail(tx); return "done"; } : async (tx: any) => { await tx.run(q.add, { id, name: `n${id}` }); await fail(tx); return "done"; });
-    if (dialect !== "postgres") {
+    if (dialect !== "postgres" || id === 2) {
       assert.equal(await run(), "done");
       continue;
     }
@@ -252,8 +254,26 @@ each("a failed statement the callback goes on past: Postgres keeps nothing and s
     assert.ok(error instanceof TransactionError, String(error));
     assert.match(String((error.cause as Error).message), /duplicate key/);
   }
-  assert.deepEqual(await rows(), dialect === "postgres" ? ["a"] : ["a", "n2", "n3"]);
+  assert.deepEqual(await rows(), dialect === "postgres" ? ["a", "n2"] : ["a", "n2", "n3"]);
 });
+
+each("try() in a transaction gives the database's error back as a value, on the statement alone, at any depth and beside other calls", async ({ db, q, rows }) => {
+  await db.run(q.add, { id: 1, name: "a" });
+  await db.transaction(async (tx: any) => {
+    const settled = await Promise.all([2, 1, 3, 1].map((id) => tx.try(q.add, { id, name: `n${id}` })));
+    assert.deepEqual(settled.map((r: any) => (r.error ? r.error.name : "added")), ["added", "QueryError", "added", "QueryError"]);
+    await tx.transaction(async (own: any) => {
+      assert.ok((await own.try(q.add, { id: 2, name: "again" })).error);
+      assert.deepEqual(await own.try(q.get, { id: 3 }), { value: { id: 3, name: "n3" } });
+      await own.run(q.add, { id: 4, name: "n4" });
+    });
+    // A value Reylo refuses, and a row count that is off, are no error of the database's: they reject, and end nothing.
+    await assert.rejects(tx.try(q.get, { id: null }), /^TypeError: get\.sql: Parameter "id" is null/);
+    await assert.rejects(tx.try(q.only), /^Error: only\.sql: Expected exactly one row, got 4$/);
+    await tx.run(q.add, { id: 5, name: "n5" });
+  });
+  assert.deepEqual(await rows(), ["a", "n2", "n3", "n4", "n5"]);
+}, (c) => !c.sync);
 
 each("nothing runs on a transaction past its end", async ({ db, q, rows, sync }) => {
   let late: any;
@@ -441,3 +461,17 @@ describe("each adapter", { concurrency: 8 }, () => {
     });
   }
 });
+
+// What try() resolves to, which only the type check runs: the error is the query's own, with the
+// codes and names its module writes, on an import, whose type is its query's and its columns'.
+async function errorTypes(pool: PgClient, sqlite: DatabaseSync, byHand: Query<{ id: number }, { id: number }, "many", "postgres">, imported: Query<{ id: number }, { id: number }, "one", "postgres", PostgresQueryError<{ "23505": { constraint: "users_email_key"; table: "users" } }>> & QueryColumns<{ id: number }>, lite: Query<{}, never, "none", "sqlite"> & { readonly params: readonly [] }) {
+  const db = reyloPg(pool);
+  const a = await db.try(byHand, { id: 1 });
+  if (a.error) a.error satisfies PostgresQueryError;
+  const b = await db.transaction((tx) => tx.try(imported, { id: 1 }));
+  if (b.error) b.error satisfies PostgresQueryError<{ "23505": { constraint: "users_email_key"; table: "users" } }>;
+  else b.value satisfies { id: number };
+  const c = reyloSqlite(sqlite).try(lite);
+  if (c.error) c.error satisfies SqliteQueryError;
+}
+void errorTypes;

@@ -238,7 +238,7 @@ export const turso: Driver<"sqlite"> = {
   label: "a @tursodatabase/database database or transaction",
   is(c) {
     if (typeof c.reconnect === "function") throw new TypeError("Reylo does not run on @tursodatabase/serverless, Turso Cloud's HTTP client. Pass a client from @libsql/client, made with the database's libsql:// URL, to reylo/libsql.");
-    return prepares(c) && typeof c.exec === "function" && typeof c.all === "function";
+    return prepares(c, "each") && typeof c.exec === "function" && typeof c.all === "function";
   },
   run(c, q, bound) {
     tursoValues(q, bound);
