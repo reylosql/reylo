@@ -6803,20 +6803,26 @@ async fn a_dry_run_asks_of_the_partitions_only_the_database_has() {
     let sql = std::fs::read_to_string(p.dir.join("migrations").join(p.files().last().unwrap())).unwrap();
     assert!(sql.starts_with("-- blocks writes: events\nalter table events "), "{sql}");
     assert_eq!(p.dry_run().await, 0, "{}", p.peek());
-    // Beside a table whose first partition only a pending file makes.
-    let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+    // Beside a pending file: one that makes another table's first partition, and one whose partition
+    // overlaps the database's own, which the locks of the file after it are still read past.
     let sales = |id: &str| format!("create table sales (id {id} not null, at int not null) partition by range (at);");
+    let users = |n: &str| format!("create table users (id int primary key, n {n});");
     let first = "create table sales_1 partition of sales for values from (0) to (100);";
-    p.file("20261027100000_tables.sql", &format!("{}\n{}", events("int"), sales("int")));
-    assert_eq!(p.migrate().await, 0, "{}", p.peek());
-    p.exec("create table events_1 partition of events for values from (0) to (100)").await;
-    p.file("20261027110000_first.sql", first);
-    p.schema(&format!("{}\n{}\n{first}", events("int"), sales("bigint")));
-    p.output();
-    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "widen", &blocking, log).await).await, 0, "{}", p.peek());
-    let sql = std::fs::read_to_string(p.dir.join("migrations").join(p.files().last().unwrap())).unwrap();
-    assert!(sql.starts_with("-- blocks writes: sales\nalter table sales "), "{sql}");
-    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    let overlaps = "create table events_2 partition of events for values from (50) to (150);";
+    for (pending, sales_id, users_n, table) in [(first, "bigint", "int", "sales"), (overlaps, "int", "bigint", "users")] {
+        let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+        p.file("20261027100000_tables.sql", &format!("{}\n{}\n{}", events("int"), sales("int"), users("int")));
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("create table events_1 partition of events for values from (0) to (100)").await;
+        p.file("20261027110000_pending.sql", pending);
+        p.schema(&format!("{}\n{}\n{}\n{pending}", events("int"), sales(sales_id), users(users_n)));
+        p.output();
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "widen", &blocking, log).await).await, 0, "{pending}: {}", p.peek());
+        let sql = std::fs::read_to_string(p.dir.join("migrations").join(p.files().last().unwrap())).unwrap();
+        assert!(sql.starts_with(&format!("-- blocks writes: {table}\nalter table {table} ")), "{pending}: {sql}");
+        p.output();
+        assert_eq!(p.dry_run().await, i32::from(pending == overlaps), "{pending}: {}", p.peek());
+    }
 }
 
 /// MySQL lets no row into a foreign key's parent while it checks the child's.

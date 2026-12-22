@@ -12657,7 +12657,11 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
         // Each file says at its top what it blocks, for who reviews it and for the dry run, which holds
         // it to that: so what it blocks is read here as the dry run reads it, off the files themselves.
         if renames_first || theirs.is_some() || !watched.told.is_empty() || (choices.blocking && !watched.hazards.is_empty()) {
-            let blocked = blocked_by(&mut shadows, files, &texts, theirs.as_ref()).await?;
+            let mut blocked = blocked_by(&mut shadows, files, &texts, theirs.as_ref()).await?;
+            // Where a file fails on the database's partitions, the locks are read as the migrations alone give them.
+            if theirs.is_some() && blocked.len() != texts.len() {
+                blocked = blocked_by(&mut shadows, files, &texts, None).await?;
+            }
             let hazards: Vec<_> = blocked.iter().flat_map(|found| found.hazards.iter().cloned()).collect();
             if refuses && !hazards.is_empty() {
                 return Ok(Err(vec![lock_problem(&hazards, &asked, choices)]));
