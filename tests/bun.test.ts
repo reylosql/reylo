@@ -10,20 +10,20 @@ import { releaseConnections } from "../src/analyze.ts";
 
 type Load = (path: string) => Promise<{ contents: string; loader: string } | undefined>;
 
-/** The plugin set up on a builder that, as Bun.build's before Bun 1.5, throws from `onDispose`. */
-function builder(plugin: ReturnType<typeof reylo>): { start(): void; load: Load; end(): Promise<void> } {
+/** The plugin set up on Bun.build's builder, whose `onDispose` throws before Bun 1.5, on its dev server's, or on Bun.plugin's. */
+function builder(plugin: ReturnType<typeof reylo>, host: "build" | "serve" | "runtime" = "build"): { load: Load; end(): Promise<void> } {
   const loads: { filter: RegExp; callback: (args: { path: string }) => ReturnType<Load> }[] = [];
-  let start = () => {};
   let end = async () => {};
   const build = {
-    onStart(callback: () => void) { start = callback; },
     onLoad({ filter }: { filter: RegExp }, callback: (args: { path: string }) => ReturnType<Load>) { loads.push({ filter, callback }); },
-    onEnd(callback: () => Promise<void>) { end = callback; },
-    onDispose() { throw new TypeError("On-dispose callbacks is not implemented yet."); },
+    ...(host !== "runtime" && {
+      config: host === "build" ? { entrypoints: ["main.ts"] } : { target: "browser" },
+      onEnd(callback: () => Promise<void>) { end = callback; },
+      onDispose() { throw new TypeError("On-dispose callbacks is not implemented yet."); },
+    }),
   };
   plugin.setup(build);
   return {
-    start: () => start(),
     load: async (path) => await loads.find(({ filter }) => filter.test(path))!.callback({ path }),
     end: () => end(),
   };
@@ -45,7 +45,6 @@ test("reylo/bun gives Bun a query's module, and throws a query's error", async (
   writeFileSync(join(root, "broken.sql"), "select * from no_such_table");
   try {
     const build = builder(reylo());
-    build.start();
     const loaded = await build.load(join(root, "q.sql"));
     assert.equal(loaded?.loader, "js");
     assert.match(loaded.contents, /select \* from users/);
@@ -57,14 +56,17 @@ test("reylo/bun gives Bun a query's module, and throws a query's error", async (
   }
 });
 
-test("reylo/bun fails a build whose project changed while it ran", async () => {
+test("reylo/bun fails a build whose project changed while it ran, and never a dev server's", async () => {
   const root = project();
   try {
     const build = builder(reylo());
-    build.start();
+    const serve = builder(reylo(), "serve");
     await build.load(join(root, "q.sql"));
-    writeFileSync(join(root, ".reylo.yaml"), "{}\n");
+    await serve.load(join(root, "q.sql"));
+    writeFileSync(join(root, "package.json"), "{ \"private\": true }\n");
     await assert.rejects(build.end(), /inputs changed during the build/);
+    assert.match((await serve.load(join(root, "q.sql")))!.contents, /select \* from users/);
+    await serve.end();
   } finally {
     await releaseConnections();
     rmSync(root, { recursive: true, force: true });
@@ -79,7 +81,11 @@ test("reylo/bun embeds the migrations of the project its option names, and leave
   try {
     const loaded = await builder(reylo({ project: root })).load(placeholder);
     assert.match(loaded!.contents, /^export const embedded = \[\{"name":"20260101000000_init\.sql"/);
-    assert.equal(await builder(reylo()).load(join(root, "embedded-migrations.ts")), undefined);
+    const other = join(root, "embedded-migrations.ts");
+    writeFileSync(other, "export const answer: number = 42;\n");
+    assert.equal(await builder(reylo()).load(other), undefined);
+    // Bun.plugin refuses an undefined result before Bun 1.5.
+    assert.deepEqual(await builder(reylo(), "runtime").load(other), { contents: "export const answer: number = 42;\n", loader: "ts" });
     await assert.rejects(builder(reylo({ project: join(root, "nope") })).load(placeholder), /reylo: The project option names .*nope, which is not a directory/);
   } finally {
     await releaseConnections();
