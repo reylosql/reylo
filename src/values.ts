@@ -27,8 +27,7 @@
 //
 // This module runs in every generated module's process, so it names no Node type: a Buffer is
 // reached through `globalThis` where one exists.
-import { asList, bareName, holdsWholeArrays, isMysqlSet, namedFields, type EngineType } from "./engine-type.ts";
-import { validate } from "./json-schema.ts";
+import { asList, bareName, holdsWholeArrays, isMysqlSet, namedFields, type EngineType, type JsonSchema } from "./engine-type.ts";
 import { lastOfEach } from "./row.ts";
 
 export type Dialect = "postgres" | "mysql" | "sqlite" | "clickhouse" | "sqlserver";
@@ -67,7 +66,7 @@ export type JsonNumbers =
   | "integer"
   | "unsigned"
   | JsonDecimal
-  | { readonly items: JsonNumbers | false; readonly elements?: readonly (JsonNumbers | null)[]; readonly deep?: true; readonly flat?: true; readonly nested?: readonly Parameters<typeof validate>[0][] }
+  | { readonly items: JsonNumbers | false; readonly elements?: readonly (JsonNumbers | null)[]; readonly deep?: true; readonly flat?: true; readonly nested?: readonly JsonSchema[] }
   | { readonly keys: readonly (readonly [key: string, at: JsonNumbers | null])[]; readonly others?: JsonNumbers };
 
 /** A decimal inside a JSON value: its digits, or the codec `js.codecs.decimal` gives it (src/codecs.ts). */
@@ -231,7 +230,7 @@ const UNSIGNED_64 = 18446744073709551616;
 export type DecimalCodec = (codec: string, text: string) => unknown;
 
 /** What a walk of one value reads by: its column, and its decimals' codec. */
-type Walk = { readonly column: string; readonly codec: DecimalCodec | undefined };
+type Walk = { readonly column: string; readonly codec: DecimalCodec | undefined; /** Whether an array is a tuple of the JSON a schema describes (src/pieces.ts, `matchesSchema`), where the plan holds one. */ readonly matches: ((schema: JsonSchema, v: unknown) => boolean) | undefined };
 
 /**
  * A parsed JSON value, held to its type at `at`: a Postgres array there is written with as many
@@ -244,8 +243,8 @@ type Walk = { readonly column: string; readonly codec: DecimalCodec | undefined 
  * document itself) is refused rather than given rounded. Else the value is the JSON the database
  * wrote, which the run time leaves as it is.
  */
-export function numbersInJson(v: unknown, at: JsonNumbers, column = "", codec?: DecimalCodec): unknown {
-  const walk: Walk = { column, codec };
+export function numbersInJson(v: unknown, at: JsonNumbers, column = "", codec?: DecimalCodec, matches?: Walk["matches"]): unknown {
+  const walk: Walk = { column, codec, matches };
   try {
     return read(v, at, walk, undefined, "");
   } catch (e) {
@@ -280,7 +279,7 @@ function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefine
     if (at.flat === true && v.some(Array.isArray)) {
       // A JSON tuple can stand beside a SQL array in a union. Only the tuple's own
       // shape admits nesting; a multidimensional SQL array still fails the check.
-      if (at.nested?.some((schema) => validate(schema, v) === undefined)) return v;
+      if (at.nested?.some((schema) => walk.matches!(schema, v))) return v;
       throw new DecodeError(`Column "${walk.column}" holds, inside its JSON, a Postgres array of more than one dimension, and its type has one: Reylo types a Postgres array with one dimension, which Postgres doesn't enforce. Write to_jsonb(<the array>) into the document to read it as JSON, or set allow_nested_arrays: true in .reylo.yaml to type it at any depth.`);
     }
     const { items, elements = [] } = at;
@@ -616,6 +615,9 @@ function either(kinds: Kind[]): Kind {
   return wide.join("|");
 }
 
+/** Whether an integer type holds more than 32 bits, as one of no stated width may; SQLite's by the name it is declared with. */
+export const wideInteger = (t: EngineType, dialect: Dialect): boolean => (dialect === "sqlite" ? sqliteWide(bareName(t)) : ((t as { bits?: number }).bits ?? Infinity) > 32);
+
 /**
  * The kind of a value of the engine's type `t`, standing in a result row (not inside a JSON
  * document): its one representation (the table above). An integer is a number up to 32 bits and a
@@ -631,10 +633,7 @@ export function columnKind(t: EngineType, dialect: Dialect): Kind {
     case "boolean":
       return "bool";
     case "integer":
-      if (dialect === "sqlite") return sqliteWide(name) ? "int8" : "int";
-      if (dialect === "mysql" && name === "tinyint(1)") return "bool";
-      // An integer of no stated width may be past 32 bits.
-      return (t.bits ?? Infinity) > 32 ? "int8" : "int";
+      return dialect === "mysql" && name === "tinyint(1)" ? "bool" : wideInteger(t, dialect) ? "int8" : "int";
     case "float":
       return "float";
     case "decimal":

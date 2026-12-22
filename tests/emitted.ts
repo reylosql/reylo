@@ -7,7 +7,7 @@ import type { EngineType, JsonSchema } from "../src/engine-type.ts";
 import type { ModuleInput } from "../src/loader.ts";
 
 export type Column = { name: string; type: EngineType; delimiter?: string; described?: string };
-export type Param = { name: string; type: EngineType; nullable?: boolean; delimiter?: string; schema?: JsonSchema; cast?: string; members?: { written: string }[]; bindLength?: number };
+export type Param = { name: string; type: EngineType; nullable?: boolean; delimiter?: string; schema?: JsonSchema; cast?: string; members?: { written: string; schema?: JsonSchema }[]; bindLength?: number };
 export type Case = { dialect: Dialect; columns?: Column[]; params?: Param[]; codecs?: Codecs; allowNestedArrays?: boolean; source?: string; analysis?: object };
 
 const placeholder = (dialect: Dialect, i: number) => (dialect === "postgres" ? `$${i + 1}` : dialect === "sqlserver" ? `@P${i + 1}` : "?");

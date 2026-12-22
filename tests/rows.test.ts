@@ -2,12 +2,16 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { defineQuery } from "../src/index.ts";
+import type { Dialect } from "../src/definition.ts";
 import type { EngineType } from "../src/engine.ts";
 import { renderParamType } from "../src/render.ts";
-import { prepareRows, rowsOf, variant, type Members, type RowsType } from "../src/rows.ts";
+import { checkFor } from "../src/checks.ts";
+import { prepareRows as prepare, rowsOf, variant, type Members, type RowsType } from "../src/rows.ts";
 import { ParameterError, writeJson } from "../src/values.ts";
 import { array, checked, field, lite, my, pg, record } from "./descriptors.ts";
 import { on } from "./run.ts";
+
+const prepareRows = (name: string, type: RowsType, value: unknown, dialect: Dialect, inserted: boolean) => prepare(name, type, value, dialect, inserted, type.fields.map((f) => checkFor(f.type, dialect, f.schema)));
 
 /** A structured parameter as the engine gives it: its type (one record, or an array of them) and its column list as written. */
 function structured(one: boolean, members: [name: string, type: EngineType, written: string, nullable: boolean, optional: boolean, schema?: object][]): { type: EngineType; members: Members; rows: RowsType } {

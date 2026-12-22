@@ -5,7 +5,10 @@
 import { codecRuntime } from "./codecs.ts";
 import type { Dialect, Inputs, QueryDefinition } from "./definition.ts";
 import { rowOf } from "./row.ts";
-import { castWriter, codedNumbersReader, codedReader, codedWriter, rowsWriter, schemaWriter } from "./pieces.ts";
+import { castCheckFor, checkFor } from "./checks.ts";
+import { formats } from "./json-formats.ts";
+import { castWriter, codedNumbersReader, codedReader, codedWriter, matchesSchema, rowsWriter, schemaWriter } from "./pieces.ts";
+import { rowsOf } from "./rows.ts";
 import type { Param, Read, Statement, Write } from "./statement.ts";
 import { holdsDecimal } from "./values.ts";
 import { writeNever } from "./writers.ts";
@@ -18,9 +21,9 @@ function paramOf(q: QueryDefinition, name: string, { writerOf, json, untyped }: 
   const input = q.inputs?.[name];
   if (input === undefined) return [name, 1, untyped];
   const { type, schema, codec, members, cast } = input, strict = input.nullable === false;
-  if (schema !== undefined) return [name, 2, schemaWriter(json, schema, strict)];
-  let write = members ? rowsWriter(q.dialect, type, members, q.dialect === "postgres" ? json : undefined, q.structured?.find((s) => s.name === name)) : type.kind === "never" ? writeNever : writerOf(input);
-  if (!members && cast !== undefined) write = castWriter(q.dialect, write, cast, type);
+  if (schema !== undefined) return [name, 2, schemaWriter(json, schema, strict, formats)];
+  let write = members ? rowsWriter(q.dialect, type, members, rowsOf(type, members).fields.map((f) => checkFor(f.type, q.dialect, f.schema)), q.dialect === "postgres" ? json : undefined, q.structured?.find((s) => s.name === name)) : type.kind === "never" ? writeNever : writerOf(input);
+  if (!members && cast !== undefined) write = castWriter(q.dialect, castCheckFor(cast, type, q.dialect), cast, type, write);
   if (codec !== undefined) write = codedWriter(write, codec, q.dialect, q.libraries);
   return [name, !strict || (type.kind === "unknown" && !members) ? 1 : type.kind === "json" ? 2 : 0, write];
 }
@@ -28,7 +31,7 @@ function paramOf(q: QueryDefinition, name: string, { writerOf, json, untyped }: 
 /** A column's reader with what the project's codecs and its document's numbers put around `read`, its kind's own. `exact` reads a document with its numbers' texts. */
 export function wrapped(q: QueryDefinition, i: number, read: Read | undefined, exact: Read): Read | undefined {
   const [name, kind] = q.columns![i]!, plan = q.nonFinite?.[i], codec = q.codecs?.[name];
-  if (plan) read = codedNumbersReader(kind === "json" && holdsDecimal(plan) ? exact : (read ?? ((v) => v)), plan, q.libraries);
+  if (plan) read = codedNumbersReader(kind === "json" && holdsDecimal(plan) ? exact : (read ?? ((v) => v)), plan, q.libraries, matchesSchema);
   return codec ? codedReader(read, codec, q.libraries) : read;
 }
 

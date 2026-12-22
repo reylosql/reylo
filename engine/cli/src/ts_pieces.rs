@@ -151,7 +151,9 @@ fn wrapped(p: &mut Pieces<'_>, k: &str, read: Option<String>, plan: &Value, code
         let inner = if k == "json" && plan_holds_decimal(plan) { p.name("readExactJson") } else { read.unwrap_or_else(|| "(v) => v".into()) };
         let mut codecs = Vec::new();
         json_plan_codecs(plan, &mut codecs);
-        read = Some(if codecs.is_empty() { p.call("numbersReader", &[inner, literal(plan)]) } else { p.call("codedNumbersReader", &[inner, literal(plan), libraries.into()]) });
+        // A tuple a schema describes, beside a SQL array, is told from it by that schema.
+        let matches = if holds(plan, &|key, _| key == "nested") { p.name("matchesSchema") } else { NONE.into() };
+        read = Some(if codecs.is_empty() { p.call("numbersReader", &[inner, literal(plan), matches]) } else { p.call("codedNumbersReader", &[inner, literal(plan), libraries.into(), matches]) });
     }
     match codec {
         Some(codec) => Some(p.call("codedReader", &[or_none(read), literal(codec), libraries.into()])),
@@ -348,6 +350,89 @@ fn integers_only(t: &Value) -> bool {
     integer
 }
 
+/// Whether an object anywhere in `v` holds an entry `is` picks.
+fn holds(v: &Value, is: &dyn Fn(&str, &Value) -> bool) -> bool {
+    match v {
+        Value::Object(entries) => entries.iter().any(|(key, v)| is(key, v) || holds(v, is)),
+        Value::Array(items) => items.iter().any(|v| holds(v, is)),
+        _ => false,
+    }
+}
+
+fn names_format(schema: &Value) -> bool {
+    holds(schema, &|key, v| key == "format" && v.is_string())
+}
+
+/// The check of a type every value of which one kind's takes; none where only `checkAny` does (src/checks.ts, `own`).
+fn own_check(p: &mut Pieces<'_>, t: &Value, dialect: Dialect) -> Option<String> {
+    let name = match kind(t) {
+        "json" => "checkJson",
+        "enum" if kind(&t["type"]) == "string" => "checkLabel",
+        "array" => {
+            let element = &t["element"]["type"];
+            if dialect != Dialect::Postgres || !column_kind(t, dialect).ends_with("[]") || holds_whole_arrays(t) || matches!(kind(element), "json" | "array") {
+                return None;
+            }
+            let check = own_check(p, element, dialect)?;
+            return Some(p.call("checkArray", &[check]));
+        }
+        "uuid" => "checkUuid",
+        "enum" | "literal" | "union" | "struct" | "range" | "multirange" | "map" | "unknown" | "never" => return None,
+        "integer" if dialect == Dialect::Sqlite || !t["bits"].is_null() => "checkInteger",
+        _ => match column_kind(t, dialect).as_str() {
+            "float" => "checkFloat",
+            "decimal" => "checkDecimal",
+            "bool" => "checkBoolean",
+            "text" if kind(t) == "string" => "checkText",
+            "timestamptz" => "checkInstant",
+            "timestamp" | "date" => "checkDate",
+            "bytes" => "checkBytes",
+            "interval" => "checkInterval",
+            "vector" | "hstore" => return None,
+            _ => "checkPlain",
+        },
+    };
+    Some(p.name(name))
+}
+
+/// The check of a value of a type, or of a JSON value held to `schema` (src/checks.ts, `checkFor`).
+fn check(p: &mut Pieces<'_>, t: &Value, dialect: Dialect, schema: Option<&Value>) -> String {
+    match schema {
+        Some(schema) => p.name(if names_format(schema) { "checkFormats" } else { "checkSchema" }),
+        None => own_check(p, t, dialect).unwrap_or_else(|| p.name("checkAny")),
+    }
+}
+
+/// The checks of a structured parameter's members, in their order.
+fn member_checks(p: &mut Pieces<'_>, t: &Value, members: &Value, dialect: Dialect) -> String {
+    let record = if kind(t) == "array" { &t["element"]["type"] } else { t };
+    let fields = items(&record["fields"]).iter().filter(|f| f.get("name").is_some());
+    let checks: Vec<String> = fields.zip(items(members)).map(|(f, member)| check(p, &f["type"], dialect, member.get("schema"))).collect();
+    format!("[{}]", checks.join(", "))
+}
+
+/// The check of a parameter written `:p::type` on a database whose own cast changes a value it can't read (src/checks.ts, `castCheckFor`).
+fn cast_check(p: &mut Pieces<'_>, cast: &str, t: &Value, dialect: Dialect) -> String {
+    let base = cast.split_once('(').map_or(cast, |(base, _)| base.trim_end());
+    if dialect != Dialect::Sqlserver {
+        let signed = base.strip_suffix("unsigned").map_or(base, str::trim_end);
+        let integer = match dialect {
+            Dialect::Sqlite => base.to_ascii_lowercase().contains("int"),
+            _ => matches!(signed, "" | "tinyint" | "smallint" | "int2" | "mediumint" | "int" | "integer" | "int4" | "bigint" | "int8" | "signed"),
+        };
+        if integer {
+            return p.name("checkIntegerCast");
+        }
+        if base == "uuid" {
+            return p.name("checkUuid");
+        }
+        if dialect == Dialect::Mysql && matches!(base, "date" | "time" | "datetime" | "timestamp") {
+            return p.name("checkClockCast");
+        }
+    }
+    check(p, t, dialect, None)
+}
+
 /// A parameter in its place among the statement's (src/statement.ts, `Param`).
 fn param(p: &mut Pieces<'_>, m: &ModuleInput<'_>, name: &str, input: Option<&Value>, structured: Option<String>, libraries: &str) -> String {
     let Some(input) = input else { return format!("[{}, 1]", js_string(name)) };
@@ -356,16 +441,19 @@ fn param(p: &mut Pieces<'_>, m: &ModuleInput<'_>, name: &str, input: Option<&Val
     let t = &input["type"];
     if let Some(schema) = input.get("schema") {
         let json = or_none(json_writer(p, m.dialect));
-        return format!("[{}, 2, {}]", js_string(name), p.call("schemaWriter", &[json, literal(schema), strict.to_string()]));
+        let formats = if names_format(schema) { p.name("schemaFormats") } else { NONE.into() };
+        return format!("[{}, 2, {}]", js_string(name), p.call("schemaWriter", &[json, literal(schema), strict.to_string(), formats]));
     }
     let mut write;
     if let Some(members) = input.get("members") {
         let json = if m.dialect == Dialect::Postgres { or_none(json_writer(p, m.dialect)) } else { NONE.into() };
-        write = Some(p.call("rowsWriter", &[dialect.clone(), literal(t), literal(members), json, or_none(structured)]));
+        let checks = member_checks(p, t, members, m.dialect);
+        write = Some(p.call("rowsWriter", &[dialect.clone(), literal(t), literal(members), checks, json, or_none(structured)]));
     } else {
         write = writer(p, m.dialect, input);
         if let Some(cast) = input.get("cast").and_then(Value::as_str) {
-            write = Some(p.call("castWriter", &[dialect.clone(), or_none(write), js_string(cast), literal(t)]));
+            let check = cast_check(p, cast, t, m.dialect);
+            write = Some(p.call("castWriter", &[dialect.clone(), check, js_string(cast), literal(t), or_none(write)]));
         }
     }
     if let Some(codec) = input.get("codec") {

@@ -71,7 +71,7 @@ function outcome(f: () => unknown): unknown {
 const TEXTS = [
   "", "0", "1", "-7", "1.50", "-0", "1e-07", "NaN", "Infinity", "-infinity", "infinity", "9007199254740993", "18446744073709551615", "t", "f", "true", "hello", "a,c", "ok",
   "2026-01-02", "0000-00-00", "10000-01-01", "0044-03-15 BC", "2026-01-02 03:04:05", "2026-01-02 03:04:05.120000", "2026-01-02 03:04:05.12+00", "2026-01-02T03:04:05Z", "03:04:05.5", "1 day 02:00:00", "-1 days", "P1DT2H", "-P1D",
-  "null", "[1,2]", '{"a": 1.10, "n": 9007199254740993}', '{"d":"2026-01-02"}', "[1.5,\"NaN\"]",
+  "null", "[1,2]", '[[1],"a"]', "[[1],[2]]", '{"a": 1.10, "n": 9007199254740993}', '{"d":"2026-01-02"}', "[1.5,\"NaN\"]",
   "{}", "{1,2}", "{{1,2},{3,4}}", "{{{1}}}", "{NULL,1}", "{t,f}", '{"a b","c\\"d"}', '{"[1, 2]","[3, 4]"}', '{"{1,2}",NULL,"{}"}', '{"(0,1)";"(2,3)"}', '{"2026-01-02 03:04:05+00"}', '{"1 day"}', '{"(1,2)","(3,4)"}', "[0:1]={1,2}",
   "(1,2)", "(1,)", '(1,"{1,2}")', "[(0,0),(1,1)]", "((0,0),(1,1),(1,0))", "(1,1),(0,0)", "<(1,2),3>", "{1,2,3}", "[1,5)", "(,)", "empty", "{[1,3),[5,7)}", '["2026-01-01 00:00:00+00",)', "$1.50", "$1,234.50", '"a"=>"1", "b"=>NULL', "\\x0102", "deadbeef",
 ];
@@ -87,8 +87,8 @@ const bound = (): Bound => ({ text: "select ?", values: [0, 0], marks: undefined
 function reads(name: string, a: Read | undefined, b: Read | undefined, values: unknown[]) {
   for (const v of values) for (const exact of [false, true]) assert.deepEqual(outcome(() => (a ? a(v, "c", exact) : v)), outcome(() => (b ? b(v, "c", exact) : v)), `${name} reading ${String(JSON.stringify(v, (_, x) => (typeof x === "bigint" ? `${x}n` : x)))}`);
 }
-function writes(name: string, a: Write | undefined, b: Write | undefined) {
-  for (const v of VALUES) {
+function writes(name: string, a: Write | undefined, b: Write | undefined, values: unknown[] = VALUES) {
+  for (const v of values) {
     const of = (write: Write | undefined) => {
       const on = bound();
       return [outcome(() => (write ? write(v, "p", on) : v)), on];
@@ -110,18 +110,21 @@ async function agree(of: Case & Required<Pick<Case, "columns" | "params">>) {
     of.columns.forEach((c, i) => reads(`${shown(c.type)}, live`, x.read[i], y.read[i], values));
   }
   const writer = (q: Statement, i: number) => (q.params[i] as readonly unknown[])[2] as Write | undefined;
-  of.params.forEach((p, i) => writes(shown(p.type), writer(a, i), writer(b, i)));
+  // A structured parameter takes each value as the member of a row too.
+  of.params.forEach((p, i) => writes(shown(p.type), writer(a, i), writer(b, i), p.members?.length === 1 ? VALUES.map((v) => ({ v })) : VALUES));
 }
 
 /** Each type as a parameter the statement takes null for, and as one it doesn't. */
 const paramsOf = (types: EngineType[]): Param[] => columnsOf(types).flatMap(({ name, ...c }) => [{ name: `${name}n`, ...c, nullable: true }, { name: `${name}s`, ...c }]);
 
 const document = checked({ type: "object", properties: { a: { type: "number", format: "decimal" }, n: { type: "integer", format: "int64" }, d: { type: "string", format: "date" } }, additionalProperties: false });
+/** An array of integers beside a tuple that holds an array, which only the tuple's schema tells from a second dimension. */
+const tuples = checked({ anyOf: [{ type: "array", items: { type: "integer", format: "int64" } }, { type: "array", prefixItems: [{ type: "array", items: { type: "integer" } }, { type: "string" }], items: false }] });
 const pair = record([field("a", pg("int4"), true), field("b", array(pg("int4")), true)], "public.pair");
 const POSTGRES = [
   ..."bool int2 int4 int8 oid float4 float8 numeric text varchar bytea uuid date timestamp timestamptz time timetz interval json jsonb xml point line lseg box path polygon circle int4range int8range numrange tstzrange daterange int4multirange bit macaddr inet vector halfvec sparsevec hstore geometry citext money tsvector mood".split(" ").map(pg),
   { kind: "decimal", precision: 5, min_scale: 2, max_scale: 2, nan: true, label: "numeric" } as EngineType,
-  enumOf("public.mood", ["ok", "sad"]), document, pair, record([field("a", pg("timestamptz")), field("b", pg("jsonb")), field("m", pg("money"))], "public.event"),
+  enumOf("public.mood", ["ok", "sad"]), document, tuples, pair, record([field("a", pg("timestamptz")), field("b", pg("jsonb")), field("m", pg("money"))], "public.event"),
   { kind: "unknown" } as EngineType, { kind: "never" } as EngineType, oneOf(pg("int4"), pg("text")), oneOf(pg("int8"), pg("numeric")),
 ];
 const arraysOf = (types: EngineType[]) => types.filter((t) => t.kind !== "unknown" && t.kind !== "union").map((t) => array(t, true, `_${(t as { label?: string }).label ?? "of"}`));
@@ -135,28 +138,29 @@ test("Postgres: each type's reader and writer are the ones a query defined by ha
   }
 });
 
+const MYSQL = [
+  ..."tinyint tinyint(1) smallint int bigint float double decimal varchar char text varbinary blob date datetime timestamp time json set".split(" ").map((name) => my(name)),
+  my("bit", 1), my("bit", 8), my("bit", 64), my("bit"), oneOf({ kind: "boolean" }, my("bit", 8)), oneOf({ kind: "boolean" }, my("bit")), oneOf(my("datetime"), my("timestamp")), oneOf(my("int"), my("varchar")),
+  { kind: "integer", bits: 16, label: "year" } as EngineType, { kind: "integer", bits: 64, unsigned: true, label: "bigint unsigned" } as EngineType, enumOf("enum", ["a", "b"]),
+  { kind: "array", distinct: true, element: { type: { kind: "enum", type: { kind: "string" }, values: [{ value: "c" }, { value: "a" }] } }, label: "set" } as EngineType,
+  { kind: "array", element: { type: { kind: "float", exponent_bits: 8, mantissa_bits: 23 } }, label: "vector" } as EngineType, { kind: "geometry", model: "planar", label: "geometry" } as EngineType, document, { kind: "unknown" } as EngineType, { kind: "never" } as EngineType, oneOf(my("datetime"), my("date")),
+];
+const SQLITE = [
+  ..."integer int8 real text blob numeric number bool".split(" ").map(lite), { kind: "json" } as EngineType, document, { kind: "date", label: "DATE" } as EngineType, { kind: "datetime", label: "DATETIME" } as EngineType,
+  { kind: "enum", type: lite("integer"), values: [{ value: "1" }, { value: "2" }] } as EngineType, enumOf("status", ["a", "b"]), oneOf(lite("integer"), lite("text")), oneOf(lite("text"), lite("blob")), oneOf(lite("int8"), lite("real")), { kind: "unknown" } as EngineType, { kind: "never" } as EngineType,
+];
+const SQLSERVER = [
+  { kind: "integer", bits: 32, label: "int" }, { kind: "integer", bits: 64, label: "bigint" }, { kind: "integer", bits: 8, unsigned: true, label: "tinyint" }, { kind: "boolean", label: "bit" }, { kind: "decimal", precision: 10, min_scale: 2, max_scale: 2, label: "decimal" }, { kind: "decimal", precision: 19, min_scale: 4, max_scale: 4, label: "money" },
+  { kind: "float", exponent_bits: 11, mantissa_bits: 52, label: "float" }, { kind: "string", encoding: "UTF-16", size: { max: 20 }, label: "nvarchar" }, { kind: "string", encoding: "windows-1252", size: { max: 20 }, label: "varchar" }, { kind: "bytes", size: { max: 20 }, label: "varbinary" }, { kind: "uuid", label: "uniqueidentifier" },
+  { kind: "date", label: "date" }, { kind: "time", tick: "1/10000000", label: "time" }, { kind: "datetime", tick: "1/1000", label: "datetime2" }, { kind: "zoned_datetime", tick: "1/10000000", label: "datetimeoffset" }, { kind: "json" }, { kind: "unknown" },
+] as EngineType[];
+
 test("MySQL, SQLite and SQL Server: each type's reader and writer are the ones a query defined by hand gets", async () => {
-  const mysql = [
-    ..."tinyint tinyint(1) smallint int bigint float double decimal varchar char text varbinary blob date datetime timestamp time json set".split(" ").map((name) => my(name)),
-    my("bit", 1), my("bit", 8), my("bit", 64), my("bit"), oneOf({ kind: "boolean" }, my("bit", 8)), oneOf({ kind: "boolean" }, my("bit")), oneOf(my("datetime"), my("timestamp")), oneOf(my("int"), my("varchar")),
-    { kind: "integer", bits: 16, label: "year" } as EngineType, { kind: "integer", bits: 64, unsigned: true, label: "bigint unsigned" } as EngineType, enumOf("enum", ["a", "b"]),
-    { kind: "array", distinct: true, element: { type: { kind: "enum", type: { kind: "string" }, values: [{ value: "c" }, { value: "a" }] } }, label: "set" } as EngineType,
-    { kind: "array", element: { type: { kind: "float", exponent_bits: 8, mantissa_bits: 23 } }, label: "vector" } as EngineType, { kind: "geometry", model: "planar", label: "geometry" } as EngineType, document, { kind: "unknown" } as EngineType, { kind: "never" } as EngineType, oneOf(my("datetime"), my("date")),
-  ];
-  await agree({ dialect: "mysql", columns: columnsOf(mysql), params: paramsOf(mysql), analysis: { sqlMode: { backslashEscapes: false, ansiQuotes: false } } });
-  const sqlite = [
-    ..."integer int8 real text blob numeric number bool".split(" ").map(lite), { kind: "json" } as EngineType, document, { kind: "date", label: "DATE" } as EngineType, { kind: "datetime", label: "DATETIME" } as EngineType,
-    { kind: "enum", type: lite("integer"), values: [{ value: "1" }, { value: "2" }] } as EngineType, enumOf("status", ["a", "b"]), oneOf(lite("integer"), lite("text")), oneOf(lite("text"), lite("blob")), oneOf(lite("int8"), lite("real")), { kind: "unknown" } as EngineType, { kind: "never" } as EngineType,
-  ];
-  await agree({ dialect: "sqlite", columns: columnsOf(sqlite), params: paramsOf(sqlite) });
+  await agree({ dialect: "mysql", columns: columnsOf(MYSQL), params: paramsOf(MYSQL), analysis: { sqlMode: { backslashEscapes: false, ansiQuotes: false } } });
+  await agree({ dialect: "sqlite", columns: columnsOf(SQLITE), params: paramsOf(SQLITE) });
   await agree({ dialect: "sqlite", columns: columnsOf(["integer", "text"].map(lite)), params: [] });
   await agree({ dialect: "sqlite", columns: [], params: [], analysis: { cardinality: "none" } });
-  const mssql: EngineType[] = [
-    { kind: "integer", bits: 32, label: "int" }, { kind: "integer", bits: 64, label: "bigint" }, { kind: "integer", bits: 8, unsigned: true, label: "tinyint" }, { kind: "boolean", label: "bit" }, { kind: "decimal", precision: 10, min_scale: 2, max_scale: 2, label: "decimal" }, { kind: "decimal", precision: 19, min_scale: 4, max_scale: 4, label: "money" },
-    { kind: "float", exponent_bits: 11, mantissa_bits: 52, label: "float" }, { kind: "string", encoding: "UTF-16", size: { max: 20 }, label: "nvarchar" }, { kind: "string", encoding: "windows-1252", size: { max: 20 }, label: "varchar" }, { kind: "bytes", size: { max: 20 }, label: "varbinary" }, { kind: "uuid", label: "uniqueidentifier" },
-    { kind: "date", label: "date" }, { kind: "time", tick: "1/10000000", label: "time" }, { kind: "datetime", tick: "1/1000", label: "datetime2" }, { kind: "zoned_datetime", tick: "1/10000000", label: "datetimeoffset" }, { kind: "json" }, { kind: "unknown" },
-  ] as EngineType[];
-  await agree({ dialect: "sqlserver", columns: columnsOf(mssql), params: paramsOf(mssql).map((p) => ((p.type as { label?: string }).label === "nvarchar" ? { ...p, bindLength: 7 } : p)) });
+  await agree({ dialect: "sqlserver", columns: columnsOf(SQLSERVER), params: paramsOf(SQLSERVER).map((p) => ((p.type as { label?: string }).label === "nvarchar" ? { ...p, bindLength: 7 } : p)) });
 });
 
 test("a schema, a cast, a structured parameter and js.codecs each put the same piece around a parameter and a column in both", async () => {
@@ -176,6 +180,26 @@ test("a schema, a cast, a structured parameter and js.codecs each put the same p
   const codecs = { decimal: "decimal.js" } as Codecs;
   await agree({ dialect: "postgres", columns: columnsOf([pg("numeric"), document, array(pg("numeric")), pair, record([field("a", pg("numeric"), true)], "public.priced"), pg("int4")]), params: paramsOf([pg("numeric"), array(pg("numeric")), pg("int4")]), codecs });
   await agree({ dialect: "mysql", columns: columnsOf([my("decimal"), document, my("int")]), params: paramsOf([my("decimal"), my("int")]), codecs });
+});
+
+test("each type is checked alike in both as a structured parameter's member and under a cast, with a length and a scale and without", async () => {
+  const label = (t: EngineType) => (t as { label?: string }).label ?? t.kind;
+  const members = (types: EngineType[], sizes = [""]): Param[] => types.flatMap((type, i) => sizes.map((size, k): Param => ({ name: `m${i}_${k}`, type: record([field("v", type)]), members: [{ written: `${label(type)}${size}` }] })));
+  const sized = ["", "(3)", "(5,2)"];
+  for (const types of [POSTGRES, arraysOf(POSTGRES), arraysOf(arraysOf(POSTGRES))]) await agree({ dialect: "postgres", columns: [], params: members(types, types === POSTGRES ? sized : [""]) });
+  await agree({ dialect: "mysql", columns: [], params: members(MYSQL, sized) });
+  await agree({ dialect: "sqlite", columns: [], params: members(SQLITE) });
+  const casts = (types: EngineType[], names: string): Param[] => types.flatMap((type, i) => names.split(" ").map((cast, k): Param => ({ name: `p${i}_${k}`, type, cast: cast.replace("_", " ") })));
+  await agree({ dialect: "mysql", columns: [], params: casts([my("int"), my("bigint"), my("decimal"), my("datetime"), my("varchar"), my("varbinary"), { kind: "json" }], "tinyint smallint int2 mediumint int integer int4 bigint int8 signed unsigned int_unsigned bigint_unsigned uuid date time time(3) datetime datetime(2) timestamp char(3) decimal(5,2) double json text") });
+  await agree({ dialect: "sqlite", columns: [], params: casts(["integer", "int8", "real", "text", "blob", "bool"].map(lite), "int INTEGER bigint real text blob uuid date json bool") });
+  await agree({ dialect: "sqlserver", columns: [], params: casts(SQLSERVER, "int date varchar(3) uuid") });
+  // A format brings its readers, wherever the schema names it.
+  const string = { type: "string" };
+  const schemas = [{ properties: { a: { ...string, format: "date" } } }, { anyOf: [{ items: { ...string, format: "email" } }, string] }, { properties: { format: string } }, { ...string, format: "date-time" }, { enum: [{ format: "x" }, "a"] }, { type: ["object", "null"], default: { a: 1 } }] as JsonSchema[];
+  for (const dialect of ["postgres", "mysql", "sqlite"] as const) {
+    const json = { kind: "json" } as EngineType;
+    await agree({ dialect, columns: [], params: schemas.flatMap((schema, i): Param[] => [{ name: `d${i}`, type: json, schema }, { name: `r${i}`, type: record([field("v", json)]), members: [{ written: "json", schema }] }]) });
+  }
 });
 
 test("a statement's row, cardinality, key, order, clauses and names are the same in both", async () => {
