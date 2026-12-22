@@ -463,17 +463,42 @@ fn agreement(alternatives: &[&Value], plans: &[Option<Value>], named: bool) -> O
     let mut shared = rest.iter().try_fold((*first).clone(), |at, next| joined(at, next))?;
     let strays = Cell::new(false);
     for (schema, plan) in alternatives.iter().zip(plans) {
-        if plan.is_some() {
-            continue;
+        // An alternative's plan reads only the kinds of value it reads: a value of another kind it may
+        // hold is guarded as an alternative's with no plan is.
+        let kinds: Vec<&str> = plan.as_ref().map(|own| parts_of(own).into_iter().map(kind_of).collect()).unwrap_or_default();
+        let mut parts = Vec::new();
+        for mut part in parts_of(&shared).into_iter().cloned().collect::<Vec<_>>() {
+            let kind = kind_of(&part);
+            let rest: Vec<Value> = if kinds.contains(&kind) { Vec::new() } else { flattened(&[*schema]).into_iter().filter(|s| admits_kind(s, kind)).cloned().collect() };
+            if rest.is_empty() {
+                parts.push(part);
+                continue;
+            }
+            let rest = json!({ "anyOf": rest });
+            if plan_holds_decimal(&part) && holds_number(&rest) {
+                return None;
+            }
+            if shared_guards(&mut part, &rest, &strays, named) {
+                parts.push(part);
+            }
         }
-        if plan_holds_decimal(&shared) && holds_number(schema) {
-            return None;
-        }
-        if !shared_guards(&mut shared, schema, &strays, named) {
-            return Some(None);
-        }
+        shared = match parts.len() {
+            0 => return Some(None),
+            1 => parts.pop().unwrap(),
+            _ => json!({ "either": parts }),
+        };
     }
     (!strays.get()).then_some(Some(shared))
+}
+
+/// Whether a schema admits at its top a value a reading of `kind` reads (`kind_of`): a number or
+/// text, an array, an object (src/render.ts, `admitsKind`).
+fn admits_kind(schema: &Value, kind: &str) -> bool {
+    match kind {
+        "items" => admits_array(schema),
+        "keys" => admits(schema, &|t, _| t == "object", &Value::is_object),
+        _ => admits_number(schema) || admits_non_finite_text(schema),
+    }
 }
 
 /// Two readings of one value as one (src/render.ts, `joined`), `None` where none reads both: the
@@ -519,7 +544,7 @@ fn kind_of(at: &Value) -> &'static str {
 const KINDS: [&str; 3] = ["string", "items", "keys"];
 
 /// A reading's reading of each kind of value (src/render.ts, `partsOf`).
-fn parts_of(at: &Value) -> Vec<&Value> {
+pub(crate) fn parts_of(at: &Value) -> Vec<&Value> {
     match at.get("either").and_then(Value::as_array) {
         Some(parts) => parts.iter().collect(),
         None => vec![at],

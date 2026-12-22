@@ -7,7 +7,7 @@
 //! layout, and the cardinality applied). It reads the analysis as JSON, as the content mapper reads
 //! it, and `tests/analyze-typescript.test.ts` holds its output to theirs.
 
-use crate::ts_module::{plan_holds_decimal, union_plan};
+use crate::ts_module::{parts_of, plan_holds_decimal, union_plan};
 use regex::Regex;
 use reylo_engine_core::config;
 use reylo_engine_core::dialect::Dialect;
@@ -888,7 +888,7 @@ fn schema_type_at(schema: &Value, beside_objects: bool, input: bool, decimal: Op
         // A union's decimals are typed as their digits only where its plan reads them (`union_plan`).
         let plan = decimal.map(|d| union_plan(any_of, d.dialect, Some(d.at), root));
         let reading = if matches!(plan, Some((_, false))) { None } else { decimal };
-        let read = !root && matches!(&plan, Some((Some(at @ Value::String(_)), true)) if plan_holds_decimal(at));
+        let read = !root && matches!(&plan, Some((Some(at), true)) if parts_of(at).into_iter().any(|at| at.is_string() && plan_holds_decimal(at)));
         return union(any_of.iter().map(|s| if read && non_finite_text(s) { "never".into() } else { schema_type_at(s, shared, input, reading, root) }).collect());
     }
     if let Some(values) = m.get("enum").and_then(Value::as_array) {

@@ -301,14 +301,30 @@ function agreement(alternatives: unknown[], plans: (JsonNumbers | undefined)[], 
   if (shared === null) return null;
   const strays: Strays = { found: false };
   for (const [i, schema] of alternatives.entries()) {
-    if (plans[i] !== undefined) continue;
-    if (holdsDecimal(shared) && holdsNumber(schema)) return null;
-    const kept: JsonNumbers | undefined = sharedGuards(shared, schema, strays, named);
-    if (kept === undefined) return undefined;
-    shared = kept;
+    const own = plans[i];
+    // An alternative's plan reads only the kinds of value it reads: a value of another kind it may
+    // hold is guarded as an alternative's with no plan is.
+    const kinds = own === undefined ? [] : partsOf(own).map(kindOf);
+    const parts: JsonNumbers[] = [];
+    for (const part of partsOf(shared)) {
+      const rest = kinds.includes(kindOf(part)) ? [] : flattened([schema]).filter((s) => admitsKind(s, kindOf(part)));
+      if (!rest.length) {
+        parts.push(part);
+        continue;
+      }
+      if (holdsDecimal(part) && holdsNumber({ anyOf: rest })) return null;
+      const kept: JsonNumbers | undefined = sharedGuards(part, { anyOf: rest }, strays, named);
+      if (kept !== undefined) parts.push(kept);
+    }
+    if (!parts.length) return undefined;
+    shared = parts.length > 1 ? { either: parts } : parts[0]!;
   }
   return strays.found ? null : shared;
 }
+
+/** Whether a schema admits at its top a value a reading of `kind` reads (`kindOf`): a number or text, an array, an object. */
+const admitsKind = (schema: unknown, kind: string) =>
+  kind === "items" ? admitsArray(schema) : kind === "keys" ? admits(schema, (type) => type === "object", (v) => v !== null && typeof v === "object" && !Array.isArray(v)) : admitsNumber(schema) || admitsNonFiniteText(schema);
 
 /** A plan whose objects may change (`sameReader` merges `nested` into its first), the schemas it lets nest shared. */
 const copied = <T>(at: T): T =>
@@ -327,7 +343,7 @@ function joined(a: JsonNumbers, b: JsonNumbers): JsonNumbers | null {
   if (kindOf(a) === kindOf(b) && kindOf(a) !== "either") return null;
   const parts = new Map<string, JsonNumbers>();
   for (const at of [...partsOf(a), ...partsOf(b)]) {
-    const had = parts.get(kindOf(at)), kept = had === undefined ? at : joined(had, at);
+    const had = parts.get(kindOf(at)), kept = had === undefined ? copied(at) : joined(had, at);
     if (kept === null) return null;
     parts.set(kindOf(at), kept);
   }
@@ -557,7 +573,7 @@ export function schemaType(schema: unknown, besideObjects = false, input = false
     const shared = besideObjects || objectAlternatives(m) > 1;
     const plan = decimal === undefined ? undefined : unionPlan(m.anyOf, decimal.dialect, decimal.at, root);
     const reading = plan?.decimals === false ? undefined : decimal;
-    const read = plan?.decimals === true && typeof plan.at === "string" && holdsDecimal(plan.at) && !root;
+    const read = plan?.decimals === true && plan.at !== undefined && partsOf(plan.at).some((at) => typeof at === "string" && holdsDecimal(at)) && !root;
     return union(m.anyOf.map((s) => (read && nonFiniteText(s) ? "never" : schemaType(s, shared, input, reading, root))));
   }
   if (Array.isArray(m.enum)) return union(m.enum.map(literalType));
