@@ -157,15 +157,15 @@ test("mysql: a built module's rows on mysql2, mariadb and Drizzle, hold the colu
   assert.equal(Object.getOwnPropertyDescriptor(names, "__proto__")?.value, 1);
   await each("names", (await on(maria).run(modules.names)) as unknown[], "names that are no identifier");
   await each("expressions", (await on(maria).run(modules.expressions)) as unknown[], "expressions");
-  // Each migration under `select *`, and what the module's rows hold of it. A column renamed in place keeps the module's name, as one a driver names otherwise does.
+  // Each migration under `select *`, and what the module's rows hold of it. A column renamed is another column, in its place or not.
   retypedWarnings.expected = true;
   const without = (name: string) => items.map((row) => ({ ...row, [name]: undefined }));
   const migrations: [string, unknown[]][] = [
     ["alter table items add column extra int default 3", items],
     ["alter table items drop column extra", items],
-    ["alter table items rename column sku to tag", items],
+    ["alter table items rename column sku to tag", without("sku")],
     ["alter table items add column other varchar(24)", without("sku")],
-    ["alter table items drop column other", items],
+    ["alter table items drop column other", without("sku")],
     ["alter table items rename column tag to sku", items],
     ["alter table items modify qty bigint", items.map((row) => ({ ...row, qty: row.qty === null ? null : BigInt(row.qty) }))],
     ["alter table items modify qty int, drop column flag, add column flag tinyint(1) not null default 1", items.map((row) => ({ ...row, flag: true }))],

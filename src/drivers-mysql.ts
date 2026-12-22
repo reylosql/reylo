@@ -44,7 +44,7 @@ export function read(q: Q, rows: unknown[][], fields: readonly Field[], parsed?:
   });
   for (const row of rows) for (const [i, fix] of fixes) if (row[i] !== null) row[i] = fix(row[i], fields[i]!.name);
   const names = fields.map((f) => f.name);
-  return rowsOf(q, rows, fields.length ? names : undefined, true, parsed, q.row ? undefined : { row: rowBy(q, names), read: fields.map((f) => BY_TYPE[f.type]) });
+  return rowsOf(q, rows, fields.length ? names : undefined, "label", parsed, q.row ? undefined : { row: rowBy(q, names), read: fields.map((f) => BY_TYPE[f.type]) });
 }
 
 // ---------------------------------------------------------------------------------------------

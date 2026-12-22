@@ -568,7 +568,7 @@ test("Bun.sql on Postgres before 1.4.4, which names a result's columns only as i
   await assert.rejects(answering({ c: "C", d: "D" }), /The result has none of the statement's columns \(a, b\): it has c, d\./);
 });
 
-test("a column added in the place of one a migration removed, under select *, is not read as that one on SQLite, and on MySQL, which names an expression as it likes, each is read by its place", { skip: mysqlLive, timeout: 60_000 }, async () => {
+test("a column added in the place of one a migration removed, under select *, is not read as that one, and an expression the server names as it likes is read by its place", { skip: mysqlLive, timeout: 60_000 }, async () => {
   const text = { type: { kind: "string", label: "text" }, kind: "text" };
   const star = (dialect: "mysql" | "sqlite") => defineQuery({ dialect, sql: "select * from people", params: [], columns: [["id", "int"], ["nick", "text"]], cardinality: "one" });
   const own = await mysqlDatabase("reylo_drift_place", "create table people (id int primary key, city varchar(20)); insert into people values (1, 'Paris')");
@@ -576,8 +576,7 @@ test("a column added in the place of one a migration removed, under select *, is
   const db = new DatabaseSync(":memory:");
   db.exec("create table people (id integer primary key, city text); insert into people values (1, 'Paris')");
   try {
-    // MySQL's drivers write a name as they like (`true` as `1`), so there a column is read by its place, as a renamed one is.
-    assert.deepEqual(await on(conn).run(star("mysql")), { id: 1, nick: "Paris" });
+    assert.deepEqual(await on(conn).run(star("mysql")), { id: 1, nick: undefined });
     assert.deepEqual(await on(db).run(star("sqlite")), { id: 1, nick: undefined });
     // Written into the text, a value is part of the name MySQL gives an expression.
     const sql = "select id, concat(?, city) from people", at = sql.indexOf("?");

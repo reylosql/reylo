@@ -158,6 +158,8 @@ const named = /* @__PURE__ */ new WeakMap<Statement, readonly string[]>();
 /** Whether each row is its one column's value, a column the statement gives no name. */
 export const oneValue = (q: Statement): boolean => typeof q.row?.(PLACES) === "number";
 const WORD = /^[\p{L}\p{N}_$]+$/u;
+/** Whether two names are those of two columns: plain words, which differ by more than their case. */
+const twoColumns = (a: string, b: string): boolean => WORD.test(a) && WORD.test(b) && a.toLowerCase() !== b.toLowerCase();
 /** An array that holds at every index the index. */
 const PLACES = /* @__PURE__ */ new Proxy([] as number[], { get: (_, at) => Number(at) });
 
@@ -167,13 +169,13 @@ const PLACES = /* @__PURE__ */ new Proxy([] as number[], { get: (_, at) => Numbe
  * `select *` or `table t`), each column is read from the one of its name, and is undefined where
  * none is left. A result that has none of them all is refused. One value has no name of its own.
  * `loose` is for names that differ from the statement's own: a name found nowhere in the result is
- * then its column in its place, on MySQL one renamed there too. With `"label"` that does not hold
- * where both names are plain words: those are two columns, and one of them is gone.
+ * then its column in its place. With `"label"`, for a database that names an expression with no
+ * alias as it likes, that does not hold where the two are columns' names: one of them is gone.
  */
 export function rowsOf(q: Statement, rows: unknown[][], names?: readonly string[], loose: boolean | "label" = false, exact?: boolean, { row, read = [] }: Pick<Statement, "row" | "read"> = q): unknown[] {
   const mine = columnNames(q);
   let at: number[] | undefined;
-  if (names?.length && mine.length && row === q.row && !(mine.length === names.length && mine.every((n, i) => n === names[i] || (loose && !names.includes(n) && !(loose === "label" && WORD.test(n) && WORD.test(names[i]!))))) && !(names.length === 1 && oneValue(q))) {
+  if (names?.length && mine.length && row === q.row && !(mine.length === names.length && mine.every((n, i) => n === names[i] || (loose && !names.includes(n) && !(loose === "label" && twoColumns(n, names[i]!))))) && !(names.length === 1 && oneValue(q))) {
     at = mine.map((n) => names.lastIndexOf(n));
     if (at.every((i) => i < 0)) throw new DecodeError(`The result has none of the statement's columns (${mine.join(", ")}): it has ${names.join(", ")}.`);
   }
