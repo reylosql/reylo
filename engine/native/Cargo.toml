@@ -13,7 +13,7 @@ description = "Reylo's analysis engine for a Rust host: each database's engine b
 default = []
 # Each database: its engine, the answers to its needs over its client, and its program.
 postgres = ["dep:reylo-engine-postgres", "tls", "dep:tokio-postgres", "dep:tokio-postgres-rustls", "dep:ring"]
-mysql = ["dep:reylo-engine-mysql", "tls", "dep:mysql_async", "dep:mysql_common"]
+mysql = ["dep:reylo-engine-mysql", "tls", "dep:mysql_async"]
 sqlite = ["dep:reylo-engine-sqlite", "dep:rusqlite"]
 # tiberius makes its own TLS connection, for which the program installs rustls's ring provider, and a
 # sign-in with Microsoft Entra ID takes its token from azure_identity.
@@ -68,9 +68,6 @@ tokio-postgres = { version = "0.7.19", optional = true, features = ["with-serde_
 tokio-postgres-rustls = { version = "0.14", optional = true }
 # TLS over rustls and ring, as the Postgres program's.
 mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "default-rustls-ring"], optional = true }
-# mysql_async's own reading of a statement's text, which tells the ones it would change
-# (`clients::mysql_async::prepare`): the version mysql_async takes.
-mysql_common = { version = "0.37", default-features = false, optional = true }
 rusqlite = { version = "0.43", features = ["bundled"], optional = true }
 # TDS 7.3 and later (SQL Server 2008 and later), and TDS 8.0's strict encryption, over rustls with
 # ring for its crypto, as the program's every other connection; on Windows, a sign-in as the Windows

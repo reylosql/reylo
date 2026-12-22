@@ -1419,7 +1419,6 @@ version = "0.13.0"
 dependencies = [
  "deno_task_shell",
  "mysql_async",
- "mysql_common",
  "reylo-engine-build",
  "reylo-engine-core",
  "reylo-engine-mysql",

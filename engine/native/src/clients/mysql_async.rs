@@ -5,7 +5,6 @@
 use crate::{server_errors, AnswerCache, Analysis, AsyncAnswerer, DbError, HostError, HostErrorKind as Kind, ReplayError};
 use ::mysql_async::prelude::Queryable;
 use ::mysql_async::{Conn, DriverError, Statement, Value as My};
-use mysql_common::named_params::ParsedNamedParams;
 use reylo_engine_core::api::Columns;
 use reylo_engine_core::database::Database;
 use reylo_engine_core::errors::Does;
@@ -39,8 +38,8 @@ const SHORT: &str = "MySQL's prepare of this statement sent fewer parameter defi
 /// The error where a prepare went unanswered for a reason of the server's.
 const STALLED: &str = "MySQL's prepare of this statement did not answer within 20 seconds, as a server held up by a lock or a failover does: run the analysis again";
 
-/// The error where the server reads the statement and the client would change it ([`prepare`]).
-const MISREAD: &str = "The MySQL client Reylo prepares statements with reads a colon and a name inside one of this statement's strings or comments as a parameter, so the statement is not typed: pass the string as a parameter, or write a space before its opening quote where a - or / stands there";
+/// The error where the server reads the statement and the client refuses it ([`prepare`]).
+const MISREAD: &str = "MySQL reads this statement, but the client Reylo prepares it with takes a colon and a name inside a quoted name, a string or a comment for a parameter, so it is not typed: put a space between a - or / and the quote after it, or pass a string that holds the colon as a parameter";
 
 /// What a MySQL describe is answered with.
 pub type Describe = <Mysql as Database>::Describe;
@@ -165,24 +164,27 @@ async fn replay<T>(conn: &mut Conn, results: &mut Results, run: impl AsyncFnOnce
     (settled, answers.ran)
 }
 
-/// `sql` prepared as it is written, or `None` where the server reads it and the client would send it
-/// another text. mysql_async takes a `:name` of its own in every text it prepares: it sends a `?` in
-/// its place, or refuses a text that holds a `?` too, and has no call that sends a text as it is.
-/// MySQL has no such parameter, so where the client finds one, the text has a syntax error there, or
-/// the client took a string or a comment for code. The server tells which: its own PREPARE, sent as
-/// a query, which the client leaves alone, reads the text whole.
+/// `sql` prepared as it is written, or `None` where the server reads it and the client refuses it.
+/// mysql_async takes a `:name` of its own in every text it prepares, which is no MySQL: it refuses a
+/// text that holds a `?` too, before it sends any of it, and otherwise sends a `?` in the name's
+/// place. So a text it refuses, and one with a colon and a name that the server then can't parse, go
+/// to the server's own PREPARE, sent as a query, which the client leaves alone, and the error is the
+/// server's, of the text as it is written. That leaves a statement with no `?` where the client takes
+/// a quote for code: in "select `price`-`discount` as `g:sale_price` from products" it skips the
+/// quote straight after the `-` and changes the alias to `g?`, with no error to tell it by.
 pub(crate) async fn prepare(conn: &mut Conn, sql: &str) -> ::mysql_async::Result<Option<Statement>> {
-    if !misread(sql) {
-        return conn.prep(sql).await.map(Some);
+    let named = || sql.as_bytes().windows(2).any(|w| matches!(w, [b':', b'_' | b'a'..=b'z']));
+    match conn.prep(sql).await {
+        Err(::mysql_async::Error::Driver(DriverError::MixedParams)) => {}
+        Err(::mysql_async::Error::Server(e)) if e.code == PARSE_ERROR && named() => {}
+        prepared => return prepared.map(Some),
     }
-    conn.query_drop(format!("prepare reylo_misread from {}", literal(sql))).await?;
+    // Under NO_BACKSLASH_ESCAPES a backslash doubled is two, so that the server would read another text.
+    let alone: Option<bool> = conn.query_first("select find_in_set('NO_BACKSLASH_ESCAPES', @@session.sql_mode) > 0").await?;
+    let text = if alone == Some(true) { format!("'{}'", sql.replace('\'', "''")) } else { literal(sql) };
+    conn.query_drop(format!("prepare reylo_misread from {text}")).await?;
     conn.query_drop("deallocate prepare reylo_misread").await?;
     Ok(None)
-}
-
-/// Whether the client finds a parameter of its own in `sql` ([`prepare`]).
-fn misread(sql: &str) -> bool {
-    ParsedNamedParams::parse(sql.as_bytes()).map_or(true, |read| !read.params().is_empty())
 }
 
 /// The engine's needs, answered over a connection.
@@ -393,18 +395,6 @@ mod tests {
         assert_eq!(decoded(My::Bytes(b"12".to_vec()), 8), json!(12));
         assert_eq!(decoded(My::Bytes(b"12".to_vec()), 253), json!("12"));
         assert_eq!(decoded(My::NULL, 253), Value::Null);
-    }
-
-    /// The client's `:name` is no MySQL: it is found where the text has one as code, and where the
-    /// client reads a string or a comment as code.
-    #[test]
-    fn a_text_the_client_would_change_is_told_from_one_it_sends_as_written() {
-        for sql in ["insert into t values ::rows(?)", "select :a", "select ?, :a", "select 10 -'1:b'", "select /*+ :b */ 1", r"select '\', 'a:b'"] {
-            assert!(misread(sql), "{sql}");
-        }
-        for sql in ["select ?", "select ':a', \":b\", `:c`, ? -- :d", "select @n := ? /* :e */", "select j->>'$.a:b' from t where at > '10:30'"] {
-            assert!(!misread(sql), "{sql}");
-        }
     }
 
     #[test]
