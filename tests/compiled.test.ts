@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { sqlModule } from "../src/loader.ts";
 import { defineQuery } from "../src/index.ts";
 import { nativeBinary } from "../src/native.ts";
-import { declarations, DRIVERS, handWritten, pgLive, mysqlLive, INDEX, MODULE, plain, postgresDatabase, closeSessions, mysqlDatabase, ROOT } from "./helpers.ts";
+import { declarations, DRIVERS, handWritten, pgLive, mysqlLive, MODULE, plain, postgresDatabase, closeSessions, mysqlDatabase, ROOT } from "./helpers.ts";
 import { on } from "./run.ts";
 
 // A query's `sql` is the statement as Reylo sends it to the database, the engine's compiled text,

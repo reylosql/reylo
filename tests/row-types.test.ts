@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Session } from "../src/analyze.ts";
 import { sqlModule } from "../src/loader.ts";
-import { clickhouseDatabase, clickhouseLive, closeSessions, DRIVERS, INDEX, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
+import { clickhouseDatabase, clickhouseLive, closeSessions, DRIVERS, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
 import { on } from "./run.ts";
 
 // Every type of each database, at the edges of what it holds, as `.run()` returns it and as the

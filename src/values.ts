@@ -1,11 +1,11 @@
 // How Reylo represents a SQL value in JavaScript: one table, which the type renderer
-// (src/render.ts) and the run time's decoders (src/decode.ts, src/decode-mysql.ts,
-// src/decode-sqlite.ts) all read, so that the type a module declares and the value `run` returns
+// (src/render.ts) and the run time's readers (here, and in src/*-values.ts) all follow, so that the
+// type a module declares and the value `run` returns
 // cannot drift apart. Reylo sets every value's type itself, on every driver, whatever the app
 // configured its driver to return: one representation per SQL type.
 //
-// A value's representation is its kind, which the build writes into the module for each output
-// column (`columns`, as `[name, kind]`): `bool` is a boolean; `int` and `float` a number; `int8` a
+// A value's representation is its kind, by which a build step names each column's reader in the
+// module (engine/cli/src/ts_pieces.rs), and a query defined by hand gives its columns (`columns`, as `[name, kind]`): `bool` is a boolean; `int` and `float` a number; `int8` a
 // BigInt; `decimal` the exact decimal text; `money` a Postgres `money`'s exact decimal text too; `date` the text `YYYY-MM-DD`; `timestamp` the server's
 // wall-clock text with `T` between the date and the time (a year of either outside 0000–9999 in
 // ISO 8601's extended form, `+012345` or `-000001` for 2 BC); `timestamptz` the instant's ISO 8601 text
@@ -202,19 +202,6 @@ function keepTexts(v: object, quoted: object): void {
   if (Array.isArray(v)) for (let i = 0; i < v.length; i++) keep(i, v[i], (quoted as unknown[])[i]);
   else for (const key of Object.keys(v)) keep(key, (v as Record<string, unknown>)[key], (quoted as Record<string, unknown>)[key]);
   numberTexts.set(v, texts);
-}
-
-/** A document's text read as JSON, with its numbers' texts kept where `exact` (`exactJson`). */
-export const parseJson = (text: string, exact: boolean | undefined): unknown => (exact ? exactJson(text) : JSON.parse(text));
-
-/**
- * The JSON columns of a row whose non-finite numbers `.run()` gives as numbers: each name's last
- * column, the one a row keeps (src/row.ts), where its mask, by position beside `columns`, has any.
- */
-export function rowMasks(columns: Columns, nonFinite: readonly (JsonNumbers | null)[]): (readonly [name: string, at: JsonNumbers])[] {
-  const last = new Map<string, JsonNumbers | null>();
-  columns.forEach(([name], i) => last.set(name, nonFinite[i] ?? null));
-  return [...last].flatMap(([name, at]) => (at === null ? [] : [[name, at] as const]));
 }
 
 /**
@@ -512,10 +499,10 @@ const TS_TYPE: Readonly<Record<ScalarKind, string>> = {
 
 /**
  * The kind of a Postgres base type by its catalog name, for a value whose type a driver names
- * (src/decode.ts; a value the engine typed takes its kind from its descriptor, `columnKind`). Every
+ * (src/postgres-live.ts; a value the engine typed takes its kind from its descriptor, `columnKind`). Every
  * type not named here is its text: Reylo owns every oid, so the driver never parses one (an enum's label, `time`,
  * `uuid`, `xml`); a range and a row value take their kinds from their oids or their
- * descriptors (src/decode.ts). pgvector's `vector` and `halfvec`, and an
+ * descriptors (src/postgres-live.ts). pgvector's `vector` and `halfvec`, and an
  * `hstore`, are extensions' types, named by their names as every created type is.
  */
 const SQL_KINDS: Readonly<Record<string, ScalarKind>> = {
@@ -549,7 +536,7 @@ const SQL_KINDS: Readonly<Record<string, ScalarKind>> = {
 
 /**
  * The kind of a Postgres type by its catalog name, which the run time decodes an array's elements
- * by where a driver names their type (src/decode.ts): every type not named above is its text.
+ * by where a driver names their type (src/postgres-live.ts): every type not named above is its text.
  */
 export function scalarKind(name: string): Kind {
   return SQL_KINDS[name] ?? "text";
@@ -575,7 +562,7 @@ function sqliteAffinity(declared: string): "integer" | "text" | "blob" | "real" 
  * The kind of a SQLite value the engine traced to a column's declared type, by that type's name:
  * a BOOLEAN's a truth value, an integer's a number or, declared 64 bits wide, a BigInt, and a
  * NUMERIC's whichever storage class the row stored. A client reads SQLite's declared type, which
- * the store does not enforce, and refuses a value it does not admit (src/decode-sqlite.ts).
+ * the store does not enforce, and refuses a value it does not admit (src/drivers-sqlite.ts).
  */
 function sqliteDeclaredKind(declared: string): Kind {
   const d = declared.trim();
@@ -702,7 +689,7 @@ export function columnKind(t: EngineType, dialect: Dialect): Kind {
       // its type is.
       const shape = geometric(t);
       if (shape !== undefined) return shape;
-      // Its type's name, by which the run time reads the order of its fields in the live database (src/decode.ts, `liveRowKind`).
+      // Its type's name, by which the run time reads the order of its fields in the live database (src/postgres-live.ts, `liveRowKind`).
       return rowKind("label" in t ? t.label : undefined, namedFields(t).map((f) => {
         const kind = columnKind(f.type, dialect);
         const delim = f.type.kind === "array" && kind.endsWith("[]") ? delimiterOf(f.type.element.type) : undefined;
@@ -951,16 +938,6 @@ function instantByPattern(x: string): string {
   const s = seconds - days * 86400;
   const [y, mo, d] = civilFromDays(days);
   return `${isoYear(y)}-${pad(mo)}-${pad(d)}T${pad(Math.floor(s / 3600))}:${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}${micros(m[7] ?? "")}Z`;
-}
-
-/**
- * The instant a driver already decoded to a Date (Bun.sql's timestamptz), as the same text: to the
- * millisecond, which is all a Date holds, in six digits as `instant` writes them, so that a value
- * the driver did not cut reads alike on every driver.
- */
-export function instantOfDate(d: Date, column: string): string {
-  validDate(d, column);
-  return d.toISOString().replace(/Z$/, "000Z");
 }
 
 // interval in IntervalStyle postgres: `1 year 2 mons 3 days 04:05:06.789`. Postgres keeps three
@@ -1826,42 +1803,6 @@ export function refuseTruth(column: string, shown: string): never {
   );
 }
 
-/**
- * A Date a driver handed back must hold a time. Bun.sql decodes a date, timestamp or timestamptz it
- * cannot read into a Date as an Invalid Date: a MySQL date with a zero month or day, one after the
- * last day a Date holds (13 September 275760), and before 1.4.4 one before 1 AD (its infinities
- * come as the numbers ±Infinity). So an Invalid Date is a value the driver lost, and Reylo refuses
- * it rather than return a wrong one.
- */
-function validDate(d: Date, column: string): void {
-  if (Number.isNaN(d.getTime())) throw new DecodeError(`Column "${column}": the driver returned an Invalid Date, which is how Bun.sql decodes a date or timestamp it cannot read into a JavaScript Date (a MySQL date with a zero month or day, one after 13 September 275760, and before Bun 1.4.4 one before 1 AD). Reylo refuses it rather than return a wrong value.`);
-}
-
-/**
- * A Date a driver read as UTC (Bun.sql's date and timestamp) back to the text the server's would
- * decode to: `YYYY-MM-DD`, or with `T` and the fraction the driver kept, the year as `isoYear`
- * writes it.
- */
-function utcText(d: Date, kind: "date" | "timestamp", column: string, postgres: boolean): string {
-  validDate(d, column);
-  const date = `${isoYear(d.getUTCFullYear())}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
-  if (kind === "date") return date;
-  const ms = d.getUTCMilliseconds();
-  // A Postgres `timestamp`'s six digits, as `sixDigits` writes them; a MySQL DATETIME's as the driver kept them.
-  const fraction = postgres ? `.${pad(ms, 3)}000` : ms ? `.${pad(ms, 3).replace(/0+$/, "")}` : "";
-  return `${date}T${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}${fraction}`;
-}
-
-/**
- * A MySQL time's text with its column's `digits` of fraction, the zeros a driver dropped written
- * back: `09:31:00` of a DATETIME(3) is `09:31:00.000`, and `09:31:00.5` `09:31:00.500`.
- */
-export function withFraction(text: string, digits: number): string {
-  if (digits <= 0) return text;
-  const dot = text.indexOf(".");
-  return dot < 0 ? `${text}.${"0".repeat(digits)}` : text.padEnd(dot + 1 + digits, "0");
-}
-
 const isBytes = (v: unknown): v is Uint8Array => v instanceof Uint8Array;
 
 /**
@@ -1874,65 +1815,6 @@ export function float32s(bytes: Uint8Array, column: string): number[] {
   return Array.from({ length: bytes.byteLength / 4 }, (_, i) => view.getFloat32(i * 4, true));
 }
 
-/**
- * `v` as a value of `kind`, from the form a MySQL or SQLite driver decoded it to; `column` names it
- * in an error. A number past ±(2^53 - 1) in an integer column is one the driver already rounded, and
- * is refused. `postgres` says the value is a Postgres one, whose `timestamp` takes six fraction
- * digits: a kind only Postgres has goes through `coercePostgres`, so that no other database's
- * bundle holds its readers.
- */
-export function coerce(kind: Kind, v: unknown, column: string, postgres = false, exact = false): unknown {
-  if (v === null || v === undefined) return null;
-  if (kind.endsWith("[]")) return coerceArray(kind, v, column, (k, e) => coerce(k, e, column, postgres, exact));
-  if (kind.includes("|")) return coerceEither(kind, v, column);
-  switch (kind as ScalarKind) {
-    case "bool":
-      return truth(v, column);
-    case "int":
-    case "float":
-      if (typeof v === "number") return kind === "int" ? exactInteger(v, column) : v;
-      if (typeof v === "bigint") return exactInteger(v, column);
-      if (typeof v === "string" && v !== "" && (!Number.isNaN(+v) || (kind === "float" && v === "NaN"))) return kind === "int" && /^[+-]?\d+$/.test(v) ? exactInteger(BigInt(v), column) : +v;
-      return v;
-    case "int8":
-      if (typeof v === "bigint" || typeof v === "number" || typeof v === "string") return bigInteger(v, column);
-      return v;
-    case "decimal":
-      if (typeof v === "bigint" || typeof v === "number") return String(v);
-      return v;
-    case "date":
-    case "timestamp":
-      if (v instanceof Date) return utcText(v, kind as "date" | "timestamp", column, postgres);
-      // Bun.sql's `infinity`.
-      if (v === Infinity || v === -Infinity) return v > 0 ? "infinity" : "-infinity";
-      return v;
-    case "json":
-      return typeof v === "string" ? parseJson(v, exact) : v;
-    case "vector":
-      return typeof v === "string" ? JSON.parse(v) : v;
-    case "bytes":
-      return toBytes(v);
-    case "enum":
-      // MySQL stores `''` for a value an ENUM does not list, under INSERT IGNORE or outside strict
-      // mode, which the column's union does not admit.
-      if (v === "") throw new DecodeError(`Column "${column}" holds "", which is none of its ENUM's labels: MySQL stores it for a value the column does not list, under INSERT IGNORE or outside strict mode. Select nullif(${column}, '') to read such a row.`);
-      return v;
-    case "set":
-      // mysql2's SET is its text, mariadb's an array of its members.
-      if (typeof v === "string") return members(v);
-      if (Array.isArray(v)) return new Set(v as unknown[]);
-      return v;
-    case "text":
-      if (typeof v === "string") return v;
-      // mariadb's SET is an array of its members.
-      if (Array.isArray(v)) return v.join(",");
-      if (typeof v === "number" || typeof v === "bigint") return String(v);
-      return v;
-    default:
-      return v;
-  }
-}
-
 /** Binary data as a Uint8Array, from whatever a driver read: D1's BLOB is an array of numbers, mariadb's and Bun.sql's BIT(1) a truth value, and a string Postgres's text of it. */
 export function toBytes(v: unknown): unknown {
   if (isBytes(v)) return v;
@@ -1943,90 +1825,3 @@ export function toBytes(v: unknown): unknown {
   return v;
 }
 
-/** An array's elements as values of its element kind, `each` reading each one; a nested array is a level of the same array. */
-function coerceArray(kind: Kind, v: unknown, column: string, each: (kind: Kind, v: unknown) => unknown): unknown {
-  const element = elementKind(kind);
-  if (Array.isArray(v)) return v.map((e) => (Array.isArray(e) ? coerceArray(kind, e, column, each) : each(element, e)));
-  // A MySQL VECTOR's bytes: no driver gives any other array of floats as bytes.
-  if (element === "float" && isBytes(v)) return float32s(v, column);
-  // Bun.sql's int4[] and float4[] are typed arrays.
-  if (ArrayBuffer.isView(v) && !(v instanceof DataView)) return Array.from(v as unknown as ArrayLike<unknown>, (e) => each(element, e));
-  return v;
-}
-
-/**
- * How a driver's own array of JSON holds each value: `text`, its text, so that the array's levels
- * are its dimensions (Slonik's tag); `decoded`, a value the driver read, which may be an array
- * itself (Bun.sql's own decoder); unknown otherwise, where each string is read as JSON text and the
- * levels are taken as they are.
- */
-export type JsonElements = "text" | "decoded" | undefined;
-
-/**
- * `v` as a Postgres value of `kind`, from the form a driver decoded it to (`coerce`): the kinds only
- * Postgres has, and an array's text, which `delim` separates; `jsonElements` says how a driver's own
- * array of JSON holds each value.
- */
-export function coercePostgres(kind: Kind, v: unknown, column: string, delim = ",", jsonElements?: JsonElements, exact = false): unknown {
-  if (v === null || v === undefined) return null;
-  const whole = wholeArrayKind(kind);
-  // A whole array still in its text is the server's text, which a driver that parsed the array
-  // around it left as it was.
-  if (whole !== undefined) return typeof v === "string" ? textDecoder(kind, ",", exact)(v) : coercePostgres(whole, v, column, ",", undefined, exact);
-  if (kind.endsWith("[]")) {
-    const element = elementKind(kind);
-    if (typeof v === "string") {
-      const parsed = parseArray(v, (s) => coercePostgres(element, s, column, ",", undefined, exact), delim);
-      return wholeArrayKind(element) === undefined && element !== "json" ? parsed : recordDepth(v, parsed);
-    }
-    // A driver that decoded each JSON value itself gives them as values, a string among them a JSON string, never text to read again.
-    if (Array.isArray(v) && element === "json" && jsonElements === "decoded") return v;
-    if (Array.isArray(v) && (wholeArrayKind(element) !== undefined || element === "json")) {
-      // A driver's own array, as PGlite's parser gives one, whose arrays are its levels: each whole
-      // array in it is still its text.
-      const out = v.map((e) => (Array.isArray(e) ? coercePostgres(kind, e, column, delim, jsonElements, exact) : coercePostgres(element, e, column, ",", undefined, exact)));
-      // Its levels are the array's where each whole array, or each JSON value, is still its text, as the caller that passes `text` knows.
-      if (wholeArrayKind(element) !== undefined || jsonElements === "text") {
-        let depth = 0;
-        for (let level: unknown = v; Array.isArray(level); level = level.find((e) => e !== null)) depth++;
-        wholeDepths.set(out, depth);
-      }
-      return out;
-    }
-    return coerceArray(kind, v, column, (k, e) => coercePostgres(k, e, column, ",", undefined, exact));
-  }
-  // A row value, a range, a geometric type, an hstore and a money are their text where no driver parses them.
-  if (isRareKind(kind)) return typeof v === "string" ? textDecoder(kind)(v) : v;
-  switch (kind) {
-    case "timestamptz":
-      if (typeof v === "string") return instant(v);
-      if (v instanceof Date) return instantOfDate(v, column);
-      // Bun.sql's `infinity`.
-      if (v === Infinity || v === -Infinity) return v > 0 ? "infinity" : "-infinity";
-      return v;
-    case "interval":
-      return typeof v === "string" ? duration(v) : v;
-    default:
-      return coerce(kind, v, column, true, exact);
-  }
-}
-
-/**
- * A value of `a|b`: by what the driver gave, since only the value says which it is. A string is a
- * DECIMAL's or a text's, never a BIGINT's: each MySQL driver's BIGINT reaches here as a BigInt
- * already (src/decode-mysql.ts reads it by the result's own column type, and mariadb gives one).
- */
-function coerceEither(kind: Kind, v: unknown, column: string): unknown {
-  const kinds = kind.split("|");
-  // A MySQL BIGINT is a BigInt; a SQLite INTEGER a number, exact or refused.
-  if (typeof v === "bigint") return kinds.includes("int8") ? v : exactInteger(v, column);
-  if (typeof v === "number") {
-    // Where the column may hold a float, a number past 2^53 may be one.
-    if (kinds.includes("float") || !Number.isInteger(v)) return v;
-    if (kinds.includes("int")) return exactInteger(v, column);
-    return kinds.includes("int8") ? bigInteger(v, column) : v;
-  }
-  if (v instanceof Date) return kinds.includes("timestamp") ? utcText(v, "timestamp", column, false) : kinds.includes("date") ? utcText(v, "date", column, false) : kinds.includes("timestamptz") ? instantOfDate(v, column) : v;
-  if (v instanceof ArrayBuffer || (Array.isArray(v) && kinds.includes("bytes"))) return coerce("bytes", v, column);
-  return v;
-}

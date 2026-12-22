@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { sqlModule } from "../src/loader.ts";
 import { defineQuery } from "../src/index.ts";
-import { closeSessions, driver, DRIVERS, handWritten, INDEX, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, sqliteWasm } from "./helpers.ts";
+import { closeSessions, driver, DRIVERS, handWritten, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, sqliteWasm } from "./helpers.ts";
 import { on } from "./run.ts";
 
 // A row's keys are the columns its type declares, whatever a driver or the database makes of a column with no alias. Such a column takes its name from the text it runs as on SQLite and MySQL, so the name depends on what Reylo sends and on who writes it.
@@ -98,7 +98,7 @@ test("SQLite: a row holds the columns its type declares, on every client, with t
       assert.deepEqual(columns, names, raw);
       for (const [name, client, sync] of clients) {
         assert.deepEqual(row(await on(client).run(query, params), names), expected, `${name}: ${raw}`);
-        if (sync) assert.deepEqual(row(on(client).run(query, params), names), expected, `${name}, runSync: ${raw}`);
+        if (sync) assert.deepEqual(row(on(client).run(query, params), names), expected, `${name}, at once: ${raw}`);
       }
     }
     // A column named `length`, which a libSQL row also holds its width under.

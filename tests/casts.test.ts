@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { sqlModule } from "../src/loader.ts";
-import { DRIVERS, mysqlLive, INDEX, MODULE, closeSessions, plain, mysqlDatabase } from "./helpers.ts";
+import { DRIVERS, mysqlLive, MODULE, closeSessions, plain, mysqlDatabase } from "./helpers.ts";
 import { on } from "./run.ts";
 
 // A parameter's `::type` on MySQL and SQLite, which have no `::`: the build writes the dialect's

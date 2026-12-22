@@ -28,68 +28,60 @@ export type AbortSignal = {
 export type Marks = readonly (readonly [number, number])[];
 
 /**
- * Each parameter by name: `type` is the engine's type for it. The run time reads it where a
- * driver binds a value of one type wrong (an array to a SQL array on postgres.js and Bun.sql, to
- * JSON on pg); a query without it, defined by hand or built before 2026-10-12, binds every value
- * as it is. A typed JSON parameter (wiki/typed-json-params.md) carries its schema beside it, and
- * a parameter cast with `::` on MySQL or SQLite the type as written (src/rows.ts, `checkCast`).
- * `nullable` is false where the statement takes no null for the parameter, which the run time
- * then refuses, given or left out, except that a JSON parameter's null there is JSON's null; a
- * query defined by hand without it binds what it is given.
+ * Each parameter by name, by whose type its value is written: a parameter with none is bound as it
+ * is. A typed JSON parameter carries its schema beside it, and one cast with `::` on MySQL or
+ * SQLite the type as written (src/rows.ts, `checkCast`). `nullable` is false where the statement
+ * takes no null for the parameter, which is then refused, given or left out, except that a JSON
+ * parameter's null there is JSON's null.
  */
 export type Inputs = Readonly<Record<string, { readonly type: EngineType; readonly kind?: Kind; readonly schema?: JsonSchema; readonly cast?: string; readonly bindLength?: number; readonly members?: Members; readonly delimiter?: string; readonly nullable?: boolean; readonly codec?: Plan }>>;
 
 export type QueryDefinition<D extends Dialect = Dialect> = {
   dialect: D;
-  /** The statement as written, Reylo's placeholders in place: the query's `raw`. */
+  /** The statement as written: the query's `raw`, and with no `text` its `sql` too, in the database's own placeholders (`$1` on Postgres, `?` on MySQL and SQLite). */
   sql: string;
+  /** Its parameters, one name per value the statement binds, in order. */
   params: readonly string[];
-  /**
-   * The statement as the engine compiled it for the database, the query's `sql`, and its binding
-   * order: every build step puts them in the module. A query defined by hand without them is taken
-   * as written: `sql` is the statement the database receives, in its own placeholders (`$1` on
-   * Postgres, `?` on MySQL and SQLite), and `params` its binding order, one name per value.
-   */
+  /** The statement as the engine compiled it for the database, the query's `sql`, and its binding order. */
   text?: string;
   order?: readonly string[];
-  /** Each placeholder's place in `text` (else `sql`), `[start, end]` at JavaScript's offsets, in text order, as the engine found them: a build step writes them for Postgres and MySQL. Slonik, whose tag takes the statement in pieces, and mysql2 on a server that refuses prepared statements, where Reylo writes the values into the text, refuse a query without them. */
+  /** Each placeholder's place in `text` (else `sql`), `[start, end]` at JavaScript's offsets, in text order, for a driver that takes the statement in pieces or its values in the text. */
   marks?: Marks;
-  /** How the MySQL session the statement was built on reads strings, where another `sql_mode` would read it otherwise: a build step writes it, and Reylo writes values into the text only on a session that reads it the same way. */
+  /** How the MySQL session the statement was built on reads strings, where another `sql_mode` would read it otherwise: Reylo writes values into the text only on a session that reads it the same way. */
   sqlMode?: SqlMode;
-  /** Each parameter's type, by name, as the engine found it: every build step puts it in the module, and a driver that binds some values wrong gets them converted by it. */
   inputs?: Inputs;
-  /** Each output column's name and kind (src/values.ts), in order: every build step puts them in the module, and the run time gives each value its kind by them. */
+  /** Each output column's name and kind (src/values.ts), in order. Without them the values are read by the types the result names. */
   columns?: Columns;
-  /** Where each JSON column, by position beside `columns`, holds a 64-bit integer, a decimal or, on Postgres, an array written from a Postgres array, `null` for one that holds none: a build step puts it in the module, and the run time refuses such an integer past 2^53 - 1 and such an array deeper than its type, and reads such a decimal as its digits or by its codec (`decimal:<library>`, whose class `libraries` passes) (src/values.ts, `JsonNumbers`). */
+  /** Where each JSON column, by position beside `columns`, holds a 64-bit integer, a decimal or, on Postgres, an array written from a Postgres array, `null` for one that holds none (src/values.ts, `numbersInJson`). */
   nonFinite?: readonly (JsonNumbers | null)[];
-  /** Each row as an object of the columns' names, one shape for every row (src/row.ts): every build step writes it beside `columns`; a query defined by hand without it builds the same object in a loop. */
+  /** Each row from its values (src/row.ts); without it, an object of the columns' names built in a loop. */
   row?: RowBuilder;
-  /** The result key: output columns, by name, no two rows of the result agree on all of, where the analysis proves one for a result that can hold more than one row. A build step puts it in the module; the query's Standard Query `key` (src/standard-query.ts). */
+  /** Output columns, by name, no two rows of the result agree on all of: the Standard Query's `key` (src/standard-query.ts). */
   key?: readonly string[];
-  /** Whether the statement's ORDER BY orders its rows totally, so the order is the same on every run, where the analysis proves it. A build step puts it in the module; the query's Standard Query `ordered` (src/standard-query.ts). */
+  /** Whether the statement's ORDER BY orders its rows totally: the Standard Query's `ordered`. */
   ordered?: boolean;
-  /** For a query, what about it a query around it would undo or could not take (an ORDER BY or a LIMIT at its end, a locking clause, a WITH that writes), which `.extend()`'s clauses refuse (src/clauses.ts): a build step puts it in the module of every statement the engine read as a query, `{}` for one with none of them. A query defined by hand passes it to take clauses. */
+  /** What about the statement a query around it would undo or could not take (an ORDER BY or a LIMIT at its end, a locking clause, a WITH that writes), which clauses refuse (src/clauses-core.ts). */
   outer?: { readonly order?: true; readonly limit?: true; readonly lock?: true; readonly writes?: true; readonly end?: number };
-  /** The columns that hold a family the project file's `js.codecs` gives another type, by name, each with where in its value the codecs stand (src/codecs.ts): a build step writes them where there are any. */
+  /** The columns that hold a family `js.codecs` gives another type, by name, each with where in its value the codecs stand (src/codecs.ts). */
   codecs?: Readonly<Record<string, Plan>>;
-  /** The classes the codecs build values with (`decimal`, the class of `js.codecs.decimal`'s library), which a build step's module imports from the app's install where a codec needs one. */
+  /** The classes the codecs build values with (`decimal`, the class of `js.codecs.decimal`'s library). */
   libraries?: Libraries;
-  /** Each structured parameter in a MySQL insert, with the lists of `text` the run time writes again for the keys a call carries (a Postgres or SQLite insert copies its defaults instead). */
+  /** Each structured parameter in a MySQL insert, with the lists of `text` written again for the keys a call carries (a Postgres or SQLite insert copies its defaults instead). */
   structured?: readonly Structured[];
-  /** The `.sql` file, relative to the project's root and written with `/`: the query's `source`. Every build step puts it in the module. */
+  /** The query's `source`: a name for its errors, its trace and the comment on its statement. */
   source?: string;
-  /** Whether a Postgres array column may hold nested arrays, as a build step writes where the project file says `allow_nested_arrays: true`: none is refused. */
+  /** Whether a Postgres array column may hold nested arrays, as under `allow_nested_arrays: true`: none is refused. */
   nestedArrays?: boolean;
-  /** Whether the statement Reylo sends carries a sqlcommenter comment naming `source` (src/sqlcommenter.ts), as a build step writes unless the project file says `sqlcommenter: false`. The query's `sql` leaves it out. */
+  /** Whether the statement sent carries a comment naming `source` (src/sqlcommenter.ts), which the query's `sql` leaves out. */
   sqlcommenter?: boolean;
   cardinality?: Cardinality;
-  /** Whether the result is the one column's values rather than rows that hold them, as a build step writes where the statement gives the column no name: the query's `Row` is that value's type. */
+  /** Whether the result is the one column's values rather than rows that hold them. */
   value?: boolean;
-  /** Whether the statement writes nothing: the engine's verdict in a module a build step writes, and the author's own word in a query defined by hand, which the run time trusts as given. The query's `readOnly`. */
+  /** Whether the statement writes nothing, taken at its author's word: the query's `readOnly`. */
   readOnly?: boolean;
 };
 
-/** Where the client `effect` from `reylo/effect` passes to `.run()` for a SQLite or Postgres statement keeps the Effect SQL client it reads through (src/effect.ts). */
+/** Where the client `effect` from `reylo/effect` makes for a SQLite or Postgres statement keeps the Effect SQL client it reads through (src/effect.ts). */
 export const EFFECT_SQL: unique symbol = Symbol.for("reylo.effectSql");
 
 /**

@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { defineQuery } from "../src/index.ts";
 import { DRIVERS, ROOT, driver, handWritten } from "./helpers.ts";
-import { on } from "./run.ts";
+import { on, through } from "./run.ts";
 
 // A Drizzle database over each of Drizzle's SQLite drivers, as lab/drivers installs drizzle-orm 1.0:
 // a query runs on the database, on its $client and inside its transactions, which commit, roll back
@@ -128,7 +128,7 @@ for (const name of RUN) {
         assert.throws(() => tx.transaction((sp: any) => (on(sp).run(add, { id: 5, name: "savepoint" }), sp.rollback())));
       });
     } else {
-      assert.throws(() => on(db).run(get, { id: 1 }), /\.runSync\(\) takes a synchronous SQLite client/);
+      assert.ok((on(db).run(get, { id: 1 }) as unknown) instanceof Promise);
       await db.transaction(async (tx: any) => void (await on(tx).run(add, { id: 2, name: "committed" })));
       await assert.rejects(db.transaction(async (tx: any) => (await on(tx).run(add, { id: 3, name: "rolled back" }), tx.rollback())));
       await db.transaction(async (tx: any) => {
@@ -144,11 +144,11 @@ for (const name of RUN) {
 test("SQLite: Turso Cloud's HTTP client, and a Drizzle database over it, are refused rather than run with one value bound", { skip }, async () => {
   const client = driver("@tursodatabase/serverless").connect({ url: "https://reylo.invalid", authToken: "t" });
   const refused = /Reylo does not run on @tursodatabase\/serverless/;
-  await assert.rejects(async () => on(client).run(add, { id: 2, name: "b" }), refused);
-  await assert.rejects(async () => on(driver("drizzle-orm/tursodatabase-serverless").drizzle({ client })).run(add, { id: 2, name: "b" }), refused);
+  await assert.rejects(async () => on(through(client, "turso")).run(add, { id: 2, name: "b" }), refused);
+  await assert.rejects(async () => on(through(driver("drizzle-orm/tursodatabase-serverless").drizzle({ client }), "turso")).run(add, { id: 2, name: "b" }), refused);
   // Its Transaction, which transactionAsync() hands its callback after a round trip, by its shape.
   const transaction = { prepare() {}, all() {}, batch() {}, execute() {}, finish() {}, exec() {} };
-  await assert.rejects(async () => on(transaction as never).run(add, { id: 2, name: "b" }), refused);
+  await assert.rejects(async () => on(through(transaction, "turso")).run(add, { id: 2, name: "b" }), refused);
 });
 
 test("SQLite: TypeScript takes a Drizzle database over each driver, and its transactions, where run time does", { skip, timeout: 120_000 }, () => {

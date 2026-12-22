@@ -11,7 +11,7 @@ import { clickhouseErrors, defineQuery } from "../src/index.ts";
 import { canonical, kept, parseType, typeName } from "../src/clickhouse-types.ts";
 import { internals, readRows } from "../src/drivers-clickhouse.ts";
 import type { Statement } from "../src/statement.ts";
-import { CLICKHOUSE, DRIVERS, INDEX, MODULE, ROOT, clickhouseDatabase, clickhouseLive, declarations, driver, handWritten, transform } from "./helpers.ts";
+import { CLICKHOUSE, MODULE, ROOT, clickhouseDatabase, clickhouseLive, declarations, driver, handWritten, transform } from "./helpers.ts";
 import { on } from "./run.ts";
 
 // ClickHouse end to end, on the throwaway server REYLO_TEST_CLICKHOUSE names, each test in a

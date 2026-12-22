@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { sqlModule } from "../src/loader.ts";
 import { defineQuery } from "../src/index.ts";
-import { DRIVERS, INDEX, MODULE, closeSessions, driver, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, transform } from "./helpers.ts";
+import { DRIVERS, MODULE, closeSessions, driver, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, transform } from "./helpers.ts";
 import { on } from "./run.ts";
 
 // A statement whose one column is an expression with no alias gives that column's values, since the

@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Session } from "../src/analyze.ts";
 import { sqlModule } from "../src/loader.ts";
-import { closeSessions, driver, DRIVERS, INDEX, MODULE } from "./helpers.ts";
+import { closeSessions, driver, DRIVERS, MODULE } from "./helpers.ts";
 import { on } from "./run.ts";
 
 // libSQL's own SQL, on a database file libSQL made: a vector column, its vector index (which adds

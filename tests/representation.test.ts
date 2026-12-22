@@ -10,7 +10,7 @@ import { Session } from "../src/analyze.ts";
 import { sqlModule } from "../src/loader.ts";
 import { renderType } from "../src/render.ts";
 import { defineQuery } from "../src/index.ts";
-import { DRIVERS, PG, MYSQL, INDEX, MODULE, driver, sqliteWasmCopy } from "./helpers.ts";
+import { DRIVERS, PG, MYSQL, MODULE, driver, sqliteWasmCopy } from "./helpers.ts";
 import { on, through } from "./run.ts";
 
 // Reylo's one representation per SQL type (src/values.ts), on the real drivers, each set up by the

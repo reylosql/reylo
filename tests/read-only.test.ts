@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { Session } from "../src/analyze.ts";
 import { sqlModule } from "../src/loader.ts";
-import { pgLive, mysqlLive, clickhouseLive, sqlserverLive, INDEX, MODULE, postgresDatabase, mysqlDatabase, clickhouseDatabase, sqlserverDatabase, closeSessions } from "./helpers.ts";
+import { pgLive, mysqlLive, clickhouseLive, sqlserverLive, MODULE, postgresDatabase, mysqlDatabase, clickhouseDatabase, sqlserverDatabase, closeSessions } from "./helpers.ts";
 
 // A query's `.readOnly`: true only where the engine is certain the statement writes nothing. Each
 // statement is built into a module, as a build step builds it.

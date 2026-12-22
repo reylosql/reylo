@@ -2,7 +2,6 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { Readable } from "node:stream";
-import { runInNewContext } from "node:vm";
 import { DatabaseSync } from "node:sqlite";
 import { arrayLiteral } from "../src/postgres-values.ts";
 import { columnKind } from "../src/values.ts";
@@ -16,7 +15,7 @@ import { pathToFileURL } from "node:url";
 import { engine as loadEngine, type EngineIo } from "../src/engine.ts";
 import { marksOf, sqlModule } from "../src/loader.ts";
 import { connect, createServer, type AddressInfo, type Socket } from "node:net";
-import { closeSessions, DRIVERS, driver, handWritten, INDEX, MODULE, MYSQL, mysqlDatabase, mysqlLive, pgLive, plain, postgresDatabase, sqliteWasm } from "./helpers.ts";
+import { closeSessions, DRIVERS, driver, handWritten, MODULE, MYSQL, mysqlDatabase, mysqlLive, pgLive, plain, postgresDatabase, sqliteWasm } from "./helpers.ts";
 import { bunSql, mariadbPool, mariadbRows, mysql2Pool, mysqlRows, neonSql, pgPool, pgPromise, postgresJsSql } from "./stand-ins.ts";
 
 // Each fake client records what execute handed it and answers the way its driver does; the
@@ -2642,7 +2641,7 @@ test("pg's native client, a pool of them and pg-promise over them are refused, s
   const pool = { Client: NativeClient, connect: async () => client, query: async () => (queried++, { rows: [row], fields: [] }) };
   // pg-promise's database, initialized with pgNative: true (pg-promise 12's lib/main.js), which runs on pg.native.
   const pgp = { manyOrNone: async () => [], query: async () => (queried++, [row]), result: async () => (queried++, { rows: [row], fields: [] }), $config: { options: { pgNative: true } } };
-  for (const c of [client, pool, pgp]) await assert.rejects(() => execute(c as never, pg, { id: 1, name: "ada" }) as Promise<unknown>, /^TypeError: Reylo cannot read this pg client's results: it is pg's native client/);
+  for (const c of [client, pool, pgp]) await assert.rejects(() => execute(c as never, pg, { id: 1, name: "ada" }) as Promise<unknown>, /^TypeError: Reylo reads each value from the server.s text, and this pg client gives none: it is pg-native/);
   assert.equal(queried, 0);
 });
 

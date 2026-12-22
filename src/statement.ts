@@ -48,7 +48,7 @@ export type Statement<D extends Dialect = any> = {
   readonly readOnly?: 1 | undefined;
   /** The type of each column a driver is told, by the database's own number: a Postgres built-in type's oid where `read` converts the column, which a result's is compared with (src/drivers-postgres.ts), and MySQL's protocol type of a DATE, a JSON and a GEOMETRY column (src/drivers-mysql.ts). */
   readonly oids?: readonly (number | undefined)[] | undefined;
-  /** The columns' readers and row builder, where only the client can say them (src/decode.ts, `Live`). */
+  /** The columns' readers and row builder, where only the client can say them (src/postgres-rare.ts). */
   readonly live?: Live | undefined;
   /** What the database is asked before the statement runs (a money parameter's locale), by a statement of one value, on the client `key`. */
   readonly before?: ((ask: (sql: string) => Promise<unknown>, key: object) => Promise<void>) | undefined;

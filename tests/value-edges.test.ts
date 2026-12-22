@@ -9,7 +9,7 @@ import { sqlModule } from "../src/loader.ts";
 import { renderType } from "../src/render.ts";
 import { columnKind, textDecoder } from "../src/values.ts";
 import { pg as pgType } from "./descriptors.ts";
-import { DRIVERS, INDEX, MODULE, MYSQL, driver, mysqlDatabase, mysqlLive, pgLive, postgresDatabase } from "./helpers.ts";
+import { DRIVERS, MODULE, MYSQL, driver, mysqlDatabase, mysqlLive, pgLive, postgresDatabase } from "./helpers.ts";
 import { on } from "./run.ts";
 
 // Values at the edges of what each type holds, as `.run()` gives them.

@@ -14,7 +14,7 @@ import { columnKind, kindType, ParameterError } from "../src/values.ts";
 import type { EngineType } from "../src/engine-type.ts";
 import type { StandardQueryV1 } from "../src/standard-query.ts";
 import type { Dialect } from "../src/definition.ts";
-import { closeSessions, declarations, DRIVERS, handWritten, PG, pgLive, INDEX, MODULE, transform } from "./helpers.ts";
+import { closeSessions, declarations, DRIVERS, handWritten, PG, pgLive, MODULE, transform } from "./helpers.ts";
 import { on } from "./run.ts";
 
 // Every import is a Standard Query: `~standard.query` holds the statement, its database, and the

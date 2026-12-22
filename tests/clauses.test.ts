@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { count, defineQuery, limit, offset, orderBy, sql, where, type Query, type QueryColumns } from "../src/index.ts";
 import * as clausesEntry from "../src/clauses.ts";
-import { CLAUSE, readMode, type Clause } from "../src/clauses-core.ts";
+import { readMode, type Clause } from "../src/clauses-core.ts";
 import { sqlModule } from "../src/loader.ts";
 import { MODULE as STATEMENT } from "../src/query-internals.ts";
 import type { Statement } from "../src/statement.ts";

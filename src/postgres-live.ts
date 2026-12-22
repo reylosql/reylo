@@ -1,7 +1,7 @@
 // The kinds of Postgres's types by oid: the built-in ones, whose oids every database shares, and the
 // ones a database created, which only its catalog says. A module declares its columns' kinds, so a
 // bundle needs this for a query defined by hand without its columns, and for a row value, whose
-// fields the live database orders (src/decode.ts).
+// fields the live database orders (src/postgres-rare.ts).
 import { elementKind, isRowKind, rowFields, rowKind, rowLabel, scalarKind, textDecoder, wholeArrayKind, type Columns, type Decoder, type Kind } from "./values.ts";
 
 export type Field = { name: string; oid: number };
@@ -32,12 +32,6 @@ export const ARRAY_OIDS = new Map<number, number>([
   [5039, 5038], [6150, 4451], [6151, 4532], [6152, 4533], [6153, 4534], [6155, 4535], [6157, 4536], [6442, 6437], [6491, 6490],
 ]);
 const BOX_ARRAY = 1020;
-/**
- * The built-in row types below 10000, and their arrays: `record` and `record[]`, and the row types of
- * the catalogs whose oids are fixed (pg_type, pg_attribute, pg_proc, pg_class, pg_database, pg_authid,
- * pg_auth_members, pg_shseclabel, pg_subscription). Every other catalog's row type is 10000 or above.
- */
-export const ROW_OIDS = new Set([2249, 2287, 71, 75, 81, 83, 1248, 2842, 2843, 4066, 6101, 210, 270, 272, 273]);
 
 /** A built-in type's kind and its array delimiter; undefined for a type the database created. One object per oid, since every field of every result asks (`fits`). */
 export function builtin(oid: number): { readonly kind: Kind; readonly delim: string } | undefined {

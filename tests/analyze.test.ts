@@ -8,7 +8,6 @@ import { DatabaseSync } from "node:sqlite";
 import { connect, createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { Session } from "../src/analyze.ts";
 import { engine, type Connection } from "../src/engine.ts";
 import { compiledText, moduleInputOf, sqlModule } from "../src/loader.ts";

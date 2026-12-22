@@ -157,7 +157,7 @@ export type ModuleInput = {
   allowNestedArrays: boolean;
 };
 
-/** The compiled statement without the file's trailing blank lines: the module's `sql`. The comment naming the file is added where the statement is sent (src/execute.ts, `sentText`). */
+/** The compiled statement without the file's trailing blank lines: the module's `sql`. The comment naming the file is added where the statement is sent (src/statement.ts, `sent`). */
 export function compiledText(m: ModuleInput): string {
   return trimmedStatement(m.analysis.rewritten.sql);
 }

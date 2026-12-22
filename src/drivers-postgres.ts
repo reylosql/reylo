@@ -34,7 +34,7 @@ export async function fromTexts(q: Q, rows: Texts, fields: readonly Field[], key
 const ALIKE = [[21, 23, 26], [700, 701], [114, 3802], [1005, 1007, 1028], [1021, 1022], [199, 3807]];
 
 /** The columns `q` converts whose built-in type is not the one it was built with, by name: a migration retyped them. A client that names no type (0) says nothing of one. */
-export const retypedColumns = (q: Q, fields: readonly Field[]): string[] =>
+const retypedColumns = (q: Q, fields: readonly Field[]): string[] =>
   !q.oids
     ? []
     : columnNames(q).flatMap((name, i) => {

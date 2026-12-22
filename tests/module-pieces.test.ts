@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Decimal } from "decimal.js";
 import { planOf, type Codecs } from "../src/codecs.ts";
-import type { Dialect, QueryDefinition } from "../src/definition.ts";
+import type { QueryDefinition } from "../src/definition.ts";
 import { engine } from "../src/engine.ts";
 import type { EngineType, JsonSchema } from "../src/engine-type.ts";
 import { defineQuery } from "../src/index.ts";

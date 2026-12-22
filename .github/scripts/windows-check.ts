@@ -44,12 +44,13 @@ writeFileSync(join(project, "tsconfig.json"), JSON.stringify({
 writeFileSync(join(project, "queries", "get_user.sql"), "select id, name from users where id = :id");
 writeFileSync(join(project, "src", "main.ts"), [
   `import { DatabaseSync } from "node:sqlite";`,
+  `import { reylo } from "reylo/node-sqlite";`,
   `import getUser from "../queries/get_user.sql";`,
-  `const db = new DatabaseSync(":memory:");`,
-  `const user = getUser.runSync(db, { id: 1 });`,
+  `const db = reylo(new DatabaseSync(":memory:"));`,
+  `const user = db.run(getUser, { id: 1 });`,
   `const name: string | undefined = user?.name;`,
   `// @ts-expect-error: the parameter is a number`,
-  `getUser.runSync(db, { id: "one" });`,
+  `db.run(getUser, { id: "one" });`,
   `// @ts-expect-error: no such column`,
   `user?.nope;`,
   `console.log(name);`,

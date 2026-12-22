@@ -4,7 +4,7 @@
 // that imports `effect`, an optional peer dependency, so an app without Effect loads none of it.
 //
 // Effect SQL calls each driver itself, with its own settings, so Reylo cannot hand the driver its
-// per-query decoding as it does on the driver's own client (src/decode.ts and its siblings). Each
+// per-query decoding as it does on the driver's own client (src/drivers-*.ts). Each
 // Effect client is reached where it keeps what Reylo needs:
 //
 // - MySQL (`@effect/sql-mysql2`): the connection keeps mysql2's PoolConnection on `conn`, which
@@ -14,11 +14,11 @@
 // - Postgres (`@effect/sql-pg`): Effect's own client of the wire protocol reads every result in
 //   the binary format and decodes it with its own codecs; its `queryTextValues` reads one statement's
 //   columns in the text format instead, each value the server's text, which Reylo decodes as it
-//   does pg's (src/decode.ts).
+//   does pg's (src/drivers-postgres.ts).
 // - SQLite (`@effect/sql-sqlite-node`, `-sqlite-bun`, `-sqlite-do`, `-d1`, `-libsql`): each
 //   driver turns a storage class into a JavaScript value in native code, as on its own client, so
 //   Reylo normalizes the rows Effect's statement returns, by the driver's own column names as
-//   `.run()` reads them (src/decode-sqlite.ts), with Effect's
+//   `.run()` reads them (src/drivers-sqlite.ts), with Effect's
 //   `SafeIntegers` on for the statement on the two clients that read it, so that an INTEGER past
 //   2^53 comes back exact, and with no `CurrentTransformer`, which would rewrite the statement.
 //
@@ -272,7 +272,7 @@ function mysqlError(error: Error & { errno?: unknown; sqlMessage?: unknown }): S
 }
 
 /**
- * The client `.run()` takes for a SQLite statement on Effect SQL (src/decode-sqlite.ts): each
+ * The client `.run()` takes for a SQLite statement on Effect SQL (src/drivers-sqlite.ts): each
  * statement through the client's own `unsafe`, read whole as the driver returned it, in the
  * Effect's context, so that inside `withTransaction` it runs on the transaction's connection. A
  * failed statement rejects with Effect's `SqlError`.
@@ -298,7 +298,7 @@ type PgText = {
 };
 
 /**
- * The client `.run()` takes for a Postgres statement on Effect SQL (src/decode.ts): each statement
+ * The client `.run()` takes for a Postgres statement on Effect SQL (src/drivers-postgres.ts): each statement
  * through the client's `queryTextValues`, in the Effect's context, so that inside `withTransaction`
  * it runs on the transaction's connection. What Reylo learns of the database's own types it keeps
  * under the client.

@@ -26,7 +26,7 @@ const isPgClient = (c: unknown): c is Any => has(c, "connect", "query") && typeo
 const isPostgresJs = (c: unknown): c is Any => has(c, "unsafe", "reserve", "begin") && typeof (c as Any).commitDistributed !== "function";
 
 /**
- * A `mysql2` pool or connection, through its promise API, as src/decode-mysql.ts reads one: the
+ * A `mysql2` pool or connection, through its promise API, as src/drivers-mysql.ts reads one: the
  * callback API's objects have `promise()`, the promise API's don't. mariadb's have `batch`.
  */
 function mysql2Promise(c: unknown): Any | undefined {
