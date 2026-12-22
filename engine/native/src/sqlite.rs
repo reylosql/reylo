@@ -547,6 +547,34 @@ impl ReadableFile {
     pub fn open(&self) -> rusqlite::Result<rusqlite::Connection> {
         self.0.open()
     }
+
+    /// How the file stands now: while it stands so, no commit has changed its schema and no other
+    /// file is in its place, so SQLite need not parse the schema again. None where that can't be
+    /// told: another connection holds the file locked, or the system keeps no change time (Windows),
+    /// where a file put in its place with its size, modification time and count would pass for it.
+    /// SQLite is asked over a connection of its own, closed at once, since a commit in WAL mode is
+    /// one by the log's index, which no file's times tell. Internal to `reylo-build`.
+    #[doc(hidden)]
+    #[cfg(not(target_family = "wasm"))]
+    pub fn stands(&self) -> Option<Stands> {
+        let file = self.0.leads().filter(|(_, stood)| stood.is_some_and(|(_, _, changed)| changed.is_some()))?;
+        let db = self.0.connect().ok()?;
+        db.busy_timeout(std::time::Duration::ZERO).ok()?;
+        // Read from the file's header, which leaves the schema unparsed.
+        let version = db.query_row(crate::engines::sqlite::schema_fingerprint::STAMP_QUERY, [], |row| row.get(0)).ok()?;
+        Some(Stands { file, version })
+    }
+}
+
+/// How a database file stood ([`ReadableFile::stands`]).
+#[doc(hidden)]
+#[cfg(not(target_family = "wasm"))]
+#[derive(PartialEq, Eq)]
+pub struct Stands {
+    /// Where the path led and how the file there stood, since a file put in its place may count as many changes.
+    file: (std::path::PathBuf, Stood),
+    /// SQLite's count of the changes to the file's schema.
+    version: i64,
 }
 
 impl File {
@@ -567,6 +595,19 @@ impl File {
             #[cfg(not(target_family = "wasm"))]
             led: std::cell::RefCell::new(None),
         }
+    }
+
+    /// A new connection to the file itself, read-only, over which nothing was read yet.
+    fn connect(&self) -> rusqlite::Result<Db> {
+        Db::open_with_flags(self.uri.as_deref().unwrap_or(&self.path), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI)
+    }
+
+    /// Where the path leads, its links resolved, and how the file there stands ([`stood`]).
+    #[cfg(not(target_family = "wasm"))]
+    fn leads(&self) -> Option<(std::path::PathBuf, Stood)> {
+        let led = std::fs::canonicalize(&self.path).ok()?;
+        let stood = stood(&led);
+        Some((led, stood))
     }
 
     /// The database, read-only; `:memory:` is an empty one.
@@ -598,11 +639,8 @@ impl File {
             None => {
                 // Read before the open, so that a link pointed elsewhere meanwhile costs an open and no more.
                 #[cfg(not(target_family = "wasm"))]
-                self.led.replace(std::fs::canonicalize(&self.path).ok().map(|led| {
-                    let stood = stood(&led);
-                    (led, stood)
-                }));
-                Db::open_with_flags(self.uri.as_deref().unwrap_or(&self.path), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI)?
+                self.led.replace(self.leads());
+                self.connect()?
             }
         };
         // A database in WAL mode keeps its index in shared memory, the `-shm` file mapped, which
