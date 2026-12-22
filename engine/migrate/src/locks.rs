@@ -4570,7 +4570,7 @@ mod tests {
 
     /// A MySQL file whose statement gave up waiting for a lock runs again, but not once a change of it
     /// is in place: a backup that starts during a trigger's swap holds back the statement after its
-    /// `alter table`.
+    /// `alter table`. Nor does a data change whose rollback isn't known to have undone it all.
     #[tokio::test(flavor = "current_thread")]
     async fn a_change_mysql_committed_runs_once_whatever_waits_after_it() {
         fn waits(sql: &str, on: &str) -> Result<Vec<crate::db::Row>, Error> {
@@ -4579,18 +4579,29 @@ mod tests {
                 false => Ok(vec![]),
             }
         }
-        async fn alters(answer: fn(&str) -> Result<Vec<crate::db::Row>, Error>, sql: &str) -> usize {
+        async fn runs(answer: fn(&str) -> Result<Vec<crate::db::Row>, Error>, sql: &str, first: &str) -> usize {
             let sent = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
             let mut db = Db::Host(Box::new(Scripted { sent: sent.clone(), answer }));
             let m = crate::commands::Migration { name: "20261027100000_swap.sql".into(), time: String::new(), path: Default::default(), sql: sql.into() };
             assert!(crate::commands::run(&mut db, &m).await.is_err());
             let sent = sent.lock().unwrap();
-            sent.iter().filter(|s| s.starts_with("alter table")).count()
+            sent.iter().filter(|s| s.starts_with(first)).count()
+        }
+        fn counted(sql: &str, count: &str) -> Result<Vec<crate::db::Row>, Error> {
+            match sql {
+                "select @@warning_count" if count.is_empty() => Err(Error::new("Connection lost".into())),
+                "select @@warning_count" => Ok(vec![crate::db::Row::new(vec!["n".into()], vec![Some(count.into())])]),
+                _ => waits(sql, "update"),
+            }
         }
         let swap = "lock tables users write;\nalter table users add column n int;\ndrop trigger users_touch;\ncreate trigger users_touch before update on users for each row set new.n = 1;\nunlock tables;\n";
-        assert_eq!(alters(|sql| waits(sql, "drop trigger"), swap).await, 1);
-        assert_eq!(alters(|sql| waits(sql, "alter table"), swap).await, 10);
-        assert_eq!(alters(|sql| waits(sql, "alter table"), "alter table users add column n int").await, 10);
+        assert_eq!(runs(|sql| waits(sql, "drop trigger"), swap, "alter table").await, 1);
+        assert_eq!(runs(|sql| waits(sql, "alter table"), swap, "alter table").await, 10);
+        assert_eq!(runs(|sql| waits(sql, "alter table"), "alter table users add column n int", "alter table").await, 10);
+        let data = "insert into log values (1);\nupdate users set n = 1;\n";
+        assert_eq!(runs(|sql| counted(sql, "0"), data, "insert").await, 10);
+        assert_eq!(runs(|sql| counted(sql, "1"), data, "insert").await, 1);
+        assert_eq!(runs(|sql| counted(sql, ""), data, "insert").await, 1);
     }
 
     /// An index built beside the rest is the answer itself: InnoDB's ids, which MySQL leaves unanswered

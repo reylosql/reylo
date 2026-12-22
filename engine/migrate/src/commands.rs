@@ -1738,12 +1738,15 @@ async fn run_undone(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, ap
     }
 }
 
-/// Whether MySQL's rollback, just run, left rows in place: those written to a table of an engine without
-/// transactions, as MyISAM's, of which it warns (1196). The warnings are counted, since a session's
-/// `max_error_count` can drop their text. A server that can't count them, as Vitess (PlanetScale's
-/// MySQL), has no such table.
+/// Whether MySQL's rollback, just run, may have left rows in place: those written to a table of an engine
+/// without transactions, as MyISAM's, of which it warns (1196). The warnings are counted, since a
+/// session's `max_error_count` can drop their text, and by the variable, since Vitess (PlanetScale's
+/// MySQL) can't read `show count(*) warnings`. A count that can't be read is no word that none stayed.
 async fn rollback_left_rows(db: &mut Db) -> bool {
-    matches!(db.rows("show count(*) warnings").await, Ok(rows) if rows.first().and_then(|r| r.first()) != Some("0"))
+    match db.rows("select @@warning_count").await {
+        Ok(rows) => rows.first().and_then(|r| r.first()) != Some("0"),
+        Err(_) => true,
+    }
 }
 
 /// How long a statement of a migration waits for a lock before it gives up: while it waits, every
