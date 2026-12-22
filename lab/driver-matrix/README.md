@@ -9,7 +9,7 @@ node typecheck/check.ts     # the type check alone; writes typecheck/results.jso
 node compare.ts [file]      # the last run's rows beside RESULTS.md's, or an earlier one's: git show <commit>:lab/driver-matrix/RESULTS.md > .out/before.md
 ```
 
-`node runner.ts` with no `--only` rewrites RESULTS.md, so take the earlier one from git before comparing.
+`node runner.ts` with no `--only` rewrites RESULTS.md, so take the earlier one from git before comparing. With `--merge` beside `--only`, which takes several substrings with commas between, the jobs that ran replace their rows in the recorded results, and the others keep the rows of the last run in `.out/`.
 
 Each job runs in its own process: Node 26.7.0 by default, Node 24.19.0 for the second node:sqlite job, Bun 1.4.4 for Bun.sql and bun:sqlite. The jobs call those binaries directly rather than through nub, because nub adds polyfills (a global `WebSocket`, for one) that a user's plain Node does not have. The binaries can be changed with `DM_NODE26`, `DM_NODE24` and `DM_BUN`.
 
@@ -126,6 +126,18 @@ Visibility is always checked with a raw count through the driver, never through 
 
 The Neon proxy creates a `neon_control_plane` schema in the database it fronts, so it has a Postgres container of its own instead of the shared server. The connection string names the host `db.localtest.me`, which the proxy uses as the endpoint name. That host does not resolve here, and it does not need to, because `fetchEndpoint` and `wsProxy` send every request to 127.0.0.1:54444.
 
+## Run (2026-12-22): the last of the calls nobody awaited
+
+Against src/ at 3e3d2bbd6, which fixes what the run below puts down to Reylo, the Turso, Bun, mariadb and postgres.js jobs ran again and replaced their rows; the others' are the run's below, at 096fb51e1. [RESULTS.md](RESULTS.md) holds both: 10675 rows, 10404 pass, 64 fail, 9 unsupported, 73 documented, 122 skip and 3 not run. None of the 64 is Reylo's: 56 are mysql2 3.15.3's and 2.3.3's TIME fraction, 6 Slonik's, 1 Turso 0.6.1's and 1 PlanetScale's, which only some runs have.
+
+| Rows | Result | Diagnosis |
+| --- | --- | --- |
+| Bun.sql on a SQLite file inside BEGIN/COMMIT by hand, S16g and S16i; mariadb 3.5.4 and 3.4.5, S16k | pass | As fixed |
+| Turso 0.8.3 and 0.7.2 `db.transactionAsync(fn)`, S16h | documented | The database works on after it. The first of the nested transaction's two inserts is left, as by the driver's own nested one |
+| postgres.js 4.1.1 `sql.reserve()`, S16h | documented | As 4.2.0 and 3.4.9: which of them leave something turns on timing |
+
+On Bun 1.4.3 the three `sql.reserve()` rows pass again, and S11b alone fails (7 rows), as that Bun cannot decode an instant before 1 AD.
+
 ## Run (2026-12-22): calls nobody awaited
 
 Against src/ at 096fb51e1, which holds the fixes to what the run below found, on the same servers and versions: 10675 rows, 10399 pass, 72 fail, 9 unsupported, 70 documented, 122 skip and 3 not run. S16h to S16k are new. Every row the run below puts down to Reylo passes, but S16g on Bun.sql over a SQLite file. mariadb 2.5.6's callback Pool now lends a connection, which names its columns, and passes everything.
@@ -222,7 +234,7 @@ Everything else passed on the first run, including every transaction shape liste
 
 ## Re-run
 
-The re-run tested src/execute.ts c46b8b73fe74 and src/index.ts 0dac6252558a, after the orchestrator's fixes for the three Reylo failures: 46 jobs, 179 client shapes and 2913 rows. The results are 2868 pass, 2 fail, 39 unsupported and 4 not run. A run over src/execute.ts 3292aea4ccac, which changes only the client types (see the type check below), gives the same rows. The run after it adds better-sqlite3 11.10.0 on Node 24 from a source build (below): 46 jobs and 2933 rows, with 2889 pass, 2 fail, 39 unsupported and 3 not run. The last run, over src/execute.ts 332f629f3f63, where `run` returns a promise on every client and `runSync` is new, gives the same counts. [RESULTS.md](RESULTS.md) has every row.
+The re-run tested src/execute.ts c46b8b73fe74 and src/index.ts 0dac6252558a, after the fixes for the three Reylo failures: 46 jobs, 179 client shapes and 2913 rows. The results are 2868 pass, 2 fail, 39 unsupported and 4 not run. A run over src/execute.ts 3292aea4ccac, which changes only the client types (see the type check below), gives the same rows. The run after it adds better-sqlite3 11.10.0 on Node 24 from a source build (below): 46 jobs and 2933 rows, with 2889 pass, 2 fail, 39 unsupported and 3 not run. The last run, over src/execute.ts 332f629f3f63, where `run` returns a promise on every client and `runSync` is new, gives the same counts. [RESULTS.md](RESULTS.md) has every row.
 
 | Rows | Result | Diagnosis |
 | --- | --- | --- |
@@ -248,7 +260,7 @@ One change was needed: Bun 1.4's MySQL adapter refuses to fetch the server's RSA
 
 ## Re-run (2026-10-12): binary, array and JSON parameters
 
-S1c to S1f are new, after the coordinator measured drivers that corrupt or refuse a parameter of a type Reylo declares. Each ran in the same environment as the re-run of 2026-10-11 (Node 26.11.1 and 24.21.0, Bun 1.4.3, colima, a throwaway Postgres 18 through `DM_PG_URL`). S1c and S1d first ran against src/execute.ts at 9fdb724, S1e and S1f against 0d82fea, the first version of the fix:
+S1c to S1f are new, after drivers were measured that corrupt or refuse a parameter of a type Reylo declares. Each ran in the same environment as the re-run of 2026-10-11 (Node 26.11.1 and 24.21.0, Bun 1.4.3, colima, a throwaway Postgres 18 through `DM_PG_URL`). S1c and S1d first ran against src/execute.ts at 9fdb724, S1e and S1f against 0d82fea, the first version of the fix:
 
 | Rows | Result | Diagnosis |
 | --- | --- | --- |
@@ -282,15 +294,15 @@ Reylo now binds a JSON parameter's value as its JSON text (to postgres.js and Bu
 
 ## Re-run (2026-10-20): Reylo decodes every value
 
-S10 is new, since `run` sets every value's type itself on every driver (wiki/driver-decoding.md): one statement per dialect over a `typed` table added to each seed, with values every driver reads exactly (Bun.sql keeps a timestamp's milliseconds, not its microseconds, and throws on a NULL inside an `int4[]`), compared value by value with its JavaScript type. It ran against src/ at 2a111c9 and its successors on Node 26.11.1 and 24.21.0, Bun 1.4.3 and Miniflare 4.20260730.0, with the containers in colima (Docker 29.5.2) and a throwaway Postgres 18.6 standing in for the shared Postgres 14 (`DM_PG_URL`): 47 jobs and 3681 rows, with 3628 pass, 2 fail (PlanetScale's simulator, as before), 48 unsupported and 3 not run, and 30 of 97 control rows failing as designed. All 172 S10 rows pass, on every version, shape and target, mariadb 2.5.6 included. [compare.ts](compare.ts) against the RESULTS.md before it: every row that was there has the result it had. The three new failing control rows are S10 on the PGlite wrappers of `control/pg`: a client of no driver's shape is called as it is, and its values are its own, which S10 catches.
+S10 is new, since `run` sets every value's type itself on every driver: one statement per dialect over a `typed` table added to each seed, with values every driver reads exactly (Bun.sql keeps a timestamp's milliseconds, not its microseconds, and throws on a NULL inside an `int4[]`), compared value by value with its JavaScript type. It ran against src/ at 2a111c9 and its successors on Node 26.11.1 and 24.21.0, Bun 1.4.3 and Miniflare 4.20260730.0, with the containers in colima (Docker 29.5.2) and a throwaway Postgres 18.6 standing in for the shared Postgres 14 (`DM_PG_URL`): 47 jobs and 3681 rows, with 3628 pass, 2 fail (PlanetScale's simulator, as before), 48 unsupported and 3 not run, and 30 of 97 control rows failing as designed. All 172 S10 rows pass, on every version, shape and target, mariadb 2.5.6 included. [compare.ts](compare.ts) against the RESULTS.md before it: every row that was there has the result it had. The three new failing control rows are S10 on the PGlite wrappers of `control/pg`: a client of no driver's shape is called as it is, and its values are its own, which S10 catches.
 
 Two run-time faults the scenario found on its first run were fixed before that run: on `mariadb/callback` the rows carry no `meta` (it is the callback's third argument), and mariadb 2's columns have no `isSet()`, so a SET stayed an array and, on the callback API, a DATETIME kept its space; Reylo now takes those columns from the module's kinds. And a synchronous SQLite client whose statement answers through a promise (a control) came back as no rows instead of being refused by `runSync`.
 
-Since the same day a 64-bit integer is a BigInt, an instant its ISO 8601 text in UTC, and a MySQL TINYINT(1) or BIT(1) a boolean (wiki/driver-decoding.md), and S10 expects them: the Postgres `big` is `9007199254740993n` and `stamp` `"2026-10-20T08:00:00.123Z"` (Bun.sql's Date to its millisecond, which the fixture's value has), the MySQL `big` and `ubig` `-9007199254740993n` and `18446744073709551615n`, and its `flag` and `bit1` `true`. Its first run found that mariadb 2.5.6, which has no native BigInt by default, returned the BIGINT rounded, which Reylo refused on its 14 S10 rows; Reylo now passes mariadb 2's own `supportBigInt` and `bigNumberStrings` per query too. The run after it, on Node 26.11.1 and 24.22.0, Bun 1.4.3 and Miniflare 4.20260730.0, colima (Docker 29.5.2) and a throwaway Postgres 18.6, wrote [RESULTS.md](RESULTS.md): 47 jobs and 3681 rows, 3628 pass, 2 fail (PlanetScale's simulator, as before), 48 unsupported and 3 not run, and 30 of 97 control rows failing as designed, every row with the result it had in the RESULTS.md before it ([compare.ts](compare.ts)).
+Since the same day a 64-bit integer is a BigInt, an instant its ISO 8601 text in UTC, and a MySQL TINYINT(1) or BIT(1) a boolean, and S10 expects them: the Postgres `big` is `9007199254740993n` and `stamp` `"2026-10-20T08:00:00.123Z"` (Bun.sql's Date to its millisecond, which the fixture's value has), the MySQL `big` and `ubig` `-9007199254740993n` and `18446744073709551615n`, and its `flag` and `bit1` `true`. Its first run found that mariadb 2.5.6, which has no native BigInt by default, returned the BIGINT rounded, which Reylo refused on its 14 S10 rows; Reylo now passes mariadb 2's own `supportBigInt` and `bigNumberStrings` per query too. The run after it, on Node 26.11.1 and 24.22.0, Bun 1.4.3 and Miniflare 4.20260730.0, colima (Docker 29.5.2) and a throwaway Postgres 18.6, wrote [RESULTS.md](RESULTS.md): 47 jobs and 3681 rows, 3628 pass, 2 fail (PlanetScale's simulator, as before), 48 unsupported and 3 not run, and 30 of 97 control rows failing as designed, every row with the result it had in the RESULTS.md before it ([compare.ts](compare.ts)).
 
 ## Re-run (2026-10-20): the round-trip rule
 
-S11 and S11b are new, for the round-trip rule: a parameter takes what `run` returns for its SQL type, on every driver (wiki/driver-decoding.md). S11 reads the `typed` row as S10 does and passes it back into a statement that compares every column with a parameter, each parameter of the type the engine gives it (`ROUND_TRIP` in [lib/harness.ts](lib/harness.ts), the pairs tests/render.test.ts pins); S11b passes back the instants past 9999 and before 1. They first ran against main's src/ of 2026-10-20, where these rows failed:
+S11 and S11b are new, for the round-trip rule: a parameter takes what `run` returns for its SQL type, on every driver. S11 reads the `typed` row as S10 does and passes it back into a statement that compares every column with a parameter, each parameter of the type the engine gives it (`ROUND_TRIP` in [lib/harness.ts](lib/harness.ts), the pairs tests/render.test.ts pins); S11b passes back the instants past 9999 and before 1. They first ran against main's src/ of 2026-10-20, where these rows failed:
 
 | Rows | Result before the fix | Diagnosis |
 | --- | --- | --- |
@@ -302,7 +314,7 @@ Reylo now writes an extended or BC year in Postgres's own form (`10000-…`, `00
 
 Since the evening of 2026-10-20 a `timestamptz` parameter takes only the string that names its zone, which `.run()` returns, and no `Date`, so S1h binds `"2026-01-02T03:04:05.006Z"` and checks that a `Date` for a `timestamptz` is refused before the driver is called, as one for a `date` is, and S1f binds a `timestamptz[]` of strings; S1h's name changed with it, so its rows are recorded under the new name, each with the result it had, and the counts are as above.
 
-`scripts/gates.sh` runs every job and `node compare.ts` after them, the container jobs when Docker or colima is there; `node runner.ts --only <id>` runs one job, and `node compare.ts` compares whatever `.out/` holds.
+`node runner.ts --only <id>` runs one job, and `node compare.ts` compares whatever `.out/` holds.
 
 ## Re-run (2026-10-20): Turso's new engine
 
@@ -310,7 +322,7 @@ The Turso jobs are new, since Reylo's run time supports Turso's new engine, `@tu
 
 | Rows | Result before the fix | Diagnosis |
 | --- | --- | --- |
-| 0.6.1, 0.7.2 and 0.8.3, the Database and the Transaction | `run()` never settled | The Database has `all()` and `exec()`, so Reylo took it for sqlite3's and called `db.all(text, values, callback)`, whose callback Turso never calls (wiki/structured-params/positions.md, S1) |
+| 0.6.1, 0.7.2 and 0.8.3, the Database and the Transaction | `run()` never settled | The Database has `all()` and `exec()`, so Reylo took it for sqlite3's and called `db.all(text, values, callback)`, whose callback Turso never calls |
 | 0.4.4, the Database | `run()` rejected with "not implemented" | It has no `all()`, so Reylo took it for a synchronous database and read its statement's `reader`, which 0.4 has not implemented |
 | every release, the compat Database | `runSync` refused it | It has `batch()`, which Reylo took for D1's |
 | every release, any statement that reads a table | "The database changed after …: t.id was INTEGER … and is now integer" | Turso's engine gives a declared type as written, where SQLite's `pragma_table_xinfo` upper-cases the names it knows, and the freshness check compared the text exactly (S2) |
@@ -323,7 +335,7 @@ The mariadb jobs run on MySQL 8.4 alone: the matrix checks Reylo's run time on M
 
 ## Re-run (2026-10-20): SQLite's built JSON
 
-S10j is new, after the engine typed the JSON a SQLite statement builds as that JSON, which the run time parses (wiki/driver-decoding.md). It passes on every SQLite job (every better-sqlite3 line, `node:sqlite` on both Nodes, `bun:sqlite`, Bun.sql's SQLite, every libSQL, Turso's engine 0.6.1, 0.7.2 and 0.8.3 through both its APIs, sqlite3, the sqlite wrapper and D1) but Turso's engine 0.4.4, which answers `json_group_array` over no rows with NULL where SQLite and Turso 0.6 and later answer `[]`: its three shapes skip S10j ([drivers/turso.ts](drivers/turso.ts)). The run, on Node 26.11.1 and 24.22.0, Bun 1.4.3 and Miniflare 4.20260730.0, with the containers in colima and a throwaway Postgres 18 standing in for the shared Postgres 14 (`DM_PG_URL`), wrote [RESULTS.md](RESULTS.md): 3805 rows, with 3737 pass, 2 fail (PlanetScale's simulator, as before), 51 unsupported, 12 skip and 3 not run, and 36 of 105 control rows failing as designed (the synchronous SQLite control's S10j passes, since its statements answer at once). [compare.ts](compare.ts) against the RESULTS.md before it: 3844 rows over 52 jobs, and the 43 that differ are S10j's, new.
+S10j is new, after the engine typed the JSON a SQLite statement builds as that JSON, which the run time parses. It passes on every SQLite job (every better-sqlite3 line, `node:sqlite` on both Nodes, `bun:sqlite`, Bun.sql's SQLite, every libSQL, Turso's engine 0.6.1, 0.7.2 and 0.8.3 through both its APIs, sqlite3, the sqlite wrapper and D1) but Turso's engine 0.4.4, which answers `json_group_array` over no rows with NULL where SQLite and Turso 0.6 and later answer `[]`: its three shapes skip S10j ([drivers/turso.ts](drivers/turso.ts)). The run, on Node 26.11.1 and 24.22.0, Bun 1.4.3 and Miniflare 4.20260730.0, with the containers in colima and a throwaway Postgres 18 standing in for the shared Postgres 14 (`DM_PG_URL`), wrote [RESULTS.md](RESULTS.md): 3805 rows, with 3737 pass, 2 fail (PlanetScale's simulator, as before), 51 unsupported, 12 skip and 3 not run, and 36 of 105 control rows failing as designed (the synchronous SQLite control's S10j passes, since its statements answer at once). [compare.ts](compare.ts) against the RESULTS.md before it: 3844 rows over 52 jobs, and the 43 that differ are S10j's, new.
 
 ## Run (2026-10-22): Drizzle
 
@@ -367,7 +379,7 @@ S11 on mariadb and PlanetScale now expects the DOUBLE's -0 to go back in as 0: b
 
 S11 on mariadb 2 expects the -0 to keep its sign again: Reylo writes the values itself where the driver has no `execute()`. mariadb 3's `execute()` and PlanetScale still send 0.
 
-The MySQL jobs ran on Node 26.13.1 and Bun 1.4.3, with the containers in colima (MySQL 8.4.13 and 8.0): every S10, S11 and S11d row passes but S10 and S11 on mysql2 3.15.3 and 2.3.3, whose TIME fraction fails as recorded, and S11d on PlanetScale 2.0, unsupported as every scenario with parameters is. [compare.ts](compare.ts) against the RESULTS.md before it, after a run of every job on this Mac with a throwaway Postgres 18 standing in for the shared Postgres 14 (`DM_PG_URL`): 7134 rows over 74 jobs, and the 121 that differ are the 83 new S11d rows and 38 this Mac changed: better-sqlite3 11.10.0 unbuilt (30), Bun 1.4.3's instants before 1 AD on Bun.sql and Drizzle over it (7), and one S12 timeout on Neon 0.9.5's HTTP client. [RESULTS.md](RESULTS.md) has the S11d rows added; every other row is as recorded.
+The MySQL jobs ran on Node 26.13.1 and Bun 1.4.3, with the containers in colima (MySQL 8.4.13 and 8.0): every S10, S11 and S11d row passes but S10 and S11 on mysql2 3.15.3 and 2.3.3, whose TIME fraction fails as recorded, and S11d on PlanetScale 2.0, unsupported as every scenario with parameters is. [compare.ts](compare.ts) against the RESULTS.md before it, after a run of every job with a throwaway Postgres 18 standing in for the shared Postgres 14 (`DM_PG_URL`): 7134 rows over 74 jobs, and the 121 that differ are the 83 new S11d rows and 38 the machine's own versions changed: better-sqlite3 11.10.0 unbuilt (30), Bun 1.4.3's instants before 1 AD on Bun.sql and Drizzle over it (7), and one S12 timeout on Neon 0.9.5's HTTP client. [RESULTS.md](RESULTS.md) has the S11d rows added; every other row is as recorded.
 
 ## Run (2026-12-15): integers on mysql2
 

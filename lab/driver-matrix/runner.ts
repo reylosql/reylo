@@ -1,6 +1,8 @@
 // Runs every driver job in its own process (Node 26.7 by default, Node 24.19 for the second
 // node:sqlite row, Bun for Bun.sql and bun:sqlite), a few at a time, and writes results.json and
-// RESULTS.md. Usage: node runner.ts [--only <substring>] [--jobs <n>]
+// RESULTS.md. Usage: node runner.ts [--only <substring>[,<substring>…] [--merge]] [--jobs <n>]
+// With --merge, the jobs --only picks run, and the results are written over every job, the others
+// from the rows their last run left in .out/.
 import { spawn } from "node:child_process";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -12,7 +14,8 @@ import type { Result } from "./lib/harness.ts";
 const root = new URL(".", import.meta.url).pathname;
 const repo = join(root, "../..");
 const argv = process.argv.slice(2);
-const only = argv.includes("--only") ? argv[argv.indexOf("--only") + 1] : undefined;
+const only = argv.includes("--only") ? argv[argv.indexOf("--only") + 1]!.split(",") : undefined;
+const merge = argv.includes("--merge");
 const parallel = argv.includes("--jobs") ? Number(argv[argv.indexOf("--jobs") + 1]) : Number(process.env.DM_JOBS ?? 4);
 const JOB_TIMEOUT = Number(process.env.DM_JOB_TIMEOUT ?? 300000);
 
@@ -205,14 +208,16 @@ async function pool(jobs: Spec[], n: number): Promise<JobRun[]> {
   return results;
 }
 
-const selected = only ? specs.filter((s) => s.id.includes(only)) : specs;
+const selected = only ? specs.filter((s) => only.some((o) => s.id.includes(o))) : specs;
+const reported = merge ? specs : selected;
+if (merge) for (const s of specs) if (!existsSync(join(outDir, `${slug(s.id)}.jsonl`))) throw new Error(`--merge: ${s.id} left no rows in .out/; run it too`);
 console.log(`running ${selected.length} jobs, ${parallel} at a time`);
 const runs = await pool(selected, parallel);
 
 // Collect every record, and a row for each job that ended without finishing.
 const results: (Result & { control?: boolean; job: string })[] = [];
-for (const [i, spec] of selected.entries()) {
-  const run = runs[i]!;
+for (const spec of reported) {
+  const run = runs.find((r) => r.id === spec.id);
   const file = join(outDir, `${slug(spec.id)}.jsonl`);
   const lines = existsSync(file) ? readFileSync(file, "utf8").trim().split("\n").filter(Boolean) : [];
   let done = false;
@@ -221,8 +226,9 @@ for (const [i, spec] of selected.entries()) {
     if (r.done) done = true;
     else results.push({ ...r, job: spec.id, ...(spec.control ? { control: true } : {}) });
   }
-  const reported = lines.some((l) => l.includes('"scenario":"setup"'));
-  if (!done && !reported) {
+  const setUp = lines.some((l) => l.includes('"scenario":"setup"'));
+  if (!done && !setUp) {
+    if (!run) throw new Error(`--merge: ${spec.id} did not finish the last time it ran; run it too`);
     const why = run.timedOut ? `the process was killed after ${JOB_TIMEOUT / 1000} s` : `the process exited with ${run.signal ?? `code ${run.exit}`} before finishing`;
     const tail = run.stderr.trim().split("\n").slice(-3).join(" / ");
     results.push({ ...spec.meta, job: spec.id, shape: "(job)", scenario: "process", status: "fail", live: true, error: `${why}${tail ? `: ${tail}` : ""}` });
@@ -247,7 +253,7 @@ const meta = {
   src: { head, uncommittedChangesInSrc: dirty, tree },
   runtimes: { node26: NODE26, node24: NODE24, bun: BUN },
 };
-if (!only) writeFileSync(join(root, "results.json"), JSON.stringify({ ...meta, jobs: runs, results, typecheck }, null, 2) + "\n");
+if (!only || merge) writeFileSync(join(root, "results.json"), JSON.stringify({ ...meta, jobs: runs, results, typecheck }, null, 2) + "\n");
 
 // ---------------------------------------------------------------------------------------------
 // RESULTS.md
@@ -259,6 +265,7 @@ const count = (rs: typeof results, s: string) => rs.filter((r) => r.status === s
 const md: string[] = [];
 md.push("# Driver matrix results", "");
 md.push(`Generated ${meta.generated} by \`./run.sh\` against the working tree at ${head} (uncommitted changes in src/: ${dirty}; src/ is git tree ${tree}). The report and the diagnoses are in [README.md](README.md).`, "");
+if (merge) md.push(`Merged: ${runs.length} of the ${specs.length} jobs ran at this commit (\`--only ${only?.join(",")} --merge\`), and the others' rows are from their last run before it.`, "");
 md.push(`${real.length} rows: ${count(real, "pass")} pass, ${count(real, "fail")} fail, ${count(real, "unsupported")} unsupported (reylo refuses them with its own TypeError, as its contract says), ${count(real, "documented")} documented (a call nobody awaited outlived the app's rollback, as the docs say it may), ${count(real, "skip")} skip, ${count(real, "not run")} not run. Failing controls: ${count(controls, "fail")} of ${controls.length} control rows fail, as designed.`, "");
 
 md.push("## Per job", "");
@@ -326,7 +333,7 @@ md.push("## Every row", "");
 md.push("| Package@version | Runtime | Target | Shape | Adapter | Scenario | Result | Error or detail |", "| --- | --- | --- | --- | --- | --- | --- | --- |");
 for (const r of real) md.push(`| ${cell(`${r.pkg}@${r.version}`)} | ${cell(r.runtime)} | ${cell(r.target)} | ${cell(r.shape)} | ${r.adapter ? `reylo/${r.adapter}` : ""} | ${cell(r.scenario)} | ${r.status === "pass" ? "pass" : r.status.toUpperCase()} | ${cell(r.error ?? r.detail ?? "")} |`);
 md.push("");
-if (!only) writeFileSync(join(root, "RESULTS.md"), md.join("\n"));
+if (!only || merge) writeFileSync(join(root, "RESULTS.md"), md.join("\n"));
 
 console.log(`\n${real.length} rows: ${count(real, "pass")} pass, ${count(real, "fail")} fail, ${count(real, "unsupported")} unsupported, ${count(real, "documented")} documented, ${count(real, "skip")} skip, ${count(real, "not run")} not run; controls ${count(controls, "fail")}/${controls.length} failing as designed`);
-if (only) console.log("(--only: results.json and RESULTS.md were not rewritten)");
+if (only && !merge) console.log("(--only: results.json and RESULTS.md were not rewritten)");
