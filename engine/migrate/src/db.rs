@@ -289,6 +289,15 @@ pub(crate) enum Ran {
     Broke(Error, Breach),
 }
 
+impl Ran {
+    /// The error, whatever the failure left.
+    pub(crate) fn into_error(self) -> Error {
+        match self {
+            Ran::Waited(e) | Ran::Failed(e) | Ran::Partly(e) | Ran::Broke(e, _) => e,
+        }
+    }
+}
+
 /// How far a MySQL script has gone, which every failure in it is told by: one with the session as the
 /// script found it is [`Ran::Failed`]; one once a statement of it has run, a check after it included,
 /// or while a change's mode is still the session's, is [`Ran::Partly`].
@@ -296,6 +305,9 @@ pub(crate) enum Ran {
 struct Progress {
     /// Whether a statement of the script has run.
     ran: bool,
+    /// Whether one that commits by itself has, which nothing after it undoes. A `lock tables` commits
+    /// too, but changes nothing.
+    committed: bool,
     /// The session's own mode, while a change's is set in its place.
     mode: Option<String>,
 }
@@ -305,6 +317,16 @@ impl Progress {
         match self.ran || self.mode.is_some() {
             true => Ran::Partly(e),
             false => Ran::Failed(e),
+        }
+    }
+
+    /// A migration's failure, by its error's code ([`failed`]), but where the script has already left
+    /// something: a change it committed before a lock it gave up waiting for, or the session's mode.
+    fn told(&self, e: Error) -> Ran {
+        match failed(e, Dialect::Mysql) {
+            Ran::Waited(e) if self.committed => Ran::Partly(e),
+            ran if self.mode.is_some() => Ran::Partly(ran.into_error()),
+            ran => ran,
         }
     }
 }
@@ -1032,16 +1054,12 @@ impl Db {
         // Aurora DSQL runs no two DDL statements in one transaction, which a script sent whole is.
         #[cfg(feature = "cli")]
         if self.is_dsql() {
-            return crate::dsql::run_statements(self, sql).await.map_err(|ran| match ran {
-                Ran::Waited(e) | Ran::Failed(e) | Ran::Partly(e) | Ran::Broke(e, _) => e,
-            });
+            return crate::dsql::run_statements(self, sql).await.map_err(Ran::into_error);
         }
         if self.dialect() != Dialect::Mysql {
             return self.exec(sql).await;
         }
-        self.mysql_script(sql).await.map_err(|ran| match ran {
-            Ran::Waited(e) | Ran::Failed(e) | Ran::Partly(e) | Ran::Broke(e, _) => e,
-        })
+        self.mysql_script(sql).await.map_err(Ran::into_error)
     }
 
     /// Runs a script as [`Db::script`] does, telling how a failure leaves the session on MySQL: as the
@@ -1056,6 +1074,11 @@ impl Db {
     }
 
     async fn mysql_script(&mut self, sql: &str) -> Result<(), Ran> {
+        self.mysql_run(sql).await.map_err(|(e, at)| at.failed(e))
+    }
+
+    /// Runs a MySQL script, a statement at a time; a failure comes with how far it went.
+    async fn mysql_run(&mut self, sql: &str) -> Result<(), (Error, Progress)> {
         let (mut locked, mut at) = (false, Progress::default());
         for statement in crate::sql::split_statements(sql, Dialect::Mysql) {
             let ran = async {
@@ -1076,14 +1099,11 @@ impl Db {
                 }
                 None => Ok(()),
             };
-            let failure = match (ran, back) {
-                (Ok(()), Ok(())) => None,
-                (Err(e), _) | (Ok(()), Err(e)) => Some(at.failed(e)),
-            };
-            if let Some(failure) = failure {
+            if let Err(e) = ran.and(back) {
                 self.unlock(locked).await;
-                return Err(failure);
+                return Err((e, at));
             }
+            at.committed |= crate::sql::kind_of(&statement, Dialect::Mysql) == crate::sql::Kind::Commits && !crate::sql::locks_tables(&statement);
             locked = (locked || crate::sql::locks_tables(&statement)) && !crate::sql::unlocks_tables(&statement);
         }
         Ok(())
@@ -1267,61 +1287,12 @@ impl Db {
     /// other failure: it changed nothing, so the file can run again ([`failed`]).
     pub(crate) async fn script_or_wait(&mut self, sql: &str) -> Result<(), Ran> {
         let sql = unmarked(sql);
+        if self.dialect() == Dialect::Mysql {
+            return self.mysql_run(sql).await.map_err(|(e, at)| at.told(e));
+        }
         match self {
             #[cfg(feature = "cli")]
             Db::Postgres(client, _) => client.batch_execute(sql).await.map_err(|e| failed(pg_error(e), Dialect::Postgres)),
-            #[cfg(feature = "cli")]
-            Db::Mysql(_) => {
-                let mut locked = false;
-                for statement in crate::sql::split_statements(sql, Dialect::Mysql) {
-                    let restore = match crate::sql::alters_table(&statement) {
-                        true => match self.make_strict().await {
-                            Ok(restore) => restore,
-                            Err(e) => {
-                                self.unlock(locked).await;
-                                return Err(Ran::Failed(e));
-                            }
-                        },
-                        false => None,
-                    };
-                    let (mut ran, mut refused, mut text) = (Ok(()), None, statement.text.as_str());
-                    while !text.is_empty() && ran.is_ok() && refused.is_none() {
-                        match crate::held::next(self, text).await {
-                            Ok((one, rest)) => {
-                                let Db::Mysql(conn) = &mut *self else { unreachable!("a MySQL session") };
-                                ran = conn.query_drop(one).await;
-                                if ran.is_ok() {
-                                    if let Err(e) = crate::held::sent(self, one).await {
-                                        refused = Some(e);
-                                    }
-                                }
-                                text = rest;
-                            }
-                            Err(e) => refused = Some(e),
-                        }
-                    }
-                    // The session's own mode is set back whether the change ran or failed; failing to
-                    // after it ran leaves the change in place.
-                    let back = match restore {
-                        Some(mode) => self.restore_mode(&mode).await,
-                        None => Ok(()),
-                    };
-                    if let Some(e) = refused {
-                        self.unlock(locked).await;
-                        return Err(Ran::Failed(e));
-                    }
-                    if let Err(e) = ran {
-                        self.unlock(locked).await;
-                        return Err(failed(mysql_error(e), Dialect::Mysql));
-                    }
-                    if let Err(e) = back {
-                        self.unlock(locked).await;
-                        return Err(Ran::Partly(e));
-                    }
-                    locked = (locked || crate::sql::locks_tables(&statement)) && !crate::sql::unlocks_tables(&statement);
-                }
-                Ok(())
-            }
             #[cfg(feature = "cli")]
             Db::Sqlserver(client) => {
                 for (batch, count) in crate::sql::batch_runs(sql) {

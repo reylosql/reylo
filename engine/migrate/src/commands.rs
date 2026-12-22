@@ -1710,11 +1710,8 @@ impl Settings {
 }
 
 /// Runs a migration, with its row where `record` says; a failure says whether nothing of it is known to be
-/// in place: never on MySQL, which commits each DDL statement, but for one statement whose rows broke
-/// a constraint, which the server undoes whole; nor where a statement run outside a transaction may
-/// have left part of itself, or finished before its row could be written.
+/// in place, which [`run_once`] tells from what ran: not where it is [`Ran::Partly`].
 async fn run_undone(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, applied: Option<usize>) -> Result<(), Failure> {
-    let undone = db.dialect() != Dialect::Mysql;
     let settings = Settings::read(db).await;
     let mut tries = 1;
     loop {
@@ -1725,20 +1722,28 @@ async fn run_undone(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, ap
                 }
                 return Ok(());
             }
-            Err(Ran::Failed(error)) => return Err(Failure { error, undone, breach: None }),
-            Err(Ran::Broke(error, breach)) => return Err(Failure { error, undone: undone || split_statements(&m.sql, Dialect::Mysql).len() == 1, breach: Some(breach) }),
+            Err(Ran::Failed(error)) => return Err(Failure { error, undone: true, breach: None }),
+            Err(Ran::Broke(error, breach)) => return Err(Failure { error, undone: true, breach: Some(breach) }),
             Err(Ran::Partly(error)) => return Err(Failure { error, undone: false, breach: None }),
             // A statement that gave up waiting for a lock changed nothing: the file runs again, after
             // a pause that grows, until the last try.
             Err(Ran::Waited(_)) if tries < LOCK_TRIES => {
                 if let Err(error) = db.sleep(std::time::Duration::from_secs(LOCK_PAUSES[(tries - 1).min(LOCK_PAUSES.len() - 1)])).await {
-                    return Err(Failure { error, undone, breach: None });
+                    return Err(Failure { error, undone: true, breach: None });
                 }
                 tries += 1;
             }
-            Err(Ran::Waited(e)) => return Err(Failure { error: Error { code: Some(LOCK_HELD.into()), ..Error::new(format!("Migration {} gave up waiting for a lock after {LOCK_TRIES} tries over {} seconds: {e}{}", m.name, LOCK_PAUSES.iter().take(LOCK_TRIES - 1).sum::<u64>(), holders(db).await)) }, undone, breach: None }),
+            Err(Ran::Waited(e)) => return Err(Failure { error: Error { code: Some(LOCK_HELD.into()), ..Error::new(format!("Migration {} gave up waiting for a lock after {LOCK_TRIES} tries over {} seconds: {e}{}", m.name, LOCK_PAUSES.iter().take(LOCK_TRIES - 1).sum::<u64>(), holders(db).await)) }, undone: true, breach: None }),
         }
     }
+}
+
+/// Whether MySQL's rollback, just run, left rows in place: those written to a table of an engine without
+/// transactions, as MyISAM's, of which it warns (1196). The warnings are counted, since a session's
+/// `max_error_count` can drop their text. A server that can't count them, as Vitess (PlanetScale's
+/// MySQL), has no such table.
+async fn rollback_left_rows(db: &mut Db) -> bool {
+    matches!(db.rows("show count(*) warnings").await, Ok(rows) if rows.first().and_then(|r| r.first()) != Some("0"))
 }
 
 /// How long a statement of a migration waits for a lock before it gives up: while it waits, every
@@ -1866,22 +1871,26 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, appl
                 }
                 Err(_) => dropped = false,
             }
+            let mut cleared = true;
             if record.is_some() {
-                if let Ok(history) = history_table(db).await {
-                    let _ = db.exec_with(&format!("delete from {history} where name = {}", db.param(1)), &[&m.name]).await;
-                }
+                cleared = match history_table(db).await {
+                    Ok(history) => db.exec_with(&format!("delete from {history} where name = {}", db.param(1)), &[&m.name]).await.is_ok(),
+                    Err(_) => false,
+                };
             }
             // A statement that gave up waiting for a lock changed nothing, and SQLite's run whole or
             // not at all; on Postgres, an index build leaves nothing once its invalid index is
             // dropped, and any other may leave part of itself, as a detach left pending.
-            // On MySQL, one statement whose rows broke a constraint is undone whole: a DDL statement
-            // is atomic, and a row's is rolled back at the statement.
-            let whole = d == Dialect::Sqlite || (dropped && crate::sql::builds_index_alone(&m.sql, d));
+            // On MySQL, one statement the server refused is undone whole, since DDL is atomic. One whose
+            // connection was lost may still finish, and its row then can't be cleared either.
+            let whole = match d {
+                Dialect::Sqlite => true,
+                Dialect::Mysql => cleared && split_statements(&m.sql, d).len() == 1,
+                Dialect::Postgres | Dialect::Sqlserver => dropped && crate::sql::builds_index_alone(&m.sql, d),
+            };
             return Err(match e {
-                Ran::Failed(e) if whole => Ran::Failed(e),
-                Ran::Broke(e, b) if whole || (d == Dialect::Mysql && split_statements(&m.sql, d).len() == 1) => Ran::Broke(e, b),
-                Ran::Failed(e) | Ran::Partly(e) | Ran::Broke(e, _) => Ran::Partly(e),
-                waited => waited,
+                Ran::Failed(e) | Ran::Broke(e, _) if !whole => Ran::Partly(e),
+                told => told,
             });
         }
         // The statement is in place from here, so a failure is no longer one that left nothing.
@@ -1983,9 +1992,16 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, appl
         Ok(())
     }
     .await;
-    if result.is_err() {
-        let _ = db.exec("rollback").await;
-    }
+    let result = match result {
+        Err(e) => {
+            let rolled_back = db.exec("rollback").await.is_ok();
+            // On MySQL a rollback leaves what a statement committed, and rows in a table without
+            // transactions; one that failed, as where the connection was lost, says nothing.
+            let left = d == Dialect::Mysql && (crate::sql::commits_inside(&m.sql) || !rolled_back || rollback_left_rows(db).await);
+            Err(if left { Ran::Partly(e.into_error()) } else { e })
+        }
+        ran => ran,
+    };
     let on = if d == Dialect::Sqlite { db.exec("pragma foreign_keys = on").await } else { Ok(()) };
     // SQL Server's lock wait is the session's, which the migration set.
     let on = match on {
@@ -5812,8 +5828,9 @@ async fn new_database(db: &mut Db) -> Result<NewDatabase, Error> {
     Ok(NewDatabase { platform, public_create, dsql: db.is_dsql(), api_changed })
 }
 
-/// Whether a migration that fails can leave part of what it did: on MySQL, whose statements commit as
-/// they go, and a statement that runs outside a transaction.
+/// Whether a migration that fails can leave part of what it did, which only its failure tells
+/// ([`run_once`]): on MySQL, where DDL commits as it goes and some tables have no transactions, and a
+/// statement that runs outside a transaction.
 fn may_leave_part(sql: &str, d: Dialect) -> bool {
     d == Dialect::Mysql || runs_alone(sql, d)
 }
@@ -6115,15 +6132,27 @@ fn applied_line(n: usize) -> String {
     format!("{} Applied {n} migration{}", paint("green", "✓"), if n == 1 { "" } else { "s" })
 }
 
-/// A failed migration's row and its error; on MySQL, or for a statement that runs alone, what of it
-/// may be in place.
-fn failed(rows: &mut Rows, m: &Migration, e: &Error, d: Dialect, log: Log<'_>) {
-    let partly = may_leave_part(&m.sql, d);
-    rows.row(log, &paint("bold red", "✗"), &m.name, if partly { "failed" } else { "failed (nothing applied)" });
-    log(&format!("      {e}"));
-    if partly && d == Dialect::Mysql {
-        log("  MySQL commits each statement, so some may already be applied");
-        log(&steps(4, &[("See which were applied", &["reylo migrate deploy --dry-run"])]));
+/// A failed migration's row and its error, and what of it may be in place.
+fn failed(rows: &mut Rows, m: &Migration, f: &Failure, d: Dialect, log: Log<'_>) {
+    rows.row(log, &paint("bold red", "✗"), &m.name, if f.undone { "failed (nothing applied)" } else { "failed" });
+    log(&format!("      {}", f.error));
+    if !f.undone {
+        let (why, look) = left_in_place(m, d);
+        log(&format!("  {why}"));
+        if let Some(look) = look {
+            log(&steps(4, &[look]));
+        }
+    }
+}
+
+/// Why part of a migration that failed may be in place, and what shows it: the dry run for a change to
+/// the schema. Nothing Reylo runs shows which rows changed.
+fn left_in_place(m: &Migration, d: Dialect) -> (&'static str, Option<(&'static str, &'static [&'static str])>) {
+    let look: (&str, &[&str]) = ("See what was applied", &["reylo migrate deploy --dry-run"]);
+    match d {
+        Dialect::Mysql if crate::sql::commits_inside(&m.sql) => ("MySQL commits DDL as it runs, so part of it may already be applied.", Some(look)),
+        Dialect::Mysql => ("MySQL didn't confirm that its changes were rolled back, so check the rows it writes before running it again.", None),
+        Dialect::Postgres | Dialect::Sqlite | Dialect::Sqlserver => ("It runs outside a transaction, so part of it may already be applied.", Some(look)),
     }
 }
 
@@ -6741,8 +6770,12 @@ fn deploy_failure(m: &Migration, e: &Error, d: Dialect, started: bool, undone: b
             .fix("If it was, record it without running it", &["reylo migrate history push"]);
     }
     if !undone {
-        let why = if d == Dialect::Mysql { "MySQL commits each statement, so some may already be applied" } else { "It runs outside a transaction, so part of it may already be applied" };
-        return problem.note(format!("{why}.")).fix("See what was applied", &["reylo migrate deploy --dry-run"]);
+        let (why, look) = left_in_place(m, d);
+        let problem = problem.note(why);
+        return match look {
+            Some((lead, commands)) => problem.fix(lead, commands),
+            None => problem,
+        };
     }
     let problem = Problem { title: format!("The migration {} failed and was rolled back", m.name), ..problem }.note("Nothing was recorded, so the next deploy runs it again.");
     // Stopped rather than refused, by a lock another session held (`LOCK_HELD`), or by Postgres
@@ -14584,8 +14617,8 @@ async fn dev_without_shadows(db: &mut Db, opts: &Options, files: &[Migration], a
     let mut runs = Runs::new();
     for m in &pending {
         let started = std::time::Instant::now();
-        if let Err(Failure { error: e, .. }) = runs.run(db, m).await {
-            failed(&mut rows, m, &e, d, log);
+        if let Err(f) = runs.run(db, m).await {
+            failed(&mut rows, m, &f, d, log);
             return Ok(Some(1));
         }
         rows.row(log, &paint("green", "✓"), &m.name, &format!("applied {}", paint("dim", &format!("· {} ms", started.elapsed().as_millis()))));
@@ -15475,8 +15508,8 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
     let mut runs = Runs::new();
     for m in &pending {
         let started = std::time::Instant::now();
-        if let Err(Failure { error: e, .. }) = runs.run(db, m).await {
-            failed(&mut rows, m, &e, d, log);
+        if let Err(f) = runs.run(db, m).await {
+            failed(&mut rows, m, &f, d, log);
             return Ok(1);
         }
         rows.row(log, &paint("green", "✓"), &m.name, &format!("applied {}", paint("dim", &format!("· {} ms", started.elapsed().as_millis()))));

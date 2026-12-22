@@ -997,6 +997,13 @@ fn opens_late(sql: &str) -> Option<String> {
     None
 }
 
+/// Whether a MySQL file run in a transaction may commit part of itself before it ends, however a server
+/// reads it: by a statement that commits, as `init.sql`'s DDL does, or by a procedure it calls, whose
+/// body may.
+pub(crate) fn commits_inside(sql: &str) -> bool {
+    read_every_way(sql, Dialect::Mysql).iter().flatten().any(|s| kind_of(s, Dialect::Mysql) == Kind::Commits || head(s, 1) == "CALL")
+}
+
 /// Whether the file runs outside a transaction: one statement that cannot run in one, or MySQL's
 /// DDL, however a server reads it.
 pub fn runs_alone(sql: &str, dialect: Dialect) -> bool {
