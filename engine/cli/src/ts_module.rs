@@ -9,7 +9,7 @@
 
 use crate::typescript::{
     admits_array, column_kind, holds_whole_arrays, is_decimal_schema, is_false_schema, is_row_kind, is_true, items, js_entries, js_string, json_decimal, kind, kinds_of,
-    last_of_each_name, leaf_codec, nests_any_deep, non_finite_text, schema_nests, schema_of, analysis_with_nested_arrays, NON_FINITE_TEXT,
+    last_of_each_name, leaf_codec, nests_any_deep, schema_nests, schema_of, analysis_with_nested_arrays, NON_FINITE_TEXT,
 };
 use regex::Regex;
 use reylo_engine_core::api::utf16_offset;
@@ -375,16 +375,16 @@ fn reading(alternatives: &[&Value], dialect: Dialect, decimal: Option<&str>, roo
         return Some(at);
     }
     let plans: Vec<Option<Value>> = alternatives.iter().map(|s| schema_numbers(s, dialect, decimal, root)).collect();
-    agreement(alternatives, &plans, true)
+    agreement(alternatives, &plans, false)
 }
 
 /// The plan alternatives' own `plans` agree on (src/render.ts, `agreement`), `None` where they
 /// don't (`joined`). An alternative with no plan keeps every guard it can't contradict
 /// (`shared_guards`), and a plan that reads a decimal agrees only where no alternative without a plan
-/// may hold a number anywhere, nor text its codec takes for NaN's or an infinity's, but as a member
-/// of the union the type shows (`own`), whose NaN that text is. `Some(None)` where it holds nothing
-/// to read.
-fn agreement(alternatives: &[&Value], plans: &[Option<Value>], own: bool) -> Option<Option<Value>> {
+/// may hold a number anywhere; where the alternatives are no union the schema names (`strict`), nor
+/// text the decimal's codec takes for NaN's or an infinity's, which a union the schema names reads as
+/// the decimal's. `Some(None)` where it holds nothing to read.
+fn agreement(alternatives: &[&Value], plans: &[Option<Value>], strict: bool) -> Option<Option<Value>> {
     let read: Vec<&Value> = plans.iter().flatten().collect();
     let Some((first, rest)) = read.split_first() else { return Some(None) };
     let mut shared = rest.iter().try_fold((*first).clone(), |at, next| joined(at, next))?;
@@ -396,7 +396,7 @@ fn agreement(alternatives: &[&Value], plans: &[Option<Value>], own: bool) -> Opt
         if plan_holds_decimal(&shared) && holds_number(schema) {
             return None;
         }
-        if !shared_guards(&mut shared, schema, &strays, own) {
+        if !shared_guards(&mut shared, schema, strict.then_some(&strays)) {
             return Some(None);
         }
     }
@@ -501,15 +501,16 @@ fn by_key(objects: &[&Map<String, Value>], dialect: Dialect, decimal: Option<&st
     Some((!keys.is_empty()).then(|| json!({ "keys": keys })))
 }
 
-/// What the values under one key, or the items of arrays, read as (src/render.ts, `held`): key by
-/// key or item by item again where their contents are known (`composite`), or not at all; else as
-/// their plans agree (`agreement`), as no union the type shows; `None` where none does.
+/// What the values under one key, or at one position of arrays, read as (src/render.ts, `held`):
+/// key by key or position by position again where their contents are known (`composite`), or not at
+/// all; else as their plans agree (`agreement`), as no union the schema names; `None` where none
+/// does.
 fn held(values: &[&Value], dialect: Dialect, decimal: Option<&str>) -> Option<Option<Value>> {
     if let Some(composed) = composite(values, dialect, decimal, false) {
         return composed;
     }
     let plans: Vec<Option<Value>> = values.iter().map(|s| schema_numbers(s, dialect, decimal, false)).collect();
-    agreement(values, &plans, false)
+    agreement(values, &plans, true)
 }
 
 /// A union's alternatives, each union among them as its own (src/render.ts, `flattened`).
@@ -582,20 +583,19 @@ fn same_reader(first: &mut Value, next: &Value) -> bool {
 /// the guards it contradicts (src/render.ts, `sharedGuards`). A 64-bit integer's guard stays
 /// whatever stands beside it: a number past 2^53 there may be that integer rounded. A decimal's
 /// stays beside no other number (`agreement`); under a codec, text another value holds may be what
-/// the codec takes for NaN's or an infinity's, which `strays` learns, but where it is the decimal's
-/// own: a member of the decimal's union (`own`) that is that text alone.
-fn shared_guards(at: &mut Value, schema: &Value, strays: &Cell<bool>, own: bool) -> bool {
+/// the codec takes for NaN's or an infinity's, which `strays` learns.
+fn shared_guards(at: &mut Value, schema: &Value, strays: Option<&Cell<bool>>) -> bool {
     if is_false_schema(schema) {
         return true;
     }
     if let Some(branches) = schema["anyOf"].as_array() {
-        return branches.iter().all(|branch| shared_guards(at, branch, strays, false));
+        return branches.iter().all(|branch| shared_guards(at, branch, strays));
     }
     if let Some(leaf) = at.as_str() {
         if !is_decimal_leaf(leaf) {
             return true;
         }
-        if leaf != "decimal" && admits_text(schema) && !(own && non_finite_text(schema)) {
+        if let Some(strays) = strays.filter(|_| leaf != "decimal" && admits_text(schema)) {
             strays.set(true);
         }
         return !admits_number(schema);
@@ -620,11 +620,11 @@ fn shared_guards(at: &mut Value, schema: &Value, strays: &Cell<bool>, own: bool)
         let tail = if at["items"] == false { Value::Null } else { at["items"].clone() };
         elements.resize(elements.len().max(prefix.len()), tail);
         for (i, inner) in elements.iter_mut().enumerate() {
-            if !inner.is_null() && !shared_guards(inner, prefix.get(i).unwrap_or(rest), strays, false) {
+            if !inner.is_null() && !shared_guards(inner, prefix.get(i).unwrap_or(rest), strays) {
                 *inner = Value::Null;
             }
         }
-        if at["items"] != false && !shared_guards(&mut at["items"], rest, strays, false) {
+        if at["items"] != false && !shared_guards(&mut at["items"], rest, strays) {
             at["items"] = Value::Bool(false);
         }
         // An enclosing union compares the plans. Add only exceptions to the default,
@@ -651,14 +651,14 @@ fn shared_guards(at: &mut Value, schema: &Value, strays: &Cell<bool>, own: bool)
                 }
             }
         }
-        if !shared_guards(extra, rest, strays, false) {
+        if !shared_guards(extra, rest, strays) {
             at.as_object_mut().unwrap().remove("others");
         }
     }
     let extra = at.get("others");
     keys.retain_mut(|pair| {
         let other = fields.get(pair[0].as_str().unwrap()).unwrap_or(rest);
-        if !pair[1].is_null() && shared_guards(&mut pair[1], other, strays, false) {
+        if !pair[1].is_null() && shared_guards(&mut pair[1], other, strays) {
             return Some(&pair[1]) != extra;
         }
         pair[1] = Value::Null;
@@ -1386,7 +1386,7 @@ mod tests {
     #[test]
     fn plans_and_types_every_union_in_json_union_plans_json_as_src_render_ts_does() {
         let cases: Vec<Value> = serde_json::from_str(include_str!("../../../tests/json-union-plans.json")).expect("valid cases");
-        assert_eq!(cases.len(), 56);
+        assert_eq!(cases.len(), 57);
         for case in &cases {
             let name = case["name"].as_str().unwrap();
             let dialect: Dialect = serde_json::from_value(case["dialect"].clone()).expect(name);

@@ -244,7 +244,7 @@ function unionPlan(alternatives: unknown[], dialect: Dialect, decimal: JsonDecim
   return { at: reading(alternatives, dialect, undefined, root) ?? undefined, decimals: false };
 }
 
-/** Whether a reading reaches text a decimal's codec takes for NaN's or an infinity's that isn't the decimal's own (`sharedGuards`). */
+/** Whether a reading reaches text a decimal's codec takes for NaN's or an infinity's in a value with no plan (`sharedGuards`). */
 type Strays = { found: boolean };
 
 /**
@@ -254,30 +254,30 @@ type Strays = { found: boolean };
  */
 function reading(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal | undefined, root: boolean): JsonNumbers | undefined | null {
   const composed = composite(alternatives, dialect, decimal, root);
-  return composed !== null && composed !== false ? composed : agreement(alternatives, alternatives.map((s) => schemaNumbers(s, dialect, decimal, root)), true);
+  return composed !== null && composed !== false ? composed : agreement(alternatives, alternatives.map((s) => schemaNumbers(s, dialect, decimal, root)), false);
 }
 
 /**
  * The plan alternatives' own `plans` agree on, null where they don't (`joined`). An alternative
  * with no plan keeps every guard it can't contradict (`sharedGuards`), and a plan that reads a
- * decimal agrees only where no alternative without a plan may hold a number anywhere, nor text its
- * codec takes for NaN's or an infinity's, but as a member of the union the type shows (`own`),
- * whose NaN that text is (`schemaType`).
+ * decimal agrees only where no alternative without a plan may hold a number anywhere; where the
+ * alternatives are no union the schema names (`strict`), nor text the decimal's codec takes for
+ * NaN's or an infinity's, which a union the schema names reads as the decimal's.
  */
-function agreement(alternatives: unknown[], plans: (JsonNumbers | undefined)[], own: boolean): JsonNumbers | undefined | null {
+function agreement(alternatives: unknown[], plans: (JsonNumbers | undefined)[], strict: boolean): JsonNumbers | undefined | null {
   const read = plans.filter((at): at is JsonNumbers => at !== undefined);
   if (!read.length) return undefined;
   let shared = read.slice(1).reduce<JsonNumbers | null>((at, next) => at && joined(at, next), read[0]!);
   if (shared === null) return null;
-  const strays: Strays = { found: false };
+  const strays: Strays | undefined = strict ? { found: false } : undefined;
   for (const [i, schema] of alternatives.entries()) {
     if (plans[i] !== undefined) continue;
     if (holdsDecimal(shared) && holdsNumber(schema)) return null;
-    const kept: JsonNumbers | undefined = sharedGuards(shared, schema, strays, own);
+    const kept: JsonNumbers | undefined = sharedGuards(shared, schema, strays);
     if (kept === undefined) return undefined;
     shared = kept;
   }
-  return strays.found ? null : shared;
+  return strays?.found ? null : shared;
 }
 
 /**
@@ -348,13 +348,13 @@ function byKey(objects: Record<string, unknown>[], dialect: Dialect, decimal: Js
 }
 
 /**
- * What the values under one key, or the items of arrays, read as: key by key or item by item again
- * where their contents are known (`composite`), or not at all; else as their plans agree
- * (`agreement`), as no union the type shows; null where none does.
+ * What the values under one key, or at one position of arrays, read as: key by key or position by
+ * position again where their contents are known (`composite`), or not at all; else as their plans
+ * agree (`agreement`), as no union the schema names; null where none does.
  */
 function held(values: unknown[], dialect: Dialect, decimal: JsonDecimal | undefined): JsonNumbers | undefined | null {
   const composed = composite(values, dialect, decimal, false);
-  return composed !== false ? composed : agreement(values, values.map((s) => schemaNumbers(s, dialect, decimal)), false);
+  return composed !== false ? composed : agreement(values, values.map((s) => schemaNumbers(s, dialect, decimal)), true);
 }
 
 /** A union's alternatives, each union among them as its own. */
@@ -408,15 +408,14 @@ function sameReader(first: unknown, next: unknown): boolean {
  * guards it contradicts. A 64-bit integer's guard stays whatever stands beside it: a number past
  * 2^53 there may be that integer rounded, so it is refused rather than returned. A decimal's stays
  * beside no other number (`agreement`); under a codec, text another value holds may be what the
- * codec takes for NaN's or an infinity's, which `strays` learns, but where it is the decimal's own:
- * a member of the decimal's union (`own`) that is that text alone.
+ * codec takes for NaN's or an infinity's, which `strays` learns.
  */
-function sharedGuards(at: JsonNumbers, schema: unknown, strays: Strays, own = false): JsonNumbers | undefined {
+function sharedGuards(at: JsonNumbers, schema: unknown, strays?: Strays): JsonNumbers | undefined {
   const m = (schema !== null && typeof schema === "object" ? schema : {}) as Record<string, unknown>;
   if (isFalseSchema(schema)) return at;
   if (Array.isArray(m.anyOf)) return m.anyOf.reduce<JsonNumbers | undefined>((guard, s) => guard && sharedGuards(guard, s, strays), at);
   if (typeof at === "string") {
-    if (isDecimal(at) && at !== "decimal" && admitsText(schema) && !(own && nonFiniteText(schema))) strays.found = true;
+    if (strays !== undefined && isDecimal(at) && at !== "decimal" && admitsText(schema)) strays.found = true;
     return isDecimal(at) && admitsNumber(schema) ? undefined : at;
   }
   if (("enum" in m || "const" in m) && !holdsNumber(schema)) return at;
