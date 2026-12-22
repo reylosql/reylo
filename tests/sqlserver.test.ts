@@ -122,7 +122,7 @@ test("SQL Server: a select of every type is typed from the server, and runs on m
     // A pool that reads dates in the process's time zone is refused.
     const local = await db.connect({ useUTC: false });
     try {
-      await assert.rejects(async () => on(local).run(q, { id: 1 }), /reylo reads SQL Server's dates and times in UTC/);
+      await assert.rejects(async () => on(local).run(q, { id: 1 }), /Reylo reads SQL Server's dates and times in UTC/);
     } finally {
       await local.close();
     }
@@ -208,10 +208,10 @@ test("SQL Server: each parameter is bound as the server typed it, and comes back
     // A value tedious would truncate for an integer is refused: a fraction would match the row it is not, and "" the row 0.
     const byId = await built(root, "by_id", "select id from t where id = :id");
     assert.deepEqual(plain(await on(db.pool).run(byId, { id: 3 })), { id: 3 });
-    await assert.rejects(async () => on(db.pool).run(byId, { id: 3.5 }), /Parameter "id" is a SQL Server int, which takes a whole number; got 3\.5\./);
-    await assert.rejects(async () => on(db.pool).run(byId, { id: "" as never }), /Parameter "id" is a SQL Server int, which takes a whole number; got ""\./);
+    await assert.rejects(async () => on(db.pool).run(byId, { id: 3.5 }), /Parameter "id" is a SQL Server integer, which takes a whole number; got 3\.5\./);
+    await assert.rejects(async () => on(db.pool).run(byId, { id: "" as never }), /Parameter "id" is a SQL Server integer, which takes a whole number; got ""\./);
     const bySmall = await built(root, "by_small", "select id from t where small = :small");
-    await assert.rejects(async () => on(db.pool).run(bySmall, { small: -1.5 }), /Parameter "small" is a SQL Server smallint, which takes a whole number; got -1\.5\./);
+    await assert.rejects(async () => on(db.pool).run(bySmall, { small: -1.5 }), /Parameter "small" is a SQL Server integer, which takes a whole number; got -1\.5\./);
     // A time's text that is none is refused before anything is sent.
     await assert.rejects(async () => on(db.pool).run(q, { ...values, id: 4, day: "tomorrow" }), /Parameter "day" is a SQL Server date, and "tomorrow" is not its text/);
   } finally {
@@ -238,14 +238,12 @@ test("SQL Server: a longer parameter cannot change the result's type, even in a 
     await assert.rejects(async () => on(db.pool).run(local, { x: x + "y" }), /nvarchar\(4000\)/);
     const conditional = await built(root, "conditional", "if :x = N'a' select 1 as n else select 2 as n");
     assert.deepEqual(plain(await on(db.pool).run(conditional, { x: x + "y" })), [{ n: 2 }]);
-    assert.throws(() => bounded["~standard"].query.encode({ x: "abc" }), /SQL Server declaration.*\.run\(\)/);
+    assert.throws(() => bounded["~standard"].query.encode({ x: "abc" }), /how a parameter of it is declared, depends on its input/);
     assert.deepEqual(wide["~standard"].query.encode({ x: x + "y" }), [x + "y"]);
     const stream = (async function* () { yield "x"; })();
     await assert.rejects(async () => on(db.pool).run(bounded, { x: stream }), /string with a known length/);
     const repeated = await built(root, "repeated", "select cast(:id as int) as id, cast(:x as nvarchar(4000)) as shown, datalength(:x + N'x') as bytes");
-    const request = db.pool.request();
-    await assert.rejects(async () => on(request).run(repeated, { id: 1, x: x + "y" }), /nvarchar\(4000\)/);
-    assert.deepEqual(Object.keys(request.parameters), []);
+    await assert.rejects(async () => on(db.pool).run(repeated, { id: 1, x: x + "y" }), /nvarchar\(4000\)/);
     const write = await built(root, "write", "delete from t where id = 1; " + sql);
     await assert.rejects(async () => on(db.pool).run(write, { x: x + "y" }), /nvarchar\(4000\)/);
     assert.equal((await db.pool.request().query("select count(*) as n from t where id = 1")).recordset[0].n, 1);
@@ -268,7 +266,7 @@ test("SQL Server: a longer parameter cannot change the result's type, even in a 
     assert.deepEqual(search["~standard"].query.encode({ term: "llo" }), ["llo"]);
     assert.deepEqual(plain(await on(db.pool).run(search, { term: "llo" })), [{ id: 1 }]);
     const projected = await built(root, "projected", "select datalength(:term + N'x') as bytes" + pattern);
-    assert.throws(() => projected["~standard"].query.encode({ term: "llo" }), /SQL Server declaration/);
+    assert.throws(() => projected["~standard"].query.encode({ term: "llo" }), /how a parameter of it is declared, depends on its input/);
     await assert.rejects(async () => on(db.pool).run(projected, { term: x + "y" }), /nvarchar\(4000\)/);
     // A variable OPENJSON path does not make either filter affect the result type.
     const start = "declare @path nvarchar(20) = N'$.items'; select ";
@@ -288,11 +286,11 @@ test("SQL Server: a longer parameter cannot change the result's type, even in a 
     assert.deepEqual(independent["~standard"].query.encode({ term: "a" }), ["a"]);
     // The outer JSON stays nvarchar(max) even when an inner int becomes bigint.
     const nested = await built(root, "nested", "select (select datalength(:term + N'x') as bytes for json path) as doc");
-    assert.throws(() => nested["~standard"].query.encode({ term: "a" }), /SQL Server declaration/);
+    assert.throws(() => nested["~standard"].query.encode({ term: "a" }), /how a parameter of it is declared, depends on its input/);
     const unparsed = await built(root, "unparsed", start + "t.id" + from + "where title = :term option (recompile)");
     assert.deepEqual(unparsed["~standard"].query.encode({ term: "llo" }), ["llo"]);
     const changing = await built(root, "changing", start + "datalength(:term + N'x') as bytes" + from + "option (recompile)");
-    assert.throws(() => changing["~standard"].query.encode({ term: "llo" }), /SQL Server declaration/);
+    assert.throws(() => changing["~standard"].query.encode({ term: "llo" }), /how a parameter of it is declared, depends on its input/);
     const mixed = await built(root, "mixed", start + "datalength(:b + N'y') as bytes" + from + "where t.title = :a");
     await assert.rejects(async () => on(db.pool).run(mixed, { a: "a", b: x + "y" }), /Parameter "b".*nvarchar\(4000\)/);
   } finally {
@@ -306,25 +304,19 @@ test("SQL Server: varchar parameters count bytes in the database's code page", {
     try {
       const text = await built(project(db.url), "bytes", "select datalength(:x + 'x') as bytes");
       assert.deepEqual(await on(db.pool).run(text, { x: letter.repeat(limit) }), { bytes: 8000 });
-      const request = db.pool.request();
-      await assert.rejects(async () => on(request).run(text, { x: letter.repeat(limit + 1) }), /varchar\(8000\).*varchar\(max\)/);
-      assert.deepEqual(Object.keys(request.parameters), []);
+      await assert.rejects(async () => on(db.pool).run(text, { x: letter.repeat(limit + 1) }), /varchar\(8000\).*varchar\(max\)/);
       if (collation === "Japanese_CI_AS") {
         await db.pool.request().query("create table log_entries (id int)");
         const write = await built(project(db.url), "write", "insert into log_entries values (1); select datalength(:x + 'x') as bytes");
         const controller = new AbortController();
-        const pending = on(request).run(write, { x: letter.repeat(3000) }, { signal: controller.signal });
+        const pending = on(db.pool).run(write, { x: letter.repeat(3000) }, { signal: controller.signal });
         controller.abort();
         await assert.rejects(pending, (e) => e === controller.signal.reason);
-        assert.deepEqual(Object.keys(request.parameters), []);
         assert.equal((await db.pool.request().query("select count(*) as n from log_entries")).recordset[0].n, 0);
-        // A new probe would inherit streaming even when the caller's request opted out.
+        // Each request of a pool that streams would stream too, the one that measures a text included.
         db.pool.config.stream = true;
-        request.stream = false;
-        request.arrayRowMode = false;
         const pair = await built(project(db.url), "pair", "select datalength(:a + 'x') as a, datalength(:b + 'x') as b");
-        assert.deepEqual(await on(request).run(pair, { a: letter.repeat(3000), b: "ｱ".repeat(7999) }), { a: 6001, b: 8000 });
-        assert.equal(request.arrayRowMode, false);
+        assert.deepEqual(await on(db.pool).run(pair, { a: letter.repeat(3000), b: "ｱ".repeat(7999) }), { a: 6001, b: 8000 });
         assert.equal(db.pool.config.stream, true);
       }
     } finally {

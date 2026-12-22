@@ -1423,7 +1423,7 @@ test("a parameter written more than once is one parameter, bound at each use; a 
     assert.deepEqual((await on(db).run(query, { q: "bob" })).map((r) => (r as { id: number }).id), [2]);
     const file = join(root, "search.sql");
     writeFileSync(file, twice);
-    assert.match((await sqlModule(file, twice)).code, /order: \["q","q"\]/);
+    assert.match((await sqlModule(file, twice)).code, /params: \[\["q", 0, sqliteWriteValue\], 0\]/);
     // Byte offsets, as the content mapper hands them to the type check: the use that differs.
     const differs = "select id, name from users\nwhere id = :q or name = :q";
     const refused = await session.analyze(differs);

@@ -31,7 +31,7 @@ export function inputOf({ dialect, columns = [], params = [], codecs = {}, allow
     raw: sql,
     params: names,
     marks,
-    analysis: { kind: "select", params, columns, cardinality: "many", readOnly: true, rewritten: { sql, order: names, spans: [] }, diagnostics: [], unresolved: [], ...analysis } as unknown as ModuleInput["analysis"],
+    analysis: { kind: "select", params: params.map(({ bindLength, ...p }) => ({ ...p, ...(bindLength !== undefined && { bind_length: bindLength }) })), columns, cardinality: "many", readOnly: true, rewritten: { sql, order: names, spans: [] }, diagnostics: [], unresolved: [], ...analysis } as unknown as ModuleInput["analysis"],
   };
 }
 

@@ -157,7 +157,7 @@ test("Postgres: a jsonb value nothing constrains is Json, and its parameter's nu
     // payload, a NOT NULL column, takes JSON's null; meta, which takes SQL NULL, takes it for null.
     const { id } = (await on(sql).run(write, { payload: null, meta: null })) as { id: number };
     const { id: other } = (await on(sql).run(write, { payload: { a: [1, "x"] } })) as { id: number };
-    await assert.rejects(async () => on(sql).run(write, { meta: {} }), { name: "TypeError", message: /Parameter "payload" is missing, and the statement takes no null for it: pass a value\.$/ });
+    await assert.rejects(async () => on(sql).run(write, { meta: {} }), { name: "TypeError", message: /Parameter "payload" is missing, and the statement takes no null for it\.$/ });
     const stored = await sql.unsafe(`select id, payload is null as payload_null, payload = 'null'::jsonb as json_null, payload::text as payload, meta is null as meta_null from events order by id`);
     assert.deepEqual(stored.map((row: Record<string, unknown>) => ({ ...row })), [
       { id, payload_null: false, json_null: true, payload: "null", meta_null: true },
@@ -196,7 +196,7 @@ test("Postgres: a float inside JSON is the number Postgres writes there, a numer
     await closeSessions();
     // The module reads each numeric's digits, and holds the Postgres array inside the document to one level.
     const { code } = await sqlModule(join(root, "built.sql"), built_);
-    assert.match(code, /codedNumbersReader\(readExactJson, \{"keys":\[\["amount","decimal"\],\["total","decimal"\],\["pair",\{"items":false,"flat":true\}\]\]\}\)/);
+    assert.match(code, / numbersReader\(readExactJson, \{"keys":\[\["amount","decimal"\],\["total","decimal"\],\["pair",\{"items":false,"flat":true\}\]\]\}\)/);
     const read = await built(root, "built", built_);
     const expected = [
       { id: 1, doc: { rate: "NaN", amount: "Infinity", total: "NaN", ratio: 0.5, score: 1, pair: ["NaN", "NaN"] } },

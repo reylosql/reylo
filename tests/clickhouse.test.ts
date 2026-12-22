@@ -481,8 +481,7 @@ test("ClickHouse: each parameter is written as its type's text, and comes back a
     // A parameter used twice is one value.
     assert.deepEqual(await on(client).run(byHand("SELECT {n:UInt8} + {n:UInt8} AS sum", ["n"]), { n: 2 }), [{ sum: 4 }]);
     // A query defined by hand with no marks cannot say what type each value goes as.
-    const unmarked = defineQuery<Record<string, unknown>, Record<string, unknown>, "many", "clickhouse">({ dialect: "clickhouse", sql: "SELECT {n:UInt8} AS n", params: ["n"] });
-    await assert.rejects(async () => on(client).run(unmarked, { n: 2 }), /^TypeError: Reylo cannot bind this ClickHouse statement's parameters: each goes as its declared type's text, which Reylo reads at its placeholder, and a query defined by hand needs `marks` there/);
+    assert.throws(() => defineQuery({ dialect: "clickhouse", sql: "SELECT {n:UInt8} AS n", params: ["n"] }), /^TypeError: Reylo cannot bind this ClickHouse statement's parameters: each goes as its declared type's text, which Reylo reads at its placeholder, and a query defined by hand needs `marks` there/);
     assert.deepEqual(await on(client).run(defineQuery<Record<string, never>, Record<string, unknown>, "many", "clickhouse">({ dialect: "clickhouse", sql: "SELECT 1 AS n", params: [] }), {}), [{ n: 1 }]);
   } finally {
     await client.close();
@@ -553,7 +552,7 @@ test("ClickHouse: an error is the server's, whether the statement fails at once 
       await bytes.close();
     }
     // Anything that is no client of ClickHouse's is refused by what one is.
-    await assert.rejects(async () => on({ query() {} } as never).run(byHand("SELECT 1 AS n"), {}), /a client of @clickhouse\/client or @clickhouse\/client-web/);
+    await assert.rejects(async () => on({ query() {} } as never).run(byHand("SELECT 1 AS n"), {}), /takes a @clickhouse\/client or @clickhouse\/client-web client/);
   } finally {
     await client.close();
   }
@@ -647,7 +646,7 @@ test("ClickHouse: a select is typed from the server's own description, nullabili
     // goes by its name, and a result comes as one body, which `.run()` reads.
     const standard = user["~standard"].query;
     assert.deepEqual([standard.dialect, standard.cardinality, standard.columns], ["clickhouse", "maybeOne", undefined]);
-    assert.throws(() => standard.encode({ id: 1 }), /A Standard Query maps no values on ClickHouse, whose parameters are named in the statement/);
+    assert.throws(() => standard.encode({ id: 1 }), /A Standard Query maps no values on ClickHouse: run the query with reylo\/clickhouse/);
     assert.throws(() => standard.decode([[1n]]), /A Standard Query maps no values on ClickHouse/);
     assert.throws(() => standard.output([{ id: "1" }]), /A Standard Query maps no values on ClickHouse/);
     assert.doesNotMatch(out["user.sql"]!, /~standard/);
@@ -1106,8 +1105,7 @@ test("ClickHouse: an error that ends a result is read whatever its length, and a
   await assert.rejects(async () => on(answer({}) as never).run(query, {}), /^TypeError: The statement's result came without the X-ClickHouse-Exception-Tag header, which ClickHouse sends from 25\.11 on/);
   await assert.rejects(async () => on(answer({ "x-clickhouse-exception-tag": "" }) as never).run(query, {}), /came without the X-ClickHouse-Exception-Tag header/);
   // A query defined by hand that declares one name with two types has no one text to send for it.
-  const twice = defineQuery<Record<string, unknown>, Record<string, unknown>, "many", "clickhouse">({ dialect: "clickhouse", sql: "SELECT {x:UInt8} AS a, {x:String} AS b", params: ["x"], marks: [[7, 16], [23, 33]] });
-  await assert.rejects(async () => on(answer({ "x-clickhouse-exception-tag": "tag" }) as never).run(twice, { x: 300 }), /^TypeError: Parameter "x" is declared as UInt8 and as String in the statement: a ClickHouse parameter has one type\.$/);
+  assert.throws(() => defineQuery({ dialect: "clickhouse", sql: "SELECT {x:UInt8} AS a, {x:String} AS b", params: ["x"], marks: [[7, 16], [23, 33]] }), /^TypeError: Parameter "x" is declared as UInt8 and as String in the statement: a ClickHouse parameter has one type\.$/);
   // A name in the result's header that is no UTF-8 would read as another's.
   const named = { exec: async () => ({ stream: (async function* () { yield bytes("\x01\x01p\x17Enum8('\xff' = 1, '\xfe' = 2)\x01"); })(), response_headers: { "x-clickhouse-exception-tag": "tag" } }) };
   await assert.rejects(async () => on({ ...answer({}), ...named } as never).run(query, {}), /^TypeError: The result's type for the column "p" holds bytes that are not UTF-8 text/);
