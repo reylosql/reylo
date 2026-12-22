@@ -28,10 +28,8 @@ export function binaryText(oid: number, v: Uint8Array, name: string): string {
       return String(view(4).getInt32(0));
     case 700:
       return float4Text(view(4).getFloat32(0));
-    case 701: {
-      const f = view(8).getFloat64(0);
-      return Object.is(f, -0) ? "-0" : String(f);
-    }
+    case 701:
+      return floatText(view(8).getFloat64(0));
     case 1083:
       return timeText(view(8));
     case 1114:
@@ -47,16 +45,16 @@ export function binaryText(oid: number, v: Uint8Array, name: string): string {
   }
 }
 
+/** A float8 as Postgres writes it: with an exponent from 1e15, so that no digits alone read as an integer past 2^53, which a double rounds. */
+export const floatText = (f: number): string => (Object.is(f, -0) ? "-0" : Math.abs(f) >= 1e15 && Math.abs(f) < Infinity ? f.toExponential() : String(f));
+
 /** A float4 as Postgres writes it: the shortest text that reads back as the same 32-bit float. */
 function float4Text(f: number): string {
-  if (Number.isNaN(f)) return "NaN";
-  if (!Number.isFinite(f)) return f > 0 ? "Infinity" : "-Infinity";
-  if (Object.is(f, -0)) return "-0";
   for (let p = 1; p <= 9; p++) {
-    const text = f.toPrecision(p);
-    if (Math.fround(+text) === f) return String(+text);
+    const n = +f.toPrecision(p);
+    if (Math.fround(n) === f) return floatText(n);
   }
-  return String(f);
+  return floatText(f);
 }
 
 /** A signed 64-bit integer, exact: as a number where it fits, else through a BigInt. */

@@ -3,7 +3,7 @@
 import { DATE, DATETIME, GEOMETRY, JSON_TYPE, LONGLONG } from "./drivers-mysql.ts";
 import type { Inputs, QueryDefinition } from "./definition.ts";
 import { bareName, isMysqlBits, isMysqlSet, membersOf } from "./engine-type.ts";
-import { bitWriter, readBigInteger, readDocument, readFloats, readGeometry, readLabel, readSet, readTimestamp, readTruth, setWriter, writeAny, writeDocument, writeInteger, writeValue, writeVector } from "./mysql-values.ts";
+import { bitWriter, readBigInteger, readBytes, readDocument, readFloats, readGeometry, readLabel, readSet, readTimestamp, readTruth, setWriter, writeAny, writeDocument, writeInteger, writeValue, writeVector } from "./mysql-values.ts";
 import { readExactJson } from "./pieces.ts";
 import { resolved, wrapped } from "./resolve.ts";
 import type { Read, Statement, Write } from "./statement.ts";
@@ -12,7 +12,7 @@ import { writeBytes, writeWallClock } from "./writers.ts";
 
 type Module = QueryDefinition<"mysql">;
 
-const READERS: Readonly<Record<Kind, Read>> = { int8: readBigInteger, bool: readTruth, timestamp: readTimestamp, json: readDocument, set: readSet, enum: readLabel, "float[]": readFloats, geometry: readGeometry };
+const READERS: Readonly<Record<Kind, Read>> = { int8: readBigInteger, bool: readTruth, bytes: readBytes, timestamp: readTimestamp, json: readDocument, set: readSet, enum: readLabel, "float[]": readFloats, geometry: readGeometry };
 /** The columns a driver is told the type of, by kind. */
 const TYPES: Readonly<Record<Kind, number>> = { date: DATE, timestamp: DATETIME, json: JSON_TYPE, geometry: GEOMETRY, unknown: GEOMETRY };
 

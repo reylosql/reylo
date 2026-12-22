@@ -6,7 +6,7 @@ import type { EngineType, JsonSchema } from "./engine-type.ts";
 import type { Cardinality } from "./query.ts";
 import type { RowBuilder } from "./row.ts";
 import type { Members, Structured } from "./rows.ts";
-import type { Columns, JsonNumbers, Kind } from "./values.ts";
+import type { Columns, Kind } from "./values.ts";
 
 export type Dialect = "postgres" | "mysql" | "sqlite" | "clickhouse" | "sqlserver";
 
@@ -52,8 +52,8 @@ export type QueryDefinition<D extends Dialect = Dialect> = {
   inputs?: Inputs;
   /** Each output column's name and kind (src/values.ts), in order. Without them the values are read by the types the result names. */
   columns?: Columns;
-  /** Where each JSON column, by position beside `columns`, holds a 64-bit integer, a decimal or, on Postgres, an array written from a Postgres array, `null` for one that holds none (src/values.ts, `numbersInJson`). */
-  nonFinite?: readonly (JsonNumbers | null)[];
+  /** Where each JSON column, by position beside `columns`, holds a 64-bit integer, a decimal or, on Postgres, an array written from a Postgres array, `null` for one that holds none: the engine's own notation (src/values.ts, `JsonNumbers`), which no type names here, since it grows with what the engine reads. */
+  nonFinite?: readonly unknown[];
   /** Each row from its values (src/row.ts); without it, an object of the columns' names built in a loop. */
   row?: RowBuilder;
   /** Output columns, by name, no two rows of the result agree on all of: the Standard Query's `key` (src/standard-query.ts). */

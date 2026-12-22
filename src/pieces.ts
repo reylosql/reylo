@@ -35,7 +35,7 @@ export const codedWriter = (write: Write | undefined, plan: Plan, dialect: Diale
 /** A typed JSON parameter (`:p::jsonb('…')`): a value left out takes the schema's default, a key under `properties` too, and the value is held to the schema, with `formats` where it names one. Where the statement takes no NULL for it (`strict`), null is JSON's own, where the schema admits it. */
 export const schemaWriter = (json: Write, schema: JsonSchema, strict: boolean, formats?: Format): Write => (v, name, bound) => {
   if (v === undefined && schema !== null && typeof schema === "object" && "default" in schema) v = cloneJson((schema as { default: unknown }).default);
-  if (v === undefined || v === null) return strict ? (v === undefined || validate(schema, null, formats) ? required(name, v) : "null") : null;
+  if (v === undefined || v === null) return strict ? (v === undefined || validate(schema, null, formats) ? required(name, v) : json(null, name, bound)) : null;
   v = withDefaults(schema, v, formats);
   const failure = validate(schema, v, formats);
   if (failure) throw new ParameterError(`Parameter "${name}"${failure.path ? ` at ${failure.path}` : ""} ${failure.message}.`);

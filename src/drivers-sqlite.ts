@@ -3,10 +3,13 @@
 // its column's type. A driver never mutates the app's database or changes its other statements.
 import { withoutEmptyStatements } from "./empty-statements.ts";
 import { EFFECT_SQL, type AnyClient, type EffectSql } from "./definition.ts";
-import { columnNames, moves, refuseAt, rowBy, rowsOf, sent, type Batcher, type Bound, type Driver, type Statement } from "./statement.ts";
+import { columnNames, refuseAt, rowBy, rowsOf, sent, type Batcher, type Bound, type Driver, type Statement } from "./statement.ts";
 import { DecodeError } from "./values.ts";
 
 type Q = Statement<"sqlite">;
+
+/** Whether a schema change can move the statement's columns: SQLite lists anew those a `*` names, and no others, so a driver is asked a result's names for a statement that holds one alone. */
+const moves = (q: Q): boolean => !q.row || q.sql.includes("*");
 
 /** Rows by place, or as the objects a driver builds by name, which has no other form. */
 function read(q: Q, rows: unknown[], names: () => readonly string[] | undefined, exact?: boolean): unknown[] {
@@ -27,8 +30,8 @@ function read(q: Q, rows: unknown[], names: () => readonly string[] | undefined,
 /** A client whose prepare() makes a statement and which has none of `others`, a wrapper's or another driver's. */
 const prepares = (c: AnyClient, ...others: string[]) => typeof c.prepare === "function" && !others.some((name) => typeof c[name] === "function");
 
-/** The statements each database has prepared for Reylo, by their text. */
-const kept = /* @__PURE__ */ new WeakMap<object, Map<string, AnyClient>>();
+/** The statements each database has prepared for Reylo, by their text: those that read every INTEGER as a BigInt apart, since a statement keeps the mode it was prepared in. */
+const kept = [/* @__PURE__ */ new WeakMap<object, Map<string, AnyClient>>(), /* @__PURE__ */ new WeakMap<object, Map<string, AnyClient>>()] as const;
 const KEPT = 500;
 
 /** Prepares a statement to read its rows as arrays, and every INTEGER as a BigInt where a column may need it: a mode of this statement's own, whatever the database's. */
@@ -53,12 +56,13 @@ export const syncSqlite: Driver<"sqlite"> = {
     const turso = typeof c.maxWriteReplicationIndex === "function";
     if (turso && typeof c.sync !== "function") tursoValues(q, bound);
     const text = sent(q, bound.text);
-    let statements = kept.get(c);
+    const of = kept[q.bigints ?? 0];
+    let statements = of.get(c);
     let st = statements?.get(text);
     if (!st) {
       st = prepare(c, q, text);
       if (!turso) {
-        if (!statements) kept.set(c, (statements = new Map()));
+        if (!statements) of.set(c, (statements = new Map()));
         if (statements.size >= KEPT) statements.delete(statements.keys().next().value!);
         statements.set(text, st);
       }

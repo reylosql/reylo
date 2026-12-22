@@ -52,7 +52,7 @@ const declaration = (d: unknown) => (Array.isArray(d) ? list(d, 5) : d);
 const said = (q: Statement, columns: number) => ({
   dialect: q.dialect, sql: q.sql, source: q.source, bare: q.bare, count: q.count, readOnly: q.readOnly, key: q.key, ordered: q.ordered, names: q.names, bigints: q.bigints, sqlMode: q.sqlMode,
   outer: q.count === undefined ? q.outer : undefined,
-  marks: q.dialect === "mysql" ? q.marks : undefined,
+  marks: q.dialect === "mysql" && q.marks?.length ? q.marks : undefined,
   row: q.row?.(Array.from({ length: columns }, (_, i) => i)),
   params: q.params.map((p) => (typeof p === "number" ? p : [p[0], p[1] ?? 0, p[2] !== undefined])),
   oids: list(q.oids, columns), columns: list(q.columns, columns), declare: list(q.declare, q.params.length).map(declaration), read: list(q.read, columns).map((r) => r !== undefined),

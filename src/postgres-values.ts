@@ -15,7 +15,9 @@ const asItIs: Read = (x: string) => x;
  * array of more than its type has (`depth`) is refused; under `allow_nested_arrays` its type has
  * any, and `depth` is infinite.
  */
-export const arrayReader = (read: Read = asItIs, delim = ",", depth = 1): Read => (x: string, name) => {
+export const arrayReader = (read: Read = asItIs, delim = ",", depth = 1): Read => (x: string, name, parsed) => {
+  // An array of documents a driver parsed itself (Bun.sql before 1.4.4).
+  if (Array.isArray(x)) return x.map((e) => (e === null ? e : read(e, name, parsed)));
   // A migration may have retyped the column since the build: a text no array has is given as it is.
   if (!isArrayText(x)) return x;
   const n = x.length;

@@ -16,7 +16,7 @@
 // and become their text, to the column's scale.
 import type { AnyClient } from "./definition.ts";
 import { readBigInteger, readDecimal } from "./sqlserver-values.ts";
-import { moves, refuseAt, rowBy, rowsOf, sent, type Bound, type Driver, type Statement } from "./statement.ts";
+import { refuseAt, rowBy, rowsOf, sent, type Bound, type Driver, type Statement } from "./statement.ts";
 import { DecodeError, describe } from "./values.ts";
 
 type Q = Statement<"sqlserver">;
@@ -95,7 +95,7 @@ async function onMssql(types: Types, c: AnyClient, request: AnyClient, q: Q, bou
   const columns: Column[] = result?.columns?.[0] ?? [];
   const names = columns.map((m) => m.name);
   const rows = (result?.recordset ?? []).map((row: unknown[]) => row.map((v, i) => (v === null || v === undefined ? null : given(v, columns[i]))));
-  return rowsOf(q, rows, moves(q) ? names : undefined, true, undefined, q.row ? undefined : { row: rowBy(q, names) });
+  return rowsOf(q, rows, names, true, undefined, q.row ? undefined : { row: rowBy(q, names) });
 }
 
 /** `mssql`'s name of each type, by SQL Server's. */

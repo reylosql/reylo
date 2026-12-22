@@ -66,24 +66,34 @@ export function mysqlRows(rows: unknown): [rows: unknown, fields: { name: string
   return [rows.map((row) => names.map((name) => (typeof row[name] === "bigint" ? String(row[name]) : row[name]))), names.map((name) => ({ name, columnType: typeof rows[0][name] === "bigint" ? 8 : typeof rows[0][name] === "number" ? 3 : 253, decimals: 0 }))];
 }
 
+/** A value postgres.js's typed() declares the type of. */
+class Typed {
+  readonly value: unknown;
+  readonly type: number;
+  constructor(value: unknown, type: number) {
+    this.value = value;
+    this.type = type;
+  }
+}
+
 /** A row as postgres.js's raw() hands it over: the server's text under each column's name. */
 export type TextRow = Record<string, string | null>;
 
 /**
  * postgres.js's sql, told by its typed() beside its unsafe(): `unsafe` gets the statement, each
- * value's text, which Reylo declares unknown (705) so that postgres.js converts none, and the
- * options, and returns the rows, which come back through the query's raw() as postgres.js gives
+ * value's text, which Reylo declares unknown (705) so that postgres.js converts none, or the value
+ * itself where a query defined by hand gives it no type, and the options, and returns the rows, which come back through the query's raw() as postgres.js gives
  * them, each column of the type `oids` names (text where it names none).
  */
 export function postgresJsSql(unsafe: (text: string, values: unknown[], options?: object) => TextRow[] | void | Promise<TextRow[] | void>, oids: Record<string, number> = {}) {
   return {
-    typed: (value: unknown, type: number) => ({ value, type }),
+    typed: (value: unknown, type: number) => new Typed(value, type),
     unsafe: (text: string, values: unknown[] = [], options?: object) => {
       const raw = async () => {
         const texts = values.map((v) => {
-          const { value, type } = v as { value: unknown; type: number };
-          if (type !== 705) throw new Error(`a parameter went to postgres.js as type ${type}`);
-          return value;
+          if (!(v instanceof Typed)) return v;
+          if (v.type !== 705) throw new Error(`a parameter went to postgres.js as type ${v.type}`);
+          return v.value;
         });
         const rows = (await unsafe(text, texts, options)) ?? [];
         const names = Object.keys(rows[0] ?? {});

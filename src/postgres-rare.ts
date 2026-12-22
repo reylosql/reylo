@@ -11,8 +11,9 @@ import { refuse } from "./writers.ts";
 
 /** A column of a rarer type, by its kind (src/values.ts). `nested` says the project lets an array hold any number of dimensions. */
 export const kindReader = (kind: Kind, delim?: string, exact?: boolean, nested = false): Read => {
-  let decode: ReturnType<typeof textDecoder> | undefined;
-  return (x: string, column) => withinDimensions((decode ??= textDecoder(kind, delim, exact))(x), kind, column, undefined, nested);
+  // The digits in a document a driver parsed itself are no longer the server's.
+  const decoders: ReturnType<typeof textDecoder>[] = [];
+  return (x: string, column, parsed) => withinDimensions((decoders[+!!parsed] ??= textDecoder(kind, delim, exact && !parsed))(x), kind, column, undefined, nested);
 };
 
 /** The readers of a statement with a row value among its columns, whose fields are in the order the live database declares them. `wrap` holds what a column puts around its own reader (a codec). */

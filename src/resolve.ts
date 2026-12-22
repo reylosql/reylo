@@ -10,7 +10,7 @@ import { formats } from "./json-formats.ts";
 import { castWriter, codedNumbersReader, codedReader, codedWriter, matchesSchema, rowsWriter, schemaWriter } from "./pieces.ts";
 import { rowsOf } from "./rows.ts";
 import type { Param, Read, Statement, Write } from "./statement.ts";
-import { holdsDecimal } from "./values.ts";
+import { holdsDecimal, type JsonNumbers } from "./values.ts";
 import { writeNever } from "./writers.ts";
 
 /** How a database binds a parameter: the writer of its type, none where every driver binds the value as it is, of a JSON document, and of a value given no type. */
@@ -30,7 +30,7 @@ function paramOf(q: QueryDefinition, name: string, { writerOf, json, untyped }: 
 
 /** A column's reader with what the project's codecs and its document's numbers put around `read`, its kind's own. `exact` reads a document with its numbers' texts. */
 export function wrapped(q: QueryDefinition, i: number, read: Read | undefined, exact: Read): Read | undefined {
-  const [name, kind] = q.columns![i]!, plan = q.nonFinite?.[i], codec = q.codecs?.[name];
+  const [name, kind] = q.columns![i]!, plan = q.nonFinite?.[i] as JsonNumbers | null | undefined, codec = q.codecs?.[name];
   if (plan) read = codedNumbersReader(kind === "json" && holdsDecimal(plan) ? exact : (read ?? ((v) => v)), plan, q.libraries, matchesSchema);
   return codec ? codedReader(read, codec, q.libraries) : read;
 }

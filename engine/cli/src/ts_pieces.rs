@@ -84,6 +84,7 @@ fn reader(p: &mut Pieces<'_>, m: &ModuleInput<'_>, column: &Value, plan: &Value)
         Dialect::Mysql => Some(p.name(match k.as_str() {
             "int8" => "mysqlReadBigInteger",
             "bool" => "mysqlReadTruth",
+            "bytes" => "mysqlReadBytes",
             // One of several types, a DATETIME among them, has its `T` too.
             k if k.split('|').any(|k| k == "timestamp") => "mysqlReadTimestamp",
             "json" => "mysqlReadDocument",

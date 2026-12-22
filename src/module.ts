@@ -20,6 +20,7 @@ export { kindReader, literalWriter, liveRows, moneyCheck, vectorWriter, wholeArr
 export {
   bitWriter as mysqlBitWriter,
   readBigInteger as mysqlReadBigInteger,
+  readBytes as mysqlReadBytes,
   readDocument as mysqlReadDocument,
   readFloats as mysqlReadFloats,
   readGeometry as mysqlReadGeometry,

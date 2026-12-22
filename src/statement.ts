@@ -26,7 +26,7 @@ export type Read = (v: any, name: string, exact?: boolean) => unknown;
 export type Param = number | readonly [name: string, nulls?: 0 | 1 | 2, write?: Write | undefined, fixed?: unknown];
 
 /** The statement bound to one call's parameters: its values in placeholder order, and its text, which differs from the statement's own only for a structured insert. Its writers record the places of the JSON texts among the values, for a driver that serializes JSON itself (Bun.sql), and of the integers past a number, for one that binds no BigInt there (D1, and mysql2 for a BIT). */
-export type Bound = { text: string; values: unknown[]; marks: Marks | undefined; signal?: AbortSignal | undefined; taken?: boolean; trace?: { changed?: readonly string[] } | undefined; json?: number[]; wide?: number[] };
+export type Bound = { text: string; values: unknown[]; marks: Marks | undefined; signal?: AbortSignal | undefined; taken?: boolean; trace?: { changed?: readonly string[] } | undefined; json?: number[]; wide?: number[]; /** The places of the values a query defined by hand gives no type, which the driver writes its own way. */ given?: number[] };
 
 export type Statement<D extends Dialect = any> = {
   readonly dialect: D;
@@ -117,7 +117,7 @@ export function encode(q: Statement, params: unknown = {}): Bound {
   for (const p of q.params) {
     if (typeof p === "number") {
       // What the writer noted of the value holds at each of its places.
-      if (bound.wide?.includes(p)) bound.wide.push(values.length);
+      for (const places of [bound.wide, bound.given]) if (places?.includes(p)) places.push(values.length);
       values.push(values[p]);
       continue;
     }
@@ -163,7 +163,8 @@ const PLACES = /* @__PURE__ */ new Proxy([] as number[], { get: (_, at) => Numbe
 /**
  * A result's rows as `.run()` gives them, from arrays of its values in the result's order.
  * `names` are the result's columns: where a migration since the build moved them (under
- * `select *`), each column is read from the one of its name, and is undefined where none is left.
+ * `select *` or `table t`), each column is read from the one of its name, and is undefined where
+ * none is left.
  * `loose` is for a database that names a column with no alias as it likes: a name found nowhere in
  * the result is then its column in its place.
  */
@@ -185,13 +186,6 @@ export function rowsOf(q: Statement, rows: unknown[][], names?: readonly string[
   }
   return out;
 }
-
-/**
- * Whether a schema change can move the statement's columns, for a database that lists them as it
- * prepares: only a `*` names them anew. A statement with none returns the columns it lists, in its
- * order, so no driver is asked their names.
- */
-export const moves = (q: Statement): boolean => !q.row || q.sql.includes("*");
 
 /** Refuses the value at place `i`, naming its parameter. */
 export function refuseAt(q: Statement, i: number, why: string): never {

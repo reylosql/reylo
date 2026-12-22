@@ -1411,7 +1411,9 @@ export const readDate: Decoder = date;
 export const readTimestamp: Decoder = timestamp;
 export const readTimestamptz: Decoder = instant;
 export const readInterval: Decoder = duration;
-export const readJson: Decoder = (x) => {
+/** A document from its text. `parsed` says the driver read it itself. */
+export const readJson = (x: string, _?: string, parsed?: boolean): unknown => {
+  if (parsed) return x;
   try {
     return JSON.parse(x);
   } catch {

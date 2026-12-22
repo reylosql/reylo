@@ -243,7 +243,7 @@ test("mysql and sqlite: each value as a driver binds it, and decode takes every 
       ["ok", "bool"],
     ],
   });
-  assert.deepEqual(lite["~standard"].query.encode({ ok: true }), [1n]);
+  assert.deepEqual(lite["~standard"].query.encode({ ok: true }), [1]);
   // `.run()` writes -0 and an infinity in at their marks, which some drivers bind as other values;
   // a Standard Query's values bind to the module's own text, so they go as they are.
   const real = defineQuery<{ r: number }, { r: number }, "one", "sqlite">({ dialect: "sqlite", sql: "select :r as r", params: ["r"], text: "select ? as r", order: ["r"], marks: [[7, 8]], inputs: { r: { type: { kind: "float", exponent_bits: 11, mantissa_bits: 52, infinity: true } } }, columns: [["r", "float"]] });

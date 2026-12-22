@@ -17,7 +17,11 @@ export const writeBytes: Write = (v, name) =>
 
 /** A date or a time with no zone, which takes its wall-clock text and no Date. */
 export const writeWallClock: Write = (v, name) =>
-  v instanceof Date ? refuse(name, 'has no time zone, so it takes the wall-clock text ("2026-10-12 19:06:48.282", "2026-10-12"), not a Date: drivers write a Date\'s time in different zones (the app\'s, the server\'s or UTC).') : v;
+  v instanceof Date
+    ? refuse(name, 'has no time zone, so it takes the wall-clock text ("2026-10-12 19:06:48.282", "2026-10-12"), not a Date: drivers write a Date\'s time in different zones (the app\'s, the server\'s or UTC).')
+    : typeof v === "number" && !Number.isFinite(v)
+      ? refuse(name, `is a date or a time, which takes its text; got ${v}.`)
+      : v;
 
 /** An instant, whose text names its zone, as `.run()` returns one. */
 export const writeInstant: Write = (v, name) =>

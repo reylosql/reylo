@@ -88,7 +88,7 @@ test("postgres: unsafe(text, values) → rows, as on postgres.js and Bun.sql and
   const calls: Call[] = [];
   const tx = postgresJsSql((...args: unknown[]) => (calls.push({ method: "unsafe", args }), [{ id: "1", name: "ada", again: "1" }]), { id: 23, again: 23 });
   assert.deepEqual(await execute(tx, pg, { id: 1, name: "ada" }), [row]);
-  assert.deepEqual(calls, [{ method: "unsafe", args: ["select $1::int as id, $2 as name, $1 as again", ["1", "ada"], { prepare: true }] }]);
+  assert.deepEqual(calls, [{ method: "unsafe", args: ["select $1::int as id, $2 as name, $1 as again", [1, "ada"], { prepare: true }] }]);
   // Bun.sql prepares a statement itself, and takes no options.
   const bunCalls: Call[] = [];
   const bun = bunSql("postgres", (...args) => (bunCalls.push({ method: "unsafe", args }), [row]));
@@ -331,17 +331,16 @@ test("a parameter the statement takes no null for refuses null and refuses to be
   await assert.rejects(async () => execute(client, rows, { r: null }), /Parameter "r" is null, and the statement takes no null for it/);
 });
 
-test("a query defined by hand without inputs binds every array as its driver writes one, and postgres.js, which gets each value's text, as a SQL array's", async () => {
+test("a query defined by hand without inputs binds every value as its driver writes one", async () => {
   const { inputs: _, ...bare } = typed;
   const seen: unknown[][] = [];
   const bun = bunSql("postgres", (_, values) => (seen.push(values!), []));
   await execute(bun, bare, typedValues);
   await execute(pgPool(async (_: string, values?: unknown[]) => (seen.push(values!), { rows: [] })), bare, typedValues);
-  for (const values of seen) assert.deepEqual(values, [[1, 3], "ada", [1, { a: "b" }]]);
-  seen.length = 0;
   const sql = postgresJsSql((_, values) => void seen.push(values));
-  await execute(sql, bare, { ids: [1, 3], name: "ada", data: { a: [true] } });
-  assert.deepEqual(seen, [['{"1","3"}', "ada", '{"a":[true]}']]);
+  await execute(sql, bare, typedValues);
+  assert.equal(seen.length, 3);
+  for (const values of seen) assert.deepEqual(values, [[1, 3], "ada", [1, { a: "b" }]]);
   // Inputs written by hand work on a statement written by hand too, a repeated name included.
   const hand: QueryModule<"postgres"> = { dialect: "postgres", sql: "select :ids::int[] = :ids::int[]", params: ["ids"], inputs: { ids: { type: array(pgType("int4")) } } };
   seen.length = 0;
@@ -378,6 +377,8 @@ test("a Date for any date or time parameter, and a string without its zone for a
   // MySQL's DATETIME and TIMESTAMP both reach the client as wall-clock time, and a placeholder compared with both is either.
   const my: QueryModule<"mysql"> = { dialect: "mysql", sql: "select :at", params: ["at"], inputs: { at: { type: oneOf(myType("datetime"), myType("timestamp")) } } };
   await assert.rejects(Promise.resolve().then(() => execute(mysql2Pool(() => []), my, { at: new Date() })), /^TypeError: Parameter "at" has no time zone/);
+  // Nor is one a number, which SQLite binds as NULL where it is NaN, and MySQL stores as a zero date outside strict mode.
+  for (const at of [NaN, Infinity]) await assert.rejects(Promise.resolve().then(() => execute(mysql2Pool(() => []), my, { at })), /^TypeError: Parameter "at" is a date or a time, which takes its text; got (NaN|Infinity)\.$/);
 });
 
 test("postgres: postgres.js, which binds a date or time string through new Date(), gets one declared unknown; Bun.sql gets the string", async () => {
@@ -627,7 +628,7 @@ test("a parameter left out binds NULL, which postgres.js, mysql2, node:sqlite an
   const client = postgresJsSql((_, values) => void seen.push(values));
   await execute(client, pg, { id: 1 });
   await execute(client, { ...pg, text: "select $1, $2", order: ["name", "id"] }, { id: undefined });
-  assert.deepEqual(seen, [["1", null], [null, null]]);
+  assert.deepEqual(seen, [[1, null], [null, null]]);
 });
 
 test("mysql: execute() → [rows, fields] on mysql2, a repeated name repeated in the values; a write's OK packet gives no rows", async () => {
@@ -2074,7 +2075,7 @@ test("postgres: PGlite, which picks a parameter's serializer by the oid the serv
   }
 });
 
-test("every other driver gets a binary value as it is, pg-promise included, since it binds a { text, values } object", async () => {
+test("every driver gets a binary value of no type as it is, pg-promise included, since it binds a { text, values } object", async () => {
   const { plain } = binary();
   const seen: unknown[] = [];
   const pgq: QueryModule<"postgres"> = { dialect: "postgres", sql: "select :b::bytea", params: ["b"] };
@@ -2084,11 +2085,12 @@ test("every other driver gets a binary value as it is, pg-promise included, sinc
   await execute(pgPool(async (_: string, values?: unknown[]) => (seen.push(values![0]), { rows: [] })), pgq, { b: plain });
   await execute(mysql2Pool((_, values) => (seen.push(values[0]), [])), { ...bin, sql: "select hex(:b)", params: ["b"] }, { b: plain });
   await execute({ prepare: () => ({ all: (...values: unknown[]) => (seen.push(values[0]), []) }) }, liteq, { b: plain });
-  assert.equal(seen.length, 4);
-  for (const v of seen) assert.equal(v, plain);
-  // postgres.js gets every value's text, bytea's hex form here.
   await execute(postgresJsSql((_, values) => void seen.push(values[0])), pgq, { b: plain });
-  assert.equal(seen[4], "\\x0102ff");
+  assert.equal(seen.length, 5);
+  for (const v of seen) assert.equal(v, plain);
+  // Given its type, postgres.js gets the value's text, bytea's hex form here.
+  await execute(postgresJsSql((_, values) => void seen.push(values[0])), { ...pgq, inputs: { b: { type: pgType("bytea") } } }, { b: plain });
+  assert.equal(seen[5], "\\x0102ff");
 });
 
 test("a binary parameter takes binary data alone, so base64 text is refused before the statement runs", async () => {
@@ -2278,6 +2280,18 @@ test("sqlite: a parameter typed as an integer, and a truth value, bind as the IN
   assert.deepEqual(plain(execute(doc, json, { a: true, d: false }) as object[]), [{ a: "true", d: '{"d":false}' }]);
   assert.deepEqual(plain(execute(doc, json, { a: { b: true }, d: { b: false } }) as object[]), [{ a: "object", d: '{"d":{"b":false}}' }]);
   doc.close();
+});
+
+test("sqlite: two queries of one text, of which one alone reads its integers as BigInts, each read them their own way, whichever ran first", () => {
+  const text: QueryModule<"sqlite"> = { dialect: "sqlite", sql: "select y from a", params: [], columns: [["y", "text"]] };
+  const number: QueryModule<"sqlite"> = { ...text, columns: [["y", "int|float"]] };
+  for (const order of [[text, number], [number, text]]) {
+    const db = new (driver("better-sqlite3"))(":memory:");
+    db.exec("create table a (y numeric); insert into a values (9007199254740993)");
+    for (const q of order) if (q === text) void execute(db, q);
+    assert.throws(() => execute(db, number), /holds 9007199254740993, an integer past/);
+    db.close();
+  }
 });
 
 test("sqlite: better-sqlite3's statement that returns no rows is run(), since its all() throws", () => {
@@ -2710,7 +2724,7 @@ test("positional placeholders take an object keyed by number, bound by number on
   // The mapper's rewritten statement binds by `order`, which names params.
   const unsafe: unknown[][] = [];
   await execute(postgresJsSql((_, values) => void unsafe.push(values)), { ...pg, text: "select $1, $2, $1", order: ["name", "id", "name"] }, { id: 1, name: "ada" });
-  assert.deepEqual(unsafe, [["ada", "1", "ada"]]);
+  assert.deepEqual(unsafe, [["ada", 1, "ada"]]);
 });
 
 test("an array of parameters is refused before anything runs, with a TypeError that says to pass an object", async () => {

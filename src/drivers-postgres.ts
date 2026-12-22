@@ -2,13 +2,14 @@
 // value as the server's text, whatever parsers the app set up, and the statement's own readers turn
 // it into the column's value. A driver never mutates the app's client or changes its other queries.
 import { appPackage } from "./app-package.ts";
-import { BUN_BINARY, binaryText } from "./bun-binary.ts";
+import { BUN_BINARY, binaryText, floatText } from "./bun-binary.ts";
+import { describesColumns } from "./bun-version.ts";
 import { checkedOut, whileRunning } from "./cancel.ts";
 import { EFFECT_SQL, type AbortSignal, type AnyClient, type EffectSql } from "./definition.ts";
 import type { Load } from "./postgres-live.ts";
 import { textOf } from "./postgres-values.ts";
-import { columnNames, moves, retyped, rowBy, rowsOf, sent, take, type Batcher, type Bound, type Driver, type Statement } from "./statement.ts";
-import { DecodeError, postgresYear, utf8, writeJson } from "./values.ts";
+import { columnNames, retyped, rowBy, rowsOf, sent, take, type Batcher, type Bound, type Driver, type Statement } from "./statement.ts";
+import { DecodeError, postgresYear, utf8 } from "./values.ts";
 
 type Q = Statement<"postgres">;
 type Texts = (string | null)[][];
@@ -21,13 +22,13 @@ export const asText = { getTypeParser: () => keepText };
 const refuseClient = () =>
   new TypeError("Reylo reads each value from the server's text, and this pg client gives none: it is pg-native, has binary: true or converts values itself. Pass pg's own Client or Pool, with binary off.");
 
-/** A result's rows from each value's text: read as the statement's columns are, or as the live database says where the build can't. `renamed` says the client may name a column otherwise than the server does. */
-export async function fromTexts(q: Q, rows: Texts, fields: readonly Field[], key: object, load: Load, bound: Bound, renamed = false): Promise<unknown[]> {
+/** A result's rows from each value's text: read as the statement's columns are, or as the live database says where the build can't. `renamed` says the client may name a column otherwise than the server does, and `parsed` that it read each document itself, so that its digits are no longer the server's. */
+export async function fromTexts(q: Q, rows: unknown[][], fields: readonly Field[], key: object, load: Load, bound: Bound, renamed = false, parsed = false): Promise<unknown[]> {
   const changed = retypedColumns(q, fields);
   if (changed.length) retyped(q, bound, changed);
   if (!rows.length) return [];
   const live = await q.live?.(q, key, fields.map((f) => ({ name: f.name, oid: f.dataTypeID })), load);
-  return rowsOf(q, rows, moves(q) ? fields.map((f) => f.name) : undefined, renamed, undefined, live);
+  return rowsOf(q, rows, fields.map((f) => f.name), renamed, parsed, live);
 }
 
 /** The types each read alike: a column that moves among one's oids keeps its value. */
@@ -145,7 +146,8 @@ async function onPg(c: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
  * postgres.js, whose clients, transactions, savepoints and reserved connections have typed(). It
  * types a value by its JavaScript type or by what the server described, and a date by `new Date()`,
  * so every parameter goes as the text Postgres reads, declared `unknown` (705), which the server
- * reads as the parameter's type. From 4.2 a query takes parsers of its own and leaves the app's
+ * reads as the parameter's type, but for one a query defined by hand gives no type, which is the
+ * driver's to write. From 4.2 a query takes parsers of its own and leaves the app's
  * `transform` out; before, `.raw()` hands over each value's bytes.
  */
 export const postgresJs: Driver<"postgres"> = {
@@ -161,7 +163,7 @@ const ownParsers = (pending: AnyClient) => typeof pending.parsers === "function"
 async function onPostgresJs(c: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
   // Prepared, as postgres.js prepares its own queries: its unsafe() prepares nothing by default. A client made with `prepare: false` still prepares nothing.
   const text = sent(q, bound.text);
-  const start = (on: AnyClient): AnyClient => on.unsafe(text, bound.values.map((v) => c.typed(textOf(v), 705)), { prepare: true });
+  const start = (on: AnyClient): AnyClient => on.unsafe(text, bound.values.map((v, i) => (bound.given?.includes(i) ? v : c.typed(textOf(v), 705))), { prepare: true });
   const pending = start(c);
   if (typeof pending?.raw !== "function") throw new TypeError("Reylo cannot read this client's results: its unsafe() returns no postgres.js query, whose raw() hands over the server's text.");
   // 4.2 cancels on its signal(). On a pool the statement runs on a connection reserved for it alone, since a cancel stops whatever the connection runs when it lands.
@@ -379,14 +381,13 @@ export const bunPostgres: Driver<"postgres"> = {
   run: onBun,
 };
 
+/** `json`, `jsonb` and their arrays. */
+const DOCUMENTS = /* @__PURE__ */ new Set([114, 3802, 199, 3807]);
 /** The date and time types, by their arrays' oids. */
 const TIME_ARRAYS: Readonly<Record<number, number>> = { 1182: 1082, 1115: 1114, 1185: 1184 };
-/** A value Bun converted, as the text the server wrote for it: JSON by its document, a Date as the wall clock or the instant it stands for, and an array by its elements. */
-function bunText(v: unknown, oid = 0, name = ""): string | null {
-  if (v === null || v === undefined) return null;
-  // As SQLite's JSON is written, which holds an infinity and -0, as a document Postgres sent may.
-  if (oid === 114 || oid === 3802) return writeJson(v, "sqlite", fail) ?? null;
-  if (Array.isArray(v) && (oid === 199 || oid === 3807)) return textOf(v.map((e) => (e === null ? e : writeJson(e, "sqlite", fail))));
+/** A value Bun converted, as the text the server wrote for it: a Date as the wall clock or the instant it stands for, and an array by its elements. A document, or an array of them, stays as Bun parsed it. */
+function bunText(v: unknown, oid = 0, name = ""): unknown {
+  if (v === null || v === undefined || DOCUMENTS.has(oid)) return v ?? null;
   if (Array.isArray(v) && TIME_ARRAYS[oid]) return textOf(v.map((e) => bunText(e, TIME_ARRAYS[oid], name)));
   if (typeof v === "string") return v;
   if (v instanceof Date) {
@@ -395,11 +396,9 @@ function bunText(v: unknown, oid = 0, name = ""): string | null {
     return postgresYear(oid === 1082 ? text.split(" ")[0]! : oid === 1114 ? text : `${text}+00`);
   }
   if ((v === Infinity || v === -Infinity) && (oid === 1082 || oid === 1114 || oid === 1184)) return v > 0 ? "infinity" : "-infinity";
-  return textOf(ArrayBuffer.isView(v) && !(v instanceof Uint8Array) ? Array.from(v as unknown as ArrayLike<number>) : v);
+  return textOf(floats(ArrayBuffer.isView(v) && !(v instanceof Uint8Array) ? Array.from(v as unknown as ArrayLike<number>) : v));
 }
-const fail = (message: string): never => {
-  throw new DecodeError(message);
-};
+const floats = (v: unknown): unknown => (typeof v === "number" ? floatText(v) : Array.isArray(v) ? v.map(floats) : v);
 
 async function onBun(c: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
   const { prepare } = c.options ?? {};
@@ -412,8 +411,7 @@ async function onBun(c: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
     const value: unknown = JSON.parse(v, (_key, x: unknown, context?: { source?: string }) => (rawJson && (typeof x === "number" || typeof x === "string") && context?.source !== undefined ? rawJson(context.source) : x));
     return { toJSON: () => value };
   });
-  const [major, minor, patch] = ((globalThis as { Bun?: { version?: string } }).Bun?.version ?? "0").split(".").map((n) => parseInt(n, 10));
-  const reads = typeof prepare === "boolean" && major! * 1e6 + (minor ?? 0) * 1e3 + (patch ?? 0) >= 1_004_004;
+  const reads = typeof prepare === "boolean" && describesColumns();
   const text = sent(q, bound.text);
   const pending = c.unsafe(text, values);
   if (!reads || typeof pending?.raw !== "function") {
@@ -424,7 +422,7 @@ async function onBun(c: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
     const names = mine.length ? mine : Object.keys(rows[0]!);
     // A query defined by hand without its columns gets each value as Bun gave it, since nothing names its type.
     if (!q.row) return rows.map((row) => rowBy(q, names as string[])(names.map((n) => row[n!])));
-    return fromTexts(q, rows.map((row) => names.map((n, i) => bunText(row[n!], q.oids?.[i], n))), names.map((name) => ({ name: name!, dataTypeID: 0 })), c, async () => [], bound);
+    return fromTexts(q, rows.map((row) => names.map((n, i) => bunText(row[n!], q.oids?.[i], n))), names.map((name) => ({ name: name!, dataTypeID: 0 })), c, async () => [], bound, false, true);
   }
   const ask = async (query: AnyClient, binary: boolean) => {
     // A query without parameters runs as a simple query, whose results are text on every run.

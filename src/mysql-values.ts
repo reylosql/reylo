@@ -19,6 +19,9 @@ export const readTimestamp: Read = (v) => (typeof v === "string" ? v.replace(" "
 /** A JSON document from its text. `parsed` says the driver read it itself (Bun.sql). */
 export const readDocument: Read = (v, _, parsed) => (typeof v === "string" && !parsed ? JSON.parse(v) : v);
 
+/** Binary data. Bun.sql reads a BIT(1) as a truth value, whatever type the statement gives it. */
+export const readBytes: Read = (v) => (typeof v === "boolean" ? Uint8Array.of(+v) : v);
+
 /** A SET as a Set of its members. */
 export const readSet: Read = (v) => (typeof v === "string" ? new Set(v === "" ? [] : v.split(",")) : Array.isArray(v) ? new Set(v) : v);
 
@@ -51,8 +54,8 @@ export const writeInteger: Write = (v, name, bound) => (Number.isInteger(v) ? Bi
 export const writeDocument: Write = (v, name) => (v === undefined ? refuse(name, "is missing, and the statement takes no null for it.") : (writeJson(v, "mysql", (why) => refuse(name, why)) ?? null));
 
 /** A SET as its members joined by commas, in the order its column declares them: MySQL compares one with a parameter's text as it is written. */
-export const setWriter = (labels: readonly string[] = []): Write => (v, name) =>
-  Array.isArray(v) ? refuse(name, "is a SET, which takes a Set of its members, as `.run()` returns one; got an array. Pass new Set(array).") : v instanceof Set ? [...v].sort((a, b) => labels.indexOf(a) - labels.indexOf(b)).join(",") : v;
+export const setWriter = (labels: readonly string[] = []): Write => (v, name, bound) =>
+  Array.isArray(v) ? refuse(name, "is a SET, which takes a Set of its members, as `.run()` returns one; got an array. Pass new Set(array).") : v instanceof Set ? [...v].sort((a, b) => labels.indexOf(a) - labels.indexOf(b)).join(",") : writeValue(v, name, bound);
 
 /** A VECTOR as the text of its floats, `[1,2.5]`, which `to_vector(?)` reads. */
 export const writeVector: Write = (v, name) =>

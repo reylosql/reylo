@@ -2,7 +2,8 @@
 // choices per query, laid over the app's without changing them, and hands every value over in a
 // form that loses nothing: a BIGINT as a BigInt, a DECIMAL, a date and a JSON document as their
 // text, a GEOMETRY as its bytes. The statement's own readers do the rest (src/mysql-values.ts).
-import { columnNames, moves, refuseAt, rowBy, rowsOf, sent, take, type Bound, type Driver, type Read, type Statement } from "./statement.ts";
+import { columnNames, refuseAt, rowBy, rowsOf, sent, take, type Bound, type Driver, type Read, type Statement } from "./statement.ts";
+import { describesColumns } from "./bun-version.ts";
 import { DecodeError, utf8 } from "./values.ts";
 import { readBigInteger, readDocument, readTimestamp } from "./mysql-values.ts";
 import type { AnyClient } from "./definition.ts";
@@ -42,7 +43,7 @@ export function read(q: Q, rows: unknown[][], fields: readonly Field[], parsed?:
   });
   for (const row of rows) for (const [i, fix] of fixes) if (row[i] !== null) row[i] = fix(row[i], fields[i]!.name);
   const names = fields.map((f) => f.name);
-  return rowsOf(q, rows, fields.length && moves(q) ? names : undefined, true, parsed, q.row ? undefined : { row: rowBy(q, names), read: fields.map((f) => BY_TYPE[f.type]) });
+  return rowsOf(q, rows, fields.length ? names : undefined, true, parsed, q.row ? undefined : { row: rowBy(q, names), read: fields.map((f) => BY_TYPE[f.type]) });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -195,17 +196,17 @@ export const bunMysql: Driver<"mysql"> = {
 
 async function onBun(c: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
   const query = c.unsafe(sent(q, bound.text), bound.values);
-  // Bun names a result's columns only as each row's keys before 1.4.4, so columns that can move are read by name.
-  const byName = moves(q);
+  // Before 1.4.4 Bun names a result's columns only as each row's keys.
+  const byName = !q.row || !describesColumns();
   const result = await (byName ? query : query.values());
   if (!Array.isArray(result) || !result.length) return [];
-  const names = byName ? Object.keys(result[0]) : columnNames(q);
   // From 1.4.4 it describes each column, a DATETIME's length telling its fraction digits.
   const columns = (result as { columns?: { name: string; type: number; length?: number }[] }).columns;
+  const names = byName ? Object.keys(result[0]) : (columns?.map((f) => f.name) ?? columnNames(q));
   const mine = columnNames(q);
   const fields = Array.from(names, (name = "", i) => {
     const own = byName ? columns?.findLast((f) => f.name === name) : columns?.[i];
-    const declared = q.oids?.[byName ? mine.lastIndexOf(name) : i] ?? 0;
+    const declared = q.oids?.[mine.includes(name) ? mine.lastIndexOf(name) : i] ?? 0;
     // Undescribed, a column that may be a BIGINT is one where its value came as digits: a number may be a DOUBLE.
     const type = own?.type ?? (declared === LONGLONG ? 0 : declared);
     return { name, type, digitsOnly: !own && declared === LONGLONG, ...((type === DATETIME || type === TIMESTAMP) && own?.length !== undefined && { digits: Math.min(Math.max(own.length - 20, 0), 6) }) };

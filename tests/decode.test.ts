@@ -4,7 +4,10 @@ import { EventEmitter } from "node:events";
 import { execute, type QueryModule } from "./run.ts";
 import { bunSql, pgPool as textPool } from "./stand-ins.ts";
 import { arrayReader } from "../src/postgres-values.ts";
-import type { Columns } from "../src/values.ts";
+import type { EngineType } from "../src/engine-type.ts";
+import { jsonNumbers } from "../src/render.ts";
+import { readsExactJson, type Columns } from "../src/values.ts";
+import { checked } from "./descriptors.ts";
 
 // Fakes of the Postgres drivers that decode as the real ones do (checked against
 // lab/drivers/node_modules and wiki/driver-decoding/spike/postgres.md): a result asks a types
@@ -510,12 +513,31 @@ test("Bun.sql: its values are given their kinds after the fact", async () => {
   assert.deepEqual(await execute(bun, probe, { id: 1 }), [bunRow]);
 });
 
+test("Bun.sql: a whole float past 2^53 is a number, and a decimal in a document Bun parsed itself, whose digits it rounded, is refused, in an array of documents too", async () => {
+  const floats = { a: 1e16, b: -1.5e20, c: Float64Array.of(1e16, 0.5), d: 1e300 };
+  const q: QueryModule<"postgres"> = { ...probe, columns: [["a", "float"], ["b", "float"], ["c", "float[]"], ["d", "float"]] };
+  assert.deepEqual(await execute(bunSql("postgres", () => [{ ...floats }]), q, { id: 1 }), [{ a: 1e16, b: -1.5e20, c: [1e16, 0.5], d: 1e300 }]);
+  const doc = checked({ type: "object", properties: { total: { type: "number", format: "decimal" }, note: { type: "string" } } });
+  for (const [type, value] of [[doc, { total: 12345678901234567890.1, note: "5" }], [{ kind: "array", element: { type: doc }, label: "_json" } as EngineType, [{ total: 19.9 }]]] as const) {
+    const of: QueryModule<"postgres"> = { ...probe, columns: [["doc", type === doc ? "json" : "json[]"]], nonFinite: [jsonNumbers(type)!] };
+    assert.ok(readsExactJson([jsonNumbers(type)!]), "the plan reads a decimal");
+    await assert.rejects(async () => execute(bunSql("postgres", () => [{ doc: value }]), of, { id: 1 }), /holds, inside its JSON at \/(0\/)?total, the decimal [\d.]+, whose digits were read as a JavaScript number before Reylo could read their text/);
+  }
+  // Beside it, a document with no decimal is as Bun gave it, a string that reads as another value too.
+  assert.deepEqual(await execute(bunSql("postgres", () => [{ a: "5", b: { n: 1 }, c: null }]), { ...probe, columns: [["a", "json"], ["b", "json"], ["c", "json"]] }, { id: 1 }), [{ a: "5", b: { n: 1 }, c: null }]);
+});
+
+test("Bun.sql on MySQL: a BIT(1) of an expression typed as bytes, which Bun gives as a truth value, is its byte", async () => {
+  assert.deepEqual(await execute(bunSql("mysql", () => [{ m: true, n: false }]), { dialect: "mysql", sql: "select max(b) as m, min(b) as n from t", params: [], columns: [["m", "bytes"], ["n", "bytes"]] }), [{ m: Uint8Array.of(1), n: Uint8Array.of(0) }]);
+});
+
 test("Bun.sql 1.4.4 on Postgres: .raw()'s binary and text forms give the same rows, with every microsecond and year", async () => {
   // Each column's oid, its binary form as Postgres 18 sent it through Bun 1.4.4's .raw(), and its text.
   const cells: [name: string, oid: number, binary: string, text: string][] = [
     ["n", 23, "000004d2", "1234"],
     ["ok", 16, "01", "t"],
     ["f8", 701, "3ff8000000000000", "1.5"],
+    ["wide", 701, "4341c37937e08000", "1e+16"],
     ["f4", 700, "3f8ccccd", "1.1"],
     ["bytes", 17, "01ff", "\\x01ff"],
     ["bounded", 1007, "00000001000000010000001700000002000000000000000400000001ffffffff", "[0:1]={1,NULL}"],
@@ -567,7 +589,7 @@ test("Bun.sql 1.4.4 on Postgres: .raw()'s binary and text forms give the same ro
     const nineText = { ...client(false), unsafe: () => query(async () => Object.assign([[Buffer.from("1.13657604e+33")]], { columns: [{ name: "r", type: 700, table: 0, number: 0 }] })) };
     assert.deepEqual(await execute(nine, probe, { id: 1 }), await execute(nineText, probe, { id: 1 }));
     assert.deepEqual(fromBinary, [{
-      n: 1234, ok: true, f8: 1.5, f4: 1.1, bytes: Buffer.of(1, 255), bounded: [1, null], grid: [[1.5, 2], [3, 4]], midnight: "24:00:00", noon: "12:00:00.05",
+      n: 1234, ok: true, f8: 1.5, wide: 1e16, f4: 1.1, bytes: Buffer.of(1, 255), bounded: [1, null], grid: [[1.5, 2], [3, 4]], midnight: "24:00:00", noon: "12:00:00.05",
       price: "-12.5", nan: "NaN", small: "0.000012", far: "+010000-01-01T00:00:00.000000", bc: "-000001-06-01T12:00:00.000000", at: "2026-01-02T03:04:05.123456Z", forever: "infinity",
     }]);
     // A value whose length is not its type's binary form is refused, not misread.

@@ -473,6 +473,43 @@ test("mysql: a migration between two runs of a module on one client is read on t
   }
 });
 
+test("a statement that lists a table's columns with no `*`, `table t`, is read by name after a migration, on every driver", { skip: pgLive || mysqlLive, timeout: 60_000 }, async () => {
+  const schema = "create table people (id int primary key, nick varchar(9) not null, email varchar(9) not null, city varchar(9) not null); insert into people values (1, 'nick', 'e@x', 'Oslo')";
+  const [pgOwn, myOwn] = [await postgresDatabase("reylo_drift_table", schema), await mysqlDatabase("reylo_drift_table", schema)];
+  const build = async (url: string) => {
+    const root = mkdtempSync(join(tmpdir(), "reylo-drift-table-"));
+    writeFileSync(join(root, "package.json"), "{}");
+    writeFileSync(join(root, ".env"), `DATABASE_URL=${url}\n`);
+    return Promise.all(["table people", "select id, nick, email, city from people union table people", "select * from people"].map(async (sql, i) => {
+      const file = join(root, `q${i}.sql`), out = join(root, `q${i}.mjs`);
+      writeFileSync(file, sql);
+      writeFileSync(out, (await sqlModule(file, sql)).code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
+      return (await import(pathToFileURL(out).href)).default;
+    }));
+  };
+  const pool = new (driver("pg").Pool)({ connectionString: pgOwn.url }), js = driver("postgres")(pgOwn.url, { max: 1 });
+  const mysql2 = driver("mysql2/promise").createPool(myOwn.url), mariadb = driver("mariadb").createPool(myOwn.url.replace("mysql:", "mariadb:"));
+  try {
+    for (const [url, admin, clients] of [[pgOwn.url, pool, [pool, js]], [myOwn.url, mysql2, [mysql2, mariadb]]] as const) {
+      const [table, union, star] = await build(url);
+      await closeSessions();
+      await admin.query("alter table people drop column nick");
+      for (const c of clients) for (const q of [table, star]) assert.deepEqual((await on(c).run(q)).map((r: object) => ({ ...r })), [{ id: 1, nick: undefined, email: "e@x", city: "Oslo" }]);
+      await admin.query(`alter table people add column nick varchar(9) not null default 'N'${admin === mysql2 ? " first" : ""}`);
+      for (const c of clients) for (const q of [table, star]) assert.deepEqual((await on(c).run(q)).map((r: object) => ({ ...r })), [{ id: 1, nick: "N", email: "e@x", city: "Oslo" }]);
+      void union;
+    }
+  } finally {
+    await pool.end();
+    await js.end();
+    await mysql2.end();
+    await mariadb.end();
+    await closeSessions();
+    await pgOwn.drop();
+    await myOwn.drop();
+  }
+});
+
 test("postgres: a value of another type than its column was built with is read as one of the column's type only where it is one, and is otherwise the server's text or refused", () => {
   // The text Postgres writes for a value of each type.
   const texts = {

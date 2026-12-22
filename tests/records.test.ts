@@ -164,6 +164,7 @@ test("a MySQL SET is a Set of its members on mysql2 and mariadb, and a parameter
       assert.deepEqual(await on(client).run(select, { tags: new Set() }), [{ id: 2, tags: new Set() }]);
       // An array is refused before the statement runs: a comparison would match no row, and an insert store none.
       const array = /Parameter "tags" is a SET, which takes a Set of its members, as `\.run\(\)` returns one; got an array/;
+      await assert.rejects(async () => on(client).run(insert, { id: 3, tags: NaN }), /Parameter "tags" is NaN, which MySQL holds no value for/);
       await assert.rejects(async () => on(client).run(select, { tags: ["a", "c"] }), array);
       await assert.rejects(async () => on(client).run(insert, { id: 3, tags: ["a"] }), array);
     }
