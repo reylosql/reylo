@@ -1,6 +1,6 @@
 // reylo/pg: node-postgres, and the pools and clients of its shape, Neon's and @vercel/postgres's.
 import { adapt, under, type Kind } from "../adapter.ts";
-import type { Drizzle, Transaction } from "../adapter-types.ts";
+import type { AsyncTransaction, Drizzle } from "../adapter-types.ts";
 import { isPgPool, pg as driver } from "../drivers-postgres.ts";
 import type { AnyClient } from "../definition.ts";
 import { begin, beginOrNest, nest, postgres } from "../postgres-kind.ts";
@@ -34,8 +34,8 @@ const kind: Kind = {
 };
 
 /** Reylo on a `pg` Pool or Client, or on Neon's or `@vercel/postgres`'s. */
-export interface Reylo extends Transaction<"postgres">, Streams {}
-export type { Transaction };
+export interface Reylo extends AsyncTransaction<"postgres">, Streams {}
+export type Transaction = AsyncTransaction<"postgres">;
 
 /**
  * Runs queries on a `pg` client:

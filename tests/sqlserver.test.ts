@@ -241,7 +241,7 @@ test("SQL Server: a longer parameter cannot change the result's type, even in a 
     assert.throws(() => bounded["~standard"].query.encode({ x: "abc" }), /how a parameter of it is declared, depends on its input/);
     assert.deepEqual(wide["~standard"].query.encode({ x: x + "y" }), [x + "y"]);
     const stream = (async function* () { yield "x"; })();
-    await assert.rejects(async () => on(db.pool).run(bounded, { x: stream }), /string with a known length/);
+    await assert.rejects(async () => on(db.pool).run(bounded, { x: stream }), /nvarchar of a known length, which takes a string/);
     const repeated = await built(root, "repeated", "select cast(:id as int) as id, cast(:x as nvarchar(4000)) as shown, datalength(:x + N'x') as bytes");
     await assert.rejects(async () => on(db.pool).run(repeated, { id: 1, x: x + "y" }), /nvarchar\(4000\)/);
     const write = await built(root, "write", "delete from t where id = 1; " + sql);
@@ -254,7 +254,7 @@ test("SQL Server: a longer parameter cannot change the result's type, even in a 
     assert.deepEqual(await on(db.pool).run(binary, { x: new Uint8Array(8000) }), { bytes: 8000 });
     await assert.rejects(async () => on(db.pool).run(binary, { x: new Uint8Array(8001) }), /varbinary\(8000\).*varbinary\(max\)/);
     const streamed = Object.assign(Buffer.from([1]), { async *[Symbol.asyncIterator]() { yield Buffer.from([2]); } });
-    await assert.rejects(async () => on(db.pool).run(binary, { x: streamed }), /Uint8Array with a known length/);
+    await assert.rejects(async () => on(db.pool).run(binary, { x: streamed }), /varbinary of a known length, which takes a Uint8Array/);
     const custom = Object.assign(Buffer.from([0, 1, 2]).subarray(1), { valueOf: () => stream });
     assert.deepEqual(await on(db.pool).run(binary, { x: custom }), { bytes: 3 });
     const lookup = await built(root, "lookup", "select id from t where title = :x");

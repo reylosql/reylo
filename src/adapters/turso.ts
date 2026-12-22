@@ -1,6 +1,6 @@
 // reylo/turso: @tursodatabase/database, Turso's own engine.
 import { adapt, batched, under, type Kind } from "../adapter.ts";
-import type { Batches, Drizzle, Transaction } from "../adapter-types.ts";
+import type { AsyncTransaction, Batches, Drizzle } from "../adapter-types.ts";
 import { turso as driver, tursoBatch } from "../drivers-sqlite.ts";
 import { sqlite } from "../sqlite-kind.ts";
 
@@ -11,8 +11,8 @@ const own = sqlite((c, sql) => c.exec(sql));
 const kind: Kind = { ...own, driver, begin: (c, f, gone) => (typeof c.transactionAsync === "function" ? c.transactionAsync(f)() : own.begin(c, f, gone)) };
 
 /** Reylo on an `@tursodatabase/database` database. */
-export interface Reylo extends Transaction<"sqlite">, Batches<"sqlite"> {}
-export type { Transaction };
+export interface Reylo extends AsyncTransaction<"sqlite">, Batches<"sqlite"> {}
+export type Transaction = AsyncTransaction<"sqlite">;
 
 /**
  * Runs queries on an `@tursodatabase/database` database:

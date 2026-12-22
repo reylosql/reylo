@@ -1,6 +1,6 @@
 // reylo/libsql: @libsql/client, for libSQL and Turso Cloud.
 import { adapt, batched, between, under, type Kind } from "../adapter.ts";
-import type { Batches, Drizzle, Transaction } from "../adapter-types.ts";
+import type { AsyncTransaction, Batches, Drizzle } from "../adapter-types.ts";
 import { libsql as driver, libsqlBatch } from "../drivers-sqlite.ts";
 import { sqlite } from "../sqlite-kind.ts";
 
@@ -26,8 +26,8 @@ const kind: Kind = {
 };
 
 /** Reylo on an `@libsql/client` client. */
-export interface Reylo extends Transaction<"sqlite">, Batches<"sqlite"> {}
-export type { Transaction };
+export interface Reylo extends AsyncTransaction<"sqlite">, Batches<"sqlite"> {}
+export type Transaction = AsyncTransaction<"sqlite">;
 
 /**
  * Runs queries on an `@libsql/client` client:

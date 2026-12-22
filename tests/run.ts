@@ -7,7 +7,7 @@ import { registerHooks } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { defineQuery } from "../src/index.ts";
-import type { SyncTransaction, Transaction } from "../src/adapter-types.ts";
+import type { AsyncTransaction, SyncTransaction } from "../src/adapter-types.ts";
 import type { Dialect, QueryDefinition } from "../src/definition.ts";
 import type { Query } from "../src/query.ts";
 import { MODULE } from "../src/query-internals.ts";
@@ -59,7 +59,7 @@ export function reyloFor(client: any, dialect?: Dialect): any {
 /** Any other type than `any`, which a module a test wrote and imported has, is no `IsAny`. */
 type IsAny<Q> = 0 extends 1 & Q ? Q : never;
 /** An adapter's methods, whose result is `any` for a query that is. */
-type On = Omit<Transaction<Dialect>, "run" | "try"> & { run<Q>(query: IsAny<Q>, ...args: any[]): any; try<Q>(query: IsAny<Q>, ...args: any[]): any } & Pick<Transaction<Dialect>, "run" | "try">;
+type On = Omit<AsyncTransaction<Dialect>, "run" | "try"> & { run<Q>(query: IsAny<Q>, ...args: any[]): any; try<Q>(query: IsAny<Q>, ...args: any[]): any } & Pick<AsyncTransaction<Dialect>, "run" | "try">;
 /** `run()` and `try()` on the adapter that takes `client`. */
 export const on = (client: unknown): On =>
   ({

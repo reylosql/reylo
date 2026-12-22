@@ -1,6 +1,6 @@
 // reylo/planetscale: @planetscale/database, which runs each query as an HTTP request.
 import { adapt, under, type Kind } from "../adapter.ts";
-import type { Drizzle, Transaction } from "../adapter-types.ts";
+import type { AsyncTransaction, Drizzle } from "../adapter-types.ts";
 import { planetscale as driver } from "../drivers-mysql.ts";
 import { mysql } from "../mysql-kind.ts";
 
@@ -11,8 +11,8 @@ const own = mysql(async (c, sql) => Object.values((await c.execute(sql)).rows?.[
 const kind: Kind = { ...own, driver, pool: (c) => typeof c.connection === "function", begin: (c, f, gone) => (typeof c.transaction === "function" ? c.transaction(f) : own.nest(c, f, gone)) };
 
 /** Reylo on a `@planetscale/database` client. */
-export interface Reylo extends Transaction<"mysql"> {}
-export type { Transaction };
+export interface Reylo extends AsyncTransaction<"mysql"> {}
+export type Transaction = AsyncTransaction<"mysql">;
 
 /**
  * Runs queries on a `@planetscale/database` client:

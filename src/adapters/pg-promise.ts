@@ -1,6 +1,6 @@
 // reylo/pg-promise: pg-promise's database, tasks and transactions.
 import { adapt, type Around, type Kind } from "../adapter.ts";
-import type { Transaction } from "../adapter-types.ts";
+import type { AsyncTransaction } from "../adapter-types.ts";
 import { pgPromise as driver } from "../drivers-postgres.ts";
 import { postgres } from "../postgres-kind.ts";
 
@@ -12,8 +12,8 @@ const around: Around = (c, f) => c.tx(f);
 const kind: Kind = { ...postgres, driver, pool: (c) => c.$pool !== undefined, begin: around, nest: around };
 
 /** Reylo on a pg-promise database. */
-export interface Reylo extends Transaction<"postgres"> {}
-export type { Transaction };
+export interface Reylo extends AsyncTransaction<"postgres"> {}
+export type Transaction = AsyncTransaction<"postgres">;
 
 /**
  * Runs queries on a pg-promise database:

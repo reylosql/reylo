@@ -1,6 +1,6 @@
 // reylo/postgres: postgres.js.
 import { adapt, under, type Around, type Kind } from "../adapter.ts";
-import type { Drizzle, Transaction } from "../adapter-types.ts";
+import type { AsyncTransaction, Drizzle } from "../adapter-types.ts";
 import { postgresJs as driver } from "../drivers-postgres.ts";
 import { beginOrNest, postgres } from "../postgres-kind.ts";
 import type { Streams } from "../stream.ts";
@@ -17,8 +17,8 @@ const around: Around = (c, f, gone) => {
 const kind: Kind = { ...postgres, driver, pool: (c) => typeof c.end === "function" && typeof c.savepoint !== "function", begin: around, nest: around };
 
 /** Reylo on a postgres.js client. */
-export interface Reylo extends Transaction<"postgres">, Streams {}
-export type { Transaction };
+export interface Reylo extends AsyncTransaction<"postgres">, Streams {}
+export type Transaction = AsyncTransaction<"postgres">;
 
 /**
  * Runs queries on a postgres.js client:

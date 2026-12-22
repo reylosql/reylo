@@ -1,7 +1,7 @@
 // reylo/knex: a Knex instance over pg, mysql2, mariadb, better-sqlite3 or sqlite3. The instance
 // says which, so this adapter holds them all.
 import { adapt, type Around, type Kind } from "../adapter.ts";
-import type { Transaction } from "../adapter-types.ts";
+import type { AsyncTransaction } from "../adapter-types.ts";
 import { checkedOut } from "../cancel.ts";
 import { mariadb, mysql2 } from "../drivers-mysql.ts";
 import { pg } from "../drivers-postgres.ts";
@@ -45,8 +45,8 @@ const KINDS: Readonly<Record<string, Kind>> = {
 };
 
 /** Reylo on a Knex instance. It takes a query for the instance's own database. */
-export interface Reylo extends Transaction<"postgres" | "mysql" | "sqlite"> {}
-export type { Transaction };
+export interface Reylo extends AsyncTransaction<"postgres" | "mysql" | "sqlite"> {}
+export type Transaction = AsyncTransaction<"postgres" | "mysql" | "sqlite">;
 
 /**
  * Runs queries on a Knex instance:

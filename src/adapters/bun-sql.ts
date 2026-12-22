@@ -1,7 +1,7 @@
 // reylo/bun-sql: Bun.sql, over Postgres, MySQL or SQLite. The client says which, so this adapter
 // holds all three.
 import { adapt, under, type Around, type Kind } from "../adapter.ts";
-import type { Drizzle, Transaction } from "../adapter-types.ts";
+import type { AsyncTransaction, Drizzle } from "../adapter-types.ts";
 import { bunMysql } from "../drivers-mysql.ts";
 import { bunPostgres } from "../drivers-postgres.ts";
 import { bunSqlite } from "../drivers-sqlite.ts";
@@ -25,8 +25,8 @@ const KINDS: Readonly<Record<string, Kind>> = {
 };
 
 /** Reylo on Bun.sql. It takes a query for the database its client is connected to. */
-export interface Reylo extends Transaction<"postgres" | "mysql" | "sqlite"> {}
-export type { Transaction };
+export interface Reylo extends AsyncTransaction<"postgres" | "mysql" | "sqlite"> {}
+export type Transaction = AsyncTransaction<"postgres" | "mysql" | "sqlite">;
 
 /**
  * Runs queries on Bun.sql:

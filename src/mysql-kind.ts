@@ -1,7 +1,9 @@
 // What the MySQL adapters share: a transaction's statements, and what a failed one ends.
 import { between, savepoint, TRANSACTION, type Around, type Kind, type Lost } from "./adapter.ts";
 import type { AnyClient } from "./definition.ts";
+import { answer, isPool, promised } from "./drivers-mysql.ts";
 import { readMysqlError } from "./query-error.ts";
+import type { Driver } from "./statement.ts";
 
 /** A statement of Reylo's own on a connection, and its first row's first value. */
 export type Say = (c: AnyClient, sql: string) => Promise<unknown>;
@@ -22,7 +24,7 @@ export const mysql = (say: Say) =>
   }) satisfies Partial<Kind>;
 
 /** A transaction on a connection `take` checks out of a pool, given back or destroyed after, or on one the app holds. */
-export const mysqlTransaction = (say: Say, pool: (c: AnyClient) => boolean, take: (c: AnyClient) => Promise<AnyClient>): Around => async (c, f, gone) => {
+const mysqlTransaction = (say: Say, pool: (c: AnyClient) => boolean, take: (c: AnyClient) => Promise<AnyClient>): Around => async (c, f, gone) => {
   if (pool(c)) {
     const own = await take(c);
     let broken = false;
@@ -45,3 +47,14 @@ export const mysqlTransaction = (say: Say, pool: (c: AnyClient) => boolean, take
   }
   return between((sql) => say(c, sql), inside ? savepoint() : TRANSACTION, () => f(c), gone, inside ? undefined : () => {});
 };
+
+const onMysql2: Say = async (c, sql) => {
+  const [rows] = await promised(c).query({ sql, rowsAsArray: true });
+  return rows?.[0]?.[0];
+};
+/** The adapter's kind on a mysql2 pool or connection, whose statements `driver` runs. */
+export const mysql2Kind = (driver: Driver): Kind => ({ ...mysql(onMysql2), driver, pool: isPool, begin: mysqlTransaction(onMysql2, isPool, (c) => promised(c).getConnection()) });
+
+const onMariadb: Say = async (c, sql) => (await answer((done) => c.query({ sql, rowsAsArray: true, metaAsArray: false }, undefined, done)))?.[0]?.[0];
+/** The same on a mariadb pool or connection. */
+export const mariadbKind = (driver: Driver): Kind => ({ ...mysql(onMariadb), driver, pool: isPool, begin: mysqlTransaction(onMariadb, isPool, (c) => answer((done) => c.getConnection(done))) });

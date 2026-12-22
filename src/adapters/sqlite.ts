@@ -1,6 +1,6 @@
 // reylo/sqlite: the sqlite package, sqlite3 with promises.
 import { adapt, type Kind } from "../adapter.ts";
-import type { Transaction } from "../adapter-types.ts";
+import type { AsyncTransaction } from "../adapter-types.ts";
 import { sqlitePackage as driver } from "../drivers-sqlite.ts";
 import { sqlite } from "../sqlite-kind.ts";
 
@@ -10,8 +10,8 @@ export type Client = { all(sql: string, ...params: any[]): Promise<unknown>; exe
 const kind: Kind = { ...sqlite((c, sql) => c.exec(sql)), driver };
 
 /** Reylo on a `sqlite` package database. */
-export interface Reylo extends Transaction<"sqlite"> {}
-export type { Transaction };
+export interface Reylo extends AsyncTransaction<"sqlite"> {}
+export type Transaction = AsyncTransaction<"sqlite">;
 
 /**
  * Runs queries on a `sqlite` package database:

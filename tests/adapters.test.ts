@@ -1,13 +1,13 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { setTimeout as sleep } from "node:timers/promises";
-import { reylo as reyloSqlite } from "../src/adapters/node-sqlite.ts";
-import { reylo as reyloPg, type Client as PgClient } from "../src/adapters/pg.ts";
+import { reylo as reyloSqlite, type Transaction as SqliteTransaction } from "../src/adapters/node-sqlite.ts";
+import { reylo as reyloPg, type Client as PgClient, type Transaction as PgTransaction } from "../src/adapters/pg.ts";
 import { defineQuery, TransactionError, type PostgresQueryError, type Query, type QueryColumns, type SqliteQueryError } from "../src/index.ts";
 import type { Dialect } from "../src/definition.ts";
 import { driver, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, sqliteWasm, DRIVERS } from "./helpers.ts";
@@ -381,6 +381,28 @@ test("pg: a commit Postgres answers with a rollback is an error, where the app's
   }
 });
 
+test("pg: one connection to Aurora DSQL, which takes no savepoint, runs a transaction with begin, and joins none of the app's", async () => {
+  for (const open of [false, true]) {
+    const sent: string[] = [];
+    const client = {
+      getTypeParser: () => String,
+      connect() {},
+      async query(q: string | { text: string; types: { getTypeParser(oid: number, format: string): unknown } }) {
+        const text = typeof q === "string" ? q : q.text;
+        sent.push(text.split(" ")[0]!);
+        if (text.startsWith("savepoint")) throw Object.assign(new Error("unsupported statement: Savepoint"), { code: "0A000" });
+        if (open) throw Object.assign(new Error("current transaction is aborted"), { code: "25P02" });
+        if (typeof q !== "string") q.types.getTypeParser(23, "text");
+        return { rows: [], fields: [] };
+      },
+    };
+    const run = () => reyloPg(client as never).transaction((tx) => tx.run(defineQuery({ dialect: "postgres", sql: "delete from t", params: [], cardinality: "none" }) as never));
+    if (open) await assert.rejects(run, { code: "25P02" });
+    else await run();
+    assert.deepEqual(sent, open ? ["savepoint", "begin"] : ["savepoint", "begin", "delete", "commit"]);
+  }
+});
+
 for (const [name, subpath, at] of [["mysql2", "mysql2", 6], ["mariadb", "mariadb", 9]] as const) {
   test(`${name}: a deadlock ends the whole transaction, so nothing after it commits by itself`, { skip: mysqlLive }, async () => {
     const { reylo } = await import(`../src/adapters/${subpath}.ts`);
@@ -476,6 +498,18 @@ async function errorTypes(pool: PgClient, sqlite: DatabaseSync, byHand: Query<{ 
 }
 void errorTypes;
 
+test("each driver's reylo() has a subpath of the package, and no other export at run time", async () => {
+  const root = new URL("../", import.meta.url);
+  const { exports } = JSON.parse(readFileSync(new URL("package.json", root), "utf8")) as { exports: Record<string, string> };
+  const files = readdirSync(new URL("src/adapters/", root)).map((file) => `./src/adapters/${file}`);
+  assert.deepEqual(Object.values(exports).filter((file) => file.startsWith("./src/adapters/")).sort(), files.sort());
+  for (const file of files) {
+    assert.equal(exports[file.replace("./src/adapters/", "./").replace(/\.ts$/, "")], file);
+    // reylo/mssql imports the app's own mssql, which a checkout doesn't install.
+    if (file !== "./src/adapters/mssql.ts") assert.deepEqual(Object.keys(await import(new URL(file, root).href)), ["reylo"], file);
+  }
+});
+
 // What a call takes and gives, which only the type check runs: the query alone says its parameters'
 // types and its rows', whatever the call passes.
 type Roles = { roles: ("admin" | "member")[] };
@@ -504,5 +538,13 @@ function callTypes(pool: PgClient, sqlite: DatabaseSync, q: Query<Roles, { id: n
   db.run(rows, { id: 1 }) satisfies Promise<Record<string, unknown>>;
   // @ts-expect-error a row, where unknown would be taken for anything's
   db.run(rows, { id: 1 }) satisfies Promise<string>;
+  // A function that takes a subpath's Transaction takes the adapter, a transaction and one inside it.
+  const add = (tx: PgTransaction) => tx.run(none), addNow = (tx: SqliteTransaction) => tx.run(lite, { roles: ["admin"] });
+  add(db);
+  db.transaction((tx) => (add(tx), tx.transaction(add)));
+  addNow(sync);
+  sync.transaction((tx) => (addNow(tx), tx.transaction(addNow)));
+  // @ts-expect-error a function that answers later, where the client answers at once
+  sync.transaction(async (tx) => addNow(tx));
 }
 void callTypes;

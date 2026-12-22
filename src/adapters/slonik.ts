@@ -1,6 +1,6 @@
 // reylo/slonik: Slonik's pool, connections and transactions.
 import { adapt, type Around, type Kind } from "../adapter.ts";
-import type { Transaction } from "../adapter-types.ts";
+import type { AsyncTransaction } from "../adapter-types.ts";
 import { slonik as driver } from "../drivers-postgres.ts";
 import { postgres } from "../postgres-kind.ts";
 
@@ -12,8 +12,8 @@ const around: Around = (c, f) => c.transaction(f);
 const kind: Kind = { ...postgres, driver, pool: (c) => typeof c.end === "function", begin: around, nest: around };
 
 /** Reylo on a Slonik pool. */
-export interface Reylo extends Transaction<"postgres"> {}
-export type { Transaction };
+export interface Reylo extends AsyncTransaction<"postgres"> {}
+export type Transaction = AsyncTransaction<"postgres">;
 
 /**
  * Runs queries on a Slonik pool:

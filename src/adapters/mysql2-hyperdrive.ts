@@ -2,8 +2,9 @@
 // Hyperdrive takes none. Reylo writes each value into the statement itself (src/mysql-text.ts).
 import { adapt, under } from "../adapter.ts";
 import type { Drizzle } from "../adapter-types.ts";
+import { mysql2Kind } from "../mysql-kind.ts";
 import { mysql2Text } from "../mysql-text.ts";
-import { kind, type Client, type Reylo, type Transaction } from "./mysql2.ts";
+import type { Client, Reylo, Transaction } from "./mysql2.ts";
 export type { Client, Reylo, Transaction };
 
 /**
@@ -15,4 +16,4 @@ export type { Client, Reylo, Transaction };
  * const user = await db.run(getUser, { id: 1 });
  * ```
  */
-export const reylo = (client: Client | Drizzle<Client>): Reylo => adapt({ ...kind, driver: mysql2Text }, under(client));
+export const reylo = (client: Client | Drizzle<Client>): Reylo => adapt(mysql2Kind(mysql2Text), under(client));

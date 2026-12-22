@@ -34,10 +34,10 @@ export interface Runner<D extends Dialect> extends Takes<D> {
 }
 
 /**
- * A transaction, and an adapter that opens one, so that a function which takes a `Transaction`
- * takes either.
+ * A transaction, and an adapter that opens one: each subpath exports its own as `Transaction`, so
+ * that a function which takes one takes the adapter too.
  */
-export interface Transaction<D extends Dialect> extends Runner<D> {
+export interface AsyncTransaction<D extends Dialect> extends Runner<D> {
   /**
    * Runs `f` in a transaction, on one connection: it commits when `f` returns, and rolls back when
    * `f` throws, and the call rejects with what it threw. Make each call on the `tx` it is given,
@@ -46,7 +46,7 @@ export interface Transaction<D extends Dialect> extends Runner<D> {
    * Inside a transaction it opens one within it, on a savepoint: where that one fails, the
    * transaction around it carries on.
    */
-  transaction<T>(f: (tx: Transaction<D>) => Promise<T>): Promise<T>;
+  transaction<T>(f: (tx: AsyncTransaction<D>) => Promise<T>): Promise<T>;
 }
 
 /** An adapter whose client runs several queries as one batch. */

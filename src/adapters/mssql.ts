@@ -2,7 +2,7 @@
 // @ts-ignore -- the app's own package, which Reylo does not depend on
 import sql from "mssql";
 import { adapt, between, type Kind } from "../adapter.ts";
-import type { Transaction } from "../adapter-types.ts";
+import type { AsyncTransaction } from "../adapter-types.ts";
 import { mssql as driver } from "../drivers-sqlserver.ts";
 import type { AnyClient } from "../definition.ts";
 import { readSqlserverError as readError } from "../query-error.ts";
@@ -32,8 +32,8 @@ const kind: Kind = {
 };
 
 /** Reylo on an `mssql` pool. */
-export interface Reylo extends Transaction<"sqlserver"> {}
-export type { Transaction };
+export interface Reylo extends AsyncTransaction<"sqlserver"> {}
+export type Transaction = AsyncTransaction<"sqlserver">;
 
 /**
  * Runs queries on an `mssql` pool:

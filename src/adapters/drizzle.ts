@@ -1,7 +1,7 @@
 // reylo/drizzle: Drizzle's own Postgres driver, `drizzle-orm/postgres`. A Drizzle database over
 // another driver goes to that driver's adapter.
 import { adapt, under, type Around, type Kind } from "../adapter.ts";
-import type { Drizzle, Transaction } from "../adapter-types.ts";
+import type { AsyncTransaction, Drizzle } from "../adapter-types.ts";
 import { drizzlePostgres as driver } from "../drivers-postgres.ts";
 import { postgres } from "../postgres-kind.ts";
 
@@ -13,8 +13,8 @@ const around: Around = (c, f) => c.begin(f);
 const kind: Kind = { ...postgres, driver, pool: (c) => typeof c.connect === "function" && typeof c.release !== "function", begin: around, nest: around };
 
 /** Reylo on Drizzle's own Postgres driver. */
-export interface Reylo extends Transaction<"postgres"> {}
-export type { Transaction };
+export interface Reylo extends AsyncTransaction<"postgres"> {}
+export type Transaction = AsyncTransaction<"postgres">;
 
 /**
  * Runs queries on a database of Drizzle's own Postgres driver, or on its Pool:

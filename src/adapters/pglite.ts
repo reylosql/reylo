@@ -1,6 +1,6 @@
 // reylo/pglite: PGlite, Postgres in WebAssembly.
 import { adapt, under, type Kind } from "../adapter.ts";
-import type { Drizzle, Transaction } from "../adapter-types.ts";
+import type { AsyncTransaction, Drizzle } from "../adapter-types.ts";
 import { pglite as driver } from "../drivers-postgres.ts";
 import { nest, postgres } from "../postgres-kind.ts";
 
@@ -15,8 +15,8 @@ const kind: Kind = {
 };
 
 /** Reylo on a PGlite database. */
-export interface Reylo extends Transaction<"postgres"> {}
-export type { Transaction };
+export interface Reylo extends AsyncTransaction<"postgres"> {}
+export type Transaction = AsyncTransaction<"postgres">;
 
 /**
  * Runs queries on a PGlite database:

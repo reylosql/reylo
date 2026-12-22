@@ -19,13 +19,17 @@ export const begin = <T>(say: Say, f: () => Promise<T>, gone: () => boolean, bro
 /** `f` in a transaction inside another one, on its connection. */
 export const nest = <T>(say: Say, f: () => Promise<T>, gone: () => boolean): Promise<T> => between(say, savepoint(), f, gone);
 
-/** `f` in a transaction on a connection the app holds, which may be in one of its own already: Postgres takes a savepoint only there. */
+/**
+ * `f` in a transaction on a connection the app holds, which may be in one of its own already:
+ * Postgres takes a savepoint only there (25P01), and Aurora DSQL takes none at all (0A000), where a
+ * transaction already open has failed with it, so the `begin` after it is refused.
+ */
 export async function beginOrNest<T>(say: Say, f: () => Promise<T>, gone: () => boolean): Promise<T> {
   const [start, ...rest] = savepoint();
   try {
     await say(start!);
   } catch (error) {
-    if ((error as { code?: unknown })?.code !== "25P01") throw error;
+    if (!["25P01", "0A000"].includes((error as { code?: any })?.code)) throw error;
     return begin(say, f, gone, () => {});
   }
   return between(say, [undefined, ...rest], f, gone);
