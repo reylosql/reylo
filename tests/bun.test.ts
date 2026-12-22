@@ -17,7 +17,7 @@ function builder(plugin: ReturnType<typeof reylo>, host: "build" | "serve" | "ru
   const build = {
     onLoad({ filter }: { filter: RegExp }, callback: (args: { path: string }) => ReturnType<Load>) { loads.push({ filter, callback }); },
     ...(host !== "runtime" && {
-      config: host === "build" ? { entrypoints: ["main.ts"] } : { target: "browser" },
+      initialOptions: { entryPoints: host === "build" ? ["main.ts"] : [] },
       onEnd(callback: () => Promise<void>) { end = callback; },
       onDispose() { throw new TypeError("On-dispose callbacks is not implemented yet."); },
     }),
@@ -81,7 +81,8 @@ test("reylo/bun embeds the migrations of the project its option names, and leave
   try {
     const loaded = await builder(reylo({ project: root })).load(placeholder);
     assert.match(loaded!.contents, /^export const embedded = \[\{"name":"20260101000000_init\.sql"/);
-    const other = join(root, "embedded-migrations.ts");
+    mkdirSync(join(root, "src"));
+    const other = join(root, "src", "embedded-migrations.ts");
     writeFileSync(other, "export const answer: number = 42;\n");
     assert.equal(await builder(reylo()).load(other), undefined);
     // Bun.plugin refuses an undefined result before Bun 1.5.
