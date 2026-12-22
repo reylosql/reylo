@@ -16,7 +16,7 @@
 // and become their text, to the column's scale.
 import type { AnyClient } from "./definition.ts";
 import { readBigInteger, readDecimal } from "./sqlserver-values.ts";
-import { refuseAt, rowBy, rowsOf, sent, type Bound, type Driver, type Statement } from "./statement.ts";
+import { refuseAt, rowBy, rowsOf, sent, type Bound, type Driver, type Read, type Statement } from "./statement.ts";
 import { DecodeError, describe } from "./values.ts";
 
 type Q = Statement<"sqlserver">;
@@ -107,8 +107,7 @@ async function onMssql(types: Types, lowBytes: boolean, c: AnyClient, request: A
   if (result?.recordsets?.length > 1) throw new TypeError(`${q.source ?? "The statement"} returned ${result.recordsets.length} result sets, and Reylo types a batch's first alone: return the others from files of their own.`);
   const columns: Column[] = result?.columns?.[0] ?? [];
   const names = columns.map((m) => m.name);
-  const rows = (result?.recordset ?? []).map((row: unknown[]) => row.map((v, i) => (v === null || v === undefined ? null : given(v, columns[i]))));
-  return rowsOf(q, rows, names, false, undefined, q.row ? undefined : { row: rowBy(q, names) });
+  return rowsOf(q, result?.recordset ?? [], names, false, undefined, q.row ? undefined : { row: rowBy(q, names) }, columns.map(given));
 }
 
 /** `mssql`'s name of each type, by SQL Server's. */
@@ -159,13 +158,17 @@ function bindable(type: string, v: any, refuse?: (why: string) => never): unknow
   return at;
 }
 
-/** A column's value by the SQL type its metadata names, where that alone says what it is. */
-function given(v: unknown, { name, type, scale = 7 }: Column = { name: "" }): unknown {
+/** What reads a column's value by the SQL type its metadata names, where that alone says what it is. */
+function given({ type, scale = 7 }: Column): Read | undefined {
   const sql = type?.declaration?.toLowerCase() ?? "";
-  if (sql === "bigint") return readBigInteger(v, name);
-  if (DECIMAL.test(sql)) return readDecimal(v, name);
-  if (sql === "uniqueidentifier") return typeof v === "string" ? v.toUpperCase() : v;
-  if (!/^(?:date|time|(?:small)?datetime)/.test(sql)) return v;
+  if (sql === "bigint") return readBigInteger;
+  if (DECIMAL.test(sql)) return readDecimal;
+  if (sql === "uniqueidentifier") return (v) => (typeof v === "string" ? v.toUpperCase() : v);
+  return /^(?:date|time|(?:small)?datetime)/.test(sql) ? (v, name) => clockText(v, name, sql, scale) : undefined;
+}
+
+/** A date's or a time's text, of the type `sql`, from the Date tedious reads it as. */
+function clockText(v: unknown, name: string, sql: string, scale: number): string {
   const { nanosecondsDelta = 0, offsetMinutes } = v as { nanosecondsDelta?: number; offsetMinutes?: number };
   if (!(v instanceof Date)) throw new DecodeError(`Column "${name}" is a SQL Server ${sql}, which tedious gave as ${describe(v)}.`);
   const zoned = sql === "datetimeoffset";

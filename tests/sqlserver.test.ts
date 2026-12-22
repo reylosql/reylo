@@ -11,7 +11,7 @@ import { sqlModule } from "../src/loader.ts";
 import { defineQuery } from "../src/index.ts";
 import { mssqlWriteWhole } from "../src/module.ts";
 import { DRIVERS, INDEX, ROOT, declarations, sqlserverDatabase, sqlserverLive, transform } from "./helpers.ts";
-import { on } from "./run.ts";
+import { defineTest, on } from "./run.ts";
 
 // SQL Server end to end, on the throwaway server REYLO_TEST_SQLSERVER names, each test in a database
 // of its own: the types the content mapper writes for a statement, read from the server, and the
@@ -589,6 +589,85 @@ test("SQL Server: a column added in the place of one a migration removed, under 
     const mixed = defineQuery({ dialect: "sqlserver", sql: "select a.*, upper(city) from a", params: [], columns: [["id", "int"], ["nick", "text"], ["", "text"]], cardinality: "one" });
     assert.deepEqual(await on(db.pool).run(mixed), { id: 1, nick: undefined, "": "PARIS" });
   } finally {
+    await db.drop();
+  }
+});
+
+test("SQL Server: a column is read by the type the result says it has only where the query holds it, so one a migration added or moved that the pool can't read exactly fails no other query", async () => {
+  type Given = readonly [name: string, type: string, value: unknown];
+  const id: Given = ["id", "int", 101], tax: Given = ["tax", "int", 12];
+  const pool = (...columns: Given[]) => {
+    const recordset = [columns.map(([, , value]) => value)];
+    return { connect() {}, request: () => ({ input() {}, query: async () => ({ recordset, recordsets: [recordset], columns: [columns.map(([name, declaration]) => ({ name, scale: 4, type: { declaration } }))] }) }) };
+  };
+  const query = (columns: [string, string][] | undefined, more: object = {}) => defineQuery({ dialect: "sqlserver", sql: "select * from charges", params: [], ...(columns && { columns }), cardinality: "one", ...more } as never);
+  const added = query([["id", "int"], ["tax", "int"]]);
+  const offset = new Date(0), inexact: [string, unknown][] = [["decimal", 5.5], ["numeric", 5.5], ["money", 3.5], ["smallmoney", 3.5], ["datetimeoffset", offset], ["date", "2026-01-02"]];
+  for (const [type, value] of inexact) {
+    const discount: Given = ["discount", type, value], refusal = new RegExp(`Column "discount" is a SQL Server (?:decimal|${type})`);
+    for (const columns of [[id, tax, discount], [id, discount, tax], [discount, tax, id]]) {
+      const at = `${type} in ${columns.map(([name]) => name)}`;
+      assert.deepEqual(await on(pool(...columns)).run(added), { id: 101, tax: 12 }, at);
+      // One the query holds is refused wherever it is, and every column of a query that declares none is held.
+      await assert.rejects(async () => on(pool(...columns)).run(query([["id", "int"], ["discount", "text"]])), refusal, at);
+      await assert.rejects(async () => on(pool(...columns)).run(query(undefined)), refusal, at);
+      // A statement that returns nothing holds no column of what a trigger selects.
+      assert.equal(await on(pool(...columns)).run(query(undefined, { cardinality: "none" })), undefined, at);
+      assert.equal(await on(pool(...columns)).run(query([], { cardinality: "none" })), undefined, at);
+    }
+    await assert.rejects(async () => on(pool(["", type, value])).run(query([["", "text"]], { value: true })), /is a SQL Server/, `${type} alone`);
+    // Of two columns of one name, a row holds the last one's value.
+    const twice = query([["discount", "text"], ["discount", "int"]]);
+    assert.deepEqual(await on(pool(discount, ["discount", "int", 7])).run(twice), { discount: 7 }, `${type} twice`);
+    await assert.rejects(async () => on(pool(["discount", "int", 7], discount)).run(twice), refusal, `${type} last`);
+  }
+  // Each column a query holds is still read by its own type, wherever it moved.
+  const moved = query([["big", "int8"], ["uid", "text"], ["zoned", "timestamptz"]]);
+  const zoned = Object.assign(new Date("2026-01-01T21:34:05.123Z"), { offsetMinutes: 330 });
+  const given: Given[] = [["big", "bigint", "9007199254740993"], ["uid", "uniqueidentifier", "6f9619ff-8b86-d011-b42d-00c04fc964ff"], ["zoned", "datetimeoffset", zoned]];
+  for (const columns of [given, [...given].reverse(), [given[2]!, id, given[0]!, tax, given[1]!]]) {
+    assert.deepEqual(await on(pool(...columns)).run(moved), { big: 9007199254740993n, uid: "6F9619FF-8B86-D011-B42D-00C04FC964FF", zoned: "2026-01-02T03:04:05.1230+05:30" });
+  }
+});
+
+test("SQL Server: a column a migration adds, which the pool can't read exactly, fails no built or defined query that does not hold it, a write's output included, on a pool and in a transaction", { skip: sqlserverLive, timeout: 120_000 }, async () => {
+  const layout = (...columns: string[]) => `drop table if exists charges; create table charges (${columns.join(", ")}); insert into charges (id, tax) values (1, 12);`;
+  const id = "id int not null primary key", tax = "tax int not null";
+  const db = await sqlserverDatabase("reylo_sqlserver_added", layout(id, tax) + "create table noted (id int not null primary key);");
+  const loose = await db.connect({ decimalAsString: false });
+  try {
+    const root = project(db.url);
+    const read = "select * from charges where id = :id", write = "insert into charges (id, tax) output inserted.* values (:id, :tax)", silent = "insert into noted (id) values (:id)";
+    const inputs = Object.fromEntries(["id", "tax"].map((name) => [name, { type: { kind: "integer", bits: 32, label: "int" }, nullable: false }]));
+    const defined = (sql: string, params: string[]) => defineTest({ dialect: "sqlserver", sql, params, inputs, columns: [["id", "int"], ["tax", "int"]], cardinality: "one" } as never);
+    const queries = [
+      ["built", await built(root, "read", read), await built(root, "write", write)],
+      ["defined", defined(read, ["id"]), defined(write, ["id", "tax"])],
+    ] as const;
+    const note = await built(root, "silent", silent);
+    const stored = async () => (await db.pool.request().query("select count(*) as n from charges")).recordset[0].n;
+    for (const extra of ["discount decimal(10, 2) not null default 5.5", "discount money not null default 3.5", "discount datetimeoffset(3) not null default '2026-01-02T03:04:05.123+05:30'"]) {
+      for (const columns of [[id, tax, extra], [id, extra, tax], [extra, tax, id]]) {
+        await db.pool.request().batch(layout(...columns));
+        const at = columns.map((c) => c.split(" ", 2).join(" ")).join(", ");
+        let n = 1;
+        for (const [how, select, insert] of queries) {
+          assert.deepEqual(await on(loose).run(select, { id: 1 }), { id: 1, tax: 12 }, `${how}: ${at}`);
+          assert.deepEqual(await on(loose).run(insert, { id: ++n, tax: n }), { id: n, tax: n }, `${how}, written: ${at}`);
+          await on(loose).transaction(async (tx: any) => {
+            assert.deepEqual(await tx.run(select, { id: 1 }), { id: 1, tax: 12 }, `${how}, in a transaction: ${at}`);
+            assert.deepEqual(await tx.run(insert, { id: ++n, tax: n }), { id: n, tax: n }, `${how}, written in a transaction: ${at}`);
+          });
+          assert.equal(await stored(), n, `${how}: ${at}`);
+        }
+        if (!extra.includes("offset")) await assert.rejects(async () => on(loose).run(defineTest({ dialect: "sqlserver", sql: "select discount from charges where id = :id", params: ["id"], inputs, columns: [["discount", "decimal"]], cardinality: "one" } as never), { id: 1 }), /Column "discount" is a SQL Server decimal, which tedious gave as/, at);
+      }
+    }
+    await db.pool.request().batch("create trigger answers on noted after insert as select cast(1.5 as decimal(3, 2)) as extra");
+    assert.equal(await on(loose).run(note, { id: 1 }), undefined);
+    assert.equal((await db.pool.request().query("select count(*) as n from noted")).recordset[0].n, 1);
+  } finally {
+    await loose.close();
     await db.drop();
   }
 });

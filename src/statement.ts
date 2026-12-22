@@ -167,16 +167,25 @@ const PLACES = /* @__PURE__ */ new Proxy([] as number[], { get: (_, at) => Numbe
  * none is left. A result that has none of them all is refused. One value has no name of its own.
  * `renamed` says the driver may write any name otherwise: one found nowhere in the result is then the
  * column in its place, where every other is that too or is in its own.
+ * `from` holds, by place in the result, what the driver itself makes of a column's value before the
+ * statement's reader, by the type the result says it has. It runs on the columns a row holds and on
+ * no other: one it refuses that the statement never named would fail a call, a write's too.
  */
-export function rowsOf(q: Statement, rows: unknown[][], names?: readonly string[], renamed = false, exact?: boolean, { row, read = [] }: Pick<Statement, "row" | "read"> = q): unknown[] {
+export function rowsOf(q: Statement, rows: unknown[][], names?: readonly string[], renamed = false, exact?: boolean, { row, read = [] }: Pick<Statement, "row" | "read"> = q, from: readonly (Read | undefined)[] = []): unknown[] {
+  // Of a statement that returns none, a trigger's may still come.
+  if (q.count === 0) return [];
   const mine = columnNames(q);
   let at: number[] | undefined;
   if (names?.length && mine.length && row === q.row && !(mine.length === names.length && mine.every((n, i) => n === names[i] || (renamed && !names.includes(n)))) && !(names.length === 1 && oneValue(q))) {
     at = mine.map((n) => names.lastIndexOf(n));
     if (at.every((i) => i < 0)) throw new DecodeError(`The result has none of the statement's columns (${mine.join(", ")}): it has ${names.join(", ")}.`);
   }
-  // Of two columns of one name, a row holds the last one's value, so the first is never read.
-  const reads = read.flatMap((f, i) => (f && (row !== q.row || !q.names || q.names.lastIndexOf(q.names[i]!) === i) ? [[i, f, mine[i] ?? names?.[i] ?? ""] as const] : []));
+  const reads: [number, Read, string][] = [];
+  for (let i = 0; i < Math.max(read.length, (at ?? from).length); i++) {
+    // Of two columns of one name, a row holds the last one's value, so the first is never read.
+    if (row === q.row && q.names && q.names.lastIndexOf(q.names[i]!) !== i) continue;
+    for (const f of [from[at ? at[i]! : i], read[i]]) if (f) reads.push([i, f, mine[i] ?? names?.[i] ?? ""]);
+  }
   // A plain array, whatever class of its own the driver's result is.
   const out = new Array<unknown>(rows.length);
   for (let k = 0; k < rows.length; k++) {

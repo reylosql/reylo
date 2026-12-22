@@ -14,9 +14,8 @@ type Q = Statement<"mysql">;
 /** The protocol's column types, which a result's fields and a statement's `oids` name. A LONGLONG among the latter is a column that may be a BIGINT by the values bound. */
 export const TIMESTAMP = 7, LONGLONG = 8, DATE = 10, TIME = 11, DATETIME = 12, JSON_TYPE = 245, GEOMETRY = 255;
 
-/** A result's column: its name, its protocol type, and how many fraction digits its times are to be written with, where the driver writes another number of them. */
-/** A column of a result. `table` is the one it is read from, empty for an expression, and left out by a client that says nothing of it. */
-export type Field = { readonly name: string; readonly type: number; readonly digits?: number; readonly table?: string | undefined };
+/** A result's column: its name, its protocol type, and how many fraction digits its times are to be written with, where the driver writes another number of them. `table` is the one it is read from, empty for an expression, and left out by a client that says nothing of it. `text` gives the form the other drivers do of a value this one converted. */
+export type Field = { readonly name: string; readonly type: number; readonly digits?: number; readonly table?: string | undefined; readonly text?: Read };
 
 /** Each type's own reader, for a statement defined by hand without its columns. */
 const BY_TYPE: Readonly<Record<number, Read>> = /* @__PURE__ */ (() => ({ [LONGLONG]: readBigInteger, [DATETIME]: readTimestamp, [TIMESTAMP]: readTimestamp, [JSON_TYPE]: readDocument }))();
@@ -64,13 +63,18 @@ export function read(q: Q, rows: unknown[][], fields: readonly Field[], parsed?:
   if (!rows.length) return [];
   // mariadb 2's callback pool describes no column, which a statement that lists its own never needs.
   if (!fields.length && !q.row) throw new TypeError("This client names no column of its result: pass one of the driver's promise API, or give the query its `columns`.");
-  const fixes = fields.flatMap(({ type, digits = 7 }, i) => {
-    if (type === LONGLONG) return [[i, readBigInteger] as const];
+  const from = fields.map(({ type, digits = 7, text }): Read | undefined => {
+    if (type === LONGLONG) return readBigInteger;
     const timed = type === DATETIME || type === TIMESTAMP;
-    return timed || (type === TIME && digits < 7) ? [[i, (v: unknown) => (typeof v === "string" ? ((v = digits < 7 ? fraction(v, digits) : v), timed ? readTimestamp(v, "") : v) : v)] as const] : [];
+    if (!timed && (type !== TIME || digits >= 7)) return text;
+    return (v, name) => {
+      if (text) v = text(v, name);
+      if (typeof v !== "string") return v;
+      if (digits < 7) v = fraction(v, digits);
+      return timed ? readTimestamp(v, name) : v;
+    };
   });
-  for (const row of rows) for (const [i, fix] of fixes) if (row[i] !== null) row[i] = fix(row[i], fields[i]!.name);
-  return rowsOf(q, rows, fields.length ? namesOf(q, fields) : undefined, false, parsed, q.row ? undefined : { row: rowBy(q, fields.map((f) => f.name)), read: fields.map((f) => BY_TYPE[f.type]) });
+  return rowsOf(q, rows, fields.length ? namesOf(q, fields) : undefined, false, parsed, q.row ? undefined : { row: rowBy(q, fields.map((f) => f.name)), read: fields.map((f) => BY_TYPE[f.type]) }, from);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -236,13 +240,11 @@ async function onBun(c: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
     const declared = q.oids?.[mine.includes(name) ? mine.lastIndexOf(name) : i] ?? 0;
     // Undescribed, a column that may be a BIGINT is one where its value came as digits: a number may be a DOUBLE.
     const type = own?.type ?? (declared === LONGLONG ? 0 : declared);
-    return { name, type, digitsOnly: !own && declared === LONGLONG, ...((type === DATETIME || type === TIMESTAMP) && own?.length !== undefined && { digits: Math.min(Math.max(own.length - 20, 0), 6) }) };
+    const digitsOnly = !own && declared === LONGLONG;
+    const text: Read = (v, name) => (v instanceof Date ? dateText(v, type === DATE, name) : digitsOnly && typeof v === "string" ? readBigInteger(v, name) : v);
+    return { name, type, text, ...((type === DATETIME || type === TIMESTAMP) && own?.length !== undefined && { digits: Math.min(Math.max(own.length - 20, 0), 6) }) };
   });
-  const rows = Array.from(result as any[], (row) => fields.map(({ name, type, digitsOnly }, i) => {
-    const v = row[byName ? name : i];
-    return v instanceof Date ? dateText(v, type === DATE, name) : digitsOnly && typeof v === "string" ? readBigInteger(v, name) : v;
-  }));
-  return read(q, rows, fields, true);
+  return read(q, Array.from(result as any[], (row) => fields.map(({ name }, i) => row[byName ? name : i])), fields, true);
 }
 
 /** A Date Bun.sql read as UTC, back to the server's text. */

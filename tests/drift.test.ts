@@ -568,6 +568,30 @@ test("Bun.sql on Postgres before 1.4.4, which names a result's columns only as i
   await assert.rejects(answering({ c: "C", d: "D" }), /The result has none of the statement's columns \(a, b\): it has c, d\./);
 });
 
+test("a column the statement does not hold, whose value its driver can't give exactly, fails no call on Slonik or Bun.sql, wherever it stands, and one it holds is refused", async () => {
+  const slonik = (row: object, types: Record<string, number>) => ({ maybeOneFirst() {}, anyFirst() {}, query: async () => ({ rows: [{ ...row }], fields: Object.keys(row).map((name) => ({ name, dataTypeId: types[name] ?? 23 })) }) });
+  const invalid = new Date(Number.NaN), mysqlTypes: Record<string, number> = { id: 3, tax: 3, extra: 12 };
+  // Bun.sql gives a MySQL date with a zero month as an Invalid Date.
+  const bunMysql = (row: object) => {
+    const rows = (values: unknown[]) => Promise.resolve(Object.assign(values, { columns: Object.keys(row).map((name) => ({ name, type: mysqlTypes[name]!, length: 19 })) }));
+    return { ...bunSql("mysql", () => []), unsafe: () => Object.assign(rows([row]), { values: () => rows([Object.values(row)]) }) };
+  };
+  const drivers: [string, "postgres" | "mysql", (row: object) => object, unknown, string, RegExp][] = [
+    ["Slonik", "postgres", (row) => slonik(row, { extra: 1700 }), 1.5, "decimal", /Column "extra" reached Reylo already converted by Slonik's driver/],
+    ["Bun.sql on Postgres before 1.4.4", "postgres", (row) => bunSql("postgres", () => [row]), invalid, "timestamp", /Column "extra": the driver returned an Invalid Date/],
+    ["Bun.sql on MySQL", "mysql", bunMysql, invalid, "timestamp", /Column "extra": Bun\.sql returned an Invalid Date/],
+  ];
+  for (const [name, dialect, client, extra, kind, refusal] of drivers) {
+    const query = (columns?: [string, string][]) => defineQuery({ dialect, sql: "select * from t", params: [], ...(columns && { columns }), cardinality: "one" } as never);
+    const added = query([["id", "int"], ["tax", "int"]]), held = query([["id", "int"], ["extra", kind]]);
+    for (const row of [{ id: 1, tax: 2, extra }, { id: 1, extra, tax: 2 }, { extra, tax: 2, id: 1 }]) {
+      const at = `${name}: ${Object.keys(row)}`;
+      assert.deepEqual(await on(client(row)).run(added), { id: 1, tax: 2 }, at);
+      await assert.rejects(async () => on(client(row)).run(held), refusal, at);
+    }
+  }
+});
+
 test("a column added in the place of one a migration removed, under select *, is not read as that one, whatever either is named, and an expression the server names as it likes is read by its place beside it", { skip: mysqlLive, timeout: 60_000 }, async () => {
   const own = await mysqlDatabase("reylo_drift_place");
   const conn = await driver("mysql2/promise").createConnection(own.url);
