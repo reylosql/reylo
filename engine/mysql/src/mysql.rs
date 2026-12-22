@@ -428,10 +428,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             };
             let message = if matches!(statement, lex::Statement::Command(_)) { lex::refused_command(&message) } else { message };
             let whole = (0, sql.trim_end().len().max(1));
-            let (start, length) = near(&rewritten.sql, &e.message).map_or(whole, |(start, end)| {
-                let start = rewritten.to_original(start);
-                (start, rewritten.to_original(end).saturating_sub(start).max(1))
-            });
+            let (start, length) = placed(sql, &rewritten, &e.message).unwrap_or(whole);
             return refusal(Diagnostic { message, start, length, code: 6, server_code: e.code.clone() });
         }
     };
@@ -3197,6 +3194,17 @@ fn vectors_as_text(rewritten: lex::Rewritten, raw: &MysqlDescribe) -> lex::Rewri
     let moved = |p: usize| rewritten.spans.iter().zip(&spans).filter(|((_, _, _, re), _)| *re <= p).last().map_or(p, |((_, _, _, re), (_, _, _, new_re))| p - re + new_re);
     let inserted = rewritten.inserted.iter().map(|&(at, rs, re)| (at, moved(rs), moved(re))).collect();
     lex::Rewritten { sql, order: rewritten.order, spans, tokens, inserted }
+}
+
+/// Where in the author's text a syntax error points ([`near`]), as its start and its length: at
+/// least the first character whole, which may take several bytes (a no-break space, a curly quote).
+/// Both ends are on a character's boundary, or the error is left on the whole statement.
+fn placed(sql: &str, rewritten: &lex::Rewritten, message: &str) -> Option<(usize, usize)> {
+    let (start, end) = near(&rewritten.sql, message)?;
+    let start = rewritten.to_original(start);
+    let first = sql.get(start..)?.chars().next()?.len_utf8();
+    let end = rewritten.to_original(end).max(start + first);
+    sql.is_char_boundary(end).then_some((start, end - start))
 }
 
 /// The bytes of `sql` a syntax error points at, the one error MySQL places: `near` the text from
@@ -6203,6 +6211,18 @@ mod tests {
         assert_eq!(at("select", "", 1), None);
         assert_eq!(at("select == '😀'", "== '?'", 1), None);
         assert_eq!(near("select", "Unknown column 'near' in 'field list'"), None);
+        // In the author's text, a first character of several bytes is covered whole.
+        for (sql, text, marked) in [
+            ("insert into t (a) \u{a0}values (1)", "\u{a0}values (1)", "\u{a0}"),
+            ("select a from t where a in (1,2) “x”", "“x”", "“"),
+            ("select '“', :a a “x”", "“x”", "“"),
+            ("select 'é', a :e frm", "? frm", ":"),
+        ] {
+            let lexed = lex::lex(sql, Dialect::Mysql).unwrap();
+            let (start, length) = placed(sql, &lex::rewrite(sql, &lexed, Target::Question), &error(text, 1)).expect(sql);
+            assert!(sql.is_char_boundary(start) && sql.is_char_boundary(start + length), "{sql}: {start}, {length}");
+            assert_eq!(&sql[start..start + length], marked, "{sql}");
+        }
     }
 
     /// A server whose schema `app` holds the table `users` (`id` its primary key) and the view `v`,

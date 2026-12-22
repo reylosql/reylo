@@ -989,16 +989,18 @@ mod tests {
             let url = relay_into(&base, None, None, sent.clone()).await;
             let mut connection = Session::open(&url).await.expect("the test server").connection;
             let was = session(&mut connection).await;
-            for (sql, code, message) in [
-                ("select ::rows(:a), :b", Some("1064"), "near '::rows(?), ?' at line 1 (ER_PARSE_ERROR)"),
-                ("select ::rows(1)", Some("1064"), "near '::rows(1)' at line 1 (ER_PARSE_ERROR)"),
-                ("select 10 -'1:b' as n, :c as c", None, "a colon and a name inside one of this statement's strings"),
+            for (sql, code, start, message) in [
+                ("select ::rows(:a), :b", Some("1064"), 7, "near '::rows(?), ?' at line 1 (ER_PARSE_ERROR)"),
+                ("select ::rows(1)", Some("1064"), 7, "near '::rows(1)' at line 1 (ER_PARSE_ERROR)"),
+                ("select 1 a “x”", Some("1064"), 11, "near '“x”' at line 1 (ER_PARSE_ERROR)"),
+                ("select 10 -'1:b' as n, :c as c", None, 0, "a colon and a name inside one of this statement's strings"),
             ] {
                 let analysis = connection.analyze(sql).await.expect(sql);
                 let [refused] = &analysis.diagnostics[..] else { panic!("{sql}: {:?}", analysis.diagnostics) };
                 assert_eq!(refused.server_code.as_deref(), code, "{sql}");
                 assert!(refused.message.contains(message), "{sql}: {}", refused.message);
-                assert_eq!(refused.start, if code.is_some() { 7 } else { 0 }, "{sql}");
+                assert_eq!(refused.start, start, "{sql}");
+                assert!(sql.is_char_boundary(refused.start + refused.length), "{sql}: {}", refused.length);
                 let next = connection.analyze("select cast(:a as signed) as a").await.expect("analyzed");
                 assert!(next.diagnostics.is_empty() && next.params.len() == 1, "{sql}: {:?}", next.diagnostics);
             }
