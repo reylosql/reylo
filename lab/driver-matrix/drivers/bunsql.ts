@@ -34,9 +34,9 @@ await runJob(meta, async () => {
     kind: "async",
     tx: manualTx({
       open: async () => ({ client: sql }),
-      begin: (c) => c.unsafe("BEGIN"),
-      commit: (c) => c.unsafe("COMMIT"),
-      rollback: (c) => c.unsafe("ROLLBACK"),
+      begin: (c) => c.unsafe("BEGIN").execute(),
+      commit: (c) => c.unsafe("COMMIT").execute(),
+      rollback: (c) => c.unsafe("ROLLBACK").execute(),
       exec: (c, text) => c.unsafe(text),
     }),
   };

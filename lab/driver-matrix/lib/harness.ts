@@ -30,6 +30,8 @@ export type TxOps = {
   rollback(body: Body): Promise<unknown>;
   /** Runs outer, then inner inside a savepoint that is rolled back, then commits. */
   savepoint?(outer: Body, inner: Body): Promise<unknown>;
+  /** Begins a transaction, runs body and rolls back, each handed to the driver with none awaited before the next. */
+  queued?(body: Body): Promise<unknown>;
   /** Runs body, which rejects with a driver error, the way a user writes it: the transaction must roll back and the error reach the caller. */
   failing(body: Body): Promise<unknown>;
 };
@@ -1489,6 +1491,74 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    id: "S16e together: four calls made at once in the app's own transaction, the first of which the database refuses, are all undone by the rollback that follows",
+    on: "tx",
+    async: true,
+    async run(ctx, _client, q) {
+      const tags = [1, 2, 3].map((n) => newTag(ctx, `S16e-${n}`));
+      const calls: Promise<unknown>[] = [];
+      let e: unknown;
+      try {
+        await ctx.shape.tx!.failing(async (c) => {
+          calls.push(call(ctx, q.dup, c, { k: "taken" }), ...tags.map((tag, i) => call(ctx, q.insert, c, { tag, n: i })));
+          // The app rolls back as soon as one has failed, whatever the others are doing.
+          await Promise.all(calls);
+        });
+      } catch (error) {
+        e = error;
+      }
+      const said = await Promise.allSettled(calls);
+      if (e === undefined) throw new Mismatch("the app's transaction did not fail");
+      expectDriverError(e, ctx.job.dialect, "dup");
+      eq(await storedOf(ctx, tags), [0, 0, 0], `raw counts after the app's rollback, of calls that ${said.slice(1).map((s) => s.status).join(", ")}`);
+      return outcomes(said.slice(1));
+    },
+  },
+  {
+    id: "S16f together: four calls made at once in the app's own transaction, beside something of the app's that fails, are all undone by the rollback that follows",
+    on: "tx",
+    async: true,
+    async run(ctx, _client, q) {
+      const seen: string[] = [];
+      // It fails before any call has answered, and just as the first has.
+      for (const when of ["at once", "as the first call answers"] as const) {
+        const tags = [1, 2, 3, 4].map((n) => newTag(ctx, `S16f-${n}`));
+        const calls: Promise<unknown>[] = [];
+        const own = sentinel();
+        let e: unknown;
+        try {
+          await ctx.shape.tx!.failing(async (c) => {
+            calls.push(...tags.map((tag, i) => call(ctx, q.insert, c, { tag, n: i })));
+            await Promise.all([...calls, (when === "at once" ? Promise.resolve() : calls[0]!).then(() => Promise.reject(own))]);
+          });
+        } catch (error) {
+          e = error;
+        }
+        const said = await Promise.allSettled(calls);
+        if (e === undefined) throw new Mismatch(`the app's transaction did not fail, ${when}`);
+        // A driver whose ROLLBACK fails while a call is under way passes on that error instead (PlanetScale's session).
+        if (!isSentinel(e)) seen.push(`${when}, the driver's own error: ${describe(e)}`);
+        eq(await storedOf(ctx, tags), [0, 0, 0, 0], `raw counts after the app's rollback, ${when}, of calls that ${said.map((s) => s.status).join(", ")}`);
+        seen.push(`${when}: ${outcomes(said)}`);
+      }
+      return seen.join("; ");
+    },
+  },
+  {
+    id: "S16g together: the app's BEGIN, two calls and its ROLLBACK, each handed to the driver with none awaited, leave nothing",
+    on: "tx",
+    async: true,
+    async run(ctx, _client, q) {
+      const { queued } = ctx.shape.tx!;
+      if (!queued) return "skip: the driver's own transaction is begun and ended by its callback";
+      const tags = [1, 2].map((n) => newTag(ctx, `S16g-${n}`));
+      let said: PromiseSettledResult<unknown>[] = [];
+      await queued(async (c) => (said = await Promise.allSettled(tags.map((tag, i) => call(ctx, q.insert, c, { tag, n: i })))));
+      eq(await storedOf(ctx, tags), [0, 0], `raw counts after the app's rollback, of calls that ${said.map((s) => s.status).join(", ")}`);
+      return outcomes(said);
+    },
+  },
+  {
     id: "S15a stream(): every row run() gives, a small page at a time, then another statement on the same one-connection pool",
     on: "stream",
     async run(ctx, client, q) {
@@ -1775,6 +1845,19 @@ export const SCENARIOS: Scenario[] = [
     },
   },
 ];
+
+/** How many rows of each tag are stored, read through the driver. */
+async function storedOf(ctx: Ctx, tags: readonly string[]): Promise<number[]> {
+  const counts: number[] = [];
+  for (const tag of tags) counts.push(await ctx.job.count(tag));
+  return counts;
+}
+
+/** What came of calls made together, each refusal named once. */
+function outcomes(said: readonly PromiseSettledResult<unknown>[]): string {
+  const errors = [...new Set(said.flatMap((s) => (s.status === "rejected" ? [oneLine(s.reason?.message ?? String(s.reason), 90)] : [])))];
+  return `${said.filter((s) => s.status === "fulfilled").length} of ${said.length} answered${errors.length ? `, the rest: ${errors.join(" / ")}` : ""}`;
+}
 
 /** A statement that writes on the pool the stream had its one connection from, and is committed: the connection came back, out of the stream's read-only transaction. */
 async function stillWorks(ctx: Ctx, client: Client, q: ReturnType<typeof queries>, scenario: string): Promise<void> {
@@ -2074,6 +2157,14 @@ export function manualTx(opts: {
       }
     },
     failing: (body) => inTx(body),
+    queued: async (body) => {
+      const { client, release } = await opts.open();
+      try {
+        await Promise.allSettled([opts.begin(client), body(client), opts.rollback(client)]);
+      } finally {
+        await release?.();
+      }
+    },
   };
   if (opts.exec) {
     const exec = opts.exec;

@@ -36,6 +36,7 @@ await runJob(meta, async () => {
     {
       name: "Database in BEGIN/COMMIT (exec)",
       kind: "async",
+      skip: { S16g: "Turso's engine prepares a statement before it runs it, so its own run() follows a ROLLBACK called after it, without reylo too" },
       batch,
       inTransaction: true,
       scope: async (fn) => {

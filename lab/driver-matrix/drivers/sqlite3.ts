@@ -76,8 +76,10 @@ await runJob(meta, async () => {
     commit: (body) => serialized(["BEGIN", body, "COMMIT"]),
     rollback: (body) => serialized(["BEGIN", body, "ROLLBACK"]),
     savepoint: (outer, inner) => serialized(["BEGIN", outer, "SAVEPOINT dm_sp", inner, "ROLLBACK TO SAVEPOINT dm_sp", "COMMIT"]),
-    // The asynchronous form: await each step and roll back on the error.
+    // The asynchronous form: await each step and roll back on the error. sqlite3 runs statements side by
+    // side unless its database is serialized, so without it a ROLLBACK may overtake a statement sent before.
     failing: async (body) => {
+      db.serialize();
       await run("BEGIN");
       try {
         await body(db);

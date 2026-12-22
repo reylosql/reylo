@@ -49,6 +49,7 @@ await runJob(meta, async () => {
             {
               name: "Connection in BEGIN/COMMIT",
               kind: "async" as const,
+              skip: { S16g: "each statement is an HTTP request, and the simulator's session takes one at a time, so what is sent together arrives in any order or not at all, without reylo too" },
               tx: manualTx({
                 open: async () => ({ client: ps.connect({ url }) }),
                 begin: (c) => c.execute("BEGIN"),

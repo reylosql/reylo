@@ -66,9 +66,10 @@ export function taggedShapes(sql: any, opts: { reserve: boolean; nestedSavepoint
       },
       tx: manualTx({
         open,
-        begin: (r) => r.unsafe("BEGIN"),
-        commit: (r) => r.unsafe("COMMIT"),
-        rollback: (r) => r.unsafe("ROLLBACK"),
+        // A query here is sent once it is awaited, or at once by its execute().
+        begin: (r) => r.unsafe("BEGIN").execute(),
+        commit: (r) => r.unsafe("COMMIT").execute(),
+        rollback: (r) => r.unsafe("ROLLBACK").execute(),
         exec: (r, text) => r.unsafe(text),
       }),
     });
