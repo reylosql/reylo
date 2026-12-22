@@ -7482,19 +7482,26 @@ async fn run_on(shadows: &mut Shadows<'_>, l: usize, locks: &mut crate::locks::F
 }
 
 /// The locks each of `texts`, the files a plan is about to be written as, holds as a dry run would
-/// say, run after a replay of `files`, with the partitions of the database's own in `theirs`; none of
-/// one that fails, nor of those after it.
+/// say, run after a replay of `files`; none of one that fails, nor of those after it. Where the
+/// database has partitions of its own, `theirs` is its schema and the files it ran: the replay takes
+/// them after those, before the rest, as a dry run's does.
 #[cfg(feature = "cli")]
-async fn blocked_by(shadows: &mut Shadows<'_>, files: &[Migration], texts: &[String], theirs: Option<&crate::diff::Schema>) -> Result<Vec<crate::locks::Watched>, Error> {
+async fn blocked_by(shadows: &mut Shadows<'_>, files: &[Migration], texts: &[String], theirs: Option<&(crate::diff::Schema, BTreeSet<String>)>) -> Result<Vec<crate::locks::Watched>, Error> {
     let lane = shadows.lane();
-    shadows.push(lane, files.iter().map(Step::of));
+    let (ran, pending): (Vec<&Migration>, Vec<&Migration>) = files.iter().partition(|f| theirs.is_none_or(|(_, ran)| ran.contains(&f.name)));
+    shadows.push(lane, ran.into_iter().map(Step::of));
     if let Err((name, why)) = shadows.open(lane).await? {
         return Err(Error::new(format!("Migration {name} fails when the migrations run from scratch: {why}")));
     }
     shadows.taint(lane);
-    if let Some(theirs) = theirs {
+    if let Some((schema, _)) = theirs {
         // Without them it reads the locks as the migrations alone give them.
-        let _ = give_children(shadows, lane, theirs).await?;
+        let _ = give_children(shadows, lane, schema).await?;
+    }
+    for m in pending {
+        if shadows.run(lane, m).await.is_err() {
+            return Ok(vec![]);
+        }
     }
     let mut locks = crate::locks::Files::new(shadows.db(lane)).await?;
     let mut out = Vec::new();
@@ -12480,7 +12487,10 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
             return Ok(Err(vec![Problem::new("replay-fails", format!("Migration {m} fails when the migrations run from scratch")).note(e)]));
         }
         shadows.taint(c);
-        let theirs = own_partitions(&mut db, shadows.db(c)).await;
+        let theirs = match own_partitions(&mut db, shadows.db(c)).await {
+            Some(schema) => Some((schema, read_history(&mut db).await?.into_iter().filter(|r| r.applied).map(|r| r.name).collect::<BTreeSet<_>>())),
+            None => None,
+        };
         // What the migrations make, for the summary of what the new one changes.
         let before = catalog(shadows.db(c)).await?;
         let unread = crate::catalog::unmodeled(shadows.db(a), true).await?;
