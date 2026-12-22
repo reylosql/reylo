@@ -185,7 +185,7 @@ impl Driven {
                         _ => None,
                     },
                 })),
-                (None, None) => Err(HostError::new(Kind::Lost, format!("the describe did not reach the server: {e}"))),
+                (None, None) => Err(answers::unanswered(&self.client, &e)),
             },
         }
     }

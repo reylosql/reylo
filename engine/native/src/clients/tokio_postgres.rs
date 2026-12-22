@@ -208,10 +208,18 @@ async fn described(client: &Client, sql: &str) -> Result<Result<Value, DbError>,
                 };
                 Ok(Err(DbError { message: d.message().to_string(), code: Some(d.code().code().to_string()), position }))
             }
-            // Not the database's answer: the connection, which ends the replay.
-            None => Err(HostError::new(Kind::Lost, format!("the describe did not reach the server: {e}"))),
+            None => Err(unanswered(client, &e)),
         },
     }
+}
+
+/// A describe's failure that is no answer of the server's: the connection's, or the client's own,
+/// which sends no text that holds a NUL (a file saved as UTF-16 holds one beside each letter) and
+/// goes on serving the next.
+pub(crate) fn unanswered(client: &Client, e: &::tokio_postgres::Error) -> HostError {
+    let kind = if e.is_closed() || client.is_closed() { Kind::Lost } else { Kind::Host };
+    let cause = std::error::Error::source(e).map_or_else(String::new, |cause| format!(": {cause}"));
+    HostError::new(kind, format!("the describe did not reach the server: {e}{cause}"))
 }
 
 /// A prepared statement's description as JSON: `params`, each parameter's type, and `columns`, each

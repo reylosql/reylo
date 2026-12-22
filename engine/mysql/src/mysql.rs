@@ -427,7 +427,9 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
                 None => e.message.clone(),
             };
             let message = if matches!(statement, lex::Statement::Command(_)) { lex::refused_command(&message) } else { message };
-            return refusal(Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: 6, server_code: e.code.clone() });
+            let whole = (0, sql.trim_end().len().max(1));
+            let (start, length) = placed(sql, &rewritten, &e.message).unwrap_or(whole);
+            return refusal(Diagnostic { message, start, length, code: 6, server_code: e.code.clone() });
         }
     };
     // Where the engine's lexer and the server part text from code differently, a placeholder of
@@ -3192,6 +3194,39 @@ fn vectors_as_text(rewritten: lex::Rewritten, raw: &MysqlDescribe) -> lex::Rewri
     let moved = |p: usize| rewritten.spans.iter().zip(&spans).filter(|((_, _, _, re), _)| *re <= p).last().map_or(p, |((_, _, _, re), (_, _, _, new_re))| p - re + new_re);
     let inserted = rewritten.inserted.iter().map(|&(at, rs, re)| (at, moved(rs), moved(re))).collect();
     lex::Rewritten { sql, order: rewritten.order, spans, tokens, inserted }
+}
+
+/// How many bytes of a statement's text MySQL quotes in a syntax error.
+const QUOTED: usize = 80;
+
+/// Where in the author's text a syntax error points ([`near`]), as its start and its length: at
+/// least the first character whole, which may take several bytes (a no-break space, a curly quote).
+/// Both ends are on a character's boundary, or the error is left on the whole statement.
+fn placed(sql: &str, rewritten: &lex::Rewritten, message: &str) -> Option<(usize, usize)> {
+    let (start, end) = near(&rewritten.sql, message)?;
+    let start = rewritten.to_original(start);
+    let first = sql.get(start..)?.chars().next()?.len_utf8();
+    let end = rewritten.to_original(end).max(start + first);
+    sql.is_char_boundary(end).then_some((start, end - start))
+}
+
+/// The bytes of `sql` a syntax error points at, the one error MySQL places: `near` the text from
+/// there to the statement's end, which the server reads without the semicolons and spaces after it,
+/// or to [`QUOTED`] bytes. A text that long may be cut, so it is found by itself, where the statement
+/// holds it once, though the statement ends with it too. An error at the statement's end, one in
+/// another language, and text the message can't hold (it is in utf8mb3) are left on the whole
+/// statement.
+fn near(sql: &str, message: &str) -> Option<(usize, usize)> {
+    let (rest, _) = message.split_once(" near '")?.1.rsplit_once("' at line ")?;
+    if rest.is_empty() {
+        return None;
+    }
+    let start = match sql.trim_end_matches(|c: char| c == ';' || c.is_ascii_whitespace()).strip_suffix(rest).filter(|_| rest.len() < QUOTED) {
+        Some(before) => before.len(),
+        None => sql.find(rest).filter(|at| sql.rfind(rest) == Some(*at))?,
+    };
+    let word = rest.find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | ':'))).unwrap_or(rest.len());
+    Some((start, start + word))
 }
 
 /// The name mysql2 gives a server error (`err.code`), which a message prints after the server's
@@ -6158,6 +6193,44 @@ mod tests {
             assert!(!deterministic(&e("md5('a')")) && value_class(&e("sha1('a')")) == Some(Class::Other));
             assert!(deterministic(&e("sha2('a', 256)")));
         });
+    }
+
+    #[test]
+    fn a_syntax_error_is_placed_where_the_text_it_quotes_starts() {
+        fn error(near: &str, line: usize) -> String {
+            format!("You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '{near}' at line {line}")
+        }
+        fn at<'a>(sql: &'a str, text: &str, line: usize) -> Option<&'a str> {
+            near(sql, &error(text, line)).map(|(start, end)| &sql[start..end])
+        }
+        // The rest of the statement, whose own `''` and `near '` the message doesn't escape.
+        assert_eq!(at("insert into c (a)\nvalues ::rows(?);\n", "::rows(?)", 2), Some("::rows"));
+        assert_eq!(at("select id frm t u where n = ' near ''x'' at line 9'", "t u where n = ' near ''x'' at line 9'", 1), Some("t"));
+        // A text written twice is the one that ends the statement, and one cut short is found where it is alone.
+        assert_eq!(near("select a a a, a a a", &error("a a", 1)), Some((16, 17)));
+        let long = "x".repeat(100);
+        assert_eq!(at(&format!("select id frm t as {long}"), &format!("as {}", &long[..77]), 1), Some("as"));
+        assert_eq!(at(&format!("select '{long}', '{long}' frm"), &long[..80], 1), None);
+        // A text cut short that the statement ends with too: the first of the two is where the error is.
+        let twice = format!("select 1 2, {},\n2, {}", "x".repeat(90), "x".repeat(77));
+        assert_eq!(at(&twice, &format!("2, {}", "x".repeat(77)), 1), None);
+        assert_eq!(at(&twice[..100], &format!("2, {}", "x".repeat(77)), 1), Some("2"));
+        // The statement's end, and text the message changed.
+        assert_eq!(at("select", "", 1), None);
+        assert_eq!(at("select == '😀'", "== '?'", 1), None);
+        assert_eq!(near("select", "Unknown column 'near' in 'field list'"), None);
+        // In the author's text, a first character of several bytes is covered whole.
+        for (sql, text, marked) in [
+            ("insert into t (a) \u{a0}values (1)", "\u{a0}values (1)", "\u{a0}"),
+            ("select a from t where a in (1,2) “x”", "“x”", "“"),
+            ("select '“', :a a “x”", "“x”", "“"),
+            ("select 'é', a :e frm", "? frm", ":"),
+        ] {
+            let lexed = lex::lex(sql, Dialect::Mysql).unwrap();
+            let (start, length) = placed(sql, &lex::rewrite(sql, &lexed, Target::Question), &error(text, 1)).expect(sql);
+            assert!(sql.is_char_boundary(start) && sql.is_char_boundary(start + length), "{sql}: {start}, {length}");
+            assert_eq!(&sql[start..start + length], marked, "{sql}");
+        }
     }
 
     /// A server whose schema `app` holds the table `users` (`id` its primary key) and the view `v`,

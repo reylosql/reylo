@@ -97,7 +97,7 @@ impl Connection {
     /// statement's error is an answer, and any other failure is the answer the program gives for it.
     async fn rows(&mut self, sql: &str, params: &[Value]) -> Result<Result<Vec<Vec<Value>>, crate::DbError>, Value> {
         let mut result = answers::rows(&mut self.client, sql, params).await;
-        if matches!(&result, Err(e) if e.kind == HostErrorKind::Lost) && self.lost().await {
+        if matches!(&result, Err(e) if matches!(e.kind, HostErrorKind::Lost | HostErrorKind::Host)) && self.lost().await {
             self.reopen().await?;
             result = answers::rows(&mut self.client, sql, params).await;
         }

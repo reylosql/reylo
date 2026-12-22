@@ -9529,6 +9529,14 @@ mod adversarial {
         // command that lets them make it, which this role, which may create roles, may run itself.
         let said = p.output();
         assert_has!(said.clone(), r"(?m)^» Shadow databases leave out the schema timescale_functions and public\.create_playground\(\), owned here by \S+ \(a role madv_rolemaker can't act as\)\. This matters only to a migration that uses one of them, which fails in a shadow database\.$");
+        // A Rust caller gets the text alone, even where the command also prints a fix.
+        let mut target = Db::connect(&p.url, &p.dir).await.unwrap();
+        let server = Server::open(&mut target, &p.url, None).await.unwrap();
+        let text: Option<&str> = server.note();
+        let line = format!("» {}", text.unwrap());
+        assert!(said.lines().any(|l| l == line), "{said}");
+        server.close().await;
+        target.close().await;
         if made {
             assert_has!(said.clone(), r"(?m)^    reylo run (--url <url> )?'grant reylo_platform to madv_rolemaker( with set true)?'$");
         } else {
