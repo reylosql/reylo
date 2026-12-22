@@ -225,7 +225,7 @@ impl Driven {
     }
 
     /// The fingerprint [`Driven::schema`] would read now, for Reylo's own hosts, which run nothing on
-    /// the session but analyses and catalog queries: never a change to the schema or to a setting. The
+    /// the session but analyses and what [`Driven::query`] runs, never a statement over its client. The
     /// read covers the whole catalog, and a host asks after every statement it analyzes, so each goes
     /// out with a witness ahead of it in the same round trip, and while the server gives the same
     /// witness, the fingerprint read after it is the answer.
@@ -277,8 +277,11 @@ impl Driven {
     }
 
     /// A query's rows over the session, its statement prepared once in `prepared`, as the engine's
-    /// catalog queries are.
+    /// catalog queries are. The query is the host's own, and may change what the session reads (its
+    /// role, a table in a transaction it leaves open) with no witness of it, so the next
+    /// [`Driven::schema_now`] reads the schema.
     pub async fn query(&self, prepared: &Prepared, sql: &str, params: &[Value]) -> Result<Result<Vec<Vec<Value>>, crate::DbError>, HostError> {
+        *self.stood.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         crate::ConcurrentAnswerer::query(&answers::PreparedAnswers(&self.client, prepared), sql, params).await.map_err(|e| self.met(e))
     }
 

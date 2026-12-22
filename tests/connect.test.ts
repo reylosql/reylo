@@ -517,6 +517,7 @@ test("Postgres: a session reads the schema's fingerprint again only where someth
   // The server's snapshot as it is, or held at a value of the test's own, whatever another test commits, or named as a
   // function the server lacks, which gives none.
   const snapshot = "pg_catalog.txid_current_snapshot()";
+  const role = `reylo_schema_reads_${process.pid}`;
   let given = "";
   const held = (value: string) => `'${value.padEnd(snapshot.length - 2, "-")}'`;
   const proxy = await recording(`${url}?sslmode=disable`, (type, message) => (type === 0x50 && given && message.includes(snapshot) ? Buffer.from(message.toString("latin1").replace(snapshot, given), "latin1") : message));
@@ -567,16 +568,17 @@ test("Postgres: a session reads the schema's fingerprint again only where someth
     assert.equal(changed.fingerprint, await fresh());
     await sql.unsafe("alter table held drop column note");
     assert.equal((await read()).fingerprint, await fresh());
-    // A setting the fingerprint holds, moved on the session itself, as behind a pooler another client's can be.
+    // A query of the host's own can change what the session reads, its role here, with no witness of it.
+    await sql.unsafe(`create schema private; create role ${role}`);
     given = held("seven");
     await open();
     const own = await read();
     assert.deepEqual((await read()).sent, [0, 1, 1]);
-    const [set] = await p.ask([{ op: "query", conn: conn!, sql: "select pg_catalog.set_config('search_path', 'pg_catalog', false)", params: [], id: 1 }]);
+    const [set] = await p.ask([{ op: "query", conn: conn!, sql: `select pg_catalog.set_config('role', '${role}', false)`, params: [], id: 1 }]);
     assert.equal(set.status, "rows", JSON.stringify(set));
-    const moved = await read();
-    assert.deepEqual(moved.sent, [1, 2, 2]);
-    assert.notEqual(moved.fingerprint, own.fingerprint);
+    const limited = await read();
+    assert.deepEqual(limited.sent, [1, 1, 1]);
+    assert.notEqual(limited.fingerprint, own.fingerprint);
     // A server that gives none is asked once, and its schema read each time.
     given = "pg_catalog.txid_current_snapshox()";
     assert.equal(given.length, snapshot.length);
@@ -586,6 +588,7 @@ test("Postgres: a session reads the schema's fingerprint again only where someth
   } finally {
     p.end();
     proxy.close();
+    await sql.unsafe(`drop role if exists ${role}`);
     await drop();
   }
 });
