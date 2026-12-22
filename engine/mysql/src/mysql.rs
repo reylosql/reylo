@@ -159,10 +159,20 @@ const UNIQUE_KEYS_QUERY: &str = "select s.table_name, s.index_name, s.column_nam
 const KEY_COLUMNS_QUERY: &str = "select c.table_name, c.column_name, c.data_type, c.column_type, c.collation_name, c.extra from information_schema.columns c \
     where c.table_schema = database() and c.table_name = ? order by c.table_name, c.ordinal_position";
 
-/// The view of the current schema of a name, if it is one: its name, its defining SELECT as the
-/// server stores it (every name qualified with the schema), and the schema. `?` is the name.
-const VIEW_DEFINITIONS_QUERY: &str = "select v.table_name, v.view_definition, v.table_schema from information_schema.views v \
-    where v.table_schema = database() and v.table_name = ?";
+/// The table or the view of the current schema of a name: its name, a view's defining SELECT as the
+/// server stores it (every name qualified with the schema), NULL for a table, and the schema; then,
+/// for a table with an enforced CHECK, a JSON object of its CHECKs as `information_schema` prints
+/// them ([`check_clause`]) and its columns, each with its data type and its `extra` (`VIRTUAL
+/// GENERATED`), which say what the CHECKs' comparisons mean ([`crate::mysql_nulls::checked`]), and
+/// NULL for any other. `?` is the name.
+const DEFINITIONS_QUERY: &str = "select t.table_name, v.view_definition, t.table_schema, \
+    (select if(count(*) = 0, null, json_object('checks', json_arrayagg(cc.check_clause), 'columns', \
+    (select json_arrayagg(json_object('n', c.column_name, 't', c.data_type, 'x', c.extra)) from information_schema.columns c where c.table_schema = t.table_schema and c.table_name = t.table_name))) \
+    from information_schema.table_constraints tc \
+    join information_schema.check_constraints cc on cc.constraint_schema = tc.constraint_schema and cc.constraint_name = tc.constraint_name \
+    where tc.table_schema = t.table_schema and tc.table_name = t.table_name and tc.constraint_type = 'CHECK' and tc.enforced = 'YES') \
+    from information_schema.tables t left join information_schema.views v on v.table_schema = t.table_schema and v.table_name = t.table_name \
+    where t.table_schema = database() and t.table_name = ?";
 
 /// One row per column of a table or a view of the current schema. `?` is its name.
 const TABLE_COLUMNS_QUERY: &str = "select c.table_name, c.column_name from information_schema.columns c \
@@ -170,14 +180,10 @@ const TABLE_COLUMNS_QUERY: &str = "select c.table_name, c.column_name from infor
 
 
 /// One row per enforced CHECK of a table of the current database: the table, named as a column's
-/// origin in the prepare names it ([`crate::mysql_params::TYPES_QUERY`]), the CHECK as
-/// `information_schema` prints it ([`check_clause`]), and the table's columns as JSON, each with its
-/// data type and its `extra` (`VIRTUAL GENERATED`), which say what the CHECK's comparisons mean
-/// ([`crate::mysql_nulls::checked`]). `?` is the table's name. A server before 8.0.16 has neither
-/// table, and its error is no CHECK.
-const CHECKS_QUERY: &str = "select if(@@lower_case_table_names = 2, lower(tc.table_name), tc.table_name), cc.check_clause, \
-    (select json_arrayagg(json_object('n', c.column_name, 't', c.data_type, 'x', c.extra)) from information_schema.columns c where c.table_schema = tc.table_schema and c.table_name = tc.table_name) \
-    from information_schema.table_constraints tc \
+/// origin in the prepare names it ([`crate::mysql_params::TYPES_QUERY`]), and the CHECK as
+/// `information_schema` prints it ([`check_clause`]). `?` is the table's name. A server before
+/// 8.0.16 has neither table, and its error is no CHECK.
+const CHECKS_QUERY: &str = "select if(@@lower_case_table_names = 2, lower(tc.table_name), tc.table_name), cc.check_clause from information_schema.table_constraints tc \
     join information_schema.check_constraints cc on cc.constraint_schema = tc.constraint_schema and cc.constraint_name = tc.constraint_name \
     where tc.table_schema = database() and tc.constraint_type = 'CHECK' and tc.enforced = 'YES' and tc.table_name = ? \
     order by tc.table_name, tc.constraint_name";
@@ -359,12 +365,12 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     let names = crate::mysql_params::names(&rewritten);
     if let Some(statement) = &read {
         crate::mysql_params::prefetch(statement, &names, host);
-        // The CHECKs of the tables a plain SELECT reads (`mysql_nulls::checked`), asked beside the
-        // prepare rather than after it.
+        // The definitions of the tables a plain SELECT reads, with their CHECKs
+        // (`mysql_nulls::checked`), asked beside the prepare rather than after it.
         if let Statement::Query(q) = statement {
             let tables = crate::mysql_nulls::checked_tables(q);
             if !tables.is_empty() {
-                let _ = answered_by_table(host, CHECKS_QUERY, &tables);
+                let _ = by_table(host, DEFINITIONS_QUERY, &tables);
             }
         }
         let cascades = crate::does::read(&reading, dialect.options()).is_none_or(|read| read.does(kind(Some(statement))).cascades);
@@ -1100,11 +1106,11 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dia
     // joins inner whose null-extended rows it rejects, which every probe below reads in its place.
     let mut not_null: Vec<usize> = crate::mysql_nulls::tested(q, &definitions);
     // What the tables' enforced CHECKs hold to a value in the rows the WHERE keeps
-    // (`mysql_nulls::checked`); a server before 8.0.16 has none, and its error is no CHECK. Only the
-    // statement's own query, where every WITH query a name may read is its own to see.
+    // (`mysql_nulls::checked`), read from the definitions the row count's catalog reads too. Only
+    // the statement's own query, where every WITH query a name may read is its own to see.
     let checked = if depth == 0 { crate::mysql_nulls::checked_tables(q) } else { Vec::new() };
     if !checked.is_empty() {
-        match answered_by_table(host, CHECKS_QUERY, &checked) {
+        match answered_by_table(host, DEFINITIONS_QUERY, &checked) {
             Some(Ok((checks, named))) => not_null.extend(crate::mysql_nulls::checked(q, &checks, &named)),
             Some(Err(_)) => {}
             None => pending = true,
@@ -3916,7 +3922,7 @@ fn catalog(host: &Host, q: &Query, reads: Reads) -> Lazy<Keys> {
     while !names.is_empty() {
         let found = if reads.keys { unique_keys(host, &names) } else { Some(Keys::default()) };
         let columns = if reads.columns { answered_by_table(host, KEY_COLUMNS_QUERY, &names) } else { Some(Ok(Default::default())) };
-        let views = by_table(host, VIEW_DEFINITIONS_QUERY, &names);
+        let views = by_table(host, DEFINITIONS_QUERY, &names);
         let (Some(found), Some(columns), Some(views)) = (found, columns, views) else { return None };
         keys.of.extend(found.of);
         keys.class.extend(found.class);
@@ -5120,7 +5126,7 @@ mod tests {
                         asked = true;
                         (id, json!({ "rows": [[mode]] }))
                     }
-                    crate::api::Need::Query { id, sql, .. } if sql == VIEWS_QUERY || sql == VIEW_DEFINITIONS_QUERY => (id, json!({ "rows": [] })),
+                    crate::api::Need::Query { id, sql, .. } if sql == VIEWS_QUERY || sql == DEFINITIONS_QUERY => (id, json!({ "rows": [] })),
                     crate::api::Need::Query { id, sql, .. } if sql == KEY_COLUMNS_QUERY => (id, json!({ "rows": [["users", "id", "int"], ["users", "email", "varchar"], ["users", "name", "varchar"]] })),
                     crate::api::Need::Query { id, .. } => (id, json!({ "rows": [["users", "PRIMARY", "id", "int"], ["users", "email", "email", "varchar"]] })),
                 };
@@ -6204,7 +6210,7 @@ mod tests {
             let named = |name: &str| params.first().and_then(Value::as_str) == Some(name);
             let rows = match sql {
                 VIEWS_QUERY => vec![vec![json!("app"), json!("v"), json!("app"), json!(0)]],
-                VIEW_DEFINITIONS_QUERY if named("v") => vec![vec![json!("v"), json!("select from_days(`app`.`t`.`n`) AS `d` from `app`.`t`"), json!("app")]],
+                DEFINITIONS_QUERY if named("v") => vec![vec![json!("v"), json!("select from_days(`app`.`t`.`n`) AS `d` from `app`.`t`"), json!("app")]],
                 KEY_COLUMNS_QUERY if named("users") => vec![vec![json!("users"), json!("id"), json!("int"), json!("int"), Value::Null, json!("")]],
                 UNIQUE_KEYS_QUERY if named("users") => vec![vec![json!("users"), json!("PRIMARY"), json!("id"), json!("int")]],
                 _ => Vec::new(),
@@ -6229,7 +6235,7 @@ mod tests {
             assert_eq!(columns.does, analysis.does, "{sql}");
             let (whole, alone) = (whole.0.into_inner().unwrap(), alone.0.into_inner().unwrap());
             let asks = |asked: &[String], text: &str| asked.iter().any(|sql| sql == text);
-            assert!(asks(&alone, VIEW_DEFINITIONS_QUERY) && asks(&whole, VIEW_DEFINITIONS_QUERY), "{sql}: {alone:?}");
+            assert!(asks(&alone, DEFINITIONS_QUERY) && asks(&whole, DEFINITIONS_QUERY), "{sql}: {alone:?}");
             assert!(alone.iter().all(|sql| whole.contains(sql)) && alone.len() < whole.len(), "{sql}: {whole:?} {alone:?}");
             // Keys only for the whole analysis; columns too, but for a view's, which its own query is read by.
             assert!(asks(&whole, UNIQUE_KEYS_QUERY) && !asks(&alone, UNIQUE_KEYS_QUERY), "{sql}: {alone:?}");
@@ -6254,7 +6260,7 @@ mod tests {
             let level = name.strip_prefix('v').and_then(|n| n.parse::<usize>().ok());
             match (sql, level) {
                 (VIEWS_QUERY, _) => (0..LEVELS).map(|k| vec![json!("app"), json!(view(k)), json!("app"), json!(0)]).collect(),
-                (VIEW_DEFINITIONS_QUERY, Some(k)) => {
+                (DEFINITIONS_QUERY, Some(k)) => {
                     let below = if k + 1 == LEVELS { "t".to_string() } else { view(k + 1) };
                     vec![vec![json!(name), json!(format!("select `app`.`{below}`.`d` AS `d` from `app`.`{below}`")), json!("app")]]
                 }
