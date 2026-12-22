@@ -213,14 +213,17 @@ pub(super) struct Facts {
 
 /// A literal as a fact or a CHECK writes it: a constant, or a string cast to a type.
 fn literal(node: &Node) -> Option<(&Val, Option<&protobuf::TypeName>)> {
-    match node.node.as_ref()? {
-        NodeEnum::AConst(c) if !c.isnull => Some((c.val.as_ref()?, None)),
+    // A string read otherwise under `standard_conforming_strings = off` is no one value.
+    let written = |c: &protobuf::AConst| !matches!(&c.val, Some(Val::Sval(s)) if !crate::literals::as_written(&s.sval));
+    let found = match node.node.as_ref()? {
+        NodeEnum::AConst(c) if !c.isnull => (c, None),
         NodeEnum::TypeCast(t) => match t.arg.as_deref()?.node.as_ref()? {
-            NodeEnum::AConst(c) if !c.isnull && matches!(c.val, Some(Val::Sval(_))) => Some((c.val.as_ref()?, Some(t.type_name.as_ref()?))),
-            _ => None,
+            NodeEnum::AConst(c) if !c.isnull && matches!(c.val, Some(Val::Sval(_))) => (c, Some(t.type_name.as_ref()?)),
+            _ => return None,
         },
-        _ => None,
-    }
+        _ => return None,
+    };
+    written(found.0).then_some((found.0.val.as_ref()?, found.1))
 }
 
 /// Whether two type names are written alike, neither with a modifier or array bounds.
@@ -414,10 +417,13 @@ impl reylo_engine_core::implied::Conjunct for Atom {
 }
 
 /// The names the relations of a FROM go by, through its joins but not under a join's alias, which
-/// hides them, each with whether it sits on a side of an outer join that may null it.
+/// hides them, nor under an alias that renames their columns, each with whether it sits on a side of
+/// an outer join that may null it.
 fn items(from: &[Node]) -> Vec<(String, bool)> {
     fn walk(item: &Node, nullable: bool, out: &mut Vec<(String, bool)>) {
         match item.node.as_ref() {
+            // An alias's column list renames the table's columns, which its CHECKs name as they are.
+            Some(NodeEnum::RangeVar(rv)) if rv.alias.as_ref().is_some_and(|a| !a.colnames.is_empty()) => {}
             Some(NodeEnum::RangeVar(rv)) => out.push((rv.alias.as_ref().map_or_else(|| rv.relname.clone(), |a| a.aliasname.clone()), nullable)),
             Some(NodeEnum::JoinExpr(j)) if j.alias.is_none() => {
                 let (left, right) = match protobuf::JoinType::try_from(j.jointype) {
@@ -567,6 +573,8 @@ mod tests {
         assert_eq!(held("SELECT t.name FROM orgs o LEFT JOIN tokens t ON t.org_id = o.id WHERE t.kind = 'service'"), [true]);
         // Another FROM item's fact says nothing of this one's row.
         assert_eq!(held("SELECT b.name FROM tokens a JOIN tokens b ON b.org_id = a.org_id WHERE a.kind = 'service'"), [false]);
+        // An alias's column list renames the columns the CHECK names.
+        assert_eq!(held("SELECT t.name FROM tokens t (id, org_id, name, kind) WHERE t.kind = 'service'"), [false]);
         // A WITH query of the table's name is no table.
         assert_eq!(held("WITH tokens AS (SELECT 'service' AS kind, NULL::text AS name) SELECT name FROM tokens WHERE kind = 'service'"), [false]);
     }

@@ -1563,6 +1563,8 @@ mod tests {
         assert!(held("select m.nick from tokens t left join members m on m.id = t.id").is_empty());
         assert!(held("with tokens as (select 'service' as kind, null as name) select name from tokens where kind = 'service'").is_empty());
         assert!(held("select name from Tokens where kind = 'service'").is_empty());
+        // With `lower_case_table_names` 0, `T` is the derived table, not `t`.
+        assert!(held("select T.name from tokens t join (select id, kind, name from perks) T on T.id = t.id where T.kind = 'service'").is_empty());
     }
 
     /// No name a view's.
@@ -2377,12 +2379,15 @@ pub(crate) fn checked(q: &Query, rows: &[Vec<serde_json::Value>], named: &crate:
         }
     }
     let alone = factors.len() == 1 && items.len() == 1;
+    let every = from_names(&select.from);
     let nullable = nulled(&select.from);
     // A column of a FROM item, by the item's name.
     let owner = |parts: &[String]| -> Option<(String, String)> {
         match parts {
             [column] if alone => Some((items[0].0.clone(), column.clone())),
-            [item, column] if items.iter().filter(|(name, _)| name == item).count() == 1 => Some((item.clone(), column.clone())),
+            // Every item of the FROM counted, derived tables and WITH queries too: with
+            // `lower_case_table_names` 0, `t` and `T` are two items.
+            [item, column] if every.iter().filter(|name| *name == item).count() == 1 && items.iter().any(|(name, _)| name == item) => Some((item.clone(), column.clone())),
             _ => None,
         }
     };

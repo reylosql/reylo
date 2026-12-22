@@ -228,7 +228,7 @@ impl Walk {
 }
 
 /// An alias a table factor takes.
-fn alias_of(factor: &TableFactor) -> Option<&Ident> {
+pub(crate) fn alias_of(factor: &TableFactor) -> Option<&Ident> {
     match factor {
         TableFactor::Table { alias, .. } | TableFactor::Derived { alias, .. } | TableFactor::NestedJoin { alias, .. } => alias.as_ref().map(|a| &a.name),
         _ => None,

@@ -830,7 +830,7 @@ What Reylo can't type on MySQL, and what to do instead:
 
 | Limit | Instead |
 | --- | --- |
-| A `CHECK` on a column whose collation an `alter table … modify` changed in place. MySQL doesn't check the rows again, so a row that fails the `CHECK` under the new collation can stay, and a column the `CHECK` makes non-null can hold `NULL` | Check the rows again: `alter table … alter check … not enforced`, then `… enforced` |
+| A `CHECK` on a column whose collation was changed in place with `alter table … modify`. MySQL doesn't re-check existing rows, so a row failing under the new collation can remain, and a column the `CHECK` narrows to non-null can still hold `NULL` | Re-check existing rows with `alter table … alter check … not enforced`, then `alter check … enforced` |
 | A `YEAR`, such as `year(d)`, that `coalesce`, `ifnull`, `if`, `case`, `greatest` or `least` merges with a `TINYINT`. MySQL before 9.2 sends the result as a `TINYINT`, so 2026 arrives as -22, and Reylo types it `tinyint` as the server reports | Make the year a wider number first: `coalesce(year(d) + 0, ti)` |
 | A `UNION` column with a `YEAR` on one side and a `TINYINT` on another. MySQL before 9.2 stores it as a `TINYINT`, so 2026 becomes 127 | Make the year a wider number in its own `select`: `select y + 0 as v … union all select ti …` |
 | The labels of an `ENUM` or a `SET` a query reads through an expression or a recursive `WITH` query, of an `ENUM` through a `UNION` with a side of another type, and of a `SET` through any `UNION`: it is typed `string`, or `Set<string>` | Select the column itself where you need the union |

@@ -448,6 +448,9 @@ mod tests {
         assert!(held("select m.nick from orgs o left join members m on m.id = o.id").is_empty());
         assert_eq!(held("select t.name from orgs o left join tokens t on t.org_id = o.id where t.kind = 'service'"), ["t.name"]);
         assert!(held("select name from Tokens where kind = 'service'").is_empty());
+        // History rows, which no CHECK checked, and a derived table whose name differs in case alone.
+        assert!(held("select name from tokens for system_time as of '2015-01-01' where kind = 'service'").is_empty());
+        assert!(held("select T.name from tokens t join (select id, kind, name from orgs) T on T.id = t.id where T.kind = 'service'").is_empty());
         assert!(held("select x from rl where r = 16777216").is_empty());
         // A column an expression reads, where the rules read it.
         let s = parse("select upper(name) as shout from tokens where kind = 'service'");
@@ -692,12 +695,14 @@ impl Kind {
     }
 }
 
-/// Each table of the session's database a lone SELECT's FROM names, through its joins, by the
-/// name its columns are qualified with (in lower case) and its name as written; never a WITH query
-/// of that name. Whether an outer join may null it rides beside.
-fn checked_items(q: &Query, s: &Select) -> Vec<(String, String, bool)> {
+/// Each item of a lone SELECT's FROM, through its joins: the name its columns are qualified with
+/// (empty for none), as written, and the table it reads where [`checked`] reads that table's CHECKs,
+/// as written: a table of the session's database read as it is now, never a WITH query of its name
+/// nor one read `FOR SYSTEM_TIME`, whose history rows no CHECK checked. Whether an outer join may
+/// null it rides beside.
+fn checked_items(q: &Query, s: &Select) -> Vec<(String, Option<String>, bool)> {
     use sqlparser::ast::{JoinOperator, TableFactor, TableWithJoins};
-    fn walk(item: &TableWithJoins, nullable: bool, out: &mut Vec<(String, String, bool)>, ctes: &[String]) {
+    fn walk(item: &TableWithJoins, nullable: bool, out: &mut Vec<(String, Option<String>, bool)>, ctes: &[String]) {
         // Which factors of the chain an outer join may null: a LEFT or OUTER APPLY's right side, a
         // RIGHT's left sides, a FULL's both.
         let mut nulled = vec![nullable; item.joins.len() + 1];
@@ -712,16 +717,16 @@ fn checked_items(q: &Query, s: &Select) -> Vec<(String, String, bool)> {
         }
         for (factor, nullable) in std::iter::once(&item.relation).chain(item.joins.iter().map(|j| &j.relation)).zip(nulled) {
             match factor {
-                TableFactor::Table { name, alias, args: None, .. } if name.0.len() <= 2 => {
-                    let Some(last) = name.0.last().and_then(|p| p.as_ident()) else { continue };
-                    if name.0.len() == 1 && ctes.iter().any(|c| c.eq_ignore_ascii_case(&last.value)) {
-                        continue;
-                    }
-                    out.push((alias.as_ref().map_or(&last.value, |a| &a.name.value).to_ascii_lowercase(), name.to_string(), nullable));
-                }
                 TableFactor::NestedJoin { table_with_joins, alias: None } => walk(table_with_joins, nullable, out, ctes),
+                TableFactor::Table { name, alias, args, version, .. } => {
+                    let last = name.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone()).unwrap_or_default();
+                    let named = alias.as_ref().map_or(last.clone(), |a| a.name.value.clone());
+                    let with = name.0.len() == 1 && ctes.iter().any(|c| c.eq_ignore_ascii_case(&last));
+                    let read = args.is_none() && version.is_none() && name.0.len() <= 2 && !with && alias.as_ref().is_none_or(|a| a.columns.is_empty());
+                    out.push((named, read.then(|| name.to_string()), nullable));
+                }
                 // Anything else is an item whose columns a bare name may read.
-                _ => out.push((String::new(), String::new(), nullable)),
+                other => out.push((crate::reads::alias_of(other).map(|a| a.value.clone()).unwrap_or_default(), None, nullable)),
             }
         }
     }
@@ -737,7 +742,7 @@ fn checked_items(q: &Query, s: &Select) -> Vec<(String, String, bool)> {
 /// [`checked`] reads.
 pub fn checked_tables(statement: Option<&Statement>) -> Vec<String> {
     let Some((q, s)) = statement.and_then(lone_select) else { return Vec::new() };
-    let mut out: Vec<String> = checked_items(q, s).into_iter().filter(|(name, _, _)| !name.is_empty()).map(|(_, table, _)| table).collect();
+    let mut out: Vec<String> = checked_items(q, s).into_iter().filter_map(|(_, table, _)| table).collect();
     out.sort();
     out.dedup();
     out
@@ -758,10 +763,11 @@ enum Atom {
     Other,
 }
 
-/// A bare column of a CHECK, in lower case.
+/// A bare column of a CHECK, as the server prints it: a database whose collation tells case apart
+/// holds `Name` and `name` apart, so names compare as written.
 fn checked_column(e: &Expr) -> Option<String> {
     match strip(e) {
-        Expr::Identifier(i) => Some(i.value.to_ascii_lowercase()),
+        Expr::Identifier(i) => Some(i.value.clone()),
         _ => None,
     }
 }
@@ -843,13 +849,15 @@ pub fn checked(statement: Option<&Statement>, refs: &[String], checks: &[Checked
     let mut out = HashSet::new();
     let Some((q, s)) = statement.and_then(lone_select) else { return out };
     let items = checked_items(q, s);
-    let alone = items.len() == 1 && !items[0].0.is_empty();
+    // A column by the one item it is of: a bare name where the FROM is one table, and a qualified
+    // one by the one item of that name, every item of the FROM counted.
+    let alone = items.len() == 1 && items[0].1.is_some();
     let owner = |e: &Expr| -> Option<(String, String)> {
         match strip(e) {
-            Expr::Identifier(c) if alone => Some((items[0].0.clone(), c.value.to_ascii_lowercase())),
+            Expr::Identifier(c) if alone => Some((items[0].0.clone(), c.value.clone())),
             Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
-                let item = parts[0].value.to_ascii_lowercase();
-                (items.iter().filter(|(name, _, _)| *name == item).count() == 1).then(|| (item, parts[1].value.to_ascii_lowercase()))
+                let item = &parts[0].value;
+                (items.iter().filter(|(name, _, _)| name == item).count() == 1).then(|| (item.clone(), parts[1].value.clone()))
             }
             _ => None,
         }
@@ -861,10 +869,10 @@ pub fn checked(statement: Option<&Statement>, refs: &[String], checks: &[Checked
     }
     let kept: Vec<(String, String)> = kept.iter().filter_map(|text| owner(&parse_ref(text))).collect();
     let mut held: Vec<(String, String)> = Vec::new();
-    for (item, table, nullable) in items.iter().filter(|(name, _, _)| !name.is_empty()) {
+    for (item, table, nullable) in &items {
         // The table as the statement names it, which the catalog was asked of as it is.
-        let Some(found) = checks.iter().find(|c| c.table == *table) else { continue };
-        let kind = |c: &str| found.types.iter().find(|(name, _)| name.eq_ignore_ascii_case(c)).map_or(Kind::Other, |(_, t)| Kind::of(t));
+        let Some(found) = table.as_ref().and_then(|table| checks.iter().find(|c| c.table == *table)) else { continue };
+        let kind = |c: &str| found.types.iter().find(|(name, _)| name == c).map_or(Kind::Other, |(_, t)| Kind::of(t));
         let mine = |e: &Expr| owner(e).filter(|(of, _)| of == item).map(|(_, c)| c);
         let equals: Vec<(String, &Expr)> = tests.iter().filter_map(|t| match t {
             Expr::BinaryOp { left, op: BinaryOperator::Eq, right } => match (mine(left), mine(right)) {
