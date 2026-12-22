@@ -170,13 +170,16 @@ pub struct PgWrite {
     pub name: String,
     pub deletes: bool,
     pub updates: bool,
+    /// Whether its updates may set any column, where the statement's text sets none: a rule's.
+    pub any: bool,
 }
 
 /// The tables a Postgres plan writes ([`PgWrite`]): each `ModifyTable` node's, a partition it
 /// names among its targets included, wherever it stands, a WITH query's and a rule's too. A node
 /// says whether it deletes or updates, an `INSERT` updating only through its `ON CONFLICT DO
 /// UPDATE`, but a `MERGE`'s says neither: `deletes` and `updates` say whether the statement's text
-/// has a `MERGE` action that does.
+/// has a `MERGE` action that does. An update the text holds none of, as a rule's, sets columns
+/// the text doesn't name (`any`).
 pub fn postgres_writes(plan: &Value, deletes: bool, updates: bool) -> Vec<PgWrite> {
     let mut out: Vec<PgWrite> = Vec::new();
     fn walk(node: &Value, deletes: bool, updates: bool, out: &mut Vec<PgWrite>) {
@@ -184,12 +187,13 @@ pub fn postgres_writes(plan: &Value, deletes: bool, updates: bool) -> Vec<PgWrit
             let operation = node["Operation"].as_str().unwrap_or_default();
             let d = operation == "Delete" || deletes && operation == "Merge";
             let u = operation == "Update" || updates && operation == "Merge" || operation == "Insert" && node["Conflict Resolution"] == "UPDATE";
+            let any = u && !updates;
             let targets = node["Target Tables"].as_array().map(Vec::as_slice).unwrap_or_default();
             for table in std::iter::once(node).chain(targets).filter(|_| d || u) {
                 if let (Some(schema), Some(name)) = (table["Schema"].as_str(), table["Relation Name"].as_str()) {
                     match out.iter_mut().find(|w| w.schema == schema && w.name == name) {
-                        Some(w) => (w.deletes, w.updates) = (w.deletes || d, w.updates || u),
-                        None => out.push(PgWrite { schema: schema.to_string(), name: name.to_string(), deletes: d, updates: u }),
+                        Some(w) => (w.deletes, w.updates, w.any) = (w.deletes || d, w.updates || u, w.any || any),
+                        None => out.push(PgWrite { schema: schema.to_string(), name: name.to_string(), deletes: d, updates: u, any }),
                     }
                 }
             }
@@ -844,7 +848,7 @@ pub(crate) fn sqlite_reading<E>(listing: &[Op], automatic: impl FnOnce() -> Resu
     let mut built = 0;
     for ops in listing.chunk_by(|a, b| b.addr > a.addr) {
         for scan in sqlite_program(ops, built, &automatic, breaks_keys, &catalog)? {
-            if !out.iter().any(|s| s.table == scan.table && s.columns == scan.columns) {
+            if !out.iter().any(|s| s.table == scan.table && s.columns.len() == scan.columns.len() && s.columns.iter().all(|c| scan.columns.contains(c))) {
                 out.push(scan);
             }
         }
@@ -1757,7 +1761,7 @@ mod tests {
 
     #[test]
     fn a_postgres_plans_writes_are_its_modify_table_nodes_by_what_each_may_do_to_rows() {
-        let write = |schema: &str, name: &str, deletes: bool, updates: bool| PgWrite { schema: schema.into(), name: name.into(), deletes, updates };
+        let write = |schema: &str, name: &str, deletes: bool, updates: bool| PgWrite { schema: schema.into(), name: name.into(), deletes, updates, any: false };
         let node = |operation: &str, name: &str, extra: Value| {
             let mut node = json!({"Node Type": "ModifyTable", "Operation": operation, "Relation Name": name, "Schema": "public", "Plans": [{"Node Type": "Seq Scan", "Relation Name": name, "Schema": "public"}]});
             node.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
@@ -1768,7 +1772,7 @@ mod tests {
         // An insert updates only through its ON CONFLICT DO UPDATE, and a MERGE as its actions say.
         assert_eq!(postgres_writes(&node("Insert", "users", json!({})), false, false), []);
         assert_eq!(postgres_writes(&node("Insert", "users", json!({"Conflict Resolution": "NOTHING"})), false, true), []);
-        assert_eq!(postgres_writes(&node("Insert", "users", json!({"Conflict Resolution": "UPDATE"})), false, false), [write("public", "users", false, true)]);
+        assert_eq!(postgres_writes(&node("Insert", "users", json!({"Conflict Resolution": "UPDATE"})), false, true), [write("public", "users", false, true)]);
         assert_eq!(postgres_writes(&node("Merge", "users", json!({})), true, false), [write("public", "users", true, false)]);
         assert_eq!(postgres_writes(&node("Merge", "users", json!({})), false, false), []);
         // A partitioned table's partitions, the plan's targets, and a WITH query's write beneath a select.
@@ -1780,6 +1784,9 @@ mod tests {
         // doesn't hold: an `UPDATE` a rule turns into a `DELETE` deletes.
         let ruled = json!([node("Insert", "users_log", json!({}))[0].clone(), node("Delete", "users", json!({}))[0].clone()]);
         assert_eq!(postgres_writes(&ruled, false, true), [write("public", "users", true, false)]);
+        // A rule's update, in a statement whose text updates nothing, may set any column.
+        let ruled = json!([node("Update", "users", json!({}))[0].clone(), node("Delete", "v", json!({}))[0].clone()]);
+        assert_eq!(postgres_writes(&ruled, true, false), [PgWrite { any: true, ..write("public", "users", false, true) }, write("public", "v", true, false)]);
     }
 
     #[test]
