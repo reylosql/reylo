@@ -189,7 +189,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     // The enforced, trusted CHECKs of the tables a lone SELECT reads, and their columns' types
     // ([`crate::nulls::checked`]), read only where the engine follows every statement, as a
     // written table's columns are.
-    let checked_tables = if followed { crate::nulls::checked_tables(parsed) } else { Vec::new() };
+    let checked_tables = if followed { crate::nulls::checked_tables(parsed, &plan.refs) } else { Vec::new() };
     let checks: Vec<_> = checked_tables.into_iter().map(|table| (host.query(CHECKS, vec![json!(table)], Scope::Statement), table)).collect();
     let described = described?;
     let probe = match probe {
@@ -964,6 +964,10 @@ mod tests {
         assert!(!a.columns[0].nullable, "{:?}", a.columns);
         let checks: Vec<_> = asked.borrow().iter().filter(|(sql, _)| sql == CHECKS).map(|(_, p)| p.clone()).collect();
         assert_eq!(checks.len(), 2, "{checks:?}");
+        // A list that reads no column asks nothing.
+        asked.borrow_mut().clear();
+        analyzed("select count(*) as n from tokens where kind = 'service'", &answer);
+        assert!(!asked.borrow().iter().any(|(sql, _)| sql == CHECKS));
         asked.borrow_mut().clear();
         let a = analyzed("use otherdb; select t.name from tokens t where t.kind = 'service'", &answer);
         assert!(a.columns[0].nullable);

@@ -1563,6 +1563,9 @@ mod tests {
         assert!(held("select m.nick from tokens t left join members m on m.id = t.id").is_empty());
         assert!(held("with tokens as (select 'service' as kind, null as name) select name from tokens where kind = 'service'").is_empty());
         assert!(held("select name from Tokens where kind = 'service'").is_empty());
+        // A list that reads no column asks for no CHECK.
+        assert!(checked_tables(&query("select count(*) from tokens where kind = 'service'")).is_empty());
+        assert_eq!(checked_tables(&query("select name from tokens t join perks p on p.id = t.id")), ["perks", "tokens"]);
         // With `lower_case_table_names` 0, `T` is the derived table, not `t`.
         assert!(held("select T.name from tokens t join (select id, kind, name from perks) T on T.id = t.id where T.kind = 'service'").is_empty());
     }
@@ -2156,6 +2159,11 @@ mod tests {
 /// CHECKs [`checked`] reads; none for a SELECT whose columns it reads nothing of.
 pub(crate) fn checked_tables(q: &Query) -> Vec<String> {
     let Some(select) = checkable(q) else { return Vec::new() };
+    // Only a column of the select list is narrowed: a list of none asks nothing.
+    let columns = select.projection.iter().any(|item| matches!(item, SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } if column(e).is_some()));
+    if !columns {
+        return Vec::new();
+    }
     let mut names: Vec<String> = checked_items(q, select).into_iter().map(|(_, table)| table).collect();
     names.sort();
     names.dedup();

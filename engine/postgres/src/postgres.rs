@@ -2636,8 +2636,10 @@ impl<'a> Engine<'a> {
             }
         }
         // The columns a leaf plan reads are a catalog query, answered in a later round when not
-        // yet asked; the leaves wait for it.
-        let Some(columns) = level_columns(sql, self.host) else { return };
+        // yet asked; the leaves wait for it where the plan needs them, and go on without them where
+        // only a CHECK might, as they would where the relations hold none.
+        let needed = crate::levels::needed(sql) || infer::narrows_by_name(sql);
+        let Some(columns) = level_columns(sql, self.host).or_else(|| (!needed).then(Columns::default)) else { return };
         let plan = infer::plan(sql, Dialect::Postgres, trust, &columns);
         if let Some(set) = &plan.set_op {
             self.prewarm_probe(&set.left, trust);

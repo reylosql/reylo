@@ -744,9 +744,14 @@ fn checked_items(q: &Query, s: &Select) -> Vec<(String, Option<String>, bool)> {
 }
 
 /// The tables of the session's database a lone SELECT names, as written, whose enforced CHECKs
-/// [`checked`] reads.
-pub(crate) fn checked_tables(statement: Option<&Statement>) -> Vec<String> {
+/// [`checked`] reads, where it reads a column it may narrow (`refs` are [`Plan::refs`]).
+pub(crate) fn checked_tables(statement: Option<&Statement>, refs: &[String]) -> Vec<String> {
     let Some((q, s)) = statement.and_then(lone_select) else { return Vec::new() };
+    // Only a column the list reads, as an item or where the rules read it, is narrowed: a list that
+    // reads none asks nothing.
+    if refs.is_empty() && !s.projection.iter().filter_map(item_expr).any(|e| matches!(strip(e), Expr::Identifier(_) | Expr::CompoundIdentifier(_))) {
+        return Vec::new();
+    }
     let mut out: Vec<String> = checked_items(q, s).into_iter().filter_map(|(_, table, _)| table).collect();
     out.sort();
     out.dedup();

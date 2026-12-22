@@ -359,6 +359,14 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     let names = crate::mysql_params::names(&rewritten);
     if let Some(statement) = &read {
         crate::mysql_params::prefetch(statement, &names, host);
+        // The CHECKs of the tables a plain SELECT reads (`mysql_nulls::checked`), asked beside the
+        // prepare rather than after it.
+        if let Statement::Query(q) = statement {
+            let tables = crate::mysql_nulls::checked_tables(q);
+            if !tables.is_empty() {
+                let _ = answered_by_table(host, CHECKS_QUERY, &tables);
+            }
+        }
         let cascades = crate::does::read(&reading, dialect.options()).is_none_or(|read| read.does(kind(Some(statement))).cascades);
         crate::errors::prefetch(kind(Some(statement)), &crate::mysql_params::tables(statement), crate::mysql_params::by_their_schema(statement).as_deref(), cascades, crate::mysql_params::reads_by_schema(statement), host);
     }
