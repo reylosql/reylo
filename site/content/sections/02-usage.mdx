@@ -636,6 +636,21 @@ await db.transaction(async (tx) => {
 
 An inner transaction runs on a savepoint. So does `tx.try()` on Postgres, where a failed query would otherwise end the transaction.
 
+To share queries between `db` and a transaction, take a `Transaction`. Both are one:
+
+```ts twoslash dialect="postgres"
+import type { Transaction } from "reylo/postgres";
+import createUser from "./create_user.sql";
+
+const addPair = async (tx: Transaction) => {
+  await tx.run(createUser, { name: "Ada" });
+  await tx.run(createUser, { name: "Grace" });
+};
+await db.transaction(addPair);
+```
+
+How transactions behave:
+
 - Run each query on the `tx` your function is given, and await it. A call after the transaction has ended throws.
 - On a SQLite driver that answers at once, your function isn't `async`.
 - ClickHouse has no transactions. D1 and Neon's `neon()` run several queries as one [batch](#batch).
