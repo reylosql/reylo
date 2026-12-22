@@ -1087,6 +1087,16 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dia
     // What the WHERE proves (`mysql_nulls`): the columns it tests, and the statement with the outer
     // joins inner whose null-extended rows it rejects, which every probe below reads in its place.
     let mut not_null: Vec<usize> = crate::mysql_nulls::tested(q, &definitions);
+    // What the tables' enforced CHECKs hold to a value in the rows the WHERE keeps
+    // (`mysql_nulls::checked`); a server before 8.0.16 has none, and its error is no CHECK.
+    let checked = crate::mysql_nulls::checked_tables(q);
+    if !checked.is_empty() {
+        match by_table(host, CHECKS_QUERY, &checked) {
+            Some(Ok(rows)) => not_null.extend(crate::mysql_nulls::checked(q, &rows)),
+            Some(Err(_)) => {}
+            None => pending = true,
+        }
+    }
     let reduced: Option<Query> = crate::mysql_nulls::reduce(q_read, &definitions);
     let q: &Query = reduced.as_ref().unwrap_or(q_read);
     // JSON shapes: the constructors' value expressions, prepared as columns of their own statements.

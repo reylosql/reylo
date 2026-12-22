@@ -57,6 +57,8 @@ use syntax::postgres::protobuf::{self, node::Node as NodeEnum, Node, ParseResult
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
+pub(crate) mod implied;
+
 /// The operators whose Postgres built-ins return a value for every pair of non-null operands (or
 /// raise: a division by zero is an error, never NULL). `!=` parses as `<>`. Every built-in
 /// overload of each was read in `pg_operator` on PostgreSQL 18: the pattern matches (`LIKE` is
@@ -4987,6 +4989,8 @@ impl Scope {
             tables.clear();
         }
         let mut strict = filter.map(|w| reader.narrowings(w, false)).unwrap_or_default();
+        // The top-level tests every row the result keeps passed, for the CHECKs they settle.
+        let mut tests: Vec<&Node> = filter.map(crate::cardinality::conjuncts_of).unwrap_or_default();
         // A row the result keeps passed the ON of every inner join no outer join can null, so what
         // that ON is strict in holds of it as a WHERE's would.
         let mut quals = Vec::new();
@@ -5000,10 +5004,18 @@ impl Scope {
                 let joined = Level::of(std::slice::from_ref(join), &reader.withs, reader.columns);
                 for test in crate::cardinality::conjuncts_of(qual).into_iter().filter(|test| joined.local_reads(test)) {
                     strict.extend(reader.narrowings(test, false));
+                    tests.push(test);
                 }
             } else {
                 strict.extend(reader.narrowings(qual, false));
+                tests.extend(crate::cardinality::conjuncts_of(qual));
             }
+        }
+        // What a table's CHECKs hold to a value in the rows those tests keep ([`implied`]), where
+        // the WHERE is the one every row passed.
+        if quals_narrow {
+            let found = reader.implied(from, &level, &tests, &strict);
+            strict.extend(found);
         }
         let converts = conversion_casts(reader.trust).is_some();
         Scope { tables, level, using, natural, converts, strict }
@@ -5142,23 +5154,31 @@ impl Reader<'_> {
             if !self.repeatable_column(&strict.column) {
                 continue;
             }
-            let mut checks = Vec::new();
-            if strict.calls.iter().any(|c| self.trust.call_checked(c)) && (self.dialect != Dialect::Postgres || self.trust.overloads.is_none()) {
-                continue;
-            }
-            for call in &strict.calls {
-                if !self.trust.call_checked(call) {
-                    continue;
-                }
-                let args = call.args.iter().map(|a| self.operand(a)).collect();
-                checks.extend(self.trust.check(call.kind, &call.name, args));
-            }
+            let Some(checks) = self.call_checks(&strict.calls) else { continue };
             if checks.is_empty() {
                 out.retain(|n| n.column != strict.column);
             }
             out.push(Narrowing { column: strict.column, expr: None, checks });
         }
         out
+    }
+
+    /// The checks a claim that rests on these calls needs, one per call of a name a user also
+    /// defined, which the claim holds of only where the call resolves to the built-in; `None` where
+    /// such a call proves nothing, as it does wherever the catalog does not say what the overloads are.
+    fn call_checks(&mut self, calls: &[StrictCall]) -> Option<Vec<Check>> {
+        if calls.iter().any(|c| self.trust.call_checked(c)) && (self.dialect != Dialect::Postgres || self.trust.overloads.is_none()) {
+            return None;
+        }
+        let mut checks = Vec::new();
+        for call in calls {
+            if !self.trust.call_checked(call) {
+                continue;
+            }
+            let args = call.args.iter().map(|a| self.operand(a)).collect();
+            checks.extend(self.trust.check(call.kind, &call.name, args));
+        }
+        Some(checks)
     }
 
     /// [`untested`] of a SELECT where the reader stands, as JSON `json` where the caller has that.

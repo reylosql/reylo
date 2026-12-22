@@ -2104,3 +2104,268 @@ mod tests {
         }
     }
 }
+
+/// The tables of the session's schema a plain SELECT reads by name, as it writes them, whose
+/// CHECKs [`checked`] reads; none for a SELECT whose columns it reads nothing of.
+pub(crate) fn checked_tables(q: &Query) -> Vec<String> {
+    let Some(select) = checkable(q) else { return Vec::new() };
+    let mut names: Vec<String> = checked_items(q, select).into_iter().map(|(_, table)| table).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The SELECT [`checked`] reads: a plain one whose select list positions say which column each
+/// result column is, with no ROLLUP, which adds rows of NULLs.
+fn checkable(q: &Query) -> Option<&ast::Select> {
+    let SetExpr::Select(select) = q.body.as_ref() else { return None };
+    let positional = !select.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)));
+    (positional && !rolls_up(&select.group_by)).then_some(select)
+}
+
+/// Each table a SELECT's FROM names in the session's schema, through its joins, by the name its
+/// columns are qualified with (in lower case) and its own name as written; never a WITH query of
+/// that name.
+fn checked_items(q: &Query, select: &ast::Select) -> Vec<(String, String)> {
+    let mut factors = Vec::new();
+    for item in &select.from {
+        flatten(&item.relation, &mut factors);
+        for join in &item.joins {
+            flatten(&join.relation, &mut factors);
+        }
+    }
+    factors
+        .into_iter()
+        .filter_map(|factor| match factor {
+            TableFactor::Table { name, alias, args: None, .. } => {
+                let [ast::ObjectNamePart::Identifier(table)] = name.0.as_slice() else { return None };
+                if declared(q).any(|(cte, _)| cte.alias.name.value.eq_ignore_ascii_case(&table.value)) {
+                    return None;
+                }
+                Some((alias.as_ref().map_or(&table.value, |a| &a.name.value).to_ascii_lowercase(), table.value.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// One conjunct of a branch of a CHECK, in the shapes `engine/postgres/src/infer/implied.rs` reads
+/// on Postgres, as MySQL prints them: `col IS NOT NULL`; `col <> v`, `NOT (col = v)` and `col NOT
+/// IN (v, …)`, FALSE where the column equals a value; `col = n` of an integer, FALSE where the column
+/// equals another; `col IS NULL`; a column taken as a truth value, under NOT, IS [NOT] TRUE and IS
+/// [NOT] FALSE; anything else, never FALSE for certain.
+#[derive(Debug, Clone, PartialEq)]
+enum Atom {
+    Holds(String),
+    Differs(String, Vec<Expr>),
+    /// `col = n` of an integer: FALSE wherever the column equals another integer.
+    Is(String, i128),
+    Missing(String),
+    /// FALSE wherever the column is true (`when`), or wherever it is false.
+    Unless(String, bool),
+    Other,
+}
+
+/// A bare column of a CHECK, in lower case.
+fn checked_column(e: &Expr) -> Option<String> {
+    match strip(e) {
+        Expr::Identifier(i) if !i.value.starts_with('@') => Some(i.value.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+impl Atom {
+    fn read(e: &Expr) -> Atom {
+        let e = strip(e);
+        let read = || -> Option<Atom> {
+            Some(match e {
+                Expr::IsNotNull(inner) => Atom::Holds(checked_column(inner)?),
+                Expr::IsNull(inner) => Atom::Missing(checked_column(inner)?),
+                // MySQL prints a column taken as a truth value as `0 <> col`, and NOT of one as `0 = col`.
+                Expr::BinaryOp { left, op: BinaryOperator::NotEq, right } => match (checked_column(left), checked_column(right)) {
+                    (Some(c), _) => Atom::Differs(c, vec![strip(right).clone()]),
+                    (None, Some(c)) => Atom::Differs(c, vec![strip(left).clone()]),
+                    _ => return None,
+                },
+                Expr::BinaryOp { left, op: BinaryOperator::Eq, right } => match (checked_column(left), checked_column(right)) {
+                    (Some(c), _) => Atom::Is(c, checked_integer(right)?),
+                    (None, Some(c)) => Atom::Is(c, checked_integer(left)?),
+                    _ => return None,
+                },
+                Expr::InList { expr, list, negated: true } => Atom::Differs(checked_column(expr)?, list.iter().map(|v| strip(v).clone()).collect()),
+                Expr::UnaryOp { op: UnaryOperator::Not, expr } => match strip(expr) {
+                    Expr::BinaryOp { left, op: BinaryOperator::Eq, right } => Atom::Differs(checked_column(left)?, vec![strip(right).clone()]),
+                    other => Atom::Unless(checked_column(other)?, true),
+                },
+                Expr::IsFalse(inner) | Expr::IsNotTrue(inner) => Atom::Unless(checked_column(inner)?, true),
+                Expr::IsTrue(inner) | Expr::IsNotFalse(inner) => Atom::Unless(checked_column(inner)?, false),
+                Expr::Identifier(_) => Atom::Unless(checked_column(e)?, false),
+                _ => return None,
+            })
+        };
+        read().unwrap_or(Atom::Other)
+    }
+}
+
+/// An integer literal, written as one.
+fn checked_integer(e: &Expr) -> Option<i128> {
+    match strip(e) {
+        Expr::Value(v) => match &v.value {
+            ast::Value::Number(n, _) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => n.parse().ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The operands of an AND, through nested ANDs and parentheses.
+fn and_terms(e: &Expr) -> Vec<&Expr> {
+    match strip(e) {
+        Expr::BinaryOp { left, op: BinaryOperator::And, right } => and_terms(left).into_iter().chain(and_terms(right)).collect(),
+        other => vec![other],
+    }
+}
+
+/// The arms of an OR, through nested ORs and parentheses.
+fn or_terms(e: &Expr) -> Vec<&Expr> {
+    match strip(e) {
+        Expr::BinaryOp { left, op: BinaryOperator::Or, right } => or_terms(left).into_iter().chain(or_terms(right)).collect(),
+        other => vec![other],
+    }
+}
+
+/// A literal as a test or a CHECK writes it: a number, or a string with the introducer it has, in
+/// lower case. A string must be ASCII with no backslash, so that it is the same characters in
+/// every session's character set and under every SQL mode.
+fn checked_literal(e: &Expr) -> Option<(Option<String>, &ast::Value)> {
+    match strip(e) {
+        Expr::Value(v) => match &v.value {
+            ast::Value::Number(..) => Some((None, &v.value)),
+            ast::Value::SingleQuotedString(s) if s.is_ascii() && !s.contains('\\') => Some((None, &v.value)),
+            _ => None,
+        },
+        Expr::Prefixed { prefix, value } => match checked_literal(value)? {
+            (None, value @ ast::Value::SingleQuotedString(_)) => Some((Some(prefix.value.to_ascii_lowercase()), value)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether a test's literal and a CHECK's are one value: the same number or string, the CHECK's
+/// string read in a character set ASCII is the same characters in (the one of the session that made
+/// the CHECK, which MySQL prints as an introducer) where the test's has no introducer. A string a
+/// CHECK reads as binary compares its bytes where the test compares by the column's collation.
+fn same_checked_literal(test: &Expr, check: &Expr) -> bool {
+    let (Some((a, x)), Some((b, y))) = (checked_literal(test), checked_literal(check)) else { return false };
+    x == y
+        && match (a.as_deref(), b.as_deref()) {
+            (None, None) => true,
+            (None, Some(b)) => matches!(b, "_utf8mb4" | "_utf8mb3" | "_utf8" | "_latin1" | "_ascii"),
+            (Some(a), Some(b)) => a == b,
+            (Some(_), None) => false,
+        }
+}
+
+/// What a WHERE says of one table's row: columns equal to a literal, boolean columns' truth, and
+/// the columns it is strict in.
+#[derive(Default)]
+struct CheckFacts<'a> {
+    equals: Vec<(String, &'a Expr)>,
+    truths: Vec<(String, bool)>,
+    holds: Vec<String>,
+}
+
+/// The positions of a plain SELECT's select list whose item is a bare column of a table that the
+/// table's enforced CHECKs (`rows`, those [`crate::mysql`]'s `CHECKS_QUERY` answers, by table)
+/// hold to a value in every row the WHERE keeps. A row of a table passes each of its CHECKs, TRUE
+/// or NULL, so one shaped `B1 OR … OR col IS NOT NULL` holds `col` to a value wherever each other
+/// branch is FALSE, which a branch is where a conjunct of it is ([`Atom`]), and a conjunct is where a
+/// top-level test of the WHERE about the same table's row says so: an equality with a literal,
+/// a column taken as a truth value, or a test strict in the column. A bare column is read as the
+/// table's only where the FROM is that table alone, and a table an outer join may null takes only a
+/// claim a test of its own row proves, which a row of NULLs fails. A CHECK of the column alone
+/// needs no test.
+pub(crate) fn checked(q: &Query, rows: &[Vec<serde_json::Value>]) -> Vec<usize> {
+    let Some(select) = checkable(q) else { return Vec::new() };
+    let items = checked_items(q, select);
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let mut factors = Vec::new();
+    for item in &select.from {
+        flatten(&item.relation, &mut factors);
+        for join in &item.joins {
+            flatten(&join.relation, &mut factors);
+        }
+    }
+    let alone = factors.len() == 1 && items.len() == 1;
+    let nullable = nulled(&select.from);
+    // A column of a FROM item, by the item's name.
+    let owner = |parts: &[String]| -> Option<(String, String)> {
+        match parts {
+            [column] if alone => Some((items[0].0.clone(), column.clone())),
+            [item, column] if items.iter().filter(|(name, _)| name == item).count() == 1 => Some((item.clone(), column.clone())),
+            _ => None,
+        }
+    };
+    let tests: Vec<&Expr> = select.selection.as_ref().map(and_terms).unwrap_or_default();
+    let strict: Vec<Vec<String>> = select.selection.as_ref().map(strict_in).unwrap_or_default();
+    let mut held: Vec<(String, String)> = Vec::new();
+    for (item, table) in &items {
+        let mut facts = CheckFacts::default();
+        let mine = |e: &Expr| column(e).and_then(|parts| owner(parts.as_slice())).filter(|(of, _)| of == item).map(|(_, c)| c);
+        for &test in &tests {
+            match test {
+                Expr::BinaryOp { left, op: BinaryOperator::Eq, right } => {
+                    for (c, value) in [(left, right), (right, left)] {
+                        if let Some(c) = mine(&**c).filter(|_| checked_literal(value).is_some()) {
+                            facts.equals.push((c, strip(value)));
+                        }
+                    }
+                }
+                Expr::UnaryOp { op: UnaryOperator::Not, expr } => facts.truths.extend(mine(&**expr).map(|c| (c, false))),
+                Expr::IsTrue(inner) => facts.truths.extend(mine(&**inner).map(|c| (c, true))),
+                Expr::IsFalse(inner) => facts.truths.extend(mine(&**inner).map(|c| (c, false))),
+                e @ (Expr::Identifier(_) | Expr::CompoundIdentifier(_)) => facts.truths.extend(mine(e).map(|c| (c, true))),
+                _ => {}
+            }
+        }
+        facts.holds.extend(strict.iter().filter_map(|parts| owner(parts.as_slice())).filter(|(of, _)| of == item).map(|(_, c)| c));
+        let falsified = |atom: &Atom| match atom {
+            // A truth value is the value `<> 0`, compared as MySQL compares it with 0.
+            Atom::Differs(c, values) => facts.equals.iter().any(|(f, v)| f == c && values.iter().any(|w| same_checked_literal(v, w))) || (values.iter().any(|w| checked_integer(w) == Some(0)) && facts.truths.contains(&(c.clone(), false))),
+            Atom::Is(c, n) => facts.equals.iter().any(|(f, v)| f == c && checked_integer(v).is_some_and(|m| m != *n)) || (*n == 0 && facts.truths.contains(&(c.clone(), true))),
+            Atom::Missing(c) => facts.holds.contains(c),
+            Atom::Unless(c, when) => facts.truths.contains(&(c.clone(), *when)),
+            Atom::Holds(_) | Atom::Other => false,
+        };
+        let clauses = rows.iter().filter(|row| row.first().and_then(serde_json::Value::as_str).is_some_and(|t| t.eq_ignore_ascii_case(table))).filter_map(|row| row.get(1).and_then(serde_json::Value::as_str)).filter_map(crate::mysql::check_clause).filter_map(|text| crate::mysql::parse_expr(&text));
+        for check in clauses {
+            for clause in and_terms(&check) {
+                let branches: Vec<Vec<Atom>> = or_terms(clause).into_iter().map(|b| and_terms(b).into_iter().map(Atom::read).collect()).collect();
+                for (at, branch) in branches.iter().enumerate() {
+                    let others_false = branches.iter().enumerate().all(|(i, other)| i == at || other.iter().any(&falsified));
+                    if !others_false || (branches.len() == 1 && nullable.contains(item)) {
+                        continue;
+                    }
+                    for atom in branch {
+                        if let Atom::Holds(c) = atom {
+                            held.push((item.clone(), c.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    select
+        .projection
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| match p {
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => column(e).and_then(|parts| owner(parts.as_slice())).is_some_and(|read| held.contains(&read)),
+            _ => false,
+        })
+        .map(|(i, _)| i)
+        .collect()
+}

@@ -32,6 +32,11 @@ use sqlparser::ast::{Expr, FromTable, ObjectName, OutputClause, Query, SelectIte
 /// `suggested_precision`, `suggested_scale`). An error where a parameter's type cannot be deduced.
 pub const UNDECLARED: &str = "exec sys.sp_describe_undeclared_parameters @tsql = @P1";
 
+/// The definition of each CHECK of the table `@P1` names that holds of every row it holds: a user
+/// table of this database, the CHECK enabled, trusted (not added or enabled again `WITH NOCHECK`,
+/// which leaves the rows there unchecked) and enforced on a replication agent's writes too.
+pub const CHECKS: &str = "select k.definition from sys.check_constraints k where k.parent_object_id = object_id(@P1) and parsename(@P1, 3) is null and parsename(@P1, 4) is null and k.is_disabled = 0 and k.is_not_trusted = 0 and k.is_not_for_replication = 0 and objectproperty(k.parent_object_id, 'IsUserTable') = 1";
+
 /// The code page of the database's default collation, which a character parameter takes.
 pub const DATABASE_CODE_PAGE: &str = "select convert(int, collationproperty(convert(nvarchar(128), databasepropertyex(db_name(), 'Collation')), 'CodePage'))";
 
@@ -178,6 +183,8 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     // as a `use`, may move the batch to another database's tables.
     let followed = read.as_ref().is_some_and(|r| r.understood);
     let written: Vec<_> = if followed { all.iter().map(|s| crate::params::columns(s, host)).collect() } else { Vec::new() };
+    // The enforced, trusted CHECKs of the tables a lone SELECT reads ([`crate::nulls::checked`]).
+    let checks: Vec<_> = crate::nulls::checked_tables(parsed).into_iter().map(|table| (host.query(CHECKS, vec![json!(table)], Scope::Statement), table)).collect();
     let described = described?;
     let probe = match probe {
         Some(p) => Some(p?),
@@ -196,6 +203,12 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     for w in written {
         columns_written.push(w?);
     }
+    let mut checked = Vec::new();
+    for (rows, table) in checks {
+        // A server that refuses the catalog's question holds no CHECK it reads.
+        let definitions = rows?.unwrap_or_default().iter().filter_map(|r| r.first().and_then(as_str).map(str::to_string)).collect();
+        checked.push((table, definitions));
+    }
     let rows = match described {
         Ok(rows) => rows,
         Err(e) => return refuse(vec![whole(sql, authored(&e.message), 6, e.code.clone())]),
@@ -212,7 +225,8 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     let described: Vec<Described1> = rows.iter().filter(|r| !r.first().and_then(as_bool).unwrap_or(false)).map(described_column).collect();
     // A probe the server refused narrows nothing.
     let probed: Option<Vec<bool>> = probe.and_then(|p| p.ok()).filter(|rows| rows.iter().all(|r| r.get(13).is_none_or(Value::is_null))).map(|rows| rows.iter().filter(|r| !r.first().and_then(as_bool).unwrap_or(false)).map(|r| r.get(3).and_then(as_bool).unwrap_or(true)).collect());
-    let never_null = crate::nulls::never_null(parsed, &plan, probed.as_deref(), described.len(), &levels);
+    let checked = crate::nulls::checked(parsed, &checked);
+    let never_null = crate::nulls::never_null(parsed, &plan, probed.as_deref(), described.len(), &levels, &checked);
     // Every aggregate a rule asked the server to place, placed: until then each read as the outer
     // query's, and a rule bounded nothing by it.
     levels.settled()?;

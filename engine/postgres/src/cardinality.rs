@@ -631,10 +631,18 @@ pub const UNIQUE_KEYS_QUERY: RelationQuery = RelationQuery::new(concat!(
 
 /// `$1` is a relation's name as the statement writes it ([`RelationQuery`]): every column of it, `(the
 /// name, column names, their type oids, whether each one's collation is deterministic, whether the
-/// relation is a sequence, their declared type oids)`, a domain's column by its base type, whose
-/// equality it uses, and then by the domain. What the other side of an equality is when it is a
-/// column (`u.id = p.author_id`), which relation a bare column belongs to, whether a column's
-/// equality is identity, and whether the relation holds exactly one row.
+/// relation is a sequence, their declared type oids, the CHECKs every row a scan of it reads holds)`,
+/// a domain's column by its base type, whose equality it uses, and then by the domain. What the
+/// other side of an equality is when it is a column (`u.id = p.author_id`), which relation a bare
+/// column belongs to, whether a column's equality is identity, and whether the relation holds
+/// exactly one row. The CHECKs are a table's (or a partitioned table's) validated ones, as the
+/// server prints them: a NOT VALID one leaves the rows already there unchecked, and a NOT ENFORCED
+/// one (PostgreSQL 18) is never validated. None where the table, or a partition or child a scan of
+/// it reads, is a foreign table, whose rows the server never checks, and a NO INHERIT one only
+/// where the table has no child, whose rows it says nothing of; none under
+/// `standard_conforming_strings` off, where the server prints a string's backslashes doubled. A
+/// child holds a validated copy of each of its parent's (the server refuses to validate one on a
+/// parent alone or to attach a child whose copy is not), so a parent's speaks for its children's rows.
 pub const COLUMNS_QUERY: RelationQuery = RelationQuery::new(concat!(
     "SELECT x.name, ",
     relation_columns!("a.attname::pg_catalog.text"),
@@ -644,6 +652,14 @@ pub const COLUMNS_QUERY: RelationQuery = RelationQuery::new(concat!(
     relation_columns!("coalesce((SELECT o.collisdeterministic FROM pg_catalog.pg_collation o WHERE o.oid OPERATOR(pg_catalog.=) a.attcollation), true)"),
     ", c.relkind OPERATOR(pg_catalog.=) 'S'::pg_catalog.\"char\", ",
     relation_columns!("a.atttypid::pg_catalog.int8"),
+    ", ARRAY(SELECT pg_catalog.pg_get_expr(k.conbin, k.conrelid, true) FROM pg_catalog.pg_constraint k \
+      WHERE k.conrelid OPERATOR(pg_catalog.=) c.oid AND k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" AND k.convalidated \
+        AND c.relkind OPERATOR(pg_catalog.=) ANY ('{r,p}'::pg_catalog.\"char\"[]) \
+        AND pg_catalog.current_setting('standard_conforming_strings'::pg_catalog.text) OPERATOR(pg_catalog.=) 'on'::pg_catalog.text \
+        AND (NOT k.connoinherit OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhparent OPERATOR(pg_catalog.=) c.oid)) \
+        AND NOT EXISTS (WITH RECURSIVE tree(rel) AS (SELECT c.oid UNION SELECT i.inhrelid FROM tree r JOIN pg_catalog.pg_inherits i ON i.inhparent OPERATOR(pg_catalog.=) r.rel) \
+          SELECT 1 FROM tree r JOIN pg_catalog.pg_class f ON f.oid OPERATOR(pg_catalog.=) r.rel WHERE f.relkind OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\") \
+      ORDER BY k.conname)",
     " FROM ",
     relation!("x"),
     " \
