@@ -225,7 +225,7 @@ function schemaNumbers(schema: unknown, dialect: Dialect, decimal: JsonDecimal |
  * dimensions its type has. Where the project lets such an array nest, its items are read at any
  * depth (`deep`); else on Postgres an array whose items hold no array is held to one (`flat`).
  */
-function arrayForm(m: Record<string, unknown>, dialect: Dialect): { deep?: true; flat?: true } {
+function arrayForm(m: Record<string, unknown>, dialect: Dialect): ArrayForm {
   const nests = schemaNests(m);
   const flat = dialect === "postgres" && !nests && m.prefixItems === undefined && m.items !== undefined && !admitsArray(m.items);
   return { ...(nests ? { deep: true as const } : {}), ...(flat ? { flat: true as const } : {}) };
@@ -293,26 +293,41 @@ function joined(a: JsonNumbers, b: JsonNumbers): JsonNumbers | null {
 
 /**
  * The plan of a union whose alternatives are all objects whose keys are known (`closedProperties`)
- * or all arrays of one form with no tuple's prefix (`listed`), beside values that are neither
- * objects nor arrays and hold nothing to read: key by key (`byKey`), or item by item, every array's
- * items read as one union (`held`), since a plan of keys reads no value but an object and one of
- * items none but an array. Null where they agree on no plan; false where the union is no such union
- * (a union inside it counting as its alternatives).
+ * or all arrays of one form (`listed`), beside values that are neither objects nor arrays and hold
+ * nothing to read: key by key (`byKey`) or position by position (`byPosition`), since a plan of keys
+ * reads no value but an object and one of items none but an array. Null where they agree on no
+ * plan; false where the union is no such union (a union inside it counting as its alternatives).
  */
 function composite(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal | undefined, root: boolean): JsonNumbers | undefined | null | false {
-  const objects: Record<string, unknown>[] = [], items: unknown[] = [];
-  let form: ReturnType<typeof arrayForm> | undefined;
+  const objects: Record<string, unknown>[] = [], arrays: Listed[] = [];
+  let form: ArrayForm | undefined;
   for (const s of flattened(alternatives)) {
     const properties = closedProperties(s);
     const list = properties === undefined ? listed(s, dialect) : undefined;
     if (properties !== undefined) objects.push(properties);
-    else if (list !== undefined && (form ??= list.form).deep === list.form.deep && form.flat === list.form.flat) items.push(list.items);
+    else if (list !== undefined && (form ??= list.form).deep === list.form.deep && form.flat === list.form.flat) arrays.push(list);
     else if (admitsComposite(s) || schemaNumbers(s, dialect, decimal, root) !== undefined) return false;
   }
-  if (objects.length) return !items.length && byKey(objects, dialect, decimal);
-  if (form === undefined) return false;
-  const at = held(items, dialect, decimal);
-  return at === null ? null : at === undefined && !form.flat ? undefined : { items: at ?? false, ...form };
+  if (objects.length) return !arrays.length && byKey(objects, dialect, decimal);
+  return form !== undefined && byPosition(arrays, form, dialect, decimal);
+}
+
+/**
+ * The plan of a union of arrays of one form (`composite`): each position reads as the values the
+ * arrays that may hold it hold there (`held`), a tuple's positions and then the items past every
+ * one, since an array holds nothing at a position its schema refuses. Null where a position's
+ * values agree on no plan.
+ */
+function byPosition(arrays: Listed[], form: ArrayForm, dialect: Dialect, decimal: JsonDecimal | undefined): JsonNumbers | undefined | null {
+  const width = Math.max(...arrays.map((a) => a.prefix.length));
+  const at = (i: number) => arrays.flatMap((a) => (i < a.prefix.length ? [a.prefix[i]] : isFalseSchema(a.items) ? [] : [a.items]));
+  const elements = Array.from({ length: width }, (_, i) => held(at(i), dialect, decimal));
+  const rest = at(width);
+  const items = rest.length ? held(rest, dialect, decimal) : undefined;
+  if (items === null || elements.includes(null)) return null;
+  if (items === undefined && elements.every((e) => e === undefined) && !form.flat) return undefined;
+  const recorded = elements.some((e) => e !== undefined || items !== undefined);
+  return { items: items ?? false, ...(recorded ? { elements: elements.map((e) => e ?? null) } : {}), ...form };
 }
 
 /**
@@ -355,13 +370,18 @@ function closedProperties(schema: unknown): Record<string, unknown> | undefined 
   return closed ? propertiesOf(m) : undefined;
 }
 
-/** The items of an array schema with no tuple's prefix, null beside it or not, and the form its plan gives it (`arrayForm`). */
-function listed(schema: unknown, dialect: Dialect): { items: unknown; form: ReturnType<typeof arrayForm> } | undefined {
+type ArrayForm = { deep?: true; flat?: true };
+
+/** An array's tuple positions, the items past them, and the form its plan gives it (`arrayForm`). */
+type Listed = { prefix: unknown[]; items: unknown; form: ArrayForm };
+
+/** What an array schema holds at each position (`Listed`), null beside it or not. */
+function listed(schema: unknown, dialect: Dialect): Listed | undefined {
   if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return undefined;
   const m = schema as Record<string, unknown>;
   const kinds = kindsOf(m);
-  const list = kinds.includes("array") && kinds.every((k) => k === "array" || k === "null") && m.prefixItems === undefined;
-  return list ? { items: m.items ?? true, form: arrayForm(m, dialect) } : undefined;
+  const list = kinds.includes("array") && kinds.every((k) => k === "array" || k === "null");
+  return list ? { prefix: Array.isArray(m.prefixItems) ? m.prefixItems : [], items: m.items ?? true, form: arrayForm(m, dialect) } : undefined;
 }
 
 /** An object schema's `properties`, none where it names none. */

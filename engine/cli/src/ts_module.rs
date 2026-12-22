@@ -415,39 +415,63 @@ fn joined(mut a: Value, b: &Value) -> Option<Value> {
 }
 
 /// The plan of a union whose alternatives are all objects whose keys are known (`closed_properties`)
-/// or all arrays of one form with no tuple's prefix (`listed`), beside values that are neither
-/// objects nor arrays and hold nothing to read (src/render.ts, `composite`): key by key (`by_key`),
-/// or item by item, every array's items read as one union (`held`). `Some(None)` where they agree on
-/// no plan; `None` where the union is no such union (a union inside it counting as its alternatives).
+/// or all arrays of one form (`listed`), beside values that are neither objects nor arrays and hold
+/// nothing to read (src/render.ts, `composite`): key by key (`by_key`) or position by position
+/// (`by_position`). `Some(None)` where they agree on no plan; `None` where the union is no such union
+/// (a union inside it counting as its alternatives).
 fn composite(alternatives: &[&Value], dialect: Dialect, decimal: Option<&str>, root: bool) -> Option<Option<Option<Value>>> {
-    let (mut objects, mut items) = (Vec::new(), Vec::new());
+    let (mut objects, mut arrays) = (Vec::new(), Vec::new());
     let mut form = None;
     for s in flattened(alternatives) {
         if let Some(properties) = closed_properties(s) {
             objects.push(properties);
-        } else if let Some((list, _)) = listed(s, dialect).filter(|(_, f)| *form.get_or_insert(*f) == *f) {
-            items.push(list);
+        } else if let Some(list) = listed(s, dialect).filter(|list| *form.get_or_insert(list.form) == list.form) {
+            arrays.push(list);
         } else if admits_composite(s) || schema_numbers(s, dialect, decimal, root).is_some() {
             return None;
         }
     }
     if !objects.is_empty() {
-        return items.is_empty().then(|| by_key(&objects, dialect, decimal));
+        return arrays.is_empty().then(|| by_key(&objects, dialect, decimal));
     }
-    let (deep, flat) = form?;
-    let Some(at) = held(&items, dialect, decimal) else { return Some(None) };
-    if at.is_none() && !flat {
-        return Some(Some(None));
+    let form = form?;
+    Some(by_position(&arrays, form, dialect, decimal))
+}
+
+/// The plan of a union of arrays of one form (`composite`) (src/render.ts, `byPosition`): each
+/// position reads as the values the arrays that may hold it hold there (`held`), a tuple's positions
+/// and then the items past every one, since an array holds nothing at a position its schema refuses.
+/// `None` where a position's values agree on no plan.
+fn by_position(arrays: &[Listed<'_>], (deep, flat): (bool, bool), dialect: Dialect, decimal: Option<&str>) -> Option<Option<Value>> {
+    let width = arrays.iter().map(|a| a.prefix.len()).max().unwrap_or(0);
+    let at = |i: usize| -> Vec<&Value> {
+        arrays
+            .iter()
+            .filter_map(|a| match a.prefix.get(i) {
+                Some(s) => Some(s),
+                None => (!is_false_schema(a.items)).then_some(a.items),
+            })
+            .collect()
+    };
+    let elements = (0..width).map(|i| held(&at(i), dialect, decimal)).collect::<Option<Vec<_>>>()?;
+    let rest = at(width);
+    let items = if rest.is_empty() { None } else { held(&rest, dialect, decimal)? };
+    if items.is_none() && elements.iter().all(Option::is_none) && !flat {
+        return Some(None);
     }
+    let recorded = elements.iter().any(|e| e.is_some() || items.is_some());
     let mut obj = Map::new();
-    obj.insert("items".into(), at.unwrap_or(Value::Bool(false)));
+    obj.insert("items".into(), items.unwrap_or(Value::Bool(false)));
+    if recorded {
+        obj.insert("elements".into(), Value::Array(elements.into_iter().map(|e| e.unwrap_or(Value::Null)).collect()));
+    }
     if deep {
         obj.insert("deep".into(), Value::Bool(true));
     }
     if flat {
         obj.insert("flat".into(), Value::Bool(true));
     }
-    Some(Some(Some(Value::Object(obj))))
+    Some(Some(Value::Object(obj)))
 }
 
 /// The plan of a union of objects whose keys are known (`composite`) (src/render.ts, `byKey`):
@@ -508,14 +532,22 @@ fn closed_properties(schema: &Value) -> Option<&Map<String, Value>> {
     closed.then(|| properties_of(m))
 }
 
-/// The items of an array schema with no tuple's prefix, null beside it or not, and the form its plan
-/// gives it (src/render.ts, `listed`).
-fn listed(schema: &Value, dialect: Dialect) -> Option<(&Value, (bool, bool))> {
+/// An array's tuple positions, the items past them, and the form its plan gives it (`array_form`)
+/// (src/render.ts, `Listed`).
+struct Listed<'v> {
+    prefix: &'v [Value],
+    items: &'v Value,
+    form: (bool, bool),
+}
+
+/// What an array schema holds at each position (`Listed`), null beside it or not (src/render.ts,
+/// `listed`).
+fn listed(schema: &Value, dialect: Dialect) -> Option<Listed<'_>> {
     static ANY: Value = Value::Bool(true);
     let m = schema.as_object()?;
     let kinds = kinds_of(m);
-    let list = kinds.iter().any(|k| k == "array") && kinds.iter().all(|k| k == "array" || k == "null") && !m.contains_key("prefixItems");
-    list.then(|| (m.get("items").unwrap_or(&ANY), array_form(m, dialect)))
+    let list = kinds.iter().any(|k| k == "array") && kinds.iter().all(|k| k == "array" || k == "null");
+    list.then(|| Listed { prefix: m.get("prefixItems").and_then(Value::as_array).map_or(&[][..], Vec::as_slice), items: m.get("items").unwrap_or(&ANY), form: array_form(m, dialect) })
 }
 
 /// An object schema's `properties`, none where it names none (src/render.ts, `propertiesOf`).
@@ -1354,7 +1386,7 @@ mod tests {
     #[test]
     fn plans_and_types_every_union_in_json_union_plans_json_as_src_render_ts_does() {
         let cases: Vec<Value> = serde_json::from_str(include_str!("../../../tests/json-union-plans.json")).expect("valid cases");
-        assert_eq!(cases.len(), 52);
+        assert_eq!(cases.len(), 56);
         for case in &cases {
             let name = case["name"].as_str().unwrap();
             let dialect: Dialect = serde_json::from_value(case["dialect"].clone()).expect(name);
