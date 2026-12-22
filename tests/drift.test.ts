@@ -575,7 +575,7 @@ test("a column added in the place of one a migration removed, under select *, is
   // node:sqlite's rows as arrays, and as the objects it builds before it had them.
   const objects = { prepare: (sql: string) => new Proxy(db.prepare(sql), { get: (st: any, key) => (key === "setReturnArrays" ? undefined : typeof st[key] === "function" ? st[key].bind(st) : st[key]) }), exec: (sql: string) => db.exec(sql) };
   const query = (dialect: "mysql" | "sqlite", sql: string, columns: [string, string][], x?: string) =>
-    defineQuery({ dialect, sql, marks: x ? [[sql.indexOf("?"), sql.indexOf("?") + 1]] : [], params: x ? ["x"] : [], ...(x && { inputs: { x: { type: { kind: "string", label: "text" }, kind: "text", nullable: false } as never } }), columns, cardinality: "one" });
+    defineQuery({ dialect, sql, ...(x && { marks: [[sql.indexOf("?"), sql.indexOf("?") + 1]] }), params: x ? ["x"] : [], ...(x && { inputs: { x: { type: { kind: "string", label: "text" }, kind: "text", nullable: false } as never } }), columns, cardinality: "one" });
   try {
     let n = 0;
     for (const [was, is] of [["nick", "city"], ["nick", "billing-code"], ["display name", "city"], ["display name", "billing-code"], ["nick", "crm.nick"], ["nick?", "city"]] as const) {
@@ -603,6 +603,9 @@ test("a column added in the place of one a migration removed, under select *, is
       await assert.rejects(async () => hyper().run(computed, x), /"concat\(\?, b\.id\)" is now named after the value and can't be told from the others: give it an alias/, `computed: ${where}`);
       through(conn, "mysql2");
       // mysql2 and mariadb keep the space after `true`, which stays its own beside a column that is gone, and one that is new.
+      await conn.query(`alter table ${table} add column zip int default 9`);
+      assert.deepEqual(await on(conn).run(query("mysql", star, columns)), { id: 1, [was]: undefined }, `a column more: ${where}`);
+      await conn.query(`alter table ${table} drop column zip`);
       const flagged = query("mysql", `select ${table}.*, true from ${table}`, [...columns, ["true", "bool"]]);
       assert.deepEqual(await on(conn).run(flagged), { id: 1, [was]: undefined, true: true }, `beside a literal: ${where}`);
       await conn.query(`alter table ${table} add column more int default 5`);

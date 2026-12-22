@@ -31,7 +31,7 @@ function fraction(text: string, digits: number): string {
 export const holds = (q: Q, ...types: number[]) => !q.row || q.oids?.some((t) => types.includes(t!)) === true;
 
 /** Whether a column's name is the text of an expression that holds a placeholder: MySQL names one with no alias after its own text, where a driver may have written the value. */
-const holdsValue = (q: Q, name: string): boolean => [...name.matchAll(/\?/g)].some((m) => (q.marks ? q.marks.some(([start]) => q.sql.startsWith(name, start - m.index)) : true));
+const holdsValue = (q: Q, name: string): boolean => [...name.matchAll(/\?/g)].some((m) => (q.marks ? q.marks.some(([start]) => q.sql.startsWith(name, start - m.index)) : q.params.length > 0));
 
 /**
  * The names of a result's columns, each expression with no alias under the statement's own. MySQL
