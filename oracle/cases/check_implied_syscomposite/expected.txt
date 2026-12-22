@@ -1,0 +1,8 @@
+del_where.sql: many () -> { x: text(¬NUL)? }
+ins_null.sql: one (id: int4) -> { x: text(¬NUL)? }
+ins_param.sql: one (id: int4, x: text(¬NUL)?) -> { id: int4 }
+sel_domain.sql: many () -> { x: text(¬NUL)? }
+sel_eq.sql: many () -> { x: text(¬NUL)? }
+sel_text.sql: many () -> { x: text(¬NUL)? }
+sel_view_type.sql: many () -> { x: text(¬NUL)? }
+upd_set.sql: at_most_one () -> { x: text(¬NUL)? }

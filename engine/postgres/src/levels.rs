@@ -53,7 +53,7 @@ impl Columns {
     }
 
     /// The `typtype` of a relation's column's base type (`b`, `e` for an enum, `c` for a row type),
-    /// where the host said.
+    /// where the host said; none for a virtual generated column, whose stored row holds no value.
     pub(crate) fn typtype(&self, relation: &str, column: &str) -> Option<char> {
         let position = self.0.get(relation)?.iter().position(|c| c == column)?;
         self.3.get(relation)?.get(position).copied().flatten()

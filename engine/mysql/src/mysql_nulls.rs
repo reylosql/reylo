@@ -1532,6 +1532,7 @@ mod tests {
             ("members", "((`deleted_at` is null) or (`deleted_by` is not null))"),
             ("members", "(`nick` is not null)"),
             ("perks", "((`tier` = 0) or (`perk` is not null))"),
+            ("perks", r"((`label` <> _utf8mb4\'x\') or (`perk` is not null))"),
         ]
         .into_iter()
         .map(|(t, c)| vec![serde_json::json!(t), serde_json::json!(c)])
@@ -1542,7 +1543,9 @@ mod tests {
             ("perks", "tier", "int"), ("perks", "perk", "varchar"),
         ]
         .into_iter()
-        .map(|(t, c, d)| vec![serde_json::json!(t), serde_json::json!(c), serde_json::json!(d)])
+        .map(|(t, c, d)| vec![serde_json::json!(t), serde_json::json!(c), serde_json::json!(d), serde_json::json!(d), serde_json::json!("")])
+        // A virtual generated column, as `TYPES_QUERY` reads it, which a CHECK reads as the writer computed it.
+        .chain([vec![serde_json::json!("perks"), serde_json::json!("label"), serde_json::json!("varchar"), serde_json::json!("varchar(10)"), serde_json::json!("VIRTUAL GENERATED")]])
         .collect();
         // A server that keeps names' case: `Pets` is another table than `pets`, with no CHECK.
         let named = crate::mysql_names::Answers(["tokens", "members", "perks"].into_iter().map(|t| (t.to_string(), vec![t.to_string()])).chain([("Tokens".to_string(), Vec::new())]).collect());
@@ -1553,6 +1556,7 @@ mod tests {
         assert_eq!(held("select note, reason from members where not active"), [1]);
         assert_eq!(held("select perk from perks where tier = 2"), [0]);
         assert!(held("select perk from perks where tier = 0").is_empty());
+        assert!(held("select perk from perks where label = 'x'").is_empty());
         assert!(held("select name from tokens where kind = ?").is_empty());
         // A binary string compares bytes where the CHECK compares by the column's collation.
         assert!(held("select name from tokens where kind = _binary'service'").is_empty());
@@ -2389,7 +2393,10 @@ pub(crate) fn checked(q: &Query, rows: &[Vec<serde_json::Value>], named: &crate:
         // The table the server reads for the name, whose rows came back under its own name.
         let Some(server) = named.name(table) else { continue };
         let ours = |row: &&Vec<serde_json::Value>| row.first().and_then(serde_json::Value::as_str) == Some(server);
-        let kinds: HashMap<String, Kind> = columns.iter().filter(ours).filter_map(|row| Some((row.get(1)?.as_str()?.to_ascii_lowercase(), Kind::of(row.get(2)?.as_str()?)))).collect();
+        // A virtual generated column holds no value of its own: each read computes it again, in its
+        // own session, where the CHECK read what the writer's computed.
+        let stored = |row: &&Vec<serde_json::Value>| !row.get(4).and_then(serde_json::Value::as_str).is_some_and(|extra| extra.to_ascii_uppercase().contains("VIRTUAL GENERATED"));
+        let kinds: HashMap<String, Kind> = columns.iter().filter(ours).filter(stored).filter_map(|row| Some((row.get(1)?.as_str()?.to_ascii_lowercase(), Kind::of(row.get(2)?.as_str()?)))).collect();
         let kind = |c: &str| kinds.get(c).copied().unwrap_or(Kind::Other);
         let mut facts = CheckFacts::default();
         let mine = |e: &Expr| column(e).and_then(|parts| owner(parts.as_slice())).filter(|(of, _)| of == item).map(|(_, c)| c);
@@ -2422,7 +2429,7 @@ pub(crate) fn checked(q: &Query, rows: &[Vec<serde_json::Value>], named: &crate:
                 facts.equals.iter().any(|(f, v)| f == c && values.iter().any(|w| read(w) && same_checked_literal(v, w))) || (kind(c) == Kind::Integer && values.iter().any(|w| checked_integer(w) == Some(0)) && facts.truths.contains(&(c.clone(), false)))
             }
             Atom::Is(c, n) => kind(c) == Kind::Integer && (facts.equals.iter().any(|(f, v)| f == c && checked_integer(v).is_some_and(|m| m != *n)) || (*n == 0 && facts.truths.contains(&(c.clone(), true)))),
-            Atom::Missing(c) => facts.holds.contains(c),
+            Atom::Missing(c) => kinds.contains_key(c) && facts.holds.contains(c),
             Atom::Unless(c, when) => kind(c) == Kind::Integer && facts.truths.contains(&(c.clone(), *when)),
             Atom::Holds(_) | Atom::Other => false,
         };
@@ -2431,7 +2438,7 @@ pub(crate) fn checked(q: &Query, rows: &[Vec<serde_json::Value>], named: &crate:
             for clause in and_terms(&check) {
                 let branches: Vec<Vec<Atom>> = or_terms(clause).into_iter().map(|b| and_terms(b).into_iter().map(Atom::read).collect()).collect();
                 let found = reylo_engine_core::implied::held(&branches, |atom| falsified(atom).then_some(()));
-                held.extend(found.into_iter().filter(|h| h.factual || !nullable.contains(item)).map(|h| (item.clone(), h.column)));
+                held.extend(found.into_iter().filter(|h| (h.factual || !nullable.contains(item)) && kinds.contains_key(&h.column)).map(|h| (item.clone(), h.column)));
             }
         }
     }

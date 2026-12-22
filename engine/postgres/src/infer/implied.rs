@@ -235,12 +235,12 @@ fn same_type(a: &protobuf::TypeName, b: &protobuf::TypeName) -> bool {
     names(a).is_some_and(|a| names(b).is_some_and(|b| a == b))
 }
 
-/// A column's type, as far as a CHECK's conjunct goes: its base type, and that type's `typtype`
-/// (`b` for a base type, `e` an enum, `c` a row type), where the host said.
+/// A stored column's type, as far as a CHECK's conjunct goes: its base type, and that type's
+/// `typtype` (`b` for a base type, `e` an enum, `c` a row type).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Typed {
     pub oid: u32,
-    pub typtype: Option<char>,
+    pub typtype: char,
 }
 
 impl Typed {
@@ -250,13 +250,13 @@ impl Typed {
     /// composite or a range over such a type) by what it holds.
     fn session_free(self) -> bool {
         use crate::pgtypes::oid;
-        matches!(self.oid, oid::TEXT | oid::VARCHAR | oid::BPCHAR | oid::INT2 | oid::INT4 | oid::INT8 | oid::BOOL | oid::UUID) || self.typtype == Some('e')
+        matches!(self.oid, oid::TEXT | oid::VARCHAR | oid::BPCHAR | oid::INT2 | oid::INT4 | oid::INT8 | oid::BOOL | oid::UUID) || self.typtype == 'e'
     }
 
     /// Whether `IS NULL` of the column is whether it is NULL: of a base type or an enum, not of a
     /// row type, whose `IS NULL` is true of a value of NULL fields too, nor of a range over one.
     fn scalar(self) -> bool {
-        matches!(self.typtype, Some('b' | 'e'))
+        matches!(self.typtype, 'b' | 'e')
     }
 }
 
@@ -271,7 +271,7 @@ fn same_literal(fact: &Node, check: &Node, typed: Typed) -> bool {
     }
     match (fact_type, check_type) {
         (None, None) => true,
-        (None, Some(t)) => matches!(fact_value, Val::Sval(_)) && (typed.typtype == Some('e') || type_named(t, &["text", "varchar", "bpchar", "uuid"])),
+        (None, Some(t)) => matches!(fact_value, Val::Sval(_)) && (typed.typtype == 'e' || type_named(t, &["text", "varchar", "bpchar", "uuid"])),
         (Some(a), Some(b)) => same_type(a, b),
         (Some(_), None) => false,
     }
@@ -467,10 +467,12 @@ impl Reader<'_> {
                 continue;
             }
             let facts = facts(&item, tests, level, narrowed);
-            let type_of = |column: &str| columns.type_of(&relation, column).map(|oid| Typed { oid, typtype: columns.typtype(&relation, column) });
+            // A column a stored row holds a value of: none for a virtual generated one, whose value
+            // each read computes again, in its own session, where the CHECK read the writer's.
+            let type_of = |column: &str| Some(Typed { oid: columns.type_of(&relation, column)?, typtype: columns.typtype(&relation, column)? });
             for Clause(branches) in clauses {
                 for held in reylo_engine_core::implied::held(branches, |atom| falsified(atom, &facts, &item, &type_of)) {
-                    if nullable && !held.factual {
+                    if (nullable && !held.factual) || type_of(&held.column).is_none() {
                         continue;
                     }
                     let (calls, mut checks): (Vec<StrictCall>, Vec<Check>) = held.proofs.into_iter().fold((Vec::new(), Vec::new()), |(mut calls, mut checks), (c, k)| {
@@ -519,13 +521,14 @@ mod tests {
             // cast reads as a truth value; `e` of an enum.
             vec![
                 json!("cmp"),
-                json!(["id", "c", "t", "e", "x", "y", "z"]),
-                json!([23, 16500, 16600, 16700, 25, 25, 25]),
-                json!(vec![true; 7]),
+                json!(["id", "c", "t", "e", "x", "y", "z", "v", "w", "vv"]),
+                json!([23, 16500, 16600, 16700, 25, 25, 25, 25, 25, 25]),
+                json!(vec![true; 10]),
                 json!(false),
-                json!([23, 16500, 16600, 16700, 25, 25, 25]),
-                json!(["c IS NULL OR x IS NOT NULL", "NOT t OR y IS NOT NULL", "e <> 'paid'::plan OR z IS NOT NULL"]),
-                json!(["b", "c", "b", "e", "b", "b", "b"]),
+                json!([23, 16500, 16600, 16700, 25, 25, 25, 25, 25, 25]),
+                json!(["c IS NULL OR x IS NOT NULL", "NOT t OR y IS NOT NULL", "e <> 'paid'::plan OR z IS NOT NULL", "v <> 'a'::text OR w IS NOT NULL", "vv IS NOT NULL"]),
+                // `v` and `vv` are virtual generated columns, which hold no value of their own.
+                json!(["b", "c", "b", "e", "b", "b", "b", null, "b", null]),
             ],
             vec![
                 json!("members"),
@@ -591,5 +594,7 @@ mod tests {
         assert_eq!(held("SELECT y FROM cmp WHERE t"), [false]);
         // An enum's labels are one value everywhere.
         assert_eq!(held("SELECT z FROM cmp WHERE e = 'paid'"), [true]);
+        // A virtual generated column is what the reading session computes, not what the CHECK read.
+        assert_eq!(held("SELECT w, vv FROM cmp WHERE v = 'a'"), [false, false]);
     }
 }

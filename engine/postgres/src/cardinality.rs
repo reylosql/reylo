@@ -647,7 +647,8 @@ pub const UNIQUE_KEYS_QUERY: RelationQuery = RelationQuery::new(concat!(
 /// `$1` is a relation's name as the statement writes it ([`RelationQuery`]): every column of it, `(the
 /// name, column names, their type oids, whether each one's collation is deterministic, whether the
 /// relation is a sequence, their declared type oids, the CHECKs every row a scan of it reads holds,
-/// each column's base type's `typtype`)`,
+/// each column's base type's `typtype`, none for a virtual generated column, which each read computes
+/// again in its own session where a CHECK read the value the write's session computed)`,
 /// a domain's column by its base type, whose equality it uses, and then by the domain. What the
 /// other side of an equality is when it is a column (`u.id = p.author_id`), which relation a bare
 /// column belongs to, whether a column's equality is identity, and whether the relation holds
@@ -675,7 +676,7 @@ pub const COLUMNS_QUERY: RelationQuery = RelationQuery::new(concat!(
         AND ",
     held_by_scans!("c.oid"),
     " ORDER BY k.conname), ",
-    relation_columns!("(SELECT b.typtype::pg_catalog.text FROM pg_catalog.pg_type b WHERE b.oid OPERATOR(pg_catalog.=) (CASE WHEN t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" THEN t.typbasetype ELSE t.oid END))"),
+    relation_columns!("CASE WHEN a.attgenerated OPERATOR(pg_catalog.<>) 'v'::pg_catalog.\"char\" THEN (SELECT b.typtype::pg_catalog.text FROM pg_catalog.pg_type b WHERE b.oid OPERATOR(pg_catalog.=) (CASE WHEN t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" THEN t.typbasetype ELSE t.oid END)) END"),
     " FROM ",
     relation!("x"),
     " \

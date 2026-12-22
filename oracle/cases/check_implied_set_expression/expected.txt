@@ -1,0 +1,4 @@
+retyped.sql: many () -> { name: text(¬NUL) }
+stored.sql: many () -> { name: text(¬NUL) }
+virtual.sql: many () -> { name: text(¬NUL)? }
+virtual_delete.sql: many () -> { name: text(¬NUL)? }
