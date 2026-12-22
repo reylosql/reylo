@@ -2910,9 +2910,20 @@ fn elements_not_jsonb(expr: Expr) -> Expr {
     }
 }
 
-/// The elements an `ARRAY[…]` constructor writes, the elements of nested ones flattened.
+/// Whether an `ARRAY[…]` holds a nested one beside an element written otherwise, which is then an
+/// array too, one that may hold a NULL: the literal of `ARRAY[ARRAY['a'], '{NULL}']`.
+fn mixes_nested(array: &protobuf::AArrayExpr) -> bool {
+    let nested = |e: &Node| matches!(e.node, Some(NodeEnum::AArrayExpr(_)));
+    array.elements.iter().any(nested) && !array.elements.iter().all(nested)
+}
+
+/// The elements an `ARRAY[…]` constructor writes, the elements of nested ones flattened; `None`
+/// where it holds an array written otherwise ([`mixes_nested`]), whose elements it does not write.
 fn array_elements(node: &Node) -> Option<Vec<&Node>> {
     let Some(NodeEnum::AArrayExpr(a)) = node.node.as_ref() else { return None };
+    if mixes_nested(a) {
+        return None;
+    }
     let mut out = Vec::new();
     for e in &a.elements {
         match e.node.as_ref() {
@@ -3438,11 +3449,10 @@ impl Reader<'_> {
             // Postgres converts the elements to their common type ([`Conversion`]).
             Some(NodeEnum::AArrayExpr(a)) => {
                 let converted = self.conversion(&a.elements.iter().collect::<Vec<_>>(), |_| Role::Converted);
-                // Beside a nested `ARRAY[…]` a literal or a parameter is an array too, which may
-                // hold a NULL (`ARRAY[ARRAY['a'], '{NULL}']`).
-                let nested = a.elements.iter().any(|e| matches!(e.node, Some(NodeEnum::AArrayExpr(_))));
+                // The SQL alone does not say a literal or a parameter is an array.
+                let mixed = mixes_nested(a);
                 let items = a.elements.iter().map(|e| match self.read(e) {
-                    _ if nested && fixed_operand(e, self.trust).is_some() => Expr::Array { non_null: false, items: vec![Expr::Unknown], converted: None },
+                    _ if mixed && fixed_operand(e, self.trust).is_some() => Expr::Array { non_null: false, items: vec![Expr::Unknown], converted: None },
                     item => item,
                 });
                 Expr::Array { non_null: true, items: items.collect(), converted }
@@ -5281,9 +5291,7 @@ impl Reader<'_> {
     /// An `ARRAY[…]` cast to an array of `to`, each of its `items` as a cast of its own is. One that
     /// may be an array itself, which the server casts whole, proves nothing of its elements.
     fn cast_elements(&mut self, array: &protobuf::AArrayExpr, items: Vec<Expr>, to: &str) -> Expr {
-        let nested = |e: &Node| matches!(e.node, Some(NodeEnum::AArrayExpr(_)));
-        // Beside a nested `ARRAY[…]` any other element is an array too.
-        let mixed = array.elements.iter().any(nested) && !array.elements.iter().all(nested);
+        let mixed = mixes_nested(array);
         let items = array.elements.iter().zip(items).map(|(e, item)| match (e.node.as_ref(), item) {
             _ if mixed => Expr::Unknown,
             (Some(NodeEnum::AArrayExpr(a)), Expr::Array { items, .. }) => self.cast_elements(a, items, to),
@@ -7302,6 +7310,8 @@ mod tests {
     fn unnest_of_an_array_constructor_gives_its_elements_where_none_is_an_array() {
         assert!(first(&pg("SELECT unnest(ARRAY[1, 2])")).non_null);
         assert!(first(&pg("SELECT unnest(ARRAY[[1, 2], [3, 4]])")).non_null);
+        assert!(!first(&pg("SELECT unnest(ARRAY[ARRAY['a'], '{NULL}'])")).non_null);
+        assert!(!first(&pg("SELECT 'x' = ANY (ARRAY[ARRAY['a'], '{NULL}'])")).non_null);
         assert!(first(&pg("SELECT unnest(ARRAY['a', '{NULL}'])")).non_null);
         assert!(!first(&pg("SELECT unnest(ARRAY[1, NULL])")).non_null);
         // An element that is an array makes the array one of more dimensions, whose elements

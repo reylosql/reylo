@@ -3,3 +3,4 @@ arrays.sql: many (tag: text(¬NUL)) -> { empty_text: text(¬NUL)[], tags_or_empt
 json.sql: many () -> { doc: jsonb { hash: int32, size: int32, none: string[], tags: string?[], listed: string[], maybe: string?[], wrapped: string?[], literal: string?[] } }
 nested.sql: many () -> { by_length: bool, size: int4, twice: text(¬NUL), folded: text(¬NUL)?, cleaned: text(¬NUL)?, half: numeric, maybe: int4? }
 nested_literals.sql: many (pair: text(¬NUL)?[], other: text(¬NUL)?[]) -> { literal: text(¬NUL)?[][], literal_cast: text(¬NUL)?[], numbers: int4?[], both: text(¬NUL)[][], pair: text(¬NUL)?[][], other: text(¬NUL)?[][], doc: jsonb { literal: string?[][], both: string[][] }, states: public.state('open' | 'done')[] }
+nested_literals_read.sql: many () -> { item: text(¬NUL)?, found: bool?, missing: bool?, known: bool }
