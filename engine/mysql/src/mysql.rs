@@ -3196,6 +3196,9 @@ fn vectors_as_text(rewritten: lex::Rewritten, raw: &MysqlDescribe) -> lex::Rewri
     lex::Rewritten { sql, order: rewritten.order, spans, tokens, inserted }
 }
 
+/// How many bytes of a statement's text MySQL quotes in a syntax error.
+const QUOTED: usize = 80;
+
 /// Where in the author's text a syntax error points ([`near`]), as its start and its length: at
 /// least the first character whole, which may take several bytes (a no-break space, a curly quote).
 /// Both ends are on a character's boundary, or the error is left on the whole statement.
@@ -3209,15 +3212,16 @@ fn placed(sql: &str, rewritten: &lex::Rewritten, message: &str) -> Option<(usize
 
 /// The bytes of `sql` a syntax error points at, the one error MySQL places: `near` the text from
 /// there to the statement's end, which the server reads without the semicolons and spaces after it,
-/// or to 80 characters. A text cut there is found by itself, where the statement holds it once. An
-/// error at the statement's end, one in another language, and text the message can't hold (it is in
-/// utf8mb3) are left on the whole statement.
+/// or to [`QUOTED`] bytes. A text that long may be cut, so it is found by itself, where the statement
+/// holds it once, though the statement ends with it too. An error at the statement's end, one in
+/// another language, and text the message can't hold (it is in utf8mb3) are left on the whole
+/// statement.
 fn near(sql: &str, message: &str) -> Option<(usize, usize)> {
     let (rest, _) = message.split_once(" near '")?.1.rsplit_once("' at line ")?;
     if rest.is_empty() {
         return None;
     }
-    let start = match sql.trim_end_matches(|c: char| c == ';' || c.is_ascii_whitespace()).strip_suffix(rest) {
+    let start = match sql.trim_end_matches(|c: char| c == ';' || c.is_ascii_whitespace()).strip_suffix(rest).filter(|_| rest.len() < QUOTED) {
         Some(before) => before.len(),
         None => sql.find(rest).filter(|at| sql.rfind(rest) == Some(*at))?,
     };
@@ -6207,6 +6211,10 @@ mod tests {
         let long = "x".repeat(100);
         assert_eq!(at(&format!("select id frm t as {long}"), &format!("as {}", &long[..77]), 1), Some("as"));
         assert_eq!(at(&format!("select '{long}', '{long}' frm"), &long[..80], 1), None);
+        // A text cut short that the statement ends with too: the first of the two is where the error is.
+        let twice = format!("select 1 2, {},\n2, {}", "x".repeat(90), "x".repeat(77));
+        assert_eq!(at(&twice, &format!("2, {}", "x".repeat(77)), 1), None);
+        assert_eq!(at(&twice[..100], &format!("2, {}", "x".repeat(77)), 1), Some("2"));
         // The statement's end, and text the message changed.
         assert_eq!(at("select", "", 1), None);
         assert_eq!(at("select == '😀'", "== '?'", 1), None);
