@@ -369,7 +369,7 @@ fn sqlite_scans(db: &Db, sql: &str, scope: Scope) -> rusqlite::Result<Vec<Findin
     let opened: std::collections::HashSet<(i64, i64)> = ops.iter().filter(|o| o.opcode == "OpenRead" || o.opcode == "OpenWrite").map(|o| (o.p3, o.p2)).collect();
     // A foreign key's check, in any program, is a loop that counts against the statement's keys.
     let checks_keys = scope == Scope::WithKeys && ops.iter().any(|o| o.opcode == "FkCounter");
-    crate::scans::sqlite_reading(&ops, automatic, || scan_catalog(db, &opened, checks_keys))
+    crate::scans::sqlite_reading(&ops, scope, automatic, || scan_catalog(db, &opened, checks_keys))
 }
 
 /// What each root page of each database holds ([`crate::scans::SqliteCatalog`]), its columns in
@@ -976,6 +976,18 @@ mod tests {
         // A UNIQUE that aborts deletes nothing.
         assert_eq!(reached("abort", "unique"), (vec!["p".to_string()], false));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_report_counts_each_set_of_filter_columns_once_but_a_host_sees_each_order() {
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch("create table events (kind text, source text, label text) strict").unwrap();
+        let sql = "select * from events where kind = ?1 and source = ?2
+                   union all select * from events where source = ?3 and kind = ?4
+                   union all select * from events where kind = ?5 and label = ?6";
+        let columns = |scope| sqlite_scans(&db, sql, scope).unwrap().into_iter().map(|f| f.scan.columns).collect::<Vec<_>>();
+        assert_eq!(columns(Scope::Statement), [["kind", "source"], ["source", "kind"], ["kind", "label"]]);
+        assert_eq!(columns(Scope::WithKeys), [["kind", "source"], ["kind", "label"]]);
     }
 
     #[test]

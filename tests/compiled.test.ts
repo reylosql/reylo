@@ -499,6 +499,22 @@ test("Postgres: Slonik runs a built statement split at the engine's places of it
   }
 });
 
+test("SQLite: the hover keeps the first order of the same filter columns across a union", async () => {
+  const root = project("file:./app.db");
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec("create table events (kind text, source text) strict");
+  db.close();
+  try {
+    const declared = await declarations(root, {
+      "events.sql": "select * from events where kind = :k and source = :s union all select * from events where source = :other_s and kind = :other_k\n",
+    });
+    assert.match(declared["events.sql"]!, /SQLite reads every row of events: no index serves its filter on kind, source/);
+    assert.doesNotMatch(declared["events.sql"]!, /filter on source, kind/);
+  } finally {
+    await closeSessions();
+  }
+});
+
 for (const database of ["Postgres", "SQLite"] as const) {
   test(`${database}: the hover names a foreign key check only when a write needs it`, { skip: database === "Postgres" && pgLive }, async () => {
     const schema = "create table users (id integer primary key, name text); create table children (id integer primary key, user_id integer references users(id));";

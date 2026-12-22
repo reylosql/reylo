@@ -110,7 +110,6 @@ impl From<Planned> for Report {
     }
 }
 
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Scope {
     Statement,
@@ -902,7 +901,7 @@ const BRANCHES: [&str; 8] = ["Eq", "Ne", "Lt", "Le", "Gt", "Ge", "IsNull", "NotN
 /// keys, which only an `FkCounter 0` adding to it raises: where none does, a loop that runs only
 /// while it is above zero never runs.
 pub fn sqlite(listing: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog) -> Vec<Scan> {
-    match sqlite_reading(listing, || Ok::<_, std::convert::Infallible>(automatic.to_vec()), || Ok(SqliteChecks { catalog: catalog.clone(), ..Default::default() })) {
+    match sqlite_reading(listing, Scope::Statement, || Ok::<_, std::convert::Infallible>(automatic.to_vec()), || Ok(SqliteChecks { catalog: catalog.clone(), ..Default::default() })) {
         Ok(scans) => scans.into_iter().map(|finding| finding.scan).collect(),
         Err(never) => match never {},
     }
@@ -911,12 +910,12 @@ pub fn sqlite(listing: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog
 /// [`sqlite`], reading the automatic indexes' lists and the catalog only once a loop could be
 /// reported, and answering with the first that fails to be read: most programs (a lookup by key, a
 /// read of every row with no filter) have no such loop, and need neither.
-pub(crate) fn sqlite_reading<E>(listing: &[Op], automatic: impl FnOnce() -> Result<Vec<Vec<String>>, E>, catalog: impl FnOnce() -> Result<SqliteChecks, E>) -> Result<Vec<Finding>, E> {
+pub(crate) fn sqlite_reading<E>(listing: &[Op], scope: Scope, automatic: impl FnOnce() -> Result<Vec<Vec<String>>, E>, catalog: impl FnOnce() -> Result<SqliteChecks, E>) -> Result<Vec<Finding>, E> {
     let (automatic, catalog) = (Lazy::new(automatic), Lazy::new(catalog));
     let breaks_keys = listing.iter().any(|o| o.opcode == "FkCounter" && o.p1 == 0 && o.p2 > 0);
-    // One finding for a table and its columns, the first a program gives, which one index
-    // serves: a foreign key's check in the statement's own program joins the child to the
-    // parent's row, and its action's program filters the same rows by the key it is passed.
+    // A host distinguishes column orders. The CLI reports one finding per set, in the
+    // order first seen: predicates in two arms of a union, or a key's check and its
+    // cascade, can test the same columns in different orders.
     let mut out: Vec<Finding> = Vec::new();
     // How many automatic indexes the programs before this one build, whose lists come first.
     let mut built = 0;
@@ -925,7 +924,14 @@ pub(crate) fn sqlite_reading<E>(listing: &[Op], automatic: impl FnOnce() -> Resu
             let scan = &finding.scan;
             if !out.iter().any(|s| {
                 let cols = &s.scan.columns;
-                s.scan.table == scan.table && (cols == &scan.columns || (s.foreign_key.is_some() || finding.foreign_key.is_some()) && cols.len() == scan.columns.len() && cols.iter().all(|c| scan.columns.contains(c)))
+                if s.scan.table != scan.table || cols.len() != scan.columns.len() {
+                    return false;
+                }
+                if scope == Scope::WithKeys {
+                    cols.iter().all(|c| scan.columns.contains(c))
+                } else {
+                    cols == &scan.columns
+                }
             }) {
                 out.push(finding);
             }
@@ -1773,7 +1779,7 @@ mod tests {
 
     #[test]
     fn a_sqlite_listing_reads_its_catalog_and_automatic_indexes_only_for_a_loop_that_could_be_reported() {
-        let unread = |ops: &[Op]| sqlite_reading(ops, || Err("the automatic indexes"), || Err("the catalog"));
+        let unread = |ops: &[Op]| sqlite_reading(ops, Scope::Statement, || Err("the automatic indexes"), || Err("the catalog"));
         // A lookup by key (`where id = ?1`), and a read of every row with no condition.
         assert_eq!(unread(&[op(1, "OpenRead", 0, 5, 0), op(2, "Variable", 1, 1, 0), op(3, "SeekRowid", 0, 6, 1), op(4, "Column", 0, 3, 2), op(5, "ResultRow", 2, 1, 0)]), Ok(vec![]));
         assert_eq!(unread(&[op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 6, 0), op(3, "Column", 0, 3, 1), op(4, "ResultRow", 1, 1, 0), op(5, "Next", 0, 3, 0)]), Ok(vec![]));
@@ -1782,7 +1788,7 @@ mod tests {
         assert_eq!(unread(&[op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 8, 0), op(3, "Column", 0, 3, 1), op(4, "Ne", 2, 7, 1), op(5, "Rowid", 0, 3, 0), op(6, "ResultRow", 3, 1, 0), op(7, "Next", 0, 3, 0)]), Err("the catalog"));
         let filled = [op(1, "OpenRead", 0, 4, 0), op(2, "OpenAutoindex", 1, 2, 0), op(3, "Rewind", 0, 7, 0), op(4, "Column", 0, 0, 1), op(5, "IdxInsert", 1, 1, 0), op(6, "Next", 0, 4, 0)];
         let checks = SqliteChecks { catalog: sample(&[]), ..Default::default() };
-        assert_eq!(sqlite_reading(&filled, || Err("the automatic indexes"), || Ok(checks)), Err("the automatic indexes"));
+        assert_eq!(sqlite_reading(&filled, Scope::Statement, || Err("the automatic indexes"), || Ok(checks)), Err("the automatic indexes"));
     }
 
     #[test]
@@ -1848,7 +1854,7 @@ mod tests {
         assert_eq!(host.len(), 1);
         assert_eq!(host[0].message("SQLite"), "SQLite reads every row of calls: no index serves its filter on workspace_id");
         let key = |references: &str, lookup: Option<bool>| SqliteKey { columns: vec!["workspace_id".into()], references: references.into(), lookup };
-        let said = |ops: &[Op], checks: &SqliteChecks| sqlite_reading(ops, || Ok::<_, ()>(vec![]), || Ok(checks.clone())).unwrap().iter().map(|s| s.message("SQLite")).collect::<Vec<_>>();
+        let said = |ops: &[Op], checks: &SqliteChecks| sqlite_reading(ops, Scope::WithKeys, || Ok::<_, ()>(vec![]), || Ok(checks.clone())).unwrap().iter().map(|s| s.message("SQLite")).collect::<Vec<_>>();
         let checks = |catalog, keys| SqliteChecks { catalog, foreign_keys: [("calls".to_string(), keys)].into_iter().collect() };
         let messages = |ops: &[Op], leading: &[(&str, &[&str])]| said(ops, &checks(sample(leading), vec![key("workspaces", None)]));
         // The statement's loop counts the calls against the key (`FkCounter`): the key's check,
