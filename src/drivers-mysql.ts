@@ -1,0 +1,218 @@
+// MySQL's drivers on a statement the build resolved (src/statement.ts). Each takes its decoding
+// choices per query, laid over the app's without changing them, and hands every value over in a
+// form that loses nothing: a BIGINT as a BigInt, a DECIMAL, a date and a JSON document as their
+// text, a GEOMETRY as its bytes. The statement's own readers do the rest (src/mysql-values.ts).
+import { rowOf } from "./row.ts";
+import { columnNames, moves, refuseAt, rowsOf, sent, take, type Bound, type Driver, type Read, type Statement } from "./statement.ts";
+import { inTurn } from "./turns.ts";
+import { DecodeError, utf8 } from "./values.ts";
+import { readBigInteger, readDocument, readTimestamp } from "./mysql-values.ts";
+import type { AnyClient } from "./execute.ts";
+
+type Q = Statement<"mysql">;
+
+/** The protocol's column types, which a result's fields and a statement's `oids` name. A LONGLONG among the latter is a column that may be a BIGINT by the values bound. */
+export const TIMESTAMP = 7, LONGLONG = 8, DATE = 10, TIME = 11, DATETIME = 12, JSON_TYPE = 245, GEOMETRY = 255;
+
+/** A result's column: its name, its protocol type, and how many fraction digits its times are to be written with, where the driver writes another number of them. */
+export type Field = { readonly name: string; readonly type: number; readonly digits?: number };
+
+/** Each type's own reader, for a statement defined by hand without its columns. */
+const BY_TYPE: Readonly<Record<number, Read>> = { [LONGLONG]: readBigInteger, [DATETIME]: readTimestamp, [TIMESTAMP]: readTimestamp, [JSON_TYPE]: readDocument };
+
+/** A time's text with `digits` of fraction: the zeros a driver dropped written back, and those it added left off. */
+function fraction(text: string, digits: number): string {
+  const [whole, part = ""] = text.split(".");
+  return digits ? `${whole}.${part.slice(0, digits).padEnd(digits, "0")}` : whole!;
+}
+
+/** Whether a column may hold a type that takes a conversion of Reylo's own: one the statement names, or any where it names none. */
+export const holds = (q: Q, ...types: number[]) => !q.row || q.oids?.some((t) => types.includes(t!)) === true;
+
+/**
+ * The rows, each value first read by its column's type where only that says what it is: a BIGINT
+ * of an expression whose type the bound value decides (`:n + 1`), and a time's fraction digits.
+ */
+export function read(q: Q, rows: unknown[][], fields: readonly Field[], parsed?: boolean): unknown[] {
+  if (!rows.length) return [];
+  const fixes = fields.flatMap(({ type, digits = 7 }, i) => {
+    if (type === LONGLONG) return [[i, readBigInteger] as const];
+    const timed = type === DATETIME || type === TIMESTAMP;
+    return timed || (type === TIME && digits < 7) ? [[i, (v: unknown) => (typeof v === "string" ? ((v = digits < 7 ? fraction(v, digits) : v), timed ? readTimestamp(v, "") : v) : v)] as const] : [];
+  });
+  for (const row of rows) for (const [i, fix] of fixes) if (row[i] !== null) row[i] = fix(row[i], fields[i]!.name);
+  const names = fields.map((f) => f.name);
+  return rowsOf(q, rows, fields.length && moves(q) ? names : undefined, true, parsed, q.row ? undefined : { row: rowOf(names), read: fields.map((f) => BY_TYPE[f.type]) });
+}
+
+// ---------------------------------------------------------------------------------------------
+// mysql2
+
+type Cast = { type: string; string(encoding: string): string | null; buffer(): Uint8Array | null };
+
+/** A JSON document as its text, a DECIMAL too, which the app's settings would make a number, and a GEOMETRY as its bytes. */
+export const castMysql2 = (f: Cast, next: () => unknown): unknown => (/DECIMAL|JSON/.test(f.type) ? f.string("utf8") : f.type === "GEOMETRY" ? f.buffer() : next());
+
+/** What every query asks of mysql2, laid over the app's settings: a BIGINT and a date as text, and each row by place. */
+export const MYSQL2 = { supportBigNumbers: true, bigNumberStrings: true, dateStrings: true, rowsAsArray: true, nestTables: false };
+
+/** The client a mysql2 callback pool or connection runs on: its promise() wrapper, on the same connection. */
+export const promised = (c: AnyClient): AnyClient => (typeof c.promise === "function" ? c.promise() : c);
+/** The app's settings, where mysql2 shows them. */
+export const settings = (m: AnyClient): Record<string, any> | undefined => m.pool?.config?.connectionConfig ?? m.connection?.config;
+
+/** mysql2's pools and connections, from its promise and its callback API. */
+export const mysql2: Driver<"mysql"> = {
+  label: "a mysql2 pool or connection",
+  run(c, q, bound) {
+    const m = promised(c);
+    return typeof m.execute === "function" && typeof m.query === "function" && typeof m.batch !== "function" && typeof m.unsafe !== "function" ? onMysql2(m, q, bound) : undefined;
+  },
+};
+
+async function onMysql2(m: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
+  if (bound.wide) refuseAt(q, bound.wide[0]!, "a BIT holding 2^53 or more, which mysql2 binds as its digits, and MySQL stores those in a BIT as text or reads them rounded. Pass the bits in a structured parameter (`:p::rows(b bit(64))`), whose JSON MySQL reads as an integer, or run the statement on mariadb.");
+  const config = settings(m);
+  // From 3.25, whose settings hold `noBackslashEscapes`, a query turns the app's own conversions
+  // off, and a time keeps its fraction's zeros. An earlier one is never passed them: it keys the
+  // parser every pool shares by the query's value, and builds it from the app's.
+  const current = config?.noBackslashEscapes !== undefined;
+  const cast = !current || typeof config.typeCast === "function" || holds(q, GEOMETRY);
+  const signal = take(q, bound, true);
+  try {
+    const [rows, fields] = await m.execute(
+      { sql: sent(q, bound.text), ...MYSQL2, ...(current && { decimalNumbers: false, jsonStrings: true }), typeCast: cast ? castMysql2 : true, ...(columnNames(q).includes("__proto__") && { disableEval: true }), ...(signal && { signal }) },
+      bound.values,
+    );
+    return mysql2Rows(q, rows, fields, current);
+  } catch (error) {
+    throw refusesPrepares(error) ? new Error("This server takes no prepared statement, as Cloudflare Hyperdrive takes none: import reylo from reylo/mysql2-hyperdrive, which writes each value into the statement.", { cause: error }) : error;
+  }
+}
+
+/** mysql2's rows, a statement's that returns none being an object of its counts. `whole` says each time has its column's fraction digits. */
+export const mysql2Rows = (q: Q, rows: unknown, fields: { name: string; columnType: number; decimals: number }[] = [], whole: boolean) =>
+  read(q, Array.isArray(rows) ? rows : [], (fields ?? []).map((f) => ({ name: f.name, type: f.columnType, ...(!whole && f.decimals < 7 && { digits: f.decimals }) })));
+
+/** Whether an error is the server's refusal of a prepared statement, by its own message up to the first quote: past it stand the statement and the values. */
+const refusesPrepares = (e: any) => /^[^'"]*\bCOM_STMT_PREPARE\b/.test(e?.sqlMessage ?? e?.message);
+
+// ---------------------------------------------------------------------------------------------
+// mariadb
+
+/** What every query asks of mariadb, laid over the app's settings: a BIGINT as a BigInt (mariadb 2's `supportBigInt`), a DECIMAL, a date and a document as text, and each row by place. */
+export const MARIADB = { bigIntAsNumber: false, decimalAsNumber: false, supportBigNumbers: false, bigNumberStrings: true, supportBigInt: true, checkNumberRange: false, dateStrings: true, jsonStrings: true, autoJsonMap: false, bitOneIsBoolean: false, rowsAsArray: true, nestTables: false, metaAsArray: false, namedPlaceholders: false };
+/** mariadb's own reading, but for a GEOMETRY's bytes and, on mariadb 2, a document's text. */
+const castMariadb = (f: { type: string; string(): unknown; buffer(): unknown }, next: () => unknown) => (f.type === "GEOMETRY" ? f.buffer() : f.type === "JSON" ? f.string() : next());
+
+/** A mariadb call's answer: its promise API returns a promise, and its callback API hands the result over, its columns beside the rows. */
+export const answer = (call: (done: (error: unknown, rows?: any, meta?: unknown) => void) => any): Promise<any> =>
+  new Promise((resolve, reject) => {
+    call((error, rows, meta) => (error ? reject(error) : (meta && Array.isArray(rows) && !("meta" in rows) && Object.assign(rows, { meta }), resolve(rows))))?.then?.(resolve, reject);
+  });
+
+export const isPool = (c: AnyClient) => typeof c.getConnection === "function" && typeof c.release !== "function";
+export const isMariadb = (c: AnyClient) => typeof c.batch === "function" && typeof c.query === "function" && typeof c.unsafe !== "function";
+
+/** The options of a statement's run on mariadb. A typeCast takes its slower path for every value, so only a statement that needs one passes it. */
+export const mariadbOptions = (c: AnyClient, q: Q, sql: string) => ({ sql, ...MARIADB, typeCast: holds(q, GEOMETRY) || (typeof c.execute !== "function" && holds(q, JSON_TYPE)) ? castMariadb : undefined });
+
+type MariadbField = { columnType: number; scale?: number; name: string | (() => string) };
+/** mariadb's rows. Its execute() (`prepared`) writes a time with six fraction digits, or none where they are zeros. A SET is an array of its members. */
+export const mariadbRows = (q: Q, rows: any, prepared: boolean): unknown[] =>
+  read(
+    q,
+    Array.isArray(rows) ? rows.map((row: unknown[]) => row.map((v) => (Array.isArray(v) ? v.join(",") : v))) : [],
+    (rows?.meta ?? []).map((f: MariadbField) => ({ name: typeof f.name === "function" ? f.name() : f.name, type: f.columnType, ...(prepared && (f.scale ?? 0) < 7 && { digits: f.scale ?? 0 }) })),
+  );
+
+type Buffers = { Buffer?: { isBuffer(v: unknown): boolean; from(buffer: ArrayBufferLike, offset: number, length: number): Uint8Array } };
+/** A value as execute() binds it: mariadb before 3.5.6 writes bytes that are no Buffer as JSON, and it throws inside its encoder on a BigInt below -2^63, which goes as its digits. */
+const mariadbValue = (v: unknown): unknown => {
+  const { Buffer } = globalThis as Buffers;
+  return v instanceof Uint8Array && Buffer && !Buffer.isBuffer(v) ? Buffer.from(v.buffer, v.byteOffset, v.byteLength) : typeof v === "bigint" && BigInt.asIntN(64, v) !== v ? String(v) : v;
+};
+
+/** mariadb's pools and connections, from its promise and its callback API. */
+export const mariadb: Driver<"mysql"> = {
+  label: "a mariadb pool or connection",
+  run(c, q, bound) {
+    if (!isMariadb(c)) return undefined;
+    if (typeof c.execute !== "function") throw new TypeError("This mariadb has no execute(): Reylo takes mariadb 3 or later, or an earlier one through reylo/mariadb-hyperdrive, which writes each value into the statement.");
+    const run = async () => {
+      try {
+        return mariadbRows(q, await answer((done) => c.execute(mariadbOptions(c, q, sent(q, bound.text)), bound.values.map(mariadbValue), done)), true);
+      } catch (error) {
+        throw refusesPrepares(error) ? new Error("This server takes no prepared statement, as Cloudflare Hyperdrive takes none: import reylo from reylo/mariadb-hyperdrive, which writes each value into the statement.", { cause: error }) : error;
+      }
+    };
+    // A connection sends an EXECUTE once its PREPARE answers, and at once where it has the statement prepared, so one run could overtake another.
+    return isPool(c) ? run() : inTurn(c, run);
+  },
+};
+
+// ---------------------------------------------------------------------------------------------
+// PlanetScale
+
+/** @planetscale/database's Client, Connection and transaction, whose execute() writes each value into the statement at the placeholders its own scan finds. */
+export const planetscale: Driver<"mysql"> = {
+  label: "a @planetscale/database client or connection",
+  run(c, q, bound) {
+    if (typeof c.execute !== "function" || typeof c.query === "function" || typeof c.promise === "function" || typeof c.unsafe === "function") return undefined;
+    // It reads every string as a session of the default sql_mode does: under another, it could write a value where the build found a string.
+    if (q.sqlMode && bound.values.length && (!q.sqlMode.backslashEscapes || q.sqlMode.ansiQuotes)) throw new Error("This statement's strings were read under a sql_mode with NO_BACKSLASH_ESCAPES or ANSI_QUOTES when it was built, and @planetscale/database reads them without either, so it could write a value inside a string. Build against a server whose sql_mode has neither, or run the statement through mysql2.");
+    // It writes an array as a list of values.
+    bound.values.forEach((v, i) => Array.isArray(v) && refuseAt(q, i, "an array, which @planetscale/database writes into the statement as a list of values. Pass one value, or the array's JSON text."));
+    return c.execute(sent(q, bound.text), bound.values, { as: "array", cast: castPlanetscale }).then((r: { rows: unknown[][]; fields: { name: string; type: string }[] }) =>
+      read(q, r.rows, r.fields.map((f) => ({ name: f.name, type: PLANETSCALE[f.type] ?? 0 }))));
+  },
+};
+
+const PLANETSCALE: Readonly<Record<string, number>> = { INT64: LONGLONG, UINT64: LONGLONG, DATETIME, TIMESTAMP, JSON: JSON_TYPE };
+/** Each value from a string that holds a character for every byte of it: a number, its text, or its bytes. */
+const castPlanetscale = (f: { type: string; charset?: number }, v: string | null): unknown => {
+  if (v === null || v === undefined || /^(U?INT64|DATE|TIME|DATETIME|TIMESTAMP|DECIMAL)$/.test(f.type)) return v;
+  if (/^(U?INT\d|YEAR|FLOAT)/.test(f.type)) return Number(v);
+  const bytes = Uint8Array.from(v, (c) => c.charCodeAt(0));
+  return f.charset === 63 && f.type !== "JSON" ? bytes : utf8(bytes);
+};
+
+// ---------------------------------------------------------------------------------------------
+// Bun.sql
+
+/** Bun.sql over MySQL, which converts the values itself, a date to a Date and a document to its value. */
+export const bunMysql: Driver<"mysql"> = {
+  label: "a Bun.sql client",
+  run: (c, q, bound) => (typeof c.unsafe === "function" ? onBun(c, q, bound) : undefined),
+};
+
+async function onBun(c: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
+  const query = c.unsafe(sent(q, bound.text), bound.values);
+  // Bun names a result's columns only as each row's keys before 1.4.4, so columns that can move are read by name.
+  const byName = moves(q);
+  const result = await (byName ? query : query.values());
+  if (!Array.isArray(result) || !result.length) return [];
+  const names = byName ? Object.keys(result[0]) : columnNames(q);
+  // From 1.4.4 it describes each column, a DATETIME's length telling its fraction digits.
+  const columns = (result as { columns?: { name: string; type: number; length?: number }[] }).columns;
+  const mine = columnNames(q);
+  const fields = Array.from(names, (name = "", i) => {
+    const own = byName ? columns?.findLast((f) => f.name === name) : columns?.[i];
+    const declared = q.oids?.[byName ? mine.lastIndexOf(name) : i] ?? 0;
+    // Undescribed, a column that may be a BIGINT is one where its value came as digits: a number may be a DOUBLE.
+    const type = own?.type ?? (declared === LONGLONG ? 0 : declared);
+    return { name, type, digitsOnly: !own && declared === LONGLONG, ...((type === DATETIME || type === TIMESTAMP) && own?.length !== undefined && { digits: Math.min(Math.max(own.length - 20, 0), 6) }) };
+  });
+  const rows = Array.from(result as any[], (row) => fields.map(({ name, type, digitsOnly }, i) => {
+    const v = row[byName ? name : i];
+    return v instanceof Date ? dateText(v, type === DATE, name) : digitsOnly && typeof v === "string" ? readBigInteger(v, name) : v;
+  }));
+  return read(q, rows, fields, true);
+}
+
+/** A Date Bun.sql read as UTC, back to the server's text. */
+function dateText(d: Date, day: boolean, name: string): string {
+  if (Number.isNaN(d.getTime())) throw new DecodeError(`Column "${name}": Bun.sql returned an Invalid Date, as it does for a date with a zero month or day and for one after 13 September 275760. Reylo refuses it rather than return a wrong value.`);
+  const text = d.toISOString().replace("Z", "");
+  return day ? text.slice(0, text.indexOf("T")) : text.replace(/\.?0+$/, "");
+}

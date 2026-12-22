@@ -3,10 +3,12 @@
 // runs, and a module or a file an earlier reylo wrote.
 import { EFFECT_SQL, type AnyClient, type EffectSql, type Inputs, type QueryModule } from "./execute.ts";
 import { bareName, holdsWholeArrays, type EngineType } from "./engine-type.ts";
-import { arrayReader, arrayWriter, numericWriter, writeBytes, writeFloat, writeInstant, writeInterval, writeJsonText, writeWallClock } from "./postgres-values.ts";
+import { arrayReader, arrayWriter, numericWriter, writeDate, writeFloat, writeInstant, writeInterval, writeJsonText } from "./postgres-values.ts";
 import { ARRAY_OIDS, builtin, fieldDecoders, liveKindsOf, SCALAR_OIDS } from "./postgres-live.ts";
 import { rowOf } from "./row.ts";
-import { on, required, type Param, type Read, type Statement, type Write } from "./statement.ts";
+import { on, type Read, type Statement, type Write } from "./statement.ts";
+import { resolved } from "./resolve.ts";
+import { writeBytes } from "./writers.ts";
 import { allReaders, describe, elementKind, exactJson, holdsDecimal, hstoreText, isRareKind, isRowKind, numbersInJson, ParameterError, postgresLiteral, textDecoder, vectorText, wholeArrayKind, withinDimensions, type JsonNumbers, type Kind } from "./values.ts";
 
 type Module = QueryModule<"postgres">;
@@ -65,7 +67,7 @@ function scalarWriter(type: EngineType, kind: Kind): Write | undefined {
       return writeInstant;
     case "date":
     case "timestamp":
-      return writeWallClock;
+      return writeDate;
     case "interval":
       return writeInterval;
     case "decimal":
@@ -88,39 +90,6 @@ export function writerOf(input: Inputs[string]): Write | undefined {
   let inner: EngineType = type;
   for (let k = kind; k.endsWith("[]"); k = k.slice(0, -2)) if (inner.kind === "array") inner = inner.element.type;
   return arrayWriter(scalarWriter(inner, element), input.delimiter, element);
-}
-
-/** A typed JSON, structured, coded or `never` parameter's writer, around the writer of its type, by the checks the query passes. */
-function paramOf(q: Module, name: string): Param {
-  if (q.fixed !== undefined && Object.hasOwn(q.fixed, name)) return [name, 1, q.inputs?.[name] && writerOf(q.inputs[name]!), q.fixed[name]];
-  const input = q.inputs?.[name];
-  if (input === undefined) return [name, 1];
-  const { type, schema, codec, members } = input;
-  const strict = input.nullable === false;
-  if (schema !== undefined) {
-    const { cloneJson, validate, withDefaults } = q.checks!;
-    return [name, 2, (v, _, bound) => {
-      if (v === undefined && schema !== null && typeof schema === "object" && "default" in schema) v = cloneJson((schema as { default: unknown }).default);
-      if (v === undefined || v === null) return strict ? (v === undefined || validate(schema, null) ? required(name, v) : "null") : null;
-      v = withDefaults(schema, v);
-      const failure = validate(schema, v);
-      if (failure) throw new ParameterError(`Parameter "${name}"${failure.path ? ` at ${failure.path}` : ""} ${failure.message}.`);
-      return writeJsonText(v, name, bound);
-    }];
-  }
-  let write = members === undefined ? writerOf(input) : ((v, _, bound) => {
-    const { prepareRows, rowsOf } = q.checks!;
-    return writeJsonText(prepareRows(name, rowsOf(type, members), v, "postgres", q.structured?.some((s) => s.name === name) ?? false).value, name, bound);
-  }) as Write;
-  if (codec !== undefined) {
-    const inner = write;
-    write = (v, _, bound) => {
-      const coded = q.codecRuntime!.encodePlan(codec, v, name, "postgres", q.libraries);
-      return inner ? inner(coded, name, bound) : coded;
-    };
-  }
-  const nulls = !strict || (type.kind === "unknown" && members === undefined) ? 1 : type.kind === "json" ? 2 : 0;
-  return [name, nulls, write];
 }
 
 const holdsMoney = (t: EngineType): boolean => (t.kind === "opaque" ? bareName(t) === "money" : t.kind === "array" ? holdsMoney(t.element.type) : t.kind === "struct" && t.fields.some((f) => holdsMoney(f.type)));
@@ -148,42 +117,25 @@ const moneyCheck = (name: string) => async (c: AnyClient, q: Statement<"postgres
 /** A built-in type of each kind whose values are converted. */
 const OIDS = new Map([...Object.keys(SCALAR_OIDS).map(Number), ...ARRAY_OIDS.keys()].flatMap((oid) => (/^(?:text|decimal)/.test(builtin(oid)!.kind) ? [] : [[builtin(oid)!.kind, oid] as const])));
 
-const COUNT = { none: 0, one: 1, maybeOne: 2, many: undefined } as const;
-
 /** The statement `q` defines, run on `drivers`. */
 export function resolvePostgres(q: Module, drivers: Statement<"postgres">["drivers"]): Statement<"postgres"> {
   const columns = q.columns;
   const money = Object.entries(q.inputs ?? {}).find(([, input]) => holdsMoney(input.type))?.[0];
-  const row = columns && (q.value ? (v: readonly any[]) => v[0] : (q.row ?? rowOf(columns.map(([name]) => name))));
+  const base = resolved(q, drivers, { writerOf, json: writeJsonText });
   const live: Statement["live"] = !columns
     ? async (key, fields, load) => ({ row: q.value ? (v) => v[0] : rowOf(fields.map((f) => f.name)), read: (await fieldDecoders(fields, [], key, load)) as Read[] })
     : columns.some(([, kind]) => isRowKind(elementKind(kind)))
       ? async (key, fields, load) => {
           const oid = new Map(fields.map((f) => [f.name, f.oid]));
           const kinds = await liveKindsOf(columns.map(([, kind]) => kind), key, load, columns.map(([name]) => oid.get(name)));
-          return { row: row!, read: kinds.map((kind, i) => readerOf(q, i, kind!, columns[i]![2])) };
+          return { row: base.row!, read: kinds.map((kind, i) => readerOf(q, i, kind!, columns[i]![2])) };
         }
       : undefined;
-  const order = q.order ?? q.params;
   return {
-    dialect: "postgres",
-    sql: q.text ?? q.sql,
-    source: q.source,
-    ...(q.sqlcommenter ? {} : { bare: 1 as const }),
-    params: order.map((name) => paramOf(q, name)),
-    row,
+    ...base,
     read: live ? undefined : columns!.map(([, kind, delim], i) => readerOf(q, i, kind, delim)),
-    count: COUNT[q.cardinality ?? "many"],
-    ...(q.readOnly ? { readOnly: 1 as const } : {}),
-    drivers,
     live,
     before: money === undefined ? undefined : moneyCheck(money),
-    key: q.key,
-    ...(q.ordered ? { ordered: 1 as const } : {}),
-    outer: q.outer,
-    marks: q.marks,
-    composed: undefined,
-    codecRuntime: q.codecs && q.codecRuntime,
     // A kind names no one type: any its values are read alike as stands for it.
     oids: columns?.map(([, kind]) => OIDS.get(kind)),
   };

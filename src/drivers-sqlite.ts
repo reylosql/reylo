@@ -4,21 +4,10 @@
 import { withoutEmptyStatements } from "./empty-statements.ts";
 import { EFFECT_SQL, type AnyClient, type EffectSql } from "./execute.ts";
 import { rowOf } from "./row.ts";
-import { columnNames, rowsOf, sent, type Batcher, type Bound, type Driver, type Statement } from "./statement.ts";
-import { DecodeError, ParameterError } from "./values.ts";
+import { columnNames, moves, refuseAt, rowsOf, sent, type Batcher, type Bound, type Driver, type Statement } from "./statement.ts";
+import { DecodeError } from "./values.ts";
 
 type Q = Statement<"sqlite">;
-
-const refuse = (q: Q, i: number, why: string): never => {
-  const at = q.params[i]!;
-  throw new ParameterError(`Parameter "${typeof at === "number" ? (q.params[at] as readonly [string])[0] : at[0]}" is ${why}`);
-};
-
-/**
- * Whether a schema change can move the statement's columns: only a `*` names them anew. A
- * statement with none returns the columns it lists, in its order, so nothing asks the driver their names.
- */
-const moves = (q: Q) => !q.row || q.sql.includes("*");
 
 /** Rows by place, or as the objects a driver builds by name, which has no other form. */
 function read(q: Q, rows: unknown[], names: () => readonly string[] | undefined, exact?: boolean): unknown[] {
@@ -113,7 +102,7 @@ export const sqliteWasm: Driver<"sqlite"> = {
   sync(c, q, bound) {
     if (!answersAtOnce(c) || typeof c.selectObjects !== "function") return undefined;
     bound.values.forEach((v, i) => {
-      if (typeof v === "number" && Number.isInteger(v) && (v >= 2 ** 63 || v < -(2 ** 63)) && !bindsReals(c)) refuse(q, i, `${v}, a whole number past 2^63, which this SQLite Wasm binds as a 64-bit integer that wraps around, so it would store another number: SQLite Wasm 3.55.0 and later bind it as a REAL.`);
+      if (typeof v === "number" && Number.isInteger(v) && (v >= 2 ** 63 || v < -(2 ** 63)) && !bindsReals(c)) refuseAt(q, i, `${v}, a whole number past 2^63, which this SQLite Wasm binds as a 64-bit integer that wraps around, so it would store another number: SQLite Wasm 3.55.0 and later bind it as a REAL.`);
     });
     return stepped(c.prepare(sent(q, bound.text)), "finalize", q, bound, (st) => st.get([]));
   },
@@ -186,7 +175,7 @@ const numbers = (q: Q, bound: Bound, why: string): unknown[] =>
   bound.values.map((v, i) => {
     if (typeof v !== "bigint") return v;
     if (Number.isSafeInteger(Number(v))) return Number(v);
-    return bound.wide?.includes(i) ? String(v) : refuse(q, i, `${v}, past 2^53 - 1, where a number stops being exact, and ${why}: pass it as a string of digits, which SQLite stores as that integer in an INTEGER column.`);
+    return bound.wide?.includes(i) ? String(v) : refuseAt(q, i, `${v}, past 2^53 - 1, where a number stops being exact, and ${why}: pass it as a string of digits, which SQLite stores as that integer in an INTEGER column.`);
   });
 
 /** Cloudflare D1's database and sessions, and Drizzle's own statements over one, which have all() alone. */
@@ -220,7 +209,7 @@ function d1Bound(st: AnyClient, q: Q, bound: Bound): AnyClient {
 }
 const finite = (q: Q, bound: Bound, why: string) =>
   bound.values.forEach((v, i) => {
-    if (v === Infinity || v === -Infinity) refuse(q, i, `${v}, ${why}`);
+    if (v === Infinity || v === -Infinity) refuseAt(q, i, `${v}, ${why}`);
   });
 
 /** @libsql/client's Client and Transaction. */
@@ -246,7 +235,7 @@ const mode = (statements: readonly Batched[]) => (statements.every((s) => s.read
 
 const tursoValues = (q: Q, bound: Bound) =>
   bound.values.forEach((v, i) => {
-    if (v === 2 ** 63) refuse(q, i, "2^63 (9223372036854775808), which Turso's engine binds as 2^63 - 1 (9223372036854775807), so it would store another number.");
+    if (v === 2 ** 63) refuseAt(q, i, "2^63 (9223372036854775808), which Turso's engine binds as 2^63 - 1 (9223372036854775807), so it would store another number.");
   });
 
 const tursoBatch = (c: AnyClient, promised: boolean): Batcher<"sqlite"> => ({

@@ -1,0 +1,155 @@
+// mysql2 and mariadb through query(), for a server that takes no prepared statement (Cloudflare
+// Hyperdrive answers one with "Hyperdrive does not currently support MySQL COM_STMT_PREPARE
+// messages"), and for mariadb 2, which has no execute(). Reylo writes each value into the statement
+// itself, at the places the engine found its placeholders (`marks`), and sends the text with no
+// values, so a driver's own escaping and placeholder scan decide nothing.
+//
+// A place is a placeholder only for a session that reads the text's strings as the build did: under
+// NO_BACKSLASH_ESCAPES a backslash escapes nothing, and under ANSI_QUOTES a double-quoted word is a
+// name. So where the statement's reading turns on either (`sqlMode`), a session of another mode is
+// refused rather than given a value at a place it reads as inside a string. A string is quoted with
+// each quote doubled, which every sql_mode reads the same way, and a backslash in it is escaped as
+// the session reads it. The mode is read on the connection the statement then runs on, rather than
+// from the server's status flag, which can be stale after a stored routine changes it.
+//
+// A character outside ASCII is written only where both the driver and the session take the text as
+// UTF-8, whose bytes for one are never a quote's or a backslash's: SJIS writes ¥ as 0x5c, and
+// Node's latin1 keeps a character's low byte.
+import { answer, isMariadb, isPool, MARIADB, mariadbOptions, mariadbRows, MYSQL2, mysql2Rows, promised, settings } from "./drivers-mysql.ts";
+import type { AnyClient, Marks } from "./execute.ts";
+import { sent, take, type Bound, type Driver, type Statement } from "./statement.ts";
+import { inTurn } from "./turns.ts";
+
+type Q = Statement<"mysql">;
+
+const refuse = (why: string): never => {
+  throw new Error(`Reylo writes this statement's values into its text, since this server or driver binds none, and ${why}`);
+};
+
+/** The text a value is written as a string literal with, where it is one. */
+const textOf = (v: unknown): string | undefined => (typeof v === "string" ? v : v !== null && typeof v === "object" && !(v instanceof Uint8Array || v instanceof Date) ? JSON.stringify(v) : undefined);
+
+/**
+ * A value as the literal the server reads as what a prepared statement binds for it: a number that
+ * is no safe integer as a DOUBLE (`1.5e0`), never the DECIMAL `1.5` is, and a quoted literal in
+ * parentheses, one expression as a bound value is, since MySQL joins quoted strings that stand side
+ * by side, a comment between them too (`select :v 'label'`). A number stays bare, as LIMIT takes it.
+ */
+function literal(v: unknown, conn: AnyClient, escapes: boolean): string {
+  switch (typeof v) {
+    case "boolean":
+      return v ? "TRUE" : "FALSE";
+    case "bigint":
+      return String(v);
+    case "number":
+      if (!Number.isFinite(v)) return refuse(`MySQL has no number ${v}.`);
+      return Object.is(v, -0) ? "-0e0" : Number.isSafeInteger(v) || String(v).includes("e") ? String(v) : `${v}e0`;
+  }
+  if (v === null || v === undefined) return "NULL";
+  // `_binary`, since MySQL reads two bare hex literals in a bitwise operator as numbers.
+  if (v instanceof Uint8Array) return `(_binary X'${Array.from(v, (b) => b.toString(16).padStart(2, "0")).join("")}')`;
+  // In the connection's time zone, as a prepared statement binds one; its text holds no quote or backslash.
+  if (v instanceof Date) return `(${conn.escape(v)})`;
+  const quoted = textOf(v)!.replace(/'/g, "''");
+  return `('${escapes ? quoted.replace(/\\/g, "\\\\") : quoted}')`;
+}
+
+/** Whether a character beside a placeholder could continue the literal written there (`?e1`, `?abc`), which a space keeps apart. */
+const joins = (c: string | undefined) => c !== undefined && /[\w$'"`.]|[^\x00-\x7f]/.test(c);
+
+/** `text` with the placeholder at each mark replaced by its value's literal. */
+export function inlined(text: string, marks: Marks, values: unknown[], write: (v: unknown) => string): string {
+  if (marks.length !== values.length) return refuse(`it has ${marks.length} placeholders for ${values.length} values.`);
+  let out = "", at = 0;
+  marks.forEach(([start, end], i) => {
+    if (text.slice(start, end) !== "?") return refuse(`it holds ${JSON.stringify(text.slice(start, end))} at ${start}, not a placeholder ?.`);
+    out += text.slice(at, start) + (joins(text[start - 1]) ? " " : "") + write(values[i]) + (joins(text[end]) ? " " : "");
+    at = end;
+  });
+  return out + text.slice(at);
+}
+
+/** How a sql_mode reads the two things that decide a statement's strings. */
+const mode = (escapes: boolean, ansi: boolean) => `${escapes ? "without" : "with"} NO_BACKSLASH_ESCAPES and ${ansi ? "with" : "without"} ANSI_QUOTES`;
+
+/** What a driver's half of this is: a pool's connection taken and given back, a statement's first row as an array, and a statement run. */
+type Client<T> = { readonly pool: boolean; take(): Promise<AnyClient>; give(conn: AnyClient): unknown; ask(conn: AnyClient, sql: string): Promise<unknown[]>; run(conn: AnyClient, sql: string): Promise<T> };
+
+function written<T>(c: AnyClient, q: Q, bound: Bound, { pool, take, give, ask, run }: Client<T>): Promise<T> {
+  const { values, marks = values.length ? undefined : [] } = bound;
+  const text = sent(q, bound.text);
+  if (!marks) return refuse("a query defined by hand needs `marks` there, the place of each placeholder in its text, which a build step writes.");
+  const wide = values.some((v) => /[^\x00-\x7f]/.test(textOf(v) ?? ""));
+  // Without a backslash or a character outside ASCII in a value, every session reads the values alike.
+  const reads = values.length > 0 && (q.sqlMode !== undefined || wide || values.some((v) => textOf(v)?.includes("\\")));
+  const own = async () => {
+    // The statement goes to the driver before anything is awaited, so that the app's next call on the connection follows it.
+    if (!reads && !values.some((v) => v instanceof Date)) return run(c, inlined(text, marks, values, (v) => literal(v, c, true)));
+    const conn = pool ? await take() : c;
+    try {
+      let escapes = true;
+      if (reads) {
+        const [flags, charset, zhong] = await ask(conn, `select @@session.sql_mode, @@session.character_set_client${wide ? ", hex(_binary '中')" : ""}`);
+        escapes = !String(flags).includes("NO_BACKSLASH_ESCAPES");
+        const ansi = String(flags).includes("ANSI_QUOTES"), built = q.sqlMode;
+        if (built && (built.backslashEscapes !== escapes || built.ansiQuotes !== ansi)) return refuse(`it was built on a session whose sql_mode is ${mode(built.backslashEscapes, built.ansiQuotes)}, and this one's is ${mode(escapes, ansi)}, which reads the statement's strings otherwise. Give both one sql_mode.`);
+        if (wide && !(String(charset).startsWith("utf8") && String(zhong).toUpperCase() === "E4B8AD")) return refuse(`this connection does not write its text in UTF-8 (the session reads ${charset}), so a character outside ASCII in a value could reach the server as a quote or a backslash. Connect with utf8mb4, and leave the session's charset as it is.`);
+      }
+      return await run(conn, inlined(text, marks, values, (v) => literal(v, conn, escapes)));
+    } finally {
+      if (pool) await give(conn);
+    }
+  };
+  // A pool runs each statement on whichever connection is free, and has no order to keep.
+  return pool ? own() : inTurn(c, own);
+}
+
+type Cast = { type: string; string(encoding: string): string | null; buffer(): Uint8Array | null };
+/** mysql2's text protocol, where every value is text: a DOUBLE by Number(), since mysql2 reads one digit by digit and misses the nearest for some, and a VECTOR as its bytes, since it reads a NULL one as []. */
+const cast = (f: Cast, next: () => unknown): unknown => {
+  if (f.type === "DOUBLE" || f.type === "FLOAT") {
+    const text = f.string("ascii");
+    return text === null ? null : Number(text);
+  }
+  return /DECIMAL|JSON/.test(f.type) ? f.string("utf8") : f.type === "GEOMETRY" || f.type === "VECTOR" ? f.buffer() : next();
+};
+
+/** mysql2's pools and connections, from its promise and its callback API. */
+export const mysql2Text: Driver<"mysql"> = {
+  label: "a mysql2 pool or connection",
+  run(c, q, bound) {
+    const m = promised(c);
+    if (typeof m.query !== "function" || typeof m.execute !== "function" || isMariadb(m)) return undefined;
+    if (typeof settings(m)?.queryFormat === "function") throw refuse("the app's queryFormat would rewrite it. Connect without a queryFormat.");
+    const signal = take(q, bound, true);
+    // `disableEval`: mysql2's compiled parser refuses some column names, and a value written into the text names a column with no alias.
+    const options = { ...MYSQL2, disableEval: true, namedPlaceholders: false };
+    return written(m.connection ?? m, q, bound, {
+      pool: isPool(m),
+      take: () => m.getConnection(),
+      give: (conn) => conn.release(),
+      ask: async (conn, sql) => (await over(conn, m).query({ sql, ...options, typeCast: true }))[0][0],
+      run: async (conn, sql) => {
+        const [rows, fields] = await over(conn, m).query({ sql, ...options, typeCast: cast, ...(signal && { signal }) });
+        return mysql2Rows(q, rows, fields, true);
+      },
+    });
+  },
+};
+/** The promise API of a connection: a pool's own, or the client the app passed, which its turns are not kept on (the callback API's promise() makes a wrapper for each call). */
+const over = (conn: AnyClient, m: AnyClient): AnyClient => (conn === m.connection ? m : conn);
+
+/** mariadb's pools and connections, from its promise and its callback API. */
+export const mariadbText: Driver<"mysql"> = {
+  label: "a mariadb pool or connection",
+  run: (c, q, bound) =>
+    isMariadb(c)
+      ? written(c, q, bound, {
+          pool: isPool(c),
+          take: () => answer((done) => c.getConnection(done)),
+          give: (conn) => answer((done) => conn.release(done)),
+          ask: async (conn, sql) => (await answer((done) => conn.query({ sql, ...MARIADB }, undefined, done)))[0],
+          run: async (conn, sql) => mariadbRows(q, await answer((done) => conn.query(mariadbOptions(conn, q, sql), undefined, done)), false),
+        })
+      : undefined,
+};

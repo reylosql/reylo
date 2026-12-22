@@ -13,7 +13,7 @@ import { DecodeError, ParameterError } from "./values.ts";
 
 /** A parameter's value as its database's drivers bind it, or a refusal of it (`ParameterError`). `bound` is the statement being bound, whose text a structured insert writes again. */
 export type Write = (v: any, name: string, bound: Bound) => unknown;
-/** A column's value as `.run()` gives it, from the value its driver read, never NULL. `exact` says the driver reads every whole number exactly (SQLite's). */
+/** A column's value as `.run()` gives it, from the value its driver read, never NULL. `exact` says the driver reads every whole number exactly (SQLite's), or each document itself (MySQL's Bun.sql). */
 export type Read = (v: any, name: string, exact?: boolean) => unknown;
 
 /**
@@ -24,7 +24,7 @@ export type Read = (v: any, name: string, exact?: boolean) => unknown;
  */
 export type Param = number | readonly [name: string, nulls?: 0 | 1 | 2, write?: Write | undefined, fixed?: unknown];
 
-/** The statement bound to one call's parameters: its values in placeholder order, and its text, which differs from the statement's own only for a structured insert. Its writers record the places of the JSON texts among the values, for a driver that serializes JSON itself (Bun.sql), and of the BIGINT columns' values, for one that binds no BigInt (D1). */
+/** The statement bound to one call's parameters: its values in placeholder order, and its text, which differs from the statement's own only for a structured insert. Its writers record the places of the JSON texts among the values, for a driver that serializes JSON itself (Bun.sql), and of the integers past a number, for one that binds no BigInt there (D1, and mysql2 for a BIT). */
 export type Bound = { text: string; values: unknown[]; marks: Marks | undefined; signal?: AbortSignal | undefined; taken?: boolean; trace?: { changed?: readonly string[] } | undefined; json?: number[]; wide?: number[] };
 
 export type Statement<D extends Dialect = any> = {
@@ -45,7 +45,7 @@ export type Statement<D extends Dialect = any> = {
   readonly readOnly?: 1 | undefined;
   /** The drivers the statement runs on, in the order they are tried. */
   readonly drivers: readonly Driver<D>[];
-  /** Postgres's built-in type of each column `read` converts, by oid, which a result's is compared with (src/drivers-postgres.ts). A column read as its text is a string whatever its type becomes. */
+  /** The type of each column a driver is told, by the database's own number: a Postgres built-in type's oid where `read` converts the column, which a result's is compared with (src/drivers-postgres.ts), and MySQL's protocol type of a DATE, a JSON and a GEOMETRY column (src/drivers-mysql.ts). */
   readonly oids?: readonly (number | undefined)[] | undefined;
   /** The columns' readers and row builder, where only the client can say them (src/decode.ts, `Live`). */
   readonly live?: Live | undefined;
@@ -171,6 +171,19 @@ export function rowsOf(q: Statement, rows: unknown[][], names?: readonly string[
     out[k] = row!(values);
   }
   return out;
+}
+
+/**
+ * Whether a schema change can move the statement's columns, for a database that lists them as it
+ * prepares: only a `*` names them anew. A statement with none returns the columns it lists, in its
+ * order, so no driver is asked their names.
+ */
+export const moves = (q: Statement): boolean => !q.row || q.sql.includes("*");
+
+/** Refuses the value at place `i`, naming its parameter. */
+export function refuseAt(q: Statement, i: number, why: string): never {
+  const at = q.params[i]!;
+  throw new ParameterError(`Parameter "${typeof at === "number" ? (q.params[at] as readonly [string])[0] : at[0]}" is ${why}`);
 }
 
 /** The rows as the query's result: its cardinality held to. */

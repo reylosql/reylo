@@ -2,12 +2,8 @@
 // that a module imports the ones its statement uses (src/module.ts). A query defined by hand gets
 // the same ones by its columns' and parameters' types (src/resolve.ts).
 import type { Read, Write } from "./statement.ts";
-import { DecodeError, ParameterError, describe, isLevel, postgresInterval, postgresYear, writeJson, zoned, type Kind } from "./values.ts";
-
-/** Why a value is refused as the parameter `name`. */
-const refuse = (name: string, why: string): never => {
-  throw new ParameterError(`Parameter "${name}" ${why}`);
-};
+import { DecodeError, isLevel, postgresInterval, postgresYear, writeJson, zoned, type Kind } from "./values.ts";
+import { refuse, writeWallClock } from "./writers.ts";
 
 const asItIs: Read = (x: string) => x;
 
@@ -58,9 +54,8 @@ export const writeFloat: Write = (v) => (Object.is(v, -0) ? "-0" : v);
 /** A numeric's writer, which holds a NaN and an infinity only where its type does: a precision admits no infinity. */
 export const numericWriter = (nan: boolean): Write => (v, name) => (typeof v === "number" && (nan ? Math.abs(v) === Infinity : !Number.isFinite(v)) ? refuse(name, `is ${v}, which its type, a numeric with a precision, holds no value for.`) : v);
 
-/** A date or a timestamp, which has no zone, so it takes its wall-clock text and no Date. */
-export const writeWallClock: Write = (v, name) =>
-  v instanceof Date ? refuse(name, 'has no time zone, so it takes the wall-clock text ("2026-10-12 19:06:48.282", "2026-10-12"), not a Date: drivers write a Date\'s time in different zones (the app\'s, the server\'s or UTC).') : typeof v === "string" ? postgresYear(v) : v;
+/** A date or a timestamp, whose year may be past the four digits Postgres reads one by. */
+export const writeDate: Write = (v, name, bound) => (typeof v === "string" ? postgresYear(v) : writeWallClock(v, name, bound));
 
 /** A timestamptz, an instant, so its text names its zone, as `.run()` returns one. */
 export const writeInstant: Write = (v, name) =>
@@ -74,10 +69,6 @@ export const writeInstant: Write = (v, name) =>
 
 /** An interval's ISO 8601 text, a negative one as Postgres reads it. */
 export const writeInterval: Write = (v) => (typeof v === "string" ? postgresInterval(v) : v);
-
-/** Binary data, a Uint8Array alone: a string means other bytes on each database. */
-export const writeBytes: Write = (v, name) =>
-  v instanceof Uint8Array ? v : refuse(name, `is binary data, so it takes a Uint8Array (a Buffer is one), as \`.run()\` returns one; got ${describe(v)}. ${v instanceof ArrayBuffer ? "Wrap an ArrayBuffer in one: new Uint8Array(buffer)." : "Decode base64 or hex text into one first."}`);
 
 /** A JSON value as its text. One the statement takes no NULL for is given null here, which is JSON's null. */
 export const writeJsonText: Write = (v, name, bound) => {
