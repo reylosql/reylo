@@ -43,6 +43,8 @@ pub mod locks;
 #[cfg(feature = "cli")]
 mod held;
 #[cfg(feature = "cli")]
+mod observed;
+#[cfg(feature = "cli")]
 mod past;
 #[cfg(feature = "cli")]
 mod replay;

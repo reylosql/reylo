@@ -343,6 +343,7 @@ $ reylo migrate new partition_users
   A table is partitioned only when it's created, so this migration drops users and its rows to create it again.
   To keep the rows, add this SQL to the generated migration:
     -- at the top
+    -- blocks writes: users
     lock table users in exclusive mode;
     create table users_rows as select * from users;
     -- right after it creates users and its partitions

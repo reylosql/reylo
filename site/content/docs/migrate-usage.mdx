@@ -605,7 +605,8 @@ alter table payments alter column amount type bigint;
 
 Without that line, `reylo migrate deploy --dry-run` exits 1 on Postgres and MySQL when a migration blocks writes while reading every row:
 
-- For small tables, add one comment per table for table copies, plain indexes, or checks added without `not valid`.
+- For small tables, add one comment per blocked table: table copies, plain indexes, checks or foreign keys without `not valid`, `alter domain`, or locks inside `do` blocks and functions. Name both tables of a foreign key, and name a partitioned table rather than its partitions.
+- A full-table `update`, `insert … select`, or `create table … as` after an earlier lock on that table in the same file (such as `alter table`) holds that lock. Move the backfill to its own migration.
 - Table names may be schema-qualified or bare, quoted or unquoted, and sit in any `--` comment.
 - Real deploys, uncertain locks, and tables created by earlier pending migrations never ask. If a new table takes an existing table's name, blocking it still fails. Adding comments leaves the lock checksum unchanged.
 
@@ -630,6 +631,7 @@ $ reylo migrate new partition_users
   A table is partitioned only when it's created, so this migration drops users and its rows to create it again.
   To keep the rows, add this SQL to the generated migration:
     -- at the top
+    -- blocks writes: users
     lock table users in exclusive mode;
     create table users_rows as select * from users;
     -- right after it creates users and its partitions
@@ -644,6 +646,7 @@ Nothing was changed.
 Write it with `--drop users`, and add those lines:
 
 ```sql title="20261104150000_partition_users.sql"
+-- blocks writes: users -- [!code ++]
 lock table users in exclusive mode; -- [!code ++]
 create table users_rows as select * from users; -- [!code ++]
 -- loses data: users
