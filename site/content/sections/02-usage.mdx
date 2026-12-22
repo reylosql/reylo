@@ -680,7 +680,7 @@ await sql.begin(async (client) => {
 });
 ```
 
-On a driver-opened MySQL transaction, later calls commit on their own after a deadlock, so throw if `.try()` returns one.
+On a driver-opened MySQL transaction, await each call in turn and throw if `.try()` returns a deadlock. After a deadlock, concurrent or later calls commit on their own, unlike in `db.transaction()`.
 
 ## `.stream()`
 

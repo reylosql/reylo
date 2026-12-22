@@ -1,9 +1,9 @@
 // The object behind `import query from "./file.sql"`: the statement as data, for an adapter to run
 // (src/adapter.ts), with its Standard Query and its columns for clauses. Its types come from the
 // content mapper, and its values from the module a build step writes.
-import { CLAUSE, isClause, type Clause, type Column } from "./clauses-core.ts";
+import type { Clause, Column } from "./clauses-core.ts";
 import type { Dialect, QueryDefinition } from "./definition.ts";
-import { MODULE } from "./query-internals.ts";
+import { CLAUSE, isClause, MODULE } from "./query-internals.ts";
 import type { QueryError } from "./query-error.ts";
 import { resolveClickhouse } from "./resolve-clickhouse.ts";
 import { resolveMysql } from "./resolve-mysql.ts";

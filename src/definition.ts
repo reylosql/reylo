@@ -30,7 +30,7 @@ export type Marks = readonly (readonly [number, number])[];
 /**
  * Each parameter by name, by whose type its value is written: a parameter with none is bound as it
  * is. A typed JSON parameter carries its schema beside it, and one cast with `::` on MySQL or
- * SQLite the type as written (src/rows.ts, `checkCast`). `nullable` is false where the statement
+ * SQLite the type as written (src/checks.ts, `castCheckFor`). `nullable` is false where the statement
  * takes no null for the parameter, which is then refused, given or left out, except that a JSON
  * parameter's null there is JSON's null.
  */
