@@ -243,6 +243,16 @@ test("the run time leaves a document as its database wrote it, NaN's text includ
   assert.deepEqual(jsonNumbers(array(checked(object({ xs: { type: "array", items: { type: "number" } } })))), { items: { keys: [["xs", { items: false, flat: true }]] } });
   assert.deepEqual(numbersInJson([1, 2], { items: false, flat: true }, "doc"), [1, 2]);
   assert.throws(() => numbersInJson({ xs: [[1, 2]] }, { keys: [["xs", { items: false, flat: true }]] }, "doc"), /Column "doc" holds, inside its JSON, a Postgres array of more than one dimension/);
+  // One another alternative lets nest is read as that alternative's, its integers refused as any.
+  const nests = { items: false, elements: [{ items: "integer", flat: true }], flat: true, nested: [{ type: "array", prefixItems: [{ type: "array", items: { type: "integer" } }], items: false }] } as const;
+  assert.deepEqual(numbersInJson([[7]], nests, "doc"), [[7]]);
+  assert.throws(() => numbersInJson([[2 ** 53]], nests, "doc"), /at \/0\/0, the integer 9007199254740992/);
+  assert.throws(() => numbersInJson([[7], [7]], nests, "doc"), /a Postgres array of more than one dimension/);
+  // Where the project lets arrays nest, one that may be the element's own or one more level is read as both.
+  const levels = { items: { either: [{ items: "integer", deep: true }, { keys: [["id", "integer"]] }] }, deep: true } as const;
+  assert.throws(() => numbersInJson([[2 ** 53]], levels, "doc"), /at \/0\/0, the integer 9007199254740992/);
+  assert.throws(() => numbersInJson([[{ id: 2 ** 53 }]], levels, "doc"), /at \/0\/0\/id, the integer 9007199254740992/);
+  assert.deepEqual(numbersInJson([[7, { id: 7 }], { id: 7 }], levels, "doc"), [[7, { id: 7 }], { id: 7 }]);
   // Outside JSON a float is a number already, and a row value is its text.
   assert.equal(jsonNumbers(pg("float8")), undefined);
   assert.equal(jsonNumbers(array(pg("float8"))), undefined);

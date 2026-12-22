@@ -62,9 +62,10 @@ export type Columns = readonly (readonly [name: string, kind: Kind, delimiter?: 
  * array, `items` for its elements (`false` where they need nothing), the first of them by place in
  * `elements` where they differ, through nested arrays where `deep`, and `flat` where it is held to
  * one level; `keys` for an object's fields, `others` for every key they don't name; and `either`
- * where a place may hold values of different kinds, one reading for each (a number or text, an
- * array, an object), the value's own kind picking it. A null element or named field skips the
- * reading that applies everywhere else.
+ * where a place may hold values of different kinds, the readings of each (a number or text, an
+ * array, an object), the value's own kind picking them: one, or several where none reads a decimal,
+ * which refuse what any of them refuses. A null element or named field skips the reading that
+ * applies everywhere else.
  */
 export type JsonNumbers =
   | "integer"
@@ -79,6 +80,9 @@ export type JsonDecimal = "decimal" | `decimal:${string}`;
 
 /** The text Postgres writes inside a document for a decimal's NaN and infinities, which a decimal column's text is too. */
 export const NON_FINITE_TEXT: readonly string[] = ["NaN", "Infinity", "-Infinity"];
+
+/** A plan's readings, each of one kind of value. */
+export const partsOf = (at: JsonNumbers): readonly JsonNumbers[] => (typeof at === "object" && "either" in at ? at.either : [at]);
 
 export const isDecimal = (at: JsonNumbers | false | null | undefined): at is JsonDecimal => typeof at === "string" && (at === "decimal" || at.startsWith("decimal:"));
 
@@ -278,8 +282,8 @@ export function numbersInJson(v: unknown, at: JsonNumbers, column = "", codec?: 
 function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefined, key: string): unknown {
   if (typeof at === "object" && "either" in at) {
     const kind = v === null || typeof v !== "object" ? "string" : Array.isArray(v) ? "items" : "keys";
-    const fits = at.either.find((inner) => (typeof inner === "string" ? kind === "string" : kind in inner));
-    return fits === undefined ? v : read(v, fits, walk, holder, key);
+    for (const inner of at.either) if (typeof inner === "string" ? kind === "string" : kind in inner) v = read(v, inner, walk, holder, key);
+    return v;
   }
   if (at === "integer" || at === "unsigned") {
     if (typeof v === "number" && Math.abs(v) > Number.MAX_SAFE_INTEGER && Math.abs(v) <= (at === "integer" ? SIGNED_64 : UNSIGNED_64)) throw new Refused(v);
@@ -300,26 +304,27 @@ function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefine
   if (v === null || typeof v !== "object") return v;
   if ("items" in at) {
     if (!Array.isArray(v)) return v;
-    if (at.flat === true && v.some(Array.isArray)) {
-      // A JSON tuple can stand beside a SQL array in a union. Only the tuple's own
-      // shape admits nesting; a multidimensional SQL array still fails the check.
-      if (at.nested?.some((schema) => validate(schema, v) === undefined)) return v;
-      throw new DecodeError(`Column "${walk.column}" holds, inside its JSON, a Postgres array of more than one dimension, and its type has one: Reylo types a Postgres array with one dimension, which Postgres doesn't enforce. Write to_jsonb(<the array>) into the document to read it as JSON, or set allow_nested_arrays: true in .reylo.yaml to type it at any depth.`);
-    }
+    const nests = at.flat === true && v.some(Array.isArray);
     const { items, elements = [] } = at;
-    if (items === false && !elements.length) return v;
-    // A Postgres array nests to any depth, each level an array; where its element is a JSON array
-    // as well, an array is read as the element, since the two cannot be told apart.
-    const nested = at.deep === true && !(typeof items === "object" && "items" in items);
-    for (let i = 0; i < v.length; i++) {
+    const end = items === false ? Math.min(elements.length, v.length) : v.length;
+    for (let i = 0; i < end; i++) {
       const inner = i < elements.length ? elements[i]! : items;
       if (inner === null || inner === false) continue;
       try {
-        v[i] = nested && Array.isArray(v[i]) ? read(v[i], at, walk, v, String(i)) : read(v[i], inner, walk, v, String(i));
+        // A Postgres array nests to any depth, each level an array. One whose element is an array too
+        // cannot be told from it: it is read as the element where that is all it may be, else as both.
+        const level = at.deep === true && Array.isArray(v[i]);
+        if (!level || partsOf(inner).some((part) => typeof part === "object" && "items" in part)) v[i] = read(v[i], inner, walk, v, String(i));
+        if (level && !(typeof inner === "object" && "items" in inner)) v[i] = read(v[i], at, walk, v, String(i));
       } catch (e) {
         if (e instanceof Refused) e.path.push(String(i));
         throw e;
       }
+    }
+    // A JSON tuple can stand beside a SQL array in a union. Only the tuple's own shape admits
+    // nesting, once its numbers are read; a multidimensional SQL array still fails the check.
+    if (nests && !at.nested?.some((schema) => validate(schema, v) === undefined)) {
+      throw new DecodeError(`Column "${walk.column}" holds, inside its JSON, a Postgres array of more than one dimension, and its type has one: Reylo types a Postgres array with one dimension, which Postgres doesn't enforce. Write to_jsonb(<the array>) into the document to read it as JSON, or set allow_nested_arrays: true in .reylo.yaml to type it at any depth.`);
     }
     return v;
   }
