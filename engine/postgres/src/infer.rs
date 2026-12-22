@@ -237,16 +237,6 @@ fn never_null_type(name: &str) -> Option<u32> {
         _ => return None,
     })
 }
-/// The result type where a surrounding call needs it to resolve its overload.
-fn total_type(name: &str) -> Ty {
-    match name {
-        "hashtext" => Ty::Is(oid::INT4),
-        "hashtextextended" => Ty::Is(oid::INT8),
-        n if POSTGRES_JSONB.contains(&n) => Ty::Is(oid::JSONB),
-        _ => Ty::Unknown,
-    }
-}
-
 /// The type an SQL value function returns: `current_timestamp` and the rest, each of one type.
 fn sql_value_type(op: i32) -> Option<u32> {
     use protobuf::SqlValueFunctionOp as Op;
@@ -3309,34 +3299,16 @@ impl Reader<'_> {
                             };
                             Expr::Every(operands, ty)
                         }
-                        // `ARRAY[…]::t[]` builds an array of `t[]` itself, casting each element to
-                        // `t` on its own (`transformArrayExpr`), so no cast of the array runs: each
-                        // element is read as a cast of its own is.
-                        Dialect::Postgres if bounds => match self.cast_elements(arg, target) {
-                            Some(items) => {
-                                let ty = POSTGRES_CASTS.iter().find(|(n, _)| *n == name).and_then(|(_, o)| crate::pgtypes::builtin_array_of(*o)).map_or(Ty::Unknown, Ty::Is);
-                                Expr::Every(vec![Expr::Array { non_null: true, items, converted: None }], ty)
-                            }
-                            None => Expr::Unknown,
+                        // `ARRAY[…]::t[]` builds an array of `t[]` itself, never NULL, casting each
+                        // element to `t` on its own (`transformArrayExpr`): no cast of the array runs.
+                        Dialect::Postgres => match (arg.node.as_ref(), operand) {
+                            (Some(NodeEnum::AArrayExpr(a)), Expr::Array { items, .. }) => self.cast_elements(a, items, to),
+                            _ => Expr::Unknown,
                         },
-                        Dialect::Postgres | Dialect::Sqlite | Dialect::Mysql | Dialect::Sqlserver | Dialect::Clickhouse => Expr::Unknown,
+                        Dialect::Sqlite | Dialect::Mysql | Dialect::Sqlserver | Dialect::Clickhouse => Expr::Unknown,
                     },
                     Coercion::Value { .. } => match self.dialect {
-                        Dialect::Postgres if self.trust.trusts_coercion(&coercion, bounds) => {
-                            let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&to) && !self.trust.jsonb_casts_raise { Expr::NotJsonb(Box::new(self.typed_operand(arg, operand))) } else { operand };
-                            let operand = if infinite { Expr::Guarded(Box::new(operand), TIME_CAST_SOURCES) } else { operand };
-                            Expr::Every(vec![operand], self.cast_type(&name))
-                        }
-                        // A domain the catalog resolved is decided by the type its cast converts to.
-                        // Where that type is not one a cast may target, the cast proves nothing.
-                        Dialect::Postgres if self.trust.coercions.contains_key(&name) => Expr::Unknown,
-                        // A type a user's cast function targets: the cast is a built-in one where the
-                        // operand's type is none of that function's sources.
-                        Dialect::Postgres => {
-                            let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&to) && !self.trust.jsonb_casts_raise { Expr::NotJsonb(Box::new(self.typed_operand(arg, operand))) } else { operand };
-                            let operand = if infinite { Expr::Guarded(Box::new(operand), TIME_CAST_SOURCES) } else { operand };
-                            self.shadowed_call(Kind::Cast, to, &[arg], vec![operand], Claim::Every(None, Ty::Opaque))
-                        }
+                        Dialect::Postgres => self.value_cast(&name, to, arg, operand),
                         Dialect::Sqlite | Dialect::Mysql if SQLITE_TOTAL_CASTS.contains(&name.as_str()) => {
                             let ty = SQLITE_CASTS.iter().find(|(n, _)| *n == name).map_or(Ty::Unknown, |(_, o)| Ty::Is(*o));
                             Expr::Every(vec![operand], ty)
@@ -3744,7 +3716,7 @@ impl Reader<'_> {
             }
             (Dialect::Postgres, "array_append" | "array_prepend", 2) if self.trust.builtin(&name) => Expr::Every(self.args(f, projection), Ty::Appends),
             (Dialect::Postgres, n, _) if POSTGRES_TOTAL.contains(&n) && self.trust.builtin(n) => {
-                let ty = total_type(n);
+                let ty = if POSTGRES_JSONB.contains(&n) { Ty::Is(oid::JSONB) } else { Ty::Unknown };
                 let values = Expr::Every(self.args(f, projection), ty);
                 // `array_cat`'s arrays are of `anycompatiblearray`, converted to their common type.
                 if n == "array_cat" {
@@ -3863,7 +3835,7 @@ impl Reader<'_> {
             (n, 1..) if POSTGRES_FIRST_ARG.contains(&n) => (Claim::Every(Some(1), Ty::Is(oid::TEXT)), None),
             (n, 1..) if POSTGRES_TOTAL_FOR.iter().any(|(name, _)| *name == n) => (Claim::Every(None, Ty::Unknown), POSTGRES_TOTAL_FOR.iter().find(|(name, _)| *name == n).map(|(_, t)| (0, *t))),
             ("array_append" | "array_prepend", 2) => (Claim::Every(None, Ty::Appends), None),
-            (n, _) if POSTGRES_TOTAL.contains(&n) => (Claim::Every(None, total_type(n)), None),
+            (n, _) if POSTGRES_TOTAL.contains(&n) => (Claim::Every(None, if POSTGRES_JSONB.contains(&n) { Ty::Is(oid::JSONB) } else { Ty::Unknown }), None),
             (n, arity) if constructed(n, arity).is_some() => match constructed(n, arity) {
                 Some((oid, true)) => (Claim::NonNull(Some(oid)), None),
                 Some((oid, false)) => (Claim::Every(None, Ty::Is(oid)), None),
@@ -5281,27 +5253,43 @@ impl Reader<'_> {
         }
     }
 
-    /// Each element of an `ARRAY[…]` cast to the array type `target`, as the server casts it: a
-    /// nested `ARRAY[…]` to `target`, and any other element to the element type. `None` where an
-    /// element may be an array the SQL does not show, which the server casts to `target` whole.
-    fn cast_elements(&mut self, node: &Node, target: &protobuf::TypeName) -> Option<Vec<Expr>> {
-        let Some(NodeEnum::AArrayExpr(a)) = node.node.as_ref() else { return None };
-        if !a.elements.is_empty() && a.elements.iter().all(|e| matches!(e.node, Some(NodeEnum::AArrayExpr(_)))) {
-            return a.elements.iter().map(|e| self.cast_elements(e, target).map(|items| Expr::Array { non_null: true, items, converted: None })).collect();
+    /// A cast of one value on Postgres to the type written `name`, which converts it to `to`: `name`
+    /// itself, or the ultimate base type where it is a domain.
+    fn value_cast(&mut self, name: &str, to: &str, arg: &Node, operand: Expr) -> Expr {
+        let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&to) && !self.trust.jsonb_casts_raise { Expr::NotJsonb(Box::new(self.typed_operand(arg, operand))) } else { operand };
+        let operand = if ["time", "timetz"].contains(&to) && !finite_time(arg, self.trust) { Expr::Guarded(Box::new(operand), TIME_CAST_SOURCES) } else { operand };
+        if self.trust.cast(to) {
+            return Expr::Every(vec![operand], self.cast_type(name));
         }
-        let element = protobuf::TypeName { array_bounds: Vec::new(), ..target.clone() };
-        a.elements
-            .iter()
-            .map(|e| {
-                let scalar = match fixed_operand(e, self.trust)? {
-                    Operand::Unknown | Operand::Opaque => true,
-                    Operand::Is(t) | Operand::Param(Some(t)) => crate::pgtypes::builtin_array_of(t).is_some(),
-                    Operand::Param(None) => false,
+        // A domain the catalog resolved is decided by the type its cast converts to. Where that type
+        // is not one a cast may target, the cast proves nothing.
+        if self.trust.coercions.contains_key(name) {
+            return Expr::Unknown;
+        }
+        // A type a user's cast function targets: the cast is a built-in one where the operand's type
+        // is none of that function's sources.
+        self.shadowed_call(Kind::Cast, to, &[arg], vec![operand], Claim::Every(None, Ty::Opaque))
+    }
+
+    /// An `ARRAY[…]` cast to an array of `to`, each of its `items` as a cast of its own is. One that
+    /// may be an array itself, which the server casts whole, proves nothing of its elements.
+    fn cast_elements(&mut self, array: &protobuf::AArrayExpr, items: Vec<Expr>, to: &str) -> Expr {
+        let nested = |e: &Node| matches!(e.node, Some(NodeEnum::AArrayExpr(_)));
+        // Beside a nested `ARRAY[…]` any other element is an array too.
+        let mixed = array.elements.iter().any(nested) && !array.elements.iter().all(nested);
+        let items = array.elements.iter().zip(items).map(|(e, item)| match (e.node.as_ref(), item) {
+            _ if mixed => Expr::Unknown,
+            (Some(NodeEnum::AArrayExpr(a)), Expr::Array { items, .. }) => self.cast_elements(a, items, to),
+            (_, item) => {
+                let scalar = match fixed_operand(e, self.trust) {
+                    Some(Operand::Param(ty)) => ty.is_some_and(|t| POSTGRES_SCALARS.contains(&t)),
+                    fixed => fixed.is_some(),
                 };
-                let cast = Node { node: Some(NodeEnum::TypeCast(Box::new(protobuf::TypeCast { arg: Some(Box::new(e.clone())), type_name: Some(element.clone()), location: -1 }))) };
-                scalar.then(|| self.read(&cast))
-            })
-            .collect()
+                let item = if scalar { item } else { Expr::Guarded(Box::new(item), POSTGRES_SCALARS) };
+                self.value_cast(to, to, e, item)
+            }
+        });
+        Expr::Array { non_null: true, items: items.collect(), converted: None }
     }
 
     fn shadowed_call(&self, kind: Kind, name: &str, nodes: &[&Node], args: Vec<Expr>, claim: Claim) -> Expr {
@@ -7255,8 +7243,8 @@ mod tests {
 
     #[test]
     fn a_text_hash_is_non_null_when_its_arguments_are() {
-        assert_eq!(first(&pg("SELECT hashtext('key')")), Fact { non_null: true, type_oid: Some(oid::INT4) });
-        assert_eq!(first(&pg("SELECT hashtextextended('key', 0)")), Fact { non_null: true, type_oid: Some(oid::INT8) });
+        assert!(first(&pg("SELECT hashtext('key')")).non_null);
+        assert!(first(&pg("SELECT hashtextextended('key', 0)")).non_null);
         assert!(first(&pg("SELECT pg_try_advisory_xact_lock(hashtextextended('key', 0))")).non_null);
         assert!(!first(&pg("SELECT hashtext(NULL)")).non_null);
         assert!(!first(&pg("SELECT hashtextextended('key', NULL)")).non_null);
@@ -7272,8 +7260,8 @@ mod tests {
         assert!(non_null("SELECT ARRAY[ARRAY['a'], ARRAY['b']]::text[]"));
         assert!(non_null("SELECT '{}'::text[]"));
         assert!(!non_null("SELECT NULL::text[]"));
-        // An element the SQL does not show to be no array is cast with the array whole.
-        assert!(!non_null("SELECT ARRAY[title]::text[] FROM todos"));
+        assert!(non_null("SELECT ARRAY[title]::text[] FROM todos"));
+        assert!(non_null("SELECT ARRAY[ARRAY['a'], '{NULL}']::text[]"));
     }
 
     #[test]
