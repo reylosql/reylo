@@ -224,15 +224,15 @@ fn plan_libraries(plan: &Value, into: &mut Vec<String>) {
 // ---------------------------------------------------------------------------------------------
 // JSON numbers plan (src/render.ts, `jsonNumbers`).
 
-/// Whether a schema admits at its top a value of one of `kinds`, or one `literal` takes of the
+/// Whether a schema admits at its top a value of a type `kind` takes, or one `literal` takes of the
 /// values it lists; any value where it names no type (src/render.ts, `admits`).
-fn admits(schema: &Value, kinds: &[&str], literal: &dyn Fn(&Value) -> bool) -> bool {
+fn admits(schema: &Value, kind: &dyn Fn(&str, &Map<String, Value>) -> bool, literal: &dyn Fn(&Value) -> bool) -> bool {
     if is_false_schema(schema) {
         return false;
     }
     let Some(m) = schema.as_object() else { return true };
     if let Some(any_of) = m.get("anyOf").and_then(Value::as_array) {
-        return any_of.iter().any(|s| admits(s, kinds, literal));
+        return any_of.iter().any(|s| admits(s, kind, literal));
     }
     if let Some(values) = m.get("enum").and_then(Value::as_array) {
         return values.iter().any(literal);
@@ -241,25 +241,30 @@ fn admits(schema: &Value, kinds: &[&str], literal: &dyn Fn(&Value) -> bool) -> b
         return literal(c);
     }
     let types = kinds_of(m);
-    types.is_empty() || types.iter().any(|k| kinds.contains(&k.as_str()))
+    types.is_empty() || types.iter().any(|t| kind(t, m))
 }
 
 /// Whether a schema admits a number at its top, which a decimal's reading would take for its digits
 /// (src/render.ts, `admitsNumber`).
 fn admits_number(schema: &Value) -> bool {
-    admits(schema, &["number", "integer"], &Value::is_number)
+    admits(schema, &|t, _| t == "number" || t == "integer", &Value::is_number)
 }
 
 /// Whether a schema admits an object or an array at its top, which a plan of keys or items walks
 /// into (src/render.ts, `admitsComposite`).
 fn admits_composite(schema: &Value) -> bool {
-    admits(schema, &["object", "array"], &|v| v.is_object() || v.is_array())
+    admits(schema, &|t, _| t == "object" || t == "array", &|v| v.is_object() || v.is_array())
 }
+
+/// Text formats whose values never spell NaN's or an infinity's text (src/render.ts,
+/// `WORDLESS_FORMATS`): Postgres writes a time's infinity in lower case.
+const WORDLESS_FORMATS: [&str; 6] = ["uuid", "date", "time", "date-time", "email", "bytea"];
 
 /// Whether a schema admits at its top the text Postgres writes for a decimal's NaN or infinities,
 /// which a decimal codec takes (src/render.ts, `admitsNonFiniteText`).
 fn admits_non_finite_text(schema: &Value) -> bool {
-    admits(schema, &["string"], &|v| v.as_str().is_some_and(|s| NON_FINITE_TEXT.contains(&s)))
+    let text = |t: &str, m: &Map<String, Value>| t == "string" && !m.get("format").and_then(Value::as_str).is_some_and(|f| WORDLESS_FORMATS.contains(&f));
+    admits(schema, &text, &|v| v.as_str().is_some_and(|s| NON_FINITE_TEXT.contains(&s)))
 }
 
 fn is_unsafe_int(n: Option<&Value>) -> bool {
@@ -383,8 +388,8 @@ pub(crate) fn union_plan(alternatives: &[Value], dialect: Dialect, decimal: Opti
 /// known (`composite`), else as their own plans agree (`agreement`). The values one key or position
 /// holds across the alternatives are such a union too, but one the schema doesn't name (`named`):
 /// where they agree on no plan, the union that holds them is read by its alternatives' whole plans
-/// instead, and text a decimal's codec takes for NaN's or an infinity's beside the decimal is no
-/// value it reads. `Some(None)` where it holds nothing to read.
+/// instead, and no text among them is the decimal's (`agreement`). `Some(None)` where it holds
+/// nothing to read.
 fn reading(alternatives: &[&Value], dialect: Dialect, decimal: Option<&str>, root: bool, named: bool) -> Option<Option<Value>> {
     if let Some(parts) = composite(alternatives, dialect, decimal, root) {
         let composed = match parts {
@@ -402,8 +407,9 @@ fn reading(alternatives: &[&Value], dialect: Dialect, decimal: Option<&str>, roo
 /// The plan alternatives' own `plans` agree on (src/render.ts, `agreement`), `None` where they
 /// don't (`joined`). An alternative with no plan keeps every guard it can't contradict
 /// (`shared_guards`), and a plan that reads a decimal agrees only where no alternative without a plan
-/// may hold a number anywhere, nor, but in a union the schema names (`reading`), text the decimal's
-/// codec takes for NaN's or an infinity's. `Some(None)` where it holds nothing to read.
+/// may hold a number anywhere, nor text the decimal's codec takes for NaN's or an infinity's: such
+/// text is the decimal's only where the type holds the two at one place, as members of a union the
+/// schema names (`named`). `Some(None)` where it holds nothing to read.
 fn agreement(alternatives: &[&Value], plans: &[Option<Value>], named: bool) -> Option<Option<Value>> {
     let read: Vec<&Value> = plans.iter().flatten().collect();
     let Some((first, rest)) = read.split_first() else { return Some(None) };
@@ -416,7 +422,7 @@ fn agreement(alternatives: &[&Value], plans: &[Option<Value>], named: bool) -> O
         if plan_holds_decimal(&shared) && holds_number(schema) {
             return None;
         }
-        if !shared_guards(&mut shared, schema, (!named).then_some(&strays)) {
+        if !shared_guards(&mut shared, schema, &strays, named) {
             return Some(None);
         }
     }
@@ -450,7 +456,7 @@ fn composite<'v>(alternatives: &[&'v Value], dialect: Dialect, decimal: Option<&
     for s in flattened(alternatives) {
         if let Some(properties) = closed_properties(s) {
             objects.push(properties);
-        } else if let Some(list) = listed(s, dialect).filter(|list| arrays.first().is_none_or(|a| a.form == list.form)) {
+        } else if let Some(list) = listed(s, dialect).filter(|list| arrays.first().is_none_or(|a| a.shape() == list.shape())) {
             arrays.push(list);
         } else if admits_composite(s) || schema_numbers(s, dialect, decimal, root).is_some() {
             return None;
@@ -464,9 +470,8 @@ fn composite<'v>(alternatives: &[&'v Value], dialect: Dialect, decimal: Option<&
 }
 
 /// The plan of a union of arrays of one form (`composite`) (src/render.ts, `byPosition`): each
-/// position reads as the values the arrays that may hold it hold there, a tuple's positions and then
-/// the items past every one, since an array holds nothing at a position its schema refuses. `None`
-/// where a position's values agree on no plan.
+/// position reads as the values the arrays that may hold it hold there (`settled`), each list's
+/// items or each tuple's own position. `None` where a position's values agree on no plan.
 fn by_position(arrays: &[Listed<'_>], dialect: Dialect, decimal: Option<&str>) -> Option<Option<Value>> {
     let width = arrays.iter().map(|a| a.prefix.len()).max().unwrap_or(0);
     let at = |i: usize| {
@@ -477,7 +482,7 @@ fn by_position(arrays: &[Listed<'_>], dialect: Dialect, decimal: Option<&str>) -
                 None => (!is_false_schema(a.items)).then_some(a.items),
             })
             .collect();
-        reading(&values, dialect, decimal, false, false)
+        settled(&values, dialect, decimal)
     };
     let elements = (0..width).map(&at).collect::<Option<Vec<_>>>()?;
     let items = at(width)?;
@@ -486,8 +491,8 @@ fn by_position(arrays: &[Listed<'_>], dialect: Dialect, decimal: Option<&str>) -
 
 /// The plan of a union of objects whose keys are known (`composite`) (src/render.ts, `byKey`):
 /// an object never holds a key it doesn't name, and a plan of keys reads no value but an object, so
-/// each key reads as the values the objects that name it hold there. `None` where a key's values
-/// agree on no plan.
+/// each key reads as the values the objects that name it hold there (`settled`). `None` where a
+/// key's values agree on no plan.
 fn by_key(objects: &[&Map<String, Value>], dialect: Dialect, decimal: Option<&str>) -> Option<Option<Value>> {
     let mut groups: Vec<(&String, Vec<&Value>)> = Vec::new();
     for properties in objects {
@@ -500,11 +505,22 @@ fn by_key(objects: &[&Map<String, Value>], dialect: Dialect, decimal: Option<&st
     }
     let mut keys: Vec<Value> = Vec::new();
     for (key, values) in &groups {
-        if let Some(at) = reading(values, dialect, decimal, false, false)? {
+        if let Some(at) = settled(values, dialect, decimal)? {
             keys.push(json!([key, at]));
         }
     }
     Some((!keys.is_empty()).then(|| json!({ "keys": keys })))
+}
+
+/// What the values one key or position holds across a union's alternatives read as (`reading`)
+/// (src/render.ts, `settled`): where they agree on no plan, none, as JSON gives them, so long as none
+/// of them reads a decimal, whose type would say otherwise; else `None`, and the union reads no
+/// decimal (`union_plan`).
+fn settled(values: &[&Value], dialect: Dialect, decimal: Option<&str>) -> Option<Option<Value>> {
+    match reading(values, dialect, decimal, false, false) {
+        None if !values.iter().any(|s| schema_numbers(s, dialect, decimal, false).is_some_and(|at| plan_holds_decimal(&at))) => Some(None),
+        at => at,
+    }
 }
 
 /// A union's alternatives, each union among them as its own (src/render.ts, `flattened`).
@@ -526,19 +542,32 @@ fn closed_properties(schema: &Value) -> Option<&Map<String, Value>> {
 }
 
 /// An array's tuple positions, the items past them, and the form its plan gives it (`array_form`)
-/// (src/render.ts, `Listed`).
+/// (src/render.ts, `Listed`): a list, which holds its items at every position, or a tuple, which
+/// holds nothing past its own.
 struct Listed<'v> {
     prefix: &'v [Value],
     items: &'v Value,
     form: ArrayForm,
 }
 
-/// What an array schema holds at each position (`Listed`), null beside it or not (src/render.ts,
-/// `listed`).
+impl Listed<'_> {
+    /// What a union's arrays must share to be read position by position (src/render.ts, `shape`):
+    /// their plan's form, and whether each is a list or a tuple, whose items would otherwise be read
+    /// at each of a tuple's positions.
+    fn shape(&self) -> (ArrayForm, bool) {
+        (self.form, is_false_schema(self.items))
+    }
+}
+
+/// What an array schema holds at each position (`Listed`), null beside it or not; none for a tuple
+/// that may hold items past its positions, whose items would be read again at each of another
+/// tuple's positions (src/render.ts, `listed`).
 fn listed(schema: &Value, dialect: Dialect) -> Option<Listed<'_>> {
     static ANY: Value = Value::Bool(true);
     let m = schema.as_object()?;
-    only(&kinds_of(m), "array").then(|| Listed { prefix: m.get("prefixItems").and_then(Value::as_array).map_or(&[][..], Vec::as_slice), items: m.get("items").unwrap_or(&ANY), form: array_form(m, dialect) })
+    let prefix = m.get("prefixItems").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    let items = m.get("items").unwrap_or(&ANY);
+    (only(&kinds_of(m), "array") && (prefix.is_empty() || is_false_schema(items))).then(|| Listed { prefix, items, form: array_form(m, dialect) })
 }
 
 /// An object schema's `properties`, none where it names none (src/render.ts, `propertiesOf`).
@@ -573,19 +602,20 @@ fn same_reader(first: &mut Value, next: &Value) -> bool {
 /// the guards it contradicts (src/render.ts, `sharedGuards`). A 64-bit integer's guard stays
 /// whatever stands beside it: a number past 2^53 there may be that integer rounded. A decimal's
 /// stays beside no other number (`agreement`); under a codec, text another value holds may be what
-/// the codec takes for NaN's or an infinity's, which `strays` learns.
-fn shared_guards(at: &mut Value, schema: &Value, strays: Option<&Cell<bool>>) -> bool {
+/// the codec takes for NaN's or an infinity's, which `strays` learns, but where the schema is a
+/// member of the decimal's own union (`own`).
+fn shared_guards(at: &mut Value, schema: &Value, strays: &Cell<bool>, own: bool) -> bool {
     if is_false_schema(schema) {
         return true;
     }
     if let Some(branches) = schema["anyOf"].as_array() {
-        return branches.iter().all(|branch| shared_guards(at, branch, strays));
+        return branches.iter().all(|branch| shared_guards(at, branch, strays, own));
     }
     if let Some(leaf) = at.as_str() {
         if !is_decimal_leaf(leaf) {
             return true;
         }
-        if let Some(strays) = strays.filter(|_| leaf.starts_with("decimal:") && admits_non_finite_text(schema)) {
+        if !own && leaf.starts_with("decimal:") && admits_non_finite_text(schema) {
             strays.set(true);
         }
         return !admits_number(schema);
@@ -610,11 +640,11 @@ fn shared_guards(at: &mut Value, schema: &Value, strays: Option<&Cell<bool>>) ->
         let tail = if at["items"] == false { Value::Null } else { at["items"].clone() };
         elements.resize(elements.len().max(prefix.len()), tail);
         for (i, inner) in elements.iter_mut().enumerate() {
-            if !inner.is_null() && !shared_guards(inner, prefix.get(i).unwrap_or(rest), strays) {
+            if !inner.is_null() && !shared_guards(inner, prefix.get(i).unwrap_or(rest), strays, false) {
                 *inner = Value::Null;
             }
         }
-        if at["items"] != false && !shared_guards(&mut at["items"], rest, strays) {
+        if at["items"] != false && !shared_guards(&mut at["items"], rest, strays, false) {
             at["items"] = Value::Bool(false);
         }
         // An enclosing union compares the plans. Add only exceptions to the default,
@@ -641,14 +671,14 @@ fn shared_guards(at: &mut Value, schema: &Value, strays: Option<&Cell<bool>>) ->
                 }
             }
         }
-        if !shared_guards(extra, rest, strays) {
+        if !shared_guards(extra, rest, strays, false) {
             at.as_object_mut().unwrap().remove("others");
         }
     }
     let extra = at.get("others");
     keys.retain_mut(|pair| {
         let other = fields.get(pair[0].as_str().unwrap()).unwrap_or(rest);
-        if !pair[1].is_null() && shared_guards(&mut pair[1], other, strays) {
+        if !pair[1].is_null() && shared_guards(&mut pair[1], other, strays, false) {
             return Some(&pair[1]) != extra;
         }
         pair[1] = Value::Null;

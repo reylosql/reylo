@@ -155,28 +155,31 @@ export function jsonNumbers(t: EngineType, dialect: Dialect = "postgres", codecs
 }
 
 /**
- * Whether a schema admits at its top a value of one of `kinds`, or one `literal` takes of the values
- * it lists; any value where it names no type.
+ * Whether a schema admits at its top a value of a type `kind` takes, or one `literal` takes of the
+ * values it lists; any value where it names no type.
  */
-function admits(schema: unknown, kinds: string[], literal: (v: unknown) => boolean): boolean {
+function admits(schema: unknown, kind: (type: string, m: Record<string, unknown>) => boolean, literal: (v: unknown) => boolean): boolean {
   if (isFalseSchema(schema)) return false;
   if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return true;
   const m = schema as Record<string, unknown>;
-  if (Array.isArray(m.anyOf)) return m.anyOf.some((s) => admits(s, kinds, literal));
+  if (Array.isArray(m.anyOf)) return m.anyOf.some((s) => admits(s, kind, literal));
   if (Array.isArray(m.enum)) return m.enum.some(literal);
   if ("const" in m) return literal(m.const);
   const types = kindsOf(m);
-  return !types.length || types.some((k) => kinds.includes(k));
+  return !types.length || types.some((type) => kind(type, m));
 }
 
 /** Whether a schema admits a number at its top, which a decimal's reading would take for its digits. */
-const admitsNumber = (schema: unknown) => admits(schema, ["number", "integer"], (v) => typeof v === "number");
+const admitsNumber = (schema: unknown) => admits(schema, (type) => type === "number" || type === "integer", (v) => typeof v === "number");
 
 /** Whether a schema admits an object or an array at its top, which a plan of keys or items walks into. */
-const admitsComposite = (schema: unknown) => admits(schema, ["object", "array"], (v) => v !== null && typeof v === "object");
+const admitsComposite = (schema: unknown) => admits(schema, (type) => type === "object" || type === "array", (v) => v !== null && typeof v === "object");
+
+/** Text formats whose values never spell NaN's or an infinity's text: Postgres writes a time's infinity in lower case. */
+const WORDLESS_FORMATS: readonly unknown[] = ["uuid", "date", "time", "date-time", "email", "bytea"];
 
 /** Whether a schema admits at its top the text Postgres writes for a decimal's NaN or infinities, which a decimal codec takes. */
-const admitsNonFiniteText = (schema: unknown) => admits(schema, ["string"], (v) => typeof v === "string" && NON_FINITE_TEXT.includes(v));
+const admitsNonFiniteText = (schema: unknown) => admits(schema, (type, m) => type === "string" && !WORDLESS_FORMATS.includes(m.format), (v) => typeof v === "string" && NON_FINITE_TEXT.includes(v));
 
 /** Past 2^53 - 1 a double holds no integer exactly. */
 const unsafe = (n: unknown) => typeof n === "number" && Math.abs(n) > Number.MAX_SAFE_INTEGER;
@@ -253,7 +256,7 @@ function unionPlan(alternatives: unknown[], dialect: Dialect, decimal: JsonDecim
   return { at: reading(alternatives, dialect, undefined, root, true) ?? undefined, decimals: false };
 }
 
-/** Whether a reading reaches text a decimal's codec takes for NaN's or an infinity's in a value with no plan (`sharedGuards`). */
+/** Whether a reading reaches text a decimal's codec takes for NaN's or an infinity's that isn't the decimal's (`sharedGuards`). */
 type Strays = { found: boolean };
 
 /**
@@ -261,9 +264,8 @@ type Strays = { found: boolean };
  * position by position where they are objects or arrays whose contents are known (`composite`),
  * else as their own plans agree (`agreement`). The values one key or position holds across the
  * alternatives are such a union too, but one the schema doesn't name (`named`): where they agree on
- * no plan, the union that holds them is read by its alternatives' whole plans instead, and text a
- * decimal's codec takes for NaN's or an infinity's beside the decimal is no value it reads, where
- * a union the schema names reads it as the decimal's, as its type says.
+ * no plan, the union that holds them is read by its alternatives' whole plans instead, and no text
+ * among them is the decimal's (`agreement`).
  */
 function reading(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal | undefined, root: boolean, named: boolean): JsonNumbers | undefined | null {
   const parts = composite(alternatives, dialect, decimal, root);
@@ -277,23 +279,24 @@ function reading(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal
 /**
  * The plan alternatives' own `plans` agree on, null where they don't (`joined`). An alternative
  * with no plan keeps every guard it can't contradict (`sharedGuards`), and a plan that reads a
- * decimal agrees only where no alternative without a plan may hold a number anywhere, nor, but in a
- * union the schema names (`reading`), text the decimal's codec takes for NaN's or an infinity's.
+ * decimal agrees only where no alternative without a plan may hold a number anywhere, nor text the
+ * decimal's codec takes for NaN's or an infinity's: such text is the decimal's only where the type
+ * holds the two at one place, as members of a union the schema names (`named`).
  */
 function agreement(alternatives: unknown[], plans: (JsonNumbers | undefined)[], named: boolean): JsonNumbers | undefined | null {
   const read = plans.filter((at): at is JsonNumbers => at !== undefined);
   if (!read.length) return undefined;
   let shared = read.slice(1).reduce<JsonNumbers | null>((at, next) => at && joined(at, next), read[0]!);
   if (shared === null) return null;
-  const strays: Strays | undefined = named ? undefined : { found: false };
+  const strays: Strays = { found: false };
   for (const [i, schema] of alternatives.entries()) {
     if (plans[i] !== undefined) continue;
     if (holdsDecimal(shared) && holdsNumber(schema)) return null;
-    const kept: JsonNumbers | undefined = sharedGuards(shared, schema, strays);
+    const kept: JsonNumbers | undefined = sharedGuards(shared, schema, strays, named);
     if (kept === undefined) return undefined;
     shared = kept;
   }
-  return strays?.found ? null : shared;
+  return strays.found ? null : shared;
 }
 
 /**
@@ -318,7 +321,7 @@ function composite(alternatives: unknown[], dialect: Dialect, decimal: JsonDecim
   for (const s of flattened(alternatives)) {
     const properties = closedProperties(s), list = listed(s, dialect);
     if (properties !== undefined) objects.push(properties);
-    else if (list !== undefined && JSON.stringify(list.form) === JSON.stringify((arrays[0] ?? list).form)) arrays.push(list);
+    else if (list !== undefined && shape(list) === shape(arrays[0] ?? list)) arrays.push(list);
     else if (admitsComposite(s) || schemaNumbers(s, dialect, decimal, root) !== undefined) return undefined;
   }
   if (objects.length) return arrays.length ? undefined : { objects };
@@ -327,13 +330,12 @@ function composite(alternatives: unknown[], dialect: Dialect, decimal: JsonDecim
 
 /**
  * The plan of a union of arrays of one form (`composite`): each position reads as the values the
- * arrays that may hold it hold there, a tuple's positions and then the items past every one, since
- * an array holds nothing at a position its schema refuses. Null where a position's values agree on
- * no plan.
+ * arrays that may hold it hold there (`settled`), each list's items or each tuple's own position.
+ * Null where a position's values agree on no plan.
  */
 function byPosition(arrays: Listed[], dialect: Dialect, decimal: JsonDecimal | undefined): JsonNumbers | undefined | null {
   const width = Math.max(...arrays.map((a) => a.prefix.length));
-  const at = (i: number) => reading(arrays.flatMap((a) => (i < a.prefix.length ? [a.prefix[i]] : isFalseSchema(a.items) ? [] : [a.items])), dialect, decimal, false, false);
+  const at = (i: number) => settled(arrays.flatMap((a) => (i < a.prefix.length ? [a.prefix[i]] : isFalseSchema(a.items) ? [] : [a.items])), dialect, decimal);
   const elements = Array.from({ length: width }, (_, i) => at(i)), items = at(width);
   if (items === null || elements.includes(null)) return null;
   return arrayPlan(elements as (JsonNumbers | undefined)[], items, arrays[0]!.form);
@@ -342,18 +344,28 @@ function byPosition(arrays: Listed[], dialect: Dialect, decimal: JsonDecimal | u
 /**
  * The plan of a union of objects whose keys are known (`composite`): an object never holds a key
  * it doesn't name, and a plan of keys reads no value but an object, so each key reads as the values
- * the objects that name it hold there. Null where a key's values agree on no plan.
+ * the objects that name it hold there (`settled`). Null where a key's values agree on no plan.
  */
 function byKey(objects: Record<string, unknown>[], dialect: Dialect, decimal: JsonDecimal | undefined): JsonNumbers | undefined | null {
   const groups = new Map<string, unknown[]>();
   for (const properties of objects) for (const [key, s] of Object.entries(properties)) groups.get(key)?.push(s) ?? groups.set(key, [s]);
   const keys: [string, JsonNumbers][] = [];
   for (const [key, values] of groups) {
-    const at = reading(values, dialect, decimal, false, false);
+    const at = settled(values, dialect, decimal);
     if (at === null) return null;
     if (at !== undefined) keys.push([key, at]);
   }
   return keys.length ? { keys } : undefined;
+}
+
+/**
+ * What the values one key or position holds across a union's alternatives read as (`reading`):
+ * where they agree on no plan, none, as JSON gives them, so long as none of them reads a decimal,
+ * whose type would say otherwise; else null, and the union reads no decimal (`unionPlan`).
+ */
+function settled(values: unknown[], dialect: Dialect, decimal: JsonDecimal | undefined): JsonNumbers | undefined | null {
+  const at = reading(values, dialect, decimal, false, false);
+  return at === null && !values.some((s) => holdsDecimal(schemaNumbers(s, dialect, decimal) ?? null)) ? undefined : at;
 }
 
 /** A union's alternatives, each union among them as its own. */
@@ -369,15 +381,26 @@ function closedProperties(schema: unknown): Record<string, unknown> | undefined 
 
 type ArrayForm = { deep?: true; flat?: true };
 
-/** An array's tuple positions, the items past them, and the form its plan gives it (`arrayForm`). */
+/**
+ * An array's tuple positions, the items past them, and the form its plan gives it (`arrayForm`): a
+ * list, which holds its items at every position, or a tuple, which holds nothing past its own.
+ */
 type Listed = { prefix: unknown[]; items: unknown; form: ArrayForm };
 
-/** What an array schema holds at each position (`Listed`), null beside it or not. */
+/**
+ * What an array schema holds at each position (`Listed`), null beside it or not; none for a tuple
+ * that may hold items past its positions, whose items would be read again at each of another
+ * tuple's positions.
+ */
 function listed(schema: unknown, dialect: Dialect): Listed | undefined {
   if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return undefined;
   const m = schema as Record<string, unknown>;
-  return only(kindsOf(m), "array") ? { prefix: Array.isArray(m.prefixItems) ? m.prefixItems : [], items: m.items ?? true, form: arrayForm(m, dialect) } : undefined;
+  const prefix = Array.isArray(m.prefixItems) ? m.prefixItems : [], items = m.items ?? true;
+  return only(kindsOf(m), "array") && (!prefix.length || isFalseSchema(items)) ? { prefix, items, form: arrayForm(m, dialect) } : undefined;
 }
+
+/** What a union's arrays must share to be read position by position: their plan's form, and whether each is a list or a tuple, whose items would otherwise be read at each of a tuple's positions. */
+const shape = (a: Listed) => JSON.stringify([a.form, isFalseSchema(a.items)]);
 
 /** An object schema's `properties`, none where it names none. */
 const propertiesOf = (m: Record<string, unknown>): Record<string, unknown> =>
@@ -403,14 +426,15 @@ function sameReader(first: unknown, next: unknown): boolean {
  * guards it contradicts. A 64-bit integer's guard stays whatever stands beside it: a number past
  * 2^53 there may be that integer rounded, so it is refused rather than returned. A decimal's stays
  * beside no other number (`agreement`); under a codec, text another value holds may be what the
- * codec takes for NaN's or an infinity's, which `strays` learns.
+ * codec takes for NaN's or an infinity's, which `strays` learns, but where the schema is a member of
+ * the decimal's own union (`own`).
  */
-function sharedGuards(at: JsonNumbers, schema: unknown, strays?: Strays): JsonNumbers | undefined {
+function sharedGuards(at: JsonNumbers, schema: unknown, strays: Strays, own = false): JsonNumbers | undefined {
   const m = (schema !== null && typeof schema === "object" ? schema : {}) as Record<string, unknown>;
   if (isFalseSchema(schema)) return at;
-  if (Array.isArray(m.anyOf)) return m.anyOf.reduce<JsonNumbers | undefined>((guard, s) => guard && sharedGuards(guard, s, strays), at);
+  if (Array.isArray(m.anyOf)) return m.anyOf.reduce<JsonNumbers | undefined>((guard, s) => guard && sharedGuards(guard, s, strays, own), at);
   if (typeof at === "string") {
-    if (strays !== undefined && at.startsWith("decimal:") && admitsNonFiniteText(schema)) strays.found = true;
+    if (!own && at.startsWith("decimal:") && admitsNonFiniteText(schema)) strays.found = true;
     return isDecimal(at) && admitsNumber(schema) ? undefined : at;
   }
   if (("enum" in m || "const" in m) && !holdsNumber(schema)) return at;
