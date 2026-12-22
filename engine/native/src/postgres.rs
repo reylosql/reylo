@@ -927,7 +927,10 @@ const KEYS_QUERY: &str = concat!(
         CROSS JOIN LATERAL (VALUES \
           (w.deletes AND k.on_delete AND r.confdeltype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\", true, false, '{}'::pg_catalog.int2[]), \
           (w.deletes AND k.on_delete AND r.confdeltype OPERATOR(pg_catalog.=) ANY ('{n,d}'::pg_catalog.\"char\"[]), false, true, \
-            COALESCE(NULLIF(ARRAY(SELECT x::pg_catalog.int2 FROM pg_catalog.jsonb_array_elements_text(NULLIF(pg_catalog.to_jsonb(r) OPERATOR(pg_catalog.->) 'confdelsetcols'::pg_catalog.text, 'null'::pg_catalog.jsonb)) AS x), '{}'::pg_catalog.int2[]), r.conkey)), \
+            CASE WHEN pg_catalog.jsonb_typeof(pg_catalog.to_jsonb(r) OPERATOR(pg_catalog.->) 'confdelsetcols'::pg_catalog.text) OPERATOR(pg_catalog.=) 'array'::pg_catalog.text \
+              AND pg_catalog.jsonb_array_length(pg_catalog.to_jsonb(r) OPERATOR(pg_catalog.->) 'confdelsetcols'::pg_catalog.text) OPERATOR(pg_catalog.>) 0 \
+            THEN ARRAY(SELECT x::pg_catalog.int2 FROM pg_catalog.jsonb_array_elements_text(pg_catalog.to_jsonb(r) OPERATOR(pg_catalog.->) 'confdelsetcols'::pg_catalog.text) AS x) \
+            ELSE r.conkey END), \
           (k.on_update AND ", key_changed!("k"), " AND r.confupdtype OPERATOR(pg_catalog.=) ANY ('{c,n,d}'::pg_catalog.\"char\"[]), false, true, r.conkey)) AS v(acts, deletes, updates, cols) \
         WHERE v.acts) \
     SELECT r.relname::pg_catalog.text, c.relname::pg_catalog.text, \
