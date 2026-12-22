@@ -2190,8 +2190,8 @@ fn checked_items(q: &Query, select: &ast::Select) -> Vec<(String, String)> {
         .collect()
 }
 
-/// One conjunct of a branch of a CHECK, in the shapes `engine/postgres/src/infer/implied.rs` reads
-/// on Postgres, as MySQL prints them: `col IS NOT NULL`; `col <> v`, `NOT (col = v)` and `col NOT
+/// One conjunct of a branch of a CHECK ([`reylo_engine_core::implied`]), in the shapes
+/// `engine/postgres/src/infer/implied.rs` reads on Postgres, as MySQL prints them: `col IS NOT NULL`; `col <> v`, `NOT (col = v)` and `col NOT
 /// IN (v, …)`, FALSE where the column equals a value; `col = n` of an integer, FALSE where the column
 /// equals another; `col IS NULL`; a column taken as a truth value, under NOT, IS [NOT] TRUE and IS
 /// [NOT] FALSE; anything else, never FALSE for certain.
@@ -2212,6 +2212,15 @@ fn checked_column(e: &Expr) -> Option<String> {
     match strip(e) {
         Expr::Identifier(i) if !i.value.starts_with('@') => Some(i.value.to_ascii_lowercase()),
         _ => None,
+    }
+}
+
+impl reylo_engine_core::implied::Conjunct for Atom {
+    fn holds(&self) -> Option<&str> {
+        match self {
+            Atom::Holds(column) => Some(column),
+            _ => None,
+        }
     }
 }
 
@@ -2349,7 +2358,7 @@ struct CheckFacts<'a> {
 /// claim a test of its own row proves, which a row of NULLs fails. A CHECK of the column alone
 /// needs no test. A table's CHECKs are those of the table the server names for the name the
 /// statement writes (`named`), and a conjunct reads only where the column's data type (`columns`,
-/// as [`crate::mysql`]'s `CHECKED_COLUMNS_QUERY` answers) gives it one meaning ([`Kind`]).
+/// as [`crate::mysql_params::TYPES_QUERY`] answers) gives it one meaning ([`Kind`]).
 pub(crate) fn checked(q: &Query, rows: &[Vec<serde_json::Value>], named: &crate::mysql_names::Answers, columns: &[Vec<serde_json::Value>]) -> Vec<usize> {
     let Some(select) = checkable(q) else { return Vec::new() };
     let items = checked_items(q, select);
@@ -2421,17 +2430,8 @@ pub(crate) fn checked(q: &Query, rows: &[Vec<serde_json::Value>], named: &crate:
         for check in clauses {
             for clause in and_terms(&check) {
                 let branches: Vec<Vec<Atom>> = or_terms(clause).into_iter().map(|b| and_terms(b).into_iter().map(Atom::read).collect()).collect();
-                for (at, branch) in branches.iter().enumerate() {
-                    let others_false = branches.iter().enumerate().all(|(i, other)| i == at || other.iter().any(&falsified));
-                    if !others_false || (branches.len() == 1 && nullable.contains(item)) {
-                        continue;
-                    }
-                    for atom in branch {
-                        if let Atom::Holds(c) = atom {
-                            held.push((item.clone(), c.clone()));
-                        }
-                    }
-                }
+                let found = reylo_engine_core::implied::held(&branches, |atom| falsified(atom).then_some(()));
+                held.extend(found.into_iter().filter(|h| h.factual || !nullable.contains(item)).map(|h| (item.clone(), h.column)));
             }
         }
     }

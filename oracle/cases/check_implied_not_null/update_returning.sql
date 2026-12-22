@@ -1,1 +1,1 @@
-update tokens set name = :name where id = :id and kind = 'service' returning name, secret
+update tokens set label = :label where id = :id and kind = 'service' returning name, secret

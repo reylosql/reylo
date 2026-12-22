@@ -20,6 +20,7 @@ pub mod errors;
 pub mod fingerprint;
 pub mod fresh;
 pub mod history;
+pub mod implied;
 pub mod host;
 pub mod lex;
 pub mod lexical;

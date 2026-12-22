@@ -433,7 +433,7 @@ mod tests {
     fn a_check_holds_a_column_the_where_settles_its_other_branches_for() {
         let held = |sql: &str| {
             let s = parse(sql);
-            let mut found: Vec<String> = checked(Some(&s), &printed()).into_iter().collect();
+            let mut found: Vec<String> = checked(Some(&s), &[], &printed()).into_iter().collect();
             found.sort();
             found
         };
@@ -449,6 +449,9 @@ mod tests {
         assert_eq!(held("select t.name from orgs o left join tokens t on t.org_id = o.id where t.kind = 'service'"), ["t.name"]);
         assert!(held("select name from Tokens where kind = 'service'").is_empty());
         assert!(held("select x from rl where r = 16777216").is_empty());
+        // A column an expression reads, where the rules read it.
+        let s = parse("select upper(name) as shout from tokens where kind = 'service'");
+        assert!(checked(Some(&s), &["name".to_string()], &printed()).contains("name"));
     }
 
     #[test]
@@ -740,8 +743,8 @@ pub fn checked_tables(statement: Option<&Statement>) -> Vec<String> {
     out
 }
 
-/// One conjunct of a branch of a CHECK, in the shapes `engine/postgres/src/infer/implied.rs` reads
-/// on Postgres, as SQL Server prints them (`[kind]<>'service'`, `[active]=(0)`): `col IS NOT NULL`;
+/// One conjunct of a branch of a CHECK ([`reylo_engine_core::implied`]), in the shapes
+/// `engine/postgres/src/infer/implied.rs` reads on Postgres, as SQL Server prints them (`[kind]<>'service'`, `[active]=(0)`): `col IS NOT NULL`;
 /// `col <> v`, `NOT col = v` and `col NOT IN (v, …)` (printed `NOT (col = v OR …)`), FALSE where the
 /// column equals a value; `col =
 /// n` of an integer, FALSE where the column equals another integer; `col IS NULL`; anything else,
@@ -760,6 +763,15 @@ fn checked_column(e: &Expr) -> Option<String> {
     match strip(e) {
         Expr::Identifier(i) => Some(i.value.to_ascii_lowercase()),
         _ => None,
+    }
+}
+
+impl reylo_engine_core::implied::Conjunct for Atom {
+    fn holds(&self) -> Option<&str> {
+        match self {
+            Atom::Holds(column) => Some(column),
+            _ => None,
+        }
     }
 }
 
@@ -817,7 +829,8 @@ fn same_checked_literal(test: &Expr, check: &Expr) -> bool {
     }
 }
 
-/// The columns of a lone SELECT's list, each as the list writes it, that a table's enforced and
+/// The columns of a lone SELECT's list, and those its expressions read that the rules read (`refs`,
+/// [`Plan::refs`]), each as the statement writes it, that a table's enforced and
 /// trusted CHECKs (`checks`, by table as [`checked_tables`] names it) hold to a value in every row
 /// the WHERE keeps. A row of a table passes each of its CHECKs, TRUE or NULL, so one shaped `B1 OR
 /// … OR col IS NOT NULL` holds `col` to a value wherever each other branch is FALSE, which a branch
@@ -826,7 +839,7 @@ fn same_checked_literal(test: &Expr, check: &Expr) -> bool {
 /// the column ([`filtered`]). A bare column is read as the table's only where the FROM is that
 /// table alone, and a table an outer join may null takes only a claim a test of its own row proves,
 /// which a row of NULLs fails. A CHECK of the column alone needs no test.
-pub fn checked(statement: Option<&Statement>, checks: &[Checked]) -> HashSet<String> {
+pub fn checked(statement: Option<&Statement>, refs: &[String], checks: &[Checked]) -> HashSet<String> {
     let mut out = HashSet::new();
     let Some((q, s)) = statement.and_then(lone_select) else { return out };
     let items = checked_items(q, s);
@@ -879,24 +892,16 @@ pub fn checked(statement: Option<&Statement>, checks: &[Checked]) -> HashSet<Str
             let check = parse_ref(definition);
             for clause in terms(&check, &BinaryOperator::And) {
                 let branches: Vec<Vec<Atom>> = terms(&clause, &BinaryOperator::Or).iter().map(|b| terms(b, &BinaryOperator::And).iter().map(Atom::read).collect()).collect();
-                for (at, branch) in branches.iter().enumerate() {
-                    let others_false = branches.iter().enumerate().all(|(i, other)| i == at || other.iter().any(&falsified));
-                    if !others_false || (branches.len() == 1 && *nullable) {
-                        continue;
-                    }
-                    held.extend(branch.iter().filter_map(|atom| match atom {
-                        Atom::Holds(c) => Some((item.clone(), c.clone())),
-                        _ => None,
-                    }));
-                }
+                let found = reylo_engine_core::implied::held(&branches, |atom| falsified(atom).then_some(()));
+                held.extend(found.into_iter().filter(|h| h.factual || !*nullable).map(|h| (item.clone(), h.column)));
             }
         }
     }
-    for item in &s.projection {
-        if let Some(e) = item_expr(item) {
-            if owner(e).is_some_and(|read| held.contains(&read)) {
-                out.insert(strip(e).to_string());
-            }
+    // Each column the list reads as an item of its own, and each the rules read in an expression.
+    let read = s.projection.iter().filter_map(item_expr).map(|e| strip(e).clone()).chain(refs.iter().map(|r| parse_ref(r)));
+    for e in read {
+        if owner(&e).is_some_and(|read| held.contains(&read)) {
+            out.insert(e.to_string());
         }
     }
     out

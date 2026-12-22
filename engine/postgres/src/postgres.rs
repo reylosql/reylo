@@ -145,9 +145,9 @@ pub const CHECKS_QUERY: &str = concat!(
           WHERE v.attrelid OPERATOR(pg_catalog.=) $1::pg_catalog.oid AND v.attnum OPERATOR(pg_catalog.>) 0 AND NOT v.attisdropped)))) \
       AND k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" AND k.convalidated \
       AND ((k.conrelid OPERATOR(pg_catalog.=) a.attrelid AND k.conkey[1] OPERATOR(pg_catalog.=) a.attnum AND k.conkey[2] IS NULL \
-          AND (NOT k.connoinherit OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhparent OPERATOR(pg_catalog.=) a.attrelid)) \
-          AND NOT EXISTS (WITH RECURSIVE tree(rel) AS (SELECT a.attrelid UNION SELECT i.inhrelid FROM tree t JOIN pg_catalog.pg_inherits i ON i.inhparent OPERATOR(pg_catalog.=) t.rel) \
-            SELECT 1 FROM tree t JOIN pg_catalog.pg_class f ON f.oid OPERATOR(pg_catalog.=) t.rel WHERE f.relkind OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\")) \
+          AND ",
+    crate::cardinality::held_by_scans!("a.attrelid"),
+    ") \
         OR (t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" AND k.contypid OPERATOR(pg_catalog.=) t.oid)) \
     WHERE pg_catalog.current_setting('standard_conforming_strings'::pg_catalog.text) OPERATOR(pg_catalog.=) 'on'::pg_catalog.text \
       AND (",
@@ -940,8 +940,8 @@ fn columns_or_checked(needed: bool, sql: &str, host: &Host) -> Lazy<Columns> {
     Some(if columns.checked() { columns } else { Columns::default() })
 }
 
-/// The columns [`jsonshape::plan`] reads for `sql`, for a host that plans the shapes itself: none,
-/// and no question, for a statement whose shapes do not turn on them.
+/// The columns [`jsonshape::plan`] reads for `sql`, for a host that plans the shapes itself: none
+/// for a statement whose shapes turn on neither them nor a CHECK [`infer::implied`] reads.
 pub fn shape_columns(sql: &str, host: &Host) -> Lazy<Columns> {
     host.on_engine_stack(|host| columns_or_checked(jsonshape::needs_columns(sql), sql, host))
 }
@@ -1352,7 +1352,7 @@ impl<'a> Engine<'a> {
         let relations = relations_of(parsed.as_ref());
         // A parameter's TypeScript type carries null only where the statement lets the caller
         // pass one (see `nullable_params`); every other parameter is a non-null value.
-        let nullable = self.nullable_params(&rewritten.sql, parsed.as_ref(), &writes.parts, &relations, &marked);
+        let nullable = self.nullable_params(parsed.as_ref(), &writes.parts, &relations, &marked);
         // A parameter cast to `nullable(…)` and written whole to a column that refuses null would
         // be refused at run time for the null its type allows: an error at the parameter.
         for (n, relation, column) in nullable.iter().flat_map(|n| &n.refused) {
@@ -2007,7 +2007,7 @@ impl<'a> Engine<'a> {
     /// The rules take every other parameter as a non-null value, which is what its TypeScript type
     /// promises. Beside them, each marked parameter written whole to a column that refuses null, as
     /// `(parameter, relation, column)`.
-    fn nullable_params(&self, sql: &str, parsed: Option<&Parsed>, parts: &[analyze::PartialWrite], relations: &[String], marked: &HashSet<i32>) -> Lazy<Nullable> {
+    fn nullable_params(&self, parsed: Option<&Parsed>, parts: &[analyze::PartialWrite], relations: &[String], marked: &HashSet<i32>) -> Lazy<Nullable> {
         let mut out = Nullable { params: marked.clone(), refused: Vec::new() };
         let Some(parsed) = parsed else { return Some(out) };
         let checked: Vec<&(i32, String, analyze::Filled)> = parsed.filled.iter().chain(&parsed.selected).filter(|(n, _, _)| marked.contains(n)).collect();
@@ -2023,24 +2023,7 @@ impl<'a> Engine<'a> {
         // server's version, which `trust` holds.
         let refusing = trust.and_then(|trust| by_relation(self.host, refusals_query(trust, !parts.is_empty()), &written));
         let prefetched = self.prefetch(relations);
-        // The CHECKs that hold a column to a value in the row a write proposes ([`infer::implied::refused`]).
-        let checks = columns_where(true, sql, self.host);
-        let (refusing, (), trust, checks) = (refusing?, prefetched?, trust?, checks?);
-        // The columns of each relation written that hold what is written to them, which a
-        // generated one does not.
-        let mut stored: HashSet<(String, String)> = HashSet::new();
-        {
-            let (by_name, oids, kept) = (self.columns_by_name.borrow(), self.oids_by_name.borrow(), self.stored.borrow());
-            for relation in &written {
-                let (Some(oid), Some(known)) = (oids.get(relation), by_name.get(relation)) else { continue };
-                for (attnum, (name, _)) in known {
-                    if kept.contains(&(*oid, *attnum)) {
-                        stored.insert((relation.clone(), name.clone()));
-                    }
-                }
-            }
-        }
-        let held = infer::implied::refused(sql, trust, &checks, &|relation, column| stored.contains(&(relation.to_string(), column.to_string())));
+        let (refusing, (), trust) = (refusing?, prefetched?, trust?);
         // Per relation, by attribute: whether the column refuses null.
         let mut refuses: HashMap<(String, i32), bool> = HashMap::new();
         // A view's column may refuse null, by its table or a rule or trigger behind it, but need
@@ -2103,7 +2086,7 @@ impl<'a> Engine<'a> {
         let mut fills: HashMap<i32, bool> = HashMap::new();
         for (n, relation, column) in &parsed.bare {
             if let Some((_, refused)) = column_of(*n, relation, column) {
-                *fills.entry(*n).or_insert(true) &= !refused && !held.contains(n);
+                *fills.entry(*n).or_insert(true) &= !refused;
             }
         }
         // NOT NULL on the container says nothing about a part. A CHECK
@@ -2135,9 +2118,8 @@ impl<'a> Engine<'a> {
             if views.contains(relation) {
                 continue;
             }
-            match column_of(*n, relation, column) {
-                Some((name, refused)) if refused || held.contains(n) => out.refused.push((*n, relation.clone(), name)),
-                _ => {}
+            if let Some((name, true)) = column_of(*n, relation, column) {
+                out.refused.push((*n, relation.clone(), name));
             }
         }
         Some(out)
@@ -2790,8 +2772,7 @@ impl<'a> Engine<'a> {
 
     /// The columns of an INSERT's, an UPDATE's or a MERGE's RETURNING list that read the target's
     /// column of the row the statement wrote, non-null where the statement writes a non-null value
-    /// to that column in every row it returns ([`infer::written_returning`]), or the relation's
-    /// CHECKs hold it to one in each such row ([`infer::implied::written`]), and nothing changes
+    /// to that column in every row it returns ([`infer::written_returning`]) and nothing changes
     /// the value on its way to the row: no row trigger runs before the write or in its place on the
     /// relation or any partition or child of it, for any event the write sets off (a row an UPDATE
     /// moves to another partition is deleted and inserted); no rewrite rule acts on the write and no
@@ -2840,16 +2821,7 @@ impl<'a> Engine<'a> {
             let selected = |i: usize| selected.as_ref().and_then(|s| s.columns.get(i)).is_some_and(|c| !c.nullable);
             // A column whose type, a domain's base type, no user's or extension's cast targets.
             let uncast = |column: &str| columns.type_of(&found.target, column).and_then(|t| registry.get(registry.resolve_domain(t))).is_some_and(|t| trust.cast_targets.as_ref().is_none_or(|targets| targets.contains(&t.name)));
-            let mut written = found.non_null(&not_null, &selected, &uncast);
-            // A column the relation's CHECKs hold to a value in the row the statement writes, which
-            // a column it computes again does not take from what the WHERE says of the row before.
-            let stored = self.stored.borrow();
-            let kept: HashSet<&str> = known.iter().filter(|(attnum, _)| stored.contains(&(*oid, **attnum))).map(|(_, (name, _))| name.as_str()).collect();
-            if let Some((target, held)) = infer::implied::written(sql, trust, &columns, &|_, column| kept.contains(column)) {
-                if target == found.target {
-                    written.extend(held);
-                }
-            }
+            let written = found.non_null(&not_null, &selected, &uncast);
             for ((column, raw), col) in found.columns.iter().zip(&raw.columns).zip(described.columns.iter_mut()) {
                 if column.as_deref().is_some_and(|column| raw.table == *oid && attnum(column) == Some(raw.attnum) && written.contains(column)) {
                     col.nullable = false;

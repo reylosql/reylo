@@ -1,13 +1,9 @@
-//! The columns a table's CHECKs hold to a value in the rows a statement reads or writes.
+//! The columns a table's CHECKs hold to a value in the rows a statement reads, on Postgres
+//! ([`reylo_engine_core::implied`] has the rule every database shares).
 //!
-//! A row of a table holds every CHECK that is validated ([`crate::cardinality::COLUMNS_QUERY`]
-//! reads which), and a CHECK passes where its expression is TRUE or NULL. One whose top level is a
-//! disjunction `B1 OR … OR col IS NOT NULL` therefore holds `col` to a value in every row where each
-//! other branch is FALSE: the last branch must then pass, and `IS NOT NULL` is never NULL. A branch
-//! that holds `col IS NOT NULL` among its conjuncts does the same, since it is FALSE wherever the
-//! column is NULL; and each conjunct of a CHECK's top-level AND is a CHECK of its own, since an AND
-//! is FALSE wherever one of its sides is. A branch is FALSE where one of its conjuncts is, and a
-//! conjunct is FALSE where the statement's own facts about the row say so, in these shapes alone:
+//! A row a scan of a table reads holds every CHECK that is validated
+//! ([`crate::cardinality::COLUMNS_QUERY`] reads which). A conjunct of a CHECK's branch is FALSE
+//! where the statement's own facts about the row say so, in these shapes alone:
 //!
 //! | The CHECK's conjunct, as the server prints it | is FALSE where the statement has |
 //! | --- | --- |
@@ -18,20 +14,20 @@
 //! | `col`, `col = true`, `col IS TRUE`, `col IS NOT FALSE` | `NOT col`, `col = false`, `col IS FALSE` |
 //!
 //! The facts are the top-level conjuncts of the WHERE and of the ON of each inner join no outer
-//! join nulls a side of, each about one FROM item's row, or the literals an INSERT writes or an
-//! UPDATE sets; a value is a literal, never a parameter, whose value the statement does not say.
-//! Nothing here evaluates an expression: a conjunct of any other shape is never FALSE, and a fact
-//! of any other shape proves nothing. A literal is the same value on both sides only where it is
-//! written the same way, as a string the column's type reads or a constant of its own, and the
-//! column is of a type whose literals read the same in every session: a string, an integer, a
-//! boolean, a `uuid`, or a type of a user's or an extension's (an enum), whose operators the
-//! statement's trust resolves ([`crate::infer::Trust::checked`]).
+//! join nulls a side of, each about one FROM item's row; a value is a literal, never a parameter,
+//! whose value the statement does not say. Nothing here evaluates an expression: a conjunct of any
+//! other shape is never FALSE, and a fact of any other shape proves nothing. A literal is the same
+//! value on both sides only where it is written the same way, as a string the column's type reads
+//! or a constant of its own, and each shape reads only a column of the type that gives it its
+//! meaning ([`Typed`]): a literal one of a string, an integer, `bool`, `uuid` or an enum, whose
+//! literals read the same in every session, a truth value one of `bool`, and `IS NULL` one of no
+//! row type, whose `IS NULL` holds of a row of NULL fields too. A call the claim rests on holds
+//! only where it resolves to the built-in ([`crate::infer::Trust::checked`]).
 
 use super::{Check, Narrowing, Reader, StrictCall};
 use crate::levels::Level;
 use crate::resolution::Kind;
 use syntax::postgres::protobuf::{self, a_const::Val, node::Node as NodeEnum, Node};
-use std::collections::HashSet;
 
 /// One CHECK, or one conjunct of a CHECK's top-level AND: its branches, each the conjuncts of an
 /// OR's arm.
@@ -239,11 +235,12 @@ fn same_type(a: &protobuf::TypeName, b: &protobuf::TypeName) -> bool {
     names(a).is_some_and(|a| names(b).is_some_and(|b| a == b))
 }
 
-/// A column's type, as far as a CHECK's conjunct goes: its base type, and whether that is an enum.
+/// A column's type, as far as a CHECK's conjunct goes: its base type, and that type's `typtype`
+/// (`b` for a base type, `e` an enum, `c` a row type), where the host said.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Typed {
     pub oid: u32,
-    pub is_enum: bool,
+    pub typtype: Option<char>,
 }
 
 impl Typed {
@@ -253,13 +250,13 @@ impl Typed {
     /// composite or a range over such a type) by what it holds.
     fn session_free(self) -> bool {
         use crate::pgtypes::oid;
-        matches!(self.oid, oid::TEXT | oid::VARCHAR | oid::BPCHAR | oid::INT2 | oid::INT4 | oid::INT8 | oid::BOOL | oid::UUID) || self.is_enum
+        matches!(self.oid, oid::TEXT | oid::VARCHAR | oid::BPCHAR | oid::INT2 | oid::INT4 | oid::INT8 | oid::BOOL | oid::UUID) || self.typtype == Some('e')
     }
 
-    /// Whether `IS NULL` of the column is whether it is NULL: not of a row type, whose `IS NULL`
-    /// is true of a value of NULL fields too, which a user's type may be.
+    /// Whether `IS NULL` of the column is whether it is NULL: of a base type or an enum, not of a
+    /// row type, whose `IS NULL` is true of a value of NULL fields too, nor of a range over one.
     fn scalar(self) -> bool {
-        self.oid < 16384 || self.is_enum
+        matches!(self.typtype, Some('b' | 'e'))
     }
 }
 
@@ -274,7 +271,7 @@ fn same_literal(fact: &Node, check: &Node, typed: Typed) -> bool {
     }
     match (fact_type, check_type) {
         (None, None) => true,
-        (None, Some(t)) => matches!(fact_value, Val::Sval(_)) && (typed.is_enum || type_named(t, &["text", "varchar", "bpchar", "uuid"])),
+        (None, Some(t)) => matches!(fact_value, Val::Sval(_)) && (typed.typtype == Some('e') || type_named(t, &["text", "varchar", "bpchar", "uuid"])),
         (Some(a), Some(b)) => same_type(a, b),
         (Some(_), None) => false,
     }
@@ -345,34 +342,6 @@ pub(super) fn facts(item: &str, tests: &[&Node], level: &Level, narrowed: &[Narr
     facts
 }
 
-/// The facts a write's literal values give about the row it writes: per column, the value written.
-/// A string that ends in a space may be stored cut to the column's length (`varchar(3)` stores
-/// `'ser   '` as `'ser'`), so it says nothing; any other literal is stored as the value it is, or
-/// refused, by the column's own type, which [`falsified`] asks for.
-pub(super) fn written_facts(values: &[(String, &Node)]) -> Facts {
-    let mut facts = Facts::default();
-    for (column, value) in values {
-        if literal(value).is_none_or(|(v, _)| matches!(v, Val::Sval(s) if s.sval.ends_with(' '))) {
-            continue;
-        }
-        if let Some(when) = boolean(value) {
-            facts.truths.push((column.clone(), when, None));
-        }
-        facts.equals.push((column.clone(), (*value).clone(), None));
-        facts.holds.push((column.clone(), Vec::new()));
-    }
-    facts
-}
-
-/// A column a CHECK holds to a value, the calls the claim rests on, the checks of the strict tests
-/// it rests on, and whether it rests on a fact at all: a CHECK of `col IS NOT NULL` alone needs none.
-pub(super) struct Claim {
-    pub column: String,
-    pub calls: Vec<StrictCall>,
-    pub checks: Vec<Check>,
-    pub factual: bool,
-}
-
 /// `node` with each bare column in it read as the column of the FROM item `item`.
 fn qualified(node: &Node, item: &str) -> Node {
     let mut node = node.clone();
@@ -435,51 +404,22 @@ fn atom_column(atom: &Atom) -> Option<&str> {
     }
 }
 
-/// The columns the clauses hold to a value in a row `facts` describe ([`Claim`]).
-pub(super) fn claims(clauses: &[Clause], facts: &Facts, item: &str, type_of: &dyn Fn(&str) -> Option<Typed>) -> Vec<Claim> {
-    let mut out = Vec::new();
-    for Clause(branches) in clauses {
-        for (at, branch) in branches.iter().enumerate() {
-            let held: Vec<&String> = branch.iter().filter_map(|atom| match atom {
-                Atom::Holds(column) => Some(column),
-                _ => None,
-            }).collect();
-            if held.is_empty() {
-                continue;
-            }
-            // Every other branch FALSE, each by one of its conjuncts.
-            let mut proof = Some((Vec::new(), Vec::new()));
-            for (_, other) in branches.iter().enumerate().filter(|(i, _)| *i != at) {
-                let found = other.iter().find_map(|atom| falsified(atom, facts, item, type_of));
-                match (found, proof.as_mut()) {
-                    (Some((calls, checks)), Some((all_calls, all_checks))) => {
-                        all_calls.extend(calls);
-                        all_checks.extend(checks);
-                    }
-                    _ => {
-                        proof = None;
-                        break;
-                    }
-                }
-            }
-            let Some((calls, checks)) = proof else { continue };
-            for column in held {
-                out.push(Claim { column: column.clone(), calls: calls.clone(), checks: checks.clone(), factual: branches.len() > 1 });
-            }
+impl reylo_engine_core::implied::Conjunct for Atom {
+    fn holds(&self) -> Option<&str> {
+        match self {
+            Atom::Holds(column) => Some(column),
+            _ => None,
         }
     }
-    out
 }
 
-/// The names of the relations of a FROM that sit on a side of an outer join it may null, which a
-/// fact about another item says nothing of.
-pub(super) fn nullable_items(from: &[Node]) -> HashSet<String> {
-    fn names(item: &Node, nullable: bool, out: &mut HashSet<String>) {
+/// The names the relations of a FROM go by, through its joins but not under a join's alias, which
+/// hides them, each with whether it sits on a side of an outer join that may null it.
+fn items(from: &[Node]) -> Vec<(String, bool)> {
+    fn walk(item: &Node, nullable: bool, out: &mut Vec<(String, bool)>) {
         match item.node.as_ref() {
-            Some(NodeEnum::RangeVar(rv)) if nullable => {
-                out.insert(rv.alias.as_ref().map_or_else(|| rv.relname.clone(), |a| a.aliasname.clone()));
-            }
-            Some(NodeEnum::JoinExpr(j)) => {
+            Some(NodeEnum::RangeVar(rv)) => out.push((rv.alias.as_ref().map_or_else(|| rv.relname.clone(), |a| a.aliasname.clone()), nullable)),
+            Some(NodeEnum::JoinExpr(j)) if j.alias.is_none() => {
                 let (left, right) = match protobuf::JoinType::try_from(j.jointype) {
                     Ok(protobuf::JoinType::JoinInner) => (false, false),
                     Ok(protobuf::JoinType::JoinLeft) => (false, true),
@@ -487,23 +427,23 @@ pub(super) fn nullable_items(from: &[Node]) -> HashSet<String> {
                     _ => (true, true),
                 };
                 if let Some(l) = j.larg.as_deref() {
-                    names(l, nullable || left, out);
+                    walk(l, nullable || left, out);
                 }
                 if let Some(r) = j.rarg.as_deref() {
-                    names(r, nullable || right, out);
+                    walk(r, nullable || right, out);
                 }
             }
             Some(NodeEnum::RangeTableSample(t)) => {
                 if let Some(relation) = t.relation.as_deref() {
-                    names(relation, nullable, out);
+                    walk(relation, nullable, out);
                 }
             }
             _ => {}
         }
     }
-    let mut out = HashSet::new();
+    let mut out = Vec::new();
     for item in from {
-        names(item, false, &mut out);
+        walk(item, false, &mut out);
     }
     out
 }
@@ -518,195 +458,33 @@ impl Reader<'_> {
         if self.dialect != crate::dialect::Dialect::Postgres {
             return Vec::new();
         }
-        let nullable = nullable_items(from);
-        let mut items = Vec::new();
-        collect_items(from, &mut items);
         let mut out = Vec::new();
         let columns = self.columns;
-        for item in items {
+        for (item, nullable) in items(from) {
             let Some(relation) = level.relation_of(&item).map(str::to_string) else { continue };
             let clauses = columns.checks(&relation);
             if clauses.is_empty() {
                 continue;
             }
             let facts = facts(&item, tests, level, narrowed);
-            let type_of = |column: &str| columns.type_of(&relation, column).map(|oid| Typed { oid, is_enum: columns.is_enum(&relation, column) });
-            for claim in claims(clauses, &facts, &item, &type_of) {
-                if nullable.contains(&item) && !claim.factual {
-                    continue;
+            let type_of = |column: &str| columns.type_of(&relation, column).map(|oid| Typed { oid, typtype: columns.typtype(&relation, column) });
+            for Clause(branches) in clauses {
+                for held in reylo_engine_core::implied::held(branches, |atom| falsified(atom, &facts, &item, &type_of)) {
+                    if nullable && !held.factual {
+                        continue;
+                    }
+                    let (calls, mut checks): (Vec<StrictCall>, Vec<Check>) = held.proofs.into_iter().fold((Vec::new(), Vec::new()), |(mut calls, mut checks), (c, k)| {
+                        calls.extend(c);
+                        checks.extend(k);
+                        (calls, checks)
+                    });
+                    let Some(own) = self.call_checks(&calls) else { continue };
+                    checks.extend(own);
+                    out.push(Narrowing { column: vec![item.clone(), held.column], expr: None, checks });
                 }
-                let Some(mut checks) = self.call_checks(&claim.calls) else { continue };
-                checks.extend(claim.checks);
-                out.push(Narrowing { column: vec![item.clone(), claim.column], expr: None, checks });
             }
         }
         out
-    }
-}
-
-/// The names the tables of a FROM go by, through its joins but not under a join's alias, which hides them.
-fn collect_items(from: &[Node], out: &mut Vec<String>) {
-    fn walk(item: &Node, out: &mut Vec<String>) {
-        match item.node.as_ref() {
-            Some(NodeEnum::RangeVar(rv)) => out.push(rv.alias.as_ref().map_or_else(|| rv.relname.clone(), |a| a.aliasname.clone())),
-            Some(NodeEnum::JoinExpr(j)) if j.alias.is_none() => {
-                for side in [j.larg.as_deref(), j.rarg.as_deref()].into_iter().flatten() {
-                    walk(side, out);
-                }
-            }
-            Some(NodeEnum::RangeTableSample(t)) => {
-                if let Some(relation) = t.relation.as_deref() {
-                    walk(relation, out);
-                }
-            }
-            _ => {}
-        }
-    }
-    for item in from {
-        walk(item, out);
-    }
-}
-
-impl Facts {
-    fn extend(&mut self, other: Facts) {
-        self.equals.extend(other.equals);
-        self.truths.extend(other.truths);
-        self.holds.extend(other.holds);
-    }
-
-    /// These facts but those about the columns `kept` leaves out.
-    fn only(self, kept: &dyn Fn(&str) -> bool) -> Facts {
-        Facts {
-            equals: self.equals.into_iter().filter(|(c, _, _)| kept(c)).collect(),
-            truths: self.truths.into_iter().filter(|(c, _, _)| kept(c)).collect(),
-            holds: self.holds.into_iter().filter(|(c, _)| kept(c)).collect(),
-        }
-    }
-}
-
-/// The rows an INSERT's VALUES or an UPDATE writes, as far as the target's CHECKs go: per row, the
-/// columns they hold to a value in it, and the parameter each column is written whole, where one is.
-struct Written {
-    /// The target, as the statement names it.
-    target: String,
-    /// Whether an upsert may return a row it updates, or one already there, rather than the one it writes.
-    upsert: bool,
-    rows: Vec<(HashSet<String>, Vec<(String, Option<i32>)>)>,
-}
-
-/// The parameter a value is, bare or cast.
-fn parameter(node: &Node) -> Option<i32> {
-    match node.node.as_ref()? {
-        NodeEnum::ParamRef(p) => Some(p.number),
-        NodeEnum::TypeCast(t) => match t.arg.as_deref()?.node.as_ref()? {
-            NodeEnum::ParamRef(p) => Some(p.number),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// The target of an INSERT or an UPDATE, as the statement names it, and the columns its CHECKs
-/// hold to a value in every row it writes and RETURNING gives back, the row the CHECKs read. An
-/// upsert that may update instead says nothing. Whether a trigger, a rule or a view changes the row
-/// on its way is the caller's to rule out ([`rows_written`]).
-pub(crate) fn written(sql: &str, trust: &super::Trust, columns: &crate::levels::Columns, stored: &(dyn Fn(&str, &str) -> bool + Sync)) -> Option<(String, HashSet<String>)> {
-    let found = crate::stack::run(|| rows_written(sql, trust, columns, stored))?;
-    if found.upsert {
-        return None;
-    }
-    let mut rows = found.rows.into_iter().map(|(held, _)| held);
-    let first = rows.next()?;
-    Some((found.target, rows.fold(first, |known, row| known.intersection(&row).cloned().collect())))
-}
-
-/// The parameters an INSERT's VALUES or an UPDATE's SET writes whole to a column its target's
-/// CHECKs hold to a value in that row ([`rows_written`]), which therefore refuse NULL: the server
-/// checks the row a write proposes, an upsert's too, and refuses it.
-pub(crate) fn refused(sql: &str, trust: &super::Trust, columns: &crate::levels::Columns, stored: &(dyn Fn(&str, &str) -> bool + Sync)) -> HashSet<i32> {
-    let Some(found) = crate::stack::run(|| rows_written(sql, trust, columns, stored)) else { return HashSet::new() };
-    found.rows.into_iter().flat_map(|(held, values)| values.into_iter().filter(move |(column, _)| held.contains(column)).filter_map(|(_, n)| n)).collect()
-}
-
-/// [`Written`] of an INSERT or an UPDATE. An INSERT's facts are the literals its VALUES write, row
-/// by row; one from a SELECT says nothing. An UPDATE's are the literals its SET writes, and what its
-/// WHERE says of the target's row ([`facts`]) about a column it neither writes nor computes again,
-/// which `stored` says of the target, by its name and the column's, it does not (a generated column is computed again). Only a claim on calls no
-/// user's overload may stand in for counts.
-fn rows_written(sql: &str, trust: &super::Trust, columns: &crate::levels::Columns, stored: &(dyn Fn(&str, &str) -> bool + Sync)) -> Option<Written> {
-    let parsed = crate::stack::view(sql).ok()?;
-    let top = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref())?;
-    let held = |clauses: &[Clause], facts: &Facts, item: &str, type_of: &dyn Fn(&str) -> Option<Typed>| -> HashSet<String> {
-        claims(clauses, facts, item, type_of).into_iter().filter(|c| c.checks.is_empty() && !c.calls.iter().any(|call| trust.call_checked(call))).map(|c| c.column).collect()
-    };
-    let written = |values: &[(String, &Node)]| values.iter().map(|(column, value)| (column.clone(), parameter(value))).collect::<Vec<_>>();
-    match top {
-        NodeEnum::InsertStmt(s) => {
-            let relation = s.relation.as_ref()?;
-            let target = crate::analyze::relation_name(&relation.schemaname, &relation.relname);
-            let item = relation.alias.as_ref().map_or_else(|| relation.relname.clone(), |a| a.aliasname.clone());
-            let upsert = s.on_conflict_clause.as_ref().is_some_and(|c| c.action != protobuf::OnConflictAction::OnconflictNothing as i32);
-            // An identity column takes the sequence's value in place of what OVERRIDING USER VALUE writes.
-            if s.r#override == protobuf::OverridingKind::OverridingUserValue as i32 {
-                return None;
-            }
-            let clauses = columns.checks(&target);
-            if clauses.is_empty() {
-                return None;
-            }
-            let names: Vec<String> = if s.cols.is_empty() {
-                columns.of(&target)?.clone()
-            } else {
-                s.cols.iter().map(|c| match c.node.as_ref() {
-                    Some(NodeEnum::ResTarget(t)) if t.indirection.is_empty() => Some(t.name.clone()),
-                    _ => None,
-                }).collect::<Option<_>>()?
-            };
-            let Some(NodeEnum::SelectStmt(select)) = s.select_stmt.as_deref().and_then(|n| n.node.as_ref()) else { return None };
-            if select.values_lists.is_empty() {
-                return None;
-            }
-            let type_of = |column: &str| columns.type_of(&target, column).map(|oid| Typed { oid, is_enum: columns.is_enum(&target, column) });
-            let mut rows = Vec::new();
-            for row in &select.values_lists {
-                let Some(NodeEnum::List(list)) = row.node.as_ref() else { return None };
-                let values: Vec<(String, &Node)> = names.iter().cloned().zip(list.items.iter()).collect();
-                rows.push((held(clauses, &written_facts(&values), &item, &type_of), written(&values)));
-            }
-            Some(Written { target, upsert, rows })
-        }
-        NodeEnum::UpdateStmt(u) => {
-            let relation = u.relation.as_ref()?;
-            let target = crate::analyze::relation_name(&relation.schemaname, &relation.relname);
-            let item = relation.alias.as_ref().map_or_else(|| relation.relname.clone(), |a| a.aliasname.clone());
-            let clauses = columns.checks(&target);
-            if clauses.is_empty() {
-                return None;
-            }
-            let mut assigned = HashSet::new();
-            let mut set = Vec::new();
-            for t in &u.target_list {
-                let Some(NodeEnum::ResTarget(t)) = t.node.as_ref() else { return None };
-                assigned.insert(t.name.clone());
-                // A column written in part (`tags[1]`) or by a row a subquery assigns is written nothing read here.
-                if let Some(val) = t.val.as_deref().filter(|v| t.indirection.is_empty() && !matches!(v.node, Some(NodeEnum::MultiAssignRef(_)))) {
-                    set.push((t.name.clone(), val));
-                }
-            }
-            let (_, from, with) = crate::jsonshape::top_context(top)?;
-            let withs = crate::levels::Withs::default().with(with, columns);
-            let level = Level::with_joins(&from, &withs, columns, Some(top), &mut |_, _| {});
-            let mut reader = Reader { dialect: crate::dialect::Dialect::Postgres, trust, columns, withs, rows: None, leaves: None, sources: Vec::new(), nonempty: vec![false], narrowed: Vec::new(), scope: Some(vec![level.clone()]), windows: &[], fields: None, lockstep: false, operands: Vec::new(), untested: false, aggregating: 0 };
-            let filter = u.where_clause.as_deref();
-            let narrowed = filter.map(|w| reader.narrowings(w, false)).unwrap_or_default();
-            let tests: Vec<&Node> = filter.map(crate::cardinality::conjuncts_of).unwrap_or_default();
-            let mut facts = facts(&item, &tests, &level, &narrowed).only(&|column| !assigned.contains(column) && stored(&target, column));
-            facts.extend(written_facts(&set));
-            let type_of = |column: &str| columns.type_of(&target, column).map(|oid| Typed { oid, is_enum: columns.is_enum(&target, column) });
-            let row = (held(clauses, &facts, &item, &type_of), written(&set));
-            Some(Written { target, upsert: false, rows: vec![row] })
-        }
-        _ => None,
     }
 }
 
@@ -734,8 +512,9 @@ mod tests {
                     "kind <> ALL (ARRAY['user'::text, 'refresh'::text]) OR user_id IS NOT NULL",
                     "(tier)::text <> 'gold'::text OR label IS NOT NULL",
                 ]),
+                json!(vec!["b"; 8]),
             ],
-            vec![json!("orgs"), json!(["id", "name"]), json!([23, 25]), json!([true, true]), json!(false), json!([23, 25]), json!([])],
+            vec![json!("orgs"), json!(["id", "name"]), json!([23, 25]), json!([true, true]), json!(false), json!([23, 25]), json!([]), json!(["b", "b"])],
             // `c` of a row type, whose `IS NULL` holds of a row of NULL fields; `t` of a type a user's
             // cast reads as a truth value; `e` of an enum.
             vec![
@@ -746,7 +525,7 @@ mod tests {
                 json!(false),
                 json!([23, 16500, 16600, 16700, 25, 25, 25]),
                 json!(["c IS NULL OR x IS NOT NULL", "NOT t OR y IS NOT NULL", "e <> 'paid'::plan OR z IS NOT NULL"]),
-                json!([false, false, false, true, false, false, false]),
+                json!(["b", "c", "b", "e", "b", "b", "b"]),
             ],
             vec![
                 json!("members"),
@@ -756,6 +535,7 @@ mod tests {
                 json!(false),
                 json!([23, 16, 25, 25, 1184, 25, 25]),
                 json!(["NOT active OR note IS NOT NULL", "active OR reason IS NOT NULL", "deleted_at IS NULL OR deleted_by IS NOT NULL", "nick IS NOT NULL"]),
+                json!(vec!["b"; 7]),
             ],
         ])
     }
@@ -811,28 +591,5 @@ mod tests {
         assert_eq!(held("SELECT y FROM cmp WHERE t"), [false]);
         // An enum's labels are one value everywhere.
         assert_eq!(held("SELECT z FROM cmp WHERE e = 'paid'"), [true]);
-    }
-
-    #[test]
-    fn a_write_settles_the_row_it_writes() {
-        let written = |sql: &str| super::written(sql, &Trust::default(), &catalog(), &|_, _| true).map(|(_, mut c)| {
-            let mut c: Vec<String> = c.drain().collect();
-            c.sort();
-            c
-        });
-        assert_eq!(written("INSERT INTO tokens (id, kind, name, secret) VALUES ($1, 'service', $2, $3) RETURNING name"), Some(vec!["name".into(), "secret".into()]));
-        assert_eq!(written("INSERT INTO tokens (id, kind, name, secret, user_id) VALUES ($1, 'service', $2, $3, NULL), ($4, 'user', NULL, NULL, $5) RETURNING name"), Some(vec![]));
-        assert_eq!(written("INSERT INTO tokens (id, kind, name) VALUES ($1, $2, $3) RETURNING name"), Some(vec![]));
-        assert_eq!(written("INSERT INTO tokens (id, kind, name) VALUES ($1, 'service', $2) ON CONFLICT (id) DO UPDATE SET kind = 'user' RETURNING name"), None);
-        assert_eq!(written("UPDATE tokens SET name = $1 WHERE id = $2 AND kind = 'service' RETURNING name"), Some(vec!["name".into(), "secret".into()]));
-        assert_eq!(written("UPDATE tokens SET kind = 'refresh', label = $1 WHERE id = $2 RETURNING user_id"), Some(vec!["user_id".into()]));
-        // A column the UPDATE writes is no longer what its WHERE tested.
-        assert_eq!(written("UPDATE tokens SET kind = $1 WHERE kind = 'service' RETURNING name"), Some(vec![]));
-        // A string ending in a space may be stored cut to the column's length.
-        assert_eq!(written("INSERT INTO tokens (id, tier, label) VALUES ($1, 'gold ', NULL) RETURNING label"), Some(vec![]));
-        // OVERRIDING USER VALUE writes the sequence's value in place of an identity column's.
-        assert_eq!(written("INSERT INTO tokens (id, kind, name) OVERRIDING USER VALUE VALUES (1, 'service', $1) RETURNING name"), None);
-        // Nor is one it computes again.
-        assert_eq!(super::written("UPDATE tokens SET name = $1 WHERE kind = 'service' RETURNING name", &Trust::default(), &catalog(), &|_, c| c != "kind").map(|(_, c)| c.is_empty()), Some(true));
     }
 }

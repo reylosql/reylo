@@ -33,9 +33,9 @@ use std::collections::HashMap;
 /// and the third, each column's type (a domain's by its base type), where the host gave it. A
 /// relation that is missing is one whose columns are not known. Then the CHECKs every row a scan
 /// of the relation reads holds, as [`crate::infer::implied`] reads them, from the seventh, and
-/// whether each column is of an enum, from the eighth.
+/// each column's base type's `typtype`, from the eighth.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct Columns(HashMap<String, Vec<String>>, HashMap<String, Vec<Option<u32>>>, HashMap<String, Vec<crate::infer::implied::Clause>>, HashMap<String, Vec<bool>>);
+pub struct Columns(HashMap<String, Vec<String>>, HashMap<String, Vec<Option<u32>>>, HashMap<String, Vec<crate::infer::implied::Clause>>, HashMap<String, Vec<Option<char>>>);
 
 impl Columns {
     pub fn from_rows(rows: &[Vec<Value>]) -> Columns {
@@ -48,14 +48,15 @@ impl Columns {
             let clauses: Vec<crate::infer::implied::Clause> = crate::host::as_strings(row.get(6)?)?.iter().flat_map(|check| crate::infer::implied::Clause::read(check)).collect();
             Some((crate::host::as_str(row.first()?)?.to_string(), clauses))
         };
-        let enums = |row: &Vec<Value>| Some((crate::host::as_str(row.first()?)?.to_string(), row.get(7)?.as_array()?.iter().map(|v| v.as_bool() == Some(true)).collect()));
-        Columns(rows.iter().filter_map(named).collect(), rows.iter().filter_map(typed).collect(), rows.iter().filter_map(checked).collect(), rows.iter().filter_map(enums).collect())
+        let kinds = |row: &Vec<Value>| Some((crate::host::as_str(row.first()?)?.to_string(), row.get(7)?.as_array()?.iter().map(|v| crate::host::as_str(v).and_then(|t| t.chars().next())).collect()));
+        Columns(rows.iter().filter_map(named).collect(), rows.iter().filter_map(typed).collect(), rows.iter().filter_map(checked).collect(), rows.iter().filter_map(kinds).collect())
     }
 
-    /// Whether a relation's column is of an enum, or of a domain over one, where the host said.
-    pub(crate) fn is_enum(&self, relation: &str, column: &str) -> bool {
-        let Some(position) = self.0.get(relation).and_then(|names| names.iter().position(|c| c == column)) else { return false };
-        self.3.get(relation).and_then(|enums| enums.get(position)).copied().unwrap_or(false)
+    /// The `typtype` of a relation's column's base type (`b`, `e` for an enum, `c` for a row type),
+    /// where the host said.
+    pub(crate) fn typtype(&self, relation: &str, column: &str) -> Option<char> {
+        let position = self.0.get(relation)?.iter().position(|c| c == column)?;
+        self.3.get(relation)?.get(position).copied().flatten()
     }
 
     /// Whether a relation holds a CHECK [`crate::infer::implied`] reads.
