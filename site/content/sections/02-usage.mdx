@@ -605,7 +605,7 @@ Reylo also narrows each error to the names it can carry. A unique violation name
 - Each driver's error is read into the same fields, and the driver's own error is the `cause`. Any other error, such as a refused connection, still throws.
 - A cancelled query rejects with `signal.reason` instead of returning `{ error }`, even when the database reports a cancel error. Any other database error from the query still comes back as `{ error }`.
 - The file exports the error's type as `QueryError`.
-- In a [transaction](#transactions), `tx.try()` lets the transaction continue after a database error, including on Postgres.
+- In a [transaction](#transactions), `tx.try()` lets the transaction continue after a database error, including on Postgres. A MySQL `ER_LOCK_DEADLOCK` (errno 1213) rolls back the whole transaction and makes later calls on `tx` throw.
 
 ## `.transaction()` [#transactions]
 
@@ -679,6 +679,8 @@ await sql.begin(async (client) => {
   await tx.run(createUser, { name: "Ada" });
 });
 ```
+
+On a driver-opened MySQL transaction, later calls commit on their own after a deadlock, so throw if `.try()` returns one.
 
 ## `.stream()`
 
