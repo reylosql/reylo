@@ -219,7 +219,8 @@ impl Server {
             let text = String::from_utf8_lossy(&bytes);
             return tag.as_deref().and_then(|tag| raised(&text, tag)).map(|message| refused(&message, code, status)).ok_or_else(|| e.to_string());
         }
-        let body = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+        // An error quotes a value as its bytes, which need not be UTF-8: `toInt32(unhex('ff'))`.
+        let body = String::from_utf8_lossy(&bytes).into_owned();
         // The same block, where something between the server and the client closed the answer's
         // framing after it.
         if let Some(message) = tag.as_deref().and_then(|tag| raised(&body, tag)) {

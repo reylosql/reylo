@@ -2547,6 +2547,7 @@ dependencies = [
  "deno_task_shell",
  "futures-io",
  "mysql_async",
+ "mysql_common",
  "reqwest",
  "reylo-engine-build",
  "reylo-engine-clickhouse",

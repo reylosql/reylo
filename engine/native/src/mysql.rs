@@ -240,8 +240,11 @@ impl Connection {
             self.reopen().await?;
             result = self.read(text, own).await;
         }
-        // A lock is answered as on every round; any other failure as `open`'s is.
-        result.map_err(|e| answers::lock(&e).map_or_else(|| failure(&e), |locked| crate::failed(&ReplayError::Host(locked), false)))
+        // The server's error is answered as `open`'s is; a lock and any other failure as on every round.
+        result.map_err(|e| match &e {
+            mysql_async::Error::Server(_) if answers::lock(&e).is_none() => failure(&e),
+            _ => crate::failed(&ReplayError::Host(answers::failed(e, |m| m)), false),
+        })
     }
 
     /// [`Connection::rows`], once over the connection as it is.
@@ -362,13 +365,17 @@ async fn plan(conn: &mut Conn, analysis: &Analysis, fold: bool) -> Result<crate:
     // Each read takes bytes: with no `character_set_results`, a literal comes back in its column's
     // own set, which mysql_async ends the process on where it reads it as a `String`.
     let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
-    let explained: Result<Option<Vec<u8>>, mysql_async::Error> = conn.exec_first(format!("explain format=json {}", analysis.rewritten.sql), values).await;
+    let explained: Result<Option<Vec<u8>>, mysql_async::Error> = match answers::prepare(conn, &format!("explain format=json {}", analysis.rewritten.sql)).await {
+        Ok(Some(statement)) => conn.exec_first(statement, values).await,
+        Ok(None) => Ok(None),
+        Err(e) => Err(e),
+    };
     let plan = match explained {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return Ok(Default::default()),
-        // A lock, or a connection lost: the host's. A statement the server or the driver won't
-        // explain (one whose text the driver reads a `:name` in) has no plan to read.
-        Err(e) if answers::lock(&e).is_some() || matches!(e, mysql_async::Error::Io(_)) => return Err(answers::failed(e, |m| m)),
+        // A lock, or a connection lost: the host's. A statement the server won't explain has no
+        // plan to read.
+        Err(e) if answers::lock(&e).is_some() || answers::lost(&e) => return Err(answers::failed(e, |m| m)),
         Err(e) => return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {e}")), reads: None }),
     };
     let Ok(plan) = serde_json::from_str::<Value>(&text(plan)) else { return Ok(Default::default()) };
@@ -970,6 +977,33 @@ mod tests {
                 read.push((was.0, before));
             }
             assert_eq!(read, [(json!("utf8mb4"), vec![vec![json!("é")]]), (json!("latin1"), vec![vec![json!("\u{fffd}")]]), (Value::Null, vec![vec![json!("\u{fffd}")]])]);
+        });
+    }
+
+    /// A text the client would change ([`answers::prepare`]) is the server's to refuse, and a later
+    /// statement is analyzed over the same session.
+    #[test]
+    fn a_statement_the_client_would_change_is_refused_and_the_next_is_analyzed() {
+        live(|base| async move {
+            let sent = Sent::default();
+            let url = relay_into(&base, None, None, sent.clone()).await;
+            let mut connection = Session::open(&url).await.expect("the test server").connection;
+            let was = session(&mut connection).await;
+            for (sql, code, message) in [
+                ("select ::rows(:a), :b", Some("1064"), "near '::rows(?), ?' at line 1 (ER_PARSE_ERROR)"),
+                ("select ::rows(1)", Some("1064"), "near '::rows(1)' at line 1 (ER_PARSE_ERROR)"),
+                ("select 10 -'1:b' as n, :c as c", None, "a colon and a name inside one of this statement's strings"),
+            ] {
+                let analysis = connection.analyze(sql).await.expect(sql);
+                let [refused] = &analysis.diagnostics[..] else { panic!("{sql}: {:?}", analysis.diagnostics) };
+                assert_eq!(refused.server_code.as_deref(), code, "{sql}");
+                assert!(refused.message.contains(message), "{sql}: {}", refused.message);
+                assert_eq!(refused.start, if code.is_some() { 7 } else { 0 }, "{sql}");
+                let next = connection.analyze("select cast(:a as signed) as a").await.expect("analyzed");
+                assert!(next.diagnostics.is_empty() && next.params.len() == 1, "{sql}: {:?}", next.diagnostics);
+            }
+            assert_eq!(session(&mut connection).await, was);
+            assert_eq!(sent.lock().unwrap().iter().filter(|text| text.contains("reylo_misread")).count(), 4);
         });
     }
 
