@@ -46,13 +46,13 @@ const PLAN_LOCK_WAIT: &str = "select pg_catalog.set_config('lock_timeout', '1s',
 
 /// What shows that nothing a session reads of the schema has changed, in one row ([`Driven::witness`]):
 /// the snapshot of the server's transactions, which moves as any of them ends, a schema change's
-/// included; the backend and its start with the server's, so that a session opened again, or another
-/// server, is not taken for the same; the session's last read of its configuration; and the settings
-/// the schema's fingerprint holds, which a pooler can hand on from another client's session. A
-/// standby, whose snapshot leaves out the transactions it replays, gives none.
+/// included; the backend and the server's start, so that a session opened again, or another server,
+/// is not taken for the same; the session's last read of its configuration; and the settings the
+/// schema's fingerprint holds, which a pooler can hand on from another client's session. A standby,
+/// whose snapshot leaves out the transactions it replays, gives none.
 static WITNESS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let settings = crate::engines::postgres::schema_fingerprint::SETTINGS.map(|name| format!("pg_catalog.current_setting('{name}'::pg_catalog.text)")).join(", ");
-    format!("select case when pg_catalog.pg_is_in_recovery() then null else pg_catalog.concat_ws(' ', pg_catalog.txid_current_snapshot(), pg_catalog.pg_backend_pid(), (select a.backend_start from pg_catalog.pg_stat_activity a where a.pid operator(pg_catalog.=) pg_catalog.pg_backend_pid()), pg_catalog.pg_postmaster_start_time(), pg_catalog.pg_conf_load_time(), {settings}) end")
+    format!("select case when pg_catalog.pg_is_in_recovery() then null else pg_catalog.concat_ws(' ', pg_catalog.txid_current_snapshot(), pg_catalog.pg_backend_pid(), pg_catalog.pg_postmaster_start_time(), pg_catalog.pg_conf_load_time(), {settings}) end")
 });
 
 /// The reads of the schema running at which the witness may have moved before it is no longer asked
