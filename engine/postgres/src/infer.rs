@@ -2859,7 +2859,7 @@ fn may_hold_jsonb_items(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> bool
 
 /// An array cast to a number or a boolean array, whose elements a JSON null among them makes
 /// NULL: every element the array is built from, read as one that is non-null only where it holds
-/// no `jsonb` value for certain ([`Expr::NotJsonb`]), and an array read whole (a column) as one
+/// no `jsonb` value for certain ([`Expr::NotJsonb`]), and an array read whole (a column, a cast) as one
 /// whose elements are non-null only where none is `jsonb` ([`Expr::NotJsonbItems`]). The array
 /// itself is as it was.
 fn elements_not_jsonb(expr: Expr) -> Expr {
@@ -2876,6 +2876,9 @@ fn elements_not_jsonb(expr: Expr) -> Expr {
                 .collect(),
             converted,
         },
+        // An array of a type of its own, whatever it was built from: `ARRAY[name]::jsonb[]` holds
+        // `jsonb` values, and `docs::text[]` none.
+        cast @ Expr::Every(_, Ty::Is(_) | Ty::Opaque) => Expr::NotJsonbItems(Box::new(cast)),
         Expr::Every(operands, ty) => Expr::Every(operands.into_iter().map(elements_not_jsonb).collect(), ty),
         Expr::Any(operands, ty) => Expr::Any(operands.into_iter().map(elements_not_jsonb).collect(), ty),
         Expr::Nullable(inner) => Expr::Nullable(Box::new(elements_not_jsonb(*inner))),
@@ -3297,7 +3300,7 @@ impl Reader<'_> {
                             // The written type: the domain's own where the cast has no bounds, and
                             // the built-in array type where it does.
                             let ty = if bounds {
-                                POSTGRES_CASTS.iter().find(|(n, _)| *n == name).and_then(|(_, o)| crate::pgtypes::builtin_array_of(*o)).map_or(Ty::Unknown, Ty::Is)
+                                POSTGRES_CASTS.iter().find(|(n, _)| *n == name).and_then(|(_, o)| crate::pgtypes::builtin_array_of(*o)).map_or(Ty::Opaque, Ty::Is)
                             } else {
                                 self.cast_type(&name)
                             };
@@ -6958,6 +6961,11 @@ mod tests {
         assert_eq!(items("SELECT ARRAY['null'::jsonb]::int[]", &[]), Some(true));
         assert_eq!(items("SELECT ARRAY[ARRAY['1'::jsonb]]::int[]", &[]), Some(true));
         assert_eq!(items("SELECT ARRAY['null'::jsonb]::text[]", &[]), Some(false));
+        // The cast before it decides what the elements are, not what that cast was given.
+        assert_ne!(items("SELECT ARRAY[a]::jsonb[]::int[] FROM t", &[col(false, oid::TEXT)]), Some(false));
+        assert_ne!(items("SELECT ARRAY[a]::jdom[]::int[] FROM t", &[col(false, oid::TEXT)]), Some(false));
+        assert_eq!(items("SELECT ARRAY[a]::varchar[]::int[] FROM t", &[col(false, oid::TEXT)]), Some(false));
+        assert_eq!(items("SELECT ARRAY[a]::jsonb[]::text[]::int[] FROM t", &[col(false, oid::TEXT)]), Some(false));
         assert_eq!(items("SELECT array_agg(a)::int[] FROM t GROUP BY b", &[col(false, oid::JSONB)]), Some(true));
         assert_eq!(items("SELECT array_agg(a)::int[] FROM t GROUP BY b", &[col(false, oid::INT4)]), Some(false));
         assert!(resolve(&claim("SELECT ARRAY['null'::jsonb]::int[]"), None).non_null);
@@ -6965,6 +6973,8 @@ mod tests {
         let raises = Trust { jsonb_casts_raise: true, ..Trust::default() };
         let before_18 = items_nullable(&plan("SELECT ARRAY['1'::jsonb]::int[]", Dialect::Postgres, &raises).head[0].clone().expect("a claim"), Some(&[]), &is_array);
         assert_eq!(before_18, Some(false));
+        let chained = items_nullable(&plan("SELECT ARRAY['1']::jsonb[]::int[]", Dialect::Postgres, &raises).head[0].clone().expect("a claim"), Some(&[]), &is_array);
+        assert_eq!(chained, Some(false));
         // A never-null built-in of one fixed type that is no array is a non-null element, its
         // arguments' nullability aside; a parameter is of whatever type the server gives it, so
         // an array of one may be of arrays.

@@ -1,0 +1,3 @@
+control.sql: many () -> { from_text: int4[], back_to_text: text(¬NUL)[], through_text: int4[], same: varchar(¬NUL)[], docs_text: text(¬NUL)[], item: int4?, numbers: numeric[], doc: jsonb { n: int32[] } }
+read_from.sql: many () -> { id: int4, item: int4?, found: bool?, missing: bool?, first: int4?, doc: jsonb { raws: int32?[], raw: int32?[] } }
+stored.sql: many () -> { raws: int4?[], raw: int4?[], numbers: numeric?[], domains: int4?[], nested: int4?[], docs: int4?[], either: int4?[], chosen: int4?[] }
