@@ -34,6 +34,8 @@ export const holds = (q: Q, ...types: number[]) => !q.row || q.oids?.some((t) =>
  */
 export function read(q: Q, rows: unknown[][], fields: readonly Field[], parsed?: boolean): unknown[] {
   if (!rows.length) return [];
+  // mariadb 2's callback pool describes no column, which a statement that lists its own never needs.
+  if (!fields.length && !q.row) throw new TypeError("This client names no column of its result: pass one of the driver's promise API, or give the query its `columns`.");
   const fixes = fields.flatMap(({ type, digits = 7 }, i) => {
     if (type === LONGLONG) return [[i, readBigInteger] as const];
     const timed = type === DATETIME || type === TIMESTAMP;
@@ -130,7 +132,7 @@ type Buffers = { Buffer?: { isBuffer(v: unknown): boolean; from(buffer: ArrayBuf
 /** A value as execute() binds it: mariadb before 3.5.6 writes bytes that are no Buffer as JSON, and it throws inside its encoder on a BigInt below -2^63, which goes as its digits. */
 const mariadbValue = (v: unknown): unknown => {
   const { Buffer } = globalThis as Buffers;
-  return v instanceof Uint8Array && Buffer && !Buffer.isBuffer(v) ? Buffer.from(v.buffer, v.byteOffset, v.byteLength) : typeof v === "bigint" && BigInt.asIntN(64, v) !== v ? String(v) : v;
+  return v instanceof Uint8Array && Buffer && !Buffer.isBuffer(v) ? Buffer.from(v.buffer, v.byteOffset, v.byteLength) : typeof v === "bigint" && v < -(2n ** 63n) ? String(v) : v;
 };
 
 /** mariadb's pools and connections, from its promise and its callback API. */

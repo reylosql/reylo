@@ -8,7 +8,7 @@ import type { Streams } from "../stream.ts";
 import { streamPg } from "../stream-pg.ts";
 
 /** A `pg` Pool or Client, a client the pool lent, or one of its shape: Neon's and `@vercel/postgres`'s. */
-export type Client = { query(text: string, values?: any[]): PromiseLike<{ rows: unknown[] }>; connect(...args: any[]): unknown };
+export type Client = { query(text: string, values?: any[]): PromiseLike<{ rows: unknown[] }>; connect(...args: any[]): unknown; on(...args: any[]): unknown };
 
 const say = (c: AnyClient) => (sql: string) => c.query(sql);
 const ignore = () => {};
@@ -45,7 +45,7 @@ export type Transaction = AsyncTransaction<"postgres">;
  * const user = await db.run(getUser, { id: 1 });
  * ```
  */
-export function reylo(client: Client | Drizzle<Client>): Reylo {
+export function reylo(client: Client | Drizzle<Client, "postgres">): Reylo {
   const c = under(client);
   return { ...adapt(kind, c), stream: streamPg(c) };
 }

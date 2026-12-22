@@ -17,7 +17,9 @@ import { driver, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, sqliteWasm,
 // callback that returns after the database gave the transaction up is an error and never a success,
 // a nested one undoes itself alone, and nothing runs past a transaction's end.
 
-type Open = { client: any; /** One connection, where the client is a pool. */ connection?: () => Promise<any>; rows(): Promise<string[]>; /** Empties the table, from outside. */ empty(): Promise<unknown>; close(): Promise<unknown> };
+/** One connection an app may open a transaction on itself, and a statement sent on it as the app sends one. */
+type Held = (use: (connection: any, say: (sql: string) => unknown) => Promise<void>) => Promise<unknown>;
+type Open = { client: any; /** The connection an app holds, or why it holds none. */ held: Held | string; rows(): Promise<string[]>; /** Empties the table, from outside. */ empty(): Promise<unknown>; close(): Promise<unknown> };
 type Case = { name: string; subpath: string; dialect: Dialect; skip: string | false; sync?: true; open(): Promise<Open> };
 
 const SCHEMA = "create table t (id int primary key, name varchar(20) not null)";
@@ -37,6 +39,18 @@ function queries(dialect: Dialect) {
 }
 
 let databases = 0;
+/** A connection a pool lends until it is released. */
+const lent = (take: () => Promise<any>, say: (c: any, sql: string) => unknown): Held => async (use) => {
+  const c = await take();
+  try {
+    await use(c, (sql) => say(c, sql));
+  } finally {
+    await c.release();
+  }
+};
+/** The client itself, which is one connection. */
+const itself = (c: any, say: (sql: string) => unknown): Held => (use) => use(c, say);
+const LENDS = "each statement runs on a connection the client picks";
 const pg = (name: string, subpath: string, make: (url: string) => Promise<Omit<Open, "rows" | "empty">>): Case => ({
   name, subpath, dialect: "postgres", skip: pgLive,
   async open() {
@@ -71,23 +85,29 @@ const PGLITE = createRequire(join(DRIVERS, "x.js"));
 const CASES: Case[] = [
   pg("pg", "pg", async (url) => {
     const pool = new (driver("pg").Pool)({ connectionString: url, max: 2 });
-    return { client: pool, connection: () => pool.connect(), close: () => pool.end() };
+    return { client: pool, held: lent(() => pool.connect(), (c, sql) => c.query(sql)), close: () => pool.end() };
   }),
   pg("postgres.js", "postgres", async (url) => {
     const sql = driver("postgres")(url, { max: 2, onnotice() {} });
-    return { client: sql, close: () => sql.end() };
+    return { client: sql, held: lent(() => sql.reserve(), (c, text) => c.unsafe(text)), close: () => sql.end() };
   }),
   pg("pg-promise", "pg-promise", async (url) => {
     const db = driver("pg-promise")({ noWarnings: true })(url);
-    return { client: db, close: () => db.$pool.end() };
+    return { client: db, held: (use) => db.task((t: any) => use(t, (sql) => t.none(sql))), close: () => db.$pool.end() };
+  }),
+  pg("Slonik", "slonik", async (url) => {
+    const { createPool, sql } = await import("slonik");
+    const pool = await createPool(url, { maximumPoolSize: 2 });
+    const raw = (text: string) => sql.unsafe(Object.freeze(Object.assign([text], { raw: Object.freeze([text]) })) as unknown as TemplateStringsArray);
+    return { client: pool, held: (use) => pool.connect((c) => use(c, (text) => c.query(raw(text)))), close: () => pool.end() };
   }),
   pg("Knex on pg", "knex", async (url) => {
     const knex = driver("knex")({ client: "pg", connection: url });
-    return { client: knex, close: () => knex.destroy() };
+    return { client: knex, held: LENDS, close: () => knex.destroy() };
   }),
   pg("Drizzle over pg", "pg", async (url) => {
     const pool = new (driver("pg").Pool)({ connectionString: url, max: 2 });
-    return { client: driver("drizzle-orm/node-postgres").drizzle({ client: pool }), close: () => pool.end() };
+    return { client: driver("drizzle-orm/node-postgres").drizzle({ client: pool }), held: LENDS, close: () => pool.end() };
   }),
   {
     name: "PGlite", subpath: "pglite", dialect: "postgres", skip: false,
@@ -95,47 +115,47 @@ const CASES: Case[] = [
       const { PGlite } = await import(PGLITE.resolve("@electric-sql/pglite").replace(/\.cjs$/, ".js"));
       const db = new PGlite();
       await db.exec(SCHEMA);
-      return { client: db, rows: async () => (await db.query("select name from t order by id")).rows.map((r: any) => r.name), empty: () => db.exec("delete from t"), close: () => db.close() };
+      return { client: db, held: itself(db, (sql) => db.exec(sql)), rows: async () => (await db.query("select name from t order by id")).rows.map((r: any) => r.name), empty: () => db.exec("delete from t"), close: () => db.close() };
     },
   },
   my("mysql2", "mysql2", async (url) => {
     const pool = driver("mysql2/promise").createPool({ uri: url, connectionLimit: 2 });
-    return { client: pool, connection: () => pool.getConnection(), close: () => pool.end() };
+    return { client: pool, held: lent(() => pool.getConnection(), (c, sql) => c.query(sql)), close: () => pool.end() };
   }),
   my("mysql2's callback API", "mysql2", async (url) => {
     const pool = driver("mysql2").createPool({ uri: url, connectionLimit: 2 });
-    return { client: pool, close: () => new Promise((resolve) => pool.end(resolve)) };
+    return { client: pool, held: lent(() => new Promise((resolve, reject) => pool.getConnection((e: unknown, c: any) => (e ? reject(e) : resolve(c)))), (c, sql) => c.promise().query(sql)), close: () => new Promise((resolve) => pool.end(resolve)) };
   }),
   my("mysql2 through Hyperdrive", "mysql2-hyperdrive", async (url) => {
     const pool = driver("mysql2/promise").createPool({ uri: url, connectionLimit: 2 });
-    return { client: pool, connection: () => pool.getConnection(), close: () => pool.end() };
+    return { client: pool, held: lent(() => pool.getConnection(), (c, sql) => c.query(sql)), close: () => pool.end() };
   }),
   my("mariadb", "mariadb", async (url) => {
     const pool = driver("mariadb").createPool(url.replace("mysql:", "mariadb:") + "?connectionLimit=2");
-    return { client: pool, connection: () => pool.getConnection(), close: () => pool.end() };
+    return { client: pool, held: lent(() => pool.getConnection(), (c, sql) => c.query(sql)), close: () => pool.end() };
   }),
   my("Knex on mysql2", "knex", async (url) => {
     const knex = driver("knex")({ client: "mysql2", connection: url });
-    return { client: knex, close: () => knex.destroy() };
+    return { client: knex, held: LENDS, close: () => knex.destroy() };
   }),
   lite("better-sqlite3", "better-sqlite3", async (file) => {
     const db = new (driver("better-sqlite3"))(file);
-    return { client: db, close: async () => db.close() };
+    return { client: db, held: itself(db, (sql) => db.exec(sql)), close: async () => db.close() };
   }, true),
   lite("node:sqlite", "node-sqlite", async (file) => {
     const db = new DatabaseSync(file);
-    return { client: db, close: async () => db.close() };
+    return { client: db, held: itself(db, (sql) => db.exec(sql)), close: async () => db.close() };
   }, true),
   lite("Drizzle over better-sqlite3", "better-sqlite3", async (file) => {
     const db = new (driver("better-sqlite3"))(file);
-    return { client: driver("drizzle-orm/better-sqlite3").drizzle({ client: db }), close: async () => db.close() };
+    return { client: driver("drizzle-orm/better-sqlite3").drizzle({ client: db }), held: itself(driver("drizzle-orm/better-sqlite3").drizzle({ client: db }), (sql) => db.exec(sql)), close: async () => db.close() };
   }, true),
   {
     name: "sql.js", subpath: "sql.js", dialect: "sqlite", skip: false, sync: true,
     async open() {
       const db = new (await driver("sql.js")()).Database();
       db.exec(SCHEMA);
-      return { client: db, rows: async () => (db.exec("select name from t order by id")[0]?.values ?? []).map((r: any) => r[0]), empty: async () => db.exec("delete from t"), close: async () => db.close() };
+      return { client: db, held: itself(db, (sql) => db.exec(sql)), rows: async () => (db.exec("select name from t order by id")[0]?.values ?? []).map((r: any) => r[0]), empty: async () => db.exec("delete from t"), close: async () => db.close() };
     },
   },
   {
@@ -143,25 +163,25 @@ const CASES: Case[] = [
     async open() {
       const db = new (await sqliteWasm()).oo1.DB(":memory:");
       db.exec(SCHEMA);
-      return { client: db, rows: async () => db.selectObjects("select name from t order by id").map((r: any) => r.name), empty: async () => db.exec("delete from t"), close: async () => db.close() };
+      return { client: db, held: itself(db, (sql) => db.exec(sql)), rows: async () => db.selectObjects("select name from t order by id").map((r: any) => r.name), empty: async () => db.exec("delete from t"), close: async () => db.close() };
     },
   },
   lite("sqlite3", "sqlite3", async (file) => {
     const db = new (driver("sqlite3").Database)(file);
-    return { client: db, close: () => new Promise((resolve) => db.close(resolve)) };
+    return { client: db, held: itself(db, (sql) => new Promise<void>((resolve, reject) => db.exec(sql, (e: unknown) => (e ? reject(e) : resolve())))), close: () => new Promise((resolve) => db.close(resolve)) };
   }),
   lite("sqlite", "sqlite", async (file) => {
     const db = await driver("sqlite").open({ filename: file, driver: driver("sqlite3").Database });
-    return { client: db, close: () => db.close() };
+    return { client: db, held: itself(db, (sql) => db.exec(sql)), close: () => db.close() };
   }),
   lite("Knex on better-sqlite3", "knex", async (file) => {
     const knex = driver("knex")({ client: "better-sqlite3", connection: { filename: file }, useNullAsDefault: true });
-    return { client: knex, close: () => knex.destroy() };
+    return { client: knex, held: LENDS, close: () => knex.destroy() };
   }),
   lite("@libsql/client", "libsql", async (file) => {
     const { createClient } = await import(PGLITE.resolve("@libsql/client").replace("lib-cjs", "lib-esm"));
     const client = createClient({ url: `file:${file}` });
-    return { client, close: async () => client.close() };
+    return { client, held: LENDS, close: async () => client.close() };
   }),
   {
     // Turso's engine keeps a file to one process and reads no other's writes, so its own database is the reader.
@@ -170,10 +190,12 @@ const CASES: Case[] = [
       const { connect } = await import(PGLITE.resolve("@tursodatabase/database"));
       const db = await connect(":memory:");
       await db.exec(SCHEMA);
-      return { client: db, rows: async () => (await db.all("select name from t order by id")).map((r: any) => r.name), empty: () => db.exec("delete from t"), close: () => db.close() };
+      return { client: db, held: itself(db, (sql) => db.exec(sql)), rows: async () => (await db.all("select name from t order by id")).map((r: any) => r.name), empty: () => db.exec("delete from t"), close: () => db.close() };
     },
   },
 ];
+
+const named = (name: string): Case => CASES.find((c) => c.name === name)!;
 
 type Own = Case & Open & { db: any; q: any; reylo: any };
 type Check = { what: string; run(own: Own): Promise<void>; only: (c: Case) => boolean };
@@ -252,7 +274,9 @@ each("a failed statement the callback goes on past: after try() the transaction 
     }
     const error = await failed(run);
     assert.ok(error instanceof TransactionError, String(error));
-    assert.match(String((error.cause as Error).message), /duplicate key/);
+    // Slonik wraps pg's own error.
+    const cause = error.cause as Error & { cause?: Error };
+    assert.match(`${cause.message} ${cause.cause?.message}`, /duplicate key/);
   }
   assert.deepEqual(await rows(), dialect === "postgres" ? ["a", "n2"] : ["a", "n2", "n3"]);
 });
@@ -330,42 +354,44 @@ each("a call on the transaction around, from inside the one it waits for, is ref
   assert.deepEqual(await rows(), ["c", "d"]);
 }, (c) => !c.sync);
 
-each("on one connection, a call made while a transaction is open waits for it, and no rollback undoes it", async ({ reylo, client, connection, q, rows }) => {
-  const own = connection ? await connection() : client;
-  const db = reylo(own), other = reylo(own);
-  try {
+each("on one connection, a call made while a transaction is open waits for it, and no rollback undoes it", async ({ reylo, held, q, rows }) => {
+  if (typeof held === "string") return;
+  await held(async (own) => {
+    const db = reylo(own), other = reylo(own);
     const work = db.transaction(async (tx: any) => { await tx.run(q.add, { id: 1, name: "undone" }); await sleep(5); throw boom; });
     await Promise.all([assert.rejects(work, boom), other.run(q.add, { id: 2, name: "kept" }), db.transaction((tx: any) => tx.run(q.add, { id: 3, name: "too" }))]);
     assert.deepEqual(await rows(), ["kept", "too"]);
-  } finally {
-    if (connection) own.release();
-  }
-}, (c) => !c.sync && ["pg", "mysql2", "mariadb", "mysql2 through Hyperdrive", "PGlite", "sqlite3", "sqlite", "Turso"].includes(c.name));
+  });
+}, (c) => !c.sync);
 
-each("a connection in a transaction of the app's own gets one inside it, which the app's rollback undoes", async ({ reylo, client, connection, q, rows, dialect, sync }) => {
-  const own = connection ? await connection() : client;
-  const say = (sql: string) => (own.query ?? own.exec).call(own, sql);
-  const db = reylo(own);
-  try {
+each("a connection in a transaction of the app's own gets one inside it, which the app's rollback undoes", async ({ reylo, held, client, q, rows, dialect }) => {
+  if (typeof held === "string") return;
+  await held(async (own, say) => {
+    const db = reylo(own), outside = own !== client;
     await say("begin");
-    await db.transaction(sync ? (tx: any) => tx.run(q.add, { id: 1, name: "a" }) : (tx: any) => tx.run(q.add, { id: 1, name: "a" }));
-    assert.deepEqual(dialect === "sqlite" ? [] : await rows(), [], "nothing is committed yet");
-    await failed(() => db.transaction((tx: any) => { const r = tx.run(q.add, { id: 1, name: "again" }); return r; }));
-    await db.run(q.add, { id: 2, name: "b" });
+    await db.run(q.add, { id: 1, name: "a" });
+    assert.equal(await db.transaction((tx: any) => tx.run(q.add, { id: 2, name: "b" })), undefined);
+    if (outside) assert.deepEqual(await rows(), [], "nothing is committed yet");
+    await failed(() => db.transaction((tx: any) => tx.run(q.add, { id: 1, name: "again" })));
+    await db.run(q.add, { id: 3, name: "c" });
     await say("rollback");
-    assert.deepEqual(await rows(), []);
+    assert.deepEqual(await rows(), [], "the app's rollback undoes everything since its begin");
+    // The same in a commit, and with one inside the one inside it.
     await say("begin");
-    await db.transaction((tx: any) => tx.run(q.add, { id: 3, name: "c" }));
+    await (dialect === "sqlite" && !(db.run(q.get, { id: 1 }) instanceof Promise)
+      ? db.transaction((tx: any) => tx.transaction((deep: any) => deep.run(q.add, { id: 4, name: "d" })))
+      : db.transaction(async (tx: any) => void (await tx.transaction((deep: any) => deep.run(q.add, { id: 4, name: "d" })))));
     await say("commit");
-    assert.deepEqual(await rows(), ["c"]);
-  } finally {
-    if (connection) own.release();
-  }
-}, (c) => ["pg", "mysql2", "mariadb", "mysql2 through Hyperdrive", "better-sqlite3", "node:sqlite"].includes(c.name));
+    assert.deepEqual(await rows(), ["d"]);
+    // And outside one, a transaction commits by itself.
+    await db.transaction((tx: any) => tx.run(q.add, { id: 5, name: "e" }));
+    assert.deepEqual(await rows(), ["d", "e"]);
+  });
+});
 
 test("pg: a commit Postgres answers with a rollback is an error, where the app's own statement failed on the connection", { skip: pgLive }, async () => {
   const { reylo } = await import("../src/adapters/pg.ts");
-  const c = CASES[0]!, own = await c.open(), q = queries("postgres");
+  const c = named("pg"), own = await c.open(), q = queries("postgres");
   try {
     let client: any;
     own.client.on("acquire", (got: any) => (client = got));
@@ -390,8 +416,8 @@ test("pg: one connection to Aurora DSQL, which takes no savepoint, runs a transa
       async query(q: string | { text: string; types: { getTypeParser(oid: number, format: string): unknown } }) {
         const text = typeof q === "string" ? q : q.text;
         sent.push(text.split(" ")[0]!);
-        if (text.startsWith("savepoint")) throw Object.assign(new Error("unsupported statement: Savepoint"), { code: "0A000" });
-        if (open) throw Object.assign(new Error("current transaction is aborted"), { code: "25P02" });
+        if (text.startsWith("savepoint")) throw Object.assign(new Error("unsupported statement: Savepoint"), { code: "0A000", severity: "ERROR" });
+        if (open) throw Object.assign(new Error("current transaction is aborted"), { code: "25P02", severity: "ERROR" });
         if (typeof q !== "string") q.types.getTypeParser(23, "text");
         return { rows: [], fields: [] };
       },
@@ -403,11 +429,10 @@ test("pg: one connection to Aurora DSQL, which takes no savepoint, runs a transa
   }
 });
 
-for (const [name, subpath, at] of [["mysql2", "mysql2", 6], ["mariadb", "mariadb", 9]] as const) {
-  test(`${name}: a deadlock ends the whole transaction, so nothing after it commits by itself`, { skip: mysqlLive }, async () => {
+for (const subpath of ["mysql2", "mariadb"]) {
+  test(`${subpath}: a deadlock ends the whole transaction, so nothing after it commits by itself`, { skip: mysqlLive }, async () => {
     const { reylo } = await import(`../src/adapters/${subpath}.ts`);
-    const c = CASES[at]!, own = await c.open(), q = queries("mysql") as any;
-    assert.equal(c.name, name);
+    const c = named(subpath), own = await c.open(), q = queries("mysql") as any;
     const touch = defineQuery<{ id: number }, never, "none", "mysql">({ dialect: "mysql", source: "touch.sql", sql: "update t set name = concat(name, '+') where id = ?", params: ["id"], columns: [], cardinality: "none" });
     const db = reylo(own.client);
     try {

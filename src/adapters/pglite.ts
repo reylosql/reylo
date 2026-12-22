@@ -2,7 +2,8 @@
 import { adapt, under, type Kind } from "../adapter.ts";
 import type { AsyncTransaction, Drizzle } from "../adapter-types.ts";
 import { pglite as driver } from "../drivers-postgres.ts";
-import { nest, postgres } from "../postgres-kind.ts";
+import type { AnyClient } from "../definition.ts";
+import { beginOrNest, nest, postgres } from "../postgres-kind.ts";
 
 /** A PGlite database, or the transaction its `transaction()` gives. */
 export type Client = { query(text: string, params?: any[], options?: any): Promise<{ rows: unknown[] }>; exec(text: string): Promise<unknown> };
@@ -10,7 +11,9 @@ export type Client = { query(text: string, params?: any[], options?: any): Promi
 const kind: Kind = {
   ...postgres,
   driver,
-  begin: (c, f, gone) => (typeof c.transaction === "function" ? c.transaction(f) : kind.nest!(c, f, gone)),
+  // Its own transaction keeps the database's other calls waiting, where a `begin` alone lets them
+  // in. The transaction it gives has no table of the types the instance parses, so it is given one.
+  begin: (c, f, gone) => beginOrNest((sql) => c.exec(sql), () => f(c), gone, () => c.transaction((tx: AnyClient) => f(Object.assign(tx, { parsers: c.parsers })))),
   nest: (c, f, gone) => nest((sql) => c.exec(sql), () => f(c), gone),
 };
 
@@ -26,4 +29,4 @@ export type Transaction = AsyncTransaction<"postgres">;
  * const user = await db.run(getUser, { id: 1 });
  * ```
  */
-export const reylo = (client: Client | Drizzle<Client>): Reylo => adapt(kind, under(client));
+export const reylo = (client: Client | Drizzle<Client, "postgres">): Reylo => adapt(kind, under(client));

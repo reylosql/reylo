@@ -21,4 +21,4 @@ export type Transaction = SyncTransaction<"sqlite">;
  * const user = db.run(getUser, { id: 1 });
  * ```
  */
-export const reylo = (client: Client | Drizzle<Client>): Reylo => adaptSync(kind, under(client));
+export const reylo = (client: Client | Drizzle<Client, "sync">): Reylo => adaptSync(kind, under(client));

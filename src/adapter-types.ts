@@ -72,5 +72,12 @@ export interface SyncTransaction<D extends Dialect> extends Takes<D> {
   transaction<T>(f: (tx: SyncTransaction<D>) => T extends PromiseLike<unknown> ? never : T): T;
 }
 
-/** A Drizzle database over the driver's client, or a transaction it hands out. */
-export type Drizzle<Client> = { readonly $client: Client } | { rollback(): never; select(...args: any[]): unknown };
+/** The transactions Drizzle hands out, told apart by what each database's class alone has; `sync` is of a SQLite driver that answers at once. */
+type DrizzleTransactions = {
+  postgres: { rollback(): never; setTransaction(config: any): Promise<unknown> };
+  mysql: { rollback(): never; execute(query: any): unknown; setTransaction?: never; get?: never };
+  sqlite: { rollback(): never; get(query: any): unknown; all(query: any): PromiseLike<unknown> };
+  sync: { rollback(): never; get(query: any): unknown; all(query: any): unknown[] };
+};
+/** A Drizzle database over the driver's client, or a transaction it hands out on `Of`, the driver's database. */
+export type Drizzle<Client, Of extends keyof DrizzleTransactions> = { readonly $client: Client } | DrizzleTransactions[Of];

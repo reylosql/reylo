@@ -228,7 +228,10 @@ export const tursoBatch = (c: AnyClient): Batcher<"sqlite"> => ({
     finite(q, bound, "which the batch() of Turso's @tursodatabase/database refuses: run this query alone, inside db.transactionAsync().");
     return { readOnly: q.readOnly, statement: { sql: sent(q, bound.text), args: bound.values } };
   },
-  run: async (statements) => c.batch((statements as Batched[]).map((s) => s.statement), { mode: mode(statements as Batched[]), raw: true }),
+  async run(statements) {
+    if (typeof c.batch !== "function") throw new TypeError("This @tursodatabase/database has no batch(), which it has from 0.7.0: run the queries in db.transaction().");
+    return c.batch((statements as Batched[]).map((s) => s.statement), { mode: mode(statements as Batched[]), raw: true });
+  },
   rows: (q, r: any) => read(q, r.rows, () => r.columns),
 });
 

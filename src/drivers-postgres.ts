@@ -249,8 +249,11 @@ async function onPgPromise(db: AnyClient, q: Q, bound: Bound): Promise<unknown[]
   return asking(q, bound, db, async (text) => (await ask(text, undefined, asText)).rows, (types) => ask(sent(q, bound.text), bound.values, types));
 }
 
-/** The built-in types PGlite parses itself, and its parsers for their arrays: the one that runs a statement is asked to keep each value's text. */
-const PGLITE_TYPES = [16, 17, 20, 21, 23, 26, 114, 199, 700, 701, 1000, 1001, 1005, 1007, 1016, 1021, 1022, 1028, 1082, 1114, 1115, 1182, 1184, 1185, 1231, 3802, 3807];
+/** The built-in types PGlite parses itself, and every built-in array, which it parses too: the one that runs a statement is asked to keep each value's text. */
+const PGLITE_TYPES = [
+  16, 17, 20, 21, 23, 26, 114, 700, 701, 1082, 1114, 1184, 3802, 143, 199, 629, 651, 719, 775, 791, 1000, 1001, 1002, 1003, 1005, 1007, 1009, 1014, 1015, 1016, 1017, 1018, 1019, 1020, 1021, 1022, 1027, 1028, 1040, 1041, 1115,
+  1182, 1183, 1185, 1187, 1231, 1270, 1561, 1563, 2951, 3643, 3645, 3807, 3905, 3907, 3909, 3911, 3913, 3927, 4073,
+];
 
 /** PGlite and its transactions. */
 export const pglite: Driver<"postgres"> = {
@@ -261,8 +264,9 @@ export const pglite: Driver<"postgres"> = {
 };
 
 async function onPglite(db: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
-  // Every type the instance has a parser for, the app's own included. A transaction has no table to
-  // read, so there an array of a type the database created comes as an array of its elements' texts.
+  // Every type the instance has a parser for, the app's own included. A transaction the app opened
+  // has no table to read, so there an array of a type the database created comes as an array of its
+  // elements' texts.
   const parsers = Object.fromEntries([...PGLITE_TYPES, ...Object.keys(db.parsers ?? {})].map((oid) => [oid, keepText]));
   const ask = async (text: string, values: unknown[]) => {
     const { rows, fields } = await db.query(text, values, { rowMode: "array", parsers });
@@ -319,7 +323,8 @@ export const slonik: Driver<"postgres"> = {
   run: onSlonik,
 };
 
-async function onSlonik(c: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
+/** A statement as Slonik's tag writes one, whose values its parsers leave the server's text. */
+export function slonikToken(c: AnyClient, sql: string, values: unknown[] = []): object {
   // The settings a pool names on `configuration` and its connections and transactions on `clientConfiguration` (not in Slonik's types).
   const settings = c.configuration ?? c.clientConfiguration;
   // Refused before the statement runs, since a write that committed and then reported an error invites a retry.
@@ -330,10 +335,14 @@ async function onSlonik(c: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
   const names = [...new Set([...SLONIK_TEXT, ...(settings?.typeParsers ?? []).map((p: { name: string }) => p.name)])];
   let tag = slonikTags.get(names.join());
   if (!tag) slonikTags.set(names.join(), (tag = appPackage<{ createSqlTag(options: object): SlonikTag }>("slonik", "Reylo runs a query on Slonik with a sql tag from the app's own slonik package").createSqlTag({ typeParsers: names.map((name) => ({ name, parse: keepText })) })));
+  const token = tag.unsafe(EMPTY_TEMPLATE);
+  if (token.typeParsers === undefined) throw new TypeError("Reylo cannot run on this Slonik: its sql tag takes no type parsers per query (createSqlTag's typeParsers option), so its pool's parsers would turn numeric, timestamp and interval values into lossy numbers. Upgrade slonik to 49.12.0 or later.");
+  return Object.freeze({ ...token, sql, values });
+}
+
+async function onSlonik(c: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
   const ask = async (sql: string, values: unknown[]) => {
-    const token = tag.unsafe(EMPTY_TEMPLATE);
-    if (token.typeParsers === undefined) throw new TypeError("Reylo cannot run on this Slonik: its sql tag takes no type parsers per query (createSqlTag's typeParsers option), so its pool's parsers would turn numeric, timestamp and interval values into lossy numbers. Upgrade slonik to 49.12.0 or later.");
-    const { rows, fields } = (await c.query(Object.freeze({ ...token, sql, values }))) as { rows: Record<string, unknown>[]; fields: { name: string; dataTypeId: number }[] };
+    const { rows, fields } = (await c.query(slonikToken(c, sql, values))) as { rows: Record<string, unknown>[]; fields: { name: string; dataTypeId: number }[] };
     // pg parses an array's text into an array of its elements' texts, which is written back as the server had it.
     const text = (v: unknown, oid: number, name: string): string | null => {
       const rounded = (e: unknown): boolean => (Array.isArray(e) ? e.some(rounded) : e !== null && e !== undefined && typeof e !== "string");

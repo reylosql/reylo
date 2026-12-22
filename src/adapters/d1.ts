@@ -20,7 +20,7 @@ export interface Reylo extends Runner<"sqlite">, Batches<"sqlite"> {}
  * const user = await db.run(getUser, { id: 1 });
  * ```
  */
-export function reylo(client: Client | Drizzle<Client>): Reylo {
+export function reylo(client: Client | Drizzle<Client, "sqlite">): Reylo {
   const c = under(client);
   return adapt(kind, c, (queries) => batched(driver, c, d1Batch(c), queries));
 }

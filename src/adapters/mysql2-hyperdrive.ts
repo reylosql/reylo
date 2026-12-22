@@ -16,4 +16,4 @@ export type { Client, Reylo, Transaction };
  * const user = await db.run(getUser, { id: 1 });
  * ```
  */
-export const reylo = (client: Client | Drizzle<Client>): Reylo => adapt(mysql2Kind(mysql2Text), under(client));
+export const reylo = (client: Client | Drizzle<Client, "mysql">): Reylo => adapt(mysql2Kind(mysql2Text), under(client));

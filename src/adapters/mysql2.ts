@@ -5,7 +5,7 @@ import { mysql2 } from "../drivers-mysql.ts";
 import { mysql2Kind } from "../mysql-kind.ts";
 
 /** A `mysql2` pool or connection, from `mysql2/promise` or `mysql2`. */
-export type Client = { execute(...args: any[]): unknown; query(...args: any[]): unknown; format(sql: string, values?: any): string };
+export type Client = { execute(...args: any[]): unknown; query(...args: any[]): unknown; batch?: never };
 
 /** Reylo on a `mysql2` pool or connection. */
 export interface Reylo extends AsyncTransaction<"mysql"> {}
@@ -19,4 +19,4 @@ export type Transaction = AsyncTransaction<"mysql">;
  * const user = await db.run(getUser, { id: 1 });
  * ```
  */
-export const reylo = (client: Client | Drizzle<Client>): Reylo => adapt(mysql2Kind(mysql2), under(client));
+export const reylo = (client: Client | Drizzle<Client, "mysql">): Reylo => adapt(mysql2Kind(mysql2), under(client));

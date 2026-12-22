@@ -24,4 +24,4 @@ export type Transaction = AsyncTransaction<"postgres">;
  * const user = await db.run(getUser, { id: 1 });
  * ```
  */
-export const reylo = (client: Client | Drizzle<Client>): Reylo => adapt(kind, under(client));
+export const reylo = (client: Client | Drizzle<Client, "postgres">): Reylo => adapt(kind, under(client));

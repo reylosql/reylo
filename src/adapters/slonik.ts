@@ -1,15 +1,17 @@
 // reylo/slonik: Slonik's pool, connections and transactions.
 import { adapt, type Around, type Kind } from "../adapter.ts";
 import type { AsyncTransaction } from "../adapter-types.ts";
-import { slonik as driver } from "../drivers-postgres.ts";
-import { postgres } from "../postgres-kind.ts";
+import { slonik as driver, slonikToken } from "../drivers-postgres.ts";
+import type { AnyClient } from "../definition.ts";
+import { beginOrNest, postgres } from "../postgres-kind.ts";
 
 /** A Slonik pool, connection or transaction. */
 export type Client = { maybeOneFirst(...args: any[]): unknown; anyFirst(...args: any[]): unknown; transaction(...args: any[]): Promise<any> };
 
-/** Slonik's own transaction, which inside another one is a savepoint. */
-const around: Around = (c, f) => c.transaction(f);
-const kind: Kind = { ...postgres, driver, pool: (c) => typeof c.end === "function", begin: around, nest: around };
+const pool = (c: AnyClient) => typeof c.end === "function";
+/** Slonik's own transaction, which inside another of its own is a savepoint. A connection may be in one the app opened itself. */
+const around: Around = (c, f, gone) => (pool(c) || c.transactionId ? c.transaction(f) : beginOrNest((sql) => c.query(slonikToken(c, sql)), () => f(c), gone, () => c.transaction(f)));
+const kind: Kind = { ...postgres, driver, pool, begin: around, nest: around };
 
 /** Reylo on a Slonik pool. */
 export interface Reylo extends AsyncTransaction<"postgres"> {}

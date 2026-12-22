@@ -25,16 +25,22 @@ export const mysql = (say: Say) =>
 
 /** A transaction on a connection `take` checks out of a pool, given back or destroyed after, or on one the app holds. */
 const mysqlTransaction = (say: Say, pool: (c: AnyClient) => boolean, take: (c: AnyClient) => Promise<AnyClient>): Around => async (c, f, gone) => {
-  if (pool(c)) {
-    const own = await take(c);
-    let broken = false;
-    try {
-      return await between((sql) => say(own, sql), TRANSACTION, () => f(own), gone, () => (broken = true));
-    } finally {
-      broken ? own.destroy() : await own.release();
-    }
+  if (!pool(c)) return beginOrNest(say)(c, f, gone);
+  const own = await take(c);
+  let broken = false;
+  try {
+    return await between((sql) => say(own, sql), TRANSACTION, () => f(own), gone, () => (broken = true));
+  } finally {
+    broken ? own.destroy() : await own.release();
   }
-  // MySQL's `begin` commits a transaction the connection is in already. It keeps a savepoint only inside one, so asking for one back tells.
+};
+
+/**
+ * A transaction on a connection the app holds, which may be in one of its own already: MySQL's
+ * `begin` would commit that one. The server keeps a savepoint only inside a transaction, so asking
+ * for one back tells.
+ */
+export const beginOrNest = (say: Say): Around => async (c, f, gone) => {
   const [start, , back, end] = savepoint();
   await say(c, start!);
   let inside = true;

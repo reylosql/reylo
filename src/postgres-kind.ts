@@ -20,17 +20,19 @@ export const begin = <T>(say: Say, f: () => Promise<T>, gone: () => boolean, bro
 export const nest = <T>(say: Say, f: () => Promise<T>, gone: () => boolean): Promise<T> => between(say, savepoint(), f, gone);
 
 /**
- * `f` in a transaction on a connection the app holds, which may be in one of its own already:
- * Postgres takes a savepoint only there (25P01), and Aurora DSQL takes none at all (0A000), where a
- * transaction already open has failed with it, so the `begin` after it is refused.
+ * `f` in a transaction on a connection the app holds, which may be in one of its own already, where
+ * the driver's own transaction would send a `begin` Postgres ignores and then commit the app's. The
+ * server alone knows: it takes a savepoint only inside a transaction (25P01). Outside one, `own`
+ * opens it. Aurora DSQL takes no savepoint at all (0A000), and refuses the `begin` after one inside
+ * a transaction, which the refused savepoint has failed.
  */
-export async function beginOrNest<T>(say: Say, f: () => Promise<T>, gone: () => boolean): Promise<T> {
+export async function beginOrNest<T>(say: Say, f: () => Promise<T>, gone: () => boolean, own = () => begin(say, f, gone, () => {})): Promise<T> {
   const [start, ...rest] = savepoint();
   try {
     await say(start!);
   } catch (error) {
-    if (!["25P01", "0A000"].includes((error as { code?: any })?.code)) throw error;
-    return begin(say, f, gone, () => {});
+    if (!["25P01", "0A000"].includes(String(readPostgresError(error)?.code))) throw error;
+    return own();
   }
   return between(say, [undefined, ...rest], f, gone);
 }
