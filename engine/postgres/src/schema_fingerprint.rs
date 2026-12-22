@@ -99,6 +99,7 @@ fn eq(a: &str, b: &str) -> String {
 }
 
 /// The settings of the session's own that the fingerprint holds, its `v` row.
+#[doc(hidden)]
 pub const SETTINGS: [&str; 5] = ["server_version_num", "search_path", "standard_conforming_strings", "backslash_quote", "DateStyle"];
 
 fn setting(name: &str) -> String {
