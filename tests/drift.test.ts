@@ -568,20 +568,48 @@ test("Bun.sql on Postgres before 1.4.4, which names a result's columns only as i
   await assert.rejects(answering({ c: "C", d: "D" }), /The result has none of the statement's columns \(a, b\): it has c, d\./);
 });
 
-test("a column added in the place of one a migration removed, under select *, is not read as that one, and an expression the server names as it likes is read by its place", { skip: mysqlLive, timeout: 60_000 }, async () => {
-  const text = { type: { kind: "string", label: "text" }, kind: "text" };
-  const star = (dialect: "mysql" | "sqlite") => defineQuery({ dialect, sql: "select * from people", params: [], columns: [["id", "int"], ["nick", "text"]], cardinality: "one" });
-  const own = await mysqlDatabase("reylo_drift_place", "create table people (id int primary key, city varchar(20)); insert into people values (1, 'Paris')");
+test("a column added in the place of one a migration removed, under select *, is not read as that one, whatever either is named, and an expression the server names as it likes is read by its place beside it", { skip: mysqlLive, timeout: 60_000 }, async () => {
+  const own = await mysqlDatabase("reylo_drift_place");
   const conn = await driver("mysql2/promise").createConnection(own.url);
   const db = new DatabaseSync(":memory:");
-  db.exec("create table people (id integer primary key, city text); insert into people values (1, 'Paris')");
+  // node:sqlite's rows as arrays, and as the objects it builds before it had them.
+  const objects = { prepare: (sql: string) => new Proxy(db.prepare(sql), { get: (st: any, key) => (key === "setReturnArrays" ? undefined : typeof st[key] === "function" ? st[key].bind(st) : st[key]) }), exec: (sql: string) => db.exec(sql) };
+  const query = (dialect: "mysql" | "sqlite", sql: string, columns: [string, string][], x?: string) =>
+    defineQuery({ dialect, sql, marks: x ? [[sql.indexOf("?"), sql.indexOf("?") + 1]] : [], params: x ? ["x"] : [], ...(x && { inputs: { x: { type: { kind: "string", label: "text" }, kind: "text", nullable: false } as never } }), columns, cardinality: "one" });
   try {
-    assert.deepEqual(await on(conn).run(star("mysql")), { id: 1, nick: undefined });
-    assert.deepEqual(await on(db).run(star("sqlite")), { id: 1, nick: undefined });
-    // Written into the text, a value is part of the name MySQL gives an expression.
-    const sql = "select id, concat(?, city) from people", at = sql.indexOf("?");
-    const greeting = defineQuery({ dialect: "mysql", sql, marks: [[at, at + 1]], params: ["x"], inputs: { x: { ...text, nullable: false } as never }, columns: [["id", "int"], ["concat(?, city)", "text"]], cardinality: "one" });
-    assert.deepEqual(await on(through(conn, "mysql2-hyperdrive")).run(greeting, { x: "to " }), { id: 1, "concat(?, city)": "to Paris" });
+    let n = 0;
+    for (const [was, is] of [["nick", "city"], ["nick", "billing-code"], ["display name", "city"], ["display name", "billing-code"], ["nick", "crm.nick"], ["nick?", "city"]] as const) {
+      const table = `people_${++n}`, quoted = (q: string, name: string) => `${q}${name}${q}`;
+      const make = (q: string) => [`create table ${table} (id int primary key, ${quoted(q, is)} varchar(20))`, `insert into ${table} values (1, 'Paris')`];
+      for (const sql of make("`")) await conn.query(sql);
+      for (const sql of make('"')) db.exec(sql);
+      const columns: [string, string][] = [["id", "int"], [was, "text"]], star = `select * from ${table} where 'nick' <> id /* nick */`;
+      // The lost name elsewhere in the text, in a string or a comment, says nothing of it.
+      const where = `${was}, now ${is}`;
+      for (let i = 0; i < 2; i++) {
+        assert.deepEqual(await on(conn).run(query("mysql", star, columns)), { id: 1, [was]: undefined }, `mysql2: ${where}`);
+        assert.deepEqual(await on(db).run(query("sqlite", star, columns)), { id: 1, [was]: undefined }, `node:sqlite: ${where}`);
+        assert.deepEqual(await on(objects).run(query("sqlite", star, columns)), { id: 1, [was]: undefined }, `rows as objects: ${where}`);
+      }
+      // Written into the text, a value is part of the name MySQL gives an expression, which has no table behind it.
+      const hyper = () => on(through(conn, "mysql2-hyperdrive")), x = { x: "no. " };
+      const expression: [string, string] = ["concat(?, id)", "text"], concat = query("mysql", `select ${table}.*, concat(?, id) from ${table}`, [...columns, expression], "x");
+      assert.deepEqual(await hyper().run(concat, x), { id: 1, [was]: undefined, "concat(?, id)": "no. 1" }, `beside an expression: ${where}`);
+      // As many columns, one more before it and one fewer after.
+      const shifted = query("mysql", `select a.*, concat(?, a.id), b.* from ${table} a cross join (select id as qty from ${table}) b`, [["id", "int"], ["concat(?, a.id)", "text"], [was, "text"], ["qty", "int"]], "x");
+      assert.deepEqual(await hyper().run(shifted, x), { id: 1, "concat(?, a.id)": "no. 1", [was]: undefined, qty: 1 }, `shifted: ${where}`);
+      // Another expression that is new, under `*`, is one it can't be told from.
+      const computed = query("mysql", `select b.*, concat(?, b.id) from (select id, 5 + 1 from ${table}) b`, [["id", "int"], ["concat(?, b.id)", "text"]], "x");
+      await assert.rejects(async () => hyper().run(computed, x), /"concat\(\?, b\.id\)" is now named after the value and can't be told from the others: give it an alias/, `computed: ${where}`);
+      through(conn, "mysql2");
+      // mysql2 and mariadb keep the space after `true`, which stays its own beside a column that is gone, and one that is new.
+      const flagged = query("mysql", `select ${table}.*, true from ${table}`, [...columns, ["true", "bool"]]);
+      assert.deepEqual(await on(conn).run(flagged), { id: 1, [was]: undefined, true: true }, `beside a literal: ${where}`);
+      await conn.query(`alter table ${table} add column more int default 5`);
+      assert.deepEqual(await on(conn).run(flagged), { id: 1, [was]: undefined, true: true }, `beside a literal, and a column more: ${where}`);
+      assert.deepEqual(await hyper().run(concat, x), { id: 1, [was]: undefined, "concat(?, id)": "no. 1" }, `beside an expression, and a column more: ${where}`);
+      through(conn, "mysql2");
+    }
   } finally {
     await conn.end();
     db.close();

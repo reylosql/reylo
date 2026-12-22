@@ -577,3 +577,18 @@ test("SQL Server: a driver that writes a varchar as each character's low byte is
   }
   for (const [type, value] of [[text("varchar", "windows-1252"), "\u00e9\u00e0"], [text("varchar", "windows-1250"), "caf\u00e9"], [text("varchar", "windows-1257"), "caf\u00e9"], [text("text", "windows-1254"), "caf\u00e9"], [text("varchar", "IBM850"), "cafe"], [text("varchar", "utf-8"), "cafe"], [text("nvarchar"), "\u3042"]] as const) assert.deepEqual(await run(true, type, value), [value]);
 });
+
+test("SQL Server: a column added in the place of one a migration removed, under select *, is not read as that one, whatever either is named", { skip: sqlserverLive, timeout: 120_000 }, async () => {
+  const db = await sqlserverDatabase("reylo_sqlserver_place", "create table a (id int not null, city nvarchar(20)); insert into a values (1, 'Paris'); create table b (id int not null, [billing-code] nvarchar(20)); insert into b values (1, 'Paris')");
+  try {
+    for (const [table, was] of [["a", "nick"], ["b", "nick"], ["a", "display name"], ["b", "display name"]] as const) {
+      const star = defineQuery({ dialect: "sqlserver", sql: `select * from ${table}`, params: [], columns: [["id", "int"], [was, "text"]], cardinality: "one" });
+      for (let i = 0; i < 2; i++) assert.deepEqual(await on(db.pool).run(star), { id: 1, [was]: undefined }, `${was} from ${table}`);
+    }
+    // It names an expression with no alias as nothing.
+    const mixed = defineQuery({ dialect: "sqlserver", sql: "select a.*, upper(city) from a", params: [], columns: [["id", "int"], ["nick", "text"], ["", "text"]], cardinality: "one" });
+    assert.deepEqual(await on(db.pool).run(mixed), { id: 1, nick: undefined, "": "PARIS" });
+  } finally {
+    await db.drop();
+  }
+});

@@ -15,7 +15,8 @@ type Q = Statement<"mysql">;
 export const TIMESTAMP = 7, LONGLONG = 8, DATE = 10, TIME = 11, DATETIME = 12, JSON_TYPE = 245, GEOMETRY = 255;
 
 /** A result's column: its name, its protocol type, and how many fraction digits its times are to be written with, where the driver writes another number of them. */
-export type Field = { readonly name: string; readonly type: number; readonly digits?: number };
+/** A column of a result. `table` is the one it is read from, empty for an expression, and left out by a client that says nothing of it. */
+export type Field = { readonly name: string; readonly type: number; readonly digits?: number; readonly table?: string | undefined };
 
 /** Each type's own reader, for a statement defined by hand without its columns. */
 const BY_TYPE: Readonly<Record<number, Read>> = /* @__PURE__ */ (() => ({ [LONGLONG]: readBigInteger, [DATETIME]: readTimestamp, [TIMESTAMP]: readTimestamp, [JSON_TYPE]: readDocument }))();
@@ -28,6 +29,32 @@ function fraction(text: string, digits: number): string {
 
 /** Whether a column may hold a type that takes a conversion of Reylo's own: one the statement names, or any where it names none. */
 export const holds = (q: Q, ...types: number[]) => !q.row || q.oids?.some((t) => types.includes(t!)) === true;
+
+/** Whether a column's name is the text of an expression that holds a placeholder: MySQL names one with no alias after its own text, where a driver may have written the value. */
+const holdsValue = (q: Q, name: string): boolean => [...name.matchAll(/\?/g)].some((m) => (q.marks ? q.marks.some(([start]) => q.sql.startsWith(name, start - m.index)) : true));
+
+/**
+ * The names of a result's columns, each expression with no alias under the statement's own. MySQL
+ * may keep a space after one's name (`true ` in `select true , 1`), Vitess, in front of a
+ * PlanetScale database, writes it again its own way (`COUNT( * )` as `count(*)`), and a value a
+ * driver writes into the text is part of it. A column of a table is none of them, whatever its name.
+ */
+function namesOf(q: Q, fields: readonly Field[]): readonly string[] {
+  const mine = columnNames(q), names = fields.map((f) => f.name);
+  const lost = mine.filter((n) => !names.includes(n)), valued = lost.filter((n) => holdsValue(q, n));
+  if (!lost.length || (mine.length === names.length && mine.every((n, i) => n === names[i] || valued.includes(n)))) return lost.length ? mine : names;
+  const plain = (name: string, { table }: Field) => (table === "" ? name.replace(/\s/g, "").toLowerCase() : name.trimEnd());
+  let free = fields.flatMap((f, i) => (f.table || mine.includes(f.name) ? [] : [i]));
+  const take = (i: number, n: string) => ((names[i] = n), (free = free.filter((x) => x !== i)));
+  for (const n of lost) {
+    const i = free.find((i) => plain(names[i]!, fields[i]!) === plain(n, fields[i]!));
+    if (i !== undefined) take(i, n);
+  }
+  const left = valued.filter((n) => !names.includes(n));
+  if (left.length && left.length !== free.length) throw new DecodeError(`The result's columns have changed since the statement was built, and this driver writes each value into its text, so that "${left[0]}" is now named after the value and can't be told from the others: give it an alias, or build the statement again.`);
+  [...free].forEach((i, k) => left[k] !== undefined && take(i, left[k]!));
+  return names;
+}
 
 /**
  * The rows, each value first read by its column's type where only that says what it is: a BIGINT
@@ -43,8 +70,7 @@ export function read(q: Q, rows: unknown[][], fields: readonly Field[], parsed?:
     return timed || (type === TIME && digits < 7) ? [[i, (v: unknown) => (typeof v === "string" ? ((v = digits < 7 ? fraction(v, digits) : v), timed ? readTimestamp(v, "") : v) : v)] as const] : [];
   });
   for (const row of rows) for (const [i, fix] of fixes) if (row[i] !== null) row[i] = fix(row[i], fields[i]!.name);
-  const names = fields.map((f) => f.name);
-  return rowsOf(q, rows, fields.length ? names : undefined, "label", parsed, q.row ? undefined : { row: rowBy(q, names), read: fields.map((f) => BY_TYPE[f.type]) });
+  return rowsOf(q, rows, fields.length ? namesOf(q, fields) : undefined, false, parsed, q.row ? undefined : { row: rowBy(q, fields.map((f) => f.name)), read: fields.map((f) => BY_TYPE[f.type]) });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -94,8 +120,8 @@ async function onMysql2(m: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
 }
 
 /** mysql2's rows, a statement's that returns none being an object of its counts. `whole` says each time has its column's fraction digits. */
-export const mysql2Rows = (q: Q, rows: unknown, fields: { name: string; columnType: number; decimals: number }[] = [], whole: boolean) =>
-  read(q, Array.isArray(rows) ? rows : [], (fields ?? []).map((f) => ({ name: f.name, type: f.columnType, ...(!whole && f.decimals < 7 && { digits: f.decimals }) })));
+export const mysql2Rows = (q: Q, rows: unknown, fields: { name: string; columnType: number; decimals: number; orgTable?: string | undefined }[] = [], whole: boolean) =>
+  read(q, Array.isArray(rows) ? rows : [], (fields ?? []).map((f) => ({ name: f.name, type: f.columnType, table: f.orgTable, ...(!whole && f.decimals < 7 && { digits: f.decimals }) })));
 
 /** Whether an error is the server's refusal of a prepared statement, by its own message up to the first quote: past it stand the statement and the values. */
 const refusesPrepares = (e: any) => /^[^'"]*\bCOM_STMT_PREPARE\b/.test(e?.sqlMessage ?? e?.message);
@@ -120,13 +146,13 @@ export const isMariadb = (c: AnyClient) => typeof c.batch === "function" && type
 /** The options of a statement's run on mariadb. A typeCast takes its slower path for every value, so only a statement that needs one passes it. */
 export const mariadbOptions = (c: AnyClient, q: Q, sql: string) => ({ sql, ...MARIADB, typeCast: holds(q, GEOMETRY) || (typeof c.execute !== "function" && holds(q, JSON_TYPE)) ? castMariadb : undefined });
 
-type MariadbField = { columnType: number; scale?: number; name: string | (() => string) };
+type MariadbField = { columnType: number; scale?: number; name: string | (() => string); orgTable?: () => string };
 /** mariadb's rows. Its execute() (`prepared`) writes a time with six fraction digits, or none where they are zeros. A SET is an array of its members. */
 export const mariadbRows = (q: Q, rows: any, prepared: boolean): unknown[] =>
   read(
     q,
     Array.isArray(rows) ? rows.map((row: unknown[]) => row.map((v) => (Array.isArray(v) ? v.join(",") : v))) : [],
-    (rows?.meta ?? []).map((f: MariadbField) => ({ name: typeof f.name === "function" ? f.name() : f.name, type: f.columnType, ...(prepared && (f.scale ?? 0) < 7 && { digits: f.scale ?? 0 }) })),
+    (rows?.meta ?? []).map((f: MariadbField) => ({ name: typeof f.name === "function" ? f.name() : f.name, type: f.columnType, table: f.orgTable?.(), ...(prepared && (f.scale ?? 0) < 7 && { digits: f.scale ?? 0 }) })),
   );
 
 type Buffers = { Buffer?: { isBuffer(v: unknown): boolean; from(buffer: ArrayBufferLike, offset: number, length: number): Uint8Array } };
@@ -167,7 +193,7 @@ export const planetscale: Driver<"mysql"> = {
     // It writes an array as a list of values.
     bound.values.forEach((v, i) => Array.isArray(v) && refuseAt(q, i, "an array, which @planetscale/database writes into the statement as a list of values. Pass one value, or the array's JSON text."));
     return c.execute(sent(q, bound.text), bound.values, { as: "array", cast: castPlanetscale }).then(
-      (r: { rows: unknown[][]; fields: { name: string; type: string }[] }) => read(q, r.rows, r.fields.map((f) => ({ name: f.name, type: PLANETSCALE[f.type] ?? 0 }))),
+      (r: { rows: unknown[][]; fields: { name: string; type: string; orgTable?: string | null }[] }) => read(q, r.rows, r.fields.map((f) => ({ name: f.name, type: PLANETSCALE[f.type] ?? 0, table: f.orgTable ?? "" }))),
       (error: unknown) => {
         throw /^Query parameters are not supported/.test((error as Error)?.message) ? new TypeError("@planetscale/database 2.0 binds no parameters: use its 1.x line, or mysql2 on PlanetScale's MySQL endpoint.", { cause: error }) : error;
       },

@@ -19,30 +19,33 @@ type Result = { names?: string[]; rows: unknown[][] };
 /** mysql2's protocol type of each kind a test declares, for its fields. */
 const MYSQL2_TYPES: Record<string, number> = { int: 3, int8: 8, bool: 1, text: 253 };
 
+/** The table a result's column is read from, which MySQL leaves empty for an expression. */
+const tableOf = (name: string) => (name.includes("(") ? "" : "t");
+
 /** mysql2's promise API: execute() resolves to [rows, fields]. */
 const mysql2 = (r: Result, kinds: readonly string[]) => ({
   query: async () => [[], []],
-  execute: async () => [r.rows, r.names?.map((name, i) => ({ name, columnType: MYSQL2_TYPES[kinds[i]!] ?? 253, decimals: 0 }))],
+  execute: async () => [r.rows, r.names?.map((name, i) => ({ name, orgTable: tableOf(name), columnType: MYSQL2_TYPES[kinds[i]!] ?? 253, decimals: 0 }))],
 });
 
 /** reylo/mysql2-hyperdrive: query() runs the statement, its values written into the text. */
 const hyperdrive = (r: Result, kinds: readonly string[]) => through({ query: mysql2(r, kinds).execute, execute: async () => assert.fail("a statement was prepared") }, "mysql2-hyperdrive");
 
 /** mariadb's promise API: execute() resolves to the rows, with their `meta`. */
-const mariadb = (r: Result) => ({ batch: async () => ({}), query: async () => [], execute: async () => Object.assign(r.rows, { meta: r.names?.map((name) => ({ name: () => name, columnType: 3 })) }) });
+const mariadb = (r: Result) => ({ batch: async () => ({}), query: async () => [], execute: async () => Object.assign(r.rows, { meta: r.names?.map((name) => ({ name: () => name, orgTable: () => tableOf(name), columnType: 3 })) }) });
 
 /** mariadb's callback API: execute() answers through its callback, with the meta beside the rows, and returns a command object. */
 const mariadbCallback = (r: Result) => ({
   batch: () => {},
   query: () => {},
   execute: (_: unknown, __: unknown, done: (e: Error | null, rows: unknown, meta?: unknown) => void) => {
-    setImmediate(() => done(null, r.rows, r.names?.map((name) => ({ name, columnType: 3 }))));
+    setImmediate(() => done(null, r.rows, r.names?.map((name) => ({ name, orgTable: () => tableOf(name), columnType: 3 }))));
     return {};
   },
 });
 
 /** PlanetScale 1.x: execute() resolves to `{ rows, fields }`, the rows arrays as Reylo asks. */
-const planetscale = (r: Result) => ({ execute: async () => ({ rows: r.rows, fields: r.names?.map((name) => ({ name, type: "INT32" })) ?? [], statement: "" }) });
+const planetscale = (r: Result) => ({ execute: async () => ({ rows: r.rows, fields: r.names?.map((name) => ({ name, type: "INT32", ...(tableOf(name) && { orgTable: tableOf(name) }) })) ?? [], statement: "" }) });
 
 /** A Drizzle database over `client`, whose session keeps it. */
 const drizzle = <C>(client: C) => ({ $client: client, select() {}, execute() {}, session: { dialect: {}, client } });
@@ -60,7 +63,7 @@ const FORMS: [string, (r: Result, kinds: readonly string[]) => unknown][] = [
 ];
 
 /** A module that returns `columns`, of a statement a migration can move the columns of. */
-const star = (columns: Columns): QueryModule<"mysql"> => ({ dialect: "mysql", sql: "select * from t", params: [], cardinality: "many", columns });
+const star = (columns: Columns, sql = "select * from t"): QueryModule<"mysql"> => ({ dialect: "mysql", sql, params: [], cardinality: "many", columns });
 
 /** Rows with each one's names in their order. */
 const withKeys = (rows: unknown) => (rows as Record<string, unknown>[]).map((r) => [Object.keys(r), r]);
@@ -72,13 +75,24 @@ test("MySQL: a row holds the columns the module declares, each from the one of i
     ["the module's layout", { names, rows: [[1, "a", "6"], [2, "b", "7"]] }, [row(1, "a", 6n), row(2, "b", 7n)]],
     // The driver writes the value into the text, and names the column after it: the module's name stands.
     ["a column the driver names after a value it wrote", { names: ["id", "label", "CAST(5 AS SIGNED) + 1"], rows: [[1, "a", "6"]] }, [row(1, "a", 6n)]],
+    ["a name written again in another case and spacing", { names: ["added", "id", "label", "cast(?  as signed)+1"], rows: [["x", 1, "a", "6"]] }, [row(1, "a", 6n)]],
     // A migration under `select *`: a declared name at another position, and a column added.
     ["columns in another order", { names: ["label", "id", "CAST(? AS SIGNED) + 1"], rows: [["a", 1, "6"]] }, [row(1, "a", 6n)]],
     ["a column added", { names: ["added", ...names], rows: [["x", 1, "a", "6"]] }, [row(1, "a", 6n)]],
     // A result with no name for its values, as mariadb's callback API hands some over: by place.
     ["no names", { rows: [[4, "d", "9"]] }, [row(4, "d", 9n)]],
   ];
-  for (const [form, client] of FORMS) for (const [what, result, expected] of runs) assert.deepEqual(withKeys(await execute(client(result, kinds), star(columns))), withKeys(expected), `${form}: ${what}`);
+  for (const [form, client] of FORMS) for (const [what, result, expected] of runs) assert.deepEqual(withKeys(await execute(client(result, kinds), star(columns, "select t.*, CAST(? AS SIGNED) + 1 from t"))), withKeys(expected), `${form}: ${what}`);
+});
+
+test("MySQL: a column whose name differs from another's by spaces or case alone is another column, there or gone, and an expression written again so is the same one", async () => {
+  const columns: Columns = [["id", "int"], ["display name", "text"]], run = (names: string[], values: unknown[], sql?: string, of = columns) => execute(mysql2({ names, rows: [values] }, names.map(() => "text")), star(of, sql));
+  assert.deepEqual(await run(["id", "display name", "displayname"], [1, "original", "Paris"]), [{ id: 1, "display name": "original" }]);
+  assert.deepEqual(await run(["id", "displayname"], [1, "Paris"]), [{ id: 1, "display name": undefined }]);
+  // The lost name in the statement's text, in a string and in a comment, says nothing of it.
+  const kind: Columns = [["id", "int"], ["kind", "text"], ["display name", "text"]];
+  assert.deepEqual(await run(["id", "kind", "displayname"], [1, "display name", "Paris"], "select * from people where kind = 'display name' /* display name */", kind), [{ id: 1, kind: "display name", "display name": undefined }]);
+  assert.deepEqual(await run(["more", "id", "count(*)"], [0, 1, "6"], "select t.*, COUNT( * ) from t", [["id", "int"], ["COUNT( * )", "text"]]), [{ id: 1, "COUNT( * )": "6" }]);
 });
 
 test("MySQL: of columns that share a name the row holds the last one's value, at the first one's place, fixed by its kind alone, on every driver", async () => {

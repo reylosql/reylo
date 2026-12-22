@@ -108,7 +108,7 @@ async function onMssql(types: Types, lowBytes: boolean, c: AnyClient, request: A
   const columns: Column[] = result?.columns?.[0] ?? [];
   const names = columns.map((m) => m.name);
   const rows = (result?.recordset ?? []).map((row: unknown[]) => row.map((v, i) => (v === null || v === undefined ? null : given(v, columns[i]))));
-  return rowsOf(q, rows, names, "label", undefined, q.row ? undefined : { row: rowBy(q, names) });
+  return rowsOf(q, rows, names, false, undefined, q.row ? undefined : { row: rowBy(q, names) });
 }
 
 /** `mssql`'s name of each type, by SQL Server's. */

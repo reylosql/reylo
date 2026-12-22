@@ -773,7 +773,7 @@ test("MySQL: a select * built before a migration moved, added or dropped a colum
   const unnamed: QueryModule<"mysql"> = { ...q, columns: [["id", "int"], ["done", "bool"]] };
   assert.deepEqual(await execute(mysql2Arrays([["id", 3], ["done ", 8]], [1, "1"]) as never, unnamed), [{ id: 1, done: true }]);
   // A driver that writes a value into the statement names its column after the value, here the first column's name: still the module's, by position.
-  const written: QueryModule<"mysql"> = { ...q, columns: [["hey", "text"], ["?", "text"]] };
+  const written: QueryModule<"mysql"> = { ...q, sql: "select 'hey', ?", columns: [["hey", "text"], ["?", "text"]] };
   assert.deepEqual([...((await execute(mariadbArrays(["hey", "hey"], ["a", "b"]) as never, written)) as unknown[])], [{ hey: "a", "?": "b" }]);
   // mariadb's callback API hands rows over with no metadata: the module's names, by position.
   const unnamedRows = { batch: async () => ({}), query: async () => [], execute: async () => [[1, 1, "Ada", "old"]] };
