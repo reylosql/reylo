@@ -54,11 +54,8 @@ export type ReyloTypes<Params, Row, C extends Cardinality, E = unknown> = {
  */
 export type TryResult<Value, E> = { readonly value: Value; readonly error?: undefined } | { readonly error: E; readonly value?: undefined };
 
-/**
- * `Materialize`, from which no `Row` is inferred: `~reylo` alone says it. A list's type would infer
- * the elements of an index signature, so a row typed `Record<string, unknown>` would come to `unknown`.
- */
-type Result<Row, C extends Cardinality> = Materialize<NoInfer<Row>, C>;
+/** What the query's Standard types say of its result, from which no `Row` is inferred: `~reylo` alone says it, where a list's type would give an index signature's values for the row. */
+type Result<Row, C extends Cardinality> = Materialize<Given<Row>, C>;
 
 /**
  * A query: its statement, its parameters and result types (`Params`, `Row`), and the error its
@@ -101,7 +98,7 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
    *
    * @preview A new release may change it.
    */
-  extend(...clauses: C extends "many" ? (D extends "postgres" | "mysql" | "sqlite" ? readonly [Clause<NoInfer<Row>>, ...Clause<NoInfer<Row>>[]] : never) : never): this;
+  extend(...clauses: C extends "many" ? (D extends "postgres" | "mysql" | "sqlite" ? readonly [Clause<Given<Row>>, ...Clause<Given<Row>>[]] : never) : never): this;
   /** The query with its parameters bound, which an adapter's `batch()` runs: `await db.batch([getUser.bindParams({ id: 1 }), …])`. */
   bindParams(...params: ParamsArg<Params>): BoundQuery<Params, Row, C, D>;
 }
@@ -137,14 +134,21 @@ export type QueryColumns<Row> = [Row] extends [never]
       : {};
 
 /** The parameters argument, always an object: required when the statement takes any, optional when it takes none. */
-export type ParamsArg<Params> = {} extends Params ? [params?: Params] : [params: Params];
+export type ParamsArg<Params> = {} extends Params ? [params?: Given<Params>] : [params: Given<Params>];
+
+/**
+ * `T`, from which TypeScript infers nothing, and which reads as `T` once it is known, where
+ * `NoInfer<T>` would keep its name in an editor's hover. A query alone says its parameters' types: a
+ * call's own values would widen them, so that `["owner"]` passed for `("admin" | "member")[]`.
+ */
+export type Given<T> = [T][T extends any ? 0 : never];
 
 /** The parameters argument, then a client's options, which an adapter's `watch()` takes: the parameters may be left out, as `{}` or `undefined` before options, when the statement takes none, and the options where the client's can be. */
 export type WatchArgs<Params, Options> = {} extends Params
   ? [] extends StandardWatchV1.OptionsArg<Options>
-    ? [params?: Params, options?: Options]
-    : [params: Params | undefined, options: Options]
-  : [params: Params, ...StandardWatchV1.OptionsArg<Options>];
+    ? [params?: Given<Params>, options?: Options]
+    : [params: Given<Params> | undefined, options: Options]
+  : [params: Given<Params>, ...StandardWatchV1.OptionsArg<Options>];
 
 const CARDINALITY = ["none", "one", "maybeOne"] as const;
 

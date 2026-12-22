@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { reylo } from "reylo/node-sqlite";
 import query from "./query.sql";
 import search from "./search.sql";
 import byEmail from "./by_email.sql";
@@ -9,5 +10,5 @@ import atName from "./at_name.sql";
 import dollarName from "./dollar_name.sql";
 import inList from "./in_list.sql";
 import keyset from "./keyset.sql";
-const db = new DatabaseSync(new URL("./lab.db", import.meta.url).pathname);
-console.log(JSON.stringify({ dialect: query.dialect, cardinality: query.cardinality, ada: await query.run(db, { id: 1, pattern: "a%" }), nobody: await query.run(db, { id: 99, pattern: "%" }), found: await search.run(db, { q: "a%", min: 1, n: 5, o: 0 }), byEmail: await byEmail.run(db, { email: "ada@example.com" }), page: await page.run(db, { g: "a*", o: 0, n: 1 }), upsert: await upsert.run(db, { email: "ada@example.com", name: "again" }), positional: await positional.run(db, { 1: 1, 2: "a%" }), atName: await atName.run(db, { email: "ada@example.com" }), dollarName: await dollarName.run(db, { id: 2 }), inList: await inList.run(db, { ids: "[2,99]" }), keyset: await keyset.run(db, { created_at: "9999-12-31", id: 0 }) }));
+const db = reylo(new DatabaseSync(new URL("./lab.db", import.meta.url).pathname));
+console.log(JSON.stringify({ dialect: query.dialect, cardinality: query.cardinality, ada: db.run(query, { id: 1, pattern: "a%" }), nobody: db.run(query, { id: 99, pattern: "%" }), found: db.run(search, { q: "a%", min: 1, n: 5, o: 0 }), byEmail: db.run(byEmail, { email: "ada@example.com" }), page: db.run(page, { g: "a*", o: 0, n: 1 }), upsert: db.run(upsert, { email: "ada@example.com", name: "again" }), positional: db.run(positional, { 1: 1, 2: "a%" }), atName: db.run(atName, { email: "ada@example.com" }), dollarName: db.run(dollarName, { id: 2 }), inList: db.run(inList, { ids: "[2,99]" }), keyset: db.run(keyset, { created_at: "9999-12-31", id: 0 }) }));

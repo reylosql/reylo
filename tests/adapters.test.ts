@@ -475,3 +475,34 @@ async function errorTypes(pool: PgClient, sqlite: DatabaseSync, byHand: Query<{ 
   if (c.error) c.error satisfies SqliteQueryError;
 }
 void errorTypes;
+
+// What a call takes and gives, which only the type check runs: the query alone says its parameters'
+// types and its rows', whatever the call passes.
+type Roles = { roles: ("admin" | "member")[] };
+function callTypes(pool: PgClient, sqlite: DatabaseSync, q: Query<Roles, { id: number }, "many", "postgres">, lite: Query<Roles, { id: number }, "many", "sqlite">, rows: Query<{ id: number }, Record<string, unknown>, "one", "postgres"> & { readonly own: 1 }, none: Query<{}, { id: number }, "many", "postgres">) {
+  const db = reyloPg(pool), sync = reyloSqlite(sqlite);
+  db.run(q, { roles: ["admin"] });
+  // @ts-expect-error a value the parameter's type doesn't list, which the call's own must not widen it to
+  db.run(q, { roles: ["owner"] });
+  // @ts-expect-error the same through try()
+  db.try(q, { roles: ["owner"] });
+  // @ts-expect-error the same through stream()
+  db.stream(q, { roles: ["owner"] });
+  // @ts-expect-error the same through bindParams()
+  q.bindParams({ roles: ["owner"] });
+  // @ts-expect-error the same on a client that answers at once
+  sync.run(lite, { roles: ["owner"] });
+  // @ts-expect-error the same through its try()
+  sync.try(lite, { roles: ["owner"] });
+  // @ts-expect-error a parameter the statement doesn't have
+  db.run(q, { roles: ["admin"], nope: 1 });
+  // @ts-expect-error the parameters left out
+  db.run(q);
+  db.run(none);
+  db.run(none, {}, { signal: new AbortController().signal });
+  // A row typed by an index signature alone is that row, not its values.
+  db.run(rows, { id: 1 }) satisfies Promise<Record<string, unknown>>;
+  // @ts-expect-error a row, where unknown would be taken for anything's
+  db.run(rows, { id: 1 }) satisfies Promise<string>;
+}
+void callTypes;

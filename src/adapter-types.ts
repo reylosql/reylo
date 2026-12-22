@@ -1,7 +1,7 @@
 // The types of an adapter's methods, which each subpath's reylo() returns the ones of its client's
 // from (src/adapters/).
 import type { AbortSignal, Dialect } from "./definition.ts";
-import type { BatchResults, BoundQuery, Cardinality, Materialize, ParamsArg, Query, TryResult } from "./query.ts";
+import type { BatchResults, BoundQuery, Cardinality, Given, Materialize, ParamsArg, Query, TryResult } from "./query.ts";
 
 /** What `.run()` and `.try()` take after the parameters. */
 export type RunOptions = {
@@ -10,7 +10,7 @@ export type RunOptions = {
 };
 
 /** The parameters, then the options: the parameters may be left out, as `{}` or `undefined` before options, when the statement takes none. */
-export type RunArgs<Params> = {} extends Params ? [params?: Params, options?: RunOptions] : [params: Params, options?: RunOptions];
+export type RunArgs<Params> = {} extends Params ? [params?: Given<Params>, options?: RunOptions] : [params: Given<Params>, options?: RunOptions];
 
 /** The databases whose queries an adapter takes, for the types alone: no value holds it. A function that takes one for a database takes no other database's. */
 type Takes<D extends Dialect> = { readonly "~takes"?: (dialect: D) => void };

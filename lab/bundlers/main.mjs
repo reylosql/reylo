@@ -1,7 +1,9 @@
 import postgres from "postgres";
+import { reylo } from "reylo/postgres";
 import query from "./query.sql";
 const sql = postgres(process.env["DATABASE_URL"] ?? "postgres://localhost:5432/postgres");
-const ada = await query.run(sql, { id: 1, name: "ada" });
+const db = reylo(sql);
+const ada = await db.run(query, { id: 1, name: "ada" });
 console.log(JSON.stringify({ bundler: process.env["REYLO_BUNDLER"] ?? (typeof Bun === "undefined" ? "node" : "bun"), cardinality: query.cardinality, params: query.params, ada }));
 await sql.end();
 

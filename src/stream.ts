@@ -7,7 +7,7 @@ import { whileRunning } from "./cancel.ts";
 import { fromTexts } from "./drivers-postgres.ts";
 import type { AbortSignal, AnyClient } from "./definition.ts";
 import type { Load } from "./postgres-live.ts";
-import type { Query } from "./query.ts";
+import type { Given, Query } from "./query.ts";
 import { encode, sent, type Driver } from "./statement.ts";
 
 /** What `db.stream()` takes after the parameters. */
@@ -26,7 +26,7 @@ export interface Streams {
    * for await (const user of db.stream(listUsers)) console.log(user.email);
    * ```
    */
-  stream<Params, Row>(query: Query<Params, Row, "many", "postgres", any>, ...args: {} extends Params ? [params?: Params, options?: StreamOptions] : [params: Params, options?: StreamOptions]): AsyncIterable<Row>;
+  stream<Params, Row>(query: Query<Params, Row, "many", "postgres", any>, ...args: {} extends Params ? [params?: Given<Params>, options?: StreamOptions] : [params: Given<Params>, options?: StreamOptions]): AsyncIterable<Row>;
 }
 
 type Page = { rows: (string | null)[][]; fields: { name: string; dataTypeID: number }[] };

@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { DsqlSigner } from "@aws-sdk/dsql-signer";
 import pg from "pg";
+import { reylo } from "reylo/pg";
 import addBook from "../queries/add_book.sql";
 import booksByAuthor from "../queries/books_by_author.sql";
 import createAuthor from "../queries/create_author.sql";
@@ -20,13 +21,14 @@ const pool = new pg.Pool({
   // A token lasts 15 minutes, and a new connection signs a new one.
   password: () => signer.getDbConnectAdminAuthToken(),
 });
+const db = reylo(pool);
 
 const email = `ada-${Date.now()}@example.com`;
-const author = await createAuthor.run(pool, { email, profile: { bio: "First programmer" } });
+const author = await db.run(createAuthor, { email, profile: { bio: "First programmer" } });
 assert.equal(author.email, email);
 assert.ok(!Number.isNaN(Date.parse(author.joined_at)));
-await addBook.run(pool, { author_id: author.id, title: "Notes", price: "12.50", published: "1843-09-01" });
-const books = await booksByAuthor.run(pool, { email });
+await db.run(addBook, { author_id: author.id, title: "Notes", price: "12.50", published: "1843-09-01" });
+const books = await db.run(booksByAuthor, { email });
 assert.equal(books.length, 1);
 assert.equal(books[0].title, "Notes");
 assert.equal(books[0].price, "12.50");
