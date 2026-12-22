@@ -14,10 +14,11 @@
 # STORED generated column included, which runs nothing, and of a DEFAULT as CREATE TABLE or ALTER
 # TABLE ADD COLUMN reads it; the engine reads what those expressions run from the schema itself
 # (`virtualCalls` and `hostTables` in reylo_sqlite.c), as it did when no release asked.
-# And a hook in selectExpander where SQLite 3.54 reads a qualified `t.*`'s column of a later RIGHT
-# or FULL JOIN's USING (or NATURAL) as t's own, which every earlier release reads as the column the
-# USING merges: it names the SELECT and the place of each such result column, which the engine
-# types as what holds on both.
+# And a mark selectExpander puts on a result column where SQLite 3.54 reads a qualified `t.*`'s column
+# of a later RIGHT or FULL JOIN's USING (or NATURAL) as t's own, which every earlier release reads as
+# the column the USING merges, and which the engine types as what holds on both. It is a bit of the
+# result column itself, beside SQLite's own, so it is copied and freed with the expansion it is of:
+# SQLite expands a copy of a view's SELECT to name its columns, frees it, and expands another to read.
 # Every anchor must occur exactly once, so a SQLite upgrade that moves one fails loudly here.
 import sys
 src_path, out_path = sys.argv[1], sys.argv[2]
@@ -45,10 +46,14 @@ hooks = [
      "  if( pParse->db->xAuth!=0 && reylo_select_hook==0 ){\n    sqlite3FuncAuth(pParse, pExpr);\n"),
     ("      if( db->init.busy==0 && db->xAuth!=0 ){\n        sqlite3FuncAuth(pParse, pExpr);\n",
      "      if( db->init.busy==0 && db->xAuth!=0 && reylo_select_hook==0 ){\n        sqlite3FuncAuth(pParse, pExpr);\n"),
-    ("              pExpr = sqlite3PExpr(pParse, TK_DOT, pLeft, pRight);\n",
-     "              pExpr = sqlite3PExpr(pParse, TK_DOT, pLeft, pRight);\n"
-     "              if( reylo_star_hook && zTName!=0 && (pFrom->fg.jointype & JT_LTORJ)!=0 && (selFlags & SF_NestedFrom)==0\n"
-     "               && inAnyUsingClause(zName, pFrom, pTabList->nSrc-i-1) ) reylo_star_hook(pParse, p, pNew ? pNew->nExpr : 0, pTabList, i, zName);\n"),
+    ("      unsigned bUsingTerm:1;  /* Term from the USING clause of a NestedFrom */\n",
+     "      unsigned bUsingTerm:1;  /* Term from the USING clause of a NestedFrom */\n"
+     "      unsigned bOwnStar:1;    /* t.*'s own column, which a release before 3.54 reads merged */\n"),
+    ("            pX = &pNew->a[pNew->nExpr-1];\n            assert( pX->zEName==0 );\n            if( (selFlags & SF_NestedFrom)!=0 && !IN_RENAME_OBJECT ){\n",
+     "            pX = &pNew->a[pNew->nExpr-1];\n            assert( pX->zEName==0 );\n"
+     "            pX->fg.bOwnStar = zTName!=0 && (pFrom->fg.jointype & JT_LTORJ)!=0 && (selFlags & SF_NestedFrom)==0\n"
+     "               && inAnyUsingClause(zName, pFrom, pTabList->nSrc-i-1);\n"
+     "            if( (selFlags & SF_NestedFrom)!=0 && !IN_RENAME_OBJECT ){\n"),
 ]
 for old, new in hooks:
     n = src.count(old)

@@ -5452,6 +5452,72 @@ mod tests {
     }
 
     #[test]
+    fn a_views_star_is_typed_the_same_the_first_time_its_columns_are_read() {
+        // To name a view's columns SQLite expands a copy of its SELECT and frees it, the first time a
+        // statement reads the view, then expands another copy to read. What a `t.*` beside a RIGHT or
+        // FULL JOIN's USING reads is the second's, whatever memory the first left behind.
+        let ddl = [
+            "create table accounts (id integer primary key, name text not null) strict",
+            "create table imports (id text not null primary key, note text) strict",
+            "create table ledger (id integer primary key, amount int) strict",
+            "create table users (id integer primary key, name text not null)",
+            "create table posts (id integer primary key, title text not null)",
+            "create view plain as select id, name from accounts",
+            "create view stars as select accounts.* from accounts right join imports using (id)",
+            "create view full_stars as select accounts.* from accounts full join imports using (id)",
+            "create view natural_stars as select accounts.* from accounts natural right join imports",
+            "create view named (id, label) as select accounts.* from accounts right join imports using (id)",
+            "create view after_note as select imports.note, accounts.* from accounts right join imports using (id)",
+            "create view through_subquery as select s.* from (select accounts.* from accounts right join imports using (id)) s",
+            "create view through_with as with q as (select accounts.* from accounts right join imports using (id)) select * from q",
+            "create view through_view as select * from stars",
+            "create view first_arm as select accounts.* from accounts right join imports using (id) union all select id, name from users",
+            "create view second_arm as select id, name from users union all select accounts.* from accounts right join imports using (id)",
+            "create view grouped as select a.* from (accounts a join ledger using (id)) right join imports using (id)",
+            "create view same_type as select users.* from users right join posts using (id)",
+        ];
+        let unknown = ("unknown".to_string(), true);
+        let integer = |nullable| ("integer".to_string(), nullable);
+        for (i, (sql, id)) in [
+            ("select * from stars", &unknown),
+            ("select * from full_stars", &unknown),
+            ("select * from natural_stars", &unknown),
+            ("select * from named", &unknown),
+            ("select * from after_note", &unknown),
+            ("select * from through_subquery", &unknown),
+            ("select * from through_with", &unknown),
+            ("select * from through_view", &unknown),
+            ("select * from first_arm", &unknown),
+            ("select * from second_arm", &unknown),
+            ("select * from grouped", &unknown),
+            ("select s.* from stars s right join ledger using (id)", &unknown),
+            ("select a.id from stars a, full_stars b", &unknown),
+            ("select s.id from plain p, stars s", &unknown),
+            ("with q as (select * from stars) select a.id from q a, q b", &unknown),
+            // One view's star is no other's: each of these reads a column with one type.
+            ("select p.id from stars s, plain p", &integer(false)),
+            ("select p.id from plain p, stars s", &integer(false)),
+            ("select id from plain where id in (select id from stars)", &integer(false)),
+            ("select * from same_type", &integer(true)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // A schema of its own, so the first analysis is the first to read the views.
+            let mut ddl: Vec<String> = ddl.iter().map(|s| s.to_string()).collect();
+            ddl.push(format!("create table schema_{i} (x int)"));
+            for read in ["first", "second"] {
+                let a = analyze_ddl(sql, &ddl, &Extras::default()).analysis;
+                assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
+                assert_eq!(&col(&a, "id"), id, "{sql}, the {read} read");
+            }
+            ddl.push(format!("create table tree_{i} (x int)"));
+            let read = || format!("{:?}", tree::analyze(&ddl, sql, sql, &[], None).unwrap().statement);
+            assert_eq!(read(), read(), "{sql}");
+        }
+    }
+
+    #[test]
     fn a_cast_parameter_is_its_casts_type_and_a_bare_one_its_columns() {
         // A `:name::type` cast compiles to `CAST(? AS type)`, and `::json` to `json(?)`: the
         // parameter is the cast's type and takes no NULL, written whole or not. A bare one written whole (an INSERT's values, every row of a
