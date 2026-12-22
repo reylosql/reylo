@@ -176,7 +176,7 @@ const admitsNumber = (schema: unknown) => admits(schema, (type) => type === "num
 const admitsComposite = (schema: unknown) => admits(schema, (type) => type === "object" || type === "array", (v) => v !== null && typeof v === "object");
 
 /** Text formats whose values never spell NaN's or an infinity's text: Postgres writes a time's infinity in lower case. */
-const WORDLESS_FORMATS: readonly unknown[] = ["uuid", "date", "time", "date-time", "email", "bytea"];
+const WORDLESS_FORMATS: readonly unknown[] = ["uuid", "date", "time", "date-time", "email"];
 
 /** Whether a schema admits at its top the text Postgres writes for a decimal's NaN or infinities, which a decimal codec takes. */
 const admitsNonFiniteText = (schema: unknown) => admits(schema, (type, m) => type === "string" && !WORDLESS_FORMATS.includes(m.format), (v) => typeof v === "string" && NON_FINITE_TEXT.includes(v));
@@ -359,11 +359,13 @@ function byKey(objects: Record<string, unknown>[], dialect: Dialect, decimal: Js
 }
 
 /**
- * What the values one key or position holds across a union's alternatives read as (`reading`):
- * where they agree on no plan, none, as JSON gives them, so long as none of them reads a decimal,
- * whose type would say otherwise; else null, and the union reads no decimal (`unionPlan`).
+ * What the values one key or position holds across a union's alternatives read as: one value by its
+ * own plan, several as a union of them (`reading`); where they agree on no plan, none, as JSON gives
+ * them, so long as none of them reads a decimal, whose type would say otherwise; else null, and the
+ * union reads no decimal (`unionPlan`).
  */
 function settled(values: unknown[], dialect: Dialect, decimal: JsonDecimal | undefined): JsonNumbers | undefined | null {
+  if (values.length === 1) return schemaNumbers(values[0], dialect, decimal);
   const at = reading(values, dialect, decimal, false, false);
   return at === null && !values.some((s) => holdsDecimal(schemaNumbers(s, dialect, decimal) ?? null)) ? undefined : at;
 }

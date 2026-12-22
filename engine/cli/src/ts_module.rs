@@ -258,7 +258,7 @@ fn admits_composite(schema: &Value) -> bool {
 
 /// Text formats whose values never spell NaN's or an infinity's text (src/render.ts,
 /// `WORDLESS_FORMATS`): Postgres writes a time's infinity in lower case.
-const WORDLESS_FORMATS: [&str; 6] = ["uuid", "date", "time", "date-time", "email", "bytea"];
+const WORDLESS_FORMATS: [&str; 5] = ["uuid", "date", "time", "date-time", "email"];
 
 /// Whether a schema admits at its top the text Postgres writes for a decimal's NaN or infinities,
 /// which a decimal codec takes (src/render.ts, `admitsNonFiniteText`).
@@ -512,11 +512,14 @@ fn by_key(objects: &[&Map<String, Value>], dialect: Dialect, decimal: Option<&st
     Some((!keys.is_empty()).then(|| json!({ "keys": keys })))
 }
 
-/// What the values one key or position holds across a union's alternatives read as (`reading`)
-/// (src/render.ts, `settled`): where they agree on no plan, none, as JSON gives them, so long as none
-/// of them reads a decimal, whose type would say otherwise; else `None`, and the union reads no
-/// decimal (`union_plan`).
+/// What the values one key or position holds across a union's alternatives read as (src/render.ts,
+/// `settled`): one value by its own plan, several as a union of them (`reading`); where they agree on
+/// no plan, none, as JSON gives them, so long as none of them reads a decimal, whose type would say
+/// otherwise; else `None`, and the union reads no decimal (`union_plan`).
 fn settled(values: &[&Value], dialect: Dialect, decimal: Option<&str>) -> Option<Option<Value>> {
+    if let [value] = values {
+        return Some(schema_numbers(value, dialect, decimal, false));
+    }
     match reading(values, dialect, decimal, false, false) {
         None if !values.iter().any(|s| schema_numbers(s, dialect, decimal, false).is_some_and(|at| plan_holds_decimal(&at))) => Some(None),
         at => at,
