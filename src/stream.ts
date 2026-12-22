@@ -1,7 +1,8 @@
 // Streaming is an import, not a query method: an app that never calls it needs no cursor code.
 import type { ParamsArg, Query } from "./index.ts";
 import { checkedOut, isSignal, signalOf, whileRunning, type AbortSignal, type AnyClient as Client, type PgQueryClient, type QueryModule } from "./execute.ts";
-import { appPackage, asText, fits, pgPool, refuseBinary } from "./decode.ts";
+import { appPackage } from "./app-package.ts";
+import { asText, fits, pgPool, refuseBinary } from "./decode.ts";
 import { errorsAt, MODULE } from "./query-internals.ts";
 
 type PgPool = PgQueryClient & {

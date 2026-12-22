@@ -25,7 +25,7 @@ export type Read = (v: any, name: string, exact?: boolean) => unknown;
 export type Param = number | readonly [name: string, nulls?: 0 | 1 | 2, write?: Write | undefined, fixed?: unknown];
 
 /** The statement bound to one call's parameters: its values in placeholder order, and its text, which differs from the statement's own only for a structured insert. */
-export type Bound = { text: string; values: unknown[]; marks: Marks | undefined; signal?: AbortSignal | undefined; taken?: boolean };
+export type Bound = { text: string; values: unknown[]; marks: Marks | undefined; signal?: AbortSignal | undefined; taken?: boolean; trace?: { changed?: readonly string[] } | undefined };
 
 export type Statement<D extends Dialect = any> = {
   readonly dialect: D;
@@ -45,12 +45,16 @@ export type Statement<D extends Dialect = any> = {
   readonly readOnly?: 1 | undefined;
   /** The drivers the statement runs on, in the order they are tried. */
   readonly drivers: readonly Driver<D>[];
-  /** Postgres's type of each column, by oid, for the built-in types: what a result is held to (src/decode.ts). */
-  readonly oids?: readonly number[] | undefined;
+  /** Postgres's built-in type of each column `read` converts, by oid, which a result's is compared with (src/drivers-postgres.ts). A column read as its text is a string whatever its type becomes. */
+  readonly oids?: readonly (number | undefined)[] | undefined;
   /** The columns' readers and row builder, where only the client can say them (src/decode.ts, `Live`). */
   readonly live?: Live | undefined;
   /** What the client is asked before the statement runs (a money parameter's locale). */
   readonly before?: ((c: AnyClient, q: Statement<D>) => Promise<void>) | undefined;
+  /** The statement clauses were first given to, and every clause this one holds, which a later `.extend()` adds to (src/clauses-core.ts). */
+  readonly composed?: { readonly base: Statement; readonly clauses: readonly import("./clauses-core.ts").Clause[] } | undefined;
+  /** `js.codecs` at run time, for a value a clause binds (src/codecs.ts). */
+  readonly codecRuntime?: import("./codecs.ts").CodecRuntime | undefined;
   readonly key?: readonly string[] | undefined;
   readonly ordered?: 1 | undefined;
   /** What about the statement a query around it would undo or could not take, which clauses refuse (src/clauses-core.ts). */
@@ -59,8 +63,10 @@ export type Statement<D extends Dialect = any> = {
   readonly marks?: Marks | undefined;
   /** How the MySQL session the statement was built on reads strings, for a driver that writes values into the text. */
   readonly sqlMode?: SqlMode | undefined;
-  /** Each column's kind (src/values.ts), for a driver that converts values itself (Bun.sql, Slonik). */
-  readonly kinds?: readonly string[] | undefined;
+  /** Which of the values bound are JSON's text, for a driver that serializes JSON itself (Bun.sql). */
+  readonly json?: readonly number[] | undefined;
+  /** `read`, from the values a driver converted already (Bun.sql before 1.4.4). */
+  readonly converted?: readonly (Read | undefined)[] | undefined;
 };
 
 /** What reads a result's columns where the build can't: a query defined by hand without its columns, and a row value whose fields the live database orders. */
@@ -86,7 +92,7 @@ export type Driver<D extends Dialect = any> = {
 export type Batcher<D extends Dialect = any> = {
   statement(q: Statement<D>, bound: Bound): unknown;
   run(statements: unknown[]): Promise<readonly unknown[]>;
-  rows(q: Statement<D>, result: unknown): unknown[] | Promise<unknown[]>;
+  rows(q: Statement<D>, result: unknown, bound: Bound): unknown[] | Promise<unknown[]>;
 };
 
 /** The parameters' names, each once. */
@@ -187,10 +193,11 @@ export function on<T>(q: Statement, c: AnyClient, run: (d: Driver, c: AnyClient)
 }
 
 /** The statement's rows on `client`. A client that answers at once has run it when this returns. */
-export async function send(q: Statement, client: AnyClient, params: unknown, signal?: AbortSignal): Promise<unknown[]> {
+export async function send(q: Statement, client: AnyClient, params: unknown, signal?: AbortSignal, trace?: Bound["trace"]): Promise<unknown[]> {
   signal?.aborted && fail(signal.reason);
   const bound = encode(q, params);
   bound.signal = signal;
+  bound.trace = trace;
   try {
     if (q.before) await on(q, client, async (_, c) => q.before!(c, q), signal);
     return await on(q, client, (d, c) => d.sync?.(c, q, bound) ?? d.run?.(c, q, bound), signal);
@@ -215,3 +222,17 @@ function cancelled(error: any, signal: AbortSignal): boolean {
   for (let depth = 0; error && depth < 4; depth++, error = error.cause ?? error.sourceError) if (error === signal.reason || error.name === "AbortError" || error.code === "57014") return true;
   return false;
 }
+
+/** Warns once per query that its result's columns `names` have other types than it was built with, as a Node warning whose code is REYLO_COLUMN_RETYPED, or on the console where the runtime has no `process.emitWarning`; and names them on the call's trace. */
+export function retyped(q: Statement, bound: Bound, names: readonly string[]): void {
+  if (bound.trace) bound.trace.changed = names;
+  if (warned.has(q)) return;
+  warned.add(q);
+  const message = `${q.source ?? "A query"}: the type of ${names.map((n) => JSON.stringify(n)).join(", ")} changed since the query was built. Until the next build, ${names.length > 1 ? "their" : "its"} values may not match the query's types.`;
+  const g = globalThis as { process?: { emitWarning?(message: string, type: string, code: string): void }; console?: { warn?(message: string): void } };
+  // A warning never fails the call it is about, whatever a runtime's stand-in for Node's does.
+  try {
+    g.process?.emitWarning ? g.process.emitWarning(message, "Warning", "REYLO_COLUMN_RETYPED") : g.console?.warn?.(`Warning: ${message}`);
+  } catch {}
+}
+const warned = /* @__PURE__ */ new WeakSet<Statement>();
