@@ -10,7 +10,7 @@
 // service does, so that a build ends when its work does: the child and its pipes are unreferenced
 // once, when it starts, and a timer holds the process while a request waits. Bun keeps a process
 // alive for good once a child it unreferenced is referenced again in a Bun.build plugin's hook,
-// which is where the esbuild plugin asks the engine, so the child is never referenced again; a
+// which is where the Bun plugin asks the engine, so the child is never referenced again; a
 // timer is held and let go alike in every runtime.
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { resolve } from "node:path";

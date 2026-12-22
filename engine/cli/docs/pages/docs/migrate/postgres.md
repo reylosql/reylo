@@ -343,6 +343,7 @@ $ reylo migrate new partition_users
   A table is partitioned only when it's created, so this migration drops users and its rows to create it again.
   To keep the rows, add this SQL to the generated migration:
     -- at the top
+    -- blocks writes: users
     lock table users in exclusive mode;
     create table users_rows as select * from users;
     -- right after it creates users and its partitions
@@ -669,7 +670,7 @@ The same deploy engine runs in WebAssembly across Node, Bun, and Deno. Your depl
 What to know when passing a Postgres client:
 
 - **Direct connection required:** A deploy holds a session advisory lock, so connect directly instead of through a transaction pooler. Neon `-pooler`, Supabase port 6543, Prisma Postgres `pooled.db.prisma.io`, PlanetScale port 6432, and Xata `-pooler` are refused before connecting. A run through any other transaction pooler that keeps its lock fails at the end and names the `pg_terminate_backend` query to clear it.
-- **Bundled migrations:** Reylo bundles migrations with Vite, Rollup, and Rolldown. Plugins for esbuild, Next.js `withReylo`, and `reylo/webpack` on webpack or Rspack bundle them too.
+- **Bundled migrations:** Reylo bundles migrations with Vite, Rollup, and Rolldown. Plugins for esbuild, Bun, Next.js `withReylo`, and `reylo/webpack` on webpack or Rspack bundle them too.
 - **Client limits:** Pass a standard `pg` client, never `pg-native`, and a postgres.js client without `transform.column` or `transform.row`.
 - **Rollback-safe startup:** Concurrent app instances take turns behind the advisory lock. An older release warns and runs nothing if newer migrations already ran.
 

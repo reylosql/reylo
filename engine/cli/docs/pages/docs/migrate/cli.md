@@ -217,7 +217,7 @@ Hand-written migrations accept the same `-- allow: <rule>` header, one line per 
 - **`missing-primary-key`:** Table with no primary key (all migration databases).
 - **`duplicate-index`:** Redundant non-unique index (all migration databases). SQLite and libSQL compare ordinary indexes and matching stored expression or partial index definitions, not all equivalent SQL. MySQL compares visible `BTREE` indexes with named columns.
 - **`int-key`:** Auto-numbered column narrower than `bigint` (all except SQLite and Turso).
-- **`unindexed-foreign-key`:** Foreign key with no matching index (all except MySQL). The key columns must lead the index, in any order. SQLite and libSQL check compatibility with the parent collation, while Postgres checks the child column's collation. Postgres and SQL Server accept a single key-column `IS NOT NULL` filter, not arbitrary predicates.
+- **`unindexed-foreign-key`:** Foreign key with no matching index (all except MySQL). Named key columns must lead the index in any order, not arbitrary expressions. SQLite and libSQL check the parent collation. Postgres checks the lookup's comparison operator, its collation, and that the indexed type needs no conversion. A plain `bigint` index can't serve a `numeric` parent. On Postgres, indexes on every referencing partition suffice. It skips `NOT ENFORCED` keys, still checks `NOT VALID` keys, and accounts for disabled parent action triggers in dry runs. Postgres and SQL Server accept a single key-column `IS NOT NULL` filter, not arbitrary predicates.
 - **`timestamp-without-time-zone`:** Postgres `timestamp` column without a time zone (Postgres warning).
 - **`json-not-jsonb`:** Postgres `json` column instead of `jsonb` (Postgres warning).
 

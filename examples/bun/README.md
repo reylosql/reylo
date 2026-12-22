@@ -1,6 +1,6 @@
 # Reylo example: Bun
 
-A Bun project that imports `.sql` files as typed queries and runs them on SQLite through `bun:sqlite`, with Reylo's preload loaded from `bunfig.toml` and a bundle built by `Bun.build` with Reylo's esbuild plugin. It is the setup of [Bun](https://reylo.dev/#setup-bun) in the docs.
+A Bun project that imports `.sql` files as typed queries and runs them on SQLite through `bun:sqlite`, with Reylo's preload loaded from `bunfig.toml` and a bundle built by `Bun.build` with Reylo's Bun plugin. It is the setup of [Bun](https://reylo.dev/#setup-bun) in the docs.
 
 ## Run it
 
@@ -33,7 +33,7 @@ Each run of `start` adds a post; `nub run setup` starts over. The tests roll the
 
 - In `package.json`, `reylo` is a dependency, because the preload runs in the app; `typescript` 7.1 and Bun's types `@types/bun` are dev dependencies, used by the type check, and `reylo` brings the engine that analyzes each statement for the machine. SQLite needs no driver package: `bun:sqlite` is built into Bun.
 - The `bunfig.toml` file sets `preload = ["reylo/register"]`, which Bun loads before the app, so `bun src/main.ts` imports `.sql` files with no flag; and the same line under `[test]`, because `bun test` reads its own preload and not the top-level one.
-- The `build.ts` file runs `Bun.build` with `plugins: [reylo()]` from `reylo/esbuild`, which builds each `.sql` import into the bundle at build time, analyzed against the database. The bundle `dist/main.js` then carries the statements, Reylo's runtime and nothing else it needs: it runs without the preload, `node_modules` or `.env`.
+- The `build.ts` file runs `Bun.build` with `plugins: [reylo()]` from `reylo/bun`, which builds each `.sql` import into the bundle at build time, analyzed against the database. The bundle `dist/main.js` then carries the statements, Reylo's runtime and nothing else it needs: it runs without the preload, `node_modules` or `.env`.
 - In the `package.json` scripts, `typecheck` is `tsc --noEmit --runExternalCode`, the flag that lets `tsc` run the content mapper. The `start` script is `bun src/main.ts`, `test` is `bun test`, `build` is `bun build.ts` and `start:dist` is `bun dist/main.js`.
 - In `tsconfig.json`, `contentMappers` names `reylo`, whose package lists the extensions it takes: `.sql`, which types each import from the database, and the project file, `.reylo.yaml` or `.reylo.yml`. Its `types: ["bun"]` loads Bun's types, which TypeScript 7 loads only when named. The `include` option is `src`, `setup.ts` and `build.ts`, so `setup.sql`, a schema rather than one query, stays out of the type check.
 - The `.env` file sets `DATABASE_URL=sqlite:./app.db`, the SQLite file Reylo analyzes each statement against, its path starting at `package.json`. Reylo reads it for the type check, the editor, the preload and the build, and Bun loads `.env` on its own. The script `src/main.ts` opens the same file, `app.db`.

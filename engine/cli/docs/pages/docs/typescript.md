@@ -132,12 +132,12 @@ preload = ["reylo/register"]
 preload = ["reylo/register"]
 ```
 
-For Bun's bundler, use the esbuild plugin:
+For Bun's bundler, use the `reylo/bun` plugin:
 
 `build.ts`:
 
 ```ts
-import reylo from "reylo/esbuild";
+import reylo from "reylo/bun";
 
 await Bun.build({
   entrypoints: ["main.ts"],
