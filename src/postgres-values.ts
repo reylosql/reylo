@@ -2,8 +2,8 @@
 // that a module imports the ones its statement uses (src/module.ts). A query defined by hand gets
 // the same ones by its columns' and parameters' types (src/resolve.ts).
 import type { Read, Write } from "./statement.ts";
-import { DecodeError, isLevel, postgresInterval, postgresYear, writeJson, zoned, type Kind } from "./values.ts";
-import { refuse, writeWallClock } from "./writers.ts";
+import { DecodeError, isLevel, postgresInterval, postgresYear, writeJson, type Kind } from "./values.ts";
+import { refuse, writeInstant, writeWallClock } from "./writers.ts";
 
 const asItIs: Read = (x: string) => x;
 
@@ -57,15 +57,8 @@ export const numericWriter = (nan: boolean): Write => (v, name) => (typeof v ===
 /** A date or a timestamp, whose year may be past the four digits Postgres reads one by. */
 export const writeDate: Write = (v, name, bound) => (typeof v === "string" ? postgresYear(v) : writeWallClock(v, name, bound));
 
-/** A timestamptz, an instant, so its text names its zone, as `.run()` returns one. */
-export const writeInstant: Write = (v, name) =>
-  v instanceof Date
-    ? refuse(name, 'is a timestamptz, which takes the instant as a string that names its zone, as `.run()` returns one, not a Date: pass date.toISOString() ("2026-10-12T19:06:48.282Z").')
-    : typeof v !== "string"
-      ? v
-      : zoned.test(v.trim())
-        ? postgresYear(v)
-        : refuse(name, `is a timestamptz, an instant, so a string for it names its zone ("2026-10-12T19:06:48.282Z", "2026-10-12 19:06:48+09"); got ${JSON.stringify(v)}, which the server would read in the session's time zone.`);
+/** A timestamptz, whose text names its zone and whose year may be past four digits too. */
+export const writeTimestamptz: Write = (v, name, bound) => (typeof (v = writeInstant(v, name, bound)) === "string" ? postgresYear(v) : v);
 
 /** An interval's ISO 8601 text, a negative one as Postgres reads it. */
 export const writeInterval: Write = (v) => (typeof v === "string" ? postgresInterval(v) : v);

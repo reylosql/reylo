@@ -3,7 +3,7 @@
 // runs, and a module or a file an earlier reylo wrote.
 import { EFFECT_SQL, type AnyClient, type EffectSql, type Inputs, type QueryModule } from "./execute.ts";
 import { bareName, holdsWholeArrays, type EngineType } from "./engine-type.ts";
-import { arrayReader, arrayWriter, numericWriter, writeDate, writeFloat, writeInstant, writeInterval, writeJsonText } from "./postgres-values.ts";
+import { arrayReader, arrayWriter, numericWriter, writeDate, writeFloat, writeTimestamptz, writeInterval, writeJsonText } from "./postgres-values.ts";
 import { ARRAY_OIDS, builtin, fieldDecoders, liveKindsOf, SCALAR_OIDS } from "./postgres-live.ts";
 import { rowOf } from "./row.ts";
 import { on, type Read, type Statement, type Write } from "./statement.ts";
@@ -64,7 +64,7 @@ function scalarWriter(type: EngineType, kind: Kind): Write | undefined {
     case "bytes":
       return writeBytes;
     case "timestamptz":
-      return writeInstant;
+      return writeTimestamptz;
     case "date":
     case "timestamp":
       return writeDate;

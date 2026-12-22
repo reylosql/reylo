@@ -63,6 +63,10 @@ export type Statement<D extends Dialect = any> = {
   readonly marks?: Marks | undefined;
   /** How the MySQL session the statement was built on reads strings, for a driver that writes values into the text. */
   readonly sqlMode?: SqlMode | undefined;
+  /** Each placeholder's type, for a database that is told it: SQL Server's declaration (src/drivers-sqlserver.ts), and ClickHouse's type by its name. */
+  readonly declare?: readonly (import("./drivers-sqlserver.ts").Declared | string | undefined)[] | undefined;
+  /** Each column's ClickHouse type as the type check read it, which a result's is held against (src/drivers-clickhouse.ts). */
+  readonly columns?: readonly (string | undefined)[] | undefined;
   /** Whether a column may need a SQLite INTEGER as a BigInt: a BIGINT, a number of either class, or one with no type. */
   readonly bigints?: 1 | undefined;
   /** The reader of every column of a statement defined by hand without its columns. */
