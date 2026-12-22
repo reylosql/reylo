@@ -29,7 +29,7 @@ async function written(m: ModuleInput): Promise<Statement> {
 
 /** The statement the same analysis resolves to where it is written by hand. */
 function byHand(m: ModuleInput): Statement {
-  const { dialect, codecs, analysis } = m, columns = analysis.columns as unknown as Column[], params = analysis.params as unknown as Param[];
+  const { dialect, codecs, analysis } = m, columns = analysis.columns as unknown as Column[], params = analysis.params as unknown as (Param & { bind_length?: number })[];
   const given = <T,>(name: string, value: T | undefined) => (value === undefined ? {} : { [name]: value });
   const plans = Object.fromEntries(columns.flatMap((c) => ((plan) => (plan === undefined ? [] : [[c.name, plan]]))(planOf(c.type, dialect, codecs))));
   const def = {
@@ -37,7 +37,7 @@ function byHand(m: ModuleInput): Statement {
     columns: columns.map((c) => [c.name, columnKind(c.type, dialect), ...(dialect === "clickhouse" ? [c.described] : c.delimiter ? [c.delimiter] : [])]),
     nonFinite: columns.map((c) => jsonNumbers(c.type, dialect, codecs) ?? null),
     codecs: plans, libraries: { decimal: Decimal },
-    inputs: Object.fromEntries(params.map(({ name, nullable, ...p }) => [name, { ...p, nullable: nullable === true, ...given("codec", planOf(p.type, dialect, codecs, true)) }])),
+    inputs: Object.fromEntries(params.map(({ name, nullable, bind_length, ...p }) => [name, { ...p, ...given("bindLength", bind_length), nullable: nullable === true, ...given("codec", planOf(p.type, dialect, codecs, true)) }])),
     cardinality: ({ none: "none", one: "one", at_most_one: "maybeOne", many: "many" } as Record<string, string>)[analysis.cardinality], readOnly: analysis.readOnly,
     ...given("key", analysis.key), ...given("ordered", analysis.ordered), ...given("outer", analysis.outer), ...given("value", analysis.value), ...given("structured", analysis.structured), ...given("sqlMode", analysis.sqlMode),
   };
