@@ -7,6 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { setTimeout as sleep } from "node:timers/promises";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { reylo as reyloSqlite, type Transaction as SqliteTransaction } from "../src/adapters/node-sqlite.ts";
 import { reylo as reyloPg, type Client as PgClient, type Transaction as PgTransaction } from "../src/adapters/pg.ts";
 import { defineQuery, TransactionError, type PostgresQueryError, type Query, type QueryColumns, type SqliteQueryError } from "../src/index.ts";
@@ -658,6 +660,104 @@ test("mysql2: a deadlock ends a transaction the app or Drizzle opened for the st
   } finally {
     await own.close();
   }
+});
+
+test("mysql2: a deadlock inside a nested transaction refuses what waits on the connection the app opened the one around it on", { skip: mysqlLive }, async () => {
+  const { reylo } = await import("../src/adapters/mysql2.ts");
+  const own = await named("mysql2").open(), q = queries("mysql") as any, pool = own.client;
+  const touch = defineQuery<{ id: number }, never, "none", "mysql">({ dialect: "mysql", source: "touch.sql", sql: "update t set name = concat(name, '+') where id = ?", params: ["id"], columns: [], cardinality: "none" });
+  try {
+    for (const id of [1, 2]) await (reylo(pool) as any).run(q.add, { id, name: `n${id}` });
+    const outcomes = await Promise.allSettled([[1, 2], [2, 1]].map(async ([first, second], i) => {
+      const c = await pool.getConnection(), db = reylo(c) as any;
+      try {
+        await c.beginTransaction();
+        await db.run(touch, { id: first });
+        await sleep(100);
+        const both = await Promise.allSettled([db.transaction((tx: any) => tx.run(touch, { id: second })), db.run(q.add, { id: 10 + i, name: "beside" })]);
+        for (const s of both) if (s.status === "rejected") throw s.reason;
+        await c.commit();
+      } catch (error) {
+        await c.rollback();
+        throw error;
+      } finally {
+        c.release();
+      }
+    }));
+    assert.deepEqual(outcomes.map((o) => o.status).sort(), ["fulfilled", "rejected"]);
+    assert.deepEqual(await own.rows(), ["n1+", "n2+", "beside"]);
+  } finally {
+    await own.close();
+  }
+});
+
+test("mysql2: a transaction is rolled back after an error with a deadlock's number that did not end it", { skip: mysqlLive }, async () => {
+  const { reylo } = await import("../src/adapters/mysql2.ts");
+  const own = await named("mysql2").open(), q = queries("mysql") as any, { host, port, user, password, database } = own.client.pool.config.connectionConfig;
+  const one = driver("mysql2/promise").createPool({ host, port, user, password, database, connectionLimit: 1 });
+  const raise = defineQuery<{}, never, "none", "mysql">({ dialect: "mysql", source: "raise.sql", sql: "call raise_deadlock()", params: [], columns: [], cardinality: "none" });
+  try {
+    await one.query("create procedure raise_deadlock() signal sqlstate '40001' set mysql_errno = 1213, message_text = 'as a deadlock'");
+    const db = reylo(one) as any;
+    await assert.rejects(db.transaction(async (tx: any) => { await tx.run(q.add, { id: 1, name: "undone" }); await tx.run(raise); }), /as a deadlock/);
+    // The pool's one connection is in no transaction.
+    await db.run(q.add, { id: 2, name: "kept" });
+    assert.deepEqual(await own.rows(), ["kept"]);
+    // Inside another one, the savepoint's work alone is undone, and the rest is refused.
+    await assert.rejects(db.transaction(async (tx: any) => {
+      await tx.run(q.add, { id: 3, name: "undone" });
+      await tx.transaction((inner: any) => inner.run(raise)).catch(() => {});
+      await tx.run(q.add, { id: 4, name: "undone" });
+    }), TransactionError);
+    assert.deepEqual(await own.rows(), ["kept"]);
+  } finally {
+    await one.end();
+    await own.close();
+  }
+});
+
+test("a transaction a timer set in the last one's callback opens holds nothing of the ones before it", async () => {
+  const { reylo } = await import("../src/adapters/mysql2.ts");
+  const lent: WeakRef<object>[] = [];
+  const query = async () => [[], []];
+  // Each transaction has a connection of its own, which its level holds.
+  const connection = () => { const c = { query, execute: query, release() {}, destroy() {} }; lent.push(new WeakRef(c)); return c; };
+  const db = reylo({ getConnection: async () => connection(), query, execute: query } as never) as any;
+  const timers: NodeJS.Timeout[] = [];
+  /** Opens the next from its own context, as a poll that schedules itself does. */
+  const poll = (left: number): Promise<void> => new Promise((resolve, reject) => void db.transaction(async () => {
+    // The timer keeps the last one's context.
+    if (left) setImmediate(() => poll(left - 1).then(resolve, reject));
+    else timers.push(setInterval(() => {}, 1e6)), resolve();
+  }).catch(reject));
+  await poll(3);
+  setFlagsFromString("--expose_gc");
+  const gc = runInNewContext("gc") as () => void;
+  // Read once, after them all: a value read here is held until this function returns.
+  for (let i = 0; i < 10; i++) {
+    await sleep(5);
+    gc();
+  }
+  const held = lent.map((c) => c.deref() !== undefined);
+  timers.forEach(clearInterval);
+  assert.deepEqual(held.slice(0, 3), [false, false, false]);
+});
+
+test("a transaction whose nested one undid what the one inside it could not carries on", async () => {
+  const { reylo } = await import("../src/adapters/sqlite.ts");
+  const file = new DatabaseSync(":memory:"), q = queries("sqlite") as any;
+  file.exec(SCHEMA);
+  let refused = 0;
+  // The first undo of a savepoint fails.
+  const exec = async (sql: string) => { if (sql.startsWith("rollback to") && !refused++) throw new Error("not now"); file.exec(sql); };
+  const db = reylo({ all: async (sql: string, values: any[]) => file.prepare(sql).all(...values), exec, getDatabaseInstance() {} } as never) as any;
+  await db.transaction(async (tx: any) => {
+    await tx.run(q.add, { id: 1, name: "a" });
+    const error = await tx.transaction((middle: any) => middle.transaction(async (deep: any) => { await deep.run(q.add, { id: 2, name: "undone" }); throw boom; })).catch((e: unknown) => e);
+    assert.ok(error instanceof TransactionError && error.cause === boom, String(error));
+    await tx.run(q.add, { id: 3, name: "c" });
+  });
+  assert.deepEqual([refused > 1, file.prepare("select name from t order by id").all().map((r: any) => r.name)], [true, ["a", "c"]]);
 });
 
 test("mysql2: a nested transaction that could not be undone ends the one around it", { skip: mysqlLive }, async () => {

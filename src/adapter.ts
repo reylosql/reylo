@@ -23,7 +23,7 @@ export class TransactionError extends Error {
 type Client = AnyClient;
 /** What came of a failed statement: nothing past itself, the end of the level it ran in, or of the whole transaction. */
 export type Lost = 0 | 1 | 2;
-/** Runs `f` on a connection inside a transaction on `c`: kept where `f` resolves, undone where it rejects. `gone` says the database has undone the whole of it already. Where a connection the app holds is in no transaction, `outside` runs in place of one, if given. */
+/** Runs `f` on a connection inside a transaction on `c`: kept where `f` resolves, undone where it rejects. `gone` says the database has undone the whole of it already, so undoing it may fail. Where a connection the app holds is in no transaction, `outside` runs in place of one, if given. */
 export type Around = <T>(c: Client, f: (connection: Client) => Promise<T>, gone: () => boolean, outside?: () => Promise<T>) => Promise<T>;
 
 /** What a driver's adapter is made of. */
@@ -59,8 +59,8 @@ type Queue = {
 type Level = {
   readonly client: Client;
   readonly parent?: Level | undefined;
-  /** The transaction whose callback opened it, where that is not its parent: one on another connection. */
-  readonly caller?: Level | undefined;
+  /** The transaction whose callback opened it, which may be one on another connection, until it ends. */
+  caller?: Level | undefined;
   /** The order of its calls; none where each runs on a connection the client picks. */
   readonly queue?: Queue | undefined;
   /** A transaction's calls that have not settled. */
@@ -253,7 +253,7 @@ function methods(kind: Kind, level: Level): any {
             } catch (error) {
               // Reylo's own refusals are TypeErrors, of a value before it is sent or of a row the statement has returned.
               if (level.parent && sent && (!(error instanceof TypeError) || error === signal?.reason)) await fail(kind, level, error);
-              else if (level.queue) level.queue.undone = kind.undone?.(error) ?? level.queue.undone;
+              else if (!level.parent) refuseWaiting(kind, level, error);
               throw error;
             }
           }, signal));
@@ -282,7 +282,17 @@ function methods(kind: Kind, level: Level): any {
 /** Marks what a failed statement ended, so that nothing runs outside the transaction it was meant for: a MySQL deadlock undoes it whole, and what follows would commit by itself. */
 async function fail(kind: Kind, level: Level, error: unknown): Promise<void> {
   const lost = kind.aborts ? 1 : ((await kind.lost?.(level.client, error)) ?? 0);
-  for (let at: Level | undefined = level; at?.parent && lost; at = lost === 2 ? at.parent : undefined) at.dead ??= { error, gone: lost === 2 };
+  if (!lost) return;
+  let at = level;
+  do at.dead ??= { error, gone: lost === 2 };
+  while (lost === 2 && (at = at.parent!).parent);
+  // The outermost's own connection may be in a transaction the app opened, lost with it.
+  if (!at.parent) refuseWaiting(kind, at, error);
+}
+
+/** Refuses the calls waiting on a connection behind a statement whose error undid the whole of any transaction the app had opened there. */
+function refuseWaiting(kind: Kind, { queue }: Level, error: unknown): void {
+  if (queue) queue.undone = kind.undone?.(error) ?? queue.undone;
 }
 
 /** `f` in a transaction on the level's connection; where `trying`, one statement, which needs none on a connection that is in no transaction. */
@@ -300,13 +310,15 @@ async function open<T>(kind: Kind, level: Level, f: (tx: any) => Promise<T>, try
       return result;
     } finally {
       own.ended = true;
+      // A timer set in the callback runs in its context for good, and may open the next.
+      own.caller = undefined;
       await Promise.allSettled(own.busy);
     }
   };
   try {
     return await (level.parent ? kind.nest! : kind.begin!)(level.client, work, () => tx?.dead?.gone === true, trying ? () => work(level.client) : undefined);
   } catch (error) {
-    if (level.parent && leftIn.has(error as object)) level.dead ??= { error, gone: false };
+    if (level.parent && leftIn.delete(error as object)) level.dead ??= { error, gone: false };
     throw error;
   }
 }
@@ -344,13 +356,11 @@ export async function between<T>(say: (sql: string) => PromiseLike<unknown>, [st
     if (keep) await say(keep);
     return result;
   } catch (error) {
-    if (!gone()) {
-      try {
-        for (const sql of undo) await say(sql!);
-      } catch (failed) {
-        if (!broken) throw notUndone(failed, error);
-        broken();
-      }
+    try {
+      for (const sql of undo) await say(sql!);
+    } catch (failed) {
+      if (broken) broken();
+      else if (!gone()) throw notUndone(failed, error);
     }
     throw error;
   }
@@ -480,9 +490,9 @@ function syncMethods(kind: SyncKind, client: Client, level: SyncLevel): any {
         return result;
       } catch (error) {
         try {
-          if (!tx.dead?.gone) for (const sql of undo) say!(client, sql!);
+          for (const sql of undo) say!(client, sql!);
         } catch (failed) {
-          if (!outermost) {
+          if (!outermost && !tx.dead?.gone) {
             const own = notUndone(failed, error);
             if (level.parent) level.dead ??= { error: own, gone: false };
             throw own;

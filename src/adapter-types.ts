@@ -28,7 +28,7 @@ export interface Runner<D extends Dialect> extends Takes<D> {
    * names. Any other error rejects, as from `run`.
    *
    * Inside a transaction, that transaction carries on after the error: on Postgres, where a failed
-   * statement would end it, the statement runs on a savepoint. A MySQL deadlock (`ER_LOCK_DEADLOCK`)
+   * statement would end it, the statement runs on a savepoint. A MySQL deadlock (errno 1213)
    * undoes the whole transaction, so there every later call on `tx` throws. In a transaction the
    * driver opened, throw on that error: MySQL would commit each later statement by itself.
    */
