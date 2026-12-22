@@ -63,7 +63,7 @@ test("SQLite: a cast is SQLite's own, a date's to TEXT, JSON's through json(), a
     // string; the object json_object builds comes back parsed.
     const doc = await built(root, url, "doc", "select json_extract(:doc::json, '$.a') as a, json_object('d', :inner::json, 's', :text) as d");
     assert.equal(doc.text, "select json_extract(json(?), '$.a') as a, json_object('d', json(?), 's', ?) as d");
-    assert.match(doc.code, /\["doc", 2, \/\* @__PURE__ \*\/ castWriter\("sqlite", sqliteWriteDocument, "json", \{"kind":"json"\}\)\]/);
+    assert.match(doc.code, /\["doc", 2, \/\* @__PURE__ \*\/ castWriter\("sqlite", checkJson, "json", \{"kind":"json"\}, sqliteWriteDocument\)\]/);
     assert.deepEqual({ ...(await on(db).run(doc.query, { doc: { a: 5 }, inner: [1], text: "[1]" })) }, { a: 5, d: { d: [1], s: "[1]" } });
     // A JSON truth value stays JSON's, alone as inside a document.
     assert.deepEqual({ ...(await on(db).run(doc.query, { doc: { a: true }, inner: false, text: "t" })) }, { a: 1, d: { d: false, s: "t" } });
@@ -136,10 +136,10 @@ test("MySQL: a cast is MySQL's own, LIMIT and a text cast take the bare placehol
     const prefix = await built(root, url.href, "prefix", "select name from people where name like concat(:prefix::text, '%') and code <> :code::char(3) and uid <> :uid::uuid order by id");
     assert.equal(prefix.text, "select name from people where name like concat(?, '%') and code <> ? and uid <> ? order by id");
     // MySQL types the bare placeholder as a string, and the parameter keeps its cast.
-    assert.match(prefix.code, /\["prefix", 0, \/\* @__PURE__ \*\/ castWriter\("mysql", mysqlWriteValue, "text", \{"kind":"string","label":"varchar"\}\)\]/);
+    assert.match(prefix.code, /\["prefix", 0, \/\* @__PURE__ \*\/ castWriter\("mysql", checkText, "text", \{"kind":"string","label":"varchar"\}, mysqlWriteValue\)\]/);
     const alone = await built(root, url.href, "alone", "select :p::varchar(5) as p");
     assert.equal(alone.text, "select ? as p");
-    assert.match(alone.code, /\["p", 0, \/\* @__PURE__ \*\/ castWriter\("mysql", mysqlWriteValue, "varchar\(5\)", \{"kind":"string","label":"varchar"\}\)\]/);
+    assert.match(alone.code, /\["p", 0, \/\* @__PURE__ \*\/ castWriter\("mysql", checkText, "varchar\(5\)", \{"kind":"string","label":"varchar"\}, mysqlWriteValue\)\]/);
     assert.deepEqual({ ...(await on(db).run(alone.query, { p: "abc" })) }, { p: "abc" });
     assert.deepEqual(plain(await on(db).run(prefix.query, { prefix: "A", code: "ALN", uid: "c3d4e5f6-a7b8-4c9d-8e0f-1a2b3c4d5e03" })), [{ name: "Ada" }]);
     // The run time still checks the value against the cast.

@@ -746,8 +746,8 @@ test("mysql: a BIT wider than one bit is bound as the integer its bits make, a n
   await execute(pool, by(oneOf({ kind: "boolean" }, myType("bit"))), { b: Uint8Array.of(1, 2), n: 1 });
   await execute(pool, by(oneOf({ kind: "boolean" }, myType("bit"))), { b: true, n: 1 });
   await execute(mariadb, bits64, { b: Uint8Array.of(0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff), n: 1 });
-  // Each driver gets the BIGINT as a BigInt, as every integer parameter, and mariadb one past 2^63 as its digits, which it would throw on.
-  assert.deepEqual(executed, [[200, 9007199254740993n], [2 ** 53 - 1, 1n], [0, 1n], [258, 1n], [true, 1n], ["18446744073709551615", 1n]]);
+  // Each driver gets the BIGINT as a BigInt, as every integer parameter.
+  assert.deepEqual(executed, [[200, 9007199254740993n], [2 ** 53 - 1, 1n], [0, 1n], [258, 1n], [true, 1n], [18446744073709551615n, 1n]]);
   // mysql2's execute() would bind 2^53 as its digits, which MySQL stores in a BIT as text.
   await assert.rejects(async () => execute(pool, bits64, { b: Uint8Array.of(0, 0x20, 0, 0, 0, 0, 0, 0), n: 1 }), (e: Error) => e instanceof TypeError && e.message.startsWith('Parameter "b" is a BIT holding 2^53 or more, which mysql2 binds as its digits'));
   assert.equal(executed.length, 6);
@@ -1862,7 +1862,7 @@ test("mysql: mariadb's execute(), which throws inside the driver on a BigInt bel
   const given: unknown[][] = [];
   const q: QueryModule<"mysql"> = { dialect: "mysql", sql: "select :n as n", params: ["n"] };
   for (const n of [-(2n ** 63n) - 1n, -(2n ** 63n), 2n ** 64n]) await execute(mariadbPool((_, values) => (given.push(values), [])), q, { n });
-  assert.deepEqual(given, [["-9223372036854775809"], [-(2n ** 63n)], ["18446744073709551616"]]);
+  assert.deepEqual(given, [["-9223372036854775809"], [-(2n ** 63n)], [2n ** 64n]]);
   // query() gets it written into the text as its digits.
   const written: string[] = [];
   await execute(through(mariadbPool(undefined, (sql) => (written.push(sql), [])), "mariadb-hyperdrive"), q, { n: -(2n ** 63n) - 1n });

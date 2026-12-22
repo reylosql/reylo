@@ -51,8 +51,10 @@ test("a Postgres module imports the piece each of its columns and parameters nee
   assert.deepEqual(await pieces([], [{ type: ints }]), ["wholeArrayWriter"]);
   // A structured parameter is written by its members' checks, and its money after the session's locale is checked.
   const rows = (type: EngineType) => ({ type: array(record([field("amount", type)])), members: [{ written: "amount" }] });
-  assert.deepEqual(await pieces([], [rows(pg("text"))]), ["rowsWriter", "writeJsonText"]);
-  assert.deepEqual(await pieces([], [rows(pg("money"))]), ["moneyCheck", "rowsWriter", "writeJsonText"]);
+  assert.deepEqual(await pieces([], [rows(pg("text"))]), ["checkText", "rowsWriter", "writeJsonText"]);
+  assert.deepEqual(await pieces([], [rows(pg("money"))]), ["checkPlain", "moneyCheck", "rowsWriter", "writeJsonText"]);
+  assert.deepEqual(await pieces([], [rows(array(pg("int8")))]), ["checkArray", "checkInteger", "rowsWriter", "writeJsonText"]);
+  assert.deepEqual(await pieces([], [rows(pg("point"))]), ["checkAny", "rowsWriter", "writeJsonText"]);
   // A column a later one of its name hides from the row keeps its reader, which a Standard Query's columns hand over by place.
   assert.deepEqual(await piecesOf({ dialect: "postgres", columns: [{ name: "v", type: array(pg("int4")) }, { name: "v", type: pg("text") }] }), ["arrayReader", "readNumber"]);
 });
@@ -90,7 +92,7 @@ test("the renderer and the emitted module agree on integer and dimension checks 
   assert.deepEqual(columns.map(({ type }) => jsonNumbers(type) ?? null), expected);
   assert.deepEqual(jsonNumbers(columns[0]!.type, "sqlite"), { keys: [["v", "integer"], ["id", "integer"]] });
   const code = await codeOf({ dialect: "postgres", columns });
-  assert.ok(code.includes(`read: [${expected.map((plan) => `/* @__PURE__ */ numbersReader(readJson, ${JSON.stringify(plan)})`).join(", ")}]`), code);
+  assert.ok(code.includes(`read: [${expected.map((plan) => `/* @__PURE__ */ numbersReader(readJson, ${JSON.stringify(plan)}${JSON.stringify(plan).includes(`"nested"`) ? ", matchesSchema" : ""})`).join(", ")}]`), code);
 });
 
 test("a module's plan names each decimal inside a document, read as a decimal column is, and under js.codecs.decimal imports the codec's run time and library for it", async () => {

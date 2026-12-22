@@ -4,7 +4,7 @@ import { Decimal } from "decimal.js";
 import { planOf, type Codecs } from "../src/codecs.ts";
 import type { QueryDefinition } from "../src/definition.ts";
 import { engine } from "../src/engine.ts";
-import type { EngineType, JsonSchema } from "../src/engine-type.ts";
+import { analysisWithNestedArrays, type EngineType, type JsonSchema } from "../src/engine-type.ts";
 import { defineQuery } from "../src/index.ts";
 import { compiledText, type ModuleInput } from "../src/loader.ts";
 import { MODULE } from "../src/query-internals.ts";
@@ -29,7 +29,7 @@ async function written(m: ModuleInput): Promise<Statement> {
 
 /** The statement the same analysis resolves to where it is written by hand. */
 function byHand(m: ModuleInput): Statement {
-  const { dialect, codecs, analysis } = m, columns = analysis.columns as unknown as Column[], params = analysis.params as unknown as (Param & { bind_length?: number })[];
+  const { dialect, codecs } = m, analysis = dialect === "postgres" && m.allowNestedArrays ? analysisWithNestedArrays(m.analysis as never) as typeof m.analysis : m.analysis, columns = analysis.columns as unknown as Column[], params = analysis.params as unknown as (Param & { bind_length?: number })[];
   const given = <T,>(name: string, value: T | undefined) => (value === undefined ? {} : { [name]: value });
   const plans = Object.fromEntries(columns.flatMap((c) => ((plan) => (plan === undefined ? [] : [[c.name, plan]]))(planOf(c.type, dialect, codecs))));
   const def = {

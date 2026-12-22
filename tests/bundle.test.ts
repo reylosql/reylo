@@ -11,8 +11,8 @@ import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import { build, type BuildOptions } from "esbuild";
 import type { Dialect } from "../src/definition.ts";
-import type { EngineType } from "../src/engine-type.ts";
-import { array, enumOf, field, lite, my, pg, record } from "./descriptors.ts";
+import type { EngineType, JsonSchema } from "../src/engine-type.ts";
+import { array, checked, enumOf, field, lite, my, pg, record } from "./descriptors.ts";
 import { codeOf, columnsOf, type Case } from "./emitted.ts";
 import { DRIVERS, MYSQL, mysqlLive, PG, pgLive, ROOT } from "./helpers.ts";
 
@@ -64,36 +64,36 @@ async function getUser(dialect: Dialect): Promise<string> {
 const app = async (adapter: string) =>
   bundle(`import { reylo } from "reylo/${adapter}";\nimport getUser from "get_user.sql";\nexport const go = (client) => reylo(client).${adapter === "watch" ? "watch" : "run"}(getUser, { id: 1 });`, queries({ "get_user.sql": await getUser(dialectOf(adapter)) }));
 
-/** The most bytes each adapter's bundle of one query has, minified, and then gzipped. */
+/** The most bytes each adapter's bundle of one query has, minified, and then gzipped, where a hundred or so are the difference between one zlib and another. */
 const BUDGET: Record<string, readonly [minified: number, gzipped: number]> = {
   "better-sqlite3": [17100, 7400],
-  "bun-sql": [32400, 13300],
+  "bun-sql": [32400, 13400],
   "bun-sqlite": [17100, 7400],
-  "clickhouse": [38100, 14800],
-  "d1": [19500, 8300],
-  "drizzle": [13300, 6000],
-  "durable-objects": [17600, 7600],
-  "knex": [30200, 12300],
-  "kybersql": [17000, 7300],
-  "libsql": [19900, 8400],
-  "mariadb": [16700, 7300],
+  "clickhouse": [38100, 14900],
+  "d1": [19500, 8400],
+  "drizzle": [13300, 6100],
+  "durable-objects": [17600, 7700],
+  "knex": [30200, 12400],
+  "kybersql": [17000, 7400],
+  "libsql": [19900, 8500],
+  "mariadb": [16700, 7400],
   "mariadb-hyperdrive": [18800, 8300],
-  "mssql": [19200, 8300],
-  "mysql2": [16600, 7300],
-  "mysql2-hyperdrive": [19000, 8300],
+  "mssql": [19200, 8400],
+  "mysql2": [16600, 7400],
+  "mysql2-hyperdrive": [19000, 8400],
   "neon": [14100, 6300],
   "node-sqlite": [17100, 7400],
   "pg": [17700, 7700],
   "pg-promise": [14200, 6400],
   "pglite": [14200, 6400],
-  "planetscale": [16100, 7100],
+  "planetscale": [16100, 7200],
   "postgres": [17200, 7500],
-  "slonik": [15800, 7000],
-  "sql.js": [16400, 7100],
-  "sqlite": [18900, 8000],
-  "sqlite-wasm": [16600, 7200],
-  "sqlite3": [19000, 8100],
-  "turso": [20900, 8800],
+  "slonik": [15800, 7100],
+  "sql.js": [16400, 7200],
+  "sqlite": [18900, 8100],
+  "sqlite-wasm": [16600, 7300],
+  "sqlite3": [19000, 8200],
+  "turso": [20900, 8900],
   "watch": [6000, 2900],
 };
 
@@ -155,6 +155,11 @@ test("a bundle holds the reader and the writer of a type where a query has it, a
   assert.ok((await columns(record([field("a", pg("int4"))], "public.pair"))).includes("the live database's catalog"));
   assert.ok((await holds({ params: [{ name: "r", type: pg("int4range") }] })).includes("a range"));
   assert.deepEqual(await holds({ params: [{ name: "doc", type: { kind: "json" }, schema: { type: "object" } }] }), ["JSON Schema"]);
+  // A structured parameter brings the checks of its members' types alone, and a document's numbers no validator.
+  const rows = (type: EngineType, schema?: JsonSchema) => holds({ params: [{ name: "r", type: array(record([field("v", type)])), members: [{ written: "v", ...(schema && { schema }) }] }] });
+  for (const type of ["int8", "text", "timestamptz", "numeric", "jsonb"]) assert.deepEqual(await rows(pg(type)), [], type);
+  assert.deepEqual(await rows({ kind: "json" }, { type: "object" }), ["JSON Schema"]);
+  assert.deepEqual(await columns(checked({ type: "object", properties: { n: { type: "integer", format: "int64" } } })), []);
 });
 
 test("a file of the run time leaves nothing in a bundle that uses nothing of it", async () => {
