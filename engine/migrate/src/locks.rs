@@ -3569,7 +3569,8 @@ async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, Error> {
                                 let virtual_column = constraints.iter().any(|c| is(c.contype, ConstrType::ConstrGenerated) && c.generated_kind == "v");
                                 let reads = constraints.iter().any(|c| {
                                     !c.skip_validation
-                                        && ([ConstrType::ConstrCheck, ConstrType::ConstrUnique, ConstrType::ConstrPrimary, ConstrType::ConstrExclusion].into_iter().any(|k| is(c.contype, k))
+                                        && ([ConstrType::ConstrUnique, ConstrType::ConstrPrimary, ConstrType::ConstrExclusion].into_iter().any(|k| is(c.contype, k))
+                                            || (is(c.contype, ConstrType::ConstrCheck) && !of(ConstrType::ConstrAttrNotEnforced))
                                             || (is(c.contype, ConstrType::ConstrForeign) && defaulted && !of(ConstrType::ConstrAttrNotEnforced))
                                             || (is(c.contype, ConstrType::ConstrNotnull) && virtual_column))
                                 });

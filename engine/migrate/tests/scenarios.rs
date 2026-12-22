@@ -11900,6 +11900,8 @@ mod adversarial {
             ("alter table gated validate constraint gated_n, alter column n set not null;", vec!["checks every row of gated while it blocks reads and writes to it", "checks every row of gated for a null in n while it blocks reads and writes to it"]),
             ("alter table gated add column note text, validate constraint gated_n;", vec!["checks every row of gated while it blocks reads and writes to it"]),
             ("alter table gated validate constraint gated_n;", vec![]),
+            ("alter table orders add column qty int default 1 check (qty > 0);", vec!["checks every row of orders against column qty's constraints while it blocks reads and writes to it"]),
+            ("alter table orders add column qty int default 1 check (qty > 0) not enforced;", vec![]),
             // One name, two tables, one of them there before.
             ("alter table app.logs set schema public;\ncreate table app.logs (n int);\ncreate index i on logs (n);", vec!["builds an index on app.logs while it blocks writes to it"]),
             ("alter table app.logs set schema public;\ncreate table app.logs (n int);\ncreate index i on public.logs (n);", vec!["builds an index on app.logs while it blocks writes to it"]),

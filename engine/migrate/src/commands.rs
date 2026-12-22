@@ -7405,7 +7405,7 @@ fn unsaid_problem(m: &Migration, findings: &[(String, Finding)]) -> Option<Probl
     let problem = Problem::new("blocks-writes", title).note(WRITES_WAIT);
     let problem = match unsaid.iter().any(|(_, what)| copies(what)) {
         true => problem.note(COPY_BY_HAND),
-        false => problem.fix("If only development ran it, delete it, then take it off development and let Reylo write one that keeps writes running", &["reylo migrate dev", "reylo migrate new <name>", "reylo migrate dev"]),
+        false => problem.fix("If only development ran it and it changes no rows, delete it, then take it off development and let Reylo write one that keeps writes running", &["reylo migrate dev", "reylo migrate new <name>", "reylo migrate dev"]),
     };
     Some(problem.fix("If the table is small, say so at the top of the file", &lines.iter().map(String::as_str).collect::<Vec<_>>()))
 }
