@@ -65,7 +65,37 @@ const app = async (adapter: string) =>
   bundle(`import { reylo } from "reylo/${adapter}";\nimport getUser from "get_user.sql";\nexport const go = (client) => reylo(client).${adapter === "watch" ? "watch" : "run"}(getUser, { id: 1 });`, queries({ "get_user.sql": await getUser(dialectOf(adapter)) }));
 
 /** The most bytes each adapter's bundle of one query has, minified, and then gzipped. */
-const BUDGET: Record<string, readonly [minified: number, gzipped: number]> = {};
+const BUDGET: Record<string, readonly [minified: number, gzipped: number]> = {
+  "better-sqlite3": [17100, 7400],
+  "bun-sql": [32400, 13300],
+  "bun-sqlite": [17100, 7400],
+  "clickhouse": [38100, 14800],
+  "d1": [19500, 8300],
+  "drizzle": [13300, 6000],
+  "durable-objects": [17600, 7600],
+  "knex": [30200, 12300],
+  "kybersql": [17000, 7300],
+  "libsql": [19900, 8400],
+  "mariadb": [16700, 7300],
+  "mariadb-hyperdrive": [18800, 8300],
+  "mssql": [19200, 8300],
+  "mysql2": [16600, 7300],
+  "mysql2-hyperdrive": [19000, 8300],
+  "neon": [14100, 6300],
+  "node-sqlite": [17100, 7400],
+  "pg": [17700, 7700],
+  "pg-promise": [14200, 6400],
+  "pglite": [14200, 6400],
+  "planetscale": [16100, 7100],
+  "postgres": [17200, 7500],
+  "slonik": [15800, 7000],
+  "sql.js": [16400, 7100],
+  "sqlite": [18900, 8000],
+  "sqlite-wasm": [16600, 7200],
+  "sqlite3": [19000, 8100],
+  "turso": [20900, 8800],
+  "watch": [6000, 2900],
+};
 
 test("each adapter's bundle of one query is within its budget", async () => {
   const sizes = await Promise.all(ADAPTERS.map(async (adapter) => {
