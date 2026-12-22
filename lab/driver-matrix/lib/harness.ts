@@ -402,6 +402,7 @@ export function queries(d: Dialect, typed = true) {
   const q = (sql: string, params: string[], cardinality: "many" | "one" | "maybeOne" | "none" = "many", extra: Record<string, unknown> = {}) =>
     defineQuery<any, any, any, any>({ dialect: d, ...handWritten(sql, d, params), cardinality, ...extra, ...(typed ? {} : { inputs: undefined }) });
   const repeatedSql = `select id, name from ${t("people")} where id = :id and name = (select name from ${t("people")} where id = :id)`;
+  const starred = d === "sqlite" ? "select * from people where id = 1" : `table ${t("people")} order by id limit 1`;
   const repeatedText =
     d === "postgres"
       ? `select id, name from ${t("people")} where id = $1 and name = (select name from ${t("people")} where id = $1)`
@@ -502,6 +503,18 @@ export function queries(d: Dialect, typed = true) {
     // MySQL: -0 inside a JSON parameter, which MySQL's JSON reads as the DOUBLE -0 from `-0e0` and as the integer 0 from `-0`.
     zeroBack: q(`select cast(json_extract(:doc, '$.z') as char) = '-0.0' as doc`, ["doc"], "one", { inputs: { doc: { type: T.json } }, columns: [["doc", "bool"]] }),
     dup: q(`insert into ${t("uniq")} (k) values (:k)`, ["k"], "none"),
+    // A statement whose columns the database names as it prepares it, as `table t` and `select *` are, defined
+    // with the table's columns in another order and without one of them; with one it no longer has; and with none
+    // it has.
+    moved: q(starred, [], "one", { columns: [["name", "text"], ["active", "bool"], ["id", "int"]] }),
+    renamed: q(starred, [], "one", { columns: [["id", "int"], ["nick", "text"], ["name", "text"]] }),
+    replaced: q(starred, [], "one", { columns: [["nick", "text"], ["years", "int"]] }),
+    // A whole float past 2^53, which a driver may hand over as digits.
+    wholeFloat: q(`select ${d === "postgres" ? "1152921504606846976::float8" : d === "mysql" ? "cast(1152921504606846976 as double)" : "1152921504606846976.0"} as f, ${d === "postgres" ? "-1e21::float8" : d === "mysql" ? "-1e21" : "-1e21"} as g`, [], "one", { columns: [["f", "float"], ["g", "float"]] }),
+    // A write whose constraint is checked as the transaction commits.
+    late: q(`insert into ${t("late")} (k) values (:k)`, ["k"], "none"),
+    foreignKeys: q("pragma foreign_keys = on", [], "none"),
+    checksForeignKeys: q("select foreign_keys as checked from pragma_foreign_keys", [], "one", { columns: [["checked", "int"]] }),
     // Postgres: a list of rows for db.stream(), each after `:wait` seconds.
     counted: q(`select i as id, i::int8 * 10000000000 as big, 'row ' || i as name from generate_series(1, :n::int) i where pg_sleep(:wait::float8) is not null order by i`, ["n", "wait"], "many", { readOnly: true, inputs: { n: { type: T.int4, nullable: false }, wait: { type: T.float8, nullable: false } }, columns: [["id", "int"], ["big", "int8"], ["name", "text"]] }),
   };
@@ -611,6 +624,10 @@ type Scenario = {
   /** "client" scenarios run inside shape.scope; "tx" ones use shape.tx; "syncTx" ones use shape.syncTx; "scoped" ones open shape.scope themselves, so as to read what is stored once it has ended; "stream" ones run inside the scope of a pool of one connection. */
   on: "client" | "tx" | "syncTx" | "scoped" | "stream";
   dialects?: Dialect[];
+  /** Only for the clients whose adapter answers through a promise. */
+  async?: true;
+  /** Only outside a transaction of the shape's own: the scenario's is the one that commits. */
+  outermost?: true;
   run(ctx: Ctx, client: Client, q: ReturnType<typeof queries>): Promise<string | void>;
 };
 
@@ -1311,6 +1328,167 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    id: "S14f transaction(): one opened inside the app's own transaction, and one nested in it, are undone by the app's rollback with what the app wrote",
+    on: "syncTx",
+    async run(ctx, db, q) {
+      const on = ctx.db(db);
+      const [app, inside, after] = [newTag(ctx, "S14f-app"), newTag(ctx, "S14f-inside"), newTag(ctx, "S14f-after")];
+      try {
+        db.transaction(() => {
+          on.run(q.insert, { tag: app, n: 1 });
+          on.transaction((tx: any) => tx.run(q.insert, { tag: inside, n: 2 }));
+          on.run(q.insert, { tag: after, n: 3 });
+          throw sentinel();
+        })();
+      } catch (e) {
+        ignoreSentinel(e);
+      }
+      eq([await ctx.job.count(app), await ctx.job.count(inside), await ctx.job.count(after)], [0, 0, 0], "raw counts after the app's rollback [the app's write, one inside, the app's after it]");
+    },
+  },
+  {
+    id: "S14h try(): of a failing statement inside the app's own transaction gives the error back and leaves that transaction going",
+    on: "tx",
+    async run(ctx, _client, q) {
+      const [before, after] = [newTag(ctx, "S14h-before"), newTag(ctx, "S14h-after")];
+      let failed: unknown;
+      await ctx.shape.tx!.commit(async (c) => {
+        await call(ctx, q.insert, c, { tag: before, n: 1 });
+        failed = await callTry(ctx, q.dup, c, { k: "taken" });
+        await call(ctx, q.insert, c, { tag: after, n: 2 });
+      });
+      const seen = expectQueryError(failed, ctx.job, "dup");
+      eq([await ctx.job.count(before), await ctx.job.count(after)], [1, 1], "raw counts after the app's commit [before, after]");
+      return seen;
+    },
+  },
+  {
+    id: "S16a order: statements started beside a nested transaction that fails, and beside a try() that does, are no part of either",
+    on: "scoped",
+    async: true,
+    async run(ctx, scope, q) {
+      const tags = ["first", "nested", "beside", "last"].map((n) => newTag(ctx, `S16a-${n}`)) as [string, string, string, string];
+      const [first, nested, beside, last] = tags;
+      const said = (await scope((client) =>
+        transact(ctx, client, function* (tx) {
+          return yield Promise.allSettled([
+            tx.run(q.insert, { tag: first, n: 1 }),
+            tx.transaction(function* (own) {
+              yield own.run(q.insert, { tag: nested, n: 2 });
+              throw sentinel();
+            }),
+            tx.run(q.insert, { tag: beside, n: 3 }),
+            tx.try(q.dup, { k: "taken" }),
+            tx.run(q.insert, { tag: last, n: 4 }),
+          ]);
+        }),
+      )) as PromiseSettledResult<unknown>[];
+      eq(said.map((s) => s.status), ["fulfilled", "rejected", "fulfilled", "fulfilled", "fulfilled"], "each call's outcome");
+      if (!isSentinel((said[1] as PromiseRejectedResult).reason)) throw new Mismatch(`the nested transaction failed with another error than its callback's: ${describe((said[1] as PromiseRejectedResult).reason)}`);
+      expectQueryError((said[3] as PromiseFulfilledResult<unknown>).value, ctx.job, "dup");
+      const counts: number[] = [];
+      for (const tag of tags) counts.push(await ctx.job.count(tag));
+      eq(counts, [1, 0, 1, 1], "raw counts [before the nested one, in it, beside it, beside the try()]");
+    },
+  },
+  {
+    id: "S16b order: statements started before and after a transaction that rolls back, on the same client, are no part of it",
+    on: "scoped",
+    async: true,
+    async run(ctx, scope, q) {
+      const tags = ["before", "undone", "after"].map((n) => newTag(ctx, `S16b-${n}`)) as [string, string, string];
+      const [before, undone, after] = tags;
+      const said = await scope((client) =>
+        Promise.allSettled([
+          call(ctx, q.insert, client, { tag: before, n: 1 }),
+          transact(ctx, client, function* (tx) {
+            yield tx.run(q.insert, { tag: undone, n: 2 });
+            throw sentinel();
+          }),
+          call(ctx, q.insert, client, { tag: after, n: 3 }),
+        ]),
+      );
+      const [one, two, three] = said as [PromiseSettledResult<unknown>, PromiseSettledResult<unknown>, PromiseSettledResult<unknown>];
+      for (const s of [one, three]) if (s.status === "rejected") throw s.reason;
+      if (two.status !== "rejected" || !isSentinel(two.reason)) throw new Mismatch(`the transaction did not fail with its callback's own error: ${two.status === "rejected" ? describe(two.reason) : "it resolved"}`);
+      const counts: number[] = [];
+      for (const tag of tags) counts.push(await ctx.job.count(tag));
+      eq(counts, [1, 0, 1], "raw counts [started before, in the transaction, started after]");
+    },
+  },
+  {
+    id: "S16c order: a call on db from inside its own transaction is refused on one connection, and on a pool runs apart from it: the rollback never undoes one that succeeded",
+    on: "scoped",
+    async run(ctx, scope, q) {
+      const [inside, outer] = [newTag(ctx, "S16c-inside"), newTag(ctx, "S16c-outer")];
+      let refused: unknown;
+      await scope(async (client) => {
+        const db = ctx.db(client);
+        const e = await thrownBy(
+          () =>
+            transact(ctx, client, function* (tx) {
+              yield tx.run(q.insert, { tag: inside, n: 1 });
+              try {
+                yield answered(ctx, "run()", () => db.run(q.insert, { tag: outer, n: 2 }));
+              } catch (e) {
+                refused = e;
+              }
+              throw sentinel();
+            }),
+          "a transaction whose callback throws",
+        );
+        if (!isSentinel(e)) throw e;
+      });
+      if (refused instanceof Violation) throw refused;
+      eq([await ctx.job.count(inside), await ctx.job.count(outer)], [0, refused === undefined ? 1 : 0], `raw counts [in the transaction, by db.run() inside it, which ${refused === undefined ? "resolved" : "was refused"}]`);
+      if (refused === undefined) {
+        if (ctx.kind === "sync" || ctx.shape.inTransaction) throw new Mismatch("a call on the connection its transaction holds was not refused");
+        return "it ran on another connection";
+      }
+      // A pool may refuse it itself, as Slonik's and Drizzle's do, since it would run apart from the transaction.
+      if (ctx.kind === "async" && !ctx.shape.inTransaction && refused instanceof Error && /used INSIDE its own transaction|inside a transaction using a foreign connection/.test(refused.message)) return `the driver refused it: ${oneLine(refused.message, 160)}`;
+      if (!(refused instanceof TransactionError) || !/made inside a transaction on its own connection/.test(refused.message)) throw new Mismatch(`not reylo's refusal of a call inside its own transaction: ${describe(refused)}`);
+      return "refused";
+    },
+  },
+  {
+    id: "S16d commit: one the database refuses fails the transaction with its error, keeps nothing, and leaves the client out of it",
+    on: "scoped",
+    dialects: ["postgres", "sqlite"],
+    outermost: true,
+    async run(ctx, scope, q) {
+      const [undone, after] = [newTag(ctx, "S16d"), newTag(ctx, "S16d-after")];
+      const sqlite = ctx.job.dialect === "sqlite";
+      let e: unknown;
+      let checked = true;
+      await scope(async (client) => {
+        if (sqlite) await call(ctx, q.foreignKeys, client);
+        const work = () =>
+          transact(ctx, client, function* (tx) {
+            if (sqlite) {
+              const row = yield tx.run(q.checksForeignKeys);
+              if (row.checked !== 1) return void (checked = false);
+            }
+            yield tx.run(q.insert, { tag: undone, n: 1 });
+            yield tx.run(q.late, { k: sqlite ? "nobody" : "taken" });
+          });
+        try {
+          await work();
+        } catch (error) {
+          if (error instanceof Violation || error instanceof Mismatch) throw error;
+          e = error;
+        }
+        if (checked) await call(ctx, q.insert, client, { tag: after, n: 2 });
+      });
+      if (!checked) return "skip: the transaction's connection is another than the one the pragma turned foreign keys on for";
+      if (e === undefined) throw new Mismatch("a transaction whose commit the database refuses resolved");
+      if (!sqlite) expectDriverError(e, "postgres", "dup");
+      else if (!(e instanceof Error) || e instanceof TransactionError || !/foreign key/i.test(e.message)) throw new Mismatch(`not SQLite's refusal of the commit: ${describe(e)}`);
+      eq([await ctx.job.count(undone), await ctx.job.count(after)], [0, 1], "raw counts [in the transaction, written after it]");
+      return describe(e);
+    },
+  },
+  {
     id: "S15a stream(): every row run() gives, a small page at a time, then another statement on the same one-connection pool",
     on: "stream",
     async run(ctx, client, q) {
@@ -1406,6 +1584,25 @@ export const SCENARIOS: Scenario[] = [
         if (e instanceof RangeError && /cannot be safely represented/.test(e.message)) return `libSQL's own: ${e.message}`;
         throw new Mismatch(`not the refusal of an integer past 2^53: ${describe(e)}`);
       }
+    },
+  },
+  {
+    id: "S10m placement: under `table t` or `select *` each column is read by its name, wherever the table has it now, and a result with none of the statement's columns is refused",
+    on: "client",
+    async run(ctx, client, q) {
+      typedEq(await call(ctx, q.moved, client), { name: "ada", active: true, id: 1 }, "columns in another order");
+      const renamed = await call(ctx, q.renamed, client);
+      typedEq(renamed, { id: 1, nick: undefined, name: "ada" }, "one column the table no longer has");
+      const e = await thrownBy(() => call(ctx, q.replaced, client), "a result with none of the statement's columns");
+      if (!(e instanceof Error) || !/none of the statement's columns/.test(e.message)) throw new Mismatch(`not reylo's refusal of the result: ${describe(e)}`);
+      return oneLine(e.message, 160);
+    },
+  },
+  {
+    id: "S10n floats: a whole float past 2^53 is a number",
+    on: "client",
+    async run(ctx, client, q) {
+      typedEq(await call(ctx, q.wholeFloat, client), { f: 2 ** 60, g: -1e21 }, "row");
     },
   },
   {
@@ -1720,6 +1917,7 @@ export async function runJob(meta: JobMeta, setup: () => Promise<Job>): Promise<
       if ((s.on === "client" || s.on === "scoped" || s.on === "stream") && !shape.scope) continue;
       if (s.on === "tx" && !shape.tx) continue;
       if (s.on === "syncTx" && !shape.syncTx) continue;
+      if ((s.async && shape.kind === "sync") || (s.outermost && shape.inTransaction)) continue;
       if (s.on === "scoped" && shape.noTransaction && !s.id.startsWith("S14a ")) continue;
       const reason = shape.skip?.[s.id.split(" ")[0]!] ?? job.skip?.[s.id.split(" ")[0]!];
       if (reason) {
@@ -1889,6 +2087,14 @@ export function manualTx(opts: {
   }
   return ops;
 }
+
+/** What libSQL's Client on a file does by itself, with no Reylo code: it opens a second connection beside a transaction, where a write is refused as the file is locked, and after that refusal, or after a commit the database refused, later commits fail with the same error (0.18's once several reads have run at once). */
+const LOCKED = "libSQL's Client on a file locks itself out, without reylo too";
+export const LIBSQL_FILE: Shape["skip"] = {
+  S16b: `${LOCKED}: a write beside an open write transaction is SQLITE_BUSY, and so are later commits`,
+  S16c: `${LOCKED}: a write beside an open write transaction is SQLITE_BUSY, and so are later commits`,
+  S16d: `${LOCKED}: after a commit the database refused, later commits are SQLITE_BUSY`,
+};
 
 /** db.stream()'s shape: each scenario on a pool of one connection of its own, which a stream that kept it would leave without one. */
 export function oneConnection(open: () => Promise<{ client: Client; close(): unknown }> | { client: Client; close(): unknown }, adapter?: string): Shape {

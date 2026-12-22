@@ -17,7 +17,7 @@
 // Drizzle imports Neon's, PlanetScale's and PGlite's packages by their own names, so these jobs
 // load the same copies under those names.
 import ws from "ws";
-import { args, callbackTx, notRun, oneConnection, requireFrom, runJob, seedSql, statements, type Shape } from "../lib/harness.ts";
+import { args, callbackTx, LIBSQL_FILE, notRun, oneConnection, requireFrom, runJob, seedSql, statements, type Shape } from "../lib/harness.ts";
 
 const a = args();
 const driver = a.driver!;
@@ -240,7 +240,7 @@ await runJob(meta, async () => {
       adapter,
       count: async (tag) => Number((await client.execute({ sql: "select count(*) as n from scratch where tag = ?", args: [tag] })).rows[0].n),
       shapes: [
-        { name: "drizzle(client)", kind: "async", batch: true, scope: (fn) => fn(db) },
+        { name: "drizzle(client)", kind: "async", batch: true, skip: LIBSQL_FILE, scope: (fn) => fn(db) },
         { name: "db.transaction(tx)", kind: "async", batch: true, inTransaction: true, scope: (fn) => db.transaction((tx: any) => fn(tx)), tx: transactions(db) },
         { name: "tx.transaction(sp) (savepoint)", kind: "async", batch: true, inTransaction: true, scope: (fn) => db.transaction((tx: any) => tx.transaction((sp: any) => fn(sp))) },
       ] satisfies Shape[],
