@@ -1659,19 +1659,19 @@ pub(crate) fn blocks_lines<'a>(tables: impl IntoIterator<Item = &'a str>) -> Vec
     lines
 }
 
-/// Which of `blocked` a file names in no such line. A line with a schema is that table's. One without
-/// is the table the database prints so, else the only one left of that name: which it prints without
+/// Which of `blocked` a file names in no such line. A line with a schema is that table's. Any other is
+/// the table the database prints so, else the only one left of that name: which it prints without
 /// turns on its search_path, which another database need not share.
 fn unsaid(sql: &str, blocked: Vec<(&str, Table)>, d: Dialect) -> BTreeSet<String> {
-    let lines: Vec<Vec<String>> = crate::lint::stated(sql, BLOCKS, d).into_iter().map(|name| crate::commands::name_parts(name, d)).collect();
+    let lines: Vec<(&str, Vec<String>)> = crate::lint::stated(sql, BLOCKS, d).into_iter().map(|line| (line, crate::commands::name_parts(line, d))).collect();
     let mut left: BTreeMap<&str, Table> = blocked.into_iter().collect();
     // A MySQL database is its own only schema.
-    let (bare, whole): (Vec<_>, Vec<_>) = lines.iter().partition(|line| line.len() < 2 || d == Dialect::Mysql);
-    left.retain(|_, t| !whole.iter().any(|line| line[line.len() - 2..] == [t.schema.as_str(), t.name.as_str()]));
-    for name in bare.into_iter().filter_map(|line| line.last()) {
-        let name = if d == Dialect::Mysql { name.to_lowercase() } else { name.clone() };
-        let of: Vec<&str> = left.iter().filter(|(_, t)| t.name == name).map(|(shown, _)| *shown).collect();
-        let shown = of.iter().find(|shown| crate::commands::name_parts(shown, d).len() == 1);
+    let (bare, whole): (Vec<_>, Vec<_>) = lines.iter().partition(|(_, parts)| parts.len() < 2 || d == Dialect::Mysql);
+    left.retain(|_, t| !whole.iter().any(|(_, parts)| parts[parts.len() - 2..] == [t.schema.as_str(), t.name.as_str()]));
+    for (line, parts) in bare {
+        let name = parts.last().map(|name| if d == Dialect::Mysql { name.to_lowercase() } else { name.clone() });
+        let of: Vec<&str> = left.iter().filter(|(shown, t)| *shown == line || Some(&t.name) == name.as_ref()).map(|(shown, _)| *shown).collect();
+        let shown = of.iter().find(|shown| *shown == line || crate::commands::name_parts(shown, d).len() == 1);
         if let Some(shown) = shown.or(of.first().filter(|_| of.len() == 1)) {
             left.remove(*shown);
         }
@@ -1719,7 +1719,8 @@ struct Table {
 /// database, since nothing that runs yet writes to it. One made under the name of a table that was
 /// there, as a copy swapped for it is, takes its writes.
 pub(crate) struct Files {
-    /// The tables there before the first file, as a hazard names one (in lowercase on MySQL).
+    /// The tables there before the first file, as a hazard names one (in lowercase on MySQL), and the
+    /// views, whose names a table may take with their writers.
     there: BTreeMap<String, Table>,
     /// On MySQL, whose catalog has nothing that tells a table from another of its name, the ones the
     /// files so far made ([`mysql_make_tables`]).
@@ -1744,7 +1745,7 @@ impl Files {
             let after = Files::tables(db).await?;
             let old = |t: &Table| {
                 let is = |x: &&Table| x.oid == t.oid || x.oid == t.root;
-                self.there.values().any(|x| x.oid == t.oid) || before.values().filter(is).chain(after.values().filter(is)).any(named)
+                self.there.values().any(|x| is(&x)) || before.values().filter(is).chain(after.values().filter(is)).any(named)
             };
             before.iter().filter(|(_, t)| !old(t)).map(|(table, _)| table.clone()).collect()
         };
@@ -1759,18 +1760,18 @@ impl Files {
         Ok(found)
     }
 
-    /// Each table by the name a hazard gives it.
+    /// Each table and view, by the name a hazard gives it.
     async fn tables(db: &mut Db) -> Result<BTreeMap<String, Table>, Error> {
         let rows = match db.dialect() {
             Dialect::Postgres if !db.is_dsql() => {
                 db.rows(
                     r"select c.oid::regclass::text as t, n.nspname as s, c.relname as n, c.oid::text as o, coalesce(pg_partition_root(c.oid)::oid, c.oid)::text as r
                     from pg_class c join pg_namespace n on n.oid = c.relnamespace
-                    where c.relkind in ('r', 'm', 'p') and n.nspname <> 'information_schema' and n.nspname not like 'pg\_%'",
+                    where c.relkind in ('r', 'm', 'p', 'v', 'f') and n.nspname <> 'information_schema' and n.nspname not like 'pg\_%'",
                 )
                 .await?
             }
-            Dialect::Mysql => db.rows("select lower(table_name) as t, '' as s, lower(table_name) as n, '' as o, '' as r from information_schema.tables where table_schema = database() and table_type = 'BASE TABLE'").await?,
+            Dialect::Mysql => db.rows("select lower(table_name) as t, '' as s, lower(table_name) as n, '' as o, '' as r from information_schema.tables where table_schema = database()").await?,
             _ => vec![],
         };
         Ok(rows.iter().map(|r| (r.text("t").to_string(), Table { schema: r.text("s").to_string(), name: r.text("n").to_string(), oid: r.text("o").to_string(), root: r.text("r").to_string() })).collect())
@@ -3026,7 +3027,8 @@ fn mysql_make_tables(sql: &str, there: &BTreeSet<String>, made: &mut BTreeSet<St
                 for k in (2..t.len()).filter(|&k| follows(k)) {
                     if let Some(name) = t.get(k + 1) {
                         let (name, was) = (unquoted(name).to_lowercase(), unquoted(&t[if words[0] == "RENAME" { k - 1 } else { 2 }]).to_lowercase());
-                        if made.remove(&was) {
+                        // Its old name stays, by which the file's own locks name it.
+                        if made.contains(&was) {
                             made.insert(name);
                         } else {
                             made.remove(&name);
@@ -3918,31 +3920,32 @@ async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, Error> {
         // it, or one there after that the file makes ahead of it.
         let dropped = |i: &String| ahead.indexes.contains(i);
         let served = |then: &[String], after: &[String]| then.iter().any(|i| after.contains(i) || !dropped(i)) || after.iter().any(|i| !then.contains(i) && ahead.indexes.contains(i));
-        let mut read: Vec<(String, String)> = Vec::new();
+        let mut read: Vec<String> = Vec::new();
         match was {
-            None => read.extend(now.iter().filter(|(_, _, _, _, _, after)| after.is_empty()).map(|(t, oid, _, _, _, _)| (t.clone(), oid.clone()))),
+            None => read.extend(now.iter().filter(|(_, _, _, _, _, after)| after.is_empty()).map(|(_, oid, _, _, _, _)| oid.clone())),
             Some(was) => {
-                for (t, oid, rel, num, col, after) in &now {
+                for (_, oid, rel, num, col, after) in &now {
                     let unserved = match was.iter().find(|(_, o, _, n, _, _)| o == oid && n == num) {
                         Some((_, _, _, _, _, then)) => !served(then, after),
                         // Given to the column ahead of the read: by a default set there, or ownership.
                         None => (ahead.fed.contains(&(rel.clone(), col.clone(), owner.clone())) || ahead.owned.contains(&owner)) && !served(&[], after),
                     };
                     if unserved {
-                        read.push((t.clone(), oid.clone()));
+                        read.push(oid.clone());
                     }
                 }
                 // Taken from the column after the read, where no default change ahead of it took it.
-                for (t, oid, rel, _, col, then) in was.iter().filter(|(_, o, _, n, _, _)| !now.iter().any(|(_, o2, _, n2, _, _)| o2 == o && n2 == n)) {
+                for (_, oid, rel, _, col, then) in was.iter().filter(|(_, o, _, n, _, _)| !now.iter().any(|(_, o2, _, n2, _, _)| o2 == o && n2 == n)) {
                     if !served(then, &[]) && !ahead.defaults.contains(&(rel.clone(), col.clone())) {
-                        read.push((t.clone(), oid.clone()));
+                        read.push(oid.clone());
                     }
                 }
             }
         }
-        for (table, oid) in read {
-            if before.values().any(|s| s.oid == oid) && !truncated_at.iter().any(|(t, line)| *t == table && line < at) && !found.contains(&table) {
-                found.push(table);
+        // By the name it had before the file, as every lock's table goes.
+        for (table, _) in read.iter().filter_map(|oid| before.iter().find(|(_, s)| s.oid == *oid)) {
+            if !truncated_at.iter().any(|(t, line)| t == table && line < at) && !found.contains(table) {
+                found.push(table.clone());
             }
         }
     }
@@ -4558,7 +4561,7 @@ mod tests {
         }
         for rename in ["alter table a rename to b", "rename table x to y, a to b"] {
             let made = mysql_tables_made(["create table a (id int)", rename]);
-            assert!(made.contains("b") && !made.contains("a"), "{rename}: {made:?}");
+            assert!(made.contains("a") && made.contains("b"), "{rename}: {made:?}");
         }
         for not in ["alter table a rename column c to b", "alter table a rename index c to b", "alter table a rename key c to b", "alter table a comment 'rename to b'", "alter table b add c int"] {
             assert!(mysql_tables_made(["create table b (id int)", not]).contains("b"), "{not}");
@@ -4600,7 +4603,7 @@ mod tests {
         ] {
             assert_eq!(left(&format!("-- blocks writes: {said}\nselect 1;"), &[table], Postgres).is_empty(), names, "{said} for {table:?}");
         }
-        for (said, table, names) in [("orders", "orders", true), ("`Orders`", "orders", true), ("shop.orders", "orders", true), ("orders", "order lines", false), ("`order lines`", "order lines", true), ("a`b", "a`b", true)] {
+        for (said, table, names) in [("orders", "orders", true), ("`Orders`", "orders", true), ("shop.orders", "orders", true), ("orders", "order lines", false), ("`order lines`", "order lines", true), ("a`b", "a`b", true), ("order.items", "order.items", true), ("`order.items`", "order.items", true)] {
             assert_eq!(left(&format!("-- blocks writes: {said}\nselect 1;"), &[(table, "", table)], Mysql).is_empty(), names, "{said} for {table}");
         }
         let says = |sql: &str| left(sql, &[orders], Postgres).is_empty();

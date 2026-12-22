@@ -6512,7 +6512,7 @@ async fn a_dry_run_asks_nothing_of_a_table_a_pending_migration_makes() {
         let Some(mut p) = P::new(d).await else { continue };
         let changes: &[&str] = match d {
             Dialect::Postgres => &["create index orders_total on orders (total);", "alter table orders rename to sales;", "alter table sales alter column total type bigint;", "alter table sales alter column total set not null;", "alter table \"Tags\" alter column n type bigint;"],
-            _ => &["alter table orders modify column total bigint;", "alter table `Tags` modify column n bigint;", "create table if not exists notes (id int primary key, n int);", "alter table notes modify column n bigint;", "alter table notes rename to memos;", "alter table memos modify column n int;"],
+            _ => &["alter table orders modify column total bigint;", "alter table `Tags` modify column n bigint;", "create table if not exists notes (id int primary key, n int);", "alter table notes modify column n bigint;", "alter table notes rename to memos;", "alter table memos modify column n int;", "alter table memos modify column n bigint, rename to papers;"],
         };
         p.file("20261027100000_orders.sql", "create table orders (id int primary key, total int);");
         p.file("20261027100001_tags.sql", if d == Dialect::Postgres { "create table \"Tags\" (id int primary key, n int);" } else { "create table `Tags` (id int primary key, n int);" });
@@ -6521,7 +6521,7 @@ async fn a_dry_run_asks_nothing_of_a_table_a_pending_migration_makes() {
         }
         p.schema(match d {
             Dialect::Postgres => "create table sales (id int constraint orders_pkey primary key, total bigint not null);\ncreate index orders_total on sales (total);\ncreate table \"Tags\" (id int primary key, n bigint);\n",
-            _ => "create table orders (id int primary key, total bigint);\ncreate table `Tags` (id int primary key, n bigint);\ncreate table memos (id int primary key, n int);\n",
+            _ => "create table orders (id int primary key, total bigint);\ncreate table `Tags` (id int primary key, n bigint);\ncreate table papers (id int primary key, n bigint);\n",
         });
         p.relock();
         p.output();
@@ -6540,7 +6540,15 @@ async fn a_dry_run_asks_of_a_table_that_takes_a_live_ones_name() {
     let table = |name: &str, n: &str| format!("create table {name} (id int not null, total {n});");
     for d in [Dialect::Postgres, Dialect::Mysql] {
         let Some(mut p) = P::new(d).await else { continue };
+        // What stays beside `orders`: a view with its table, and on Postgres a partitioned table.
+        let beside = format!("{}\ncreate view live as select id, total from held;", table("held", "int"));
+        let parted = "create table parted (id int not null, total int) partition by range (id);";
         p.file("20261027100000_orders.sql", &table("orders", "int"));
+        p.file("20261027100001_held.sql", &table("held", "int"));
+        p.file("20261027100002_live.sql", "create view live as select id, total from held;");
+        if d == Dialect::Postgres {
+            p.file("20261027100003_parted.sql", parted);
+        }
         assert_eq!(p.migrate().await, 0, "{d:?}: {}", p.peek());
         p.exec("insert into orders values (1, 2)").await;
         let widen = |table: &str| if d == Dialect::Postgres { format!("alter table {table} alter column total type bigint;") } else { format!("alter table {table} modify column total bigint;") };
@@ -6551,7 +6559,18 @@ async fn a_dry_run_asks_of_a_table_that_takes_a_live_ones_name() {
             (vec![away.clone(), table("orders", "int"), "insert into orders select id, total from was;".into(), widen("orders")], swapped, vec!["orders"]),
             (vec![table("fresh", "int"), "insert into fresh select id, total from orders;".into(), widen("fresh")], format!("{}\n{}", table("fresh", "bigint"), table("orders", "int")), vec![]),
         ];
+        tries.push((
+            vec![table("fresh", "int"), "insert into fresh select id, total from held;".into(), "drop view live;".into(), "alter table fresh rename to live;".into(), widen("live")],
+            format!("{}\n{}", table("orders", "int"), table("live", "bigint")),
+            vec!["live"],
+        ));
         if d == Dialect::Postgres {
+            let one = "create table sales_1 partition of sales for values from (0) to (10);";
+            tries.push((
+                vec!["alter table parted rename to sales;".into(), one.into(), "create index on sales_1 (total);".into()],
+                format!("{}\n{}\n{one}\ncreate index sales_1_total_idx on sales_1 (total);", table("orders", "int"), parted.replace("parted", "sales")),
+                vec!["sales_1"],
+            ));
             let parted = "create table orders (id int not null, total int) partition by range (id);";
             tries.push((
                 vec![format!("{away}\n{parted}\nalter table orders attach partition was default;"), "create index orders_total on orders (total);".into()],
@@ -6569,13 +6588,15 @@ async fn a_dry_run_asks_of_a_table_that_takes_a_live_ones_name() {
             }
         }
         for (files, schema, says) in tries {
-            for f in p.files().iter().filter(|f| *f != "20261027100000_orders.sql") {
+            for f in p.files().iter().filter(|f| !f.starts_with("2026102710")) {
                 std::fs::remove_file(p.dir.join("migrations").join(f)).unwrap();
             }
             for (k, sql) in files.iter().enumerate() {
                 p.file(&format!("2026102711000{k}_step.sql"), sql);
             }
-            p.schema(&schema);
+            let beside = if schema.contains("table live ") { table("held", "int") } else { beside.clone() };
+            let parted = if d == Dialect::Postgres && !schema.contains("table sales ") { parted } else { "" };
+            p.schema(&format!("{schema}\n{beside}\n{parted}"));
             p.output();
             let code = p.dry_run().await;
             let out = p.output();
@@ -6593,8 +6614,9 @@ async fn what_migrate_new_writes_passes_its_own_dry_run() {
     let blocking = reylo_migrate::Choices { blocking: true, ..Default::default() };
     let renaming = reylo_migrate::Choices { rename: vec![("users".into(), "people".into())], ..blocking.clone() };
     let postgres: &[(&str, &str, &reylo_migrate::Choices, &[&str])] = &[
-        ("widen", "create schema billing;\ncreate table billing.\"Order Lines\" (id int primary key, n bigint);\ncreate table users (id int primary key, n bigint);\n", &blocking, &["-- blocks writes: billing.\"Order Lines\"", "-- blocks writes: users"]),
-        ("rename", "create schema billing;\ncreate table billing.\"Order Lines\" (id int primary key, n bigint);\ncreate table people (id int constraint users_pkey primary key, n numeric);\n", &renaming, &["-- blocks writes: users"]),
+        ("widen", "create schema billing;\ncreate table billing.\"Order Lines\" (id int primary key, n bigint);\ncreate table users (id int primary key, n bigint);\ncreate table logs (id int8 not null, msg text);\n", &blocking, &["-- blocks writes: billing.\"Order Lines\"", "-- blocks writes: users"]),
+        ("rename", "create schema billing;\ncreate table billing.\"Order Lines\" (id int primary key, n bigint);\ncreate table people (id int constraint users_pkey primary key, n numeric);\ncreate table logs (id int8 not null, msg text);\n", &renaming, &["-- blocks writes: users"]),
+        ("identity", "create schema billing;\ncreate table billing.\"Order Lines\" (id int primary key, n bigint);\ncreate table people (id int constraint users_pkey primary key, n numeric);\ncreate table billing.logs (id int8 not null generated always as identity, msg text);\n", &blocking, &["-- blocks writes: logs"]),
     ];
     let mysql: &[(&str, &str, &reylo_migrate::Choices, &[&str])] = &[
         ("widen", "create table `Order Lines` (id int primary key, n bigint);\ncreate table users (id int primary key, n bigint);\n", &blocking, &["-- blocks writes: Order Lines", "-- blocks writes: users"]),
@@ -6617,7 +6639,7 @@ async fn what_migrate_new_writes_passes_its_own_dry_run() {
             p.output();
             assert_eq!(p.dry_run().await, 0, "{d:?} {name}: {}\n{texts:?}", p.peek());
             let out = p.output();
-            assert!(out.contains("copying every row") && !out.contains('✗'), "{d:?} {name}: {out}");
+            assert!(out.contains(" every row") && !out.contains('✗'), "{d:?} {name}: {out}");
             assert_eq!(p.dev().await, 0, "{d:?} {name}: {}", p.peek());
         }
     }
