@@ -2018,6 +2018,9 @@ mod tests {
                      create table regions_a2 partition of regions_a for values with (modulus 2, remainder 1); \
                      create table regions_b partition of regions for values from (100) to (200); \
                      create table stores (id int8 primary key, region_id int8 references regions); \
+                     create table tags (id int8 primary key, name text); create table retired (id int8 primary key); \
+                     create table retired_uses (id int8 primary key, retired_id int8 references retired); \
+                     create rule tags_renamed as on update to tags do also delete from retired where id = old.id; \
                      create view people as select id as uid, email, handle from users"
                 ))
                 .await
@@ -2043,6 +2046,8 @@ mod tests {
                 (format!("update {s}.people set handle = $1 where uid = $2"), vec![key("handles", "handle", "users")]),
                 (format!("insert into {s}.users (id, email) values ($1, $2) on conflict (email) do nothing"), vec![]),
                 (format!("select id from {s}.users where id = $1"), vec![]),
+                // A rule's delete, which the statement's own text doesn't hold.
+                (format!("update {s}.tags set name = $1 where id = $2"), vec![key("retired_uses", "retired_id", "retired")]),
                 // A partitioned table's key, checked in each partition of the table that refers to
                 // it, one of which has no index; and the copy of the key on each partition of the
                 // table it refers to, at every level, which is that key.
@@ -2054,7 +2059,7 @@ mod tests {
             let messages = |planned: &crate::scans::Planned| planned.scans.iter().map(|scan| scan.message("Postgres")).collect::<Vec<_>>();
             for indexed in [false, true] {
                 if indexed {
-                    setup.batch_execute(&format!("create index on {s}.children (user_id); create index on {s}.comments (post_id); create index on {s}.handles (handle); create index on {s}.codes (code); create index on {s}.events_2 (org_id); create index on {s}.stores (region_id)")).await.unwrap();
+                    setup.batch_execute(&format!("create index on {s}.children (user_id); create index on {s}.comments (post_id); create index on {s}.handles (handle); create index on {s}.codes (code); create index on {s}.events_2 (org_id); create index on {s}.stores (region_id); create index on {s}.retired_uses (retired_id)")).await.unwrap();
                 }
                 let mut session = super::Session::open(&base).await.expect("the test server");
                 let mut known = super::Known::default();
