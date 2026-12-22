@@ -3,11 +3,11 @@ labels_binary.sql: many () -> { tag: varchar(≤10)? }
 labels_case.sql: many () -> { tag: varchar(≤10) }
 left_join_on.sql: many () -> { name: varchar(≤20)? }
 left_join_where.sql: many () -> { name: varchar(≤20) }
-members_active.sql: many () -> { note: varchar(≤20)?, reason: varchar(≤20)? }
-members_active_true.sql: many () -> { note: varchar(≤20)? }
+members_active.sql: many () -> { note: varchar(≤20), reason: varchar(≤20)? }
+members_active_true.sql: many () -> { note: varchar(≤20) }
 members_deleted.sql: many () -> { deleted_by: varchar(≤20) }
 members_deleted_since.sql: many (since: datetime) -> { deleted_by: varchar(≤20) }
-members_inactive.sql: many () -> { note: varchar(≤20)?, reason: varchar(≤20)? }
+members_inactive.sql: many () -> { note: varchar(≤20)?, reason: varchar(≤20) }
 members_nick.sql: many () -> { nick: varchar(≤20) }
 members_nick_left.sql: many () -> { nick: varchar(≤20)? }
 pairs_unknown_branch.sql: many () -> { val: varchar(≤10)? }
