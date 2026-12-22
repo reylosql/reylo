@@ -88,6 +88,53 @@ mod tests {
         }
     }
 
+    /// A server whose `tokens` holds a CHECK the analysis reads, which writes down each catalog
+    /// query it is asked with its parameters.
+    #[derive(Default)]
+    struct Checked {
+        asked: std::sync::Mutex<Vec<(String, Vec<Value>)>>,
+    }
+
+    impl reylo_engine_core::replay::ConcurrentAnswerer<RawDescribe> for Checked {
+        type Error = String;
+        fn describe(&self, _sql: &str) -> impl std::future::Future<Output = Result<Result<RawDescribe, DbError>, String>> + Send {
+            async { Ok(Ok(RawDescribe { params: vec![], columns: vec![RawColumn { name: "name".into(), oid: 25, table: 16384, attnum: 2, typmod: -1 }] })) }
+        }
+        fn query(&self, sql: &str, params: &[Value]) -> impl std::future::Future<Output = Result<Result<Vec<Vec<Value>>, DbError>, String>> + Send {
+            self.asked.lock().unwrap().push((sql.to_string(), params.to_vec()));
+            let rows = if sql == crate::cardinality::COLUMNS_QUERY.sql() {
+                vec![vec![
+                    serde_json::json!("tokens"),
+                    serde_json::json!(["kind", "name"]),
+                    serde_json::json!([25, 25]),
+                    serde_json::json!([true, true]),
+                    serde_json::json!(false),
+                    serde_json::json!([25, 25]),
+                    serde_json::json!(["kind <> 'service'::text OR name IS NOT NULL"]),
+                    serde_json::json!(["b", "b"]),
+                ]]
+            } else {
+                Vec::new()
+            };
+            async { Ok(Ok(rows)) }
+        }
+    }
+
+    #[test]
+    fn a_relations_checks_cost_no_question_the_analysis_did_not_ask() {
+        use reylo_engine_core::replay::run_concurrent;
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        // A plain column, one an expression reads through the leaf probe, and one a JSON shape reads:
+        // the relation's columns, CHECKs among them, are the one question the row-count proof asks.
+        for sql in ["select name from tokens where kind = 'service'", "select upper(name) from tokens where kind = 'service'", "select json_build_object('n', name) from tokens where kind = 'service'"] {
+            let host = Checked::default();
+            runtime.block_on(run_concurrent::<Postgres, _>(sql, &host, &mut AnswerCache::until_cleared())).unwrap();
+            let asked = host.asked.into_inner().unwrap();
+            let columns: Vec<&Vec<Value>> = asked.iter().filter(|(q, _)| q == crate::cardinality::COLUMNS_QUERY.sql()).map(|(_, p)| p).collect();
+            assert_eq!(columns.len(), 1, "{sql}: {columns:?}");
+        }
+    }
+
     #[test]
     fn a_request_for_the_columns_alone_reads_no_key_and_no_effect() {
         use crate::cardinality::{COLUMNS_QUERY, TRIGGERS_QUERY, UNIQUE_KEYS_QUERY};

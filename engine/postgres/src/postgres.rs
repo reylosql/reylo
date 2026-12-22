@@ -940,10 +940,10 @@ fn columns_or_checked(needed: bool, sql: &str, host: &Host) -> Lazy<Columns> {
     Some(if columns.checked() { columns } else { Columns::default() })
 }
 
-/// The columns [`jsonshape::plan`] reads for `sql`, for a host that plans the shapes itself: none
-/// for a statement whose shapes turn on neither them nor a CHECK [`infer::implied`] reads.
+/// The columns [`jsonshape::plan`] reads for `sql`, for a host that plans the shapes itself: none,
+/// and no question, for a statement whose shapes do not turn on them.
 pub fn shape_columns(sql: &str, host: &Host) -> Lazy<Columns> {
-    host.on_engine_stack(|host| columns_or_checked(jsonshape::needs_columns(sql), sql, host))
+    host.on_engine_stack(|host| columns_where(jsonshape::needs_columns(sql), sql, host))
 }
 
 fn columns_where(needed: bool, sql: &str, host: &Host) -> Lazy<Columns> {

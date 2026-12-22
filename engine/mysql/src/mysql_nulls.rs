@@ -1524,6 +1524,16 @@ mod tests {
     fn a_check_holds_a_column_the_where_settles_its_other_branches_for() {
         // As MySQL 8.4 prints them in `information_schema.check_constraints`, each quote escaped once
         // more, under a session whose character set was latin1.
+        // Each table's columns as `json_arrayagg` writes them beside its CHECKs: a data type, and
+        // `extra`, which marks a virtual generated column.
+        let columns = |table: &str| -> serde_json::Value {
+            let all = [
+                ("tokens", "kind", "varchar", ""), ("tokens", "name", "varchar", ""), ("tokens", "user_id", "int", ""),
+                ("members", "active", "tinyint", ""), ("members", "note", "varchar", ""), ("members", "reason", "varchar", ""), ("members", "deleted_at", "datetime", ""), ("members", "deleted_by", "varchar", ""), ("members", "nick", "varchar", ""),
+                ("perks", "tier", "int", ""), ("perks", "perk", "varchar", ""), ("perks", "label", "varchar", "VIRTUAL GENERATED"),
+            ];
+            serde_json::json!(serde_json::to_string(&all.iter().filter(|(t, ..)| *t == table).map(|(_, n, d, x)| serde_json::json!({ "n": n, "t": d, "x": x })).collect::<Vec<_>>()).unwrap())
+        };
         let rows: Vec<Vec<serde_json::Value>> = [
             ("tokens", r"((`kind` <> _latin1\'service\') or (`name` is not null))"),
             ("tokens", r"((`kind` not in (_latin1\'user\',_latin1\'refresh\')) or (`user_id` is not null))"),
@@ -1535,21 +1545,11 @@ mod tests {
             ("perks", r"((`label` <> _utf8mb4\'x\') or (`perk` is not null))"),
         ]
         .into_iter()
-        .map(|(t, c)| vec![serde_json::json!(t), serde_json::json!(c)])
+        .map(|(t, c)| vec![serde_json::json!(t), serde_json::json!(c), columns(t)])
         .collect();
-        let columns: Vec<Vec<serde_json::Value>> = [
-            ("tokens", "kind", "varchar"), ("tokens", "name", "varchar"), ("tokens", "user_id", "int"),
-            ("members", "active", "tinyint"), ("members", "note", "varchar"), ("members", "reason", "varchar"), ("members", "deleted_at", "datetime"), ("members", "deleted_by", "varchar"), ("members", "nick", "varchar"),
-            ("perks", "tier", "int"), ("perks", "perk", "varchar"),
-        ]
-        .into_iter()
-        .map(|(t, c, d)| vec![serde_json::json!(t), serde_json::json!(c), serde_json::json!(d), serde_json::json!(d), serde_json::json!("")])
-        // A virtual generated column, as `TYPES_QUERY` reads it, which a CHECK reads as the writer computed it.
-        .chain([vec![serde_json::json!("perks"), serde_json::json!("label"), serde_json::json!("varchar"), serde_json::json!("varchar(10)"), serde_json::json!("VIRTUAL GENERATED")]])
-        .collect();
-        // A server that keeps names' case: `Pets` is another table than `pets`, with no CHECK.
+        // A server that keeps names' case: `Tokens` is another table than `tokens`, with no CHECK.
         let named = crate::mysql_names::Answers(["tokens", "members", "perks"].into_iter().map(|t| (t.to_string(), vec![t.to_string()])).chain([("Tokens".to_string(), Vec::new())]).collect());
-        let held = |sql: &str| checked(&query(sql), &rows, &named, &columns);
+        let held = |sql: &str| checked(&query(sql), &rows, &named);
         assert_eq!(held("select id, name, user_id from tokens where kind = 'service'"), [1]);
         assert_eq!(held("select t.user_id, t.name from tokens t where 'refresh' = t.kind"), [0]);
         assert_eq!(held("select note, reason, deleted_by, nick from members where active and deleted_at > ?"), [0, 2, 3]);
@@ -2363,9 +2363,9 @@ struct CheckFacts<'a> {
 /// table's only where the FROM is that table alone, and a table an outer join may null takes only a
 /// claim a test of its own row proves, which a row of NULLs fails. A CHECK of the column alone
 /// needs no test. A table's CHECKs are those of the table the server names for the name the
-/// statement writes (`named`), and a conjunct reads only where the column's data type (`columns`,
-/// as [`crate::mysql_params::TYPES_QUERY`] answers) gives it one meaning ([`Kind`]).
-pub(crate) fn checked(q: &Query, rows: &[Vec<serde_json::Value>], named: &crate::mysql_names::Answers, columns: &[Vec<serde_json::Value>]) -> Vec<usize> {
+/// statement writes (`named`), and a conjunct reads only where the column's data type (the third
+/// column of each row) gives it one meaning ([`Kind`]).
+pub(crate) fn checked(q: &Query, rows: &[Vec<serde_json::Value>], named: &crate::mysql_names::Answers) -> Vec<usize> {
     let Some(select) = checkable(q) else { return Vec::new() };
     let items = checked_items(q, select);
     if items.is_empty() {
@@ -2400,8 +2400,12 @@ pub(crate) fn checked(q: &Query, rows: &[Vec<serde_json::Value>], named: &crate:
         let ours = |row: &&Vec<serde_json::Value>| row.first().and_then(serde_json::Value::as_str) == Some(server);
         // A virtual generated column holds no value of its own: each read computes it again, in its
         // own session, where the CHECK read what the writer's computed.
-        let stored = |row: &&Vec<serde_json::Value>| !row.get(4).and_then(serde_json::Value::as_str).is_some_and(|extra| extra.to_ascii_uppercase().contains("VIRTUAL GENERATED"));
-        let kinds: HashMap<String, Kind> = columns.iter().filter(ours).filter(stored).filter_map(|row| Some((row.get(1)?.as_str()?.to_ascii_lowercase(), Kind::of(row.get(2)?.as_str()?)))).collect();
+        let columns: Vec<serde_json::Value> = rows.iter().find(ours).and_then(|row| row.get(2)).and_then(|v| match v {
+            serde_json::Value::String(text) => serde_json::from_str(text).ok(),
+            other => other.as_array().cloned(),
+        }).unwrap_or_default();
+        let stored = |c: &&serde_json::Value| !c.get("x").and_then(serde_json::Value::as_str).is_some_and(|extra| extra.to_ascii_uppercase().contains("VIRTUAL GENERATED"));
+        let kinds: HashMap<String, Kind> = columns.iter().filter(stored).filter_map(|c| Some((c.get("n")?.as_str()?.to_ascii_lowercase(), Kind::of(c.get("t")?.as_str()?)))).collect();
         let kind = |c: &str| kinds.get(c).copied().unwrap_or(Kind::Other);
         let mut facts = CheckFacts::default();
         let mine = |e: &Expr| column(e).and_then(|parts| owner(parts.as_slice())).filter(|(of, _)| of == item).map(|(_, c)| c);

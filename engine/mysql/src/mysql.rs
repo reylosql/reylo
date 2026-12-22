@@ -170,10 +170,14 @@ const TABLE_COLUMNS_QUERY: &str = "select c.table_name, c.column_name from infor
 
 
 /// One row per enforced CHECK of a table of the current database: the table, named as a column's
-/// origin in the prepare names it ([`crate::mysql_params::TYPES_QUERY`]), and the CHECK as
-/// `information_schema` prints it ([`check_clause`]). `?` is the table's name. A server before
-/// 8.0.16 has neither table, and its error is no CHECK.
-const CHECKS_QUERY: &str = "select if(@@lower_case_table_names = 2, lower(tc.table_name), tc.table_name), cc.check_clause from information_schema.table_constraints tc \
+/// origin in the prepare names it ([`crate::mysql_params::TYPES_QUERY`]), the CHECK as
+/// `information_schema` prints it ([`check_clause`]), and the table's columns as JSON, each with its
+/// data type and its `extra` (`VIRTUAL GENERATED`), which say what the CHECK's comparisons mean
+/// ([`crate::mysql_nulls::checked`]). `?` is the table's name. A server before 8.0.16 has neither
+/// table, and its error is no CHECK.
+const CHECKS_QUERY: &str = "select if(@@lower_case_table_names = 2, lower(tc.table_name), tc.table_name), cc.check_clause, \
+    (select json_arrayagg(json_object('n', c.column_name, 't', c.data_type, 'x', c.extra)) from information_schema.columns c where c.table_schema = tc.table_schema and c.table_name = tc.table_name) \
+    from information_schema.table_constraints tc \
     join information_schema.check_constraints cc on cc.constraint_schema = tc.constraint_schema and cc.constraint_name = tc.constraint_name \
     where tc.table_schema = database() and tc.constraint_type = 'CHECK' and tc.enforced = 'YES' and tc.table_name = ? \
     order by tc.table_name, tc.constraint_name";
@@ -1091,10 +1095,10 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dia
     // (`mysql_nulls::checked`); a server before 8.0.16 has none, and its error is no CHECK.
     let checked = crate::mysql_nulls::checked_tables(q);
     if !checked.is_empty() {
-        match (by_table(host, CHECKS_QUERY, &checked), answered_by_table(host, crate::mysql_params::TYPES_QUERY, &checked)) {
-            (Some(Ok(checks)), Some(Ok((columns, named)))) => not_null.extend(crate::mysql_nulls::checked(q, &checks, &named, &columns)),
-            (None, _) | (_, None) => pending = true,
-            _ => {}
+        match answered_by_table(host, CHECKS_QUERY, &checked) {
+            Some(Ok((checks, named))) => not_null.extend(crate::mysql_nulls::checked(q, &checks, &named)),
+            Some(Err(_)) => {}
+            None => pending = true,
         }
     }
     let reduced: Option<Query> = crate::mysql_nulls::reduce(q_read, &definitions);

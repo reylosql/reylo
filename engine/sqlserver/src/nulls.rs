@@ -126,9 +126,14 @@ fn parse_ref(text: &str) -> Expr {
 }
 
 /// Which result columns are never NULL by the rules, by position among `count` columns; none where
-/// the statement is not one the rules read, or its list is not the result's. `checked` is what
-/// [`checked`] found.
-pub fn never_null(statement: Option<&Statement>, plan: &Plan, probed: Option<&[bool]>, count: usize, levels: &Levels, checked: &HashSet<String>) -> Vec<bool> {
+/// the statement is not one the rules read, or its list is not the result's.
+pub fn never_null(statement: Option<&Statement>, plan: &Plan, probed: Option<&[bool]>, count: usize, levels: &Levels) -> Vec<bool> {
+    never_null_checked(statement, plan, probed, count, levels, &HashSet::new())
+}
+
+/// [`never_null`], with what a table's CHECKs hold to a value besides (`checked`, what
+/// [`checked`] found), which the analysis reads where it asked the catalog for the CHECKs.
+pub(crate) fn never_null_checked(statement: Option<&Statement>, plan: &Plan, probed: Option<&[bool]>, count: usize, levels: &Levels, checked: &HashSet<String>) -> Vec<bool> {
     let none = vec![false; count];
     let Some((_, s)) = statement.and_then(lone_select) else { return none };
     if s.projection.len() != count {
@@ -467,9 +472,9 @@ mod tests {
         assert!(probe.starts_with("SELECT p.name, c.at, c.title FROM parent"), "{probe}");
         assert!(probe.ends_with("WHERE p.id > @p_1") && !probe.contains("GROUP") && !probe.contains("TOP") && !probe.contains("ORDER"), "{probe}");
         // p.name is not NULL, c.at and c.title are; count(*) never is.
-        assert_eq!(never_null(Some(&s), &plan, Some(&[false, true, true]), 4, &Levels::text(), &HashSet::new()), [true, true, false, true]);
+        assert_eq!(never_null(Some(&s), &plan, Some(&[false, true, true]), 4, &Levels::text()), [true, true, false, true]);
         // With no probe answered, only what needs no column holds.
-        assert_eq!(never_null(Some(&s), &plan, None, 4, &Levels::text(), &HashSet::new()), [false, true, false, false]);
+        assert_eq!(never_null(Some(&s), &plan, None, 4, &Levels::text()), [false, true, false, false]);
     }
 
     #[test]
@@ -509,10 +514,10 @@ mod tests {
             // same FROM.
             let Some((_, select)) = lone_select(&s) else { panic!("{sql}") };
             let count = select.projection.len();
-            let without = never_null(Some(&s), &plan, None, count, &text, &HashSet::new());
+            let without = never_null(Some(&s), &plan, None, count, &text);
             for mask in 0..1u32 << plan.refs.len() {
                 let probed: Vec<bool> = (0..plan.refs.len()).map(|i| mask & 1 << i != 0).collect();
-                let with = never_null(Some(&s), &plan, Some(&probed), count, &text, &HashSet::new());
+                let with = never_null(Some(&s), &plan, Some(&probed), count, &text);
                 for (i, item) in select.projection.iter().enumerate() {
                     if !matches!(item_expr(item), Some(Expr::Identifier(_) | Expr::CompoundIdentifier(_))) {
                         assert_eq!(with[i], without[i], "{sql}: column {i}, the probe answering {probed:?}");
@@ -530,19 +535,19 @@ mod tests {
     fn a_where_conjunct_keeps_no_null_of_its_column() {
         let s = parse("select c.title + N'!' as t, c.at as a from parent p left join child c on c.parent_id = p.id where c.title like @p_1 and (c.at is not null or p.id = 1)");
         let plan = plan(&s, &Levels::text());
-        assert_eq!(never_null(Some(&s), &plan, Some(&[true, true]), 2, &Levels::text(), &HashSet::new()), [true, false]);
+        assert_eq!(never_null(Some(&s), &plan, Some(&[true, true]), 2, &Levels::text()), [true, false]);
     }
 
     #[test]
     fn an_aggregate_reads_a_row_of_a_plain_group_and_of_a_frame_with_the_current_row() {
         let plain = parse("select max(n) as m, sum(n) over (partition by g) as w, sum(n) over (order by g rows between 1 following and 2 following) as f from t group by g, n");
         let plan_plain = plan(&plain, &Levels::text());
-        assert_eq!(never_null(Some(&plain), &plan_plain, Some(&[false]), 3, &Levels::text(), &HashSet::new()), [true, true, false]);
+        assert_eq!(never_null(Some(&plain), &plan_plain, Some(&[false]), 3, &Levels::text()), [true, true, false]);
         let total = parse("select max(n) as m from t");
-        assert_eq!(never_null(Some(&total), &plan(&total, &Levels::text()), Some(&[false]), 1, &Levels::text(), &HashSet::new()), [false]);
+        assert_eq!(never_null(Some(&total), &plan(&total, &Levels::text()), Some(&[false]), 1, &Levels::text()), [false]);
         let rollup = parse("select g, count(*) as c, max(n) as m from t where g = 1 group by rollup(g)");
         assert!(plan(&rollup, &Levels::text()).probe.is_none());
-        assert_eq!(never_null(Some(&rollup), &plan(&rollup, &Levels::text()), None, 3, &Levels::text(), &HashSet::new()), [false, true, false]);
+        assert_eq!(never_null(Some(&rollup), &plan(&rollup, &Levels::text()), None, 3, &Levels::text()), [false, true, false]);
     }
 
     /// Which columns of `sql` the rules call never NULL, its probe describing the columns `nullable`
@@ -553,7 +558,7 @@ mod tests {
         let plan = plan(&s, &text);
         let probed: Vec<bool> = plan.refs.iter().map(|r| nullable.contains(&r.as_str())).collect();
         let Some((_, select)) = lone_select(&s) else { panic!("{sql}") };
-        never_null(Some(&s), &plan, Some(&probed), select.projection.len(), &text, &HashSet::new())
+        never_null(Some(&s), &plan, Some(&probed), select.projection.len(), &text)
     }
 
     #[test]
@@ -652,27 +657,27 @@ mod tests {
     fn a_count_subquery_is_one_row_where_the_count_is_its_own() {
         let s = parse("select c.id, (select count(*) from orders o where o.customer_id = c.id) as a, (select count(c.id) from orders o where o.customer_id = c.id) as b, (select count(o.id) from orders o where o.customer_id = c.id) as d, (select count(amount) from orders where customer_id = c.id) as e from customers c group by c.id");
         let text = Levels::text();
-        assert_eq!(never_null(Some(&s), &plan(&s, &text), Some(&[false]), 5, &text, &HashSet::new())[1..], [true, false, true, false]);
+        assert_eq!(never_null(Some(&s), &plan(&s, &text), Some(&[false]), 5, &text)[1..], [true, false, true, false]);
         // The server refuses `count(amount)` in its subquery's WHERE: it counts the subquery's rows.
         let server = Levels::new(Some(&s), |asked| Some(asked.contains("WHERE count(amount) IS NULL")));
-        assert_eq!(never_null(Some(&s), &plan(&s, &server), Some(&[false]), 5, &server, &HashSet::new())[1..], [true, false, true, true]);
+        assert_eq!(never_null(Some(&s), &plan(&s, &server), Some(&[false]), 5, &server)[1..], [true, false, true, true]);
     }
 
     #[test]
     fn a_literal_and_the_functions_that_need_no_column() {
         let s = parse("select 1 + 2 as a, null as b, newid() as c, concat(null, null) as d, row_number() over (order by (select 1)) as e, iif(1 = 1, 'a', null) as f, try_cast('x' as int) as g");
         assert!(plan(&s, &Levels::text()).probe.is_none());
-        assert_eq!(never_null(Some(&s), &plan(&s, &Levels::text()), None, 7, &Levels::text(), &HashSet::new()), [true, false, true, true, true, false, false]);
+        assert_eq!(never_null(Some(&s), &plan(&s, &Levels::text()), None, 7, &Levels::text()), [true, false, true, true, true, false, false]);
     }
 }
 
 /// What [`checked`] reads of a table, asked by its name as a statement writes it: the definitions
 /// of its enabled, trusted CHECKs, and each column's system type by its name.
 #[derive(Debug, Clone, Default)]
-pub struct Checked {
-    pub table: String,
-    pub definitions: Vec<String>,
-    pub types: Vec<(String, String)>,
+pub(crate) struct Checked {
+    pub(crate) table: String,
+    pub(crate) definitions: Vec<String>,
+    pub(crate) types: Vec<(String, String)>,
 }
 
 /// What a column's type makes a CHECK's comparison of it mean: a string compares by its collation,
@@ -740,7 +745,7 @@ fn checked_items(q: &Query, s: &Select) -> Vec<(String, Option<String>, bool)> {
 
 /// The tables of the session's database a lone SELECT names, as written, whose enforced CHECKs
 /// [`checked`] reads.
-pub fn checked_tables(statement: Option<&Statement>) -> Vec<String> {
+pub(crate) fn checked_tables(statement: Option<&Statement>) -> Vec<String> {
     let Some((q, s)) = statement.and_then(lone_select) else { return Vec::new() };
     let mut out: Vec<String> = checked_items(q, s).into_iter().filter_map(|(_, table, _)| table).collect();
     out.sort();
@@ -845,7 +850,7 @@ fn same_checked_literal(test: &Expr, check: &Expr) -> bool {
 /// the column ([`filtered`]). A bare column is read as the table's only where the FROM is that
 /// table alone, and a table an outer join may null takes only a claim a test of its own row proves,
 /// which a row of NULLs fails. A CHECK of the column alone needs no test.
-pub fn checked(statement: Option<&Statement>, refs: &[String], checks: &[Checked]) -> HashSet<String> {
+pub(crate) fn checked(statement: Option<&Statement>, refs: &[String], checks: &[Checked]) -> HashSet<String> {
     let mut out = HashSet::new();
     let Some((q, s)) = statement.and_then(lone_select) else { return out };
     let items = checked_items(q, s);
