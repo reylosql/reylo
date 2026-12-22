@@ -1,6 +1,7 @@
 // reylo/turso: @tursodatabase/database, Turso's own engine.
 import { adapt, batched, under, type Kind } from "../adapter.ts";
 import type { AsyncTransaction, Batches, Drizzle } from "../adapter-types.ts";
+import type { AnyClient } from "../definition.ts";
 import { turso as driver, tursoBatch } from "../drivers-sqlite.ts";
 import { sqlite } from "../sqlite-kind.ts";
 
@@ -8,8 +9,22 @@ import { sqlite } from "../sqlite-kind.ts";
 export type Client = { prepare(sql: string): unknown; exec(sql: string): Promise<unknown>; all(...args: any[]): Promise<unknown[]>; readonly reconnect?: never; getDatabaseInstance?: never };
 
 const own = sqlite((c, sql) => c.exec(sql));
-/** Its own transaction keeps the database's other calls waiting, and takes no part in one the app opened itself. */
-const kind: Kind = { ...own, driver, begin: (c, f, gone) => (typeof c.transactionAsync === "function" && !c.inTransaction ? c.transactionAsync(f)() : own.begin(c, f, gone)) };
+const kind: Kind = {
+  ...own,
+  driver,
+  // Its own transaction (0.8 and later) keeps the database's other calls waiting, one the app makes on
+  // the database itself included. It waits for the app's own transactionAsync(), and refuses to open
+  // inside a transaction the app opened in SQL.
+  async begin(c, f, gone) {
+    let started = false;
+    try {
+      if (typeof c.transactionAsync === "function") return await c.transactionAsync((tx: AnyClient) => ((started = true), f(tx)))();
+    } catch (error) {
+      if (started || !/within a transaction/.test((error as Error)?.message)) throw error;
+    }
+    return own.begin(c, f, gone);
+  },
+};
 
 /** Reylo on an `@tursodatabase/database` database. */
 export interface Reylo extends AsyncTransaction<"sqlite">, Batches<"sqlite"> {}

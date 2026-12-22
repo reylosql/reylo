@@ -8,7 +8,7 @@ import { beginOrNest, postgres } from "../postgres-kind.ts";
 export type Client = { manyOrNone(query: any, values?: any): Promise<any[]>; tx(...args: any[]): Promise<any> };
 
 /** pg-promise's own transaction, which inside another of its own is a savepoint. A task holds a connection, which the app may have opened one on itself. */
-const around: Around = (c, f, gone) => (c.$pool !== undefined || c.ctx?.inTransaction ? c.tx(f) : beginOrNest((sql) => c.result(sql), () => f(c), gone, () => c.tx(f)));
+const around: Around = (c, f, gone, outside = () => c.tx(f)) => (c.$pool !== undefined || c.ctx?.inTransaction ? c.tx(f) : beginOrNest((sql) => c.result(sql), () => f(c), gone, outside));
 const kind: Kind = { ...postgres, driver, pool: (c) => c.$pool !== undefined, begin: around, nest: around };
 
 /** Reylo on a pg-promise database. */

@@ -1,7 +1,7 @@
 // reylo/mssql: the mssql package over tedious, for SQL Server.
 // @ts-ignore -- the app's own package, which Reylo does not depend on
 import sql from "mssql";
-import { adapt, between, type Kind } from "../adapter.ts";
+import { adapt, between, OPEN, type Kind } from "../adapter.ts";
 import type { AsyncTransaction } from "../adapter-types.ts";
 import { mssql as driver } from "../drivers-sqlserver.ts";
 import type { AnyClient } from "../definition.ts";
@@ -20,7 +20,7 @@ const kind: Kind = {
     if (typeof c.transaction !== "function") return kind.nest!(c, f, gone);
     const tx = c.transaction();
     await tx.begin();
-    return between((sql) => tx[sql](), [undefined, "commit", "rollback"], () => f(tx), gone, () => {});
+    return between((sql) => tx[sql](), OPEN, () => f(tx), gone, () => {});
   },
   // A savepoint of SQL Server's has no release: it ends with the transaction.
   nest(c, f, gone) {

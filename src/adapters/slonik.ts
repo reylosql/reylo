@@ -9,8 +9,8 @@ import { beginOrNest, postgres } from "../postgres-kind.ts";
 export type Client = { maybeOneFirst(...args: any[]): unknown; anyFirst(...args: any[]): unknown; transaction(...args: any[]): Promise<any> };
 
 const pool = (c: AnyClient) => typeof c.end === "function";
-/** Slonik's own transaction, which inside another of its own is a savepoint. A connection may be in one the app opened itself. */
-const around: Around = (c, f, gone) => (pool(c) || c.transactionId ? c.transaction(f) : beginOrNest((sql) => c.query(slonikToken(c, sql)), () => f(c), gone, () => c.transaction(f)));
+/** Slonik's own transaction, which inside another of its own is a savepoint, without its retries: it would run the callback again after a serialization failure. A connection may be in one the app opened itself. */
+const around: Around = (c, f, gone, outside = () => c.transaction(f, 0)) => (pool(c) || c.transactionId ? c.transaction(f, 0) : beginOrNest((sql) => c.query(slonikToken(c, sql)), () => f(c), gone, outside));
 const kind: Kind = { ...postgres, driver, pool, begin: around, nest: around };
 
 /** Reylo on a Slonik pool. */

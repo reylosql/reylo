@@ -374,8 +374,9 @@ test("Postgres: a transaction inside the driver's own leaves that one usable aft
     assert.equal(await on(sql).run(members, { team: 30 }), 0);
     // A transaction an earlier error aborted takes none inside it, and the call says why.
     await client.query("begin");
-    assert.ok((await db.try(add, { team: 1, member: 1 })).error);
+    await assert.rejects(db.run(add, { team: 1, member: 1 }), (e) => readPostgresError(e)?.code === "23505");
     await assert.rejects(db.transaction((tx) => tx.try(add, { team: 1, member: 2 })), /current transaction is aborted/);
+    await assert.rejects(db.try(add, { team: 1, member: 2 }).then(({ error }) => { if (error) throw error; }), /current transaction is aborted/);
     await client.query("rollback");
     assert.equal(await on(sql).run(count), transactions.length);
   } finally {

@@ -12,13 +12,15 @@ export type Client = { query(text: string, values?: any[]): PromiseLike<{ rows: 
 
 const say = (c: AnyClient) => (sql: string) => c.query(sql);
 const ignore = () => {};
+/** Whether the client says it is in no transaction (pg 8.18 and later), which it knows once the server has answered all it was sent. */
+const outsideOne = (c: AnyClient) => !c.pipeline && c.readyForQuery === true && c.getTransactionStatus?.() === "I";
 
 const kind: Kind = {
   ...postgres,
   driver,
   pool: isPgPool,
-  async begin(c, f, gone) {
-    if (!isPgPool(c)) return beginOrNest(say(c), () => f(c), gone);
+  async begin(c, f, gone, outside = () => begin(say(c), () => f(c), gone)) {
+    if (!isPgPool(c)) return outsideOne(c) ? outside() : beginOrNest(say(c), () => f(c), gone, outside);
     const own = await c.connect();
     let broken = false;
     // A client whose connection ends while the pool lends it says so in an event, which ends the process where nothing listens.

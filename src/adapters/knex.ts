@@ -32,16 +32,16 @@ const lent = (driver: Driver, name: string): Driver => ({
   },
 });
 
-/** Knex's own transaction, which inside another one is a savepoint. */
-const around: Around = (c, f) => c.transaction(f);
+/** Knex's own transaction, which inside another one is a savepoint. By default it resolves where the callback throws `undefined`. */
+const around: Around = (c, f) => c.transaction(f, { doNotRejectOnRollback: false });
 const own = { pool: (c: AnyClient) => !c.isTransaction, begin: around, nest: around };
-const value = async (c: AnyClient, sql: string) => Object.values((await c.raw(sql))?.[0]?.[0] ?? {})[0];
+const say = (c: AnyClient, sql: string): PromiseLike<unknown> => c.raw(sql);
 const KINDS: Readonly<Record<string, Kind>> = {
   pg: { ...postgres, driver: lent(pg, "pg"), ...own },
-  mysql2: { ...mysql(value), driver: lent(mysql2, "mysql2"), ...own },
-  mariadb: { ...mysql(value), driver: lent(mariadb, "mariadb"), ...own },
-  "better-sqlite3": { ...sqlite(value), driver: lent(syncSqlite, "better-sqlite3"), ...own },
-  sqlite3: { ...sqlite(value), driver: lent(sqlite3, "sqlite3"), ...own },
+  mysql2: { ...mysql(say), driver: lent(mysql2, "mysql2"), ...own },
+  mariadb: { ...mysql(say), driver: lent(mariadb, "mariadb"), ...own },
+  "better-sqlite3": { ...sqlite(say), driver: lent(syncSqlite, "better-sqlite3"), ...own },
+  sqlite3: { ...sqlite(say), driver: lent(sqlite3, "sqlite3"), ...own },
 };
 
 /** Reylo on a Knex instance. It takes a query for the instance's own database. */

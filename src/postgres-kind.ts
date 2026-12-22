@@ -5,16 +5,16 @@ import { readPostgresError } from "./query-error.ts";
 /** Postgres's half of an adapter: a failed statement ends the level of the transaction it ran in. */
 export const postgres = { readError: readPostgresError, aborts: true } satisfies Partial<Kind>;
 
-type Say = (sql: string) => Promise<{ command?: string } | void>;
+type Say = (sql: string) => PromiseLike<{ command?: string } | unknown[] | void>;
 
 /** Postgres answers a COMMIT with ROLLBACK where a statement failed in the transaction, the app's own on the connection included. */
 const kept = (say: Say) => async (sql: string) => {
-  const result = await say(sql);
+  const result = (await say(sql)) as { command?: string } | undefined;
   if (sql === "commit" && result?.command === "ROLLBACK") throw new TransactionError("Postgres rolled this transaction back, since a statement in it had failed.");
 };
 
 /** `f` in a transaction on a connection of its own, which the pool lent. */
-export const begin = <T>(say: Say, f: () => Promise<T>, gone: () => boolean, broken: () => void): Promise<T> => between(kept(say), TRANSACTION, f, gone, broken);
+export const begin = <T>(say: Say, f: () => Promise<T>, gone: () => boolean, broken = () => {}): Promise<T> => between(kept(say), TRANSACTION, f, gone, broken);
 
 /** `f` in a transaction inside another one, on its connection. */
 export const nest = <T>(say: Say, f: () => Promise<T>, gone: () => boolean): Promise<T> => between(say, savepoint(), f, gone);
@@ -26,7 +26,7 @@ export const nest = <T>(say: Say, f: () => Promise<T>, gone: () => boolean): Pro
  * opens it. Aurora DSQL takes no savepoint at all (0A000), and refuses the `begin` after one inside
  * a transaction, which the refused savepoint has failed.
  */
-export async function beginOrNest<T>(say: Say, f: () => Promise<T>, gone: () => boolean, own = () => begin(say, f, gone, () => {})): Promise<T> {
+export async function beginOrNest<T>(say: Say, f: () => Promise<T>, gone: () => boolean, own = () => begin(say, f, gone)): Promise<T> {
   const [start, ...rest] = savepoint();
   try {
     await say(start!);

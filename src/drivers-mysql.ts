@@ -3,7 +3,6 @@
 // form that loses nothing: a BIGINT as a BigInt, a DECIMAL, a date and a JSON document as their
 // text, a GEOMETRY as its bytes. The statement's own readers do the rest (src/mysql-values.ts).
 import { columnNames, moves, refuseAt, rowBy, rowsOf, sent, take, type Bound, type Driver, type Read, type Statement } from "./statement.ts";
-import { inTurn } from "./turns.ts";
 import { DecodeError, utf8 } from "./values.ts";
 import { readBigInteger, readDocument, readTimestamp } from "./mysql-values.ts";
 import type { AnyClient } from "./definition.ts";
@@ -143,16 +142,12 @@ export const mariadb: Driver<"mysql"> = {
     if (isMariadb(c) && typeof c.execute !== "function") throw new TypeError("This mariadb has no execute(): Reylo takes mariadb 3 or later, or an earlier one through reylo/mariadb-hyperdrive, which writes each value into the statement.");
     return isMariadb(c);
   },
-  run(c, q, bound) {
-    const run = async () => {
-      try {
-        return mariadbRows(q, await answer((done) => c.execute(mariadbOptions(c, q, sent(q, bound.text)), bound.values.map(mariadbValue), done)), true);
-      } catch (error) {
-        throw refusesPrepares(error) ? new Error("This server takes no prepared statement, as Cloudflare Hyperdrive takes none: import reylo from reylo/mariadb-hyperdrive, which writes each value into the statement.", { cause: error }) : error;
-      }
-    };
-    // A connection sends an EXECUTE once its PREPARE answers, and at once where it has the statement prepared, so one run could overtake another.
-    return isPool(c) ? run() : inTurn(c, run);
+  async run(c, q, bound) {
+    try {
+      return mariadbRows(q, await answer((done) => c.execute(mariadbOptions(c, q, sent(q, bound.text)), bound.values.map(mariadbValue), done)), true);
+    } catch (error) {
+      throw refusesPrepares(error) ? new Error("This server takes no prepared statement, as Cloudflare Hyperdrive takes none: import reylo from reylo/mariadb-hyperdrive, which writes each value into the statement.", { cause: error }) : error;
+    }
   },
 };
 

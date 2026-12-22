@@ -18,15 +18,14 @@ const inside = (c: AnyClient) => typeof c.savepoint === "function";
 const held = (c: AnyClient) => typeof c.release === "function";
 /** Bun.sql's own transaction, or its savepoint inside one; on a held connection, `asked`. */
 const own = (asked: Around) => {
-  const around: Around = (c, f, gone) => (inside(c) ? c.savepoint(f) : held(c) ? asked(c, f, gone) : c.begin(f));
+  const around: Around = (c, f, gone, outside) => (inside(c) ? c.savepoint(f) : held(c) ? asked(c, f, gone, outside) : c.begin(f));
   return { pool: (c: AnyClient) => !inside(c) && !held(c), begin: around, nest: around };
 };
-const value = async (c: AnyClient, sql: string) => (await c.unsafe(sql).values())?.[0]?.[0];
+const say = (c: AnyClient, sql: string): PromiseLike<unknown[]> => c.unsafe(sql);
 const KINDS: Readonly<Record<string, Kind>> = {
-  postgres: { ...postgres, driver: bunPostgres, ...own((c, f, gone) => beginOrNest((sql) => c.unsafe(sql), () => f(c), gone)) },
-  mysql: { ...mysql(value), driver: bunMysql, ...own(beginOrNestMysql(value)) },
-  // One connection, whose every transaction is a savepoint (src/sqlite-kind.ts).
-  sqlite: { ...sqlite(value), driver: bunSqlite },
+  postgres: { ...postgres, driver: bunPostgres, ...own((c, f, gone, outside) => beginOrNest((sql) => say(c, sql), () => f(c), gone, outside)) },
+  mysql: { ...mysql(say), driver: bunMysql, ...own(beginOrNestMysql(say)) },
+  sqlite: { ...sqlite(say), driver: bunSqlite },
 };
 
 /** Reylo on Bun.sql. It takes a query for the database its client is connected to. */

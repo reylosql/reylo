@@ -1,5 +1,5 @@
 // reylo/libsql: @libsql/client, for libSQL and Turso Cloud.
-import { adapt, batched, between, under, type Kind } from "../adapter.ts";
+import { adapt, batched, between, OPEN, under, type Kind } from "../adapter.ts";
 import type { AsyncTransaction, Batches, Drizzle } from "../adapter-types.ts";
 import { libsql as driver, libsqlBatch } from "../drivers-sqlite.ts";
 import { sqlite } from "../sqlite-kind.ts";
@@ -16,7 +16,7 @@ const kind: Kind = {
     if (typeof c.transaction !== "function") return own.nest(c, f, gone);
     const tx = await c.transaction("write");
     try {
-      return await between((sql) => tx[sql](), [undefined, "commit", "rollback"], () => f(tx), gone, () => {});
+      return await between((sql) => tx[sql](), OPEN, () => f(tx), gone, () => {});
     } finally {
       tx.close();
     }

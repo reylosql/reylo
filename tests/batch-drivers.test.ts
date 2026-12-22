@@ -206,6 +206,9 @@ test("batch() on Neon's neon() function runs one transaction() in one request, a
   const pay = defineQuery<{ m: string }, { m: string }, "one", "postgres">({ dialect: "postgres", sql: "select $1::money::text as m", params: ["m"], cardinality: "one", inputs: { m: { type: pg("money"), kind: "money", nullable: false } }, columns: [["m", "text"]], source: "pay.sql" });
   await assert.rejects(neonHttp(sql).batch([pay.bindParams({ m: "1.00" }), add.bindParams({ email: "d@x" } as never)]), /^TypeError: add\.sql: /);
   assert.equal(requests.length, before);
+  // The check goes before the batch, once for each client.
+  assert.deepEqual(await neonHttp(sql).batch([pay.bindParams({ m: "1.00" }), pay.bindParams({ m: "2.00" })]), [{ m: "$1.00" }, { m: "$2.00" }]);
+  assert.deepEqual(requests.slice(before).map((r: any) => r.query ?? r.queries.length), ["select 1234.50::numeric::money::text as m", 2]);
   // Reylo reads Neon's results after the transaction committed: a value it can't read rejects saying so, and the write is kept.
   await sql.query(`alter database ${new URL(url).pathname.slice(1)} set datestyle = 'SQL, DMY'`);
   await assert.rejects(neonHttp(sql).batch([add.bindParams({ email: "e@x", born: "1999-09-09" })]), /^TypeError: The batch committed, and a result could not be read: add\.sql: The database wrote a date or a time as "09\/09\/1999"/);

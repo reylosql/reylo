@@ -13,7 +13,7 @@ const kind: Kind = {
   driver,
   // Its own transaction keeps the database's other calls waiting, where a `begin` alone lets them
   // in. The transaction it gives has no table of the types the instance parses, so it is given one.
-  begin: (c, f, gone) => beginOrNest((sql) => c.exec(sql), () => f(c), gone, () => c.transaction((tx: AnyClient) => f(Object.assign(tx, { parsers: c.parsers })))),
+  begin: (c, f, gone, outside = () => c.transaction((tx: AnyClient) => f(Object.assign(tx, { parsers: c.parsers })))) => beginOrNest((sql) => c.exec(sql), () => f(c), gone, outside),
   nest: (c, f, gone) => nest((sql) => c.exec(sql), () => f(c), gone),
 };
 

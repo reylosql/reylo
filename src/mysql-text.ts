@@ -18,7 +18,6 @@
 import { answer, isMariadb, isMysql2, isPool, MARIADB, mariadbOptions, mariadbRows, MYSQL2, mysql2Rows, promised, settings } from "./drivers-mysql.ts";
 import type { AnyClient, Marks } from "./definition.ts";
 import { sent, take, type Bound, type Driver, type Statement } from "./statement.ts";
-import { inTurn } from "./turns.ts";
 
 type Q = Statement<"mysql">;
 
@@ -76,33 +75,29 @@ const mode = (escapes: boolean, ansi: boolean) => `${escapes ? "without" : "with
 /** What a driver's half of this is: a pool's connection taken and given back, a statement's first row as an array, and a statement run. */
 type Client<T> = { readonly pool: boolean; take(): Promise<AnyClient>; give(conn: AnyClient): unknown; ask(conn: AnyClient, sql: string): Promise<unknown[]>; run(conn: AnyClient, sql: string): Promise<T> };
 
-function written<T>(c: AnyClient, q: Q, bound: Bound, { pool, take, give, ask, run }: Client<T>): Promise<T> {
+async function written<T>(c: AnyClient, q: Q, bound: Bound, { pool, take, give, ask, run }: Client<T>): Promise<T> {
   const { values, marks = values.length ? undefined : [] } = bound;
   const text = sent(q, bound.text);
   if (!marks) return refuse("a query defined by hand needs `marks` there, the place of each placeholder in its text, which a build step writes.");
   const wide = values.some((v) => /[^\x00-\x7f]/.test(textOf(v) ?? ""));
   // Without a backslash or a character outside ASCII in a value, every session reads the values alike.
   const reads = values.length > 0 && (q.sqlMode !== undefined || wide || values.some((v) => textOf(v)?.includes("\\")));
-  const own = async () => {
-    // The statement goes to the driver before anything is awaited, so that the app's next call on the connection follows it.
-    if (!reads && !values.some((v) => v instanceof Date)) return run(c, inlined(text, marks, values, (v) => literal(v, c, true)));
-    const conn = pool ? await take() : c;
-    try {
-      let escapes = true;
-      if (reads) {
-        const [flags, charset, zhong] = await ask(conn, `select @@session.sql_mode, @@session.character_set_client${wide ? ", hex(_binary '中')" : ""}`);
-        escapes = !String(flags).includes("NO_BACKSLASH_ESCAPES");
-        const ansi = String(flags).includes("ANSI_QUOTES"), built = q.sqlMode;
-        if (built && (built.backslashEscapes !== escapes || built.ansiQuotes !== ansi)) return refuse(`it was built on a session whose sql_mode is ${mode(built.backslashEscapes, built.ansiQuotes)}, and this one's is ${mode(escapes, ansi)}, which reads the statement's strings otherwise. Give both one sql_mode.`);
-        if (wide && !(String(charset).startsWith("utf8") && String(zhong).toUpperCase() === "E4B8AD")) return refuse(`this connection does not write its text in UTF-8 (the session reads ${charset}), so a character outside ASCII in a value could reach the server as a quote or a backslash. Connect with utf8mb4, and leave the session's charset as it is.`);
-      }
-      return await run(conn, inlined(text, marks, values, (v) => literal(v, conn, escapes)));
-    } finally {
-      if (pool) await give(conn);
+  // The statement goes to the driver before anything is awaited, so that the app's next call on the connection follows it.
+  if (!reads && !values.some((v) => v instanceof Date)) return run(c, inlined(text, marks, values, (v) => literal(v, c, true)));
+  const conn = pool ? await take() : c;
+  try {
+    let escapes = true;
+    if (reads) {
+      const [flags, charset, zhong] = await ask(conn, `select @@session.sql_mode, @@session.character_set_client${wide ? ", hex(_binary '中')" : ""}`);
+      escapes = !String(flags).includes("NO_BACKSLASH_ESCAPES");
+      const ansi = String(flags).includes("ANSI_QUOTES"), built = q.sqlMode;
+      if (built && (built.backslashEscapes !== escapes || built.ansiQuotes !== ansi)) return refuse(`it was built on a session whose sql_mode is ${mode(built.backslashEscapes, built.ansiQuotes)}, and this one's is ${mode(escapes, ansi)}, which reads the statement's strings otherwise. Give both one sql_mode.`);
+      if (wide && !(String(charset).startsWith("utf8") && String(zhong).toUpperCase() === "E4B8AD")) return refuse(`this connection does not write its text in UTF-8 (the session reads ${charset}), so a character outside ASCII in a value could reach the server as a quote or a backslash. Connect with utf8mb4, and leave the session's charset as it is.`);
     }
-  };
-  // A pool runs each statement on whichever connection is free, and has no order to keep.
-  return pool ? own() : inTurn(c, own);
+    return await run(conn, inlined(text, marks, values, (v) => literal(v, conn, escapes)));
+  } finally {
+    if (pool) await give(conn);
+  }
 }
 
 type Cast = { type: string; string(encoding: string): string | null; buffer(): Uint8Array | null };
@@ -126,20 +121,18 @@ export const mysql2Text: Driver<"mysql"> = {
     const signal = take(q, bound, true);
     // `disableEval`: mysql2's compiled parser refuses some column names, and a value written into the text names a column with no alias.
     const options = { ...MYSQL2, disableEval: true, namedPlaceholders: false };
-    return written(m.connection ?? m, q, bound, {
+    return written(m, q, bound, {
       pool: isPool(m),
       take: () => m.getConnection(),
       give: (conn) => conn.release(),
-      ask: async (conn, sql) => (await over(conn, m).query({ sql, ...options, typeCast: true }))[0][0],
+      ask: async (conn, sql) => (await conn.query({ sql, ...options, typeCast: true }))[0][0],
       run: async (conn, sql) => {
-        const [rows, fields] = await over(conn, m).query({ sql, ...options, typeCast: cast, ...(signal && { signal }) });
+        const [rows, fields] = await conn.query({ sql, ...options, typeCast: cast, ...(signal && { signal }) });
         return mysql2Rows(q, rows, fields, true);
       },
     });
   },
 };
-/** The promise API of a connection: a pool's own, or the client the app passed, which its turns are not kept on (the callback API's promise() makes a wrapper for each call). */
-const over = (conn: AnyClient, m: AnyClient): AnyClient => (conn === m.connection ? m : conn);
 
 /** mariadb's pools and connections, from its promise and its callback API. */
 export const mariadbText: Driver<"mysql"> = {

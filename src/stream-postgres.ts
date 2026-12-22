@@ -16,7 +16,8 @@ export const streamPostgresJs = (sql: AnyClient) =>
         const rows = await jsTexts((running = own.unsafe(text, values.map((v) => own.typed(textOf(v), 705)))));
         return { rows, fields: (rows.columns ?? []).map((f) => ({ name: f.name, dataTypeID: f.type })) };
       },
-      cancel: () => running?.cancel(),
+      // The stream keeps its connection until the cancel has landed, so that it stops no later statement. postgres.js 3's cancel() drops the promise that says when, which its canceller returns.
+      cancel: () => (running?.canceller ? running.canceller(running) : running?.cancel()),
       release: () => own.release(),
     };
   }, async (text) => await jsTexts(sql.unsafe(text)));
