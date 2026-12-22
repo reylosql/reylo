@@ -1520,6 +1520,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_check_holds_a_column_the_where_settles_its_other_branches_for() {
+        // As MySQL 8.4 prints them in `information_schema.check_constraints`, each quote escaped once
+        // more, under a session whose character set was latin1.
+        let rows: Vec<Vec<serde_json::Value>> = [
+            ("tokens", r"((`kind` <> _latin1\'service\') or (`name` is not null))"),
+            ("tokens", r"((`kind` not in (_latin1\'user\',_latin1\'refresh\')) or (`user_id` is not null))"),
+            ("members", "((0 = `active`) or (`note` is not null))"),
+            ("members", "((0 <> `active`) or (`reason` is not null))"),
+            ("members", "((`deleted_at` is null) or (`deleted_by` is not null))"),
+            ("members", "(`nick` is not null)"),
+            ("perks", "((`tier` = 0) or (`perk` is not null))"),
+        ]
+        .into_iter()
+        .map(|(t, c)| vec![serde_json::json!(t), serde_json::json!(c)])
+        .collect();
+        let held = |sql: &str| checked(&query(sql), &rows);
+        assert_eq!(held("select id, name, user_id from tokens where kind = 'service'"), [1]);
+        assert_eq!(held("select t.user_id, t.name from tokens t where 'refresh' = t.kind"), [0]);
+        assert_eq!(held("select note, reason, deleted_by, nick from members where active and deleted_at > ?"), [0, 2, 3]);
+        assert_eq!(held("select note, reason from members where not active"), [1]);
+        assert_eq!(held("select perk from perks where tier = 2"), [0]);
+        assert!(held("select perk from perks where tier = 0").is_empty());
+        assert!(held("select name from tokens where kind = ?").is_empty());
+        // A binary string compares bytes where the CHECK compares by the column's collation.
+        assert!(held("select name from tokens where kind = _binary'service'").is_empty());
+        assert!(held("select m.nick from tokens t left join members m on m.id = t.id").is_empty());
+        assert!(held("with tokens as (select 'service' as kind, null as name) select name from tokens where kind = 'service'").is_empty());
+    }
+
     /// No name a view's.
     fn none() -> Views<'static> {
         Views::over(Box::leak(Box::new(crate::mysql::Views::default())))

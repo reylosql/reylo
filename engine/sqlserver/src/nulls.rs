@@ -413,6 +413,33 @@ mod tests {
         Parser::parse_sql(&MsSqlDialect {}, sql).unwrap().pop().unwrap()
     }
 
+    /// The CHECK texts SQL Server 2022 prints for `tokens` and `members`, as `sys.check_constraints` holds them.
+    fn printed() -> Vec<(String, Vec<String>)> {
+        let tokens = ["([kind]<>'service' OR [name] IS NOT NULL)", "(NOT ([kind]='refresh' OR [kind]='user') OR [user_id] IS NOT NULL)", "([secret] IS NOT NULL OR NOT [kind]='service')"];
+        let members = ["([active]=(0) OR [note] IS NOT NULL)", "([deleted_at] IS NULL OR [deleted_by] IS NOT NULL)", "([nick] IS NOT NULL)"];
+        vec![("tokens".into(), tokens.map(String::from).to_vec()), ("members".into(), members.map(String::from).to_vec())]
+    }
+
+    #[test]
+    fn a_check_holds_a_column_the_where_settles_its_other_branches_for() {
+        let held = |sql: &str| {
+            let s = parse(sql);
+            let mut found: Vec<String> = checked(Some(&s), &printed()).into_iter().collect();
+            found.sort();
+            found
+        };
+        assert_eq!(held("select name, secret, user_id from tokens where kind = 'service'"), ["name", "secret"]);
+        assert_eq!(held("select t.user_id, t.name from tokens t where 'refresh' = t.kind"), ["t.user_id"]);
+        assert_eq!(held("select note, deleted_by, nick from members where active = 1 and deleted_at > @p_1"), ["deleted_by", "nick", "note"]);
+        // A parameter's value is unknown, an OR may not have tested the column, and another table's test says nothing.
+        assert!(held("select name from tokens where kind = @p_1").is_empty());
+        assert!(held("select name from tokens where kind = 'service' or id = 1").is_empty());
+        assert!(held("select b.name from tokens a join tokens b on b.id = a.id where a.kind = 'service'").is_empty());
+        // A row of NULLs fails no test it was not put to.
+        assert!(held("select m.nick from orgs o left join members m on m.id = o.id").is_empty());
+        assert_eq!(held("select t.name from orgs o left join tokens t on t.org_id = o.id where t.kind = 'service'"), ["t.name"]);
+    }
+
     #[test]
     fn plans_a_probe_of_the_columns_the_rules_read() {
         let s = parse("select top 5 upper(p.name) as n, count(*) as c, dateadd(day, 1, c.at) as d, coalesce(c.title, p.name) as t from parent p left join child c on c.parent_id = p.id where p.id > @p_1 group by p.name, c.at, c.title order by n");
@@ -675,7 +702,8 @@ pub fn checked_tables(statement: Option<&Statement>) -> Vec<String> {
 
 /// One conjunct of a branch of a CHECK, in the shapes `engine/postgres/src/infer/implied.rs` reads
 /// on Postgres, as SQL Server prints them (`[kind]<>'service'`, `[active]=(0)`): `col IS NOT NULL`;
-/// `col <> v`, `NOT col = v` and `col NOT IN (v, …)`, FALSE where the column equals a value; `col =
+/// `col <> v`, `NOT col = v` and `col NOT IN (v, …)` (printed `NOT (col = v OR …)`), FALSE where the
+/// column equals a value; `col =
 /// n` of an integer, FALSE where the column equals another integer; `col IS NULL`; anything else,
 /// never FALSE for certain. SQL Server has no truth-valued column: a `bit` is compared with 0 or 1.
 #[derive(Debug, Clone, PartialEq)]
@@ -704,10 +732,20 @@ impl Atom {
                 Expr::BinaryOp { left, op: BinaryOperator::NotEq, right } => Atom::Differs(checked_column(left)?, vec![strip(right).clone()]),
                 Expr::BinaryOp { left, op: BinaryOperator::Eq, right } => Atom::Is(checked_column(left)?, integer(right)?),
                 Expr::InList { expr, list, negated: true } => Atom::Differs(checked_column(expr)?, list.iter().map(|v| strip(v).clone()).collect()),
-                Expr::UnaryOp { op: UnaryOperator::Not, expr } => match strip(expr) {
-                    Expr::BinaryOp { left, op: BinaryOperator::Eq, right } => Atom::Differs(checked_column(left)?, vec![strip(right).clone()]),
-                    _ => return None,
-                },
+                // SQL Server prints `col NOT IN (a, b)` as `NOT (col = a OR col = b)`.
+                Expr::UnaryOp { op: UnaryOperator::Not, expr } => {
+                    let mut column = None;
+                    let mut values = Vec::new();
+                    for arm in terms(expr, &BinaryOperator::Or) {
+                        let Expr::BinaryOp { left, op: BinaryOperator::Eq, right } = strip(&arm) else { return None };
+                        let c = checked_column(left)?;
+                        if column.get_or_insert_with(|| c.clone()) != &c {
+                            return None;
+                        }
+                        values.push(strip(right).clone());
+                    }
+                    Atom::Differs(column?, values)
+                }
                 _ => return None,
             })
         };
