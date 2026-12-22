@@ -399,11 +399,11 @@ impl Opened {
     /// Forgets what the session knew for the statement taken at `turn`, which starts a group where
     /// one sent after it and before it was taken can join and the database gives a witness. `Err`
     /// where the witness took too long.
-    fn start(&mut self, runtime: &tokio::runtime::Runtime, turn: Turn, url: &str) -> Result<(), tokio::time::error::Elapsed> {
+    fn start(&mut self, runtime: &tokio::runtime::Runtime, turn: Turn) -> Result<(), tokio::time::error::Elapsed> {
         self.session.forget();
         self.group = None;
         if turn.newest > turn.sent && turn.sent > self.moved {
-            match runtime.block_on(async { tokio::time::timeout(TIMEOUT, self.session.witness(url)).await })? {
+            match runtime.block_on(async { tokio::time::timeout(TIMEOUT, self.session.witness()).await })? {
                 Some(witness) => self.group = Some(Group::new(turn, witness)),
                 None => self.moved = turn.newest,
             }
@@ -547,7 +547,7 @@ impl Analyzer {
         // The schema may have changed since the last analysis, which an editor can't tell the session.
         let unanswered = || format!("the database took more than {} seconds to answer", TIMEOUT.as_secs());
         let mut joined = Group::join(&mut opened.group, turn);
-        if !joined && opened.start(runtime, turn, &url).is_err() {
+        if !joined && opened.start(runtime, turn).is_err() {
             return self.unavailable(&key, uri, epoch, unanswered(), false);
         }
         let project = place.project.as_deref();
@@ -565,7 +565,7 @@ impl Analyzer {
         // ([`Group`]).
         if joined && repeated && matches!(outcome, Read::Found(_, _, Plan::Skipped)) {
             joined = false;
-            if opened.start(runtime, turn, &url).is_err() {
+            if opened.start(runtime, turn).is_err() {
                 return self.unavailable(&key, uri, epoch, unanswered(), false);
             }
             let result = analyzed(&mut opened.session);
@@ -585,7 +585,7 @@ impl Analyzer {
             if matches!(outcome, Read::Found(_, _, Plan::Cut)) {
                 return self.unavailable(&key, uri, epoch, unanswered(), false);
             }
-            let Ok(witness) = runtime.block_on(async { tokio::time::timeout(TIMEOUT, opened.session.witness(&url)).await }) else {
+            let Ok(witness) = runtime.block_on(async { tokio::time::timeout(TIMEOUT, opened.session.witness()).await }) else {
                 return self.unavailable(&key, uri, epoch, unanswered(), false);
             };
             if witness.is_none() || witness.as_deref() != opened.group.as_ref().map(|g| g.witness.as_str()) {

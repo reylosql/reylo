@@ -383,7 +383,7 @@ async fn postgres(located: &Located, queries: &Path, sql: &str, session: &mut Se
 async fn postgres_schema(session: &mut Session<Driven, reylo_engine::clients::tokio_postgres::Describe>) -> Result<Result<String, String>, String> {
     let at = SystemTime::now();
     let schema = match postgres_client(&mut session.conn, &session.url).await {
-        Ok(client) => Ok(client.schema().await.map_err(|e| e.to_string())?.fingerprint),
+        Ok(client) => Ok(client.schema_now().await.map_err(|e| e.to_string())?.fingerprint),
         // Out of reach: the cache answers.
         Err(Failure::Unreachable(why)) => Err(why),
         Err(other) => return Err(other.to_string()),

@@ -162,34 +162,21 @@ impl Session {
         }
     }
 
-    /// What shows that nothing the session reads has changed, where the database gives one. On
-    /// Postgres it is one row: the transaction snapshot, which changes as any transaction ends, a
-    /// schema change's included; and the backend and its start, the server's start and the
-    /// session's last read of its configuration, without a change to which the session settings the
-    /// schema's fingerprint holds (the search path, the date style, the server's version) stay as
-    /// they were. A standby, whose snapshot leaves out the transactions it replays, gives none, and
-    /// nor does Aurora DSQL, whose transactions are its own. A witness stands only for what is read
-    /// after it: one read later that is the same says nothing changed between the two. `url` is the
-    /// one the session opened. `reylo generate:typescript` reads one before a read of the schema it
-    /// may skip later, and the editor before a group of statements shares what they read.
-    pub(crate) async fn witness(&mut self, url: &str) -> Option<String> {
-        const WITNESS: &str = "select pg_catalog.pg_is_in_recovery(), pg_catalog.pg_current_snapshot()::pg_catalog.text, pg_catalog.pg_backend_pid()::pg_catalog.text, (select a.backend_start::pg_catalog.text from pg_catalog.pg_stat_activity a where a.pid operator(pg_catalog.=) pg_catalog.pg_backend_pid()), pg_catalog.pg_postmaster_start_time()::pg_catalog.text, pg_catalog.pg_conf_load_time()::pg_catalog.text";
-        let Session::Postgres(pg) = self else { return None };
-        if reylo_engine::postgres::dsql_region_of(url).is_some() {
-            return None;
+    /// What shows that nothing the session reads has changed, where the database gives one: Postgres
+    /// alone does ([`reylo_engine::postgres::Session::witness`]). A witness stands only for what is
+    /// read after it: one read later that is the same says nothing changed between the two. The
+    /// editor reads one before a group of statements shares what they read.
+    pub(crate) async fn witness(&mut self) -> Option<String> {
+        match self {
+            Session::Postgres(s) => s.witness().await,
+            _ => None,
         }
-        let rows = pg.query(WITNESS).await.ok()?;
-        let (recovering, rest) = rows.first()?.split_first()?;
-        if recovering.as_bool()? {
-            return None;
-        }
-        rest.iter().map(|v| v.as_str()).collect::<Option<Vec<_>>>().map(|parts| parts.join(" "))
     }
 
     /// The schema's fingerprint; SQLite reads the file through `lease`'s connection ([`Lease`]).
     pub(crate) async fn schema(&mut self, lease: &mut Lease) -> Result<reylo_engine::Schema, Failure> {
         match self {
-            Session::Postgres(s) => s.schema().await,
+            Session::Postgres(s) => s.schema_now().await,
             Session::Mysql(s) => s.schema().await,
             Session::Sqlite(s) => lease.schema(s),
             Session::Sqlserver(s) => s.schema().await,

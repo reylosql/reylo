@@ -44,12 +44,43 @@ const DISCONNECT_CHECK: &str = "select pg_catalog.set_config('client_connection_
 /// waiter) stops no plan.
 const PLAN_LOCK_WAIT: &str = "select pg_catalog.set_config('lock_timeout', '1s', true) from pg_catalog.pg_settings where name OPERATOR(pg_catalog.=) 'lock_timeout' and (setting::pg_catalog.int8 OPERATOR(pg_catalog.=) 0 or setting::pg_catalog.int8 OPERATOR(pg_catalog.>) 1000); ";
 
-/// What is asked behind a plan where the command line keeps a window's catalog
-/// ([`Connection::scan`]): the snapshot of the server's transactions, which moves as any of them
-/// ends, a schema change's included, with the backend and the server's start, so that a session
-/// opened again, or another server, is not taken for the same. A standby, whose snapshot leaves out
-/// the transactions it replays, gives none.
-const WITNESS: &str = "select case when pg_catalog.pg_is_in_recovery() then null else pg_catalog.concat_ws(' ', pg_catalog.txid_current_snapshot(), pg_catalog.pg_backend_pid(), pg_catalog.pg_postmaster_start_time()) end";
+/// What shows that nothing a session reads of the schema has changed, in one row ([`Driven::witness`]):
+/// the snapshot of the server's transactions, which moves as any of them ends, a schema change's
+/// included; the backend and its start with the server's, so that a session opened again, or another
+/// server, is not taken for the same; the session's last read of its configuration; and the settings
+/// the schema's fingerprint holds, which a pooler can hand on from another client's session. A
+/// standby, whose snapshot leaves out the transactions it replays, gives none.
+static WITNESS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let settings = crate::engines::postgres::schema_fingerprint::SETTINGS.map(|name| format!("pg_catalog.current_setting('{name}'::pg_catalog.text)")).join(", ");
+    format!("select case when pg_catalog.pg_is_in_recovery() then null else pg_catalog.concat_ws(' ', pg_catalog.txid_current_snapshot(), pg_catalog.pg_backend_pid(), (select a.backend_start from pg_catalog.pg_stat_activity a where a.pid operator(pg_catalog.=) pg_catalog.pg_backend_pid()), pg_catalog.pg_postmaster_start_time(), pg_catalog.pg_conf_load_time(), {settings}) end")
+});
+
+/// The reads of the schema running at which the witness may have moved before it is no longer asked
+/// alone ([`Driven::schema_now`]).
+const WITNESS_MOVES: u32 = 3;
+
+/// The schema's fingerprint as a session last read it ([`Driven::schema_now`]).
+struct Stood {
+    schema: crate::Schema,
+    /// The witness read just before it.
+    witness: String,
+    /// How many reads running found the witness moved since the read before.
+    moved: u32,
+}
+
+impl Stood {
+    /// The read of `schema`, `witness` just before it, that follows `last`.
+    fn after(last: Option<&Stood>, schema: crate::Schema, witness: String) -> Stood {
+        let moved = last.map_or(0, |last| if last.witness == witness { 0 } else { last.moved + 1 });
+        Stood { schema, witness, moved }
+    }
+
+    /// Whether the witness is worth a round trip of its own: not on a server where something commits
+    /// between every two reads, until two reads running find it unmoved.
+    fn asked(&self) -> bool {
+        self.moved < WITNESS_MOVES
+    }
+}
 
 /// The outputs of two futures polled together, so that the requests each sends go out together.
 async fn both<A: std::future::Future, B: std::future::Future>(a: A, b: B) -> (A::Output, B::Output) {
@@ -100,11 +131,36 @@ pub struct Driven {
     date_style: String,
     /// Whether the session is given up on ([`Driven::retire`]).
     retired: std::sync::atomic::AtomicBool,
+    /// Whether the server gives no witness ([`Driven::witness`]).
+    unwitnessed: std::sync::atomic::AtomicBool,
+    stood: std::sync::Mutex<Option<Stood>>,
 }
 
 impl Driven {
-    fn new(client: Client, driver: tokio::task::AbortHandle, date_style: String) -> Driven {
-        Driven { client, driver, date_style, retired: Default::default() }
+    /// The session `started` opened on the database `url` names.
+    fn new(started: Started, url: &str) -> Driven {
+        let Started { client, driver, date_style, .. } = started;
+        // Aurora DSQL's transactions are its own, so its snapshot shows nothing of another's.
+        let unwitnessed = dsql_region_of(url).is_some();
+        Driven { client, driver, date_style, retired: Default::default(), unwitnessed: unwitnessed.into(), stood: Default::default() }
+    }
+
+    /// What shows that nothing the session reads of the schema has changed ([`WITNESS`]): the same
+    /// one read again says that nothing did between the two. None where the server gives none, which
+    /// is then not asked again, and where the batch it was sent behind failed, which refuses it alone.
+    async fn witness(&self) -> Option<String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.unwitnessed.load(Relaxed) {
+            return None;
+        }
+        let witness = match self.client.query_typed(&WITNESS, &[]).await {
+            Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::IN_FAILED_SQL_TRANSACTION) => return None,
+            answer => answer.ok().and_then(|rows| rows.first()?.try_get::<_, Option<String>>(0).ok().flatten()),
+        };
+        if witness.is_none() {
+            self.unwitnessed.store(true, Relaxed);
+        }
+        witness
     }
 
     /// Closes the connection now. Every request still on it fails, and the client is closed.
@@ -161,11 +217,41 @@ impl Driven {
         }
     }
 
-    /// The schema's fingerprint over the session ([`schema`]).
+    /// The schema's fingerprint, read over the session ([`schema`]).
     pub async fn schema(&self) -> Result<crate::Schema, HostError> {
         schema(&self.client).await.map_err(|e| {
             self.met(answers::session_error(&e).unwrap_or_else(|| HostError { code: e.as_db_error().map(|d| d.code().code().to_string()), ..HostError::new(Kind::Catalog, format!("the schema fingerprint failed: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string()))) }))
         })
+    }
+
+    /// The fingerprint [`Driven::schema`] would read now, for Reylo's own hosts, which run nothing on
+    /// the session but analyses and catalog queries: never a change to the schema or to a setting. The
+    /// read covers the whole catalog, and a host asks after every statement it analyzes, so each goes
+    /// out with a witness ahead of it in the same round trip, and while the server gives the same
+    /// witness, the fingerprint read after it is the answer.
+    #[doc(hidden)]
+    pub async fn schema_now(&self) -> Result<crate::Schema, HostError> {
+        let last = self.stood.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+        if let Some(last) = last.as_ref().filter(|last| last.asked()) {
+            if self.witness().await.as_ref() == Some(&last.witness) {
+                return Ok(self.stands(Stood { schema: last.schema.clone(), witness: last.witness.clone(), moved: 0 }));
+            }
+        }
+        // The witness first: a change between the two then shows as a witness moved, never as a
+        // fingerprint that still stands.
+        let (witness, schema) = both(self.witness(), self.schema()).await;
+        let schema = schema?;
+        Ok(match witness {
+            Some(witness) => self.stands(Stood::after(last.as_ref(), schema, witness)),
+            None => schema,
+        })
+    }
+
+    /// Keeps `stood` as the session's last read, and gives its fingerprint.
+    fn stands(&self, stood: Stood) -> crate::Schema {
+        let schema = stood.schema.clone();
+        *self.stood.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(stood);
+        schema
     }
 
     /// A statement described over the session, as JSON ([`answers::described_json`]), for a host
@@ -243,9 +329,8 @@ impl Driven {
             batch.push_str(&format!(" prepare {name}{types} as {sql}\n; explain (verbose, format json, costs off) execute {name}{values}; deallocate {name};"));
         }
         batch.push_str(" rollback");
-        let asked = async { if bounded && witness { client.query_typed(WITNESS, &[]).await.ok() } else { None } };
+        let asked = async { if bounded && witness { self.witness().await } else { None } };
         let (rows, witness) = both(client.simple_query(&batch), asked).await;
-        let witness = witness.as_ref().and_then(|rows| rows.first()?.try_get::<_, Option<String>>(0).ok().flatten());
         let rows = match rows {
             Ok(rows) => rows,
             Err(e) => {
@@ -344,9 +429,6 @@ pub struct Known {
     catalog: crate::scans::PgCatalog,
     read: Vec<(String, String)>,
     witness: Option<String>,
-    /// Whether a plan was read with no witness beside it: the server gives none, so the rest of
-    /// the window asks for none.
-    unwitnessed: bool,
 }
 
 impl Connection {
@@ -358,12 +440,13 @@ impl Connection {
     /// connection only from the request that finds it so, since its connection's task runs only
     /// while a request does: that request is answered over the new one.
     async fn reopen(&mut self) -> Result<(), Value> {
-        let Started { client, driver, date_style, .. } = connect(&self.url, self.bridge.as_deref()).await?;
+        let started = connect(&self.url, self.bridge.as_deref()).await?;
+        let client = &started.client;
         if let Some(setup) = &self.setup {
             client.batch_execute(setup).await.map_err(|e| json!({ "status": "unreachable", "message": e.to_string() }))?;
         }
         let _ = client.batch_execute(DISCONNECT_CHECK).await;
-        (self.client, self.prepared) = (Driven::new(client, driver, date_style), Prepared::default());
+        (self.client, self.prepared) = (Driven::new(started, &self.url), Prepared::default());
         Ok(())
     }
 
@@ -417,9 +500,14 @@ impl Connection {
         self.round(async |client, prepared, _| client.query(prepared, sql, params).await.map_err(ReplayError::Host)).await?.map_err(|e| refused(&e))
     }
 
-    /// The schema's fingerprint over the connection ([`schema`]).
+    /// The schema's fingerprint over the connection ([`Driven::schema`]).
     async fn schema(&mut self) -> Result<crate::Schema, Value> {
         self.round(async |client, _, _| client.schema().await.map_err(ReplayError::Host)).await
+    }
+
+    /// The schema's fingerprint as it stands now ([`Driven::schema_now`]).
+    async fn schema_now(&mut self) -> Result<crate::Schema, Value> {
+        self.round(async |client, _, _| client.schema_now().await.map_err(ReplayError::Host)).await
     }
 
     /// A statement described over the connection ([`Driven::describe`]); the statement's error is an answer too.
@@ -566,9 +654,7 @@ impl Connection {
     /// ([`Connection::key_checks`]).
     async fn scan(&mut self, sql: &str, analysis: &Analysis, known: &mut Known) -> Result<crate::scans::Planned, Value> {
         let bounded = self.setup.is_some();
-        // Aurora DSQL's transactions are its own, so its snapshot shows nothing of another's.
-        let asking = !known.unwitnessed && dsql_region_of(&self.url).is_none();
-        let (plan, witness) = self.round(async |client, _, _| client.plan(analysis, bounded, asking).await.map_err(ReplayError::Host)).await?;
+        let (plan, witness) = self.round(async |client, _, _| client.plan(analysis, bounded, true).await.map_err(ReplayError::Host)).await?;
         let plan = match plan {
             Plan::Read(plan) => plan,
             Plan::Unread(planned) => return Ok(planned),
@@ -576,7 +662,7 @@ impl Connection {
         // Something committed since the catalog was read, a schema change perhaps, or the session is
         // another's, or the server gives no witness: the plan reads all of its own.
         if witness.is_none() || witness != known.witness {
-            *known = Known { unwitnessed: known.unwitnessed || witness.is_none(), witness, ..Known::default() };
+            *known = Known { witness, ..Known::default() };
         }
         let missing: Vec<_> = crate::scans::postgres_relations(&plan).into_iter().filter(|relation| !known.read.contains(relation)).collect();
         // With no relation to read, no round.
@@ -748,8 +834,9 @@ pub async fn open(url: &str) -> Result<(Client, String), Failure> {
 
 /// As [`open`], for a caller that may give up on a session with requests still on it ([`Driven::retire`]).
 pub async fn open_driven(url: &str) -> Result<(Driven, String), Failure> {
-    let Started { client, driver, version, date_style } = connect(url, None).await.map_err(|answer| Failure::of(&answer))?;
-    Ok((Driven::new(client, driver, date_style), server_version(&version)))
+    let started = connect(url, None).await.map_err(|answer| Failure::of(&answer))?;
+    let version = server_version(&started.version);
+    Ok((Driven::new(started, url), version))
 }
 
 /// The error a server refuses a connection with when the role, the database or the server is at its
@@ -767,7 +854,10 @@ pub async fn open_replacement(url: &str) -> Result<(Driven, String), Failure> {
     let mut tries = 0;
     loop {
         match connect(url, None).await {
-            Ok(Started { client, driver, version, date_style }) => return Ok((Driven::new(client, driver, date_style), server_version(&version))),
+            Ok(started) => {
+                let version = server_version(&started.version);
+                return Ok((Driven::new(started, url), version));
+            }
             Err(answer) if answer["code"] == TOO_MANY_CONNECTIONS && tries < REPLACEMENT_TRIES => {
                 tries += 1;
                 tokio::time::sleep(REPLACEMENT_WAIT).await;
@@ -1026,9 +1116,9 @@ impl Session {
         if let Some(refusal) = transaction_pooler(url) {
             return Err(Failure::Error(refusal));
         }
-        let Started { client, driver, version, date_style } = connect(url, None).await.map_err(|answer| Failure::of(&answer))?;
-        let setup = lock_wait(&client).await;
-        Ok(Session { connection: Connection::new(Driven::new(client, driver, date_style), url, None, setup), version: server_version(&version) })
+        let started = connect(url, None).await.map_err(|answer| Failure::of(&answer))?;
+        let (setup, version) = (lock_wait(&started.client).await, server_version(&started.version));
+        Ok(Session { connection: Connection::new(Driven::new(started, url), url, None, setup), version })
     }
 
     /// Drops the answers kept from earlier statements, for a caller that outlives a schema change.
@@ -1090,6 +1180,23 @@ impl Session {
     pub async fn schema(&mut self) -> Result<crate::Schema, Failure> {
         self.connection.schema().await.map_err(|answer| Failure::of(&answer))
     }
+
+    /// The schema's fingerprint as it stands now ([`Driven::schema_now`]). Internal to the CLI.
+    #[doc(hidden)]
+    pub async fn schema_now(&mut self) -> Result<crate::Schema, Failure> {
+        self.connection.schema_now().await.map_err(|answer| Failure::of(&answer))
+    }
+
+    /// What shows that nothing the session reads of the schema has changed ([`Driven::witness`]).
+    /// Internal to the CLI.
+    #[doc(hidden)]
+    pub async fn witness(&mut self) -> Option<String> {
+        // A connection the server has closed gives none: the round asks again over another.
+        self.connection.round(async |client, _, _| match client.witness().await {
+            None if client.is_closed() => Err(ReplayError::Host(HostError::new(Kind::Ended, "the connection is closed"))),
+            witness => Ok(witness),
+        }).await.ok().flatten()
+    }
 }
 
 impl Program for Postgres {
@@ -1123,11 +1230,11 @@ impl Program for Postgres {
                     return Some(json!({ "status": "error", "message": refusal }));
                 }
                 match connect(url, bridge.as_deref()).await {
-                    Ok(Started { client, driver, version, date_style }) => {
-                        let setup = lock_wait(&client).await;
+                    Ok(started) => {
+                        let (setup, version) = (lock_wait(&started.client).await, server_version(&started.version));
                         self.next += 1;
-                        self.connections.insert(self.next, Connection { answers: crate::lasting(), ..Connection::new(Driven::new(client, driver, date_style), url, bridge, setup) });
-                        json!({ "status": "opened", "conn": self.next, "version": server_version(&version) })
+                        self.connections.insert(self.next, Connection { answers: crate::lasting(), ..Connection::new(Driven::new(started, url), url, bridge, setup) });
+                        json!({ "status": "opened", "conn": self.next, "version": version })
                     }
                     Err(failure) => failure,
                 }
@@ -1149,7 +1256,7 @@ impl Program for Postgres {
                 Err(failure) => failure,
             },
             // The schema's fingerprint, as every host reads it ([`schema`]).
-            crate::Op::Schema => match self.connections.get_mut(&conn).expect("open, checked above").schema().await {
+            crate::Op::Schema => match self.connections.get_mut(&conn).expect("open, checked above").schema_now().await {
                 Ok(schema) => schema.answer(),
                 Err(failure) => failure,
             },
