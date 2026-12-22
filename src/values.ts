@@ -321,16 +321,15 @@ function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefine
     if (!Array.isArray(v)) return v;
     const nests = at.flat === true && v.some(Array.isArray);
     const { items, elements = [] } = at;
+    // A Postgres array nests to any depth, each level an array; where its element is a JSON array
+    // as well, an array is read as the element, since the two cannot be told apart.
+    const nested = at.deep === true && !(typeof items === "object" && "items" in items);
     const end = items === false ? Math.min(elements.length, v.length) : v.length;
     for (let i = 0; i < end; i++) {
       const inner = i < elements.length ? elements[i]! : items;
       if (inner === null || inner === false) continue;
       try {
-        // A Postgres array nests to any depth, each level an array. One whose element is an array too
-        // cannot be told from it: it is read as the element where that is all it may be, else as both.
-        const level = at.deep === true && Array.isArray(v[i]);
-        if (!level || partsOf(inner).some((part) => typeof part === "object" && "items" in part)) v[i] = read(v[i], inner, walk, v, String(i));
-        if (level && !(typeof inner === "object" && "items" in inner)) v[i] = read(v[i], at, walk, v, String(i));
+        v[i] = nested && Array.isArray(v[i]) ? read(v[i], at, walk, v, String(i)) : read(v[i], inner, walk, v, String(i));
       } catch (e) {
         if (e instanceof Refused) e.path.push(String(i));
         throw e;

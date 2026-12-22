@@ -547,9 +547,9 @@ fn agreement(values: &[&Value], kind: ValueKind, dialect: Dialect, decimal: Opti
         if kind == ValueKind::Value {
             return Some(Some("unsigned".into()));
         }
-        // A Postgres array's dimensions are held only where every type beside it holds an array to its
-        // own.
-        let flat = read.iter().any(|at| parts_of(at).iter().any(|part| part["flat"] == true));
+        // An array of more dimensions than its type has is refused where each of them refuses it, so on
+        // Postgres each that holds no array in an array says so.
+        let flat = kind == ValueKind::Array && dialect == Dialect::Postgres;
         let nothing = if kind == ValueKind::Array { json!({ "items": false }) } else { json!({ "keys": [] }) };
         let parts = values.iter().zip(&plans).flat_map(|(s, at)| {
             let held = flat && !nests_arrays(s);
@@ -579,7 +579,9 @@ fn agreement(values: &[&Value], kind: ValueKind, dialect: Dialect, decimal: Opti
 
 /// Whether an array a schema admits may hold an array (src/render.ts, `nestsArrays`).
 fn nests_arrays(schema: &Value) -> bool {
-    flattened(&[schema]).into_iter().any(|s| admits_array(s) && (s.get("items").is_none_or(admits_array) || items(&s["prefixItems"]).iter().any(admits_array)))
+    flattened(&[schema]).into_iter().any(|s| {
+        admits_array(s) && (s.as_object().is_some_and(schema_nests) || s.get("items").is_none_or(admits_array) || items(&s["prefixItems"]).iter().any(admits_array))
+    })
 }
 
 /// The plan of a union of arrays of one form (`shape`) (src/render.ts, `byPosition`): each

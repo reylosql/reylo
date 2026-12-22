@@ -351,9 +351,10 @@ function agreement(values: unknown[], kind: ValueKind, dialect: Dialect, decimal
     if (read.some(holdsDecimal)) return null;
     // Numbers read differently are a signed integer and an unsigned one, which refuses all the signed one does.
     if (kind === "value") return "unsigned";
-    // A Postgres array's dimensions are held only where every type beside it holds an array to its own.
-    const flat = read.some((at) => partsOf(at).some((part) => typeof part === "object" && "flat" in part));
-    return either(values.flatMap((s, i) => partsOf(plans[i] ?? (kind === "array" ? { items: false } : { keys: [] })).map((part) => (flat && !nestsArrays(s) ? ({ ...(part as object), flat: true } as JsonNumbers) : part))));
+    // An array of more dimensions than its type has is refused where each of them refuses it, so on
+    // Postgres each that holds no array in an array says so.
+    const flat = (s: unknown) => kind === "array" && dialect === "postgres" && !nestsArrays(s);
+    return either(values.flatMap((s, i) => partsOf(plans[i] ?? (kind === "array" ? { items: false } : { keys: [] })).map((part) => (flat(s) ? ({ ...(part as object), flat: true } as JsonNumbers) : part))));
   }
   const strays: Strays = { found: false };
   for (const [i, schema] of values.entries()) {
@@ -371,7 +372,7 @@ function agreement(values: unknown[], kind: ValueKind, dialect: Dialect, decimal
 const nestsArrays = (schema: unknown): boolean =>
   flattened([schema]).some((s) => {
     const m = (s !== null && typeof s === "object" ? s : {}) as Record<string, unknown>;
-    return admitsArray(s) && (admitsArray(m.items) || (Array.isArray(m.prefixItems) && m.prefixItems.some(admitsArray)));
+    return admitsArray(s) && (schemaNests(m) || admitsArray(m.items) || (Array.isArray(m.prefixItems) && m.prefixItems.some(admitsArray)));
   });
 
 /** A plan whose objects may change (`sameReader` merges `nested` into its first), the schemas it lets nest shared. */

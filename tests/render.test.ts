@@ -254,6 +254,9 @@ test("the run time leaves a document as its database wrote it, NaN's text includ
   assert.deepEqual(numbersInJson([[7], [7]], lists, "doc"), [[7], [7]]);
   const beside = jsonNumbers(checked({ anyOf: [{ type: "array", items: { type: "integer", format: "int64" } }, { type: "array", prefixItems: [{ type: "integer", format: "int64" }], items: false }] }))!;
   assert.throws(() => numbersInJson([[2 ** 53]], beside, "doc"), /a Postgres array of more than one dimension/);
+  const deeper = jsonNumbers(checked({ anyOf: [{ type: "array", items: { type: "array", items: { type: "integer", format: "int32" } } }, { type: "array", prefixItems: [{ type: "integer", format: "int64" }], items: false }] }))!;
+  assert.throws(() => numbersInJson([[[1]]], deeper, "doc"), /a Postgres array of more than one dimension/);
+  assert.deepEqual(numbersInJson([[1]], deeper, "doc"), [[1]]);
   assert.deepEqual(numbersInJson([[[7]]], { either: [...lists.either, { items: false }] }, "doc"), [[[7]]]);
   // Every integer is refused first, whichever side of an array only another type allows it stands on.
   const float = { type: "number" }, flat = { type: "array", items: { type: "integer", format: "int32" } }, held = { type: "array", items: { anyOf: [{ type: "array", prefixItems: [flat], items: false }, float] } };
@@ -263,11 +266,6 @@ test("the run time leaves a document as its database wrote it, NaN's text includ
     assert.throws(() => numbersInJson(doc(2 ** 53), plan, "doc"), new RegExp(`at /${at}, the integer 9007199254740992`));
     assert.deepEqual(numbersInJson(doc(27), plan, "doc"), doc(27));
   }
-  // Where the project lets arrays nest, one that may be the element's own or one more level is read as both.
-  const levels = { items: { either: [{ items: "integer", deep: true }, { keys: [["id", "integer"]] }] }, deep: true } as const;
-  assert.throws(() => numbersInJson([[2 ** 53]], levels, "doc"), /at \/0\/0, the integer 9007199254740992/);
-  assert.throws(() => numbersInJson([[{ id: 2 ** 53 }]], levels, "doc"), /at \/0\/0\/id, the integer 9007199254740992/);
-  assert.deepEqual(numbersInJson([[7, { id: 7 }], { id: 7 }], levels, "doc"), [[7, { id: 7 }], { id: 7 }]);
   // Outside JSON a float is a number already, and a row value is its text.
   assert.equal(jsonNumbers(pg("float8")), undefined);
   assert.equal(jsonNumbers(array(pg("float8"))), undefined);
