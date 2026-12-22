@@ -120,7 +120,7 @@ export default {
 update users set email = :email where id = :id
 ```
 
-A session from `.withSession()` and a Drizzle connection over D1 have it too. See [`.batch()`](/docs/typescript/api#batch) for return types, error handling, and other supported drivers.
+Sessions from `.withSession()` and Drizzle connections over D1 also support `.batch()`. See [`.batch()`](/docs/typescript/api#batch) for return types, error handling, and other supported drivers.
 
 <Callout title="Blocked functions">
 

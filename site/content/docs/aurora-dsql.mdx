@@ -97,7 +97,7 @@ for (let attempt = 1; ; attempt++) {
 
 A transaction changes 3,000 rows at most. Split a larger write into batches.
 
-DSQL has no savepoints, so a transaction inside another fails there. So does `tx.try()`: catch the error around the whole transaction.
+DSQL has no savepoints, so nested transactions and `tx.try()` fail there. Catch errors around the whole transaction instead.
 
 ## Migrations
 

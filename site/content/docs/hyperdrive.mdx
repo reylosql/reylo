@@ -49,7 +49,7 @@ export default {
 
 ## MySQL
 
-Hyperdrive refuses prepared statements. So [`mysql2`](/docs/mysql#mysql2) and [`mariadb`](/docs/mysql#mariadb) each have an entry point for it, which writes the values into the statement:
+Hyperdrive refuses prepared statements. Use the dedicated Hyperdrive entry points for [`mysql2`](/docs/mysql#mysql2) and [`mariadb`](/docs/mysql#mariadb), which write values directly into the statement:
 
 ```ts tab="mysql2"
 import mysql from "mysql2/promise";

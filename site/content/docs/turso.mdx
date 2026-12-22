@@ -247,7 +247,7 @@ await db.transaction(async (tx) => {
 
 About the engine:
 
-- The `Database` of `@tursodatabase/database/compat` answers at once. It goes to [`reylo/better-sqlite3`](/docs/sqlite#better-sqlite3), whose methods return no promise.
+- The synchronous `Database` from `@tursodatabase/database/compat` uses [`reylo/better-sqlite3`](/docs/sqlite#better-sqlite3), whose methods return results directly without a promise.
 - Run several queries in one request with [`.batch()`](/docs/typescript/api#batch), from 0.7 on. Drizzle over Turso works too.
 - The type check reads the same file, through `direct_url` as above.
 - With `@tursodatabase/database` in your `package.json`, the type check also runs each query on Turso's engine. It skips a schema with an FTS5 table or a vector index, which the engine can't open.

@@ -19,11 +19,11 @@ const user = await db.run(getUser, { id: 1 });
 select id, name, email from users where id = :id::int
 ```
 
-Each driver has a `reylo()` of its own. Your bundle holds the one you import, and no other.
+Each driver has its own `reylo()`. Your bundle includes only the driver you import.
 
 ## Drivers
 
-Wrap your database client once, with the `reylo()` of its driver.
+Wrap your database client once with its driver's `reylo()`.
 
 ### Postgres [#postgres-drivers]
 
@@ -407,7 +407,7 @@ const db = reylo(createClient({ url: process.env.CLICKHOUSE_URL }));
 const user = await db.run(getUser, { id: 1 });
 ```
 
-The web client, `@clickhouse/client-web`, takes the same queries ([ClickHouse](/docs/clickhouse#client)).
+The `@clickhouse/client-web` client takes the same queries ([ClickHouse](/docs/clickhouse#client)).
 
 ### SQL Server [#sqlserver-drivers]
 
@@ -447,7 +447,7 @@ const user = await db.run(getUser, { id: 1 });
 
 When the database refuses a query, `.run()` throws the driver's error unchanged.
 
-Some SQLite drivers answer at once. There, `.run()` returns the result itself, with no promise to await:
+Synchronous SQLite drivers return the result directly, with no promise to await:
 
 ```ts twoslash dialect="sqlite"
 import Database from "better-sqlite3";
@@ -459,7 +459,11 @@ const user = db.run(getUser, { id: 1 });
 //    ^?
 ```
 
-The drivers that do are `better-sqlite3`, `node:sqlite`, `bun:sqlite`, SQLite Wasm, `sql.js` and a Durable Object's storage.
+Synchronous drivers:
+
+- `better-sqlite3`, `node:sqlite`, and `bun:sqlite`
+- SQLite Wasm and `sql.js`
+- Cloudflare Durable Objects storage
 
 ### Cancellation [preview]
 
@@ -481,7 +485,7 @@ How cancellation behaves:
 - If the signal is already aborted, `.run()` rejects with `signal.reason` without contacting the database.
 - Mid-statement cancellation depends on your driver. See the driver notes for [Postgres](/docs/postgres#drivers), [MySQL](/docs/mysql#drivers), [SQLite](/docs/sqlite#drivers), [ClickHouse](/docs/clickhouse#client) and [SQL Server](/docs/sqlserver#driver).
 - A cancelled call rejects with `signal.reason` and removes its listener, so one signal can serve many calls. Inside a transaction, a cancelled query fails the transaction like any error.
-- A driver that answers at once takes no signal.
+- Synchronous drivers do not take a signal.
 
 ## `.try()`
 
@@ -594,14 +598,14 @@ const result = await db.try(createUser, { name: "Ada", email: "ada@example.com" 
 if (result.error) console.error(postgresErrors[result.error.code]); // "unique_violation"
 ```
 
-The lists are `postgresErrors`, `mysqlErrors`, and `clickhouseErrors`. A bundle holds a list only where the app imports it.
+The error maps are `postgresErrors`, `mysqlErrors`, and `clickhouseErrors`. Your bundle includes a map only if you import it.
 
 Reylo also narrows each error to the names it can carry. A unique violation names one of the unique keys of the tables the query writes. A trigger or function of your own turns this off. Your database's page lists what it narrows.
 
 - Each driver's error is read into the same fields, and the driver's own error is the `cause`. Any other error, such as a refused connection, still throws.
 - A cancelled query rejects with `signal.reason` instead of returning `{ error }`, even when the database reports a cancel error. Any other database error from the query still comes back as `{ error }`.
 - The file exports the error's type as `QueryError`.
-- In a [transaction](#transactions), `tx.try()` lets the transaction carry on after the error, on every database.
+- In a [transaction](#transactions), `tx.try()` lets the transaction continue after a database error, including on Postgres.
 
 ## `.transaction()` [#transactions]
 
@@ -621,22 +625,26 @@ It commits when your function returns, and resolves to what it returned. When yo
 Open a transaction inside another to undo only part of the work:
 
 ```ts twoslash dialect="postgres"
+declare function sendInvite(name: string): Promise<void>;
+// ---cut---
 import createUser from "./create_user.sql";
 
 await db.transaction(async (tx) => {
   await tx.run(createUser, { name: "Ada" });
-  await tx
-    .transaction(async (inner) => {
+  try {
+    await tx.transaction(async (inner) => {
       await inner.run(createUser, { name: "Grace" });
-      throw new Error("undo Grace, keep Ada");
-    })
-    .catch(() => {});
+      await sendInvite("Grace"); // when this throws, only Grace is undone
+    });
+  } catch (error) {
+    console.error(error);
+  }
 });
 ```
 
 An inner transaction runs on a savepoint. So does `tx.try()` on Postgres, where a failed query would otherwise end the transaction.
 
-To share queries between `db` and a transaction, take a `Transaction`. Both are one:
+To write a helper that accepts either `db` or a transaction, type its parameter as `Transaction`:
 
 ```ts twoslash dialect="postgres"
 import type { Transaction } from "reylo/postgres";
@@ -652,7 +660,7 @@ await db.transaction(addPair);
 How transactions behave:
 
 - Run each query on the `tx` your function is given, and await it. A call after the transaction has ended throws.
-- On a SQLite driver that answers at once, your function isn't `async`.
+- On synchronous SQLite drivers, pass a synchronous function rather than `async`.
 - ClickHouse has no transactions. D1 and Neon's `neon()` run several queries as one [batch](#batch).
 
 To run queries in a transaction your driver opened, wrap the client it gives you:
@@ -696,7 +704,7 @@ for await (const post of db.stream(userPosts, { user_id: 1 })) {
 }
 ```
 
-The first page has 128 rows, and each one after it about 4 MB. Set a fixed size, or a timeout, after the parameters:
+The first page returns 128 rows, and later pages target about 4 MB. Pass a fixed page size or timeout after the parameters:
 
 ```ts twoslash dialect="postgres"
 import pg from "pg";
@@ -710,11 +718,11 @@ for await (const post of db.stream(userPosts, { user_id: 1 }, options)) {
 }
 ```
 
-A stream keeps a connection of the pool until its last page. Don't wait for another query on an exhausted pool inside the loop.
+A stream holds a pool connection until it finishes. Avoid awaiting another query on an exhausted pool inside the loop:
 
-- The query only reads, and returns a list. Any other is refused.
+- Only read-only queries that return a list are accepted.
 - The next page is fetched once you've read the current one.
-- A `break`, a `throw` or an abort gives the connection back.
+- Breaking, throwing, or aborting releases the connection.
 - Its cursor runs in a read-only transaction, so it works through a pooler such as PgBouncer.
 
 ## `.batch()` [preview]
@@ -754,17 +762,22 @@ const [, user] = await db.batch([
 ]);
 ```
 
-The return value is a tuple of each query's `.run()` result, or an array when built with `.map()`. Parameters are checked and encoded before sending. If any statement fails, `.batch()` rejects with the driver's error and writes nothing. An error starting with "The batch committed" happened while reading a result after every write landed. On libSQL, set `intMode: "bigint"`: with the default, an integer past 2^53 throws a `RangeError`, which over `libsql://` can come after the commit.
+The return value is a tuple of each query's `.run()` result, or an array when built with `.map()`. Parameters are validated before sending. If any statement fails, nothing is written and `.batch()` rejects with the driver's error.
 
-The drivers that have it:
+Supported drivers:
 
-- **Neon (`@neondatabase/serverless` 0.9.5+):** The `neon()` HTTP function, sent as one `sql.transaction([...])` HTTP request.
-- **libSQL (`@libsql/client`):** A client (`libsql://` or `file:`) or a transaction from `client.transaction()`.
-- **Turso's engine (`@tursodatabase/database` 0.7+):** The `connect()` database, or a `.transactionAsync()` transaction.
-- **Cloudflare D1:** A D1 binding or a session from `.withSession()` ([D1 batches](/docs/d1#batches)).
+- **Neon (`@neondatabase/serverless` 0.9.5+):** The `neon()` HTTP function, sent as one `sql.transaction([...])` request.
+- **libSQL (`@libsql/client`):** A client (`libsql://` or `file:`) or transaction. Set `intMode: "bigint"` so integers past 2^53 don't throw a `RangeError` after commit.
+- **Turso's engine (`@tursodatabase/database` 0.7+):** A `connect()` database or `.transactionAsync()` transaction. In a batch, a `BIGINT` past 2^53 throws after commit (where `.run()` returns it exact), and so does a whole `REAL` past 2^53 in a column that may hold an `INTEGER`.
+- **Cloudflare D1:** A D1 binding or `.withSession()` session ([D1 batches](/docs/d1#batches)).
 - **Drizzle:** A Drizzle connection over any client above, or a Drizzle transaction over libSQL or Turso.
 
-Inside an open transaction, the batch runs in it. A statement that fails leaves the ones before it to the transaction. There, "The batch committed" means the batch ran in it. On libSQL and Turso, a batch whose queries only read runs as a read transaction, so read-only tokens work. Any other batch runs as a write transaction. On Turso's engine, a `BIGINT` past 2^53 in a batch's result throws after the commit, where `.run()` returns it exactly. So does a whole `REAL` past 2^53 in a column that may hold an `INTEGER`. On any other driver, use [`.transaction()`](#transactions).
+Batch behavior:
+
+- Errors starting with `"The batch committed"` occurred while decoding results after every write landed.
+- Inside an open transaction, the batch joins it. Failing statements leave earlier ones to that transaction, and `"The batch committed"` means it ran there.
+- On libSQL and Turso, read-only batches run as read transactions so read-only tokens work. Other batches run as write transactions.
+- On any other driver, use [`.transaction()`](#transactions).
 
 ## `.watch()` [preview]
 
@@ -785,9 +798,12 @@ const live = reylo(client);
 const users = live.watch(getUser, { id: 1 }, { every: 5000 });
 ```
 
-Reylo has no live-query engine of its own. The client decides the options, what `.watch()` returns and which queries pass the type check. A diffing client can require `ordered: true` from [Standard Query](/docs/postgres#standard-query), while a polling client can accept any order.
+Reylo has no live-query engine of its own. The client decides the options, return type, and which queries pass type checking:
 
-A query that may write is refused, and so is one written for another database. You can watch a query with paging, or a count of one. A client that polls refuses a filter or a sort from `.extend()`, since Reylo hasn't analyzed that SQL.
+- Diffing clients can require `ordered: true` from [Standard Query](/docs/postgres#standard-query), while polling clients can accept any order.
+- Write queries and queries for another database are refused.
+- Paged queries and `count()` queries are supported.
+- Polling clients refuse filters or sorts from `.extend()`, since Reylo hasn't analyzed that SQL.
 
 ### Implementing a client
 
@@ -853,14 +869,19 @@ getUser.readOnly;
 //      ^?
 ```
 
-It is `true` only when the query can't write or have side effects, so it's safe to retry after a lost connection. It is `false` whenever Reylo can't tell, or for:
+It is `true` only when a query has no writes or side effects, making retries safe after a lost connection. It is `false` whenever Reylo can't tell, or for:
 
-- Writes (including after `with`, in `into`, or through a view, policy, or function), row locks, and session changes (`set`, user variables, `set_config`, or named and advisory locks).
-- Queries that reach outside the database (linked servers, files, or remote hosts) or run code Reylo can't read.
+- Writes, including in `with` queries, `into` clauses, views, policies, or functions.
+- Row locks and session changes (`set`, user variables, `set_config`, or named and advisory locks).
+- Queries that reach external hosts, files, or code Reylo can't inspect.
 
-On Postgres, a function from you or an extension counts by its declared volatility (`volatile` by default). On MySQL, a query that calls a stored function is always `false`. On SQL Server, a query that reads tables is `false` for a login without `VIEW DEFINITION`.
+Dialect details:
 
-When `.extend()` adds a filter or sort to the SQL, `.readOnly` is `false`. Reylo hasn't analyzed that SQL. Paging and counting keep the statement's own flag. A count drops sorts, so only a filter makes its `.readOnly` `false`.
+- **Postgres:** User and extension functions use their declared volatility, which defaults to `volatile`.
+- **MySQL:** Any query calling a stored function is `false`.
+- **SQL Server:** Table reads are `false` for logins without `VIEW DEFINITION`.
+
+Adding a filter or sort with `.extend()` sets `.readOnly` to `false` because Reylo hasn't analyzed that SQL. Paging keeps the statement's flag, and `count()` drops sorts so only a filter clears it.
 
 ## `.bindParams()`
 

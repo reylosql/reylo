@@ -141,7 +141,7 @@ Import the `reylo()` of the driver under Drizzle, such as `reylo/pg` for `drizzl
 | [MySQL](/docs/mysql#drizzle) | `mysql2`, PlanetScale | `tx` and nested savepoints |
 | [SQLite](/docs/sqlite#drizzle) | `better-sqlite3`, `node:sqlite`, `bun:sqlite`, libSQL, Turso engine, sql.js, D1, Durable Objects | `tx` (no transactions over D1) |
 
-On a SQLite driver that answers at once, such as `better-sqlite3`, so does `.run()`:
+On a synchronous SQLite driver such as `better-sqlite3`, `.run()` is synchronous too:
 
 ```ts twoslash tab="sqlite.ts"
 import { drizzle } from "drizzle-orm/better-sqlite3";

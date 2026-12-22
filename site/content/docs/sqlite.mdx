@@ -643,7 +643,13 @@ When the query fires no trigger, its error type is narrowed. A unique, not-null 
 
 Reylo decodes its query results itself, so your connection's settings don't affect Reylo's queries, or the reverse. Type checking needs no driver. It reads your schema from the database file.
 
-Some drivers answer at once: `better-sqlite3`, `node:sqlite`, `bun:sqlite`, SQLite Wasm, `sql.js` and Durable Objects. On those, every method returns its result with no promise. The others check an [`AbortSignal`](/docs/typescript/api#cancellation) before sending.
+Synchronous drivers return results directly with no promise:
+
+- `better-sqlite3`, `node:sqlite`, and `bun:sqlite`
+- SQLite Wasm and `sql.js`
+- Cloudflare Durable Objects
+
+All other SQLite drivers return promises and check an [`AbortSignal`](/docs/typescript/api#cancellation) before sending.
 
 Each example below runs this query:
 
@@ -724,7 +730,7 @@ const db = reylo(await connect("app.db"));
 const user = await db.run(getUser, { id: 1 });
 ```
 
-The `Database` of `@tursodatabase/database/compat` answers at once, and goes to `reylo/better-sqlite3`:
+The synchronous `Database` from `@tursodatabase/database/compat` uses `reylo/better-sqlite3`:
 
 ```ts twoslash tab="main.ts"
 import { Database } from "@tursodatabase/database/compat";
@@ -788,7 +794,7 @@ export default {
 };
 ```
 
-D1 has [`.batch()`](/docs/d1#batches) and no `.transaction()`.
+D1 supports [`.batch()`](/docs/d1#batches) instead of `.transaction()`.
 
 It rounds an integer past 2^53, so Reylo throws an error rather than return it, even for a `BIGINT` column. A whole number from 2^53 to 2^63 in a column with no type throws too, since it may be such an integer. D1 sends each row as JSON, so a `REAL`'s infinity comes back as `null`, and -0 as 0. It sends an infinity parameter as `null` too, so Reylo refuses `Infinity` and `-Infinity` on D1.
 

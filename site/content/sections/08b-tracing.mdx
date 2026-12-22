@@ -38,7 +38,7 @@ queries.subscribe({
 });
 ```
 
-Each event carries the `query`, its `params` and the `client`. A later event adds `result` or `error` and sets `changed` when a Postgres column changed type ([Schema drift](#schema-drift)). On a driver that answers at once, such as `better-sqlite3`, a call sets `sync` and ends on `end`. Every other call ends on `asyncEnd`.
+Each event carries the `query`, its `params` and the `client`. A later event adds `result` or `error` and sets `changed` when a Postgres column changed type ([Schema drift](#schema-drift)). On a synchronous driver such as `better-sqlite3`, a call sets `sync` and ends on `end`. Every other call ends on `asyncEnd`.
 
 The channel is there on Node, on Bun, and on Cloudflare Workers with the `nodejs_compat` flag. Elsewhere, queries run untraced.
 
@@ -52,7 +52,7 @@ When a migration retypes a column, Reylo emits a `REYLO_COLUMN_RETYPED` warning 
 (node:4821) [REYLO_COLUMN_RETYPED] Warning: queries/get_user.sql: the type of "cm_id" changed since the query was built, so values may not match the query's types until the next build.
 ```
 
-Until then, each value is read as the type the query was built with. A value that isn't one comes back as the server's text.
+Until then, values are decoded as the build's type when their text parses as one. Otherwise they return as the server's text.
 
 Route the warning to your logger through `process.on("warning")`, or silence it with `--no-warnings`. Runtimes without `process.emitWarning` log with `console.warn` instead:
 

@@ -948,7 +948,7 @@ Since a function may raise any code, TypeScript takes any string for `code`. A c
   });
   ```
 
-  When a query fails through `tx.run()`, the transaction rolls back and `.transaction()` throws, even if your function catches the error. To try several queries as one, open a transaction inside it with `tx.transaction()`.
+  When a query fails through `tx.run()`, the transaction rolls back and `.transaction()` throws, even if your function catches the error. To try several queries as one, open a nested transaction with `tx.transaction()`.
 
 ## Drivers
 
@@ -1094,7 +1094,7 @@ const db = reylo(new Pool({ connectionString: process.env.DATABASE_URL! }));
 const user = await db.run(getUser, { id: 1 });
 ```
 
-Over HTTP there is [`.batch()`](/docs/typescript/api#batch) and no `.transaction()`. A `Pool` has transactions and streams.
+Over HTTP, Neon supports [`.batch()`](/docs/typescript/api#batch) instead of `.transaction()`. A `Pool` supports transactions and streams.
 
 An abort with `{ signal }` ends the HTTP request and rejects with `signal.reason` immediately, before Postgres answers. To avoid aborting a write that still commits, Reylo passes the signal only for `.readOnly` queries; writes run to completion. A `Pool` or `Client` checks the signal before sending only.
 
