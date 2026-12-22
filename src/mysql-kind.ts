@@ -1,0 +1,47 @@
+// What the MySQL adapters share: a transaction's statements, and what a failed one ends.
+import { between, savepoint, TRANSACTION, type Around, type Kind, type Lost } from "./adapter.ts";
+import type { AnyClient } from "./definition.ts";
+import { readMysqlError } from "./query-error.ts";
+
+/** A statement of Reylo's own on a connection, and its first row's first value. */
+export type Say = (c: AnyClient, sql: string) => Promise<unknown>;
+
+/**
+ * MySQL's half of an adapter. A failed statement undoes itself alone, but for a deadlock, which
+ * undoes the whole transaction and leaves the connection outside one, where each statement after
+ * it would commit by itself; and a lock waited for too long, where the server is set to.
+ */
+export const mysql = (say: Say) =>
+  ({
+    readError: readMysqlError,
+    async lost(c, error): Promise<Lost> {
+      const { errno } = readMysqlError(error) ?? {};
+      return errno === 1213 || (errno === 1205 && Number(await say(c, "select @@innodb_rollback_on_timeout"))) ? 2 : 0;
+    },
+    nest: (c, f, gone) => between((sql) => say(c, sql), savepoint(), () => f(c), gone),
+  }) satisfies Partial<Kind>;
+
+/** A transaction on a connection `take` checks out of a pool, given back or destroyed after, or on one the app holds. */
+export const mysqlTransaction = (say: Say, pool: (c: AnyClient) => boolean, take: (c: AnyClient) => Promise<AnyClient>): Around => async (c, f, gone) => {
+  if (pool(c)) {
+    const own = await take(c);
+    let broken = false;
+    try {
+      return await between((sql) => say(own, sql), TRANSACTION, () => f(own), gone, () => (broken = true));
+    } finally {
+      broken ? own.destroy() : await own.release();
+    }
+  }
+  // MySQL's `begin` commits a transaction the connection is in already. It keeps a savepoint only inside one, so asking for one back tells.
+  const [start, , back, end] = savepoint();
+  await say(c, start!);
+  let inside = true;
+  try {
+    await say(c, back!);
+    await say(c, end!);
+  } catch (error) {
+    if (readMysqlError(error)?.errno !== 1305) throw error;
+    inside = false;
+  }
+  return between((sql) => say(c, sql), inside ? savepoint() : TRANSACTION, () => f(c), gone, inside ? undefined : () => {});
+};

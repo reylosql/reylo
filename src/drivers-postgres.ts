@@ -3,11 +3,12 @@
 // it into the column's value. A driver never mutates the app's client or changes its other queries.
 import { appPackage } from "./app-package.ts";
 import { BUN_BINARY, binaryText } from "./bun-binary.ts";
-import { checkedOut, EFFECT_SQL, whileRunning, type AbortSignal, type AnyClient, type EffectSql } from "./execute.ts";
+import { checkedOut, whileRunning } from "./cancel.ts";
+import { EFFECT_SQL, type AbortSignal, type AnyClient, type EffectSql } from "./definition.ts";
 import type { Load } from "./postgres-live.ts";
 import { textOf } from "./postgres-values.ts";
 import { rowOf } from "./row.ts";
-import { columnNames, retyped, rowsOf, sent, take, type Bound, type Driver, type Statement } from "./statement.ts";
+import { columnNames, retyped, rowsOf, sent, take, type Batcher, type Bound, type Driver, type Statement } from "./statement.ts";
 import { DecodeError, postgresYear, utf8, writeJson } from "./values.ts";
 
 type Q = Statement<"postgres">;
@@ -33,14 +34,14 @@ export async function fromTexts(q: Q, rows: Texts, fields: readonly Field[], key
 /** The types each read alike: a column that moves among one's oids keeps its value. */
 const ALIKE = [[21, 23, 26], [700, 701], [114, 3802], [1005, 1007, 1028], [1021, 1022], [199, 3807]];
 
-/** The columns `q` converts whose built-in type is not the one it was built with, by name: a migration retyped them. */
+/** The columns `q` converts whose built-in type is not the one it was built with, by name: a migration retyped them. A client that names no type (0) says nothing of one. */
 export const retypedColumns = (q: Q, fields: readonly Field[]): string[] =>
   !q.oids
     ? []
     : columnNames(q).flatMap((name, i) => {
         const oid = q.oids![i];
         const now = (fields[i]?.name === name ? fields[i] : fields.findLast((f) => f.name === name))?.dataTypeID;
-        return !oid || now === undefined || now === oid || now >= 10000 || ALIKE.some((types) => types.includes(oid) && types.includes(now)) ? [] : [name!];
+        return !oid || !now || now === oid || now >= 10000 || ALIKE.some((types) => types.includes(oid) && types.includes(now)) ? [] : [name!];
       });
 
 /** Runs a statement whose client asks its types for each column's parser, as pg's family does: one that never asks converts values itself, and is refused. */
@@ -58,7 +59,7 @@ async function asking(q: Q, bound: Bound, key: object, load: Load, run: (types: 
 }
 
 /** pg's own Pool, whose clients Reylo checks out itself: not Neon's or @vercel/postgres's, whose clients go over a WebSocket (`neonConfig`), nor one a wrapper replaced query() or connect() on, nor one in pipeline mode, where a cancel may stop another statement. */
-function ownPool(c: AnyClient): boolean {
+export function ownPool(c: AnyClient): boolean {
   const base = (key: string) => {
     let found: AnyClient | undefined;
     for (let p = Object.getPrototypeOf(c); p && p !== Object.prototype; p = Object.getPrototypeOf(p)) if (Object.hasOwn(p, key)) found = p;
@@ -83,7 +84,16 @@ const idle = (client: AnyClient): Promise<void> =>
   });
 
 /** Gives a client back once it is idle, a `connect` listener's own statements included, or destroyed if its connection ends first. */
-const giveBack = (client: AnyClient) => void idle(client).then(() => client.release(), () => client.release(true));
+export const giveBack = (client: AnyClient) => void idle(client).then(() => client.release(), () => client.release(true));
+
+/** Asks the server to stop what `client` runs, as pg's Client#cancel does, on a connection made as the pool makes its clients', which needs no free slot or sign-in. */
+export function cancelPg(pool: AnyClient, client: AnyClient): AnyClient {
+  const cancel = new pool.Client(pool.options).connection as AnyClient;
+  cancel.on("error", () => {}).on("connect", () => cancel.cancel(client.processID, client.secretKey));
+  if (typeof client.host === "string" && client.host.startsWith("/")) cancel.connect(`${client.host}/.s.PGSQL.${client.port}`);
+  else cancel.connect(client.port, client.host);
+  return cancel;
+}
 
 /**
  * Runs `send` on a client of the pool's checked out for it alone, which Postgres's cancel request
@@ -102,13 +112,7 @@ async function onOwnClient<T>(pool: AnyClient, signal: AbortSignal, send: (clien
     if (signal.aborted) throw signal.reason;
     const running = send(client);
     running.catch(fail);
-    return await whileRunning(running, signal, () => {
-      // As pg's Client#cancel does, on a connection made as the pool makes its clients', which needs no free slot or sign-in.
-      cancel = new pool.Client(pool.options).connection as AnyClient;
-      cancel.on("error", () => {}).on("connect", () => cancel!.cancel(client.processID, client.secretKey));
-      if (typeof client.host === "string" && client.host.startsWith("/")) cancel.connect(`${client.host}/.s.PGSQL.${client.port}`);
-      else cancel.connect(client.port, client.host);
-    });
+    return await whileRunning(running, signal, () => void (cancel = cancelPg(pool, client)));
   } finally {
     cancel?.stream?.destroy?.();
     client.off("error", fail).off("end", fail);
@@ -118,21 +122,24 @@ async function onOwnClient<T>(pool: AnyClient, signal: AbortSignal, send: (clien
 
 /** pg's Client, PoolClient and Pool, and Neon's and @vercel/postgres's, which are pg's shape. */
 export const pg: Driver<"postgres"> = {
-  label: "pg's Pool or Client, Neon's or @vercel/postgres's",
-  run(c, q, bound) {
-    const client = typeof c.getTypeParser === "function";
-    if (typeof c.query !== "function" || !(client || (typeof c.connect === "function" && typeof c.Client === "function"))) return undefined;
-    return onPg(c, client, q, bound);
-  },
+  dialect: "postgres",
+  label: "a pg Pool or Client",
+  is: (c) => typeof c.query === "function" && (typeof c.getTypeParser === "function" || isPgPool(c)),
+  run: onPg,
 };
+export const isPgPool = (c: AnyClient) => typeof c.connect === "function" && typeof c.Client === "function";
 
-async function onPg(c: AnyClient, client: boolean, q: Q, bound: Bound): Promise<unknown[]> {
-  // Refused before anything is sent: a write would have committed before its rows could not be read.
-  if ((client ? c.binary || (c.native && typeof c.native === "object") : c.options?.binary || c.Client.prototype?._hasActiveQuery)) throw refuseClient();
+/** Refuses a pg client that reads values as bytes, before anything is sent: a write would have committed before its rows could not be read. */
+export function readsText(c: AnyClient): void {
+  if (isPgPool(c) ? c.options?.binary || c.Client.prototype?._hasActiveQuery : c.binary || (c.native && typeof c.native === "object")) throw refuseClient();
+}
+export const pgLoad = (c: AnyClient): Load => async (text) => (await c.query({ text, rowMode: "array", types: asText })).rows;
+
+async function onPg(c: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
+  readsText(c);
   const query = (types: object) => ({ text: sent(q, bound.text), values: bound.values, rowMode: "array", types });
-  const load: Load = async (text) => (await c.query({ text, rowMode: "array", types: asText })).rows;
   const signal = bound.signal && ownPool(c) ? take(q, bound, false) : undefined;
-  return asking(q, bound, c, load, (types) => (signal ? onOwnClient(c, signal, (own) => own.query(query(types))) : c.query(query(types))));
+  return asking(q, bound, c, pgLoad(c), (types) => (signal ? onOwnClient(c, signal, (own) => own.query(query(types))) : c.query(query(types))));
 }
 
 /**
@@ -143,8 +150,10 @@ async function onPg(c: AnyClient, client: boolean, q: Q, bound: Bound): Promise<
  * `transform` out; before, `.raw()` hands over each value's bytes.
  */
 export const postgresJs: Driver<"postgres"> = {
+  dialect: "postgres",
   label: "a postgres.js client",
-  run: (c, q, bound) => (typeof c.unsafe === "function" && typeof c.typed === "function" && typeof c.commitDistributed !== "function" ? onPostgresJs(c, q, bound) : undefined),
+  is: (c) => typeof c.unsafe === "function" && typeof c.typed === "function" && typeof c.commitDistributed !== "function",
+  run: onPostgresJs,
 };
 
 type JsRows = Texts & { columns?: { name: string; type: number }[] | null };
@@ -168,22 +177,24 @@ async function onPostgresJs(c: AnyClient, q: Q, bound: Bound): Promise<unknown[]
   }
 }
 
+/** A postgres.js query's rows, each value the server's text. */
+export async function jsTexts(query: AnyClient): Promise<JsRows> {
+  if (ownParsers(query)) return await query.values().parsers(() => keepText).transform(false);
+  const raw = await query.raw();
+  for (const row of raw) {
+    // A row transform runs on `.raw()` rows too, and leaves them no array of each value's bytes.
+    if (!Array.isArray(row)) throw new TypeError("Reylo cannot read this postgres.js client's rows: its transform.row rewrites every row. Run Reylo's queries on a postgres() instance without transform.row, or on postgres.js 4.2 or later.");
+    for (let i = 0; i < row.length; i++) row[i] &&= utf8(row[i]);
+  }
+  return raw;
+}
+
 async function jsRows(c: AnyClient, on: AnyClient, q: Q, bound: Bound, pending: AnyClient): Promise<unknown[]> {
-  const texts = async (query: AnyClient): Promise<JsRows> => {
-    if (ownParsers(query)) return await query.values().parsers(() => keepText).transform(false);
-    const raw = await query.raw();
-    for (const row of raw) {
-      // A row transform runs on `.raw()` rows too, and leaves them no array of each value's bytes.
-      if (!Array.isArray(row)) throw new TypeError("Reylo cannot read this postgres.js client's rows: its transform.row rewrites every row. Run Reylo's queries on a postgres() instance without transform.row, or on postgres.js 4.2 or later.");
-      for (let i = 0; i < row.length; i++) row[i] &&= utf8(row[i]);
-    }
-    return raw;
-  };
-  const rows = await texts(pending);
+  const rows = await jsTexts(pending);
   // Before 4.2 a `transform.column` renames the result's columns, and the statement's names are found under it.
   const rename = ownParsers(pending) ? undefined : c.options?.transform?.column?.from;
   const names = rename && new Map(columnNames(q).map((n) => [rename(n), n!]));
-  return fromTexts(q, rows, (rows.columns ?? []).map((f) => ({ name: names?.get(f.name) ?? f.name, dataTypeID: f.type })), c, async (sql) => await texts(on.unsafe(sql)), bound);
+  return fromTexts(q, rows, (rows.columns ?? []).map((f) => ({ name: names?.get(f.name) ?? f.name, dataTypeID: f.type })), c, async (sql) => await jsTexts(on.unsafe(sql)), bound);
 }
 
 /** An HTTP client's options for each value as its text: Neon's neon(), whose rows a transaction() reads only once the server has committed. */
@@ -197,32 +208,32 @@ const neonLoad = (c: AnyClient): Load => async (text) => (await askNeon(c, text,
 
 /** Neon's neon() function. */
 export const neon: Driver<"postgres"> = {
+  dialect: "postgres",
   label: "Neon's neon() function",
+  is: isNeon,
   run(c, q, bound) {
-    if (!isNeon(c)) return undefined;
     // Its HTTP request rejects the moment the signal aborts, before the database answers.
     const signal = take(q, bound, true);
     return asking(q, bound, c, neonLoad(c), (types) => askNeon(c, sent(q, bound.text), bound.values, neonOptions(types, signal)));
   },
-  // transaction() runs the queries as one transaction, in one request: all of them or none. A query
-  // of Neon's runs when it is awaited, so it is held in an object nothing awaits until then.
-  batch: (c) =>
-    isNeon(c)
-      ? {
-          statement: (q, bound) => ({ query: askNeon(c, sent(q, bound.text), bound.values, neonOptions(asText)) }),
-          run: (statements) => c.transaction((statements as { query: unknown }[]).map((s) => s.query)),
-          rows: (q, r: any, bound) => fromTexts(q, r.rows, r.fields, c, neonLoad(c), bound),
-        }
-      : undefined,
 };
+
+/** Neon's transaction(), which runs the queries as one transaction, in one request: all of them or none. A query of Neon's runs when it is awaited, so it is held in an object nothing awaits until then. */
+export const neonBatch = (c: AnyClient): Batcher<"postgres"> => ({
+  statement: (q, bound) => ({ query: askNeon(c, sent(q, bound.text), bound.values, neonOptions(asText)) }),
+  run: (statements) => c.transaction((statements as { query: unknown }[]).map((s) => s.query)),
+  rows: (q, r: any, bound) => fromTexts(q, r.rows, r.fields, c, neonLoad(c), bound),
+});
 
 const refuseReceive = () =>
   new TypeError("Reylo cannot run on this pg-promise database: its receive event rewrites every result, Reylo's rows too, so they would not have the types the query declares. Run Reylo's queries on a database initialized without receive, or on its pool (db.$pool).");
 
 /** pg-promise's database, tasks and transactions, which send a { text, values } object to pg as it is. */
 export const pgPromise: Driver<"postgres"> = {
+  dialect: "postgres",
   label: "a pg-promise database, task or transaction",
-  run: (c, q, bound) => (typeof c.manyOrNone === "function" ? onPgPromise(c, q, bound) : undefined),
+  is: (c) => typeof c.manyOrNone === "function",
+  run: onPgPromise,
 };
 
 async function onPgPromise(db: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
@@ -244,8 +255,10 @@ const PGLITE_TYPES = [16, 17, 20, 21, 23, 26, 114, 199, 700, 701, 1000, 1001, 10
 
 /** PGlite and its transactions. */
 export const pglite: Driver<"postgres"> = {
+  dialect: "postgres",
   label: "PGlite or its transaction",
-  run: (c, q, bound) => (typeof c.query === "function" && typeof c.exec === "function" && (typeof c.refreshArrayTypes === "function" || (typeof c.rollback === "function" && "closed" in c)) ? onPglite(c, q, bound) : undefined),
+  is: (c) => typeof c.query === "function" && typeof c.exec === "function" && (typeof c.refreshArrayTypes === "function" || typeof c.rollback === "function"),
+  run: onPglite,
 };
 
 async function onPglite(db: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
@@ -269,11 +282,13 @@ const isDrizzle = (c: AnyClient, ...classes: string[]) => classes.some((name) =>
 
 /** Drizzle's Postgres driver's Pool and Connection, whose `buffer` mode hands over each value as the bytes of its text, and whose `debug` names each column's type. */
 export const drizzlePostgres: Driver<"postgres"> = {
+  dialect: "postgres",
   label: "Drizzle's Postgres driver's Pool or Connection",
-  run(c, q, bound) {
+  is(c) {
     if (isDrizzle(c, "NeonHttpClient", "HttpClient", "AuroraClient")) throw new TypeError("Reylo cannot read the results of Drizzle's HTTP clients (neon-http, http and aurora), which name no column's type. Pass Drizzle's Pool or a Connection, from neon-ws for Neon.");
-    return isDrizzle(c, "Pool", "Connection") ? onDrizzle(c, q, bound) : undefined;
+    return isDrizzle(c, "Pool", "Connection");
   },
+  run: onDrizzle,
 };
 
 async function onDrizzle(c: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
@@ -299,8 +314,10 @@ const slonikTags = /* @__PURE__ */ new Map<string, SlonikTag>();
 
 /** A Slonik pool, connection or transaction, whose query() takes only its sql tag's queries. */
 export const slonik: Driver<"postgres"> = {
+  dialect: "postgres",
   label: "a Slonik pool, connection or transaction",
-  run: (c, q, bound) => (typeof c.maybeOneFirst === "function" && typeof c.anyFirst === "function" ? onSlonik(c, q, bound) : undefined),
+  is: (c) => typeof c.maybeOneFirst === "function" && typeof c.anyFirst === "function",
+  run: onSlonik,
 };
 
 async function onSlonik(c: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
@@ -332,14 +349,13 @@ async function onSlonik(c: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
 
 /** Effect SQL's Postgres client, as effect(query, params) from reylo/effect passes it (src/effect.ts): it binds and hands over every value as its text. */
 export const effectPostgres: Driver<"postgres"> = {
+  dialect: "postgres",
   label: "the client effect(query, params) from reylo/effect passes",
-  run(c, q, bound) {
-    const effect = (c as unknown as Partial<EffectSql>)[EFFECT_SQL];
-    if (effect?.dialect !== "postgres") return undefined;
-    return (async () => {
-      const { values, fields } = await effect.text(sent(q, bound.text), bound.values.map(textOf));
-      return fromTexts(q, values.map((row) => [...row]), fields.map((f) => ({ name: f.name, dataTypeID: f.dataTypeId })), effect.key, async (text) => (await effect.text(text, [])).values as Texts, bound);
-    })();
+  is: (c) => EFFECT_SQL in c,
+  async run(c, q, bound) {
+    const effect = (c as unknown as EffectSql)[EFFECT_SQL] as Extract<EffectSql[typeof EFFECT_SQL], { dialect: "postgres" }>;
+    const { values, fields } = await effect.text(sent(q, bound.text), bound.values.map(textOf));
+    return fromTexts(q, values.map((row) => [...row]), fields.map((f) => ({ name: f.name, dataTypeID: f.dataTypeId })), effect.key, async (text) => (await effect.text(text, [])).values as Texts, bound);
   },
 };
 
@@ -349,8 +365,10 @@ export const effectPostgres: Driver<"postgres"> = {
  * types binary; before, Bun converts the values itself, and each is written back as the server's text.
  */
 export const bunPostgres: Driver<"postgres"> = {
+  dialect: "postgres",
   label: "a Bun.sql client",
-  run: (c, q, bound) => (typeof c.unsafe === "function" && typeof c.commitDistributed === "function" ? onBun(c, q, bound) : undefined),
+  is: (c) => typeof c.unsafe === "function" && typeof c.commitDistributed === "function",
+  run: onBun,
 };
 
 /** The date and time types, by their arrays' oids. */

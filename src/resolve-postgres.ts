@@ -1,17 +1,17 @@
 // A Postgres query defined by its columns' kinds and its parameters' types, resolved to the readers
 // and writers a build step's module names outright (src/postgres-values.ts): what `defineQuery`
 // runs, and a module or a file an earlier reylo wrote.
-import { EFFECT_SQL, type AnyClient, type EffectSql, type Inputs, type QueryModule } from "./execute.ts";
+import { EFFECT_SQL, type EffectSql, type Inputs, type QueryDefinition } from "./definition.ts";
 import { bareName, holdsWholeArrays, type EngineType } from "./engine-type.ts";
 import { arrayReader, arrayWriter, numericWriter, writeDate, writeFloat, writeTimestamptz, writeInterval, writeJsonText } from "./postgres-values.ts";
 import { ARRAY_OIDS, builtin, fieldDecoders, liveKindsOf, SCALAR_OIDS } from "./postgres-live.ts";
 import { rowOf } from "./row.ts";
-import { on, type Read, type Statement, type Write } from "./statement.ts";
+import type { Read, Statement, Write } from "./statement.ts";
 import { resolved } from "./resolve.ts";
 import { writeBytes } from "./writers.ts";
 import { allReaders, describe, elementKind, exactJson, holdsDecimal, hstoreText, isRareKind, isRowKind, numbersInJson, ParameterError, postgresLiteral, textDecoder, vectorText, wholeArrayKind, withinDimensions, type JsonNumbers, type Kind } from "./values.ts";
 
-type Module = QueryModule<"postgres">;
+type Module = QueryDefinition<"postgres">;
 
 /** The reader of a column of `kind`, from the text the server writes; none where the text is its value. */
 function readerOf(q: Module, i: number, kind: Kind, delim?: string): Read | undefined {
@@ -95,17 +95,16 @@ export function writerOf(input: Inputs[string]): Write | undefined {
 const holdsMoney = (t: EngineType): boolean => (t.kind === "opaque" ? bareName(t) === "money" : t.kind === "array" ? holdsMoney(t.element.type) : t.kind === "struct" && t.fields.some((f) => holdsMoney(f.type)));
 
 const moneyLocales = new WeakSet<object>();
-const MONEY = { dialect: "postgres", sql: "select 1234.50::numeric::money::text as m", bare: 1, params: [], row: (v) => v[0] } satisfies Omit<Statement<"postgres">, "drivers">;
 
 /** The check that a session writes a money in the C locale's form, before a statement with a money parameter runs: once per client. */
-const moneyCheck = (name: string) => async (c: AnyClient, q: Statement<"postgres">): Promise<void> => {
+const moneyCheck = (name: string): NonNullable<Statement["before"]> => async (ask, client) => {
   // Effect's client is wrapped anew for each run, and names the one it stands for.
-  const effect = (c as unknown as Partial<EffectSql>)[EFFECT_SQL];
-  const key = effect?.dialect === "postgres" ? effect.key : c;
+  const effect = (client as Partial<EffectSql>)[EFFECT_SQL];
+  const key = effect?.dialect === "postgres" ? effect.key : client;
   if (moneyLocales.has(key)) return;
   let written: unknown;
   try {
-    [written] = await on(q, c, (d, own) => d.run?.(own, { ...MONEY, drivers: q.drivers }, { text: MONEY.sql, values: [], marks: undefined }));
+    written = await ask("select 1234.50::numeric::money::text as m");
   } catch {
     // The statement itself meets whatever stopped this one, and reports it.
     return;
@@ -117,11 +116,11 @@ const moneyCheck = (name: string) => async (c: AnyClient, q: Statement<"postgres
 /** A built-in type of each kind whose values are converted. */
 const OIDS = new Map([...Object.keys(SCALAR_OIDS).map(Number), ...ARRAY_OIDS.keys()].flatMap((oid) => (/^(?:text|decimal)/.test(builtin(oid)!.kind) ? [] : [[builtin(oid)!.kind, oid] as const])));
 
-/** The statement `q` defines, run on `drivers`. */
-export function resolvePostgres(q: Module, drivers: Statement<"postgres">["drivers"]): Statement<"postgres"> {
+/** The statement `q` defines. */
+export function resolvePostgres(q: Module): Statement<"postgres"> {
   const columns = q.columns;
   const money = Object.entries(q.inputs ?? {}).find(([, input]) => holdsMoney(input.type))?.[0];
-  const base = resolved(q, drivers, { writerOf, json: writeJsonText });
+  const base = resolved(q, { writerOf, json: writeJsonText });
   const live: Statement["live"] = !columns
     ? async (key, fields, load) => ({ row: q.value ? (v) => v[0] : rowOf(fields.map((f) => f.name)), read: (await fieldDecoders(fields, [], key, load)) as Read[] })
     : columns.some(([, kind]) => isRowKind(elementKind(kind)))
@@ -133,7 +132,8 @@ export function resolvePostgres(q: Module, drivers: Statement<"postgres">["drive
       : undefined;
   return {
     ...base,
-    read: live ? undefined : columns!.map(([, kind, delim], i) => readerOf(q, i, kind, delim)),
+    // Without a client to ask (a Standard Query), a row value's fields are in the order they were built in.
+    read: columns?.map(([, kind, delim], i) => readerOf(q, i, kind, delim)),
     live,
     before: money === undefined ? undefined : moneyCheck(money),
     // A kind names no one type: any its values are read alike as stands for it.

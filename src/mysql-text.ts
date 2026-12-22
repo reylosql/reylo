@@ -15,8 +15,8 @@
 // A character outside ASCII is written only where both the driver and the session take the text as
 // UTF-8, whose bytes for one are never a quote's or a backslash's: SJIS writes ¥ as 0x5c, and
 // Node's latin1 keeps a character's low byte.
-import { answer, isMariadb, isPool, MARIADB, mariadbOptions, mariadbRows, MYSQL2, mysql2Rows, promised, settings } from "./drivers-mysql.ts";
-import type { AnyClient, Marks } from "./execute.ts";
+import { answer, isMariadb, isMysql2, isPool, MARIADB, mariadbOptions, mariadbRows, MYSQL2, mysql2Rows, promised, settings } from "./drivers-mysql.ts";
+import type { AnyClient, Marks } from "./definition.ts";
 import { sent, take, type Bound, type Driver, type Statement } from "./statement.ts";
 import { inTurn } from "./turns.ts";
 
@@ -116,10 +116,11 @@ const cast = (f: Cast, next: () => unknown): unknown => {
 
 /** mysql2's pools and connections, from its promise and its callback API. */
 export const mysql2Text: Driver<"mysql"> = {
+  dialect: "mysql",
   label: "a mysql2 pool or connection",
+  is: isMysql2,
   run(c, q, bound) {
     const m = promised(c);
-    if (typeof m.query !== "function" || typeof m.execute !== "function" || isMariadb(m)) return undefined;
     if (typeof settings(m)?.queryFormat === "function") throw refuse("the app's queryFormat would rewrite it. Connect without a queryFormat.");
     const signal = take(q, bound, true);
     // `disableEval`: mysql2's compiled parser refuses some column names, and a value written into the text names a column with no alias.
@@ -141,15 +142,15 @@ const over = (conn: AnyClient, m: AnyClient): AnyClient => (conn === m.connectio
 
 /** mariadb's pools and connections, from its promise and its callback API. */
 export const mariadbText: Driver<"mysql"> = {
+  dialect: "mysql",
   label: "a mariadb pool or connection",
+  is: isMariadb,
   run: (c, q, bound) =>
-    isMariadb(c)
-      ? written(c, q, bound, {
-          pool: isPool(c),
-          take: () => answer((done) => c.getConnection(done)),
-          give: (conn) => answer((done) => conn.release(done)),
-          ask: async (conn, sql) => (await answer((done) => conn.query({ sql, ...MARIADB }, undefined, done)))[0],
-          run: async (conn, sql) => mariadbRows(q, await answer((done) => conn.query(mariadbOptions(conn, q, sql), undefined, done)), false),
-        })
-      : undefined,
+    written(c, q, bound, {
+      pool: isPool(c),
+      take: () => answer((done) => c.getConnection(done)),
+      give: (conn) => answer((done) => conn.release(done)),
+      ask: async (conn, sql) => (await answer((done) => conn.query({ sql, ...MARIADB }, undefined, done)))[0],
+      run: async (conn, sql) => mariadbRows(q, await answer((done) => conn.query(mariadbOptions(conn, q, sql), undefined, done)), false),
+    }),
 };

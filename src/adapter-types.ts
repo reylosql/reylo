@@ -1,0 +1,70 @@
+// The types of an adapter's methods, which each subpath's reylo() returns the ones of its client's
+// from (src/adapters/).
+import type { AbortSignal, Dialect } from "./definition.ts";
+import type { BatchResults, BoundQuery, Cardinality, Materialize, ParamsArg, Query, TryResult } from "./query.ts";
+
+/** What `.run()` and `.try()` take after the parameters. */
+export type RunOptions = {
+  /** Cancels the statement when it aborts: the call then rejects with `signal.reason`, unless the database finished the statement first. */
+  readonly signal?: AbortSignal | undefined;
+};
+
+/** The parameters, then the options: the parameters may be left out, as `{}` or `undefined` before options, when the statement takes none. */
+export type RunArgs<Params> = {} extends Params ? [params?: Params, options?: RunOptions] : [params: Params, options?: RunOptions];
+
+/** What runs a database's queries: an adapter, or a transaction of one. */
+export interface Runner<D extends Dialect> {
+  /**
+   * Runs the query and resolves to its result: a list of rows, one row, one row or `null`, or
+   * nothing, as the query's type says. It rejects with the driver's own error.
+   */
+  run<Params, Row, C extends Cardinality>(query: Query<Params, Row, C, D, any>, ...args: RunArgs<Params>): Promise<Materialize<Row, C>>;
+  /**
+   * Runs the query as `run` does, and resolves to `{ value }`, or to `{ error }` where the database
+   * raised an error: its code from the database's own list, and the constraint, table or column it
+   * names. Any other error rejects, as from `run`.
+   */
+  try<Params, Row, C extends Cardinality, E>(query: Query<Params, Row, C, D, E>, ...args: RunArgs<Params>): Promise<TryResult<Materialize<Row, C>, E>>;
+}
+
+/**
+ * A transaction, and an adapter that opens one, so that a function which takes a `Transaction`
+ * takes either.
+ */
+export interface Transaction<D extends Dialect> extends Runner<D> {
+  /**
+   * Runs `f` in a transaction, on one connection: it commits when `f` returns, and rolls back when
+   * `f` throws, and the call rejects with what it threw. Make each call on the `tx` it is given,
+   * and await it.
+   *
+   * Inside a transaction it opens one within it, on a savepoint: where that one fails, the
+   * transaction around it carries on, which on Postgres is how to run a statement that may fail.
+   */
+  transaction<T>(f: (tx: Transaction<D>) => Promise<T>): Promise<T>;
+}
+
+/** An adapter whose client runs several queries as one batch. */
+export interface Batches<D extends Dialect> {
+  /**
+   * Runs the queries, each with its parameters bound (`query.bindParams(params)`), as one batch,
+   * which commits all of them or none, and resolves to each one's result in their order.
+   */
+  batch<const Queries extends readonly Pick<BoundQuery<any, any, Cardinality, D>, "query" | "params">[]>(queries: Queries): Promise<BatchResults<Queries>>;
+}
+
+/** What runs queries on a client that answers at once: nothing here returns a promise. */
+export interface SyncTransaction<D extends Dialect> {
+  /** Runs the query and returns its result: a list of rows, one row, one row or `null`, or nothing, as the query's type says. It throws the driver's own error. */
+  run<Params, Row, C extends Cardinality>(query: Query<Params, Row, C, D, any>, ...params: ParamsArg<Params>): Materialize<Row, C>;
+  /** Runs the query as `run` does, and returns `{ value }`, or `{ error }` where the database raised an error. Any other error is thrown, as from `run`. */
+  try<Params, Row, C extends Cardinality, E>(query: Query<Params, Row, C, D, E>, ...params: ParamsArg<Params>): TryResult<Materialize<Row, C>, E>;
+  /**
+   * Runs `f` in a transaction: it commits when `f` returns, and rolls back when `f` throws. Inside
+   * a transaction it opens one within it, on a savepoint. `f` answers at once too, so it is no
+   * async function.
+   */
+  transaction<T>(f: (tx: SyncTransaction<D>) => T extends PromiseLike<unknown> ? never : T): T;
+}
+
+/** A Drizzle database over the driver's client, or a transaction it hands out. */
+export type Drizzle<Client> = { readonly $client: Client } | { rollback(): never; select(...args: any[]): unknown };

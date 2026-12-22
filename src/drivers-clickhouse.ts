@@ -33,7 +33,7 @@
 // the server would change and say nothing: a decimal's digits, a float past a `Float32`, a date
 // that is none of the calendar's, a string that is no text.
 import { canonical, decimalOf, integerOf, kept, parseType, plain, typeName, type Named } from "./clickhouse-types.ts";
-import type { AbortSignal, AnyClient } from "./execute.ts";
+import type { AbortSignal, AnyClient } from "./definition.ts";
 import { rowOf } from "./row.ts";
 import { columnNames, rowsOf, sent, take, type Bound, type Driver, type Statement } from "./statement.ts";
 import { whileRunning } from "./cancel.ts";
@@ -775,8 +775,10 @@ function settingsOf(q: Q, { values }: Bound): Record<string, string> {
 
 /** `@clickhouse/client`'s and `@clickhouse/client-web`'s client, whose exec() hands back the response's bytes. */
 export const clickhouse: Driver<"clickhouse"> = {
+  dialect: "clickhouse",
   label: "a @clickhouse/client or @clickhouse/client-web client",
-  run: (c, q, bound) => (typeof c.exec === "function" && typeof c.insert === "function" && typeof c.command === "function" ? onClickhouse(c, q, bound) : undefined),
+  is: (c) => typeof c.exec === "function" && typeof c.insert === "function" && typeof c.command === "function",
+  run: onClickhouse,
 };
 
 type Controller = { readonly signal: unknown; abort(): void };

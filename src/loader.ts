@@ -12,7 +12,7 @@ import { Session } from "./analyze.ts";
 import { libraryProblem, ownershipCandidates, sourceName } from "./project.ts";
 import { analysisWithBases } from "./engine-type.ts";
 import type { Codecs, Library } from "./codecs.ts";
-import type { Dialect } from "./execute.ts";
+import type { Dialect } from "./definition.ts";
 import { DIAGNOSTIC, untypedBy, type Analysis, type Lexed } from "./engine-core.ts";
 import { installedDrivers, workspaceWatch, type WatchInputs } from "./installed-drivers.ts";
 import { accept, buildEnvironment, currentBatch, invalidateBuild, observeBatch, type BuildInputs } from "./build-inputs.ts";

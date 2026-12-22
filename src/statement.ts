@@ -6,7 +6,7 @@
 //
 // The data is a Standard Query (src/standard-query.ts) as it stands: its text, its input's values
 // (`encode`) and its output's rows (`decode`). `.run()` is those three around a driver.
-import type { AbortSignal, AnyClient, Dialect, Marks } from "./execute.ts";
+import type { AbortSignal, AnyClient, Dialect, Marks } from "./definition.ts";
 import type { SqlMode } from "./engine-core.ts";
 import { withSqlcommenter } from "./sqlcommenter.ts";
 import { DecodeError, ParameterError } from "./values.ts";
@@ -40,17 +40,17 @@ export type Statement<D extends Dialect = any> = {
   readonly row?: ((values: readonly any[]) => unknown) | undefined;
   /** Each column's reader, by place; none where the driver's value is the column's. */
   readonly read?: readonly (Read | undefined)[] | undefined;
+  /** The columns' names, by place, where `row` can't tell them: a statement of one value, and one with two columns of a name. */
+  readonly names?: readonly string[] | undefined;
   /** How many rows the statement returns: 0, exactly 1, or 2 for one at most; any number where absent. */
   readonly count?: 0 | 1 | 2 | undefined;
   readonly readOnly?: 1 | undefined;
-  /** The drivers the statement runs on, in the order they are tried. */
-  readonly drivers: readonly Driver<D>[];
   /** The type of each column a driver is told, by the database's own number: a Postgres built-in type's oid where `read` converts the column, which a result's is compared with (src/drivers-postgres.ts), and MySQL's protocol type of a DATE, a JSON and a GEOMETRY column (src/drivers-mysql.ts). */
   readonly oids?: readonly (number | undefined)[] | undefined;
   /** The columns' readers and row builder, where only the client can say them (src/decode.ts, `Live`). */
   readonly live?: Live | undefined;
-  /** What the client is asked before the statement runs (a money parameter's locale). */
-  readonly before?: ((c: AnyClient, q: Statement<D>) => Promise<void>) | undefined;
+  /** What the database is asked before the statement runs (a money parameter's locale), by a statement of one value, on the client `key`. */
+  readonly before?: ((ask: (sql: string) => Promise<unknown>, key: object) => Promise<void>) | undefined;
   /** The statement clauses were first given to, and every clause this one holds, which a later `.extend()` adds to (src/clauses-core.ts). */
   readonly composed?: { readonly base: Statement; readonly clauses: readonly import("./clauses-core.ts").Clause[] } | undefined;
   /** `js.codecs` at run time, for a value a clause binds (src/codecs.ts). */
@@ -76,20 +76,17 @@ export type Statement<D extends Dialect = any> = {
 /** What reads a result's columns where the build can't: a query defined by hand without its columns, and a row value whose fields the live database orders. */
 export type Live = (key: object, fields: readonly { name: string; oid: number }[], load: (sql: string) => Promise<(string | null)[][]>) => Promise<{ readonly row: NonNullable<Statement["row"]>; readonly read: readonly (Read | undefined)[] }>;
 
-/** A driver's way of running a statement: its clients, told apart from every other driver's. */
+/** A driver's way of running a statement on its own clients. */
 export type Driver<D extends Dialect = any> = {
-  /** What this driver takes, as the refusal of any other client names it. */
+  readonly dialect: D;
+  /** The clients it takes, as the refusal of any other names them. */
   readonly label: string;
-  /** The statement's rows on `c`, or undefined where `c` is not this driver's. */
-  run?(c: AnyClient, q: Statement<D>, bound: Bound): Promise<unknown[]> | undefined;
+  /** Whether `c` is one of them, told apart from another driver's or a wrapper around one. */
+  is(c: AnyClient): boolean;
+  /** The statement's rows on `c`. */
+  run?(c: AnyClient, q: Statement<D>, bound: Bound): Promise<unknown[]>;
   /** The same on a client that answers at once (SQLite's). */
-  sync?(c: AnyClient, q: Statement<D>, bound: Bound): unknown[] | undefined;
-  /** How `c` runs statements as one batch, or undefined where `c` is not this driver's or runs none. */
-  batch?(c: AnyClient): Batcher<D> | undefined;
-  /** The clients `batch` takes, where they are fewer than `label` says. */
-  readonly batchLabel?: string;
-  /** `run` on the connection a wrapper lends or stands for (Knex, Drizzle), or undefined where `c` is no such wrapper. */
-  lend?<T>(c: AnyClient, dialect: Dialect, run: (connection: AnyClient) => T, signal?: AbortSignal): T | undefined;
+  sync?(c: AnyClient, q: Statement<D>, bound: Bound): unknown[];
 };
 
 /** A driver's batch, in three steps, so that an error in one statement's names its query: each statement as the driver's own, all of them run as one, then each one's rows from its result. */
@@ -139,16 +136,19 @@ export function sent(q: Statement, text = q.sql): string {
 }
 const texts = /* @__PURE__ */ new WeakMap<Statement, readonly [text: string, sent: string]>();
 
-/** The columns' names by place, read off the row builder: under each name it puts the place it takes the value from. */
-export function columnNames(q: Statement): readonly (string | undefined)[] {
-  let names = named.get(q);
+/** The columns' names by place, read off the row builder where the statement holds none: under each name it puts the place it takes the value from. */
+export function columnNames(q: Statement): readonly string[] {
+  let names = q.names ?? named.get(q);
   if (!names) {
-    named.set(q, (names = []));
-    for (const [name, at] of Object.entries(q.row?.(PLACES) ?? {})) names[at as number] = name;
+    const mine: string[] = [];
+    for (const [name, at] of Object.entries(q.row?.(PLACES) ?? {})) mine[at as number] = name;
+    named.set(q, (names = mine));
   }
   return names;
 }
-const named = /* @__PURE__ */ new WeakMap<Statement, (string | undefined)[]>();
+const named = /* @__PURE__ */ new WeakMap<Statement, readonly string[]>();
+/** Whether each row is its one column's value, a column the statement gives no name. */
+export const oneValue = (q: Statement): boolean => typeof q.row?.(PLACES) === "number";
 /** An array that holds at every index the index. */
 const PLACES = /* @__PURE__ */ new Proxy([] as number[], { get: (_, at) => Number(at) });
 
@@ -162,7 +162,7 @@ const PLACES = /* @__PURE__ */ new Proxy([] as number[], { get: (_, at) => Numbe
 export function rowsOf(q: Statement, rows: unknown[][], names?: readonly string[], loose = false, exact?: boolean, { row, read = [] }: Pick<Statement, "row" | "read"> = q): unknown[] {
   const mine = columnNames(q);
   let at: number[] | undefined;
-  if (names && mine.length && row === q.row && !(mine.length === names.length && mine.every((n, i) => n === names[i] || (loose && !names.includes(n!))))) at = mine.map((n) => names.lastIndexOf(n!));
+  if (names && mine.length && row === q.row && !(mine.length === names.length && mine.every((n, i) => n === names[i] || (loose && !names.includes(n))))) at = mine.map((n) => names.lastIndexOf(n));
   const reads = read.flatMap((f, i) => (f ? [[i, f, mine[i] ?? names?.[i] ?? ""] as const] : []));
   // A plain array, whatever class of its own the driver's result is.
   const out = new Array<unknown>(rows.length);
@@ -199,45 +199,11 @@ export function materialize(q: Statement, rows: unknown[]): unknown {
   return rows.length ? rows[0] : null;
 }
 
-/** The first of the module's drivers that takes `c`, through a wrapper's connection where `c` is one. */
-export function on<T>(q: Statement, c: AnyClient, run: (d: Driver, c: AnyClient) => T | undefined, signal?: AbortSignal): T {
-  for (const d of q.drivers) {
-    const rows = c && (d.lend ? d.lend(c, q.dialect, (inner) => on(q, inner, run, signal), signal) : run(d, c));
-    if (rows !== undefined && rows !== null) return rows as T;
-  }
-  const took = (c as { constructor?: { name?: string } } | null | undefined)?.constructor?.name;
-  throw new TypeError(`Reylo runs this ${q.dialect} statement on ${q.drivers.map((d) => d.label).join("; ")}, and was given ${took ? `a ${took}` : String(c)}. Pass the driver's own client, not a wrapper around it. A driver missing here is one the app's package.json doesn't declare: add it there, or name it in js.drivers in the project file, and build again.`);
-}
-
-/** The statement's rows on `client`. A client that answers at once has run it when this returns. */
-export async function send(q: Statement, client: AnyClient, params: unknown, signal?: AbortSignal, trace?: Bound["trace"]): Promise<unknown[]> {
-  signal?.aborted && fail(signal.reason);
-  const bound = encode(q, params);
-  bound.signal = signal;
-  bound.trace = trace;
-  try {
-    if (q.before) await on(q, client, async (_, c) => q.before!(c, q), signal);
-    return await on(q, client, (d, c) => d.sync?.(c, q, bound) ?? d.run?.(c, q, bound), signal);
-  } catch (error) {
-    // A statement its driver cancelled fails with the signal's reason; any other error is its own.
-    throw bound.taken && signal!.aborted && cancelled(error, signal!) ? signal!.reason : error;
-  }
-}
-const fail = (error: unknown): never => {
-  throw error;
-};
-
 /** The call's signal, for a driver that cancels a statement on it. `reads` alone where its cancel can leave a write behind (one that rejects before the database answers). */
 export function take(q: Statement, bound: Bound, reads: boolean): AbortSignal | undefined {
   if (!bound.signal || (reads && !q.readOnly)) return undefined;
   bound.taken = true;
   return bound.signal;
-}
-
-/** Whether `error` is the cancellation's own: the signal's reason, an AbortError, or Postgres's query_canceled, itself or as what a driver's error wraps. */
-function cancelled(error: any, signal: AbortSignal): boolean {
-  for (let depth = 0; error && depth < 4; depth++, error = error.cause ?? error.sourceError) if (error === signal.reason || error.name === "AbortError" || error.code === "57014") return true;
-  return false;
 }
 
 /** Warns once per query that its result's columns `names` have other types than it was built with, as a Node warning whose code is REYLO_COLUMN_RETYPED, or on the console where the runtime has no `process.emitWarning`; and names them on the call's trace. */

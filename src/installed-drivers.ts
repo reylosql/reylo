@@ -16,7 +16,7 @@
 // has, and its modules pass every one, as does a build rooted at a workspace's root.
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, matchesGlob, relative, resolve, sep } from "node:path";
-import type { Dialect } from "./execute.ts";
+import type { Dialect } from "./definition.ts";
 import { listedChildren, stamp, workspaceDirectory, type FileStamp } from "./file-stamp.ts";
 import { observeMembership, observeVersion, type BuildInputs } from "./build-inputs.ts";
 

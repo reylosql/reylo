@@ -1,0 +1,63 @@
+// reylo/knex: a Knex instance over pg, mysql2, mariadb, better-sqlite3 or sqlite3. The instance
+// says which, so this adapter holds them all.
+import { adapt, type Around, type Kind } from "../adapter.ts";
+import type { Transaction } from "../adapter-types.ts";
+import { checkedOut } from "../cancel.ts";
+import { mariadb, mysql2 } from "../drivers-mysql.ts";
+import { pg } from "../drivers-postgres.ts";
+import { sqlite3, syncSqlite } from "../drivers-sqlite.ts";
+import type { AnyClient } from "../definition.ts";
+import { mysql } from "../mysql-kind.ts";
+import { postgres } from "../postgres-kind.ts";
+import { sqlite } from "../sqlite-kind.ts";
+import type { Driver } from "../statement.ts";
+
+/** A Knex instance, or a transaction of one. */
+export type Client = { raw(...args: any[]): unknown; transaction(...args: any[]): Promise<any>; readonly client: any };
+
+/** `driver` on a connection the instance lends for each statement: a transaction's own, which its release leaves in place. */
+const lent = (driver: Driver): Driver => ({
+  ...driver,
+  is: (c) => typeof c.client?.acquireConnection === "function",
+  async run(knex, q, bound) {
+    if (knex.isCompleted?.()) throw new Error("This Knex transaction has committed or rolled back, and its connection is back in the pool.");
+    const { client } = knex;
+    const connection = await checkedOut<AnyClient>(client.acquireConnection(), bound.signal, (c) => client.releaseConnection(c));
+    try {
+      return driver.run ? await driver.run(connection, q, bound) : driver.sync!(connection, q, bound);
+    } finally {
+      await client.releaseConnection(connection);
+    }
+  },
+});
+
+/** Knex's own transaction, which inside another one is a savepoint. */
+const around: Around = (c, f) => c.transaction(f);
+const own = { pool: (c: AnyClient) => !c.isTransaction, begin: around, nest: around };
+const value = async (c: AnyClient, sql: string) => Object.values((await c.raw(sql))?.[0]?.[0] ?? {})[0];
+const KINDS: Readonly<Record<string, Kind>> = {
+  pg: { ...postgres, driver: lent(pg), ...own },
+  mysql2: { ...mysql(value), driver: lent(mysql2), ...own },
+  mariadb: { ...mysql(value), driver: lent(mariadb), ...own },
+  "better-sqlite3": { ...sqlite(value), driver: lent(syncSqlite), ...own },
+  sqlite3: { ...sqlite(value), driver: lent(sqlite3), ...own },
+};
+
+/** Reylo on a Knex instance. It takes a query for the instance's own database. */
+export interface Reylo extends Transaction<"postgres" | "mysql" | "sqlite"> {}
+export type { Transaction };
+
+/**
+ * Runs queries on a Knex instance:
+ *
+ * ```ts
+ * const db = reylo(knex({ client: "pg", connection: process.env.DATABASE_URL }));
+ * const user = await db.run(getUser, { id: 1 });
+ * ```
+ */
+export function reylo(client: Client): Reylo {
+  const driver = client?.client?.driverName;
+  const kind = KINDS[driver];
+  if (!kind) throw new TypeError(`This reylo() takes a Knex instance over ${Object.keys(KINDS).join(", ")}, and was given ${driver ? `one over ${driver}` : String(client?.constructor?.name ?? client)}.`);
+  return adapt(kind, client as never);
+}

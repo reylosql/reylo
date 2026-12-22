@@ -2,7 +2,7 @@
 // ones a database created, which only its catalog says. A module declares its columns' kinds, so a
 // bundle needs this for a query defined by hand without its columns, and for a row value, whose
 // fields the live database orders (src/decode.ts).
-import { elementKind, isRowKind, rowFields, rowKind, rowLabel, postgresTypesFor, scalarKind, textDecoder, wholeArrayKind, type Columns, type Decoder, type Kind } from "./values.ts";
+import { elementKind, isRowKind, rowFields, rowKind, rowLabel, scalarKind, textDecoder, wholeArrayKind, type Columns, type Decoder, type Kind } from "./values.ts";
 
 export type Field = { name: string; oid: number };
 
@@ -313,7 +313,7 @@ export const postgresRowOrder = {
 export async function liveKindsOf(kinds: readonly (Kind | undefined)[], key: object, load: Load, oids: readonly (number | undefined)[] = []): Promise<(Kind | undefined)[]> {
   const at = kinds.flatMap((k, i) => (k !== undefined && isRowKind(k) ? [i] : []));
   if (!at.length) return [...kinds];
-  const live = await postgresTypesFor(kinds[at[0]!]!).liveRowKinds(key, at.map((i) => kinds[i]!), load, at.map((i) => oids[i]));
+  const live = await postgresRowOrder.liveRowKinds(key, at.map((i) => kinds[i]!), load, at.map((i) => oids[i]));
   const out = [...kinds];
   at.forEach((i, n) => (out[i] = live[n]));
   return out;

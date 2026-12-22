@@ -25,7 +25,7 @@
 //   number is its code.
 // - ClickHouse: @clickhouse/client's ClickHouseError keeps the error's number as text in `code` and
 //   its name in `type`, both read from the server's message (`Code: 60. DB::Exception: … (UNKNOWN_TABLE)`).
-import type { Dialect } from "./execute.ts";
+import type { Dialect } from "./definition.ts";
 import type { POSTGRES_CODES } from "./error-codes-postgres.ts";
 import type { MYSQL_ERRORS, MysqlErrno } from "./error-codes-mysql.ts";
 import type { CLICKHOUSE_CODES } from "./error-codes-clickhouse.ts";

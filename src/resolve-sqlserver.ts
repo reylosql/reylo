@@ -1,7 +1,7 @@
 // A SQL Server query defined by its columns' kinds and its parameters' types, resolved to the
 // readers, writers and declarations a build step's module names outright: what `defineQuery` runs.
 import type { Declared } from "./drivers-sqlserver.ts";
-import type { Inputs, QueryModule } from "./execute.ts";
+import type { Inputs, QueryDefinition } from "./definition.ts";
 import { bareName } from "./engine-type.ts";
 import { resolved } from "./resolve.ts";
 import { readBigInteger, readDecimal, readDocument, writeDocument, writeNumber, writeWhole } from "./sqlserver-values.ts";
@@ -9,7 +9,7 @@ import type { Read, Statement, Write } from "./statement.ts";
 import { exactJson, holdsDecimal, numbersInJson, type Kind } from "./values.ts";
 import { writeBytes, writeInstant, writeWallClock } from "./writers.ts";
 
-type Module = QueryModule<"sqlserver">;
+type Module = QueryDefinition<"sqlserver">;
 
 const READERS: Readonly<Record<Kind, Read>> = { int8: readBigInteger, decimal: readDecimal, json: readDocument };
 
@@ -82,11 +82,11 @@ function declared({ type: t, bindLength }: Inputs[string]): Declared | undefined
   return /^(?:bit|(?:tiny|small|big)?int|(?:small)?money|float|real|n?text|image|uniqueidentifier|date|(?:small)?datetime|xml)$/.test(name) ? [name] : undefined;
 }
 
-/** The statement `q` defines, run on `drivers`. */
-export function resolveSqlserver(q: Module, drivers: Statement<"sqlserver">["drivers"]): Statement<"sqlserver"> {
+/** The statement `q` defines. */
+export function resolveSqlserver(q: Module): Statement<"sqlserver"> {
   const { order = q.params } = q;
   return {
-    ...resolved(q, drivers, { writerOf, json: writeDocument }),
+    ...resolved(q, { writerOf, json: writeDocument }),
     read: q.columns?.map((_, i) => readerOf(q, i)),
     declare: order.map((name) => q.inputs?.[name] && declared(q.inputs[name]!)),
   };

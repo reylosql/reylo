@@ -2,7 +2,7 @@
 // class as a JavaScript value, by place where it can, and the statement's own readers hold it to
 // its column's type. A driver never mutates the app's database or changes its other statements.
 import { withoutEmptyStatements } from "./empty-statements.ts";
-import { EFFECT_SQL, type AnyClient, type EffectSql } from "./execute.ts";
+import { EFFECT_SQL, type AnyClient, type EffectSql } from "./definition.ts";
 import { rowOf } from "./row.ts";
 import { columnNames, moves, refuseAt, rowsOf, sent, type Batcher, type Bound, type Driver, type Statement } from "./statement.ts";
 import { DecodeError } from "./values.ts";
@@ -25,11 +25,8 @@ function read(q: Q, rows: unknown[], names: () => readonly string[] | undefined,
   return rowsOf(q, rows as unknown[][], at, true, exact, q.row ? undefined : { row: rowOf(at!), read: at!.map(() => q.untyped!) });
 }
 
-/** A client that answers at once, by the members its own class has: a promise client has all(), execute() or unsafe() on the database itself. */
-const answersAtOnce = (c: AnyClient) =>
-  typeof c.prepare === "function" && (typeof c.batch !== "function" || typeof c.maxWriteReplicationIndex === "function") && typeof c.all !== "function" && typeof c.execute !== "function" && typeof c.unsafe !== "function" && !isTurso(c);
-/** Turso's own engine through its promise API, @tursodatabase/database. */
-const isTurso = (c: AnyClient) => typeof c.prepare === "function" && ((typeof c.connect === "function" && typeof c.maxWriteReplicationIndex === "function") || (typeof c.all === "function" && typeof c.batch === "function"));
+/** A client whose prepare() makes a statement and which has none of `others`, a wrapper's or another driver's. */
+const prepares = (c: AnyClient, ...others: string[]) => typeof c.prepare === "function" && !others.some((name) => typeof c[name] === "function");
 
 /** The statements each database has prepared for Reylo, by their text. */
 const kept = /* @__PURE__ */ new WeakMap<object, Map<string, AnyClient>>();
@@ -47,11 +44,12 @@ function prepare(c: AnyClient, q: Q, text: string): AnyClient {
   return st;
 }
 
-/** better-sqlite3, node:sqlite, bun:sqlite and Turso's compat Database. */
+/** better-sqlite3, node:sqlite, bun:sqlite, and the Database of libsql and of Turso's compat module, which have better-sqlite3's API. */
 export const syncSqlite: Driver<"sqlite"> = {
+  dialect: "sqlite",
   label: "a better-sqlite3, node:sqlite or bun:sqlite database",
+  is: (c) => prepares(c, "all", "execute", "selectObjects", "getRowsModified", "withSession"),
   sync(c, q, bound) {
-    if (!answersAtOnce(c) || typeof c.selectObjects === "function" || typeof c.getRowsModified === "function") return undefined;
     // Turso's compat Database: a statement of a transaction's ends with it, so none is kept.
     const turso = typeof c.maxWriteReplicationIndex === "function";
     if (turso && typeof c.sync !== "function") tursoValues(q, bound);
@@ -81,16 +79,15 @@ export const syncSqlite: Driver<"sqlite"> = {
       if (turso) st.close?.();
     }
   },
-  batchLabel: "Turso's compat Database",
-  batch: (c) => (answersAtOnce(c) && typeof c.maxWriteReplicationIndex === "function" && typeof c.sync !== "function" && typeof c.batch === "function" ? tursoBatch(c, false) : undefined),
 };
 
-/** A Durable Object's `ctx.storage.sql`. */
+/** A Durable Object's `ctx.storage`, whose `sql` runs its statements. */
 export const durableObject: Driver<"sqlite"> = {
-  label: "a Durable Object's ctx.storage.sql",
+  dialect: "sqlite",
+  label: "a Durable Object's ctx.storage",
+  is: (c) => typeof c.sql?.exec === "function",
   sync(c, q, bound) {
-    if (typeof c.exec !== "function" || typeof c.prepare === "function" || typeof c.all === "function" || !("databaseSize" in c)) return undefined;
-    const cursor = c.exec(withoutEmptyStatements(sent(q, bound.text)), ...numbers(q, bound, "A Durable Object's SQL storage binds no BigInt"));
+    const cursor = c.sql.exec(withoutEmptyStatements(sent(q, bound.text)), ...numbers(q, bound, "A Durable Object's SQL storage binds no BigInt"));
     // The cursor's raw() skips no row; a stand-in for it may have toArray() alone.
     return typeof cursor.raw === "function" ? read(q, [...cursor.raw()], () => cursor.columnNames) : read(q, cursor.toArray(), () => undefined);
   },
@@ -98,9 +95,10 @@ export const durableObject: Driver<"sqlite"> = {
 
 /** The oo1 Database of @sqlite.org/sqlite-wasm. */
 export const sqliteWasm: Driver<"sqlite"> = {
+  dialect: "sqlite",
   label: "the oo1 Database of @sqlite.org/sqlite-wasm",
+  is: (c) => prepares(c) && typeof c.selectObjects === "function",
   sync(c, q, bound) {
-    if (!answersAtOnce(c) || typeof c.selectObjects !== "function") return undefined;
     bound.values.forEach((v, i) => {
       if (typeof v === "number" && Number.isInteger(v) && (v >= 2 ** 63 || v < -(2 ** 63)) && !bindsReals(c)) refuseAt(q, i, `${v}, a whole number past 2^63, which this SQLite Wasm binds as a 64-bit integer that wraps around, so it would store another number: SQLite Wasm 3.55.0 and later bind it as a REAL.`);
     });
@@ -139,9 +137,10 @@ function stepped(st: AnyClient, release: string, q: Q, bound: Bound, row: (st: A
 
 /** sql.js's Database. */
 export const sqlJs: Driver<"sqlite"> = {
+  dialect: "sqlite",
   label: "a sql.js database",
+  is: (c) => prepares(c) && typeof c.getRowsModified === "function",
   sync(c, q, bound) {
-    if (!answersAtOnce(c) || typeof c.getRowsModified !== "function") return undefined;
     if (!current(c)) throw new TypeError("This sql.js binds a BigInt as its text and throws SQLite's errors with no code: Reylo takes sql.js 1.17.0 or later.");
     return stepped(c.prepare(sent(q, bound.text)), "free", q, bound, (st) => st.get(null, { useBigInt: true }));
   },
@@ -180,29 +179,16 @@ const numbers = (q: Q, bound: Bound, why: string): unknown[] =>
 
 /** Cloudflare D1's database and sessions, and Drizzle's own statements over one, which have all() alone. */
 export const d1: Driver<"sqlite"> = {
-  label: "a Cloudflare D1 database",
-  batchLabel: "a Cloudflare D1 database or session",
-  run(c, q, bound) {
-    if (!isD1(c)) return undefined;
-    const st = c.prepare(sent(q, bound.text));
-    if (typeof st.bind === "function") return d1Bound(st, q, bound).all().then((r: any) => read(q, r.results ?? r, () => undefined));
-    return st.all(...bound.values).then((rows: unknown[]) => read(q, rows, () => undefined));
-  },
-  batch: (c) =>
-    isD1(c) && typeof c.batch === "function"
-      ? {
-          statement(q, bound) {
-            const st = c.prepare(sent(q, bound.text));
-            if (typeof st.first !== "function") throw new TypeError("batch() takes a Cloudflare D1 database or session, whose statements have first(): this client's have none.");
-            return d1Bound(st, q, bound);
-          },
-          run: (statements) => c.batch(statements),
-          rows: (q, r: any) => read(q, r.results, () => undefined),
-        }
-      : undefined,
+  dialect: "sqlite",
+  label: "a Cloudflare D1 database or session",
+  is: (c) => prepares(c, "all", "execute", "transactionAsync") && typeof c.batch === "function",
+  run: async (c, q, bound) => read(q, (await d1Bound(c.prepare(sent(q, bound.text)), q, bound).all()).results, () => undefined),
 };
-const isD1 = (c: AnyClient) => typeof c.prepare === "function" && typeof c.unsafe !== "function" && typeof c.execute !== "function" && !(typeof c.all === "function" && typeof c.exec === "function") && typeof c.getDatabaseInstance !== "function" && !isTurso(c) && !answersAtOnce(c);
-
+export const d1Batch = (c: AnyClient): Batcher<"sqlite"> => ({
+  statement: (q, bound) => d1Bound(c.prepare(sent(q, bound.text)), q, bound),
+  run: (statements) => c.batch(statements),
+  rows: (q, r: any) => read(q, r.results, () => undefined),
+});
 function d1Bound(st: AnyClient, q: Q, bound: Bound): AnyClient {
   finite(q, bound, "which D1 sends as null: pass a finite number, or run the statement on another SQLite driver.");
   return (st as Record<string, any>).bind(...numbers(q, bound, "D1 binds no BigInt"));
@@ -214,19 +200,16 @@ const finite = (q: Q, bound: Bound, why: string) =>
 
 /** @libsql/client's Client and Transaction. */
 export const libsql: Driver<"sqlite"> = {
-  label: "an @libsql/client client",
-  batchLabel: "@libsql/client's Client or Transaction",
-  run: (c, q, bound) => (isLibsql(c) ? c.execute({ sql: sent(q, bound.text), args: bound.values }).then((r: LibsqlResult) => libsqlRows(q, r)) : undefined),
-  batch: (c) =>
-    isLibsql(c) && typeof c.batch === "function"
-      ? {
-          statement: (q, bound) => ({ readOnly: q.readOnly, statement: { sql: sent(q, bound.text), args: bound.values } }),
-          run: (statements) => c.batch((statements as Batched[]).map((s) => s.statement), mode(statements as Batched[])),
-          rows: (q, r) => libsqlRows(q, r as LibsqlResult),
-        }
-      : undefined,
+  dialect: "sqlite",
+  label: "an @libsql/client Client or Transaction",
+  is: (c) => typeof c.execute === "function" && typeof c.executeMultiple === "function",
+  run: async (c, q, bound) => libsqlRows(q, await c.execute({ sql: sent(q, bound.text), args: bound.values })),
 };
-const isLibsql = (c: AnyClient) => typeof c.unsafe !== "function" && typeof c.execute === "function" && !isTurso(c);
+export const libsqlBatch = (c: AnyClient): Batcher<"sqlite"> => ({
+  statement: (q, bound) => ({ readOnly: q.readOnly, statement: { sql: sent(q, bound.text), args: bound.values } }),
+  run: (statements) => c.batch((statements as Batched[]).map((s) => s.statement), mode(statements as Batched[])),
+  rows: (q, r) => libsqlRows(q, r as LibsqlResult),
+});
 type LibsqlResult = { rows: ArrayLike<unknown>[]; columns?: string[] };
 /** libSQL's rows are objects that hold their values by place too. */
 const libsqlRows = (q: Q, { rows, columns }: LibsqlResult) => read(q, columns && rows[0]?.length === columns.length ? rows.map((row) => Array.from(row)) : (rows as unknown[]), () => columns);
@@ -238,10 +221,11 @@ const tursoValues = (q: Q, bound: Bound) =>
     if (v === 2 ** 63) refuseAt(q, i, "2^63 (9223372036854775808), which Turso's engine binds as 2^63 - 1 (9223372036854775807), so it would store another number.");
   });
 
-const tursoBatch = (c: AnyClient, promised: boolean): Batcher<"sqlite"> => ({
+/** Turso's batch(), which runs its statements in one transaction where it is given a mode. */
+export const tursoBatch = (c: AnyClient): Batcher<"sqlite"> => ({
   statement(q, bound) {
     tursoValues(q, bound);
-    if (promised) finite(q, bound, "which the batch() of Turso's @tursodatabase/database refuses: run this query alone, inside db.transactionAsync().");
+    finite(q, bound, "which the batch() of Turso's @tursodatabase/database refuses: run this query alone, inside db.transactionAsync().");
     return { readOnly: q.readOnly, statement: { sql: sent(q, bound.text), args: bound.values } };
   },
   run: async (statements) => c.batch((statements as Batched[]).map((s) => s.statement), { mode: mode(statements as Batched[]), raw: true }),
@@ -250,10 +234,13 @@ const tursoBatch = (c: AnyClient, promised: boolean): Batcher<"sqlite"> => ({
 
 /** Turso's own engine, @tursodatabase/database. */
 export const turso: Driver<"sqlite"> = {
-  label: "a @tursodatabase/database client",
+  dialect: "sqlite",
+  label: "a @tursodatabase/database database or transaction",
+  is(c) {
+    if (typeof c.reconnect === "function") throw new TypeError("Reylo does not run on @tursodatabase/serverless, Turso Cloud's HTTP client. Pass a client from @libsql/client, made with the database's libsql:// URL, to reylo/libsql.");
+    return prepares(c) && typeof c.exec === "function" && typeof c.all === "function";
+  },
   run(c, q, bound) {
-    if (!isTurso(c)) return undefined;
-    if (isServerless(c)) throw new TypeError("Reylo does not run on @tursodatabase/serverless, Turso Cloud's HTTP client. Pass a client from @libsql/client, made with the database's libsql:// URL.");
     tursoValues(q, bound);
     // A Transaction's statements end with it, so each is prepared for its one run and closed.
     return (async () => {
@@ -267,22 +254,23 @@ export const turso: Driver<"sqlite"> = {
       }
     })();
   },
-  batch: (c) => (isTurso(c) && typeof c.batch === "function" && !isServerless(c) ? tursoBatch(c, true) : undefined),
 };
-const isServerless = (c: AnyClient) => typeof c.reconnect === "function" || (typeof c.execute === "function" && typeof c.finish === "function");
 
 const NO_BIGINT = "sqlite3 binds a BigInt as NULL";
 /** The sqlite package, whose all() answers through a promise. */
 export const sqlitePackage: Driver<"sqlite"> = {
+  dialect: "sqlite",
   label: "a sqlite package database",
-  run: (c, q, bound) => (typeof c.getDatabaseInstance === "function" && typeof c.unsafe !== "function" && typeof c.execute !== "function" && !isTurso(c) ? c.all(sent(q, bound.text), numbers(q, bound, NO_BIGINT)).then((rows: unknown[]) => read(q, rows, () => undefined)) : undefined),
+  is: (c) => typeof c.getDatabaseInstance === "function",
+  run: async (c, q, bound) => read(q, await c.all(sent(q, bound.text), numbers(q, bound, NO_BIGINT)), () => undefined),
 };
 
 /** sqlite3, whose all() answers through a callback. */
 export const sqlite3: Driver<"sqlite"> = {
+  dialect: "sqlite",
   label: "a sqlite3 database",
+  is: (c) => typeof c.all === "function" && typeof c.each === "function" && typeof c.getDatabaseInstance !== "function",
   run(c, q, bound) {
-    if (typeof c.getDatabaseInstance === "function" || typeof c.all !== "function" || typeof c.exec !== "function" || typeof c.unsafe === "function" || typeof c.execute === "function" || isTurso(c)) return undefined;
     const values = numbers(q, bound, NO_BIGINT);
     return new Promise<unknown[]>((resolve, reject) => c.all(sent(q, bound.text), values, (error: Error | null, rows: unknown[]) => (error ? reject(error) : resolve(rows)))).then((rows) => read(q, rows, () => undefined));
   },
@@ -290,16 +278,19 @@ export const sqlite3: Driver<"sqlite"> = {
 
 /** Bun.sql over SQLite. */
 export const bunSqlite: Driver<"sqlite"> = {
+  dialect: "sqlite",
   label: "a Bun.sql client",
-  run: (c, q, bound) => (typeof c.unsafe === "function" && !isTurso(c) ? c.unsafe(sent(q, bound.text), bound.values).then((rows: unknown[]) => read(q, rows, () => undefined)) : undefined),
+  is: (c) => typeof c.unsafe === "function" && typeof c.commitDistributed === "function",
+  run: async (c, q, bound) => read(q, await c.unsafe(sent(q, bound.text), bound.values), () => undefined),
 };
 
 /** Effect SQL's SQLite clients, as effect(query, params) from reylo/effect passes them (src/effect.ts). */
 export const effectSqlite: Driver<"sqlite"> = {
+  dialect: "sqlite",
   label: "the client effect(query, params) from reylo/effect passes",
+  is: (c) => EFFECT_SQL in c,
   run(c, q, bound) {
-    const effect = (c as unknown as Partial<EffectSql>)[EFFECT_SQL];
-    if (effect?.dialect !== "sqlite") return undefined;
+    const effect = (c as unknown as EffectSql)[EFFECT_SQL] as Extract<EffectSql[typeof EFFECT_SQL], { dialect: "sqlite" }>;
     if (effect.driver === "d1") finite(q, bound, "which D1 sends as null: pass a finite number, or run the statement on another SQLite driver.");
     const values = effect.driver === "d1" || effect.driver === "sqlite-do" ? numbers(q, bound, effect.driver === "d1" ? "D1 binds no BigInt" : "A Durable Object's SQL storage binds no BigInt") : bound.values;
     return effect.raw(sent(q, bound.text), values).then((r: any) => (Array.isArray(r) ? read(q, r, () => undefined, effect.exact) : Array.isArray(r?.rows) ? libsqlRows(q, r) : read(q, r?.results ?? [], () => undefined, effect.exact)));

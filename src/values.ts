@@ -29,7 +29,6 @@
 // reached through `globalThis` where one exists.
 import { asList, bareName, holdsWholeArrays, isMysqlSet, namedFields, type EngineType } from "./engine-type.ts";
 import { validate } from "./json-schema.ts";
-import type { AnyClient, QueryModule } from "./execute.ts";
 import { lastOfEach } from "./row.ts";
 
 export type Dialect = "postgres" | "mysql" | "sqlite" | "clickhouse" | "sqlserver";
@@ -1430,53 +1429,10 @@ export const readBytes: Decoder = bytea;
 export const readVector: Decoder = (x) => JSON.parse(x);
 export const readSet: Decoder = (x) => members(x);
 
-/** The kinds whose text is not the value itself, each read by its own reader (`allReaders`). */
-export const READ_KINDS = /^(?:bool|int|float|int8|date|timestamp|timestamptz|interval|json|bytes|vector|set)$/;
+/** Every reader, by kind: a kind left out is read as its text. */
+export const allReaders: Readonly<Partial<Record<Kind, Decoder>>> = /* @__PURE__ */ Object.freeze({ bool: readBool, int: readNumber, float: readNumber, int8: readInt8, date: readDate, timestamp: readTimestamp, timestamptz: readTimestamptz, interval: readInterval, json: readJson, bytes: readBytes, vector: readVector, set: readSet });
 
-/** Readers by kind: each kind whose text is not its value, with its reader. A kind left out is read as its text. */
-export type Readers = Readonly<Partial<Record<Kind, Decoder>>>;
-
-/** Every reader, by kind, which `defineQuery` passes and a module that reads none of them never names. */
-export const allReaders: Readers = { bool: readBool, int: readNumber, float: readNumber, int8: readInt8, date: readDate, timestamp: readTimestamp, timestamptz: readTimestamptz, interval: readInterval, json: readJson, bytes: readBytes, vector: readVector, set: readSet };
-
-/** The export of each reader, by its kind, which a module imports (src/loader.ts). */
-export const READER_EXPORTS: Readonly<Record<string, string>> = { bool: "readBool", int: "readNumber", float: "readNumber", int8: "readInt8", date: "readDate", timestamp: "readTimestamp", timestamptz: "readTimestamptz", interval: "readInterval", json: "readJson", bytes: "readBytes", vector: "readVector", set: "readSet" };
-
-/**
- * The readers the queries of this process passed, by kind: a define function installs each
- * query's, so that a value of a kind no query declares (a column a migration added under
- * `select *`) is read as its text, as one no reader names is.
- */
-const readers: Record<Kind, Decoder> = {};
-
-/** A query's readers, for every query of the process (src/index.ts, `define`). */
-export function installReaders(r: Readers): void {
-  // Each kind has one reader for the process: the first query's, which every module's is.
-  for (const [kind, reader] of Object.entries(r)) if (reader && !(kind in readers)) readers[kind] = reader;
-}
-
-/** The readers installed for the process, by kind. */
-export const installedReaders = (): Readers => readers;
-
-/** The kinds a kind holds a scalar of: itself, an array's or a whole array's elements, a row value's fields, a range's bounds, and an either's members. */
-export function scalarKinds(kind: Kind, into = new Set<Kind>()): Set<Kind> {
-  const whole = wholeArrayKind(kind);
-  if (whole !== undefined) return scalarKinds(whole, into);
-  if (kind.endsWith("[]")) return scalarKinds(elementKind(kind), into);
-  if (isRowKind(kind)) {
-    for (const [, k] of rowFields(kind)) scalarKinds(k, into);
-    return into;
-  }
-  if (isRangeKind(kind) || isMultirangeKind(kind)) return scalarKinds(subtypeKind(kind), into);
-  if (kind.includes("|")) {
-    for (const k of kind.split("|")) scalarKinds(k, into);
-    return into;
-  }
-  into.add(kind);
-  return into;
-}
-
-/** Postgres's kinds whose readers come with its rarer types (`postgresTypes`): the geometric types, hstore and money. */
+/** Postgres's rarer scalar types: the geometric types, hstore and money. */
 type RareKind = Geometric | "hstore" | "money";
 const RARE_DECODERS: Readonly<Record<RareKind, Decoder>> = {
   money,
@@ -1695,28 +1651,11 @@ export function textDecoder(kind: Kind, delim = ",", exact = false): Decoder {
     const element = textDecoder(elementKind(kind), delim, exact);
     // An array of whole arrays, or of JSON, which may be arrays themselves: only the text tells its levels from its elements'.
     if (wholeArrayKind(elementKind(kind)) !== undefined || elementKind(kind) === "json") return (x) => recordDepth(x, parseArray(x, element, delim));
-    return isRowKind(elementKind(kind)) && delim === "," ? rare(kind, (types) => types.rowsDecoder(element)) : (x) => parseArray(x, element, delim);
+    return isRowKind(elementKind(kind)) && delim === "," ? rowsDecoder(element) : (x) => parseArray(x, element, delim);
   }
-  if (isRareKind(kind)) return rare(kind, (types) => types.decoder(kind));
+  if (isRareKind(kind)) return rareDecoder(kind);
   if (exact && kind === "json") return exactJson;
-  // A kind with a reader no query of the process has installed yet is looked up again as it reads:
-  // a decoder built for a result's type, which a driver's table keeps by oid, would otherwise read
-  // its text for good, past the module a later import defines.
-  const reader = readers[kind];
-  if (reader) return reader;
-  return READ_KINDS.test(kind) ? (x) => (readers[kind] ?? identity)(x) : identity;
-}
-
-/**
- * A decoder of Postgres's rarer types, `of` the installed ones; where none are installed yet, taken
- * from them on the first value it reads, and refused then if there are still none. Building one
- * never throws: a driver's table of every built-in type's decoder (PGlite's, pg's) is built for
- * statements that read none of them.
- */
-function rare(kind: Kind, of: (types: PostgresTypes) => Decoder): Decoder {
-  if (installed) return of(installed);
-  let decode: Decoder | undefined;
-  return (x) => (decode ??= of(postgresTypesFor(kind)))(x);
+  return allReaders[kind] ?? identity;
 }
 
 /** The text decoder of a kind of Postgres's rarer types (`isRareKind`). */
@@ -1734,45 +1673,11 @@ export function rareDecoder(kind: Kind): Decoder {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Postgres's rarer types: row values, ranges and multiranges, the geometric types, hstore and
-// money. A build step's module passes them,
-// `postgresTypes` from "reylo" (src/postgres-types.ts), where its statement reads or binds one, and
-// its define function installs them, so that an app none of whose statements holds one bundles
-// none of their readers and writers. They are installed once for the process rather than handed
-// down with each query, since every driver's path reads values by kind alone.
+// Postgres's rarer types: row values, ranges and multiranges, the geometric types, hstore and money.
 
 /** A kind of Postgres's rarer types, itself and not in an array's elements: a row value, a range, a multirange, a geometric type, an hstore or a money. */
 export const isRareKind = (kind: Kind): boolean => isRowKind(kind) || isRangeKind(kind) || isMultirangeKind(kind) || RARE_KIND.test(kind);
 const RARE_KIND = /^(?:point|line|lseg|box|path|polygon|circle|hstore|money)$/;
-
-/** Whether a kind holds one of Postgres's rarer types anywhere: in its elements, a row value's fields, or a range's bounds. What the module a build step writes imports them for (src/loader.ts). */
-export const holdsRareKind = (kind: Kind): boolean => /\(|range:|\b(?:point|line|lseg|box|path|polygon|circle|hstore|money)\b/.test(kind);
-
-/** Postgres's rarer types' readers and writers, `postgresTypes` (src/postgres-types.ts). */
-export type PostgresTypes = {
-  readonly decoder: (kind: Kind) => Decoder;
-  readonly rowsDecoder: (element: Decoder) => Decoder;
-  readonly literal: (t: EngineType, v: unknown, fail: (message: string) => never) => string;
-  readonly hstoreText: (v: object, fail: (message: string) => never) => string;
-  /** The check that a session writes a `money` in the C locale's form, before a statement with a `money` parameter, `name`, runs. */
-  readonly checkMoney: (c: AnyClient, query: QueryModule<"postgres">, name: string) => Promise<void>;
-  /** Each declared row value's kind with the fields of each named row type it holds in their live order, by one catalog query per client (src/decode.ts, `liveRowKind`); `oids`, the type each one's result gave it, where known. */
-  readonly liveRowKinds: (key: object, kinds: readonly Kind[], load: (sql: string) => Promise<(string | null)[][]>, oids?: readonly (number | undefined)[]) => Promise<Kind[]>;
-};
-
-let installed: PostgresTypes | undefined;
-
-/** Postgres's rarer types for every query of the process, as a define function is handed them. */
-export function installPostgresTypes(types: PostgresTypes): void {
-  installed = types;
-}
-
-/** Postgres's rarer types, which a value of `kind` needs; refused where no query installed them, naming the query's file where it is known. */
-export function postgresTypesFor(kind: Kind, source?: string): PostgresTypes {
-  if (installed) return installed;
-  const base = kind.replace(/(?:\[\])+$/, "");
-  throw stale(source, `postgresTypes, which reads and writes a Postgres ${isRowKind(base) ? "row value" : isRangeKind(base) ? "range" : isMultirangeKind(base) ? "multirange" : base}`);
-}
 
 // ---------------------------------------------------------------------------------------------
 // The value of each kind from whatever a driver decoded it to: for the drivers that take no
@@ -1783,15 +1688,6 @@ export function postgresTypesFor(kind: Kind, source?: string): PostgresTypes {
 
 /** Why a value cannot be given its kind: Reylo's error, naming the column. */
 export class DecodeError extends TypeError {}
-
-/**
- * The error of a query whose module doesn't pass a piece of the run time its statement needs,
- * which every build step writes: a module an earlier reylo wrote, or a query defined by hand with
- * a dialect's own define function rather than `defineQuery`, which passes every piece.
- */
-export function stale(source: string | undefined, needs: string): TypeError {
-  return new TypeError(`${source ? `${source}: ` : ""}This query needs ${needs}, which its module doesn't pass: build it again with this version of reylo (reylo generate:typescript writes the files it wrote), or define it by hand with defineQuery.`);
-}
 
 /** Why a parameter's value cannot be bound: Reylo's error, naming the parameter. */
 export class ParameterError extends TypeError {}

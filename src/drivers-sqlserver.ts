@@ -14,7 +14,7 @@
 //
 // Its dates and times come back as Dates read in UTC (the pool's `options.useUTC`, on by default)
 // and become their text, to the column's scale.
-import type { AnyClient } from "./execute.ts";
+import type { AnyClient } from "./definition.ts";
 import { rowOf } from "./row.ts";
 import { readBigInteger, readDecimal } from "./sqlserver-values.ts";
 import { moves, refuseAt, rowsOf, sent, type Bound, type Driver, type Statement } from "./statement.ts";
@@ -34,12 +34,6 @@ export type Declared = readonly [type: string, size?: number | undefined, scale?
 type Types = Readonly<Record<string, ((...args: number[]) => unknown) | undefined>> & { readonly MAX?: number };
 type Column = { name: string; type?: { declaration?: string }; scale?: number };
 
-/** The request a statement runs on: a pool's or a transaction's new one, or a request itself. */
-export function requestOf(c: AnyClient): AnyClient | undefined {
-  if (typeof c.input === "function" && typeof c.query === "function" && typeof c.batch === "function") return c;
-  return typeof c.request === "function" && (typeof c.connect === "function" || typeof c.begin === "function") ? c.request() : undefined;
-}
-
 /** A request's answer, its rows buffered and read by place whatever the pool's defaults. */
 async function ask(request: AnyClient, text: string): Promise<any> {
   const { stream, arrayRowMode } = request;
@@ -56,11 +50,10 @@ const utf8Length = (s: string) => new TextEncoder().encode(s).length;
 
 /** `mssql`'s driver on the `TYPES` of the app's own `mssql`. */
 export const mssql = (types: Types): Driver<"sqlserver"> => ({
-  label: "an mssql pool, transaction or request",
-  run(c, q, bound) {
-    const request = requestOf(c);
-    return request && onMssql(types, c, request, q, bound);
-  },
+  dialect: "sqlserver",
+  label: "an mssql ConnectionPool or Transaction",
+  is: (c) => typeof c.request === "function" && (typeof c.connect === "function" || typeof c.begin === "function"),
+  run: (c, q, bound) => onMssql(types, c, c.request(), q, bound),
 });
 
 async function onMssql(types: Types, c: AnyClient, request: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
@@ -188,15 +181,13 @@ function floatKeeps(text: string, [type, , declared = 0]: Declared): boolean {
 const exact = /* @__PURE__ */ new WeakMap<object, Promise<boolean>>();
 /** Whether the tedious of the pool `c` runs on reads a decimal as its text, which the version that writes one exactly also adds: asked once a pool. */
 function writesDecimals(c: AnyClient): Promise<boolean> {
-  const on = typeof c.request === "function" ? c : c.parent;
-  if (typeof on?.request !== "function") return Promise.resolve(false);
-  let pool = on;
+  let pool = c;
   while (pool.parent) pool = pool.parent;
   let known = exact.get(pool);
   if (!known) {
     known = (async () => {
       try {
-        return typeof (await ask(on.request(), "select cast(1.5 as decimal(2, 1)) as d"))?.recordset?.[0]?.[0] === "string";
+        return typeof (await ask(c.request(), "select cast(1.5 as decimal(2, 1)) as d"))?.recordset?.[0]?.[0] === "string";
       } catch {
         exact.delete(pool);
         return false;

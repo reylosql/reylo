@@ -29,7 +29,12 @@
 
 import { Cause, Effect, Exit, Fiber, Option, type Context, type Scope, type Semaphore } from "effect";
 import { SqlClient, SqlError, Statement } from "effect/sql";
-import { EFFECT_SQL, type Dialect, type EffectSql } from "./execute.ts";
+import { adapt } from "./adapter.ts";
+import { EFFECT_SQL, type AnyClient, type Dialect, type EffectSql } from "./definition.ts";
+import { mysql2 } from "./drivers-mysql.ts";
+import { effectPostgres } from "./drivers-postgres.ts";
+import { effectSqlite } from "./drivers-sqlite.ts";
+import type { Driver } from "./statement.ts";
 import type { Cardinality, Materialize, ParamsArg, Query } from "./index.ts";
 
 /** An Effect SQL connection, as each client's own class implements one. */
@@ -57,7 +62,7 @@ const DRIVERS: { readonly [D in Dialect]: readonly string[] } = {
  * is a defect, as it rejects `.try()`.
  */
 export function effect<Params, Row, C extends Cardinality, D extends Dialect>(query: Query<Params, Row, C, D>, ...[params]: ParamsArg<Params>): Effect.Effect<Materialize<Row, C>, SqlError.SqlError, SqlClient.SqlClient> {
-  const args = [params] as ParamsArg<Params>;
+  const run = (driver: Driver, client: unknown): Promise<Materialize<Row, C>> => adapt({ driver, readError: () => undefined }, client as AnyClient).run(query, params);
   return Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const drivers = DRIVERS[query.dialect];
@@ -66,9 +71,9 @@ export function effect<Params, Row, C extends Cardinality, D extends Dialect>(qu
     }
     if (query.dialect === "mysql") {
       return yield* onConnection(sql, (conn) => {
-        const mysql2 = conn.conn;
-        if (mysql2 == null || typeof mysql2.promise !== "function" || conn.permit === undefined) return Effect.die(new TypeError(`reylo cannot reach mysql2's connection on this Effect MySQL client: it runs on the PoolConnection @effect/sql-mysql2 keeps on its connection's conn, under its permit.`));
-        return onMysql(sql, conn as Required<MysqlConnection>, () => query.run(mysql2 as never, ...args));
+        const own = conn.conn;
+        if (own == null || typeof own.promise !== "function" || conn.permit === undefined) return Effect.die(new TypeError(`reylo cannot reach mysql2's connection on this Effect MySQL client: it runs on the PoolConnection @effect/sql-mysql2 keeps on its connection's conn, under its permit.`));
+        return onMysql(sql, conn as Required<MysqlConnection>, () => run(mysql2, own));
       });
     }
     // A failed statement rejects with the `SqlError` Effect's client raised, classified by Effect.
@@ -76,9 +81,9 @@ export function effect<Params, Row, C extends Cardinality, D extends Dialect>(qu
     if (query.dialect === "postgres") {
       const pg = sql as SqlClient.SqlClient & Partial<PgText>;
       if (typeof pg.queryTextValues !== "function") return yield* Effect.die(new TypeError(`reylo cannot read this Effect Postgres client's results: it decodes each value itself from the server's text, which @effect/sql-pg's queryTextValues() hands over, and this version of @effect/sql-pg has none. Update @effect/sql-pg.`));
-      return yield* settle(context, (start) => query.run(postgresClient(pg as PgText & object, start) as never, ...args));
+      return yield* settle(context, (start) => run(effectPostgres, postgresClient(pg as PgText & object, start)));
     }
-    return yield* settle(context, (start) => query.run(sqliteClient(sql, start) as never, ...args));
+    return yield* settle(context, (start) => run(effectSqlite, sqliteClient(sql, start)));
   });
 }
 

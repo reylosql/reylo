@@ -1,7 +1,7 @@
 // A SQLite query defined by its columns' kinds and its parameters' types, resolved to the readers
 // and writers a build step's module names outright (src/sqlite-values.ts): what `defineQuery`
 // runs, and a module or a file an earlier reylo wrote.
-import type { Inputs, QueryModule } from "./execute.ts";
+import type { Inputs, QueryDefinition } from "./definition.ts";
 import { membersOf, type EngineType } from "./engine-type.ts";
 import { resolved } from "./resolve.ts";
 import { classReader, readBigInteger, readDocument, readInteger, readText, readTruth, writeBigInteger, writeDocument, writeInteger, writeValue } from "./sqlite-values.ts";
@@ -9,7 +9,7 @@ import type { Read, Statement, Write } from "./statement.ts";
 import { exactJson, holdsDecimal, numbersInJson, type Kind } from "./values.ts";
 import { writeBytes, writeWallClock } from "./writers.ts";
 
-type Module = QueryModule<"sqlite">;
+type Module = QueryDefinition<"sqlite">;
 
 const READERS: Readonly<Record<Kind, Read>> = { int: readInteger, int8: readBigInteger, text: readText, bool: readTruth, json: readDocument };
 
@@ -48,12 +48,12 @@ function writerOf(input: Inputs[string]): Write {
   return kind === "int8" ? writeBigInteger : integersOnly(input.type) ? writeInteger : writeValue;
 }
 
-/** The statement `q` defines, run on `drivers`. */
-export function resolveSqlite(q: Module, drivers: Statement<"sqlite">["drivers"]): Statement<"sqlite"> {
+/** The statement `q` defines. */
+export function resolveSqlite(q: Module): Statement<"sqlite"> {
   const { columns } = q;
   return {
     // A query defined by hand without its parameters' types binds each value as it is given.
-    ...resolved(q, drivers, { writerOf, json: writeDocument, untyped: (v, n, b) => (typeof v === "boolean" ? v : writeValue(v, n, b)) }),
+    ...resolved(q, { writerOf, json: writeDocument, untyped: (v, n, b) => (typeof v === "boolean" ? v : writeValue(v, n, b)) }),
     read: columns?.map((_, i) => readerOf(q, i)),
     untyped: columns ? undefined : classReader("unknown"),
     ...(!columns?.length || columns.some(([, kind]) => kind === "unknown" || kind === "int|float" || kind.split("|").includes("int8")) ? { bigints: 1 as const } : {}),

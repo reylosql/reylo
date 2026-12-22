@@ -1,0 +1,46 @@
+// reylo/mssql: the mssql package over tedious, for SQL Server.
+// @ts-ignore -- the app's own package, which Reylo does not depend on
+import sql from "mssql";
+import { adapt, between, type Kind } from "../adapter.ts";
+import type { Transaction } from "../adapter-types.ts";
+import { mssql as driver } from "../drivers-sqlserver.ts";
+import type { AnyClient } from "../definition.ts";
+import { readSqlserverError as readError } from "../query-error.ts";
+
+/** An `mssql` ConnectionPool or Transaction. */
+export type Client = { request(): unknown } & ({ connect(...args: any[]): unknown } | { begin(...args: any[]): unknown });
+
+let savepoints = 0;
+const say = (c: AnyClient) => (text: string) => c.request().batch(text);
+const kind: Kind = {
+  driver: driver((sql as { TYPES: never }).TYPES),
+  readError,
+  pool: (c) => typeof c.transaction === "function",
+  async begin(c, f, gone) {
+    if (typeof c.transaction !== "function") return kind.nest!(c, f, gone);
+    const tx = c.transaction();
+    await tx.begin();
+    return between((sql) => tx[sql](), [undefined, "commit", "rollback"], () => f(tx), gone, () => {});
+  },
+  // A savepoint of SQL Server's has no release: it ends with the transaction.
+  nest(c, f, gone) {
+    const name = `reylo_${++savepoints}`;
+    return between(say(c), [`save transaction ${name}`, undefined, `rollback transaction ${name}`], () => f(c), gone);
+  },
+  // Some errors undo the whole transaction, which the package marks on it.
+  lost: (c) => (c._aborted ? 2 : 0),
+};
+
+/** Reylo on an `mssql` pool. */
+export interface Reylo extends Transaction<"sqlserver"> {}
+export type { Transaction };
+
+/**
+ * Runs queries on an `mssql` pool:
+ *
+ * ```ts
+ * const db = reylo(await sql.connect(process.env.DATABASE_URL));
+ * const user = await db.run(getUser, { id: 1 });
+ * ```
+ */
+export const reylo = (client: Client): Reylo => adapt(kind, client as never);

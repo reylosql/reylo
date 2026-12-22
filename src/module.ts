@@ -1,14 +1,12 @@
-// What a module a build step writes imports (src/loader.ts): its dialect's define function and the
-// pieces of the run time its statement uses, each its own export, so that an app's bundle holds the
-// ones its statements use and no other. Nothing here is for an app to call: a query defined by
-// hand uses `defineQuery` from "reylo", which passes every piece.
-export { definePostgresQuery, defineMysqlQuery, defineSqliteQuery, defineClickhouseQuery, defineSqlserverQuery } from "./query.ts";
+// What a module a build step writes imports: the maker of its query, and the pieces of the run time
+// its statement uses, each its own export, so that an app's bundle holds the ones its statements
+// use and no other. Nothing here is for an app to call.
+import type { Dialect, QueryDefinition } from "./definition.ts";
+import { defineQuery } from "./query.ts";
+
+const define = <D extends Dialect>(dialect: D) => (def: any) => defineQuery({ ...(def as QueryDefinition<D>), dialect });
+export const definePostgresQuery = define("postgres"), defineMysqlQuery = define("mysql"), defineSqliteQuery = define("sqlite"), defineClickhouseQuery = define("clickhouse"), defineSqlserverQuery = define("sqlserver");
 export { checks } from "./checks.ts";
 export { codecRuntime } from "./codecs.ts";
-export { postgresTypes } from "./postgres-types.ts";
-export { numbersInJson as jsonNumbers, writeJson as jsonWriter, withinDimensions as arrayDimensions, readBool, readNumber, readInt8, readDate, readTimestamp, readTimestamptz, readInterval, readJson, readBytes, readVector, readSet } from "./values.ts";
-export { knexDriver } from "./execute.ts";
-export { checkTime as timeCheck, checkBinary as binaryCheck, checkNonFinite as nonFiniteCheck } from "./value-checks.ts";
-export { effectDriver, slonikDriver, drizzlePostgresDriver, pgPromiseDriver, pgliteDriver, pgDriver, neonDriver, postgresJsDriver, bunPostgresDriver } from "./decode.ts";
-export { bunMysqlDriver, mariadbDriver, mysql2Driver, planetscaleDriver } from "./decode-mysql.ts";
-export { effectSqliteDriver, durableObjectDriver, sqliteWasmDriver, sqlJsDriver, syncSqliteDriver, bunSqliteDriver, libsqlDriver, tursoDriver, sqlitePackageDriver, sqlite3Driver, d1Driver } from "./decode-sqlite.ts";
+const none = undefined;
+export { none as postgresTypes, none as jsonNumbers, none as jsonWriter, none as arrayDimensions, none as readBool, none as readNumber, none as readInt8, none as readDate, none as readTimestamp, none as readTimestamptz, none as readInterval, none as readJson, none as readBytes, none as readVector, none as readSet, none as knexDriver, none as timeCheck, none as binaryCheck, none as nonFiniteCheck, none as effectDriver, none as slonikDriver, none as drizzlePostgresDriver, none as pgPromiseDriver, none as pgliteDriver, none as pgDriver, none as neonDriver, none as postgresJsDriver, none as bunPostgresDriver, none as bunMysqlDriver, none as mariadbDriver, none as mysql2Driver, none as planetscaleDriver, none as effectSqliteDriver, none as durableObjectDriver, none as sqliteWasmDriver, none as sqlJsDriver, none as syncSqliteDriver, none as bunSqliteDriver, none as libsqlDriver, none as tursoDriver, none as sqlitePackageDriver, none as sqlite3Driver, none as d1Driver };

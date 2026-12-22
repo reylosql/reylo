@@ -1,7 +1,7 @@
 // A MySQL query defined by its columns' kinds and its parameters' types, resolved to the readers
 // and writers a build step's module names outright (src/mysql-values.ts): what `defineQuery` runs.
 import { DATE, DATETIME, GEOMETRY, JSON_TYPE, LONGLONG } from "./drivers-mysql.ts";
-import type { Inputs, QueryModule } from "./execute.ts";
+import type { Inputs, QueryDefinition } from "./definition.ts";
 import { bareName, isMysqlBits, isMysqlSet, membersOf } from "./engine-type.ts";
 import { bitWriter, readBigInteger, readDocument, readFloats, readGeometry, readLabel, readSet, readTimestamp, readTruth, setWriter, writeAny, writeDocument, writeInteger, writeValue, writeVector } from "./mysql-values.ts";
 import { resolved } from "./resolve.ts";
@@ -9,7 +9,7 @@ import type { Read, Statement, Write } from "./statement.ts";
 import { exactJson, holdsDecimal, numbersInJson, type Kind } from "./values.ts";
 import { writeBytes, writeWallClock } from "./writers.ts";
 
-type Module = QueryModule<"mysql">;
+type Module = QueryDefinition<"mysql">;
 
 const READERS: Readonly<Record<Kind, Read>> = { int8: readBigInteger, bool: readTruth, timestamp: readTimestamp, json: readDocument, set: readSet, enum: readLabel, "float[]": readFloats, geometry: readGeometry };
 /** The columns a driver is told the type of, by kind. */
@@ -53,10 +53,10 @@ function writerOf({ type, kind }: Inputs[string]): Write {
   return writeValue;
 }
 
-/** The statement `q` defines, run on `drivers`. */
-export function resolveMysql(q: Module, drivers: Statement<"mysql">["drivers"]): Statement<"mysql"> {
+/** The statement `q` defines. */
+export function resolveMysql(q: Module): Statement<"mysql"> {
   return {
-    ...resolved(q, drivers, { writerOf, json: writeDocument, untyped: writeAny }),
+    ...resolved(q, { writerOf, json: writeDocument, untyped: writeAny }),
     read: q.columns?.map((_, i) => readerOf(q, i)),
     oids: q.columns?.map(([, kind]) => TYPES[kind] ?? (/\bint8\|/.test(`${kind}|`) && kind !== "int8" ? LONGLONG : undefined)),
     sqlMode: q.sqlMode,

@@ -7,7 +7,7 @@
 // Nothing here changes a value: a value the database would round, truncate or read in a zone
 // nobody chose is refused.
 import { asList, holdsWholeArrays, isMysqlBits, namedFields, type EngineType, type JsonSchema } from "./engine-type.ts";
-import type { Marks } from "./execute.ts";
+import type { Marks } from "./definition.ts";
 import { validate, withDefaults } from "./json-schema.ts";
 import { bitsInteger, columnKind, delimiterOf, describe, given, hstoreText, isLevel, ParameterError, postgresInterval, postgresLiteral, postgresYear, RawJson as Raw, vectorText, writeJson, zoned } from "./values.ts";
 

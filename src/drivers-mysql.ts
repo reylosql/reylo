@@ -7,7 +7,7 @@ import { columnNames, moves, refuseAt, rowsOf, sent, take, type Bound, type Driv
 import { inTurn } from "./turns.ts";
 import { DecodeError, utf8 } from "./values.ts";
 import { readBigInteger, readDocument, readTimestamp } from "./mysql-values.ts";
-import type { AnyClient } from "./execute.ts";
+import type { AnyClient } from "./definition.ts";
 
 type Q = Statement<"mysql">;
 
@@ -61,13 +61,14 @@ export const promised = (c: AnyClient): AnyClient => (typeof c.promise === "func
 /** The app's settings, where mysql2 shows them. */
 export const settings = (m: AnyClient): Record<string, any> | undefined => m.pool?.config?.connectionConfig ?? m.connection?.config;
 
+export const isMysql2 = (c: AnyClient) => typeof c.execute === "function" && typeof c.query === "function" && typeof c.batch !== "function";
+
 /** mysql2's pools and connections, from its promise and its callback API. */
 export const mysql2: Driver<"mysql"> = {
+  dialect: "mysql",
   label: "a mysql2 pool or connection",
-  run(c, q, bound) {
-    const m = promised(c);
-    return typeof m.execute === "function" && typeof m.query === "function" && typeof m.batch !== "function" && typeof m.unsafe !== "function" ? onMysql2(m, q, bound) : undefined;
-  },
+  is: isMysql2,
+  run: (c, q, bound) => onMysql2(promised(c), q, bound),
 };
 
 async function onMysql2(m: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
@@ -135,10 +136,13 @@ const mariadbValue = (v: unknown): unknown => {
 
 /** mariadb's pools and connections, from its promise and its callback API. */
 export const mariadb: Driver<"mysql"> = {
+  dialect: "mysql",
   label: "a mariadb pool or connection",
+  is(c) {
+    if (isMariadb(c) && typeof c.execute !== "function") throw new TypeError("This mariadb has no execute(): Reylo takes mariadb 3 or later, or an earlier one through reylo/mariadb-hyperdrive, which writes each value into the statement.");
+    return isMariadb(c);
+  },
   run(c, q, bound) {
-    if (!isMariadb(c)) return undefined;
-    if (typeof c.execute !== "function") throw new TypeError("This mariadb has no execute(): Reylo takes mariadb 3 or later, or an earlier one through reylo/mariadb-hyperdrive, which writes each value into the statement.");
     const run = async () => {
       try {
         return mariadbRows(q, await answer((done) => c.execute(mariadbOptions(c, q, sent(q, bound.text)), bound.values.map(mariadbValue), done)), true);
@@ -156,9 +160,10 @@ export const mariadb: Driver<"mysql"> = {
 
 /** @planetscale/database's Client, Connection and transaction, whose execute() writes each value into the statement at the placeholders its own scan finds. */
 export const planetscale: Driver<"mysql"> = {
-  label: "a @planetscale/database client or connection",
+  dialect: "mysql",
+  label: "a @planetscale/database client, connection or transaction",
+  is: (c) => typeof c.execute === "function" && typeof c.query !== "function",
   run(c, q, bound) {
-    if (typeof c.execute !== "function" || typeof c.query === "function" || typeof c.promise === "function" || typeof c.unsafe === "function") return undefined;
     // It reads every string as a session of the default sql_mode does: under another, it could write a value where the build found a string.
     if (q.sqlMode && bound.values.length && (!q.sqlMode.backslashEscapes || q.sqlMode.ansiQuotes)) throw new Error("This statement's strings were read under a sql_mode with NO_BACKSLASH_ESCAPES or ANSI_QUOTES when it was built, and @planetscale/database reads them without either, so it could write a value inside a string. Build against a server whose sql_mode has neither, or run the statement through mysql2.");
     // It writes an array as a list of values.
@@ -182,8 +187,10 @@ const castPlanetscale = (f: { type: string; charset?: number }, v: string | null
 
 /** Bun.sql over MySQL, which converts the values itself, a date to a Date and a document to its value. */
 export const bunMysql: Driver<"mysql"> = {
+  dialect: "mysql",
   label: "a Bun.sql client",
-  run: (c, q, bound) => (typeof c.unsafe === "function" ? onBun(c, q, bound) : undefined),
+  is: (c) => typeof c.unsafe === "function" && typeof c.commitDistributed === "function",
+  run: onBun,
 };
 
 async function onBun(c: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {

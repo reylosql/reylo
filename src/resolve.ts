@@ -2,7 +2,7 @@
 // functions a build step's module names outright (src/statement.ts): the half every database
 // shares. Each database's own (src/resolve-*.ts) gives the readers of its columns and the writers
 // of its parameters.
-import type { Dialect, Inputs, QueryModule } from "./execute.ts";
+import type { Dialect, Inputs, QueryDefinition } from "./definition.ts";
 import { rowOf } from "./row.ts";
 import { required, type Param, type Statement, type Write } from "./statement.ts";
 import { ParameterError } from "./values.ts";
@@ -11,8 +11,7 @@ import { ParameterError } from "./values.ts";
 export type Writers = { writerOf(input: Inputs[string]): Write | undefined; readonly json: Write; readonly untyped?: Write };
 
 /** A parameter's place among the statement's, with every check its type asks for around the writer of its value. */
-function paramOf(q: QueryModule, name: string, { writerOf, json, untyped }: Writers): Param {
-  if (q.fixed !== undefined && Object.hasOwn(q.fixed, name)) return [name, 1, q.inputs?.[name] && writerOf(q.inputs[name]!), q.fixed[name]];
+function paramOf(q: QueryDefinition, name: string, { writerOf, json, untyped }: Writers): Param {
   const input = q.inputs?.[name];
   if (input === undefined) return [name, 1, untyped];
   const { type, schema, codec, members, cast } = input;
@@ -61,8 +60,8 @@ function paramOf(q: QueryModule, name: string, { writerOf, json, untyped }: Writ
 
 const COUNT = { none: 0, one: 1, maybeOne: 2, many: undefined } as const;
 
-/** The statement `q` defines but for its columns' readers, run on `drivers`. */
-export function resolved<D extends Dialect>(q: QueryModule<D>, drivers: Statement<D>["drivers"], writers: Writers): Statement<D> {
+/** The statement `q` defines but for its columns' readers. */
+export function resolved<D extends Dialect>(q: QueryDefinition<D>, writers: Writers): Statement<D> {
   const { columns, order = q.params } = q;
   // A name used again is bound at each of its places, with the value of its first.
   const first = new Map<string, number>();
@@ -75,12 +74,12 @@ export function resolved<D extends Dialect>(q: QueryModule<D>, drivers: Statemen
       const at = first.get(name);
       if (at !== undefined) return at;
       first.set(name, i);
-      return paramOf(q as QueryModule, name, writers);
+      return paramOf(q as QueryDefinition, name, writers);
     }),
+    ...(columns && (q.value || new Set(columns.map(([name]) => name)).size < columns.length) && { names: columns.map(([name]) => name) }),
     row: columns && (q.value ? (v) => v[0] : (q.row ?? rowOf(columns.map(([name]) => name)))),
     count: COUNT[q.cardinality ?? "many"],
     ...(q.readOnly ? { readOnly: 1 as const } : {}),
-    drivers,
     key: q.key,
     ...(q.ordered ? { ordered: 1 as const } : {}),
     outer: q.outer,

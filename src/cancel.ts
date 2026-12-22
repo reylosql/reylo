@@ -1,5 +1,5 @@
 // A statement under way, and the app's signal that cancels it.
-import type { AbortSignal } from "./execute.ts";
+import type { AbortSignal } from "./definition.ts";
 
 /**
  * `running`, with `cancel` run once if `signal` aborts before it settles: the driver's own way of
@@ -29,4 +29,36 @@ export function whileRunning<T>(running: Promise<T>, signal: AbortSignal | undef
       throw error;
     },
   );
+}
+
+/**
+ * A connection a pool or a wrapper hands out, waited for no longer than `signal` lasts: aborted
+ * first, it rejects with the signal's reason, and the connection, once it comes, goes straight back
+ * through `giveBack`, having run nothing.
+ */
+export function checkedOut<T>(getting: PromiseLike<T>, signal: AbortSignal | undefined, giveBack: (connection: T) => unknown): Promise<T> {
+  const got = Promise.resolve(getting);
+  if (signal === undefined) return got;
+  return new Promise<T>((resolve, reject) => {
+    let gone = false;
+    const abort = () => {
+      gone = true;
+      reject(signal.reason);
+    };
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    got.then(
+      (connection) => {
+        signal.removeEventListener("abort", abort);
+        if (!gone) return resolve(connection);
+        try {
+          Promise.resolve(giveBack(connection)).catch(() => {});
+        } catch {}
+      },
+      (error) => {
+        signal.removeEventListener("abort", abort);
+        reject(error);
+      },
+    );
+  });
 }
