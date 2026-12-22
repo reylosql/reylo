@@ -10,7 +10,7 @@ export type Client = { query(text: string, values?: any[], options?: any): Promi
 
 /** The driver's own transaction, which inside another one is a savepoint. A connection knows whether it is in one. */
 const around: Around = (c, f, _, outside) => (outside && !c.inTransaction ? outside() : c.begin(f));
-const kind: Kind = { ...postgres, driver, pipelines: true, pool: (c) => isDrizzle(c, "Pool"), begin: around, nest: around };
+const kind: Kind = { ...postgres, driver, pipelines: true, pool: (c) => isDrizzle(c, "Pool"), within: (c) => c.inTransaction, begin: around, nest: around };
 
 /** Reylo on Drizzle's own Postgres driver. */
 export interface Reylo extends AsyncTransaction<"postgres"> {}

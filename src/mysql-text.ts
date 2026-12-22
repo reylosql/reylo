@@ -75,6 +75,9 @@ const mode = (escapes: boolean, ansi: boolean) => `${escapes ? "without" : "with
 /** What a driver's half of this is: a pool's connection taken and given back, a statement's first row as an array, and a statement run. */
 type Client<T> = { readonly pool: boolean; take(): Promise<AnyClient>; give(conn: AnyClient): unknown; ask(conn: AnyClient, sql: string): Promise<unknown[]>; run(conn: AnyClient, sql: string): Promise<T> };
 
+/** The last run on each connection that has yet to give the driver its statement, having first to ask the session how it reads one. */
+const handing = /* @__PURE__ */ new WeakMap<object, Promise<void>>();
+
 async function written<T>(c: AnyClient, q: Q, bound: Bound, { pool, take, give, ask, run }: Client<T>): Promise<T> {
   const { values, marks = values.length ? undefined : [] } = bound;
   const text = sent(q, bound.text);
@@ -82,10 +85,20 @@ async function written<T>(c: AnyClient, q: Q, bound: Bound, { pool, take, give, 
   const wide = values.some((v) => /[^\x00-\x7f]/.test(textOf(v) ?? ""));
   // Without a backslash or a character outside ASCII in a value, every session reads the values alike.
   const reads = values.length > 0 && (q.sqlMode !== undefined || wide || values.some((v) => textOf(v)?.includes("\\")));
+  const key = c.connection ?? c, before = pool ? undefined : handing.get(key);
   // The statement goes to the driver before anything is awaited, so that the app's next call on the connection follows it.
-  if (!reads && !values.some((v) => v instanceof Date)) return run(c, inlined(text, marks, values, (v) => literal(v, c, true)));
-  const conn = pool ? await take() : c;
+  if (!before && !reads && !values.some((v) => v instanceof Date)) return run(c, inlined(text, marks, values, (v) => literal(v, c, true)));
+  let end = () => {};
+  const mine = new Promise<void>((resolve) => (end = resolve));
+  const handed = () => {
+    if (handing.get(key) === mine) handing.delete(key);
+    end();
+  };
+  if (!pool) handing.set(key, mine);
+  let conn = c;
   try {
+    await before;
+    if (pool) conn = await take();
     let escapes = true;
     if (reads) {
       const [flags, charset, zhong] = await ask(conn, `select @@session.sql_mode, @@session.character_set_client${wide ? ", hex(_binary '中')" : ""}`);
@@ -94,9 +107,12 @@ async function written<T>(c: AnyClient, q: Q, bound: Bound, { pool, take, give, 
       if (built && (built.backslashEscapes !== escapes || built.ansiQuotes !== ansi)) return refuse(`it was built on a session whose sql_mode is ${mode(built.backslashEscapes, built.ansiQuotes)}, and this one's is ${mode(escapes, ansi)}, which reads the statement's strings otherwise. Give both one sql_mode.`);
       if (wide && !(String(charset).startsWith("utf8") && String(zhong).toUpperCase() === "E4B8AD")) return refuse(`this connection does not write its text in UTF-8 (the session reads ${charset}), so a character outside ASCII in a value could reach the server as a quote or a backslash. Connect with utf8mb4, and leave the session's charset as it is.`);
     }
-    return await run(conn, inlined(text, marks, values, (v) => literal(v, conn, escapes)));
+    const running = run(conn, inlined(text, marks, values, (v) => literal(v, conn, escapes)));
+    handed();
+    return await running;
   } finally {
-    if (pool) await give(conn);
+    handed();
+    if (pool && conn !== c) await give(conn);
   }
 }
 

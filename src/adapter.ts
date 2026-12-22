@@ -5,10 +5,11 @@
 // A transaction is a level of its own over the level it was opened on, and one queue for each
 // connection keeps the levels apart: a transaction waits for every call made before it on its
 // connection, and every call made after it waits for its end. So neither of two nested transactions
-// started at once undoes the other's work, nor that of a statement started beside them. No driver is
-// trusted with the order, since one that prepares a statement first, or asks the session for a
-// setting, sends a call after one made later. A pool runs each statement on whichever connection is
-// free, and has no order to keep.
+// started at once undoes the other's work, nor that of a statement started beside them. On a
+// connection the app holds, a statement goes to the driver the moment it is called, unless it waits
+// for a transaction of Reylo's: held back any longer, it could follow a rollback of the app's own,
+// and commit by itself. A pool runs each statement on whichever connection is free, and has no order
+// to keep.
 import { checkedOut } from "./cancel.ts";
 import type { AbortSignal, AnyClient } from "./definition.ts";
 import { MODULE } from "./query-internals.ts";
@@ -40,8 +41,12 @@ export type Kind = {
   readonly nest?: Around;
   /** Whether a failed statement ends the level it ran in, as on Postgres. */
   readonly aborts?: true;
-  /** Whether the driver sends a connection's next statement before the last has answered, which Postgres alone allows: there the statements after a failed one fail too, where another database may have left the transaction by then, and would commit them. On any other driver each statement waits for the one before it; pg 9 and mssql refuse two at once. */
+  /** Whether the statements of a transaction of Reylo's go to the driver without waiting for one another, on Postgres alone: there the statements after a failed one fail too, where another database may have left the transaction by then, and would commit them. pg 9 refuses two at once. */
   readonly pipelines?: true;
+  /** Whether the driver takes no statement on a connection while another runs, or would send them out of order, so that they wait for one another on the app's own connection too. */
+  readonly serial?: true;
+  /** Whether the client says it is in a transaction, one the app or its driver opened. */
+  readonly within?: (c: Client) => boolean;
   /** What a failed statement on `c` ended, on any other database. */
   readonly lost?: (c: Client, error: any) => Lost | Promise<Lost>;
   /** Where the error alone says that it undid the whole of any transaction its statement was in, as a deadlock's does, the refusal of the statements that were waiting behind it. */
@@ -49,10 +54,14 @@ export type Kind = {
 };
 
 type Queue = {
-  /** The calls on one connection that have not ended, and the last of them that later ones wait for. */
+  /** The calls on one connection that have not ended. */
   readonly calls: Set<Promise<void>>;
+  /** The last of them that runs alone, kept until every call that waited for it has begun, and how many wait. */
   last?: Promise<void> | undefined;
-  /** The last such refusal, where the app may have opened the transaction itself. */
+  waiting: number;
+  /** Whether the connection was in a transaction of the app's as the last of the calls began: the client's own word holds one of Reylo's too. */
+  inside?: boolean | undefined;
+  /** The last refusal of the calls that were waiting, where the app may have opened the transaction itself. */
   undone?: TransactionError | undefined;
 };
 
@@ -63,6 +72,8 @@ type Level = {
   caller?: Level | undefined;
   /** The order of its calls; none where each runs on a connection the client picks. */
   readonly queue?: Queue | undefined;
+  /** Whether the app's own connection says it is in a transaction (`Kind.within`). */
+  readonly within?: (() => boolean) | undefined;
   /** A transaction's calls that have not settled. */
   readonly busy: Set<Promise<unknown>>;
   ended?: boolean;
@@ -74,7 +85,7 @@ type Level = {
 const queues = /* @__PURE__ */ new WeakMap<object, Queue>();
 const queueOf = (connection: object): Queue => {
   let queue = queues.get(connection);
-  if (!queue) queues.set(connection, (queue = { calls: new Set() }));
+  if (!queue) queues.set(connection, (queue = { calls: new Set(), waiting: 0 }));
   return queue;
 };
 
@@ -110,37 +121,44 @@ const waitsForItself = (own: Level | undefined, queue: Queue): boolean =>
  * `run`, in its turn on the level's connection: an `alone` one once every call made before it has
  * ended, and any other once the last alone has. The wait lasts no longer than `signal` does. With
  * nothing to wait for it begins at once, so that what the app calls on the connection next, its own
- * rollback() too, follows it.
+ * rollback() too, follows it; and those that waited for one call begin together as it ends, before
+ * the app can act on its end.
  */
 async function inTurn<T>(level: Level, alone: boolean, run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-  const { queue } = level;
+  const { queue, within } = level;
   if (!queue) return run();
   if (waitsForItself(storage?.getStore(), queue)) throw new TransactionError(INSIDE);
   const before = alone ? [...queue.calls] : queue.last ? [queue.last] : [];
-  const { undone } = queue;
+  const { undone } = queue, inside = before.length ? queue.inside : within?.();
   let end!: () => void;
   const mine = new Promise<void>((resolve) => (end = resolve));
   queue.calls.add(mine);
-  // One that has to wait is waited for too, or a call made just as it may start would overtake it.
-  if (alone || before.length) queue.last = mine;
+  if (alone) queue.last = mine;
+  // A call made as those that waited are about to begin waits too, or it would overtake them.
+  const clear = () => void (queue.waiting || queue.calls.has(queue.last!) || (queue.last = undefined));
   const leave = () => {
     queue.calls.delete(mine);
-    if (queue.last === mine) queue.last = undefined;
+    clear();
     end();
   };
   if (before.length) {
-    const turn = Promise.all(before);
+    const turn: Promise<unknown> = before.length > 1 ? Promise.all(before) : before[0]!;
+    const begun = () => (queue.waiting--, clear());
+    queue.waiting++;
     try {
-      await checkedOut(turn, signal, () => {});
+      await (signal ? checkedOut(turn, signal, () => {}) : turn);
     } catch (aborted) {
       // Its place waits on, so that no later call overtakes the ones before it.
-      void turn.then(leave);
+      void turn.then(begun).then(leave);
       throw aborted;
     }
+    begun();
   }
   try {
     alive(level);
     if (queue.undone !== undone) throw queue.undone;
+    if (before.length && inside && !within!()) throw new TransactionError("This was not sent: the transaction it was called in ended before its turn came. Await each call before the transaction ends.");
+    queue.inside = inside;
     return await run();
   } finally {
     leave();
@@ -223,7 +241,7 @@ export function under(client: any): Client {
 /** The methods of every adapter whose client answers through a promise. `batch` runs bound queries as one batch of the driver's own, which waits its turn on the connection as a transaction does. */
 export function adapt(kind: Kind, client: Client, batch?: (queries: any) => Promise<unknown[]>): any {
   check(kind.driver, client);
-  const level: Level = { client, busy: new Set(), queue: kind.begin && !kind.pool?.(client) ? queueOf(kind.connection?.(client) ?? client) : undefined };
+  const level: Level = { client, busy: new Set(), queue: kind.begin && !kind.pool?.(client) ? queueOf(kind.connection?.(client) ?? client) : undefined, within: kind.within && (() => kind.within!(client)) };
   return { ...methods(kind, level), ...(batch && { batch: (queries: unknown) => inTurn(level, true, () => batch(queries)) }) };
 }
 
@@ -237,7 +255,7 @@ function methods(kind: Kind, level: Level): any {
     level.busy.add(own);
     return own;
   };
-  const run = (query: unknown, params?: unknown, options: Options = {}): Promise<any> =>
+  const run = (query: unknown, params?: unknown, options: Options = {}, trying = false): Promise<any> =>
     kept(
       traced(query, level.client, params, false, async (trace) => {
         const q = statementOf(query, driver);
@@ -246,14 +264,14 @@ function methods(kind: Kind, level: Level): any {
           placed(q, params, options);
           const bound = encode(q, params);
           Object.assign(bound, { signal, trace });
-          return materialize(q, await inTurn(level, !kind.pipelines || !!q.before, async () => {
+          return materialize(q, await inTurn(level, (level.parent ? !kind.pipelines : !!kind.serial) || !!q.before, async () => {
             let sent = false;
             try {
               return await send(driver, level.client, q, bound, () => (sent = true));
             } catch (error) {
               // Reylo's own refusals are TypeErrors, of a value before it is sent or of a row the statement has returned.
               if (level.parent && sent && (!(error instanceof TypeError) || error === signal?.reason)) await fail(kind, level, error);
-              else if (!level.parent) refuseWaiting(kind, level, error);
+              else if (!level.parent) await refuseWaiting(kind, level, error, trying);
               throw error;
             }
           }, signal));
@@ -264,11 +282,11 @@ function methods(kind: Kind, level: Level): any {
     );
   const transaction = <T>(f: (tx: any) => Promise<T>, trying?: Options): Promise<T> => kept(inTurn(level, true, () => open(kind, level, f, !!trying), trying?.signal));
   return {
-    run,
+    run: (query: unknown, params?: unknown, options?: Options) => run(query, params, options),
     async try(query: unknown, params?: unknown, options?: Options) {
       try {
         // Where a failed statement ends its transaction, one whose error is handed back runs in a transaction of its own inside it, so that its caller can go on. A connection the app holds may be in one the app opened.
-        return { value: await (kind.aborts && level.queue ? transaction((tx) => tx.run(query, params, options), options ?? {}) : run(query, params, options)) };
+        return { value: await (kind.aborts && level.queue ? transaction((tx) => tx.run(query, params, options), options ?? {}) : run(query, params, options, true)) };
       } catch (error) {
         const read = options?.signal?.aborted && error === options.signal.reason ? undefined : kind.readError(error);
         if (!read) throw error;
@@ -287,12 +305,16 @@ async function fail(kind: Kind, level: Level, error: unknown): Promise<void> {
   do at.dead ??= { error, gone: lost === 2 };
   while (lost === 2 && (at = at.parent!).parent);
   // The outermost's own connection may be in a transaction the app opened, lost with it.
-  if (!at.parent) refuseWaiting(kind, at, error);
+  if (!at.parent) await refuseWaiting(kind, at, error, true);
 }
 
-/** Refuses the calls waiting on a connection behind a statement whose error undid the whole of any transaction the app had opened there. */
-function refuseWaiting(kind: Kind, { queue }: Level, error: unknown): void {
-  if (queue) queue.undone = kind.undone?.(error) ?? queue.undone;
+/** Refuses the calls waiting on the app's connection behind a statement that failed in a transaction, which the app may roll back before their turn comes; and wherever its error undid the whole of any transaction. */
+async function refuseWaiting(kind: Kind, { client, queue, within }: Level, error: unknown, trying: boolean): Promise<void> {
+  if (!queue || queue.calls.size < 2) return;
+  const undone = kind.undone?.(error);
+  // Asked here, before the app has the error, its rollback can't be ahead of the answer.
+  if (undone) queue.undone = undone;
+  else if (!trying && (within ? within() : kind.serial && (await kind.lost?.(client, error)) === 0)) queue.undone = new TransactionError("This was not sent: a statement started before it in the same transaction failed.", { cause: error });
 }
 
 /** `f` in a transaction on the level's connection; where `trying`, one statement, which needs none on a connection that is in no transaction. */
@@ -300,7 +322,7 @@ async function open<T>(kind: Kind, level: Level, f: (tx: any) => Promise<T>, try
   let tx: Level | undefined;
   const caller = running()?.getStore();
   const work = async (client: Client): Promise<T> => {
-    const own: Level = (tx = { client, parent: level, caller, queue: { calls: new Set() }, busy: new Set() });
+    const own: Level = (tx = { client, parent: level, caller, queue: { calls: new Set(), waiting: 0 }, busy: new Set() });
     const body = async () => await f(methods(kind, own));
     try {
       const result = await (running()?.run(own, body) ?? body());

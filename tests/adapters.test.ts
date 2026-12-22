@@ -410,6 +410,46 @@ each("on one connection, statements started before a transaction are no part of 
   });
 }, (c) => !c.sync);
 
+each("in a transaction of the app's own, calls made together leave nothing behind its rollback, whatever ended them early", async ({ reylo, held, q, rows, name }) => {
+  if (typeof held === "string") return;
+  await held(async (own, say) => {
+    const db = reylo(own);
+    await db.run(q.add, { id: 100, name: "z" });
+    const ends: [number, () => Promise<unknown>][] = [
+      [10, () => db.run(q.add, { id: 100, name: "again" })],
+      [20, () => new Promise((_, reject) => setImmediate(reject, boom))],
+      [30, () => db.transaction(async (tx: any) => { await tx.run(q.get, { id: 1 }); throw boom; })],
+    ];
+    for (const [base, first] of ends) {
+      // mariadb sends a prepared statement in two steps, so each waits for the one before it, and one under way may follow a rollback the app sends then.
+      if (base !== 10 && name === "mariadb") continue;
+      await say("begin");
+      const calls = [1, 2, 3].map((i) => db.run(q.add, { id: base + i, name: `left ${base + i}` }));
+      const all = Promise.all([first(), ...calls]);
+      if (base === 10) calls.unshift(db.run(q.get, { id: 1 }));
+      for (const call of calls) call.catch(() => {});
+      await assert.rejects(all);
+      await say("rollback");
+      await Promise.allSettled(calls);
+    }
+    assert.deepEqual(await rows(), ["z"]);
+  });
+}, (c) => !c.sync);
+
+each("on one connection outside a transaction, calls made together each stand alone: one that fails takes none of the others with it", async ({ reylo, held, q, rows }) => {
+  if (typeof held === "string") return;
+  await held(async (own) => {
+    const db = reylo(own);
+    // Twice, since a client may think itself in a transaction after an error.
+    for (const base of [0, 10]) {
+      await db.run(q.add, { id: base + 1, name: `n${base + 1}` });
+      const settled = await Promise.allSettled([db.run(q.add, { id: base + 1, name: "again" }), db.run(q.add, { id: base + 2, name: `n${base + 2}` }), db.run(q.add, { id: base + 3, name: `n${base + 3}` })]);
+      assert.deepEqual(settled.map((s) => s.status), ["rejected", "fulfilled", "fulfilled"]);
+    }
+    assert.deepEqual(await rows(), ["n1", "n2", "n3", "n11", "n12", "n13"]);
+  });
+}, (c) => !c.sync);
+
 each("on one connection, a call made as a transaction ends follows the ones that waited for it", async ({ reylo, held, q, rows }) => {
   if (typeof held === "string") return;
   await held(async (own) => {
@@ -600,23 +640,10 @@ for (const subpath of ["mysql2", "mariadb"]) {
   });
 }
 
-test("mysql2: a deadlock ends a transaction the app or Drizzle opened for the statements started beside it too, and one on a session with autocommit off", { skip: mysqlLive }, async () => {
+test("mysql2: a deadlock ends a transaction on a session with autocommit off, for the statements started beside it too", { skip: mysqlLive }, async () => {
   const { reylo } = await import("../src/adapters/mysql2.ts");
   const own = await named("mysql2").open(), q = queries("mysql") as any, pool = own.client;
   const touch = defineQuery<{ id: number }, never, "none", "mysql">({ dialect: "mysql", source: "touch.sql", sql: "update t set name = concat(name, '+') where id = ?", params: ["id"], columns: [], cardinality: "none" });
-  const app = async (f: (c: any) => Promise<unknown>) => {
-    const c = await pool.getConnection();
-    try {
-      await c.beginTransaction();
-      await f(c);
-      await c.commit();
-    } catch (error) {
-      await c.rollback();
-      throw error;
-    } finally {
-      c.release();
-    }
-  };
   const off = async (f: (tx: any) => Promise<unknown>) => {
     const c = await pool.getConnection();
     try {
@@ -629,34 +656,23 @@ test("mysql2: a deadlock ends a transaction the app or Drizzle opened for the st
       c.release();
     }
   };
-  const drizzle = driver("drizzle-orm/mysql2").drizzle({ client: pool });
-  const opens: [string, (f: (db: any) => Promise<unknown>) => Promise<unknown>][] = [["the app's", (f) => app((c) => f(reylo(c)))], ["Drizzle's", (f) => drizzle.transaction((t: any) => f(reylo(t)))], ["autocommit off", off]];
   try {
-    for (const [name, open] of opens) {
+    // Beside the statement that failed, and after a try(), which gave the deadlock back as a value.
+    for (const beside of [true, false]) {
       await own.empty();
       await (reylo(pool) as any).run(q.add, { id: 1, name: "a" });
       await (reylo(pool) as any).run(q.add, { id: 2, name: "b" });
-      const outcomes = await Promise.allSettled([[1, 2], [2, 1]].map(([first, second], i) => open(async (db) => {
-        await db.run(touch, { id: first });
+      const outcomes = await Promise.allSettled([[1, 2], [2, 1]].map(([first, second], i) => off(async (tx) => {
+        await tx.run(touch, { id: first });
         await sleep(100);
-        const both = await Promise.allSettled([db.run(touch, { id: second }), db.run(q.add, { id: 10 + i, name: "beside" })]);
-        for (const s of both) if (s.status === "rejected") throw s.reason;
+        const next = () => tx.run(q.add, { id: 10 + i, name: "beside" });
+        if (beside) {
+          for (const s of await Promise.allSettled([tx.run(touch, { id: second }), next()])) if (s.status === "rejected") throw s.reason;
+        } else if ((await tx.try(touch, { id: second })).error) await next().catch(() => {});
       })));
-      assert.deepEqual(outcomes.map((o) => o.status).sort(), ["fulfilled", "rejected"], name);
-      assert.deepEqual(await own.rows(), ["a+", "b+", "beside"], name);
+      assert.deepEqual(outcomes.map((o) => o.status).sort(), ["fulfilled", "rejected"]);
+      assert.deepEqual(await own.rows(), beside ? ["a+", "b+", "beside"] : ["a+", "b+"]);
     }
-    // And one after a try(), which gave the deadlock back as a value.
-    await own.empty();
-    await (reylo(pool) as any).run(q.add, { id: 1, name: "a" });
-    await (reylo(pool) as any).run(q.add, { id: 2, name: "b" });
-    const outcomes = await Promise.allSettled([[1, 2], [2, 1]].map(([first, second], i) => off(async (tx) => {
-      await tx.run(touch, { id: first });
-      await sleep(100);
-      const { error } = await tx.try(touch, { id: second });
-      if (error) await tx.run(q.add, { id: 10 + i, name: "orphan" }).catch(() => {});
-    })));
-    assert.deepEqual(outcomes.map((o) => o.status).sort(), ["fulfilled", "rejected"]);
-    assert.deepEqual(await own.rows(), ["a+", "b+"]);
   } finally {
     await own.close();
   }

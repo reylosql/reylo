@@ -19,6 +19,7 @@ const kind: Kind = {
   ...postgres,
   driver,
   pool: isPgPool,
+  within: (c) => ["T", "E"].includes(c.getTransactionStatus?.()),
   async begin(c, f, gone, outside = () => begin(say(c), () => f(c), gone)) {
     if (!isPgPool(c)) return outsideOne(c) ? outside() : beginOrNest(say(c), () => f(c), gone, outside);
     const own = await c.connect();
