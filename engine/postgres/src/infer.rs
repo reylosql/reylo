@@ -3438,7 +3438,14 @@ impl Reader<'_> {
             // Postgres converts the elements to their common type ([`Conversion`]).
             Some(NodeEnum::AArrayExpr(a)) => {
                 let converted = self.conversion(&a.elements.iter().collect::<Vec<_>>(), |_| Role::Converted);
-                Expr::Array { non_null: true, items: a.elements.iter().map(|e| self.read(e)).collect(), converted }
+                // Beside a nested `ARRAY[…]` a literal or a parameter is an array too, which may
+                // hold a NULL (`ARRAY[ARRAY['a'], '{NULL}']`).
+                let nested = a.elements.iter().any(|e| matches!(e.node, Some(NodeEnum::AArrayExpr(_))));
+                let items = a.elements.iter().map(|e| match self.read(e) {
+                    _ if nested && fixed_operand(e, self.trust).is_some() => Expr::Array { non_null: false, items: vec![Expr::Unknown], converted: None },
+                    item => item,
+                });
+                Expr::Array { non_null: true, items: items.collect(), converted }
             }
             Some(NodeEnum::CoalesceExpr(c)) if !c.args.is_empty() => {
                 let values = Expr::Any(c.args.iter().map(|a| self.read(a)).collect(), self.common());
