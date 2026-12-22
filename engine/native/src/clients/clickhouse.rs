@@ -20,7 +20,8 @@ use std::time::Duration;
 /// What a ClickHouse describe is answered with: never anything, its describe being a query.
 pub type Describe = <Clickhouse as Database>::Describe;
 
-/// How long a connection attempt may take, as the other programs'.
+/// How long a connection attempt may take, as the other programs', and the lookup of the host's name
+/// before it, which the client counts apart.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long one of the engine's queries may take. None reads a table's rows but through a scalar
@@ -151,7 +152,7 @@ impl Server {
         }
         // No redirect is followed, as `@clickhouse/client` follows none: one would carry the login's
         // headers to whatever host it names. Its answer is then one the interface does not give.
-        let config = ureq::Agent::config_builder().http_status_as_error(false).max_redirects(0).timeout_connect(Some(CONNECT_TIMEOUT)).timeout_global(Some(timeout)).build();
+        let config = ureq::Agent::config_builder().http_status_as_error(false).max_redirects(0).timeout_resolve(Some(CONNECT_TIMEOUT)).timeout_connect(Some(CONNECT_TIMEOUT)).timeout_global(Some(timeout)).build();
         // A value of this connection's alone, so that ClickHouse Cloud sends its requests to one replica.
         let tag = (!headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(REPLICA_TAG))).then(|| {
             use std::hash::BuildHasher;
@@ -492,6 +493,26 @@ mod tests {
             let Ok(Err(e)) = &answered else { panic!("{answered:?}") };
             assert_eq!((e.code.as_deref(), e.message.as_str()), (Some("6"), "Code: 6. DB::Exception: Cannot parse string '\u{fffd}' as Int32. (CANNOT_PARSE_TEXT)"));
         }
+    }
+
+    /// A lookup of the host's name has a deadline of its own, before the query's: a server whose name
+    /// never resolves was not reached.
+    #[test]
+    fn a_name_that_does_not_resolve_in_time_is_a_lost_server() {
+        use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
+        use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
+        /// A lookup that never ends, given up on at the deadline it is given.
+        #[derive(Debug)]
+        struct Stalled;
+        impl Resolver for Stalled {
+            fn resolve(&self, _: &ureq::http::Uri, _: &ureq::config::Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
+                Err(ureq::Error::Timeout(timeout.reason))
+            }
+        }
+        let mut server = Server::of("http://db.example:8123").unwrap();
+        server.agent = ureq::Agent::with_parts(server.agent.config().clone(), DefaultConnector::default(), Stalled);
+        let e = Answers(&server).query("SELECT 1", &[]).unwrap_err();
+        assert_eq!(e.kind, Kind::Lost, "{e}");
     }
 
     #[test]
