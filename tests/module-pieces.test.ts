@@ -71,7 +71,7 @@ function outcome(f: () => unknown): unknown {
 const TEXTS = [
   "", "0", "1", "-7", "1.50", "-0", "1e-07", "NaN", "Infinity", "-infinity", "infinity", "9007199254740993", "18446744073709551615", "t", "f", "true", "hello", "a,c", "ok",
   "2026-01-02", "0000-00-00", "10000-01-01", "0044-03-15 BC", "2026-01-02 03:04:05", "2026-01-02 03:04:05.120000", "2026-01-02 03:04:05.12+00", "2026-01-02T03:04:05Z", "03:04:05.5", "1 day 02:00:00", "-1 days", "P1DT2H", "-P1D",
-  "null", "[1,2]", '[[1],"a"]', "[[1],[2]]", '{"a": 1.10, "n": 9007199254740993}', '{"d":"2026-01-02"}', "[1.5,\"NaN\"]",
+  "null", "[1,2]", '[["a"],"b"]', "[[1],[2]]", '{"a": 1.10, "n": 9007199254740993}', '{"d":"2026-01-02"}', "[1.5,\"NaN\"]",
   "{}", "{1,2}", "{{1,2},{3,4}}", "{{{1}}}", "{NULL,1}", "{t,f}", '{"a b","c\\"d"}', '{"[1, 2]","[3, 4]"}', '{"{1,2}",NULL,"{}"}', '{"(0,1)";"(2,3)"}', '{"2026-01-02 03:04:05+00"}', '{"1 day"}', '{"(1,2)","(3,4)"}', "[0:1]={1,2}",
   "(1,2)", "(1,)", '(1,"{1,2}")', "[(0,0),(1,1)]", "((0,0),(1,1),(1,0))", "(1,1),(0,0)", "<(1,2),3>", "{1,2,3}", "[1,5)", "(,)", "empty", "{[1,3),[5,7)}", '["2026-01-01 00:00:00+00",)', "$1.50", "$1,234.50", '"a"=>"1", "b"=>NULL', "\\x0102", "deadbeef",
 ];
@@ -118,8 +118,8 @@ async function agree(of: Case & Required<Pick<Case, "columns" | "params">>) {
 const paramsOf = (types: EngineType[]): Param[] => columnsOf(types).flatMap(({ name, ...c }) => [{ name: `${name}n`, ...c, nullable: true }, { name: `${name}s`, ...c }]);
 
 const document = checked({ type: "object", properties: { a: { type: "number", format: "decimal" }, n: { type: "integer", format: "int64" }, d: { type: "string", format: "date" } }, additionalProperties: false });
-/** An array of integers beside a tuple that holds an array, which only the tuple's schema tells from a second dimension. */
-const tuples = checked({ anyOf: [{ type: "array", items: { type: "integer", format: "int64" } }, { type: "array", prefixItems: [{ type: "array", items: { type: "integer" } }, { type: "string" }], items: false }] });
+/** An array of integers beside a tuple that holds one of strings, which only the tuple's schema tells from a second dimension. */
+const tuples = checked({ anyOf: [{ type: "array", items: { type: "integer", format: "int64" } }, { type: "array", prefixItems: [{ type: "array", items: { type: "string" } }, { type: "string" }], items: false }] });
 const pair = record([field("a", pg("int4"), true), field("b", array(pg("int4")), true)], "public.pair");
 const POSTGRES = [
   ..."bool int2 int4 int8 oid float4 float8 numeric text varchar bytea uuid date timestamp timestamptz time timetz interval json jsonb xml point line lseg box path polygon circle int4range int8range numrange tstzrange daterange int4multirange bit macaddr inet vector halfvec sparsevec hstore geometry citext money tsvector mood".split(" ").map(pg),
