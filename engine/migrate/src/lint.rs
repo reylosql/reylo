@@ -427,8 +427,10 @@ fn postgres(replay: bool) -> Vec<(Rule, String)> {
             // Follow the copies on both sides: the action runs on a referenced leaf and
             // looks in every referencing leaf, whose column numbers can differ. Only replay
             // carries changes to internal trigger state; a diff creates the actions enabled.
-            // Postgres compares parameter = column. Searching the index needs the reverse
-            // operator in its family, with the column's collation. Equality excludes nulls.
+            // Postgres compares parameter = column. The reverse operator must search the
+            // index's own input type, not a value cast to another type in the same family.
+            // A nondefault collation on the parameter's type or the column wins over the
+            // default. The parameter doesn't inherit the referenced column's COLLATE.
             format!(
                 "with recursive fk(root, id, child, parent, cols) as (
                    select oid, oid, conrelid, confrelid, conkey from pg_constraint where contype = 'f' and conparentid = 0
@@ -460,8 +462,13 @@ fn postgres(replay: bool) -> Vec<(Rule, String)> {
                            join pg_attribute a on a.attrelid = i.indrelid and a.attnum = i.indkey[x.pos]
                            join pg_operator op on op.oid = k.conpfeqop[array_position(f.cols, a.attnum)]
                            join pg_opclass oc on oc.oid = i.indclass[x.pos]
-                           join pg_amop m on m.amopfamily = oc.opcfamily and m.amopopr = op.oprcom and m.amoppurpose = 's'
-                           where i.indcollation[x.pos] = a.attcollation) = cardinality(f.cols)))"
+                           join pg_amop m on m.amopfamily = oc.opcfamily and m.amopopr = op.oprcom and m.amoppurpose = 's' and m.amoplefttype = oc.opcintype
+                           join pg_attribute pa on pa.attrelid = k.confrelid and pa.attnum = k.confkey[array_position(f.cols, a.attnum)]
+                           join pg_type pt on pt.oid = pa.atttypid
+                           where i.indcollation[x.pos] = case
+                             when pt.typcollation = 'pg_catalog.\"default\"'::regcollation then a.attcollation
+                             when a.attcollation = 'pg_catalog.\"default\"'::regcollation or a.attcollation = pt.typcollation then pt.typcollation
+                           end) = cardinality(f.cols)))"
             ),
         ),
         (Rule::TimestampWithoutTimeZone, column("'timestamp'::regtype, 'timestamp[]'::regtype")),

@@ -7352,6 +7352,18 @@ mod adversarial {
         foreign_key_index(&mut p, tables, "create index ix on profiles(name) where name is not null and active = 1;", false).await;
         foreign_key_index(&mut p, tables, r#"create index ix on profiles(name collate "C");"#, false).await;
 
+        // A name parameter supplies C even for a default-collated text column.
+        // For varchar, Postgres casts the column to name instead of searching it.
+        let names = tables.replace("text collate \"C\"", "name");
+        let plain = "create index ix on profiles(name);";
+        let c = r#"create index ix on profiles(name collate "C");"#;
+        foreign_key_index(&mut p, &names, plain, false).await;
+        foreign_key_index(&mut p, &names, c, true).await;
+        let varchar = names.replace("name text", "name varchar(20)");
+        foreign_key_index(&mut p, &varchar, plain, false).await;
+        foreign_key_index(&mut p, &varchar, c, false).await;
+        foreign_key_index(&mut p, &tables.replace("name text", "name varchar(20)"), plain, true).await;
+
         // Postgres compares int and bigint in one index family, but casts the bigint
         // to numeric for a numeric parent. The index order needn't be the key order.
         let pair = "create table users (id int, name text, primary key (id, name));
