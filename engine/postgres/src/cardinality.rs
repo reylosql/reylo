@@ -631,7 +631,8 @@ pub const UNIQUE_KEYS_QUERY: RelationQuery = RelationQuery::new(concat!(
 
 /// `$1` is a relation's name as the statement writes it ([`RelationQuery`]): every column of it, `(the
 /// name, column names, their type oids, whether each one's collation is deterministic, whether the
-/// relation is a sequence, their declared type oids, the CHECKs every row a scan of it reads holds)`,
+/// relation is a sequence, their declared type oids, the CHECKs every row a scan of it reads holds,
+/// whether each column's base type is an enum)`,
 /// a domain's column by its base type, whose equality it uses, and then by the domain. What the
 /// other side of an equality is when it is a column (`u.id = p.author_id`), which relation a bare
 /// column belongs to, whether a column's equality is identity, and whether the relation holds
@@ -659,7 +660,8 @@ pub const COLUMNS_QUERY: RelationQuery = RelationQuery::new(concat!(
         AND (NOT k.connoinherit OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhparent OPERATOR(pg_catalog.=) c.oid)) \
         AND NOT EXISTS (WITH RECURSIVE tree(rel) AS (SELECT c.oid UNION SELECT i.inhrelid FROM tree r JOIN pg_catalog.pg_inherits i ON i.inhparent OPERATOR(pg_catalog.=) r.rel) \
           SELECT 1 FROM tree r JOIN pg_catalog.pg_class f ON f.oid OPERATOR(pg_catalog.=) r.rel WHERE f.relkind OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\") \
-      ORDER BY k.conname)",
+      ORDER BY k.conname), ",
+    relation_columns!("coalesce((SELECT b.typtype OPERATOR(pg_catalog.=) 'e'::pg_catalog.\"char\" FROM pg_catalog.pg_type b WHERE b.oid OPERATOR(pg_catalog.=) (CASE WHEN t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" THEN t.typbasetype ELSE t.oid END)), false)"),
     " FROM ",
     relation!("x"),
     " \

@@ -31,10 +31,11 @@ use std::collections::HashMap;
 /// The columns of the relations a statement names, in order, by the name the statement writes
 /// (`posts`, `app.posts`): the first two columns of [`crate::cardinality::COLUMNS_QUERY`]'s rows,
 /// and the third, each column's type (a domain's by its base type), where the host gave it. A
-/// relation that is missing is one whose columns are not known. Last, the CHECKs every row a scan
-/// of the relation reads holds, as [`crate::infer::implied`] reads them, from the seventh.
+/// relation that is missing is one whose columns are not known. Then the CHECKs every row a scan
+/// of the relation reads holds, as [`crate::infer::implied`] reads them, from the seventh, and
+/// whether each column is of an enum, from the eighth.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct Columns(HashMap<String, Vec<String>>, HashMap<String, Vec<Option<u32>>>, HashMap<String, Vec<crate::infer::implied::Clause>>);
+pub struct Columns(HashMap<String, Vec<String>>, HashMap<String, Vec<Option<u32>>>, HashMap<String, Vec<crate::infer::implied::Clause>>, HashMap<String, Vec<bool>>);
 
 impl Columns {
     pub fn from_rows(rows: &[Vec<Value>]) -> Columns {
@@ -47,7 +48,14 @@ impl Columns {
             let clauses: Vec<crate::infer::implied::Clause> = crate::host::as_strings(row.get(6)?)?.iter().flat_map(|check| crate::infer::implied::Clause::read(check)).collect();
             Some((crate::host::as_str(row.first()?)?.to_string(), clauses))
         };
-        Columns(rows.iter().filter_map(named).collect(), rows.iter().filter_map(typed).collect(), rows.iter().filter_map(checked).collect())
+        let enums = |row: &Vec<Value>| Some((crate::host::as_str(row.first()?)?.to_string(), row.get(7)?.as_array()?.iter().map(|v| v.as_bool() == Some(true)).collect()));
+        Columns(rows.iter().filter_map(named).collect(), rows.iter().filter_map(typed).collect(), rows.iter().filter_map(checked).collect(), rows.iter().filter_map(enums).collect())
+    }
+
+    /// Whether a relation's column is of an enum, or of a domain over one, where the host said.
+    pub(crate) fn is_enum(&self, relation: &str, column: &str) -> bool {
+        let Some(position) = self.0.get(relation).and_then(|names| names.iter().position(|c| c == column)) else { return false };
+        self.3.get(relation).and_then(|enums| enums.get(position)).copied().unwrap_or(false)
     }
 
     /// Whether a relation holds a CHECK [`crate::infer::implied`] reads.
@@ -81,7 +89,7 @@ impl Columns {
 
 impl<R: Into<String>, C: Into<String>> FromIterator<(R, Vec<C>)> for Columns {
     fn from_iter<I: IntoIterator<Item = (R, Vec<C>)>>(iter: I) -> Self {
-        Columns(iter.into_iter().map(|(r, c)| (r.into(), c.into_iter().map(Into::into).collect())).collect(), HashMap::new(), HashMap::new())
+        Columns(iter.into_iter().map(|(r, c)| (r.into(), c.into_iter().map(Into::into).collect())).collect(), HashMap::new(), HashMap::new(), HashMap::new())
     }
 }
 

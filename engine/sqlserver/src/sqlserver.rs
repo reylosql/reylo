@@ -37,6 +37,10 @@ pub const UNDECLARED: &str = "exec sys.sp_describe_undeclared_parameters @tsql =
 /// which leaves the rows there unchecked) and enforced on a replication agent's writes too.
 pub const CHECKS: &str = "select k.definition from sys.check_constraints k where k.parent_object_id = object_id(@P1) and parsename(@P1, 3) is null and parsename(@P1, 4) is null and k.is_disabled = 0 and k.is_not_trusted = 0 and k.is_not_for_replication = 0 and objectproperty(k.parent_object_id, 'IsUserTable') = 1";
 
+/// Each column of the table `@P1` names and its system type's name (`varchar`, `int`), which say
+/// what a CHECK's comparison of it means ([`crate::nulls::checked`]).
+pub const CHECKED_COLUMNS: &str = "select c.name, type_name(c.system_type_id) from sys.columns c where c.object_id = object_id(@P1) and parsename(@P1, 3) is null and parsename(@P1, 4) is null and objectproperty(c.object_id, 'IsUserTable') = 1";
+
 /// The code page of the database's default collation, which a character parameter takes.
 pub const DATABASE_CODE_PAGE: &str = "select convert(int, collationproperty(convert(nvarchar(128), databasepropertyex(db_name(), 'Collation')), 'CodePage'))";
 
@@ -184,7 +188,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     let followed = read.as_ref().is_some_and(|r| r.understood);
     let written: Vec<_> = if followed { all.iter().map(|s| crate::params::columns(s, host)).collect() } else { Vec::new() };
     // The enforced, trusted CHECKs of the tables a lone SELECT reads ([`crate::nulls::checked`]).
-    let checks: Vec<_> = crate::nulls::checked_tables(parsed).into_iter().map(|table| (host.query(CHECKS, vec![json!(table)], Scope::Statement), table)).collect();
+    let checks: Vec<_> = crate::nulls::checked_tables(parsed).into_iter().map(|table| (host.query(CHECKS, vec![json!(table)], Scope::Statement), host.query(CHECKED_COLUMNS, vec![json!(table)], Scope::Statement), table)).collect();
     let described = described?;
     let probe = match probe {
         Some(p) => Some(p?),
@@ -204,10 +208,12 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         columns_written.push(w?);
     }
     let mut checked = Vec::new();
-    for (rows, table) in checks {
+    for (rows, columns, table) in checks {
         // A server that refuses the catalog's question holds no CHECK it reads.
-        let definitions = rows?.unwrap_or_default().iter().filter_map(|r| r.first().and_then(as_str).map(str::to_string)).collect();
-        checked.push((table, definitions));
+        let (rows, columns) = (rows?.unwrap_or_default(), columns?.unwrap_or_default());
+        let definitions = rows.iter().filter_map(|r| r.first().and_then(as_str).map(str::to_string)).collect();
+        let types = columns.iter().filter_map(|r| Some((r.first().and_then(as_str)?.to_string(), r.get(1).and_then(as_str)?.to_string()))).collect();
+        checked.push(crate::nulls::Checked { table, definitions, types });
     }
     let rows = match described {
         Ok(rows) => rows,

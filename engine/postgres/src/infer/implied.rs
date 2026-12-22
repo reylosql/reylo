@@ -239,25 +239,42 @@ fn same_type(a: &protobuf::TypeName, b: &protobuf::TypeName) -> bool {
     names(a).is_some_and(|a| names(b).is_some_and(|b| a == b))
 }
 
-/// The base types whose literals read the same in every session: the strings, the integers,
-/// `bool` and `uuid`; and any type of a user's or an extension's (from `FirstNormalObjectId`).
-fn session_free(type_oid: u32) -> bool {
-    use crate::pgtypes::oid;
-    matches!(type_oid, oid::TEXT | oid::VARCHAR | oid::BPCHAR | oid::INT2 | oid::INT4 | oid::INT8 | oid::BOOL | oid::UUID) || type_oid >= 16384
+/// A column's type, as far as a CHECK's conjunct goes: its base type, and whether that is an enum.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Typed {
+    pub oid: u32,
+    pub is_enum: bool,
+}
+
+impl Typed {
+    /// Whether the type's literals are one value in every session and every write, which a
+    /// literal's text says: the strings, the integers, `bool`, `uuid` and an enum. A date reads by
+    /// the session's `DateStyle`, a float by `extra_float_digits`, and a type of a user's (a
+    /// composite or a range over such a type) by what it holds.
+    fn session_free(self) -> bool {
+        use crate::pgtypes::oid;
+        matches!(self.oid, oid::TEXT | oid::VARCHAR | oid::BPCHAR | oid::INT2 | oid::INT4 | oid::INT8 | oid::BOOL | oid::UUID) || self.is_enum
+    }
+
+    /// Whether `IS NULL` of the column is whether it is NULL: not of a row type, whose `IS NULL`
+    /// is true of a value of NULL fields too, which a user's type may be.
+    fn scalar(self) -> bool {
+        self.oid < 16384 || self.is_enum
+    }
 }
 
 /// Whether a fact's literal and a CHECK's are the same value of a column of type `type_oid`: the
 /// same constant, a string the fact leaves for the column's type to read where the CHECK cast it to
 /// one of the types the server reads such a string as there (the column's own, or `text` for a
 /// string), or the same string cast to the same type.
-fn same_literal(fact: &Node, check: &Node, type_oid: u32) -> bool {
+fn same_literal(fact: &Node, check: &Node, typed: Typed) -> bool {
     let (Some((fact_value, fact_type)), Some((check_value, check_type))) = (literal(fact), literal(check)) else { return false };
-    if fact_value != check_value || !session_free(type_oid) {
+    if fact_value != check_value || !typed.session_free() {
         return false;
     }
     match (fact_type, check_type) {
         (None, None) => true,
-        (None, Some(t)) => matches!(fact_value, Val::Sval(_)) && (type_oid >= 16384 || type_named(t, &["text", "varchar", "bpchar", "uuid"])),
+        (None, Some(t)) => matches!(fact_value, Val::Sval(_)) && (typed.is_enum || type_named(t, &["text", "varchar", "bpchar", "uuid"])),
         (Some(a), Some(b)) => same_type(a, b),
         (Some(_), None) => false,
     }
@@ -329,10 +346,13 @@ pub(super) fn facts(item: &str, tests: &[&Node], level: &Level, narrowed: &[Narr
 }
 
 /// The facts a write's literal values give about the row it writes: per column, the value written.
+/// A string that ends in a space may be stored cut to the column's length (`varchar(3)` stores
+/// `'ser   '` as `'ser'`), so it says nothing; any other literal is stored as the value it is, or
+/// refused, by the column's own type, which [`falsified`] asks for.
 pub(super) fn written_facts(values: &[(String, &Node)]) -> Facts {
     let mut facts = Facts::default();
     for (column, value) in values {
-        if literal(value).is_none() {
+        if literal(value).is_none_or(|(v, _)| matches!(v, Val::Sval(s) if s.sval.ends_with(' '))) {
             continue;
         }
         if let Some(when) = boolean(value) {
@@ -373,22 +393,22 @@ fn qualified(node: &Node, item: &str) -> Node {
 
 /// The calls and checks that prove `atom` FALSE from `facts`, where they do. `item` qualifies the
 /// CHECK's columns as the statement reads them, and `type_of` gives each column's base type.
-fn falsified(atom: &Atom, facts: &Facts, item: &str, type_of: &dyn Fn(&str) -> Option<u32>) -> Option<(Vec<StrictCall>, Vec<Check>)> {
+fn falsified(atom: &Atom, facts: &Facts, item: &str, type_of: &dyn Fn(&str) -> Option<Typed>) -> Option<(Vec<StrictCall>, Vec<Check>)> {
     match atom {
         Atom::Differs { column, side, operator, values } => {
-            let type_oid = type_of(column)?;
+            let typed = type_of(column)?;
             // A cast to `text` reads a string column as it is.
-            if !matches!(side.node.as_ref(), Some(NodeEnum::ColumnRef(_))) && !matches!(type_oid, crate::pgtypes::oid::TEXT | crate::pgtypes::oid::VARCHAR) {
+            if !matches!(side.node.as_ref(), Some(NodeEnum::ColumnRef(_))) && !matches!(typed.oid, crate::pgtypes::oid::TEXT | crate::pgtypes::oid::VARCHAR) {
                 return None;
             }
             facts.equals.iter().filter(|(c, _, _)| c == column).find_map(|(_, value, call)| {
-                let matched = values.iter().find(|v| same_literal(value, v, type_oid))?;
+                let matched = values.iter().find(|v| same_literal(value, v, typed))?;
                 let own = StrictCall { kind: Kind::Infix, name: operator.clone(), args: vec![qualified(side, item), matched.clone()] };
                 Some((call.iter().cloned().chain([own]).collect(), Vec::new()))
             })
         }
         Atom::Is { column, value, side, literal } => {
-            if !matches!(type_of(column)?, crate::pgtypes::oid::INT2 | crate::pgtypes::oid::INT4 | crate::pgtypes::oid::INT8) {
+            if !matches!(type_of(column)?.oid, crate::pgtypes::oid::INT2 | crate::pgtypes::oid::INT4 | crate::pgtypes::oid::INT8) {
                 return None;
             }
             facts.equals.iter().find(|(c, v, _)| c == column && integer(v).is_some_and(|n| n != *value)).map(|(_, _, call)| {
@@ -396,7 +416,9 @@ fn falsified(atom: &Atom, facts: &Facts, item: &str, type_of: &dyn Fn(&str) -> O
                 (call.iter().cloned().chain([own]).collect(), Vec::new())
             })
         }
-        Atom::Missing(column) => facts.holds.iter().find(|(c, _)| c == column).map(|(_, checks)| (Vec::new(), checks.clone())),
+        Atom::Missing(column) => facts.holds.iter().find(|(c, _)| c == column).filter(|_| type_of(column).is_some_and(Typed::scalar)).map(|(_, checks)| (Vec::new(), checks.clone())),
+        // A column of another type taken as a truth value is one a user's cast turns into one.
+        Atom::Unless { .. } if !matches!(atom_column(atom).and_then(type_of), Some(Typed { oid: crate::pgtypes::oid::BOOL, .. })) => None,
         Atom::Unless { column, when, call } => facts.truths.iter().find(|(c, value, _)| c == column && value == when).map(|(_, _, fact)| {
             let own = call.as_ref().map(|(l, r)| StrictCall { kind: Kind::Infix, name: "=".into(), args: vec![qualified(l, item), r.clone()] });
             (fact.iter().cloned().chain(own).collect(), Vec::new())
@@ -405,8 +427,16 @@ fn falsified(atom: &Atom, facts: &Facts, item: &str, type_of: &dyn Fn(&str) -> O
     }
 }
 
+/// The column a boolean test reads.
+fn atom_column(atom: &Atom) -> Option<&str> {
+    match atom {
+        Atom::Unless { column, .. } => Some(column),
+        _ => None,
+    }
+}
+
 /// The columns the clauses hold to a value in a row `facts` describe ([`Claim`]).
-pub(super) fn claims(clauses: &[Clause], facts: &Facts, item: &str, type_of: &dyn Fn(&str) -> Option<u32>) -> Vec<Claim> {
+pub(super) fn claims(clauses: &[Clause], facts: &Facts, item: &str, type_of: &dyn Fn(&str) -> Option<Typed>) -> Vec<Claim> {
     let mut out = Vec::new();
     for Clause(branches) in clauses {
         for (at, branch) in branches.iter().enumerate() {
@@ -500,7 +530,7 @@ impl Reader<'_> {
                 continue;
             }
             let facts = facts(&item, tests, level, narrowed);
-            let type_of = |column: &str| columns.type_of(&relation, column);
+            let type_of = |column: &str| columns.type_of(&relation, column).map(|oid| Typed { oid, is_enum: columns.is_enum(&relation, column) });
             for claim in claims(clauses, &facts, &item, &type_of) {
                 if nullable.contains(&item) && !claim.factual {
                     continue;
@@ -580,7 +610,7 @@ fn parameter(node: &Node) -> Option<i32> {
 /// hold to a value in every row it writes and RETURNING gives back, the row the CHECKs read. An
 /// upsert that may update instead says nothing. Whether a trigger, a rule or a view changes the row
 /// on its way is the caller's to rule out ([`rows_written`]).
-pub(crate) fn written(sql: &str, trust: &super::Trust, columns: &crate::levels::Columns, stored: &(dyn Fn(&str) -> bool + Sync)) -> Option<(String, HashSet<String>)> {
+pub(crate) fn written(sql: &str, trust: &super::Trust, columns: &crate::levels::Columns, stored: &(dyn Fn(&str, &str) -> bool + Sync)) -> Option<(String, HashSet<String>)> {
     let found = crate::stack::run(|| rows_written(sql, trust, columns, stored))?;
     if found.upsert {
         return None;
@@ -593,20 +623,20 @@ pub(crate) fn written(sql: &str, trust: &super::Trust, columns: &crate::levels::
 /// The parameters an INSERT's VALUES or an UPDATE's SET writes whole to a column its target's
 /// CHECKs hold to a value in that row ([`rows_written`]), which therefore refuse NULL: the server
 /// checks the row a write proposes, an upsert's too, and refuses it.
-pub(crate) fn refused(sql: &str, trust: &super::Trust, columns: &crate::levels::Columns) -> HashSet<i32> {
-    let Some(found) = crate::stack::run(|| rows_written(sql, trust, columns, &|_| true)) else { return HashSet::new() };
+pub(crate) fn refused(sql: &str, trust: &super::Trust, columns: &crate::levels::Columns, stored: &(dyn Fn(&str, &str) -> bool + Sync)) -> HashSet<i32> {
+    let Some(found) = crate::stack::run(|| rows_written(sql, trust, columns, stored)) else { return HashSet::new() };
     found.rows.into_iter().flat_map(|(held, values)| values.into_iter().filter(move |(column, _)| held.contains(column)).filter_map(|(_, n)| n)).collect()
 }
 
 /// [`Written`] of an INSERT or an UPDATE. An INSERT's facts are the literals its VALUES write, row
 /// by row; one from a SELECT says nothing. An UPDATE's are the literals its SET writes, and what its
 /// WHERE says of the target's row ([`facts`]) about a column it neither writes nor computes again,
-/// which `stored` says it does not (a generated column is computed again). Only a claim on calls no
+/// which `stored` says of the target, by its name and the column's, it does not (a generated column is computed again). Only a claim on calls no
 /// user's overload may stand in for counts.
-fn rows_written(sql: &str, trust: &super::Trust, columns: &crate::levels::Columns, stored: &(dyn Fn(&str) -> bool + Sync)) -> Option<Written> {
+fn rows_written(sql: &str, trust: &super::Trust, columns: &crate::levels::Columns, stored: &(dyn Fn(&str, &str) -> bool + Sync)) -> Option<Written> {
     let parsed = crate::stack::view(sql).ok()?;
     let top = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref())?;
-    let held = |clauses: &[Clause], facts: &Facts, item: &str, type_of: &dyn Fn(&str) -> Option<u32>| -> HashSet<String> {
+    let held = |clauses: &[Clause], facts: &Facts, item: &str, type_of: &dyn Fn(&str) -> Option<Typed>| -> HashSet<String> {
         claims(clauses, facts, item, type_of).into_iter().filter(|c| c.checks.is_empty() && !c.calls.iter().any(|call| trust.call_checked(call))).map(|c| c.column).collect()
     };
     let written = |values: &[(String, &Node)]| values.iter().map(|(column, value)| (column.clone(), parameter(value))).collect::<Vec<_>>();
@@ -616,6 +646,10 @@ fn rows_written(sql: &str, trust: &super::Trust, columns: &crate::levels::Column
             let target = crate::analyze::relation_name(&relation.schemaname, &relation.relname);
             let item = relation.alias.as_ref().map_or_else(|| relation.relname.clone(), |a| a.aliasname.clone());
             let upsert = s.on_conflict_clause.as_ref().is_some_and(|c| c.action != protobuf::OnConflictAction::OnconflictNothing as i32);
+            // An identity column takes the sequence's value in place of what OVERRIDING USER VALUE writes.
+            if s.r#override == protobuf::OverridingKind::OverridingUserValue as i32 {
+                return None;
+            }
             let clauses = columns.checks(&target);
             if clauses.is_empty() {
                 return None;
@@ -632,7 +666,7 @@ fn rows_written(sql: &str, trust: &super::Trust, columns: &crate::levels::Column
             if select.values_lists.is_empty() {
                 return None;
             }
-            let type_of = |column: &str| columns.type_of(&target, column);
+            let type_of = |column: &str| columns.type_of(&target, column).map(|oid| Typed { oid, is_enum: columns.is_enum(&target, column) });
             let mut rows = Vec::new();
             for row in &select.values_lists {
                 let Some(NodeEnum::List(list)) = row.node.as_ref() else { return None };
@@ -666,9 +700,9 @@ fn rows_written(sql: &str, trust: &super::Trust, columns: &crate::levels::Column
             let filter = u.where_clause.as_deref();
             let narrowed = filter.map(|w| reader.narrowings(w, false)).unwrap_or_default();
             let tests: Vec<&Node> = filter.map(crate::cardinality::conjuncts_of).unwrap_or_default();
-            let mut facts = facts(&item, &tests, &level, &narrowed).only(&|column| !assigned.contains(column) && stored(column));
+            let mut facts = facts(&item, &tests, &level, &narrowed).only(&|column| !assigned.contains(column) && stored(&target, column));
             facts.extend(written_facts(&set));
-            let type_of = |column: &str| columns.type_of(&target, column);
+            let type_of = |column: &str| columns.type_of(&target, column).map(|oid| Typed { oid, is_enum: columns.is_enum(&target, column) });
             let row = (held(clauses, &facts, &item, &type_of), written(&set));
             Some(Written { target, upsert: false, rows: vec![row] })
         }
@@ -702,6 +736,18 @@ mod tests {
                 ]),
             ],
             vec![json!("orgs"), json!(["id", "name"]), json!([23, 25]), json!([true, true]), json!(false), json!([23, 25]), json!([])],
+            // `c` of a row type, whose `IS NULL` holds of a row of NULL fields; `t` of a type a user's
+            // cast reads as a truth value; `e` of an enum.
+            vec![
+                json!("cmp"),
+                json!(["id", "c", "t", "e", "x", "y", "z"]),
+                json!([23, 16500, 16600, 16700, 25, 25, 25]),
+                json!(vec![true; 7]),
+                json!(false),
+                json!([23, 16500, 16600, 16700, 25, 25, 25]),
+                json!(["c IS NULL OR x IS NOT NULL", "NOT t OR y IS NOT NULL", "e <> 'paid'::plan OR z IS NOT NULL"]),
+                json!([false, false, false, true, false, false, false]),
+            ],
             vec![
                 json!("members"),
                 json!(["id", "active", "note", "reason", "deleted_at", "deleted_by", "nick"]),
@@ -757,8 +803,19 @@ mod tests {
     }
 
     #[test]
+    fn a_conjunct_reads_only_where_the_columns_type_gives_it_its_meaning() {
+        // A row of NULL fields is a value, and `IS NULL` of it is true.
+        assert_eq!(held("SELECT x FROM cmp WHERE c > $1"), [false]);
+        assert_eq!(held("SELECT x FROM cmp WHERE c IS NOT NULL"), [false]);
+        // A column a user's cast reads as a truth value may read otherwise later.
+        assert_eq!(held("SELECT y FROM cmp WHERE t"), [false]);
+        // An enum's labels are one value everywhere.
+        assert_eq!(held("SELECT z FROM cmp WHERE e = 'paid'"), [true]);
+    }
+
+    #[test]
     fn a_write_settles_the_row_it_writes() {
-        let written = |sql: &str| super::written(sql, &Trust::default(), &catalog(), &|_| true).map(|(_, mut c)| {
+        let written = |sql: &str| super::written(sql, &Trust::default(), &catalog(), &|_, _| true).map(|(_, mut c)| {
             let mut c: Vec<String> = c.drain().collect();
             c.sort();
             c
@@ -771,7 +828,11 @@ mod tests {
         assert_eq!(written("UPDATE tokens SET kind = 'refresh', label = $1 WHERE id = $2 RETURNING user_id"), Some(vec!["user_id".into()]));
         // A column the UPDATE writes is no longer what its WHERE tested.
         assert_eq!(written("UPDATE tokens SET kind = $1 WHERE kind = 'service' RETURNING name"), Some(vec![]));
+        // A string ending in a space may be stored cut to the column's length.
+        assert_eq!(written("INSERT INTO tokens (id, tier, label) VALUES ($1, 'gold ', NULL) RETURNING label"), Some(vec![]));
+        // OVERRIDING USER VALUE writes the sequence's value in place of an identity column's.
+        assert_eq!(written("INSERT INTO tokens (id, kind, name) OVERRIDING USER VALUE VALUES (1, 'service', $1) RETURNING name"), None);
         // Nor is one it computes again.
-        assert_eq!(super::written("UPDATE tokens SET name = $1 WHERE kind = 'service' RETURNING name", &Trust::default(), &catalog(), &|c| c != "kind").map(|(_, c)| c.is_empty()), Some(true));
+        assert_eq!(super::written("UPDATE tokens SET name = $1 WHERE kind = 'service' RETURNING name", &Trust::default(), &catalog(), &|_, c| c != "kind").map(|(_, c)| c.is_empty()), Some(true));
     }
 }

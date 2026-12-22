@@ -1,0 +1,6 @@
+control.sql: none (name: text(¬NUL), id: int4) -> {  }
+gen_param.sql: none (name: text(¬NUL)?, id: int4) -> {  }
+gen_returning.sql: at_most_one (name: text(¬NUL)?, id: int4) -> { name: text(¬NUL)? }
+rule_param.sql: none (id: int4, name: text(¬NUL)) -> {  }
+trigger_not_null.sql: none (id: int4, owner: text(¬NUL)) -> {  }
+trigger_param.sql: none (id: int4, owner: text(¬NUL)) -> {  }

@@ -1536,7 +1536,17 @@ mod tests {
         .into_iter()
         .map(|(t, c)| vec![serde_json::json!(t), serde_json::json!(c)])
         .collect();
-        let held = |sql: &str| checked(&query(sql), &rows);
+        let columns: Vec<Vec<serde_json::Value>> = [
+            ("tokens", "kind", "varchar"), ("tokens", "name", "varchar"), ("tokens", "user_id", "int"),
+            ("members", "active", "tinyint"), ("members", "note", "varchar"), ("members", "reason", "varchar"), ("members", "deleted_at", "datetime"), ("members", "deleted_by", "varchar"), ("members", "nick", "varchar"),
+            ("perks", "tier", "int"), ("perks", "perk", "varchar"),
+        ]
+        .into_iter()
+        .map(|(t, c, d)| vec![serde_json::json!(t), serde_json::json!(c), serde_json::json!(d)])
+        .collect();
+        // A server that keeps names' case: `Pets` is another table than `pets`, with no CHECK.
+        let named = crate::mysql_names::Answers(["tokens", "members", "perks"].into_iter().map(|t| (t.to_string(), vec![t.to_string()])).chain([("Tokens".to_string(), Vec::new())]).collect());
+        let held = |sql: &str| checked(&query(sql), &rows, &named, &columns);
         assert_eq!(held("select id, name, user_id from tokens where kind = 'service'"), [1]);
         assert_eq!(held("select t.user_id, t.name from tokens t where 'refresh' = t.kind"), [0]);
         assert_eq!(held("select note, reason, deleted_by, nick from members where active and deleted_at > ?"), [0, 2, 3]);
@@ -1548,6 +1558,7 @@ mod tests {
         assert!(held("select name from tokens where kind = _binary'service'").is_empty());
         assert!(held("select m.nick from tokens t left join members m on m.id = t.id").is_empty());
         assert!(held("with tokens as (select 'service' as kind, null as name) select name from tokens where kind = 'service'").is_empty());
+        assert!(held("select name from Tokens where kind = 'service'").is_empty());
     }
 
     /// No name a view's.
@@ -2297,6 +2308,27 @@ fn same_checked_literal(test: &Expr, check: &Expr) -> bool {
         }
 }
 
+/// What a column's data type makes a CHECK's comparison of it mean: a string compares by its
+/// collation (not CHAR, which `PAD_CHAR_TO_FULL_LENGTH` reads padded), and an integer exactly, taken
+/// as a truth value too; anything else (a float or a DECIMAL compared as a double, a date or a
+/// TIMESTAMP read in the session's time zone or as a number, YEAR) reads no literal for certain.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    String,
+    Integer,
+    Other,
+}
+
+impl Kind {
+    fn of(data_type: &str) -> Kind {
+        match data_type.to_ascii_lowercase().as_str() {
+            "varchar" | "text" | "tinytext" | "mediumtext" | "longtext" | "enum" | "set" => Kind::String,
+            "tinyint" | "smallint" | "mediumint" | "int" | "bigint" => Kind::Integer,
+            _ => Kind::Other,
+        }
+    }
+}
+
 /// What a WHERE says of one table's row: columns equal to a literal, boolean columns' truth, and
 /// the columns it is strict in.
 #[derive(Default)]
@@ -2315,8 +2347,10 @@ struct CheckFacts<'a> {
 /// a column taken as a truth value, or a test strict in the column. A bare column is read as the
 /// table's only where the FROM is that table alone, and a table an outer join may null takes only a
 /// claim a test of its own row proves, which a row of NULLs fails. A CHECK of the column alone
-/// needs no test.
-pub(crate) fn checked(q: &Query, rows: &[Vec<serde_json::Value>]) -> Vec<usize> {
+/// needs no test. A table's CHECKs are those of the table the server names for the name the
+/// statement writes (`named`), and a conjunct reads only where the column's data type (`columns`,
+/// as [`crate::mysql`]'s `CHECKED_COLUMNS_QUERY` answers) gives it one meaning ([`Kind`]).
+pub(crate) fn checked(q: &Query, rows: &[Vec<serde_json::Value>], named: &crate::mysql_names::Answers, columns: &[Vec<serde_json::Value>]) -> Vec<usize> {
     let Some(select) = checkable(q) else { return Vec::new() };
     let items = checked_items(q, select);
     if items.is_empty() {
@@ -2343,6 +2377,11 @@ pub(crate) fn checked(q: &Query, rows: &[Vec<serde_json::Value>]) -> Vec<usize> 
     let strict: Vec<Vec<String>> = select.selection.as_ref().map(strict_in).unwrap_or_default();
     let mut held: Vec<(String, String)> = Vec::new();
     for (item, table) in &items {
+        // The table the server reads for the name, whose rows came back under its own name.
+        let Some(server) = named.name(table) else { continue };
+        let ours = |row: &&Vec<serde_json::Value>| row.first().and_then(serde_json::Value::as_str) == Some(server);
+        let kinds: HashMap<String, Kind> = columns.iter().filter(ours).filter_map(|row| Some((row.get(1)?.as_str()?.to_ascii_lowercase(), Kind::of(row.get(2)?.as_str()?)))).collect();
+        let kind = |c: &str| kinds.get(c).copied().unwrap_or(Kind::Other);
         let mut facts = CheckFacts::default();
         let mine = |e: &Expr| column(e).and_then(|parts| owner(parts.as_slice())).filter(|(of, _)| of == item).map(|(_, c)| c);
         for &test in &tests {
@@ -2363,14 +2402,22 @@ pub(crate) fn checked(q: &Query, rows: &[Vec<serde_json::Value>]) -> Vec<usize> 
         }
         facts.holds.extend(strict.iter().filter_map(|parts| owner(parts.as_slice())).filter(|(of, _)| of == item).map(|(_, c)| c));
         let falsified = |atom: &Atom| match atom {
-            // A truth value is the value `<> 0`, compared as MySQL compares it with 0.
-            Atom::Differs(c, values) => facts.equals.iter().any(|(f, v)| f == c && values.iter().any(|w| same_checked_literal(v, w))) || (values.iter().any(|w| checked_integer(w) == Some(0)) && facts.truths.contains(&(c.clone(), false))),
-            Atom::Is(c, n) => facts.equals.iter().any(|(f, v)| f == c && checked_integer(v).is_some_and(|m| m != *n)) || (*n == 0 && facts.truths.contains(&(c.clone(), true))),
+            // A string compares as one with a string column, a number as one with an integer column;
+            // and a truth value is the value `<> 0`, compared as MySQL compares it with 0.
+            Atom::Differs(c, values) => {
+                let read = |w: &Expr| match checked_literal(w) {
+                    Some((_, ast::Value::Number(..))) => kind(c) == Kind::Integer,
+                    Some(_) => kind(c) == Kind::String,
+                    None => false,
+                };
+                facts.equals.iter().any(|(f, v)| f == c && values.iter().any(|w| read(w) && same_checked_literal(v, w))) || (kind(c) == Kind::Integer && values.iter().any(|w| checked_integer(w) == Some(0)) && facts.truths.contains(&(c.clone(), false)))
+            }
+            Atom::Is(c, n) => kind(c) == Kind::Integer && (facts.equals.iter().any(|(f, v)| f == c && checked_integer(v).is_some_and(|m| m != *n)) || (*n == 0 && facts.truths.contains(&(c.clone(), true)))),
             Atom::Missing(c) => facts.holds.contains(c),
-            Atom::Unless(c, when) => facts.truths.contains(&(c.clone(), *when)),
+            Atom::Unless(c, when) => kind(c) == Kind::Integer && facts.truths.contains(&(c.clone(), *when)),
             Atom::Holds(_) | Atom::Other => false,
         };
-        let clauses = rows.iter().filter(|row| row.first().and_then(serde_json::Value::as_str).is_some_and(|t| t.eq_ignore_ascii_case(table))).filter_map(|row| row.get(1).and_then(serde_json::Value::as_str)).filter_map(crate::mysql::check_clause).filter_map(|text| crate::mysql::parse_expr(&text));
+        let clauses = rows.iter().filter(ours).filter_map(|row| row.get(1).and_then(serde_json::Value::as_str)).filter_map(crate::mysql::check_clause).filter_map(|text| crate::mysql::parse_expr(&text));
         for check in clauses {
             for clause in and_terms(&check) {
                 let branches: Vec<Vec<Atom>> = or_terms(clause).into_iter().map(|b| and_terms(b).into_iter().map(Atom::read).collect()).collect();

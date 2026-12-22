@@ -414,10 +414,19 @@ mod tests {
     }
 
     /// The CHECK texts SQL Server 2022 prints for `tokens` and `members`, as `sys.check_constraints` holds them.
-    fn printed() -> Vec<(String, Vec<String>)> {
+    fn printed() -> Vec<Checked> {
         let tokens = ["([kind]<>'service' OR [name] IS NOT NULL)", "(NOT ([kind]='refresh' OR [kind]='user') OR [user_id] IS NOT NULL)", "([secret] IS NOT NULL OR NOT [kind]='service')"];
         let members = ["([active]=(0) OR [note] IS NOT NULL)", "([deleted_at] IS NULL OR [deleted_by] IS NOT NULL)", "([nick] IS NOT NULL)"];
-        vec![("tokens".into(), tokens.map(String::from).to_vec()), ("members".into(), members.map(String::from).to_vec())]
+        let rl = ["([r]=(16777217) OR [x] IS NOT NULL)"];
+        let types = |pairs: &[(&str, &str)]| pairs.iter().map(|(c, t)| (c.to_string(), t.to_string())).collect();
+        vec![
+            Checked { table: "tokens".into(), definitions: tokens.map(String::from).to_vec(), types: types(&[("kind", "varchar"), ("name", "nvarchar"), ("secret", "nvarchar"), ("user_id", "int")]) },
+            Checked { table: "members".into(), definitions: members.map(String::from).to_vec(), types: types(&[("active", "bit"), ("note", "nvarchar"), ("deleted_at", "datetime2"), ("deleted_by", "nvarchar"), ("nick", "nvarchar")]) },
+            // In a database whose collation keeps case, `Tokens` is another table, with no CHECK.
+            Checked { table: "Tokens".into(), definitions: Vec::new(), types: types(&[("kind", "varchar"), ("name", "nvarchar")]) },
+            // An integer compared with a `real` is converted to one, and 16777217 to 16777216.
+            Checked { table: "rl".into(), definitions: rl.map(String::from).to_vec(), types: types(&[("r", "real"), ("x", "nvarchar")]) },
+        ]
     }
 
     #[test]
@@ -438,6 +447,8 @@ mod tests {
         // A row of NULLs fails no test it was not put to.
         assert!(held("select m.nick from orgs o left join members m on m.id = o.id").is_empty());
         assert_eq!(held("select t.name from orgs o left join tokens t on t.org_id = o.id where t.kind = 'service'"), ["t.name"]);
+        assert!(held("select name from Tokens where kind = 'service'").is_empty());
+        assert!(held("select x from rl where r = 16777216").is_empty());
     }
 
     #[test]
@@ -649,6 +660,35 @@ mod tests {
     }
 }
 
+/// What [`checked`] reads of a table, asked by its name as a statement writes it: the definitions
+/// of its enabled, trusted CHECKs, and each column's system type by its name.
+#[derive(Debug, Clone, Default)]
+pub struct Checked {
+    pub table: String,
+    pub definitions: Vec<String>,
+    pub types: Vec<(String, String)>,
+}
+
+/// What a column's type makes a CHECK's comparison of it mean: a string compares by its collation,
+/// an integer or a `bit` exactly; anything else (a float or a decimal an integer converts to, a date
+/// read in the session's DATEFORMAT) reads no literal for certain.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    String,
+    Integer,
+    Other,
+}
+
+impl Kind {
+    fn of(type_name: &str) -> Kind {
+        match type_name.to_ascii_lowercase().as_str() {
+            "char" | "varchar" | "nchar" | "nvarchar" => Kind::String,
+            "bit" | "tinyint" | "smallint" | "int" | "bigint" => Kind::Integer,
+            _ => Kind::Other,
+        }
+    }
+}
+
 /// Each table of the session's database a lone SELECT's FROM names, through its joins, by the
 /// name its columns are qualified with (in lower case) and its name as written; never a WITH query
 /// of that name. Whether an outer join may null it rides beside.
@@ -786,7 +826,7 @@ fn same_checked_literal(test: &Expr, check: &Expr) -> bool {
 /// the column ([`filtered`]). A bare column is read as the table's only where the FROM is that
 /// table alone, and a table an outer join may null takes only a claim a test of its own row proves,
 /// which a row of NULLs fails. A CHECK of the column alone needs no test.
-pub fn checked(statement: Option<&Statement>, checks: &[(String, Vec<String>)]) -> HashSet<String> {
+pub fn checked(statement: Option<&Statement>, checks: &[Checked]) -> HashSet<String> {
     let mut out = HashSet::new();
     let Some((q, s)) = statement.and_then(lone_select) else { return out };
     let items = checked_items(q, s);
@@ -809,6 +849,9 @@ pub fn checked(statement: Option<&Statement>, checks: &[(String, Vec<String>)]) 
     let kept: Vec<(String, String)> = kept.iter().filter_map(|text| owner(&parse_ref(text))).collect();
     let mut held: Vec<(String, String)> = Vec::new();
     for (item, table, nullable) in items.iter().filter(|(name, _, _)| !name.is_empty()) {
+        // The table as the statement names it, which the catalog was asked of as it is.
+        let Some(found) = checks.iter().find(|c| c.table == *table) else { continue };
+        let kind = |c: &str| found.types.iter().find(|(name, _)| name.eq_ignore_ascii_case(c)).map_or(Kind::Other, |(_, t)| Kind::of(t));
         let mine = |e: &Expr| owner(e).filter(|(of, _)| of == item).map(|(_, c)| c);
         let equals: Vec<(String, &Expr)> = tests.iter().filter_map(|t| match t {
             Expr::BinaryOp { left, op: BinaryOperator::Eq, right } => match (mine(left), mine(right)) {
@@ -818,13 +861,20 @@ pub fn checked(statement: Option<&Statement>, checks: &[(String, Vec<String>)]) 
             },
             _ => None,
         }).collect();
+        // A string compares as one with a string column, a number as one with an integer column.
         let falsified = |atom: &Atom| match atom {
-            Atom::Differs(c, values) => equals.iter().any(|(f, v)| f == c && values.iter().any(|w| same_checked_literal(v, w))),
-            Atom::Is(c, n) => equals.iter().any(|(f, v)| f == c && integer(v).is_some_and(|m| m != *n)),
+            Atom::Differs(c, values) => {
+                let read = |w: &Expr| match strip(w) {
+                    Expr::Value(v) if matches!(v.value, Value::Number(..)) => kind(c) == Kind::Integer,
+                    _ => kind(c) == Kind::String,
+                };
+                equals.iter().any(|(f, v)| f == c && values.iter().any(|w| read(w) && same_checked_literal(v, w)))
+            }
+            Atom::Is(c, n) => kind(c) == Kind::Integer && equals.iter().any(|(f, v)| f == c && integer(v).is_some_and(|m| m != *n)),
             Atom::Missing(c) => kept.iter().any(|(of, k)| of == item && k == c),
             Atom::Holds(_) | Atom::Other => false,
         };
-        let definitions = checks.iter().filter(|(t, _)| t.eq_ignore_ascii_case(table)).flat_map(|(_, d)| d);
+        let definitions = &found.definitions;
         for definition in definitions {
             let check = parse_ref(definition);
             for clause in terms(&check, &BinaryOperator::And) {

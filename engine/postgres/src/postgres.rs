@@ -2026,7 +2026,21 @@ impl<'a> Engine<'a> {
         // The CHECKs that hold a column to a value in the row a write proposes ([`infer::implied::refused`]).
         let checks = columns_where(true, sql, self.host);
         let (refusing, (), trust, checks) = (refusing?, prefetched?, trust?, checks?);
-        let held = infer::implied::refused(sql, trust, &checks);
+        // The columns of each relation written that hold what is written to them, which a
+        // generated one does not.
+        let mut stored: HashSet<(String, String)> = HashSet::new();
+        {
+            let (by_name, oids, kept) = (self.columns_by_name.borrow(), self.oids_by_name.borrow(), self.stored.borrow());
+            for relation in &written {
+                let (Some(oid), Some(known)) = (oids.get(relation), by_name.get(relation)) else { continue };
+                for (attnum, (name, _)) in known {
+                    if kept.contains(&(*oid, *attnum)) {
+                        stored.insert((relation.clone(), name.clone()));
+                    }
+                }
+            }
+        }
+        let held = infer::implied::refused(sql, trust, &checks, &|relation, column| stored.contains(&(relation.to_string(), column.to_string())));
         // Per relation, by attribute: whether the column refuses null.
         let mut refuses: HashMap<(String, i32), bool> = HashMap::new();
         // A view's column may refuse null, by its table or a rule or trigger behind it, but need
@@ -2831,7 +2845,7 @@ impl<'a> Engine<'a> {
             // a column it computes again does not take from what the WHERE says of the row before.
             let stored = self.stored.borrow();
             let kept: HashSet<&str> = known.iter().filter(|(attnum, _)| stored.contains(&(*oid, **attnum))).map(|(_, (name, _))| name.as_str()).collect();
-            if let Some((target, held)) = infer::implied::written(sql, trust, &columns, &|column| kept.contains(column)) {
+            if let Some((target, held)) = infer::implied::written(sql, trust, &columns, &|_, column| kept.contains(column)) {
                 if target == found.target {
                     written.extend(held);
                 }

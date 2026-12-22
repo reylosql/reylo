@@ -178,6 +178,12 @@ const CHECKS_QUERY: &str = "select if(@@lower_case_table_names = 2, lower(tc.tab
     where tc.table_schema = database() and tc.constraint_type = 'CHECK' and tc.enforced = 'YES' and tc.table_name = ? \
     order by tc.table_name, tc.constraint_name";
 
+/// One row per column of a table of the current database, `?` its name: the table, named as
+/// [`CHECKS_QUERY`] names it, the column and its data type (`varchar`, `int`), which say what a
+/// CHECK's comparison of it means ([`crate::mysql_nulls::checked`]).
+const CHECKED_COLUMNS_QUERY: &str = "select if(@@lower_case_table_names = 2, lower(c.table_name), c.table_name), c.column_name, c.data_type from information_schema.columns c \
+    where c.table_schema = database() and c.table_name = ? order by c.ordinal_position";
+
 /// The statements the MySQL analysis reads; any other is a command ([`lex::Statement`]).
 const KINDS: &[&str] = &["select", "with", "table", "values", "insert", "replace", "update", "delete"];
 
@@ -1091,10 +1097,10 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dia
     // (`mysql_nulls::checked`); a server before 8.0.16 has none, and its error is no CHECK.
     let checked = crate::mysql_nulls::checked_tables(q);
     if !checked.is_empty() {
-        match by_table(host, CHECKS_QUERY, &checked) {
-            Some(Ok(rows)) => not_null.extend(crate::mysql_nulls::checked(q, &rows)),
-            Some(Err(_)) => {}
-            None => pending = true,
+        match (answered_by_table(host, CHECKS_QUERY, &checked), answered_by_table(host, CHECKED_COLUMNS_QUERY, &checked)) {
+            (Some(Ok((checks, named))), Some(Ok((columns, _)))) => not_null.extend(crate::mysql_nulls::checked(q, &checks, &named, &columns)),
+            (None, _) | (_, None) => pending = true,
+            _ => {}
         }
     }
     let reduced: Option<Query> = crate::mysql_nulls::reduce(q_read, &definitions);
