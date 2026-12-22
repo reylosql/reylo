@@ -102,7 +102,8 @@ impl Connection {
         let rows = |sql: &str| match self.server.ask(sql) {
             Ok(Outcome::Rows(rows)) => Ok(rows),
             Ok(outcome) => Err(failure(&self.server, outcome)),
-            Err(e) => Err(json!({ "status": "unreachable", "message": e })),
+            // A server that doesn't answer even this in time is one that cannot be reached.
+            Err(e) => Err(json!({ "status": "unreachable", "message": e.message })),
         };
         // The fingerprint is the row's first two columns; the third is the server's UUID.
         let of = |rows: Vec<Vec<Value>>| {
@@ -265,7 +266,7 @@ impl Session {
         match self.connection.server.ask(sql) {
             Ok(Outcome::Rows(rows)) => Ok(rows),
             Ok(outcome) => Err(Failure::of(&failure(&self.connection.server, outcome))),
-            Err(e) => Err(Failure::Unreachable(e)),
+            Err(e) => Err(Failure::of(&crate::failed(&ReplayError::Host(e), false))),
         }
     }
 }
@@ -311,7 +312,7 @@ impl Program for Clickhouse {
                 Some(c) => match c.server.ask(sql) {
                     Ok(Outcome::Rows(rows)) => json!({ "status": "rows", "rows": rows }),
                     Ok(outcome) => failure(&c.server, outcome),
-                    Err(e) => json!({ "status": "unreachable", "message": e }),
+                    Err(e) => crate::failed(&ReplayError::Host(e), false),
                 },
             },
             // The schema's fingerprint ([`crate::engines::clickhouse::schema_fingerprint`]).
@@ -370,7 +371,7 @@ fn connect(url: &str) -> Result<(Server, String), Value> {
             }
         }
         Ok(outcome) => Err(failure(&server, outcome)),
-        Err(e) => Err(json!({ "status": "unreachable", "message": e })),
+        Err(e) => Err(json!({ "status": "unreachable", "message": e.message })),
     }
 }
 
@@ -405,6 +406,23 @@ fn failure(server: &Server, outcome: Outcome) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A statement, or a host's own query, the server doesn't answer in time fails by itself; one
+    /// that doesn't answer the schema's fingerprint, which reads the catalog alone, can't be reached.
+    #[test]
+    fn only_the_fingerprint_unanswered_in_time_is_an_unreachable_server() {
+        // A connection waits in the listener's queue, taken by none.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = Server::within(&format!("http://{}", silent.local_addr().unwrap()), std::time::Duration::from_millis(300)).unwrap();
+        let mut program = Clickhouse::default();
+        program.connections.insert(1, Connection::new(server, "26.8.1.1".to_string()));
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        for (op, status) in [("run", "error"), ("query", "error"), ("schema", "unreachable")] {
+            let answer = runtime.block_on(program.serve(&json!({ "op": op, "conn": 1, "sql": "select 1 as one" }))).unwrap();
+            assert_eq!(answer["status"], status, "{op}: {answer}");
+            assert!(answer["message"].as_str().unwrap().contains("did not answer within 60 seconds"), "{op}: {answer}");
+        }
+    }
 
     #[test]
     fn a_server_before_the_oldest_typed_release_is_refused_by_its_version() {

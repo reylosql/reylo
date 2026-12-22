@@ -98,6 +98,11 @@ impl Server {
     /// `pathname` a path in front of the interface, behind a proxy. The client's other parameters
     /// are its own.
     pub fn of(url: &str) -> Result<Server, String> {
+        Server::within(url, QUERY_TIMEOUT)
+    }
+
+    /// [`Server::of`], each query given up on after `timeout`.
+    pub(crate) fn within(url: &str, timeout: Duration) -> Result<Server, String> {
         let (scheme, rest) = url.split_once("://").ok_or("cannot read the URL: it has no scheme")?;
         let scheme = scheme.to_ascii_lowercase();
         let scheme = scheme.strip_prefix("clickhouse+").unwrap_or(&scheme);
@@ -146,7 +151,7 @@ impl Server {
         }
         // No redirect is followed, as `@clickhouse/client` follows none: one would carry the login's
         // headers to whatever host it names. Its answer is then one the interface does not give.
-        let config = ureq::Agent::config_builder().http_status_as_error(false).max_redirects(0).timeout_connect(Some(CONNECT_TIMEOUT)).timeout_global(Some(QUERY_TIMEOUT)).build();
+        let config = ureq::Agent::config_builder().http_status_as_error(false).max_redirects(0).timeout_connect(Some(CONNECT_TIMEOUT)).timeout_global(Some(timeout)).build();
         // A value of this connection's alone, so that ClickHouse Cloud sends its requests to one replica.
         let tag = (!headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(REPLICA_TAG))).then(|| {
             use std::hash::BuildHasher;
@@ -181,8 +186,9 @@ impl Server {
         }
     }
 
-    /// One query's outcome, or why no answer came: the server cannot be reached, or went away.
-    pub fn ask(&self, sql: &str) -> Result<Outcome, String> {
+    /// One query's outcome, or why no answer came: the server cannot be reached or went away
+    /// ([`Kind::Lost`]), or did not answer in time ([`Kind::Unanswered`]).
+    pub fn ask(&self, sql: &str) -> Result<Outcome, HostError> {
         Ok(match self.ask_typed(sql, &[])? {
             Outcome::Typed(_, rows) => Outcome::Rows(rows),
             other => other,
@@ -192,7 +198,7 @@ impl Server {
     /// One query's outcome with its columns' names and types, the request's URL carrying `fields`
     /// beside the connection's own: a statement's parameters (`param_<name>`) and settings, as the
     /// soundness oracle runs a statement.
-    pub fn ask_typed(&self, sql: &str, fields: &[(String, String)]) -> Result<Outcome, String> {
+    pub fn ask_typed(&self, sql: &str, fields: &[(String, String)]) -> Result<Outcome, HostError> {
         use std::io::Read;
         let mut request = self.agent.post(self.endpoint.as_str()).query("default_format", "JSONCompact");
         for (name, value) in self.parameters.iter().chain(fields) {
@@ -204,7 +210,7 @@ impl Server {
         if let Some(tag) = &self.tag {
             request = request.header(REPLICA_TAG, tag.as_str());
         }
-        let mut response = request.send(sql.as_bytes()).map_err(|e| e.to_string())?;
+        let mut response = request.send(sql.as_bytes()).map_err(no_answer)?;
         let status = response.status().as_u16();
         let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).map(String::from);
         self.answered.lock().unwrap_or_else(|e| e.into_inner()).insert(header("x-clickhouse-server-display-name").filter(|name| !name.is_empty()));
@@ -217,7 +223,7 @@ impl Server {
             // sent, in a block its tag marks, and breaks the answer's framing, so no client reads
             // those rows as whole.
             let text = String::from_utf8_lossy(&bytes);
-            return tag.as_deref().and_then(|tag| raised(&text, tag)).map(|message| refused(&message, code, status)).ok_or_else(|| e.to_string());
+            return tag.as_deref().and_then(|tag| raised(&text, tag)).map(|message| refused(&message, code, status)).ok_or_else(|| no_answer(e.into()));
         }
         // An error quotes a value as its bytes, which need not be UTF-8: `toInt32(unhex('ff'))`.
         let body = String::from_utf8_lossy(&bytes).into_owned();
@@ -246,6 +252,17 @@ impl Server {
         let columns = answer.get("meta").and_then(Value::as_array).map(|meta| meta.iter().map(|column| (text(column, "name"), text(column, "type"))).collect()).unwrap_or_default();
         let rows = answer.get("data").and_then(Value::as_array).map(|rows| rows.iter().map(|row| row.as_array().cloned().unwrap_or_default()).collect());
         Ok(rows.map_or_else(|| Outcome::Foreign("an answer with no rows in it".to_string()), |rows| Outcome::Typed(columns, rows)))
+    }
+}
+
+/// Why no answer came to a request: the server was reached and did not answer in time, as while it
+/// computes a scalar subquery to describe the statement that holds it, or the connection failed. A
+/// timeout met as the answer's body is read comes wrapped in an `io::Error`, which ureq's `From`
+/// unwraps.
+fn no_answer(e: ureq::Error) -> HostError {
+    match e {
+        ureq::Error::Timeout(met) if !matches!(met, ureq::Timeout::Connect | ureq::Timeout::Resolve) => HostError::new(Kind::Unanswered, format!("the server did not answer within {} seconds", QUERY_TIMEOUT.as_secs())),
+        e => HostError::new(Kind::Lost, e.to_string()),
     }
 }
 
@@ -315,7 +332,8 @@ impl Answerer<Describe> for Answers<'_> {
                 Err(HostError { code, ..error })
             }
             Ok(Outcome::Foreign(what)) => Err(HostError::new(Kind::Host, format!("the server at {} answered with {what}, which ClickHouse's HTTP interface does not", self.0.place()))),
-            Err(e) => Err(HostError::new(Kind::Lost, format!("the query did not reach the server: {e}"))),
+            Err(e) if e.kind == Kind::Unanswered => Err(HostError::new(e.kind, format!("ClickHouse did not finish the analysis of this statement: {e}. It computes a scalar subquery as it describes the statement that holds it, so one that reads many rows may take that long"))),
+            Err(e) => Err(HostError::new(e.kind, format!("the query did not reach the server: {e}"))),
         }
     }
 }
@@ -485,6 +503,38 @@ mod tests {
                 (Err(HostError { kind: Kind::Transient, message, .. }), None) => assert!(message.starts_with("The server failed the analysis of this statement for a reason of its own, so run it again: ") && !message.contains("Code: ") && message.ends_with(')'), "{message}"),
                 (other, _) => panic!("{other:?}"),
             }
+        }
+    }
+
+    /// A server that takes the request and never answers, or stops partway through its answer's body,
+    /// was reached: the statement's analysis ends, and the server is not lost.
+    #[test]
+    fn a_query_unanswered_in_time_is_not_a_lost_server() {
+        use std::io::{Read, Write};
+        let asked = |url: &str| Answers(&Server::within(url, Duration::from_millis(300)).unwrap()).query("SELECT 1", &[]).unwrap_err();
+        // A connection waits in the listener's queue, taken by none.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", silent.local_addr().unwrap());
+        let e = asked(&url);
+        assert_eq!(e.kind, Kind::Unanswered, "{e}");
+        assert!(e.message.contains("did not answer within 60 seconds"), "{e}");
+        // Nothing listens there any more.
+        drop(silent);
+        assert_eq!(asked(&url).kind, Kind::Lost);
+        let partway = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", partway.local_addr().unwrap());
+        let serving = std::thread::spawn(move || {
+            let (mut stream, _) = partway.accept().unwrap();
+            stream.write_all(b"HTTP/1.1 200 OK\r\nX-ClickHouse-Query-Id: q\r\nContent-Length: 100\r\n\r\n{\"meta\": [").unwrap();
+            // Held open until the client gives up on it.
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            while stream.read(&mut [0u8; 1024]).is_ok_and(|n| n > 0) {}
+        });
+        let e = asked(&url);
+        assert_eq!(e.kind, Kind::Unanswered, "{e}");
+        serving.join().unwrap();
+        for met in [ureq::Timeout::Connect, ureq::Timeout::Resolve] {
+            assert_eq!(no_answer(ureq::Error::Timeout(met)).kind, Kind::Lost);
         }
     }
 
