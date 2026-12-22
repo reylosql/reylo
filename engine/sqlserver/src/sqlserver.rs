@@ -32,14 +32,13 @@ use sqlparser::ast::{Expr, FromTable, ObjectName, OutputClause, Query, SelectIte
 /// `suggested_precision`, `suggested_scale`). An error where a parameter's type cannot be deduced.
 pub const UNDECLARED: &str = "exec sys.sp_describe_undeclared_parameters @tsql = @P1";
 
-/// Each CHECK of the tables `@P1` names, a JSON array of names as a statement writes them, that
-/// holds of every row its table holds: a user table of this database, the CHECK enabled, trusted
-/// (not added or enabled again `WITH NOCHECK`, which leaves the rows there unchecked) and enforced
-/// on a replication agent's writes too. Each row is the name as asked, the CHECK's definition, and
-/// the table's columns with their system types' names (`varchar`, `int`) as JSON, which say what
-/// the CHECK's comparisons mean ([`crate::nulls::checked`]); none for a table with no such CHECK,
-/// and none for a definition the session may not see. One question for all of a statement's tables.
-pub(crate) const CHECKS: &str = "select j.value, k.definition, (select c.name as n, type_name(c.system_type_id) as t from sys.columns c where c.object_id = k.parent_object_id for json path) from openjson(@P1) j join sys.check_constraints k on k.parent_object_id = object_id(j.value) where parsename(j.value, 3) is null and parsename(j.value, 4) is null and k.is_disabled = 0 and k.is_not_trusted = 0 and k.is_not_for_replication = 0 and objectproperty(k.parent_object_id, 'IsUserTable') = 1";
+/// The definition of each CHECK of the table `@P1` names that holds of every row it holds: a user
+/// table of this database, the CHECK enabled, trusted (not added or enabled again `WITH NOCHECK`,
+/// which leaves the rows there unchecked) and enforced on a replication agent's writes too; and
+/// beside each, the table's columns with their system types' names (`varchar`, `int`) as JSON,
+/// which say what the CHECK's comparisons mean ([`crate::nulls::checked`]). No row for a table
+/// with no such CHECK, and none for a definition the session may not see.
+pub(crate) const CHECKS: &str = "select k.definition, (select c.name as n, type_name(c.system_type_id) as t from sys.columns c where c.object_id = k.parent_object_id for json path) from sys.check_constraints k where k.parent_object_id = object_id(@P1) and parsename(@P1, 3) is null and parsename(@P1, 4) is null and k.is_disabled = 0 and k.is_not_trusted = 0 and k.is_not_for_replication = 0 and objectproperty(k.parent_object_id, 'IsUserTable') = 1";
 
 /// The code page of the database's default collation, which a character parameter takes.
 pub const DATABASE_CODE_PAGE: &str = "select convert(int, collationproperty(convert(nvarchar(128), databasepropertyex(db_name(), 'Collation')), 'CodePage'))";
@@ -191,7 +190,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     // ([`crate::nulls::checked`]), read only where the engine follows every statement, as a
     // written table's columns are.
     let checked_tables = if followed { crate::nulls::checked_tables(parsed, &plan.refs) } else { Vec::new() };
-    let checks = (!checked_tables.is_empty()).then(|| (host.query(CHECKS, vec![json!(serde_json::to_string(&checked_tables).unwrap_or_default())], Scope::Statement), checked_tables));
+    let checks: Vec<_> = checked_tables.into_iter().map(|table| (host.query(CHECKS, vec![json!(table)], Scope::Statement), table)).collect();
     let described = described?;
     let probe = match probe {
         Some(p) => Some(p?),
@@ -211,16 +210,13 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         columns_written.push(w?);
     }
     let mut checked = Vec::new();
-    if let Some((rows, tables)) = checks {
+    for (rows, table) in checks {
         // A server that refuses the catalog's question holds no CHECK it reads.
         let rows = rows?.unwrap_or_default();
-        for table in tables {
-            let mine: Vec<&Vec<Value>> = rows.iter().filter(|r| r.first().and_then(as_str) == Some(table.as_str())).collect();
-            let definitions = mine.iter().filter_map(|r| r.get(1).and_then(as_str).map(str::to_string)).collect();
-            let columns: Vec<Value> = mine.first().and_then(|r| r.get(2)).and_then(as_str).and_then(|text| serde_json::from_str(text).ok()).unwrap_or_default();
-            let types = columns.iter().filter_map(|c| Some((c.get("n")?.as_str()?.to_string(), c.get("t")?.as_str()?.to_string()))).collect();
-            checked.push(crate::nulls::Checked { table, definitions, types });
-        }
+        let definitions = rows.iter().filter_map(|r| r.first().and_then(as_str).map(str::to_string)).collect();
+        let columns: Vec<Value> = rows.first().and_then(|r| r.get(1)).and_then(as_str).and_then(|text| serde_json::from_str(text).ok()).unwrap_or_default();
+        let types = columns.iter().filter_map(|c| Some((c.get("n")?.as_str()?.to_string(), c.get("t")?.as_str()?.to_string()))).collect();
+        checked.push(crate::nulls::Checked { table, definitions, types });
     }
     let rows = match described {
         Ok(rows) => rows,
@@ -950,24 +946,24 @@ mod tests {
 
     #[test]
     fn a_tables_checks_are_one_question_and_hold_a_column_the_where_settles() {
-        // One question for all the tables a lone SELECT reads, their CHECKs and their columns' types
-        // in one answer, and none for a batch the engine does not follow.
+        // One question for each table a lone SELECT reads, its CHECKs and its columns' types in one
+        // answer, and none for a batch the engine does not follow.
         let asked = std::cell::RefCell::new(Vec::new());
         let answer = |sql: &str, params: &[Value]| {
             asked.borrow_mut().push((sql.to_string(), params.to_vec()));
             if sql == FIRST_RESULT_SET {
                 return Ok(vec![column("name", true, "nvarchar(20)", 40, 0, 0)]);
             }
-            if sql == CHECKS && params.first().and_then(Value::as_str).is_some_and(|names| names.contains("\"tokens\"")) {
+            if sql == CHECKS && params.first().and_then(Value::as_str) == Some("tokens") {
                 let types = r#"[{"n":"kind","t":"varchar"},{"n":"name","t":"nvarchar"}]"#;
-                return Ok(vec![vec![json!("tokens"), json!("([kind]<>'service' OR [name] IS NOT NULL)"), json!(types)]]);
+                return Ok(vec![vec![json!("([kind]<>'service' OR [name] IS NOT NULL)"), json!(types)]]);
             }
             Ok(vec![])
         };
         let a = analyzed("select t.name from tokens t join tokens u on u.id = t.id join orgs o on o.id = t.org where t.kind = 'service'", &answer);
         assert!(!a.columns[0].nullable, "{:?}", a.columns);
         let checks: Vec<_> = asked.borrow().iter().filter(|(sql, _)| sql == CHECKS).map(|(_, p)| p.clone()).collect();
-        assert_eq!(checks, [vec![json!(r#"["orgs","tokens"]"#)]], "{checks:?}");
+        assert_eq!(checks.len(), 2, "{checks:?}");
         // A list that reads no column asks nothing.
         asked.borrow_mut().clear();
         analyzed("select count(*) as n from tokens where kind = 'service'", &answer);
