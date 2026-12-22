@@ -1571,7 +1571,7 @@ test("mysql: a BIT of any width goes in as it came out, on mysql2 and mariadb an
           const row = (await on(client).run(read, { id })) as { b8: Uint8Array; b64: Uint8Array };
           assert.deepEqual([[...row.b8], [...row.b64]], [[...bytes(b8, 1)], [...bytes(b64, 8)]], `${name}: row ${id} comes back as its bytes`);
           assert.deepEqual(plain((await on(client).run(by8, { b8: row.b8 })) as object[]), [{ id }], `${name}: the BIT(8) of row ${id} finds it`);
-          if (digits && b64 >= 2n ** 53n) await assert.rejects(on(client).run(by64, { b64: row.b64 }), refusal, `${name}: the BIT(64) of row ${id}`);
+          if (digits && b64 >= 2n ** 53n) await assert.rejects(async () => on(client).run(by64, { b64: row.b64 }), refusal, `${name}: the BIT(64) of row ${id}`);
           else assert.deepEqual(plain((await on(client).run(by64, { b64: row.b64 })) as object[]), [{ id }], `${name}: the BIT(64) of row ${id} finds it`);
         }
         const keys = values.map(([, , b64]) => ({ b64: bytes(b64, 8) }));

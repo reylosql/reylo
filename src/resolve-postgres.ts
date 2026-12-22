@@ -57,6 +57,7 @@ function writerOf({ type, kind = "text", delimiter }: Inputs[string]): Write | u
   if (holdsWholeArrays(type)) return wholeArrayWriter(type.element.type, delimiter);
   let inner: EngineType = type;
   for (let k = kind; k.endsWith("[]"); k = k.slice(0, -2)) if (inner.kind === "array") inner = inner.element.type;
+  if (inner.kind === "never") return literalWriter(type);
   return arrayWriter(scalarWriter(inner, elementKind(kind)), delimiter, elementKind(kind));
 }
 
@@ -73,7 +74,7 @@ export function resolvePostgres(q: Module): Statement<"postgres"> {
     ...resolved(q, { writerOf, json: writeJsonText }),
     // Without a client to ask (a Standard Query), a row value's fields are in the order they were built in.
     read: columns?.map((_, i) => wrapped(q, i, readerOf(q, i), readExactJson)),
-    live: !columns ? liveColumns(q.value) : columns.some(([, kind]) => isRowKind(elementKind(kind))) ? liveRows(columns, q.nestedArrays, columns.map((_, i) => (read) => wrapped(q, i, read, readExactJson)!)) : undefined,
+    live: !columns ? liveColumns : columns.some(([, kind]) => isRowKind(elementKind(kind))) ? liveRows(columns, q.nestedArrays, columns.map((_, i) => (read) => wrapped(q, i, read, readExactJson)!)) : undefined,
     before: money === undefined ? undefined : moneyCheck(money),
     // A kind names no one type: any its values are read alike as stands for it.
     oids: columns?.map(([, kind]) => OIDS.get(kind)),

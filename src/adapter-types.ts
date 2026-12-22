@@ -12,8 +12,11 @@ export type RunOptions = {
 /** The parameters, then the options: the parameters may be left out, as `{}` or `undefined` before options, when the statement takes none. */
 export type RunArgs<Params> = {} extends Params ? [params?: Params, options?: RunOptions] : [params: Params, options?: RunOptions];
 
+/** The databases whose queries an adapter takes, for the types alone: no value holds it. A function that takes one for a database takes no other database's. */
+type Takes<D extends Dialect> = { readonly "~takes"?: (dialect: D) => void };
+
 /** What runs a database's queries: an adapter, or a transaction of one. */
-export interface Runner<D extends Dialect> {
+export interface Runner<D extends Dialect> extends Takes<D> {
   /**
    * Runs the query and resolves to its result: a list of rows, one row, one row or `null`, or
    * nothing, as the query's type says. It rejects with the driver's own error.
@@ -47,7 +50,7 @@ export interface Transaction<D extends Dialect> extends Runner<D> {
 }
 
 /** An adapter whose client runs several queries as one batch. */
-export interface Batches<D extends Dialect> {
+export interface Batches<D extends Dialect> extends Takes<D> {
   /**
    * Runs the queries, each with its parameters bound (`query.bindParams(params)`), as one batch,
    * which commits all of them or none, and resolves to each one's result in their order.
@@ -56,7 +59,7 @@ export interface Batches<D extends Dialect> {
 }
 
 /** What runs queries on a client that answers at once: nothing here returns a promise. */
-export interface SyncTransaction<D extends Dialect> {
+export interface SyncTransaction<D extends Dialect> extends Takes<D> {
   /** Runs the query and returns its result: a list of rows, one row, one row or `null`, or nothing, as the query's type says. It throws the driver's own error. */
   run<Params, Row, C extends Cardinality>(query: Query<Params, Row, C, D, any>, ...params: ParamsArg<Params>): Materialize<Row, C>;
   /** Runs the query as `run` does, and returns `{ value }`, or `{ error }` where the database raised an error. Any other error is thrown, as from `run`. */

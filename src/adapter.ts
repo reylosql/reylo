@@ -7,7 +7,7 @@
 // connection. So two nested transactions started at once take turns, and neither's rollback undoes
 // the other's work. A pool runs each statement on whichever connection is free, and has nothing to wait for.
 import { checkedOut } from "./cancel.ts";
-import type { AbortSignal, AnyClient, Dialect } from "./definition.ts";
+import type { AbortSignal, AnyClient } from "./definition.ts";
 import { MODULE } from "./query-internals.ts";
 import { encode, materialize, paramNames, type Batcher, type Bound, type Driver, type Statement } from "./statement.ts";
 import { listening, type QueryTrace } from "./trace.ts";
@@ -158,10 +158,11 @@ export function under(client: any): Client {
   return session?.tx ?? session?.client ?? client;
 }
 
-/** The methods of every adapter whose client answers through a promise. */
-export function adapt(kind: Kind, client: Client): any {
+/** The methods of every adapter whose client answers through a promise. `batch` runs bound queries as one batch of the driver's own, which waits for a transaction open on the connection as any call does. */
+export function adapt(kind: Kind, client: Client, batch?: (queries: any) => Promise<unknown[]>): any {
   check(kind.driver, client);
-  return methods(kind, kind.pool?.(client) || !kind.begin ? { client, busy: new Set() } : levelOf(client));
+  const level = kind.pool?.(client) || !kind.begin ? { client, busy: new Set<never>() } : levelOf(client);
+  return { ...methods(kind, level), ...(batch && { batch: (queries: unknown) => inTurn(level, () => batch(queries)) }) };
 }
 
 function methods(kind: Kind, level: Level): any {

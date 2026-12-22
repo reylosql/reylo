@@ -6,9 +6,9 @@
 type Answer = { rows: unknown[]; rowCount?: number };
 type Types = { getTypeParser(oid: number, format?: string): (text: string) => unknown };
 
-/** The type a Postgres server names for a JavaScript value a test answers with, and the value's text. */
+/** The type a Postgres server names for a JavaScript value a test answers with, none for a text's, which may be any type's, and the value's text. */
 const wire = (v: unknown): [oid: number, text: string | null] =>
-  v === null || v === undefined ? [25, null] : typeof v === "string" ? [25, v] : typeof v === "boolean" ? [16, v ? "t" : "f"] : typeof v === "bigint" ? [20, String(v)] : typeof v === "number" ? [Number.isInteger(v) ? 23 : 701, String(v)] : [114, JSON.stringify(v)];
+  v === null || v === undefined ? [0, null] : typeof v === "string" ? [0, v] : typeof v === "boolean" ? [16, v ? "t" : "f"] : typeof v === "bigint" ? [20, String(v)] : typeof v === "number" ? [Number.isInteger(v) ? 23 : 701, String(v)] : [114, JSON.stringify(v)];
 
 /** Rows of objects as pg hands them over in its array mode, each value through the parser the query names for its type. */
 function arrays({ rows, ...rest }: Answer, types: Types) {

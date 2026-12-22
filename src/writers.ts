@@ -8,6 +8,9 @@ export const refuse = (name: string, why: string): never => {
   throw new ParameterError(`Parameter "${name}" ${why}`);
 };
 
+/** A parameter no value fits, as one its type check found in two places that take nothing in common. */
+export const writeNever: Write = (v, name) => refuse(name, `is never, which holds no value; got ${describe(v)}.`);
+
 /** Binary data, a Uint8Array alone: a string means other bytes on each database. */
 export const writeBytes: Write = (v, name) =>
   v instanceof Uint8Array ? v : refuse(name, `is binary data, so it takes a Uint8Array (a Buffer is one), as \`.run()\` returns one; got ${describe(v)}. ${v instanceof ArrayBuffer ? "Wrap an ArrayBuffer in one: new Uint8Array(buffer)." : "Decode base64 or hex text into one first."}`);

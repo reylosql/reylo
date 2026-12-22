@@ -1,7 +1,6 @@
 // A module whose statement's result no longer has its columns, after a migration under `select *`:
-// each column it declares is still read by its kind, a type the database created among them, with
-// no catalog lookup in the process (src/decode.ts, `declaredColumn`), and a column it doesn't declare
-// is the server's text. This file defines no query by hand, so nothing installs the lookup.
+// each column it declares is found by its name and read as the type it declares, a type the database
+// created among them (src/statement.ts, `rowsOf`), and a row holds no column it doesn't declare.
 import { test } from "node:test";
 import { tracingChannel } from "node:diagnostics_channel";
 import assert from "node:assert/strict";
@@ -10,8 +9,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { sqlModule } from "../src/loader.ts";
-import type { QueryTrace } from "../src/index.ts";
+import { defineQuery, type QueryTrace } from "../src/index.ts";
+import { MODULE as STATEMENT } from "../src/query-internals.ts";
+import type { Statement } from "../src/statement.ts";
+import { DecodeError } from "../src/values.ts";
 import { closeSessions, driver, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, retypedWarnings } from "./helpers.ts";
+import { on } from "./run.ts";
 
 // Each test here runs a module on a schema a migration changed under it, and checks the warnings it emits itself.
 retypedWarnings.expected = true;
@@ -53,7 +56,7 @@ test("postgres: after a migration adds a column under select *, a created type t
   await client.connect();
   const js = postgres(own.url, { max: 1 });
   try {
-    for (const db of [client, js]) assert.deepEqual(await items.run(db), [{ id: 1, tags: ["happy", "sad"], note: "x", extra: null }]);
+    for (const db of [client, js]) assert.deepEqual(await on(db).run(items), [{ id: 1, tags: ["happy", "sad"] }]);
     void shadowed;
     // The statement's own `tags` is text; the table's, which a migration added, is an enum array the
     // row doesn't keep. On clients that have met neither type, so that nothing learned before decides.
@@ -61,26 +64,25 @@ test("postgres: after a migration adds a column under select *, a created type t
     await fresh.connect();
     const freshJs = postgres(own.url, { max: 1 });
     try {
-      for (const db of [fresh, freshJs]) assert.deepEqual(await shadowedNow.run(db), [{ id: 1, tags: "ok", note: "x", extra: null, moods: ["happy"] }]);
+      for (const db of [fresh, freshJs]) assert.deepEqual(await on(db).run(shadowedNow), [{ id: 1, tags: "ok", note: "x", moods: ["happy"] }]);
     } finally {
       await fresh.end();
       await freshJs.end();
     }
     // postgres.js renaming every column. From 4.2 its query leaves the renaming out, in a transaction
-    // too; before, the module's names are matched under it, and the rows have the renamed names.
+    // too; before, the module's names are matched under it.
     const upper = (make: any) => make(own.url, { max: 1, transform: { column: { from: (name: string) => name.toUpperCase() } } });
     const upper42 = upper(postgres);
     try {
-      const declared = [{ id: 1, tags: ["happy", "sad"], note: "x", extra: null }];
-      assert.deepEqual(await items.run(upper42), declared);
-      assert.deepEqual(await upper42.begin((tx: unknown) => items.run(tx)), declared);
+      const declared = [{ id: 1, tags: ["happy", "sad"] }];
+      assert.deepEqual(await on(upper42).run(items), declared);
+      assert.deepEqual(await upper42.begin((tx: unknown) => on(tx).run(items)), declared);
     } finally {
       await upper42.end();
     }
     const upper3 = upper(driver("postgres-3"));
     try {
-      // The columns the module declares keep its names; a column a migration added has the renamed one.
-      assert.deepEqual(await items.run(upper3), [{ id: 1, tags: ["happy", "sad"], NOTE: "x", EXTRA: null }]);
+      assert.deepEqual(await on(upper3).run(items), [{ id: 1, tags: ["happy", "sad"] }]);
     } finally {
       await upper3.end();
     }
@@ -92,29 +94,26 @@ test("postgres: after a migration adds a column under select *, a created type t
     const camel = postgres3(own.url, { max: 1, transform: postgres3.camel });
     const camelNow = postgres(own.url, { max: 1, transform: postgres.camel });
     try {
-      assert.deepEqual(await lists.run(camel), [{ id: 1, moodList: "sad" }]);
-      assert.deepEqual(await lists.run(camelNow), [{ id: 1, mood_list: ["sad"], moodList: "sad" }]);
+      for (const db of [camel, camelNow]) assert.deepEqual(await on(db).run(lists), [{ id: 1, mood_list: ["sad"] }]);
     } finally {
       await camel.end();
       await camelNow.end();
     }
-    // The declared column retyped, and a column added under the name the renaming gives it: the one
-    // field of that name is not the declaration's, and what it is read as teaches the client nothing.
+    // The declared column dropped and made again as another type, and a column added under the name the
+    // renaming gives it: neither is read as the array it was.
     await admin.unsafe(`create table retyped (id int primary key, mood_list mood[]); insert into retyped values (1, '{sad}')`);
     const retyped = await built("retyped", "select * from retyped");
     await admin.unsafe(`alter table retyped drop column mood_list; alter table retyped add column mood_list int; alter table retyped add column "moodList" mood; update retyped set mood_list = 1, "moodList" = 'sad'`);
     const camelRetyped = postgres3(own.url, { max: 1, transform: postgres3.camel });
     const camelRetypedNow = postgres(own.url, { max: 1, transform: postgres.camel });
     try {
-      assert.deepEqual(await retyped.run(camelRetyped), [{ id: 1, moodList: "sad" }]);
-      assert.deepEqual(await retyped.run(camelRetypedNow), [{ id: 1, mood_list: 1, moodList: "sad" }]);
-      for (const db of [camelRetyped, camelRetypedNow]) assert.deepEqual(await mood.run(db), { m: "sad" });
+      for (const db of [camelRetyped, camelRetypedNow]) assert.deepEqual(await on(db).run(retyped), [{ id: 1, mood_list: "1" }]);
+      for (const db of [camelRetyped, camelRetypedNow]) assert.deepEqual(await on(db).run(mood), { m: "sad" });
     } finally {
       await camelRetyped.end();
       await camelRetypedNow.end();
     }
-    // The statement's alias still wins in the row, beside a column a migration adds under its name:
-    // nothing says which field the declaration is, so the alias is read as its text, not by a guess.
+    // The statement's alias still wins in the row, beside a column a migration adds under its name.
     await admin.unsafe(`create table tagged (id int primary key); insert into tagged values (1)`);
     const aliased = await built("aliased", "select tagged.*, array['sad'::mood] as tags from tagged");
     await admin.unsafe(`alter table tagged add column tags int`);
@@ -122,54 +121,53 @@ test("postgres: after a migration adds a column under select *, a created type t
     const freshAliasPg = new pg.Client({ connectionString: own.url });
     await freshAliasPg.connect();
     try {
-      for (const db of [freshAlias, freshAliasPg]) assert.deepEqual(await aliased.run(db), [{ id: 1, tags: "{sad}" }]);
+      for (const db of [freshAlias, freshAliasPg]) assert.deepEqual(await on(db).run(aliased), [{ id: 1, tags: ["sad"] }]);
     } finally {
       await freshAlias.end();
       await freshAliasPg.end();
     }
-    // An array of two dimensions, whose oid is its element's array's: it fits its declaration, so it and
-    // an added enum of its name are both left, and neither takes the declared kind, nor teaches the
-    // client one for the enum.
+    // A column a migration adds after the statement's alias of its name is the one a row keeps, as it is
+    // in Postgres's own JSON of the row, and its value is no array.
     await admin.unsafe(`create table things (id int primary key); insert into things values (1)`);
     const ranked = await built("ranked", "select array[[1,2],[3,4]] as tags, things.* from things");
     await admin.unsafe(`alter table things add column tags mood; update things set tags = 'sad'`);
     const freshRank = postgres(own.url, { max: 1 });
     try {
-      assert.deepEqual(await ranked.run(freshRank), [{ tags: "sad", id: 1 }]);
-      assert.deepEqual(await mood.run(freshRank), { m: "sad" });
+      assert.deepEqual(await on(freshRank).run(ranked), [{ tags: "sad", id: 1 }]);
+      assert.deepEqual(await on(freshRank).run(mood), { m: "sad" });
     } finally {
       await freshRank.end();
     }
-    // A row value's column retyped to a built-in type: it is read by its type, not as the row it was.
+    // A row value's column retyped to a built-in type is the server's text, not the row it was.
     await admin.unsafe(`create type pair as (n int, s text); create table payloads (id int primary key, payload pair); insert into payloads values (1, row(1, 'a'))`);
     const payloads = await built("payloads", "select * from payloads");
     await admin.unsafe(`alter table payloads drop column payload; alter table payloads add column payload int; alter table payloads add column note text; update payloads set payload = 42`);
     const freshPayload = postgres(own.url, { max: 1 });
     try {
-      assert.deepEqual(await payloads.run(freshPayload), [{ id: 1, payload: 42, note: null }]);
-      // Retyped again, to regclass, a built-in type with no reader of its own, which reads as its text.
+      assert.deepEqual(await on(freshPayload).run(payloads), [{ id: 1, payload: "42" }]);
+      // Retyped again, to regclass.
       await admin.unsafe(`alter table payloads alter column payload type regclass using 'pg_class'::regclass`);
-      assert.deepEqual(await payloads.run(freshPayload), [{ id: 1, payload: "pg_class", note: null }]);
+      assert.deepEqual(await on(freshPayload).run(payloads), [{ id: 1, payload: "pg_class" }]);
       // And to text.
       await admin.unsafe(`alter table payloads alter column payload type text using '42'`);
       const freshText = new pg.Client({ connectionString: own.url });
       await freshText.connect();
       try {
-        for (const db of [freshText, freshPayload]) assert.deepEqual(await payloads.run(db), [{ id: 1, payload: "42", note: null }]);
+        for (const db of [freshText, freshPayload]) assert.deepEqual(await on(db).run(payloads), [{ id: 1, payload: "42" }]);
       } finally {
         await freshText.end();
       }
     } finally {
       await freshPayload.end();
     }
-    // A row value's column replaced by a text column, the result as wide as before: by its type.
+    // A row value's column replaced by another, the result as wide as before: the declared one has no value left.
     await admin.unsafe(`create table replaced (id int primary key, payload pair); insert into replaced values (1, row(1, 'a'))`);
     const replaced = await built("replaced", "select * from replaced");
     await admin.unsafe(`alter table replaced drop column payload; alter table replaced add column note regclass; update replaced set note = 'pg_class'`);
     const regclassFirst = new pg.Client({ connectionString: own.url });
     await regclassFirst.connect();
     try {
-      assert.deepEqual(await replaced.run(regclassFirst), [{ id: 1, note: "pg_class" }]);
+      assert.deepEqual(await on(regclassFirst).run(replaced), [{ id: 1, payload: undefined }]);
     } finally {
       await regclassFirst.end();
     }
@@ -177,28 +175,24 @@ test("postgres: after a migration adds a column under select *, a created type t
     const freshReplaced = new pg.Client({ connectionString: own.url });
     await freshReplaced.connect();
     try {
-      assert.deepEqual(await replaced.run(freshReplaced), [{ id: 1, note: "42" }]);
+      assert.deepEqual(await on(freshReplaced).run(replaced), [{ id: 1, payload: undefined }]);
     } finally {
       await freshReplaced.end();
     }
-    // A column renamed and another added under a name like it: the new one is no declared column.
+    // A column renamed and another added under a name like it: neither is the declared column.
     await admin.unsafe(`create table moods (id int primary key, mood_list mood[]); insert into moods values (1, '{sad}')`);
     const moods = await built("moods", "select * from moods");
     await admin.unsafe(`alter table moods rename column mood_list to retired_moods; alter table moods add column moodlist mood; update moods set moodlist = 'sad'`);
     const renamed = new pg.Client({ connectionString: own.url });
     await renamed.connect();
     try {
-      assert.deepEqual(await moods.run(renamed), [{ id: 1, retired_moods: "{sad}", moodlist: "sad" }]);
+      assert.deepEqual(await on(renamed).run(moods), [{ id: 1, mood_list: undefined }]);
     } finally {
       await renamed.end();
     }
-    // Only the two columns a migration replaced under their own names with another type are named:
-    // no column added under `select *`, renamed, or of a type the database created.
+    // None is named in a warning: each was of a type the database created, whose number the build can't know.
     await new Promise((resolve) => setImmediate(resolve));
-    assert.deepEqual(
-      seen.messages.map((m) => m.slice(0, m.indexOf(":"))),
-      ["retyped.sql", "payloads.sql"],
-    );
+    assert.deepEqual(seen.messages, []);
   } finally {
     seen.stop();
     await client.end();
@@ -253,47 +247,47 @@ test("postgres: a table whose columns are in another order than the build's is r
   try {
     for (const db of [client, pool, promise, js, js3, lite]) {
       // Each column by its own name, the enum as its text and the bigint as a bigint, on a client that has met neither.
-      assert.deepEqual(await star.run(db, { id: 1 }), { id: 1, account_type: "organization", github_id: 42n });
+      assert.deepEqual(await on(db).run(star, { id: 1 }), { id: 1, account_type: "organization", github_id: 42n });
       // Another query of the enum, which the first must not have taught the other column's kind.
-      assert.deepEqual(await listed.run(db, { id: 1 }), { account_type: "organization", id: 1 });
+      assert.deepEqual(await on(db).run(listed, { id: 1 }), { account_type: "organization", id: 1 });
       // And the first again, on what its own first run learned.
-      assert.deepEqual(await star.run(db, { id: 1 }), { id: 1, account_type: "organization", github_id: 42n });
+      assert.deepEqual(await on(db).run(star, { id: 1 }), { id: 1, account_type: "organization", github_id: 42n });
       // The declared column by its kind and the added one as its text, on every run: a kind the module declares is never kept by type.
-      for (let run = 0; run < 2; run++) assert.deepEqual(await tagged.run(db), [{ id: 1, tags: ["user"], more: "{organization}" }]);
+      for (let run = 0; run < 2; run++) assert.deepEqual(await on(db).run(tagged), [{ id: 1, tags: ["user"] }]);
       // A row value's fields by the live type's order, nested and in arrays, and a type whose fields changed by its type.
       for (let run = 0; run < 2; run++) {
-        assert.deepEqual(await person.run(db), [{ p: { id: 1, email: "ada@example.com", name: "Ada" } }]);
-        assert.deepEqual(await everyone.run(db), { everyone: [{ id: 1, email: "ada@example.com", name: "Ada" }] });
-        assert.deepEqual(await boxes.run(db), [{ id: 1, p: { n: 42n, label: "x" } }]);
-        assert.deepEqual(await box.run(db), [{ b: { id: 1, p: { n: 42n, label: "x" } } }]);
-        assert.deepEqual(await nested.run(db), [{ s: { p: { id: 1, email: "ada@example.com", name: "Ada" } } }]);
+        assert.deepEqual(await on(db).run(person), [{ p: { id: 1, email: "ada@example.com", name: "Ada" } }]);
+        assert.deepEqual(await on(db).run(everyone), { everyone: [{ id: 1, email: "ada@example.com", name: "Ada" }] });
+        assert.deepEqual(await on(db).run(boxes), [{ id: 1, p: { n: 42n, label: "x" } }]);
+        assert.deepEqual(await on(db).run(box), [{ b: { id: 1, p: { n: 42n, label: "x" } } }]);
+        assert.deepEqual(await on(db).run(nested), [{ s: { p: { id: 1, email: "ada@example.com", name: "Ada" } } }]);
         // The field a migration added is read by its type, and what the catalog said of it teaches no other query a kind.
-        assert.deepEqual(await wides.run(db), [{ w: { a: 1, b: ["user"] } }]);
-        assert.deepEqual(await tagged.run(db), [{ id: 1, tags: ["user"], more: "{organization}" }]);
+        assert.deepEqual(await on(db).run(wides), [{ w: { a: 1, b: ["user"] } }]);
+        assert.deepEqual(await on(db).run(tagged), [{ id: 1, tags: ["user"] }]);
       }
     }
     // A client whose search_path finds another schema's table of the name, in the built order: read by the type the result names.
     const elsewhere = new pg.Client({ connectionString: other.url, options: "-c search_path=other,public" });
     await elsewhere.connect();
     try {
-      assert.deepEqual(await person.run(elsewhere), [{ p: { id: 1, email: "grace@example.com", name: "Grace" } }]);
+      assert.deepEqual(await on(elsewhere).run(person), [{ p: { id: 1, email: "grace@example.com", name: "Grace" } }]);
     } finally {
       await elsewhere.end();
     }
     // Two first reads at once on a fresh pool, each publishing a whole layout.
     const fresh = new pg.Pool({ connectionString: other.url, max: 2 });
     try {
-      await Promise.all([person.run(fresh), nested.run(fresh)]);
-      assert.deepEqual(await person.run(fresh), [{ p: { id: 1, email: "ada@example.com", name: "Ada" } }]);
-      assert.deepEqual(await nested.run(fresh), [{ s: { p: { id: 1, email: "ada@example.com", name: "Ada" } } }]);
+      await Promise.all([on(fresh).run(person), on(fresh).run(nested)]);
+      assert.deepEqual(await on(fresh).run(person), [{ p: { id: 1, email: "ada@example.com", name: "Ada" } }]);
+      assert.deepEqual(await on(fresh).run(nested), [{ s: { p: { id: 1, email: "ada@example.com", name: "Ada" } } }]);
     } finally {
       await fresh.end();
     }
     // A name a row the statement builds repeats keeps every field in its place.
-    assert.deepEqual(await repeated.run(client), [{ s: { x: 2, p: { id: 1, email: "ada@example.com", name: "Ada" } } }]);
+    assert.deepEqual(await on(client).run(repeated), [{ s: { x: 2, p: { id: 1, email: "ada@example.com", name: "Ada" } } }]);
     // A transaction of postgres.js 3, which keeps no options and so no renaming, names its columns all the same.
-    assert.deepEqual(await js3.begin((tx: unknown) => star.run(tx, { id: 1 })), { id: 1, account_type: "organization", github_id: 42n });
-    assert.deepEqual(await js.begin((tx: unknown) => star.run(tx, { id: 1 })), { id: 1, account_type: "organization", github_id: 42n });
+    assert.deepEqual(await js3.begin((tx: unknown) => on(tx).run(star, { id: 1 })), { id: 1, account_type: "organization", github_id: 42n });
+    assert.deepEqual(await js.begin((tx: unknown) => on(tx).run(star, { id: 1 })), { id: 1, account_type: "organization", github_id: 42n });
   } finally {
     await client.end();
     await pool.end();
@@ -307,13 +301,13 @@ test("postgres: a table whose columns are in another order than the build's is r
   }
 });
 
-test("postgres: a column a migration retyped since the build is read by its type and named on the trace event, on pg, pg-promise, postgres.js and PGlite",{ skip: pgLive, timeout: 60_000 }, async () => {
+test("postgres: a column a migration retyped since the build is read as the type it was built with, or as the server's text, and named on the trace event, on pg, pg-promise, postgres.js and PGlite", { skip: pgLive, timeout: 60_000 }, async () => {
   const postgres = driver("postgres");
   const pg = driver("pg");
   const pgPromise = driver("pg-promise");
   const postgres3 = driver("postgres-3");
   const { PGlite } = driver("@electric-sql/pglite");
-  const setup = `create table people (id int primary key, retired text, display_name text); insert into people values (1, 'x', '42'); create table moved (id int primary key, retired text, value text); insert into moved values (1, 'x', '42'); create table pair_a (id int primary key); create table pair_b (id text); insert into pair_a values (1); insert into pair_b values ('7'); create table users_times (id int primary key, at timestamp not null); insert into users_times values (1, '2026-01-01'); create table users (id int primary key, full_name text not null, cm_id text, created_at timestamptz not null default '2026-10-30 10:00:00.123+00', fee numeric(5,2) not null default 1); insert into users (id, full_name, cm_id) values (1, 'Ada', '42')`;
+  const setup = `create table people (id int primary key, retired text, display_name int); insert into people values (1, 'x', 42); create table moved (id int primary key, retired text, value int); insert into moved values (1, 'x', 42); create table pair_a (id int primary key); create table pair_b (id int); insert into pair_a values (1); insert into pair_b values (7); create table users_times (id int primary key, at timestamp not null); insert into users_times values (1, '2026-01-01'); create table users (id int primary key, full_name text not null, cm_id int, created_at timestamptz not null default '2026-10-30 10:00:00.123+00', fee float8 not null default 1.5); insert into users (id, full_name, cm_id) values (1, 'Ada', 42)`;
   const own = await postgresDatabase("reylo_retyped", setup);
   const root = mkdtempSync(join(tmpdir(), "reylo-retyped-"));
   writeFileSync(join(root, "package.json"), "{}");
@@ -338,10 +332,7 @@ test("postgres: a column a migration retyped since the build is read by its type
   const pair = await built("pair", "select a.id, b.id from pair_a a cross join pair_b b");
   // The same on postgres.js 3 with a column transform: a field the module declares keeps its name.
   const people = await built("people", "select * from people order by id");
-  // A module imports the readers of its own columns' kinds alone: another query of the app reads a
-  // float and a timestamp, so a value retyped to one is read as the app's other queries read it.
-  await built("readers", "select 1.5::float8 as f, localtimestamp as t");
-  const migration = `alter table people drop column retired, add column replacement int, alter column display_name type int using display_name::int; alter table moved drop column retired, add column replacement int, alter column value type int using value::int; alter table pair_b alter column id type int using id::int; alter table users_times alter column at type int using 1; alter table users alter column cm_id type integer using cm_id::integer, alter column created_at type timestamp(3), alter column fee type float8, alter column full_name drop not null, add column extra int`;
+  const migration = `alter table people drop column retired, add column replacement int, alter column display_name type text; alter table moved drop column retired, add column replacement int, alter column value type text; alter table pair_b alter column id type text using 'b' || id; alter table users_times alter column at type int using 1; alter table users alter column cm_id type text using 'cm_' || cm_id, alter column created_at type timestamp(3), alter column fee type numeric(5,2), alter column full_name drop not null, add column extra int`;
   const admin = postgres(own.url, { max: 1, onnotice: () => {} });
   await admin.unsafe(migration);
   const changed: (readonly string[] | undefined)[] = [];
@@ -361,24 +352,23 @@ test("postgres: a column a migration retyped since the build is read by its type
   try {
     for (const db of [client, promise, js, js3, lite]) {
       changed.length = 0;
-      const row = await all.run(db, { id: 1 });
-      assert.equal(row.cm_id, 42);
-      assert.equal(row.fee, 1);
-      assert.equal(row.extra, null);
-      assert.match(row.created_at, /^2026-10-30T\d\d:00:00\.123(000)?$/);
-      assert.deepEqual(await some.run(db, { id: 1 }), { id: 1, cm_id: 42, full_name: "Ada" });
-      assert.deepEqual(await kept.run(db, { id: 1 }), { id: 1, full_name: "Ada" });
+      const { created_at, ...row } = await on(db).run(all, { id: 1 });
+      // A text that is no int is given as it is, and a numeric is the number its text writes.
+      assert.deepEqual(row, { id: 1, full_name: "Ada", cm_id: "cm_42", fee: 1.5 });
+      assert.match(created_at, /^2026-10-30 \d\d:00:00\.123$/);
+      assert.deepEqual(await on(db).run(some, { id: 1 }), { id: 1, cm_id: "cm_42", full_name: "Ada" });
+      assert.deepEqual(await on(db).run(kept, { id: 1 }), { id: 1, full_name: "Ada" });
       // A column added under `select *` and a dropped NOT NULL keep the type: neither is named.
-      await assert.rejects(times.run(db), /no Temporal\.PlainDateTime holds/);
-      // pg-promise refuses a result that lacks a column the module declares, as one a migration dropped.
-      if (db !== promise) assert.deepEqual(await moved.run(db), [{ id: 1, value: 42, replacement: null }]);
-      assert.deepEqual(await pair.run(db), [{ id: 7 }]);
-      assert.deepEqual(changed, [["cm_id", "created_at", "fee"], ["cm_id"], undefined, ["at"], ...(db === promise ? [] : [["value"]]), ["id"]]);
+      await assert.rejects(async () => on(db).run(times), /not ISO 8601/);
+      // A column a migration dropped has no value left.
+      assert.deepEqual(await on(db).run(moved), [{ id: 1, retired: undefined, value: 42 }]);
+      assert.deepEqual(await on(db).run(pair), [{ id: "b7" }]);
+      assert.deepEqual(changed, [["cm_id", "created_at", "fee"], ["cm_id"], undefined, ["at"], ["value"], ["id"]]);
     }
     const camel = postgres3(own.url, { max: 1, transform: postgres3.camel });
     try {
       changed.length = 0;
-      assert.deepEqual(await people.run(camel), [{ id: 1, display_name: 42, replacement: null }]);
+      assert.deepEqual(await on(camel).run(people), [{ id: 1, retired: undefined, display_name: 42 }]);
       assert.deepEqual(changed, [["display_name"]]);
     } finally {
       await camel.end();
@@ -386,12 +376,12 @@ test("postgres: a column a migration retyped since the build is read by its type
     // One warning per query in a process, whichever client runs it, and none for a query whose columns kept their types.
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(warnings, [
-      `all_users.sql: "cm_id" came back as int, "created_at" as timestamp and "fee" as float, but the query was built when they were text, timestamptz and decimal. Until the next build, their values may not match the query's types.`,
-      `some_users.sql: "cm_id" came back as int, but the query was built when it was text. Until the next build, its values may not match the query's types.`,
-      `times.sql: "at" came back as int, but the query was built when it was timestamp. Until the next build, its values may not match the query's types.`,
-      `moved.sql: "value" came back as int, but the query was built when it was text. Until the next build, its values may not match the query's types.`,
-      `pair.sql: "id" came back as int, but the query was built when it was text. Until the next build, its values may not match the query's types.`,
-      `people.sql: "display_name" came back as int, but the query was built when it was text. Until the next build, its values may not match the query's types.`,
+      `all_users.sql: the type of "cm_id", "created_at", "fee" changed since the query was built. Until the next build, their values may not match the query's types.`,
+      `some_users.sql: the type of "cm_id" changed since the query was built. Until the next build, its values may not match the query's types.`,
+      `times.sql: the type of "at" changed since the query was built. Until the next build, its values may not match the query's types.`,
+      `moved.sql: the type of "value" changed since the query was built. Until the next build, its values may not match the query's types.`,
+      `pair.sql: the type of "id" changed since the query was built. Until the next build, its values may not match the query's types.`,
+      `people.sql: the type of "display_name" changed since the query was built. Until the next build, its values may not match the query's types.`,
     ]);
   } finally {
     seen.stop();
@@ -407,15 +397,14 @@ test("postgres: a column a migration retyped since the build is read by its type
   }
 });
 
-// The run time keeps how a module's last result paired with its columns, and reuses it while a
-// result has the same names and types (src/decode.ts, `pairing`; src/decode-mysql.ts,
-// `resultColumns`): a migration between two runs of one module on one client is seen on the second.
+// A prepared statement a driver keeps on its connection has the columns it was prepared with: a
+// migration between two runs of one module on one client is seen on the second.
 test("postgres: a migration between two runs of a module on one client is read on the second, on pg, postgres.js and PGlite", { skip: pgLive, timeout: 60_000 }, async () => {
   const postgres = driver("postgres");
   const pg = driver("pg");
   const { PGlite } = driver("@electric-sql/pglite");
-  const setup = `create table things (id int primary key, code text not null, label text not null); insert into things values (1, '42', 'a')`;
-  const migration = `alter table things alter column code type int using code::int, drop column label, add column extra int`;
+  const setup = `create table things (id int primary key, code int not null, label text not null); insert into things values (1, 42, 'a')`;
+  const migration = `alter table things alter column code type text using 'c' || code, drop column label, add column extra int`;
   const own = await postgresDatabase("reylo_drift_between", setup);
   const root = mkdtempSync(join(tmpdir(), "reylo-drift-between-"));
   writeFileSync(join(root, "package.json"), "{}");
@@ -435,24 +424,24 @@ test("postgres: a migration between two runs of a module on one client is read o
   await lite.exec(setup);
   try {
     for (const db of [client, js, lite]) {
-      for (let i = 0; i < 2; i++) assert.deepEqual(await things.run(db), [{ id: 1, code: "42", label: "a" }]);
+      for (let i = 0; i < 2; i++) assert.deepEqual(await on(db).run(things), [{ id: 1, code: 42, label: "a" }]);
     }
     await own.sql.unsafe(migration);
     await lite.exec(migration);
     for (const db of [client, js, lite]) {
-      for (let i = 0; i < 2; i++) assert.deepEqual(await things.run(db), [{ id: 1, code: 42, extra: null }]);
+      for (let i = 0; i < 2; i++) assert.deepEqual(await on(db).run(things), [{ id: 1, code: "c42", label: undefined }]);
     }
     // Back to the build's shape: read by the module's kinds again.
-    const back = `alter table things alter column code type text, drop column extra, add column label text not null default 'a'`;
+    const back = `alter table things alter column code type int using substr(code, 2)::int, drop column extra, add column label text not null default 'a'`;
     await own.sql.unsafe(back);
     await lite.exec(back);
-    for (const db of [client, js, lite]) assert.deepEqual(await things.run(db), [{ id: 1, code: "42", label: "a" }]);
+    for (const db of [client, js, lite]) assert.deepEqual(await on(db).run(things), [{ id: 1, code: 42, label: "a" }]);
     // A column retyped in its place, every name where it was: its type alone says, and each run names it.
-    const retype = `alter table things alter column code type int using code::int`;
+    const retype = `alter table things alter column code type text using 'c' || code`;
     await own.sql.unsafe(retype);
     await lite.exec(retype);
     changed.length = 0;
-    for (const db of [client, js, lite]) assert.deepEqual(await things.run(db), [{ id: 1, code: 42, label: "a" }]);
+    for (const db of [client, js, lite]) assert.deepEqual(await on(db).run(things), [{ id: 1, code: "c42", label: "a" }]);
     assert.deepEqual(changed, [["code"], ["code"], ["code"]]);
   } finally {
     channel.unsubscribe(handlers);
@@ -474,12 +463,54 @@ test("mysql: a migration between two runs of a module on one client is read on t
   writeFileSync(join(root, "things.mjs"), code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
   const things = (await import(pathToFileURL(join(root, "things.mjs")).href)).default;
   try {
-    for (let i = 0; i < 2; i++) assert.deepEqual(await things.run(own.db), [{ id: 1, flag: true, label: "a" }]);
+    for (let i = 0; i < 2; i++) assert.deepEqual(await on(own.db).run(things), [{ id: 1, flag: true, label: "a" }]);
     // The truth value moves to the end, behind a column the module doesn't declare: it is still its
     // own kind's by name, and the new column the server's value.
     await own.db.query("alter table things drop column flag, add column extra int, add column flag tinyint(1) not null default 0");
-    for (let i = 0; i < 2; i++) assert.deepEqual(await things.run(own.db), [{ id: 1, label: "a", extra: null, flag: false }]);
+    for (let i = 0; i < 2; i++) assert.deepEqual(await on(own.db).run(things), [{ id: 1, flag: false, label: "a" }]);
   } finally {
     await own.drop();
+  }
+});
+
+test("postgres: a value of another type than its column was built with is read as one of the column's type only where it is one, and is otherwise the server's text or refused", () => {
+  // The text Postgres writes for a value of each type.
+  const texts = {
+    bool: "t", int: "42", int8: "9007199254740993", numeric: "1.50", float: "1.5e+20", text: "sad", empty: "", date: "2026-10-30", timestamp: "2026-10-30 10:00:00.5", timestamptz: "2026-10-30 10:00:00.5+00", time: "10:00:00", interval: "1 day 02:00:00",
+    uuid: "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", jsonb: '{"a": 1}', "jsonb array": '["a", 1]', "int[]": "{1,2}", "text[]": "{a,b}", range: "[1,5)", multirange: "{[1,5),[7,9)}", vector: "[1,2]", hstore: '"a"=>"1"', circle: "<(1,2),3>", infinity: "infinity",
+  };
+  const day = "2026-10-30", iso = `${day}T10:00:00.500000`;
+  // Every other text comes back as it is, but where the reader refuses it: a date or a time's under
+  // another DateStyle, and a money's under another locale, are texts of their type Reylo can't read.
+  const read: Record<string, Partial<Record<keyof typeof texts, unknown>>> = {
+    bool: { bool: true },
+    int: { int: 42, numeric: 1.5, float: 1.5e20 },
+    float: { int: 42, numeric: 1.5, float: 1.5e20 },
+    int8: { int: 42n, int8: 9007199254740993n },
+    date: {}, timestamp: { timestamp: iso, timestamptz: `${day}T10:00:00.5+00` }, timestamptz: { timestamptz: `${iso}Z` },
+    interval: { time: "PT10H", interval: "P1DT2H" },
+    json: { int: 42, int8: 9007199254740992, numeric: 1.5, float: 1.5e20, jsonb: { a: 1 }, "jsonb array": ["a", 1], vector: [1, 2] },
+    vector: { "jsonb array": ["a", 1], vector: [1, 2] },
+    hstore: { hstore: { a: "1" }, empty: {} },
+    circle: { circle: { center: { x: 1, y: 2 }, radius: 3 } },
+    // A multirange's text is an array's too.
+    "int[]": { "int[]": [1, 2], "text[]": ["a", "b"], multirange: ["[1", "5)", "[7", "9)"] },
+    "text[]": { "int[]": ["1", "2"], "text[]": ["a", "b"], multirange: ["[1", "5)", "[7", "9)"] },
+    "range:int": { range: { lower: 1, upper: 5, bounds: "[)" }, vector: { lower: 1, upper: 2, bounds: "[]" }, "jsonb array": { lower: "a", upper: 1, bounds: "[]" } },
+    '(["a","int"],["b","text"])': {},
+  };
+  for (const [kind, expected] of Object.entries(read)) {
+    const q = defineQuery({ dialect: "postgres", sql: "select c from t", params: [], cardinality: "many", columns: [["c", kind]] }) as unknown as Record<symbol, Statement>;
+    const reader = q[STATEMENT]!.read![0]!;
+    for (const [type, text] of Object.entries(texts)) {
+      let value: unknown;
+      try {
+        value = reader(text, "c");
+      } catch (e) {
+        assert.ok(e instanceof DecodeError && ["date", "timestamp", "timestamptz"].includes(kind), `${kind} from ${type}: ${e}`);
+        continue;
+      }
+      assert.deepEqual(value, type in expected ? expected[type as keyof typeof texts] : text, `${kind} from ${type}`);
+    }
   }
 });

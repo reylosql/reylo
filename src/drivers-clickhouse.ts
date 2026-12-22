@@ -35,7 +35,7 @@
 import { canonical, decimalOf, integerOf, kept, parseType, plain, typeName, type Named } from "./clickhouse-types.ts";
 import type { AbortSignal, AnyClient } from "./definition.ts";
 import { rowOf } from "./row.ts";
-import { columnNames, rowsOf, sent, take, type Bound, type Driver, type Statement } from "./statement.ts";
+import { columnNames, rowBy, rowsOf, sent, take, type Bound, type Driver, type Statement } from "./statement.ts";
 import { whileRunning } from "./cancel.ts";
 import { civilFromDays, DecodeError, describe, isoYear, ParameterError } from "./values.ts";
 
@@ -521,7 +521,7 @@ export function readRows(bytes: Uint8Array, q: Q): unknown[] {
   }
   const rows: unknown[][] = [];
   while (r.at < bytes.length) rows.push(reads.map((read) => read(r)));
-  return rowsOf(q, rows, undefined, false, undefined, q.row ? undefined : { row: rowOf(names) });
+  return rowsOf(q, rows, undefined, false, undefined, q.row ? undefined : { row: rowBy(q, names) });
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -3,8 +3,7 @@
 // its column's type. A driver never mutates the app's database or changes its other statements.
 import { withoutEmptyStatements } from "./empty-statements.ts";
 import { EFFECT_SQL, type AnyClient, type EffectSql } from "./definition.ts";
-import { rowOf } from "./row.ts";
-import { columnNames, moves, refuseAt, rowsOf, sent, type Batcher, type Bound, type Driver, type Statement } from "./statement.ts";
+import { columnNames, moves, refuseAt, rowBy, rowsOf, sent, type Batcher, type Bound, type Driver, type Statement } from "./statement.ts";
 import { DecodeError } from "./values.ts";
 
 type Q = Statement<"sqlite">;
@@ -22,7 +21,7 @@ function read(q: Q, rows: unknown[], names: () => readonly string[] | undefined,
     rows = rows.map((row) => keys.map((k) => (row as Record<string, unknown>)[k]));
     at = keys;
   } else if (moves(q)) at = names();
-  return rowsOf(q, rows as unknown[][], at, true, exact, q.row ? undefined : { row: rowOf(at!), read: at!.map(() => q.untyped!) });
+  return rowsOf(q, rows as unknown[][], at, true, exact, q.row ? undefined : { row: rowBy(q, at!), read: at!.map(() => q.untyped!) });
 }
 
 /** A client whose prepare() makes a statement and which has none of `others`, a wrapper's or another driver's. */
@@ -74,7 +73,8 @@ export const syncSqlite: Driver<"sqlite"> = {
       const rows = typeof st.values === "function" ? (st.values(...bound.values) ?? []) : st.all(...bound.values);
       const names = () => st!.columns?.().map((f: { name: string }) => f.name) ?? st!.columnNames;
       const exact = q.bigints === 1 || typeof st.setReadBigInts === "function";
-      return Array.isArray(rows) ? read(q, rows, names, exact) : rows.then((r: unknown[]) => read(q, r, names, exact));
+      if (!Array.isArray(rows)) throw new TypeError("This database answers through a promise, and this reylo() takes one that answers at once: import the one for its driver.");
+      return read(q, rows, names, exact);
     } finally {
       if (turso) st.close?.();
     }
@@ -181,7 +181,7 @@ const numbers = (q: Q, bound: Bound, why: string): unknown[] =>
 export const d1: Driver<"sqlite"> = {
   dialect: "sqlite",
   label: "a Cloudflare D1 database or session",
-  is: (c) => prepares(c, "all", "execute", "transactionAsync") && typeof c.batch === "function",
+  is: (c) => prepares(c, "all", "execute", "transactionAsync", "maxWriteReplicationIndex") && typeof c.batch === "function",
   run: async (c, q, bound) => read(q, (await d1Bound(c.prepare(sent(q, bound.text)), q, bound).all()).results, () => undefined),
 };
 export const d1Batch = (c: AnyClient): Batcher<"sqlite"> => ({

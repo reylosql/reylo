@@ -15,9 +15,8 @@
 // Its dates and times come back as Dates read in UTC (the pool's `options.useUTC`, on by default)
 // and become their text, to the column's scale.
 import type { AnyClient } from "./definition.ts";
-import { rowOf } from "./row.ts";
 import { readBigInteger, readDecimal } from "./sqlserver-values.ts";
-import { moves, refuseAt, rowsOf, sent, type Bound, type Driver, type Statement } from "./statement.ts";
+import { moves, refuseAt, rowBy, rowsOf, sent, type Bound, type Driver, type Statement } from "./statement.ts";
 import { DecodeError, describe } from "./values.ts";
 
 type Q = Statement<"sqlserver">;
@@ -46,7 +45,11 @@ async function ask(request: AnyClient, text: string): Promise<any> {
 }
 
 /** A string's length in UTF-8, which no code page's encoding of it exceeds. */
-const utf8Length = (s: string) => new TextEncoder().encode(s).length;
+function utf8Length(s: string): number {
+  let bytes = 0;
+  for (const c of s) bytes += c < "\u0080" ? 1 : c < "\u0800" ? 2 : c.length === 1 ? 3 : 4;
+  return bytes;
+}
 
 /** `mssql`'s driver on the `TYPES` of the app's own `mssql`. */
 export const mssql = (types: Types): Driver<"sqlserver"> => ({
@@ -92,7 +95,7 @@ async function onMssql(types: Types, c: AnyClient, request: AnyClient, q: Q, bou
   const columns: Column[] = result?.columns?.[0] ?? [];
   const names = columns.map((m) => m.name);
   const rows = (result?.recordset ?? []).map((row: unknown[]) => row.map((v, i) => (v === null || v === undefined ? null : given(v, columns[i]))));
-  return rowsOf(q, rows, moves(q) ? names : undefined, true, undefined, q.row ? undefined : { row: rowOf(names) });
+  return rowsOf(q, rows, moves(q) ? names : undefined, true, undefined, q.row ? undefined : { row: rowBy(q, names) });
 }
 
 /** `mssql`'s name of each type, by SQL Server's. */

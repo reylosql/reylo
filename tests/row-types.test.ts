@@ -9,6 +9,7 @@ import { pathToFileURL } from "node:url";
 import { Session } from "../src/analyze.ts";
 import { sqlModule } from "../src/loader.ts";
 import { clickhouseDatabase, clickhouseLive, closeSessions, DRIVERS, INDEX, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
+import { on } from "./run.ts";
 
 // Every type of each database, at the edges of what it holds, as `.run()` returns it and as the
 // server writes it inside each kind of JSON document it builds, held to the type the content mapper
@@ -49,7 +50,7 @@ function project(url: string, drivers: string[] = []): string {
   return root;
 }
 
-type Built = { run(client: unknown): Promise<unknown> | unknown };
+type Built = any;
 
 /** The module a build step writes for `sql` in `root`, imported. */
 async function built(root: string, name: string, sql: string): Promise<Built> {
@@ -215,7 +216,7 @@ test("Postgres: every type's values are of the type the module declares, as a co
       `select json_agg(c) as a, jsonb_agg(c) as b, json_object_agg(id, c) as o from ${t}`,
       // A column and a key named __proto__, which a literal or an assignment would take for the object's prototype.
       ...(column === "int4" ? [`select c as "__proto__", json_build_object('__proto__', c) as o, json_build_object('__proto__', json_build_object('__proto__', c)) as n from ${t}`] : []),
-    ], async (q) => q.run(own.sql));
+    ], async (q) => on(own.sql).run(q));
     assert.deepEqual(problems, [], problems.join("\n"));
   } finally {
     await closeSessions();
@@ -269,7 +270,7 @@ test("MySQL: every type's values are of the type the module declares, as a colum
       `select c, json_object('v', c) as o, json_array(c) as a from ${t}`,
       ...(column === "geometry" || column === "point" ? [] : [`select json_arrayagg(c) as a, json_objectagg(id, c) as o from ${t}`]),
       ...(column === "int" ? [`select c as \`__proto__\`, json_object('__proto__', c) as o from ${t}`] : []),
-    ], async (q) => q.run(own.db));
+    ], async (q) => on(own.db).run(q));
     assert.deepEqual(problems, [], problems.join("\n"));
   } finally {
     await closeSessions();
@@ -313,7 +314,7 @@ test("SQLite: every type's values are of the type the module declares, as a colu
         `select max(c) over () as w, lag(c) over (order by id) as l from ${t}`,
         `select case when c is null then json_object('v', id) else json_object('v', c) end as o, case when c is null then json_array(id) else json_array(c) end as a, json_group_object(cast(id as text), c) over () as m from ${t}`,
       ] : []),
-    ], async (q) => q.run(own));
+    ], async (q) => on(own).run(q));
     assert.deepEqual(problems, [], problems.join("\n"));
   } finally {
     own.close();
@@ -365,7 +366,7 @@ test("ClickHouse: every type's values are of the type the module declares, as a 
   // A type that cannot sit inside Nullable stands as itself, its NULL row left out.
   const own = await clickhouseDatabase("reylo_row_types", setup.map((s, i) => (/^(Array|Tuple|Map|LowCardinality|Point|Ring|Variant)/.test(CLICKHOUSE[i]![1]) ? s.replace(/Nullable\((.*)\)\) ENGINE/, "$1) ENGINE").replace(/, \(\d+, NULL\);$/, ";") : s)).join("\n"));
   try {
-    const problems = await check(project(own.url, ["@clickhouse/client"]), CLICKHOUSE, (t, [, column]) => [`SELECT c FROM ${t} ORDER BY id`, ...(column === "Int32" ? [`SELECT c AS \`__proto__\` FROM ${t} ORDER BY id`] : [])], async (q) => q.run(own.client));
+    const problems = await check(project(own.url, ["@clickhouse/client"]), CLICKHOUSE, (t, [, column]) => [`SELECT c FROM ${t} ORDER BY id`, ...(column === "Int32" ? [`SELECT c AS \`__proto__\` FROM ${t} ORDER BY id`] : [])], async (q) => on(own.client).run(q));
     assert.deepEqual(problems, [], problems.join("\n"));
   } finally {
     await own.drop();

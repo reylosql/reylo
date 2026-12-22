@@ -9,6 +9,7 @@
 import type { AbortSignal, AnyClient, Dialect, Marks } from "./definition.ts";
 import type { SqlMode } from "./engine-core.ts";
 import { withSqlcommenter } from "./sqlcommenter.ts";
+import { rowOf } from "./row.ts";
 import { ParameterError } from "./values.ts";
 
 /** A parameter's value as its database's drivers bind it, or a refusal of it (`ParameterError`). `bound` is the statement being bound, whose text a structured insert writes again. */
@@ -71,6 +72,8 @@ export type Statement<D extends Dialect = any> = {
   readonly bigints?: 1 | undefined;
   /** The reader of every column of a statement defined by hand without its columns. */
   readonly untyped?: Read | undefined;
+  /** Whether each row is its one column's value, for a statement defined by hand without its columns. */
+  readonly lone?: 1 | undefined;
 };
 
 /** What reads a result's columns where the build can't: a query defined by hand without its columns, and a row value whose fields the live database orders. */
@@ -138,6 +141,9 @@ export function sent(q: Statement, text = q.sql): string {
 }
 const texts = /* @__PURE__ */ new WeakMap<Statement, readonly [text: string, sent: string]>();
 
+/** The row of a statement defined by hand without its columns, from the names of its result. */
+export const rowBy = (q: Statement, names: readonly string[]): NonNullable<Statement["row"]> => (q.lone ? (v) => v[0] : rowOf(names));
+
 /** The columns' names by place, read off the row builder where the statement holds none: under each name it puts the place it takes the value from. */
 export function columnNames(q: Statement): readonly string[] {
   let names = q.names ?? named.get(q);
@@ -165,7 +171,8 @@ export function rowsOf(q: Statement, rows: unknown[][], names?: readonly string[
   const mine = columnNames(q);
   let at: number[] | undefined;
   if (names?.length && mine.length && row === q.row && !(mine.length === names.length && mine.every((n, i) => n === names[i] || (loose && !names.includes(n))))) at = mine.map((n) => names.lastIndexOf(n));
-  const reads = read.flatMap((f, i) => (f ? [[i, f, mine[i] ?? names?.[i] ?? ""] as const] : []));
+  // Of two columns of one name, a row holds the last one's value, so the first is never read.
+  const reads = read.flatMap((f, i) => (f && (row !== q.row || !q.names || q.names.lastIndexOf(q.names[i]!) === i) ? [[i, f, mine[i] ?? names?.[i] ?? ""] as const] : []));
   // A plain array, whatever class of its own the driver's result is.
   const out = new Array<unknown>(rows.length);
   for (let k = 0; k < rows.length; k++) {

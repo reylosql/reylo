@@ -22,5 +22,5 @@ export interface Reylo extends Runner<"postgres">, Batches<"postgres"> {}
  */
 export function reylo(client: Client | Drizzle<Client>): Reylo {
   const c = under(client);
-  return { ...adapt(kind, c), batch: (queries: any) => batched(driver, c, neonBatch(c), queries) };
+  return adapt(kind, c, (queries) => batched(driver, c, neonBatch(c), queries));
 }

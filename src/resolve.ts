@@ -8,6 +8,7 @@ import { rowOf } from "./row.ts";
 import { castWriter, codedNumbersReader, codedReader, codedWriter, rowsWriter, schemaWriter } from "./pieces.ts";
 import type { Param, Read, Statement, Write } from "./statement.ts";
 import { holdsDecimal } from "./values.ts";
+import { writeNever } from "./writers.ts";
 
 /** How a database binds a parameter: the writer of its type, none where every driver binds the value as it is, of a JSON document, and of a value given no type. */
 export type Writers = { writerOf(input: Inputs[string]): Write | undefined; readonly json: Write; readonly untyped?: Write };
@@ -18,7 +19,7 @@ function paramOf(q: QueryDefinition, name: string, { writerOf, json, untyped }: 
   if (input === undefined) return [name, 1, untyped];
   const { type, schema, codec, members, cast } = input, strict = input.nullable === false;
   if (schema !== undefined) return [name, 2, schemaWriter(json, schema, strict)];
-  let write = members ? rowsWriter(q.dialect, type, members, q.dialect === "postgres" ? json : undefined, q.structured?.find((s) => s.name === name)) : writerOf(input);
+  let write = members ? rowsWriter(q.dialect, type, members, q.dialect === "postgres" ? json : undefined, q.structured?.find((s) => s.name === name)) : type.kind === "never" ? writeNever : writerOf(input);
   if (!members && cast !== undefined) write = castWriter(q.dialect, write, cast, type);
   if (codec !== undefined) write = codedWriter(write, codec, q.dialect, q.libraries);
   return [name, !strict || (type.kind === "unknown" && !members) ? 1 : type.kind === "json" ? 2 : 0, write];
@@ -49,8 +50,9 @@ export function resolved<D extends Dialect>(q: QueryDefinition<D>, writers: Writ
       first.set(name, i);
       return paramOf(q as QueryDefinition, name, writers);
     }),
+    ...(!columns && q.value && { lone: 1 as const }),
     ...(columns && (q.value || new Set(columns.map(([name]) => name)).size < columns.length) && { names: columns.map(([name]) => name) }),
-    row: columns && (q.value ? (v) => v[0] : (q.row ?? rowOf(columns.map(([name]) => name)))),
+    row: !columns || (!columns.length && q.cardinality === "none") ? undefined : (q.value ? (v) => v[0] : (q.row ?? rowOf(columns.map(([name]) => name)))),
     count: COUNT[q.cardinality ?? "many"],
     ...(q.readOnly ? { readOnly: 1 as const } : {}),
     key: q.key,

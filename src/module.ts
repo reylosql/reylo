@@ -1,11 +1,66 @@
-// What a module a build step writes imports: the maker of its query, and the pieces of the run time
-// its statement uses, each its own export, so that an app's bundle holds the ones its statements
-// use and no other. Nothing here is for an app to call.
-import type { Dialect, QueryDefinition } from "./definition.ts";
-import { defineQuery } from "./query.ts";
+// What a module a build step writes imports (engine/cli/src/ts_pieces.rs): the maker of its query,
+// and the reader of each column and the writer of each parameter its statement has, each its own
+// export, so that an app's bundle holds the ones its statements use and no other. Nothing here is
+// for an app to call: a query defined by hand uses `defineQuery` from "reylo".
+export { query } from "./query.ts";
 
-const define = <D extends Dialect>(dialect: D) => (def: any) => defineQuery({ ...(def as QueryDefinition<D>), dialect });
-export const definePostgresQuery = define("postgres"), defineMysqlQuery = define("mysql"), defineSqliteQuery = define("sqlite"), defineClickhouseQuery = define("clickhouse"), defineSqlserverQuery = define("sqlserver");
+// On every database.
+export { castWriter, codedNumbersReader, codedReader, codedWriter, numbersReader, readExactJson, rowsWriter, schemaWriter } from "./pieces.ts";
+export { writeBytes, writeInstant, writeNever, writeWallClock } from "./writers.ts";
 export { codecRuntime } from "./codecs.ts";
-const none = undefined;
-export { none as postgresTypes, none as jsonNumbers, none as jsonWriter, none as arrayDimensions, none as readBool, none as readNumber, none as readInt8, none as readDate, none as readTimestamp, none as readTimestamptz, none as readInterval, none as readJson, none as readBytes, none as readVector, none as readSet, none as knexDriver, none as timeCheck, none as binaryCheck, none as nonFiniteCheck, none as effectDriver, none as slonikDriver, none as drizzlePostgresDriver, none as pgPromiseDriver, none as pgliteDriver, none as pgDriver, none as neonDriver, none as postgresJsDriver, none as bunPostgresDriver, none as bunMysqlDriver, none as mariadbDriver, none as mysql2Driver, none as planetscaleDriver, none as effectSqliteDriver, none as durableObjectDriver, none as sqliteWasmDriver, none as sqlJsDriver, none as syncSqliteDriver, none as bunSqliteDriver, none as libsqlDriver, none as tursoDriver, none as sqlitePackageDriver, none as sqlite3Driver, none as d1Driver };
+
+// Postgres.
+export { readBool, readBytes, readDate, readInt8, readInterval, readJson, readNumber, readTimestamp, readTimestamptz, readVector } from "./values.ts";
+export { arrayReader, arrayWriter, numericWriter, writeDate, writeFloat, writeInterval, writeJsonText, writeTimestamptz } from "./postgres-values.ts";
+export { kindReader, literalWriter, liveRows, moneyCheck, vectorWriter, wholeArrayWriter, writeHstore, writeMoney } from "./postgres-rare.ts";
+
+// MySQL.
+export {
+  bitWriter as mysqlBitWriter,
+  readBigInteger as mysqlReadBigInteger,
+  readDocument as mysqlReadDocument,
+  readFloats as mysqlReadFloats,
+  readGeometry as mysqlReadGeometry,
+  readLabel as mysqlReadLabel,
+  readSet as mysqlReadSet,
+  readTimestamp as mysqlReadTimestamp,
+  readTruth as mysqlReadTruth,
+  setWriter as mysqlSetWriter,
+  writeAny as mysqlWriteAny,
+  writeDocument as mysqlWriteDocument,
+  writeInteger as mysqlWriteInteger,
+  writeValue as mysqlWriteValue,
+  writeVector as mysqlWriteVector,
+} from "./mysql-values.ts";
+
+// SQLite.
+export {
+  classReader as sqliteClassReader,
+  readBigInteger as sqliteReadBigInteger,
+  readDocument as sqliteReadDocument,
+  readInteger as sqliteReadInteger,
+  readText as sqliteReadText,
+  readTruth as sqliteReadTruth,
+  writeBigInteger as sqliteWriteBigInteger,
+  writeDocument as sqliteWriteDocument,
+  writeInteger as sqliteWriteInteger,
+  writeValue as sqliteWriteValue,
+} from "./sqlite-values.ts";
+
+// SQL Server.
+export {
+  readBigInteger as mssqlReadBigInteger,
+  readDecimal as mssqlReadDecimal,
+  readDocument as mssqlReadDocument,
+  writeDocument as mssqlWriteDocument,
+  writeNumber as mssqlWriteNumber,
+  writeWhole as mssqlWriteWhole,
+} from "./sqlserver-values.ts";
+
+import type { Dialect } from "./definition.ts";
+
+/** What a module or a file an earlier reylo wrote calls to make its query: this version runs neither. */
+const outdated = (_: Dialect) => (def: { readonly source?: string }): never => {
+  throw new TypeError(`${def?.source ? `${def.source}: ` : ""}This query was written by an earlier version of reylo: run reylo generate:typescript again, or clear your bundler's cache.`);
+};
+export const definePostgresQuery = /* @__PURE__ */ outdated("postgres"), defineMysqlQuery = /* @__PURE__ */ outdated("mysql"), defineSqliteQuery = /* @__PURE__ */ outdated("sqlite"), defineClickhouseQuery = /* @__PURE__ */ outdated("clickhouse"), defineSqlserverQuery = /* @__PURE__ */ outdated("sqlserver");

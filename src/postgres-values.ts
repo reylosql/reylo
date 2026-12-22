@@ -2,7 +2,7 @@
 // that a module imports the ones its statement uses (src/module.ts). A query defined by hand gets
 // the same ones by its columns' and parameters' types (src/resolve.ts).
 import type { Bound, Read, Write } from "./statement.ts";
-import { DecodeError, isLevel, postgresInterval, postgresYear, writeJson, type Kind } from "./values.ts";
+import { DecodeError, isArrayText, isLevel, postgresInterval, postgresYear, writeJson, type Kind } from "./values.ts";
 import { refuse, writeInstant, writeWallClock } from "./writers.ts";
 
 const asItIs: Read = (x: string) => x;
@@ -16,6 +16,8 @@ const asItIs: Read = (x: string) => x;
  * any, and `depth` is infinite.
  */
 export const arrayReader = (read: Read = asItIs, delim = ",", depth = 1): Read => (x: string, name) => {
+  // A migration may have retyped the column since the build: a text no array has is given as it is.
+  if (!isArrayText(x)) return x;
   const n = x.length;
   let i = x[0] === "[" ? x.indexOf("=") + 1 : 0;
   const level = (at: number): unknown[] => {
@@ -45,7 +47,7 @@ export const arrayReader = (read: Read = asItIs, delim = ",", depth = 1): Read =
 /** The refusal of an array of more dimensions than its type has: an array column of one, or one the statement builds of arrays, whose own column holds more. */
 const tooDeep = (column: string, depth: number) =>
   new DecodeError(
-    `Column "${column}" holds an array of more than ${depth === 1 ? "one dimension, and its type has one" : `${depth} dimensions, and its type has ${depth}`}: Postgres doesn't enforce the dimensions a type declares. ${depth === 1 ? `Select to_jsonb("${column.replace(/"/g, '""')}")` : "Collect to_jsonb(<the array column>) instead"} to read it as JSON, or set allow_nested_arrays: true in .reylo.yaml to type it at any depth.`,
+    `Column "${column}" holds an array of more than ${depth === 1 ? "one dimension, and its type has one" : `${depth} dimensions, and its type has ${depth}`}: Postgres doesn't enforce the dimensions a type declares. ${depth === 1 ? `Select to_jsonb("${column.replace(/"/g, '""')}")` : "Collect to_jsonb(<the array column>) instead"} to read it as JSON, or, unless it holds JSON, set allow_nested_arrays: true in .reylo.yaml to type it at any depth.`,
   );
 
 /** A float: -0 as its text, since every driver writes the number as 0. */

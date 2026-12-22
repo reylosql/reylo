@@ -7,8 +7,7 @@ import { checkedOut, whileRunning } from "./cancel.ts";
 import { EFFECT_SQL, type AbortSignal, type AnyClient, type EffectSql } from "./definition.ts";
 import type { Load } from "./postgres-live.ts";
 import { textOf } from "./postgres-values.ts";
-import { rowOf } from "./row.ts";
-import { columnNames, retyped, rowsOf, sent, take, type Batcher, type Bound, type Driver, type Statement } from "./statement.ts";
+import { columnNames, moves, retyped, rowBy, rowsOf, sent, take, type Batcher, type Bound, type Driver, type Statement } from "./statement.ts";
 import { DecodeError, postgresYear, utf8, writeJson } from "./values.ts";
 
 type Q = Statement<"postgres">;
@@ -22,13 +21,13 @@ export const asText = { getTypeParser: () => keepText };
 const refuseClient = () =>
   new TypeError("Reylo cannot read this pg client's results: it is pg's native client, or one set up with binary: true, or a wrapper that converts each value itself, and Reylo reads every value from the server's text. Pass pg's own JavaScript Client or Pool, with binary off.");
 
-/** A result's rows from each value's text: read as the statement's columns are, or as the live database says where the build can't. */
-export async function fromTexts(q: Q, rows: Texts, fields: readonly Field[], key: object, load: Load, bound: Bound): Promise<unknown[]> {
+/** A result's rows from each value's text: read as the statement's columns are, or as the live database says where the build can't. `renamed` says the client may name a column otherwise than the server does. */
+export async function fromTexts(q: Q, rows: Texts, fields: readonly Field[], key: object, load: Load, bound: Bound, renamed = false): Promise<unknown[]> {
   const changed = retypedColumns(q, fields);
   if (changed.length) retyped(q, bound, changed);
   if (!rows.length) return [];
   const live = await q.live?.(q, key, fields.map((f) => ({ name: f.name, oid: f.dataTypeID })), load);
-  return rowsOf(q, rows, fields.map((f) => f.name), false, undefined, live);
+  return rowsOf(q, rows, moves(q) ? fields.map((f) => f.name) : undefined, renamed, undefined, live);
 }
 
 /** The types each read alike: a column that moves among one's oids keeps its value. */
@@ -182,8 +181,8 @@ export async function jsTexts(query: AnyClient): Promise<JsRows> {
   if (ownParsers(query)) return await query.values().parsers(() => keepText).transform(false);
   const raw = await query.raw();
   for (const row of raw) {
-    // A row transform runs on `.raw()` rows too, and leaves them no array of each value's bytes.
-    if (!Array.isArray(row)) throw new TypeError("Reylo cannot read this postgres.js client's rows: its transform.row rewrites every row. Run Reylo's queries on a postgres() instance without transform.row, or on postgres.js 4.2 or later.");
+    // A row transform runs on `.raw()` rows too, and may leave them no array of each value's bytes.
+    if (!Array.isArray(row) || row.some((v) => v !== null && !(v instanceof Uint8Array))) throw new TypeError("Reylo cannot read this postgres.js client's rows: its transform.row rewrites every row. Run Reylo's queries on a postgres() instance without transform.row, or on postgres.js 4.2 or later.");
     for (let i = 0; i < row.length; i++) row[i] &&= utf8(row[i]);
   }
   return raw;
@@ -191,10 +190,11 @@ export async function jsTexts(query: AnyClient): Promise<JsRows> {
 
 async function jsRows(c: AnyClient, on: AnyClient, q: Q, bound: Bound, pending: AnyClient): Promise<unknown[]> {
   const rows = await jsTexts(pending);
-  // Before 4.2 a `transform.column` renames the result's columns, and the statement's names are found under it.
+  // Before 4.2 a `transform.column` renames the result's columns, and the statement's names are found under it, first in their own places. A transaction shows no options.
   const rename = ownParsers(pending) ? undefined : c.options?.transform?.column?.from;
-  const names = rename && new Map(columnNames(q).map((n) => [rename(n), n!]));
-  return fromTexts(q, rows, (rows.columns ?? []).map((f) => ({ name: names?.get(f.name) ?? f.name, dataTypeID: f.type })), c, async (sql) => await jsTexts(on.unsafe(sql)), bound);
+  const mine = rename ? columnNames(q) : [], columns = rows.columns ?? [];
+  const names = new Map(mine.filter((n, i) => rename(n) !== columns[i]?.name).map((n) => [rename(n), n]));
+  return fromTexts(q, rows, columns.map((f, i) => ({ name: mine[i] !== undefined && rename(mine[i]) === f.name ? mine[i] : (names.get(f.name) ?? f.name), dataTypeID: f.type })), c, async (sql) => await jsTexts(on.unsafe(sql)), bound, !ownParsers(pending) && !c.options);
 }
 
 /** An HTTP client's options for each value as its text: Neon's neon(), whose rows a transaction() reads only once the server has committed. */
@@ -242,8 +242,8 @@ async function onPgPromise(db: AnyClient, q: Q, bound: Bound): Promise<unknown[]
   // Its query() resolves to the rows alone, with no columns to name.
   const ask = async (text: string, values: unknown[] | undefined, types: object) => {
     const result = await db.result({ text, values, rowMode: "array", types });
-    // A task exposes no options, so a receive event there is known by the rows it rewrote.
-    if (result.rows.some((row: unknown) => !Array.isArray(row))) throw refuseReceive();
+    // A task exposes no options, so a receive event there is known by the rows it rewrote: one that renames a row's keys moves a value off its place.
+    if (result.rows.some((row: unknown) => !Array.isArray(row) || !result.fields.every((_: unknown, i: number) => i in row))) throw refuseReceive();
     return result;
   };
   return asking(q, bound, db, async (text) => (await ask(text, undefined, asText)).rows, (types) => ask(sent(q, bound.text), bound.values, types));
@@ -414,7 +414,7 @@ async function onBun(c: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
     const mine = columnNames(q);
     const names = mine.length ? mine : Object.keys(rows[0]!);
     // A query defined by hand without its columns gets each value as Bun gave it, since nothing names its type.
-    if (!q.row) return rows.map((row) => rowOf(names as string[])(names.map((n) => row[n!])));
+    if (!q.row) return rows.map((row) => rowBy(q, names as string[])(names.map((n) => row[n!])));
     return fromTexts(q, rows.map((row) => names.map((n, i) => bunText(row[n!], q.oids?.[i], n))), names.map((name) => ({ name: name!, dataTypeID: 0 })), c, async () => [], bound);
   }
   const ask = async (query: AnyClient, binary: boolean) => {

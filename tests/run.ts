@@ -2,12 +2,16 @@
 // its driver, and a test that holds many drivers to one behavior looks it up here. A statement may be
 // written as a definition with Reylo's placeholders and no `text`, which the engine's lexer compiles
 // first, as a build step does (`handWritten`).
+import { existsSync } from "node:fs";
+import { registerHooks } from "node:module";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { defineQuery } from "../src/index.ts";
 import type { SyncTransaction, Transaction } from "../src/adapter-types.ts";
 import type { Dialect, QueryDefinition } from "../src/definition.ts";
 import type { Query } from "../src/query.ts";
 import { MODULE } from "../src/query-internals.ts";
-import { handWritten } from "./helpers.ts";
+import { DRIVERS, handWritten } from "./helpers.ts";
 
 /** A definition as a test writes it. */
 export type QueryModule<D extends Dialect = Dialect> = QueryDefinition<D>;
@@ -22,8 +26,12 @@ const ADAPTERS: { readonly [D in Dialect]: readonly string[] } = {
 };
 const loaded = new Map<string, (client: any) => any>();
 for (const name of new Set([...Object.values(ADAPTERS).flat(), "mysql2-hyperdrive", "mariadb-hyperdrive"])) {
-  // mssql's needs the package, which only its own tests install.
-  if (name !== "mssql") loaded.set(name, (await import(`../src/adapters/${name}.ts`)).reylo);
+  // mssql's imports the package, which lab/drivers holds.
+  if (name === "mssql") {
+    if (!existsSync(join(DRIVERS, "mssql"))) continue;
+    registerHooks({ resolve: (specifier, context, next) => next(specifier, specifier === "mssql" ? { ...context, parentURL: pathToFileURL(join(DRIVERS, "..", "package.json")).href } : context) });
+  }
+  loaded.set(name, (await import(`../src/adapters/${name}.ts`)).reylo);
 }
 
 const chosen = new WeakMap<object, string>();
@@ -48,8 +56,12 @@ export function reyloFor(client: any, dialect?: Dialect): any {
   throw refused;
 }
 
+/** Any other type than `any`, which a module a test wrote and imported has, is no `IsAny`. */
+type IsAny<Q> = 0 extends 1 & Q ? Q : never;
+/** An adapter's methods, whose result is `any` for a query that is. */
+type On = Omit<Transaction<Dialect>, "run" | "try"> & { run<Q>(query: IsAny<Q>, ...args: any[]): any; try<Q>(query: IsAny<Q>, ...args: any[]): any } & Pick<Transaction<Dialect>, "run" | "try">;
 /** `run()` and `try()` on the adapter that takes `client`. */
-export const on = (client: unknown): Transaction<Dialect> =>
+export const on = (client: unknown): On =>
   ({
     run: (query: Query<any, any, any, any>, ...args: unknown[]) => reyloFor(client, query.dialect).run(query, ...args),
     try: (query: Query<any, any, any, any>, ...args: unknown[]) => reyloFor(client, query.dialect).try(query, ...args),

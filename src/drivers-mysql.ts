@@ -2,8 +2,7 @@
 // choices per query, laid over the app's without changing them, and hands every value over in a
 // form that loses nothing: a BIGINT as a BigInt, a DECIMAL, a date and a JSON document as their
 // text, a GEOMETRY as its bytes. The statement's own readers do the rest (src/mysql-values.ts).
-import { rowOf } from "./row.ts";
-import { columnNames, moves, refuseAt, rowsOf, sent, take, type Bound, type Driver, type Read, type Statement } from "./statement.ts";
+import { columnNames, moves, refuseAt, rowBy, rowsOf, sent, take, type Bound, type Driver, type Read, type Statement } from "./statement.ts";
 import { inTurn } from "./turns.ts";
 import { DecodeError, utf8 } from "./values.ts";
 import { readBigInteger, readDocument, readTimestamp } from "./mysql-values.ts";
@@ -42,7 +41,7 @@ export function read(q: Q, rows: unknown[][], fields: readonly Field[], parsed?:
   });
   for (const row of rows) for (const [i, fix] of fixes) if (row[i] !== null) row[i] = fix(row[i], fields[i]!.name);
   const names = fields.map((f) => f.name);
-  return rowsOf(q, rows, fields.length && moves(q) ? names : undefined, true, parsed, q.row ? undefined : { row: rowOf(names), read: fields.map((f) => BY_TYPE[f.type]) });
+  return rowsOf(q, rows, fields.length && moves(q) ? names : undefined, true, parsed, q.row ? undefined : { row: rowBy(q, names), read: fields.map((f) => BY_TYPE[f.type]) });
 }
 
 // ---------------------------------------------------------------------------------------------

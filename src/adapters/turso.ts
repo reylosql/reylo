@@ -24,5 +24,5 @@ export type { Transaction };
  */
 export function reylo(client: Client | Drizzle<Client>): Reylo {
   const c = under(client);
-  return { ...adapt(kind, c), batch: (queries: any) => batched(driver, c, tursoBatch(c), queries) };
+  return adapt(kind, c, (queries) => batched(driver, c, tursoBatch(c), queries));
 }

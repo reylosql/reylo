@@ -13,7 +13,7 @@ import { MODULE } from "./query-internals.ts";
 import { query as queryOf, type Query } from "./query.ts";
 import * as sqlite from "./sqlite-values.ts";
 import { columnNames, oneValue, type Param, type Statement, type Write } from "./statement.ts";
-import { ParameterError, readNumber } from "./values.ts";
+import { ParameterError } from "./values.ts";
 
 // What marks a column, a fragment and a clause: registered symbols, which no JSON a request carries
 // can hold, so a value the app binds is never read as SQL, and a query another copy of reylo built
@@ -291,7 +291,7 @@ function assemble(q: Statement, given: readonly Clause[]): Statement {
       // parameter of that type takes it, through the codecs' run time its module passes.
       else {
         const binding = query.codecRuntime?.bindingOf?.(v, dialect);
-        if (typeof binding === "object") out += bind(v, `${stage}.${i + 1}`, (value, name) => query.codecRuntime!.encodePlan(binding.plan, value, name, dialect), binding.cast);
+        if (typeof binding === "object") out += bind(v, `${stage}.${i + 1}`, query.codecRuntime!.writerOf(binding, dialect), binding.cast);
         else {
           const what = binding ?? unbindable(v, dialect);
           if (what) reject(`A ${stage} binds ${what} at its value ${i + 1}: a clause binds a string, a number, a bigint, a boolean, null or bytes${dialect === "postgres" ? ", or an array of them," : ""} as one value, and a value of a type js.codecs gives (a Temporal value, a decimal library's) where the query returns or takes one and its database has a column of that type. Bind its text, as JSON.stringify(value), date.toISOString() or decimal.toString(), and cast it in the fragment where the database needs a type.`);
@@ -356,7 +356,7 @@ function assemble(q: Statement, given: readonly Clause[]): Statement {
   };
   if (!counting) return composed;
   // A count is one row of one number: none of the statement's columns, or what reads them.
-  return { ...composed, row: (v) => v[0], names: ["count"], read: dialect === "postgres" ? [readNumber as never] : undefined, oids: undefined, live: undefined, key: undefined, count: 1 };
+  return { ...composed, row: (v) => v[0], names: ["count"], read: [(v) => Number(v)], oids: undefined, live: undefined, key: undefined, count: 1 };
 }
 
 /** The text before the semicolons and whitespace that end it, read back from its end once; the text itself where none of them is a semicolon. */

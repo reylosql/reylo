@@ -149,6 +149,7 @@ export function standardQuery<D extends Dialect>(q: Statement<D>): StandardQuery
     },
     decode(rows) {
       if (!mapped) unmapped();
+      if (q.count === 0) return undefined;
       if (!q.row) throw new TypeError(`${of}A query defined by hand without its columns maps no rows to its output.`);
       return materialize(q, rowsOf(q, rows.map((row) => {
         if (row.length !== names.length) throw new DecodeError(`The statement selects ${names.length} columns, and a row has ${row.length}.`);
@@ -159,6 +160,6 @@ export function standardQuery<D extends Dialect>(q: Statement<D>): StandardQuery
     cardinality: q.count === undefined ? "many" : (["none", "one", "maybeOne"] as const)[q.count],
     ...(q.key && { key: q.key }),
     ...(q.ordered && { ordered: true as const }),
-    ...(mapped && q.row && { columns: Object.freeze(names.map((name, i) => Object.freeze({ name, decode: (v: unknown) => (text(v, name), q.read?.[i] ? q.read[i](v, name) : v) }))) as never }),
+    ...(mapped && (q.row || q.count === 0) && { columns: Object.freeze(names.map((name, i) => Object.freeze({ name, decode: (v: unknown) => (v === null ? v : (text(v, name), q.read?.[i] ? q.read[i](v, name) : v)) }))) as never }),
   };
 }

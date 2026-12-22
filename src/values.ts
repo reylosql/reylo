@@ -761,7 +761,11 @@ export function kindType(kind: Kind): string {
 export type Decoder = (text: string) => unknown;
 
 const identity: Decoder = (x) => x;
-const number: Decoder = (x) => +x;
+/** A number from its text, and a text that writes none, or an integer a number would round, as it is. */
+const number: Decoder = (x) => {
+  const n = +x;
+  return (n === n || x === "NaN") && x !== "" && (Math.abs(n) <= Number.MAX_SAFE_INTEGER || !/^-?\d+$/.test(x)) ? n : x;
+};
 
 /**
  * A date's or timestamp's text with its year as `isoYear` writes it: Postgres writes a year past
@@ -1418,18 +1422,29 @@ export function postgresLiteral(t: EngineType, v: unknown, fail: (message: strin
 /** A MySQL SET from its text, its members joined by commas (`a,c`), none for an empty one. */
 const members = (x: string): Set<string> => new Set(x === "" ? [] : x.split(","));
 
-/** Postgres's readers of the kinds whose text is not the value itself, each its own export, so that a module imports the ones its columns read (src/loader.ts, `moduleReaders`). */
-export const readBool: Decoder = (x) => x[0] === "t";
+/**
+ * Postgres's readers of the kinds whose text is not the value itself, each its own export, so that a
+ * module imports the ones its columns read (engine/cli/src/ts_pieces.rs). A migration can retype a
+ * column after the build, and a wrong value would show nothing of it: so a text the type doesn't
+ * write is returned as it is, or refused, and never read as another value.
+ */
+export const readBool: Decoder = (x) => x === "t" || x === "true" || (x !== "f" && x !== "false" && x);
 export const readNumber: Decoder = number;
-export const readInt8: Decoder = (x) => BigInt(x);
+export const readInt8: Decoder = (x) => (/^-?\d+$/.test(x) ? BigInt(x) : x);
 export const readDate: Decoder = date;
 export const readTimestamp: Decoder = timestamp;
 export const readTimestamptz: Decoder = instant;
 export const readInterval: Decoder = duration;
-export const readJson: Decoder = (x) => JSON.parse(x);
+export const readJson: Decoder = (x) => {
+  try {
+    return JSON.parse(x);
+  } catch {
+    return x;
+  }
+};
 export const readBytes: Decoder = bytea;
 // pgvector prints the shortest text of each float, `[1,2.5,1e-07]`, which JSON reads exactly.
-export const readVector: Decoder = (x) => JSON.parse(x);
+export const readVector: Decoder = (x) => (x[0] === "[" ? readJson(x) : x);
 export const readSet: Decoder = (x) => members(x);
 
 /** Every reader, by kind: a kind left out is read as its text. */
@@ -1454,6 +1469,8 @@ const RARE_DECODERS: Readonly<Record<RareKind, Decoder>> = {
   polygon: points,
   circle: (x) => ({ center: points(x)[0], radius: +x.slice(x.lastIndexOf(",") + 1, -1) }),
 };
+/** How each one's text starts; a money refuses any other itself. */
+const RARE_STARTS: Readonly<Partial<Record<RareKind, RegExp>>> = { hstore: /^(?:"|$)/, point: /^\(/, line: /^\{/, lseg: /^\[/, box: /^\(/, path: /^[[(]/, polygon: /^\(/, circle: /^</ };
 
 /**
  * Postgres's array output: `{a,"b,c",NULL,{d}}`, optionally after its bounds (`[0:1]={...}`).
@@ -1652,27 +1669,25 @@ export function textDecoder(kind: Kind, delim = ",", exact = false): Decoder {
   }
   if (kind.endsWith("[]")) {
     const element = textDecoder(elementKind(kind), delim, exact);
+    const array: Decoder = isRowKind(elementKind(kind)) && delim === "," ? rowsDecoder(element) : (x) => parseArray(x, element, delim);
     // An array of whole arrays, or of JSON, which may be arrays themselves: only the text tells its levels from its elements'.
-    if (wholeArrayKind(elementKind(kind)) !== undefined || elementKind(kind) === "json") return (x) => recordDepth(x, parseArray(x, element, delim));
-    return isRowKind(elementKind(kind)) && delim === "," ? rowsDecoder(element) : (x) => parseArray(x, element, delim);
+    const nests = wholeArrayKind(elementKind(kind)) !== undefined || elementKind(kind) === "json";
+    return (x) => (!isArrayText(x) ? x : nests ? recordDepth(x, array(x)) : array(x));
   }
   if (isRareKind(kind)) return rareDecoder(kind);
   if (exact && kind === "json") return exactJson;
   return allReaders[kind] ?? identity;
 }
 
-/** The text decoder of a kind of Postgres's rarer types (`isRareKind`). */
+/** Whether a text can be an array's: `{…}`, optionally after its bounds (`[0:1]={…}`), and no JSON array or object. */
+export const isArrayText = (x: string): boolean => (x[0] === "{" ? !/^\{"(?:[^"\\]|\\.)*":/.test(x) : x[0] === "[" && x.includes("]={"));
+
+/** The text decoder of a kind of Postgres's rarer types (`isRareKind`): a text that starts as none of the type's does is returned as it is. */
 export function rareDecoder(kind: Kind): Decoder {
-  if (isRowKind(kind)) return rowDecoder(kind);
-  if (isRangeKind(kind)) {
-    const bound = textDecoder(subtypeKind(kind));
-    return (x) => parseRange(x, bound);
-  }
-  if (isMultirangeKind(kind)) {
-    const bound = textDecoder(subtypeKind(kind));
-    return (x) => multirangeParts(x).map((r) => parseRange(r, bound));
-  }
-  return RARE_DECODERS[kind as RareKind];
+  const starts = isRowKind(kind) ? /^\(/ : isRangeKind(kind) ? /^(?:[[(]|empty$)/ : isMultirangeKind(kind) ? /^\{/ : RARE_STARTS[kind as RareKind];
+  const bound = isRangeKind(kind) || isMultirangeKind(kind) ? textDecoder(subtypeKind(kind)) : identity;
+  const decode: Decoder = isRowKind(kind) ? rowDecoder(kind) : isRangeKind(kind) ? (x) => parseRange(x, bound) : isMultirangeKind(kind) ? (x) => multirangeParts(x).map((r) => parseRange(r, bound)) : RARE_DECODERS[kind as RareKind];
+  return starts ? (x) => (starts.test(x) ? decode(x) : x) : decode;
 }
 
 // ---------------------------------------------------------------------------------------------

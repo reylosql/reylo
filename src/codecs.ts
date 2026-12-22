@@ -29,7 +29,9 @@
 // Temporal through `globalThis`, where a runtime that has none (Cloudflare Workers) is told so.
 import { bareName, namedFields, type EngineType } from "./engine-type.ts";
 import { fromHex, fromWkb, toHex, toWkb, type Geometry } from "./geojson.ts";
-import { columnKind, DecodeError, describe, isoYear, ParameterError, type Dialect } from "./values.ts";
+import { arrayWriter, writeDate, writeInterval } from "./postgres-values.ts";
+import type { Write } from "./statement.ts";
+import { columnKind, DecodeError, describe, elementKind, isoYear, ParameterError, vectorText, type Dialect } from "./values.ts";
 
 /** The `js.codecs` section as the engine parses it (engine/core/src/config.rs). */
 export type Codecs = {
@@ -493,17 +495,6 @@ export function decodePlan(plan: Plan, v: unknown, column: string, libraries?: L
   return p === undefined ? u : { ...u, value: decodePlan(p, u.value, column, libraries) };
 }
 
-/** Each column of every row a plan names given its codecs, in place. */
-export function decodeCodecs(rows: unknown[], plans: Readonly<Record<string, Plan>>, libraries?: Libraries): unknown[] {
-  const entries = Object.entries(plans);
-  for (const row of rows) {
-    if (row === null || typeof row !== "object") continue;
-    const r = row as Record<string, unknown>;
-    for (const [column, plan] of entries) if (Object.hasOwn(r, column)) r[column] = decodePlan(plan, r[column], column, libraries);
-  }
-  return rows;
-}
-
 const tag = (v: unknown) => Object.prototype.toString.call(v);
 
 /** A Temporal.Duration as MySQL's TIME reads it, `[-]H:MM:SS[.fffffffff]`, which holds hours and below. */
@@ -644,12 +635,23 @@ function pastMicroseconds(codec: Codec, v: unknown): boolean {
   return codec === "duration" && t.nanoseconds! % 1000 !== 0;
 }
 
+/** The writer of a value bound where no statement gives it a type: its codecs', then the one a parameter of its type has (src/resolve-postgres.ts, src/resolve-mysql.ts). */
+function writerOf({ plan, kind }: Binding, dialect: Dialect): Write {
+  const element = elementKind(kind);
+  const own: Write | undefined = typeof plan === "string" && plan.startsWith("vector:") ? (v) => (Array.isArray(v) ? vectorText(v) : v) : dialect !== "postgres" ? undefined : element === "interval" ? writeInterval : /^(?:date|timestamp|timestamptz)$/.test(element) ? writeDate : undefined;
+  const write = kind !== element && dialect === "postgres" && element !== "float" ? arrayWriter(own, ",", element) : own;
+  return (v, name, bound) => {
+    const coded = encodePlan(plan, v, name, dialect);
+    return write ? write(coded, name, bound) : coded;
+  };
+}
+
 /**
- * `js.codecs` at run time, `codecRuntime` from "reylo": a build step's module passes it to its
- * define function where its statement holds a value a codec gives another type, so that an app none
- * of whose statements has one bundles none of this module.
+ * `js.codecs` for a clause's values (src/clauses-core.ts), which no statement gives a type: a
+ * build step's module passes it to its query where its statement holds a value a codec gives
+ * another type, so that an app none of whose statements has one bundles none of this module.
  */
-export const codecRuntime = { decodePlan, decodeCodecs, encodePlan, bindingOf };
+export const codecRuntime = { bindingOf, writerOf };
 
 /**
  * The codecs whose type is a class of its own, so that a value names its codec by its class alone,

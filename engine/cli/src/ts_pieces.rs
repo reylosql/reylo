@@ -84,7 +84,8 @@ fn reader(p: &mut Pieces<'_>, m: &ModuleInput<'_>, column: &Value, plan: &Value)
         Dialect::Mysql => Some(p.name(match k.as_str() {
             "int8" => "mysqlReadBigInteger",
             "bool" => "mysqlReadTruth",
-            "timestamp" => "mysqlReadTimestamp",
+            // One of several types, a DATETIME among them, has its `T` too.
+            k if k.split('|').any(|k| k == "timestamp") => "mysqlReadTimestamp",
             "json" => "mysqlReadDocument",
             "set" => "mysqlReadSet",
             "enum" => "mysqlReadLabel",
@@ -236,6 +237,9 @@ fn writer(p: &mut Pieces<'_>, dialect: Dialect, input: &Value) -> Option<String>
     if dialect == Dialect::Clickhouse {
         return None;
     }
+    if kind(t) == "never" {
+        return Some(p.name("writeNever"));
+    }
     if kind(t) == "json" {
         return json_writer(p, dialect);
     }
@@ -276,6 +280,9 @@ fn postgres_writer(p: &mut Pieces<'_>, t: &Value, k: &str, delimiter: Option<&Va
         if kind(inner) == "array" {
             inner = &inner["element"]["type"];
         }
+    }
+    if kind(inner) == "never" {
+        return Some(p.call("literalWriter", &[literal(t)]));
     }
     let scalar = postgres_scalar_writer(p, inner, rest);
     // An element that is a JavaScript array itself is told from a level of the array by its kind.
@@ -549,7 +556,8 @@ pub(crate) fn module_statement(m: &ModuleInput<'_>, sql: &str, prefix: &str, mul
         ("source", Some(js_string(m.source))),
         ("bare", one(!m.sqlcommenter)),
         ("params", Some(format!("[{}]", params.join(", ")))),
-        ("row", (!names.is_empty()).then(|| if value { "(v) => v[0]".into() } else { row_source(&names) })),
+        // A statement that returns rows of no columns (`select from t`) returns an empty object for each.
+        ("row", (!names.is_empty() || count != Some("0")).then(|| if value { "(v) => v[0]".into() } else { row_source(&names) })),
         ("names", (value || repeated).then(|| json!(names).to_string())),
         ("read", sparse(read)),
         ("oids", sparse(kinds.iter().map(|k| type_number(dialect, k).map(|n| n.to_string())).collect())),

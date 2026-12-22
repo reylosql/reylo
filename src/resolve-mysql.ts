@@ -43,7 +43,7 @@ function writerOf({ type, kind }: Inputs[string]): Write {
 export function resolveMysql(q: Module): Statement<"mysql"> {
   return {
     ...resolved(q, { writerOf, json: writeDocument, untyped: writeAny }),
-    read: q.columns?.map(([, kind], i) => wrapped(q, i, READERS[kind], readExactJson)),
+    read: q.columns?.map(([, kind], i) => wrapped(q, i, READERS[kind] ?? (kind.split("|").includes("timestamp") ? readTimestamp : undefined), readExactJson)),
     oids: q.columns?.map(([, kind]) => TYPES[kind] ?? (/\bint8\|/.test(`${kind}|`) && kind !== "int8" ? LONGLONG : undefined)),
     sqlMode: q.sqlMode,
   };
