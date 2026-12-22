@@ -8,7 +8,7 @@ import type { Load } from "./postgres-live.ts";
 import { textOf } from "./postgres-values.ts";
 import { rowOf } from "./row.ts";
 import { columnNames, retyped, rowsOf, sent, take, type Bound, type Driver, type Statement } from "./statement.ts";
-import { DecodeError, utf8 } from "./values.ts";
+import { DecodeError, postgresYear, utf8, writeJson } from "./values.ts";
 
 type Q = Statement<"postgres">;
 type Texts = (string | null)[][];
@@ -346,11 +346,33 @@ export const effectPostgres: Driver<"postgres"> = {
 /**
  * Bun.sql's client, transactions, savepoints and reserved connections, which have
  * commitDistributed(). From Bun 1.4.4 `.raw()` hands over each value's bytes, text or for some
- * types binary; before, Bun converts the values itself, and `converted` reads those.
+ * types binary; before, Bun converts the values itself, and each is written back as the server's text.
  */
 export const bunPostgres: Driver<"postgres"> = {
   label: "a Bun.sql client",
   run: (c, q, bound) => (typeof c.unsafe === "function" && typeof c.commitDistributed === "function" ? onBun(c, q, bound) : undefined),
+};
+
+/** The date and time types, by their arrays' oids. */
+const TIME_ARRAYS: Readonly<Record<number, number>> = { 1182: 1082, 1115: 1114, 1185: 1184 };
+/** A value Bun converted, as the text the server wrote for it: JSON by its document, a Date as the wall clock or the instant it stands for, and an array by its elements. */
+function bunText(v: unknown, oid = 0, name = ""): string | null {
+  if (v === null || v === undefined) return null;
+  // As SQLite's JSON is written, which holds an infinity and -0, as a document Postgres sent may.
+  if (oid === 114 || oid === 3802) return writeJson(v, "sqlite", fail) ?? null;
+  if (Array.isArray(v) && (oid === 199 || oid === 3807)) return textOf(v.map((e) => (e === null ? e : writeJson(e, "sqlite", fail))));
+  if (Array.isArray(v) && TIME_ARRAYS[oid]) return textOf(v.map((e) => bunText(e, TIME_ARRAYS[oid], name)));
+  if (typeof v === "string") return v;
+  if (v instanceof Date) {
+    if (Number.isNaN(v.getTime())) throw new DecodeError(`Column "${name}": the driver returned an Invalid Date, which is how Bun.sql decodes a date or timestamp it cannot read into a JavaScript Date (one after 13 September 275760, and before Bun 1.4.4 one before 1 AD). Reylo refuses it rather than return a wrong value.`);
+    const text = v.toISOString().replace("T", " ").replace("Z", "");
+    return postgresYear(oid === 1082 ? text.split(" ")[0]! : oid === 1114 ? text : `${text}+00`);
+  }
+  if ((v === Infinity || v === -Infinity) && (oid === 1082 || oid === 1114 || oid === 1184)) return v > 0 ? "infinity" : "-infinity";
+  return textOf(ArrayBuffer.isView(v) && !(v instanceof Uint8Array) ? Array.from(v as unknown as ArrayLike<number>) : v);
+}
+const fail = (message: string): never => {
+  throw new DecodeError(message);
 };
 
 async function onBun(c: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
@@ -360,7 +382,7 @@ async function onBun(c: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
   // string: a client that prepares gets the text read back, each number and string as its own text.
   // One that doesn't learns no parameter's type, and gets the text.
   const values = bound.values.map((v, i) => {
-    if (typeof v !== "string" || prepare === false || !q.json?.includes(i)) return v;
+    if (typeof v !== "string" || prepare === false || !bound.json?.includes(i)) return v;
     const value: unknown = JSON.parse(v, (_key, x: unknown, context?: { source?: string }) => (rawJson && (typeof x === "number" || typeof x === "string") && context?.source !== undefined ? rawJson(context.source) : x));
     return { toJSON: () => value };
   });
@@ -374,7 +396,7 @@ async function onBun(c: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
     // One value per row has a name the server made up.
     const mine = columnNames(q);
     const names = mine.length ? mine : Object.keys(rows[0]!);
-    return rowsOf(q, rows.map((row) => names.map((n) => row[n!])), undefined, false, undefined, { row: q.row ?? rowOf(names as string[]), read: q.converted });
+    return fromTexts(q, rows.map((row) => names.map((n, i) => bunText(row[n!], q.oids?.[i], n))), names.map((name) => ({ name: name!, dataTypeID: 0 })), c, async () => [], bound);
   }
   const ask = async (query: AnyClient, binary: boolean) => {
     // A query without parameters runs as a simple query, whose results are text on every run.

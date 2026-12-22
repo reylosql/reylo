@@ -80,7 +80,10 @@ export const writeBytes: Write = (v, name) =>
   v instanceof Uint8Array ? v : refuse(name, `is binary data, so it takes a Uint8Array (a Buffer is one), as \`.run()\` returns one; got ${describe(v)}. ${v instanceof ArrayBuffer ? "Wrap an ArrayBuffer in one: new Uint8Array(buffer)." : "Decode base64 or hex text into one first."}`);
 
 /** A JSON value as its text. One the statement takes no NULL for is given null here, which is JSON's null. */
-export const writeJsonText: Write = (v, name) => (v === undefined ? refuse(name, "is missing, and the statement takes no null for it.") : (writeJson(v, "postgres", (message) => refuse(name, message)) ?? null));
+export const writeJsonText: Write = (v, name, bound) => {
+  (bound.json ??= []).push(bound.values.length);
+  return v === undefined ? refuse(name, "is missing, and the statement takes no null for it.") : (writeJson(v, "postgres", (message) => refuse(name, message)) ?? null);
+};
 
 /**
  * An array's writer: Postgres's literal of it, each element written by `write`. `element` is the
@@ -90,11 +93,13 @@ export const writeJsonText: Write = (v, name) => (v === undefined ? refuse(name,
  */
 export const arrayWriter = (write?: Write, delim?: string, element: Kind = "text"): Write => (v, name, bound) => {
   if (!Array.isArray(v)) return v;
+  // An element is part of the array's text, never a value of its own.
+  const part = { ...bound };
   const level = (a: unknown[], path: string): unknown[] =>
     Array.from(a, (e, i) => {
       const at = `${path}[${i}]`;
       if (e === null || e === undefined) return refuse(name, `is an array whose elements may not be null, and the element at ${at} is. Leave it out of the array.`);
-      return Array.isArray(e) && isLevel(element, e) ? level(e, at) : write ? write(e, name, bound) : e;
+      return Array.isArray(e) && isLevel(element, e) ? level(e, at) : write ? write(e, name, part) : e;
     });
   return arrayLiteral(level(v, ""), delim);
 };
@@ -118,7 +123,7 @@ export const textOf = (v: any): string | null =>
           ? arrayLiteral(v)
           : typeof v === "object"
             ? v instanceof Date ? v.toISOString() : JSON.stringify(v)
-            : String(v);
+            : Object.is(v, -0) ? "-0" : String(v);
 
 /**
  * A Postgres array literal, written as pg writes one (`arrayString` in pg/lib/utils.js): a nested

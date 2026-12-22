@@ -24,8 +24,8 @@ export type Read = (v: any, name: string, exact?: boolean) => unknown;
  */
 export type Param = number | readonly [name: string, nulls?: 0 | 1 | 2, write?: Write | undefined, fixed?: unknown];
 
-/** The statement bound to one call's parameters: its values in placeholder order, and its text, which differs from the statement's own only for a structured insert. */
-export type Bound = { text: string; values: unknown[]; marks: Marks | undefined; signal?: AbortSignal | undefined; taken?: boolean; trace?: { changed?: readonly string[] } | undefined };
+/** The statement bound to one call's parameters: its values in placeholder order, and its text, which differs from the statement's own only for a structured insert. Its writers record the places of the JSON texts among the values, for a driver that serializes JSON itself (Bun.sql), and of the BIGINT columns' values, for one that binds no BigInt (D1). */
+export type Bound = { text: string; values: unknown[]; marks: Marks | undefined; signal?: AbortSignal | undefined; taken?: boolean; trace?: { changed?: readonly string[] } | undefined; json?: number[]; wide?: number[] };
 
 export type Statement<D extends Dialect = any> = {
   readonly dialect: D;
@@ -63,10 +63,10 @@ export type Statement<D extends Dialect = any> = {
   readonly marks?: Marks | undefined;
   /** How the MySQL session the statement was built on reads strings, for a driver that writes values into the text. */
   readonly sqlMode?: SqlMode | undefined;
-  /** Which of the values bound are JSON's text, for a driver that serializes JSON itself (Bun.sql). */
-  readonly json?: readonly number[] | undefined;
-  /** `read`, from the values a driver converted already (Bun.sql before 1.4.4). */
-  readonly converted?: readonly (Read | undefined)[] | undefined;
+  /** Whether a column may need a SQLite INTEGER as a BigInt: a BIGINT, a number of either class, or one with no type. */
+  readonly bigints?: 1 | undefined;
+  /** The reader of every column of a statement defined by hand without its columns. */
+  readonly untyped?: Read | undefined;
 };
 
 /** What reads a result's columns where the build can't: a query defined by hand without its columns, and a row value whose fields the live database orders. */

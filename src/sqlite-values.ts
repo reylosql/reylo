@@ -32,7 +32,7 @@ export const readInteger: Read = (v, name, exact) => {
 
 /** A BIGINT as a BigInt. */
 export const readBigInteger: Read = (v, name, exact) =>
-  typeof v === "bigint" ? v : typeof v === "number" && !exact && Number.isInteger(v) ? bigInteger(v, name) : typeof v === "string" && DIGITS.test(v) ? BigInt(v) : refuseClass(name, "int8", v);
+  typeof v === "bigint" ? v : typeof v === "number" && (Number.isSafeInteger(v) || (!exact && Number.isInteger(v))) ? bigInteger(v, name) : typeof v === "string" && DIGITS.test(v) ? BigInt(v) : refuseClass(name, "int8", v);
 
 export const readText: Read = (v, name) => (typeof v === "bigint" ? String(v) : typeof v === "object" ? refuseClass(name, "text", v) : v);
 
@@ -71,6 +71,12 @@ export function classReader(kind: string): Read {
 
 /** A whole number of an INTEGER parameter, and a truth value, as a BigInt: a driver binds a number as a REAL. */
 export const writeInteger: Write = (v, name) => (typeof v === "boolean" ? BigInt(v) : typeof v === "number" && Number.isSafeInteger(v) ? BigInt(v) : writeValue(v, name, undefined as never));
+
+/** A BIGINT column's parameter, whose place a client that binds no BigInt needs: only there do a wide value's digits store as the integer. */
+export const writeBigInteger: Write = (v, name, bound) => {
+  (bound.wide ??= []).push(bound.values.length);
+  return writeInteger(v, name, bound);
+};
 
 /** Any other parameter's value: no NaN, which SQLite binds as NULL, and no BigInt past the 64 bits its integers hold, which its drivers wrap or bind as NULL. */
 export const writeValue: Write = (v, name) => {

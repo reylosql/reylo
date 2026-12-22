@@ -4,24 +4,22 @@
 import { EFFECT_SQL, type AnyClient, type EffectSql, type Inputs, type QueryModule } from "./execute.ts";
 import { bareName, holdsWholeArrays, type EngineType } from "./engine-type.ts";
 import { arrayReader, arrayWriter, numericWriter, writeBytes, writeFloat, writeInstant, writeInterval, writeJsonText, writeWallClock } from "./postgres-values.ts";
-import { bunPostgres } from "./drivers-postgres.ts";
 import { ARRAY_OIDS, builtin, fieldDecoders, liveKindsOf, SCALAR_OIDS } from "./postgres-live.ts";
 import { rowOf } from "./row.ts";
 import { on, required, type Param, type Read, type Statement, type Write } from "./statement.ts";
-import { allReaders, coercePostgres, describe, elementKind, exactJson, holdsDecimal, hstoreText, isRareKind, isRowKind, numbersInJson, ParameterError, postgresLiteral, textDecoder, vectorText, wholeArrayKind, withinDimensions, type JsonNumbers, type Kind } from "./values.ts";
+import { allReaders, describe, elementKind, exactJson, holdsDecimal, hstoreText, isRareKind, isRowKind, numbersInJson, ParameterError, postgresLiteral, textDecoder, vectorText, wholeArrayKind, withinDimensions, type JsonNumbers, type Kind } from "./values.ts";
 
 type Module = QueryModule<"postgres">;
 
-/** The reader of a column of `kind`, from the text the server writes, or with `converted` from the value Bun.sql made of it; none where the text is its value. */
-function readerOf(q: Module, i: number, kind: Kind, delim?: string, converted = false): Read | undefined {
+/** The reader of a column of `kind`, from the text the server writes; none where the text is its value. */
+function readerOf(q: Module, i: number, kind: Kind, delim?: string): Read | undefined {
   const [name] = q.columns![i]!;
   const plan = q.nonFinite?.[i];
   const codec = q.codecs?.[name];
   const exact = plan !== undefined && holdsDecimal(plan);
   const element = elementKind(kind);
   let read: Read | undefined;
-  if (converted) read = !BUN_KINDS.test(kind) ? (v) => v : (v, column) => withinDimensions(coercePostgres(kind, v, column, delim, "decoded", exact), kind, column, undefined, q.nestedArrays === true);
-  else if (isRareKind(element) || wholeArrayKind(element) !== undefined) {
+  if (isRareKind(element) || wholeArrayKind(element) !== undefined) {
     const decode = textDecoder(kind, delim, exact);
     read = (x: string, column) => withinDimensions(decode(x), kind, column, undefined, q.nestedArrays === true);
   } else {
@@ -36,9 +34,6 @@ function readerOf(q: Module, i: number, kind: Kind, delim?: string, converted = 
   }
   return read;
 }
-
-/** The kinds Bun.sql gives in another form than `.run()` does; every other value is as `.run()` gives it. */
-const BUN_KINDS = /^(bool|int8|money|date|timestamp|timestamptz|interval|bytes|vector|hstore|point|line|lseg|box|path|polygon|circle)$|^\(|^(multi)?range:|\[\]$|\|/;
 
 const numbersRead = (inner: Read, plan: JsonNumbers, q: Module): Read => (x, column) =>
   numbersInJson(inner(x, column), plan, column, (codec, text) => q.codecRuntime!.decodePlan(codec as never, text, column, q.libraries));
@@ -191,11 +186,5 @@ export function resolvePostgres(q: Module, drivers: Statement<"postgres">["drive
     codecRuntime: q.codecs && q.codecRuntime,
     // A kind names no one type: any its values are read alike as stands for it.
     oids: columns?.map(([, kind]) => OIDS.get(kind)),
-    ...(drivers.includes(bunPostgres)
-      ? {
-          json: order.flatMap((name, i) => (q.inputs?.[name]?.type.kind === "json" || q.inputs?.[name]?.members || q.inputs?.[name]?.schema !== undefined ? [i] : [])),
-          converted: columns?.map(([, kind, delim], i) => readerOf(q, i, kind, delim, true)),
-        }
-      : {}),
   };
 }
