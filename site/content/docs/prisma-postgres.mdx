@@ -86,7 +86,6 @@ where id = :id
 Through the pooled host:
 
 - Queries run on both drivers with their default settings, including prepared statements.
-- Each [driver](/docs/postgres#drivers) runs a transaction its own way: `pg` on a checked-out client, postgres.js in `db.begin()`.
 - With `sslmode=require`, `pg` 8 prints a warning about future SSL mode changes. Use `sslmode=verify-full` to keep today's behavior.
 
 ## Migrations
