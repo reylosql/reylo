@@ -16,8 +16,8 @@ use reylo_engine_core::api::utf16_offset;
 use reylo_engine_core::dialect::Dialect;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
-use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
 
 /// The define function from `"reylo/module"` a module of each dialect calls.
@@ -276,6 +276,52 @@ fn is_unsafe_int(n: Option<&Value>) -> bool {
 /// stands inside an array or an object (not at the `root`, a lone number), and on Postgres an array
 /// whose items hold no array.
 fn schema_numbers(schema: &Value, dialect: Dialect, decimal: Option<&str>, root: bool) -> Option<Value> {
+    let key = (schema as *const Value as usize, dialect, decimal.map(String::from), root);
+    if let Some(at) = PLANNED.with(|planned| planned.borrow().plans.get(&key).cloned()) {
+        return at;
+    }
+    let at = numbers_of(schema, dialect, decimal, root);
+    PLANNED.with(|planned| planned.borrow_mut().plans.insert(key, at.clone()));
+    at
+}
+
+/// Each schema's plan (`schema_numbers`) by its address, dialect, decimal reading and place, made
+/// once in one planning (src/render.ts, `planned`): a union read by its alternatives' whole plans
+/// (`reading`) plans again what its keys did. The addresses hold only while the schemas planned are
+/// borrowed, so the plans are dropped when the outermost planning ends (`Planning`).
+#[derive(Default)]
+struct Planned {
+    depth: usize,
+    plans: HashMap<(usize, Dialect, Option<String>, bool), Option<Value>>,
+}
+
+thread_local! {
+    static PLANNED: RefCell<Planned> = RefCell::default();
+}
+
+/// One planning, from a schema the caller borrows (`Planned`).
+struct Planning;
+
+impl Planning {
+    fn start() -> Self {
+        PLANNED.with(|planned| planned.borrow_mut().depth += 1);
+        Planning
+    }
+}
+
+impl Drop for Planning {
+    fn drop(&mut self) {
+        PLANNED.with(|planned| {
+            let mut planned = planned.borrow_mut();
+            planned.depth -= 1;
+            if planned.depth == 0 {
+                planned.plans.clear();
+            }
+        });
+    }
+}
+
+fn numbers_of(schema: &Value, dialect: Dialect, decimal: Option<&str>, root: bool) -> Option<Value> {
     let m = schema.as_object()?;
     if let Some(any_of) = m.get("anyOf").and_then(Value::as_array) {
         return union_plan(any_of, dialect, decimal, root).0;
@@ -375,6 +421,7 @@ fn array_form(m: &Map<String, Value>, dialect: Dialect) -> ArrayForm {
 /// are read as their digits beneath it: where the alternatives agree on no plan that reads them, the
 /// union is read as it would be with no decimal read, each decimal beneath it the number JSON gives.
 pub(crate) fn union_plan(alternatives: &[Value], dialect: Dialect, decimal: Option<&str>, root: bool) -> (Option<Value>, bool) {
+    let _planning = Planning::start();
     let alternatives: Vec<&Value> = alternatives.iter().collect();
     match reading(&alternatives, dialect, decimal, root, true) {
         Some(at) => (at, true),
@@ -385,17 +432,20 @@ pub(crate) fn union_plan(alternatives: &[Value], dialect: Dialect, decimal: Opti
 
 /// The plan a union's alternatives are read by (src/render.ts, `reading`), `None` where they agree
 /// on none: key by key or position by position where they are objects or arrays whose contents are
-/// known (`composite`), where a key or position that agrees on no plan leaves their whole plans,
-/// which hold it, agreeing on none either; else as their own plans agree (`agreement`). The values
-/// one key or position holds across the alternatives are such a union too, but one the schema
-/// doesn't name (`named`), so no text among them is the decimal's. `Some(None)` where it holds
-/// nothing to read.
+/// known (`composite`), else, or where a key or position agrees on no plan, as their own plans agree
+/// (`agreement`), each union among them read by itself. The values one key or position holds across
+/// the alternatives are such a union too, but one the schema doesn't name (`named`): no text among
+/// them is the decimal's, and where they agree on no plan, the union that holds them is read by its
+/// alternatives' plans. `Some(None)` where it holds nothing to read.
 fn reading(alternatives: &[&Value], dialect: Dialect, decimal: Option<&str>, root: bool, named: bool) -> Option<Option<Value>> {
     if let Some(parts) = composite(alternatives, dialect, decimal, root) {
-        return match parts {
+        let composed = match parts {
             Parts::Objects(objects) => by_key(&objects, dialect, decimal),
             Parts::Arrays(arrays) => by_position(&arrays, dialect, decimal),
         };
+        if composed.is_some() || !named {
+            return composed;
+        }
     }
     let plans: Vec<Option<Value>> = alternatives.iter().map(|s| schema_numbers(s, dialect, decimal, root)).collect();
     agreement(alternatives, &plans, named)
@@ -751,6 +801,7 @@ fn is_decimal_leaf(at: &str) -> bool {
 }
 
 fn json_numbers(t: &Value, dialect: Dialect, decimal: Option<&str>) -> Option<Value> {
+    let _planning = Planning::start();
     match kind(t) {
         "array" => {
             if dialect != Dialect::Postgres || !column_kind(t, Dialect::Postgres).ends_with("[]") {

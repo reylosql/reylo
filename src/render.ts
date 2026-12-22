@@ -193,7 +193,20 @@ const unsafe = (n: unknown) => typeof n === "number" && Math.abs(n) > Number.MAX
  */
 function schemaNumbers(schema: unknown, dialect: Dialect, decimal: JsonDecimal | undefined, root = false): JsonNumbers | undefined {
   if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return undefined;
-  const m = schema as Record<string, unknown>;
+  const key = `${dialect} ${decimal} ${root}`, known = planned.get(schema) ?? new Map<string, JsonNumbers | undefined>();
+  if (!known.has(key)) known.set(key, numbersOf(schema as Record<string, unknown>, dialect, decimal, root));
+  planned.set(schema, known);
+  return known.get(key);
+}
+
+/**
+ * Each schema's plan (`schemaNumbers`) by its dialect, decimal reading and place, made once: a
+ * union read by its alternatives' whole plans (`reading`) plans again what its keys did. A plan is
+ * never changed once made (`agreement` joins a copy).
+ */
+const planned = new WeakMap<object, Map<string, JsonNumbers | undefined>>();
+
+function numbersOf(m: Record<string, unknown>, dialect: Dialect, decimal: JsonDecimal | undefined, root: boolean): JsonNumbers | undefined {
   if (Array.isArray(m.anyOf)) return unionPlan(m.anyOf, dialect, decimal, root).at;
   const kinds = kindsOf(m);
   if (decimal !== undefined && !root && isDecimalSchema(m)) return decimal;
@@ -262,14 +275,15 @@ type Strays = { found: boolean };
 /**
  * The plan a union's alternatives are read by, null where they agree on none: key by key or
  * position by position where they are objects or arrays whose contents are known (`composite`),
- * where a key or position that agrees on no plan leaves their whole plans, which hold it, agreeing
- * on none either; else as their own plans agree (`agreement`). The values one key or position holds
- * across the alternatives are such a union too, but one the schema doesn't name (`named`), so no
- * text among them is the decimal's.
+ * else, or where a key or position agrees on no plan, as their own plans agree (`agreement`), each
+ * union among them read by itself. The values one key or position holds across the alternatives are
+ * such a union too, but one the schema doesn't name (`named`): no text among them is the decimal's,
+ * and where they agree on no plan, the union that holds them is read by its alternatives' plans.
  */
 function reading(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal | undefined, root: boolean, named: boolean): JsonNumbers | undefined | null {
   const parts = composite(alternatives, dialect, decimal, root);
-  if (parts !== undefined) return "objects" in parts ? byKey(parts.objects, dialect, decimal) : byPosition(parts.arrays, dialect, decimal);
+  const composed = parts && ("objects" in parts ? byKey(parts.objects, dialect, decimal) : byPosition(parts.arrays, dialect, decimal));
+  if (composed !== undefined && (composed !== null || !named)) return composed;
   return agreement(alternatives, alternatives.map((s) => schemaNumbers(s, dialect, decimal, root)), named);
 }
 
@@ -283,7 +297,7 @@ function reading(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal
 function agreement(alternatives: unknown[], plans: (JsonNumbers | undefined)[], named: boolean): JsonNumbers | undefined | null {
   const read = plans.filter((at): at is JsonNumbers => at !== undefined);
   if (!read.length) return undefined;
-  let shared = read.slice(1).reduce<JsonNumbers | null>((at, next) => at && joined(at, next), read[0]!);
+  let shared = read.slice(1).reduce<JsonNumbers | null>((at, next) => at && joined(at, next), read.length > 1 ? copied(read[0]!) : read[0]!);
   if (shared === null) return null;
   const strays: Strays = { found: false };
   for (const [i, schema] of alternatives.entries()) {
@@ -295,6 +309,10 @@ function agreement(alternatives: unknown[], plans: (JsonNumbers | undefined)[], 
   }
   return strays.found ? null : shared;
 }
+
+/** A plan whose objects may change (`sameReader` merges `nested` into its first), the schemas it lets nest shared. */
+const copied = <T>(at: T): T =>
+  (Array.isArray(at) ? at.map(copied) : at !== null && typeof at === "object" ? Object.fromEntries(Object.entries(at).map(([k, v]) => [k, k === "nested" ? v : copied(v)])) : at) as T;
 
 /**
  * Two readings of one value as one, null where none reads both: the same reader (`sameReader`), or
