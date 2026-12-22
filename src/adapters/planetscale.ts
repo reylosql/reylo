@@ -12,7 +12,7 @@ const own = mysql((c, sql) => c.execute(sql));
 /** Whether a connection's session, or the one a transaction is on, is in a transaction. */
 const within = (c: AnyClient): boolean => !!(c.conn ?? c).session?.vitessSession?.inTransaction;
 /** Its own transaction runs on a session of its own, so a connection in one the app opened itself gets a savepoint. Each answer holds the session the next statement goes with, so two at once would lose one's. */
-const kind: Kind = { ...own, driver, serial: true, within, pool: (c) => typeof c.connection === "function", begin: (c, f, gone) => (typeof c.transaction === "function" && !within(c) ? c.transaction(f) : own.nest(c, f, gone)) };
+const kind: Kind = { ...own, driver, serial: () => true, within, pool: (c) => typeof c.connection === "function", begin: (c, f, gone) => (typeof c.transaction === "function" && !within(c) ? c.transaction(f) : own.nest(c, f, gone)) };
 
 /** Reylo on a `@planetscale/database` client. */
 export interface Reylo extends AsyncTransaction<"mysql"> {}

@@ -410,7 +410,7 @@ each("on one connection, statements started before a transaction are no part of 
   });
 }, (c) => !c.sync);
 
-each("in a transaction of the app's own, calls made together leave nothing behind its rollback, whatever ended them early", async ({ reylo, held, q, rows, name }) => {
+each("in a transaction of the app's own, calls made together leave nothing behind its rollback, whatever ended them early", async ({ reylo, held, q, rows }) => {
   if (typeof held === "string") return;
   await held(async (own, say) => {
     const db = reylo(own);
@@ -421,10 +421,8 @@ each("in a transaction of the app's own, calls made together leave nothing behin
       [30, () => db.transaction(async (tx: any) => { await tx.run(q.get, { id: 1 }); throw boom; })],
     ];
     for (const [base, first] of ends) {
-      // mariadb sends a prepared statement in two steps, so each waits for the one before it, and one under way may follow a rollback the app sends then.
-      if (base !== 10 && name === "mariadb") continue;
       await say("begin");
-      const calls = [1, 2, 3].map((i) => db.run(q.add, { id: base + i, name: `left ${base + i}` }));
+      const calls = [1, 2, 3].map((i) => (i === 3 ? db.try(q.add, { id: base + i, name: `left ${base + i}` }) : db.run(q.add, { id: base + i, name: `left ${base + i}` })));
       const all = Promise.all([first(), ...calls]);
       if (base === 10) calls.unshift(db.run(q.get, { id: 1 }));
       for (const call of calls) call.catch(() => {});
@@ -435,6 +433,89 @@ each("in a transaction of the app's own, calls made together leave nothing behin
     assert.deepEqual(await rows(), ["z"]);
   });
 }, (c) => !c.sync);
+
+test("Knex: a call whose transaction rolled back while its connection was asked for is refused, and writes nothing", { skip: pgLive }, async () => {
+  const db = await postgresDatabase("reylo_adapters_knex_ended", SCHEMA);
+  const knex = driver("knex")({ client: "pg", connection: db.url });
+  try {
+    const { reylo } = await import("../src/adapters/knex.ts");
+    const trx = await knex.transaction();
+    const late = reylo(trx).run(queries("postgres").add, { id: 1, name: "late" });
+    const refused = assert.rejects(late, /This Knex transaction has committed or rolled back/);
+    await trx.rollback();
+    await refused;
+    assert.equal((await knex.raw("select count(*)::int as n from t")).rows[0].n, 0);
+  } finally {
+    await knex.destroy();
+    await db.drop();
+  }
+});
+
+test("pg: once the app has rolled back, a call that waited and the rest of a nested transaction are refused, and write nothing", { skip: pgLive }, async () => {
+  const db = await postgresDatabase("reylo_adapters_outlived", SCHEMA);
+  const pool = new (driver("pg").Pool)({ connectionString: db.url, max: 1 });
+  try {
+    const { reylo } = await import("../src/adapters/pg.ts");
+    const { add } = queries("postgres"), values = (id: number) => ({ id, name: `n${id}` });
+    for (const when of [() => Promise.reject(boom), () => sleep(0).then(() => Promise.reject(boom))]) {
+      const own = await pool.connect(), on = reylo(own);
+      await own.query("begin");
+      const calls = [
+        on.try(add, values(1)),
+        on.run(add, values(2)),
+        on.transaction(async (tx) => {
+          for (const id of [3, 4, 5]) await tx.run(add, values(id));
+        }),
+      ];
+      const settled = Promise.allSettled(calls);
+      await assert.rejects(Promise.all([...calls, when()]), boom);
+      await own.query("rollback");
+      own.release();
+      // Another request's transaction on the same connection.
+      const next = await pool.connect();
+      await next.query("begin");
+      await reylo(next).run(add, values(9));
+      await settled;
+      await next.query("rollback");
+      next.release();
+      assert.equal((await pool.query("select count(*)::int as n from t")).rows[0].n, 0);
+    }
+  } finally {
+    await pool.end();
+    await db.drop();
+  }
+});
+
+for (const name of ["postgres", "postgres-3"]) {
+  test(`${name}: on a reserved connection a call is sent as it is made, ahead of a rollback the app sends at once`, { skip: pgLive }, async () => {
+    const db = await postgresDatabase("reylo_adapters_reserved", SCHEMA);
+    const sql = driver(name)(db.url, { max: 1, onnotice() {} });
+    try {
+      const { reylo } = await import("../src/adapters/postgres.ts");
+      const own = await sql.reserve();
+      await own`begin`;
+      const call = reylo(own).run(queries("postgres").add, { id: 1, name: "undone" });
+      await Promise.all([call, own`rollback`.execute()]);
+      assert.equal((await own`select count(*)::int as n from t`)[0].n, 0);
+      own.release();
+    } finally {
+      await sql.end();
+      await db.drop();
+    }
+  });
+}
+
+test("mariadb 2: its callback pool, which names no column of a result, gives each query a connection, which does", async () => {
+  const { reylo } = await import("../src/adapters/mariadb-hyperdrive.ts");
+  const meta = [{ name: () => "b", columnType: 253 }, { name: () => "a", columnType: 253 }];
+  let lent = 0;
+  const query = (named: boolean) => (_options: unknown, _values: unknown, done: (e: unknown, rows: unknown, meta?: unknown) => void) => void setImmediate(done, null, [["B", "A"]], named ? meta : undefined);
+  const connection = { query: query(true), batch: () => {}, escapeId: String, release: (done: (e: unknown) => void) => void (lent--, setImmediate(done, null)) };
+  const pool = { query: query(false), batch: () => {}, escapeId: String, getConnection: (done: (e: unknown, c: unknown) => void) => void (lent++, setImmediate(done, null, connection)) };
+  const q = defineQuery({ dialect: "mysql", sql: "select * from t", params: [], columns: [["a", "text"], ["b", "text"]], cardinality: "one" });
+  assert.deepEqual(await reylo(pool as never).run(q), { a: "A", b: "B" });
+  assert.equal(lent, 0);
+});
 
 each("on one connection outside a transaction, calls made together each stand alone: one that fails takes none of the others with it", async ({ reylo, held, q, rows }) => {
   if (typeof held === "string") return;

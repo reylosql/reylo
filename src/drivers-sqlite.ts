@@ -252,7 +252,9 @@ export const turso: Driver<"sqlite"> = {
     tursoValues(q, bound);
     // A Transaction's statements end with it, so each is prepared for its one run and closed.
     return (async () => {
-      const st = await c.prepare(sent(q, bound.text));
+      const prepared: any = c.prepare(sent(q, bound.text));
+      // Waited for only where it is a promise, so that a rollback the app sends next follows this.
+      const st = typeof prepared.then === "function" ? await prepared : prepared;
       try {
         st.safeIntegers?.(q.bigints === 1);
         st.raw?.(true);
@@ -265,12 +267,19 @@ export const turso: Driver<"sqlite"> = {
 };
 
 const NO_BIGINT = "sqlite3 binds a BigInt as NULL";
+/** What `f` sends on a sqlite3 database, after every statement before it: the driver runs them side by side otherwise, in any order. */
+export const inOrder = <T>(db: AnyClient, f: () => T): T => {
+  if (typeof db?.serialize !== "function") return f();
+  let sent!: T;
+  db.serialize(() => void (sent = f()));
+  return sent;
+};
 /** The sqlite package, whose all() answers through a promise. */
 export const sqlitePackage: Driver<"sqlite"> = {
   dialect: "sqlite",
   label: "a sqlite package database",
   is: (c) => typeof c.getDatabaseInstance === "function",
-  run: async (c, q, bound) => read(q, await c.all(sent(q, bound.text), numbers(q, bound, NO_BIGINT)), () => undefined),
+  run: async (c, q, bound) => read(q, await inOrder(c.getDatabaseInstance(), () => c.all(sent(q, bound.text), numbers(q, bound, NO_BIGINT))), () => undefined),
 };
 
 /** sqlite3, whose all() answers through a callback. */
@@ -280,7 +289,7 @@ export const sqlite3: Driver<"sqlite"> = {
   is: (c) => typeof c.all === "function" && typeof c.each === "function" && typeof c.getDatabaseInstance !== "function",
   run(c, q, bound) {
     const values = numbers(q, bound, NO_BIGINT);
-    return new Promise<unknown[]>((resolve, reject) => c.all(sent(q, bound.text), values, (error: Error | null, rows: unknown[]) => (error ? reject(error) : resolve(rows)))).then((rows) => read(q, rows, () => undefined));
+    return new Promise<unknown[]>((resolve, reject) => inOrder(c, () => c.all(sent(q, bound.text), values, (error: Error | null, rows: unknown[]) => (error ? reject(error) : resolve(rows))))).then((rows) => read(q, rows, () => undefined));
   },
 };
 

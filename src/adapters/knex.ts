@@ -21,10 +21,15 @@ const lent = (driver: Driver, name: string): Driver => ({
   label: `a Knex instance over ${name}`,
   is: (c) => typeof c.client?.acquireConnection === "function",
   async run(knex, q, bound) {
-    if (knex.isCompleted?.()) throw new Error("This Knex transaction has committed or rolled back, and its connection is back in the pool.");
+    const open = () => {
+      if (knex.isCompleted?.()) throw new Error("This Knex transaction has committed or rolled back, and its connection is back in the pool.");
+    };
+    open();
     const { client } = knex;
     const connection = await checkedOut<AnyClient>(client.acquireConnection(), bound.signal, (c) => client.releaseConnection(c));
     try {
+      // It may have ended while its connection was asked for.
+      open();
       return driver.run ? await driver.run(connection, q, bound) : driver.sync!(connection, q, bound);
     } finally {
       await client.releaseConnection(connection);
@@ -46,7 +51,7 @@ const sqliteKind: Partial<Kind> & typeof onSqlite = {
 const KINDS: Readonly<Record<string, Kind>> = {
   pg: { ...postgres, driver: lent(pg, "pg"), ...own },
   mysql2: { ...mysql(say), driver: lent(mysql2, "mysql2"), ...own },
-  mariadb: { ...mysql(say), driver: lent(mariadb, "mariadb"), ...own, serial: true },
+  mariadb: { ...mysql(say), driver: lent(mariadb, "mariadb"), ...own, serial: () => true },
   "better-sqlite3": { ...sqliteKind, driver: lent(syncSqlite, "better-sqlite3") },
   sqlite3: { ...sqliteKind, driver: lent(sqlite3, "sqlite3") },
 };

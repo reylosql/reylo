@@ -73,12 +73,12 @@ export function inlined(text: string, marks: Marks, values: unknown[], write: (v
 const mode = (escapes: boolean, ansi: boolean) => `${escapes ? "without" : "with"} NO_BACKSLASH_ESCAPES and ${ansi ? "with" : "without"} ANSI_QUOTES`;
 
 /** What a driver's half of this is: a pool's connection taken and given back, a statement's first row as an array, and a statement run. */
-type Client<T> = { readonly pool: boolean; take(): Promise<AnyClient>; give(conn: AnyClient): unknown; ask(conn: AnyClient, sql: string): Promise<unknown[]>; run(conn: AnyClient, sql: string): Promise<T> };
+type Client<T> = { readonly pool: boolean; readonly lends?: boolean; take(): Promise<AnyClient>; give(conn: AnyClient): unknown; ask(conn: AnyClient, sql: string): Promise<unknown[]>; run(conn: AnyClient, sql: string): Promise<T> };
 
 /** The last run on each connection that has yet to give the driver its statement, having first to ask the session how it reads one. */
 const handing = /* @__PURE__ */ new WeakMap<object, Promise<void>>();
 
-async function written<T>(c: AnyClient, q: Q, bound: Bound, { pool, take, give, ask, run }: Client<T>): Promise<T> {
+async function written<T>(c: AnyClient, q: Q, bound: Bound, { pool, lends, take, give, ask, run }: Client<T>): Promise<T> {
   const { values, marks = values.length ? undefined : [] } = bound;
   const text = sent(q, bound.text);
   if (!marks) return refuse("a query defined by hand needs `marks` there, the place of each placeholder in its text, which a build step writes.");
@@ -87,7 +87,7 @@ async function written<T>(c: AnyClient, q: Q, bound: Bound, { pool, take, give, 
   const reads = values.length > 0 && (q.sqlMode !== undefined || wide || values.some((v) => textOf(v)?.includes("\\")));
   const key = c.connection ?? c, before = pool ? undefined : handing.get(key);
   // The statement goes to the driver before anything is awaited, so that the app's next call on the connection follows it.
-  if (!before && !reads && !values.some((v) => v instanceof Date)) return run(c, inlined(text, marks, values, (v) => literal(v, c, true)));
+  if (!before && !reads && !lends && !values.some((v) => v instanceof Date)) return run(c, inlined(text, marks, values, (v) => literal(v, c, true)));
   let end = () => {};
   const mine = new Promise<void>((resolve) => (end = resolve));
   const handed = () => {
@@ -158,6 +158,8 @@ export const mariadbText: Driver<"mysql"> = {
   run: (c, q, bound) =>
     written(c, q, bound, {
       pool: isPool(c),
+      // mariadb 2's callback pool names no column of a result, and a connection of its does.
+      lends: isPool(c) && typeof c.execute !== "function",
       take: () => answer((done) => c.getConnection(done)),
       give: (conn) => answer((done) => conn.release(done)),
       ask: async (conn, sql) => (await answer((done) => conn.query({ sql, ...MARIADB }, undefined, done)))[0],

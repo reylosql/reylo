@@ -10,7 +10,7 @@ export type Client = { maybeOneFirst(...args: any[]): unknown; anyFirst(...args:
 
 const pool = (c: AnyClient) => typeof c.end === "function";
 /** Slonik's own transaction, which inside another of its own is a savepoint, without its retries: it would run the callback again after a serialization failure. A connection may be in one the app opened itself. */
-const around: Around = (c, f, gone, outside = () => c.transaction(f, 0)) => (pool(c) || c.transactionId ? c.transaction(f, 0) : beginOrNest((sql) => c.query(slonikToken(c, sql)), () => f(c), gone, outside));
+const around: Around = (c, f, gone, trying) => (pool(c) || c.transactionId ? c.transaction(f, 0) : beginOrNest((sql) => c.query(slonikToken(c, sql)), () => f(c), gone, trying, () => c.transaction(f, 0)));
 const kind: Kind = { ...postgres, driver, pool, within: (c) => !!c.transactionId, begin: around, nest: around };
 
 /** Reylo on a Slonik pool. */
