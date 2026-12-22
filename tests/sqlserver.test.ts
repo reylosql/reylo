@@ -616,10 +616,11 @@ test("SQL Server: a column is read by the type the result says it has only where
       assert.equal(await on(pool(...columns)).run(query([], { cardinality: "none" })), undefined, at);
     }
     await assert.rejects(async () => on(pool(["", type, value])).run(query([["", "text"]], { value: true })), /is a SQL Server/, `${type} alone`);
-    // Of two columns of one name, a row holds the last one's value.
-    const twice = query([["discount", "text"], ["discount", "int"]]);
-    assert.deepEqual(await on(pool(discount, ["discount", "int", 7])).run(twice), { discount: 7 }, `${type} twice`);
-    await assert.rejects(async () => on(pool(["discount", "int", 7], discount)).run(twice), refusal, `${type} last`);
+    // Of two columns of one name, a row holds the last one's value, whether the query declares them or not.
+    for (const twice of [query([["discount", "text"], ["discount", "int"]]), query(undefined)]) {
+      assert.deepEqual(await on(pool(discount, ["discount", "int", 7])).run(twice), { discount: 7 }, `${type} twice`);
+      await assert.rejects(async () => on(pool(["discount", "int", 7], discount)).run(twice), refusal, `${type} last`);
+    }
   }
   // Each column a query holds is still read by its own type, wherever it moved.
   const moved = query([["big", "int8"], ["uid", "text"], ["zoned", "timestamptz"]]);

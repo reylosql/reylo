@@ -181,9 +181,10 @@ export function rowsOf(q: Statement, rows: unknown[][], names?: readonly string[
     if (at.every((i) => i < 0)) throw new DecodeError(`The result has none of the statement's columns (${mine.join(", ")}): it has ${names.join(", ")}.`);
   }
   const reads: [number, Read, string][] = [];
+  // The row's names, where two may be one: it holds the last one's value, so the first is never read.
+  const keys = row === q.row ? q.names : q.lone ? undefined : names;
   for (let i = 0; i < Math.max(read.length, (at ?? from).length); i++) {
-    // Of two columns of one name, a row holds the last one's value, so the first is never read.
-    if (row === q.row && q.names && q.names.lastIndexOf(q.names[i]!) !== i) continue;
+    if (keys && keys.lastIndexOf(keys[i]!) !== i) continue;
     for (const f of [from[at ? at[i]! : i], read[i]]) if (f) reads.push([i, f, mine[i] ?? names?.[i] ?? ""]);
   }
   // A plain array, whatever class of its own the driver's result is.
