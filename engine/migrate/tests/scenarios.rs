@@ -6823,29 +6823,36 @@ async fn a_dry_run_asks_of_the_partitions_only_the_database_has() {
         p.output();
         assert_eq!(p.dry_run().await, i32::from(pending == overlaps), "{pending}: {}", p.peek());
     }
-    // Where partitions are rotated by the app, a later file that fails on the ones the database now has
-    // leaves what the files before it hold as they were seen: the first widens a table whose only
-    // partition the app made, and the second is on one the migrations made and the app dropped.
-    let Some(mut p) = P::new(Dialect::Postgres).await else { return };
-    let logs = "create table logs (id int not null, at int not null) partition by range (at);";
+    // Where the app rotates partitions, each file names what it blocks on the ones the migrations make
+    // and on the ones the database has: `logs` has one only in the first, `events` only in the second.
+    // An index on the partition the app dropped is a file that fails on the database's own.
+    let logs = |id: &str| format!("create table logs (id {id} not null, at int not null) partition by range (at);");
     let old = "create table logs_2025 partition of logs for values from (2025) to (2026);";
-    p.file("20261027100000_tables.sql", &format!("{}\n{logs}\n{old}", events("int")));
-    assert_eq!(p.migrate().await, 0, "{}", p.peek());
-    p.exec("create table events_1 partition of events for values from (0) to (100); drop table logs_2025").await;
-    p.schema(&format!("{}\n{logs}\n{old}\ncreate index logs_2025_id on logs_2025 (id);", events("bigint")));
-    p.output();
-    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "rotate", &Default::default(), log).await).await, 1, "{}", p.peek());
-    assert_has!(p.output(), r"✗ This migration rewrites events, copying every row");
-    assert_eq!(p.files().len(), 1, "nothing was written");
-    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "rotate", &blocking, log).await).await, 0, "{}", p.peek());
-    let said = p.output();
-    assert_eq!(said.matches("! rewrites events, copying every row").count(), 1, "{said}");
-    let texts: Vec<String> = p.files()[1..].iter().map(|f| std::fs::read_to_string(p.dir.join("migrations").join(f)).unwrap()).collect();
-    assert_eq!(texts.len(), 2, "{texts:?}");
-    assert!(texts[0].starts_with("-- blocks writes: events\nalter table events "), "{texts:?}");
-    assert!(texts[1].starts_with("create index concurrently logs_2025_id "), "{texts:?}");
-    p.exec(old).await;
-    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    let index = "create index logs_2025_id on logs_2025 (id);";
+    for (logs_id, events_id, index, tables) in [("int", "bigint", index, vec!["events"]), ("bigint", "int", "", vec!["logs"]), ("bigint", "bigint", "", vec!["logs", "events"]), ("bigint", "bigint", index, vec!["logs", "events"])] {
+        let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+        p.file("20261027100000_tables.sql", &format!("{}\n{}\n{old}", events("int"), logs("int")));
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("create table events_1 partition of events for values from (0) to (100); drop table logs_2025").await;
+        p.schema(&format!("{}\n{}\n{old}\n{index}", events(events_id), logs(logs_id)));
+        p.output();
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "rotate", &Default::default(), log).await).await, 1, "{tables:?}: {}", p.peek());
+        assert_eq!(p.files().len(), 1, "nothing was written");
+        p.output();
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "rotate", &blocking, log).await).await, 0, "{tables:?}: {}", p.peek());
+        let said = p.output();
+        let texts: Vec<String> = p.files()[1..].iter().map(|f| std::fs::read_to_string(p.dir.join("migrations").join(f)).unwrap()).collect();
+        assert_eq!(texts.len(), if index.is_empty() { 1 } else { 2 }, "{texts:?}");
+        for table in ["logs", "events"] {
+            let asks = usize::from(tables.contains(&table));
+            assert_eq!(said.matches(&format!("! rewrites {table}, copying every row")).count(), asks, "{tables:?}: {said}");
+            assert_eq!(texts[0].matches(&format!("-- blocks writes: {table}\n")).count(), asks, "{tables:?}: {texts:?}");
+        }
+        assert!(!texts[1..].concat().contains("blocks writes"), "{texts:?}");
+        // On a database that still has it, as one the app hasn't rotated yet does.
+        p.exec(old).await;
+        assert_eq!(p.dry_run().await, 0, "{tables:?}: {}", p.peek());
+    }
 }
 
 /// MySQL lets no row into a foreign key's parent while it checks the child's.

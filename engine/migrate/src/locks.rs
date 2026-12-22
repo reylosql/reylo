@@ -1706,6 +1706,17 @@ struct Wait {
 }
 
 impl Watched {
+    /// Takes in what another run said that this one didn't.
+    pub fn add(&mut self, more: Watched) {
+        for (had, found) in [(&mut self.hazards, more.hazards), (&mut self.told, more.told), (&mut self.unknown, more.unknown)] {
+            for hazard in found {
+                if !had.contains(&hazard) {
+                    had.push(hazard);
+                }
+            }
+        }
+    }
+
     /// Leaves out what it says of the tables `made`, where no write waits.
     fn without(mut self, made: &BTreeSet<String>, d: Dialect) -> Watched {
         for found in [&mut self.hazards, &mut self.told, &mut self.unknown] {
@@ -1713,6 +1724,17 @@ impl Watched {
         }
         self
     }
+}
+
+/// What each file of a change was seen to hold on either of two replays, as far as the longer one ran.
+pub(crate) fn on_either(mut one: Vec<Watched>, other: Vec<Watched>) -> Vec<Watched> {
+    for (k, found) in other.into_iter().enumerate() {
+        match one.get_mut(k) {
+            Some(had) => had.add(found),
+            None => one.push(found),
+        }
+    }
+    one
 }
 
 /// A table as the catalog has it.
@@ -4750,6 +4772,30 @@ mod tests {
         ] {
             let sql: String = lines.iter().map(|l| format!("-- blocks writes: {l}\n")).collect();
             assert_eq!(left(&sql, blocked, Postgres), unnamed, "{lines:?} for {blocked:?}");
+        }
+    }
+
+    /// A file keeps what either replay saw of it, whichever of them ran further.
+    #[test]
+    fn a_change_keeps_what_either_replay_saw() {
+        let held = |tables: &str| Watched {
+            hazards: tables.split_whitespace().map(|t| Hazard { table: t.into(), what: format!("rewrites {t}") }).collect(),
+            unknown: vec![Hazard { table: "u".into(), what: "may read u".into() }],
+            ..Watched::default()
+        };
+        let of = |files: &[&str]| files.iter().map(|tables| held(tables)).collect::<Vec<_>>();
+        for (one, other, both) in [
+            (&["logs"][..], &["events"][..], &["logs events"][..]),
+            (&["logs", "users"], &["events logs"], &["logs events", "users"]),
+            (&["logs"], &["events", "users"], &["logs events", "users"]),
+            (&[], &["events"], &["events"]),
+            (&["events"], &[], &["events"]),
+            (&[], &[], &[]),
+        ] {
+            let found = on_either(of(one), of(other));
+            let tables: Vec<String> = found.iter().map(|w| w.hazards.iter().map(|h| h.table.as_str()).collect::<Vec<_>>().join(" ")).collect();
+            assert_eq!(tables, both, "{one:?} and {other:?}");
+            assert!(found.iter().all(|w| w.unknown.len() == 1), "{one:?} and {other:?}: each said once");
         }
     }
 
