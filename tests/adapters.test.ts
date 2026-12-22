@@ -1,0 +1,443 @@
+import { describe, test } from "node:test";
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createRequire } from "node:module";
+import { setTimeout as sleep } from "node:timers/promises";
+import { defineQuery, TransactionError } from "../src/index.ts";
+import type { Dialect } from "../src/definition.ts";
+import { driver, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, sqliteWasm, DRIVERS } from "./helpers.ts";
+
+// What every adapter's transaction() holds, on the real driver and a live database, each row read
+// from outside on a connection of its own: a commit keeps the writes and nothing else does, a
+// callback that returns after the database gave the transaction up is an error and never a success,
+// a nested one undoes itself alone, and nothing runs past a transaction's end.
+
+type Open = { client: any; /** One connection, where the client is a pool. */ connection?: () => Promise<any>; rows(): Promise<string[]>; /** Empties the table, from outside. */ empty(): Promise<unknown>; close(): Promise<unknown> };
+type Case = { name: string; subpath: string; dialect: Dialect; skip: string | false; sync?: true; open(): Promise<Open> };
+
+const SCHEMA = "create table t (id int primary key, name varchar(20) not null)";
+
+/** The statements, written by hand in each dialect. */
+function queries(dialect: Dialect) {
+  const p = (n: number) => (dialect === "postgres" ? `$${n}` : "?");
+  const id = { type: { kind: "integer", bits: 32, label: "int" } as never, kind: "int", nullable: false }, name = { type: { kind: "string", label: "text" } as never, kind: "text", nullable: false };
+  /** The places of the placeholders in `sql`, as a build step writes them. */
+  const marks = (sql: string) => [...sql.matchAll(/\?|\$\d/g)].map((m) => [m.index, m.index + m[0].length] as const);
+  const add = `insert into t (id, name) values (${p(1)}, ${p(2)})`, get = `select id, name from t where id = ${p(1)}`;
+  return {
+    add: defineQuery<{ id: number; name: string }, never, "none", Dialect>({ dialect, source: "add.sql", sql: add, marks: marks(add), params: ["id", "name"], inputs: { id, name }, columns: [], cardinality: "none" }),
+    get: defineQuery<{ id: number }, { id: number; name: string }, "maybeOne", Dialect>({ dialect, source: "get.sql", sql: get, marks: marks(get), params: ["id"], inputs: { id }, columns: [["id", "int"], ["name", "text"]], cardinality: "maybeOne", readOnly: true }),
+    only: defineQuery<{}, { id: number }, "one", Dialect>({ dialect, source: "only.sql", sql: "select id from t", params: [], columns: [["id", "int"]], cardinality: "one", readOnly: true }),
+  } as any;
+}
+
+let databases = 0;
+const pg = (name: string, subpath: string, make: (url: string) => Promise<Omit<Open, "rows" | "empty">>): Case => ({
+  name, subpath, dialect: "postgres", skip: pgLive,
+  async open() {
+    const db = await postgresDatabase(`reylo_adapters_${++databases}`, SCHEMA);
+    const own = await make(db.url);
+    const outside = driver("postgres")(db.url, { max: 1 });
+    return { ...own, rows: async () => [...(await outside`select name from t order by id`)].map((r: any) => r.name), empty: () => outside`delete from t`, close: async () => (await own.close(), await outside.end(), await db.drop()) };
+  },
+});
+const my = (name: string, subpath: string, make: (url: string) => Promise<Omit<Open, "rows" | "empty">>): Case => ({
+  name, subpath, dialect: "mysql", skip: mysqlLive,
+  async open() {
+    const db = await mysqlDatabase(`reylo_adapters_${++databases}`, SCHEMA);
+    const own = await make(db.url);
+    const outside = await driver("mysql2/promise").createConnection(db.url);
+    return { ...own, rows: async () => (await outside.query("select name from t order by id"))[0].map((r: any) => r.name), empty: () => outside.query("delete from t"), close: async () => (await own.close(), await outside.end(), await db.drop()) };
+  },
+});
+/** A SQLite database in a file, which a second connection reads. */
+const lite = (name: string, subpath: string, make: (file: string) => Promise<Omit<Open, "rows" | "empty">>, sync?: true): Case => ({
+  name, subpath, dialect: "sqlite", skip: false, ...(sync && { sync }),
+  async open() {
+    const file = join(mkdtempSync(join(tmpdir(), "reylo-adapters-")), "app.db");
+    const outside = new DatabaseSync(file);
+    outside.exec(SCHEMA);
+    const own = await make(file);
+    return { ...own, rows: async () => outside.prepare("select name from t order by id").all().map((r: any) => r.name), empty: async () => outside.exec("delete from t"), close: async () => (await own.close(), outside.close()) };
+  },
+});
+
+const PGLITE = createRequire(join(DRIVERS, "x.js"));
+const CASES: Case[] = [
+  pg("pg", "pg", async (url) => {
+    const pool = new (driver("pg").Pool)({ connectionString: url, max: 2 });
+    return { client: pool, connection: () => pool.connect(), close: () => pool.end() };
+  }),
+  pg("postgres.js", "postgres", async (url) => {
+    const sql = driver("postgres")(url, { max: 2, onnotice() {} });
+    return { client: sql, close: () => sql.end() };
+  }),
+  pg("pg-promise", "pg-promise", async (url) => {
+    const db = driver("pg-promise")({ noWarnings: true })(url);
+    return { client: db, close: () => db.$pool.end() };
+  }),
+  pg("Knex on pg", "knex", async (url) => {
+    const knex = driver("knex")({ client: "pg", connection: url });
+    return { client: knex, close: () => knex.destroy() };
+  }),
+  pg("Drizzle over pg", "pg", async (url) => {
+    const pool = new (driver("pg").Pool)({ connectionString: url, max: 2 });
+    return { client: driver("drizzle-orm/node-postgres").drizzle({ client: pool }), close: () => pool.end() };
+  }),
+  {
+    name: "PGlite", subpath: "pglite", dialect: "postgres", skip: false,
+    async open() {
+      const { PGlite } = await import(PGLITE.resolve("@electric-sql/pglite").replace(/\.cjs$/, ".js"));
+      const db = new PGlite();
+      await db.exec(SCHEMA);
+      return { client: db, rows: async () => (await db.query("select name from t order by id")).rows.map((r: any) => r.name), empty: () => db.exec("delete from t"), close: () => db.close() };
+    },
+  },
+  my("mysql2", "mysql2", async (url) => {
+    const pool = driver("mysql2/promise").createPool({ uri: url, connectionLimit: 2 });
+    return { client: pool, connection: () => pool.getConnection(), close: () => pool.end() };
+  }),
+  my("mysql2's callback API", "mysql2", async (url) => {
+    const pool = driver("mysql2").createPool({ uri: url, connectionLimit: 2 });
+    return { client: pool, close: () => new Promise((resolve) => pool.end(resolve)) };
+  }),
+  my("mysql2 through Hyperdrive", "mysql2-hyperdrive", async (url) => {
+    const pool = driver("mysql2/promise").createPool({ uri: url, connectionLimit: 2 });
+    return { client: pool, connection: () => pool.getConnection(), close: () => pool.end() };
+  }),
+  my("mariadb", "mariadb", async (url) => {
+    const pool = driver("mariadb").createPool(url.replace("mysql:", "mariadb:") + "?connectionLimit=2");
+    return { client: pool, connection: () => pool.getConnection(), close: () => pool.end() };
+  }),
+  my("Knex on mysql2", "knex", async (url) => {
+    const knex = driver("knex")({ client: "mysql2", connection: url });
+    return { client: knex, close: () => knex.destroy() };
+  }),
+  lite("better-sqlite3", "better-sqlite3", async (file) => {
+    const db = new (driver("better-sqlite3"))(file);
+    return { client: db, close: async () => db.close() };
+  }, true),
+  lite("node:sqlite", "node-sqlite", async (file) => {
+    const db = new DatabaseSync(file);
+    return { client: db, close: async () => db.close() };
+  }, true),
+  lite("Drizzle over better-sqlite3", "better-sqlite3", async (file) => {
+    const db = new (driver("better-sqlite3"))(file);
+    return { client: driver("drizzle-orm/better-sqlite3").drizzle({ client: db }), close: async () => db.close() };
+  }, true),
+  {
+    name: "sql.js", subpath: "sql.js", dialect: "sqlite", skip: false, sync: true,
+    async open() {
+      const db = new (await driver("sql.js")()).Database();
+      db.exec(SCHEMA);
+      return { client: db, rows: async () => (db.exec("select name from t order by id")[0]?.values ?? []).map((r: any) => r[0]), empty: async () => db.exec("delete from t"), close: async () => db.close() };
+    },
+  },
+  {
+    name: "SQLite Wasm", subpath: "sqlite-wasm", dialect: "sqlite", skip: false, sync: true,
+    async open() {
+      const db = new (await sqliteWasm()).oo1.DB(":memory:");
+      db.exec(SCHEMA);
+      return { client: db, rows: async () => db.selectObjects("select name from t order by id").map((r: any) => r.name), empty: async () => db.exec("delete from t"), close: async () => db.close() };
+    },
+  },
+  lite("sqlite3", "sqlite3", async (file) => {
+    const db = new (driver("sqlite3").Database)(file);
+    return { client: db, close: () => new Promise((resolve) => db.close(resolve)) };
+  }),
+  lite("sqlite", "sqlite", async (file) => {
+    const db = await driver("sqlite").open({ filename: file, driver: driver("sqlite3").Database });
+    return { client: db, close: () => db.close() };
+  }),
+  lite("Knex on better-sqlite3", "knex", async (file) => {
+    const knex = driver("knex")({ client: "better-sqlite3", connection: { filename: file }, useNullAsDefault: true });
+    return { client: knex, close: () => knex.destroy() };
+  }),
+  lite("@libsql/client", "libsql", async (file) => {
+    const { createClient } = await import(PGLITE.resolve("@libsql/client").replace("lib-cjs", "lib-esm"));
+    const client = createClient({ url: `file:${file}` });
+    return { client, close: async () => client.close() };
+  }),
+  {
+    // Turso's engine keeps a file to one process and reads no other's writes, so its own database is the reader.
+    name: "Turso", subpath: "turso", dialect: "sqlite", skip: false,
+    async open() {
+      const { connect } = await import(PGLITE.resolve("@tursodatabase/database"));
+      const db = await connect(":memory:");
+      await db.exec(SCHEMA);
+      return { client: db, rows: async () => (await db.all("select name from t order by id")).map((r: any) => r.name), empty: () => db.exec("delete from t"), close: () => db.close() };
+    },
+  },
+];
+
+type Own = Case & Open & { db: any; q: any; reylo: any };
+type Check = { what: string; run(own: Own): Promise<void>; only: (c: Case) => boolean };
+const CHECKS: Check[] = [];
+/** A check of every adapter, or of those `only` picks. */
+const each = (what: string, run: Check["run"], only: Check["only"] = () => true) => void CHECKS.push({ what, run, only });
+const failed = async (run: () => unknown): Promise<any> => {
+  try {
+    await run();
+  } catch (error) {
+    return error;
+  }
+  throw new assert.AssertionError({ message: "nothing was thrown" });
+};
+// A synchronous adapter's callback answers at once, so each body is written for both: `f` returns the last call.
+const boom = new Error("the callback's own");
+
+each("run and try give results at once or by promise, and an error as a value", async ({ db, q, sync }) => {
+  const added = db.run(q.add, { id: 1, name: "a" });
+  assert.equal(added instanceof Promise, !sync);
+  assert.equal(await added, undefined);
+  assert.deepEqual(await db.run(q.get, { id: 1 }), { id: 1, name: "a" });
+  assert.equal(await db.run(q.get, { id: 2 }), null);
+  assert.deepEqual(await db.try(q.get, { id: 1 }), { value: { id: 1, name: "a" } });
+  const { error, value } = await db.try(q.add, { id: 1, name: "b" });
+  assert.equal(value, undefined);
+  assert.equal(error.name, "QueryError");
+  // A value Reylo refuses is thrown, and names the file.
+  assert.match((await failed(() => db.try(q.get, { id: null }))).message, /^get\.sql: Parameter "id" is null/);
+  await db.run(q.add, { id: 2, name: "b" });
+  assert.match((await failed(() => db.run(q.only))).message, /^only\.sql: Expected exactly one row, got 2$/);
+});
+
+each("a transaction commits what its callback did, and a throw undoes it and passes on", async ({ db, q, rows, sync }) => {
+  const kept = db.transaction(sync ? (tx: any) => (tx.run(q.add, { id: 1, name: "a" }), tx.run(q.get, { id: 1 }).name) : async (tx: any) => {
+    await tx.run(q.add, { id: 1, name: "a" });
+    return (await tx.run(q.get, { id: 1 })).name;
+  });
+  assert.equal(await kept, "a");
+  assert.deepEqual(await rows(), ["a"]);
+  const thrown = await failed(() => db.transaction(sync ? (tx: any) => { tx.run(q.add, { id: 2, name: "b" }); throw boom; } : async (tx: any) => { await tx.run(q.add, { id: 2, name: "b" }); throw boom; }));
+  assert.equal(thrown, boom);
+  assert.deepEqual(await rows(), ["a"]);
+  // The connection is as it was: another transaction runs on it.
+  await db.transaction((tx: any) => tx.run(q.add, { id: 3, name: "c" }));
+  assert.deepEqual(await rows(), ["a", "c"]);
+});
+
+each("a nested transaction that fails undoes itself alone, and the one around it commits", async ({ db, q, rows, sync }) => {
+  await db.run(q.add, { id: 1, name: "a" });
+  const seen: unknown[] = [];
+  if (sync)
+    db.transaction((tx: any) => {
+      tx.run(q.add, { id: 2, name: "b" });
+      try { tx.transaction((own: any) => { own.run(q.add, { id: 3, name: "c" }); own.run(q.add, { id: 1, name: "again" }); }); } catch (e) { seen.push(e); }
+      tx.transaction((own: any) => { own.run(q.add, { id: 4, name: "d" }); own.transaction((deep: any) => deep.run(q.add, { id: 5, name: "e" })); });
+    });
+  else
+    await db.transaction(async (tx: any) => {
+      await tx.run(q.add, { id: 2, name: "b" });
+      await tx.transaction(async (own: any) => { await own.run(q.add, { id: 3, name: "c" }); await own.run(q.add, { id: 1, name: "again" }); }).catch((e: unknown) => seen.push(e));
+      await tx.transaction(async (own: any) => { await own.run(q.add, { id: 4, name: "d" }); await own.transaction((deep: any) => deep.run(q.add, { id: 5, name: "e" })); });
+    });
+  assert.equal(seen.length, 1);
+  assert.ok(!(seen[0] instanceof TransactionError), "the statement's own error");
+  assert.deepEqual(await rows(), ["a", "b", "d", "e"]);
+});
+
+each("a failed statement the callback goes on past: Postgres keeps nothing and says so, and the others keep the rest", async ({ db, q, rows, sync, dialect }) => {
+  await db.run(q.add, { id: 1, name: "a" });
+  for (const [id, fail] of [[2, (tx: any) => tx.try(q.add, { id: 1, name: "again" })], [3, (tx: any) => { try { return Promise.resolve(tx.run(q.add, { id: 1, name: "again" })).catch(() => {}); } catch {} }]] as const) {
+    const run = () => db.transaction(sync ? (tx: any) => { tx.run(q.add, { id, name: `n${id}` }); fail(tx); return "done"; } : async (tx: any) => { await tx.run(q.add, { id, name: `n${id}` }); await fail(tx); return "done"; });
+    if (dialect !== "postgres") {
+      assert.equal(await run(), "done");
+      continue;
+    }
+    const error = await failed(run);
+    assert.ok(error instanceof TransactionError, String(error));
+    assert.match(String((error.cause as Error).message), /duplicate key/);
+  }
+  assert.deepEqual(await rows(), dialect === "postgres" ? ["a"] : ["a", "n2", "n3"]);
+});
+
+each("nothing runs on a transaction past its end", async ({ db, q, rows, sync }) => {
+  let late: any;
+  await db.transaction((tx: any) => { late = tx; return tx.run(q.add, { id: 1, name: "a" }); });
+  for (const call of [() => late.run(q.add, { id: 2, name: "late" }), () => late.try(q.add, { id: 2, name: "late" }), () => late.transaction((own: any) => own.run(q.add, { id: 2, name: "late" }))]) {
+    assert.match((await failed(call)).message, /^This transaction has ended/);
+  }
+  if (sync) {
+    // An async callback would leave its writes past the first await outside the transaction.
+    const writes: Promise<unknown>[] = [];
+    const error = await failed(() => db.transaction((tx: any) => {
+      const work = (async () => { tx.run(q.add, { id: 3, name: "before" }); await null; tx.run(q.add, { id: 4, name: "after" }); })();
+      writes.push(work.catch((e) => e));
+      return work;
+    }));
+    assert.ok(error instanceof TransactionError);
+    assert.match(error.message, /its callback returned a promise/);
+    assert.match(String(await writes[0]), /This transaction has ended/);
+  }
+  assert.deepEqual(await rows(), ["a"]);
+});
+
+each("nested transactions started at once take turns, and each undoes its own work alone", async ({ db, q, rows }) => {
+  await db.run(q.add, { id: 100, name: "z" });
+  const settled = await db.transaction((tx: any) =>
+    Promise.allSettled([1, 2, 3, 4, 5, 6].map((id) => tx.transaction(async (own: any) => {
+      await own.run(q.add, { id, name: `n${id}` });
+      await sleep(id % 3);
+      if (id % 2) await own.run(q.add, { id: 100, name: "again" });
+    }))),
+  );
+  assert.deepEqual(settled.map((s: any) => s.status), ["rejected", "fulfilled", "rejected", "fulfilled", "rejected", "fulfilled"]);
+  assert.deepEqual(await rows(), ["n2", "n4", "n6", "z"]);
+}, (c) => !c.sync);
+
+each("a call the callback did not await is part of the transaction, and so is its failure", async ({ db, q, rows }) => {
+  await db.transaction(async (tx: any) => { void tx.run(q.add, { id: 1, name: "a" }); });
+  assert.deepEqual(await rows(), ["a"]);
+  await failed(() => db.transaction(async (tx: any) => { await tx.run(q.add, { id: 2, name: "b" }); void tx.run(q.add, { id: 1, name: "again" }); }));
+  assert.deepEqual(await rows(), ["a"]);
+}, (c) => !c.sync);
+
+each("a call on the transaction around, from inside the one it waits for, is refused rather than left to wait for itself", async ({ db, q, rows }) => {
+  const errors: any[] = [];
+  await db.transaction(async (tx: any) => {
+    await tx.transaction(async (own: any) => {
+      await sleep(1);
+      errors.push(await tx.run(q.add, { id: 1, name: "a" }).catch((e: unknown) => e), await tx.transaction((o: any) => o.run(q.add, { id: 2, name: "b" })).catch((e: unknown) => e));
+      await own.run(q.add, { id: 3, name: "c" });
+    });
+    await tx.run(q.add, { id: 4, name: "d" });
+  });
+  for (const e of errors) assert.ok(e instanceof TransactionError && /would wait for the transaction it is made in/.test(e.message), String(e));
+  assert.deepEqual(await rows(), ["c", "d"]);
+}, (c) => !c.sync);
+
+each("on one connection, a call made while a transaction is open waits for it, and no rollback undoes it", async ({ reylo, client, connection, q, rows }) => {
+  const own = connection ? await connection() : client;
+  const db = reylo(own), other = reylo(own);
+  try {
+    const work = db.transaction(async (tx: any) => { await tx.run(q.add, { id: 1, name: "undone" }); await sleep(5); throw boom; });
+    await Promise.all([assert.rejects(work, boom), other.run(q.add, { id: 2, name: "kept" }), db.transaction((tx: any) => tx.run(q.add, { id: 3, name: "too" }))]);
+    assert.deepEqual(await rows(), ["kept", "too"]);
+  } finally {
+    if (connection) own.release();
+  }
+}, (c) => !c.sync && ["pg", "mysql2", "mariadb", "mysql2 through Hyperdrive", "PGlite", "sqlite3", "sqlite", "Turso"].includes(c.name));
+
+each("a connection in a transaction of the app's own gets one inside it, which the app's rollback undoes", async ({ reylo, client, connection, q, rows, dialect, sync }) => {
+  const own = connection ? await connection() : client;
+  const say = (sql: string) => (own.query ?? own.exec).call(own, sql);
+  const db = reylo(own);
+  try {
+    await say("begin");
+    await db.transaction(sync ? (tx: any) => tx.run(q.add, { id: 1, name: "a" }) : (tx: any) => tx.run(q.add, { id: 1, name: "a" }));
+    assert.deepEqual(dialect === "sqlite" ? [] : await rows(), [], "nothing is committed yet");
+    await failed(() => db.transaction((tx: any) => { const r = tx.run(q.add, { id: 1, name: "again" }); return r; }));
+    await db.run(q.add, { id: 2, name: "b" });
+    await say("rollback");
+    assert.deepEqual(await rows(), []);
+    await say("begin");
+    await db.transaction((tx: any) => tx.run(q.add, { id: 3, name: "c" }));
+    await say("commit");
+    assert.deepEqual(await rows(), ["c"]);
+  } finally {
+    if (connection) own.release();
+  }
+}, (c) => ["pg", "mysql2", "mariadb", "mysql2 through Hyperdrive", "better-sqlite3", "node:sqlite"].includes(c.name));
+
+test("pg: a commit Postgres answers with a rollback is an error, where the app's own statement failed on the connection", { skip: pgLive }, async () => {
+  const { reylo } = await import("../src/adapters/pg.ts");
+  const c = CASES[0]!, own = await c.open(), q = queries("postgres");
+  try {
+    let client: any;
+    own.client.on("acquire", (got: any) => (client = got));
+    const error = await failed(() => reylo(own.client).transaction(async (tx: any) => {
+      await tx.run(q.add, { id: 1, name: "a" });
+      await client.query("select 1 / 0").catch(() => {});
+    }));
+    assert.ok(error instanceof TransactionError);
+    assert.match(error.message, /rolled this transaction back rather than commit it/);
+    assert.deepEqual(await own.rows(), []);
+  } finally {
+    await own.close();
+  }
+});
+
+for (const [name, subpath, at] of [["mysql2", "mysql2", 6], ["mariadb", "mariadb", 9]] as const) {
+  test(`${name}: a deadlock ends the whole transaction, so nothing after it commits by itself`, { skip: mysqlLive }, async () => {
+    const { reylo } = await import(`../src/adapters/${subpath}.ts`);
+    const c = CASES[at]!, own = await c.open(), q = queries("mysql") as any;
+    assert.equal(c.name, name);
+    const touch = defineQuery<{ id: number }, never, "none", "mysql">({ dialect: "mysql", source: "touch.sql", sql: "update t set name = concat(name, '+') where id = ?", params: ["id"], columns: [], cardinality: "none" });
+    const db = reylo(own.client);
+    try {
+      await db.run(q.add, { id: 1, name: "a" });
+      await db.run(q.add, { id: 2, name: "b" });
+      const outcomes = await Promise.allSettled([[1, 2], [2, 1]].map(([first, second], i) => db.transaction(async (tx: any) => {
+        await tx.run(touch, { id: first });
+        await sleep(100);
+        // The deadlock comes back as a value, and the code goes on, in a nested transaction too.
+        const { error } = await tx.transaction((o: any) => o.try(touch, { id: second })).catch((e: any) => ({ error: e.cause ?? e }));
+        if (error) await tx.run(q.add, { id: 10 + i, name: "orphan" }).catch(() => {});
+        return "done";
+      })));
+      assert.deepEqual(outcomes.map((o) => o.status).sort(), ["fulfilled", "rejected"]);
+      const lost: any = outcomes.find((o) => o.status === "rejected");
+      assert.ok(lost.reason instanceof TransactionError, String(lost.reason));
+      assert.equal(lost.reason.cause.errno, 1213);
+      assert.deepEqual(await own.rows(), ["a+", "b+"]);
+    } finally {
+      await own.close();
+    }
+  });
+}
+
+for (const [name, subpath] of [["better-sqlite3", "better-sqlite3"], ["sqlite3", "sqlite3"]] as const) {
+  test(`${name}: a trigger that rolls the transaction back ends it, so nothing after it commits by itself`, async () => {
+    const { reylo } = await import(`../src/adapters/${subpath}.ts`);
+    const c = CASES.find((o) => o.name === name)!, own = await c.open(), q = queries("sqlite");
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const sql = "create trigger no_x before insert on t when new.name = 'x' begin select raise(rollback, 'no x'); end";
+        if (c.sync) resolve(own.client.exec(sql));
+        else own.client.exec(sql, (e: Error | null) => (e ? reject(e) : resolve()));
+      });
+      const db = reylo(own.client);
+      const error = await failed(() => db.transaction(c.sync
+        ? (tx: any) => { tx.run(q.add, { id: 1, name: "a" }); tx.try(q.add, { id: 2, name: "x" }); try { tx.run(q.add, { id: 3, name: "orphan" }); } catch {} return 1; }
+        : async (tx: any) => { await tx.run(q.add, { id: 1, name: "a" }); await tx.try(q.add, { id: 2, name: "x" }); await tx.run(q.add, { id: 3, name: "orphan" }).catch(() => {}); return 1; }));
+      assert.ok(error instanceof TransactionError, String(error));
+      assert.match(String((error.cause as Error).message), /no x/);
+      assert.deepEqual(await own.rows(), []);
+      await db.transaction((tx: any) => tx.run(q.add, { id: 4, name: "after" }));
+      assert.deepEqual(await own.rows(), ["after"]);
+    } finally {
+      await own.close();
+    }
+  });
+}
+
+each("a query of another database, and a client of another driver, are refused", async ({ reylo, db, dialect }) => {
+  const other = queries(dialect === "sqlite" ? "postgres" : "sqlite");
+  assert.match((await failed(() => db.run(other.get, { id: 1 }))).message, /^get\.sql is written for \w+, and this is /);
+  assert.match((await failed(() => db.run({}))).message, /^This takes a query/);
+  assert.throws(() => reylo({ nothing: true }), /^TypeError: This reylo\(\) takes /);
+  assert.throws(() => reylo(undefined), /^TypeError: This reylo\(\) takes /);
+});
+
+// The drivers side by side, each on one database, whose table every check starts empty.
+describe("each adapter", { concurrency: 8 }, () => {
+  for (const c of CASES) {
+    test(c.name, { skip: c.skip }, async (t) => {
+      const { reylo } = await import(`../src/adapters/${c.subpath}.ts`);
+      const own = await c.open(), db = reylo(own.client), q = queries(c.dialect);
+      try {
+        for (const check of CHECKS) {
+          if (!check.only(c)) continue;
+          await own.empty();
+          await t.test(check.what, () => check.run({ ...c, ...own, reylo, db, q }));
+        }
+      } finally {
+        await own.close();
+      }
+    });
+  }
+});
