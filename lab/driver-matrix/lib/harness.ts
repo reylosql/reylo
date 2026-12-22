@@ -58,6 +58,8 @@ export type Shape = {
   batch?: boolean | "refused";
   /** The adapter has no transaction(), since the driver has none that takes a function (D1, Neon's neon()): reylo(client) must have none, with this reason. */
   noTransaction?: string;
+  /** Scenarios, by id, whose statements reylo refuses on this shape with a TypeError matching this: each must be refused, and is recorded as unsupported with the refusal. */
+  refuses?: { scenarios: readonly string[]; message: RegExp };
   /** The scope hands out a pool of one connection, for db.stream(): only the S15 scenarios run. */
   stream?: boolean;
 };
@@ -842,7 +844,7 @@ export const SCENARIOS: Scenario[] = [
         throw new Mismatch(`expected reylo's "at most one row" error, got ${oneLine(safeJson(r))}`);
       } catch (e) {
         if (e instanceof Mismatch || e instanceof Violation) throw e;
-        if (!(e instanceof Error) || !/Expected at most one row, got 2/.test(e.message)) throw new Mismatch(`wrong error: ${describe(e)}`);
+        if (!(e instanceof Error) || !/Expected at most one row, got 2/.test(e.message)) throw new Mismatch(`wrong error: ${describe(e)}`, { cause: e });
       }
     },
   },
@@ -1254,27 +1256,58 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
-    id: "S14f transaction(): one opened inside the app's own transaction is undone with it, and kept with it",
+    id: "S14f transaction(): one opened inside the app's own transaction, and one nested in it, are undone by the app's rollback with what the app wrote",
     on: "tx",
     async run(ctx, _client, q) {
-      if (ctx.shape.noTransaction) return `skip: ${ctx.shape.noTransaction}`;
-      const [undone, kept, inner] = [newTag(ctx, "S14f-undone"), newTag(ctx, "S14f-kept"), newTag(ctx, "S14f-inner")];
-      const write = (tag: string) => (c: Client) =>
-        transact(ctx, c, function* (tx) {
-          yield tx.run(q.insert, { tag, n: 1 });
-        });
+      const tags = ["app", "inside", "nested", "after"].map((n) => newTag(ctx, `S14f-${n}`)) as [string, string, string, string];
+      const [app, inside, nested, after] = tags;
       await ctx.shape.tx!
         .failing(async (c) => {
-          await write(undone)(c);
+          await call(ctx, q.insert, c, { tag: app, n: 1 });
+          await transact(ctx, c, function* (tx) {
+            yield tx.run(q.insert, { tag: inside, n: 2 });
+            yield tx.transaction(function* (own) {
+              yield own.run(q.insert, { tag: nested, n: 3 });
+            });
+          });
+          await call(ctx, q.insert, c, { tag: after, n: 4 });
           throw sentinel();
         })
         .catch(ignoreSentinel);
-      eq(await ctx.job.count(undone), 0, "raw count after the app rolled its own transaction back");
+      const counts: number[] = [];
+      for (const tag of tags) counts.push(await ctx.job.count(tag));
+      eq(counts, [0, 0, 0, 0], "raw counts after the app's rollback [the app's write, one inside, one nested, the app's after them]");
+    },
+  },
+  {
+    id: "S14g transaction(): one opened inside the app's own transaction is kept by the app's commit, and one that throws there undoes itself alone",
+    on: "tx",
+    async run(ctx, _client, q) {
+      const tags = ["app", "inside", "nested", "undone", "after"].map((n) => newTag(ctx, `S14g-${n}`)) as [string, string, string, string, string];
+      const [app, inside, nested, undone, after] = tags;
       await ctx.shape.tx!.commit(async (c) => {
-        await call(ctx, q.insert, c, { tag: kept, n: 1 });
-        await write(inner)(c);
+        await call(ctx, q.insert, c, { tag: app, n: 1 });
+        await transact(ctx, c, function* (tx) {
+          yield tx.run(q.insert, { tag: inside, n: 2 });
+          yield tx.transaction(function* (own) {
+            yield own.run(q.insert, { tag: nested, n: 3 });
+          });
+        });
+        const own = sentinel();
+        const e = await thrownBy(
+          () =>
+            transact(ctx, c, function* (tx) {
+              yield tx.run(q.insert, { tag: undone, n: 4 });
+              throw own;
+            }),
+          "a transaction whose callback throws",
+        );
+        if (e !== own) throw new Mismatch(`the transaction failed with another error than the callback's own: ${describe(e)}`);
+        await call(ctx, q.insert, c, { tag: after, n: 5 });
       });
-      eq([await ctx.job.count(kept), await ctx.job.count(inner)], [1, 1], "raw counts after the app committed its own [written in it, in one inside it]");
+      const counts: number[] = [];
+      for (const tag of tags) counts.push(await ctx.job.count(tag));
+      eq(counts, [1, 1, 1, 0, 1], "raw counts after the app's commit [the app's write, one inside, one nested, one that threw, the app's after them]");
     },
   },
   {
@@ -1698,6 +1731,7 @@ export async function runJob(meta: JobMeta, setup: () => Promise<Job>): Promise<
         continue;
       }
       warnings.length = 0;
+      const refuses = shape.refuses?.scenarios.includes(s.id.split(" ")[0]!) ? shape.refuses.message : undefined;
       try {
         let detail: string | void = undefined;
         let done = false;
@@ -1722,9 +1756,15 @@ export async function runJob(meta: JobMeta, setup: () => Promise<Job>): Promise<
         await timeout(work, SCENARIO_TIMEOUT, "the scenario");
         await new Promise((r) => setImmediate(r));
         const d = [detail as string | void, ...warnings.map((w) => `warning: ${w}`)].filter(Boolean).join("; ") || undefined;
-        if (typeof d === "string" && d.startsWith("skip: ")) emit({ ...base, scenario: s.id, status: "skip", detail: d.slice(6) });
+        if (refuses) emit({ ...base, scenario: s.id, status: "fail", error: "expected reylo to refuse the statement on this client, but the scenario ran" });
+        else if (typeof d === "string" && d.startsWith("skip: ")) emit({ ...base, scenario: s.id, status: "skip", detail: d.slice(6) });
         else emit({ ...base, scenario: s.id, status: "pass", ...(d ? { detail: d } : {}) });
       } catch (e) {
+        const refusal = e instanceof Mismatch && e.cause ? e.cause : e;
+        if (refuses && refusal instanceof TypeError && refuses.test(refusal.message)) {
+          emit({ ...base, scenario: s.id, status: "unsupported", detail: `reylo refused it: ${oneLine(refusal.message)}` });
+          continue;
+        }
         if (e instanceof TimedOut) timeouts++;
         const msg = e instanceof Mismatch || e instanceof TimedOut ? e.message : e instanceof Violation ? `reylo contract: ${e.message}` : describe(e);
         emit({ ...base, scenario: s.id, status: "fail", error: msg, ...(warnings.length ? { detail: warnings.map((w) => `warning: ${w}`).join("; ") } : {}) });

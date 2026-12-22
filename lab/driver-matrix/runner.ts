@@ -173,23 +173,41 @@ function runOne(spec: Spec): Promise<JobRun> {
   });
 }
 
-async function pool<T, R>(items: T[], n: number, fn: (t: T) => Promise<R>): Promise<R[]> {
-  const results: R[] = new Array(items.length);
-  let next = 0;
-  await Promise.all(
-    Array.from({ length: Math.min(n, items.length) }, async () => {
-      while (next < items.length) {
-        const i = next++;
-        results[i] = await fn(items[i]!);
+/** The MySQL server a job writes to. Two transactions that each undo an insert at the end of one table hold the lock past its last row, and deadlock on their next one (S14c), so jobs on one server take turns. */
+const server = (s: Spec): string | undefined => (s.control ? undefined : /^MySQL \d+\.\d+/.exec(s.meta.target)?.[0]);
+
+/** Runs every job, `n` at a time, the next one being the first whose server is free. */
+async function pool(jobs: Spec[], n: number): Promise<JobRun[]> {
+  const results: JobRun[] = new Array(jobs.length);
+  const waiting = jobs.map((_, i) => i);
+  const busy = new Set<string>();
+  let running = 0;
+  await new Promise<void>((resolve, reject) => {
+    const fill = () => {
+      if (!waiting.length && !running) return resolve();
+      while (running < n) {
+        const at = waiting.findIndex((i) => !busy.has(server(jobs[i]!) ?? ""));
+        if (at === -1) return;
+        const [i] = waiting.splice(at, 1) as [number];
+        const on = server(jobs[i]!);
+        if (on) busy.add(on);
+        running++;
+        runOne(jobs[i]!).then((run) => {
+          results[i] = run;
+          if (on) busy.delete(on);
+          running--;
+          fill();
+        }, reject);
       }
-    }),
-  );
+    };
+    fill();
+  });
   return results;
 }
 
 const selected = only ? specs.filter((s) => s.id.includes(only)) : specs;
 console.log(`running ${selected.length} jobs, ${parallel} at a time`);
-const runs = await pool(selected, parallel, runOne);
+const runs = await pool(selected, parallel);
 
 // Collect every record, and a row for each job that ended without finishing.
 const results: (Result & { control?: boolean; job: string })[] = [];
