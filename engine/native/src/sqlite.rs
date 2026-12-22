@@ -561,7 +561,7 @@ impl ReadableFile {
     pub fn stands(&self, now: std::time::SystemTime) -> Option<Stands> {
         let now = now.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
         // More than two seconds, the coarsest a file system keeps.
-        let file = self.0.leads().filter(|(_, stood)| stood.is_some_and(|(_, _, changed)| changed.is_some_and(|(seconds, _)| now - seconds > 2)))?;
+        let file = self.0.leads().filter(|(_, stood)| stood.is_some_and(|(_, _, changed)| changed.is_some_and(|((seconds, _), _)| now - seconds > 2)))?;
         let db = self.0.connect().ok()?;
         db.busy_timeout(std::time::Duration::ZERO).ok()?;
         // Read from the file's header, which leaves the schema unparsed.
@@ -833,16 +833,20 @@ fn tolerate_turso(db: &Db) -> rusqlite::Result<()> {
 type Stamp = Vec<Stood>;
 
 /// A file as it stood, where it exists: its size, its modification time, and on Unix its change
-/// time, which a write moves too and nothing but the system clock sets back.
+/// time, which a write moves too and nothing but the system clock sets back, and which file it is,
+/// by its device and inode, since another whose directory took its own's place keeps its own times.
 #[cfg(not(target_family = "wasm"))]
-type Stood = Option<(u64, Option<std::time::SystemTime>, Option<(i64, i64)>)>;
+type Stood = Option<(u64, Option<std::time::SystemTime>, Option<((i64, i64), (u64, u64))>)>;
 
 /// How the file at `path` stands now.
 #[cfg(not(target_family = "wasm"))]
 fn stood(path: &std::path::Path) -> Stood {
     std::fs::metadata(path).ok().map(|m| {
         #[cfg(unix)]
-        let changed = Some((std::os::unix::fs::MetadataExt::ctime(&m), std::os::unix::fs::MetadataExt::ctime_nsec(&m)));
+        let changed = {
+            use std::os::unix::fs::MetadataExt;
+            Some(((m.ctime(), m.ctime_nsec()), (m.dev(), m.ino())))
+        };
         #[cfg(not(unix))]
         let changed = None;
         (m.len(), m.modified().ok(), changed)
@@ -1055,6 +1059,37 @@ mod tests {
         assert!(!dir.join("missing.db").exists());
         // An option SQLite reads reaches it: a VFS it lacks is refused by name.
         assert!(open("sqlite:./my%20app.db?vfs=no-such-vfs").unwrap_err().to_string().contains("no-such-vfs"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Another file is told from the one whose place it took with its directory, which moves neither
+    /// one's times: here two with the same size, times and count of changes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_whose_directory_took_anothers_place_does_not_stand_as_it() {
+        let dir = std::env::temp_dir().join(format!("reylo-swapped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let [current, next] = ["current", "next"].map(|name| dir.join(name).join("app.db"));
+        for (file, ddl) in [(&current, "create table t (a integer not null) strict"), (&next, "create table t (a text) strict")] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            Db::open(file).unwrap().execute_batch(ddl).unwrap();
+        }
+        let now = std::time::SystemTime::now();
+        let old = now - std::time::Duration::from_secs(3600);
+        // Until both change within one tick of the clock a change time is read from.
+        let dated = |file: &std::path::PathBuf| {
+            std::fs::File::options().write(true).open(file).unwrap().set_modified(old).unwrap();
+            let (size, modified, changed) = stood(file).unwrap();
+            (size, modified, changed.unwrap().0)
+        };
+        while dated(&current) != dated(&next) {}
+        let file = ReadableFile::new(current.to_str().unwrap());
+        let later = now + std::time::Duration::from_secs(60);
+        let before = file.stands(later);
+        assert!(before.is_some() && before == file.stands(later));
+        std::fs::rename(dir.join("current"), dir.join("old")).unwrap();
+        std::fs::rename(dir.join("next"), dir.join("current")).unwrap();
+        assert!(before != file.stands(later));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
