@@ -95,13 +95,14 @@ const KINDS: [string, RegExp][] = [
   ["USER_OPERATORS_QUERY", /SELECT DISTINCT o\.oprname::pg_catalog\.text FROM pg_catalog\.pg_operator o WHERE/],
   ["PART_REFUSALS_QUERY", /UNION ALL SELECT DISTINCT r\.name, NULL::pg_catalog\.int4, a\.attname/],
   ["REFUSES_NULL_QUERY", /domains\(attrelid, attnum, oid\)/],
+  // Before CHECKS_QUERY, whose test of `standard_conforming_strings` it shares.
+  ["COLUMNS_QUERY", /'S'::pg_catalog\."char", ARRAY\(SELECT a\.atttypid/],
   ["CHECKS_QUERY", /standard_conforming_strings/],
   ["COMMENTS_QUERY", /d\.description FROM/],
   ["REQUIRED_COLUMNS_QUERY", /chain\(attnum, typ, depth\)/],
   ["RELATION_COLUMNS_QUERY", /pg_get_viewdef\(c\.oid\) END/],
   ["UNIQUE_KEYS_QUERY", /indimmediate/],
   ["ARBITERS_QUERY", /NOT i\.indisexclusion/],
-  ["COLUMNS_QUERY", /'S'::pg_catalog/],
   // Before FUNCTIONS_QUERY, whose first columns it shares.
   ["ATTRIBUTE_FUNCTIONS_QUERY", /p\.pronargs OPERATOR\(pg_catalog\.-\) p\.pronargdefaults/],
   ["FUNCTIONS_QUERY", /bool_or\(p\.proretset\)/],
