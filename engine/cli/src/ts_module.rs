@@ -20,6 +20,7 @@ use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 /// What a statement's module is written from (src/loader.ts, `ModuleInput`).
 pub(crate) struct ModuleInput<'a> {
