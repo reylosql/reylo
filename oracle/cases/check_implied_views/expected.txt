@@ -1,0 +1,7 @@
+barrier.sql: many () -> { name: text(¬NUL) }
+check_option.sql: many () -> { name: text(¬NUL) }
+left.sql: many () -> { name: text(¬NUL)? }
+plain.sql: many () -> { name: text(¬NUL) }
+renamed.sql: many () -> { name: text(¬NUL)?, x: text(¬NUL) }
+renamed_null.sql: many () -> { name: text(¬NUL)? }
+where.sql: many () -> { name: text(¬NUL) }

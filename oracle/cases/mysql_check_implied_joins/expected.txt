@@ -1,0 +1,8 @@
+comma_left.sql: many () -> { nick: varchar(≤10)? }
+left_on.sql: many () -> { note: varchar(≤10)? }
+left_where.sql: many () -> { note: varchar(≤10) }
+natural_left.sql: many () -> { nick: varchar(≤10)? }
+nested.sql: many () -> { nick: varchar(≤10)? }
+nested_where.sql: many () -> { note: varchar(≤10) }
+right_chain.sql: many () -> { nick: varchar(≤10)? }
+straight.sql: many () -> { nick: varchar(≤10) }

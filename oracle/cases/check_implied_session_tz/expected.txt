@@ -1,0 +1,2 @@
+kolkata.sql: many () -> { note: text(¬NUL)? }
+utc.sql: many () -> { note: text(¬NUL)? }

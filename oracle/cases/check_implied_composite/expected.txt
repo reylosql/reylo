@@ -1,0 +1,16 @@
+del_where.sql: many () -> { x: text(¬NUL)? }
+ins_kind.sql: one (id: int4) -> { x: text(¬NUL)? }
+ins_null.sql: one (id: int4) -> { x: text(¬NUL)? }
+ins_param.sql: one (id: int4, x: text(¬NUL)?) -> { id: int4 }
+sel_domain.sql: many () -> { x: text(¬NUL)? }
+sel_eq.sql: many () -> { x: text(¬NUL)? }
+sel_expr.sql: many () -> { u: text(¬NUL)? }
+sel_gt.sql: many () -> { x: text(¬NUL)? }
+sel_is_not_null.sql: many () -> { x: text(¬NUL)? }
+sel_json.sql: many () -> { doc: json { x: string? } }
+sel_kind.sql: many () -> { x: text(¬NUL)? }
+sel_ne.sql: many () -> { x: text(¬NUL)? }
+sel_self.sql: many () -> { x: text(¬NUL)? }
+sel_text.sql: many () -> { x: text(¬NUL)? }
+upd_set.sql: at_most_one () -> { x: text(¬NUL)? }
+upd_where.sql: many () -> { x: text(¬NUL)? }
