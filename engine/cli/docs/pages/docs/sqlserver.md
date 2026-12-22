@@ -8,7 +8,7 @@
 | --- | --- |
 | SQL Server versions | 2019 or later, and Azure SQL; tested on 2022 |
 | Connection | A `sqlserver://` or `mssql://` URL, or an ADO.NET connection string (`Server=…;Database=…`), in `DATABASE_URL` or [`direct_url`](https://reylo.dev/docs/configuration#direct_url) |
-| Driver | `mssql` 11+ ([Driver](https://reylo.dev/docs/sqlserver#driver)) |
+| Driver | `mssql` ([Driver](https://reylo.dev/docs/sqlserver#driver)) |
 | Type checking | Reylo's engine connects to SQL Server itself, so your project needs no driver for it |
 
 The examples on this page use this schema:
@@ -469,7 +469,7 @@ With [`.try()`](https://reylo.dev/docs/typescript/api#try), an error SQL Server 
 
 ## Driver
 
-Reylo runs SQL Server queries on `mssql` 11 or later. Pass a `ConnectionPool`, or a `Transaction` your app opened:
+Reylo runs SQL Server queries on `mssql`. Pass a `ConnectionPool`, or a `Transaction` your app opened:
 
 `main.ts`:
 
@@ -498,7 +498,7 @@ select id, name, email from users where id = @id
 
 Set `options.decimalAsString` so the pool reads exact decimals once tedious ships it ([tediousjs/tedious#1839](https://github.com/tediousjs/tedious/pull/1839)). Leave `options.useUTC` on, its default. Calling `.run()` on a pool with `useUTC: false` throws. Reylo decodes results itself, so other pool options don't affect Reylo queries. An [`AbortSignal`](https://reylo.dev/docs/typescript/api#cancellation) is checked before a query is sent; a running query finishes normally.
 
-Earlier `mssql` versions aren't supported: 8–10 reject `bigint` parameters past 2^53. Versions 7 and older can store non-ASCII `varchar` characters as different ones, so Reylo refuses them there.
+Use `mssql` 11 or later. Versions 8–10 reject `bigint` parameters past 2^53. Versions 7 and older can store non-ASCII `varchar` characters as different ones, so Reylo refuses them there.
 
 ## Migrations
 
