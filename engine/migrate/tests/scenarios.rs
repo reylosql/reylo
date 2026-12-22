@@ -5108,7 +5108,7 @@ on!(
 on!(Mysql, a_migration_that_names_a_database_is_refused);
 on!(Postgres, postgres_rules_refuse_int_keys_and_unindexed_foreign_keys_but_warn_on_types);
 on!(Postgres, schema_rules_warn_on_types_and_follow_schema_moves, schema_rules_follow_columns_by_their_not_null_names);
-on!(Postgres, postgres_foreign_key_indexes);
+on!(Postgres, postgres_foreign_key_indexes, postgres_foreign_key_actions);
 on!(Mysql, mysql_rules_refuse_int_keys);
 on!(Sqlite, sqlite_rules_refuse_unindexed_foreign_keys, sqlite_foreign_key_indexes);
 on!(Sqlserver, sqlserver_rules_refuse_int_keys_and_unindexed_foreign_keys, sqlserver_foreign_key_indexes);
@@ -7351,6 +7351,86 @@ mod adversarial {
         foreign_key_index(&mut p, tables, "create index ix on profiles(name) where name is not null;", true).await;
         foreign_key_index(&mut p, tables, "create index ix on profiles(name) where name is not null and active = 1;", false).await;
         foreign_key_index(&mut p, tables, r#"create index ix on profiles(name collate "C");"#, false).await;
+
+        // Postgres compares int and bigint in one index family, but casts the bigint
+        // to numeric for a numeric parent. The index order needn't be the key order.
+        let pair = "create table users (id int, name text, primary key (id, name));
+            create table profiles (id int primary key, uid bigint, name text, foreign key (uid, name) references users);";
+        let index = "create index ix on profiles(name, uid);";
+        foreign_key_index(&mut p, pair, index, true).await;
+        foreign_key_index(&mut p, &pair.replace("users (id int", "users (id numeric"), index, false).await;
+
+        let parts = "create table users (id int primary key);
+            create table profiles (id int primary key, uid int references users) partition by range (id);
+            create table low partition of profiles for values from (minvalue) to (10);
+            create table high (uid int, id int not null); alter table profiles attach partition high default;";
+        let low = "create index lo on low(uid);";
+        foreign_key_index(&mut p, parts, low, false).await;
+        foreign_key_index(&mut p, parts, &format!("{low} create index hi on high(uid) where uid is not null;"), true).await;
+        foreign_key_index(&mut p, parts, "create index ix on profiles(uid);", true).await;
+        let local = "create table users (id int primary key); create table profiles (id int primary key, uid int) partition by range (id);
+            create table high partition of profiles default; alter table high add foreign key (uid) references users;";
+        foreign_key_index(&mut p, local, "", false).await;
+    }
+
+    pub async fn postgres_foreign_key_actions(mut p: P) {
+        p.held_to_every_rule();
+        let tables = "create table users (id int primary key); create table profiles (id int primary key, uid int);
+            alter table profiles add constraint fk foreign key (uid) references users";
+        foreign_key_index(&mut p, tables, "not valid;", false).await;
+        if !p.rows("select 1 where current_setting('server_version_num')::int >= 180000").await.is_empty() {
+            foreign_key_index(&mut p, tables, "not enforced;", true).await;
+        }
+        let file = "20261027100000_profiles.sql";
+        // On a self-reference the insert and update checks are on the same table as
+        // the actions. Only the latter can make Postgres search the referencing rows.
+        let tree = "create table profiles (id int primary key, uid int references profiles);";
+        p.schema(tree);
+        for (mode, code) in [("replica", 0), ("always", 1)] {
+            p.file(file, &format!(r#"{tree}
+                do $$ declare t name; begin
+                  for t in select tgname from pg_trigger where tgrelid = 'profiles'::regclass
+                    and tgfoid in ('"RI_FKey_noaction_del"'::regproc, '"RI_FKey_noaction_upd"'::regproc)
+                  loop execute format('alter table profiles enable {mode} trigger %I', t); end loop;
+                end $$;"#));
+            assert_eq!(p.dry_run().await, code, "{}", p.peek());
+            assert_eq!(p.output().contains("foreign key with no matching index"), code == 1);
+        }
+        // The partitioned table holds no rows. A single referenced leaf with actions
+        // still enabled suffices, including beneath another partitioned table.
+        let parts = "create table users (id int primary key) partition by range (id);
+            create table low partition of users for values from (minvalue) to (10);
+            create table rest partition of users default partition by range (id);
+            create table high partition of rest default;
+            create table profiles (id int primary key, uid int references users);";
+        p.schema(parts);
+        let one = format!("{parts} alter table low disable trigger all;");
+        p.file(file, &one);
+        assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"foreign key with no matching index");
+        p.file(file, &format!("{one} alter table high disable trigger all;"));
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        std::fs::remove_file(p.opts().dir.join(file)).unwrap();
+        // Disabling the child's own checks doesn't disable the parent's actions.
+        // Internal trigger state is replayed from handwritten files, not generated by a diff.
+        let active = format!("{tables};");
+        let disabled = format!("{active} alter table users disable trigger all;");
+        p.schema(&disabled);
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "profiles", &Default::default(), log).await).await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"foreign key with no matching index");
+        assert!(p.files().is_empty());
+        assert_eq!(p.db_push().await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"foreign key with no matching index");
+        p.schema(&active);
+        p.file(file, &format!("{active} alter table profiles disable trigger all;"));
+        assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"foreign key with no matching index");
+        p.file(file, &disabled);
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        p.file("20261027110000_enable.sql", "alter table users enable trigger all;");
+        assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"_enable\.sql\n      ✗ adds a foreign key with no matching index");
+        assert!(p.try_rows("select * from profiles").await.is_err());
     }
 
     pub async fn sqlserver_foreign_key_indexes(mut p: P) {
