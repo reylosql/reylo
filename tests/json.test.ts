@@ -361,6 +361,8 @@ test("Postgres: JSON alternatives that hold their numbers under different keys e
     // Values of different kinds at one place are each read as their own: the objects by their keys, an array by its items.
     "kinds.sql": "select json_array(case when id % 2 = 1 then jsonb_build_object('val', qty, 'cost', cost) end, jsonb_build_array(id::bigint), jsonb_build_object('ok', id::bigint) absent on null) as doc from amounts order by id\n",
     "kindsDecimal.sql": either("jsonb_build_object('cost', cost)", "jsonb_build_array(cost * 2)"),
+    // An array of two dimensions, which neither type its place may hold has.
+    "dimensions.sql": "select json_array('{{9007199254740993}}'::bigint[], case when id = 1 then jsonb_build_array(id::bigint) end absent on null) as doc from amounts where id = 2\n",
     // A tuple that holds a Postgres array beside a Postgres array, which holds none.
     "nests.sql": either("jsonb_build_array(array[qty])", "array[id::bigint]"),
   };
@@ -391,6 +393,7 @@ test("Postgres: JSON alternatives that hold their numbers under different keys e
       ]);
       assert.deepEqual(((await read["shared.sql"]!.run(db)) as { doc: unknown }[]).map((row) => row.doc), [[{ price: 1234567890123456 }, { price: 1 }], [{ price: 2 }], [{ price: 0.1 }, { price: 3 }]]);
       await assert.rejects(read["kinds.sql"]!.run(db), /Column "doc" holds, inside its JSON at \/0\/val, the integer 9007199254740992, which is past 2\^53 - 1/);
+      await assert.rejects(read["dimensions.sql"]!.run(db), /a Postgres array of more than one dimension/);
       await assert.rejects(read["nests.sql"]!.run(db), /Column "doc" holds, inside its JSON at \/0\/0\/0, the integer 9007199254740992, which is past 2\^53 - 1/);
       assert.deepEqual(((await read["kindsDecimal.sql"]!.run(db)) as { doc: unknown }[]).map((row) => row.doc), [
         [{ cost: "1234567890123456.123456789012" }, ["2469135780246912.246913578024"]],

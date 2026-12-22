@@ -340,7 +340,7 @@ function ofKind(values: unknown[], kind: ValueKind, dialect: Dialect, decimal: J
  * decimal agrees only where no such value may hold a number anywhere, nor text the decimal's codec
  * takes for NaN's or an infinity's: such text is the decimal's only where the type holds the two at
  * one place, as members of a union the schema names (`named`). Where their plans differ and none
- * reads a decimal, it is the integers of them all (`integersOf`).
+ * reads a decimal, it is all of them (`either`), a value with no plan as one that reads nothing.
  */
 function agreement(values: unknown[], kind: ValueKind, dialect: Dialect, decimal: JsonDecimal | undefined, root: boolean, named: boolean): JsonNumbers | undefined | null {
   const plans = values.map((s) => readingOf(schemaNumbers(s, dialect, decimal, root), kind));
@@ -350,7 +350,10 @@ function agreement(values: unknown[], kind: ValueKind, dialect: Dialect, decimal
   if (!read.slice(1).every((at) => sameReader(shared, at))) {
     if (read.some(holdsDecimal)) return null;
     // Numbers read differently are a signed integer and an unsigned one, which refuses all the signed one does.
-    return kind === "value" ? "unsigned" : either(read.map(integersOf));
+    if (kind === "value") return "unsigned";
+    // A Postgres array's dimensions are held only where every type beside it holds an array to its own.
+    const flat = read.some((at) => partsOf(at).some((part) => typeof part === "object" && "flat" in part));
+    return either(values.flatMap((s, i) => partsOf(plans[i] ?? (kind === "array" ? { items: false } : { keys: [] })).map((part) => (flat && !nestsArrays(s) ? ({ ...(part as object), flat: true } as JsonNumbers) : part))));
   }
   const strays: Strays = { found: false };
   for (const [i, schema] of values.entries()) {
@@ -364,22 +367,16 @@ function agreement(values: unknown[], kind: ValueKind, dialect: Dialect, decimal
   return strays.found ? null : shared;
 }
 
+/** Whether an array a schema admits may hold an array. */
+const nestsArrays = (schema: unknown): boolean =>
+  flattened([schema]).some((s) => {
+    const m = (s !== null && typeof s === "object" ? s : {}) as Record<string, unknown>;
+    return admitsArray(s) && (admitsArray(m.items) || (Array.isArray(m.prefixItems) && m.prefixItems.some(admitsArray)));
+  });
+
 /** A plan whose objects may change (`sameReader` merges `nested` into its first), the schemas it lets nest shared. */
 const copied = <T>(at: T): T =>
   (Array.isArray(at) ? at.map(copied) : at !== null && typeof at === "object" ? Object.fromEntries(Object.entries(at).map(([k, v]) => [k, k === "nested" ? v : copied(v)])) : at) as T;
-
-/**
- * A plan's 64-bit integers alone, without the one dimension it holds an array to. Several plans'
- * hold together: a number past 2^53 that any of them reads may be that integer rounded, whatever
- * stands beside it, but an array of more dimensions may be another plan's own.
- */
-function integersOf(at: JsonNumbers): JsonNumbers | undefined {
-  if (typeof at === "string") return at;
-  if ("either" in at) return either(at.either.map(integersOf));
-  const inner = (at: JsonNumbers | false | null | undefined) => (at ? integersOf(at) : undefined);
-  if ("items" in at) return arrayPlan((at.elements ?? []).map(inner), inner(at.items), at.deep ? { deep: true } : {});
-  return objectPlan(at.keys.map(([key, at]) => [key, inner(at)]), inner(at.others));
-}
 
 /**
  * The plan of a union of arrays of one form (`shape`): each position reads as the values the
@@ -481,7 +478,8 @@ function sharedGuards(at: JsonNumbers, schema: unknown, strays: Strays, own = fa
   if (isFalseSchema(schema)) return at;
   if (Array.isArray(m.anyOf)) return m.anyOf.reduce<JsonNumbers | undefined>((guard, s) => guard && sharedGuards(guard, s, strays, own), at);
   if (typeof at === "object" && "either" in at) {
-    const parts = at.either.flatMap((inner) => sharedGuards(inner, schema, strays, own) ?? []);
+    // Only a decimal's reading is dropped: one that reads nothing is an alternative's (`agreement`).
+    const parts = at.either.flatMap((inner) => sharedGuards(inner, schema, strays, own) ?? (holdsDecimal(inner) ? [] : [inner]));
     return parts.length > 1 ? { either: parts } : parts[0];
   }
   if (typeof at === "string") {
@@ -502,7 +500,7 @@ function sharedGuards(at: JsonNumbers, schema: unknown, strays: Strays, own = fa
     // An enclosing union compares the plans. Add only exceptions to the default.
     while (elements.length > (at.elements?.length ?? 0) && JSON.stringify(elements.at(-1)) === JSON.stringify(items || null)) elements.pop();
     const kept = { ...at, items, ...(elements.length && { elements }) };
-    if (kept.flat && (admitsArray(m.items) || prefix.some(admitsArray))) kept.nested = [...(at.nested ?? []), m];
+    if (kept.flat && nestsArrays(m)) kept.nested = [...(at.nested ?? []), m];
     return items || elements.some(Boolean) || kept.flat ? kept : undefined;
   }
   const fields = (m.properties ?? {}) as Record<string, unknown>;

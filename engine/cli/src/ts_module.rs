@@ -530,8 +530,9 @@ fn of_kind(values: &[&Value], kind: ValueKind, dialect: Dialect, decimal: Option
 /// doesn't contradict (`shared_guards`); one that reads a decimal agrees only where no such value may
 /// hold a number anywhere, nor text the decimal's codec takes for NaN's or an infinity's: such text
 /// is the decimal's only where the type holds the two at one place, as members of a union the schema
-/// names (`named`). Where their plans differ and none reads a decimal, it is the integers of them
-/// all (`integers_of`). `Some(None)` where they hold nothing to read.
+/// names (`named`). Where their plans differ and none reads a decimal, it is all of them
+/// (`either`), a value with no plan as one that reads nothing. `Some(None)` where they hold nothing
+/// to read.
 fn agreement(values: &[&Value], kind: ValueKind, dialect: Dialect, decimal: Option<&str>, root: bool, named: bool) -> Option<Option<Value>> {
     let plans: Vec<Option<Value>> = values.iter().map(|s| schema_numbers(s, dialect, decimal, root).and_then(|at| reading_of(&at, kind))).collect();
     let read: Vec<&Value> = plans.iter().flatten().collect();
@@ -543,7 +544,24 @@ fn agreement(values: &[&Value], kind: ValueKind, dialect: Dialect, decimal: Opti
         }
         // Numbers read differently are a signed integer and an unsigned one, which refuses all the
         // signed one does.
-        return Some(if kind == ValueKind::Value { Some("unsigned".into()) } else { either(read.into_iter().map(integers_of)) });
+        if kind == ValueKind::Value {
+            return Some(Some("unsigned".into()));
+        }
+        // A Postgres array's dimensions are held only where every type beside it holds an array to its
+        // own.
+        let flat = read.iter().any(|at| parts_of(at).iter().any(|part| part["flat"] == true));
+        let nothing = if kind == ValueKind::Array { json!({ "items": false }) } else { json!({ "keys": [] }) };
+        let parts = values.iter().zip(&plans).flat_map(|(s, at)| {
+            let held = flat && !nests_arrays(s);
+            parts_of(at.as_ref().unwrap_or(&nothing)).into_iter().map(move |part| {
+                let mut part = part.clone();
+                if held {
+                    part["flat"] = Value::Bool(true);
+                }
+                Some(part)
+            })
+        });
+        return Some(either(parts));
     }
     let strays = Cell::new(false);
     for (schema, _) in values.iter().zip(&plans).filter(|(_, plan)| plan.is_none()) {
@@ -559,23 +577,9 @@ fn agreement(values: &[&Value], kind: ValueKind, dialect: Dialect, decimal: Opti
     (!strays.get()).then_some(Some(shared))
 }
 
-/// A plan's 64-bit integers alone, without the one dimension it holds an array to (src/render.ts,
-/// `integersOf`). Several plans' hold together: a number past 2^53 that any of them reads may be that
-/// integer rounded, whatever stands beside it, but an array of more dimensions may be another plan's
-/// own.
-fn integers_of(at: &Value) -> Option<Value> {
-    // No reading is recorded as false for an array's items and null for a position or a key.
-    let inner = |at: &Value| (at.is_string() || at.is_object()).then(|| integers_of(at)).flatten();
-    if at.is_string() {
-        return Some(at.clone());
-    }
-    if at.get("either").is_some() {
-        return either(parts_of(at).into_iter().map(integers_of));
-    }
-    if let Some(rest) = at.get("items") {
-        return array_plan(items(&at["elements"]).iter().map(inner).collect(), inner(rest), ArrayForm { deep: at["deep"] == true, flat: false });
-    }
-    object_plan(items(&at["keys"]).iter().map(|pair| (pair[0].as_str().unwrap(), inner(&pair[1]))).collect(), at.get("others").and_then(inner))
+/// Whether an array a schema admits may hold an array (src/render.ts, `nestsArrays`).
+fn nests_arrays(schema: &Value) -> bool {
+    flattened(&[schema]).into_iter().any(|s| admits_array(s) && (s.get("items").is_none_or(admits_array) || items(&s["prefixItems"]).iter().any(admits_array)))
 }
 
 /// The plan of a union of arrays of one form (`shape`) (src/render.ts, `byPosition`): each
@@ -714,7 +718,11 @@ fn shared_guards(at: &mut Value, schema: &Value, strays: &Cell<bool>, own: bool)
         return branches.iter().all(|branch| shared_guards(at, branch, strays, own));
     }
     if let Some(parts) = at.get_mut("either").and_then(Value::as_array_mut) {
-        parts.retain_mut(|inner| shared_guards(inner, schema, strays, own));
+        // Only a decimal's reading is dropped: one that reads nothing is an alternative's (`agreement`).
+        parts.retain_mut(|inner| {
+            let decimal = plan_holds_decimal(inner);
+            shared_guards(inner, schema, strays, own) || !decimal
+        });
         if parts.len() > 1 {
             return true;
         }
@@ -742,7 +750,7 @@ fn shared_guards(at: &mut Value, schema: &Value, strays: &Cell<bool>, own: bool)
     if array {
         let prefix = items(&schema["prefixItems"]);
         let rest = schema.get("items").unwrap_or(&Value::Bool(true));
-        if at["flat"] == true && (admits_array(rest) || prefix.iter().any(admits_array)) {
+        if at["flat"] == true && nests_arrays(schema) {
             let nested = at.as_object_mut().unwrap().entry("nested").or_insert_with(|| json!([]));
             nested.as_array_mut().unwrap().push(if schema.is_object() { schema.clone() } else { json!({}) });
         }

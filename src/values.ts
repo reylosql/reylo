@@ -64,7 +64,8 @@ export type Columns = readonly (readonly [name: string, kind: Kind, delimiter?: 
  * one level; `keys` for an object's fields, `others` for every key they don't name; and `either`
  * where a place may hold values of different kinds, the readings of each (a number or text, an
  * array, an object), the value's own kind picking them: one, or several where none reads a decimal,
- * which refuse what any of them refuses. A null element or named field skips the reading that
+ * one for each type the value may be. They refuse an integer any of them refuses, and an array of
+ * more than one level where each of them does. A null element or named field skips the reading that
  * applies everywhere else.
  */
 export type JsonNumbers =
@@ -252,8 +253,11 @@ const UNSIGNED_64 = 2 ** 64;
 /** How a decimal's text inside a document becomes the value its codec gives it (src/codecs.ts, `decodeCodec`). */
 export type DecimalCodec = (codec: string, text: string) => unknown;
 
-/** What a walk of one value reads by: its column, and its decimals' codec. */
-type Walk = { readonly column: string; readonly codec: DecimalCodec | undefined };
+/**
+ * What a walk of one value reads by, its column and its decimals' codec, and whether it met an array
+ * of more dimensions than its type has, which is refused once every number is read.
+ */
+type Walk = { readonly column: string; readonly codec: DecimalCodec | undefined; deeper: boolean };
 
 /**
  * A parsed JSON value, held to its type at `at`: a Postgres array there is written with as many
@@ -267,22 +271,33 @@ type Walk = { readonly column: string; readonly codec: DecimalCodec | undefined 
  * wrote, which the run time leaves as it is.
  */
 export function numbersInJson(v: unknown, at: JsonNumbers, column = "", codec?: DecimalCodec): unknown {
-  const walk: Walk = { column, codec };
+  const walk: Walk = { column, codec, deeper: false };
+  let value: unknown;
   try {
-    return read(v, at, walk, undefined, "");
+    value = read(v, at, walk, undefined, "");
   } catch (e) {
     if (!(e instanceof Refused)) throw e;
     const where = e.path.length ? ` at /${e.path.reverse().join("/")}` : "";
     if (e.decimal) throw new DecodeError(`Column "${column}" holds, inside its JSON${where}, the decimal ${e.value}, whose digits were read as a JavaScript number before Reylo could read their text (by a driver that parses JSON itself, or a JavaScript runtime whose JSON.parse gives no source text), so it may have been another one. Write it into the document as text (a cast to text) to read it exactly.`);
     throw new DecodeError(`Column "${column}" holds, inside its JSON${where}, the integer ${BigInt(e.value)}, which is ${e.value < 0 ? "below -(2^53 - 1)" : "past 2^53 - 1"}, where JSON.parse rounds a number, so it may have been another one. Write it into the document as text and read that with BigInt().`);
   }
+  if (walk.deeper) throw new DecodeError(`Column "${column}" holds, inside its JSON, a Postgres array of more than one dimension, and its type has one: Reylo types a Postgres array with one dimension, which Postgres doesn't enforce. Write to_jsonb(<the array>) into the document to read it as JSON, or set allow_nested_arrays: true in .reylo.yaml to type it at any depth.`);
+  return value;
 }
 
 /** The value at `at` inside a document, which `holder` holds at `key` (none at the document's root). */
 function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefined, key: string): unknown {
   if (typeof at === "object" && "either" in at) {
     const kind = v === null || typeof v !== "object" ? "string" : Array.isArray(v) ? "items" : "keys";
-    for (const inner of at.either) if (typeof inner === "string" ? kind === "string" : kind in inner) v = read(v, inner, walk, holder, key);
+    const before = walk.deeper;
+    let deeper: boolean | undefined;
+    for (const inner of at.either) {
+      if (typeof inner === "string" ? kind !== "string" : !(kind in inner)) continue;
+      walk.deeper = false;
+      v = read(v, inner, walk, holder, key);
+      deeper = deeper !== false && walk.deeper;
+    }
+    walk.deeper = before || deeper === true;
     return v;
   }
   if (at === "integer" || at === "unsigned") {
@@ -322,10 +337,8 @@ function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefine
       }
     }
     // A JSON tuple can stand beside a SQL array in a union. Only the tuple's own shape admits
-    // nesting, once its numbers are read; a multidimensional SQL array still fails the check.
-    if (nests && !at.nested?.some((schema) => validate(schema, v) === undefined)) {
-      throw new DecodeError(`Column "${walk.column}" holds, inside its JSON, a Postgres array of more than one dimension, and its type has one: Reylo types a Postgres array with one dimension, which Postgres doesn't enforce. Write to_jsonb(<the array>) into the document to read it as JSON, or set allow_nested_arrays: true in .reylo.yaml to type it at any depth.`);
-    }
+    // nesting; a multidimensional SQL array still fails the check.
+    if (nests && !at.nested?.some((schema) => validate(schema, v) === undefined)) walk.deeper = true;
     return v;
   }
   // An array in another arm of a union has indexes, not object keys.
