@@ -385,20 +385,17 @@ pub(crate) fn union_plan(alternatives: &[Value], dialect: Dialect, decimal: Opti
 
 /// The plan a union's alternatives are read by (src/render.ts, `reading`), `None` where they agree
 /// on none: key by key or position by position where they are objects or arrays whose contents are
-/// known (`composite`), else as their own plans agree (`agreement`). The values one key or position
-/// holds across the alternatives are such a union too, but one the schema doesn't name (`named`):
-/// where they agree on no plan, the union that holds them is read by its alternatives' whole plans
-/// instead, and no text among them is the decimal's (`agreement`). `Some(None)` where it holds
+/// known (`composite`), where a key or position that agrees on no plan leaves their whole plans,
+/// which hold it, agreeing on none either; else as their own plans agree (`agreement`). The values
+/// one key or position holds across the alternatives are such a union too, but one the schema
+/// doesn't name (`named`), so no text among them is the decimal's. `Some(None)` where it holds
 /// nothing to read.
 fn reading(alternatives: &[&Value], dialect: Dialect, decimal: Option<&str>, root: bool, named: bool) -> Option<Option<Value>> {
     if let Some(parts) = composite(alternatives, dialect, decimal, root) {
-        let composed = match parts {
+        return match parts {
             Parts::Objects(objects) => by_key(&objects, dialect, decimal),
             Parts::Arrays(arrays) => by_position(&arrays, dialect, decimal),
         };
-        if composed.is_some() || !named {
-            return composed;
-        }
     }
     let plans: Vec<Option<Value>> = alternatives.iter().map(|s| schema_numbers(s, dialect, decimal, root)).collect();
     agreement(alternatives, &plans, named)

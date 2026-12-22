@@ -262,17 +262,14 @@ type Strays = { found: boolean };
 /**
  * The plan a union's alternatives are read by, null where they agree on none: key by key or
  * position by position where they are objects or arrays whose contents are known (`composite`),
- * else as their own plans agree (`agreement`). The values one key or position holds across the
- * alternatives are such a union too, but one the schema doesn't name (`named`): where they agree on
- * no plan, the union that holds them is read by its alternatives' whole plans instead, and no text
- * among them is the decimal's (`agreement`).
+ * where a key or position that agrees on no plan leaves their whole plans, which hold it, agreeing
+ * on none either; else as their own plans agree (`agreement`). The values one key or position holds
+ * across the alternatives are such a union too, but one the schema doesn't name (`named`), so no
+ * text among them is the decimal's.
  */
 function reading(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal | undefined, root: boolean, named: boolean): JsonNumbers | undefined | null {
   const parts = composite(alternatives, dialect, decimal, root);
-  if (parts !== undefined) {
-    const composed = "objects" in parts ? byKey(parts.objects, dialect, decimal) : byPosition(parts.arrays, dialect, decimal);
-    if (composed !== null || !named) return composed;
-  }
+  if (parts !== undefined) return "objects" in parts ? byKey(parts.objects, dialect, decimal) : byPosition(parts.arrays, dialect, decimal);
   return agreement(alternatives, alternatives.map((s) => schemaNumbers(s, dialect, decimal, root)), named);
 }
 
