@@ -1063,33 +1063,32 @@ mod tests {
     }
 
     /// Another file is told from the one whose place it took with its directory, which moves neither
-    /// one's times: here two with the same size, times and count of changes.
-    #[cfg(target_os = "linux")]
+    /// one's times: here two with the same size and count of changes, given the same times.
+    #[cfg(unix)]
     #[test]
     fn a_file_whose_directory_took_anothers_place_does_not_stand_as_it() {
         let dir = std::env::temp_dir().join(format!("reylo-swapped-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let [current, next] = ["current", "next"].map(|name| dir.join(name).join("app.db"));
-        for (file, ddl) in [(&current, "create table t (a integer not null) strict"), (&next, "create table t (a text) strict")] {
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            Db::open(file).unwrap().execute_batch(ddl).unwrap();
+        for (name, ddl) in [("current", "create table t (a integer not null) strict"), ("next", "create table t (a text) strict")] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            Db::open(dir.join(name).join("app.db")).unwrap().execute_batch(ddl).unwrap();
         }
-        let now = std::time::SystemTime::now();
-        let old = now - std::time::Duration::from_secs(3600);
-        // Until both change within one tick of the clock a change time is read from.
-        let dated = |file: &std::path::PathBuf| {
-            std::fs::File::options().write(true).open(file).unwrap().set_modified(old).unwrap();
-            let (size, modified, changed) = stood(file).unwrap();
-            (size, modified, changed.unwrap().0)
-        };
-        while dated(&current) != dated(&next) {}
-        let file = ReadableFile::new(current.to_str().unwrap());
-        let later = now + std::time::Duration::from_secs(60);
-        let before = file.stands(later);
-        assert!(before.is_some() && before == file.stands(later));
+        let file = ReadableFile::new(dir.join("current/app.db").to_str().unwrap());
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        let before = file.stands(later).unwrap();
+        assert!(before == file.stands(later).unwrap());
         std::fs::rename(dir.join("current"), dir.join("old")).unwrap();
         std::fs::rename(dir.join("next"), dir.join("current")).unwrap();
-        assert!(before != file.stands(later));
+        let mut after = file.stands(later).unwrap();
+        let (_, modified, changed) = before.file.1.unwrap();
+        let (times, identity) = changed.unwrap();
+        let stood = after.file.1.as_mut().unwrap();
+        stood.1 = modified;
+        stood.2.as_mut().unwrap().0 = times;
+        assert!(before != after);
+        // Nothing else tells them apart.
+        after.file.1.as_mut().unwrap().2.as_mut().unwrap().1 = identity;
+        assert!(before == after);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
