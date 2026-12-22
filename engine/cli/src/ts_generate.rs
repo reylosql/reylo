@@ -417,7 +417,7 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
                                         Ok((mut a, kept, after, again)) => {
                                             if a.diagnostics.is_empty() {
                                                 if let Ok(planned) = session.scans(&sql, &a, &mut lease).await {
-                                                    reylo_engine::scans::note(&mut a, &planned.scans, dialect.title());
+                                                    planned.note(&mut a, dialect.title());
                                                 }
                                             }
                                             let val = serde_json::to_value(&a).unwrap_or(Value::Null);

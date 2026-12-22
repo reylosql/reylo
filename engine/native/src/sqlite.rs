@@ -7,7 +7,7 @@
 
 use crate::Program;
 use crate::clients::rusqlite::{self as answers, Describe};
-use crate::scans::Planned;
+use crate::scans::{Finding, Planned, Report, Scope, SqliteChecks};
 use crate::{AnswerCache, Failure};
 use reylo_engine_core::api::Analysis;
 use reylo_engine_core::types::StatementKind;
@@ -39,7 +39,7 @@ impl Connection {
     /// SQLite found nothing wrong with it ([`plan`]), as each would be answered alone. They share a
     /// connection to the file, which parses its schema once, and which each statement takes through
     /// the checks of a new one ([`File::reopen`]), where the statement before left it ([`reusable`]).
-    fn run(&mut self, sql: &[&str], plans: bool) -> Vec<Result<(Analysis, Option<Planned>), Failure>> {
+    fn run(&mut self, sql: &[&str], plans: Option<Scope>) -> Vec<Result<(Analysis, Option<Report>), Failure>> {
         let mut kept = None;
         sql.iter()
             .map(|text| {
@@ -53,7 +53,7 @@ impl Connection {
     /// One statement's analysis, read through `kept` where it is given ([`File::reopen`]), and its
     /// plan where `plans` asks and SQLite found nothing wrong with it; with the connection it read
     /// through, where the next request may read through it too ([`reusable`]).
-    fn analyze(&mut self, kept: Option<Db>, sql: &str, plans: bool) -> (Result<(Analysis, Option<Planned>), Failure>, Option<Db>) {
+    fn analyze(&mut self, kept: Option<Db>, sql: &str, plans: Option<Scope>) -> (Result<(Analysis, Option<Report>), Failure>, Option<Db>) {
         let db = match self.file.reopen(kept) {
             Ok(db) => db,
             Err(e) => return (Err(Failure::Unreachable(e.to_string())), None),
@@ -62,7 +62,7 @@ impl Connection {
             Ok(analysis) => analysis,
             Err(e) => return (Err(Failure::Error(e.to_string())), None),
         };
-        let planned = (plans && analysis.diagnostics.is_empty()).then(|| plan(&db, &analysis));
+        let planned = plans.filter(|_| analysis.diagnostics.is_empty()).map(|scope| plan(&db, &analysis, scope));
         let next = reusable(&db, planned.is_some().then_some(&analysis)).then_some(db);
         (Ok((analysis, planned)), next)
     }
@@ -125,15 +125,25 @@ impl Lease {
     pub fn analyze(&mut self, session: &mut Session, sql: &str) -> Result<Analysis, Failure> {
         let kept = self.take(session);
         self.analyzed += 1;
-        let (result, next) = session.connection.analyze(kept, sql, false);
+        let (result, next) = session.connection.analyze(kept, sql, None);
         self.kept = next;
         result.map(|(analysis, _)| analysis)
     }
 
     /// The plan of the statement analyzed as `analysis`, as [`Session::scans`] answers it.
     pub fn scans(&mut self, session: &mut Session, analysis: &Analysis) -> Result<Planned, Failure> {
+        self.report(session, analysis, Scope::Statement).map(Report::into_plan)
+    }
+
+    /// The CLI asks SQLite which index serves each foreign key check in the program.
+    #[doc(hidden)]
+    pub fn scan_report(&mut self, session: &mut Session, analysis: &Analysis) -> Result<Report, Failure> {
+        self.report(session, analysis, Scope::WithKeys)
+    }
+
+    fn report(&mut self, session: &mut Session, analysis: &Analysis, scope: Scope) -> Result<Report, Failure> {
         let db = session.connection.file.reopen(self.take(session)).map_err(|e| Failure::Unreachable(e.to_string()))?;
-        let planned = plan(&db, analysis);
+        let planned = plan(&db, analysis, scope);
         self.kept = reusable(&db, Some(analysis)).then_some(db);
         Ok(planned)
     }
@@ -211,7 +221,13 @@ impl Session {
     /// its analysis and again for its plan. Internal to the CLI.
     #[doc(hidden)]
     pub fn analyze_window(&mut self, sql: &[&str]) -> Vec<Result<(Analysis, Option<Planned>), Failure>> {
-        self.connection.run(sql, true)
+        self.connection.run(sql, Some(Scope::Statement)).into_iter().map(|r| r.map(|(a, plan)| (a, plan.map(Report::into_plan)))).collect()
+    }
+
+    /// Like [`Session::analyze_window`], including the CLI's foreign key checks.
+    #[doc(hidden)]
+    pub fn analyze_window_with_reports(&mut self, sql: &[&str]) -> Vec<Result<(Analysis, Option<Report>), Failure>> {
+        self.connection.run(sql, Some(Scope::WithKeys))
     }
 
     /// Runs one catalog query on a new connection to this database file and returns its rows as JSON values.
@@ -319,22 +335,22 @@ fn failure(e: crate::HostError) -> Failure {
 /// (its own, and one for each trigger it fires and each foreign key action it takes), which
 /// `explain` lists without running them. A statement the SQLite here won't compile (one that calls
 /// a function only the app's driver has) is unchecked, with SQLite's error.
-fn plan(db: &Db, analysis: &Analysis) -> Planned {
-    match sqlite_scans(db, &analysis.rewritten.sql) {
-        Ok(scans) => Planned { scans, unchecked: None, reads: None },
+fn plan(db: &Db, analysis: &Analysis, scope: Scope) -> Report {
+    match sqlite_scans(db, &analysis.rewritten.sql, scope) {
+        Ok(scans) => Report { scans, ..Default::default() },
         Err(e) => {
             // The message alone: an input error's own text repeats the whole statement.
             let message = match e {
                 rusqlite::Error::SqlInputError { msg, .. } => msg,
                 other => other.to_string(),
             };
-            Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {message}")), reads: None }
+            Report { unchecked: Some(format!("with an error: {message}")), ..Default::default() }
         }
     }
 }
 
 /// [`plan`]'s scans, or SQLite's error.
-fn sqlite_scans(db: &Db, sql: &str) -> rusqlite::Result<Vec<crate::scans::Scan>> {
+fn sqlite_scans(db: &Db, sql: &str, scope: Scope) -> rusqlite::Result<Vec<Finding>> {
     // Its parameters, unbound, plan as nulls: the program is the same for any value.
     let nulls = |stmt: &rusqlite::Statement<'_>| rusqlite::params_from_iter(std::iter::repeat_n(rusqlite::types::Null, stmt.parameter_count()));
     let mut explain = db.prepare(&format!("explain {sql}"))?;
@@ -352,7 +368,7 @@ fn sqlite_scans(db: &Db, sql: &str) -> rusqlite::Result<Vec<crate::scans::Scan>>
     };
     let opened: std::collections::HashSet<(i64, i64)> = ops.iter().filter(|o| o.opcode == "OpenRead" || o.opcode == "OpenWrite").map(|o| (o.p3, o.p2)).collect();
     // A foreign key's check, in any program, is a loop that counts against the statement's keys.
-    let checks_keys = ops.iter().any(|o| o.opcode == "FkCounter");
+    let checks_keys = scope == Scope::WithKeys && ops.iter().any(|o| o.opcode == "FkCounter");
     crate::scans::sqlite_reading(&ops, automatic, || scan_catalog(db, &opened, checks_keys))
 }
 
@@ -364,8 +380,9 @@ fn sqlite_scans(db: &Db, sql: &str) -> rusqlite::Result<Vec<crate::scans::Scan>>
 /// each one's check where the programs open the table it refers to ([`key_lookup`]). Only the
 /// tables the program opens, by database and root page (`opened`), and their indexes and keys, are
 /// read.
-fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>, checks_keys: bool) -> rusqlite::Result<crate::scans::SqliteCatalog> {
-    let mut catalog = crate::scans::SqliteCatalog::default();
+fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>, checks_keys: bool) -> rusqlite::Result<SqliteChecks> {
+    let mut checks = SqliteChecks::default();
+    let catalog = &mut checks.catalog;
     let databases: Vec<(i64, String)> = db.prepare("select seq, name from pragma_database_list")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
     let index_columns = |index: &str, schema: &str| -> rusqlite::Result<Vec<String>> { db.prepare("select coalesce(name, '') from pragma_index_xinfo(?1, ?2) order by seqno")?.query_map([index, schema], |r| r.get(0))?.collect() };
     for (seq, schema) in databases {
@@ -412,10 +429,10 @@ fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>, checks_
                 let lookup = tables.iter().any(|t| t.eq_ignore_ascii_case(&references)).then(|| key_lookup(db, &schema, table, &columns, &references, &targets)).flatten();
                 crate::scans::SqliteKey { columns, references, lookup }
             });
-            catalog.foreign_keys.insert(table.clone(), keys.collect());
+            checks.foreign_keys.insert(table.clone(), keys.collect());
         }
     }
-    Ok(catalog)
+    Ok(checks)
 }
 
 /// Whether SQLite can look the rows of `child` that refer to a row of `parent` up by an index, as
@@ -495,7 +512,7 @@ impl Program for Sqlite {
         let first = requests.first()?;
         let c = self.connections.get_mut(&first["conn"].as_u64().unwrap_or(0))?;
         let sql: Vec<&str> = requests.iter().map(|request| request["sql"].as_str().unwrap_or_default()).collect();
-        Some(c.run(&sql, crate::plans(first)).into_iter().map(answered).collect())
+        Some(c.run(&sql, crate::plans(first).then_some(Scope::WithKeys)).into_iter().map(answered).collect())
     }
 
     async fn serve(&mut self, request: &Value) -> Option<Value> {
@@ -520,7 +537,7 @@ impl Program for Sqlite {
             }
             crate::Op::Run => match self.connections.get_mut(&id) {
                 None => closed(id),
-                Some(c) => answered(c.run(&[sql], crate::plans(request)).pop().expect("an analysis of the statement")),
+                Some(c) => answered(c.run(&[sql], crate::plans(request).then_some(Scope::WithKeys)).pop().expect("an analysis of the statement")),
             },
             crate::Op::Query => match self.connections.get(&id) {
                 None => closed(id),
@@ -563,11 +580,11 @@ impl Program for Sqlite {
 
 /// A `run`'s answer: the analysis, with a note for each table its plan reads whole, for the type
 /// check's hover; or why there is none.
-fn answered(result: Result<(Analysis, Option<Planned>), Failure>) -> Value {
+fn answered(result: Result<(Analysis, Option<Report>), Failure>) -> Value {
     match result {
         Ok((mut analysis, planned)) => {
             if let Some(planned) = planned {
-                crate::scans::note(&mut analysis, &planned.scans, "SQLite");
+                planned.note(&mut analysis, "SQLite");
             }
             json!({ "status": "analysis", "analysis": analysis })
         }
@@ -980,7 +997,7 @@ mod tests {
         )
         .unwrap();
         let read_on = |db: &Db, sql: &str| {
-            let mut found: Vec<String> = sqlite_scans(db, sql).unwrap().iter().map(|s| format!("{}{}: {}", s.table, s.foreign_key.as_ref().map_or(if s.join { " (join)".to_string() } else { String::new() }, |to| format!(" (key to {to})")), s.columns.join(", "))).collect();
+            let mut found: Vec<String> = sqlite_scans(db, sql, Scope::WithKeys).unwrap().iter().map(|s| format!("{}{}: {}", s.scan.table, s.foreign_key.as_ref().map_or(if s.scan.join { " (join)".to_string() } else { String::new() }, |to| format!(" (key to {to})")), s.scan.columns.join(", "))).collect();
             found.sort();
             found
         };
@@ -1185,7 +1202,7 @@ mod tests {
             db
         };
         let kept = |db: &Db| db.query_row("pragma cache_size", [], |r| r.get::<_, i64>(0)).unwrap() == 77;
-        let scans = |db: &Db| sqlite_scans(db, "select id from users where email = ?1").unwrap().len();
+        let scans = |db: &Db| sqlite_scans(db, "select id from users where email = ?1", Scope::WithKeys).unwrap().len();
         let db = marked(file.open().unwrap());
         assert_eq!(scans(&db), 1);
         // One unwritten since is given again.
@@ -1486,9 +1503,9 @@ mod tests {
             // What the window steps around: a PRAGMA's flag, set as SQLite prepares it, holds for
             // every later plan on the connection that prepared it.
             let db = File::new(path.to_str().unwrap()).open().unwrap();
-            assert_eq!(sqlite_scans(&db, "delete from orgs where id = ?1").unwrap().len(), 1);
-            sqlite_scans(&db, "pragma foreign_keys = off").unwrap();
-            assert_eq!(sqlite_scans(&db, "delete from orgs where id = ?1").unwrap().len(), 0);
+            assert_eq!(sqlite_scans(&db, "delete from orgs where id = ?1", Scope::WithKeys).unwrap().len(), 1);
+            sqlite_scans(&db, "pragma foreign_keys = off", Scope::WithKeys).unwrap();
+            assert_eq!(sqlite_scans(&db, "delete from orgs where id = ?1", Scope::WithKeys).unwrap().len(), 0);
             drop(db);
             let mut host = Host::open(&path);
             for plans in [true, false] {
@@ -1596,6 +1613,19 @@ mod tests {
             let mut app = Some(Db::open(&path).unwrap());
             app.as_ref().unwrap().execute_batch(&format!("{mode}{SCHEMA}")).unwrap();
             let open = || Session::open(path.to_str().unwrap(), &dir).unwrap();
+            // The host sees the same filter as before through a lease, a window or a
+            // fresh session. Only the CLI asks for the parent of a foreign key check.
+            let sql = statements[2];
+            let mut host = open();
+            let analysis = host.analyze(sql).unwrap();
+            let plan = host.scans(&analysis).unwrap();
+            assert_eq!(plan.scans[0].message("SQLite"), "SQLite reads every row of users: no index serves its filter on org_id");
+            assert_eq!(Lease::default().scans(&mut host, &analysis).unwrap(), plan);
+            assert_eq!(host.analyze_window(&[sql]).pop().unwrap().unwrap().1.unwrap(), plan);
+            let report = Lease::default().scan_report(&mut host, &analysis).unwrap();
+            assert_eq!(report.scans[0].foreign_key.as_deref(), Some("orgs"));
+            assert_eq!(host.analyze_window_with_reports(&[sql]).pop().unwrap().unwrap().1.unwrap(), report);
+            drop(host);
             let mut both = Both { leased: open(), lease: Lease::default(), alone: open() };
             let scans = |planned: &Planned| planned.scans.iter().map(|s| s.table.clone()).collect::<Vec<_>>();
             let mut rebuilt = None;

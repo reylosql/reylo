@@ -7,6 +7,7 @@
 //! the request that finds it closed.
 
 use crate::tls::{self, Check};
+use crate::scans::{Finding, PgCatalog, Planned, Report, Scope};
 use crate::{Failure, Program};
 use crate::clients::tokio_postgres::{self as answers, Describe, Prepared};
 use crate::{AnswerCache, HostError, HostErrorKind as Kind, ReplayError};
@@ -294,7 +295,7 @@ impl Driven {
 
     /// The catalog's word on the relations plans read ([`scan_catalog`]), or the server's reason
     /// for not giving it, which leaves those plans unchecked.
-    async fn plan_catalog(&self, relations: &[(String, String)]) -> Result<Result<crate::scans::PgCatalog, String>, HostError> {
+    async fn plan_catalog(&self, relations: &[(String, String)]) -> Result<Result<ScanCatalog, String>, HostError> {
         match scan_catalog(&self.client, relations).await {
             Ok(catalog) => Ok(Ok(catalog)),
             Err(e) => self.session_error(&e).map_or_else(|| Ok(Err(e.to_string())), Err),
@@ -341,7 +342,7 @@ struct Connection {
 /// each plan reads ([`WITNESS`]) shows that nothing has committed since it was read.
 #[derive(Default)]
 pub struct Known {
-    catalog: crate::scans::PgCatalog,
+    catalog: ScanCatalog,
     read: Vec<(String, String)>,
     witness: Option<String>,
     /// Whether a plan was read with no witness beside it: the server gives none, so the rest of
@@ -434,7 +435,7 @@ impl Connection {
     /// foreign keys each statement's writes run ([`Connection::key_checks`]). Without the catalog no
     /// candidate is confirmed, so none is reported. With `reads`, each plan's reads too
     /// ([`crate::reads`]), which a partial index of the catalog's is part of.
-    async fn scans(&mut self, statements: &[(&str, &Analysis)], reads: bool) -> Vec<Result<crate::scans::Planned, Value>> {
+    async fn scans(&mut self, statements: &[(&str, &Analysis)], reads: bool, scope: Scope) -> Vec<Result<Report, Value>> {
         let bounded = self.setup.is_some();
         let mut plans = Vec::with_capacity(statements.len());
         for (_, analysis) in statements {
@@ -456,15 +457,18 @@ impl Connection {
         for (plan, (sql, analysis)) in plans.into_iter().zip(statements) {
             out.push(match plan {
                 Err(failure) => Err(failure),
-                Ok(Plan::Unread(planned)) => Ok(planned),
+                Ok(Plan::Unread(planned)) => Ok(planned.into()),
                 Ok(Plan::Read(plan)) => match &mut catalog {
                     Ok(Ok(catalog)) => {
                         let placeholders = crate::scans::placeholders(sql, &analysis.rewritten);
-                        let reads = reads.then(|| crate::reads::postgres(&plan, &placeholders, catalog)).flatten();
-                        let mut planned = crate::scans::Planned { scans: crate::scans::postgres(&plan, &placeholders, catalog), unchecked: None, reads };
-                        self.key_checks(&mut planned, analysis, &plan, catalog, &mut relations).await.map(|()| planned)
+                        let reads = reads.then(|| crate::reads::postgres(&plan, &placeholders, &catalog.plan)).flatten();
+                        let mut report = Report::from(Planned { scans: crate::scans::postgres(&plan, &placeholders, &catalog.plan), unchecked: None, reads });
+                        match scope {
+                            Scope::Statement => Ok(report),
+                            Scope::WithKeys => self.key_checks(&mut report, analysis, &plan, catalog, &mut relations).await.map(|()| report),
+                        }
                     }
-                    Ok(Err(unread)) => Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with its indexes unread: {unread}")), reads: None }),
+                    Ok(Err(unread)) => Ok(Report { unchecked: Some(format!("with its indexes unread: {unread}")), ..Default::default() }),
                     Err(failure) => Err(failure.clone()),
                 },
             });
@@ -482,14 +486,14 @@ impl Connection {
     /// session can't plan as Postgres runs it, or that the server won't say anything of, leaves the
     /// statement unchecked, with its reason. A lock or a lost connection is the statement's, as on
     /// its own plan.
-    async fn key_checks(&mut self, planned: &mut crate::scans::Planned, analysis: &Analysis, plan: &Value, catalog: &mut crate::scans::PgCatalog, read: &mut Vec<(String, String)>) -> Result<(), Value> {
+    async fn key_checks(&mut self, planned: &mut Report, analysis: &Analysis, plan: &Value, catalog: &mut ScanCatalog, read: &mut Vec<(String, String)>) -> Result<(), Value> {
         let (deletes, updates, set) = reylo_engine_postgres::capabilities::changes(&analysis.rewritten.sql);
         let writes = crate::scans::postgres_writes(plan, deletes, updates);
         // With no row deleted or changed of a table a foreign key refers to, as the catalog of the
         // plan's tables says, no round.
         if writes.iter().all(|w| {
             let key = (w.schema.clone(), w.name.clone());
-            catalog.leading.contains_key(&key) && !catalog.referenced.contains(&key)
+            catalog.plan.leading.contains_key(&key) && !catalog.referenced.contains(&key)
         }) {
             return Ok(());
         }
@@ -545,9 +549,10 @@ impl Connection {
         for (key, plan) in keys.into_iter().zip(&plans) {
             match plan {
                 Ok(plan) => {
-                    let scan = crate::scans::Scan { table: key.table, alias: None, join: false, condition: None, columns: key.columns, foreign_key: Some(key.references) };
-                    if crate::scans::postgres_reads_whole(plan, catalog) && !planned.scans.contains(&scan) {
-                        planned.scans.push(scan);
+                    let scan = crate::scans::Scan { table: key.table, alias: None, join: false, condition: None, columns: key.columns };
+                    let finding = Finding { scan, foreign_key: Some(key.references) };
+                    if crate::scans::postgres_reads_whole(plan, &catalog.plan) && !planned.scans.contains(&finding) {
+                        planned.scans.push(finding);
                     }
                 }
                 Err(message) => {
@@ -564,14 +569,14 @@ impl Connection {
     /// anything else is sent, as when each statement is planned alone, and kept in `known` for the
     /// statements after it; then the checks of the foreign keys its writes run
     /// ([`Connection::key_checks`]).
-    async fn scan(&mut self, sql: &str, analysis: &Analysis, known: &mut Known) -> Result<crate::scans::Planned, Value> {
+    async fn scan(&mut self, sql: &str, analysis: &Analysis, known: &mut Known, scope: Scope) -> Result<Report, Value> {
         let bounded = self.setup.is_some();
         // Aurora DSQL's transactions are its own, so its snapshot shows nothing of another's.
         let asking = !known.unwitnessed && dsql_region_of(&self.url).is_none();
         let (plan, witness) = self.round(async |client, _, _| client.plan(analysis, bounded, asking).await.map_err(ReplayError::Host)).await?;
         let plan = match plan {
             Plan::Read(plan) => plan,
-            Plan::Unread(planned) => return Ok(planned),
+            Plan::Unread(planned) => return Ok(planned.into()),
         };
         // Something committed since the catalog was read, a schema change perhaps, or the session is
         // another's, or the server gives no witness: the plan reads all of its own.
@@ -586,12 +591,15 @@ impl Connection {
                     known.catalog.extend(catalog);
                     known.read.extend(missing);
                 }
-                Err(unread) => return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with its indexes unread: {unread}")), reads: None }),
+                Err(unread) => return Ok(Report { unchecked: Some(format!("with its indexes unread: {unread}")), ..Default::default() }),
             }
         }
         let placeholders = crate::scans::placeholders(sql, &analysis.rewritten);
-        let mut planned = crate::scans::Planned { scans: crate::scans::postgres(&plan, &placeholders, &known.catalog), unchecked: None, reads: crate::reads::postgres(&plan, &placeholders, &known.catalog) };
-        self.key_checks(&mut planned, analysis, &plan, &mut known.catalog, &mut known.read).await?;
+        let catalog = &known.catalog.plan;
+        let mut planned = Report::from(Planned { scans: crate::scans::postgres(&plan, &placeholders, catalog), unchecked: None, reads: crate::reads::postgres(&plan, &placeholders, catalog) });
+        if scope == Scope::WithKeys {
+            self.key_checks(&mut planned, analysis, &plan, &mut known.catalog, &mut known.read).await?;
+        }
         Ok(planned)
     }
 
@@ -676,10 +684,10 @@ impl Connection {
             }
         }
         let planned: Vec<usize> = (0..statements.len()).filter(|&at| statements[at].1 && analyses[at].as_ref().is_ok_and(|a| a.diagnostics.is_empty())).collect();
-        let scans = self.scans(&planned.iter().filter_map(|&at| Some((statements[at].0, analyses[at].as_ref().ok()?))).collect::<Vec<_>>(), false).await;
+        let scans = self.scans(&planned.iter().filter_map(|&at| Some((statements[at].0, analyses[at].as_ref().ok()?))).collect::<Vec<_>>(), false, Scope::WithKeys).await;
         for (at, planned) in planned.into_iter().zip(scans) {
             if let (Ok(analysis), Ok(planned)) = (&mut analyses[at], planned) {
-                crate::scans::note(analysis, &planned.scans, "Postgres");
+                planned.note(analysis, "Postgres");
             }
         }
         analyses
@@ -958,11 +966,24 @@ const KEYS_QUERY: &str = concat!(
     ORDER BY r.relname, c.relname, k.conname"
 );
 
+#[derive(Default)]
+struct ScanCatalog {
+    plan: PgCatalog,
+    referenced: std::collections::HashSet<(String, String)>,
+}
+
+impl ScanCatalog {
+    fn extend(&mut self, other: Self) {
+        self.plan.extend(other.plan);
+        self.referenced.extend(other.referenced);
+    }
+}
+
 /// The catalog's word on the relations a plan reads ([`crate::scans::PgCatalog`]): each one's
 /// partitioned table, the first column of each index on it, and whether a foreign key refers to it,
 /// by schema and name.
-async fn scan_catalog(client: &Client, relations: &[(String, String)]) -> Result<crate::scans::PgCatalog, tokio_postgres::Error> {
-    let mut catalog = crate::scans::PgCatalog::default();
+async fn scan_catalog(client: &Client, relations: &[(String, String)]) -> Result<ScanCatalog, tokio_postgres::Error> {
+    let mut catalog = ScanCatalog::default();
     if relations.is_empty() {
         return Ok(catalog);
     }
@@ -993,6 +1014,7 @@ async fn scan_catalog(client: &Client, relations: &[(String, String)]) -> Result
         if row.get::<_, bool>(9) {
             catalog.referenced.insert(key.clone());
         }
+        let catalog = &mut catalog.plan;
         if let (Some(schema), Some(root)) = (row.get::<_, Option<String>>(2), row.get::<_, Option<String>>(3)) {
             catalog.roots.insert(key.clone(), (schema, root));
         }
@@ -1076,14 +1098,27 @@ impl Session {
     /// The tables the statement `sql` reads every row of where an index could narrow the read, and
     /// each read its plan makes ([`Connection::scans`]).
     pub async fn scans(&mut self, sql: &str, analysis: &Analysis) -> Result<crate::scans::Planned, Failure> {
-        self.connection.scans(&[(sql, analysis)], true).await.pop().expect("a plan for the statement").map_err(|answer| Failure::of(&answer))
+        self.report(sql, analysis, None, Scope::Statement).await.map(Report::into_plan)
     }
 
     /// [`Session::scans`], the catalog `known` holds read only where the plan reads a relation it
     /// lacks, and what is read kept in it ([`Connection::scan`]). Internal to the CLI.
     #[doc(hidden)]
     pub async fn scans_known(&mut self, sql: &str, analysis: &Analysis, known: &mut Known) -> Result<crate::scans::Planned, Failure> {
-        self.connection.scan(sql, analysis, known).await.map_err(|answer| Failure::of(&answer))
+        self.report(sql, analysis, Some(known), Scope::Statement).await.map(Report::into_plan)
+    }
+
+    /// The CLI also plans the checks made by the statement's foreign key triggers.
+    #[doc(hidden)]
+    pub async fn scan_report(&mut self, sql: &str, analysis: &Analysis, known: Option<&mut Known>) -> Result<Report, Failure> {
+        self.report(sql, analysis, known, Scope::WithKeys).await
+    }
+
+    async fn report(&mut self, sql: &str, analysis: &Analysis, known: Option<&mut Known>, scope: Scope) -> Result<Report, Failure> {
+        match known {
+            Some(known) => self.connection.scan(sql, analysis, known, scope).await,
+            None => self.connection.scans(&[(sql, analysis)], true, scope).await.pop().expect("a plan for the statement"),
+        }.map_err(|answer| Failure::of(&answer))
     }
 
     /// The schema's fingerprint ([`Connection::schema`]).
@@ -2121,7 +2156,7 @@ mod tests {
                 // The notes' tenant stays, so the note tags' key, on it alone, is never checked.
                 cases.push((format!("delete from {s}.members where tenant_id = $1 and id = $2"), vec![]));
             }
-            let messages = |planned: &crate::scans::Planned| planned.scans.iter().map(|scan| scan.message("Postgres")).collect::<Vec<_>>();
+            let messages = |planned: &crate::scans::Report| planned.scans.iter().map(|scan| scan.message("Postgres")).collect::<Vec<_>>();
             for indexed in [false, true] {
                 if indexed {
                     setup.batch_execute(&format!("create index on {s}.children (user_id); create index on {s}.comments (post_id); create index on {s}.handles (handle); create index on {s}.codes (code); create index on {s}.events_2 (org_id); create index on {s}.stores (region_id); create index on {s}.retired_uses (retired_id); create index on {s}.gift_uses (gift_id); create index on {s}.flag_uses (flag_id)")).await.unwrap();
@@ -2132,10 +2167,14 @@ mod tests {
                     let analysis = session.analyze(sql).await.expect("analyzed");
                     assert!(analysis.diagnostics.is_empty(), "{sql}: {:?}", analysis.diagnostics);
                     let expected: &[String] = if indexed { &[] } else { found };
-                    let alone = session.scans(sql, &analysis).await.expect("planned");
+                    let alone = session.scan_report(sql, &analysis, None).await.expect("planned");
                     assert_eq!((messages(&alone).as_slice(), alone.unchecked.as_deref()), (expected, None), "{sql}");
-                    let windowed = session.scans_known(sql, &analysis, &mut known).await.expect("planned");
+                    let windowed = session.scan_report(sql, &analysis, Some(&mut known)).await.expect("planned");
                     assert_eq!(messages(&windowed), messages(&alone), "{sql}");
+                    let host = session.scans(sql, &analysis).await.unwrap();
+                    assert!(host.scans.is_empty() && host.unchecked.is_none(), "{sql}: {host:?}");
+                    assert_eq!(host.reads, alone.reads, "{sql}");
+                    assert_eq!(session.scans_known(sql, &analysis, &mut known).await.unwrap(), host, "{sql}");
                 }
             }
             // Postgres checks a key as its table's owner, with no row-level security: a role that
@@ -2156,7 +2195,8 @@ mod tests {
             let mut session = super::Session::open(&url).await.expect("the test server, as the role");
             let sql = format!("delete from {s}.users where id = $1");
             let analysis = session.analyze(&sql).await.expect("analyzed");
-            let planned = session.scans(&sql, &analysis).await.expect("planned");
+            let planned = session.scan_report(&sql, &analysis, None).await.expect("planned");
+            assert!(session.scans(&sql, &analysis).await.unwrap().unchecked.is_none());
             assert_eq!(messages(&planned), [key("children", "user_id", "users")]);
             assert_eq!(planned.unchecked.as_deref(), Some("for the foreign key from codes to users: connect as a role that can read codes without row-level security, such as its owner"));
             drop(session);

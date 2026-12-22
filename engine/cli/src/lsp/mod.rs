@@ -648,9 +648,9 @@ fn read(runtime: &tokio::runtime::Runtime, session: &mut Session, text: &str, re
                 plan = Plan::Done;
                 match runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.scans(text, &analysis, &mut crate::analyze::Lease::default())).await }) {
                     Ok(Ok(planned)) => {
-                        for scan in &planned.scans {
-                            let (start, end) = crate::scans::located(crate::scans::grammar(name), text, scan);
-                            let mut warning = diagnostic(text, &lines, start, end, &scan.message(name.title()), None);
+                        for finding in &planned.scans {
+                            let (start, end) = crate::scans::located(crate::scans::grammar(name), text, finding);
+                            let mut warning = diagnostic(text, &lines, start, end, &finding.message(name.title()), None);
                             warning["severity"] = json!(2);
                             found.push(warning);
                         }

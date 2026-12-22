@@ -343,6 +343,12 @@ fn a_table_read_whole_where_an_index_could_narrow_it_is_a_warning_on_its_name() 
     let warning = found.as_array().unwrap().iter().find(|d| d["message"].as_str().unwrap().contains("reads every row")).unwrap().clone();
     assert_eq!(warning["severity"], 2, "{found}");
     assert_eq!(warning["range"], json!({ "start": { "line": 0, "character": 15 }, "end": { "line": 0, "character": 20 } }));
+    // The scan is of posts, but the statement names only the referenced table.
+    client.change(&uri, 2, "delete from users where id = :id");
+    let found = client.wait_for(&uri, "SQLite reads every row of posts: no index serves its foreign key to users on user_id");
+    let key = found.as_array().unwrap().iter().find(|d| d["message"].as_str().unwrap().contains("foreign key to users")).unwrap();
+    assert_eq!(key["severity"], 2, "{found}");
+    assert_eq!(key["range"], json!({ "start": { "line": 0, "character": 12 }, "end": { "line": 0, "character": 17 } }));
     client.finish();
 }
 

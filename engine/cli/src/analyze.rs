@@ -4,7 +4,7 @@
 //! types, or its Rust module for sqlx.
 
 use reylo_engine::project::{self, Project};
-use reylo_engine::scans::Planned;
+use reylo_engine::scans::Report;
 use reylo_engine_core::api::{utf16_offset, Analysis};
 use reylo_engine_core::dialect::Dialect;
 use reylo_engine_core::types::{Cardinality, DialectVersion, Diagnostic, Kind, ResultRows, StatementDescriptor};
@@ -153,11 +153,11 @@ impl Session {
     /// the sort key a table's parts are stored in, and reading every part is the ordinary plan of an
     /// analytic query there, not a missing index. SQL Server's plans aren't read yet ([`crate::lint`]
     /// says so). SQLite reads the file through `lease`'s connection ([`Lease`]).
-    pub(crate) async fn scans(&mut self, sql: &str, analysis: &Analysis, lease: &mut Lease) -> Result<reylo_engine::scans::Planned, Failure> {
+    pub(crate) async fn scans(&mut self, sql: &str, analysis: &Analysis, lease: &mut Lease) -> Result<Report, Failure> {
         match self {
-            Session::Postgres(s) => s.scans(sql, analysis).await,
-            Session::Mysql(s) => s.scans(analysis).await,
-            Session::Sqlite(s) => lease.scans(s, analysis),
+            Session::Postgres(s) => s.scan_report(sql, analysis, None).await,
+            Session::Mysql(s) => s.scans(analysis).await.map(Report::from),
+            Session::Sqlite(s) => lease.scan_report(s, analysis),
             Session::Clickhouse(_) | Session::Sqlserver(_) => Ok(Default::default()),
         }
     }
@@ -593,14 +593,14 @@ pub(crate) async fn check(session: &mut Session, sql: &str, version: &DialectVer
 /// Only adjacent inputs on the same session can share a window. A pass owns it, not the session:
 /// a watch never carries pending output across a save. Postgres's plans still run one at a time,
 /// in file order, each reading the catalog of the tables it reads at once, but of those no plan
-/// before it in the window read (`reylo_engine::postgres::Session::scans_known`); SQLite's come
+/// before it in the window read (`reylo_engine::postgres::Session::scan_report`); SQLite's come
 /// with the window, whose statements share a connection to the file where they can
-/// (`reylo_engine::sqlite::Session::analyze_window`).
+/// (`reylo_engine::sqlite::Session::analyze_window_with_reports`).
 #[derive(Default)]
 pub(crate) struct Window {
-    slots: std::vec::IntoIter<Option<Result<(Analysis, Option<Planned>), Failure>>>,
+    slots: std::vec::IntoIter<Option<Result<(Analysis, Option<Report>), Failure>>>,
     /// The plan the window made of the statement checked last, which [`Window::scans`] answers with.
-    planned: Option<Planned>,
+    planned: Option<Report>,
     /// The catalog the window's Postgres plans read.
     known: reylo_engine::postgres::Known,
 }
@@ -615,7 +615,7 @@ impl Window {
             let sql: Vec<_> = target.inputs[at..].iter().take(reylo_engine::WINDOW).take_while(|i| target.database(i).key == database.key).map(|i| i.sql.as_str()).collect();
             let slots: Vec<_> = match session {
                 Session::Postgres(pg) if sql.len() > 1 => pg.analyze_window(&sql).await.into_iter().map(|slot| slot.map(|result| result.map(|analysis| (analysis, None)))).collect(),
-                Session::Sqlite(sqlite) => sqlite.analyze_window(&sql).into_iter().map(Some).collect(),
+                Session::Sqlite(sqlite) => sqlite.analyze_window_with_reports(&sql).into_iter().map(Some).collect(),
                 _ => Vec::new(),
             };
             self.slots = slots.into_iter();
@@ -632,10 +632,10 @@ impl Window {
 
     /// The plan of the statement checked last: the window's, where it made one, else the session's
     /// of `sql` ([`Session::scans`]).
-    pub(crate) async fn scans(&mut self, session: &mut Session, sql: &str, analysis: &Analysis) -> Result<Planned, Failure> {
+    pub(crate) async fn scans(&mut self, session: &mut Session, sql: &str, analysis: &Analysis) -> Result<Report, Failure> {
         match (self.planned.take(), session) {
             (Some(planned), _) => Ok(planned),
-            (None, Session::Postgres(pg)) => pg.scans_known(sql, analysis, &mut self.known).await,
+            (None, Session::Postgres(pg)) => pg.scan_report(sql, analysis, Some(&mut self.known)).await,
             (None, session) => session.scans(sql, analysis, &mut Lease::default()).await,
         }
     }
