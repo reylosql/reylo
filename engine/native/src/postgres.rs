@@ -872,16 +872,32 @@ macro_rules! key_changed {
     };
 }
 
+/// Whether the key `k` has a trigger on the table it refers to for the event `$event` (`8` a delete,
+/// `16` an update, of `pg_trigger.tgtype`) that fires in a session whose replication role is the
+/// default: one enabled for it (`O`) or always (`A`) ([`KEYS_QUERY`]).
+macro_rules! key_fires {
+    ($event:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t WHERE t.tgconstraint OPERATOR(pg_catalog.=) k.oid AND t.tgrelid OPERATOR(pg_catalog.=) k.confrelid \
+              AND (t.tgtype OPERATOR(pg_catalog.&) '", $event, "'::pg_catalog.int2) OPERATOR(pg_catalog.<>) '0'::pg_catalog.int2 \
+              AND t.tgenabled OPERATOR(pg_catalog.=) ANY ('{O,A}'::pg_catalog.\"char\"[]))"
+        )
+    };
+}
+
 /// The foreign keys whose checks a statement's writes run, `$1` to `$5` naming each table it writes
 /// by schema and name, and saying whether it may delete its rows, whether it may change them and
-/// whether its updates may set any column, and `$6` the columns its updates set (`*` for any). A key is checked where a row of the table it
-/// references is deleted, or has a column of the key changed: one the update sets, or one stored and
-/// generated from a column it sets. Postgres checks it in the triggers it gives the referenced table
-/// for the key, so a key with none, as one `NOT ENFORCED`, or with them disabled, is never checked. A
-/// partitioned table's key is copied onto each partition, and each copy has triggers of its own: a
-/// copy is checked as the key it was copied from, read once. A key's action writes its own table in
-/// turn, whose keys are checked as well: a cascade deletes its rows, and `SET NULL`, `SET DEFAULT` and
-/// an update's cascade change its key.
+/// whether its updates may set any column, and `$6` the columns its updates set (`*` for any). A
+/// key is checked where a row of the table it references is deleted, or has a column of the key
+/// changed: one the update sets, or one stored and generated from a column it sets. Postgres checks
+/// it in the triggers it gives the referenced table for the key, one for its deletes and one for its
+/// updates, so a key whose trigger for the write is missing, as a `NOT ENFORCED` key's, or doesn't
+/// fire in an ordinary session, is never checked by it ([`key_fires`]). A partitioned table's key is
+/// copied onto each partition, and each copy has triggers of its own: a copy is checked as the key
+/// it was copied from, read once. A key's action writes its own table in turn, whose keys are
+/// checked as well: a cascade deletes its rows, and `SET NULL`, `SET DEFAULT` and an update's cascade
+/// change its key, a delete's `SET NULL (…)` and `SET DEFAULT (…)` only the columns they name, which
+/// Postgres keeps from 15 on (`confdelsetcols`, read from the row as JSON, which before 15 has none).
 ///
 /// Each key comes with the query `RI_FKey_noaction_del` in `ri_triggers.c` runs for a row, written
 /// as it writes it: the key's table read `ONLY` unless partitioned, and for each column the key's
@@ -901,18 +917,18 @@ const KEYS_QUERY: &str = concat!(
     declared(oid, root) AS (SELECT k.oid, k.oid FROM pg_catalog.pg_constraint k \
         WHERE k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" AND k.conparentid OPERATOR(pg_catalog.=) '0'::pg_catalog.oid \
       UNION ALL SELECT k.oid, d.root FROM pg_catalog.pg_constraint k JOIN declared d ON k.conparentid OPERATOR(pg_catalog.=) d.oid), \
-    fk(root, confrelid, confkey) AS (SELECT d.root, k.confrelid, k.confkey FROM pg_catalog.pg_constraint k JOIN declared d ON d.oid OPERATOR(pg_catalog.=) k.oid \
-      WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t WHERE t.tgconstraint OPERATOR(pg_catalog.=) k.oid AND t.tgrelid OPERATOR(pg_catalog.=) k.confrelid \
-        AND t.tgenabled OPERATOR(pg_catalog.<>) 'D'::pg_catalog.\"char\")), \
+    fk(root, confrelid, confkey, on_delete, on_update) AS (SELECT d.root, k.confrelid, k.confkey, ", key_fires!("8"), ", ", key_fires!("16"), " \
+      FROM pg_catalog.pg_constraint k JOIN declared d ON d.oid OPERATOR(pg_catalog.=) k.oid), \
     write(oid, deletes, updates, cols) AS ( \
       SELECT top.oid, top.deletes, top.updates, CASE WHEN top.wide OR '*'::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($6::pg_catalog.text[]) THEN NULL \
         ELSE ARRAY(SELECT a.attnum FROM pg_catalog.pg_attribute a WHERE a.attrelid OPERATOR(pg_catalog.=) top.oid AND a.attname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($6::pg_catalog.text[])) END FROM top \
       UNION SELECT r.conrelid, v.deletes, v.updates, v.cols FROM write w JOIN fk k ON k.confrelid OPERATOR(pg_catalog.=) w.oid \
         JOIN pg_catalog.pg_constraint r ON r.oid OPERATOR(pg_catalog.=) k.root \
         CROSS JOIN LATERAL (VALUES \
-          (w.deletes AND r.confdeltype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\", true, false, '{}'::pg_catalog.int2[]), \
-          (w.deletes AND r.confdeltype OPERATOR(pg_catalog.=) ANY ('{n,d}'::pg_catalog.\"char\"[]), false, true, r.conkey), \
-          (", key_changed!("k"), " AND r.confupdtype OPERATOR(pg_catalog.=) ANY ('{c,n,d}'::pg_catalog.\"char\"[]), false, true, r.conkey)) AS v(acts, deletes, updates, cols) \
+          (w.deletes AND k.on_delete AND r.confdeltype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\", true, false, '{}'::pg_catalog.int2[]), \
+          (w.deletes AND k.on_delete AND r.confdeltype OPERATOR(pg_catalog.=) ANY ('{n,d}'::pg_catalog.\"char\"[]), false, true, \
+            COALESCE(NULLIF(ARRAY(SELECT x::pg_catalog.int2 FROM pg_catalog.jsonb_array_elements_text(NULLIF(pg_catalog.to_jsonb(r) OPERATOR(pg_catalog.->) 'confdelsetcols'::pg_catalog.text, 'null'::pg_catalog.jsonb)) AS x), '{}'::pg_catalog.int2[]), r.conkey)), \
+          (k.on_update AND ", key_changed!("k"), " AND r.confupdtype OPERATOR(pg_catalog.=) ANY ('{c,n,d}'::pg_catalog.\"char\"[]), false, true, r.conkey)) AS v(acts, deletes, updates, cols) \
         WHERE v.acts) \
     SELECT r.relname::pg_catalog.text, c.relname::pg_catalog.text, \
       ARRAY(SELECT a.attname::pg_catalog.text FROM pg_catalog.unnest(k.conkey) WITH ORDINALITY AS u(n, i) \
@@ -934,7 +950,8 @@ const KEYS_QUERY: &str = concat!(
     FROM pg_catalog.pg_constraint k \
     JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) k.conrelid JOIN pg_catalog.pg_namespace cn ON cn.oid OPERATOR(pg_catalog.=) c.relnamespace \
     JOIN pg_catalog.pg_class r ON r.oid OPERATOR(pg_catalog.=) k.confrelid \
-    WHERE k.oid OPERATOR(pg_catalog.=) ANY (ARRAY(SELECT f.root FROM write w JOIN fk f ON f.confrelid OPERATOR(pg_catalog.=) w.oid WHERE w.deletes OR ", key_changed!("f"), ")) \
+    WHERE k.oid OPERATOR(pg_catalog.=) ANY (ARRAY(SELECT f.root FROM write w JOIN fk f ON f.confrelid OPERATOR(pg_catalog.=) w.oid \
+      WHERE w.deletes AND f.on_delete OR f.on_update AND ", key_changed!("f"), ")) \
     ORDER BY r.relname, c.relname, k.conname"
 );
 
@@ -2037,6 +2054,7 @@ mod tests {
                      create table gifts (id int8 primary key); create table gift_uses (id int8 primary key, gift_id int8 references gifts on update cascade); \
                      create view open_gifts as select * from gifts; \
                      create rule gifts_reissued as on delete to open_gifts do instead update gifts set id = -id where id = old.id; \
+                     create table flags (id int8 primary key); create table flag_uses (id int8 primary key, flag_id int8 references flags); \
                      create view people as select id as uid, email, handle from users"
                 ))
                 .await
@@ -2046,9 +2064,31 @@ mod tests {
             if enforces {
                 setup.batch_execute(&format!("create table {s}.unchecked (id int8 primary key, user_id int8 references {s}.users not enforced)")).await.unwrap();
             }
+            // A key whose trigger for deletes is disabled, which still checks its updates.
+            setup
+                .batch_execute(&format!(
+                    "do $$ declare t name; begin select tgname into t from pg_catalog.pg_trigger where tgrelid = '{s}.flags'::regclass and tgfoid = '\"RI_FKey_noaction_del\"'::regproc; \
+                     execute format('alter table {s}.flags disable trigger %I', t); end $$"
+                ))
+                .await
+                .unwrap();
+            // A delete's `SET NULL (…)`, from Postgres 15 on, changes only the columns it names.
+            let partial = setup.query_one("select current_setting('server_version_num')::int >= 150000", &[]).await.unwrap().get::<_, bool>(0);
+            if partial {
+                setup
+                    .batch_execute(&format!(
+                        "create table {s}.members (tenant_id int8, id int8, primary key (tenant_id, id)); \
+                         create table {s}.notes (id int8 primary key, tenant_id int8 unique, author_id int8, foreign key (tenant_id, author_id) references {s}.members on delete set null (author_id)); \
+                         create table {s}.note_tags (id int8 primary key, tenant_id int8 references {s}.notes (tenant_id))"
+                    ))
+                    .await
+                    .unwrap();
+            }
             let key = |table: &str, columns: &str, references: &str| format!("Postgres reads every row of {table}: no index serves its foreign key to {references} on {columns}");
             let deleted = vec![key("comments", "post_id", "posts"), key("children", "user_id", "users"), key("codes", "code", "users"), key("handles", "handle", "users")];
-            let cases: Vec<(String, Vec<String>)> = vec![
+            let mut cases: Vec<(String, Vec<String>)> = vec![
+                (format!("delete from {s}.flags where id = $1"), vec![]),
+                (format!("update {s}.flags set id = $1 where id = $2"), vec![key("flag_uses", "flag_id", "flags")]),
                 // Every key referring to the table, the one a partial index on the key serves and
                 // the indexed one aside, and the key of the table a cascade deletes from.
                 (format!("delete from {s}.users where id = $1"), deleted.clone()),
@@ -2074,10 +2114,14 @@ mod tests {
                 (format!("delete from {s}.regions where id = $1"), vec![key("stores", "region_id", "regions")]),
                 (format!("delete from {s}.regions_a2 where id = $1"), vec![key("stores", "region_id", "regions")]),
             ];
+            if partial {
+                // The notes' tenant stays, so the note tags' key, on it alone, is never checked.
+                cases.push((format!("delete from {s}.members where tenant_id = $1 and id = $2"), vec![]));
+            }
             let messages = |planned: &crate::scans::Planned| planned.scans.iter().map(|scan| scan.message("Postgres")).collect::<Vec<_>>();
             for indexed in [false, true] {
                 if indexed {
-                    setup.batch_execute(&format!("create index on {s}.children (user_id); create index on {s}.comments (post_id); create index on {s}.handles (handle); create index on {s}.codes (code); create index on {s}.events_2 (org_id); create index on {s}.stores (region_id); create index on {s}.retired_uses (retired_id); create index on {s}.gift_uses (gift_id)")).await.unwrap();
+                    setup.batch_execute(&format!("create index on {s}.children (user_id); create index on {s}.comments (post_id); create index on {s}.handles (handle); create index on {s}.codes (code); create index on {s}.events_2 (org_id); create index on {s}.stores (region_id); create index on {s}.retired_uses (retired_id); create index on {s}.gift_uses (gift_id); create index on {s}.flag_uses (flag_id)")).await.unwrap();
                 }
                 let mut session = super::Session::open(&base).await.expect("the test server");
                 let mut known = super::Known::default();
