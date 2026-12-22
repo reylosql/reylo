@@ -21,7 +21,9 @@ pub(crate) struct File {
 struct Statement {
     kind: Kind,
     /// The one table whose every row it takes, in whatever order and so by whatever scan ([`copied`]).
-    copies: Option<String>,
+    copies: Option<Name>,
+    /// Every table it names, once for each time.
+    mentions: Vec<Name>,
     /// The line of the file it starts on.
     line: usize,
 }
@@ -36,8 +38,8 @@ enum Kind {
     /// as one written with a new column that has no value yet doesn't.
     Alter { checks_keys: bool },
     /// Rows written or a query: it reads the tables of these names to the end, the one it writes to and
-    /// those in its own `from`, each named nowhere else in it.
-    Rows(Vec<String>),
+    /// those in its own `from`.
+    Rows(Vec<Name>),
     /// A block or a call, whose own statements aren't seen, only what they left.
     Block,
     /// A table given a partition, whose reads the parse tells: one Postgres may skip.
@@ -45,6 +47,19 @@ enum Kind {
     /// Tables emptied, and the ones that reference them where it cascades: each gets new storage, and its
     /// indexes are built again on no row.
     Truncate,
+}
+
+/// A table as a statement writes it, with a schema or without.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Name {
+    schema: String,
+    name: String,
+}
+
+impl Name {
+    fn of(r: &RangeVar) -> Name {
+        Name { schema: r.schemaname.clone(), name: r.relname.clone() }
+    }
 }
 
 /// The transaction as a statement left it.
@@ -74,8 +89,21 @@ struct Made {
 struct Held {
     /// Whether its reads are blocked too.
     reads_too: bool,
-    /// Its name now, and its partitioned table's.
-    names: Vec<String>,
+    /// Its own name now, and its partitioned table's, each with whether it is the table that name means
+    /// with no schema.
+    known_as: Vec<(Name, bool)>,
+}
+
+impl Held {
+    fn is(&self, written: &Name) -> bool {
+        self.known_as.iter().any(|(own, visible)| own.name == written.name && if written.schema.is_empty() { *visible } else { own.schema == written.schema })
+    }
+
+    /// Whether a statement reads it as one of `names`, tables it takes whole, and names it nowhere else:
+    /// a query inside it may stop short, and its scans count as the table's too.
+    fn is_read_as<'a>(&self, names: impl IntoIterator<Item = &'a Name>, statement: &Statement) -> bool {
+        names.into_iter().any(|name| self.is(name)) && statement.mentions.iter().filter(|name| self.is(name)).count() == 1
+    }
 }
 
 /// A table whose writes wait while a statement reads every row of `read`: itself, or the child of a
@@ -124,7 +152,7 @@ with held as materialized (
   from looked h join pg_catalog.pg_constraint c on c.conrelid = h.o where c.contype in ('c', 'f')
 )
 select pg_catalog.set_config($1, pg_catalog.json_build_object(
-  'held', (select pg_catalog.json_object_agg(h.o::text, pg_catalog.json_build_array(h.m = 5, c.relname, r.relname)) from held h join pg_catalog.pg_class c on c.oid = h.o join pg_catalog.pg_class r on r.oid = coalesce(pg_catalog.pg_partition_root(h.o)::oid, h.o) where h.m > 1),
+  'held', (select pg_catalog.json_object_agg(h.o::text, pg_catalog.json_build_array(h.m = 5, (select n.nspname from pg_catalog.pg_namespace n where n.oid = c.relnamespace), c.relname, pg_catalog.pg_table_is_visible(c.oid), (select n.nspname from pg_catalog.pg_namespace n where n.oid = r.relnamespace), r.relname, pg_catalog.pg_table_is_visible(r.oid))) from held h join pg_catalog.pg_class c on c.oid = h.o join pg_catalog.pg_class r on r.oid = coalesce(pg_catalog.pg_partition_root(h.o)::oid, h.o) where h.m > 1),
   'scans', (select pg_catalog.json_object_agg(o::text, pg_catalog.json_build_array(whole, keyed)) from scans where whole + keyed > 0),
   'made', (select pg_catalog.json_agg(pg_catalog.json_build_array(o, t::text, p, v, c)) from made),
   'columns', (select pg_catalog.json_object_agg(c.oid::text, c.relnatts) from looked h join pg_catalog.pg_class c on c.oid = h.o),
@@ -153,14 +181,13 @@ impl File {
                 if node(raw) && stmts.peek().is_some_and(|next| node(next)) {
                     continue;
                 }
-                let mut kind = raw.stmt.as_ref().and_then(|s| s.node.as_ref()).map_or(Kind::Block, kind);
-                let mut copies = None;
-                if let Kind::Rows(names) = &mut kind {
-                    let tree = serde_json::to_value(&raw.stmt).unwrap_or_default();
-                    names.retain(|name| times_named(&tree, name) == 1);
-                    copies = raw.stmt.as_ref().and_then(|s| s.node.as_ref()).and_then(query_of).and_then(copied).filter(|name| names.contains(name));
+                let kind = raw.stmt.as_ref().and_then(|s| s.node.as_ref()).map_or(Kind::Block, kind);
+                let (mut copies, mut mentions) = (None, Vec::new());
+                if let Kind::Rows(_) = kind {
+                    mentioned(&serde_json::to_value(&raw.stmt).unwrap_or_default(), &mut mentions);
+                    copies = raw.stmt.as_ref().and_then(|s| s.node.as_ref()).and_then(query_of).and_then(copied);
                 }
-                statements.push(Statement { kind, copies, line: sql[..at].matches('\n').count() });
+                statements.push(Statement { kind, copies, mentions, line: sql[..at].matches('\n').count() });
                 noted.push_str(&format!("{}\n", note(statements.len())));
             }
             noted.push_str("deallocate reylo_note;\n");
@@ -216,7 +243,7 @@ impl File {
             }).collect();
             for table in after.held.keys() {
                 let (whole, keyed) = scanned(table);
-                let copied = || before.held.get(table).is_some_and(|h| statement.copies.as_ref().is_some_and(|name| h.names.contains(name)));
+                let copied = || before.held.get(table).is_some_and(|h| h.is_read_as(&statement.copies, statement));
                 if !whole && !(keyed && copied()) {
                     continue;
                 }
@@ -225,7 +252,7 @@ impl File {
                 match &statement.kind {
                     Kind::Alter { .. } | Kind::Partition | Kind::Truncate => {}
                     Kind::Schema => wait(table, table, &|_| true),
-                    Kind::Rows(names) => wait(table, table, &|locked| for_it || locked.is_some_and(|h| h.names.iter().any(|n| names.contains(n)))),
+                    Kind::Rows(names) => wait(table, table, &|locked| for_it || locked.is_some_and(|h| h.is_read_as(names, statement))),
                     Kind::Block => wait(table, table, &|_| for_it),
                 }
             }
@@ -261,7 +288,7 @@ fn writes_out(node: &N) -> bool {
 }
 
 fn kind(node: &N) -> Kind {
-    let of = |r: &Option<RangeVar>| r.iter().map(|r| r.relname.clone()).collect::<Vec<_>>();
+    let of = |r: &Option<RangeVar>| r.iter().map(Name::of).collect::<Vec<_>>();
     match node {
         N::DoStmt(_) | N::CallStmt(_) | N::ExecuteStmt(_) | N::ExplainStmt(_) => Kind::Block,
         N::SelectStmt(_) | N::InsertStmt(_) | N::CreateTableAsStmt(_) => Kind::Rows(query_of(node).map(queried).unwrap_or_default()),
@@ -300,13 +327,18 @@ fn checks_key(cmd: &syntax::postgres::protobuf::AlterTableCmd) -> bool {
     }
 }
 
-/// How many times a statement names the table `name`: once where it is read as a whole, and again in a
-/// query inside it that may stop short, whose scans count as the table's too.
-fn times_named(tree: &serde_json::Value, name: &str) -> usize {
+/// The tables a statement's tree names, each time it does.
+fn mentioned(tree: &serde_json::Value, names: &mut Vec<Name>) {
     match tree {
-        serde_json::Value::Object(o) => usize::from(o.get("relname").and_then(|r| r.as_str()) == Some(name)) + o.values().map(|v| times_named(v, name)).sum::<usize>(),
-        serde_json::Value::Array(a) => a.iter().map(|v| times_named(v, name)).sum(),
-        _ => 0,
+        serde_json::Value::Object(o) => {
+            let written = |key: &str| o.get(key).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            if !written("relname").is_empty() {
+                names.push(Name { schema: written("schemaname"), name: written("relname") });
+            }
+            o.values().for_each(|v| mentioned(v, names));
+        }
+        serde_json::Value::Array(a) => a.iter().for_each(|v| mentioned(v, names)),
+        _ => {}
     }
 }
 
@@ -324,12 +356,12 @@ fn query_of(node: &N) -> Option<&SelectStmt> {
 /// The one table a query takes every row of: named alone in its `from`, with no filter, no limit and
 /// nothing that makes one row of many. A function or a query among its columns could, so one with either
 /// is left out.
-fn copied(s: &SelectStmt) -> Option<String> {
+fn copied(s: &SelectStmt) -> Option<Name> {
     let narrows = s.where_clause.is_some() || s.limit_count.is_some() || s.limit_offset.is_some() || s.having_clause.is_some() || s.with_clause.is_some();
     let groups = [&s.distinct_clause, &s.group_clause, &s.window_clause, &s.values_lists].iter().any(|clause| !clause.is_empty());
     let calls = |clause: &Vec<Node>| serde_json::to_value(clause).map_or(true, |tree| names_a(&tree, &["FuncCall", "SubLink"]));
     let [Node { node: Some(N::RangeVar(table)) }] = s.from_clause.as_slice() else { return None };
-    (!narrows && !groups && s.larg.is_none() && !calls(&s.target_list) && !calls(&s.sort_clause)).then(|| table.relname.clone())
+    (!narrows && !groups && s.larg.is_none() && !calls(&s.target_list) && !calls(&s.sort_clause)).then(|| Name::of(table))
 }
 
 /// Whether a tree holds a node of one of these kinds.
@@ -343,20 +375,20 @@ fn names_a(tree: &serde_json::Value, kinds: &[&str]) -> bool {
 
 /// The tables a query's own `from` names, both sides of a union's; none under a limit, which may stop
 /// it short.
-fn queried(s: &SelectStmt) -> Vec<String> {
+fn queried(s: &SelectStmt) -> Vec<Name> {
     if s.limit_count.is_some() {
         return vec![];
     }
     [&s.larg, &s.rarg].into_iter().flatten().flat_map(|side| queried(side)).chain(joined(&s.from_clause)).collect()
 }
 
-fn joined(items: &[Node]) -> Vec<String> {
+fn joined(items: &[Node]) -> Vec<Name> {
     items.iter().flat_map(from).collect()
 }
 
-fn from(item: &Node) -> Vec<String> {
+fn from(item: &Node) -> Vec<Name> {
     match &item.node {
-        Some(N::RangeVar(r)) => vec![r.relname.clone()],
+        Some(N::RangeVar(r)) => vec![Name::of(r)],
         Some(N::JoinExpr(j)) => [&j.larg, &j.rarg].into_iter().flatten().flat_map(|side| from(side)).collect(),
         _ => vec![],
     }
@@ -367,9 +399,10 @@ impl Note {
         let json: serde_json::Value = serde_json::from_str(text).ok()?;
         let object = |key: &str| json.get(key).and_then(|v| v.as_object()).into_iter().flatten();
         let string = |v: &serde_json::Value, k: usize| Some(v.get(k)?.as_str()?.to_string());
+        let known = |v: &serde_json::Value, k: usize| Some((Name { schema: string(v, k)?, name: string(v, k + 1)? }, v.get(k + 2)?.as_bool()?));
         let count = |v: &serde_json::Value, k: usize| v.get(k).and_then(|n| n.as_u64()).unwrap_or(0);
         Some(Note {
-            held: object("held").filter_map(|(table, h)| Some((table.clone(), Held { reads_too: h.get(0)?.as_bool()?, names: vec![string(h, 1)?, string(h, 2)?] }))).collect(),
+            held: object("held").filter_map(|(table, h)| Some((table.clone(), Held { reads_too: h.get(0)?.as_bool()?, known_as: vec![known(h, 1)?, known(h, 4)?] }))).collect(),
             scans: object("scans").map(|(table, n)| (table.clone(), (count(n, 0), count(n, 1)))).collect(),
             made: json
                 .get("made")
@@ -391,7 +424,7 @@ mod tests {
     /// Each made as `(oid, table, parent, valid, column)`; both tables have three columns.
     fn at(held: &[(&str, bool)], scans: &[(&str, (u64, u64))], made: &[(&str, &str, &str, bool, u64)]) -> Note {
         Note {
-            held: held.iter().map(|(t, a)| (t.to_string(), Held { reads_too: *a, names: vec![if *t == "1" { "t" } else { "u" }.into()] })).collect(),
+            held: held.iter().map(|(t, a)| (t.to_string(), Held { reads_too: *a, known_as: vec![(Name { schema: "public".into(), name: if *t == "1" { "t" } else { "u" }.into() }, true)] })).collect(),
             scans: scans.iter().map(|(t, n)| (t.to_string(), *n)).collect(),
             made: made.iter().map(|(o, t, p, valid, column)| (o.to_string(), Made { table: t.to_string(), parent: Some(p.to_string()).filter(|p| !p.is_empty()), valid: *valid, column: *column })).collect(),
             columns: ["1", "2", "3"].map(|t| (t.to_string(), 3)).into(),
@@ -446,7 +479,7 @@ mod tests {
     fn a_table_copied_in_a_keys_order_is_read_whole_by_its_index() {
         let locked = || at(&[("1", true)], &[], &[]);
         let then = |second: &str| waits(&format!("alter table t add column c int; {second}"), &[at(&[], &[], &[]), locked(), at(&[("1", true)], &[("1", (0, 1))], &[])]);
-        for copy in ["insert into u select id, n + 1 from t order by id;", "create table w as select * from only public.t order by id desc;", "select id from t order by id;"] {
+        for copy in ["insert into u select id, n + 1 from t order by id;", "create table w as select * from only public.t order by id desc;", "select id from t order by id;", "insert into archive.t select id from public.t order by id;", "create table archive.t as select id from public.t order by id;", "insert into archive.t select id from t order by id;", "create table archive.t as select id from t order by id;"] {
             assert_eq!(then(copy), ["1<1^"], "{copy}");
         }
         for part in [
@@ -459,6 +492,9 @@ mod tests {
             "insert into u select (select max(id) from u) from t;",
             "insert into u select t.id from t join w on w.id = t.id;",
             "insert into u select id from t, w;",
+            "insert into u select id from api.t order by id;",
+            "insert into t select id from public.t order by id;",
+            "insert into archive.t select id from t where id in (select id from public.t limit 5) order by id;",
             "insert into u select id from (select id from t order by id limit 5) s;",
             "insert into u select id from t union select 1;",
             "with x as (select 1) insert into u select id from t where id in (select * from x);",
@@ -467,6 +503,17 @@ mod tests {
             "do $$ begin perform 1; end $$;",
         ] {
             assert!(then(part).is_empty(), "{part}: {:?}", then(part));
+        }
+        // A name with no schema means the table only where the search_path finds that one.
+        let hidden = || {
+            let mut note = locked();
+            note.held.get_mut("1").unwrap().known_as[0].1 = false;
+            note
+        };
+        let add = "alter table public.t add column c int;";
+        for (copy, asks) in [("insert into u select id from t order by id;", 0), ("insert into u select id from public.t order by id;", 1), ("insert into t select id from public.t order by id;", 1)] {
+            let last = Note { scans: [("1".to_string(), (0, 1))].into(), ..hidden() };
+            assert_eq!(waits(&format!("{add} {copy}"), &[at(&[], &[], &[]), hidden(), last]).len(), asks, "{copy}");
         }
         // The copy before the lock.
         assert!(waits("insert into u select id from t order by id; alter table t add column c int;", &[at(&[], &[], &[]), at(&[], &[("1", (0, 1))], &[]), at(&[("1", true)], &[("1", (0, 1))], &[])]).is_empty());
