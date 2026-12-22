@@ -4,7 +4,6 @@ import { stamp } from "./file-stamp.ts";
 
 /** File versions, never file contents, observed while building a module. */
 export type BuildInputs = Map<string, string | undefined>;
-const memberships = new WeakMap<BuildInputs, Map<() => boolean, () => boolean>>();
 const conflicts = new WeakSet<BuildInputs>();
 const environments = new WeakMap<object, NodeJS.ProcessEnv>();
 
@@ -39,17 +38,10 @@ export function observeVersion(inputs: BuildInputs, path: string, version: strin
   } else inputs.set(path, version);
 }
 
-/** A shared workspace snapshot is checked once for all the modules that read it. */
-export function observeMembership(inputs: BuildInputs, check: () => boolean, finalCheck = check): void {
-  let checks = memberships.get(inputs);
-  if (!checks) memberships.set(inputs, (checks = new Map()));
-  checks.set(check, finalCheck);
-}
-
 // Most ownership candidates are absent. As in selectorStamp, avoid requesting
 // a full bigint stat for an absent path.
 function version(path: string): string | undefined {
-  return existsSync(path) ? stamp(path)?.version : undefined;
+  return existsSync(path) ? stamp(path) : undefined;
 }
 
 export function observe(inputs: BuildInputs | undefined, path: string): void {
@@ -82,8 +74,8 @@ export function observeBatch(inputs: BuildInputs, paths: string[]): Promise<void
   });
 }
 
-// Concurrent loads often share a large workspace. Sample each path once after their
-// emissions, rather than statting the whole workspace for every SQL file.
+// Concurrent loads mostly share their project's files. Sample each path once after their
+// emissions, rather than once for every SQL file.
 let pending: { inputs: BuildInputs; resolve: (current: boolean) => void }[] = [];
 export function currentBatch(inputs: BuildInputs): Promise<boolean> {
   return new Promise((resolve) => {
@@ -93,48 +85,43 @@ export function currentBatch(inputs: BuildInputs): Promise<boolean> {
       const batch = pending;
       pending = [];
       const versions = new Map<string, string | undefined>();
-      const checks = new Map<() => boolean, boolean>();
-      for (const item of batch) for (const check of memberships.get(item.inputs)?.keys() ?? []) {
-        if (!checks.has(check)) checks.set(check, check());
-      }
       for (const item of batch) for (const path of item.inputs.keys()) {
         if (!versions.has(path)) versions.set(path, version(path));
       }
       for (const item of batch) {
-        item.resolve(!conflicts.has(item.inputs) && [...item.inputs].every(([path, version]) => versions.get(path) === version)
-          && [...memberships.get(item.inputs)?.keys() ?? []].every((check) => checks.get(check)));
+        item.resolve(!conflicts.has(item.inputs) && [...item.inputs].every(([path, version]) => versions.get(path) === version));
       }
     });
   });
 }
 
-const builds = new WeakMap<object, { inputs: BuildInputs; checks: Set<() => boolean>; changed: boolean }>();
+const builds = new WeakMap<object, { inputs: BuildInputs; changed: boolean }>();
+
+function stateOf(build: object) {
+  let state = builds.get(build);
+  if (!state) builds.set(build, (state = { inputs: new Map(), changed: false }));
+  return state;
+}
 
 export function invalidateBuild(build: object | undefined): void {
-  if (!build) return;
-  let state = builds.get(build);
-  if (!state) builds.set(build, (state = { inputs: new Map(), checks: new Set(), changed: false }));
-  state.changed = true;
+  if (build) stateOf(build).changed = true;
 }
 
 /** Commit one accepted module's inputs without replacing an earlier module's observations. */
 export function accept(build: object | undefined, inputs: BuildInputs): boolean {
   if (!build) return true;
-  let state = builds.get(build);
-  if (!state) builds.set(build, (state = { inputs: new Map(), checks: new Set(), changed: false }));
-  if (conflicts.has(inputs)) { state.changed = true; return false; }
+  const state = stateOf(build);
   const prior = state.inputs;
-  for (const [path, version] of inputs) if (prior.has(path) && prior.get(path) !== version) {
+  if (conflicts.has(inputs) || [...inputs].some(([path, version]) => prior.has(path) && prior.get(path) !== version)) {
     state.changed = true;
     return false;
   }
   for (const [path, version] of inputs) prior.set(path, version);
-  for (const check of memberships.get(inputs)?.values() ?? []) state.checks.add(check);
   return true;
 }
 
 /** Validate the accepted modules once more at the host's build boundary. */
 export function finishBuild(build: object): boolean {
   const state = builds.get(build);
-  return !state || (!state.changed && [...state.checks].every((check) => check()) && current(state.inputs));
+  return !state || (!state.changed && current(state.inputs));
 }

@@ -108,7 +108,7 @@ function app(main: string): string {
   return root;
 }
 
-const ROW = `import getUser from "./get_user.sql";\ntype User = NonNullable<Awaited<ReturnType<typeof getUser.run>>>;\n`;
+const ROW = `import getUser from "./get_user.sql";\ntype User = (typeof getUser)["~reylo"]["element"];\n`;
 
 test("the type check runs the content mapper after the project's own hook, and fails on an error at its line and column", async (t) => {
   const printed = t.mock.method(console, "log", () => {});
