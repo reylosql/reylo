@@ -396,15 +396,7 @@ html #nd-page .prose blockquote > p:last-child:not(:first-child) a:hover {
   z-index: 4;
   color: var(--reylo-tick);
   opacity: 0.72;
-  background:
-    linear-gradient(currentColor, currentColor) 0 0 / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 0 / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 0 / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 0 / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 100% / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 100% / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 100% / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 100% / 1.5px 6px no-repeat;
+  background: var(--dk-corner-marks);
 }
 
 #nd-page .reylo-inference-card-scroll {
@@ -565,15 +557,7 @@ html #nd-page .prose blockquote > p:last-child:not(:first-child) a:hover {
   z-index: 4;
   color: var(--reylo-tick);
   opacity: 0.72;
-  background:
-    linear-gradient(currentColor, currentColor) 0 0 / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 0 / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 0 / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 0 / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 100% / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 100% / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 100% / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 100% / 1.5px 6px no-repeat;
+  background: var(--dk-corner-marks);
 }
 
 .dark #nd-page .reylo-compare-card {
@@ -1118,15 +1102,7 @@ html #nd-page .prose blockquote > p:last-child:not(:first-child) a:hover {
   color: var(--reylo-tick-hover);
   opacity: 0;
   transition: opacity 160ms;
-  background:
-    linear-gradient(currentColor, currentColor) 0 0 / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 0 / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 0 / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 0 / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 100% / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 100% / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 100% / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 100% / 1.5px 6px no-repeat;
+  background: var(--dk-corner-marks);
 }
 
 #nd-page .reylo-migrate-strip:hover {
@@ -2176,15 +2152,7 @@ html #nd-page .prose :where(code):not(:where(pre code, [class~='not-prose'], [cl
   z-index: 3;
   color: var(--reylo-tick);
   opacity: 0.72;
-  background:
-    linear-gradient(currentColor, currentColor) 0 0 / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 0 / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 0 / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 0 / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 100% / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 100% / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 100% / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 100% / 1.5px 6px no-repeat;
+  background: var(--dk-corner-marks);
 }
 
 .ml-dollar {
@@ -2337,15 +2305,7 @@ html #nd-page .prose :where(code):not(:where(pre code, [class~='not-prose'], [cl
   z-index: 3;
   color: var(--reylo-tick);
   opacity: 0.72;
-  background:
-    linear-gradient(currentColor, currentColor) 0 0 / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 0 / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 0 / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 0 / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 100% / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 100% / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 100% / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 100% / 1.5px 6px no-repeat;
+  background: var(--dk-corner-marks);
 }
 
 .ml-bar {
