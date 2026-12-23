@@ -352,6 +352,74 @@ static int missingField(Expr *p){
   return p->op==TK_SELECT_COLUMN && p->pLeft && ExprUseXSelect(p->pLeft) && p->pLeft->x.pSelect
       && (p->pLeft->x.pSelect->pEList==0 || p->iColumn>=p->pLeft->x.pSelect->pEList->nExpr);
 }
+/* Whether one of the keys of the schema's indexes that are expressions, an index's own or an
+** indexed VIRTUAL column's, and none constant (whereAddIndexedExpr), may be p (mayBe): SQLite may
+** read a value equal to one from its index rather than compute it (sqlite3IndexedExprLookup). With
+** no p, whether there is any. The schema is read where it stands each time: the replay may load it
+** again while a statement prepares. */
+static int mayBe(Expr *p, Expr *pIdxExpr, Table *pTab);
+static int keyMayBe(Expr *p){
+  int iDb, i;
+  for(iDb=0; iDb<gDb->nDb; iDb++){
+    Schema *pSchema = gDb->aDb[iDb].pSchema;
+    HashElem *e;
+    for(e=pSchema ? sqliteHashFirst(&pSchema->idxHash) : 0; e; e=sqliteHashNext(e)){
+      Index *pIdx = (Index*)sqliteHashData(e);
+      Table *pTab = pIdx->pTable;
+      for(i=0; i<pIdx->nKeyCol; i++){
+        int j = pIdx->aiColumn[i];
+        Expr *pIdxExpr = j==XN_EXPR && pIdx->aColExpr ? pIdx->aColExpr->a[i].pExpr
+                   : j>=0 && (pTab->aCol[j].colFlags & COLFLAG_VIRTUAL) ? sqlite3ColumnExpr(pTab, &pTab->aCol[j]) : 0;
+        if( pIdxExpr==0 || sqlite3ExprIsConstant(0, pIdxExpr) ) continue;
+        if( p==0 || mayBe(p, pIdxExpr, pTab) ) return 1;
+      }
+    }
+  }
+  return 0;
+}
+static int gKeys;               /* whether the schema has any key keyMayBe reads: -1 not yet known */
+
+/* Whether p may be pIdxExpr, a key of an index of pTab, where SQLite codes it, as sqlite3ExprCompare
+** finds them the same, or looser: a column of pTab is the key's same column, of whichever of pTab's
+** cursors; a column of a subquery, a view or a WITH query matches any expression, since SQLite may
+** flatten it into the statement after this tree is read and put in the column's place the
+** expression it stands for; a COLLATE is looked through; and a literal or a name compares without
+** regard to case. */
+static int mayBe(Expr *p, Expr *pIdxExpr, Table *pTab){
+  int i;
+  if( p==0 || pIdxExpr==0 ) return p==pIdxExpr;
+  while( p->op==TK_COLLATE && p->pLeft ) p = p->pLeft;
+  while( pIdxExpr->op==TK_COLLATE && pIdxExpr->pLeft ) pIdxExpr = pIdxExpr->pLeft;
+  if( p->op==TK_COLUMN || p->op==TK_AGG_COLUMN ){
+    Table *pOf = ExprUseYTab(p) ? p->y.pTab : 0;
+    if( pOf==0 || !IsOrdinaryTable(pOf) || (pOf->tabFlags & TF_Ephemeral)!=0 ) return 1;
+    return pOf==pTab && pIdxExpr->op==TK_COLUMN && p->iColumn==pIdxExpr->iColumn;
+  }
+  if( p->op!=pIdxExpr->op || ExprUseXSelect(p) || ExprUseXSelect(pIdxExpr) || ExprHasProperty(p, EP_WinFunc) ) return 0;
+  if( !ExprHasProperty(p, EP_IntValue) && !ExprHasProperty(pIdxExpr, EP_IntValue)
+   && p->u.zToken && pIdxExpr->u.zToken && sqlite3StrICmp(p->u.zToken, pIdxExpr->u.zToken)!=0 ) return 0;
+  if( ExprHasProperty(p, EP_TokenOnly) || ExprHasProperty(pIdxExpr, EP_TokenOnly) ) return 1;
+  if( !mayBe(p->pLeft, pIdxExpr->pLeft, pTab) || !mayBe(p->pRight, pIdxExpr->pRight, pTab) ) return 0;
+  if( ExprUseXList(p)!=ExprUseXList(pIdxExpr) ) return 0;
+  if( ExprUseXList(p) ){
+    ExprList *a = p->x.pList, *b = pIdxExpr->x.pList;
+    if( (a ? a->nExpr : 0)!=(b ? b->nExpr : 0) ) return 0;
+    for(i=0; a && i<a->nExpr; i++) if( !mayBe(a->a[i].pExpr, b->a[i].pExpr, pTab) ) return 0;
+  }
+  return 1;
+}
+
+/* Whether SQLite may read p's value from an index on it rather than compute it: one an index's key
+** may be (mayBe). The index holds the value as it stored it, with no JSON subtype (a column of the
+** index carries none), so a JSON function that reads the value may read a document as the text it
+** is. A column itself is a subquery's, read as its own value, or a table's, which no index on an
+** expression stands in for. */
+static int indexed(Expr *p){
+  if( p->op==TK_COLUMN || p->op==TK_AGG_COLUMN ) return 0;
+  if( gKeys<0 ) gKeys = keyMayBe(0);
+  return gKeys && keyMayBe(p);
+}
+
 static void expr(sqlite3_str *s, Expr *p, Select *pSel){
   int op;
   if( p==0 ){ sqlite3_str_appendall(s, "null"); return; }
@@ -367,6 +435,7 @@ static void expr(sqlite3_str *s, Expr *p, Select *pSel){
   /* One from an inner join's ON, which a RIGHT or FULL JOIN after it does not apply to the rows it
   ** null-extends. */
   kv_bool(s, "innerOn", ExprHasProperty(p, EP_InnerON));
+  if( indexed(p) ) kv_bool(s, "indexed", 1);
   switch( op ){
     case TK_COLUMN: case TK_AGG_COLUMN: case TK_TRIGGER:
       columnRef(s, p, pSel);
@@ -2206,7 +2275,7 @@ static char *missingSchema(const char *zSql, const char *zMsg, int *piOfst, int 
 /* The version of the tree's format, reylo_sqlite_analyze's first member: TREE_VERSION in
 ** src/sqlite_tree.rs, which refuses a tree of another. A change to what either side reads or writes
 ** moves both. */
-#define REYLO_TREE_VERSION 10
+#define REYLO_TREE_VERSION 11
 
 /*
 ** Analyzes one statement against the schema DDL, with the host's scalar functions (azFn[i] taking
@@ -2241,6 +2310,7 @@ char *reylo_sqlite_analyze(
   }
   gStmt = sqlite3_str_new(0); gDml = sqlite3_str_new(0); gReturning = sqlite3_str_new(0); gUpdateFrom = sqlite3_str_new(0); gDdlSelect = sqlite3_str_new(0);
   gCaptured = 0; gInsertSelect = 0; gUpdateFromNext = 0; gTables.n = 0; gVirtual.n = 0; gViews.n = 0; gHostCall = 0; gnUnsafe = 0; gTooDeep = 0; gTooTall = 0; gDepth = 0; gFrames = 0; gInView = 0; gArm = 0; gnArms = 0;
+  gKeys = -1;
   gHost = azHost; gnHost = nHost; gExtra = azFn; gnExtra = nFn; gnDenied = 0; gDeniedView = 0; gDeniedFn = 0; gPragma = 0;
   sqlite3_set_authorizer(gDb, statementAuth, 0);
   installHooks(1);

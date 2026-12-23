@@ -40,8 +40,12 @@ pub enum Shape {
     RowOrValue { row: Option<usize>, value: Box<Shape> },
     /// A bound parameter, `$n`; its type is the one the statement's own describe reported.
     Param(i32),
-    /// The value of a scalar subquery that may find no row: the shape inside, or NULL.
+    /// The shape inside, or NULL: the value of a scalar subquery that may find no row, say.
     Nullable(Box<Shape>),
+    /// One of `arms`, each JSON the statement builds: the branch a `CASE` takes, NULL where that
+    /// one is, or, where `first`, the first that is not NULL, as `coalesce` takes it, NULL only
+    /// where every one is. A `CASE` that may take a NULL branch is [`Shape::Nullable`] around it.
+    Choice { arms: Vec<Shape>, first: bool },
     /// `a || b` of two objects: the keys of both, each holding `b`'s value where both have it.
     /// SQL NULL where either is.
     Merge { left: Box<Shape>, right: Box<Shape> },

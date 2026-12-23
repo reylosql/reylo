@@ -2199,9 +2199,11 @@ impl<'a> Engine<'a> {
             out.push(match (shape, built) {
                 (Some(shape), _) if jsonshape::is_json(&registry, col.type_oid) => {
                     let resolved = jsonshape::resolve(shape, &outcomes, &registry, params);
-                    // The document under the column's own type's name, `json` or `jsonb`.
+                    // The document under the column's own type's name, `json` or `jsonb`. The
+                    // statement's describe and its shape each read the same value soundly, so it is
+                    // NULL only where both say it may be.
                     let ty = Type { label: registry.render(col.type_oid).label, ..resolved.ty };
-                    Some(Shaped { ty, nullable: !resolved.non_null, unresolved: resolved.unresolved })
+                    Some(Shaped { ty, nullable: col.nullable && !resolved.non_null, unresolved: resolved.unresolved })
                 }
                 // A whole row of no type the catalog has, or an array of them: the row's fields,
                 // as a probe of its columns reads them.

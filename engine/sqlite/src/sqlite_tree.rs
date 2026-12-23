@@ -23,7 +23,7 @@ static LOCK: Mutex<()> = Mutex::new(());
 /// The version of the tree's format, which the walker writes as the tree's first member
 /// (`REYLO_TREE_VERSION` in `csrc/reylo_sqlite.c`): a tree of another is refused, by both numbers,
 /// before anything in it is read. A change to what either side reads or writes moves both.
-pub const TREE_VERSION: u32 = 10;
+pub const TREE_VERSION: u32 = 11;
 
 #[derive(Debug, Deserialize)]
 #[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
@@ -521,8 +521,8 @@ pub struct SetItem {
 }
 
 /// One expression node. `op` names the kind; `op`, `aff`, `outerOn` and `innerOn` are every node's,
-/// and the members after them belong to some kinds only, absent from the others: [`Members`]
-/// requires the ones a node's kind always has.
+/// `indexed` any node's where it holds, and the members after them belong to some kinds only,
+/// absent from the others: [`Members`] requires the ones a node's kind always has.
 #[derive(Debug, Deserialize)]
 #[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct Node {
@@ -536,6 +536,11 @@ pub struct Node {
     pub join: i64,
     /// A WHERE term that came from an inner join's ON clause.
     pub inner_on: bool,
+    /// SQLite may read the expression's value from an index on it, an expression the index keeps
+    /// or an indexed VIRTUAL column's, rather than compute it (`sqlite3IndexedExprLookup`): the
+    /// value as the index stored it, with no JSON subtype.
+    #[serde(default)]
+    pub indexed: bool,
     // A column's (`column`), and `index` a variable's and a select_column's too. A column SQLite
     // resolved to no table has `table` null and nothing after `register`; a rowid read by no
     // declared column has no `declared` and no `coll`.
