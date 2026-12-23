@@ -18,6 +18,7 @@ json_group.sql: one () -> { docs: json ({ at: string })[] }
 json_object.sql: many () -> { doc: json { at: string, status: string } }
 left_join.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | bytes)? }
 left_join_where.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | bytes) }
+level_any.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
 listed.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | bytes) }
 no_email.sql: many () -> { phone: TEXT(string(UTF-8, ill-formed) | bytes) }
 nocase.sql: many () -> { closed_by: TEXT(string(UTF-8, ill-formed) | bytes)? }
@@ -33,6 +34,8 @@ other_branch.sql: many () -> { radius: INTEGER(int64 | float(11,52) | string(UTF
 published.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | bytes) }
 rtrim.sql: many () -> { staged_by: TEXT(string(UTF-8, ill-formed) | bytes)? }
 rtrim_done.sql: many () -> { staged_by: TEXT(string(UTF-8, ill-formed) | bytes) }
+shift_off.sql: many () -> { phone: TEXT(string(UTF-8, ill-formed) | bytes)? }
+shift_on.sql: many () -> { phone: TEXT(string(UTF-8, ill-formed) | bytes) }
 side_known.sql: many () -> { radius: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, side: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
 star.sql: many () -> { id: INTEGER, org_id: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, status: TEXT(string(UTF-8, ill-formed) | bytes), published_at: TEXT(string(UTF-8, ill-formed) | bytes), archived_by: TEXT(string(UTF-8, ill-formed) | bytes) }
 strict_table.sql: many () -> { published_at: TEXT(UTF-8, ill-formed) }
