@@ -702,6 +702,10 @@ test("MySQL: a bare read, write or equality of a key's column shares the key's i
       "delete_using.sql": "delete from posts using authors as posts where posts.id = :author",
       "star_alias.sql": "select d.id from (select p.*, p.writer as id from hidden_posts p) d where d.id = :author",
       "star_expression.sql": "select d.id from (select p.*, p.writer + 1 as id from hidden_posts p) d where d.id = :v",
+      "insert_values.sql": "insert into shares(id, owner) values (:id, :who)",
+      "insert_select.sql": "insert into shares(id, owner) select :id, :who",
+      "union_key.sql": "select d.writer from (select writer from posts union all select writer from hidden_posts) d where d.writer = :author",
+      "union_keys.sql": "select d.writer from (select writer from posts union all select id from posts) d where d.writer = :v",
       "bare_wide.sql": "select s.id, b.id as owner_id from shares s join big b on b.id = s.owner where owner = :who",
       "called_bare.sql": "select id from sessions where current_user = :who",
       "called_aliased.sql": "select id from (select id, current_user as actor from sessions) d where d.actor = :who",
@@ -764,6 +768,17 @@ test("MySQL: a bare read, write or equality of a key's column shares the key's i
     // Without quotes, `current_user` is the function and `@@version` the variable, even beside a column of that name.
     for (const file of ["called_bare", "called_aliased", "called_cte", "variable_aliased"]) assert.doesNotMatch(/export type Params = .*/.exec(files[file + ".sql"]!)![0], /Id</, file);
     for (const file of ["called_quoted", "called_quoted_aliased", "variable_quoted"]) has(file + ".sql", `export type Params = { who: ${tag} };`);
+    for (const file of ["insert_values.sql", "insert_select.sql"]) has(file, 'export type Params = { id: Id<number, "shares.id">; who: Id<number | bigint | string, "big.id"> };');
+    // An ID past 2^53 goes back in as the read of it returned it.
+    await own.db.query("insert into big values (9007199254740993)");
+    const wide = await built(root, "wide", "select id from big where id = :id");
+    const give = await built(root, "give", "insert into shares(id, owner) select :id, :who");
+    const given = await built(root, "given", "select owner from shares where id = :id");
+    const found = (await on(own.db).run(wide.default, { id: 9007199254740993n })) as { id: bigint };
+    await on(own.db).run(give.default, { id: 1, who: found.id });
+    assert.deepEqual(plain(await on(own.db).run(given.default, { id: 1 })), { owner: 9007199254740993n });
+    has("union_key.sql", `export type Params = { author: ${author} };`);
+    has("union_keys.sql", "export type Params = { v: number };");
     has("bare_wide.sql", 'export type Params = { who: Id<number | bigint | string, "big.id"> };');
     has("bare_wide.sql", 'owner_id: Id<bigint, "big.id">');
     has("star_window.sql", 'export type Params = { id: Id<number | bigint | string, "big.id"> };');

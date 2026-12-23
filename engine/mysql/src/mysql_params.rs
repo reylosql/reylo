@@ -292,7 +292,7 @@ pub(crate) fn typed(statement: &Statement, names: &Names, host: &Host) -> Lazy<T
         let column = match target {
             Target::Name(column) => known.iter().find(|(c, _, _, _)| c == column),
             Target::Position(i) => known.iter().filter(|(_, _, invisible, _)| !invisible).nth(*i),
-            Target::Among(..) => None,
+            Target::Among(..) | Target::Each(_) => None,
         };
         column.map(|column| (name, column))
     };
@@ -311,9 +311,10 @@ pub(crate) fn typed(statement: &Statement, names: &Names, host: &Host) -> Lazy<T
     let bare = filled(statement, names, Fill::Bare);
     for (param, table, target) in &bare {
         let column = locate(table, target);
-        // A spatial column's shape and SRID reach a bare parameter the SELECT that feeds an INSERT
-        // writes to it as well, which MySQL types by its column as it does one in VALUES.
-        if let Some((_, (_, Some(ty), _, _))) = column.filter(|(_, (_, ty, _, _))| ty.as_ref().is_some_and(|ty| matches!(ty.kind, crate::types::Kind::Geometry(_)))) {
+        // A spatial column's shape and SRID, and an integer's width, reach a bare parameter the SELECT
+        // that feeds an INSERT writes to it as well, which MySQL types by its column as it does one in
+        // VALUES.
+        if let Some((_, (_, Some(ty), _, _))) = column.filter(|(_, (_, ty, _, _))| ty.as_ref().is_some_and(|ty| matches!(ty.kind, crate::types::Kind::Geometry(_) | crate::types::Kind::Integer(_)))) {
             let ty = Some(ty.clone());
             found.entry(param.clone()).and_modify(|seen| if *seen != ty { *seen = None }).or_insert(ty);
         }
@@ -326,8 +327,16 @@ pub(crate) fn typed(statement: &Statement, names: &Names, host: &Host) -> Lazy<T
     // one of another key's, and it is a plain value.
     let mut uses: HashMap<&str, Vec<Option<&(String, crate::mysql_ids::Family)>>> = HashMap::new();
     let compared = compared(statement, names, Compare::Equal);
+    let held = |table: &str, target: &Target| locate(table, target).and_then(|(table, (column, _, _, _))| out.keys.of(table, column));
     for (param, table, target) in bare.iter().chain(&compared) {
-        let key = locate(table, target).and_then(|(table, (column, _, _, _))| out.keys.of(table, column));
+        // One entry for each place the parameter stands, whose key is every arm's of a set operation.
+        let key = match target {
+            Target::Each(arms) => {
+                let mut keys = arms.iter().map(|(table, target)| held(table, target));
+                keys.next().flatten().filter(|first| keys.all(|key| key == Some(*first)))
+            }
+            _ => held(table, target),
+        };
         uses.entry(param).or_default().push(key);
     }
     let mut places: HashMap<&str, usize> = HashMap::new();
@@ -554,8 +563,11 @@ fn compared_select<'a>(from: &[&'a TableWithJoins], filters: Vec<&'a Expr>, havi
         let typed = mode == Compare::Typed;
         let pair = |col: &Expr, p: &Expr, out: &mut Vec<(String, String, Target)>| {
             if let Some(param) = if typed { direct(p, names) } else { bare(p, names) } {
-                for (table, target) in column(col) {
-                    out.push((param.clone(), table, target));
+                let targets = column(col);
+                if !typed && targets.len() > 1 {
+                    out.push((param, String::new(), Target::Each(targets)));
+                } else {
+                    out.extend(targets.into_iter().map(|(table, target)| (param.clone(), table, target)));
                 }
             }
         };
@@ -669,7 +681,7 @@ pub(crate) fn nullable(statement: &Statement, names: &Names, host: &Host, marked
         let (column, nullable, _) = match target {
             Target::Name(name) => known.iter().find(|(c, _, _)| c == name),
             Target::Position(i) => known.iter().filter(|(_, _, invisible)| !invisible).nth(*i),
-            Target::Among(..) => None,
+            Target::Among(..) | Target::Each(_) => None,
         }?;
         Some((column.clone(), *nullable))
     };
@@ -823,6 +835,8 @@ enum Target {
     Position(usize),
     /// A bare name in a filter over several tables: the column of the one of them that has it.
     Among(Vec<String>, String),
+    /// A set operation's column, for one comparison: each arm's, by its table.
+    Each(Vec<(String, Target)>),
 }
 
 /// The parameters `statement` writes whole and bare to a column: a VALUES item, a SET's value, a
@@ -1574,6 +1588,10 @@ mod tests {
         assert_eq!(param_ids("select d.id from (select p.*, row_number() over (order by p.id) as rn from posts p) d where d.id = :p"), [p("p", &post)]);
         assert_eq!(param_ids("select d.id from (select p.*, p.writer as id from posts p) d where d.id = :a"), [p("a", &author)]);
         assert_eq!(param_ids("select d.id from (select p.*, a.* from posts p join authors a on a.id = p.writer) d where d.id = :x"), [p("x", &None)]);
+        // A set operation's column is a key where every arm's is that key, and each place counts once.
+        assert_eq!(param_ids("select d.writer from (select writer from posts union all select writer from drafts) d where d.writer = :a"), [p("a", &author)]);
+        assert_eq!(param_ids("select d.writer from (select writer from posts union all select id from posts) d where d.writer = :x"), [p("x", &None)]);
+        assert_eq!(param_ids("select d.writer from (select writer from posts union all select writer from drafts) d where d.writer = :x or d.writer + 1 = :x"), [p("x", &None)]);
         // One name used twice for one key takes it; for two keys, or once elsewhere, it is plain.
         assert_eq!(param_ids("select id from posts where id = :p or id = :p"), [p("p", &post)]);
         assert_eq!(param_ids("select id from posts where id = :x or writer = :x"), [p("x", &None)]);

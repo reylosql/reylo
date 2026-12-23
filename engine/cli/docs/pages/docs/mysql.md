@@ -164,7 +164,7 @@ const rows = await db.run(orders, { user: 42 });
 select id, user_id from orders where user_id = :user
 ```
 
-Reylo distinguishes single-column integer, `char`, and `varchar` primary keys. Boolean `tinyint(1)` keys stay plain. Each key is named `table.column` in the current database. A parameter takes the key's ID type when you write it to the column or compare the two with `=`, `<>`, `in`, or `not in`. A parameter inside a subquery in `where` stays plain. When a joined `update` or `delete`, or a join inside a `union` or a derived table, filters by a column, name its table too (`p.writer = :user`), or the parameter stays plain.
+Reylo distinguishes single-column integer, `char`, and `varchar` primary keys. Boolean `tinyint(1)` keys stay plain. Each key is named `table.column` in the current database. A parameter takes the key's ID type when you write it to the column or compare the two with `=`, `<>`, `in`, or `not in`. A parameter stays plain inside a subquery in `where`, and in the filters of an `insert … select`. When a joined `update` or `delete`, or a join inside a `union` or a derived table, filters by a column, name its table too (`p.writer = :user`), or the parameter stays plain.
 
 You can pass a plain value or an ID of the right type. Composite and alternate unique keys keep plain types. So do casts, expressions, and views. Widening an ID to a plain primitive loses the distinction. To turn off the check for a project, set [`js.brand_ids`](https://reylo.dev/docs/configuration#jsbrand_ids) to `false`.
 
