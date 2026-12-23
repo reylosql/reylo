@@ -1,5 +1,6 @@
 alias_is_other_table.sql: many () -> { name: nvarchar(≤10 units, UTF-16, ill-formed)? }
 apply.sql: many () -> { name: nvarchar(≤10 units, UTF-16, ill-formed)? }
+bracket_comment.sql: many () -> { note: nvarchar(≤10 units, UTF-16, ill-formed)? }
 bracket_other.sql: many () -> { note: nvarchar(≤10 units, UTF-16, ill-formed)? }
 bracket_own.sql: many () -> { note: nvarchar(≤10 units, UTF-16, ill-formed) }
 case_qualifier.sql: many () -> { name: nvarchar(≤10 units, UTF-16, ill-formed)? }
