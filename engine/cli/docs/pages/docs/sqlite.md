@@ -572,6 +572,7 @@ Reylo infers [how many rows](https://reylo.dev/docs?example=unique-keys#inferenc
 - **Partial unique indexes** count when the query includes the index's condition, such as `deleted_at is null`. The condition can test for null, or use `=`, `<>`, or `in` with strings and whole numbers.
 - **An insert with `returning`** returns a row per row it inserts. An `insert … select` inserts a row per row of its `select`. It returns `null` where something can skip the row, such as `on conflict do nothing`.
 - **An `update … from`** writes each row once, whatever it joins. So it returns a row or `null` where the join pins the updated table's key.
+- **A fallback for a missing row** can match a second key. After `left join members m on m.team = t.id and m.id = 10`, the condition `t.id = coalesce(m.team, 1)` can find two teams, so the query returns an array. With a plain `t.id = m.team` it returns a row or `null`.
 - **A key matches exactly or not at all.** It doesn't count when a `TEXT` key is compared with a number, since `'1'` and `'01'` both match. Nor does it under another collation.
 - **An unnamed expression** among several columns is a type error where its text isn't an identifier, as with `count(*)`: SQLite names the column by that text, and leaves the name unspecified from one release to the next. Name it with `as`.
 
@@ -699,6 +700,8 @@ SQLite has no `::` casts, so Reylo turns `:p::type` into SQLite's `CAST`. It als
 | An array, such as `::text[]` | An error, since SQLite has no arrays |
 
 The check rejects a non-integer for `::int`, and any value outside SQLite's 64-bit range.
+
+A date, time, or UUID member of `::rows(…)` is cast to `TEXT` too where a `from` or `join` reads it, so it takes a `string`. For Unix time, write the member as `integer`. Right after `insert into`, it takes whatever its column stores.
 
 ## Database errors
 

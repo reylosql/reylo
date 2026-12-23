@@ -1,0 +1,1 @@
+select t.id, u.id as other from teams t left join (members m join notes n on n.member = m.id) on m.tenant = t.id and m.id = 10 and n.id = 100 join teams u on u.id = coalesce(m.tenant, 1) where t.id = 1
