@@ -28,6 +28,8 @@ inactive_bare.sql: many () -> { note: varchar(≤20)?, reason: varchar(≤20) }
 joined.sql: many () -> { published_at: varchar(≤20), name: varchar(≤20)? }
 json_object.sql: many () -> { doc: json { at: string?, status: string } }
 json_object_tested.sql: many () -> { doc: json { at: string?, status: string } }
+json_tagged.sql: many () -> { doc: json { type: 'post', at: string? } }
+json_tagged_any.sql: many () -> { doc: json { type: 'post', at: string? } }
 left_join.sql: many () -> { published_at: varchar(≤20)? }
 left_join_where.sql: many () -> { published_at: varchar(≤20) }
 level_any.sql: many () -> { note: varchar(≤20)? }

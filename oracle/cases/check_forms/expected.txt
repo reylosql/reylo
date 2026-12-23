@@ -24,6 +24,8 @@ json_agg.sql: many () -> { id: int4, posts: json ({ at: string? })[]? } key (id)
 json_agg_tested.sql: many () -> { id: int4, posts: json ({ at: string? })[]? } key (id)
 json_all.sql: many () -> { doc: json { at: string?, status: string } }
 json_object.sql: many () -> { doc: json { at: string, status: string } }
+json_tagged.sql: many () -> { doc: json { type: 'post', at: string } }
+json_tagged_any.sql: many () -> { doc: json { type: 'post', at: string? } }
 left_join.sql: many () -> { published_at: text(¬NUL)? }
 left_join_where.sql: many () -> { published_at: text(¬NUL) }
 listed.sql: many () -> { published_at: text(¬NUL) }
