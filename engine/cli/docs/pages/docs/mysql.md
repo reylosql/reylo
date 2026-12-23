@@ -474,7 +474,7 @@ Text, numbers, and booleans you write into JSON are typed as themselves. A `DECI
 MySQL:
 
 ```sql
-select json_object('kind', 'daily', 'version', 2, 'rate', 1.50, 'orders', count(*)) as report
+select json_object('kind', 'daily', 'version', 2, 'final', true, 'orders', count(*)) as report
 from orders
 ```
 
@@ -486,7 +486,7 @@ void
   report: {
     kind: "daily";
     version: 2;
-    rate: string;
+    final: true;
     orders: number;
   };
 }

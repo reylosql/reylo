@@ -2417,7 +2417,7 @@
       }
     },
     "pg_json_written.sql": {
-      "c35765052b5cf4fd": {
+      "d8b604db0f5bcb9f": {
         "descriptor": {
           "params": [],
           "result": {
@@ -2446,19 +2446,10 @@
                           2
                         ]
                       },
-                      "rate": {
-                        "anyOf": [
-                          {
-                            "type": "number",
-                            "format": "decimal"
-                          },
-                          {
-                            "enum": [
-                              "NaN",
-                              "Infinity",
-                              "-Infinity"
-                            ]
-                          }
+                      "final": {
+                        "type": "boolean",
+                        "enum": [
+                          true
                         ]
                       },
                       "orders": {
@@ -2469,7 +2460,7 @@
                     "required": [
                       "kind",
                       "version",
-                      "rate",
+                      "final",
                       "orders"
                     ],
                     "additionalProperties": false,
@@ -2482,7 +2473,8 @@
           }
         },
         "rust": {
-          "error": "report_rate holds a decimal inside JSON, which no Rust number reads exactly: cast it to text inside the JSON, as `x::text`"
+          "params": "pub struct Query;",
+          "returns": "{ report: Json<Report> }\n\npub struct Report {\n    pub kind: String,\n    pub version: i32,\n    pub r#final: bool,\n    pub orders: i64,\n}"
         }
       }
     },
@@ -5045,7 +5037,7 @@
       }
     },
     "my_json_written.sql": {
-      "12629fef98433926": {
+      "d21fe79c9b28763f": {
         "descriptor": {
           "params": [],
           "result": {
@@ -5072,9 +5064,11 @@
                           2
                         ]
                       },
-                      "rate": {
-                        "type": "number",
-                        "format": "decimal"
+                      "final": {
+                        "type": "boolean",
+                        "enum": [
+                          true
+                        ]
                       },
                       "orders": {
                         "type": "integer",
@@ -5084,7 +5078,7 @@
                     "required": [
                       "kind",
                       "version",
-                      "rate",
+                      "final",
                       "orders"
                     ],
                     "additionalProperties": false,
@@ -5097,7 +5091,8 @@
           }
         },
         "rust": {
-          "error": "report_rate holds a decimal inside JSON, which no Rust number reads exactly: cast it to text inside the JSON, as `x::text`"
+          "params": "pub struct Query;",
+          "returns": "{ report: Json<Report> }\n\npub struct Report {\n    pub kind: String,\n    pub version: i64,\n    pub r#final: bool,\n    pub orders: i64,\n}"
         }
       }
     },
