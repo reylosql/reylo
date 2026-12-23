@@ -1,5 +1,5 @@
 {
- "$comment": "Each statement as an Aurora DSQL cluster (PostgreSQL 16.16, eu-central-1, November 2026) answered it in autocommit, run in this order, each after the statements in its `before`, which make ready what it needs: accepted, refused (what DSQL does not support), invalid (refused by Postgres's own grammar too), or setup (failed for want of an object an earlier statement did not make, which says nothing of DSQL). An entry with `runtime` is refused for what a statement alone cannot show. The entries of what AWS added since (`trigger_*`, `savepoint_*`, `prepare_transaction`, `grant_type`) and `set_check_function_bodies` were measured in December 2026.",
+ "$comment": "Each statement as an Aurora DSQL cluster (PostgreSQL 16.16, eu-central-1, November 2026) answered it in autocommit, run in this order, each after the statements in its `before`, which make ready what it needs: accepted, refused (what DSQL does not support), invalid (refused by Postgres's own grammar too), or setup (failed for want of an object an earlier statement did not make, which says nothing of DSQL). An entry with `runtime` is refused for what a statement alone cannot show. The entries of what AWS added since (`trigger_*`, `savepoint_*`, `prepare_transaction`, `grant_type`, `grant_domain`), `alter_validate_fk_async` and `set_check_function_bodies` were measured in December 2026.",
  "statements": [
   {
    "name": "table_basic",
@@ -1311,8 +1311,7 @@
   {
    "name": "grant_domain",
    "sql": "grant usage on domain t_e2 to t_role2",
-   "verdict": "accepted",
-   "source": "Not measured yet: grant_type, which is, grants on the same domain."
+   "verdict": "accepted"
   },
   {
    "name": "revoke_table",
@@ -1683,7 +1682,7 @@
    "name": "alter_validate_fk_async",
    "sql": "alter table async t_fk validate constraint fk_y",
    "verdict": "accepted",
-   "source": "Documented, not measured: https://docs.aws.amazon.com/aurora-dsql/latest/userguide/alter-table-syntax-support.html"
+   "source": "https://docs.aws.amazon.com/aurora-dsql/latest/userguide/alter-table-syntax-support.html"
   },
   {
    "name": "alter_drop_fk",
