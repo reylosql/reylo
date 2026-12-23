@@ -92,9 +92,7 @@ pub(crate) fn columns(statement: &Statement, refs: &[String], keys: &Keys) -> Ha
             };
             Some((name.to_string(), compares))
         };
-        // Written without brackets, `user` is the function, `identitycol` whichever column is the
-        // identity and `@n` a variable, though a column may have any of the three names.
-        let column = |name: &Ident| typed(&name.value).filter(|_| !crate::batch::is_reserved(&name.value, name.quote_style) && !crate::reads::variable(name));
+        let column = |name: &Ident| typed(&name.value).filter(|_| crate::reads::names_column(name));
         // A name with no table is of the one that has a column of it: the server refuses it of two.
         let own = |e: &Expr| match strip(e) {
             Expr::Identifier(name) => column(name),
@@ -204,7 +202,7 @@ mod tests {
             assert!(held(sql, &tokens).is_empty(), "{sql}");
         }
         // A word of the server's, a variable and a column of the same name.
-        for (word, column) in [("user", "[user]"), ("t.identitycol", "t.[identitycol]"), ("@n", "[@n]")] {
+        for (word, column) in [("user", "[user]"), ("t.identitycol", "t.[identitycol]"), ("t.$identity", "t.[$identity]"), ("@n", "[@n]")] {
             let name = column.trim_start_matches("t.").trim_matches(['[', ']']);
             let audits = answered(&[&format!("([{name}]<>'x' OR [note] IS NOT NULL)")], &[(name, "varchar"), ("note", "nvarchar")]);
             assert!(held(&format!("select note from audits t where {word} = 'x'"), &audits).is_empty(), "{word}");

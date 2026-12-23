@@ -491,6 +491,13 @@ pub(crate) fn variable(name: &Ident) -> bool {
     name.quote_style.is_none() && name.value.starts_with('@')
 }
 
+/// Whether a name in a column's place is a column of that name. Written without brackets or quotes,
+/// `user` is the function, `@n` a variable, and `identitycol` and `$identity` whichever column is the
+/// identity, though a column may have any of those names.
+pub(crate) fn names_column(name: &Ident) -> bool {
+    !crate::batch::is_reserved(&name.value, name.quote_style) && !(name.quote_style.is_none() && name.value.starts_with(['@', '$']))
+}
+
 /// Whether a `set` assigns only the batch's own variables.
 fn sets_variables(set: &Set) -> bool {
     let one = |name: &ObjectName| name.0.len() == 1 && name.0[0].as_ident().is_some_and(variable);
