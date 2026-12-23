@@ -58,3 +58,6 @@ create table binaries (id integer primary key, kind varchar(20) collate utf8mb4_
 insert into binaries values (1, 'ch', null), (2, 'c', 'n');
 create table swedish (id integer primary key, kind varchar(20) character set latin1 collate latin1_swedish_ci not null, name varchar(20), check (kind = 'vip' or name is not null));
 insert into swedish values (1, 'vip', null), (2, 'wip', 'n');
+-- A number compared with a condition that is NULL is NULL, and the CHECK passes, whatever the number.
+create table opted (id integer primary key, active integer not null, kind varchar(20), note varchar(20), check (active = (kind = 'a') or note is not null));
+insert into opted values (1, 5, null, null), (2, 5, 'a', 'kept'), (3, 1, 'a', null), (4, 0, 'b', null);

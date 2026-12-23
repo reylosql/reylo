@@ -101,12 +101,8 @@ impl Condition {
             Not(of) => known(of).map(|v| !v),
             Same(a, b) => Some(known(a)? == known(b)?),
             Flag(column, of) => {
-                let is = |n: &str| known(&OneOf(column.clone(), vec![Literal::Number(n.into())]));
-                match known(of) {
-                    Some(v) => is(if v { "1" } else { "0" }),
-                    // Whichever the condition is, a column that is neither 1 nor 0 equals it nowhere.
-                    None => (is("1") == Some(false) && is("0") == Some(false)).then_some(false),
-                }
+                let one = known(of)?;
+                known(&OneOf(column.clone(), vec![Literal::Number(if one { "1" } else { "0" }.into())]))
             }
             Null(column) if column == null => Some(true),
             Null(_) => facts.iter().find_map(|fact| match fact {
@@ -230,7 +226,14 @@ mod tests {
         assert!(held(&[flag], &[number("0")], false).is_empty());
         assert!(held(&[Condition::not(Condition::same((null("note"), None), truth("active")))], &[Condition::not(number("0"))], false).is_empty());
         assert!(held(&[Condition::not(Condition::same((null("note"), None), truth("active")))], &[number("5")], false).is_empty());
-        assert_eq!(held(&[Any(vec![Condition::same(truth("active"), (is("kind", &["a"]), None)), Condition::holds("note")])], &[number("5")], false), ["note"]);
+        // `active = (kind = 'a') or note is not null`, where `active` is 5: FALSE beside any kind, and
+        // NULL, which passes, beside none.
+        let kind = Any(vec![Condition::same(truth("active"), (is("kind", &["a"]), None)), Condition::holds("note")]);
+        assert!(held(&[kind.clone()], &[number("5")], false).is_empty());
+        assert!(held(&[kind.clone()], &[number("5"), null("kind")], false).is_empty());
+        assert_eq!(held(&[kind.clone()], &[number("5"), is("kind", &["a"])], false), ["note"]);
+        assert_eq!(held(&[kind.clone()], &[number("5"), is("kind", &["b"])], false), ["note"]);
+        assert!(held(&[kind], &[number("1"), is("kind", &["a"])], false).is_empty());
         // `ordered = shipped` compares two numbers, not whether each is 0.
         assert_eq!(Condition::same(truth("ordered"), truth("shipped")), Other);
         // `deleted_at is null or deleted_by is not null`, and `name is not null` alone.

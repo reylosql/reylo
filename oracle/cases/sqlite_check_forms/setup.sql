@@ -56,3 +56,6 @@ insert into stock values (1, 5, 5, null), (2, 5, 6, 'r');
 -- `not in ()` is true of a row of NULLs an outer join adds.
 create table shifts2 (id integer primary key, note text, phone text, check (phone is not null));
 insert into shifts2 values (1, 'n', '5');
+-- A number compared with a condition that is NULL is NULL, and the CHECK passes, whatever the number.
+create table opted (id integer primary key, active integer not null, kind text, note text, check (active = (kind = 'a') or note is not null));
+insert into opted values (1, 5, null, null), (2, 5, 'a', 'kept'), (3, 1, 'a', null), (4, 0, 'b', null);
