@@ -362,7 +362,10 @@ pub const RELATION_COLUMNS_QUERY: RelationQuery = RelationQuery::new(concat!(
 ///   operands may reach.
 /// - `builtin b`, `builtin l`, `builtin f`: a built-in overload of a name a user also defined,
 ///   whose arguments are all among the common types below, with the type it returns and how
-///   many of its arguments have defaults.
+///   many of its arguments have defaults. A function's also where `implicit` has a row, since a
+///   call of any name then resolves by its arguments' types, a call among them included.
+/// - `returns`: a function name of those (the second column) every built-in overload of which
+///   returns one type, with that type.
 /// - `reach`: per argument type of a user's overload (the fourth column), the built-in types the
 ///   server converts to it implicitly (`can_coerce_type`): the same base type, an implicit cast
 ///   between the base types, an array of elements that convert so, and for a polymorphic type
@@ -483,7 +486,9 @@ pub const TRUST_QUERY: &str = "WITH RECURSIVE \
     u.defaults OPERATOR(pg_catalog.>) 0 OR (u.flags OPERATOR(pg_catalog.&) 1) OPERATOR(pg_catalog.=) 1 OR u.n OPERATOR(pg_catalog.=) 0 \
     OR EXISTS (SELECT 1 FROM pg_catalog.generate_series(1, u.n) AS i \
     WHERE u.args[i]::pg_catalog.oid OPERATOR(pg_catalog.=) ANY (SELECT r.u FROM reach r UNION ALL SELECT p.u FROM pseudo p)) \
-    FROM users u) \
+    FROM users u), \
+    converting AS (SELECT c.oid FROM pg_catalog.pg_cast c WHERE c.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND c.castcontext OPERATOR(pg_catalog.=) 'i'::pg_catalog.\"char\" \
+    AND c.castmethod OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" AND c.casttarget OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid) \
     SELECT 'user '::pg_catalog.text OPERATOR(pg_catalog.||) r.kind, r.name, r.args, r.defaults::pg_catalog.int8, r.flags::pg_catalog.int8 FROM reached r WHERE r.reached \
     UNION ALL SELECT 'opaque '::pg_catalog.text OPERATOR(pg_catalog.||) r.kind, r.name, NULL, r.n::pg_catalog.int8, pg_catalog.bit_or(r.flags)::pg_catalog.int8 FROM reached r \
     WHERE NOT r.reached GROUP BY r.kind, r.name, r.n \
@@ -494,9 +499,13 @@ pub const TRUST_QUERY: &str = "WITH RECURSIVE \
     AND (o.oprleft OPERATOR(pg_catalog.=) '0'::pg_catalog.oid OR o.oprleft OPERATOR(pg_catalog.=) ANY ('{25,1043,1042,19,18,21,23,20,1700,700,701,16,2950,17,1082,1083,1266,1114,1184,1186,114,3802,26,869,650,829,774,790,1560,1562,142,3614,3615}'::pg_catalog.oid[])) AND o.oprright OPERATOR(pg_catalog.=) ANY ('{25,1043,1042,19,18,21,23,20,1700,700,701,16,2950,17,1082,1083,1266,1114,1184,1186,114,3802,26,869,650,829,774,790,1560,1562,142,3614,3615}'::pg_catalog.oid[]) \
     UNION ALL SELECT 'builtin f', p.proname::pg_catalog.text, \
     ARRAY(SELECT p.proargtypes[i]::pg_catalog.int8 FROM pg_catalog.generate_series(0, p.pronargs OPERATOR(pg_catalog.-) 1) AS i ORDER BY i), p.prorettype::pg_catalog.int8, p.pronargdefaults::pg_catalog.int8 \
-    FROM pg_catalog.pg_proc p WHERE p.oid OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid AND p.proname::pg_catalog.text OPERATOR(pg_catalog.=) ANY (SELECT r.name FROM reached r WHERE r.kind OPERATOR(pg_catalog.=) 'f'::pg_catalog.text) \
+    FROM pg_catalog.pg_proc p WHERE p.oid OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid AND (p.proname::pg_catalog.text OPERATOR(pg_catalog.=) ANY (SELECT r.name FROM reached r WHERE r.kind OPERATOR(pg_catalog.=) 'f'::pg_catalog.text) OR (p.proname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($2::pg_catalog.text[]) AND EXISTS (SELECT 1 FROM converting))) \
     AND p.provariadic OPERATOR(pg_catalog.=) '0'::pg_catalog.oid \
     AND NOT EXISTS (SELECT 1 FROM pg_catalog.generate_series(0, p.pronargs OPERATOR(pg_catalog.-) 1) AS i WHERE NOT (p.proargtypes[i] OPERATOR(pg_catalog.=) ANY ('{25,1043,1042,19,18,21,23,20,1700,700,701,16,2950,17,1082,1083,1266,1114,1184,1186,114,3802,26,869,650,829,774,790,1560,1562,142,3614,3615}'::pg_catalog.oid[]))) \
+    UNION ALL SELECT DISTINCT 'returns', p.proname::pg_catalog.text, NULL::pg_catalog.int8[], p.prorettype::pg_catalog.int8, NULL::pg_catalog.int8 \
+    FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) p.prorettype WHERE p.oid OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid AND (p.proname::pg_catalog.text OPERATOR(pg_catalog.=) ANY (SELECT r.name FROM reached r WHERE r.kind OPERATOR(pg_catalog.=) 'f'::pg_catalog.text) OR (p.proname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($2::pg_catalog.text[]) AND EXISTS (SELECT 1 FROM converting))) \
+    AND t.typtype OPERATOR(pg_catalog.<>) 'p'::pg_catalog.\"char\" \
+    AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_proc o WHERE o.oid OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid AND o.proname OPERATOR(pg_catalog.=) p.proname AND o.prorettype OPERATOR(pg_catalog.<>) p.prorettype) \
     UNION ALL SELECT 'reach', NULL, ARRAY(SELECT r.s::pg_catalog.int8 FROM reach r WHERE r.u OPERATOR(pg_catalog.=) g.u ORDER BY r.s), g.u::pg_catalog.int8, NULL FROM (SELECT DISTINCT r.u FROM reach r) g \
     UNION ALL SELECT 'any', NULL, NULL, p.u::pg_catalog.int8, NULL FROM pseudo p \
     UNION ALL SELECT 'base', NULL, NULL, g.u::pg_catalog.int8, g.b::pg_catalog.int8 FROM targets g WHERE g.u OPERATOR(pg_catalog.<>) g.b \

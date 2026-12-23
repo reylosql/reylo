@@ -1,0 +1,1 @@
+select unnest(ARRAY[ARRAY['a'], '{NULL}']) as item, 'x' = any (ARRAY[ARRAY['a'], '{NULL}']) as found, 'x' <> all (ARRAY['{NULL}', ARRAY['a']]) as missing, 'x' = any (ARRAY[ARRAY['a'], ARRAY['b']]) as known from jobs

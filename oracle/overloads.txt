@@ -388,6 +388,8 @@ function generate_subscripts(anyarray, integer, boolean) returns setof integer
 function get_current_ts_config() returns regconfig
 function getdatabaseencoding() returns name
 function getpgusername() returns name
+function hashtext(text) returns integer
+function hashtextextended(text, bigint) returns bigint
 function icu_unicode_version() returns text  # not read: NULL where the server is built without ICU
 function inet_client_addr() returns inet, not strict  # not read: NULL over a Unix socket
 function inet_client_port() returns integer, not strict  # not read: NULL over a Unix socket

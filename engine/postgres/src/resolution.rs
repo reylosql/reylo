@@ -100,6 +100,8 @@ pub struct Overloads {
     opaque: HashMap<(Kind, String), HashSet<usize>>,
     /// The built-in overloads of those names over the common types.
     builtin: HashMap<(Kind, String), Vec<Builtin>>,
+    /// The type a function returns whichever built-in overload of its name a call resolves to.
+    returns: HashMap<String, u32>,
     /// Per argument type of a user's overload, the built-in types the server converts to it
     /// implicitly, itself included.
     reach: HashMap<u32, HashSet<u32>>,
@@ -197,6 +199,7 @@ impl Overloads {
                         }
                     }
                     "any" => out.any.extend(a),
+                    "returns" => out.returns.extend(name.map(str::to_string).zip(a)),
                     "key" => {
                         if let (Some(ty), Some(ok)) = (a, b) {
                             out.keys.insert(ty, ok == 1);
@@ -329,7 +332,7 @@ impl Overloads {
         if operands.iter().any(|o| matches!(o, Operand::Is(t) if self.implicit.contains(t))) {
             return None;
         }
-        Some(None)
+        Some(self.returns.get(name).copied().filter(|_| kind == Kind::Function))
     }
 
     /// Whether the `=` an untyped value beside a column of `ty`, a type of a user's, resolves to is
