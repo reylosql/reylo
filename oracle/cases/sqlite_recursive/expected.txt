@@ -2,7 +2,7 @@ bare_self.sql: many () -> { n: int64 }
 carried_null.sql: many () -> { n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), x: unknown? }
 counter.sql: many () -> { n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
 distinct_union.sql: many () -> { n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
-json_in_recursion.sql: many () -> { n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), x: string(UTF-8, ill-formed)?, j: string(UTF-8, ill-formed) }
+json_in_recursion.sql: many () -> { n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), x: string(UTF-8, ill-formed)?, j: json { x: string? } }
 named_as_table.sql: many () -> { id: INTEGER, email: TEXT(string(UTF-8, ill-formed) | bytes)? }
 null_in_recursion.sql: many () -> { n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), x: string(UTF-8, ill-formed)? }
 nullable_column.sql: many () -> { id: INTEGER, parent: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }

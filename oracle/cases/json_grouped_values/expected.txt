@@ -30,4 +30,4 @@ window_over_groups_placeholder.sql: many (title: text(¬NUL)) -> { scores: jsonb
 window_over_listed_alias.sql: many () -> { i: int8, titles: jsonb string[], o: jsonb { n: any } }
 window_over_named.sql: many () -> { o: jsonb { running: number(decimal) | 'NaN' | 'Infinity' | '-Infinity' }, titles: jsonb string[] }
 window_over_one_group.sql: one () -> { titles: jsonb string?[], counts: jsonb int64[] }
-window_over_rollup.sql: many () -> { titles: jsonb string?[]?, counts: jsonb int64?[]? }
+window_over_rollup.sql: many () -> { titles: jsonb string?[], counts: jsonb int64?[]? }

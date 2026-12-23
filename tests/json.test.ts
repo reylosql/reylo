@@ -114,6 +114,28 @@ test("SQLite: a document `.run()` returns from JSON a statement builds goes back
   }
 });
 
+test("SQLite: a value that is one of the documents a statement builds is typed as either and comes back as the one it is, at the top of a column and inside a document, NULL where no branch is taken, and the text it is beside other text", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "reylo-json-")));
+  writeFileSync(join(root, "package.json"), "{}");
+  writeFileSync(join(root, ".env"), "DATABASE_URL=file:./app.db\n");
+  const lite = new DatabaseSync(join(root, "app.db"));
+  writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ compilerOptions: { strict: true, noEmit: true }, contentMappers: [{ package: "reylo" }] }));
+  lite.exec("create table users (id integer primary key, name text not null); insert into users values (1, 'a'), (2, 'b'), (3, 'c')");
+  try {
+    const raw = "select id, case when id = 1 then json_object('a', id) when id = 2 then json_array(name) end as top, json_object('d', iif(id > 2, json_object('n', name), json_array(id))) as inside, case when id = 1 then json_object('a', id) else 'none' end as mixed from users order by id\n";
+    assert.deepEqual(types((await declarations(root, { "choice.sql": raw }))["choice.sql"]!).at(-1), "export type Row = { id: number; top: [string] | { a: number } | null; inside: { d: [number] | { n: string } }; mixed: string };");
+    const rows = (await (await built(root, "choice", raw)).run(lite)) as object[];
+    assert.deepEqual(rows.map((r) => ({ ...r })), [
+      { id: 1, top: { a: 1 }, inside: { d: [1] }, mixed: '{"a":1}' },
+      { id: 2, top: ["b"], inside: { d: [2] }, mixed: "none" },
+      { id: 3, top: null, inside: { d: { n: "c" } }, mixed: "none" },
+    ]);
+  } finally {
+    lite.close();
+    await closeSessions();
+  }
+});
+
 /** A project at a new directory on `url`, with `driver` from lab/drivers installed. */
 function project(url: string, driver: string): string {
   const root = mkdtempSync(join(tmpdir(), "reylo-json-"));
@@ -400,6 +422,45 @@ test("Postgres: JSON alternatives that hold their numbers under different keys e
         [["30.000000000002"]],
         [{ cost: "0.100000000000" }, ["0.200000000000"]],
       ]);
+    }
+  } finally {
+    await client.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("Postgres: a CASE or a coalesce of JSON the statement builds is typed as one of its values and comes back as the one it is, a numeric its exact digits and a bigint past 2^53 - 1 refused, on every driver", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_json_choices", "create table amounts (id int primary key, cost numeric(30,12) not null, qty bigint, note text, doc jsonb); insert into amounts values (1, 1234567890123456.123456789012, 9007199254740993, 'a', '{\"n\": 1}'), (2, 15.000000000001, null, null, 'null'), (3, 0.100000000000, 2, 'c', null)");
+  const root = project(own.url, "pg");
+  const statements = {
+    "shapes.sql": "select case when id % 2 = 1 then jsonb_build_object('id', id, 'note', note) else jsonb_build_array(id, cost) end as doc, case id when 1 then jsonb_build_object('a', id) when 2 then jsonb_agg(id) over () end as some, coalesce((select jsonb_build_object('next', b.id) from amounts b where b.id = a.id + 1), jsonb_build_object('last', true)) as next from amounts a order by id\n",
+    "inside.sql": "select jsonb_agg(case when id < 3 then jsonb_build_object('cost', cost) else jsonb_build_object('kept', case when id > 2 then to_jsonb(a) - 'doc' - 'qty' else jsonb_build_array() end) end order by id) as docs from amounts a\n",
+    "count.sql": "select case when id < 3 then jsonb_build_object('n', qty) else jsonb_build_object('note', note) end as doc from amounts where id = :id\n",
+    // A stored document beside a built one may be of any shape.
+    "stored.sql": "select case when id = 1 then jsonb_build_object('n', id) else doc end as doc from amounts order by id\n",
+  };
+  const pg = driver("pg");
+  const client = new pg.Client({ connectionString: own.url });
+  await client.connect();
+  try {
+    const declared = await declarations(root, statements);
+    assert.deepEqual(types(declared["shapes.sql"]!).slice(-1), ["export type Row = { doc: [number, string] | { id: number; note: string | null }; some: number[] | { a: number } | null; next: { next: number } | { last: boolean } };"]);
+    assert.deepEqual(types(declared["inside.sql"]!).slice(-1), ["export type Row = { docs: ({ cost: string } | { kept: [] | { id: number; cost: string; note: string | null } })[] | null };"]);
+    assert.deepEqual(types(declared["count.sql"]!).slice(-1), ["export type Row = { doc: { n: number | null } | { note: string | null } };"]);
+    assert.deepEqual(types(declared["stored.sql"]!).slice(-1), ["export type Row = { doc: Json };"]);
+    await closeSessions();
+    const read = Object.fromEntries(await Promise.all(Object.entries(statements).map(async ([file, sql]) => [file, await built(root, file.replace(".sql", ""), sql)] as const)));
+    for (const db of [own.sql, client]) {
+      assert.deepEqual(((await read["shapes.sql"]!.run(db)) as object[]).map((row) => ({ ...row })), [
+        { doc: { id: 1, note: "a" }, some: { a: 1 }, next: { next: 2 } },
+        { doc: [2, "15.000000000001"], some: [1, 2, 3], next: { next: 3 } },
+        { doc: { id: 3, note: "c" }, some: null, next: { last: true } },
+      ]);
+      assert.deepEqual({ ...((await read["inside.sql"]!.run(db)) as object) }, { docs: [{ cost: "1234567890123456.123456789012" }, { cost: "15.000000000001" }, { kept: { id: 3, cost: "0.100000000000", note: "c" } }] });
+      await assert.rejects(read["count.sql"]!.run(db, { id: 1 }), /Column "doc" holds, inside its JSON at \/n, the integer 9007199254740992, which is past 2\^53 - 1/);
+      assert.deepEqual({ ...((await read["count.sql"]!.run(db, { id: 3 })) as object) }, { doc: { note: "c" } });
+      assert.deepEqual(((await read["stored.sql"]!.run(db)) as { doc: unknown }[]).map((row) => row.doc), [{ n: 1 }, null, null]);
     }
   } finally {
     await client.end();
@@ -802,6 +863,49 @@ test("MySQL: json_array is a tuple of its values, each as inside json_object: a 
       assert.deepEqual({ ...((await count.run(db, { id: 2 })) as object) }, { doc: [null] });
       assert.deepEqual({ ...((await count.run(db, { id: 3 })) as object) }, { doc: [7] });
       for (const sibling of siblings) assert.deepEqual(((await sibling.run(db)) as { doc: unknown }).doc, { price: "1234567890123456.123456789012" });
+    }
+  } finally {
+    await mariadb.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("MySQL: a CASE, an IF or a coalesce of JSON the statement builds is one of its values, each as alone: a DECIMAL its exact digits where every value agrees, a BIGINT past 2^53 - 1 refused, on mysql2 and mariadb", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_json_choices", "create table entries (id int primary key, tag varchar(20) not null, price decimal(30,12) not null, quantity bigint, code enum('paid','new')); insert into entries values (1, 'bravo', 1234567890123456.123456789012, 9007199254740993, 'new'), (2, 'delta', -100.000000000001, null, null), (3, 'echo', 12.34, 7, 'paid')");
+  const root = project(own.url, "mysql2");
+  const u = new URL(own.url);
+  const mariadb = await driver("mariadb").createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
+  const shapes = `select case when id % 2 = 0 then json_object('id', id, 'ok', id > 2) else json_object('tag', tag, 'code', code) end as doc, coalesce((select json_object('v', b.id) from entries b where b.id = e.id + 1), json_object('missing', e.id)) as next from entries e order by id\n`;
+  // A DECIMAL every value holds under one key is its digits; beside a number under that key, a number, as before.
+  const costs = `select if(id > 1, json_object('tag', tag, 'cost', price), json_object('id', id, 'cost', price)) as doc, if(id = 1, json_object('cost', price), json_object('cost', id)) as mixed from entries order by id\n`;
+  const counts = `select if(id < 3, json_object('n', quantity), json_object('tag', tag)) as doc from entries where id = :id\n`;
+  // A branch of text makes the whole text, which a document holds as a string.
+  const strings = `select json_object('child', if(id < 2, json_object('x', id), '{}')) as doc from entries order by id\n`;
+  try {
+    const declared = await declarations(root, { "shapes.sql": shapes, "costs.sql": costs, "counts.sql": counts, "strings.sql": strings });
+    assert.deepEqual(types(declared["shapes.sql"]!).slice(-1), ['export type Row = { doc: { id: number; ok: boolean } | { tag: string; code: string | null }; next: { v: number } | { missing: number } };']);
+    assert.deepEqual(types(declared["costs.sql"]!).slice(-1), ["export type Row = { doc: { tag: string; cost: string } | { id: number; cost: string }; mixed: { cost: number } };"]);
+    assert.deepEqual(types(declared["counts.sql"]!).slice(-1), ["export type Row = { doc: { n: number | null } | { tag: string } };"]);
+    assert.deepEqual(types(declared["strings.sql"]!).slice(-1), ["export type Row = { doc: { child: string | null } };"]);
+    await closeSessions();
+    const shaped = await built(root, "shapes", shapes);
+    const cost = await built(root, "costs", costs);
+    const count = await built(root, "counts", counts);
+    const string = await built(root, "strings", strings);
+    for (const db of [own.db, mariadb]) {
+      assert.deepEqual(((await shaped.run(db)) as object[]).map((row) => ({ ...row })), [
+        { doc: { tag: "bravo", code: "new" }, next: { v: 2 } },
+        { doc: { id: 2, ok: false }, next: { v: 3 } },
+        { doc: { tag: "echo", code: "paid" }, next: { missing: 3 } },
+      ]);
+      const rows = ((await cost.run(db)) as { doc: unknown; mixed: { cost: unknown } }[]).map((row) => ({ ...row }));
+      assert.deepEqual(rows.map((row) => row.doc), [{ id: 1, cost: "1234567890123456.123456789012" }, { tag: "delta", cost: "-100.000000000001" }, { tag: "echo", cost: "12.340000000000" }]);
+      assert.deepEqual(rows.map((row) => typeof row.mixed.cost), ["number", "number", "number"]);
+      await assert.rejects(count.run(db, { id: 1 }), /Column "doc" holds, inside its JSON at \/n, the integer 9007199254740992, which is past 2\^53 - 1/);
+      assert.deepEqual({ ...((await count.run(db, { id: 2 })) as object) }, { doc: { n: null } });
+      assert.deepEqual({ ...((await count.run(db, { id: 3 })) as object) }, { doc: { tag: "echo" } });
+      assert.deepEqual(((await string.run(db)) as { doc: unknown }[]).map((row) => row.doc), [{ child: '{"x": 1}' }, { child: "{}" }, { child: "{}" }]);
     }
   } finally {
     await mariadb.end();
