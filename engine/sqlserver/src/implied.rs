@@ -25,11 +25,12 @@ enum Compares {
 }
 
 /// Whether a collation takes two printable ASCII strings for one only by their case or the spaces
-/// they end in, as every language's but these does (measured over 26,712 strings and SQL Server
-/// 2022's 136 loosest collations): Finnish_Swedish and Estonian take `v` for `w`, Frisian `i` for
-/// `y`, Welsh `f` for `g` and Hungarian `ccs` for `cscs`, and Maori and Mohawk drop a `-` or a `:`.
+/// they end in, as every one does but seven languages' where they ignore accents (`_AI`; measured
+/// over 26,712 strings on SQL Server 2022): Finnish_Swedish and Estonian then take `v` for `w`,
+/// Frisian `i` for `y`, Welsh `f` for `g` and Hungarian `ccs` for `cscs`, and Maori and Mohawk drop
+/// a `-` or a `:`.
 fn tells_apart(collation: &str) -> bool {
-    !["Swedish", "Estonian", "Frisian", "Welsh", "Hungarian", "Maori", "Mohawk"].iter().any(|language| collation.contains(language))
+    !(collation.contains("_AI") && ["Swedish", "Estonian", "Frisian", "Welsh", "Hungarian", "Maori", "Mohawk"].iter().any(|language| collation.contains(language)))
 }
 
 /// The one table a lone SELECT reads, joined to none: the name its columns are qualified with, and
@@ -175,7 +176,7 @@ mod tests {
         // An integer beside a `real` is one, and 16777217 is 16777216.
         assert!(held("select x from rl where r = 16777216", &answered(&["([r]=(16777217) OR [x] IS NOT NULL)"], &[("r", "real"), ("x", "nvarchar")])).is_empty());
         // A collation that takes `w` for `v`, and one of a language that takes no letter for another.
-        for (collation, held_by) in [("Finnish_Swedish_CI_AS", &[][..]), ("French_CI_AS", &["name"][..])] {
+        for (collation, held_by) in [("Finnish_Swedish_CI_AI", &[][..]), ("Finnish_Swedish_CI_AS", &["name"][..]), ("French_CI_AI", &["name"][..])] {
             let kind = format!("varchar {collation}");
             assert_eq!(held("select name from wines where kind = 'vine'", &answered(&["([kind]='wine' OR [name] IS NOT NULL)"], &[("kind", &kind), ("name", "nvarchar")])), held_by, "{collation}");
         }
