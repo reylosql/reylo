@@ -550,7 +550,8 @@ To say a value is never null, write `coalesce(x, …)`. Outside the cases above,
 
 Reylo infers [how many rows](/docs?example=unique-keys#inference) a query returns. On SQLite:
 
-- **`integer primary key`** is a key, and so is a unique index. A partial index or one on an expression isn't.
+- **`integer primary key`** is a key, and so is a unique index. A unique index on an expression isn't.
+- **Partial unique indexes** count only when the query includes the index's condition, such as `deleted_at is null`. The condition can't call a function or use `<` or `>`.
 - **An insert with `returning`** returns a row per row it inserts. An `insert … select` inserts a row per row of its `select`. It returns `null` where something can skip the row, such as `on conflict do nothing`.
 - **An `update … from`** writes each row once, whatever it joins. So it returns a row or `null` where the join pins the updated table's key.
 - **A key matches exactly or not at all.** It doesn't count when a `TEXT` key is compared with a number, since `'1'` and `'01'` both match. Nor does it under another collation.

@@ -1,5 +1,6 @@
 //! The columns a table's CHECKs hold to a value in the rows a statement reads: the rule every
-//! database shares. And the lists a CHECK keeps a column to ([`Condition::lists`]).
+//! database shares. And the lists a CHECK keeps a column to ([`Condition::lists`]), and whether a
+//! statement's rows are all ones a partial unique index holds ([`implied`]).
 //!
 //! A row passes a CHECK that is TRUE or NULL. So a column holds a value in every row for which the
 //! CHECK would be FALSE were it NULL: `name`, by `check (kind <> 'service' or name is not null)`,
@@ -97,8 +98,8 @@ impl Condition {
     }
 
     /// Whether the condition is TRUE or FALSE in a row of which every one of `facts` is TRUE and
-    /// the column `null` is NULL; `None` where it may be either, or NULL.
-    fn known(&self, facts: &[&Condition], null: &str) -> Option<bool> {
+    /// the column `null`, if one is given, is NULL; `None` where it may be either, or NULL.
+    fn known(&self, facts: &[&Condition], null: Option<&str>) -> Option<bool> {
         #[cfg(test)]
         tests::VISITED.with(|n| n.set(n.get() + 1));
         let known = |c: &Condition| c.known(facts, null);
@@ -122,7 +123,7 @@ impl Condition {
                 let one = known(of)?;
                 known(&OneOf(column.clone(), vec![Literal::Number(if one { "1" } else { "0" }.into())]))
             }
-            Null(column) if column == null => Some(true),
+            Null(column) if null == Some(column.as_str()) => Some(true),
             Null(_) => facts.iter().find_map(|fact| match fact {
                 Not(of) if **of == *self => Some(false),
                 fact => (*fact == self).then_some(true),
@@ -191,15 +192,7 @@ fn differ(a: &Literal, b: &Literal) -> bool {
 /// the tests a statement makes of that row, is TRUE (each side of an AND a test of its own). Where the row may be one of NULLs that an outer
 /// join adds (`outer`), which no CHECK tested, some fact must be none of such a row's.
 pub fn held(checks: &[Condition], facts: &[Condition], outer: bool) -> Vec<String> {
-    fn each<'c>(fact: &'c Condition, out: &mut Vec<&'c Condition>) {
-        match fact {
-            All(of) => of.iter().for_each(|fact| each(fact, out)),
-            fact => out.push(fact),
-        }
-    }
-    let mut tests = Vec::new();
-    facts.iter().for_each(|fact| each(fact, &mut tests));
-    let facts = tests.as_slice();
+    let facts = &tests(facts)[..];
     let mut out: Vec<String> = Vec::new();
     if outer && !facts.iter().any(|fact| matches!(fact, OneOf(..)) || matches!(fact, Not(of) if matches!(**of, Null(_) | OneOf(..)))) {
         return out;
@@ -207,10 +200,30 @@ pub fn held(checks: &[Condition], facts: &[Condition], outer: bool) -> Vec<Strin
     for check in checks {
         let mut columns = Vec::new();
         check.tested(&mut columns);
-        out.extend(columns.into_iter().filter(|c| check.known(facts, c) == Some(false)).map(String::from));
+        out.extend(columns.into_iter().filter(|c| check.known(facts, Some(c)) == Some(false)).map(String::from));
     }
     out.sort();
     out.dedup();
+    out
+}
+
+/// Whether `condition` is TRUE of each row of which every one of `facts` is. A partial unique index
+/// tells apart the rows its condition is TRUE of, so it is a key of the rows a statement reads where
+/// the tests they passed imply it.
+pub fn implied(condition: &Condition, facts: &[Condition]) -> bool {
+    condition.known(&tests(facts), None) == Some(true)
+}
+
+/// Each of `facts`, and each side of an AND as a test of its own.
+fn tests(facts: &[Condition]) -> Vec<&Condition> {
+    fn each<'c>(fact: &'c Condition, out: &mut Vec<&'c Condition>) {
+        match fact {
+            All(of) => of.iter().for_each(|fact| each(fact, out)),
+            fact => out.push(fact),
+        }
+    }
+    let mut out = Vec::new();
+    facts.iter().for_each(|fact| each(fact, &mut out));
     out
 }
 
@@ -289,6 +302,20 @@ mod tests {
     }
 
     #[test]
+    fn a_condition_is_implied_where_the_facts_make_each_part_of_it_true() {
+        let live = null("deleted_at");
+        let open = is("status", &["open", "paid"]);
+        let is_implied = |condition: &Condition, facts: &[Condition]| implied(condition, facts);
+        assert!(is_implied(&live, &[Other, live.clone()]) && is_implied(&live, &[All(vec![is("status", &["x"]), live.clone()])]));
+        assert!(is_implied(&open, &[is("status", &["paid"])]) && is_implied(&All(vec![open.clone(), live.clone()]), &[live.clone(), is("status", &["open"])]));
+        assert!(is_implied(&Condition::not(is("status", &["gone"])), &[is("status", &["open"])]) && is_implied(&Condition::holds("code"), &[Condition::holds("code")]));
+        // Nothing, half of it, a wider list, one side of an OR, and a column of an empty name.
+        for (condition, facts) in [(&live, vec![]), (&live, vec![Condition::holds("deleted_at")]), (&All(vec![open.clone(), live.clone()]), vec![live.clone()]), (&open, vec![is("status", &["paid", "gone"])]), (&live, vec![Any(vec![live.clone(), open.clone()])]), (&Other, vec![Other]), (&null(""), vec![])] {
+            assert!(!is_implied(condition, &facts), "{condition:?} {facts:?}");
+        }
+    }
+
+    #[test]
     fn a_number_taken_as_a_truth_value_is_not_known_past_its_truth() {
         let number = |n: &str| OneOf("active".into(), vec![Literal::Number(n.into())]);
         let active = OneOf("active".into(), vec![Literal::Boolean(true)]);
@@ -326,7 +353,7 @@ mod tests {
     fn an_unknown_beside_a_condition_that_settles_an_or_or_an_and_hides_nothing() {
         let facts = is("kind", &["a"]);
         let (yes, no) = (is("kind", &["a"]), is("kind", &["b"]));
-        let known = |c: Condition| c.known(&[&facts], "");
+        let known = |c: Condition| c.known(&[&facts], None);
         assert_eq!(known(Any(vec![Other, yes.clone()])), Some(true));
         assert_eq!(known(Any(vec![yes.clone(), Other])), Some(true));
         assert_eq!(known(All(vec![Other, no.clone()])), Some(false));

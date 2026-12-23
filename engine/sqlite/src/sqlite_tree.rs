@@ -23,7 +23,7 @@ static LOCK: Mutex<()> = Mutex::new(());
 /// The version of the tree's format, which the walker writes as the tree's first member
 /// (`REYLO_TREE_VERSION` in `csrc/reylo_sqlite.c`): a tree of another is refused, by both numbers,
 /// before anything in it is read. A change to what either side reads or writes moves both.
-pub const TREE_VERSION: u32 = 11;
+pub const TREE_VERSION: u32 = 12;
 
 #[derive(Debug, Deserialize)]
 #[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
@@ -208,8 +208,19 @@ pub struct TableInfo {
     pub autoincrement: bool,
     pub columns: Vec<ColumnInfo>,
     pub unique_keys: Vec<Vec<String>>,
+    pub partial_keys: Vec<PartialKey>,
     /// The table's CHECKs, each over its own columns.
     pub checks: Vec<Node>,
+}
+
+/// A partial unique index: a key of the rows its WHERE keeps, alone.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PartialKey {
+    pub columns: Vec<String>,
+    /// Over the table's own columns, as a CHECK.
+    #[serde(rename = "where")]
+    pub where_: Node,
 }
 
 #[derive(Debug, Deserialize)]

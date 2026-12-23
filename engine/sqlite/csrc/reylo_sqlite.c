@@ -1156,12 +1156,37 @@ static int hasDefault(Table *pTab, Column *pCol){
   return pDflt==0 || pDflt->op!=TK_NULL;
 }
 
+/* The columns of each unique index of the table, partial or not, that has plain columns alone. A
+** partial one tells apart only the rows its WHERE keeps, which is written beside them. */
+static void indexKeys(sqlite3_str *s, Table *pTab, int bPartial){
+  Index *pIdx;
+  int k;
+  for(pIdx=pTab->pIndex; pIdx; pIdx=pIdx->pNext){
+    int ok = pIdx->onError!=OE_None && (pIdx->pPartIdxWhere!=0)==bPartial && !pIdx->bHasExpr;
+    for(k=0; ok && k<pIdx->nKeyCol; k++) if( pIdx->aiColumn[k]<0 ) ok = 0;
+    /* A comparison of the column uses the column's collation: an index under another one bounds
+    ** it only when the column's is BINARY, which tells every value apart (NOCASE does not). */
+    for(k=0; ok && k<pIdx->nKeyCol; k++){
+      const char *zColl = sqlite3ColumnColl(&pTab->aCol[pIdx->aiColumn[k]]);
+      const char *zIdxColl = pIdx->azColl[k];
+      if( zColl==0 ) zColl = sqlite3StrBINARY;
+      if( zIdxColl==0 ) zIdxColl = sqlite3StrBINARY;
+      if( sqlite3StrICmp(zColl, zIdxColl)!=0 && sqlite3StrICmp(zColl, sqlite3StrBINARY)!=0 ) ok = 0;
+    }
+    if( !ok ) continue;
+    if( bPartial ){ sqlite3_str_appendchar(s, 1, '{'); key(s, "columns"); }
+    sqlite3_str_appendchar(s, 1, '[');
+    for(k=0; k<pIdx->nKeyCol; k++){ js(s, pTab->aCol[pIdx->aiColumn[k]].zCnName); sqlite3_str_appendchar(s, 1, ','); }
+    closeArr(s); sqlite3_str_appendchar(s, 1, ',');
+    if( bPartial ){ key(s, "where"); expr(s, pIdx->pPartIdxWhere, 0); closeObj(s); sqlite3_str_appendchar(s, 1, ','); }
+  }
+}
+
 static void tables(sqlite3_str *s){
-  int t, i, k;
+  int t, i;
   sqlite3_str_appendchar(s, 1, '{');
   for(t=0; t<gTables.n; t++){
     Table *pTab = gTables.a[t];
-    Index *pIdx;
     u8 *aRefused;
     key(s, pTab->zName); sqlite3_str_appendchar(s, 1, '{');
     kv_bool(s, "strict", (pTab->tabFlags & TF_Strict)!=0);
@@ -1194,24 +1219,9 @@ static void tables(sqlite3_str *s){
     key(s, "uniqueKeys"); sqlite3_str_appendchar(s, 1, '[');
     if( pTab->iPKey>=0 ){ sqlite3_str_appendchar(s, 1, '['); js(s, pTab->aCol[pTab->iPKey].zCnName); sqlite3_str_appendall(s, "],"); }
     else if( !(pTab->tabFlags & TF_WithoutRowid) && rowidName(pTab) ){ sqlite3_str_appendchar(s, 1, '['); js(s, rowidName(pTab)); sqlite3_str_appendall(s, "],"); }
-    for(pIdx=pTab->pIndex; pIdx; pIdx=pIdx->pNext){
-      int ok = pIdx->onError!=OE_None && pIdx->pPartIdxWhere==0 && !pIdx->bHasExpr;
-      for(k=0; ok && k<pIdx->nKeyCol; k++) if( pIdx->aiColumn[k]<0 ) ok = 0;
-      /* A comparison of the column uses the column's collation: an index under another one bounds
-      ** it only when the column's is BINARY, which tells every value apart (NOCASE does not). */
-      for(k=0; ok && k<pIdx->nKeyCol; k++){
-        const char *zColl = sqlite3ColumnColl(&pTab->aCol[pIdx->aiColumn[k]]);
-        const char *zIdxColl = pIdx->azColl[k];
-        if( zColl==0 ) zColl = sqlite3StrBINARY;
-        if( zIdxColl==0 ) zIdxColl = sqlite3StrBINARY;
-        if( sqlite3StrICmp(zColl, zIdxColl)!=0 && sqlite3StrICmp(zColl, sqlite3StrBINARY)!=0 ) ok = 0;
-      }
-      if( !ok ) continue;
-      sqlite3_str_appendchar(s, 1, '[');
-      for(k=0; k<pIdx->nKeyCol; k++){ js(s, pTab->aCol[pIdx->aiColumn[k]].zCnName); sqlite3_str_appendchar(s, 1, ','); }
-      closeArr(s); sqlite3_str_appendchar(s, 1, ',');
-    }
+    indexKeys(s, pTab, 0);
     closeArr(s); sqlite3_str_appendchar(s, 1, ',');
+    key(s, "partialKeys"); sqlite3_str_appendchar(s, 1, '['); indexKeys(s, pTab, 1); closeArr(s); sqlite3_str_appendchar(s, 1, ',');
     /* The CHECKs every row of the table passed. */
     key(s, "checks"); exprList(s, pTab->pCheck, 0); sqlite3_str_appendchar(s, 1, ',');
     closeObj(s); sqlite3_str_appendchar(s, 1, ',');
@@ -2277,7 +2287,7 @@ static char *missingSchema(const char *zSql, const char *zMsg, int *piOfst, int 
 /* The version of the tree's format, reylo_sqlite_analyze's first member: TREE_VERSION in
 ** src/sqlite_tree.rs, which refuses a tree of another. A change to what either side reads or writes
 ** moves both. */
-#define REYLO_TREE_VERSION 11
+#define REYLO_TREE_VERSION 12
 
 /*
 ** Analyzes one statement against the schema DDL, with the host's scalar functions (azFn[i] taking

@@ -18,7 +18,7 @@ use crate::host::{as_str, Host, Lazy};
 use crate::lex::{self, Lexed, Target};
 use crate::sqlite_tree::{self as tree, From, Node, Sel, Tree};
 use crate::types::{Cardinality, Field, FloatType, Kind, StatementKind, StringType, TupleType, Type};
-use reylo_engine_core::implied::{held, Condition};
+use reylo_engine_core::implied::{held, implied, Condition};
 use reylo_engine_core::literal::{narrow, narrow_inside, Literal};
 
 /// What the analysis reasons in: a value's storage class by the affinity name SQLite gives it
@@ -4065,6 +4065,7 @@ impl Analyzer<'_> {
         let n = sel.from.len();
         let index: HashMap<i64, usize> = sel.from.iter().enumerate().map(|(i, f)| (f.cursor, i)).collect();
         let terms = conjuncts(sel.where_.as_ref());
+        let keys: Vec<Vec<&Vec<String>>> = sel.from.iter().map(|f| self.item_keys(f, &terms)).collect();
         let varies = self.varying_items(sel);
         loop {
             let mut changed = false;
@@ -4079,13 +4080,11 @@ impl Analyzer<'_> {
                 let pinned = if let Some(sub) = &f.subquery {
                     let usable: Vec<&Node> = terms.iter().copied().filter(|t| !t.outer_on || (!constant && t.join == f.cursor)).collect();
                     !(constant && f.outer) && (self.at_most_one(sub).is_ok() || self.derived_pinned(&derived[i], f.cursor, &usable, &steady, &index))
-                } else if let (Some(table), false, false) = (f.table.as_deref(), f.tab_func, f.virtual_) {
+                } else {
                     // A WHERE term's `=` rejects the null extension, so it pins even an outer
                     // join's right side for every row.
                     let usable: Vec<&Node> = terms.iter().copied().filter(|t| !t.outer_on || (!constant && t.join == f.cursor)).collect();
-                    self.key_pinned(table, f.cursor, &usable, &steady, &index)
-                } else {
-                    false
+                    self.key_pinned(&keys[i], f.cursor, &usable, &steady, &index)
                 };
                 if pinned {
                     done[i] = true;
@@ -4098,14 +4097,38 @@ impl Analyzer<'_> {
         }
     }
 
-    /// Whether some unique key of `table` (read through `cursor`) has every column equated by
+    /// The unique keys of the rows a FROM item keeps under `terms`, its WHERE's: none for anything
+    /// but a table. Each row of a table meets the WHERE, its inner joins' ON terms and, on the right
+    /// of a LEFT JOIN, that join's; a RIGHT or FULL JOIN keeps the rows its ON is not TRUE of.
+    fn item_keys(&self, f: &From, terms: &[&Node]) -> Vec<&Vec<String>> {
+        let Some(table) = f.table.as_deref().filter(|_| f.subquery.is_none() && !f.tab_func && !f.virtual_) else { return Vec::new() };
+        let met: Vec<&Node> = terms.iter().copied().filter(|t| !t.outer_on || (t.join == f.cursor && !f.right)).collect();
+        self.table_keys(table, &met, &|n| n.cursor == f.cursor)
+    }
+
+    /// The unique keys of the rows of `table` that each of `terms` is TRUE of, whose columns `own`
+    /// tells: the table's own, and each partial unique index's whose WHERE the terms imply
+    /// ([`implied`]). A generated column may be computed again where it is read, so none counts.
+    fn table_keys(&self, table: &str, terms: &[&Node], own: &dyn Fn(&Node) -> bool) -> Vec<&Vec<String>> {
+        let Some(info) = self.tree.tables.get(table) else { return Vec::new() };
+        let mut keys: Vec<&Vec<String>> = info.unique_keys.iter().collect();
+        if !info.partial_keys.is_empty() {
+            let stored = |n: &Node| n.column.clone().filter(|column| info.columns.iter().any(|c| c.name == *column && !c.generated));
+            let read = |n: &Node| stored(n).filter(|_| n.op == "column" && own(n));
+            let holds = |t| strict_all(t, self.extras).into_iter().filter_map(read).map(Condition::holds);
+            let facts: Vec<Condition> = terms.iter().flat_map(|t| std::iter::once(condition(t, &read)).chain(holds(t))).collect();
+            keys.extend(info.partial_keys.iter().filter(|key| implied(&condition(&key.where_, &stored), &facts)).map(|key| &key.columns));
+        }
+        keys
+    }
+
+    /// Whether some one of `keys`, of the table read through `cursor`, has every column equated by
     /// one of `terms` to a value: one that reads no column of this FROM's undetermined items (a
     /// column of a determined item is one value, and so is an enclosing query's), calls nothing
     /// that changes from row to row, and carries no COLLATE.
-    fn key_pinned(&self, table: &str, cursor: i64, terms: &[&Node], done: &[bool], index: &HashMap<i64, usize>) -> bool {
-        let Some(info) = self.tree.tables.get(table) else { return false };
+    fn key_pinned(&self, keys: &[&Vec<String>], cursor: i64, terms: &[&Node], done: &[bool], index: &HashMap<i64, usize>) -> bool {
         let pins: Vec<&str> = terms.iter().flat_map(|t| self.pins(t, cursor, done, index)).collect();
-        info.unique_keys.iter().any(|key| !key.is_empty() && key.iter().all(|c| pins.iter().any(|p| p.eq_ignore_ascii_case(c))))
+        keys.iter().any(|key| !key.is_empty() && key.iter().all(|c| pins.iter().any(|p| p.eq_ignore_ascii_case(c))))
     }
 
     /// Whether `terms` equate every column of one of `keys` (output positions of the subquery read
@@ -4175,14 +4198,14 @@ impl Analyzer<'_> {
                 for key in &derived[r] {
                     keys.extend(key.iter().map(|p| position(&|e: &Node| e.cursor == f.cursor && e.index == *p)).collect::<Option<Vec<i64>>>());
                 }
-            } else if let Some(info) = f.table.as_deref().and_then(|t| self.tree.tables.get(t)) {
+            } else {
                 // A key column the select list leaves out still counts where the WHERE pins it to
                 // one value.
                 let fixed = |c: &str| {
                     let none = vec![false; n];
                     conjuncts(sel.where_.as_ref()).iter().filter(|t| !t.outer_on).any(|t| self.pins(t, f.cursor, &none, &index).iter().any(|name| name.eq_ignore_ascii_case(c)))
                 };
-                for key in info.unique_keys.iter().filter(|k| !k.is_empty()) {
+                for key in self.item_keys(f, &conjuncts(sel.where_.as_ref())).into_iter().filter(|k| !k.is_empty()) {
                     keys.extend(
                         key.iter()
                             .filter_map(|c| match position(&|e: &Node| e.cursor == f.cursor && e.column.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(c))) {
@@ -4323,7 +4346,8 @@ impl Analyzer<'_> {
         let equated = self.equated(where_);
         let Some(info) = self.tree.tables.get(table) else { return Err(format!("`{table}` is not a table the engine can read")) };
         let names: HashSet<String> = equated.iter().map(|(_, n)| n.to_ascii_lowercase()).collect();
-        if info.unique_keys.iter().any(|key| !key.is_empty() && key.iter().all(|c| names.contains(&c.to_ascii_lowercase()))) {
+        let keys = self.table_keys(table, &conjuncts(where_), &|_| true);
+        if keys.iter().any(|key| !key.is_empty() && key.iter().all(|c| names.contains(&c.to_ascii_lowercase()))) {
             return Ok(());
         }
         if info.unique_keys.is_empty() {
@@ -6708,6 +6732,103 @@ mod tests {
         ] {
             assert_eq!(analysis(sql).cardinality, cardinality, "{sql}");
         }
+    }
+
+    #[test]
+    fn a_partial_unique_index_is_a_key_of_the_rows_its_where_keeps() {
+        let ddl: Vec<String> = [
+            "create table members (id integer primary key, tenant integer not null, email text not null, code text, status text, active integer, deleted_at integer, notes text)",
+            "create unique index members_live on members (tenant, email) where deleted_at is null",
+            "create unique index members_code on members (code) where code is not null",
+            "create unique index members_owner on members (tenant) where status = 'owner' or status = 'admin'",
+            "create unique index members_active on members (email) where status = 'active' and active = 1",
+            "create unique index members_kept on members (tenant, notes) where status <> 'gone'",
+            "create unique index members_lowered on members (notes) where lower(status) = 'x'",
+            "create table teams (id integer primary key, tenant integer not null)",
+            "create table handles (id integer primary key, handle text collate nocase not null, alias text not null, deleted_at integer)",
+            "create unique index handles_binary on handles (handle collate binary) where deleted_at is null",
+            "create unique index handles_nocase on handles (alias collate nocase) where deleted_at is null",
+            "create view live_members as select * from members where deleted_at is null",
+            "create table levels (id integer primary key, tenant integer not null, kind text collate nocase, rank integer, archived integer, shut integer as (archived) virtual)",
+            "create unique index levels_kept on levels (tenant) where not archived",
+            "create unique index levels_flagged on levels (rank) where archived = true",
+            "create unique index levels_kind on levels (rank) where kind = 'top'",
+            "create unique index levels_ranked on levels (tenant, kind) where rank > 2",
+            "create unique index levels_shut on levels (kind) where shut is null",
+        ]
+        .map(String::from)
+        .to_vec();
+        for (sql, cardinality) in [
+            // The WHERE holds the index's condition, in any order and by any name of the table.
+            ("select id from members where tenant = :t and email = :e and deleted_at is null", "at_most_one"),
+            ("select m.id from members m where m.deleted_at is null and m.email = 'x' and m.tenant = 1", "at_most_one"),
+            ("select id from members where tenant = :t and status = 'owner'", "at_most_one"),
+            ("select id from members where tenant = :t and status in ('admin', 'owner')", "at_most_one"),
+            ("select id from members where email = :e and active = 1 and status = 'active'", "at_most_one"),
+            ("select id from members where tenant = :t and notes = :n and status = 'open'", "at_most_one"),
+            ("select id from levels where tenant = :t and not archived", "at_most_one"),
+            ("select id from levels where tenant = :t and archived = 0", "at_most_one"),
+            ("select id from levels where rank = :r and archived = 1", "at_most_one"),
+            // No NULL equals a value.
+            ("select id from members where code = :c", "at_most_one"),
+            // Without the condition, with half of it, or with one some other row meets.
+            ("select id from members where tenant = :t and email = :e", "many"),
+            ("select id from members where tenant = :t and email = :e and deleted_at is not null", "many"),
+            ("select id from members where tenant = :t and email = :e and (deleted_at is null or notes = 'x')", "many"),
+            ("select id from members where tenant = :t and status in ('owner', 'member')", "many"),
+            ("select id from members where email = :e and status = 'active'", "many"),
+            ("select id from members where tenant = :t and notes = :n and status is not null", "many"),
+            ("select id from members where code is :c", "many"),
+            ("select id from levels where tenant = :t and archived", "many"),
+            ("select id from levels where tenant = :t and archived <> 1", "many"),
+            ("select id from levels where rank = :r and archived", "many"),
+            // Without the whole key.
+            ("select id from members where tenant = :t and deleted_at is null", "many"),
+            // A parameter may be any value, and a comparison under another collation keeps other rows.
+            ("select id from members where email = :e and status = :s and active = 1", "many"),
+            ("select id from members where tenant = :t and status = 'OWNER' collate nocase", "many"),
+            ("select id from levels where rank = :r and kind = 'top'", "at_most_one"),
+            ("select id from levels where rank = :r and kind = 'top' collate binary", "many"),
+            // A condition that calls a function, orders values or reads a generated column.
+            ("select id from members where notes = :n and lower(status) = 'x'", "many"),
+            ("select id from levels where tenant = :t and kind = :k and rank > 2", "many"),
+            ("select id from levels where kind = :k and shut is null", "many"),
+            // A comparison under the column's NOCASE reads values a BINARY index tells apart.
+            ("select id from handles where handle = :h and deleted_at is null", "many"),
+            ("select id from handles where alias = :a and deleted_at is null", "at_most_one"),
+            // Derived tables, WITH queries and views keep the key as their own, and none of what
+            // the query around them tests.
+            ("select id from (select * from members where deleted_at is null) where tenant = :t and email = :e", "at_most_one"),
+            ("with live as (select id, tenant, email from members where deleted_at is null) select id from live where tenant = :t and email = :e", "at_most_one"),
+            ("select id from live_members where tenant = :t and email = :e", "at_most_one"),
+            ("select id from (select * from members) where tenant = :t and email = :e and deleted_at is null", "many"),
+            // Joins, each way: the condition is of the item it reads.
+            ("select t.id, m.id as member from teams t join members m on m.tenant = t.tenant and m.deleted_at is null where t.id = :id and m.email = :e", "at_most_one"),
+            ("select m.id, t.id as team from members m join teams t on t.id = m.tenant where m.tenant = :t and m.email = :e and m.deleted_at is null", "at_most_one"),
+            ("select a.id, b.id as other from members a join members b on b.tenant = a.tenant and b.email = a.email where a.id = :id and b.deleted_at is null", "at_most_one"),
+            ("select a.id, b.id as other from members a join members b on b.tenant = a.tenant and b.email = a.email where a.id = :id and a.deleted_at is null", "many"),
+            // A LEFT JOIN's own ON keeps its right side's rows, and the WHERE any item's.
+            ("select t.id, m.id as member from teams t left join members m on m.tenant = t.tenant and m.email = :e and m.deleted_at is null where t.id = :id", "at_most_one"),
+            ("select t.id, m.id as member from teams t left join members m on m.tenant = t.tenant and m.email = :e where t.id = :id and m.deleted_at is null", "at_most_one"),
+            ("select t.id, m.id as member from teams t left join members m on m.tenant = t.tenant and m.email = :e where t.id = :id", "many"),
+            // It keeps none of the table's before it, and a RIGHT JOIN's none of the table it joins.
+            ("select m.id, t.id as team from members m left join teams t on t.id = m.tenant and m.deleted_at is null where m.tenant = :t and m.email = :e", "many"),
+            ("select m.id from teams t right join members m on m.tenant = t.tenant and m.deleted_at is null where m.tenant = :t and m.email = :e group by m.id", "many"),
+            ("select m.id from teams t full join members m on m.tenant = t.tenant and m.deleted_at is null where m.tenant = :t and m.email = :e group by m.id", "many"),
+            // Writes.
+            ("update members set notes = :n where tenant = :t and email = :e and deleted_at is null returning id", "at_most_one"),
+            ("update members set notes = :n where tenant = :t and email = :e returning id", "many"),
+            ("delete from members where tenant = :t and email = :e and deleted_at is null returning id", "at_most_one"),
+            ("delete from members where tenant = :t and email = :e returning id", "many"),
+            ("delete from members where tenant = :t and email = :e and exists (select 1 from handles where deleted_at is null) returning id", "many"),
+            ("update members set notes = 'x' from teams t where t.id = :id and members.tenant = t.tenant and members.email = :e and members.deleted_at is null returning members.id", "at_most_one"),
+            ("update members set notes = 'x' from teams t where t.id = :id and members.tenant = t.tenant and members.email = :e returning members.id", "many"),
+        ] {
+            assert_eq!(analyze_ddl(sql, &ddl, &Extras::default()).analysis.cardinality, cardinality, "{sql}");
+        }
+        // The table's own keys stay the ones that hold for every row.
+        let keys = analyze_ddl("select id from members where tenant = 1 and email = 'x' and deleted_at is null", &ddl, &Extras::default()).unique_keys;
+        assert_eq!(keys["members"], [vec!["id".to_string()]]);
     }
 
     #[test]
