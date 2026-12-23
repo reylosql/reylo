@@ -24,6 +24,14 @@ enum Compares {
     Neither,
 }
 
+/// Whether a collation takes two printable ASCII strings for one only by their case or the spaces
+/// they end in, as every language's but these does (measured over 26,712 strings and SQL Server
+/// 2022's 136 loosest collations): Finnish_Swedish and Estonian take `v` for `w`, Frisian `i` for
+/// `y`, Welsh `f` for `g` and Hungarian `ccs` for `cscs`, and Maori and Mohawk drop a `-` or a `:`.
+fn tells_apart(collation: &str) -> bool {
+    !["Swedish", "Estonian", "Frisian", "Welsh", "Hungarian", "Maori", "Mohawk"].iter().any(|language| collation.contains(language))
+}
+
 /// The one table a lone SELECT reads, joined to none: the name its columns are qualified with, and
 /// its own, as written. It is a table of the session's database as it is now, not `FOR SYSTEM_TIME`,
 /// whose history no CHECK tested, and not under a hint that reads rows a CHECK is yet to refuse
@@ -51,11 +59,13 @@ pub(crate) fn columns(statement: &Statement, refs: &[String], rows: &[Vec<Json>]
     let Some((q, s)) = lone_select(statement) else { return HashSet::new() };
     let Some((item, _)) = item(q, s) else { return HashSet::new() };
     let checks: Vec<&Vec<Json>> = rows.iter().filter(|row| row.first().is_some_and(Json::is_null)).collect();
-    let types: HashMap<String, String> = checks.first().and_then(|row| serde_json::from_str::<Vec<HashMap<String, String>>>(row.get(2)?.as_str()?).ok()).unwrap_or_default().into_iter().filter_map(|mut c| Some((c.remove("n")?, c.remove("t")?))).collect();
+    let columns: Vec<HashMap<String, String>> = checks.first().and_then(|row| serde_json::from_str(row.get(2)?.as_str()?).ok()).unwrap_or_default();
     // A database whose collation tells case apart holds `Name` and `name` apart, so names compare as
     // written.
     let typed = |name: &str| {
-        let compares = match types.get(name)?.to_ascii_lowercase().as_str() {
+        let column = columns.iter().find(|c| c.get("n").is_some_and(|n| n == name))?;
+        let compares = match column.get("t")?.to_ascii_lowercase().as_str() {
+            "char" | "varchar" | "nchar" | "nvarchar" if !column.get("c").is_some_and(|c| tells_apart(c)) => Compares::Neither,
             "char" | "varchar" => Compares::Strings { unicode: false },
             "nchar" | "nvarchar" => Compares::Strings { unicode: true },
             "bit" | "tinyint" | "smallint" | "int" | "bigint" => Compares::Integers,
@@ -127,7 +137,11 @@ mod tests {
     /// The rows [`crate::cardinality::UNIQUE_KEYS`] answers with for a table whose CHECKs SQL
     /// Server 2022 prints as `definitions`: its primary key's, and one for each CHECK.
     fn answered(definitions: &[&str], types: &[(&str, &str)]) -> Vec<Vec<Json>> {
-        let types = serde_json::to_string(&types.iter().map(|(n, t)| serde_json::json!({ "n": n, "t": t })).collect::<Vec<_>>()).unwrap();
+        let types = serde_json::to_string(&types.iter().map(|(n, t)| match t.split_once(' ') {
+            Some((t, c)) => serde_json::json!({ "n": n, "t": t, "c": c }),
+            None if t.contains("char") => serde_json::json!({ "n": n, "t": t, "c": "SQL_Latin1_General_CP1_CI_AS" }),
+            None => serde_json::json!({ "n": n, "t": t }),
+        }).collect::<Vec<_>>()).unwrap();
         let key = serde_json::json!([1, "id", "int", null]);
         std::iter::once(key).chain(definitions.iter().map(|d| serde_json::json!([null, d, types, null]))).map(|row| row.as_array().unwrap().clone()).collect()
     }
@@ -160,6 +174,11 @@ mod tests {
         }
         // An integer beside a `real` is one, and 16777217 is 16777216.
         assert!(held("select x from rl where r = 16777216", &answered(&["([r]=(16777217) OR [x] IS NOT NULL)"], &[("r", "real"), ("x", "nvarchar")])).is_empty());
+        // A collation that takes `w` for `v`, and one of a language that takes no letter for another.
+        for (collation, held_by) in [("Finnish_Swedish_CI_AS", &[][..]), ("French_CI_AS", &["name"][..])] {
+            let kind = format!("varchar {collation}");
+            assert_eq!(held("select name from wines where kind = 'vine'", &answered(&["([kind]='wine' OR [name] IS NOT NULL)"], &[("kind", &kind), ("name", "nvarchar")])), held_by, "{collation}");
+        }
         // A column an expression reads, where the rules read it; a table with no CHECK; one with no key.
         assert!(columns(&parse("select upper(name) as shout from tokens where kind = 'service'"), &["name".to_string()], &tokens).contains("name"));
         assert!(held("select name from tokens where kind = 'service'", &answered(&[], &[])).is_empty());

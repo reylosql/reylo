@@ -43,8 +43,8 @@ use sqlparser::ast::{BinaryOperator, DataType, ExactNumberInfo, Expr, FromTable,
 /// Then, with no index's id, each CHECK of the table that holds of every row it holds
 /// ([`crate::implied`]): enabled, trusted (not added or enabled again `WITH NOCHECK`, which
 /// leaves the rows there unchecked) and enforced on a replication agent's writes too. Its row is
-/// NULL, its definition, and the table's columns with their system types' names as JSON, which say
-/// what its comparisons mean.
+/// NULL, its definition, and the table's columns with their system types' names and collations as
+/// JSON, which say what its comparisons mean.
 pub const UNIQUE_KEYS: &str = "select x.index_id, x.name, x.type, x.collation from ( \
     select i.index_id, ic.key_ordinal, convert(nvarchar(max), c.name) collate database_default as name, convert(nvarchar(max), type_name(c.system_type_id)) collate database_default as type, c.collation_name as collation from sys.indexes i \
     join sys.index_columns ic on ic.object_id = i.object_id and ic.index_id = i.index_id \
@@ -52,7 +52,7 @@ pub const UNIQUE_KEYS: &str = "select x.index_id, x.name, x.type, x.collation fr
     where i.object_id = object_id(@P1) and parsename(@P1, 3) is null and parsename(@P1, 4) is null and objectproperty(i.object_id, 'IsUserTable') = 1 \
     and i.is_unique = 1 and i.has_filter = 0 and i.is_disabled = 0 and i.is_hypothetical = 0 and ic.is_included_column = 0 \
     union all select null, null, k.definition collate database_default, \
-      (select c.name as n, type_name(c.system_type_id) as t from sys.columns c where c.object_id = k.parent_object_id for json path) collate database_default, null from sys.check_constraints k \
+      (select c.name as n, type_name(c.system_type_id) as t, c.collation_name as c from sys.columns c where c.object_id = k.parent_object_id for json path) collate database_default, null from sys.check_constraints k \
     where k.parent_object_id = object_id(@P1) and parsename(@P1, 3) is null and parsename(@P1, 4) is null and objectproperty(k.parent_object_id, 'IsUserTable') = 1 \
     and k.is_disabled = 0 and k.is_not_trusted = 0 and k.is_not_for_replication = 0 \
     ) x order by x.index_id, x.key_ordinal";

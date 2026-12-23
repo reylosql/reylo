@@ -938,7 +938,7 @@ mod tests {
                 return Ok(vec![column("name", true, "nvarchar(20)", 40, 0, 0)]);
             }
             if sql == crate::cardinality::UNIQUE_KEYS {
-                let types = r#"[{"n":"id","t":"int"},{"n":"kind","t":"varchar"},{"n":"name","t":"nvarchar"}]"#;
+                let types = r#"[{"n":"id","t":"int"},{"n":"kind","t":"varchar","c":"Latin1_General_CI_AS"},{"n":"name","t":"nvarchar","c":"Latin1_General_CI_AS"}]"#;
                 return Ok(vec![vec![Value::Null, json!("([kind]<>'service' OR [name] IS NOT NULL)"), json!(types), Value::Null], vec![json!(1), json!("id"), json!("int"), Value::Null]]);
             }
             Ok(vec![])

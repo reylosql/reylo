@@ -29,3 +29,11 @@ insert into shapes values (1, 'circle', 3, null), (2, 'square', null, 4), (3, 'b
 insert into posts values (1, 1, 'draft', null, null), (2, 1, 'published', '2026-01-02', null), (3, 2, 'archived', '2026-01-01', 'ann'), (4, null, 'queued', '2026-02-01', null), (5, 2, 'draft  ', '2026-02-02', null);
 insert into contacts values (1, 'a@example.com', null), (2, null, '555'), (3, 'b@example.com', '556');
 insert into members values (1, 1, 'n', null), (2, 0, null, 'r');
+-- Collations of one language, one of which takes `w` for `v`; and N beside a varchar column.
+create table swedish (id integer not null primary key, kind varchar(20) collate Finnish_Swedish_CI_AS not null, name varchar(20) null, check (kind = 'wine' or name is not null));
+insert into swedish values (1, 'wine', null), (2, 'vine', null);
+create table french (id integer not null primary key, kind varchar(20) collate French_CI_AS not null, name varchar(20) null, check (kind = 'wine' or name is not null));
+insert into french values (1, 'wine', null), (2, 'vine', 'n');
+-- Two number columns compared with each other.
+create table order_lines (id integer not null primary key, ordered integer not null, shipped integer not null, reason varchar(20) null, check (ordered = shipped or reason is not null));
+insert into order_lines values (1, 5, 5, null), (2, 5, 6, 'short');
