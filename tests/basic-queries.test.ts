@@ -16,8 +16,8 @@ import { imported, on } from "./run.ts";
 /** What a query gives: how many rows its module says, the type of one, and what `.run()` returns. */
 type Answer = { returns: "one" | "maybeOne" | "many"; row: string; value: unknown };
 
-/** A query as a database writes it, or its own answer to it: what differs from the others', and why. One with no `sql` can't be written there. */
-type Written = string | ({ because: string; sql?: string } & Partial<Answer>);
+/** A query as a database writes it, or its own answer to it: what differs from the others', and why. One with no `sql` can't be written there, and one with `unordered` gives that column's list in any order. */
+type Written = string | ({ because: string; sql?: string; unordered?: "orders" } & Partial<Answer>);
 
 type Basic = Answer & { name: string; params?: object; on: Record<Dialect, Written> };
 
@@ -213,10 +213,10 @@ const BASICS: Basic[] = [
     value: [{ id: 1, orders: [{ id: 10, total: 5 }, { id: 11, total: 7 }] }, { id: 2, orders: [] }],
     on: {
       postgres: "select c.id, (select coalesce(json_agg(json_build_object('id', o.id, 'total', o.total) order by o.id), '[]') from orders o where o.customer_id = c.id) as orders from customers c order by c.id",
-      mysql: "select c.id, (select coalesce(json_arrayagg(json_object('id', o.id, 'total', o.total)), json_array()) from orders o where o.customer_id = c.id) as orders from customers c order by c.id",
+      mysql: { sql: "select c.id, (select coalesce(json_arrayagg(json_object('id', o.id, 'total', o.total)), json_array()) from orders o where o.customer_id = c.id) as orders from customers c order by c.id", unordered: "orders", because: "MySQL's json_arrayagg takes no order" },
       sqlite: "select c.id, (select json_group_array(json_object('id', o.id, 'total', o.total) order by o.id) from orders o where o.customer_id = c.id) as orders from customers c order by c.id",
       sqlserver: "select c.id, isnull((select o.id, o.total from orders o where o.customer_id = c.id order by o.id for json path), '[]') as orders from customers c order by c.id",
-      clickhouse: "select c.id, o.orders from customers c left join (select customer_id, groupArray(cast(tuple(id, total), 'Tuple(id Int32, total Int32)')) as orders from orders group by customer_id) o on o.customer_id = c.id order by c.id",
+      clickhouse: { sql: "select c.id, o.orders from customers c left join (select customer_id, groupArray(cast(tuple(id, total), 'Tuple(id Int32, total Int32)')) as orders from orders group by customer_id) o on o.customer_id = c.id order by c.id", unordered: "orders", because: "ClickHouse's groupArray takes no order" },
     },
   },
   {
@@ -255,7 +255,7 @@ const DATABASES: Record<Dialect, { skip: string | false; open: () => Promise<{ u
   mysql: {
     skip: mysqlLive,
     async open() {
-      // MySQL's usual collations let 'OPEN' through a check of 'open', which its own enum refuses.
+      // MySQL's usual collations let 'OPEN' through a check of 'open', which would store it so; an enum stores its own 'open'.
       const db = await mysqlDatabase("reylo_basic", tables("int", "varchar(100)", "enum('open', 'paid')"));
       return { url: db.url, client: db.db, close: () => db.drop() };
     },
@@ -272,7 +272,7 @@ const DATABASES: Record<Dialect, { skip: string | false; open: () => Promise<{ u
   sqlserver: {
     skip: sqlserverLive,
     async open() {
-      const db = await sqlserverDatabase("reylo_basic", tables("int", "nvarchar(100)", LISTED));
+      const db = await sqlserverDatabase("reylo_basic", tables("int", "nvarchar(100)", LISTED), {}, "SQL_Latin1_General_CP1_CI_AS");
       return { url: db.url, client: db.pool, close: () => db.drop() };
     },
   },
@@ -307,12 +307,12 @@ for (const [dialect, { skip, open }] of Object.entries(DATABASES) as [Dialect, (
       const queries = BASICS.flatMap((basic, i) => {
         const written = basic.on[dialect];
         const own = typeof written === "string" ? { sql: written } : written;
-        return own.sql === undefined ? [] : [{ ...basic, ...own, sql: own.sql, file: `q${i}.sql` }];
+        return own.sql === undefined ? [] : [{ unordered: undefined, ...basic, ...own, sql: own.sql, file: `q${i}.sql` }];
       });
       const declared = await declarations(root, Object.fromEntries(queries.map((q) => [q.file, q.sql])));
       const found: Record<string, Answer> = {};
       const checks: string[] = [];
-      for (const { name, file, sql, params } of queries) {
+      for (const { name, file, sql, params, unordered } of queries) {
         const text = declared[file]!;
         // An ID column's brand names its key, which each database spells its own way, and only some have one: the type under it is what they share.
         const row = /^export type Row = ([\s\S]*?);\n(?=\/\*\*|export )/m.exec(text)![1]!.replace(/\bId<([^,<>]+), "[^"]*">/g, "$1");
@@ -321,6 +321,7 @@ for (const [dialect, { skip, open }] of Object.entries(DATABASES) as [Dialect, (
         const module = join(root, `${file}.mjs`);
         writeFileSync(module, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
         const value = plain(await on(client).run(await imported(module), params ?? {}));
+        if (unordered) for (const row of value as { orders: { id: number }[] }[]) row[unordered].sort((a, b) => a.id - b.id);
         found[name] = { returns, row, value };
         // The value `.run()` returned, as a literal of the type its declaration promises.
         checks.push(`export const ${file.slice(0, -4)}: ${returns === "many" ? `(${row})[]` : returns === "maybeOne" ? `${row} | null` : row} = ${literal(value)};`);
@@ -341,8 +342,8 @@ test("a database that answers a basic query otherwise differs in what it says, a
   for (const { name, on: writings, ...common } of BASICS) {
     for (const [dialect, written] of Object.entries(writings)) {
       if (typeof written === "string" || written.sql === undefined) continue;
-      const { sql: _, because, ...own } = written;
-      assert.ok(because && Object.keys(own).length > 0, `${dialect}: ${name}`);
+      const { sql: _, because, unordered, ...own } = written;
+      assert.ok(because && (unordered || Object.keys(own).length > 0), `${dialect}: ${name}`);
       for (const key of Object.keys(own) as (keyof Answer)[]) assert.notDeepEqual(own[key], common[key], `${dialect} answers "${name}" as the others do: ${key}`);
     }
   }
