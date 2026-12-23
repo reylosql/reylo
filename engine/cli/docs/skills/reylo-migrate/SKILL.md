@@ -7,6 +7,8 @@ description: "Use in a project whose schema Reylo Migrate keeps, which a reylo/s
 
 Reylo Migrate keeps a database's schema in one SQL file and writes each change to it as a migration, checked in a shadow database before it runs. It's the `reylo` command alone, so a project can use it without Reylo's type check.
 
+This skill is for a `reylo` newer than 0.13.0. If the project is on 0.13.0, replace this skill with that version's: `npx skills add https://github.com/reylosql/reylo/tree/v0.13.0 --skill reylo-migrate`. On an older version back to 0.10.0, put its own tag in place of `v0.13.0`.
+
 The docs are https://reylo.dev/docs/migrate, with the commands at https://reylo.dev/docs/migrate/cli, all served as Markdown at https://reylo.dev/llms.txt: read them for what this file doesn't cover. Offline (or to match the installed version), run `reylo agent docs` to list bundled pages and `reylo agent docs --page <path>` to read one (for example, `reylo agent docs --page migrate/cli`).
 
 ## Before changing anything
