@@ -685,6 +685,8 @@ test("MySQL: a bare read, write or equality of a key's column shares the key's i
     create table \`odd.name\`(\`key\` int primary key);
     create table big(id bigint unsigned primary key);
     create view author_names as select id from authors;
+    create table sessions(id int primary key, \`current_user\` varchar(20) not null, foreign key (\`current_user\`) references tags(id));
+    create table shares(id int primary key, owner bigint unsigned not null, foreign key (owner) references big(id));
   `);
   try {
     const root = project(own.url, "mysql2");
@@ -699,6 +701,9 @@ test("MySQL: a bare read, write or equality of a key's column shares the key's i
       "delete_using.sql": "delete from posts using authors as posts where posts.id = :author",
       "star_alias.sql": "select d.id from (select p.*, p.writer as id from hidden_posts p) d where d.id = :author",
       "star_expression.sql": "select d.id from (select p.*, p.writer + 1 as id from hidden_posts p) d where d.id = :v",
+      "bare_wide.sql": "select s.id, b.id as owner_id from shares s join big b on b.id = s.owner where owner = :who",
+      "called_bare.sql": "select id from sessions where current_user = :who",
+      "called_quoted.sql": "select id from sessions where `current_user` = :who",
       "star_window.sql": "select id from (select b.*, row_number() over (order by b.id) as rn from big b) d where id = :id",
       "bare_join.sql": "select p.id from posts p join authors a on a.id = p.writer where writer = :author",
       "using_star.sql": "select p.*, a.id as author_id from posts p join authors a using (id)",
@@ -750,6 +755,10 @@ test("MySQL: a bare read, write or equality of a key's column shares the key's i
     has("delete.sql", `export type Params = { author: ${author} };`);
     for (const file of ["delete_using.sql", "star_alias.sql"]) has(file, `export type Params = { author: ${author} };`);
     assert.doesNotMatch(files["star_expression.sql"]!, /Id</);
+    assert.doesNotMatch(/export type Params = .*/.exec(files["called_bare.sql"]!)![0], /Id</);
+    has("called_quoted.sql", `export type Params = { who: ${tag} };`);
+    has("bare_wide.sql", 'export type Params = { who: Id<number | bigint | string, "big.id"> };');
+    has("bare_wide.sql", 'owner_id: Id<bigint, "big.id">');
     has("star_window.sql", 'export type Params = { id: Id<number | bigint | string, "big.id"> };');
     has("bare_join.sql", `export type Params = { author: ${author} };`);
     has("using_star.sql", `export type Row = { id: ${post}; writer: ${author} | null; author_id: ${author} };`);

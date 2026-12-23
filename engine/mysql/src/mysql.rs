@@ -951,13 +951,10 @@ fn result_targets(statement: &Statement) -> Option<Vec<ResultTarget>> {
             SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => ResultTarget::Star,
         }
     }
-    // Whether the words read as a column. The parser reads a variable (`@n`, `@@version`,
-    // `@@session.sql_mode`) and a word MySQL reserves for a function it calls without parentheses as
-    // identifiers; quoted, each is a column's name.
+    // Whether the words read as a column.
     fn read_as_it_is(e: &Expr) -> bool {
-        const CALLED_BARE: [&str; 4] = ["current_user", "utc_date", "utc_time", "utc_timestamp"];
         match e {
-            Expr::Identifier(i) => i.quote_style.is_some() || !(i.value.starts_with('@') || CALLED_BARE.iter().any(|f| i.value.eq_ignore_ascii_case(f))),
+            Expr::Identifier(i) => names_column(i),
             Expr::CompoundIdentifier(parts) => parts.first().is_none_or(|p| p.quote_style.is_some() || !p.value.starts_with('@')),
             Expr::Nested(e) => read_as_it_is(e),
             _ => false,
@@ -2707,6 +2704,14 @@ fn constant_keys(sql: &str, statement: &Statement, rewritten: &lex::Rewritten) -
     out.sort_by_key(|d| d.start);
     out.dedup_by_key(|d| d.start);
     out
+}
+
+/// Whether a name with no table names a column. The parser reads a variable (`@n`, `@@version`,
+/// `@@session.sql_mode`) and a word MySQL reserves for a function it calls without parentheses as
+/// identifiers; quoted, each is a column's name.
+pub(crate) fn names_column(name: &ast::Ident) -> bool {
+    const CALLED_BARE: [&str; 4] = ["current_user", "utc_date", "utc_time", "utc_timestamp"];
+    name.quote_style.is_some() || !(name.value.starts_with('@') || CALLED_BARE.iter().any(|f| name.value.eq_ignore_ascii_case(f)))
 }
 
 /// Whether an expression is a user variable, which the parser reads as a name, `@x` and `` @`x` ``

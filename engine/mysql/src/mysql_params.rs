@@ -369,6 +369,11 @@ fn compared(statement: &Statement, names: &Names, mode: Compare) -> Vec<(String,
         Statement::Query(q) => compared_query(q, &[], false, names, mode, &mut out),
         _ => compared_write(statement, &[], names, mode, &mut out),
     }
+    // A bare name over a join takes the columns of every table in it, which only a SELECT whose
+    // columns are traced to its tables reads whatever its parameters ([`typed_tables`]).
+    if traced_from(statement).is_none() {
+        out.retain(|(_, _, target)| !matches!(target, Target::Among(..)));
+    }
     out
 }
 
@@ -515,11 +520,10 @@ fn compared_select<'a>(from: &[&'a TableWithJoins], filters: Vec<&'a Expr>, havi
         }
     }
     // A bare name over several tables is the column of the one that has it, unless a USING or a
-    // NATURAL join merges it, or an ON that sees fewer of them leaves it to an enclosing query. It
-    // takes that column's key alone, from what the catalog has told of those tables already.
+    // NATURAL join merges it, or an ON that sees fewer of them leaves it to an enclosing query.
     let (mut using, mut natural) = (Vec::new(), false);
     from.iter().for_each(|item| crate::mysql_nulls::merged(item, &mut using, &mut natural));
-    let among = mode == Compare::Equal && plain && tables.len() > 1 && !enclosed && !natural;
+    let among = plain && tables.len() > 1 && !enclosed && !natural;
     let origins = |e: &Expr| -> Vec<(String, String)> {
         match e {
             Expr::Identifier(i) if plain && tables.len() == 1 => vec![(tables[0].1.clone(), i.value.to_ascii_lowercase())],
@@ -540,6 +544,8 @@ fn compared_select<'a>(from: &[&'a TableWithJoins], filters: Vec<&'a Expr>, havi
     };
     let column = |e: &Expr| -> Vec<(String, Target)> {
         match e {
+            // `current_user` is the function, even beside a column of that name.
+            Expr::Identifier(i) if !crate::mysql::names_column(i) => Vec::new(),
             Expr::Identifier(i) if among && !using.iter().any(|name| name.eq_ignore_ascii_case(&i.value)) => vec![(String::new(), Target::Among(tables.iter().map(|(_, table)| table.clone()).collect(), i.value.to_ascii_lowercase()))],
             _ => origins(e).into_iter().map(|(table, name)| (table, Target::Name(name))).collect(),
         }
@@ -836,7 +842,8 @@ fn written(statement: &Statement, names: &Names) -> Vec<String> {
 }
 
 fn written_tables(filled: &[(String, String, Target)]) -> Vec<String> {
-    let mut tables: Vec<String> = filled.iter().map(|(_, table, _)| table.clone()).collect();
+    // A name among several names no one table, and theirs are read already ([`compared`]).
+    let mut tables: Vec<String> = filled.iter().filter(|(_, _, target)| !matches!(target, Target::Among(..))).map(|(_, table, _)| table.clone()).collect();
     tables.sort();
     tables.dedup();
     tables
@@ -1559,6 +1566,11 @@ mod tests {
         assert_eq!(param_ids("select p.id from posts p join authors a on a.id = p.writer where writer = :a"), [p("a", &author)]);
         assert_eq!(param_ids("select p.writer from posts p join authors a using (id) where writer = :a and id = :x"), [p("a", &author), p("x", &None)]);
         assert_eq!(param_ids("select p.writer from posts p natural join authors a where writer = :x"), [p("x", &None)]);
+        // In a joined write it stays plain, whatever else the statement compares.
+        for rest in ["", " and a.id <> 1"] {
+            assert_eq!(param_ids(&format!("update posts p join authors a on a.id = p.writer set p.note = 'x' where writer = :x{rest}")), [p("x", &None)]);
+        }
+        assert_eq!(param_ids("update posts p join authors a on a.id = p.writer set p.note = 'x' where writer = :x and a.id <> :a"), [p("x", &None), p("a", &author)]);
         // A derived table's name is the item's that is written with it, else its one star's.
         assert_eq!(param_ids("select d.id from (select p.*, row_number() over (order by p.id) as rn from posts p) d where d.id = :p"), [p("p", &post)]);
         assert_eq!(param_ids("select d.id from (select p.*, p.writer as id from posts p) d where d.id = :a"), [p("a", &author)]);

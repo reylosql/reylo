@@ -10,7 +10,7 @@ use crate::params::{param, writes};
 use reylo_engine_core::host::as_bool;
 use reylo_engine_core::types::Type;
 use serde_json::{json, Value};
-use sqlparser::ast::{BinaryOperator, Expr, FromTable, JoinConstraint, JoinOperator, ObjectName, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableFactor, TableObject, TableWithJoins, UnaryOperator, UpdateTableFromKind};
+use sqlparser::ast::{BinaryOperator, Expr, FromTable, Ident, JoinConstraint, JoinOperator, ObjectName, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableFactor, TableObject, TableWithJoins, UnaryOperator, UpdateTableFromKind};
 
 /// An ordinary key of one column, or the only foreign key of a column, enforced and trusted and
 /// pointing at such a primary key. Count *all* references before filtering: a disabled constraint
@@ -204,13 +204,21 @@ pub(crate) fn keys<'a>(statements: Option<&'a [Statement]>, binds: bool) -> Opti
     Some(Keys { statement, tables, written, predicates, folds: false })
 }
 
+/// The name of a column. Written without brackets or quotes, a reserved word, a variable or a name
+/// that opens with `$` is none: `identitycol` and `$identity` are the table's IDENTITY column,
+/// whatever it is called, even beside a column named `[identitycol]`, and `user` is the function.
+fn named(ident: &Ident) -> Option<&str> {
+    let word = crate::batch::is_reserved(&ident.value, ident.quote_style) || crate::reads::variable(ident) || (ident.quote_style.is_none() && ident.value.starts_with('$'));
+    (!word).then_some(ident.value.as_str())
+}
+
 fn column(expr: &Expr) -> Option<(Option<&str>, &str)> {
     match expr {
         Expr::Nested(e) => column(e),
-        Expr::Identifier(i) => Some((None, &i.value)),
+        Expr::Identifier(i) => Some((None, named(i)?)),
         Expr::CompoundIdentifier(parts) => {
             let [q, c] = parts.as_slice() else { return None };
-            Some((Some(&q.value), &c.value))
+            Some((Some(&q.value), named(c)?))
         }
         _ => None,
     }
@@ -291,8 +299,8 @@ impl Keys<'_> {
             }
         };
         writes(self.statement, |column, value| {
-            if let Some(name) = column.and_then(|c| c.as_ident()) {
-                bind(target, &name.value, value);
+            if let Some(name) = column.and_then(|c| c.as_ident()).and_then(named) {
+                bind(target, name, value);
             }
         });
         for (condition, every) in &self.predicates {
@@ -366,6 +374,24 @@ fn comparisons(e: &Expr, bind: &mut impl FnMut(Option<&str>, &str, &Expr)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_word_without_brackets_that_names_no_column_is_none() {
+        for (written, name) in [
+            ("t.n", Some("n")), ("[identitycol]", Some("identitycol")), ("t.[identitycol]", Some("identitycol")), ("t.\"rowguidcol\"", Some("rowguidcol")), ("[$identity]", Some("$identity")), ("[user]", Some("user")),
+            ("identitycol", None), ("t.IdentityCol", None), ("rowguidcol", None), ("t.rowguidcol", None), ("$identity", None), ("t.$rowguid", None), ("user", None), ("@n", None),
+        ] {
+            // One the parser reads as no name at all is none either.
+            let statements = crate::batch::parse(&format!("select t.n from t where {written} = 1")).unwrap_or_default();
+            let read = statements.first().and_then(|statement| {
+                let Statement::Query(q) = statement else { return None };
+                let SetExpr::Select(s) = q.body.as_ref() else { return None };
+                let Some(Expr::BinaryOp { left, .. }) = &s.selection else { return None };
+                column(left).map(|(_, name)| name.to_string())
+            });
+            assert_eq!(read.as_deref(), name, "{written}");
+        }
+    }
 
     #[test]
     fn a_write_with_a_from_sets_the_one_table_its_name_can_mean() {

@@ -143,8 +143,12 @@ test("SQL Server: a key, its references and the parameters that read and write t
       vt datetime2 generated always as row end not null,
       period for system_time (vf, vt)
     ) with (system_versioning = on (history_table = dbo.changes_history));
+    create table tickets (n int identity primary key, [identitycol] int not null references people(id));
+    create table owners (id uniqueidentifier primary key);
+    create table files (id uniqueidentifier rowguidcol primary key, [rowguidcol] uniqueidentifier not null references owners(id));
     insert people values (1, 5), (2, 7);
     insert posts values (10, 1, 5);
+    insert tickets ([identitycol]) values (2);
     GO
     create view people_view as select id from people;`);
   try {
@@ -175,6 +179,13 @@ test("SQL Server: a key, its references and the parameters that read and write t
       "cased.sql": "select P.ID as person from People p where ID = :id",
       "bare_join.sql": "select b.id from posts b join people p on p.id = b.author where author = :who",
       "beside_repeat.sql": "select id from posts where id = :post and (author = :user or author <> :user)",
+      "pseudo.sql": "select t.n from tickets t where t.identitycol = :p",
+      "pseudo_bare.sql": "select n from tickets where identitycol = :p",
+      "bracketed.sql": "select t.n from tickets t where t.[identitycol] = :p",
+      "bracketed_bare.sql": "select n from tickets where [identitycol] = :p",
+      "own.sql": "select t.n from tickets t where t.n = :p",
+      "guid_pseudo.sql": "select f.id from files f where f.rowguidcol = :p",
+      "guid_bracketed.sql": "select f.id from files f where f.[rowguidcol] = :p",
       "with.sql": "with t as (select id from people) select id from t where id = :id",
     };
     const out = await declarations(root, queries);
@@ -208,6 +219,16 @@ test("SQL Server: a key, its references and the parameters that read and write t
     assert.deepEqual(types(out["cased.sql"]!), { params: `{ id: ${person} }`, row: `{ person: ${person} }` });
     assert.equal(types(out["bare_join.sql"]!).params, `{ who: ${person} }`);
     assert.equal(types(out["beside_repeat.sql"]!).params, `{ post: ${post}; user: ${person} }`);
+    // Without brackets, `identitycol` is the IDENTITY column whatever it is called, not the column of that name.
+    for (const file of ["pseudo", "pseudo_bare"]) assert.equal(types(out[file + ".sql"]!).params, "{ p: number }", file);
+    for (const file of ["bracketed", "bracketed_bare"]) assert.equal(types(out[file + ".sql"]!).params, `{ p: ${person} }`, file);
+    assert.equal(types(out["own.sql"]!).params, '{ p: Id<number, "dbo.tickets.n"> }');
+    assert.equal(types(out["guid_pseudo.sql"]!).params, "{ p: string }");
+    assert.equal(types(out["guid_bracketed.sql"]!).params, '{ p: Id<string, "dbo.owners.id"> }');
+    for (const [name, p, found] of [["pseudo", 1, true], ["pseudo", 2, false], ["bracketed", 1, false], ["bracketed", 2, true]] as const) {
+      const rows = [(await on(db.pool).run(await built(root, `${name}_${p}`, queries[`${name}.sql`]), { p })) ?? []].flat();
+      assert.deepEqual(plain(rows), found ? [{ n: 1 }] : [], `${name} ${p}`);
+    }
     assert.doesNotMatch(out["with.sql"]!, /Id</);
     const joined = await built(root, "joined", queries["joined.sql"]);
     assert.deepEqual(plain(await on(db.pool).run(joined, { a: 1, b: 2 })), [{ person: 1, post: 10, author: 1 }, { person: 2, post: null, author: null }]);
