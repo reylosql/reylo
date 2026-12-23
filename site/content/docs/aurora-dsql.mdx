@@ -97,7 +97,7 @@ for (let attempt = 1; ; attempt++) {
 
 A transaction changes 3,000 rows at most. Split a larger write into batches.
 
-Savepoints work inside a transaction, as on Postgres. A [migration](#migrations) can't use them, since Reylo manages its transactions.
+Nested transactions and `tx.try()` work as on Postgres. A [migration](#migrations) can't use savepoints, since Reylo manages its transactions.
 
 ## Migrations
 
