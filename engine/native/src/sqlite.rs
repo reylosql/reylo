@@ -359,10 +359,14 @@ fn sqlite_scans(db: &Db, sql: &str, scope: Scope, target: Option<&str>) -> rusql
     let mut ops = Vec::new();
     let mut checks = SqliteChecks::default();
     let mut program = 0;
+    let mut opened = HashMap::new();
     while let Some(row) = rows.next()? {
         let op = crate::scans::Op { addr: row.get(0)?, opcode: row.get(1)?, p1: row.get(2)?, p2: row.get(3)?, p3: row.get(4)? };
         if op.addr == 0 && !ops.is_empty() {
             program += 1;
+        }
+        if matches!(op.opcode.as_str(), "OpenRead" | "OpenWrite") {
+            opened.entry((op.p3, op.p2)).or_insert(program);
         }
         if matches!(op.opcode.as_str(), "Eq" | "Ne" | "Lt" | "Le" | "Gt" | "Ge") {
             if let Some(coll) = row.get_ref(5)?.as_str().ok().and_then(comparison_collation) {
@@ -380,13 +384,16 @@ fn sqlite_scans(db: &Db, sql: &str, scope: Scope, target: Option<&str>) -> rusql
         let details: Vec<Option<String>> = plan.query_map(nulls(&plan), |row| row.get(3))?.collect::<rusqlite::Result<_>>()?;
         Ok(crate::scans::sqlite_automatic(&details.into_iter().flatten().collect::<Vec<_>>()))
     };
-    let opened: std::collections::HashSet<(i64, i64)> = ops.iter().filter(|o| o.opcode == "OpenRead" || o.opcode == "OpenWrite").map(|o| (o.p3, o.p2)).collect();
     // A foreign key's check, in any program, is a loop that counts against the statement's keys.
     let checks_keys = scope == Scope::WithKeys && ops.iter().any(|o| o.opcode == "FkCounter");
     crate::scans::sqlite_reading(&ops, scope, automatic, || {
         scan_catalog(db, &opened, checks_keys, &mut checks)?;
         if !checks.cast_indexes.is_empty() && sql.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"cast")) {
-            checks.casts = crate::schema::sqlite_filter_casts(sql, &checks.catalog, target);
+            // Only the first program came from this SQL. A trigger can
+            // open unrelated tables with the same column and cast.
+            let main: std::collections::HashSet<_> = opened.iter().filter(|(_, p)| **p == 0).filter_map(|(root, _)| checks.catalog.roots.get(root)).map(|b| &b.table).collect();
+            let tables = checks.catalog.roots.values().filter(|b| !b.index && main.contains(&b.table));
+            checks.casts = crate::schema::sqlite_filter_casts(sql, tables, target);
         }
         Ok(checks)
     })
@@ -405,9 +412,9 @@ fn comparison_collation(p4: &str) -> Option<&str> {
 /// table `WITHOUT ROWID`'s as its primary key's index keeps them, the key first; and where the
 /// programs check a foreign key (`checks_keys`), each table's keys, asked of SQLite whether an index serves
 /// each one's check where the programs open the table it refers to ([`key_lookup`]). Only the
-/// tables the program opens, by database and root page (`opened`), and their indexes and keys, are
-/// read.
-fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>, checks_keys: bool, checks: &mut SqliteChecks) -> rusqlite::Result<()> {
+/// tables the programs open, their indexes and keys are read. `opened` names the first program
+/// to open each root page, by database and page number.
+fn scan_catalog(db: &Db, opened: &HashMap<(i64, i64), usize>, checks_keys: bool, checks: &mut SqliteChecks) -> rusqlite::Result<()> {
     let catalog = &mut checks.catalog;
     let databases: Vec<(i64, String)> = db.prepare("select seq, name from pragma_database_list")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
     for (seq, schema) in databases {
@@ -418,7 +425,7 @@ fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>, checks_
             .prepare(&format!("select type, name, tbl_name, rootpage, case when type = 'index' then sql end from {quoted}.sqlite_schema where rootpage > 0"))?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        let tables: std::collections::HashSet<&String> = objects.iter().filter(|(_, _, _, root, _)| opened.contains(&(seq, *root))).map(|(_, _, table, _, _)| table).collect();
+        let tables: std::collections::HashSet<&String> = objects.iter().filter(|(_, _, _, root, _)| opened.contains_key(&(seq, *root))).map(|(_, _, table, _, _)| table).collect();
         for (kind, object, table, root, ddl) in objects.iter().filter(|(_, _, table, _, _)| tables.contains(table)).cloned() {
             let mut index_columns = |index: &str, partial: bool| -> rusqlite::Result<Vec<String>> {
                 let mut statement = db.prepare("select coalesce(name, ''), coll, cid from pragma_index_xinfo(?1, ?2) order by seqno")?;
@@ -1089,6 +1096,16 @@ mod tests {
         }
     }
 
+    fn check_analyzed_scans(db: &Db, sql: &str, expected: &[&str]) {
+        let analysis = answers::analyze_with(db, sql, &mut AnswerCache::until_cleared(), &[]).unwrap();
+        assert!(analysis.diagnostics.is_empty(), "{sql}: {:?}", analysis.diagnostics);
+        for scope in [Scope::Statement, Scope::WithKeys] {
+            let report = plan(db, &analysis, scope);
+            assert_eq!(report.unchecked, None, "{sql}");
+            assert_eq!(report.scans.iter().map(|f| f.scan.table.as_str()).collect::<Vec<_>>(), expected, "{sql}");
+        }
+    }
+
     #[test]
     fn a_sqlite_write_uses_the_targets_cast_even_when_a_trigger_opens_another_table() {
         let db = Db::open_in_memory().unwrap();
@@ -1100,15 +1117,7 @@ mod tests {
              analyze",
         )
         .unwrap();
-        let check = |sql: &str, expected: &[&str]| {
-            let analysis = answers::analyze_with(&db, sql, &mut AnswerCache::until_cleared(), &[]).unwrap();
-            assert!(analysis.diagnostics.is_empty(), "{sql}: {:?}", analysis.diagnostics);
-            for scope in [Scope::Statement, Scope::WithKeys] {
-                let report = plan(&db, &analysis, scope);
-                assert_eq!(report.unchecked, None, "{sql}");
-                assert_eq!(report.scans.iter().map(|f| f.scan.table.as_str()).collect::<Vec<_>>(), expected, "{sql}");
-            }
-        };
+        let check = |sql: &str, expected: &[&str]| check_analyzed_scans(&db, sql, expected);
         let update = "update events set name = 'b' where cast(pid as text) = 'a'";
         check(update, &[]);
         db.execute_batch(
@@ -1123,6 +1132,36 @@ mod tests {
         check("update events set name = 'b' where cast(pid as TEXT) = 'a'", &["events"]);
         check("delete from events where cast(pid as text) collate nocase = 'a'", &["events"]);
         check("update events set name = (select max(name) from audit_log where cast(pid as text) = 'a') where cast(pid as text) = 'a'", &["audit_log"]);
+    }
+
+    #[test]
+    fn a_sqlite_view_write_checks_the_table_the_statement_reads_not_the_trigger_writes() {
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch(
+            "create table events (id integer primary key, pid text, name text) strict;
+             create index converted on events (cast(pid as text));
+             insert into events (pid) values ('a'), ('a'), ('a');
+             create view editable as select id, pid, name from events;
+             create trigger remove instead of delete on editable begin delete from events where id = old.id; end;
+             create trigger change instead of update on editable begin update events set name = new.name where id = old.id; end;
+             analyze",
+        )
+        .unwrap();
+        for audited in [false, true] {
+            if audited {
+                db.execute_batch(
+                    "create table audit_log (pid text) strict;
+                     create index logged on audit_log (cast(pid as TEXT));
+                     create trigger audit_update after update on events begin insert into audit_log values (new.pid); end;
+                     create trigger audit_delete after delete on events begin insert into audit_log values (old.pid); end;",
+                )
+                .unwrap();
+            }
+            for write in ["delete from editable", "update editable set name = 'b'"] {
+                check_analyzed_scans(&db, &format!("{write} where cast(pid as text) = 'a'"), &[]);
+                check_analyzed_scans(&db, &format!("{write} where cast(pid as TEXT) = 'a'"), &["events"]);
+            }
+        }
     }
 
     #[test]

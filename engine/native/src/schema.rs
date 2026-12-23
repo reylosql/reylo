@@ -632,7 +632,7 @@ fn sqlite_cte_names(before: &[SqliteTok]) -> Option<Vec<Option<String>>> {
 /// Keep casts written in predicates and those named there by an alias.
 /// P2 distinguishes affinities on the same column but not type spellings.
 #[cfg(feature = "sqlite")]
-pub(crate) fn sqlite_filter_casts(sql: &str, catalog: &crate::scans::SqliteCatalog, target: Option<&str>) -> crate::scans::SqliteFilterCasts {
+pub(crate) fn sqlite_filter_casts<'a>(sql: &str, tables: impl Iterator<Item = &'a crate::scans::Btree>, target: Option<&str>) -> crate::scans::SqliteFilterCasts {
     use std::collections::HashSet;
     use SqliteTok::*;
     #[derive(Default)]
@@ -647,7 +647,7 @@ pub(crate) fn sqlite_filter_casts(sql: &str, catalog: &crate::scans::SqliteCatal
     let tokens = sqlite_tokens(sql, true);
     let mut candidates = Vec::new();
     let mut columns = HashMap::<String, HashSet<String>>::new();
-    for table in catalog.roots.values().filter(|b| !b.index) {
+    for table in tables {
         columns.entry(table.table.to_ascii_lowercase()).or_default().extend(table.columns.iter().map(|c| c.to_ascii_lowercase()));
     }
     let mut queries = vec![Select::default()];
@@ -781,16 +781,12 @@ pub(crate) fn sqlite_filter_casts(sql: &str, catalog: &crate::scans::SqliteCatal
             qualifier.is_none_or(|q| q.eq_ignore_ascii_case(table) || alias.is_some_and(|a| q.eq_ignore_ascii_case(a)))
                 && columns.get(table).is_some_and(|cols| cols.contains(&name))
         });
-        let table = match sources.next() {
-            Some((table, _)) if sources.next().is_none() => table,
+        let table = match (sources.next(), select, target.as_ref()) {
+            (Some((table, _)), _, _) if sources.next().is_none() => table,
             // The outer predicate can read the write target without a FROM.
-            // Triggers and nested queries can open any number of other tables.
-            None if select == 0 => {
-                let Some(target) = &target else { continue };
-                target
-            }
-            // A SELECT through a view may not name the table it reads.
-            None if columns.len() == 1 => columns.keys().next().unwrap(),
+            (None, 0, Some(table)) if columns.contains_key(table) => table,
+            // A read or write through a view may not name its one base table.
+            (None, _, _) if columns.len() == 1 => columns.keys().next().unwrap(),
             _ => continue,
         };
         // SQLITE_AFF_BLOB through SQLITE_AFF_REAL.

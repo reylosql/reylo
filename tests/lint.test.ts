@@ -138,9 +138,15 @@ test("SQLite: lint and analyze check the collation a filter or join compares by"
   }
   const audited = new DatabaseSync(join(root, "app.db"));
   audited.exec("create trigger audit_update after update on events begin insert into archive values (new.pid, new.name); end");
+  audited.exec("create view editable as select id, pid, name from events");
+  audited.exec("create trigger change instead of update on editable begin update events set name = new.name where id = old.id; end");
+  audited.exec("create trigger remove instead of delete on editable begin delete from events where id = old.id; end");
   audited.close();
   check("update events set name = 'b' where cast(pid as text) = 'a'");
   check("update events set name = 'b' where cast(pid as TEXT) = 'a'", "filter");
+  check("delete from editable where cast(pid as text) = 'a'");
+  check("update editable set name = 'b' where cast(pid as text) = 'a'");
+  check("update editable set name = 'b' where cast(pid as TEXT) = 'a'", "filter");
 });
 
 test("SQLite: lint and analyze report the same filter columns once across a union", () => {
