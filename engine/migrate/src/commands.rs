@@ -1710,12 +1710,12 @@ impl Settings {
 }
 
 /// Runs a migration, with its row where `record` says; a failure says whether nothing of it is known to be
-/// in place: never on MySQL, which commits each DDL statement, but for one statement whose rows broke
-/// a constraint, which the server undoes whole; nor where a statement run outside a transaction may
-/// have left part of itself, or finished before its row could be written.
+/// in place, which [`run_once`] tells from what ran: not where it is [`Ran::Partly`].
 async fn run_undone(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, applied: Option<usize>) -> Result<(), Failure> {
-    let undone = db.dialect() != Dialect::Mysql;
     let settings = Settings::read(db).await;
+    // The whole wait is measured, from the first try: each statement's own wait for its lock as well
+    // as the pauses between tries.
+    let started = crate::time::Instant::now();
     let mut tries = 1;
     loop {
         match run_once(db, m, record, applied).await {
@@ -1725,19 +1725,40 @@ async fn run_undone(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, ap
                 }
                 return Ok(());
             }
-            Err(Ran::Failed(error)) => return Err(Failure { error, undone, breach: None }),
-            Err(Ran::Broke(error, breach)) => return Err(Failure { error, undone: undone || split_statements(&m.sql, Dialect::Mysql).len() == 1, breach: Some(breach) }),
+            Err(Ran::Failed(error)) => return Err(Failure { error, undone: true, breach: None }),
+            Err(Ran::Broke(error, breach)) => return Err(Failure { error, undone: true, breach: Some(breach) }),
             Err(Ran::Partly(error)) => return Err(Failure { error, undone: false, breach: None }),
             // A statement that gave up waiting for a lock changed nothing: the file runs again, after
             // a pause that grows, until the last try.
             Err(Ran::Waited(_)) if tries < LOCK_TRIES => {
                 if let Err(error) = db.sleep(std::time::Duration::from_secs(LOCK_PAUSES[(tries - 1).min(LOCK_PAUSES.len() - 1)])).await {
-                    return Err(Failure { error, undone, breach: None });
+                    return Err(Failure { error, undone: true, breach: None });
                 }
                 tries += 1;
             }
-            Err(Ran::Waited(e)) => return Err(Failure { error: Error { code: Some(LOCK_HELD.into()), ..Error::new(format!("Migration {} gave up waiting for a lock after {LOCK_TRIES} tries over {} seconds: {e}{}", m.name, LOCK_PAUSES.iter().take(LOCK_TRIES - 1).sum::<u64>(), holders(db).await)) }, undone, breach: None }),
+            Err(Ran::Waited(e)) => return Err(Failure { error: Error { code: Some(LOCK_HELD.into()), ..Error::new(format!("Migration {} gave up waiting for a lock after {LOCK_TRIES} tries over {} seconds: {e}{}", m.name, started.elapsed().as_secs_f64().round() as u64, holders(db).await)) }, undone: true, breach: None }),
         }
+    }
+}
+
+/// Whether MySQL's statement before this rolled back and may have left rows in place: those written to a
+/// table of an engine without transactions, as MyISAM's, of which it warns (1196), unless it already
+/// keeps as many warnings as the session's `max_error_count` allows. None where that can't be read.
+async fn rollback_left_rows(db: &mut Db) -> Option<bool> {
+    let told = db.rows("show warnings").await.ok()?;
+    if told.iter().any(|w| w.text("Code") == "1196") {
+        return Some(true);
+    }
+    let most = db.rows("select @@max_error_count").await.ok()?;
+    let most = most.first()?.first()?.parse::<usize>().ok()?;
+    Some(told.len() >= most)
+}
+
+/// Takes out the row of a migration marked started, so that the file can run again; whether it is gone.
+async fn clear_row(db: &mut Db, m: &Migration) -> bool {
+    match history_table(db).await {
+        Ok(history) => db.exec_with(&format!("delete from {history} where name = {}", db.param(1)), &[&m.name]).await.is_ok(),
+        Err(_) => false,
     }
 }
 
@@ -1829,7 +1850,8 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, appl
     }
     if runs_alone(&m.sql, d) {
         if record.is_some() {
-            insert_row(db, m, false, None).await?;
+            // An insert MySQL didn't refuse may have left the row, which the next deploy then stops at.
+            insert_row(db, m, false, None).await.map_err(|e| if d == Dialect::Mysql && !crate::db::mysql_refused(&e) { Ran::Partly(e) } else { Ran::Failed(e) })?;
         }
         // A failed `create index concurrently` (or `reindex concurrently`) leaves an invalid index
         // behind; the ones this statement left are dropped, so the file can run again as written.
@@ -1839,14 +1861,21 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, appl
             }
             Ok(db.rows("select indexrelid::regclass::text as i from pg_index where not indisvalid").await?.iter().map(|r| r.text("i").to_string()).collect())
         };
-        let before = invalid(db).await?;
         // On Postgres such a statement is built concurrently, whose waits block no one, so it waits
         // as long as it must; MySQL's and SQL Server's DDL wait for their lock as the app's queries
         // queue behind them.
         let limited = matches!(d, Dialect::Mysql | Dialect::Sqlserver);
-        if limited {
-            limit_lock_wait(db).await?;
-        }
+        let ready = async {
+            let before = invalid(db).await?;
+            if limited {
+                limit_lock_wait(db).await?;
+            }
+            Ok(before)
+        };
+        let before = match ready.await {
+            Ok(before) => before,
+            Err(e) => return Err(if record.is_none() || clear_row(db, m).await { Ran::Failed(e) } else { Ran::Partly(e) }),
+        };
         let result = db.script_or_wait(&m.sql).await;
         let reset = if limited { reset_lock_wait(db).await } else { Ok(()) };
         if let Err(mut e) = result {
@@ -1866,22 +1895,21 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, appl
                 }
                 Err(_) => dropped = false,
             }
-            if record.is_some() {
-                if let Ok(history) = history_table(db).await {
-                    let _ = db.exec_with(&format!("delete from {history} where name = {}", db.param(1)), &[&m.name]).await;
-                }
-            }
+            let cleared = record.is_none() || clear_row(db, m).await;
             // A statement that gave up waiting for a lock changed nothing, and SQLite's run whole or
             // not at all; on Postgres, an index build leaves nothing once its invalid index is
             // dropped, and any other may leave part of itself, as a detach left pending.
-            // On MySQL, one statement whose rows broke a constraint is undone whole: a DDL statement
-            // is atomic, and a row's is rolled back at the statement.
-            let whole = d == Dialect::Sqlite || (dropped && crate::sql::builds_index_alone(&m.sql, d));
+            // On MySQL, a statement the server refused is undone whole, since DDL is atomic, and one
+            // before it that committed is told already. A row left marked started is left too.
+            let whole = |e: &Error| match d {
+                Dialect::Sqlite => true,
+                Dialect::Mysql => crate::db::mysql_refused(e),
+                Dialect::Postgres | Dialect::Sqlserver => dropped && crate::sql::builds_index_alone(&m.sql, d),
+            };
             return Err(match e {
-                Ran::Failed(e) if whole => Ran::Failed(e),
-                Ran::Broke(e, b) if whole || (d == Dialect::Mysql && split_statements(&m.sql, d).len() == 1) => Ran::Broke(e, b),
-                Ran::Failed(e) | Ran::Partly(e) | Ran::Broke(e, _) => Ran::Partly(e),
-                waited => waited,
+                Ran::Failed(e) | Ran::Broke(e, _) if !whole(&e) => Ran::Partly(e),
+                told if !cleared => Ran::Partly(told.into_error()),
+                told => told,
             });
         }
         // The statement is in place from here, so a failure is no longer one that left nothing.
@@ -1919,6 +1947,7 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, appl
         }
         return Err(e.into());
     }
+    let mut committed = false;
     let result = async {
         if matches!(d, Dialect::Postgres | Dialect::Sqlserver) {
             limit_lock_wait(db).await?;
@@ -1938,7 +1967,7 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, appl
                 return Err(Ran::Failed(Error { message: format!("another reylo migrate run applied migrations while this one ran {}", m.name), code: Some(RACED.into()), fields: None }));
             }
         }
-        db.script_or_wait(&m.sql).await?;
+        committed = db.script_or_wait(&m.sql).await?;
         // On SQL Server a migration's own `commit` or `rollback`, as a `begin catch` block writes
         // one, ends the run's transaction, after which its row would commit alone, or in another
         // the migration began; and an error it caught itself can leave the transaction unable to
@@ -1975,17 +2004,27 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, appl
             insert_row(db, m, true, mark.as_deref()).await?;
         }
         // SQLite's commit answers busy while another connection reads, in a journal that isn't WAL.
-        if d == Dialect::Sqlite {
-            sqlite_wait(db, "commit").await?;
-        } else {
-            db.exec("commit").await?;
+        // MySQL's that fails may have committed, as where Vitess lost the answer.
+        match d {
+            Dialect::Sqlite => sqlite_wait(db, "commit").await?,
+            Dialect::Mysql => db.exec("commit").await.map_err(Ran::Partly)?,
+            Dialect::Postgres | Dialect::Sqlserver => db.exec("commit").await?,
         }
         Ok(())
     }
     .await;
-    if result.is_err() {
-        let _ = db.exec("rollback").await;
-    }
+    let result = match result {
+        Err(e) => {
+            // On MySQL a rollback leaves the rows in a table without transactions, and so does the one a
+            // deadlock makes itself, which Vitess answers nothing after. One that failed, as where the
+            // connection was lost, says nothing.
+            let mut left = committed || (d == Dialect::Mysql && rollback_left_rows(db).await == Some(true));
+            let rolled_back = db.exec("rollback").await.is_ok();
+            left |= d == Dialect::Mysql && !(rolled_back && rollback_left_rows(db).await == Some(false));
+            Err(if left { Ran::Partly(e.into_error()) } else { e })
+        }
+        ran => ran,
+    };
     let on = if d == Dialect::Sqlite { db.exec("pragma foreign_keys = on").await } else { Ok(()) };
     // SQL Server's lock wait is the session's, which the migration set.
     let on = match on {
@@ -4429,6 +4468,26 @@ async fn check_in_shadows(shadows: &mut Shadows<'_>, target: &mut Db, run: &mut 
     schema_problems(shadows, b_lane, &b, schema_sql, &run.schema).await
 }
 
+/// Gives lane `l`, a replay of a database's history, the children (partitions and inheriting children)
+/// the database has, by its schema, or says why a shadow can't take them, which leaves it as it was.
+#[cfg(feature = "cli")]
+async fn give_children(shadows: &mut Shadows<'_>, l: usize, theirs: &crate::diff::Schema) -> Result<Result<(), String>, Error> {
+    let made = match crate::diff::read(shadows.db(l)).await {
+        Ok(made) => made,
+        Err(e) => return Ok(Err(e.message)),
+    };
+    let alterer = match crate::diff::alterer(shadows.db(l)).await {
+        Ok(alterer) => alterer,
+        Err(e) => return Ok(Err(e.message)),
+    };
+    let plan = crate::diff::plan(&made, &crate::diff::with_children_of(&made, theirs), alterer.as_ref());
+    let script: Vec<String> = plan.statements.iter().filter(|s| !s.starts_with("--") && *s != crate::diff::COMMIT).map(|s| format!("{};", s.trim_end().trim_end_matches(';'))).collect();
+    Ok(match script.is_empty() {
+        true => Ok(()),
+        false => shadows.db(l).script(&script.join("\n")).await.map_err(|e| e.message),
+    })
+}
+
 /// The first pending migration that fails on this database's own children (partitions and
 /// inheriting children), where they differ from those its history makes, as an app makes and drops
 /// them at run time: they are data, so the replay of the history has the migrations' children, and
@@ -4449,24 +4508,12 @@ async fn fails_on_children(shadows: &mut Shadows<'_>, target: &mut Db, run: &Run
         return Ok(Err(Err(format!("{m}: {e}"))));
     }
     shadows.taint(lane);
-    let made = match crate::diff::read(shadows.db(lane)).await {
-        Ok(made) => made,
-        Err(e) => return Ok(Err(Err(e.message))),
-    };
     let theirs = match crate::diff::read(target).await {
         Ok(theirs) => theirs,
         Err(e) => return Ok(Err(Err(e.message))),
     };
-    let alterer = match crate::diff::alterer(shadows.db(lane)).await {
-        Ok(alterer) => alterer,
-        Err(e) => return Ok(Err(Err(e.message))),
-    };
-    let plan = crate::diff::plan(&made, &crate::diff::with_children_of(&made, &theirs), alterer.as_ref());
-    let script: Vec<String> = plan.statements.iter().filter(|s| !s.starts_with("--") && *s != crate::diff::COMMIT).map(|s| format!("{};", s.trim_end().trim_end_matches(';'))).collect();
-    if !script.is_empty() {
-        if let Err(e) = shadows.db(lane).script(&script.join("\n")).await {
-            return Ok(Err(Err(e.message)));
-        }
+    if let Err(why) = give_children(shadows, lane, &theirs).await? {
+        return Ok(Err(Err(why)));
     }
     for m in &run.pending {
         if let Err(e) = shadows.run(lane, m).await {
@@ -5804,8 +5851,9 @@ async fn new_database(db: &mut Db) -> Result<NewDatabase, Error> {
     Ok(NewDatabase { platform, public_create, dsql: db.is_dsql(), api_changed })
 }
 
-/// Whether a migration that fails can leave part of what it did: on MySQL, whose statements commit as
-/// they go, and a statement that runs outside a transaction.
+/// Whether a migration that fails can leave part of what it did, which only its failure tells
+/// ([`run_once`]): on MySQL, where DDL commits as it goes and some tables have no transactions, and a
+/// statement that runs outside a transaction.
 fn may_leave_part(sql: &str, d: Dialect) -> bool {
     d == Dialect::Mysql || runs_alone(sql, d)
 }
@@ -5909,7 +5957,7 @@ fn swept_note(server: &Server, swept: usize, log: Log<'_>) {
 
 #[cfg(feature = "cli")]
 fn left_out_note(server: &Server, log: Log<'_>) {
-    let Some((text, fix)) = server.note() else { return };
+    let Some((text, fix)) = server.note_with_fix() else { return };
     // One message, which init says again whole after its first run.
     let lines = text.lines().map(note).collect::<Vec<_>>().join("\n");
     match fix {
@@ -6107,15 +6155,27 @@ fn applied_line(n: usize) -> String {
     format!("{} Applied {n} migration{}", paint("green", "✓"), if n == 1 { "" } else { "s" })
 }
 
-/// A failed migration's row and its error; on MySQL, or for a statement that runs alone, what of it
-/// may be in place.
-fn failed(rows: &mut Rows, m: &Migration, e: &Error, d: Dialect, log: Log<'_>) {
-    let partly = may_leave_part(&m.sql, d);
-    rows.row(log, &paint("bold red", "✗"), &m.name, if partly { "failed" } else { "failed (nothing applied)" });
-    log(&format!("      {e}"));
-    if partly && d == Dialect::Mysql {
-        log("  MySQL commits each statement, so some may already be applied");
-        log(&steps(4, &[("See which were applied", &["reylo migrate deploy --dry-run"])]));
+/// A failed migration's row and its error, and what of it may be in place.
+fn failed(rows: &mut Rows, m: &Migration, f: &Failure, d: Dialect, log: Log<'_>) {
+    rows.row(log, &paint("bold red", "✗"), &m.name, if f.undone { "failed (nothing applied)" } else { "failed" });
+    log(&format!("      {}", f.error));
+    if !f.undone {
+        let (why, look) = left_in_place(m, d);
+        log(&format!("  {why}"));
+        if let Some(look) = look {
+            log(&steps(4, &[look]));
+        }
+    }
+}
+
+/// Why part of a migration that failed may be in place, and what shows it: the dry run for a change to
+/// the schema. Nothing Reylo runs shows which rows changed.
+fn left_in_place(m: &Migration, d: Dialect) -> (&'static str, Option<(&'static str, &'static [&'static str])>) {
+    let look: (&str, &[&str]) = ("See what was applied", &["reylo migrate deploy --dry-run"]);
+    match d {
+        Dialect::Mysql if crate::sql::commits(&m.sql) => ("MySQL commits DDL as it runs, so part of it may already be applied.", Some(look)),
+        Dialect::Mysql => ("MySQL didn't confirm that its changes were rolled back, so check the rows it writes before running it again.", None),
+        Dialect::Postgres | Dialect::Sqlite | Dialect::Sqlserver => ("It runs outside a transaction, so part of it may already be applied.", Some(look)),
     }
 }
 
@@ -6733,8 +6793,12 @@ fn deploy_failure(m: &Migration, e: &Error, d: Dialect, started: bool, undone: b
             .fix("If it was, record it without running it", &["reylo migrate history push"]);
     }
     if !undone {
-        let why = if d == Dialect::Mysql { "MySQL commits each statement, so some may already be applied" } else { "It runs outside a transaction, so part of it may already be applied" };
-        return problem.note(format!("{why}.")).fix("See what was applied", &["reylo migrate deploy --dry-run"]);
+        let (why, look) = left_in_place(m, d);
+        let problem = problem.note(why);
+        return match look {
+            Some((lead, commands)) => problem.fix(lead, commands),
+            None => problem,
+        };
     }
     let problem = Problem { title: format!("The migration {} failed and was rolled back", m.name), ..problem }.note("Nothing was recorded, so the next deploy runs it again.");
     // Stopped rather than refused, by a lock another session held (`LOCK_HELD`), or by Postgres
@@ -6888,9 +6952,10 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
         }
         other => other,
     };
-    // What each pending migration blocks while it reads every row of a table, and what it drops:
-    // said, not refused, since `migrate new` asked when it was written, and a hand-written one is
-    // its author's to judge. And the rows here that a constraint it adds refuses, which fail it.
+    // What each pending migration blocks while it reads every row of a table, and what it drops.
+    // `migrate new` asked of both when it wrote the file, which says what was accepted. A drop
+    // written by hand says what it does; a lock doesn't, so the dry run fails on one the file
+    // doesn't say. And the rows here that a constraint it adds refuses, which fail it.
     let findings = match &result {
         Ok(plan) if plan.ok() && !plan.pending.is_empty() => {
             let texts: Vec<&str> = plan.ran.iter().chain(&plan.pending).map(|f| f.sql.as_str()).collect();
@@ -6963,7 +7028,7 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
             for m in &plan.pending {
                 log(&format!("    {} {}", paint("dim", "·"), m.name));
                 for (_, f) in findings.iter().filter(|(name, _)| *name == m.name) {
-                    let mark = if f.fails || f.breaks.is_some_and(crate::lint::Rule::blocks) { paint("red", "✗") } else { paint("yellow", "!") };
+                    let mark = if f.fails || f.unsaid.is_some() || f.breaks.is_some_and(crate::lint::Rule::blocks) { paint("red", "✗") } else { paint("yellow", "!") };
                     log(&format!("      {mark} {}", f.what));
                     if let Some(query) = &f.query {
                         log(&steps(8, &[("List the rows", &[query.as_str()])]));
@@ -6988,7 +7053,7 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
             broken.entry(rule).or_default().insert(name);
         }
     }
-    let breaks: Vec<Problem> = broken
+    let mut refused: Vec<Problem> = broken
         .iter()
         .filter_map(|(rule, files)| {
             let (title, lines, place) = if files.len() == 1 {
@@ -7011,19 +7076,19 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
                 .fix(format!("Allow this rule at the top of {place}"), &[&crate::lint::allow_line(*rule)]))
         })
         .collect();
-    if !breaks.is_empty() {
+    refused.extend(plan.pending.iter().filter_map(|m| unsaid_problem(m, &findings)));
+    if !refused.is_empty() {
         log("");
-        print_problems(&breaks, log);
-        if !findings.iter().any(|(_, f)| f.fails) {
-            server.close().await;
-            return Ok(1);
-        }
+        print_problems(&refused, log);
     }
-    if findings.iter().any(|(_, f)| f.fails) {
+    let fails = findings.iter().any(|(_, f)| f.fails);
+    if fails {
         log(&then(
             format!("\n{} The deploy would fail on rows in this database", paint("red", "✗")),
             &[("Fix the rows, or the migration if no database has run it, then try again", &["reylo migrate deploy --dry-run"])],
         ));
+    }
+    if fails || !refused.is_empty() {
         server.close().await;
         return Ok(1);
     }
@@ -7379,13 +7444,41 @@ struct Finding {
     query: Option<String>,
     /// The schema rule it breaks, where neither the migration's file nor the project file allows it.
     breaks: Option<crate::lint::Rule>,
+    /// The table it blocks writes to while it reads every row, where its file doesn't say so, and
+    /// whether `migrate new` may have a shape for the change that doesn't.
+    unsaid: Option<(String, bool)>,
 }
 
 #[cfg(feature = "cli")]
 impl Finding {
     fn said(what: String) -> Finding {
-        Finding { what, fails: false, query: None, breaks: None }
+        Finding { what, fails: false, query: None, breaks: None, unsaid: None }
     }
+}
+
+/// The refusal of a pending migration that blocks writes to a table while it reads every row, where
+/// its file doesn't say so.
+#[cfg(feature = "cli")]
+fn unsaid_problem(m: &Migration, findings: &[(String, Finding)]) -> Option<Problem> {
+    let unsaid: Vec<(&str, bool, &str)> = findings.iter().filter(|(name, _)| *name == m.name).filter_map(|(_, f)| f.unsaid.as_ref().map(|(table, shaped)| (table.as_str(), *shaped, f.what.as_str()))).collect();
+    let lines = crate::locks::blocks_lines(unsaid.iter().map(|(table, _, _)| *table));
+    let title = match lines.len() {
+        0 => return None,
+        1 => format!("Migration {} blocks writes to {} while it reads every row", m.name, unsaid[0].0),
+        n => format!("Migration {} blocks writes to {n} tables while it reads every row", m.name),
+    };
+    let problem = Problem::new("blocks-writes", title).note(WRITES_WAIT);
+    let any = |is: &dyn Fn(bool, &str) -> bool| unsaid.iter().any(|(_, shaped, what)| is(*shaped, what));
+    let problem = if any(&|_, what| copies(what)) {
+        problem.note(COPY_BY_HAND)
+    } else if any(&|shaped, _| shaped) {
+        problem.fix("If only development ran it and it changes no rows, delete it, then take it off development and let Reylo write one that keeps writes running", &["reylo migrate dev", "reylo migrate new <name>", "reylo migrate dev"])
+    } else if any(&|_, what| what.contains("an earlier statement's lock")) {
+        problem.note("The lock lasts to the end of the file, so move what reads every row to a migration of its own.")
+    } else {
+        problem
+    };
+    Some(problem.fix("If the table is small, say so at the top of the file", &lines.iter().map(String::as_str).collect::<Vec<_>>()))
 }
 
 /// How many rows a count reads before it stops: past it, a table is only said to have more.
@@ -7409,6 +7502,75 @@ fn untried(pending: &[Migration], why: &str) -> Vec<(String, Finding)> {
 #[cfg(feature = "cli")]
 const READ_MS: u32 = 5000;
 
+/// The schema of a Postgres database whose partitions aren't those of `replay`, what its migrations make.
+#[cfg(feature = "cli")]
+async fn own_partitions(target: &mut Db, replay: &mut Db) -> Option<crate::diff::Schema> {
+    if target.dialect() != Dialect::Postgres {
+        return None;
+    }
+    let sql = "select inhrelid::regclass::text || ' of ' || inhparent::regclass::text as c from pg_inherits i join pg_class c on c.oid = i.inhrelid where c.relkind in ('r', 'p') order by 1";
+    let names = |rows: Vec<crate::db::Row>| rows.iter().map(|r| r.text("c").to_string()).collect::<Vec<_>>();
+    let theirs = names(target.rows(sql).await.ok()?);
+    if theirs.is_empty() || theirs == names(replay.rows(sql).await.ok()?) {
+        return None;
+    }
+    crate::diff::read(target).await.ok()
+}
+
+/// Runs `m` on lane `l` as `deploy` runs it, with what it blocks: how a dry run reads each pending
+/// migration, and how `migrate new` reads the files it writes.
+#[cfg(feature = "cli")]
+async fn run_on(shadows: &mut Shadows<'_>, l: usize, locks: &mut crate::locks::Files, m: &Migration) -> Result<Result<crate::locks::Watched, Error>, Error> {
+    let pg_cron = shadows.before(l, &m.sql).await?;
+    let db = shadows.db(l);
+    let ran = match crate::held::written(&m.sql, db.dialect()) {
+        Ok(()) => match crate::held::readable(db).await {
+            Ok(()) => locks.run(db, m).await,
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    };
+    let (found, ended) = match ran {
+        Ok(found) => (found, Ok(())),
+        Err(e) => (Default::default(), Err(e)),
+    };
+    Ok(shadows.after(l, pg_cron, ended).await?.map(|()| found))
+}
+
+/// The locks each of `texts`, the files a plan is about to be written as, holds as a dry run would
+/// say, run after a replay of `files`; none of one that fails, nor of those after it. Where the
+/// database has partitions of its own, `theirs` is its schema and the files it ran: the replay takes
+/// them after those, before the rest, as a dry run's does.
+#[cfg(feature = "cli")]
+async fn blocked_by(shadows: &mut Shadows<'_>, files: &[Migration], texts: &[String], theirs: Option<&(crate::diff::Schema, BTreeSet<String>)>) -> Result<Vec<crate::locks::Watched>, Error> {
+    let lane = shadows.lane();
+    let (ran, pending): (Vec<&Migration>, Vec<&Migration>) = files.iter().partition(|f| theirs.is_none_or(|(_, ran)| ran.contains(&f.name)));
+    shadows.push(lane, ran.into_iter().map(Step::of));
+    if let Err((name, why)) = shadows.open(lane).await? {
+        return Err(Error::new(format!("Migration {name} fails when the migrations run from scratch: {why}")));
+    }
+    shadows.taint(lane);
+    if let Some((schema, _)) = theirs {
+        // Without them it reads the locks as the migrations alone give them.
+        let _ = give_children(shadows, lane, schema).await?;
+    }
+    for m in pending {
+        if shadows.run(lane, m).await.is_err() {
+            return Ok(vec![]);
+        }
+    }
+    let mut locks = crate::locks::Files::new(shadows.db(lane)).await?;
+    let mut out = Vec::new();
+    for sql in texts {
+        let file = Migration { name: "plan".into(), time: String::new(), path: PathBuf::new(), sql: sql.clone() };
+        match run_on(shadows, lane, &mut locks, &file).await? {
+            Ok(found) => out.push(found),
+            Err(_) => break,
+        }
+    }
+    Ok(out)
+}
+
 /// What each pending migration does, run on a replay of what the database ran, then each in turn:
 /// the locks it holds that block writes to a table with rows while it reads them all (Postgres and
 /// MySQL); what it drops, with what `target` holds of it; and on Postgres and MySQL, each constraint
@@ -7424,8 +7586,20 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
     }
     shadows.taint(lane);
     let d = shadows.db(lane).dialect();
-    // On MySQL, where a change is a migration per statement, a table a pending one made has no rows.
-    let mut made = BTreeSet::new();
+    let mut locks = crate::locks::Files::new(shadows.db(lane)).await?;
+    // Where the database has partitions its migrations don't make, as an app makes them at run time,
+    // the locks are read on a replay that has them, since a lock on their table reads their rows.
+    let mut parted: Option<(usize, crate::locks::Files)> = None;
+    if let Some(theirs) = own_partitions(target, shadows.db(lane)).await {
+        let l = shadows.lane();
+        shadows.push(l, ran.iter().map(Step::of));
+        if shadows.open(l).await?.is_ok() {
+            shadows.taint(l);
+            if give_children(shadows, l, &theirs).await?.is_ok() {
+                parted = Some((l, crate::locks::Files::new(shadows.db(l)).await?));
+            }
+        }
+    }
     let alterer = crate::diff::alterer(shadows.db(lane)).await.ok();
     let mut before = crate::diff::read(shadows.db(lane)).await.ok();
     // The schema the target has, the one its migrations left: what is not in it has no rows there.
@@ -7453,19 +7627,7 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
     let mut out = Vec::new();
     let mut change = crate::lint::Change::new(crate::lint::read(shadows.db(lane), true).await?);
     for (k, m) in pending.iter().enumerate() {
-        let pg_cron = shadows.before(lane, &m.sql).await?;
-        let watched = match crate::held::written(&m.sql, d) {
-            Ok(()) => match crate::held::readable(shadows.db(lane)).await {
-                Ok(()) => crate::locks::run_watched(shadows.db(lane), m).await,
-                Err(e) => Err(e),
-            },
-            Err(e) => Err(e),
-        };
-        let watched = match watched {
-            Ok(found) => shadows.after(lane, pg_cron, Ok(())).await?.map(|()| found),
-            Err(e) => shadows.after(lane, pg_cron, Err(e)).await?.map(|()| Default::default()),
-        };
-        let watched = match watched {
+        let watched = match run_on(shadows, lane, &mut locks, m).await? {
             Ok(found) => found,
             // The check already ran each pending migration, so one that fails here failed for the
             // moment (another session's lock, a lost connection): it and the ones after it, which
@@ -7475,13 +7637,22 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
                 break;
             }
         };
-        if d == Dialect::Mysql {
-            crate::locks::mysql_make_tables(&m.sql, &mut made);
-        }
-        let watched = watched.without(&made);
+        let watched = match &mut parted {
+            Some((l, locks)) => match run_on(shadows, *l, locks, m).await? {
+                Ok(found) => found,
+                Err(_) => {
+                    parted = None;
+                    watched
+                }
+            },
+            None => watched,
+        };
         let names = name_changes(&m.sql, d);
         let mut rebuilt = Vec::new();
-        out.extend(watched.hazards.into_iter().chain(watched.unknown).map(|h| (m.name.clone(), Finding::said(h.what))));
+        for (locks, shaped) in [(watched.hazards, true), (watched.told, false)] {
+            out.extend(locks.into_iter().map(|h| (m.name.clone(), Finding { unsaid: Some((h.table, shaped)).filter(|(t, _)| watched.unsaid.contains(t)), ..Finding::said(h.what) })));
+        }
+        out.extend(watched.unknown.into_iter().map(|h| (m.name.clone(), Finding::said(h.what))));
         let after = crate::diff::read(shadows.db(lane)).await.ok();
         if let (Some(from), Some(to), Some(alterer), Some(here)) = (&before, &after, &alterer, &here) {
             let (lost, narrowed, kept) = losses(from, to, alterer.as_ref(), &m.sql, d, &names);
@@ -7706,7 +7877,7 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
             if let Some((query, repeats)) = recollated {
                 match read_rows(target, query, repeats).await {
                     RowRead::Clean => {}
-                    RowRead::Broken { n, query, repeats } => out.push((m.name.clone(), Finding { what: format!("fails on this database: {} under its columns' new collation", broke(check, n, repeats, true)), fails: true, query: Some(query), breaks: None })),
+                    RowRead::Broken { n, query, repeats } => out.push((m.name.clone(), Finding { what: format!("fails on this database: {} under its columns' new collation", broke(check, n, repeats, true)), fails: true, query: Some(query), breaks: None, unsaid: None })),
                     RowRead::Unread(why) => out.push((m.name.clone(), unchecked(check, &why))),
                 }
                 continue;
@@ -7745,7 +7916,7 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
             let read = if held { broken_rows(target, shadows.db(lane), check).await } else { RowRead::Clean };
             match (why, read) {
                 (None, RowRead::Clean) => {}
-                (None, RowRead::Broken { n, query, repeats }) => out.push((m.name.clone(), Finding { what: format!("fails on this database: {}", broke(check, n, repeats, true)), fails: true, query: Some(query), breaks: None })),
+                (None, RowRead::Broken { n, query, repeats }) => out.push((m.name.clone(), Finding { what: format!("fails on this database: {}", broke(check, n, repeats, true)), fails: true, query: Some(query), breaks: None, unsaid: None })),
                 (None, RowRead::Unread(why)) => out.push((m.name.clone(), unchecked(check, &why))),
                 (Some(why), RowRead::Broken { n, query, repeats }) => {
                     let mut f = unchecked(check, &format!("{why}; {} as they stand", broke(check, n, repeats, false)));
@@ -7761,7 +7932,7 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
     }
     for (k, f) in change.added() {
         let m = &pending[k];
-        let allowed = crate::lint::allowed_in(&m.sql).contains(&f.rule);
+        let allowed = crate::lint::allowed_in(&m.sql, d).contains(&f.rule);
         if allowed && !f.rule.blocks() {
             continue;
         }
@@ -8107,7 +8278,7 @@ fn folded(name: &str, d: Dialect) -> String {
 }
 
 /// A dotted name's parts, each as the database keeps it: `billing."Logs"` is `billing` and `Logs`.
-fn name_parts(name: &str, d: Dialect) -> Vec<String> {
+pub(crate) fn name_parts(name: &str, d: Dialect) -> Vec<String> {
     let (mut parts, mut at, mut quote) = (Vec::new(), 0, None);
     for (k, ch) in name.char_indices() {
         match quote {
@@ -11131,6 +11302,7 @@ fn keep_rows(id: &str, from: &crate::diff::Schema, to: &crate::diff::Schema, ren
     let after = if partitioned { format!("-- right after it creates {table} and its partitions") } else { format!("-- right after it creates {table}") };
     let mut out = vec![
         "-- at the top".to_string(),
+        crate::locks::blocks_lines([table.as_str()]).remove(0),
         format!("lock table {table} in exclusive mode;"),
         format!("create table {copy} as select * from {table}{without};"),
         after,
@@ -11622,6 +11794,19 @@ fn allowed_notes(added: &[crate::lint::Found]) -> Vec<String> {
     added.iter().filter(|f| f.rule.blocks()).map(|f| format!("  {} adds {}: {} ({}, allowed by --allow)", paint("yellow", "!"), f.rule.one(), f.shown, f.rule.name())).collect()
 }
 
+/// What a lock that blocks writes costs, and how to change a column's type without the copy: said by
+/// `migrate new`'s refusal and a dry run's alike.
+#[cfg(feature = "cli")]
+const WRITES_WAIT: &str = "On a large table, writes wait until it finishes.";
+#[cfg(feature = "cli")]
+const COPY_BY_HAND: &str = "To avoid copying the table, add a new column, fill it in batches, then swap the two, each in its own migration.";
+
+/// Whether what a lock is held for (a [`Hazard`](crate::locks::Hazard)'s `what`) copies the table.
+#[cfg(feature = "cli")]
+fn copies(what: &str) -> bool {
+    what.starts_with("rewrites ")
+}
+
 /// The refusal of a migration that holds a lock blocking writes to a table with rows while it
 /// reads them all, which `--blocking` accepts.
 #[cfg(feature = "cli")]
@@ -11635,9 +11820,9 @@ fn lock_problem(hazards: &[crate::locks::Hazard], asked: &Asked, choices: &Choic
     if hazards.len() > 1 {
         problem = problem.lines(hazards.iter().map(|h| format!("    It {}", h.what)));
     }
-    problem = problem.note("On a large table, writes wait until it finishes.");
-    if hazards.iter().any(|h| h.what.starts_with("rewrites ")) {
-        problem = problem.note("To avoid copying the table, add a new column, fill it in batches, then swap the two, each in its own migration.");
+    problem = problem.note(WRITES_WAIT);
+    if hazards.iter().any(|h| copies(&h.what)) {
+        problem = problem.note(COPY_BY_HAND);
     }
     let blocking = Choices { blocking: true, ..choices.clone() };
     problem.fix("Allow blocking writes if the table is small", &[&create_command(asked, &blocking, &[], &[])])
@@ -12145,8 +12330,8 @@ fn column_rename_statements(plan: &crate::diff::Plan, renamed: &[&(String, Strin
 /// `db` is in one already (`live`: a push's). Whether it ran.
 #[cfg(feature = "cli")]
 async fn run_or_undo(db: &mut Db, sql: &str, live: bool) -> Result<bool, Error> {
-    // Aurora DSQL has no savepoint, and commits each statement: what runs stays, and a failure part
-    // way is said as one, with what ran in place.
+    // Aurora DSQL runs one DDL statement in a transaction, so no savepoint undoes several of them:
+    // what runs stays, and a failure part way is said as one, with what ran in place.
     if db.is_dsql() {
         return db.script(sql).await.map(|()| true);
     }
@@ -12341,7 +12526,6 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
     server.leave_extensions(left_extensions(&server, opts).into_iter().chain(added.iter().cloned()).collect());
     server.leave_schemas(created_schemas(opts));
     left_out_note(&server, log);
-    db.close().await;
     let texts: Vec<&str> = files.iter().map(|f| f.sql.as_str()).chain([schema_sql]).collect();
     let mut shadows = Shadows::new(&mut server, &opts.url, &opts.root, &opts.cache, &texts).await;
     let result = async {
@@ -12359,6 +12543,10 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
             return Ok(Err(vec![Problem::new("replay-fails", format!("Migration {m} fails when the migrations run from scratch")).note(e)]));
         }
         shadows.taint(c);
+        let theirs = match own_partitions(&mut db, shadows.db(c)).await {
+            Some(schema) => Some((schema, read_history(&mut db).await?.into_iter().filter(|r| r.applied).map(|r| r.name).collect::<BTreeSet<_>>())),
+            None => None,
+        };
         // What the migrations make, for the summary of what the new one changes.
         let before = catalog(shadows.db(c)).await?;
         let unread = crate::catalog::unmodeled(shadows.db(a), true).await?;
@@ -12433,11 +12621,13 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
         };
         let run_pieces = async |db: &mut Db, sqls: Vec<String>| -> Result<(Option<String>, crate::locks::Watched), Error> {
             let mut watched = crate::locks::Watched::default();
+            let mut locks = crate::locks::Files::new(db).await?;
             for sql in sqls {
                 let file = Migration { name: "plan".into(), time: String::new(), path: PathBuf::new(), sql };
-                match crate::locks::run_watched(db, &file).await {
+                match locks.run(db, &file).await {
                     Ok(found) => {
                         watched.hazards.extend(found.hazards);
+                        watched.told.extend(found.told);
                         watched.unknown.extend(found.unknown);
                     }
                     Err(e) => return Ok((Some(e.message), watched)),
@@ -12449,11 +12639,6 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
         let pg_cron = shadows.before(c, &planned).await?;
         let (mut failed, mut watched) = run_pieces(shadows.db(c), pieces(&split, &plan)).await?;
         failed = shadows.after(c, pg_cron, failed.map_or(Ok(()), |e| Err(Error::new(e)))).await?.err().map(|e| e.message);
-        // On MySQL each statement is a file of its own: a table an earlier one made has no rows.
-        if d == Dialect::Mysql {
-            let made = crate::locks::mysql_tables_made(plan.runnable().map(String::as_str));
-            watched = watched.without(&made);
-        }
         let wanted = match shadows.lines(a).await? {
             Ok(lines) => lines,
             Err((_, e)) => return Ok(Err(vec![fails_problem(target_name, e)])),
@@ -12498,12 +12683,12 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
                 }
             }
         }
-        if !watched.hazards.is_empty() && !choices.blocking && failed.is_none() && reached == wanted {
+        let refuses = !choices.blocking && failed.is_none() && reached == wanted;
+        if refuses && !watched.hazards.is_empty() {
             return Ok(Err(vec![lock_problem(&watched.hazards, &asked, choices)]));
         }
-        for h in watched.hazards.iter().chain(&watched.unknown) {
-            notes.push(format!("  {} {}", paint("yellow", "!"), h.what));
-        }
+        // A table renamed on Postgres holds its lock through the file the rename heads.
+        let renames_first = d == Dialect::Postgres && !dsql && !moves.is_empty();
         let mut texts = match split {
             Some(mut files) => {
                 // The moves first, in a file of their own where the first is an index built
@@ -12525,6 +12710,32 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
                 plan_files(&plan, if dsql { Dialect::Mysql } else { d })
             }
         };
+        // Each file says at its top what it blocks, for who reviews it and for the dry run, which holds
+        // it to that: so what it blocks is read here as the dry run reads it, off the files themselves.
+        if renames_first || theirs.is_some() || !watched.told.is_empty() || (choices.blocking && !watched.hazards.is_empty()) {
+            let mut blocked = blocked_by(&mut shadows, files, &texts, None).await?;
+            // On the partitions the database has too, as far as the files run on them: another database may
+            // have those the migrations make, so a file names what it blocks on either.
+            if theirs.is_some() {
+                blocked = crate::locks::on_either(blocked, blocked_by(&mut shadows, files, &texts, theirs.as_ref()).await?);
+            }
+            let hazards: Vec<_> = blocked.iter().flat_map(|found| found.hazards.iter().cloned()).collect();
+            if refuses && !hazards.is_empty() {
+                return Ok(Err(vec![lock_problem(&hazards, &asked, choices)]));
+            }
+            for (text, found) in texts.iter_mut().zip(&blocked) {
+                let tables = found.hazards.iter().filter(|_| choices.blocking).chain(&found.told).map(|h| h.table.as_str());
+                text.insert_str(0, &crate::locks::blocks_lines(tables).iter().map(|l| format!("{l}\n")).collect::<String>());
+            }
+            // Where one fails partway on both, the rest stay as the run before said them.
+            if blocked.len() == texts.len() {
+                watched = Default::default();
+            }
+            blocked.into_iter().for_each(|found| watched.add(found));
+        }
+        for h in watched.hazards.iter().chain(&watched.told).chain(&watched.unknown) {
+            notes.push(format!("  {} {}", paint("yellow", "!"), h.what));
+        }
         // The allowance is for this plan. Any of its files can introduce the finding, including
         // a later statement split off for MySQL's implicit commits or a lock-safe Postgres change.
         if crate::lint::allowed() && !broken.is_empty() {
@@ -12581,6 +12792,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
     }
     .await;
     shadows.finish().await;
+    db.close().await;
     // On Supabase, a grant to the Data API's roles that schema.sql states is written even where the
     // target's default privileges give it too: a database whose settings give less needs it. Not to
     // a migration left empty to write by hand, which runs no plan.
@@ -14428,8 +14640,8 @@ async fn dev_without_shadows(db: &mut Db, opts: &Options, files: &[Migration], a
     let mut runs = Runs::new();
     for m in &pending {
         let started = std::time::Instant::now();
-        if let Err(Failure { error: e, .. }) = runs.run(db, m).await {
-            failed(&mut rows, m, &e, d, log);
+        if let Err(f) = runs.run(db, m).await {
+            failed(&mut rows, m, &f, d, log);
             return Ok(Some(1));
         }
         rows.row(log, &paint("green", "✓"), &m.name, &format!("applied {}", paint("dim", &format!("· {} ms", started.elapsed().as_millis()))));
@@ -15319,8 +15531,8 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
     let mut runs = Runs::new();
     for m in &pending {
         let started = std::time::Instant::now();
-        if let Err(Failure { error: e, .. }) = runs.run(db, m).await {
-            failed(&mut rows, m, &e, d, log);
+        if let Err(f) = runs.run(db, m).await {
+            failed(&mut rows, m, &f, d, log);
             return Ok(1);
         }
         rows.row(log, &paint("green", "✓"), &m.name, &format!("applied {}", paint("dim", &format!("· {} ms", started.elapsed().as_millis()))));

@@ -217,7 +217,7 @@ Hand-written migrations accept the same `-- allow: <rule>` header, one line per 
 - **`missing-primary-key`:** Table with no primary key (all migration databases).
 - **`duplicate-index`:** Redundant non-unique index (all migration databases). SQLite and libSQL compare ordinary indexes and matching stored expression or partial index definitions, not all equivalent SQL. MySQL compares visible `BTREE` indexes with named columns.
 - **`int-key`:** Auto-numbered column narrower than `bigint` (all except SQLite and Turso).
-- **`unindexed-foreign-key`:** Foreign key with no matching index (all except MySQL). The key columns must lead the index, in any order. SQLite and libSQL check compatibility with the parent collation, while Postgres checks the child column's collation. Postgres and SQL Server accept a single key-column `IS NOT NULL` filter, not arbitrary predicates.
+- **`unindexed-foreign-key`:** Foreign key with no matching index (all except MySQL). Named key columns must lead the index in any order, not arbitrary expressions. SQLite and libSQL check the parent collation. Postgres checks the lookup's comparison operator, its collation, and that the indexed type needs no conversion. A plain `bigint` index can't serve a `numeric` parent. On Postgres, indexes on every referencing partition suffice. It skips `NOT ENFORCED` keys, still checks `NOT VALID` keys, and accounts for disabled parent action triggers in dry runs. Postgres and SQL Server accept a single key-column `IS NOT NULL` filter, not arbitrary predicates.
 - **`timestamp-without-time-zone`:** Postgres `timestamp` column without a time zone (Postgres warning).
 - **`json-not-jsonb`:** Postgres `json` column instead of `jsonb` (Postgres warning).
 
@@ -379,11 +379,40 @@ $ reylo migrate deploy --dry-run
     · 20261104140347_add_bio.sql
 ```
 
-It says what each pending migration blocks and drops, written by hand or not. A constraint your rows already break fails it:
+It reports what each pending migration blocks and drops, written by hand or not. On Postgres and MySQL, blocking writes while reading every row fails without a [`-- blocks writes:`](https://reylo.dev/docs/migrate/usage#table-rewrites) comment:
+
+`20261027110000_more.sql`:
+
+```sql
+create index events_kind_idx on events (kind);
+```
+
+Run the dry run:
+
+```terminal
+$ reylo migrate deploy --dry-run
+✓ This database matches its migrations
+✓ The migrations match reylo/schema.sql
+✓ Tested 1 pending migration:
+    · 20261027110000_more.sql
+      ✗ builds an index on events while it blocks writes to it
+
+✗ Migration 20261027110000_more.sql blocks writes to events while it reads every row
+  On a large table, writes wait until it finishes.
+  If only development ran it and it changes no rows, delete it, then take it off development and let Reylo write one that keeps writes running:
+    reylo migrate dev
+    reylo migrate new <name>
+    reylo migrate dev
+  If the table is small, say so at the top of the file:
+    -- blocks writes: events
+```
+
+A constraint your rows already break also fails the dry run:
 
 `20261124235900_tidy_users.sql`:
 
 ```sql
+-- blocks writes: users
 alter table users drop column bio;
 alter table users add constraint users_plan_check check (plan in ('free', 'pro'));
 ```
@@ -436,6 +465,7 @@ The shadow database holds no rows, so a dry run can't try a type conversion or a
 `20261202120000_short_codes.sql`:
 
 ```sql
+-- blocks writes: products
 alter table products alter column code type varchar(5);
 ```
 

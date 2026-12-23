@@ -30,7 +30,6 @@ typedef void (*reylo_delete_fn)(struct Parse*, struct Table*, struct Expr*);
 typedef void (*reylo_returning_fn)(struct Parse*, struct Table*, struct ExprList*);
 typedef void (*reylo_insert_select_fn)(struct Parse*, struct Select*);
 typedef void (*reylo_trigger_fn)(struct Parse*, int, int, struct IdList*, struct SrcList*);
-typedef void (*reylo_star_fn)(struct Parse*, struct Select*, int, struct SrcList*, int, const char*);
 static reylo_select_fn reylo_select_hook;
 static reylo_insert_fn reylo_insert_hook;
 static reylo_update_fn reylo_update_hook;
@@ -38,7 +37,6 @@ static reylo_delete_fn reylo_delete_hook;
 static reylo_returning_fn reylo_returning_hook;
 static reylo_insert_select_fn reylo_insert_select_hook;
 static reylo_trigger_fn reylo_trigger_hook;
-static reylo_star_fn reylo_star_hook;
 
 #include "sqlite3-patched.c"
 
@@ -260,50 +258,29 @@ static int callsOrReadsGenerated(Table *pTab, Expr *p){
   return 0;
 }
 
-/* The result columns a qualified `t.*` yields that SQLite reads, from 3.54, as t's own column, where
-** every earlier release reads the column a later RIGHT or FULL JOIN's USING (or NATURAL) merges
-** (selectExpander). Each is named by its SELECT and its place in the result, since SQLite builds the
-** column's expression again after the star, with its FROM list and the column it reads. Its column
-** reference lists the columns an earlier release reads instead (starSuppliers), and the analysis
-** types it as what holds on both. Gathered while a statement is prepared. */
-typedef struct StarItem { Select *pSel; int iCol; SrcList *pList; int iFrom; int iField; } StarItem;
-static StarItem *gStars;
-static int gnStars, gnStarAlloc;
-static StarItem *gStar;    /* the entry of the result column being written */
-static Expr *gStarExpr;    /* and its expression, as it is written */
-static void starHook(Parse *pParse, Select *pSel, int iCol, SrcList *pList, int i, const char *zName){
-  if( gnStars==gnStarAlloc ){
-    int n = gnStarAlloc ? gnStarAlloc*2 : 16;
-    StarItem *a = (StarItem*)sqlite3_realloc64(gStars, sizeof(StarItem)*(sqlite3_uint64)n);
-    if( a==0 ){ sqlite3OomFault(pParse->db); return; }
-    gStars = a; gnStarAlloc = n;
-  }
-  gStars[gnStars].pSel = pSel;
-  gStars[gnStars].iCol = iCol;
-  gStars[gnStars].pList = pList;
-  gStars[gnStars].iFrom = i;
-  gStars[gnStars].iField = sqlite3ColumnIndex(pList->a[i].pSTab, zName);
-  gnStars++;
-}
-static StarItem *starAt(Select *pSel, int iCol){
-  int i;
-  for(i=0; i<gnStars; i++) if( gStars[i].pSel==pSel && gStars[i].iCol==iCol ) return &gStars[i];
-  return 0;
-}
+/* The expression being written where it is a result column of a qualified `t.*` that SQLite reads,
+** from 3.54, as t's own column, and every earlier release as the column a later RIGHT or FULL JOIN's
+** USING (or NATURAL) merges. selectExpander marks the result column itself (ExprList_item's bOwnStar,
+** patch-sqlite.py), and what the mark means is read off the resolved SELECT as it is written, never
+** kept from the expansion: SQLite also expands copies it frees, as to name a view's columns. The
+** column reference lists the columns an earlier release reads instead (starSuppliers), and the
+** analysis types it as what holds on both. */
+static Expr *gStarExpr;
 /* The columns an earlier release reads the merged value from, as SQLite resolves a bare USING
 ** column (lookupName): the left-most table with the column, which an INNER or LEFT JOIN keeps, a RIGHT
 ** JOIN replaces with its right table, and a FULL JOIN adds its right table to, as coalesce(). Each is
 ** written as a column reference of its own, t's left out, once SQLite has typed every FROM item. A
 ** table with the column and no USING naming it makes the bare name ambiguous, which an earlier
 ** release refuses: nothing is listed then. */
-static void starSuppliers(sqlite3_str *s, StarItem *pStar, Select *pSel){
-  SrcList *pList = pStar->pList;
-  Table *pOwn = pList->a[pStar->iFrom].pSTab;
+static void starSuppliers(sqlite3_str *s, Expr *pStar, Select *pSel){
+  SrcList *pList = pSel->pSrc;
+  Table *pOwn = pStar->y.pTab;
+  int iField = pStar->iColumn<0 ? pOwn->iPKey : pStar->iColumn;
   u8 aSupply[SQLITE_MAX_SRCLIST];
   const char *zName;
   int k, n = 0;
-  if( pOwn==0 || pStar->iField<0 || pList->nSrc>SQLITE_MAX_SRCLIST ) return;
-  zName = pOwn->aCol[pStar->iField].zCnName;
+  if( iField<0 || pList->nSrc>SQLITE_MAX_SRCLIST ) return;
+  zName = pOwn->aCol[iField].zCnName;
   memset(aSupply, 0, sizeof(aSupply));
   for(k=0; k<pList->nSrc; k++){
     SrcItem *pItem = &pList->a[k];
@@ -318,7 +295,7 @@ static void starSuppliers(sqlite3_str *s, StarItem *pStar, Select *pSel){
   for(k=0; k<pList->nSrc; k++){
     Table *pTab = pList->a[k].pSTab;
     Expr e;
-    if( !aSupply[k] || k==pStar->iFrom ) continue;
+    if( !aSupply[k] || pList->a[k].iCursor==pStar->iTable ) continue;
     memset(&e, 0, sizeof(e));
     e.op = TK_COLUMN;
     e.iTable = pList->a[k].iCursor;
@@ -365,7 +342,7 @@ static void columnRef(sqlite3_str *s, Expr *p, Select *pSel){
   kv_bool(s, "outer", ExprHasProperty(p, EP_CanBeNull) || (p->op==TK_COLUMN && outerCursor(pSel, p->iTable)));
   kv_bool(s, "strict", (pTab->tabFlags & TF_Strict)!=0);
   kv_bool(s, "view", IsView(pTab));
-  if( p==gStarExpr && gStar ) starSuppliers(s, gStar, pSel);
+  if( p==gStarExpr ) starSuppliers(s, p, pSel);
 }
 
 /* A row assigned fewer values than it has columns (`SET (a, b, c) = (SELECT x, y)`) is SQLite's
@@ -375,6 +352,74 @@ static int missingField(Expr *p){
   return p->op==TK_SELECT_COLUMN && p->pLeft && ExprUseXSelect(p->pLeft) && p->pLeft->x.pSelect
       && (p->pLeft->x.pSelect->pEList==0 || p->iColumn>=p->pLeft->x.pSelect->pEList->nExpr);
 }
+/* Whether one of the keys of the schema's indexes that are expressions, an index's own or an
+** indexed VIRTUAL column's, and none constant (whereAddIndexedExpr), may be p (mayBe): SQLite may
+** read a value equal to one from its index rather than compute it (sqlite3IndexedExprLookup). With
+** no p, whether there is any. The schema is read where it stands each time: the replay may load it
+** again while a statement prepares. */
+static int mayBe(Expr *p, Expr *pIdxExpr, Table *pTab);
+static int keyMayBe(Expr *p){
+  int iDb, i;
+  for(iDb=0; iDb<gDb->nDb; iDb++){
+    Schema *pSchema = gDb->aDb[iDb].pSchema;
+    HashElem *e;
+    for(e=pSchema ? sqliteHashFirst(&pSchema->idxHash) : 0; e; e=sqliteHashNext(e)){
+      Index *pIdx = (Index*)sqliteHashData(e);
+      Table *pTab = pIdx->pTable;
+      for(i=0; i<pIdx->nKeyCol; i++){
+        int j = pIdx->aiColumn[i];
+        Expr *pIdxExpr = j==XN_EXPR && pIdx->aColExpr ? pIdx->aColExpr->a[i].pExpr
+                   : j>=0 && (pTab->aCol[j].colFlags & COLFLAG_VIRTUAL) ? sqlite3ColumnExpr(pTab, &pTab->aCol[j]) : 0;
+        if( pIdxExpr==0 || sqlite3ExprIsConstant(0, pIdxExpr) ) continue;
+        if( p==0 || mayBe(p, pIdxExpr, pTab) ) return 1;
+      }
+    }
+  }
+  return 0;
+}
+static int gKeys;               /* whether the schema has any key keyMayBe reads: -1 not yet known */
+
+/* Whether p may be pIdxExpr, a key of an index of pTab, where SQLite codes it, as sqlite3ExprCompare
+** finds them the same, or looser: a column of pTab is the key's same column, of whichever of pTab's
+** cursors; a column of a subquery, a view or a WITH query matches any expression, since SQLite may
+** flatten it into the statement after this tree is read and put in the column's place the
+** expression it stands for; a COLLATE is looked through; and a literal or a name compares without
+** regard to case. */
+static int mayBe(Expr *p, Expr *pIdxExpr, Table *pTab){
+  int i;
+  if( p==0 || pIdxExpr==0 ) return p==pIdxExpr;
+  while( p->op==TK_COLLATE && p->pLeft ) p = p->pLeft;
+  while( pIdxExpr->op==TK_COLLATE && pIdxExpr->pLeft ) pIdxExpr = pIdxExpr->pLeft;
+  if( p->op==TK_COLUMN || p->op==TK_AGG_COLUMN ){
+    Table *pOf = ExprUseYTab(p) ? p->y.pTab : 0;
+    if( pOf==0 || !IsOrdinaryTable(pOf) || (pOf->tabFlags & TF_Ephemeral)!=0 ) return 1;
+    return pOf==pTab && pIdxExpr->op==TK_COLUMN && p->iColumn==pIdxExpr->iColumn;
+  }
+  if( p->op!=pIdxExpr->op || ExprUseXSelect(p) || ExprUseXSelect(pIdxExpr) || ExprHasProperty(p, EP_WinFunc) ) return 0;
+  if( !ExprHasProperty(p, EP_IntValue) && !ExprHasProperty(pIdxExpr, EP_IntValue)
+   && p->u.zToken && pIdxExpr->u.zToken && sqlite3StrICmp(p->u.zToken, pIdxExpr->u.zToken)!=0 ) return 0;
+  if( ExprHasProperty(p, EP_TokenOnly) || ExprHasProperty(pIdxExpr, EP_TokenOnly) ) return 1;
+  if( !mayBe(p->pLeft, pIdxExpr->pLeft, pTab) || !mayBe(p->pRight, pIdxExpr->pRight, pTab) ) return 0;
+  if( ExprUseXList(p)!=ExprUseXList(pIdxExpr) ) return 0;
+  if( ExprUseXList(p) ){
+    ExprList *a = p->x.pList, *b = pIdxExpr->x.pList;
+    if( (a ? a->nExpr : 0)!=(b ? b->nExpr : 0) ) return 0;
+    for(i=0; a && i<a->nExpr; i++) if( !mayBe(a->a[i].pExpr, b->a[i].pExpr, pTab) ) return 0;
+  }
+  return 1;
+}
+
+/* Whether SQLite may read p's value from an index on it rather than compute it: one an index's key
+** may be (mayBe). The index holds the value as it stored it, with no JSON subtype (a column of the
+** index carries none), so a JSON function that reads the value may read a document as the text it
+** is. A column itself is a subquery's, read as its own value, or a table's, which no index on an
+** expression stands in for. */
+static int indexed(Expr *p){
+  if( p->op==TK_COLUMN || p->op==TK_AGG_COLUMN ) return 0;
+  if( gKeys<0 ) gKeys = keyMayBe(0);
+  return gKeys && keyMayBe(p);
+}
+
 static void expr(sqlite3_str *s, Expr *p, Select *pSel){
   int op;
   if( p==0 ){ sqlite3_str_appendall(s, "null"); return; }
@@ -390,6 +435,7 @@ static void expr(sqlite3_str *s, Expr *p, Select *pSel){
   /* One from an inner join's ON, which a RIGHT or FULL JOIN after it does not apply to the rows it
   ** null-extends. */
   kv_bool(s, "innerOn", ExprHasProperty(p, EP_InnerON));
+  if( indexed(p) ) kv_bool(s, "indexed", 1);
   switch( op ){
     case TK_COLUMN: case TK_AGG_COLUMN: case TK_TRIGGER:
       columnRef(s, p, pSel);
@@ -623,10 +669,9 @@ static Select *armJson(sqlite3_str *s, Select *pTop, int *pnFrames){
     sqlite3_str_appendchar(s, 1, '{');
     kv_str(s, "name", pItem->zEName);
     kv_bool(s, "named", pItem->fg.eEName==ENAME_NAME);
-    gStar = starAt(p, i);
-    gStarExpr = gStar ? pItem->pExpr : 0;
+    gStarExpr = pItem->fg.bOwnStar ? pItem->pExpr : 0;
     key(s, "expr"); expr(s, pItem->pExpr, p); sqlite3_str_appendchar(s, 1, ',');
-    gStarExpr = 0; gStar = 0;
+    gStarExpr = 0;
     closeObj(s); sqlite3_str_appendchar(s, 1, ',');
   }
   closeArr(s); sqlite3_str_appendchar(s, 1, ',');
@@ -1205,7 +1250,6 @@ static void installHooks(int on){
   reylo_delete_hook = on ? deleteHook : 0;
   reylo_returning_hook = on ? returningHook : 0;
   reylo_insert_select_hook = on ? insertSelectHook : 0;
-  reylo_star_hook = on ? starHook : 0;
 }
 
 /* A host function's stand-in: the replay only prepares, so it is never called. Its code is the
@@ -2231,7 +2275,7 @@ static char *missingSchema(const char *zSql, const char *zMsg, int *piOfst, int 
 /* The version of the tree's format, reylo_sqlite_analyze's first member: TREE_VERSION in
 ** src/sqlite_tree.rs, which refuses a tree of another. A change to what either side reads or writes
 ** moves both. */
-#define REYLO_TREE_VERSION 10
+#define REYLO_TREE_VERSION 11
 
 /*
 ** Analyzes one statement against the schema DDL, with the host's scalar functions (azFn[i] taking
@@ -2265,7 +2309,8 @@ char *reylo_sqlite_analyze(
     return sqlite3_str_finish(out);
   }
   gStmt = sqlite3_str_new(0); gDml = sqlite3_str_new(0); gReturning = sqlite3_str_new(0); gUpdateFrom = sqlite3_str_new(0); gDdlSelect = sqlite3_str_new(0);
-  gCaptured = 0; gInsertSelect = 0; gUpdateFromNext = 0; gTables.n = 0; gVirtual.n = 0; gViews.n = 0; gHostCall = 0; gnStars = 0; gnUnsafe = 0; gTooDeep = 0; gTooTall = 0; gDepth = 0; gFrames = 0; gInView = 0; gArm = 0; gnArms = 0;
+  gCaptured = 0; gInsertSelect = 0; gUpdateFromNext = 0; gTables.n = 0; gVirtual.n = 0; gViews.n = 0; gHostCall = 0; gnUnsafe = 0; gTooDeep = 0; gTooTall = 0; gDepth = 0; gFrames = 0; gInView = 0; gArm = 0; gnArms = 0;
+  gKeys = -1;
   gHost = azHost; gnHost = nHost; gExtra = azFn; gnExtra = nFn; gnDenied = 0; gDeniedView = 0; gDeniedFn = 0; gPragma = 0;
   sqlite3_set_authorizer(gDb, statementAuth, 0);
   installHooks(1);

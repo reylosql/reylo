@@ -69,15 +69,79 @@ pub struct Planned {
     pub reads: Option<Vec<reylo_engine_core::types::TableRead>>,
 }
 
+/// The CLI also checks the reads a write makes through a foreign key. Keep that evidence
+/// separate from the plan and catalogs a Rust host constructs and matches exhaustively.
+#[doc(hidden)]
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Finding {
+    pub scan: Scan,
+    /// The table the statement writes, where the scan checks a foreign key to it.
+    pub foreign_key: Option<String>,
+}
+
+impl Finding {
+    pub fn message(&self, database: &str) -> String {
+        match &self.foreign_key {
+            Some(parent) => format!("{database} reads every row of {}: no index serves its foreign key to {parent} on {}", self.scan.table, self.scan.columns.join(", ")),
+            None => self.scan.message(database),
+        }
+    }
+}
+
+impl From<Scan> for Finding {
+    fn from(scan: Scan) -> Self {
+        Finding { scan, foreign_key: None }
+    }
+}
+
+#[doc(hidden)]
+#[non_exhaustive]
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    pub scans: Vec<Finding>,
+    pub unchecked: Option<String>,
+    pub reads: Option<Vec<reylo_engine_core::types::TableRead>>,
+}
+
+impl From<Planned> for Report {
+    fn from(plan: Planned) -> Self {
+        Report { scans: plan.scans.into_iter().map(Finding::from).collect(), unchecked: plan.unchecked, reads: plan.reads }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scope {
+    Statement,
+    WithKeys,
+}
+
+impl Report {
+    /// A plan requested with `Scope::Statement` never planned a separate key check.
+    #[cfg(any(feature = "postgres", feature = "sqlite"))]
+    pub(crate) fn into_plan(self) -> Planned {
+        debug_assert!(self.scans.iter().all(|finding| finding.foreign_key.is_none()));
+        Planned { scans: self.scans.into_iter().map(|finding| finding.scan).collect(), unchecked: self.unchecked, reads: self.reads }
+    }
+
+    pub fn note(&self, analysis: &mut reylo_engine_core::api::Analysis, database: &str) {
+        notes(analysis, self.scans.iter().map(|finding| finding.message(database)));
+    }
+}
+
 /// Adds each scan to the analysis's notes, which the type check shows in the query's hover and
 /// which fail nothing: the type check has no level below an error. A statement with a diagnostic
 /// is left as it is.
 pub fn note(analysis: &mut reylo_engine_core::api::Analysis, scans: &[Scan], database: &str) {
+    notes(analysis, scans.iter().map(|scan| scan.message(database)));
+}
+
+fn notes(analysis: &mut reylo_engine_core::api::Analysis, messages: impl Iterator<Item = String>) {
     if !analysis.diagnostics.is_empty() {
         return;
     }
-    for scan in scans {
-        let note = format!("{}.", scan.message(database));
+    for message in messages {
+        let note = format!("{message}.");
         if !analysis.notes.contains(&note) {
             analysis.notes.push(note);
         }
@@ -148,6 +212,68 @@ pub fn postgres_relations(plan: &Value) -> Vec<(String, String)> {
     }
     walk(plan.get(0).and_then(|p| p.get("Plan")).unwrap_or(plan), &mut out);
     out
+}
+
+/// A table a Postgres plan writes rows of, by schema and name, and whether it may delete them and
+/// whether it may change their columns: what decides which foreign keys referring to it the write
+/// checks ([`crate::postgres`] reads them from the catalog).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(any(feature = "postgres", test))]
+pub(crate) struct PgWrite {
+    pub schema: String,
+    pub name: String,
+    pub deletes: bool,
+    pub updates: bool,
+    /// Whether its updates may set any column, where the statement's text sets none: a rule's.
+    pub any: bool,
+}
+
+/// The tables a Postgres plan writes ([`PgWrite`]): each `ModifyTable` node's, a partition it
+/// names among its targets included, wherever it stands, a WITH query's and a rule's too. A node
+/// says whether it deletes or updates, an `INSERT` updating only through its `ON CONFLICT DO
+/// UPDATE`, but a `MERGE`'s says neither: `deletes` and `updates` say whether the statement's text
+/// has a `MERGE` action that does. An update the text holds none of, as a rule's, sets columns
+/// the text doesn't name (`any`).
+#[cfg(any(feature = "postgres", test))]
+pub(crate) fn postgres_writes(plan: &Value, deletes: bool, updates: bool) -> Vec<PgWrite> {
+    let mut out: Vec<PgWrite> = Vec::new();
+    fn walk(node: &Value, deletes: bool, updates: bool, out: &mut Vec<PgWrite>) {
+        if node["Node Type"] == "ModifyTable" {
+            let operation = node["Operation"].as_str().unwrap_or_default();
+            let d = operation == "Delete" || deletes && operation == "Merge";
+            let u = operation == "Update" || updates && operation == "Merge" || operation == "Insert" && node["Conflict Resolution"] == "UPDATE";
+            let any = u && !updates;
+            let targets = node["Target Tables"].as_array().map(Vec::as_slice).unwrap_or_default();
+            for table in std::iter::once(node).chain(targets).filter(|_| d || u) {
+                if let (Some(schema), Some(name)) = (table["Schema"].as_str(), table["Relation Name"].as_str()) {
+                    match out.iter_mut().find(|w| w.schema == schema && w.name == name) {
+                        Some(w) => (w.deletes, w.updates, w.any) = (w.deletes || d, w.updates || u, w.any || any),
+                        None => out.push(PgWrite { schema: schema.to_string(), name: name.to_string(), deletes: d, updates: u, any }),
+                    }
+                }
+            }
+        }
+        for child in node["Plans"].as_array().map(Vec::as_slice).unwrap_or_default() {
+            walk(child, deletes, updates, out);
+        }
+    }
+    // A rule's statements are planned beside the statement's own, each a plan of its own.
+    for entry in plan.as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(plan)) {
+        walk(entry.get("Plan").unwrap_or(entry), deletes, updates, &mut out);
+    }
+    out
+}
+
+/// Whether a Postgres plan reads a table whole at any node ([`whole`]). Planned with sequential
+/// scans off, a plan whose one condition is a lookup by a key's columns reads a table whole only
+/// where no index serves the lookup, so for a foreign key's check this is decisive, where a
+/// statement's own plan is held to the catalog ([`postgres`]).
+#[cfg(any(feature = "postgres", test))]
+pub(crate) fn postgres_reads_whole(plan: &Value, catalog: &PgCatalog) -> bool {
+    fn walk(node: &Value, catalog: &PgCatalog) -> bool {
+        whole(node, catalog) || node["Plans"].as_array().is_some_and(|children| children.iter().any(|child| walk(child, catalog)))
+    }
+    walk(plan.get(0).and_then(|p| p.get("Plan")).unwrap_or(plan), catalog)
 }
 
 /// The scans of a Postgres plan, `explain (verbose, format json)`'s answer, planned with
@@ -736,6 +862,24 @@ pub struct SqliteCatalog {
     pub leading: HashMap<String, Vec<String>>,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct SqliteChecks {
+    pub catalog: SqliteCatalog,
+    pub foreign_keys: HashMap<String, Vec<SqliteKey>>,
+}
+
+/// A SQLite foreign key: its columns, in the order it declares them, the table it refers to, and
+/// whether SQLite can look the rows that refer to a row up by an index, as the key's check does
+/// (none where that couldn't be asked). An index whose first column is the key's needn't serve the
+/// check: SQLite compares by the referenced column's collation and affinity, which the index's must
+/// match, so SQLite is asked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SqliteKey {
+    pub columns: Vec<String>,
+    pub references: String,
+    pub lookup: Option<bool>,
+}
+
 /// The tests that skip a row unless a comparison an index serves holds: `Ne` skips the rows not
 /// equal, as `=` compiles, the order tests a range, and `NotNull` the rows `is null` doesn't keep.
 /// Not `Eq`, which skips the equal rows, as `<>` compiles; nor `IsNull`, which a join's lookup
@@ -757,8 +901,8 @@ const BRANCHES: [&str; 8] = ["Eq", "Ne", "Lt", "Le", "Gt", "Ge", "IsNull", "NotN
 /// keys, which only an `FkCounter 0` adding to it raises: where none does, a loop that runs only
 /// while it is above zero never runs.
 pub fn sqlite(listing: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog) -> Vec<Scan> {
-    match sqlite_reading(listing, || Ok::<_, std::convert::Infallible>(automatic.to_vec()), || Ok(catalog.clone())) {
-        Ok(scans) => scans,
+    match sqlite_reading(listing, Scope::Statement, || Ok::<_, std::convert::Infallible>(automatic.to_vec()), || Ok(SqliteChecks { catalog: catalog.clone(), ..Default::default() })) {
+        Ok(scans) => scans.into_iter().map(|finding| finding.scan).collect(),
         Err(never) => match never {},
     }
 }
@@ -766,19 +910,30 @@ pub fn sqlite(listing: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog
 /// [`sqlite`], reading the automatic indexes' lists and the catalog only once a loop could be
 /// reported, and answering with the first that fails to be read: most programs (a lookup by key, a
 /// read of every row with no filter) have no such loop, and need neither.
-pub(crate) fn sqlite_reading<E>(listing: &[Op], automatic: impl FnOnce() -> Result<Vec<Vec<String>>, E>, catalog: impl FnOnce() -> Result<SqliteCatalog, E>) -> Result<Vec<Scan>, E> {
+pub(crate) fn sqlite_reading<E>(listing: &[Op], scope: Scope, automatic: impl FnOnce() -> Result<Vec<Vec<String>>, E>, catalog: impl FnOnce() -> Result<SqliteChecks, E>) -> Result<Vec<Finding>, E> {
     let (automatic, catalog) = (Lazy::new(automatic), Lazy::new(catalog));
     let breaks_keys = listing.iter().any(|o| o.opcode == "FkCounter" && o.p1 == 0 && o.p2 > 0);
-    // One finding for a table and its columns, the first a program gives, which one index
-    // serves: a foreign key's check in the statement's own program joins the child to the
-    // parent's row, and its action's program filters the same rows by the key it is passed.
-    let mut out: Vec<Scan> = Vec::new();
+    // A host distinguishes column orders. The CLI reports one finding per set, in the
+    // order first seen: predicates in two arms of a union, or a key's check and its
+    // cascade, can test the same columns in different orders.
+    let mut out: Vec<Finding> = Vec::new();
     // How many automatic indexes the programs before this one build, whose lists come first.
     let mut built = 0;
     for ops in listing.chunk_by(|a, b| b.addr > a.addr) {
-        for scan in sqlite_program(ops, built, &automatic, breaks_keys, &catalog)? {
-            if !out.iter().any(|s| s.table == scan.table && s.columns == scan.columns) {
-                out.push(scan);
+        for finding in sqlite_program(ops, built, &automatic, breaks_keys, &catalog)? {
+            let scan = &finding.scan;
+            if !out.iter().any(|s| {
+                let cols = &s.scan.columns;
+                if s.scan.table != scan.table || cols.len() != scan.columns.len() {
+                    return false;
+                }
+                if scope == Scope::WithKeys {
+                    cols.iter().all(|c| scan.columns.contains(c))
+                } else {
+                    cols == &scan.columns
+                }
+            }) {
+                out.push(finding);
             }
         }
         built += ops.iter().filter(|o| o.opcode == "OpenAutoindex").count();
@@ -820,7 +975,7 @@ impl<T, E, F: FnOnce() -> Result<T, E>> Lazy<T, F> {
 /// program's order). A loop behind an `FkIfZero 0`, which looks for the rows a parent's new key
 /// repairs, is read only where the statement can break a key (`breaks_keys`). The program's
 /// automatic indexes take the statement's lists from the `built`-th on.
-fn sqlite_program<E>(ops: &[Op], built: usize, automatic: &Lazy<Vec<Vec<String>>, impl FnOnce() -> Result<Vec<Vec<String>>, E>>, breaks_keys: bool, catalog: &Lazy<SqliteCatalog, impl FnOnce() -> Result<SqliteCatalog, E>>) -> Result<Vec<Scan>, E> {
+fn sqlite_program<E>(ops: &[Op], built: usize, automatic: &Lazy<Vec<Vec<String>>, impl FnOnce() -> Result<Vec<Vec<String>>, E>>, breaks_keys: bool, catalog: &Lazy<SqliteChecks, impl FnOnce() -> Result<SqliteChecks, E>>) -> Result<Vec<Finding>, E> {
     // What each cursor reads, once a loop is to be held to the catalog.
     let mut opened: Option<HashMap<i64, &Btree>> = None;
     // Each automatic index the program builds takes the next list, whatever fills it: a table's
@@ -846,12 +1001,13 @@ fn sqlite_program<E>(ops: &[Op], built: usize, automatic: &Lazy<Vec<Vec<String>>
         if fills.is_none() && skips.is_empty() {
             continue;
         }
-        let catalog = catalog.get()?;
+        let checks = catalog.get()?;
+        let catalog = &checks.catalog;
         let opened = &*opened.get_or_insert_with(|| ops.iter().filter(|o| o.opcode == "OpenRead" || o.opcode == "OpenWrite").filter_map(|op| catalog.roots.get(&(op.p3, op.p2)).map(|b| (op.p1, b))).collect());
         if let Some(&(_, _, list)) = fills {
             if let Some(read) = opened.get(&cursor).filter(|r| !r.table.starts_with("sqlite_")) {
                 let columns = automatic.get()?.get(list).cloned().unwrap_or_default();
-                out.push(Scan { table: read.table.clone(), alias: None, join: true, condition: None, columns });
+                out.push(Scan { table: read.table.clone(), alias: None, join: true, condition: None, columns }.into());
             }
             continue;
         }
@@ -944,11 +1100,37 @@ fn sqlite_program<E>(ops: &[Op], built: usize, automatic: &Lazy<Vec<Vec<String>>
                 parts.push(arms.iter().all(|cols| served(cols)));
             }
         }
-        let is_served = parts.is_empty() || parts.iter().any(|served| *served);
+        // A loop that counts the rows it keeps against the statement's foreign keys is a key's
+        // check: SQLite looks up the rows that refer to a row the statement deletes, or whose key
+        // it changes, by the key's columns, which name the key among the table's, and the program
+        // opens the table it refers to. A key it can't name so, as one of two on the same columns
+        // whose tables both stand in the program, is read as a filter.
+        // SQLite's names are the same in any case of ASCII letters.
+        let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+        let key = ops.iter().filter(own).any(|o| o.opcode == "FkCounter").then(|| {
+            let mut keys = checks.foreign_keys.get(&read.table)?.iter().filter_map(|key| {
+                let parent = opened.values().map(|b| &b.table).find(|t| same(t, &key.references))?;
+                (key.columns.len() == columns.len() && key.columns.iter().all(|c| columns.iter().any(|d| same(c, d)))).then_some((key, parent))
+            });
+            keys.next().filter(|_| keys.next().is_none())
+        }).flatten();
+        // Whether an index serves the key's check is SQLite's word where it was asked.
+        let is_served = match key.and_then(|(key, _)| key.lookup) {
+            Some(lookup) => lookup,
+            None => parts.is_empty() || parts.iter().any(|served| *served),
+        };
         if columns.is_empty() || is_served {
             continue;
         }
-        out.push(Scan { table: read.table.clone(), alias: None, join, condition: None, columns });
+        match key {
+            // The key's columns, in the order it declares them, as the tables name them.
+            Some((key, parent)) => {
+                let columns = key.columns.iter().map(|c| columns.iter().find(|d| same(c, d)).unwrap_or(c).clone()).collect();
+                let scan = Scan { table: read.table.clone(), alias: None, join: false, condition: None, columns };
+                out.push(Finding { scan, foreign_key: Some(parent.clone()) });
+            }
+            None => out.push(Scan { table: read.table.clone(), alias: None, join, condition: None, columns }.into()),
+        }
     }
     Ok(out)
 }
@@ -1597,7 +1779,7 @@ mod tests {
 
     #[test]
     fn a_sqlite_listing_reads_its_catalog_and_automatic_indexes_only_for_a_loop_that_could_be_reported() {
-        let unread = |ops: &[Op]| sqlite_reading(ops, || Err("the automatic indexes"), || Err("the catalog"));
+        let unread = |ops: &[Op]| sqlite_reading(ops, Scope::Statement, || Err("the automatic indexes"), || Err("the catalog"));
         // A lookup by key (`where id = ?1`), and a read of every row with no condition.
         assert_eq!(unread(&[op(1, "OpenRead", 0, 5, 0), op(2, "Variable", 1, 1, 0), op(3, "SeekRowid", 0, 6, 1), op(4, "Column", 0, 3, 2), op(5, "ResultRow", 2, 1, 0)]), Ok(vec![]));
         assert_eq!(unread(&[op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 6, 0), op(3, "Column", 0, 3, 1), op(4, "ResultRow", 1, 1, 0), op(5, "Next", 0, 3, 0)]), Ok(vec![]));
@@ -1605,7 +1787,8 @@ mod tests {
         // index takes its columns from `explain query plan` too.
         assert_eq!(unread(&[op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 8, 0), op(3, "Column", 0, 3, 1), op(4, "Ne", 2, 7, 1), op(5, "Rowid", 0, 3, 0), op(6, "ResultRow", 3, 1, 0), op(7, "Next", 0, 3, 0)]), Err("the catalog"));
         let filled = [op(1, "OpenRead", 0, 4, 0), op(2, "OpenAutoindex", 1, 2, 0), op(3, "Rewind", 0, 7, 0), op(4, "Column", 0, 0, 1), op(5, "IdxInsert", 1, 1, 0), op(6, "Next", 0, 4, 0)];
-        assert_eq!(sqlite_reading(&filled, || Err("the automatic indexes"), || Ok(sample(&[]))), Err("the automatic indexes"));
+        let checks = SqliteChecks { catalog: sample(&[]), ..Default::default() };
+        assert_eq!(sqlite_reading(&filled, Scope::Statement, || Err("the automatic indexes"), || Ok(checks)), Err("the automatic indexes"));
     }
 
     #[test]
@@ -1667,10 +1850,85 @@ mod tests {
         let main = [op(0, "Init", 0, 15, 0), op(2, "OpenWrite", 0, 2, 0), op(3, "Variable", 1, 2, 0), op(4, "SeekRowid", 0, 14, 2), op(5, "Rowid", 0, 3, 0), op(6, "OpenRead", 1, 5, 0), op(7, "Rewind", 1, 12, 0), op(8, "Column", 1, 1, 4), op(9, "Ne", 3, 11, 4), op(10, "FkCounter", 0, 1, 0), op(11, "Next", 1, 8, 0), op(12, "Delete", 0, 1, 0), op(13, "Program", 3, 0, 5), op(14, "Halt", 0, 0, 0)];
         let cascade = [op(0, "Init", 0, 1, 0), op(1, "Null", 0, 1, 0), op(2, "OpenRead", 0, 5, 0), op(3, "Rewind", 0, 9, 0), op(4, "Column", 0, 1, 2), op(5, "Param", 0, 3, 0), op(6, "Ne", 3, 8, 2), op(7, "RowSetAdd", 1, 4, 0), op(8, "Next", 0, 4, 0), op(9, "OpenWrite", 0, 5, 0), op(10, "OpenRead", 1, 2, 0), op(11, "Halt", 0, 0, 0)];
         let listing: Vec<Op> = main.iter().chain(&cascade).cloned().collect();
-        let messages = |ops: &[Op], leading: &[(&str, &[&str])]| sqlite(ops, &[], &sample(leading)).iter().map(|s| s.message("SQLite")).collect::<Vec<_>>();
-        assert_eq!(messages(&listing, &[]), ["SQLite reads every row of calls: no index serves its filter on workspace_id"]);
+        let host = sqlite(&listing, &[], &sample(&[]));
+        assert_eq!(host.len(), 1);
+        assert_eq!(host[0].message("SQLite"), "SQLite reads every row of calls: no index serves its filter on workspace_id");
+        let key = |references: &str, lookup: Option<bool>| SqliteKey { columns: vec!["workspace_id".into()], references: references.into(), lookup };
+        let said = |ops: &[Op], checks: &SqliteChecks| sqlite_reading(ops, Scope::WithKeys, || Ok::<_, ()>(vec![]), || Ok(checks.clone())).unwrap().iter().map(|s| s.message("SQLite")).collect::<Vec<_>>();
+        let checks = |catalog, keys| SqliteChecks { catalog, foreign_keys: [("calls".to_string(), keys)].into_iter().collect() };
+        let messages = |ops: &[Op], leading: &[(&str, &[&str])]| said(ops, &checks(sample(leading), vec![key("workspaces", None)]));
+        // The statement's loop counts the calls against the key (`FkCounter`): the key's check,
+        // named by its columns among calls' keys. The cascade's, alone, filters by the key it is passed.
+        assert_eq!(messages(&listing, &[]), ["SQLite reads every row of calls: no index serves its foreign key to workspaces on workspace_id"]);
         assert_eq!(messages(&cascade, &[]), ["SQLite reads every row of calls: no index serves its filter on workspace_id"]);
         assert_eq!(messages(&listing, &[("calls", &["workspace_id"])]), Vec::<String>::new());
+        // A check by columns no key of the table has is said as a filter.
+        let unnamed = SqliteChecks { catalog: sample(&[]), ..Default::default() };
+        assert_eq!(said(&main, &unnamed), ["SQLite reads every row of calls: no index serves its filter on workspace_id"]);
+        // SQLite's word on whether an index serves the key's lookup decides, whatever index's
+        // first column is the key's: one under another collation serves no check.
+        let keyed = |keys: Vec<SqliteKey>| checks(sample(&[("calls", &["workspace_id"])]), keys);
+        assert_eq!(said(&listing, &keyed(vec![key("workspaces", Some(false))])), ["SQLite reads every row of calls: no index serves its foreign key to workspaces on workspace_id"]);
+        assert_eq!(said(&listing, &keyed(vec![key("workspaces", Some(true))])), Vec::<String>::new());
+        // Two keys on the same column: the check is the key whose table the program opens, and
+        // where it opens both, neither is named, and the index's first column decides.
+        let two = checks(sample(&[]), vec![key("models", Some(false)), key("workspaces", Some(false))]);
+        assert_eq!(said(&main, &two), ["SQLite reads every row of calls: no index serves its foreign key to workspaces on workspace_id"]);
+        let opens_both: Vec<Op> = main[..1].iter().cloned().chain(std::iter::once(op(1, "OpenRead", 5, 4, 0))).chain(main[1..].iter().cloned()).collect();
+        assert_eq!(said(&opens_both, &two), ["SQLite reads every row of calls: no index serves its filter on workspace_id"]);
+        // A key names its table and columns in any case, and is said as the tables name them.
+        let cased = keyed(vec![SqliteKey { columns: vec!["Workspace_ID".into()], references: "WORKSPACES".into(), lookup: Some(false) }]);
+        assert_eq!(said(&main, &cased), ["SQLite reads every row of calls: no index serves its foreign key to workspaces on workspace_id"]);
+    }
+
+    #[test]
+    fn a_postgres_plans_writes_are_its_modify_table_nodes_by_what_each_may_do_to_rows() {
+        let write = |schema: &str, name: &str, deletes: bool, updates: bool| PgWrite { schema: schema.into(), name: name.into(), deletes, updates, any: false };
+        let node = |operation: &str, name: &str, extra: Value| {
+            let mut node = json!({"Node Type": "ModifyTable", "Operation": operation, "Relation Name": name, "Schema": "public", "Plans": [{"Node Type": "Seq Scan", "Relation Name": name, "Schema": "public"}]});
+            node.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            json!([{"Plan": node}])
+        };
+        assert_eq!(postgres_writes(&node("Delete", "users", json!({})), true, false), [write("public", "users", true, false)]);
+        assert_eq!(postgres_writes(&node("Update", "users", json!({})), false, true), [write("public", "users", false, true)]);
+        // An insert updates only through its ON CONFLICT DO UPDATE, and a MERGE as its actions say.
+        assert_eq!(postgres_writes(&node("Insert", "users", json!({})), false, false), []);
+        assert_eq!(postgres_writes(&node("Insert", "users", json!({"Conflict Resolution": "NOTHING"})), false, true), []);
+        assert_eq!(postgres_writes(&node("Insert", "users", json!({"Conflict Resolution": "UPDATE"})), false, true), [write("public", "users", false, true)]);
+        assert_eq!(postgres_writes(&node("Merge", "users", json!({})), true, false), [write("public", "users", true, false)]);
+        assert_eq!(postgres_writes(&node("Merge", "users", json!({})), false, false), []);
+        // A partitioned table's partitions, the plan's targets, and a WITH query's write beneath a select.
+        let parted = node("Delete", "orgs", json!({"Target Tables": [{"Relation Name": "orgs_1", "Schema": "public", "Alias": "orgs_1"}, {"Relation Name": "orgs_2", "Schema": "public", "Alias": "orgs_2"}]}));
+        assert_eq!(postgres_writes(&parted, true, false), [write("public", "orgs", true, false), write("public", "orgs_1", true, false), write("public", "orgs_2", true, false)]);
+        let nested = json!([{"Plan": {"Node Type": "CTE Scan", "Plans": [node("Delete", "users", json!({}))[0]["Plan"].clone(), node("Update", "users", json!({}))[0]["Plan"].clone()]}}]);
+        assert_eq!(postgres_writes(&nested, true, true), [write("public", "users", true, true)]);
+        // A rule's statements, planned beside the statement's own, which the statement's text
+        // doesn't hold: an `UPDATE` a rule turns into a `DELETE` deletes.
+        let ruled = json!([node("Insert", "users_log", json!({}))[0].clone(), node("Delete", "users", json!({}))[0].clone()]);
+        assert_eq!(postgres_writes(&ruled, false, true), [write("public", "users", true, false)]);
+        // A rule's update, in a statement whose text updates nothing, may set any column.
+        let ruled = json!([node("Update", "users", json!({}))[0].clone(), node("Delete", "v", json!({}))[0].clone()]);
+        assert_eq!(postgres_writes(&ruled, true, false), [PgWrite { any: true, ..write("public", "users", false, true) }, write("public", "v", true, false)]);
+    }
+
+    #[test]
+    fn a_plan_of_a_keys_lookup_reads_its_table_whole_where_it_scans_it_or_an_index_its_condition_leaves_out() {
+        let scan = |node: Value| json!([{"Plan": {"Node Type": "LockRows", "Plans": [node]}}]);
+        assert!(postgres_reads_whole(&scan(json!({"Node Type": "Seq Scan", "Relation Name": "calls", "Schema": "public", "Alias": "x", "Disabled": true, "Filter": "($1 = x.status)"})), &catalog()));
+        // An index whose first column the lookup compares, and one it reads end to end to filter,
+        // whatever the filter compares, as through a cast.
+        assert!(!postgres_reads_whole(&scan(json!({"Node Type": "Index Scan", "Index Name": "calls_workspace_id_at_idx", "Relation Name": "calls", "Schema": "public", "Alias": "x", "Index Cond": "(x.workspace_id = $1)"})), &catalog()));
+        assert!(postgres_reads_whole(&scan(json!({"Node Type": "Index Only Scan", "Index Name": "calls_workspace_id_at_idx", "Relation Name": "calls", "Schema": "public", "Alias": "x", "Filter": "($1 = (x.status)::bpchar)"})), &catalog()));
+    }
+
+    #[test]
+    fn a_foreign_keys_check_names_the_key_and_the_table_it_references() {
+        let scan = Scan { table: "children".into(), alias: None, join: false, condition: None, columns: vec!["org_id".into(), "user_id".into()] };
+        let scan = Finding { scan, foreign_key: Some("users".into()) };
+        assert_eq!(scan.message("Postgres"), "Postgres reads every row of children: no index serves its foreign key to users on org_id, user_id");
+        let mut analysis = reylo_engine_core::analysis::bare_of("delete from users", crate::Dialect::Postgres, Vec::new());
+        Report { scans: vec![scan], ..Default::default() }.note(&mut analysis, "Postgres");
+        assert!(is_note(&analysis.notes[0]), "{}", analysis.notes[0]);
     }
 
     #[test]

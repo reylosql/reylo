@@ -42,3 +42,18 @@ create materialized view stored_turns as select (random() * 0)::int + 1 as n;
 create function stored_turn() returns int language sql stable as $$ select n from stored_turns limit 1 $$;
 create view plain_ids as select abs(id) as n from rk;
 create function plain_view() returns int language sql stable as $$ select min(n) from plain_ids $$;
+-- A function that calls another of its name, in another schema, is as quiet as that one.
+create schema toss;
+create function toss.coin() returns int language sql stable as $$ select floor(random() * 1000)::int % 2 + 1 $$;
+create schema flip;
+create function flip.coin() returns int language sql stable as $$ select toss.coin() $$;
+create schema inner_id;
+create function inner_id.second_id() returns int language sql stable as $$ select 2 $$;
+create schema outer_id;
+create function outer_id.second_id() returns int language sql stable as $$ select inner_id.second_id() $$;
+-- A function's search path holds in the functions it calls, whose names it may find elsewhere.
+create function pick() returns int language sql stable as $$ select 1 $$;
+create schema tenant;
+create function tenant.pick() returns int language sql stable as $$ select (nextval('public.turns') % 2 + 1)::int $$;
+create function picked() returns int language sql stable as $$ select pick() $$;
+create function tenant.lookup() returns int language sql stable set search_path = tenant, public as $$ select public.picked() $$;

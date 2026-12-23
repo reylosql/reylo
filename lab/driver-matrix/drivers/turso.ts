@@ -2,7 +2,7 @@
 //   --api promise  the Database connect() resolves to, the same inside BEGIN/COMMIT by exec(), and
 //                  (0.7 and later) the Transaction db.transactionAsync(fn) hands its callback
 //   --api compat   the synchronous Database of @tursodatabase/database/compat, and its
-//                  db.transaction(fn), as better-sqlite3's
+//                  db.transaction(fn), as better-sqlite3's, whose adapter runs it
 import { args, callbackTx, manualTx, notRun, rawSavepoint, requireFrom, runJob, type Shape } from "../lib/harness.ts";
 
 const a = args();
@@ -22,19 +22,22 @@ await runJob(meta, async () => {
     const db = new turso.Database(a.file!);
     const counter = db.prepare("select count(*) as n from scratch where tag = ?");
     const shapes: Shape[] = [
-      { name: "compat Database", kind: "sync", batch: typeof db.batch === "function", scope: (fn) => fn(db) },
+      { name: "compat Database", kind: "sync", scope: (fn) => fn(db) },
       // A transaction function called inside another fails, where better-sqlite3's runs as a savepoint.
       { name: "compat db.transaction(fn)", kind: "sync", syncTx: db, skip: { S7c: "the compat Database's db.transaction(fn) inside another fails (\"cannot start a transaction within a transaction\"), where better-sqlite3's runs as a savepoint" } },
     ];
-    return { ...meta, dialect: "sqlite", count: async (tag) => Number(counter.get(tag).n), shapes, close: async () => db.close() };
+    return { ...meta, dialect: "sqlite", adapter: "better-sqlite3", count: async (tag) => Number(counter.get(tag).n), shapes, close: async () => db.close() };
   }
   const db = await turso.connect(a.file!);
+  // 0.6 has no batch() of its own, where reylo/turso's must refuse rather than fail inside.
+  const batch = typeof db.batch === "function" || ("refused" as const);
   const shapes: Shape[] = [
-    { name: "Database (connect())", kind: "async", batch: typeof db.batch === "function", scope: (fn) => fn(db) },
+    { name: "Database (connect())", kind: "async", batch, scope: (fn) => fn(db) },
     {
       name: "Database in BEGIN/COMMIT (exec)",
       kind: "async",
-      batch: typeof db.batch === "function",
+      skip: Object.fromEntries(["S16g", "S16i"].map((id) => [id, "Turso's engine prepares a statement before it runs it, so its own run() follows a ROLLBACK called after it, without reylo too"])),
+      batch,
       inTransaction: true,
       scope: async (fn) => {
         await db.exec("BEGIN");
@@ -63,12 +66,14 @@ await runJob(meta, async () => {
       batch: true,
       inTransaction: true,
       scope: (fn) => begin(fn),
+      reset: async () => db.inTransaction && (await db.exec("ROLLBACK")),
       tx: callbackTx(begin, rawSavepoint((tx, sql) => tx.exec(sql))),
     });
   }
   return {
     ...meta,
     dialect: "sqlite",
+    adapter: "turso",
     count: async (tag) => Number((await db.prepare("select count(*) as n from scratch where tag = ?").get(tag)).n),
     shapes,
     close: async () => db.close(),

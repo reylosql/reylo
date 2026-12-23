@@ -900,67 +900,6 @@
         }
       }
     },
-    "get_user.sql": {
-      "d20ef17d86b8b9ce": {
-        "descriptor": {
-          "params": [
-            {
-              "name": "id",
-              "type": {
-                "kind": "integer",
-                "bits": 32,
-                "label": "int4"
-              }
-            }
-          ],
-          "result": {
-            "kind": "table",
-            "cardinality": "at_most_one",
-            "columns": [
-              {
-                "name": "id",
-                "type": {
-                  "kind": "integer",
-                  "bits": 32,
-                  "label": "int4"
-                }
-              },
-              {
-                "name": "name",
-                "type": {
-                  "kind": "string",
-                  "code_points": [
-                    [
-                      1,
-                      1114111
-                    ]
-                  ],
-                  "label": "text"
-                }
-              },
-              {
-                "name": "email",
-                "type": {
-                  "kind": "string",
-                  "code_points": [
-                    [
-                      1,
-                      1114111
-                    ]
-                  ],
-                  "label": "text"
-                },
-                "nullable": true
-              }
-            ]
-          }
-        },
-        "rust": {
-          "params": "Query { id: i32 }",
-          "returns": "Option<{ id: i32, name: String, email: Option<String> }>"
-        }
-      }
-    },
     "inferred_create_user.sql": {
       "faee5b8be92dd75a": {
         "descriptor": {
@@ -1297,6 +1236,101 @@
         "rust": {
           "params": "pub struct Query;",
           "returns": "Vec<{ kind: Kind, id: i32, label: String }>\n\npub enum Kind {\n    User,\n    Post,\n}"
+        }
+      }
+    },
+    "inferred_order_details.sql": {
+      "b8fbed468ab12d24": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int4"
+                }
+              },
+              {
+                "name": "status",
+                "type": {
+                  "kind": "enum",
+                  "type": {
+                    "kind": "string",
+                    "code_points": [
+                      [
+                        1,
+                        1114111
+                      ]
+                    ],
+                    "label": "text"
+                  },
+                  "values": [
+                    {
+                      "value": "open"
+                    },
+                    {
+                      "value": "shipped"
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "customer",
+                "type": {
+                  "kind": "json",
+                  "schema": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "plan": {
+                        "enum": [
+                          "free",
+                          "pro"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "plan"
+                    ],
+                    "additionalProperties": false,
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                  },
+                  "label": "jsonb"
+                }
+              },
+              {
+                "name": "note",
+                "type": {
+                  "kind": "string",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                },
+                "nullable": true
+              }
+            ],
+            "unique": [
+              [
+                "id"
+              ]
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{\n    id: i32,\n    status: Status,\n    customer: Json<Customer>,\n    note: Option<String>,\n}>\n\npub enum Status {\n    Open,\n    Shipped,\n}\n\npub struct Customer {\n    pub name: String,\n    pub plan: String,\n}"
         }
       }
     },
@@ -1911,6 +1945,46 @@
         }
       }
     },
+    "pg_json_absent.sql": {
+      "841a5d5011d44bbc": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "contact",
+                "type": {
+                  "kind": "json",
+                  "schema": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "email": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "name"
+                    ],
+                    "additionalProperties": false,
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                  },
+                  "label": "json"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{ contact: Json<Contact> }>\n\npub struct Contact {\n    pub name: String,\n    pub email: Option<String>,\n}"
+        }
+      }
+    },
     "pg_json_any.sql": {
       "0048a29042ec121d": {
         "descriptor": {
@@ -1942,8 +2016,8 @@
         }
       }
     },
-    "pg_json_case.sql": {
-      "b2dd6ab696a348e4": {
+    "pg_json_fallback.sql": {
+      "8e3a3dfe95df1a1d": {
         "descriptor": {
           "params": [],
           "result": {
@@ -1951,33 +2025,82 @@
             "cardinality": "many",
             "columns": [
               {
-                "name": "big_order",
+                "name": "name",
+                "type": {
+                  "kind": "string",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                }
+              },
+              {
+                "name": "activity",
                 "type": {
                   "kind": "json",
                   "schema": {
-                    "type": "object",
-                    "properties": {
-                      "id": {
-                        "type": "integer",
-                        "format": "int64"
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "last_order": {
+                            "anyOf": [
+                              {
+                                "type": "string",
+                                "pattern": "^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$"
+                              },
+                              {
+                                "enum": [
+                                  "infinity",
+                                  "-infinity"
+                                ]
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "last_order"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "joined": {
+                            "anyOf": [
+                              {
+                                "type": "string",
+                                "pattern": "^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$"
+                              },
+                              {
+                                "enum": [
+                                  "infinity",
+                                  "-infinity"
+                                ]
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "joined"
+                        ],
+                        "additionalProperties": false
                       }
-                    },
-                    "required": [
-                      "id"
                     ],
-                    "additionalProperties": false,
                     "$schema": "https://json-schema.org/draft/2020-12/schema"
                   },
                   "label": "jsonb"
-                },
-                "nullable": true
+                }
               }
             ]
           }
         },
         "rust": {
           "params": "pub struct Query;",
-          "returns": "Vec<{ big_order: Option<Json<BigOrder>> }>\n\npub struct BigOrder {\n    pub id: i64,\n}"
+          "returns": "Vec<{ name: String, activity: serde_json::Value }>"
         }
       }
     },
@@ -2023,8 +2146,8 @@
         }
       }
     },
-    "pg_json_keys.sql": {
-      "be79555a90771488": {
+    "pg_json_repeated_key.sql": {
+      "98a83ae094c8864f": {
         "descriptor": {
           "params": [],
           "result": {
@@ -2032,38 +2155,25 @@
             "cardinality": "many",
             "columns": [
               {
-                "name": "kind",
+                "name": "by_path",
                 "type": {
-                  "kind": "enum",
-                  "type": {
-                    "kind": "string",
-                    "code_points": [
-                      [
-                        1,
-                        1114111
-                      ]
-                    ],
-                    "label": "text"
-                  },
-                  "values": [
-                    {
-                      "value": "click"
-                    },
-                    {
-                      "value": "key"
-                    }
-                  ]
-                }
+                  "kind": "json",
+                  "label": "json"
+                },
+                "nullable": true
               },
               {
-                "name": "x",
+                "name": "by_arrows",
                 "type": {
                   "kind": "json",
                   "schema": {
-                    "type": "integer",
+                    "enum": [
+                      "eu",
+                      "us"
+                    ],
                     "$schema": "https://json-schema.org/draft/2020-12/schema"
                   },
-                  "label": "jsonb"
+                  "label": "json"
                 },
                 "nullable": true
               }
@@ -2072,7 +2182,7 @@
         },
         "rust": {
           "params": "pub struct Query;",
-          "returns": "Vec<{ kind: Kind, x: Option<Json<i64>> }>\n\npub enum Kind {\n    Click,\n    Key,\n}"
+          "returns": "Vec<{\n    by_path: Option<serde_json::Value>,\n    by_arrows: Option<Json<String>>,\n}>"
         }
       }
     },
@@ -2146,6 +2256,110 @@
         "rust": {
           "params": "Query { kind: Kind, payload: Json<Payload> }\n\npub enum Kind {\n    Click,\n    Key,\n}\n\npub struct Payload {\n    pub x: Option<i64>,\n    pub y: Option<i64>,\n    pub code: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
           "returns": "{ id: i64 }"
+        }
+      }
+    },
+    "pg_json_values.sql": {
+      "3294ee3ee498be70": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "first_item",
+                "type": {
+                  "kind": "json",
+                  "schema": {
+                    "type": "object",
+                    "properties": {
+                      "sku": {
+                        "type": "string"
+                      },
+                      "qty": {
+                        "type": "integer"
+                      },
+                      "size": {
+                        "enum": [
+                          "S",
+                          "M",
+                          "L"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "sku",
+                      "qty",
+                      "size"
+                    ],
+                    "additionalProperties": false,
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                  },
+                  "label": "jsonb"
+                }
+              },
+              {
+                "name": "last_size",
+                "type": {
+                  "kind": "enum",
+                  "type": {
+                    "kind": "string",
+                    "code_points": [
+                      [
+                        1,
+                        1114111
+                      ]
+                    ],
+                    "label": "text"
+                  },
+                  "values": [
+                    {
+                      "value": "S"
+                    },
+                    {
+                      "value": "M"
+                    },
+                    {
+                      "value": "L"
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "second_size",
+                "type": {
+                  "kind": "enum",
+                  "type": {
+                    "kind": "string",
+                    "code_points": [
+                      [
+                        1,
+                        1114111
+                      ]
+                    ],
+                    "label": "text"
+                  },
+                  "values": [
+                    {
+                      "value": "S"
+                    },
+                    {
+                      "value": "M"
+                    },
+                    {
+                      "value": "L"
+                    }
+                  ]
+                },
+                "nullable": true
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{\n    first_item: Json<FirstItem>,\n    last_size: LastSize,\n    second_size: Option<LastSize>,\n}>\n\npub struct FirstItem {\n    pub sku: String,\n    pub qty: i64,\n    pub size: String,\n}\n\npub enum LastSize {\n    S,\n    M,\n    L,\n}"
         }
       }
     },
@@ -2410,6 +2624,66 @@
         "rust": {
           "params": "pub struct Query;",
           "returns": "Vec<{ name: String, post_count: Option<i32> }>"
+        }
+      }
+    },
+    "post_links.sql": {
+      "c0748d32b35b0e78": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "post",
+                "type": {
+                  "kind": "json",
+                  "schema": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "draft": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "draft"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "integer",
+                            "format": "int32",
+                            "minimum": -2147483648,
+                            "maximum": 2147483647
+                          },
+                          "title": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "title"
+                        ],
+                        "additionalProperties": false
+                      }
+                    ],
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                  },
+                  "label": "jsonb"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{ post: serde_json::Value }>"
         }
       }
     },
@@ -2858,364 +3132,6 @@
         }
       }
     },
-    "rust_event_payload.sql": {
-      "c95b52c273e36f1a": {
-        "descriptor": {
-          "params": [
-            {
-              "name": "id",
-              "type": {
-                "kind": "integer",
-                "bits": 32,
-                "label": "int4"
-              }
-            }
-          ],
-          "result": {
-            "kind": "table",
-            "cardinality": "at_most_one",
-            "columns": [
-              {
-                "name": "id",
-                "type": {
-                  "kind": "integer",
-                  "bits": 32,
-                  "label": "int4"
-                }
-              },
-              {
-                "name": "payload",
-                "type": {
-                  "kind": "json",
-                  "schema": {
-                    "type": "object",
-                    "properties": {
-                      "x": {
-                        "type": "integer"
-                      },
-                      "y": {
-                        "type": "integer"
-                      }
-                    },
-                    "required": [
-                      "x",
-                      "y"
-                    ],
-                    "additionalProperties": false,
-                    "$schema": "https://json-schema.org/draft/2020-12/schema"
-                  },
-                  "label": "jsonb"
-                }
-              }
-            ]
-          }
-        },
-        "rust": {
-          "params": "Query { id: i32 }",
-          "returns": "Option<{ id: i32, payload: Json<Payload> }>\n\npub struct Payload {\n    pub x: i64,\n    pub y: i64,\n}"
-        }
-      }
-    },
-    "rust_post_author.sql": {
-      "1b477fbcae208350": {
-        "descriptor": {
-          "params": [
-            {
-              "name": "id",
-              "type": {
-                "kind": "integer",
-                "bits": 32,
-                "label": "int4"
-              }
-            }
-          ],
-          "result": {
-            "kind": "table",
-            "cardinality": "at_most_one",
-            "columns": [
-              {
-                "name": "id",
-                "type": {
-                  "kind": "integer",
-                  "bits": 32,
-                  "label": "int4"
-                }
-              },
-              {
-                "name": "title",
-                "type": {
-                  "kind": "string",
-                  "code_points": [
-                    [
-                      1,
-                      1114111
-                    ]
-                  ],
-                  "label": "text"
-                }
-              },
-              {
-                "name": "author",
-                "type": {
-                  "kind": "string",
-                  "code_points": [
-                    [
-                      1,
-                      1114111
-                    ]
-                  ],
-                  "label": "text"
-                }
-              }
-            ]
-          }
-        },
-        "rust": {
-          "params": "Query { id: i32 }",
-          "returns": "Option<{ id: i32, title: String, author: String }>"
-        }
-      }
-    },
-    "rust_post_summary.sql": {
-      "b5644aba3429a6d9": {
-        "descriptor": {
-          "params": [
-            {
-              "name": "id",
-              "type": {
-                "kind": "integer",
-                "bits": 32,
-                "label": "int4"
-              }
-            }
-          ],
-          "result": {
-            "kind": "table",
-            "cardinality": "at_most_one",
-            "columns": [
-              {
-                "name": "id",
-                "type": {
-                  "kind": "integer",
-                  "bits": 32,
-                  "label": "int4"
-                }
-              },
-              {
-                "name": "state",
-                "type": {
-                  "kind": "enum",
-                  "type": {
-                    "kind": "string",
-                    "code_points": [
-                      [
-                        1,
-                        1114111
-                      ]
-                    ],
-                    "label": "text"
-                  },
-                  "values": [
-                    {
-                      "value": "live"
-                    },
-                    {
-                      "value": "draft"
-                    }
-                  ]
-                }
-              },
-              {
-                "name": "summary",
-                "type": {
-                  "kind": "json",
-                  "schema": {
-                    "type": "object",
-                    "properties": {
-                      "title": {
-                        "type": "string"
-                      },
-                      "body": {
-                        "type": [
-                          "string",
-                          "null"
-                        ]
-                      }
-                    },
-                    "required": [
-                      "title",
-                      "body"
-                    ],
-                    "additionalProperties": false,
-                    "$schema": "https://json-schema.org/draft/2020-12/schema"
-                  },
-                  "label": "jsonb"
-                }
-              }
-            ]
-          }
-        },
-        "rust": {
-          "params": "Query { id: i32 }",
-          "returns": "Option<{\n    id: i32,\n    state: State,\n    summary: Json<Summary>,\n}>\n\npub enum State {\n    Live,\n    Draft,\n}\n\npub struct Summary {\n    pub title: String,\n    pub body: Option<String>,\n}"
-        }
-      }
-    },
-    "rust_post_window.sql": {
-      "84289f05127a369f": {
-        "descriptor": {
-          "params": [],
-          "result": {
-            "kind": "table",
-            "cardinality": "many",
-            "columns": [
-              {
-                "name": "id",
-                "type": {
-                  "kind": "integer",
-                  "bits": 32,
-                  "label": "int4"
-                }
-              },
-              {
-                "name": "n",
-                "type": {
-                  "kind": "integer",
-                  "bits": 64,
-                  "label": "int8"
-                }
-              },
-              {
-                "name": "prev_title",
-                "type": {
-                  "kind": "string",
-                  "code_points": [
-                    [
-                      1,
-                      1114111
-                    ]
-                  ],
-                  "label": "text"
-                },
-                "nullable": true
-              }
-            ],
-            "unique": [
-              [
-                "id"
-              ]
-            ]
-          }
-        },
-        "rust": {
-          "params": "pub struct Query;",
-          "returns": "Vec<{ id: i32, n: i64, prev_title: Option<String> }>"
-        }
-      }
-    },
-    "rust_posts_by_role.sql": {
-      "2eda09274f737b80": {
-        "descriptor": {
-          "params": [
-            {
-              "name": "role",
-              "type": {
-                "kind": "enum",
-                "type": {
-                  "kind": "string"
-                },
-                "values": [
-                  {
-                    "value": "admin"
-                  },
-                  {
-                    "value": "member"
-                  }
-                ],
-                "label": "public.user_role"
-              }
-            }
-          ],
-          "result": {
-            "kind": "table",
-            "cardinality": "many",
-            "columns": [
-              {
-                "name": "id",
-                "type": {
-                  "kind": "integer",
-                  "bits": 32,
-                  "label": "int4"
-                }
-              },
-              {
-                "name": "status",
-                "type": {
-                  "kind": "enum",
-                  "type": {
-                    "kind": "string",
-                    "code_points": [
-                      [
-                        1,
-                        1114111
-                      ]
-                    ],
-                    "label": "text"
-                  },
-                  "values": [
-                    {
-                      "value": "draft"
-                    },
-                    {
-                      "value": "published"
-                    }
-                  ]
-                }
-              },
-              {
-                "name": "state",
-                "type": {
-                  "kind": "enum",
-                  "type": {
-                    "kind": "string",
-                    "code_points": [
-                      [
-                        1,
-                        1114111
-                      ]
-                    ],
-                    "label": "text"
-                  },
-                  "values": [
-                    {
-                      "value": "live"
-                    },
-                    {
-                      "value": "draft"
-                    }
-                  ]
-                }
-              }
-            ],
-            "unique": [
-              [
-                "id"
-              ]
-            ],
-            "order": [
-              {
-                "column": "id",
-                "nulls": "last"
-              }
-            ]
-          }
-        },
-        "rust": {
-          "params": "Query { role: UserRole }\n\npub enum UserRole {\n    Admin,\n    Member,\n}",
-          "returns": "Vec<{ id: i32, status: Status, state: State }>\n\npub enum Status {\n    Draft,\n    Published,\n}\n\npub enum State {\n    Live,\n    Draft,\n}"
-        }
-      }
-    },
     "search_posts.sql": {
       "47007910993484e3": {
         "descriptor": {
@@ -3520,6 +3436,46 @@
         "rust": {
           "params": "Query { name: &'a str, email: &'a str }",
           "returns": "{ id: i32, name: String }"
+        }
+      }
+    },
+    "user_contacts.sql": {
+      "13c00d3d83042f50": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "contact",
+                "type": {
+                  "kind": "json",
+                  "schema": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "email": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "name"
+                    ],
+                    "additionalProperties": false,
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                  },
+                  "label": "jsonb"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{ contact: Json<Contact> }>\n\npub struct Contact {\n    pub name: String,\n    pub email: Option<String>,\n}"
         }
       }
     },
@@ -4073,62 +4029,6 @@
         }
       }
     },
-    "get_user.sql": {
-      "d20ef17d86b8b9ce": {
-        "descriptor": {
-          "params": [
-            {
-              "name": "id",
-              "type": {
-                "kind": "integer",
-                "bits": 32
-              }
-            }
-          ],
-          "result": {
-            "kind": "table",
-            "cardinality": "at_most_one",
-            "columns": [
-              {
-                "name": "id",
-                "type": {
-                  "kind": "integer",
-                  "bits": 32,
-                  "label": "int"
-                }
-              },
-              {
-                "name": "name",
-                "type": {
-                  "kind": "string",
-                  "encoding": "UTF-8",
-                  "size": {
-                    "unit": "byte",
-                    "max": 65535
-                  },
-                  "label": "text"
-                }
-              },
-              {
-                "name": "email",
-                "type": {
-                  "kind": "string",
-                  "size": {
-                    "max": 255
-                  },
-                  "label": "varchar"
-                },
-                "nullable": true
-              }
-            ]
-          }
-        },
-        "rust": {
-          "params": "Query { id: i32 }",
-          "returns": "Option<{ id: i32, name: String, email: Option<String> }>"
-        }
-      }
-    },
     "inferred_event_payloads_union.sql": {
       "43a1cc6b7f0d887e": {
         "descriptor": {
@@ -4327,6 +4227,84 @@
         },
         "rust": {
           "error": "id is one of several types, by what is bound: cast the expression in the statement, as `cast(:n + 1 as signed)`"
+        }
+      }
+    },
+    "inferred_order_details.sql": {
+      "10febadd3449a13b": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int"
+                }
+              },
+              {
+                "name": "status",
+                "type": {
+                  "kind": "enum",
+                  "type": {
+                    "kind": "string",
+                    "label": "text"
+                  },
+                  "values": [
+                    {
+                      "value": "open"
+                    },
+                    {
+                      "value": "shipped"
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "customer",
+                "type": {
+                  "kind": "json",
+                  "schema": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "plan": {
+                        "enum": [
+                          "free",
+                          "pro"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "plan"
+                    ],
+                    "additionalProperties": false,
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                  },
+                  "label": "json"
+                }
+              },
+              {
+                "name": "note",
+                "type": {
+                  "kind": "string",
+                  "label": "text"
+                },
+                "nullable": true
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{\n    id: i32,\n    status: Status,\n    customer: Json<Customer>,\n    note: Option<String>,\n}>\n\npub enum Status {\n    Open,\n    Shipped,\n}\n\npub struct Customer {\n    pub name: String,\n    pub plan: String,\n}"
         }
       }
     },
@@ -4721,6 +4699,77 @@
         }
       }
     },
+    "my_json_choice.sql": {
+      "62558b59ba82e0ac": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "name",
+                "type": {
+                  "kind": "string",
+                  "size": {
+                    "max": 100
+                  },
+                  "label": "varchar"
+                }
+              },
+              {
+                "name": "status",
+                "type": {
+                  "kind": "json",
+                  "schema": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "email": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "since": {
+                            "type": "string",
+                            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?$"
+                          }
+                        },
+                        "required": [
+                          "email",
+                          "since"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "inactive": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "inactive"
+                        ],
+                        "additionalProperties": false
+                      }
+                    ],
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                  },
+                  "label": "json"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{ name: String, status: serde_json::Value }>"
+        }
+      }
+    },
     "my_json_default.sql": {
       "eea988c612271fda": {
         "descriptor": {
@@ -4762,7 +4811,7 @@
       }
     },
     "my_json_reach.sql": {
-      "6a001a216b1d7d66": {
+      "4e66473129355b96": {
         "descriptor": {
           "params": [],
           "result": {
@@ -4802,7 +4851,7 @@
                 }
               },
               {
-                "name": "x",
+                "name": "marked",
                 "type": {
                   "kind": "json",
                   "label": "json"
@@ -4814,7 +4863,90 @@
         },
         "rust": {
           "params": "pub struct Query;",
-          "returns": "Vec<{\n    wrapped: Json<Wrapped>,\n    x: Option<serde_json::Value>,\n}>\n\npub struct Wrapped {\n    pub p: WrappedP,\n}\n\npub struct WrappedP {\n    pub x: i64,\n    pub code: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}"
+          "returns": "Vec<{\n    wrapped: Json<Wrapped>,\n    marked: Option<serde_json::Value>,\n}>\n\npub struct Wrapped {\n    pub p: WrappedP,\n}\n\npub struct WrappedP {\n    pub x: i64,\n    pub code: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}"
+        }
+      }
+    },
+    "my_json_values.sql": {
+      "8eb241be9ce631a3": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "status",
+                "type": {
+                  "kind": "enum",
+                  "type": {
+                    "kind": "string",
+                    "label": "text"
+                  },
+                  "values": [
+                    {
+                      "value": "open"
+                    },
+                    {
+                      "value": "shipped"
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "customers",
+                "type": {
+                  "kind": "json",
+                  "schema": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "name": {
+                          "type": "string"
+                        },
+                        "plan": {
+                          "enum": [
+                            "free",
+                            "pro"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "name",
+                        "plan"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                  },
+                  "label": "json"
+                }
+              },
+              {
+                "name": "plans",
+                "type": {
+                  "kind": "json",
+                  "schema": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "free",
+                        "pro"
+                      ]
+                    },
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                  },
+                  "label": "json"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{\n    status: Status,\n    customers: Json<Vec<CustomersItem>>,\n    plans: Json<Vec<String>>,\n}>\n\npub enum Status {\n    Open,\n    Shipped,\n}\n\npub struct CustomersItem {\n    pub name: String,\n    pub plan: String,\n}"
         }
       }
     },
@@ -4981,6 +5113,66 @@
         "rust": {
           "params": "pub struct Query;",
           "returns": "Vec<{ name: String, post_count: Option<i64> }>"
+        }
+      }
+    },
+    "post_links.sql": {
+      "d9b8101598c7317f": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "post",
+                "type": {
+                  "kind": "json",
+                  "schema": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "draft": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "draft"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "integer",
+                            "format": "int32",
+                            "minimum": -2147483648,
+                            "maximum": 2147483647
+                          },
+                          "title": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "title"
+                        ],
+                        "additionalProperties": false
+                      }
+                    ],
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                  },
+                  "label": "json"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{ post: serde_json::Value }>"
         }
       }
     },
@@ -5819,58 +6011,6 @@
         }
       }
     },
-    "get_user.sql": {
-      "d20ef17d86b8b9ce": {
-        "descriptor": {
-          "params": [
-            {
-              "name": "id",
-              "type": {
-                "kind": "integer",
-                "bits": 64
-              }
-            }
-          ],
-          "result": {
-            "kind": "table",
-            "cardinality": "at_most_one",
-            "columns": [
-              {
-                "name": "id",
-                "type": {
-                  "kind": "integer",
-                  "bits": 64,
-                  "label": "INTEGER"
-                }
-              },
-              {
-                "name": "name",
-                "type": {
-                  "kind": "string",
-                  "encoding": "UTF-8",
-                  "ill_formed": true,
-                  "label": "TEXT"
-                }
-              },
-              {
-                "name": "email",
-                "type": {
-                  "kind": "string",
-                  "encoding": "UTF-8",
-                  "ill_formed": true,
-                  "label": "TEXT"
-                },
-                "nullable": true
-              }
-            ]
-          }
-        },
-        "rust": {
-          "params": "Query { id: i64 }",
-          "returns": "Option<{ id: i64, name: String, email: Option<String> }>"
-        }
-      }
-    },
     "inferred_create_user.sql": {
       "faee5b8be92dd75a": {
         "descriptor": {
@@ -6384,6 +6524,74 @@
         }
       }
     },
+    "lite_json_choice.sql": {
+      "5838b2963c3c8e95": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 64,
+                  "label": "INTEGER"
+                }
+              },
+              {
+                "name": "profile",
+                "type": {
+                  "kind": "json",
+                  "schema": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "email": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "name",
+                          "email"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "inactive_id": {
+                            "type": "integer",
+                            "format": "int64"
+                          }
+                        },
+                        "required": [
+                          "inactive_id"
+                        ],
+                        "additionalProperties": false
+                      }
+                    ],
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{ id: i64, profile: serde_json::Value }>"
+        }
+      }
+    },
     "lite_param_insert.sql": {
       "9806599e4a2375c0": {
         "descriptor": {
@@ -6600,6 +6808,63 @@
         "rust": {
           "params": "pub struct Query;",
           "returns": "Vec<{ name: String, post_count: Option<i64> }>"
+        }
+      }
+    },
+    "post_links.sql": {
+      "d9b8101598c7317f": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "post",
+                "type": {
+                  "kind": "json",
+                  "schema": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "draft": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "draft"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "integer",
+                            "format": "int64"
+                          },
+                          "title": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "title"
+                        ],
+                        "additionalProperties": false
+                      }
+                    ],
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{ post: serde_json::Value }>"
         }
       }
     },
@@ -7311,60 +7576,6 @@
           "error": "the Rust crate runs its queries on sqlx, which has no ClickHouse driver"
         }
       }
-    },
-    "get_user.sql": {
-      "93f8e7928d0434c8": {
-        "descriptor": {
-          "params": [
-            {
-              "name": "id",
-              "type": {
-                "kind": "integer",
-                "bits": 32,
-                "unsigned": true,
-                "label": "UInt32"
-              }
-            }
-          ],
-          "result": {
-            "kind": "table",
-            "cardinality": "at_most_one",
-            "columns": [
-              {
-                "name": "id",
-                "type": {
-                  "kind": "integer",
-                  "bits": 32,
-                  "unsigned": true,
-                  "label": "UInt32"
-                }
-              },
-              {
-                "name": "name",
-                "type": {
-                  "kind": "string",
-                  "encoding": "UTF-8",
-                  "ill_formed": true,
-                  "label": "String"
-                }
-              },
-              {
-                "name": "email",
-                "type": {
-                  "kind": "string",
-                  "encoding": "UTF-8",
-                  "ill_formed": true,
-                  "label": "String"
-                },
-                "nullable": true
-              }
-            ]
-          }
-        },
-        "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no ClickHouse driver"
-        }
-      }
     }
   },
   "sqlserver": {
@@ -7572,66 +7783,6 @@
                     "$schema": "https://json-schema.org/draft/2020-12/schema"
                   }
                 }
-              }
-            ]
-          }
-        },
-        "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
-        }
-      }
-    },
-    "get_user.sql": {
-      "9d03a7135789222d": {
-        "descriptor": {
-          "params": [
-            {
-              "name": "id",
-              "type": {
-                "kind": "integer",
-                "bits": 32,
-                "label": "int"
-              }
-            }
-          ],
-          "result": {
-            "kind": "table",
-            "cardinality": "at_most_one",
-            "columns": [
-              {
-                "name": "id",
-                "type": {
-                  "kind": "integer",
-                  "bits": 32,
-                  "label": "int"
-                }
-              },
-              {
-                "name": "name",
-                "type": {
-                  "kind": "string",
-                  "encoding": "UTF-16",
-                  "ill_formed": true,
-                  "size": {
-                    "unit": "code_unit",
-                    "max": 100
-                  },
-                  "label": "nvarchar"
-                }
-              },
-              {
-                "name": "email",
-                "type": {
-                  "kind": "string",
-                  "encoding": "UTF-16",
-                  "ill_formed": true,
-                  "size": {
-                    "unit": "code_unit",
-                    "max": 255
-                  },
-                  "label": "nvarchar"
-                },
-                "nullable": true
               }
             ]
           }
@@ -8592,6 +8743,44 @@
                     "max": 100
                   },
                   "label": "nvarchar"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+        }
+      }
+    },
+    "user_contacts.sql": {
+      "f1bb66d52ac17b59": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "contact",
+                "type": {
+                  "kind": "json",
+                  "schema": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "email": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "name"
+                    ],
+                    "additionalProperties": false,
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                  }
                 }
               }
             ]

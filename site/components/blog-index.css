@@ -78,15 +78,7 @@
   color: var(--reylo-tick);
   opacity: 0.72;
   transition: color 160ms, opacity 160ms;
-  background:
-    linear-gradient(currentColor, currentColor) 0 0 / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 0 / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 0 / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 0 / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 100% / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 100% / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 100% / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 100% / 1.5px 6px no-repeat;
+  background: var(--dk-corner-marks);
 }
 
 .bl-feat-words-only:hover::after {
@@ -168,15 +160,7 @@
   color: hsl(0 0% 63%);
   opacity: 0.72;
   transition: color 160ms, opacity 160ms;
-  background:
-    linear-gradient(currentColor, currentColor) 0 0 / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 0 / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 0 / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 0 / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 100% / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 100% / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 100% / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 100% / 1.5px 6px no-repeat;
+  background: var(--dk-corner-marks);
 }
 
 .bl-feat:hover .bl-win::before {

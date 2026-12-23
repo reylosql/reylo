@@ -601,11 +601,14 @@ jobs:
           POSTGRES_HOST_AUTH_METHOD: trust
         ports:
           - 25432:5432
+        # The lock tests time how long a writer waits. A disk read during a constraint
+        # swap can hold the table lock longer than building the index in one transaction.
         options: >-
           --health-cmd "pg_isready -U postgres"
           --health-interval 2s
           --health-timeout 5s
           --health-retries 30
+          ${{ matrix.part == 'migrate' && '--tmpfs /var/lib/postgresql:rw,size=4g' || '' }}
       mysql:
         image: mysql:8.4
         env:

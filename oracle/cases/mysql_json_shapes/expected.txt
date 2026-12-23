@@ -5,14 +5,14 @@ array_agg_grouped.sql: many () -> { user_id: int, titles: json string[] }
 array_agg_guarded.sql: one () -> { ids: json int32[] }
 array_agg_guarded_bad_cast.sql: one () -> { ids: text? }
 array_agg_guarded_cast.sql: one () -> { ids: json int32[] }
-array_agg_guarded_filled_array.sql: one () -> { ids: json? }
+array_agg_guarded_filled_array.sql: one () -> { ids: json int32[] | [any] }
 array_agg_guarded_ifnull.sql: one () -> { ids: json int32[] }
 array_agg_guarded_item.sql: one () -> { o: json string[]? }
-array_agg_guarded_null.sql: one () -> { ids: json? }
+array_agg_guarded_null.sql: one () -> { ids: json int32[]? }
 array_agg_guarded_null_document.sql: one () -> { ids: json? }
-array_agg_guarded_null_then_array.sql: one () -> { ids: json? }
+array_agg_guarded_null_then_array.sql: one () -> { ids: json int32[] }
 array_agg_guarded_number.sql: one () -> { ids: text }
-array_agg_guarded_object.sql: one () -> { ids: json? }
+array_agg_guarded_object.sql: one () -> { ids: json int32[] | {} }
 array_agg_guarded_param.sql: one (fallback: json) -> { ids: unknown? } !! reylo20: MySQL takes the parameter :fallback as a value here, not as a JSON document, so the JSON text bound for it would be stored or compared as a string: cast it, as in :fallback::json.
 array_agg_guarded_string.sql: one () -> { ids: text }
 array_agg_guarded_two.sql: one () -> { ids: json int32[] }
@@ -54,7 +54,7 @@ object_beside_group_alias.sql: many () -> { i: int, o: json { n: int64 }, doc: j
 object_beside_lone_aggregate.sql: one () -> { o: json?, c: json { n: int64, r: number(decimal)? } }
 object_beside_rollup.sql: many () -> { o: json { n: int64? }, doc: json { name: string?, t: (boolean | int64)? }? }
 object_beside_window.sql: many () -> { o: json { n: uint64 }, doc: json { score: number(decimal)?, big: int64?, t: boolean } }
-object_case.sql: many () -> { o: json? }
+object_case.sql: many () -> { o: json { id: int32 } | { name: string } }
 object_cast_text.sql: many () -> { o: json { a: any, b: any, c: any, d: boolean } }
 object_cast_text_column.sql: many () -> { o: json { a: any } }
 object_coalesce_other_type.sql: many () -> { o: json { n: string, m: string } }
@@ -74,7 +74,7 @@ object_group_position.sql: many () -> { name: varchar(≤20), doc: json { name: 
 object_group_rollup.sql: many () -> { doc: json { name: string?, n: int64?, top: number(decimal)?, scores: number(decimal)?[]?, t: (boolean | int64)?, any: boolean? } }
 object_group_subquery.sql: one () -> { j: json { name: string, posts: int64 }? }
 object_group_subquery_limit.sql: one () -> { j: json { name: string, posts: int64 }? }
-object_guarded.sql: many () -> { first: json? }
+object_guarded.sql: many () -> { first: json { id: int32 } | {} }
 object_guarded_aggregate_json.sql: many () -> { o: json { k: int32[], l: int32[], o: { id: int32 } } }
 object_guarded_aggregate_text.sql: many () -> { o: json { k: string, o: string } }
 object_guarded_binary.sql: many () -> { o: json { k: any, i: any } }
@@ -84,11 +84,11 @@ object_guarded_column_top.sql: many () -> { o: json { id: int32 }, t: text }
 object_guarded_group_alias.sql: many () -> { uid: int, o: json { user: int32, posts: int32[], cast: int32[] } }
 object_guarded_json_fallback.sql: many () -> { o: json { c: { id: int32 }, e: { id: int32 }, n: { id: int32 }, v: { id: int32 } } }
 object_guarded_nested.sql: many () -> { o: json { k: int32[], t: string }, top: json int32[] }
-object_guarded_same_shape.sql: many () -> { first: json? }
+object_guarded_same_shape.sql: many () -> { first: json { id: int32 } | { id: int64 } }
 object_guarded_string.sql: many () -> { first: text }
 object_guarded_subquery.sql: many () -> { o: json { posts: int32[]?, author: { id: int32 }? }, top: json { id: int32 }? }
 object_guarded_window.sql: many () -> { o: json { id: int32?, ids: int32[], text: string } }
-object_if.sql: many () -> { o: json? }
+object_if.sql: many () -> { o: json { id: int32 }? }
 object_in_derived.sql: many () -> { o: json? }
 object_in_union.sql: many () -> { o: json? }
 object_in_with.sql: many () -> { o: json? }

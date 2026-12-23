@@ -48,7 +48,7 @@ type Words = { database: string; any: string; source: string; sourceOrder: strin
 const OBJECT: Words = { database: "this Durable Object", any: "an object", source: "this build", sourceOrder: "this build's order", restore: "deploy a build whose migrations include it" };
 
 // In the order they ran, as reylo migrate reads its history (`read_history`).
-const HISTORY_ROWS = `select name, sql from ${HISTORY} order by applied_at is null, applied_at, rowid, case when name = 'init.sql' then '' else name end`;
+const HISTORY_ROWS = /* @__PURE__ */ (() => `select name, sql from ${HISTORY} order by applied_at is null, applied_at, rowid, case when name = 'init.sql' then '' else name end`)();
 
 /**
  * The names of `ran`, the history, once it's held against `list`: each a migration of `list`, with
@@ -250,6 +250,7 @@ export function migrate(arg?: MigrationStorage | MigrationConnection | ServerCli
     if (options !== undefined && (typeof options !== "object" || options === null || Object.keys(options).some((key) => key !== "driftCheck") || !driftCheckOf(options))) return Promise.reject(new TypeError("reylo: migrate takes { driftCheck: false } after a client, to run without checking the database for changes outside its migrations"));
     return Promise.resolve().then(() => deployOnClient(arg, options?.driftCheck !== false));
   }
+  if (typeof (arg as { try?: unknown } | undefined)?.try === "function") return Promise.reject(new TypeError("reylo: migrate takes the database client itself, not the reylo() around it: migrate(pool), where db is reylo(pool)"));
   // Anything else but options, as a client with no exec or prepare, would deploy to the project's database instead.
   if (arg !== undefined && (typeof arg !== "object" || arg === null || Object.keys(arg).some((key) => key !== "url" && key !== "driftCheck") || !driftCheckOf(arg as MigrateOptions))) return Promise.reject(new TypeError("reylo: migrate takes a Durable Object's ctx.storage, an app's own SQLite connection with exec(sql) and prepare(sql), as Turso's @tursodatabase/database gives, a Postgres or MySQL client (pg, postgres.js, mysql2), or { url, driftCheck }"));
   return Promise.resolve(arg ?? {}).then((options) => buildTime().migrate(options));

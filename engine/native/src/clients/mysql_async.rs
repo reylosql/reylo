@@ -4,7 +4,7 @@
 
 use crate::{server_errors, AnswerCache, Analysis, AsyncAnswerer, DbError, HostError, HostErrorKind as Kind, ReplayError};
 use ::mysql_async::prelude::Queryable;
-use ::mysql_async::{Conn, Value as My};
+use ::mysql_async::{Conn, DriverError, Statement, Value as My};
 use reylo_engine_core::api::Columns;
 use reylo_engine_core::database::Database;
 use reylo_engine_core::errors::Does;
@@ -37,6 +37,9 @@ const SHORT: &str = "MySQL's prepare of this statement sent fewer parameter defi
 
 /// The error where a prepare went unanswered for a reason of the server's.
 const STALLED: &str = "MySQL's prepare of this statement did not answer within 20 seconds, as a server held up by a lock or a failover does: run the analysis again";
+
+/// The error where the server reads the statement and the client refuses it ([`prepare`]).
+const MISREAD: &str = "MySQL reads this statement, but the client Reylo prepares it with takes a colon and a name inside a quoted name, a string or a comment for a parameter, so it is not typed: put a space between a - or / and the quote after it, or pass a string that holds the colon as a parameter";
 
 /// What a MySQL describe is answered with.
 pub type Describe = <Mysql as Database>::Describe;
@@ -161,6 +164,29 @@ async fn replay<T>(conn: &mut Conn, results: &mut Results, run: impl AsyncFnOnce
     (settled, answers.ran)
 }
 
+/// `sql` prepared as it is written, or `None` where the server reads it and the client refuses it.
+/// mysql_async takes a `:name` of its own in every text it prepares, which is no MySQL: it refuses a
+/// text that holds a `?` too, before it sends any of it, and otherwise sends a `?` in the name's
+/// place. So a text it refuses, and one with a colon and a name that the server then can't parse, go
+/// to the server's own PREPARE, sent as a query, which the client leaves alone, and the error is the
+/// server's, of the text as it is written. That leaves a statement with no `?` where the client takes
+/// a quote for code: in "select `price`-`discount` as `g:sale_price` from products" it skips the
+/// quote straight after the `-` and changes the alias to `g?`, with no error to tell it by.
+pub(crate) async fn prepare(conn: &mut Conn, sql: &str) -> ::mysql_async::Result<Option<Statement>> {
+    let named = || sql.as_bytes().windows(2).any(|w| matches!(w, [b':', b'_' | b'a'..=b'z']));
+    match conn.prep(sql).await {
+        Err(::mysql_async::Error::Driver(DriverError::MixedParams)) => {}
+        Err(::mysql_async::Error::Server(e)) if e.code == PARSE_ERROR && named() => {}
+        prepared => return prepared.map(Some),
+    }
+    // Under NO_BACKSLASH_ESCAPES a backslash doubled is two, so that the server would read another text.
+    let alone: Option<bool> = conn.query_first("select find_in_set('NO_BACKSLASH_ESCAPES', @@session.sql_mode) > 0").await?;
+    let text = if alone == Some(true) { format!("'{}'", sql.replace('\'', "''")) } else { literal(sql) };
+    conn.query_drop(format!("prepare reylo_misread from {text}")).await?;
+    conn.query_drop("deallocate prepare reylo_misread").await?;
+    Ok(None)
+}
+
 /// The engine's needs, answered over a connection.
 struct Answers<'a> {
     conn: &'a mut Conn,
@@ -175,13 +201,14 @@ impl AsyncAnswerer<Describe> for Answers<'_> {
     fn describe(&mut self, sql: &str) -> impl Future<Output = Result<Result<Describe, DbError>, HostError>> + Send {
         let Answers { conn, ran } = self;
         async move {
-            let Ok(prepared) = tokio::time::timeout(PREPARE_DEADLINE, conn.prep(sql)).await else {
+            let Ok(prepared) = tokio::time::timeout(PREPARE_DEADLINE, prepare(conn, sql)).await else {
                 *ran = true;
                 return unanswered(conn).await;
             };
             *ran |= !matches!(&prepared, Err(e) if lock(e).is_some() || matches!(e, ::mysql_async::Error::Server(e) if e.code == PARSE_ERROR));
             match prepared {
-                Ok(statement) => {
+                Ok(None) => Ok(Err(DbError { message: MISREAD.to_string(), code: None, position: None })),
+                Ok(Some(statement)) => {
                     let columns: Vec<Value> = statement.columns().iter().map(|c| json!({ "name": c.name_str(), "type": c.column_type() as u8, "flags": c.flags().bits(), "charset": c.character_set(), "length": c.column_length(), "decimals": c.decimals(), "schema": c.schema_str(), "org_table": c.org_table_str(), "org_name": c.org_name_str() })).collect();
                     let params: Vec<Value> = statement.params().iter().map(|p| json!({ "type": p.column_type() as u8, "flags": p.flags().bits(), "charset": p.character_set() })).collect();
                     conn.close(statement).await.map_err(|e| failed(e, |m| m))?;
@@ -198,7 +225,7 @@ impl AsyncAnswerer<Describe> for Answers<'_> {
                 Err(::mysql_async::Error::Server(e)) if !server_errors::mysql(e.code, Some(&e.state), Some(&e.message)) => Err(HostError::new(Kind::Transient, format!("The server failed the analysis of this statement for a reason of its own, so run it again: {} ({})", e.message, e.code)).code(e.code.to_string())),
                 // The server's error number, which the engine names in its message.
                 Err(::mysql_async::Error::Server(e)) => Ok(Err(DbError { message: e.message, code: Some(e.code.to_string()), position: None })),
-                Err(e) => Err(HostError::new(Kind::Lost, format!("the prepare did not reach the server: {e}"))),
+                Err(e) => Err(failed(e, |m| format!("the prepare did not reach the server: {m}"))),
             }
         }
     }
@@ -249,13 +276,19 @@ pub fn lock(e: &::mysql_async::Error) -> Option<HostError> {
 }
 
 /// A call that failed with `e` other than as a describe's answer, by what failed: a lock waited for
-/// as a lock ([`lock`]), the server's error, `worded` as the caller says it, with its number, and
-/// anything else, as the connection, lost.
+/// as a lock ([`lock`]), the server's error, `worded` as the caller says it, with its number, the
+/// connection lost ([`lost`]), and anything else, as what the client refused to send, the host's: the
+/// server never saw it, and goes on answering.
 pub fn failed(e: ::mysql_async::Error, worded: impl FnOnce(String) -> String) -> HostError {
     lock(&e).unwrap_or_else(|| match &e {
         ::mysql_async::Error::Server(s) => HostError::new(Kind::Catalog, worded(message(&e))).code(s.code.to_string()),
-        _ => HostError::new(Kind::Lost, worded(message(&e))),
+        _ => HostError::new(if lost(&e) { Kind::Lost } else { Kind::Host }, worded(message(&e))),
     })
+}
+
+/// Whether `e` is the connection's: one that failed, or that the client had closed already.
+pub(crate) fn lost(e: &::mysql_async::Error) -> bool {
+    matches!(e, ::mysql_async::Error::Io(_) | ::mysql_async::Error::Driver(DriverError::ConnectionClosed))
 }
 
 /// A catalog query with its values written into the text: each `?` in turn, a string as every
@@ -362,6 +395,14 @@ mod tests {
         assert_eq!(decoded(My::Bytes(b"12".to_vec()), 8), json!(12));
         assert_eq!(decoded(My::Bytes(b"12".to_vec()), 253), json!("12"));
         assert_eq!(decoded(My::NULL, 253), Value::Null);
+    }
+
+    #[test]
+    fn what_the_client_refuses_to_send_is_not_a_lost_connection() {
+        let kind = |e: ::mysql_async::Error| failed(e, |m| m).kind;
+        assert_eq!(kind(DriverError::MixedParams.into()), Kind::Host);
+        assert_eq!(kind(DriverError::ConnectionClosed.into()), Kind::Lost);
+        assert_eq!(kind(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into()), Kind::Lost);
     }
 
     /// A connection a caller lends, on the server `REYLO_TEST_MYSQL` names: its session keeps its

@@ -10,8 +10,10 @@ use crate::types::{Kind, Slot, StructType, Type};
 pub enum Shape {
     /// `json[b]_build_object(k, v, …)`, with the keys in the order the SQL writes them. The
     /// constructor never returns SQL NULL, so `non_null` is true unless something above it —
-    /// a scalar subquery that may match no row — can null the whole value.
-    Object { fields: Vec<(String, Shape)>, non_null: bool },
+    /// a scalar subquery that may match no row — can null the whole value. A NULL value is written
+    /// as a JSON `null`, or, where `skips_nulls` (`JSON_OBJECT(… ABSENT ON NULL)`), its key is left
+    /// out, as a JSON `null`'s is too where the constructor returns `jsonb`.
+    Object { fields: Vec<(String, Shape)>, non_null: bool, skips_nulls: bool },
     /// `json[b]_agg(x)` and its kin. An aggregate over no rows is NULL, so `non_null` needs a row
     /// or a default like `coalesce(…, '[]'::jsonb)`. `distinct` for `json[b]_agg(DISTINCT x)`, which keeps one of
     /// each set of values its argument's equality finds equal, NULL among them. `skips_nulls` for
@@ -40,13 +42,20 @@ pub enum Shape {
     RowOrValue { row: Option<usize>, value: Box<Shape> },
     /// A bound parameter, `$n`; its type is the one the statement's own describe reported.
     Param(i32),
-    /// The value of a scalar subquery that may find no row: the shape inside, or NULL.
+    /// The shape inside, or NULL: the value of a scalar subquery that may find no row, say.
     Nullable(Box<Shape>),
+    /// One of `arms`, each JSON the statement builds: the branch a `CASE` takes, NULL where that
+    /// one is, or, where `first`, the first that is not NULL, as `coalesce` takes it, NULL only
+    /// where every one is. A `CASE` that may take a NULL branch is [`Shape::Nullable`] around it.
+    Choice { arms: Vec<Shape>, first: bool },
     /// `a || b` of two objects: the keys of both, each holding `b`'s value where both have it.
     /// SQL NULL where either is.
     Merge { left: Box<Shape>, right: Box<Shape> },
     /// `a - 'key'` of an object: its keys but `key`. SQL NULL where `a` is.
     Without { object: Box<Shape>, key: String },
+    /// `json[b]_strip_nulls(a)`: `a` with every key whose value is a JSON `null` left out, of each
+    /// object at any depth, inside arrays too, which keep their own `null` items. SQL NULL where `a` is.
+    Stripped(Box<Shape>),
     /// What a guard (`coalesce`, `ifnull`) around a constructor returns, where the guard's type may make
     /// the document something else: `shape` where the server types column `index` of probe `probe`, the
     /// guard, as JSON, or, where `parsed` by a cast to JSON, as text, and otherwise a value of its type.

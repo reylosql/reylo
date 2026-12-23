@@ -228,6 +228,19 @@ $ reylo migrate new drop_2026 --drop measurements.p2026
   ! Drops the partition measurements.p2026 and its rows
 ```
 
+### Failed migrations
+
+A migration that fails says whether MySQL undid it:
+
+```terminal
+$ reylo migrate deploy
+✗ The migration 20260101000000_change.sql failed and was rolled back
+  Duplicate entry '11' for key 't.n'
+  Nothing was recorded, so the next deploy runs it again.
+```
+
+MySQL can't undo everything, such as a row written to a MyISAM table. The message then says what to check before you deploy again.
+
 ### Interrupted deploys and executable comments
 
 MySQL commits DDL before the history row is written to `__reylo_migrations`. If a deploy drops mid-migration, the next deploy refuses instead of re-running it.
@@ -398,11 +411,11 @@ $ reylo migrate deploy --dry-run --url $PROD_URL
 A dry run runs these preflight checks:
 
 - Confirms your target database matches its recorded migration history and `reylo/schema.sql`
-- Flags blocking table copies, write-blocking scans, and column or table drops with non-null row counts
+- Fails on write-blocking copies or scans missing [`-- blocks writes:`](https://reylo.dev/docs/migrate/usage#table-rewrites); flags column or table drops with non-null row counts
 - Checks existing rows against new constraints and prints a copyable `SELECT` query for violating rows
 - Warns when an earlier data migration writes rows that a later constraint checks
 
-If MySQL leaves a lock check or shadow run unanswered, the dry run warns that it is unchecked instead of skipping or guessing. Warnings still exit `0` unless existing rows fail a check, but an interruption while replaying the history or the pending migrations is still a preflight error and exits `1`; re-run on a quieter server for the full verdict. Running `reylo migrate new` prints the same lock-check warning and still writes the draft.
+If MySQL leaves a lock check or shadow run unanswered, the dry run warns that it is unchecked instead of skipping or guessing. Warnings still exit `0` unless existing rows fail a check or a write-blocking migration lacks `-- blocks writes:`. An interruption while replaying migrations still exits `1`; re-run on a quieter server for the full verdict. Running `reylo migrate new` prints the same lock-check warning and still writes the draft.
 
 Pass a build command after `--` to type-check your application against the schema the deploy leaves:
 
@@ -484,6 +497,7 @@ Bundler plugins embed your locked migrations automatically when you pass a clien
 - **Vite:** add `reylo()` from `reylo/vite` to your Vite config.
 - **Rollup and Rolldown:** add Reylo's bundler plugin to your config.
 - **esbuild:** pass Reylo's esbuild plugin to your build.
+- **Bun:** pass Reylo's Bun plugin to `Bun.build`.
 - **Next.js:** wrap your config with `withReylo`.
 - **webpack and Rspack:** add `rule()` from `reylo/webpack`.
 

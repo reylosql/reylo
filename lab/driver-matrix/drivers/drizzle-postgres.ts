@@ -5,7 +5,7 @@
 //   --transport neon-ws  through the local Neon proxy's WebSocket, from `postgres/client/neon-ws`
 // Its HTTP clients name no column's type, which reylo refuses (S9 alone).
 import ws from "ws";
-import { args, callbackTx, lazy, notRun, requireFrom, runJob, type Shape } from "../lib/harness.ts";
+import { args, callbackTx, lazy, manualTx, notRun, requireFrom, runJob, type Shape } from "../lib/harness.ts";
 
 const a = args();
 const transport = a.transport ?? "tcp";
@@ -38,6 +38,7 @@ await runJob(meta, async () => {
   return {
     ...meta,
     dialect: "postgres",
+    adapter: "drizzle",
     // Outside any transaction of the pool's, whose guard refuses the pool inside its own callback.
     count: (tag) => pool.outsideTransaction(async () => (await pool.query("select count(*)::int as n from driver_matrix.scratch where tag = $1", [tag], { mode: "object" })).rows[0].n),
     shapes: [
@@ -54,6 +55,20 @@ await runJob(meta, async () => {
             pool.release(c);
           }
         },
+      },
+      {
+        name: "Connection in BEGIN/COMMIT",
+        kind: "async",
+        tx: manualTx({
+          open: async () => {
+            const c = await pool.acquire();
+            return { client: c, release: () => pool.release(c) };
+          },
+          begin: (c) => c.query("BEGIN"),
+          commit: (c) => c.query("COMMIT"),
+          rollback: (c) => c.query("ROLLBACK"),
+          exec: (c, sql) => c.query(sql),
+        }),
       },
       { name: "pool.transaction(tx)", kind: "async", inTransaction: true, scope: (fn) => begin((tx) => fn(tx)), tx: callbackTx(begin, savepoint) },
       { name: "tx.transaction(sp) (savepoint)", kind: "async", inTransaction: true, scope: (fn) => begin((tx) => tx.transaction((sp: any) => fn(sp))) },

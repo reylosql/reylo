@@ -1,0 +1,1 @@
+select jsonb_strip_nulls(jsonb_build_object('bio', m.bio, 'list', jsonb_build_array(m.bio, jsonb_build_object('bio', m.bio))), true) as o, jsonb_build_object('k', jsonb_strip_nulls(jsonb_build_array(m.bio), true)) as nested from member m

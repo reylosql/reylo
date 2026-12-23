@@ -1,0 +1,4 @@
+delete_returning.sql 180000
+merge_returning.sql 180000
+update_returning.sql 180000
+upsert_returning.sql 180000

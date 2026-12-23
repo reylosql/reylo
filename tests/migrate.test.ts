@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
+import { reylo } from "../src/adapters/node-sqlite.ts";
 import { migrate, runMigrations, type MigrationStorage } from "../src/migrate.ts";
 
 // A Durable Object's storage over node:sqlite, as far as `migrate` uses it: `sql.exec` runs one or
@@ -203,5 +204,6 @@ test("migrate() in a runtime that can't run the engine rejects, never throws", a
 test("migrate refuses a client it can't run migrations on, rather than deploying to the project's database", async () => {
   // As @libsql/client's, which has execute() and no prepare().
   const client = { execute: async () => ({ rows: [] }), close() {} };
+  await assert.rejects((migrate as (arg: unknown) => Promise<string[]>)(reylo(new DatabaseSync(":memory:"))), /^TypeError: reylo: migrate takes the database client itself, not the reylo\(\) around it/);
   await assert.rejects((migrate as (arg: unknown) => Promise<string[]>)(client), /^TypeError: reylo: migrate takes a Durable Object's ctx\.storage, an app's own SQLite connection/);
 });

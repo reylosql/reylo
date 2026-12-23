@@ -26,7 +26,7 @@ function project() {
 
 test("a program run under the reylo/register preload prints nothing on stderr", () => {
   const root = project();
-  writeFileSync(join(root, "main.ts"), `import { DatabaseSync } from "node:sqlite";\nimport user from "./user.sql";\nconsole.log(JSON.stringify(await user.run(new DatabaseSync("app.db"), { id: 1 })));\n`);
+  writeFileSync(join(root, "main.ts"), `import { DatabaseSync } from "node:sqlite";\nimport { reylo } from "reylo/node-sqlite";\nimport user from "./user.sql";\nconsole.log(JSON.stringify(reylo(new DatabaseSync("app.db")).run(user, { id: 1 })));\n`);
   // The engine is the preload's worker's child, whose stderr is the program's own.
   const r = spawnSync(process.execPath, ["--import", pathToFileURL(REGISTER).href, "main.ts"], { cwd: root, encoding: "utf8", env: { ...ENV, DATABASE_URL: "file:./app.db" } });
   assert.equal(r.status, 0, r.stderr);

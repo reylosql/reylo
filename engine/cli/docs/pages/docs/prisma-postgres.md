@@ -63,10 +63,11 @@ Run queries with `pg` or postgres.js through the pooled connection string:
 
 ```ts
 import pg from "pg";
+import { reylo } from "reylo/pg";
 import getUser from "./get_user.sql";
 
-const db = new pg.Pool({ connectionString: process.env.DATABASE_URL });
-const user = await getUser.run(db, { id: 1 });
+const db = reylo(new pg.Pool({ connectionString: process.env.DATABASE_URL }));
+const user = await db.run(getUser, { id: 1 });
 //    ^? const user: {
 //           id: Id<number, "public.users.id">;
 //           name: string;
@@ -78,10 +79,11 @@ const user = await getUser.run(db, { id: 1 });
 
 ```ts
 import postgres from "postgres";
+import { reylo } from "reylo/postgres";
 import getUser from "./get_user.sql";
 
-const db = postgres(process.env.DATABASE_URL);
-const user = await getUser.run(db, { id: 1 });
+const db = reylo(postgres(process.env.DATABASE_URL));
+const user = await db.run(getUser, { id: 1 });
 ```
 
 `get_user.sql`:
@@ -95,7 +97,6 @@ where id = :id
 Through the pooled host:
 
 - Queries run on both drivers with their default settings, including prepared statements.
-- Each [driver](https://reylo.dev/docs/postgres#drivers) runs a transaction its own way: `pg` on a checked-out client, postgres.js in `db.begin()`.
 - With `sslmode=require`, `pg` 8 prints a warning about future SSL mode changes. Use `sslmode=verify-full` to keep today's behavior.
 
 ## Migrations

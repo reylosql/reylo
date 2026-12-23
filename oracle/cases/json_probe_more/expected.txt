@@ -14,7 +14,7 @@ grouped_lateral_object.sql: many () -> { j: jsonb { xs: string[], k: string } }
 grouped_lateral_outer_expr.sql: many () -> { j: jsonb { x: string, n: int64 } }
 grouped_lateral_outer_key.sql: many () -> { j: jsonb string?[] }
 grouped_lateral_sublink_agg.sql: many () -> { j: jsonb { xs: string?[] } }
-grouped_lateral_window.sql: many () -> { j: jsonb string[]? }
+grouped_lateral_window.sql: many () -> { j: jsonb string[] }
 join_using_untested.sql: many () -> { j: jsonb { x: string? } }
 jsonb_agg_outer_row.sql: one () -> { j: jsonb { rows: ({ x: string? })[]? } }
 k_in_filter_agg_untested.sql: one () -> { j: jsonb { xs: string[]?, v: string? } }

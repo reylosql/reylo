@@ -7,7 +7,8 @@ One `main.ts` (and its `main.mjs` twin for the bundlers that take no TypeScript 
 | `reylo/vite` | Vite 7 | `vite build` |
 | `reylo/rollup` (`reylo/vite`'s plugin) | Rollup 4 | `rollup -c rollup.config.mjs` |
 | `reylo/rolldown` (`reylo/vite`'s plugin) | Rolldown 1 | `rolldown -c rolldown.config.mjs` |
-| `reylo/esbuild` | esbuild 0.28, `Bun.build`, `Bun.plugin` (preload) | `node esbuild.mjs`, `bun bun-build.ts`, `bun --preload ./bun-preload.ts main.ts` |
+| `reylo/esbuild` | esbuild 0.28 | `node esbuild.mjs` |
+| `reylo/bun` | `Bun.build`, `Bun.plugin` (preload) | `bun bun-build.ts`, `bun --preload ./bun-preload.ts main.ts` |
 | `reylo/webpack` | webpack 5, Rspack 1 (Turbopack takes the same loader as `reylo/turbopack` in `turbopack.rules`, not run here) | `webpack --config webpack.config.mjs`, `rspack build --config rspack.config.mjs` |
 
 Then `node dist/<bundler>/main.js` prints the row. `nub install` first (a `node_modules/reylo` symlink to the repo root is created by hand after it: `ln -sfn ../../.. node_modules/reylo`; through it the builds find the engine the checkout built, `target/release/reylo` from `cargo build --release -p reylo-cli`, unless `REYLO_ENGINE_PATH` names another). Each build analyzes `query.sql` against the database `.reylo.yaml` names, `${DATABASE_URL}` from the environment or from a `.env` beside `package.json` (the `lab/basic` tables), or reads it from `reylo/.cache/` when a type check or build wrote it first; with neither the build fails. Each bundle runs against `DATABASE_URL` from the environment, falling back to `postgres://localhost:5432/postgres` (`node --env-file=.env dist/vite/main.js`).

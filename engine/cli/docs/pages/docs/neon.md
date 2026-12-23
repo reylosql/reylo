@@ -56,10 +56,11 @@ Pass `neon()` from `@neondatabase/serverless`, which sends each query over HTTP:
 
 ```ts
 import { neon } from "@neondatabase/serverless";
+import { reylo } from "reylo/neon";
 import getUser from "./get_user.sql";
 
-const sql = neon(process.env.DATABASE_URL!);
-const user = await getUser.run(sql, { id: 1 });
+const db = reylo(neon(process.env.DATABASE_URL!));
+const user = await db.run(getUser, { id: 1 });
 //    ^? const user: {
 //           id: Id<number, "public.users.id">;
 //           name: string;
@@ -75,33 +76,26 @@ from users
 where id = :id
 ```
 
-A `Pool` or `Client` from the same package works too, over a WebSocket. Passed a `Pool`, each query runs on a client the pool checks out for it.
+Reylo also takes a `Pool` or `Client` from the same package, which connect over a WebSocket. Pass those to `reylo/pg`.
 
 ## Transactions
 
-Run a transaction on a client checked out of a `Pool`:
+A transaction needs a connection, which a `Pool` holds:
 
 `main.ts`:
 
 ```ts
 import { Pool } from "@neondatabase/serverless";
+import { reylo } from "reylo/pg";
 import createUser from "./create_user.sql";
 
-const pool = new Pool({ connectionString: process.env.DATABASE_URL! });
+const db = reylo(new Pool({ connectionString: process.env.DATABASE_URL! }));
 
 // both inserts land, or neither
-const client = await pool.connect();
-try {
-  await client.query("begin");
-  await createUser.run(client, { name: "Ada" });
-  await createUser.run(client, { name: "Grace" });
-  await client.query("commit");
-} catch (error) {
-  await client.query("rollback");
-  throw error;
-} finally {
-  client.release();
-}
+await db.transaction(async (tx) => {
+  await tx.run(createUser, { name: "Ada" });
+  await tx.run(createUser, { name: "Grace" });
+});
 ```
 
 `create_user.sql`:
@@ -112,10 +106,22 @@ values (:name)
 returning id
 ```
 
-Transactions on Neon:
+Over HTTP, send several queries as one transaction with [`.batch()`](https://reylo.dev/docs/typescript/api#batch). It needs `@neondatabase/serverless` 0.9.5 or later:
 
-- Over HTTP, pass bound queries to [`batch()`](https://reylo.dev/docs/typescript/api#batch) with a `neon()` function (`@neondatabase/serverless` 0.9.5+) or a Drizzle `neon-http` client. Reylo sends them as one `sql.transaction([...])` request.
-- With `.run()`, [Drizzle](https://reylo.dev/docs/postgres#drizzle) over Neon's driver supports transactions over a `Pool`, and none over HTTP.
+`main.ts`:
+
+```ts
+import { neon } from "@neondatabase/serverless";
+import { reylo } from "reylo/neon";
+import createUser from "./create_user.sql";
+
+const db = reylo(neon(process.env.DATABASE_URL!));
+
+const [ada, grace] = await db.batch([
+  createUser.bindParams({ name: "Ada" }),
+  createUser.bindParams({ name: "Grace" }),
+]);
+```
 
 ## TCP drivers
 
@@ -125,30 +131,33 @@ Over TCP, use the pooled connection string. Make a `pg` pool, a postgres.js clie
 
 ```ts
 import pg from "pg";
+import { reylo } from "reylo/pg";
 import getUser from "./get_user.sql";
 
-const db = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
-const user = await getUser.run(db, { id: 1 });
+const db = reylo(new pg.Pool({ connectionString: process.env.DATABASE_URL! }));
+const user = await db.run(getUser, { id: 1 });
 ```
 
 `postgres.js`:
 
 ```ts
 import postgres from "postgres";
+import { reylo } from "reylo/postgres";
 import getUser from "./get_user.sql";
 
-const db = postgres(process.env.DATABASE_URL!);
-const user = await getUser.run(db, { id: 1 });
+const db = reylo(postgres(process.env.DATABASE_URL!));
+const user = await db.run(getUser, { id: 1 });
 ```
 
 **Drizzle Postgres**:
 
 ```ts
 import { Pool } from "drizzle-orm/postgres/client";
+import { reylo } from "reylo/drizzle";
 import getUser from "./get_user.sql";
 
-const db = new Pool({ url: process.env.DATABASE_URL! });
-const user = await getUser.run(db, { id: 1 });
+const db = reylo(new Pool({ url: process.env.DATABASE_URL! }));
+const user = await db.run(getUser, { id: 1 });
 ```
 
 **sqlx**:
@@ -250,12 +259,13 @@ Neon's driver connects over HTTP and WebSockets, so it runs where TCP doesn't, s
 
 ```ts
 import { neon } from "@neondatabase/serverless";
+import { reylo } from "reylo/neon";
 import getUser from "./get_user.sql";
 
 export default {
   async fetch(request: Request, env: { DATABASE_URL: string }) {
-    const sql = neon(env.DATABASE_URL);
-    return Response.json(await getUser.run(sql, { id: 1 }));
+    const db = reylo(neon(env.DATABASE_URL));
+    return Response.json(await db.run(getUser, { id: 1 }));
   },
 };
 ```

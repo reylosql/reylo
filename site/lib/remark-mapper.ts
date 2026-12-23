@@ -92,13 +92,13 @@ export const DIALECT_NAME: Record<Dialect, DialectName> = { postgres: 'Postgres'
  * dialect's, and a card that reads alike on each of these speaks for every dialect a card can.
  */
 export const SHARED: readonly Dialect[] = ['postgres', 'mysql', 'sqlite', 'sqlserver'];
-/** The client an example calls `db`: the one Basic usage builds in each dialect. */
+/** What an example calls `db`: `reylo()` on the client Basic usage builds in each dialect. */
 const CLIENT: Record<Dialect, string> = {
-  postgres: 'import("postgres").Sql',
-  mysql: 'import("mysql2/promise").Pool',
-  sqlite: 'import("better-sqlite3").Database',
-  sqlserver: 'import("mssql").ConnectionPool',
-  clickhouse: 'import("@clickhouse/client").ClickHouseClient',
+  postgres: 'import("reylo/postgres").Reylo',
+  mysql: 'import("reylo/mysql2").Reylo',
+  sqlite: 'import("reylo/better-sqlite3").Reylo',
+  sqlserver: 'import("reylo/mssql").Reylo',
+  clickhouse: 'import("reylo/clickhouse").Reylo',
 };
 /** A tab or panel value or a meta attribute naming a dialect, in any case. */
 const dialectOf = (value: unknown): Dialect | undefined => (typeof value === 'string' ? DIALECT_OF[value.toLowerCase()] : undefined);

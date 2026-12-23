@@ -1,0 +1,1 @@
+select json_object('s', doc->'$.sub', 'n', doc->'$.n', 'k', doc->'$.kind', 'u', doc->>'$.kind') as o, json_array(doc->'$.sub', doc->'$.n', doc->>'$.n') as a, doc->'$.n' as n, doc->>'$.kind' as u from t group by doc->'$.sub', doc->'$.n', doc->'$.kind', doc->>'$.kind', doc->>'$.n' with rollup

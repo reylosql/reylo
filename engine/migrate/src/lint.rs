@@ -264,14 +264,26 @@ pub(crate) fn added(before: Findings, after: Findings, tables: &[(String, String
     change.added().map(|(_, f)| f).collect()
 }
 
-/// The rules a migration's file allows, one `-- allow: <rule>` line each.
-pub(crate) fn allowed_in(sql: &str) -> Vec<Rule> {
-    sql.lines().map(str::trim).take_while(|l| l.is_empty() || l.starts_with("--")).filter_map(|l| l.strip_prefix("-- allow:")).filter_map(|r| Rule::named(r.trim())).collect()
+/// What a migration's file states in its comments, one `-- <key>: <value>` line each: the rules it
+/// allows, the tables it blocks writes to. Reylo writes each at the file's top, and one is read
+/// wherever it stands, since a `set` a person adds goes above it.
+pub(crate) fn stated<'a>(sql: &'a str, key: &str, d: Dialect) -> Vec<&'a str> {
+    crate::sql::line_comments(sql, d).into_iter().filter_map(|l| l.strip_prefix("-- ")?.strip_prefix(key)?.strip_prefix(':')).map(str::trim).collect()
+}
+
+/// The line that states it.
+pub(crate) fn stating(key: &str, value: &str) -> String {
+    format!("-- {key}: {value}")
+}
+
+/// The rules a migration's file allows.
+pub(crate) fn allowed_in(sql: &str, d: Dialect) -> Vec<Rule> {
+    stated(sql, "allow", d).into_iter().filter_map(Rule::named).collect()
 }
 
 /// The line that allows `rule` in a migration's file.
 pub(crate) fn allow_line(rule: Rule) -> String {
-    format!("-- allow: {}", rule.name())
+    stating("allow", rule.name())
 }
 
 /// Within a single replay Postgres and SQL Server keep object ids over renames and
@@ -282,7 +294,7 @@ pub(crate) async fn read(db: &mut Db, replay: bool) -> Result<Findings, Error> {
         return Ok(Findings::new());
     }
     let queries: Vec<(Rule, String)> = match db.dialect() {
-        Dialect::Postgres => postgres(),
+        Dialect::Postgres => postgres(replay),
         Dialect::Mysql => mysql(&catalog::mysql_tool_tables(db).await?),
         Dialect::Sqlite => sqlite(db.is_turso()),
         Dialect::Sqlserver => sqlserver(),
@@ -392,11 +404,12 @@ fn index_terms(key: &mut Subject, d: Dialect, row: &crate::db::Row, physical: bo
     Ok(d != Dialect::Sqlite || !key.expression.is_empty() && key.expression == terms(row.text("peer")))
 }
 
-fn postgres() -> Vec<(Rule, String)> {
-    let tables = format!(
-        "c.relkind in ('r', 'p') and not c.relispartition and {} and {} and {} and {}",
+fn postgres(replay: bool) -> Vec<(Rule, String)> {
+    let relations = format!(
+        "c.relkind in ('r', 'p') and {} and {} and {} and {}",
         catalog::user_ns(), catalog::pg_not_history("c"), catalog::not_extension("pg_class", "c"), catalog::project_relation("c", "n")
     );
+    let tables = format!("{relations} and not c.relispartition");
     let column = |types: &str| {
         format!(
             "select format('%I.%I', n.nspname, c.relname) as tbl, quote_ident(a.attname) as col_name,
@@ -423,10 +436,20 @@ fn postgres() -> Vec<(Rule, String)> {
         ),
         (
             Rule::UnindexedForeignKey,
-            // The equality in a referential check excludes nulls on every key part. Postgres
-            // compares the child column with a parameter, using the child's collation.
+            // Follow the copies on both sides: the action runs on a referenced leaf and
+            // looks in every referencing leaf, whose column numbers can differ. Only replay
+            // carries changes to internal trigger state; a diff creates the actions enabled.
+            // Postgres compares parameter = column. The reverse operator must search the
+            // index's own input type, not a value cast to another type in the same family.
+            // A nondefault collation on the parameter's type or the column wins over the
+            // default. The parameter doesn't inherit the referenced column's COLLATE.
             format!(
-                "select format('%I.%I', n.nspname, c.relname) as tbl, cols.cols_json, format('%I.%I', pn.nspname, p.relname) as parent_name,
+                "with recursive fk(root, id, child, parent, cols) as (
+                   select oid, oid, conrelid, confrelid, conkey from pg_constraint where contype = 'f' and conparentid = 0
+                   union all
+                   select f.root, k.oid, k.conrelid, k.confrelid, k.conkey from pg_constraint k join fk f on k.conparentid = f.id
+                 )
+                 select format('%I.%I', n.nspname, c.relname) as tbl, cols.cols_json, format('%I.%I', pn.nspname, p.relname) as parent_name,
                    (select json_agg(quote_ident(a.attname) order by x.n)::text from unnest(k.confkey) with ordinality x(num, n)
                     join pg_attribute a on a.attrelid = k.confrelid and a.attnum = x.num) as ref_json,
                    format('%s:%s:%s:%s', c.oid, k.conkey, p.oid, k.confkey) as physical,
@@ -436,14 +459,28 @@ fn postgres() -> Vec<(Rule, String)> {
                  cross join lateral (select string_agg(quote_ident(a.attname), ', ' order by x.n) as names, json_agg(quote_ident(a.attname) order by x.n)::text as cols_json,
                      array_agg(format('(%I IS NOT NULL)', a.attname)) as predicates
                    from unnest(k.conkey) with ordinality x(num, n) join pg_attribute a on a.attrelid = k.conrelid and a.attnum = x.num) cols
-                 where k.contype = 'f' and k.conparentid = 0 and {tables}
-                   and not exists (select from pg_index i where i.indrelid = k.conrelid and i.indisvalid
-                     and (i.indpred is null or pg_get_expr(i.indpred, i.indrelid) = any(cols.predicates))
-                     and i.indnkeyatts >= cardinality(k.conkey)
-                     and (i.indkey::int2[])[0:cardinality(k.conkey) - 1] @> k.conkey
-                     and not exists (select from generate_series(0, cardinality(k.conkey) - 1) x(pos)
-                       join pg_attribute a on a.attrelid = i.indrelid and a.attnum = i.indkey[x.pos]
-                       where i.indcollation[x.pos] <> a.attcollation))"
+                 where k.contype = 'f' and k.conparentid = 0 and {relations}
+                   and exists (select from fk f join pg_class r on r.oid = f.parent
+                     join pg_trigger t on t.tgconstraint = f.id and t.tgrelid = f.parent
+                     where f.root = k.oid and r.relkind = 'r' and (not {replay} or t.tgenabled in ('O', 'A'))
+                       and t.tgfoid not in ('pg_catalog.\"RI_FKey_check_ins\"'::regproc, 'pg_catalog.\"RI_FKey_check_upd\"'::regproc))
+                   and exists (select from fk f join pg_class r on r.oid = f.child
+                     where f.root = k.oid and f.parent = k.confrelid and r.relkind = 'r'
+                       and not exists (select from pg_index i where i.indrelid = f.child and i.indisvalid
+                         and (i.indpred is null or pg_get_expr(i.indpred, i.indrelid) = any(cols.predicates))
+                         and i.indnkeyatts >= cardinality(f.cols)
+                         and (i.indkey::int2[])[0:cardinality(f.cols) - 1] @> f.cols
+                         and (select count(*) from generate_series(0, cardinality(f.cols) - 1) x(pos)
+                           join pg_attribute a on a.attrelid = i.indrelid and a.attnum = i.indkey[x.pos]
+                           join pg_operator op on op.oid = k.conpfeqop[array_position(f.cols, a.attnum)]
+                           join pg_opclass oc on oc.oid = i.indclass[x.pos]
+                           join pg_amop m on m.amopfamily = oc.opcfamily and m.amopopr = op.oprcom and m.amoppurpose = 's' and m.amoplefttype = oc.opcintype
+                           join pg_attribute pa on pa.attrelid = k.confrelid and pa.attnum = k.confkey[array_position(f.cols, a.attnum)]
+                           join pg_type pt on pt.oid = pa.atttypid
+                           where i.indcollation[x.pos] = case
+                             when pt.typcollation = 'pg_catalog.\"default\"'::regcollation then a.attcollation
+                             when a.attcollation = 'pg_catalog.\"default\"'::regcollation or a.attcollation = pt.typcollation then pt.typcollation
+                           end) = cardinality(f.cols)))"
             ),
         ),
         (Rule::TimestampWithoutTimeZone, column("'timestamp'::regtype, 'timestamp[]'::regtype")),
@@ -706,9 +743,13 @@ mod tests {
     #[test]
     fn a_file_allows_a_rule_by_its_name() {
         let sql = "-- allow: missing-primary-key\n--allow: int-key\n  -- allow:  json-not-jsonb  \n-- allow: no-such-rule\ncreate table t (n int);";
+        let allowed_in = |sql: &str| super::allowed_in(sql, Dialect::Postgres);
         assert_eq!(allowed_in(sql), vec![Rule::MissingPrimaryKey, Rule::JsonNotJsonb]);
         assert!(allowed_in("select $$\n-- allow: missing-primary-key\n$$;").is_empty());
+        assert!(allowed_in("select '\n-- allow: missing-primary-key\n';").is_empty());
         assert!(allowed_in("/*\n-- allow: missing-primary-key\n*/").is_empty());
+        // A setting written above the line leaves it read.
+        assert_eq!(allowed_in("set local lock_timeout = '5s'; -- waits\r\n/* longer */ -- allow: int-key\r\ncreate table t (n int);"), vec![Rule::IntKey]);
         for rule in Rule::ALL {
             assert_eq!(allowed_in(&allow_line(rule)), vec![rule]);
             assert_eq!(Rule::named(rule.name()), Some(rule));

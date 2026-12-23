@@ -73,6 +73,51 @@ fn find(node: &impl serde::Serialize, kind: &str) -> Vec<serde_json::Value> {
     out
 }
 
+/// The names a SQL function's body gives, by what each is of, each with its schema where it's written.
+#[derive(Default)]
+struct BodyNames {
+    routines: Vec<Vec<String>>,
+    relations: Vec<Vec<String>>,
+    types: Vec<Vec<String>>,
+}
+
+/// What the body of the function `f` names, where the server keeps the body as text, so that it
+/// records nothing of it: none of a body in another language, or one the server parses (`begin atomic`).
+fn body_names(f: &protobuf::CreateFunctionStmt) -> Option<BodyNames> {
+    // The language is a string, and the body a list of one.
+    let option = |name: &str| {
+        f.options.iter().find_map(|o| match &o.node {
+            Some(N::DefElem(d)) if d.defname == name => d.arg.as_deref().and_then(|a| match &a.node {
+                Some(N::List(l)) => names(&l.items).into_iter().next(),
+                _ => names(std::slice::from_ref(a)).into_iter().next(),
+            }),
+            _ => None,
+        })
+    };
+    if !option("language")?.eq_ignore_ascii_case("sql") {
+        return None;
+    }
+    fn walk(v: &serde_json::Value, out: &mut BodyNames) {
+        match v {
+            serde_json::Value::Object(map) => {
+                let text = |v: &serde_json::Value| v.as_str().filter(|s| !s.is_empty()).map(String::from);
+                let list = |v: &serde_json::Value| v.as_array().map(|l| l.iter().filter_map(|n| text(n.pointer("/node/String/sval")?)).collect::<Vec<_>>());
+                out.routines.extend(map.get("funcname").and_then(list));
+                out.types.extend(map.get("names").filter(|_| map.contains_key("typmods")).and_then(list));
+                if let Some(name) = map.get("relname").and_then(text) {
+                    out.relations.push(map.get("schemaname").and_then(text).into_iter().chain([name]).collect());
+                }
+                map.values().for_each(|v| walk(v, out));
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = BodyNames::default();
+    walk(&serde_json::to_value(&syntax::postgres::parse(&option("as")?, 0).ok()?.protobuf).ok()?, &mut out);
+    Some(out)
+}
+
 /// The columns an expression names, each once: the last field of each column reference.
 fn columns_named(node: &Node) -> BTreeSet<String> {
     find(node, "ColumnRef").iter().filter_map(|r| r["fields"].as_array()?.last()?.pointer("/node/String/sval")?.as_str().map(String::from)).collect()
@@ -115,9 +160,10 @@ fn builtin(name: &str) -> &str {
     }
 }
 
-/// The arguments of a function id (`function public.f(integer,text)`), as `regprocedure` lists them.
-fn id_arguments(id: &str) -> Vec<String> {
-    let Some(inside) = id.split_once('(').map(|(_, r)| r.trim_end_matches(')')) else { return vec![] };
+/// The arguments of a function id (`function public.f(integer,text)`), as `regprocedure` lists them,
+/// from what follows its opening parenthesis: a quoted name may hold one of its own.
+fn id_arguments(rest: &str) -> Vec<String> {
+    let inside = rest.strip_suffix(')').unwrap_or(rest);
     let (mut out, mut depth, mut quoted, mut at) = (Vec::new(), 0, false, 0);
     for (k, c) in inside.char_indices() {
         match c {
@@ -162,6 +208,9 @@ pub(super) struct Declared {
     /// Tables whose expressions are not followed: a column's type changed after its declaration,
     /// which casts what the server stores, or columns copied with `like`.
     pub untrusted: BTreeSet<String>,
+    /// By its id, what the file made before an object that its statement needs and the server doesn't
+    /// record it on: what a SQL function's body names, and the tables a table's foreign keys reference.
+    pub needs: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// The search_path a statement sets: the schemas it names, in order, there or not, or `base`, the
@@ -201,6 +250,8 @@ struct Reader<'a> {
     out: Declared,
     /// Names the reader has given to unnamed objects.
     given: BTreeSet<String>,
+    /// The tables, columns, views, domains and functions the file has made so far.
+    made: BTreeSet<String>,
 }
 
 impl Reader<'_> {
@@ -317,6 +368,7 @@ impl Reader<'_> {
 
     fn column(&mut self, table: &str, relname: &str, def: &protobuf::ColumnDef) {
         let column = format!("column {table}.{}", quote_ident(&def.colname));
+        self.made.insert(column.clone());
         for c in &def.constraints {
             let Some(N::Constraint(c)) = &c.node else { continue };
             match ConstrType::try_from(c.contype) {
@@ -347,7 +399,39 @@ impl Reader<'_> {
         self.out.not_nulls.extend(names.into_iter().map(|n| (format!("table {new}"), n)));
     }
 
-    fn function(&mut self, parts: &[String], parameters: &[Node], text: Option<String>) {
+    /// What the body of `f` names among what the file has made so far, where it runs: the server read
+    /// the body as it ran the file, so what it needs is there by then, and what the file makes later
+    /// isn't what it names. Every overload of a name counts, since which one a call takes is the
+    /// server's to say.
+    fn body_needs(&self, f: &protobuf::CreateFunctionStmt) -> BTreeSet<String> {
+        let Some(named) = body_names(f) else { return BTreeSet::new() };
+        let own = f.options.iter().find_map(|o| match &o.node {
+            Some(N::DefElem(d)) if d.defname == "set" => path_set(d.arg.as_deref()?.node.as_ref()?, &self.base),
+            _ => None,
+        });
+        let path = own.as_ref().unwrap_or(&self.path);
+        let found = |parts: &[String]| -> Vec<String> {
+            match parts {
+                [name] => path.iter().map(|s| qualified(s, name)).collect(),
+                [.., schema, name] => vec![qualified(schema, name)],
+                [] => vec![],
+            }
+        };
+        let under = |prefix: String| self.made.range(prefix.clone()..).take_while(move |id| id.starts_with(&prefix)).cloned();
+        let mut out = BTreeSet::new();
+        for q in named.routines.iter().flat_map(|parts| found(parts)) {
+            out.extend(under(format!("function {q}(")));
+        }
+        for q in named.relations.iter().flat_map(|parts| found(parts)) {
+            out.extend(["table", "view"].map(|kind| format!("{kind} {q}")).into_iter().filter(|id| self.made.contains(id)));
+            out.extend(under(format!("column {q}.")));
+        }
+        out.extend(named.types.iter().flat_map(|parts| found(parts)).map(|q| format!("type {q}")).filter(|id| self.made.contains(id)));
+        out
+    }
+
+    fn function(&mut self, f: &protobuf::CreateFunctionStmt, text: Option<String>) {
+        let (parts, parameters) = (&names(&f.funcname), &f.parameters);
         let Some(schema) = (if parts.len() >= 2 { Some(parts[parts.len() - 2].clone()) } else { self.creation("") }) else { return };
         let name = parts.last().cloned().unwrap_or_default();
         let prefix = format!("function {}(", qualified(&schema, &name));
@@ -359,19 +443,26 @@ impl Reader<'_> {
             })
             .filter(|p| !matches!(protobuf::FunctionParameterMode::try_from(p.mode), Ok(protobuf::FunctionParameterMode::FuncParamOut | protobuf::FunctionParameterMode::FuncParamTable)))
             .collect();
-        let same: Vec<&String> = self.schema.objects.keys().filter(|id| id.starts_with(&prefix) && id_arguments(id).len() == inputs.len()).collect();
+        let arguments = |id: &str| id_arguments(id.strip_prefix(&prefix).unwrap_or_default());
+        let same: Vec<&String> = self.schema.objects.keys().filter(|id| id.starts_with(&prefix) && arguments(id).len() == inputs.len()).collect();
         let id = if same.len() == 1 {
             Some(same[0].clone())
         } else {
             let resolve = |parts: &[String], kind: &str| self.existing(parts, kind);
             let wanted: Vec<String> = inputs.iter().map(|p| p.arg_type.as_ref().map(|t| type_text(t, &resolve)).unwrap_or_default()).collect();
-            let matching: Vec<&&String> = same.iter().filter(|id| id_arguments(id) == wanted).collect();
+            let matching: Vec<&&String> = same.iter().filter(|id| arguments(id) == wanted).collect();
             (matching.len() == 1).then(|| matching[0].to_string())
         };
         if let Some(id) = id {
+            let mut needs = self.body_needs(f);
+            needs.remove(&id);
+            self.out.needs.insert(id.clone(), needs);
+            self.made.insert(id.clone());
             self.statement(id, text);
         } else {
-            // An overload this cannot tell apart: none of the name keeps a declaration.
+            // An overload this cannot tell apart: none of the name keeps a declaration, and any of
+            // them may be the one made.
+            self.made.extend(self.schema.objects.keys().filter(|k| k.starts_with(&prefix)).cloned());
             self.out.statements.retain(|k, _| !k.starts_with(&prefix));
         }
     }
@@ -451,6 +542,7 @@ impl Reader<'_> {
                 let Some(schema) = self.creation(&r.schemaname) else { return };
                 let table = qualified(&schema, &r.relname);
                 self.forget_table(&table);
+                self.made.insert(format!("table {table}"));
                 self.out.untrusted.remove(&format!("table {table}"));
                 if c.of_typename.is_some() || c.table_elts.iter().any(|e| matches!(e.node, Some(N::TableLikeClause(_)))) {
                     self.out.untrusted.insert(format!("table {table}"));
@@ -462,6 +554,15 @@ impl Reader<'_> {
                         _ => {}
                     }
                 }
+                let referenced: Vec<String> = find(c, "pktable")
+                    .iter()
+                    .filter_map(|r| {
+                        let parts: Vec<String> = ["schemaname", "relname"].iter().filter_map(|k| r[*k].as_str().filter(|s| !s.is_empty()).map(String::from)).collect();
+                        self.existing(&parts, "table").map(|q| format!("table {q}"))
+                    })
+                    .filter(|id| self.made.contains(id) && *id != format!("table {table}"))
+                    .collect();
+                self.out.needs.insert(format!("table {table}"), referenced.into_iter().collect());
             }
             N::AlterTableStmt(a) => {
                 let Some((table, relname)) = a.relation.as_ref().and_then(|r| self.relation(r)) else { return };
@@ -538,7 +639,9 @@ impl Reader<'_> {
                 let Some(schema) = self.creation(&r.schemaname) else { return };
                 // A `*` is expanded when the view is made, to the columns its tables have then.
                 let starred = !find(v.as_ref(), "AStar").is_empty();
-                self.statement(format!("view {}", qualified(&schema, &r.relname)), if starred { None } else { text() });
+                let view = format!("view {}", qualified(&schema, &r.relname));
+                self.made.insert(view.clone());
+                self.statement(view, if starred { None } else { text() });
             }
             N::CreateTableAsStmt(c) if c.objtype == ObjectType::ObjectMatview as i32 => {
                 let Some(r) = c.into.as_ref().and_then(|i| i.rel.as_ref()) else { return };
@@ -546,10 +649,7 @@ impl Reader<'_> {
                 let starred = !find(c.as_ref(), "AStar").is_empty();
                 self.statement(format!("view {}", qualified(&schema, &r.relname)), if starred { None } else { text() });
             }
-            N::CreateFunctionStmt(f) => {
-                let parts = names(&f.funcname);
-                self.function(&parts, &f.parameters, text());
-            }
+            N::CreateFunctionStmt(f) => self.function(f, text()),
             N::AlterFunctionStmt(f) => {
                 let parts = f.func.as_ref().map(|f| names(&f.objname)).unwrap_or_default();
                 if let Some(q) = self.resolve(&parts, &["function"]) {
@@ -580,6 +680,7 @@ impl Reader<'_> {
                 let Some(schema) = (if parts.len() >= 2 { Some(parts[parts.len() - 2].clone()) } else { self.creation("") }) else { return };
                 let domain = format!("type {}", qualified(&schema, &bare));
                 self.out.expressions.retain(|k, _| !k.starts_with(&format!("check {domain} ")) && *k != format!("default {domain}"));
+                self.made.insert(domain.clone());
                 self.statement(domain.clone(), text());
                 for c in &d.constraints {
                     let Some(N::Constraint(c)) = &c.node else { continue };
@@ -684,13 +785,14 @@ impl Reader<'_> {
 }
 
 /// What `sql` declares of `schema`, under the search_path `base` (the schemas that exist in it).
-pub(super) fn read(schema: &Schema, sql: &str, base: &[String]) -> Declared {
-    let mut reader = Reader { schema, path: base.to_vec(), base: base.to_vec(), out: Declared::default(), given: BTreeSet::new() };
+/// `grammar` is the same text as Postgres's parser reads it, each statement at its place in `sql`.
+pub(super) fn read(schema: &Schema, sql: &str, grammar: &str, base: &[String]) -> Declared {
+    let mut reader = Reader { schema, path: base.to_vec(), base: base.to_vec(), out: Declared::default(), given: BTreeSet::new(), made: BTreeSet::new() };
     reader.keep_existing();
     reader.base = reader.path.clone();
     // The tree is read and dropped a level at a time.
     syntax::postgres::on_deep_stack(|| {
-        if let Ok(parsed) = syntax::postgres::parse(sql, 0) {
+        if let Ok(parsed) = syntax::postgres::parse(grammar, 0) {
             for raw in &parsed.protobuf.stmts {
                 reader.read(sql, raw);
             }
@@ -927,7 +1029,7 @@ mod tests {
             create view v as select x from t;
             set search_path = other, public;
             create view w as select x from t;";
-        let d = read(&schema, sql, &["public".to_string()]);
+        let d = read(&schema, sql, sql, &["public".to_string()]);
         assert_eq!(d.expressions.get("check constraint public.t.t_x_check").map(String::as_str), Some("x > 0"));
         assert_eq!(d.expressions.get("check constraint public.t.t_x_check1").map(String::as_str), Some("x < 9"));
         assert_eq!(d.statements.get("index public.t_x_idx").map(String::as_str), Some("CREATE INDEX t_x_idx ON t USING btree (x)"));
@@ -944,6 +1046,6 @@ mod tests {
         let parsed = syntax::postgres::parse(sql, 0).unwrap();
         assert_eq!(source(sql, &parsed.protobuf.stmts[0]).unwrap(), "create view v as select 1");
         assert_eq!(source(sql, &parsed.protobuf.stmts[1]).unwrap(), "create index i on t (x)");
-        assert_eq!(id_arguments("function public.f(integer,\"a,b\",numeric)"), ["integer", "\"a,b\"", "numeric"]);
+        assert_eq!(id_arguments("integer,\"a,b\",numeric)"), ["integer", "\"a,b\"", "numeric"]);
     }
 }

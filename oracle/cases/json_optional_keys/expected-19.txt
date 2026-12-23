@@ -1,0 +1,1 @@
+strip_sql_json.sql: many () -> { fixed: jsonb [string?, { bio?: string, doc?: any }], shifting: jsonb?, listed: json ({ body?: string })[], gathered: jsonb ({ body?: string })[]? }

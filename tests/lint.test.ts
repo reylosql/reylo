@@ -82,6 +82,19 @@ test("lint marks no line for a statement of no file, which the last line covers"
   assert.equal(run.stdout, "✓ No errors or missing indexes in 1 statement\n");
 });
 
+test("SQLite: lint and analyze report the same filter columns once across a union", () => {
+  const root = project(undefined, "create table events (kind text, source text) strict");
+  writeFileSync(join(root, "events.sql"), "select * from events where kind = :k and source = :s union all select * from events where source = :other_s and kind = :other_k\n");
+  const found = lint(root, ["events.sql"]);
+  assert.equal(found.status, 1, found.err);
+  const analyzed = spawnSync(nativeBinary(), ["analyze", "events.sql"], { cwd: root, env: inherited(), encoding: "utf8" });
+  assert.equal(analyzed.status, 0, analyzed.stderr);
+  for (const output of [found.out, analyzed.stderr]) {
+    assert.equal(output.match(/SQLite reads every row of events/g)?.length, 1, output);
+    assert.match(output, /no index serves its filter on kind, source/);
+  }
+});
+
 test("lint passes no SQLite statement it couldn't plan, as one that calls a function only the app's driver has", () => {
   const root = project(undefined, "create table calls (id integer primary key) strict");
   writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { "@tursodatabase/database": "*" } }));
@@ -121,7 +134,7 @@ test("lint plans each SQLite statement as it would alone, past a PRAGMA before i
   writeFileSync(join(root, "p/b_remove.sql"), "delete from workspaces where id = :id\n");
   const alone = lint(root, ["p/b_remove.sql"]);
   const scan = alone.out.slice(0, alone.out.indexOf("\n\n"));
-  assert.match(scan, /SQLite reads every row of calls: no index serves its filter on workspace_id/);
+  assert.match(scan, /SQLite reads every row of calls: no index serves its foreign key to workspaces on workspace_id/);
   const run = lint(root, ["p"]);
   assert.equal(run.status, 1, run.err);
   assert.equal(run.out, `✓ p/a_off.sql\n${scan}\n\n✗ Missing indexes: 1 of 2 statements reads every row of a table\n`);
@@ -129,6 +142,30 @@ test("lint plans each SQLite statement as it would alone, past a PRAGMA before i
   assert.equal(analyzed.status, 0, analyzed.stderr);
   assert.equal(analyzed.stderr, spawnSync(nativeBinary(), ["analyze", "p/b_remove.sql"], { cwd: root, env: inherited(), encoding: "utf8" }).stderr);
   assert.match(analyzed.stderr, /warning: SQLite reads every row of calls/);
+});
+
+/** The lines `reylo lint` prints for a delete from users that reads every row of children to check children's foreign key, on `database`. */
+const KEY_CHECK = (database: string) => [
+  `q/delete_user.sql:1:13: ${database} reads every row of children: no index serves its foreign key to users on user_id`,
+  "  delete from users where id = :id",
+  "              ^^^^^",
+  "",
+  "✗ Missing indexes: 1 of 1 statement reads every row of a table",
+  "",
+].join("\n");
+
+test("lint reports a delete that reads every row of a table to check its foreign key, on the table it deletes from, on SQLite", () => {
+  const root = project(undefined, "create table users (id integer primary key) strict; create table children (id integer primary key, user_id integer references users) strict;");
+  writeFileSync(join(root, "q/delete_user.sql"), "delete from users where id = :id\n");
+  const found = lint(root, ["q/delete_user.sql"]);
+  assert.equal(found.status, 1, found.err);
+  assert.equal(found.out, KEY_CHECK("SQLite"));
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec("create index children_user_id on children (user_id)");
+  db.close();
+  const clean = lint(root, ["q/delete_user.sql"]);
+  assert.equal(clean.status, 0, clean.out);
+  assert.equal(clean.out, "✓ q/delete_user.sql\n\n✓ No errors or missing indexes in 1 statement\n");
 });
 
 test("lint --watch reads the database afresh on each save", async () => {
@@ -397,6 +434,23 @@ test("lint reads Postgres's plan for any values of the parameters, and writes ea
     const clean = lint(root, ["q"]);
     assert.equal(clean.status, 0, clean.out);
     assert.equal(clean.out, `${PASSED}\n✓ No errors or missing indexes in 4 statements\n`);
+  } finally {
+    await own.drop();
+  }
+});
+
+test("lint reports a delete that reads every row of a table to check its foreign key, which Postgres checks outside the statement's plan", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_lint_keys", "create table users (id int8 primary key); create table children (id int8 primary key, user_id int8 references users);");
+  try {
+    const root = project(own.url);
+    writeFileSync(join(root, "q/delete_user.sql"), "delete from users where id = :id\n");
+    const found = lint(root, ["q/delete_user.sql"]);
+    assert.equal(found.status, 1, found.err);
+    assert.equal(found.out, KEY_CHECK("Postgres"));
+    await own.sql.unsafe("create index on children (user_id)").simple();
+    const clean = lint(root, ["q/delete_user.sql"]);
+    assert.equal(clean.status, 0, clean.out);
+    assert.equal(clean.out, "✓ q/delete_user.sql\n\n✓ No errors or missing indexes in 1 statement\n");
   } finally {
     await own.drop();
   }

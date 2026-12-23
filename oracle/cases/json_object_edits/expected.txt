@@ -7,7 +7,7 @@ array_operand.sql: one () -> { doc: jsonb }
 backslash_key_added.sql: many () -> { doc: jsonb }
 backslash_key_alone.sql: many () -> { doc: jsonb { a\b: int32, cost: number(decimal) | 'NaN' } }
 backslash_key_removed.sql: many () -> { doc: jsonb }
-beside_guarded_window.sql: many () -> { edited: jsonb, cast_edit: jsonb { rank: int64 }, doc: jsonb { cost: number(decimal) | 'NaN' } }
+beside_guarded_window.sql: many () -> { edited: jsonb { rank: int64 }, cast_edit: jsonb { rank: int64 }, doc: jsonb { cost: number(decimal) | 'NaN' } }
 beside_named_window.sql: many () -> { edited: jsonb { rank: int64 }, doc: jsonb { cost: number(decimal) | 'NaN' } }
 case_beside_window.sql: many () -> { doc: jsonb { edited: { rank: int64 }?, cost: number(decimal) | 'NaN' } }
 case_branch.sql: many () -> { doc: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, doc: any }? }

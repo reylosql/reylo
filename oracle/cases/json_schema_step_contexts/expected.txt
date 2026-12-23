@@ -1,0 +1,44 @@
+aggregates.sql: one () -> { a: jsonb[]?, b: jsonb?[]?, m: text(¬NUL)?, j: jsonb ((string | integer)?)[]?, f: text(¬NUL)? }
+case_arms.sql: many () -> { v: jsonb?, w: jsonb? }
+casts.sql: many () -> { count: int4?, last_text: text(¬NUL), n: numeric?, note_text: text(¬NUL), mix_text: text(¬NUL)?, opt: int4?, ekey: bool? }
+coalesced.sql: many () -> { k: text(¬NUL), o: jsonb, p: text(¬NUL)? }
+cte_subscript.sql: many () -> { p: jsonb integer | boolean, p0: jsonb integer | boolean, abc: json integer, abd: text(¬NUL)?, elast: jsonb ('z' | 'a')??, e0: jsonb? }
+cut_key_derived.sql: many () -> { a: jsonb?, b: text(¬NUL)?, c: jsonb?, e: text(¬NUL)? }
+cut_key_tested.sql: many () -> { a: jsonb?, b: text(¬NUL)?, c: jsonb string }
+cut_key_view.sql: many () -> { a: jsonb?, b: jsonb? }
+cut_key_with.sql: many () -> { a: jsonb?, b: jsonb { d: any } }
+delete_returning.sql: at_most_one (id: int4) -> { k: text(¬NUL, 'p' | 'q'), gone: jsonb?, p: jsonb? }
+derived_alias.sql: many () -> { x: jsonb?, y: jsonb string }
+domain.sql: many () -> { first: jsonb integer, sub_first: jsonb integer, fn_last: jsonb integer, second: text(¬NUL)? }
+draft7.sql: many () -> { tup_last: jsonb integer | boolean, tup_first: text(¬NUL), tup_third: jsonb boolean?, pre_first: jsonb, pre_last: jsonb }
+empty_aggregate.sql: one () -> { m: text(¬NUL)?, f: text(¬NUL)? }
+enum_steps.sql: many () -> { e0: jsonb ('z' | 1)??, elast: text(¬NUL)?, ekey: jsonb true?, epath: text(¬NUL)?, esub: jsonb 1 | true?, esublast: jsonb 'a'? }
+from_functions.sql: many () -> { x0: jsonb?, ek: jsonb? }
+full_join_using.sql: many () -> { x: jsonb?, y: jsonb? }
+grouping_sets_expr.sql: many () -> { p: jsonb?, f: jsonb?, n: int8 }
+in_constructor.sql: many () -> { o: jsonb { m: (string | integer)?, e: (1 | true)?, v: string, r: integer }, a: jsonb [integer | boolean, boolean], t: jsonb? }
+key_spellings.sql: many () -> { a: jsonb 'p' | 'q', b: jsonb 'p' | 'q', c: jsonb 'p' | 'q', d: jsonb ({ k: 'p' | 'q', *: any })[], e: jsonb integer | boolean, f: jsonb string | integer, g: jsonb 'p' | 'q' }
+left_join_using.sql: many () -> { x: jsonb string, y: jsonb? }
+merge_returning.sql: many (id: int4) -> { p: jsonb?, q: jsonb?, dd: jsonb { k: 'p' | 'q', *: any } }
+natural_full_join.sql: many () -> { x: text(¬NUL)?, y: jsonb? }
+nested_negative.sql: many () -> { k: jsonb 'p' | 'q', k_text: text(¬NUL, 'p' | 'q'), k_fn: text(¬NUL, 'p' | 'q'), k_arrows: text(¬NUL, 'p' | 'q'), opt: jsonb integer?, opt_last: jsonb integer? }
+numeric_keys.sql: many () -> { seven: jsonb boolean, oh_seven: jsonb string, path_oh_seven: jsonb string, zero: jsonb integer, minus: jsonb null?, arrow_zero: jsonb?, oh_one: jsonb any[]?, space_one: jsonb object? }
+outer_join.sql: many () -> { p: jsonb integer | boolean?, q: jsonb { k: 'p' | 'q', *: any }?, c: json integer? }
+raw_array_duplicates.sql: many () -> { k0: json string, k1: text(¬NUL), m0: json?, r00: json integer, r10: json?, rlast: text(¬NUL)?, rlast_arrows: text(¬NUL), klast: text(¬NUL), s0: json? }
+raw_duplicates.sql: many () -> { c: json integer, d: json?, x: json?, arrow_x: json integer?, then_d: json?, arrow_c: text(¬NUL), fn_c: text(¬NUL) }
+raw_root_array.sql: many () -> { one_zero: text(¬NUL), one_last: text(¬NUL), last_zero: json integer, zero_last: json?, back: json?, zero_last_arrows: json string, zero_two: text(¬NUL)? }
+raw_scalar.sql: many () -> { w0: json?, wlast: json?, wtext: text(¬NUL)?, wfn: text(¬NUL)?, wwhole: json string? }
+right_join_using.sql: many () -> { x: jsonb string, y: jsonb?, z: text(¬NUL) }
+rollup.sql: many () -> { n: jsonb?, k: jsonb?, c: json integer }
+root_enum.sql: many () -> { u0: jsonb ('a' | 1 | 'x')??, ulast: text(¬NUL)?, uk: jsonb 'o'?, u1: text(¬NUL)?, usub: jsonb 2?, u00: text(¬NUL)?, uwhole: jsonb ('a' | 1 | ['x', 2] | { k: 'o' })? }
+root_scalars.sql: many () -> { v0: jsonb (string | integer)?, vlast: jsonb (string | integer)?, vtext: text(¬NUL)?, vpath: jsonb?, vsub: jsonb?, vwhole: jsonb (string | integer)?, vwhole_text: text(¬NUL)?, vfn: text(¬NUL)?, vfn0: jsonb?, v1: jsonb?, vcast: text(¬NUL) }
+scalar_member.sql: many () -> { twice: text(¬NUL), sub_of_sub: jsonb?, arrow_of_sub: jsonb string, note: text(¬NUL)?, n: jsonb integer, n_again: jsonb integer, root_minus: jsonb? }
+scalar_subquery.sql: many () -> { p: jsonb?, k: text(¬NUL)? }
+set_operation.sql: many () -> { p: jsonb? }
+shadowed_names.sql: many () -> { x: jsonb string, y: jsonb?, z: text(¬NUL) }
+tuple_ends.sql: many () -> { third: jsonb boolean?, plus_one: jsonb integer, back_three: jsonb string?, far: jsonb?, int_min: jsonb?, wraps: jsonb?, wraps_back: jsonb?, arrow_far: jsonb?, arrow_back: jsonb string | integer }
+union_steps.sql: many () -> { m0: jsonb string | integer?, mlast: jsonb string | integer | boolean?, mpath: jsonb integer | string?, msub: jsonb (integer | boolean)??, mtext: text(¬NUL)?, mkey: jsonb string? }
+update_returning.sql: at_most_one (id: int4) -> { k: jsonb 'p' | 'q', c: json integer, old_p: jsonb integer | boolean, new_name: jsonb? }
+upsert_returning.sql: one (id: int4) -> { old_p: jsonb?, old_name: jsonb?, new_p: text(¬NUL), old_c: json? }
+view_reads.sql: many () -> { k: text(¬NUL, 'p' | 'q'), p: jsonb integer | boolean, c: json integer, abc: json integer, n: jsonb string, nsub: jsonb? }
+with_and_lateral.sql: many () -> { plast: jsonb integer | boolean, pfirst: text(¬NUL), k: jsonb }

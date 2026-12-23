@@ -1,0 +1,1 @@
+select u.id, (select json_object('total', count(*), 'latest', (select json_object('id', p.id, 'title', title, 'up', upper(p.title), 'short', trim(p.title), 'by', substring(p.title, 1, 1), 'like', p.title like 't%') from posts p where p.user_id = u.id order by p.id desc limit 1)) from posts q where q.user_id = u.id) as o from users u

@@ -4,7 +4,7 @@
 // that imports `effect`, an optional peer dependency, so an app without Effect loads none of it.
 //
 // Effect SQL calls each driver itself, with its own settings, so Reylo cannot hand the driver its
-// per-query decoding as it does on the driver's own client (src/decode.ts and its siblings). Each
+// per-query decoding as it does on the driver's own client (src/drivers-*.ts). Each
 // Effect client is reached where it keeps what Reylo needs:
 //
 // - MySQL (`@effect/sql-mysql2`): the connection keeps mysql2's PoolConnection on `conn`, which
@@ -14,11 +14,11 @@
 // - Postgres (`@effect/sql-pg`): Effect's own client of the wire protocol reads every result in
 //   the binary format and decodes it with its own codecs; its `queryTextValues` reads one statement's
 //   columns in the text format instead, each value the server's text, which Reylo decodes as it
-//   does pg's (src/decode.ts).
+//   does pg's (src/drivers-postgres.ts).
 // - SQLite (`@effect/sql-sqlite-node`, `-sqlite-bun`, `-sqlite-do`, `-d1`, `-libsql`): each
 //   driver turns a storage class into a JavaScript value in native code, as on its own client, so
 //   Reylo normalizes the rows Effect's statement returns, by the driver's own column names as
-//   `.run()` reads them (src/decode-sqlite.ts), with Effect's
+//   `.run()` reads them (src/drivers-sqlite.ts), with Effect's
 //   `SafeIntegers` on for the statement on the two clients that read it, so that an INTEGER past
 //   2^53 comes back exact, and with no `CurrentTransformer`, which would rewrite the statement.
 //
@@ -29,7 +29,12 @@
 
 import { Cause, Effect, Exit, Fiber, Option, type Context, type Scope, type Semaphore } from "effect";
 import { SqlClient, SqlError, Statement } from "effect/sql";
-import { EFFECT_SQL, type Dialect, type EffectSql } from "./execute.ts";
+import { adapt } from "./adapter.ts";
+import { EFFECT_SQL, type AnyClient, type Dialect, type EffectSql } from "./definition.ts";
+import { mysql2 } from "./drivers-mysql.ts";
+import { effectPostgres } from "./drivers-postgres.ts";
+import { effectSqlite } from "./drivers-sqlite.ts";
+import type { Driver } from "./statement.ts";
 import type { Cardinality, Materialize, ParamsArg, Query } from "./index.ts";
 
 /** An Effect SQL connection, as each client's own class implements one. */
@@ -57,7 +62,7 @@ const DRIVERS: { readonly [D in Dialect]: readonly string[] } = {
  * is a defect, as it rejects `.try()`.
  */
 export function effect<Params, Row, C extends Cardinality, D extends Dialect>(query: Query<Params, Row, C, D>, ...[params]: ParamsArg<Params>): Effect.Effect<Materialize<Row, C>, SqlError.SqlError, SqlClient.SqlClient> {
-  const args = [params] as ParamsArg<Params>;
+  const run = (driver: Driver, client: unknown): Promise<Materialize<Row, C>> => adapt({ driver, readError: () => undefined }, client as AnyClient).run(query, params);
   return Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const drivers = DRIVERS[query.dialect];
@@ -66,9 +71,9 @@ export function effect<Params, Row, C extends Cardinality, D extends Dialect>(qu
     }
     if (query.dialect === "mysql") {
       return yield* onConnection(sql, (conn) => {
-        const mysql2 = conn.conn;
-        if (mysql2 == null || typeof mysql2.promise !== "function" || conn.permit === undefined) return Effect.die(new TypeError(`reylo cannot reach mysql2's connection on this Effect MySQL client: it runs on the PoolConnection @effect/sql-mysql2 keeps on its connection's conn, under its permit.`));
-        return onMysql(sql, conn as Required<MysqlConnection>, () => query.run(mysql2 as never, ...args));
+        const own = conn.conn;
+        if (own == null || typeof own.promise !== "function" || conn.permit === undefined) return Effect.die(new TypeError(`reylo cannot reach mysql2's connection on this Effect MySQL client: it runs on the PoolConnection @effect/sql-mysql2 keeps on its connection's conn, under its permit.`));
+        return onMysql(sql, conn as Required<MysqlConnection>, () => run(mysql2, own));
       });
     }
     // A failed statement rejects with the `SqlError` Effect's client raised, classified by Effect.
@@ -76,9 +81,9 @@ export function effect<Params, Row, C extends Cardinality, D extends Dialect>(qu
     if (query.dialect === "postgres") {
       const pg = sql as SqlClient.SqlClient & Partial<PgText>;
       if (typeof pg.queryTextValues !== "function") return yield* Effect.die(new TypeError(`reylo cannot read this Effect Postgres client's results: it decodes each value itself from the server's text, which @effect/sql-pg's queryTextValues() hands over, and this version of @effect/sql-pg has none. Update @effect/sql-pg.`));
-      return yield* settle(context, (start) => query.run(postgresClient(pg as PgText & object, start) as never, ...args));
+      return yield* settle(context, (start) => run(effectPostgres, postgresClient(pg as PgText & object, start)));
     }
-    return yield* settle(context, (start) => query.run(sqliteClient(sql, start) as never, ...args));
+    return yield* settle(context, (start) => run(effectSqlite, sqliteClient(sql, start)));
   });
 }
 
@@ -267,7 +272,7 @@ function mysqlError(error: Error & { errno?: unknown; sqlMessage?: unknown }): S
 }
 
 /**
- * The client `.run()` takes for a SQLite statement on Effect SQL (src/decode-sqlite.ts): each
+ * The client `.run()` takes for a SQLite statement on Effect SQL (src/drivers-sqlite.ts): each
  * statement through the client's own `unsafe`, read whole as the driver returned it, in the
  * Effect's context, so that inside `withTransaction` it runs on the transaction's connection. A
  * failed statement rejects with Effect's `SqlError`.
@@ -293,7 +298,7 @@ type PgText = {
 };
 
 /**
- * The client `.run()` takes for a Postgres statement on Effect SQL (src/decode.ts): each statement
+ * The client `.run()` takes for a Postgres statement on Effect SQL (src/drivers-postgres.ts): each statement
  * through the client's `queryTextValues`, in the Effect's context, so that inside `withTransaction`
  * it runs on the transaction's connection. What Reylo learns of the database's own types it keeps
  * under the client.

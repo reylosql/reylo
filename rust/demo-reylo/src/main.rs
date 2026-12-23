@@ -99,6 +99,12 @@ async fn main() -> Result<(), sqlx::Error> {
     let profile = get_profile::Query { id: 1 }.run(&pool).await?.expect("ada").profile.0;
     let (id, name): (i32, &String) = (profile.id, &profile.name);
     println!("6. jsonb        {profile:?} ({id}, {name})");
+    for (id, want) in [(1, serde_json::json!({ "name": "ada", "nickname": "countess", "draft": { "title": "hello", "nickname": "countess" } })), (2, serde_json::json!({ "name": "bob" }))] {
+        let card = user_card::Query { id }.run(&pool).await?.expect("a user").card.0;
+        let (nickname, title): (Option<&String>, Option<&String>) = (card.nickname.as_ref(), card.draft.as_ref().map(|d| &d.title));
+        assert_eq!((nickname.is_some(), title.is_some()), (id == 1, id == 1));
+        assert_eq!(serde_json::to_value(&card).unwrap(), want);
+    }
 
     let rows = post_tags::Query.run(&pool).await?;
     let tags: &Vec<Option<String>> = &rows[1].tags;
@@ -543,7 +549,7 @@ async fn main() -> Result<(), sqlx::Error> {
 
     // System & catalog types + round-trip.
     let sys = get_sys_types::Query.run(&pool).await?.expect("sys");
-    let snap = sys.snap.clone().expect("snap");
+    let snap = sys.snap.clone();
     assert!(sys.tid.starts_with('(') && sys.cur == "cur1" && sys.rel.0 > 0 && sys.typ.0 == 23 && sys.ns.0 > 0);
     let echoed_sys = echo_sys_types::Query {
         tid: sys.tid.clone(),

@@ -78,7 +78,7 @@ import { db } from "@/lib/db";
 import listPosts from "./list_posts.sql";
 
 export default async function Page() {
-  const posts = await listPosts.run(db);
+  const posts = await db.run(listPosts);
   //    ^? const posts: {
   //           id: Id<number, "public.posts.id">;
   //           title: string;
@@ -117,7 +117,7 @@ import listPosts from "./list_posts.sql";
 import { PostList } from "./post-list";
 
 export default async function Page() {
-  return <PostList posts={await listPosts.run(db)} />;
+  return <PostList posts={await db.run(listPosts)} />;
 }
 ```
 
@@ -125,11 +125,9 @@ export default async function Page() {
 
 ```tsx
 "use client";
-import type listPosts from "./list_posts.sql";
+import type { Row } from "./list_posts.sql";
 
-type Posts = Awaited<ReturnType<typeof listPosts.run>>;
-
-export function PostList({ posts }: { posts: Posts }) {
+export function PostList({ posts }: { posts: Row[] }) {
   return (
     <ul>
       {posts.map((post) => (

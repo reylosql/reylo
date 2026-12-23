@@ -24,10 +24,10 @@ type JSONValuesRow struct {
 // JSONValuesDoc is each element of the column doc.
 type JSONValuesDoc struct {
 	Balance json.Number  `json:"balance"`
-	Wallet  *json.Number `json:"wallet"`
-	Score   *JSONFloat   `json:"score"`
-	Avatar  *string      `json:"avatar"`
-	SeenAt  *time.Time   `json:"seen_at"`
+	Wallet  *json.Number `json:"wallet,omitzero"`
+	Score   *JSONFloat   `json:"score,omitzero"`
+	Avatar  *string      `json:"avatar,omitzero"`
+	SeenAt  *time.Time   `json:"seen_at,omitzero"`
 }
 
 // Run runs the statement and returns its one row.

@@ -1,0 +1,1 @@
+select coalesce(null, case when id = 1 then json_object('yes', id) end, json_array(name)) as leading_null, json_object('v', coalesce(null, iif(id > 1, ifnull(json_object('cost', score), json_object()), json_object('other', id)))) as sure from users

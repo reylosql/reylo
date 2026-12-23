@@ -110,7 +110,7 @@ const handWrittenKept = new Map<string, HandWritten>();
  * on Postgres, numbered once per name by `params` (by default the names in the order they first
  * appear), one `?` per placeholder on MySQL and SQLite, and on ClickHouse as it is written,
  * `{name:Type}`, the one form a statement defined by hand takes there, and on SQL Server, whose
- * driver binds by name, `@p_n`, its place in the binding order. `text` is the statement the database
+ * driver binds by name, `@p_n`, numbered as on Postgres. `text` is the statement the database
  * receives, `order` the name each value binds, `marks` each placeholder's place in `text`, and
  * `params` the names, which spread into `defineQuery` beside `sql`.
  */
@@ -134,18 +134,18 @@ export function handWritten(sql: string, dialect: Dialect, params?: readonly str
   const order: string[] = [];
   const marks: [number, number][] = [];
   for (const p of lexed.placeholders) {
-    if (dialect === "postgres" && !names.includes(p.name)) throw new Error(`${JSON.stringify(sql)}: its placeholder for ${p.name} is not one of ${JSON.stringify(names)}`);
+    if ((dialect === "postgres" || dialect === "sqlserver") && !names.includes(p.name)) throw new Error(`${JSON.stringify(sql)}: its placeholder for ${p.name} is not one of ${JSON.stringify(names)}`);
     text += sql.slice(last, at(p.start));
     const own = sql.slice(at(p.start), at(p.end));
     if (dialect === "clickhouse" && !own.startsWith("{")) throw new Error(`${JSON.stringify(sql)}: a ClickHouse statement defined by hand is sent as written, so its placeholder for ${p.name} is written {${p.name}:Type}`);
-    const written = dialect === "clickhouse" ? own : dialect === "postgres" ? `$${names.indexOf(p.name) + 1}` : dialect === "sqlserver" ? `@p_${order.length + 1}` : "?";
+    const written = dialect === "clickhouse" ? own : dialect === "postgres" ? `$${names.indexOf(p.name) + 1}` : dialect === "sqlserver" ? `@p_${names.indexOf(p.name) + 1}` : "?";
     marks.push([text.length, text.length + written.length]);
     text += written;
     order.push(p.name);
     last = at(p.end);
   }
   text += sql.slice(last);
-  const compiled = { sql, params: [...names], text, order: dialect === "postgres" || dialect === "clickhouse" ? [...names] : order, marks };
+  const compiled = { sql, params: [...names], text, order: dialect === "mysql" || dialect === "sqlite" ? order : [...names], marks };
   handWrittenKept.set(key, compiled);
   return compiled;
 }
@@ -163,10 +163,15 @@ export async function postgresDatabase(prefix: string, setup?: string) {
   const url = new URL(PG!);
   url.pathname = `/${name}`;
   const sql = postgres(url.href, { max: 1, onnotice: () => {} });
-  const drop = async () => {
-    await sql.end();
-    await admin.unsafe(`drop database if exists ${name} with (force)`);
-    await admin.end();
+  const drop = async (force = false) => {
+    try {
+      await sql.end();
+      // pg's Pool.end() can resolve before its clients disconnect. Let Postgres wait for them:
+      // forcing the drop sends a closing client 57P01, which the pool raises as an error.
+      await admin.unsafe(`drop database if exists ${name}${force ? " with (force)" : ""}`);
+    } finally {
+      await admin.end();
+    }
   };
   if (setup) {
     try {
@@ -177,7 +182,8 @@ export async function postgresDatabase(prefix: string, setup?: string) {
       throw e;
     }
   }
-  return { url: url.href, sql, drop };
+  // Only force a drop where the test leaves a session open on purpose, as analyze() does between calls.
+  return { url: url.href, sql, drop: () => drop(), forceDrop: () => drop(true) };
 }
 
 /**
@@ -201,9 +207,39 @@ function postgresMessages(client: boolean, each: (type: number, message: Buffer)
   };
 }
 
+type Requests = (string[] | null)[];
+
+/**
+ * Count round trips from here on each connection: the first request, then each sent with none unanswered.
+ * An earlier request can still be waiting for ReadyForQuery (null) when the first goes out: the client can
+ * act on an error before that arrives. Its answer belongs to the earlier request, not the first one counted.
+ */
+export function measureTrips(events: Requests[]): () => number {
+  const from = events.map((stream) => stream.length);
+  return () => {
+    let trips = 0;
+    for (const [connection, stream] of events.entries()) {
+      let unanswered = 0;
+      let first = true;
+      for (const [at, request] of stream.entries()) {
+        if (request === null) {
+          unanswered--;
+          continue;
+        }
+        if (at >= (from[connection] ?? 0)) {
+          if (first || unanswered === 0) trips++;
+          first = false;
+        }
+        unanswered++;
+      }
+    }
+    return trips;
+  };
+}
+
 /**
  * A proxy in front of the TCP server `url` names, which keeps what its clients send, to count the statements in
- * it, and counts the round trips they waited on: each request sent while the connection had none unanswered.
+ * it, and counts the round trips they waited on (`measureTrips`).
  * Every request is answered with one ReadyForQuery: the startup, a simple query and the extended protocol's Sync.
  * It passes each message on whole and in its order, as `alter` gives it back where there is one, once it has, and keeps the text of each simple
  * query, in the order they were sent, and how many connections were made through it. Once `cut`, it closes every
@@ -213,16 +249,15 @@ function postgresMessages(client: boolean, each: (type: number, message: Buffer)
  * says how many statements matching a pattern waited on the server at once at most: each parsed in a request sent
  * and not yet answered, a statement's Parse going with the request that ends it.
  */
-export async function recording(url: string, alter?: (type: number, message: Buffer) => Buffer | Promise<Buffer>): Promise<{ url: string; count: (text: string) => number; trips: () => number; queries: () => string[]; opened: () => number; most: (pattern: RegExp) => number; cut: () => void; refuse: (refusing: boolean) => void; close: () => void }> {
+export async function recording(url: string, alter?: (type: number, message: Buffer) => Buffer | Promise<Buffer>): Promise<{ url: string; count: (text: string) => number; measureTrips: () => () => number; queries: () => string[]; opened: () => number; most: (pattern: RegExp) => number; cut: () => void; refuse: (refusing: boolean) => void; close: () => void }> {
   const { hostname, port } = new URL(url);
   let sent = "";
-  let trips = 0;
   let opened = 0;
   let cut = false;
   let refusing = false;
   const queries: string[] = [];
   // Each connection's requests, by the statements each parsed, and a null for each answer.
-  const events: (string[] | null)[][] = [];
+  const events: Requests[] = [];
   const sockets = new Set<Socket>();
   const server = createServer((client) => {
     opened++;
@@ -236,9 +271,8 @@ export async function recording(url: string, alter?: (type: number, message: Buf
         upstream.destroy();
       });
     }
-    let unanswered = 0;
     let parsed: string[] = [];
-    const asks: (string[] | null)[] = [];
+    const asks: Requests = [];
     events.push(asks);
     let passing = Promise.resolve();
     const asked = postgresMessages(true, (type, message) => {
@@ -256,15 +290,12 @@ export async function recording(url: string, alter?: (type: number, message: Buf
         }
         // The startup, a simple query ('Q') and a Sync ('S') each ask for a ReadyForQuery.
         if (type !== 0 && type !== 0x51 && type !== 0x53) return;
-        if (unanswered === 0) trips++;
-        unanswered++;
         asks.push(parsed);
         parsed = [];
       });
     });
     const answered = postgresMessages(false, (type) => {
       if (type !== 0x5a) return;
-      unanswered--;
       asks.push(null);
     });
     client.on("data", asked);
@@ -280,7 +311,7 @@ export async function recording(url: string, alter?: (type: number, message: Buf
   return {
     url: at.href,
     count: (text) => sent.split(text).length - 1,
-    trips: () => trips,
+    measureTrips: () => measureTrips(events),
     queries: () => [...queries],
     opened: () => opened,
     most: (pattern) => {

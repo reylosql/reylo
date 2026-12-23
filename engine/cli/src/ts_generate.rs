@@ -3,14 +3,9 @@
 //! bundler and the same TypeScript type renderer (`crate::typescript`) as `reylo analyze`.
 
 use crate::analyze::{Lease, Session, SessionKey, Sessions};
-use crate::ts_drivers::{
-    drivers_problem, geojson_types_problem, installed_drivers, library_problem, normalize_path, package_dir_or_self,
-    relative_posix,
-};
-use crate::ts_module::{
-    compiled_text, define_fn, marks_of, module_definition, module_imports, module_libraries, place, DefinitionNames,
-    ModuleInput,
-};
+use crate::ts_module::{compiled_text, marks_of, module_imports, module_libraries, place, raw_argument, ModuleInput};
+use crate::ts_packages::{geojson_types_problem, library_problem, normalize_path, package_dir_or_self, relative_posix};
+use crate::ts_pieces::{module_statement, FORMAT};
 use crate::typescript::{
     analysis_with_bases, cardinality_type, export_name, full_doc_comment, full_module_types, items, js_string,
     leading_comment, reylo_import, standard_query, statement_after, strip_comments, without_mark, TypeOptions, RESERVED, UNTYPED,
@@ -27,8 +22,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const ANALYSES: u32 = 3;
-/// The checks running at which a database's witness may move before it is no longer read.
-const WITNESS_MOVES: u32 = 3;
 const SCHEMA_TTL: Duration = Duration::from_secs(5);
 
 pub(crate) const USAGE: &str = "Usage: reylo generate:typescript <file.sql | directory | 'glob'> ...
@@ -45,8 +38,7 @@ git ignores, unless the directory named is one of them. A glob in quotes is
 expanded by Reylo.
 
 The module imports reylo's run time and needs no build step or content mapper.
-It takes the drivers the package it is written into, or any other package of its
-workspace, declares, or those js.drivers names in the project file. Exits with 1
+Run its queries on the adapter for your driver, such as reylo/pg. Exits with 1
 when any statement fails, writing nothing.";
 
 /// The first line of the file the generator writes, checked before overwriting an existing file.
@@ -138,12 +130,11 @@ struct Runner {
     warned_unverified: HashSet<String>,
 }
 
-/// A schema read and its witness never outlive the session that read them.
+/// A schema read never outlives the session that read it.
 struct Cached {
     opened: Result<Session, Failure>,
     package: PathBuf,
     schema: Option<(Option<reylo_engine::Schema>, SystemTime)>,
-    witness: Option<Witness>,
 }
 
 impl Runner {
@@ -182,7 +173,7 @@ async fn generate(inputs: &[String], out: &Path, base: &Path, url: Option<&str>)
     let mut runner = Runner::new(base.to_path_buf(), url.map(str::to_string));
     let mut queries: Vec<GeneratedQuery> = Vec::new();
     for (name, file) in &named {
-        match query_of(&mut runner, name, file, base, out).await {
+        match query_of(&mut runner, name, file, base).await {
             Ok(q) => queries.push(q),
             Err(errs) => errors.extend(errs),
         }
@@ -261,7 +252,7 @@ async fn generate(inputs: &[String], out: &Path, base: &Path, url: Option<&str>)
     write_output(out, &text, &relative_posix(base, out))
 }
 
-async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out: &Path) -> Result<GeneratedQuery, Vec<String>> {
+async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path) -> Result<GeneratedQuery, Vec<String>> {
     // The connection the last query analyzed through passes to this one only where this one reads
     // the same database, and back to the runner only from a query that analyzed its statement
     // through it and is written: one that finds its statement cached or reads no database lets it
@@ -279,12 +270,9 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
     // Extract project settings we need before mutably borrowing `runner.sessions`.
     let project_root = project.root.clone();
     let package = project.package.clone();
-    let project_file_path = project.file.clone();
     let project_file_shown = project.file.as_deref().map(|f| relative_posix(base, f)).unwrap_or_else(|| ".reylo.yaml".into());
     let cache_dir = project.home().map_err(|msg| vec![format!("{where_file}: {msg}")])?.join(".cache");
     let options = TypeOptions::new(&project.config);
-    project.need("js.drivers").map_err(|msg| vec![format!("{where_file}: {msg}")])?;
-    let configured_drivers = project.config.js.drivers.clone();
     let strict_params = project.strict_params();
     let sqlcommenter = project.config.sqlcommenter.unwrap_or(true);
     let has_geometry_codec = project.config.js.codecs.geometry.is_some();
@@ -314,12 +302,6 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
             let Some((d, entry)) = offline_any_dialect(&cache_dir, &sql) else {
                 return Err(vec![format!("{where_file}: {missing_url}")]);
             };
-            if let Some(drivers) = &configured_drivers {
-                let raw_yaml = project_file_path.as_deref().and_then(|p| std::fs::read_to_string(p).ok());
-                if let Some(problem) = drivers_problem(drivers, d, &project_file_shown, raw_yaml.as_deref()) {
-                    return Err(vec![format!("{where_file}: {problem}")]);
-                }
-            }
             warn_unverified(&mut runner.warned_unverified, "no database URL is set", &project_root, &cache_dir, &entry);
             (d, entry["analysis"].clone())
         }
@@ -333,13 +315,6 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
                     return Err(vec![format!("{where_file}: Cannot read the SQLite URL {url} ({url_source}): {why}.")]);
                 }
             }
-            // Validate `js.drivers` if declared.
-            if let Some(drivers) = &configured_drivers {
-                let raw_yaml = project_file_path.as_deref().and_then(|p| std::fs::read_to_string(p).ok());
-                if let Some(problem) = drivers_problem(drivers, dialect, &project_file_shown, raw_yaml.as_deref()) {
-                    return Err(vec![format!("{where_file}: {problem}")]);
-                }
-            }
             let session_key = SessionKey::new(url.clone(), dialect, &url_base, project, given);
             // Another database's connection is let go before this one's session opens.
             let mut lease = carried.take().filter(|(leased, _)| *leased == session_key).map_or_else(Lease::default, |(_, lease)| lease);
@@ -351,14 +326,13 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
                         opened = Session::open(dialect, &fresh, &url_base, &package).await;
                     }
                 }
-                Cached { opened, package: package.clone(), schema: None, witness: None }
+                Cached { opened, package: package.clone(), schema: None }
             }).await;
             // Share the connection, not the previous package's permission to read its disk
             // cache without a fresh fingerprint. The schema may have changed in between.
             if cached.package != package {
                 cached.package = package;
                 cached.schema = None;
-                cached.witness = None;
                 if let Ok(session) = &mut cached.opened {
                     session.forget();
                 }
@@ -417,7 +391,7 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
                                         Ok((mut a, kept, after, again)) => {
                                             if a.diagnostics.is_empty() {
                                                 if let Ok(planned) = session.scans(&sql, &a, &mut lease).await {
-                                                    reylo_engine::scans::note(&mut a, &planned.scans, dialect.title());
+                                                    planned.note(&mut a, dialect.title());
                                                 }
                                             }
                                             let val = serde_json::to_value(&a).unwrap_or(Value::Null);
@@ -427,16 +401,7 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
                                             let now_schema = if dialect == Dialect::Clickhouse {
                                                 after.map(|fp| reylo_engine::Schema { fingerprint: fp, stamp: None }).or_else(|| live_schema.clone())
                                             } else if live_schema.is_some() {
-                                                let known = cached.witness.take();
-                                                let seen = if Witness::asked(known.as_ref()) { session.witness(&url).await } else { None };
-                                                if let Some(held) = Witness::held(known.as_ref(), seen.as_deref()) {
-                                                    cached.witness = Some(held);
-                                                    live_schema.clone()
-                                                } else {
-                                                    let read = session.schema(&mut lease).await.ok();
-                                                    cached.witness = Some(Witness::after(known, seen, read.is_some()));
-                                                    read
-                                                }
+                                                session.schema(&mut lease).await.ok()
                                             } else {
                                                 None
                                             };
@@ -539,7 +504,6 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
     let compiled = compiled_text(&analysis);
     let marks = marks_of(&analysis, &compiled, dialect);
     let source = relative_posix(&project_root, file);
-    let drivers = installed_drivers(dialect, Some(out), Some(dir), configured_drivers.as_deref(), true);
     let input = ModuleInput {
         analysis: &analysis,
         raw: &sql,
@@ -550,7 +514,6 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
         codecs: &options.codecs,
         sqlcommenter,
         allow_nested_arrays: options.allow_nested_arrays,
-        drivers: drivers.as_deref(),
     };
     let libs = module_libraries(&input);
     for lib in &libs {
@@ -573,14 +536,8 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
         return Err(types.diagnostics.iter().map(|d| format!("{where_file}:{}: {}", place(&sql, d.start), d.message)).collect());
     }
 
-    let mi = module_imports(&input);
-    let def_names = DefinitionNames {
-        raw: js_string(&sql),
-        sql: js_string(&compiled),
-        params: json!(params).to_string(),
-        piece_prefix: "reylo.",
-    };
-    let definition = module_definition(&input, &def_names, true);
+    let (statement, _) = module_statement(&input, &js_string(&compiled), "reylo.", true);
+    let raw = raw_argument(&input, &js_string(&sql));
     let standard = standard_query(types.columns.as_deref(), analysis["ordered"].as_bool() == Some(true));
     let count = cardinality_type(types.cardinality.as_deref());
     let mut query_type_lines = vec![
@@ -614,7 +571,7 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
     );
 
     let mut export_lines = vec![
-        format!("{doc}export const {name} = /* @__PURE__ */ reylo.{}({definition}) as {query_type};", define_fn(dialect)),
+        format!("{doc}export const {name} = /* @__PURE__ */ reylo.query({FORMAT}, {statement}{raw}) as {query_type};"),
         format!("export declare namespace {name} {{"),
         format!("  type Params = {};", indent(&types.params)),
         format!("  type Row = {};", indent(&types.row)),
@@ -635,53 +592,10 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
     Ok(GeneratedQuery {
         text: export_lines.join("\n"),
         types: type_list,
-        imports: mi.imports,
+        imports: module_imports(&libs),
         libraries: libs,
         geojson,
     })
-}
-
-/// What is known of a database's witness ([`Session::witness`]).
-#[derive(Clone, Debug, PartialEq)]
-enum Witness {
-    /// None read yet: the next check of an analysis reads one before its read of the schema.
-    Wanted,
-    /// The witness read just before the last read of the schema, and at how many checks running it
-    /// had moved.
-    Read(String, u32),
-    /// The database gives none, and is not asked again.
-    None,
-}
-
-impl Witness {
-    /// Whether a check after an analysis reads a witness first. A database's first check is a read of
-    /// the schema alone: a witness pays only from the second on.
-    fn asked(known: Option<&Witness>) -> bool {
-        matches!(known, Some(Witness::Wanted | Witness::Read(..)))
-    }
-
-    /// What is known where the witness just read, `seen`, is the one read just before the last read
-    /// of the schema, which then holds with no other read; `None` where the schema must be read.
-    fn held(known: Option<&Witness>, seen: Option<&str>) -> Option<Witness> {
-        match (known, seen) {
-            (Some(Witness::Read(kept, _)), Some(seen)) if kept == seen => Some(Witness::Read(seen.to_string(), 0)),
-            _ => None,
-        }
-    }
-
-    /// What is known after a read of the schema just after the witness `seen` was read, where `read`
-    /// says whether the schema's read succeeded. One that moves at every check, as on a busy server,
-    /// costs a round trip for nothing, and is not read again once it has moved at `WITNESS_MOVES`.
-    fn after(known: Option<Witness>, seen: Option<String>, read: bool) -> Witness {
-        match (known, seen) {
-            (None, _) => Witness::Wanted,
-            (Some(Witness::None), _) | (Some(_), None) => Witness::None,
-            (Some(_), Some(_)) if !read => Witness::Wanted,
-            (Some(Witness::Read(_, moved)), Some(_)) if moved + 1 >= WITNESS_MOVES => Witness::None,
-            (Some(Witness::Read(_, moved)), Some(seen)) => Witness::Read(seen, moved + 1),
-            (Some(Witness::Wanted), Some(seen)) => Witness::Read(seen, 0),
-        }
-    }
 }
 
 fn indent(ty: &str) -> String {
@@ -1030,17 +944,16 @@ mod tests {
                 let statements = ["select * from t where id > 0", "select * from x", "select * from t where id > 1"];
                 let file = |dir: &Path, n: usize| dir.join("q").join(format!("s{n}.sql"));
                 let dir = test_project(&root, &format!("{}-between", dialect.name()), &statements);
-                let out = dir.join("query.ts");
                 let mut runner = Runner::new(dir.clone(), Some(url.clone()));
                 let fingerprint = async |runner: &mut Runner| runner.sessions.values_mut().next().unwrap().opened.as_mut().unwrap().schema(&mut Lease::default()).await.unwrap().fingerprint;
-                assert!(query_of(&mut runner, "s0", &file(&dir, 0), &dir, &out).await.is_ok(), "{dialect:?}");
+                assert!(query_of(&mut runner, "s0", &file(&dir, 0), &dir).await.is_ok(), "{dialect:?}");
                 let before = fingerprint(&mut runner).await;
                 db.exec("create table x (b integer)").await.unwrap();
                 let with_x = fingerprint(&mut runner).await;
-                let read = query_of(&mut runner, "s1", &file(&dir, 1), &dir, &out).await;
+                let read = query_of(&mut runner, "s1", &file(&dir, 1), &dir).await;
                 assert!(read.is_ok(), "{dialect:?}: {:?}", read.err());
                 db.exec("drop table x").await.unwrap();
-                assert!(query_of(&mut runner, "s2", &file(&dir, 2), &dir, &out).await.is_ok(), "{dialect:?}");
+                assert!(query_of(&mut runner, "s2", &file(&dir, 2), &dir).await.is_ok(), "{dialect:?}");
                 assert_eq!(fingerprint(&mut runner).await, before, "{dialect:?}: the schema is the one before");
                 // Each statement's entry is under the schema it read: the second's under the one with x.
                 let entry = |sql: &str| {
@@ -1057,7 +970,7 @@ mod tests {
                 let mut results = Vec::new();
                 for project in [&dir, &clean] {
                     let mut later = Runner::new(project.clone(), Some(url.clone()));
-                    results.push(query_of(&mut later, "s1", &file(project, 1), project, &project.join("query.ts")).await.map(|q| q.text).map_err(|e| e.join("\n")));
+                    results.push(query_of(&mut later, "s1", &file(project, 1), project).await.map(|q| q.text).map_err(|e| e.join("\n")));
                 }
                 assert!(results[0].is_err(), "{dialect:?}: {:?}", results[0]);
                 assert_eq!(results[0], results[1], "{dialect:?}");
@@ -1065,9 +978,9 @@ mod tests {
                 // first package's cached answer when it enters that package after t is gone.
                 let peer = test_project(&root, &format!("{}-peer", dialect.name()), &statements);
                 let mut shared = Runner::new(root.clone(), Some(url.clone()));
-                query_of(&mut shared, "s0", &file(&peer, 0), &root, &out).await.unwrap();
+                query_of(&mut shared, "s0", &file(&peer, 0), &root).await.unwrap();
                 db.exec("drop table t").await.unwrap();
-                assert!(query_of(&mut shared, "s0", &file(&dir, 0), &root, &out).await.is_err(), "{dialect:?}: reused a stale answer across packages");
+                assert!(query_of(&mut shared, "s0", &file(&dir, 0), &root).await.is_err(), "{dialect:?}: reused a stale answer across packages");
                 drop((runner, shared, db));
                 if let Some((server, name)) = server {
                     let force = if dialect == Dialect::Postgres { " with (force)" } else { "" };
@@ -1107,9 +1020,9 @@ mod tests {
             for two in [0..2, 2..4] {
                 for (url, [run, alone]) in &projects {
                     for n in two.clone() {
-                        let written = query_of(&mut runner, &format!("s{n}"), &file(run, n), &root, &root.join("query.ts")).await.map(|q| q.text);
+                        let written = query_of(&mut runner, &format!("s{n}"), &file(run, n), &root).await.map(|q| q.text);
                         assert_eq!(runner.lease.is_none(), written.is_err(), "{url}: {}", statements[n]);
-                        let wanted = query_of(&mut Runner::new(root.clone(), None), &format!("s{n}"), &file(alone, n), &root, &root.join("query.ts")).await.map(|q| q.text);
+                        let wanted = query_of(&mut Runner::new(root.clone(), None), &format!("s{n}"), &file(alone, n), &root).await.map(|q| q.text);
                         // An error names its file, in the project of its own.
                         let wanted = wanted.map_err(|errors| errors.into_iter().map(|e| e.replace("-alone/", "-run/")).collect::<Vec<_>>());
                         assert_eq!(written, wanted, "{url}: {}", statements[n]);
@@ -1142,7 +1055,6 @@ mod tests {
         let statements: Vec<&str> = statements.iter().map(String::as_str).collect();
         let dir = test_project(&root, "carried", &statements);
         let file = |n: usize| dir.join("q").join(format!("s{n}.sql"));
-        let out = dir.join("query.ts");
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
             let Db::Sqlite(app) = Db::connect(&url, &root).await.unwrap() else { unreachable!() };
@@ -1152,7 +1064,7 @@ mod tests {
             // done: only the one carried from the first counts to the last.
             let mut runner = Runner::new(dir.clone(), Some(url.clone()));
             for n in 0..statements.len() {
-                assert!(query_of(&mut runner, &format!("s{n}"), &file(n), &dir, &out).await.is_ok());
+                assert!(query_of(&mut runner, &format!("s{n}"), &file(n), &dir).await.is_ok());
                 assert_eq!(free(&url, &root).await, (n + 1) % reylo_engine::WINDOW == 0, "{n}");
             }
             drop(runner);
@@ -1165,52 +1077,21 @@ mod tests {
             let unread = dir.join("q").join("unread.sql");
             std::fs::write(&unread, [0xff, 0xfe]).unwrap();
             let mut runner = Runner::new(dir.clone(), Some(url.clone()));
-            assert!(query_of(&mut runner, "s0", &file(0), &dir, &out).await.is_ok());
+            assert!(query_of(&mut runner, "s0", &file(0), &dir).await.is_ok());
             assert!(!free(&url, &root).await, "the edited query's connection is kept for the next");
-            assert!(query_of(&mut runner, "unread", &unread, &dir, &out).await.is_err());
+            assert!(query_of(&mut runner, "unread", &unread, &dir).await.is_err());
             assert!(runner.lease.is_none() && free(&url, &root).await, "a file that can't be read lets the connection go");
-            assert!(query_of(&mut runner, "s1", &file(1), &dir, &out).await.is_ok());
+            assert!(query_of(&mut runner, "s1", &file(1), &dir).await.is_ok());
             assert!(!free(&url, &root).await);
-            assert!(query_of(&mut runner, "s2", &file(2), &dir, &out).await.is_err());
+            assert!(query_of(&mut runner, "s2", &file(2), &dir).await.is_err());
             assert!(runner.lease.is_none() && free(&url, &root).await, "a statement SQLite refuses lets the connection go");
-            assert!(query_of(&mut runner, "s3", &file(3), &dir, &out).await.is_ok());
+            assert!(query_of(&mut runner, "s3", &file(3), &dir).await.is_ok());
             assert!(!free(&url, &root).await);
             for n in 4..statements.len() {
-                assert!(query_of(&mut runner, &format!("s{n}"), &file(n), &dir, &out).await.is_ok());
+                assert!(query_of(&mut runner, &format!("s{n}"), &file(n), &dir).await.is_ok());
                 assert!(runner.lease.is_none() && free(&url, &root).await, "{n}: a cached query lets the connection go");
             }
         });
         std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    /// A witness is first read at a database's second check; an unchanged one stands for the read of
-    /// the schema and starts its count of moves again; one that moved calls for the read, and after
-    /// three moves running, or none given, the schema is read at every check, as before.
-    #[test]
-    fn a_witness_skips_a_read_only_while_it_is_unchanged() {
-        let read = |w: &str, moved| Witness::Read(w.to_string(), moved);
-        assert!(!Witness::asked(None));
-        assert_eq!(Witness::after(None, None, true), Witness::Wanted);
-        assert_eq!(Witness::after(None, None, false), Witness::Wanted);
-        assert!(Witness::asked(Some(&Witness::Wanted)));
-        assert_eq!(Witness::held(Some(&Witness::Wanted), Some("w")), None);
-        assert_eq!(Witness::after(Some(Witness::Wanted), Some("w".into()), true), read("w", 0));
-        assert_eq!(Witness::after(Some(Witness::Wanted), Some("w".into()), false), Witness::Wanted);
-        assert_eq!(Witness::after(Some(Witness::Wanted), None, true), Witness::None);
-        // Unchanged: the read is skipped and the count of moves starts again.
-        assert!(Witness::asked(Some(&read("w", 2))));
-        assert_eq!(Witness::held(Some(&read("w", 2)), Some("w")), Some(read("w", 0)));
-        // Changed: the schema is read, and the new witness kept.
-        assert_eq!(Witness::held(Some(&read("w", 0)), Some("v")), None);
-        assert_eq!(Witness::after(Some(read("w", 0)), Some("v".into()), true), read("v", 1));
-        assert_eq!(Witness::after(Some(read("v", 1)), Some("u".into()), true), read("u", 2));
-        assert_eq!(Witness::after(Some(read("u", 2)), Some("t".into()), true), Witness::None);
-        assert_eq!(Witness::after(Some(read("w", 2)), Some("v".into()), false), Witness::Wanted);
-        assert_eq!(Witness::held(Some(&read("w", 0)), None), None);
-        assert_eq!(Witness::after(Some(read("w", 0)), None, true), Witness::None);
-        // None given: never asked again, and nothing stands for a read.
-        assert!(!Witness::asked(Some(&Witness::None)));
-        assert_eq!(Witness::held(Some(&Witness::None), None), None);
-        assert_eq!(Witness::after(Some(Witness::None), None, true), Witness::None);
     }
 }

@@ -32,7 +32,7 @@ outer_join.sql: many () -> { doc: json [int32, string?, number(decimal)?, boolea
 param_cast.sql: many (amount: decimal, flag: int32) -> { doc: json [number(decimal)?, int64?] }
 params.sql: at_most_one (item: varchar, n: int32) -> { doc: json [string?, (int64 | number(double) | number(decimal))?, number(decimal)] }
 rollup_column.sql: many () -> { doc: json [string?, int64?] }
-rollup_fallback.sql: many () -> { doc: json? }
+rollup_fallback.sql: many () -> { doc: json [string?] | never[]? }
 rollup_key.sql: many () -> { doc: json [string?, number(decimal)?]? }
 rollup_truth_aggregated.sql: many () -> { doc: json [boolean][]? }
 rollup_truth_not_key.sql: many () -> { doc: json [(boolean | int64)?]? }

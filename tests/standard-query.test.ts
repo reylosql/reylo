@@ -7,14 +7,15 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { Session } from "../src/analyze.ts";
-import { defineQuery, defineSqlserverQuery, type Query } from "../src/index.ts";
+import { defineQuery, type Query } from "../src/index.ts";
 import { sqlModule } from "../src/loader.ts";
 import { rowOf, rowSource, type RowBuilder } from "../src/row.ts";
 import { columnKind, kindType, ParameterError } from "../src/values.ts";
 import type { EngineType } from "../src/engine-type.ts";
 import type { StandardQueryV1 } from "../src/standard-query.ts";
-import type { Dialect } from "../src/execute.ts";
-import { closeSessions, declarations, DRIVERS, handWritten, PG, pgLive, INDEX, MODULE, transform } from "./helpers.ts";
+import type { Dialect } from "../src/definition.ts";
+import { closeSessions, declarations, DRIVERS, handWritten, PG, pgLive, MODULE, transform } from "./helpers.ts";
+import { on, type AnyQuery } from "./run.ts";
 
 // Every import is a Standard Query: `~standard.query` holds the statement, its database, and the
 // two mappings a driver calls, `encode` (the input to the values it binds, each in the database's
@@ -46,7 +47,7 @@ test("postgres: the statement, its database, and each value as the text the serv
   const q = users["~standard"].query;
   assert.equal(q.dialect, "postgres");
   assert.equal(q.text, users.sql);
-  assert.deepEqual(q.encode({ id: 7, tags: [1, 2], doc: { a: [1] }, bytes: new Uint8Array([0, 255]), flag: true }), ["7", '{"1","2"}', '{"a":[1]}', "\\x00ff", "t"]);
+  assert.deepEqual(q.encode({ id: 7, tags: [1, 2], doc: { a: [1] }, bytes: new Uint8Array([0, 255]), flag: true }), ["7", '{"1","2"}', '{"a":[1]}', "\\x00ff", "true"]);
   // A key left out binds NULL, as `.run()` binds it; one the statement takes no null for is refused.
   assert.deepEqual(users["~standard"].query.encode({ id: 7 }), ["7", null, null, null, null]);
   assert.throws(() => q.encode({ tags: [1] }), (e) => e instanceof ParameterError && /"id" is missing/.test(e.message));
@@ -73,7 +74,7 @@ test("postgres: decode gives each value its kind, and the output its cardinality
 });
 
 test("sqlserver: decode parses a document the statement built, as .run() does", () => {
-  const q = defineSqlserverQuery<{}, { doc: unknown }, "one">({ sql: "select (select 1 as id for json path) as doc", params: [], columns: [["doc", "json"]], cardinality: "one" });
+  const q = defineQuery<{}, { doc: unknown }, "one", "sqlserver">({ dialect: "sqlserver", sql: "select (select 1 as id for json path) as doc", params: [], columns: [["doc", "json"]], cardinality: "one" });
   assert.deepEqual(q["~standard"].query.decode([['[{"id":1}]']]), { doc: [{ id: 1 }] });
   assert.deepEqual(q["~standard"].query.decode([[null]]), { doc: null });
 });
@@ -282,8 +283,8 @@ test("mysql: a GEOMETRY is its bytes through decode, as .run() gives it, and a d
   assert.deepEqual(q.decode([[null]]), { p: null });
   // mysql2's `{ x, y }`, its array of points for a LINESTRING, and mariadb's GeoJSON are no raw MySQL value.
   for (const parsed of [{ x: 1, y: 2 }, [{ x: 1, y: 2 }], { type: "Point", coordinates: [1, 2] }]) {
-    assert.throws(() => q.decode([[parsed as never]]), /Column "p" holds an (object|array), which is no raw MySQL value: a GEOMETRY's raw value is its bytes/);
-    assert.throws(() => q.columns![0]!.decode(parsed as never), /no raw MySQL value/);
+    assert.throws(() => q.decode([[parsed as never]]), /Column "p" holds a GEOMETRY its driver parsed: its raw value is its bytes/);
+    assert.throws(() => q.columns![0]!.decode(parsed as never), /its raw value is its bytes/);
   }
   // A column of no known type, such as JSON a placeholder reaches, takes whatever the driver gives, a parsed document included.
   const any = defineQuery({ dialect: "mysql", sql: "select coalesce(doc->'$.a', ?) as a from t", params: [], columns: [["a", "unknown"]] })["~standard"].query;
@@ -337,8 +338,8 @@ test("sqlite: node:sqlite runs a built import as a Standard Query, with its own 
     statement.setReturnArrays(true);
     statement.setReadBigInts(true);
     const input = { ok: true, min: 1 };
-    const output = sq.decode(statement.all(...sq.encode(input)) as unknown as unknown[][]);
-    assert.deepEqual(output, await query.run(conn, input));
+    const output = sq.decode(statement.all(...(sq.encode(input) as never[])) as unknown as unknown[][]);
+    assert.deepEqual(output, await on(conn).run(query, input));
     assert.deepEqual(output, [
       { id: 1, name: "ada", ok: true, big: 9007199254740993n, data: new Uint8Array([0, 255]) },
       { id: 2, name: "bob", ok: false, big: null, data: null },
@@ -376,7 +377,7 @@ test("postgres: pg runs a built import as a Standard Query, with every parser of
     const sq = query["~standard"].query;
     const raw = await pool.query({ text: sq.text, values: sq.encode(input), rowMode: "array", types: { getTypeParser: () => (x: string) => x } });
     const output = sq.decode(raw.rows);
-    assert.deepEqual(output, await query.run(pool, input));
+    assert.deepEqual(output, await on(pool).run(query, input));
     assert.deepEqual(output, [{ id: 9007199254740993n, at: "2026-10-22T14:46:00.123456Z", tags: [1, 2], doc: { a: 1 }, amount: "12345678901234567890.5" }]);
     // The result key: the primary key identifies each row; a statement of one row at most, which its
     // cardinality says, and one whose rows nothing identifies have none.
@@ -415,12 +416,12 @@ test("postgres: a built import's columns decode the types the database created a
     const sql = "select id, mood, moods, prefs, history, at, big from notes order by id";
     const query = await built(root, "notes", sql);
     const sq = query["~standard"].query;
-    assert.deepEqual(sq.columns.map((c: { name: string }) => c.name), ["id", "mood", "moods", "prefs", "history", "at", "big"]);
+    assert.deepEqual(sq.columns!.map((c: { name: string }) => c.name), ["id", "mood", "moods", "prefs", "history", "at", "big"]);
     // The server's own text, every parser off: decode, and the same rows through each column's decoder.
     const raw = (await pool.query({ text: sq.text, values: sq.encode({}), rowMode: "array", types: { getTypeParser: () => (x: string) => x } })).rows;
     const decoded = sq.decode(raw);
     assert.deepStrictEqual(sq.output(throughColumns(sq, raw)), decoded);
-    assert.deepEqual(decoded, await query.run(pool));
+    assert.deepEqual(decoded, await on(pool).run(query));
     assert.deepEqual(decoded, [
       { id: 1, mood: "happy", moods: ["happy", null, "sad"], prefs: { a: "1", "b c": null }, history: [{ x: "y" }, null], at: "2026-10-22T12:46:00.500000Z", big: 9007199254740993n },
       { id: 2, mood: "sad", moods: null, prefs: null, history: null, at: "1883-11-18T19:52:58.000000Z", big: null },
@@ -451,7 +452,7 @@ test("postgres: a built import's columns decode the types the database created a
 });
 
 /** A module built for `sql` in `root` and imported. */
-async function built(root: string, name: string, sql: string) {
+async function built(root: string, name: string, sql: string): Promise<AnyQuery> {
   const file = join(root, `${name}.sql`);
   writeFileSync(file, sql);
   const { code } = await sqlModule(file, sql);
@@ -463,8 +464,8 @@ async function built(root: string, name: string, sql: string) {
 test("a Standard Query holds a Postgres array column to one dimension, as .run() does", () => {
   const q = defineQuery<{}, { tags: (number | null)[] | null }, "many", "postgres">({ dialect: "postgres", sql: "select tags from posts", params: [], columns: [["tags", "int[]"]], cardinality: "many" })["~standard"].query;
   assert.deepEqual(q.decode([["{1,NULL}"], [null]]), [{ tags: [1, null] }, { tags: null }]);
-  assert.throws(() => q.decode([["{{1,2},{3,4}}"]]), /^TypeError: Column "tags" holds an array of 2 dimensions, and its type has one:/);
-  assert.throws(() => q.columns![0]!.decode("{{1}}"), /Column "tags" holds an array of 2 dimensions/);
+  assert.throws(() => q.decode([["{{1,2},{3,4}}"]]), /^TypeError: Column "tags" holds an array of more than one dimension, and its type has one:/);
+  assert.throws(() => q.columns![0]!.decode("{{1}}"), /Column "tags" holds an array of more than one dimension/);
   const nesting = defineQuery<{}, { tags: (number | null)[] | null }, "many", "postgres">({ dialect: "postgres", sql: "select tags from posts", params: [], columns: [["tags", "int[]"]], cardinality: "many", nestedArrays: true })["~standard"].query;
   assert.deepEqual(nesting.decode([["{{1,2},{3,4}}"]]), [{ tags: [[1, 2], [3, 4]] }]);
   // And a row value's array field, of the last column of its name, which the row holds.
@@ -481,7 +482,7 @@ test("a Standard Query holds a Postgres array column to one dimension, as .run()
   for (const nestedArrays of [false, true]) {
     const docs = defineQuery<{}, { docs: unknown }, "many", "postgres">({ dialect: "postgres", sql: "select docs from t", params: [], columns: [["docs", "json[]"]], cardinality: "many", nestedArrays })["~standard"].query;
     assert.deepEqual(docs.decode([['{"[1,2]","[3,4]"}']]), [{ docs: [[1, 2], [3, 4]] }]);
-    // allow_nested_arrays is no way out for an array of JSON, so the error offers only to_jsonb.
-    assert.throws(() => docs.decode([["{{1,2},{3,4}}"]]), /^TypeError: Column "docs" holds an array of 2 dimensions, and its type has one: .* Select to_jsonb\(docs\) to read it as JSON\.$/);
+    // allow_nested_arrays is no way out for an array of JSON, and the error says so.
+    assert.throws(() => docs.decode([["{{1,2},{3,4}}"]]), /^TypeError: Column "docs" holds an array of more than one dimension, and its type has one: .* Select to_jsonb\("docs"\) to read it as JSON, or, unless it holds JSON, set allow_nested_arrays: true/);
   }
 });

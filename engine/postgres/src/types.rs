@@ -37,6 +37,10 @@ pub struct DescribedColumn {
     /// ([`crate::schema_type`]): its values are those, as [`Type::Json`]'s `schema` says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document: Option<serde_json::Value>,
+    /// Whether that schema rests on a read, of the statement's or of a view's it reads, at a key a
+    /// server may not read as it is written ([`crate::infer::json_read`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub document_unsure: bool,
     /// For a bare read of a float or `numeric` column, the non-finite values a CHECK keeps out of
     /// it (`price < 1e9` keeps out NaN and infinity): its type holds those no more.
     #[serde(default, skip_serializing_if = "NonFinite::is_none")]

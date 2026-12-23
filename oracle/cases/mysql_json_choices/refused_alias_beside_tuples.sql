@@ -1,0 +1,1 @@
+select tag as k, if(id > 1, json_object('a', concat((select k), '!')), json_array(id)) as doc, json_object('o', tag) as o1, json_array(tag, 1) as a1, json_array(tag, 2) as a2, json_array(tag, 3) as a3, json_array(tag, 4) as a4, json_array(tag, 5) as a5, json_array(tag, 6) as a6, json_array(tag, 7) as a7, json_array(tag, 8) as a8, json_array(tag, 9) as a9 from entries

@@ -25,8 +25,12 @@ pub(crate) use declared::{path_set, quote_ident};
 pub async fn declare(db: &mut Db, schema: &mut Schema, sql: &str) -> Result<(), Error> {
     let rows = db.rows("select format('%s', array_to_json(current_schemas(false))) as path").await?;
     let path: Vec<String> = rows.first().and_then(|r| serde_json::from_str(r.text("path")).ok()).unwrap_or_default();
-    let found = declared::read(schema, sql, &path);
+    let grammar = if db.is_dsql() { crate::dsql::as_postgres(sql).into() } else { std::borrow::Cow::Borrowed(sql) };
+    let found = declared::read(schema, sql, &grammar, &path);
     declared::apply(schema, &found);
+    if db.is_dsql() {
+        add_needs(schema, found.needs);
+    }
     // An index whose partitions' indexes are attached to it is made on its table alone, as the
     // server renders it, whatever the file wrote: each of those is made and attached on its own.
     for o in schema.objects.values_mut() {
@@ -38,6 +42,18 @@ pub async fn declare(db: &mut Db, schema: &mut Schema, sql: &str) -> Result<(), 
         }
     }
     Ok(())
+}
+
+/// Has each object depend on what its statement needs, on Aurora DSQL: it checks a SQL function's body
+/// as the function is made, as Postgres does, and refuses the setting that puts the check off, and it
+/// takes a new table's foreign keys only in its `create table`.
+fn add_needs(schema: &mut Schema, needs: BTreeMap<String, BTreeSet<String>>) {
+    for (id, needs) in needs {
+        let needs: Vec<String> = needs.into_iter().filter(|n| schema.objects.contains_key(n)).collect();
+        if let Some(object) = schema.objects.get_mut(&id) {
+            object.deps.extend(needs);
+        }
+    }
 }
 
 /// Writes `statements` as a person writes `schema.sql`: words in lowercase, and names in the first
@@ -1655,6 +1671,7 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
             def: format!("{} {}", r.text("def"), r.text("enabled")),
             create: [Some(r.text("def").to_string()), enabled].into_iter().flatten().collect(),
             drop: vec![format!("drop trigger {name} on {rel}")],
+            change: if db.is_dsql() { Change::Alter { blocks: false } } else { Change::default() },
             ..Object::default()
         });
     }
@@ -4870,6 +4887,8 @@ impl Alterer for PostgresAlterer {
     /// operators it calls, but the server records none of what it calls (a `begin atomic` body
     /// aside), so where the plan makes those too it can't put them first. Its bodies are checked when
     /// they run instead, as pg_dump makes them; the replay of schema.sql has already run each one.
+    /// Aurora DSQL refuses the setting that puts the check off, so there the order holds instead
+    /// ([`add_needs`]).
     fn finish(&self, statements: &mut Vec<String>) {
         static ROUTINE: std::sync::LazyLock<regex::Regex> =
             std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)^create\s+(or\s+replace\s+)?(function|procedure|operator)\b").expect("a valid pattern"));
@@ -4891,7 +4910,7 @@ impl Alterer for PostgresAlterer {
         let checked = |s: &String| ROUTINE.is_match(s) && SQL_BODY.is_match(s) && !s.to_ascii_lowercase().contains("begin atomic");
         // One alone may read what the plan drops later or never makes (a table `schema.sql` dropped
         // after it), which the server checked as `schema.sql` ran.
-        if !statements.iter().any(checked) {
+        if self.dsql || !statements.iter().any(checked) {
             return;
         }
         statements.insert(0, "set check_function_bodies = off".into());
@@ -6095,6 +6114,39 @@ impl Alterer for PostgresAlterer {
                     _ => format!("alter event trigger {name} enable"),
                 }])
             }
+            // Dropping a trigger to make it again would leave a DSQL commit with none, and the rows
+            // written then would miss it. A constraint trigger has no create or replace.
+            Kind::Trigger if self.dsql => {
+                let ((a, was), (b, enabled)) = (bare(&from.def).rsplit_once(' ')?, bare(&to.def).rsplit_once(' ')?);
+                // A function its WHEN calls that takes another signature can stand beside the old one, where
+                // the call fits both, only once the trigger lets the old one go.
+                let (gone, come) = (|f: &&String| !to.deps.contains(*f), |f: &&String| !from.deps.contains(*f));
+                let name = |f: &String| f.strip_prefix("function ").and_then(|f| f.split('(').next()).map(String::from);
+                if from.deps.iter().filter(gone).filter_map(name).any(|f| to.deps.iter().filter(come).filter_map(name).any(|g| f == g)) {
+                    return None;
+                }
+                let mut out = Vec::new();
+                if a != b {
+                    a.strip_prefix("CREATE TRIGGER ")?;
+                    out.push(format!("CREATE OR REPLACE TRIGGER {}", b.strip_prefix("CREATE TRIGGER ")?));
+                }
+                // One replaced fires as a new one does, whatever it did before.
+                if enabled != if a == b { was } else { "O" } {
+                    let rest = to.id.strip_prefix("trigger ")?;
+                    let name = super::last_written(rest);
+                    let table = rest.strip_suffix(name.as_str())?.strip_suffix('.')?;
+                    out.push(format!(
+                        "alter table {table} {} trigger {name}",
+                        match enabled {
+                            "D" => "disable",
+                            "R" => "enable replica",
+                            "A" => "enable always",
+                            _ => "enable",
+                        }
+                    ));
+                }
+                Some(out)
+            }
             Kind::Rule => {
                 // Only whether it fires changes in place.
                 let (Some((a, _)), Some((b, enabled))) = (bare(&from.def).rsplit_once(' '), bare(&to.def).rsplit_once(' ')) else { return None };
@@ -6445,6 +6497,126 @@ mod tests {
             assert_eq!(crate::dsql::plan(&sql), [r#"alter table async public.t validate constraint "c.name""#]);
             assert_eq!(alterer.alter(&new, &old), None);
             assert_eq!(alterer.alter(&old, &constraint("CHECK ((n > 1))")), None);
+        }
+    }
+
+    #[test]
+    fn dsql_changes_a_trigger_without_dropping_it() {
+        let alterer = |dsql| PostgresAlterer { version: 160000, assignment: BTreeSet::new(), strings: BTreeSet::new(), explicit: BTreeSet::new(), types: Default::default(), constraints: Default::default(), dsql };
+        let trigger = |def: &str| Object { id: r#"trigger public.t."a.b""#.into(), kind: Some(Kind::Trigger), def: def.into(), ..Object::default() };
+        let alter = |from: &str, to: &str| alterer(true).alter(&trigger(from), &trigger(to));
+        let (insert, update) = (r#"CREATE TRIGGER "a.b" BEFORE INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION f()"#, r#"CREATE TRIGGER "a.b" BEFORE UPDATE ON public.t FOR EACH ROW EXECUTE FUNCTION f()"#);
+        let replaced = update.replacen("CREATE", "CREATE OR REPLACE", 1);
+        let set = |how: &str| format!(r#"alter table public.t {how} trigger "a.b""#);
+        assert_eq!(alter(&format!("{insert} O"), &format!("{update} O")), Some(vec![replaced.clone()]));
+        // One off before is on once it's replaced, so only the target's own setting is written.
+        assert_eq!(alter(&format!("{insert} D"), &format!("{update} O")), Some(vec![replaced.clone()]));
+        assert_eq!(alter(&format!("{insert} D"), &format!("{update} D")), Some(vec![replaced, set("disable")]));
+        for (from, to, how) in [("O", "D", "disable"), ("D", "O", "enable"), ("O", "A", "enable always"), ("A", "R", "enable replica")] {
+            assert_eq!(alter(&format!("{insert} {from}"), &format!("{insert} {to}")), Some(vec![set(how)]));
+        }
+        // One whose condition calls a function under another signature is made again, and one that runs
+        // another function isn't.
+        let calling = |def: &str, function: &str| Object { deps: [format!("function public.{function}")].into_iter().collect(), ..trigger(&format!("{def} O{CALLS}public.{function}")) };
+        assert_eq!(alterer(true).alter(&calling(insert, "g(integer)"), &calling(insert, "g(bigint)")), None);
+        assert_eq!(alterer(true).alter(&calling(insert, "f()"), &calling(update, "h()")), Some(vec![update.replacen("CREATE", "CREATE OR REPLACE", 1)]));
+        // Neither a constraint trigger, nor one that becomes or was one, can be replaced.
+        let constraint = r#"CREATE CONSTRAINT TRIGGER "a.b" AFTER INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION f()"#;
+        for (from, to) in [(constraint, update), (insert, constraint), (constraint, &constraint.replace("INSERT", "UPDATE"))] {
+            assert_eq!(alter(&format!("{from} O"), &format!("{to} O")), None);
+        }
+        assert_eq!(alter(&format!("{constraint} O"), &format!("{constraint} D")), Some(vec![set("disable")]));
+        assert_eq!(alterer(false).alter(&trigger(&format!("{insert} O")), &trigger(&format!("{update} O"))), None);
+    }
+
+    /// Each schema as Aurora DSQL's plan makes it, in a database that checks each body as its function
+    /// is made, on the server `REYLO_TEST_PG` names, and skipped without it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn dsql_makes_each_object_after_what_its_statement_needs() {
+        let Ok(url) = std::env::var("REYLO_TEST_PG") else { return };
+        let mut admin = Db::Postgres(crate::db::open_postgres(&url).await.unwrap(), false);
+        let names = ["declared", "planned"].map(|n| format!("reylo_dsql_bodies_{n}_{}", std::process::id()));
+        let sql = |name: &str, body: &str| format!("create function {name}(n int) returns int language sql as $$ {body} $$;\n");
+        let cases = [
+            // `public.b` calls `public.a`, which calls the other `b`.
+            (format!("create schema other;\n{}{}{}", sql("other.b", "select n * 2"), sql("public.a", "select other.b(n)"), sql("public.b", "select public.a(n)")), "select public.b(3)", "6"),
+            // One overload calls a function that calls the other, by names that need quotes.
+            (
+                format!("create function \"a(\"(t text) returns int language sql as $$ select length(t) $$;\n{}{}", sql("\"Z.b\"", "select \"a(\"(n::text)"), sql("\"a(\"", "select \"Z.b\"(n) + 1")),
+                "select \"a(\"(100)",
+                "4",
+            ),
+            // A function that reads a view which calls one, and a table of the same name elsewhere.
+            (
+                format!(
+                    "create schema other;\ncreate table items (id int primary key, price int);\n{}create view priced as select id, tax(price) as total from items;\ncreate function a_total() returns bigint language sql as $$ select sum(total) from priced $$;\n{}create table other.items (id int default nth(1));\n",
+                    sql("tax", "select n * 2"),
+                    sql("nth", "select n + count(*)::int from items")
+                ),
+                "select nth(2)",
+                "2",
+            ),
+            // A parsed body and an argument's default, which the server records, and a path of its own.
+            (
+                format!(
+                    "create schema other;\ncreate function c(n int) returns int language sql begin atomic select n + 1; end;\ncreate function b(n int default c(1)) returns int language sql begin atomic select c(n); end;\n{}create function a() returns int language sql set search_path = other as $$ select z(public.b()) $$;\n",
+                    sql("other.z", "select n * 10")
+                ),
+                "select a()",
+                "30",
+            ),
+            // A table whose key references one made with a function, and a function that reads it, beside
+            // statements only DSQL reads.
+            (
+                format!(
+                    "create function new_ref() returns int language sql as $$ select 7 $$;\ncreate table customers (id int primary key default new_ref());\ncreate table a_orders (id int primary key, customer int references customers (id));\ncreate index async a_orders_customer on a_orders (customer);\nalter table async a_orders validate constraint a_orders_customer_fkey;\n{}",
+                    sql("a_count", "select count(*)::int + n from a_orders")
+                ),
+                "select a_count(1)",
+                "1",
+            ),
+            // An overload that takes a table's row.
+            (
+                "create table people (id int);\ncreate table teams (id int);\ncreate function label(p people) returns int language sql as $$ select p.id $$;\ncreate function label(t teams) returns int language sql as $$ select t.id + 1 $$;\ncreate function a_label() returns int language sql as $$ select label(row(4)::teams) $$;\n".to_string(),
+                "select a_label()",
+                "5",
+            ),
+            // A domain whose check calls a function.
+            (
+                format!("{}create domain even as int check (value = halved(value) * 2);\n{}", sql("halved", "select n / 2"), sql("an_even", "select n::even::int")),
+                "select an_even(4)",
+                "4",
+            ),
+        ];
+        for (schema, query, answer) in cases {
+            let mut open = Vec::new();
+            for name in &names {
+                admin.exec(&format!("drop database if exists {name} with (force)")).await.unwrap();
+                admin.exec(&format!("create database {name}")).await.unwrap();
+                open.push(Db::Postgres(crate::db::open_postgres(&crate::db::with_database(&url, name)).await.unwrap(), false));
+            }
+            let mut planned = open.pop().unwrap();
+            let mut declared = open.pop().unwrap();
+            let grammar = crate::dsql::as_postgres(&schema);
+            declared.exec(&grammar).await.unwrap();
+            let mut target = read(&mut declared).await.unwrap();
+            let found = super::declared::read(&target, &schema, &grammar, &["public".to_string()]);
+            super::declared::apply(&mut target, &found);
+            add_needs(&mut target, found.needs);
+            let mut alterer = PostgresAlterer::read(&mut planned, 160000).await.unwrap();
+            alterer.dsql = true;
+            let plan = super::super::plan(&read(&mut planned).await.unwrap(), &target, &alterer);
+            let statements = crate::dsql::plan(&plan.statements);
+            for statement in statements.iter().filter(|s| !s.starts_with("--")) {
+                let here = statement.replacen("create index async", "create index", 1);
+                planned.exec(&here).await.unwrap_or_else(|e| panic!("{e}\n{statement}\nin\n{}", statements.join("\n")));
+            }
+            assert_eq!(planned.rows(&format!("select ({query})::text as v")).await.unwrap()[0].text("v"), answer, "{query}");
+            planned.close().await;
+            declared.close().await;
+        }
+        for name in &names {
+            admin.exec(&format!("drop database if exists {name} with (force)")).await.unwrap();
         }
     }
 

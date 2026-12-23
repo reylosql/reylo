@@ -1,6 +1,7 @@
 // Slonik against the shared local Postgres, with its own type parsers left on: the pool, a
-// connection from pool.connect(), a transaction, and a transaction inside it (a savepoint).
-import { args, callbackTx, notRun, requireFrom, runJob } from "../lib/harness.ts";
+// connection from pool.connect(), a transaction, a transaction inside it (a savepoint), and a
+// connection inside BEGIN/COMMIT by hand, through reylo/slonik.
+import { args, callbackTx, manualTx, notRun, requireFrom, runJob } from "../lib/harness.ts";
 
 const a = args();
 const meta = { pkg: "slonik", version: a.version!, target: "Postgres 14 (local)" };
@@ -17,10 +18,13 @@ try {
 await runJob(meta, async () => {
   const { createPool, sql } = slonik;
   const pool = await createPool(url, { maximumPoolSize: 10 });
+  // A statement of the app's own, which Slonik takes only from its tag.
+  const say = (c: any, text: string) => c.query(sql.unsafe(Object.freeze(Object.assign([text], { raw: Object.freeze([text]) }))));
   const begin = (fn: (t: any) => Promise<unknown>) => pool.transaction(fn);
   return {
     ...meta,
     dialect: "postgres",
+    adapter: "slonik",
     count: async (tag) => pool.oneFirst(sql.unsafe`select count(*)::int as n from driver_matrix.scratch where tag = ${tag}`),
     shapes: [
       { name: "pool", kind: "async", scope: (fn) => fn(pool) },
@@ -41,6 +45,22 @@ await runJob(meta, async () => {
           (fn) => begin((t) => t.transaction(fn)),
           (sp, fn) => sp.transaction(fn),
         ),
+      },
+      {
+        name: "pool.connect(c) in BEGIN/COMMIT",
+        kind: "async",
+        tx: manualTx({
+          // A connection, held until its release.
+          open: () =>
+            new Promise((resolve, reject) => {
+              const held = pool.connect((c: any) => new Promise<void>((done) => resolve({ client: c, release: () => (done(), held) })));
+              held.catch(reject);
+            }),
+          begin: (c) => say(c, "BEGIN"),
+          commit: (c) => say(c, "COMMIT"),
+          rollback: (c) => say(c, "ROLLBACK"),
+          exec: say,
+        }),
       },
     ],
     close: () => pool.end(),

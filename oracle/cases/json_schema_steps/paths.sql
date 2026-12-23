@@ -1,0 +1,1 @@
+select doc #>> '{data,0,kind}' as kind, doc #> '{grid,0,-1}' as cell, doc #> '{pair,2}' as flag, doc #> '{dict,-1}' as minus, doc #> '{tuple, +0}' as first, doc #> array['pair', '01'] as count, doc #> '{pair,1x}' as nothing from docs

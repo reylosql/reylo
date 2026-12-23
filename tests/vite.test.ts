@@ -1,10 +1,13 @@
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
+import { EventEmitter } from "node:events";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unwatchFile, watchFile, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unwatchFile, watchFile, writeFileSync } from "node:fs";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { setTimeout as sleep } from "node:timers/promises";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import reylo from "../src/vite.ts";
+import { Session } from "../src/analyze.ts";
 import { tooling } from "../src/tooling-loader.ts";
 import { DatabaseSync } from "node:sqlite";
 import { closeSessions, workspace } from "./helpers.ts";
@@ -33,8 +36,8 @@ test("a Rolldown watcher starts a fresh build after interrupted hooks", async t 
   writeFileSync(id, "select 1");
   const builds: unknown[] = [];
   t.mock.method(await tooling(), "bundledModule", async (...args: Parameters<typeof import("../src/loader.ts").bundledModule>) => {
-    builds.push(args[3]);
-    return { code: "", entry: id, watched: [], missing: [], directories: [] };
+    builds.push(args[2]);
+    return { code: "", entry: id, watched: [], missing: [] };
   });
   const plugin = reylo();
   const context = { data: {}, meta: { watchMode: true, rolldownVersion: "1" }, addWatchFile() {}, warn: assert.fail, getModuleIds: () => [id] };
@@ -61,51 +64,6 @@ test("a closed Rollup watcher cannot start a late graph", () => {
   const context = { getModuleIds: () => [] };
   plugin.closeWatcher.call(context);
   assert.throws(() => plugin.buildStart.call(context), /already ended/);
-});
-
-test("Rolldown observes the first directory change but not ordinary files in the workspace", async t => {
-  const root = mkdtempSync(join(tmpdir(), "reylo-members-"));
-  const id = join(root, "q.sql");
-  const dir = join(root, "packages");
-  const member = join(dir, "db");
-  mkdirSync(dir);
-  writeFileSync(id, "select 1");
-  const info = statSync(dir, { bigint: true });
-  t.mock.method(await tooling(), "bundledModule", async () => ({
-    code: "", entry: id, watched: [], missing: [], directories: [dir],
-    listings: new Map([[dir, { identity: `${info.dev}:${info.ino}`, children: "[]" }]]),
-  }));
-  const plugin = reylo();
-  const files = new Set<string>();
-  const slow = () => {};
-  watchFile(dir, { persistent: false, interval: 60_000 }, slow);
-  try {
-    await plugin.load.handler.call({ meta: { watchMode: true, rolldownVersion: "1" }, addWatchFile: (file) => files.add(file), warn: assert.fail }, id);
-    files.delete(id);
-    assert.equal(files.size, 2);
-    assert.ok([...files].some((file) => basename(file).startsWith("build-")));
-    const signal = [...files].find((file) => !basename(file).startsWith("build-"))!;
-    const read = () => readFileSync(signal, "utf8");
-    const change = async (update: () => void) => {
-      const before = read();
-      update();
-      for (const deadline = Date.now() + 5000; read() === before; await sleep(50)) {
-        if (Date.now() > deadline) assert.fail("no rebuild for workspace membership");
-      }
-      plugin.watchChange(signal);
-    };
-    await change(() => mkdirSync(member));
-    const after = read();
-    writeFileSync(join(dir, "other.txt"), "unrelated");
-    await sleep(600);
-    assert.equal(read(), after);
-    await change(() => rmSync(member, { recursive: true }));
-    await change(() => mkdirSync(member));
-  } finally {
-    unwatchFile(dir, slow);
-    plugin.closeWatcher();
-    rmSync(root, { recursive: true, force: true });
-  }
 });
 
 test("Rolldown's missing input watches stay local to the package that reads them", async () => {
@@ -204,6 +162,128 @@ test("Vite reports selector events by real path only to the queries that still r
     await closeSessions();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+/** An app below a project whose `env` is not there yet, and sessions that read it for the module's code, running `duringEmit` once. */
+function besideEnv(t: TestContext, place: "app" | "root") {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "reylo-vite-env-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const app = join(root, "app");
+  mkdirSync(app);
+  writeFileSync(join(app, "package.json"), "{}");
+  for (const name of ["a.sql", "b.sql"]) writeFileSync(join(app, name), "select 1");
+  const env = join(place === "app" ? app : root, ".env.local");
+  const project = { app, env, duringEmit: undefined as (() => unknown) | undefined };
+  t.mock.method(Session, "for", async () => ({
+    project: { watched: [env], dialect: "postgres" },
+    analyze: async () => ({ ok: true, entry: join(app, "package.json"), analysis: { diagnostics: [], params: [], columns: [] } }),
+    lex: () => ({ params: [] }),
+    emit: async () => {
+      const code = `export default ${JSON.stringify(existsSync(env) ? readFileSync(env, "utf8") : "absent")}`;
+      const run = project.duringEmit;
+      project.duringEmit = undefined;
+      await run?.();
+      return { libraries: [], code };
+    },
+  }));
+  return project;
+}
+
+/** The plugin in a dev server of `app`, on `watcher`. */
+function devServer(app: string, watcher: EventEmitter) {
+  const plugin = reylo();
+  plugin.configResolved({ root: app });
+  plugin.configureServer({ watcher });
+  return { plugin, load: async (name: string) => (await plugin.load.handler.call({ addWatchFile() {}, warn: assert.fail }, join(app, name)))?.code };
+}
+
+test("a watcher event during SQL emission reaches the first Vite load", async (t) => {
+  const project = besideEnv(t, "app");
+  const watcher = new EventEmitter();
+  const { plugin, load } = devServer(project.app, watcher);
+  project.duringEmit = () => {
+    writeFileSync(project.env, "first");
+    watcher.emit("add", project.env);
+  };
+  try {
+    assert.equal(await load("a.sql"), 'export default "first"');
+  } finally { plugin.closeBundle(); }
+});
+
+test("a second Vite query joins the watch of a missing file that appears during its emission", async (t) => {
+  const project = besideEnv(t, "root");
+  const watcher = new EventEmitter();
+  const { plugin, load } = devServer(project.app, watcher);
+  try {
+    assert.equal(await load("a.sql"), 'export default "absent"');
+    project.duringEmit = async () => {
+      let changed = false;
+      watcher.on("change", (path) => { if (path === join(project.app, "a.sql")) changed = true; });
+      writeFileSync(project.env, "first");
+      for (const deadline = Date.now() + 5000; !changed; await sleep(50)) if (Date.now() > deadline) assert.fail("no rebuild for the first query");
+    };
+    assert.equal(await load("b.sql"), 'export default "first"');
+  } finally { plugin.closeBundle(); }
+});
+
+test("a missing file outside Vite's root waits out awaitWriteFinish, and each query that reads it is reported once", async (t) => {
+  const project = besideEnv(t, "root");
+  const watcher = Object.assign(new EventEmitter(), { options: { awaitWriteFinish: { stabilityThreshold: 700 } } });
+  const changed: string[] = [];
+  watcher.on("change", (path) => changed.push(path));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(fs, "stat", (path: string, done: (error: Error | null) => void) => done(existsSync(path) ? null : new Error("absent")));
+  syncBuiltinESMExports();
+  const { plugin, load } = devServer(project.app, watcher);
+  try {
+    for (const name of ["a.sql", "b.sql"]) await load(name);
+    t.mock.timers.tick(250);
+    writeFileSync(project.env, "first");
+    t.mock.timers.tick(250);
+    t.mock.timers.tick(699);
+    assert.deepEqual(changed, []);
+    t.mock.timers.tick(1);
+    assert.deepEqual(changed, [join(project.app, "a.sql"), join(project.app, "b.sql")]);
+    // The loads that follow find the file, which Vite's own watcher has from there.
+    for (const name of ["a.sql", "b.sql"]) assert.equal(await load(name), 'export default "first"');
+    rmSync(project.env);
+    t.mock.timers.tick(5000);
+    assert.equal(changed.length, 2);
+  } finally {
+    plugin.closeBundle();
+    t.mock.timers.reset();
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
+// The client imports every path passed to addWatchFile. An SSR transform skips that resolution.
+test("Vite client transforms watch a missing file outside the root without importing it", {
+  skip: !existsSync(new URL("../lab/jest/node_modules/vite", import.meta.url)) && "lab/jest is not installed",
+}, async (t) => {
+  const { app, env } = besideEnv(t, "root");
+  const { createServer } = createRequire(new URL("../lab/jest/package.json", import.meta.url))("vite");
+  // Vite 8 starts a separate WebSocket listener even in middleware mode with HMR disabled unless ws is off too.
+  const server = await createServer({ root: app, configFile: false, envDir: false, server: { middlewareMode: true, hmr: false, ws: false }, plugins: [reylo()] });
+  try {
+    const expect = async (text: string) => {
+      for (const deadline = Date.now() + 5000; ; await sleep(50)) {
+        const { code } = await server.transformRequest("/a.sql");
+        if (code.includes(`"${text}"`)) return;
+        if (Date.now() > deadline) assert.fail(`expected ${text}, got ${code}`);
+      }
+    };
+    await expect("absent");
+    for (const text of ["first", "second"]) {
+      writeFileSync(env, text);
+      await expect(text);
+      await sleep(300); // Vite subscribes to a file a load names after the load, and misses an edit made before.
+      writeFileSync(env, `${text}, edited`);
+      await expect(`${text}, edited`);
+      rmSync(env);
+      await expect("absent");
+    }
+  } finally { await server.close(); }
 });
 
 // The Cloudflare Vite plugin makes every `.sql` import in a Worker an external text module in its

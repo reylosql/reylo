@@ -85,7 +85,7 @@ export type Analysis = {
   /** `comment`: the comment the database keeps on the column a parameter is written to (or, on MySQL, compared with), and on the table column a result column reads as it is; the declaration prints it as the field's doc comment. */
   /** `bind_length`: the SQL Server declaration's length where a wider parameter could change the result type. */
   params: { name: string; type: EngineType; identity?: string; nullable?: boolean; optional?: boolean; comment?: string; schema?: import("./engine-type.ts").JsonSchema; cast?: string; bind_length?: number; delimiter?: string; members?: { written: string; schema?: import("./engine-type.ts").JsonSchema }[] }[];
-  /** `described`: a ClickHouse column's type as the server names it, which the run time holds each result's against (src/decode-clickhouse.ts). */
+  /** `described`: a ClickHouse column's type as the server names it, which the run time holds each result's against (src/drivers-clickhouse.ts). */
   columns: { name: string; type: EngineType; identity?: string; nullable?: boolean; comment?: string; delimiter?: string; described?: string }[];
   cardinality: "one" | "at_most_one" | "many" | "none";
   /** What running the statement may do, an upper bound (spec/index.ts, `Capabilities`); absent where nothing is said. */

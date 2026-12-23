@@ -15,7 +15,7 @@ parentPort!.on("message", async ({ path, source, requireLive, port, done }: Requ
   try {
     // The worker's environment was copied at startup, before the caller may have required live analysis.
     const env = requireLive === process.env.REYLO_REQUIRE_LIVE ? process.env : { ...process.env, REYLO_REQUIRE_LIVE: requireLive };
-    reply = { code: (await (await tooling(dirname(path))).sqlModule(path, source, null, env)).code };
+    reply = { code: (await (await tooling(dirname(path))).sqlModule(path, source, env)).code };
   } catch (e) {
     reply = { error: (e as Error).message };
   }

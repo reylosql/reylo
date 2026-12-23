@@ -1642,37 +1642,203 @@ pub struct Hazard {
     pub what: String,
 }
 
+/// What names, in a comment of a migration's file, a table it blocks writes to: `-- blocks writes: users`,
+/// beside `-- loses data: users.bio`. `reylo migrate new --blocking` heads the file with one for each, and a
+/// dry run fails on a migration that blocks a table its file doesn't name.
+const BLOCKS: &str = "blocks writes";
+
+/// Those lines for `tables`, one each.
+pub(crate) fn blocks_lines<'a>(tables: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut lines = Vec::new();
+    for table in tables {
+        let line = crate::lint::stating(BLOCKS, table);
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+/// Which of `blocked` a file names in no such line. A line with a schema is that table's. Any other is
+/// the table the database prints so, else the only one left of that name: which it prints without
+/// turns on its search_path, which another database need not share.
+fn unsaid(sql: &str, blocked: Vec<(&str, Table)>, d: Dialect) -> BTreeSet<String> {
+    let lines: Vec<(&str, Vec<String>)> = crate::lint::stated(sql, BLOCKS, d).into_iter().map(|line| (line, crate::commands::name_parts(line, d))).collect();
+    let mut left: BTreeMap<&str, Table> = blocked.into_iter().collect();
+    // A MySQL database is its own only schema.
+    let (bare, whole): (Vec<_>, Vec<_>) = lines.iter().partition(|(_, parts)| parts.len() < 2 || d == Dialect::Mysql);
+    left.retain(|_, t| !whole.iter().any(|(_, parts)| parts[parts.len() - 2..] == [t.schema.as_str(), t.name.as_str()]));
+    for (line, parts) in bare {
+        let name = parts.last().map(|name| if d == Dialect::Mysql { name.to_lowercase() } else { name.clone() });
+        let of: Vec<&str> = left.iter().filter(|(shown, t)| *shown == line || Some(&t.name) == name.as_ref()).map(|(shown, _)| *shown).collect();
+        let shown = of.iter().find(|shown| *shown == line || crate::commands::name_parts(shown, d).len() == 1);
+        if let Some(shown) = shown.or(of.first().filter(|_| of.len() == 1)) {
+            left.remove(*shown);
+        }
+    }
+    left.into_keys().map(String::from).collect()
+}
+
 /// What running a file said of its locks.
 #[derive(Debug, Default)]
 pub(crate) struct Watched {
     /// The locks it holds on a table with rows for as long as it reads them all.
     pub hazards: Vec<Hazard>,
-    /// Those it may hold: where the database couldn't be asked, or where Postgres may skip the read
-    /// or a refusal would stop what passed before. Said, never refused.
+    /// Those it holds as surely, which `migrate new` writes without asking: said there, and named at
+    /// the file's top all the same.
+    pub told: Vec<Hazard>,
+    /// Those it may hold: where the database couldn't be asked, or where Postgres may skip the read.
+    /// Said, never refused.
     pub unknown: Vec<Hazard>,
+    /// The tables whose writes wait as the database itself says, those above among them: [`Files::run`]
+    /// adds the rest to `told`, or to `unknown`.
+    waits: Vec<Wait>,
+    /// The tables of `hazards` and `told` its file names in no `-- blocks writes:` line ([`Files::run`]).
+    pub unsaid: BTreeSet<String>,
+}
+
+/// A table whose writes wait while a file reads every row of `read`, as the database says ([`observed`](crate::observed)).
+#[derive(Debug)]
+struct Wait {
+    hazard: Hazard,
+    read: String,
+    sure: bool,
 }
 
 impl Watched {
-    /// Leaves out what it says of the tables `made`, which have no rows.
-    pub fn without(mut self, made: &BTreeSet<String>) -> Watched {
-        for found in [&mut self.hazards, &mut self.unknown] {
-            found.retain(|h| !made.contains(&h.table.to_lowercase()));
+    /// Takes in what another run said that this one didn't.
+    pub fn add(&mut self, more: Watched) {
+        for (had, found) in [(&mut self.hazards, more.hazards), (&mut self.told, more.told), (&mut self.unknown, more.unknown)] {
+            for hazard in found {
+                if !had.contains(&hazard) {
+                    had.push(hazard);
+                }
+            }
+        }
+    }
+
+    /// Leaves out what it says of the tables `made`, where no write waits.
+    fn without(mut self, made: &BTreeSet<String>, d: Dialect) -> Watched {
+        for found in [&mut self.hazards, &mut self.told, &mut self.unknown] {
+            found.retain(|h| !made.contains(&if d == Dialect::Mysql { h.table.to_lowercase() } else { h.table.clone() }));
         }
         self
     }
 }
 
+/// What each file of a change was seen to hold on either of two replays, as far as the longer one ran.
+pub(crate) fn on_either(mut one: Vec<Watched>, other: Vec<Watched>) -> Vec<Watched> {
+    for (k, found) in other.into_iter().enumerate() {
+        match one.get_mut(k) {
+            Some(had) => had.add(found),
+            None => one.push(found),
+        }
+    }
+    one
+}
+
+/// A table as the catalog has it.
+#[derive(Clone, Default)]
+struct Table {
+    /// Its schema, on Postgres, and its name, in lowercase on MySQL.
+    schema: String,
+    name: String,
+    /// On Postgres, its oid, which a rename keeps, and that of the partitioned table it is part of, else
+    /// its own.
+    oid: String,
+    root: String,
+}
+
+/// A change's files, run in turn as `deploy` runs them, each with what it blocks ([`run_watched`]):
+/// the one reading behind what `migrate new` refuses, what it writes at the top of a file and what a
+/// dry run holds a file to. Nothing is said of a table an earlier file made under a name new to the
+/// database, since nothing that runs yet writes to it. One made under the name of a table that was
+/// there, as a copy swapped for it is, takes its writes.
+pub(crate) struct Files {
+    /// The tables there before the first file, as a hazard names one (in lowercase on MySQL), and the
+    /// views, whose names a table may take with their writers.
+    there: BTreeMap<String, Table>,
+    /// On MySQL, whose catalog has nothing that tells a table from another of its name, the ones the
+    /// files so far made ([`mysql_make_tables`]).
+    made: BTreeSet<String>,
+}
+
+impl Files {
+    pub async fn new(db: &mut Db) -> Result<Files, Error> {
+        Ok(Files { there: Files::tables(db).await?, made: BTreeSet::new() })
+    }
+
+    pub async fn run(&mut self, db: &mut Db, m: &Migration) -> Result<Watched, Error> {
+        let d = db.dialect();
+        let before = Files::tables(db).await?;
+        let found = run_watched(db, m).await?;
+        let named = |t: &Table| self.there.values().any(|x| (&x.schema, &x.name) == (&t.schema, &t.name));
+        let new: BTreeSet<String> = if d == Dialect::Mysql {
+            mysql_make_tables(&m.sql, &before.keys().cloned().collect(), &mut self.made);
+            self.made.iter().filter(|table| !self.there.contains_key(*table)).cloned().collect()
+        } else {
+            // One the file itself gives the name counts too, and a partition goes by its table's.
+            let after = Files::tables(db).await?;
+            let old = |t: &Table| {
+                let is = |x: &&Table| x.oid == t.oid || x.oid == t.root;
+                self.there.values().any(|x| is(&x)) || before.values().filter(is).chain(after.values().filter(is)).any(named)
+            };
+            before.iter().filter(|(_, t)| !old(t)).map(|(table, _)| table.clone()).collect()
+        };
+        let mut found = found;
+        let is_new = |table: &str| new.contains(&if d == Dialect::Mysql { table.to_lowercase() } else { table.to_string() });
+        for Wait { hazard, read, sure } in std::mem::take(&mut found.waits) {
+            // A table the files made holds no rows worth waiting for, and one named already is asked of once.
+            if is_new(&read) || found.hazards.iter().chain(&found.told).any(|h| h.table == hazard.table) {
+                continue;
+            }
+            if sure {
+                found.unknown.retain(|h| h.table != hazard.table);
+                found.told.push(hazard);
+            } else if !found.unknown.iter().any(|h| h.table == hazard.table) {
+                found.unknown.push(hazard);
+            }
+        }
+        let mut found = found.without(&new, d);
+        let table = |name: &str| {
+            let name = if d == Dialect::Mysql { name.to_lowercase() } else { name.to_string() };
+            // One the file renamed before it blocked it has the name the file gives it.
+            before.get(&name).cloned().unwrap_or(Table { name, ..Table::default() })
+        };
+        let blocked = found.hazards.iter().chain(&found.told).map(|h| (h.table.as_str(), table(&h.table))).collect();
+        found.unsaid = unsaid(&m.sql, blocked, d);
+        Ok(found)
+    }
+
+    /// Each table and view, by the name a hazard gives it.
+    async fn tables(db: &mut Db) -> Result<BTreeMap<String, Table>, Error> {
+        let rows = match db.dialect() {
+            Dialect::Postgres if !db.is_dsql() => {
+                db.rows(
+                    r"select c.oid::regclass::text as t, n.nspname as s, c.relname as n, c.oid::text as o, coalesce(pg_partition_root(c.oid)::oid, c.oid)::text as r
+                    from pg_class c join pg_namespace n on n.oid = c.relnamespace
+                    where c.relkind in ('r', 'm', 'p', 'v', 'f') and n.nspname <> 'information_schema' and n.nspname not like 'pg\_%'",
+                )
+                .await?
+            }
+            Dialect::Mysql => db.rows("select lower(table_name) as t, '' as s, lower(table_name) as n, '' as o, '' as r from information_schema.tables where table_schema = database()").await?,
+            _ => vec![],
+        };
+        Ok(rows.iter().map(|r| (r.text("t").to_string(), Table { schema: r.text("s").to_string(), name: r.text("n").to_string(), oid: r.text("o").to_string(), root: r.text("r").to_string() })).collect())
+    }
+}
+
 impl From<Vec<Hazard>> for Watched {
     fn from(hazards: Vec<Hazard>) -> Watched {
-        Watched { hazards, unknown: vec![] }
+        Watched { hazards, ..Watched::default() }
     }
 }
 
 /// Runs a MySQL file as `deploy` runs it, saying where its `alter table`, on a table that was there
 /// before it ran, blocks writes to it while it reads every row. That is MySQL's own answer: the
-/// statement runs first with `lock=none`, which MySQL refuses where the change can't let writes
-/// through (a column's type changed, which copies the table, a table partitioned anew, partitions
-/// reorganized), and otherwise makes as it is. Refused, it runs with `lock=shared`, which MySQL takes
+/// statement is asked for first with `lock=none` ([`Tries::ask`]), which MySQL refuses where the change
+/// can't let writes through (a column's type changed, which copies the table, a table partitioned anew,
+/// partitions reorganized). Refused, it is asked for with `lock=shared`, which MySQL takes
 /// wherever it copies or reads the table, so the change blocks writes while it does. Where MySQL
 /// refuses that too, the change takes the exclusive lock of a rename or of keys enabled or disabled,
 /// which reads no row, but for `enable keys` on a MyISAM table whose keys are disabled, which rebuilds
@@ -1702,7 +1868,36 @@ async fn mysql_watched(db: &mut Db, m: &Migration) -> Result<Watched, Error> {
         }
         Err(Ended::Unknown(e)) => return Err(e),
     }
+    found.waits = mysql_parents(&statements, &found.hazards);
     Ok(found)
+}
+
+/// The parents of the foreign keys a file adds to a table of `found`, one MySQL copies or reads: each
+/// takes no new row while the key is checked against the child's.
+fn mysql_parents(statements: &[crate::sql::Statement], found: &[Hazard]) -> Vec<Wait> {
+    let mut waits: Vec<Wait> = Vec::new();
+    for s in statements {
+        let Some(child) = altered(&s.text).filter(|child| found.iter().any(|h| h.table.eq_ignore_ascii_case(child))) else { continue };
+        let (mut depth, mut key) = (0, false);
+        for (k, word) in words_of(&s.tokens).iter().enumerate() {
+            match word.as_str() {
+                "(" => depth += 1,
+                ")" => depth -= 1,
+                "," if depth == 0 => key = false,
+                "FOREIGN" => key = true,
+                // One written with its column, which MySQL reads and leaves out, makes no key.
+                "REFERENCES" if key => {
+                    // Its name, past the database it may be written with.
+                    let at = if s.tokens.get(k + 2).is_some_and(|dot| dot.text == ".") { k + 3 } else { k + 1 };
+                    if let Some(table) = s.tokens.get(at).map(unquoted).filter(|parent| !parent.eq_ignore_ascii_case(&child)) {
+                        waits.push(Wait { hazard: Hazard { what: format!("reads every row of {child} while it blocks writes to {table}"), table }, read: child.clone(), sure: true });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    waits
 }
 
 /// How a file runs after its tries.
@@ -1739,24 +1934,25 @@ fn unchecked_locks(e: &Error) -> Hazard {
     Hazard { table: String::new(), what: format!("couldn't be checked for what it blocks: {}", e.message.lines().next().unwrap_or_default()) }
 }
 
-/// [`mysql_watched`]'s try of a file of one `alter table`, on its table, with `lock=none`, then
-/// `lock=shared`: one MySQL takes runs the statement itself.
+/// [`mysql_watched`]'s try of a file of one `alter table`, or one index made or dropped, on its table, with `lock=none`, then
+/// `lock=shared`.
 async fn single_try(db: &mut Tries<'_>, statements: &[crate::sql::Statement], found: &mut Watched) -> Result<Runs, Ended> {
-    let tried = match statements {
-        [one] if crate::sql::alters_table(one) => with_option(&one.text, "lock=none"),
-        _ => None,
-    };
+    let [one] = statements else { return Ok(Runs::AsWritten) };
+    // An index made or dropped on its own is the `alter table` that makes or drops it.
+    let as_alter = index_as_alter(&one.tokens);
+    let one = as_alter.as_ref().unwrap_or(one);
+    let tried = if crate::sql::alters_table(one) { with_option(&one.text, "lock=none") } else { None };
     let Some((table, _)) = tried else { return Ok(Runs::AsWritten) };
     // A table it makes or renames has no rows.
     if !mysql_tables(db).await?.contains(&table.to_lowercase()) {
         return Ok(Runs::AsWritten);
     }
-    let written = &statements[0].text;
+    let written = &one.text;
     // A statement that names its own lock takes the last it names: a lock that blocks writes is
     // the author's, said as it is, and so is `lock=none`, which runs as written; `lock=default` is
     // tried with each lock in its place.
     let named = named_lock(written);
-    let quoted = statements[0].tokens[2].text.starts_with('"');
+    let quoted = one.tokens[2].text.starts_with('"');
     match &named {
         Some((lock, ..)) if lock == "SHARED" || lock == "EXCLUSIVE" => {
             let exclusive = lock == "EXCLUSIVE";
@@ -1776,20 +1972,24 @@ async fn single_try(db: &mut Tries<'_>, statements: &[crate::sql::Statement], fo
     };
     // A table in double quotes isn't known to be copied where its engine keeps no rows of its own.
     let sure = !quoted || mysql_engines(db).await?.get(&table.to_lowercase()).is_some_and(|e| holds_rows(e));
-    match db.script(&with_lock("none")).await? {
-        Ok(()) => return Ok(Runs::Already),
+    let runs = |told: Told| match told {
+        Told::Waited => Runs::AsWritten,
+        Told::Ran | Told::Lost(_) => Runs::Already,
+    };
+    match db.ask(&table, &with_lock("none")).await? {
+        Ok(told) => return Ok(runs(told)),
         Err(Refusal(e)) if online_refused(&e) => {}
         // A statement that fails for its own reasons fails the same way as written.
         Err(Refusal(_)) => return Ok(Runs::AsWritten),
     }
-    match db.script(&with_lock("shared")).await? {
-        Ok(()) if !sure => {
+    match db.ask(&table, &with_lock("shared")).await? {
+        Ok(told) if !sure => {
             found.unknown.push(Hazard { what: format!("may block writes to {table} while it reads every row: its engine may keep no rows of its own"), table });
-            Ok(Runs::Already)
+            Ok(runs(told))
         }
-        Ok(()) => {
+        Ok(told) => {
             found.hazards.push(Hazard { what: mysql_hazard(written, &table, false), table });
-            Ok(Runs::Already)
+            Ok(runs(told))
         }
         Err(Refusal(e)) if online_refused(&e) => {
             let options = mysql_reading(db).await?;
@@ -1942,8 +2142,8 @@ async fn locked_tries(db: &mut Tries<'_>, statements: &[crate::sql::Statement], 
                     Some(Text::Try(tried, own)) => match make_copy(db, &copy, &table, indexes.get(&key), indexed).await? {
                         Ok(copied) => {
                             faithful = copied.faithful;
-                            let answer = match db.script(&tried).await? {
-                                Ok(()) => (!own).then_some(false),
+                            let answer = match db.ask(&copy, &tried).await? {
+                                Ok(_) => (!own).then_some(false),
                                 Err(Refusal(e)) => (online_refused(&e) && !copied.stricter).then_some(true),
                             };
                             db.exec(&format!("drop table {copy}")).await??;
@@ -2072,8 +2272,8 @@ fn index_as_alter(tokens: &[crate::sql::Token]) -> Option<crate::sql::Statement>
 /// whatever else the table has: an index built.
 async fn probe(db: &mut Tries<'_>, copy: &str, t: &Try, refused: bool, stricter: bool) -> Result<(Option<bool>, bool), Ended> {
     let copies = |blocks: bool| (blocks && !stricter).then_some(true);
-    let answer = match db.script(&t.instant).await? {
-        Ok(()) => ((!t.in_place).then_some(false), false),
+    let answer = match db.ask(copy, &t.instant).await? {
+        Ok(_) => ((!t.in_place).then_some(false), false),
         Err(Refusal(e)) if online_refused(&e) => match &t.own {
             Some(in_place) => {
                 // The ids are read before the change only where whether it rebuilt the table is the
@@ -2082,7 +2282,23 @@ async fn probe(db: &mut Tries<'_>, copy: &str, t: &Try, refused: bool, stricter:
                     Some(false) => innodb_ids(db, copy).await,
                     _ => Ok(None),
                 };
-                match db.script(in_place).await? {
+                let made = match db.ask(copy, in_place).await? {
+                    // Its ids are read from the change made, which MySQL makes in place unasked, as it
+                    // can't make it instantly.
+                    Ok(Told::Waited) if t.beside == Some(false) => {
+                        // With `old_alter_table` on it would copy the table unasked.
+                        let old = db.rows("select cast(@@session.old_alter_table as char) as o").await??.first().map_or(String::new(), |r| r.text("o").to_string());
+                        db.exec("set session old_alter_table = off").await??;
+                        let made = db.script(&unforced(in_place)).await;
+                        // A session left without its own setting runs nothing more.
+                        match db.exec(&format!("set session old_alter_table = {old}")).await {
+                            Ok(Ok(())) => made?,
+                            Ok(Err(Refusal(e))) | Err(Ended::Unchecked(e) | Ended::Unknown(e)) => return Err(Ended::Unknown(e)),
+                        }
+                    }
+                    told => told.map(drop),
+                };
+                match made {
                     Err(Refusal(e)) if online_refused(&e) => (copies(refused), false),
                     Ok(()) => match t.beside {
                         None => (None, false),
@@ -2142,6 +2358,13 @@ async fn innodb_ids(db: &mut Tries<'_>, table: &str) -> Result<Option<BTreeMap<S
 /// Whether `table` of the database is InnoDB's: not where MySQL refuses the read.
 async fn innodb(db: &mut Tries<'_>, table: &str) -> Result<bool, Ended> {
     Ok(db.rows(&format!("select engine as e from information_schema.tables where table_schema = database() and table_name = '{table}'")).await?.is_ok_and(|rows| rows.first().is_some_and(|r| r.text("e").eq_ignore_ascii_case("InnoDB"))))
+}
+
+/// An in-place try ([`Try::own`]) without the algorithm it opens with, which no other text comes before
+/// but the copy's own name.
+fn unforced(in_place: &str) -> String {
+    let (head, rest) = in_place.split_once("algorithm=inplace").unwrap_or((in_place, ""));
+    format!("{head}{}", rest.strip_prefix(", ").or_else(|| rest.strip_prefix(' ')).unwrap_or(rest))
 }
 
 /// What a copy took of the earlier statements of the file.
@@ -2820,6 +3043,70 @@ impl Tries<'_> {
         self.asked(async |db: &mut Db| db.script_ran(sql).await).await
     }
 
+    /// Asks MySQL for a change to `table` that names an algorithm or a lock its file doesn't, without
+    /// making it. Another connection reads the table meanwhile, whose metadata lock the change needs to
+    /// start: MySQL refuses one it can't make so before it gets there, and one it can waits, where that
+    /// connection cancels it. MySQL logs neither, so a replica isn't sent a clause it may refuse where
+    /// this server takes it (one of another version, or with `old_alter_table` on), which would stop it.
+    /// Two are still made, and logged: one that changes nothing, which MySQL makes without the lock, and
+    /// one whose other connection is lost as it waits. Without that connection it isn't asked for, and
+    /// the locks go unchecked.
+    async fn ask(&mut self, table: &str, sql: &str) -> Asked<Told> {
+        // A host's session is the only one it gives.
+        if !matches!(self.0, Db::Mysql(_)) {
+            return Ok(self.script(sql).await?.map(|()| Told::Ran));
+        }
+        if let Some(takes) = self.takes(sql).await? {
+            return Ok(takes.map(|()| Told::Waited));
+        }
+        // A connection the server has no room for at the moment is asked for again too.
+        let Some(mut reader) = self.asked(async |db: &mut Db| db.beside().await.map_err(crate::db::Ran::Failed)).await?? else {
+            return Ok(self.script(sql).await?.map(|()| Told::Ran));
+        };
+        reader.exec("start transaction").await.map_err(Ended::Unchecked)?;
+        reader.rows(&format!("select 1 from `{}` limit 1", table.replace('`', "``"))).await.map_err(Ended::Unchecked)?;
+        // Were it never cancelled, it would give up here.
+        self.exec("set session lock_wait_timeout = 2").await??;
+        let told = self.asked(async |db: &mut Db| ask(db, &mut reader, sql).await).await;
+        reader.close().await;
+        let reset = self.exec("set session lock_wait_timeout = default").await;
+        settled(told, reset)
+    }
+
+    /// Whether MySQL takes a change it can't be asked for: a partition dropped, which from 8.4 waits for
+    /// the table before MySQL reads the algorithm or the lock it names, and what maintains a partition,
+    /// which names either to no effect. None for every other.
+    async fn takes(&mut self, sql: &str) -> Result<Option<Result<(), Refusal>>, Ended> {
+        // An executable comment is code or nothing by the server's version.
+        let run = match crate::sql::gates(sql, Dialect::Mysql).is_empty() {
+            true => None,
+            false => Some(crate::sql::as_run(sql, mysql_reading(self).await?.version.into())),
+        };
+        let sql = run.as_deref().unwrap_or(sql);
+        let tokens = crate::sql::tokenize(sql, Dialect::Mysql);
+        let words = words_of(&tokens);
+        let begins = |k: usize| k == 3 || tokens.get(k - 1).is_some_and(|t| t.text == ",");
+        let on = |verbs: &[&str]| (3..words.len().saturating_sub(1)).any(|k| begins(k) && verbs.contains(&words[k].as_str()) && words[k + 1] == "PARTITION");
+        if on(&["ANALYZE", "CHECK", "OPTIMIZE", "REPAIR"]) {
+            return Ok(Some(Ok(())));
+        }
+        if !on(&["DROP"]) {
+            return Ok(None);
+        }
+        let named = |option: &str| named_option(sql, option).map(|(value, ..)| value).filter(|value| value != "DEFAULT");
+        let copies = match named("ALGORITHM").as_deref() {
+            Some("COPY") => true,
+            None => self.rows("select cast(@@session.old_alter_table as char) as o").await??.first().is_some_and(|r| matches!(r.text("o"), "1" | "ON")),
+            // It is never made by changing the definition alone.
+            Some("INSTANT") => return Ok(Some(Err(Refusal(Error { code: Some("1845".into()), ..Error::new("ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=COPY/INPLACE.".into()) })))),
+            Some(_) => false,
+        };
+        Ok(Some(match copies && named("LOCK").as_deref() == Some("NONE") {
+            true => Err(Refusal(Error { code: Some("1846".into()), ..Error::new("LOCK=NONE is not supported. Reason: COPY algorithm requires a lock. Try LOCK=SHARED.".into()) })),
+            false => Ok(()),
+        }))
+    }
+
     async fn asked<T>(&mut self, mut step: impl AsyncFnMut(&mut Db) -> Result<T, crate::db::Ran>) -> Asked<T> {
         use crate::db::Ran;
         let (mut asks, mut wait) = (1, std::time::Duration::from_millis(20));
@@ -2840,6 +3127,67 @@ impl Tries<'_> {
             wait *= 2;
             asks += 1;
         }
+    }
+}
+
+/// What came of a change asked for ([`Tries::ask`]) that MySQL can make so.
+#[derive(Debug)]
+enum Told {
+    /// It waited for the table, and none of it ran.
+    Waited,
+    /// It ran: nothing held it back.
+    Ran,
+    /// It wasn't asked for, since the connection that would hold it back is gone.
+    Lost(Error),
+}
+
+/// Runs `sql`, which `reader` cancels once it waits for the table `reader` holds.
+async fn ask(db: &mut Db, reader: &mut Db, sql: &str) -> Result<Told, crate::db::Ran> {
+    use crate::db::Ran;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // Asked again after a moment's failure, it is held back by the same read, or not asked for.
+    if let Err(e) = reader.rows("select 1").await {
+        return Ok(Told::Lost(e));
+    }
+    let id = db.rows("select connection_id() as id").await?.first().map_or(String::new(), |r| r.text("id").to_string());
+    let over = AtomicBool::new(false);
+    let asks = async {
+        let ran = db.script_ran(sql).await;
+        over.store(true, Ordering::Relaxed);
+        ran
+    };
+    let cancels = async {
+        let mut cancelled = false;
+        while !over.load(Ordering::Relaxed) {
+            let waits = reader.rows(&format!("select 1 from information_schema.processlist where id = {id} and state = 'Waiting for table metadata lock'")).await;
+            if waits.is_ok_and(|rows| !rows.is_empty()) {
+                // In parentheses, since ProxySQL takes a bare number for one of its own clients'.
+                cancelled |= reader.exec(&format!("kill query ({id})")).await.is_ok();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        // Its table is held from the read on, while the connection lasts.
+        (cancelled, reader.rows("select 1").await.is_ok())
+    };
+    let (ran, (cancelled, held)) = tokio::join!(asks, cancels);
+    match ran {
+        Ok(()) => Ok(Told::Ran),
+        // Only a wait for the table, seen and cancelled: another lock's, as a backup's, says nothing. A
+        // proxy that answers the `kill` itself leaves the wait to run out.
+        Err(Ran::Failed(e)) if held && cancelled && matches!(e.code.as_deref(), Some("1317" | "1205")) => Ok(Told::Waited),
+        Err(e) => Err(e),
+    }
+}
+
+/// What a change asked for came to, once the session was set back: a session that wasn't runs nothing
+/// more, whatever the change came to, whose own failure is the one said.
+fn settled(told: Asked<Told>, reset: Asked<()>) -> Asked<Told> {
+    match (told, reset) {
+        (Err(Ended::Unknown(e)), _) => Err(Ended::Unknown(e)),
+        (Err(Ended::Unchecked(e)) | Ok(Err(Refusal(e)) | Ok(Told::Lost(e))), Err(_) | Ok(Err(_))) => Err(Ended::Unknown(e)),
+        (Ok(_), Err(Ended::Unchecked(e) | Ended::Unknown(e)) | Ok(Err(Refusal(e)))) => Err(Ended::Unknown(e)),
+        (Ok(Ok(Told::Lost(e))), Ok(Ok(()))) => Err(Ended::Unchecked(e)),
+        (told, Ok(Ok(()))) => told,
     }
 }
 
@@ -2866,6 +3214,12 @@ fn of_the_moment(e: &Error) -> bool {
 
 /// The last `lock` clause an `alter table` names itself, uppercase, and where its value is written.
 fn named_lock(statement: &str) -> Option<(String, usize, usize)> {
+    named_option(statement, "LOCK")
+}
+
+/// The last clause of `option` (`LOCK`, `ALGORITHM`) an `alter table` names itself, as [`named_lock`]
+/// gives it.
+fn named_option(statement: &str, option: &str) -> Option<(String, usize, usize)> {
     let tokens = crate::sql::tokenize(statement, Dialect::Mysql);
     let mut depth = 0;
     let mut found = None;
@@ -2875,34 +3229,29 @@ fn named_lock(statement: &str) -> Option<(String, usize, usize)> {
             ")" => depth -= 1,
             _ => {}
         }
-        if depth == 0 && k > 2 && t.upper() == "LOCK" && (k == 3 || tokens[k - 1].text == ",") {
+        if depth == 0 && k > 2 && t.upper() == option && (k == 3 || tokens[k - 1].text == ",") {
             let at = if tokens.get(k + 1).is_some_and(|n| n.text == "=") { k + 2 } else { k + 1 };
             if let Some(value) = tokens.get(at) {
-                found = Some((value.upper(), value.start, value.end));
+                // MySQL takes the value as a name, quoted or not.
+                found = Some((unquoted(value).to_ascii_uppercase(), value.start, value.end));
             }
         }
     }
     found
 }
 
-/// The tables MySQL statements make (`create table`, not `if not exists`), each name unquoted and in
-/// lowercase: a change to one of them after, in the same migration or in a pending one, reads no
-/// rows.
-pub(crate) fn mysql_tables_made<'a>(sqls: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
-    let mut made = BTreeSet::new();
-    sqls.into_iter().for_each(|sql| mysql_make_tables(sql, &mut made));
-    made
-}
-
-/// `made` as the statements of `sql` leave it: with each table one makes, and without a name one gives to
-/// a table there before, which may have rows.
-pub(crate) fn mysql_make_tables(sql: &str, made: &mut BTreeSet<String>) {
+/// `made`, the tables MySQL files so far made, each name unquoted and in lowercase, as the statements
+/// of `sql` leave it, `there` being the tables before it ran: with each table one makes, under the name
+/// one gives it after, and without a name one gives to a table there before, which may have rows.
+fn mysql_make_tables(sql: &str, there: &BTreeSet<String>, made: &mut BTreeSet<String>) {
     for statement in crate::sql::split_statements(sql, Dialect::Mysql) {
         let t = &statement.tokens;
         let words = words_of(t);
         match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-            // One `if not exists` may find a table with rows, and make nothing.
-            ["CREATE", "TABLE", "IF", ..] => {}
+            // One `if not exists` makes nothing where the table is there, which may have rows.
+            ["CREATE", "TABLE", "IF", "NOT", "EXISTS", _, ..] => {
+                made.extend(Some(unquoted(&t[5]).to_lowercase()).filter(|table| !there.contains(table)));
+            }
             ["CREATE", "TABLE", _, ..] => {
                 made.insert(unquoted(&t[2]).to_lowercase());
             }
@@ -2916,7 +3265,13 @@ pub(crate) fn mysql_make_tables(sql: &str, made: &mut BTreeSet<String>) {
                 };
                 for k in (2..t.len()).filter(|&k| follows(k)) {
                     if let Some(name) = t.get(k + 1) {
-                        made.remove(&unquoted(name).to_lowercase());
+                        let (name, was) = (unquoted(name).to_lowercase(), unquoted(&t[if words[0] == "RENAME" { k - 1 } else { 2 }]).to_lowercase());
+                        // Its old name stays, by which the file's own locks name it.
+                        if made.contains(&was) {
+                            made.insert(name);
+                        } else {
+                            made.remove(&name);
+                        }
                     }
                 }
             }
@@ -3000,6 +3355,8 @@ async fn not_null_proofs(db: &mut Db) -> Result<BTreeMap<(String, String), (Stri
 /// A relation's storage, as `pg_class` records it.
 struct Stored {
     oid: String,
+    /// The partitioned table it is part of, by its oid, else its own.
+    root: String,
     file: String,
     /// `r`, `m` or `p` for a table, `i` for an index.
     kind: String,
@@ -3119,14 +3476,14 @@ impl Places {
 async fn storage(db: &mut Db) -> Result<BTreeMap<String, Stored>, Error> {
     let rows = db
         .rows(
-            r"select c.oid::regclass::text as t, c.oid::text as oid, c.relfilenode::text as file, c.relkind::text as kind,
+            r"select c.oid::regclass::text as t, c.oid::text as oid, coalesce(pg_partition_root(c.oid)::oid, c.oid)::text as root, c.relfilenode::text as file, c.relkind::text as kind,
               n.nspname as schema, c.relname as name,
               coalesce((select x.indrelid::regclass::text from pg_index x where x.indexrelid = c.oid), c.oid::regclass::text) as owner
             from pg_class c join pg_namespace n on n.oid = c.relnamespace
             where c.relkind in ('r', 'm', 'p', 'i') and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\_%'",
         )
         .await?;
-    Ok(rows.iter().map(|r| (r.text("t").to_string(), Stored { oid: r.text("oid").to_string(), file: r.text("file").to_string(), kind: r.text("kind").to_string(), table: r.text("owner").to_string(), schema: r.text("schema").to_string(), name: r.text("name").to_string() })).collect())
+    Ok(rows.iter().map(|r| (r.text("t").to_string(), Stored { oid: r.text("oid").to_string(), root: r.text("root").to_string(), file: r.text("file").to_string(), kind: r.text("kind").to_string(), table: r.text("owner").to_string(), schema: r.text("schema").to_string(), name: r.text("name").to_string() })).collect())
 }
 
 /// What the statements of a file ahead of each block that reads for a sequence's move change, as
@@ -3241,13 +3598,16 @@ fn ahead_of_reads(sql: &str) -> Vec<Ahead> {
 /// while it reads every row: the parse tree for a scan (a validated constraint, an index built
 /// without `concurrently`, a `set not null` no validated check proves, a validation after an
 /// earlier statement of the file took a lock that blocks writes, which it holds until the file
-/// commits), and the storage of tables and their indexes for a copy or a rebuild. On MySQL, as the
-/// server answers ([`mysql_watched`]); on SQLite it runs the file and says nothing.
-pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, Error> {
+/// commits), the storage of tables and their indexes for a copy or a rebuild, and Postgres's own
+/// account of the run ([`observed`](crate::observed)) for what no statement written out says. On MySQL, as the
+/// server answers ([`mysql_watched`]). SQLite and SQL Server run the file and say nothing, and so does
+/// Aurora DSQL, which takes no lock that blocks a write and runs each statement in a transaction of
+/// its own.
+async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, Error> {
     if db.dialect() == Dialect::Mysql {
         return mysql_watched(db, m).await;
     }
-    if db.dialect() != Dialect::Postgres {
+    if db.dialect() != Dialect::Postgres || db.is_dsql() {
         run(db, m).await?;
         return Ok(Watched::default());
     }
@@ -3288,8 +3648,15 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
         Keyed(String, String, BTreeSet<String>, BTreeSet<(String, String)>, BTreeSet<(String, String)>),
     }
     let mut named_events: Vec<Named> = Vec::new();
-    // What reads every row with writes blocked but that a refusal would newly stop, said rather than
-    // refused: (table, what).
+    // What reads every row with writes blocked but that `migrate new` writes without asking.
+    let mut told: Vec<Hazard> = Vec::new();
+    let mut tell = |table: &str, what: String| {
+        let hazard = Hazard { table: table.to_string(), what };
+        if !told.contains(&hazard) {
+            told.push(hazard);
+        }
+    };
+    // What may read every row so, said rather than refused: (table, what).
     let mut unknown: Vec<Hazard> = Vec::new();
     let mut warn = |table: &str, what: String| {
         let hazard = Hazard { table: table.to_string(), what };
@@ -3317,6 +3684,8 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
             hazards.push(hazard);
         }
     };
+    // An index made on a partitioned table `only` holds nothing until its partitions' are attached.
+    let alone = |table: &str, r: &RangeVar| !r.inh && before.get(table).is_some_and(|b| b.kind == "p");
     // Its tree is read and dropped a level at a time.
     syntax::postgres::on_deep_stack(|| {
         if let Ok(result) = syntax::postgres::parse(&m.sql, 0) {
@@ -3338,6 +3707,18 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                     let Some(table) = a.relation.as_ref().and_then(|r| places.table(r)) else { continue };
                     let sure = a.relation.as_ref().and_then(|r| places.surely(r)).is_some();
                     let mut locks = false;
+                    // Postgres runs a statement's drops before its other changes and its validations
+                    // after them, in whatever order it writes them.
+                    let proving = validated.clone();
+                    // A validation beside another change runs under the lock that one takes.
+                    let beside = a.cmds.iter().any(|c| matches!(&c.node, Some(N::AlterTableCmd(c)) if !is(c.subtype, At::AtValidateConstraint)));
+                    for cmd in &a.cmds {
+                        if let Some(N::AlterTableCmd(cmd)) = &cmd.node {
+                            if is(cmd.subtype, At::AtDropConstraint) {
+                                dropped.insert((table.clone(), cmd.name.clone()));
+                            }
+                        }
+                    }
                     for cmd in &a.cmds {
                         let Some(N::AlterTableCmd(cmd)) = &cmd.node else { continue };
                         let Ok(kind) = At::try_from(cmd.subtype) else { continue };
@@ -3353,6 +3734,8 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                                 // already holds it reads every row with writes blocked.
                                 if locked.contains(&table) {
                                     add(&table, format!("checks every row of {table} while an earlier statement's lock blocks writes to it"));
+                                } else if beside {
+                                    add(&table, format!("checks every row of {table} while it blocks reads and writes to it"));
                                 }
                                 if sure {
                                     validated.insert((table.clone(), cmd.name.clone()));
@@ -3374,7 +3757,7 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                                         },
                                         _ => continue,
                                     };
-                                    let proven = nulled.contains(&(table.clone(), column.clone())) || proofs.get(&(table.clone(), column.clone())).is_some_and(|(name, valid)| !dropped.contains(&(table.clone(), name.clone())) && (*valid || validated.contains(&(table.clone(), name.clone()))));
+                                    let proven = nulled.contains(&(table.clone(), column.clone())) || proofs.get(&(table.clone(), column.clone())).is_some_and(|(name, valid)| !dropped.contains(&(table.clone(), name.clone())) && (*valid || proving.contains(&(table.clone(), name.clone()))));
                                     if sure {
                                         nulled.insert((table.clone(), column.clone()));
                                     }
@@ -3382,7 +3765,9 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                                         named_unproven.push((table.clone(), column));
                                     }
                                 } else if (is(c.contype, ConstrType::ConstrUnique) || is(c.contype, ConstrType::ConstrPrimary) || is(c.contype, ConstrType::ConstrExclusion)) && c.indexname.is_empty() {
-                                    add(&table, format!("builds an index on {table} while it blocks reads and writes to it"));
+                                    if !a.relation.as_ref().is_some_and(|r| alone(&table, r)) {
+                                        add(&table, format!("builds an index on {table} while it blocks reads and writes to it"));
+                                    }
                                 } else if !c.indexname.is_empty() {
                                     // The index takes the constraint's name.
                                     made.insert(c.conname.clone());
@@ -3392,9 +3777,7 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                                     }
                                 }
                             }
-                            At::AtDropConstraint => {
-                                dropped.insert((table.clone(), cmd.name.clone()));
-                            }
+                            At::AtDropConstraint => {}
                             At::AtAddIdentity => {
                                 identified.insert((table.clone(), cmd.name.clone()));
                             }
@@ -3405,7 +3788,7 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                                 if sure {
                                     nulled.insert((table.clone(), cmd.name.clone()));
                                 }
-                                let proven = proofs.get(&(table.clone(), cmd.name.clone())).is_some_and(|(name, valid)| *valid || validated.contains(&(table.clone(), name.clone())));
+                                let proven = proofs.get(&(table.clone(), cmd.name.clone())).is_some_and(|(name, valid)| !dropped.contains(&(table.clone(), name.clone())) && (*valid || proving.contains(&(table.clone(), name.clone()))));
                                 if !proven {
                                     add(&table, format!("checks every row of {table} for a null in {} while it blocks reads and writes to it", quote_ident(&cmd.name)));
                                 }
@@ -3424,12 +3807,13 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                                 let virtual_column = constraints.iter().any(|c| is(c.contype, ConstrType::ConstrGenerated) && c.generated_kind == "v");
                                 let reads = constraints.iter().any(|c| {
                                     !c.skip_validation
-                                        && ([ConstrType::ConstrCheck, ConstrType::ConstrUnique, ConstrType::ConstrPrimary, ConstrType::ConstrExclusion].into_iter().any(|k| is(c.contype, k))
+                                        && ([ConstrType::ConstrUnique, ConstrType::ConstrPrimary, ConstrType::ConstrExclusion].into_iter().any(|k| is(c.contype, k))
+                                            || (is(c.contype, ConstrType::ConstrCheck) && !of(ConstrType::ConstrAttrNotEnforced))
                                             || (is(c.contype, ConstrType::ConstrForeign) && defaulted && !of(ConstrType::ConstrAttrNotEnforced))
                                             || (is(c.contype, ConstrType::ConstrNotnull) && virtual_column))
                                 });
                                 if reads {
-                                    warn(&table, format!("checks every row of {table} against column {}'s constraints while it blocks reads and writes to it", quote_ident(&def.colname)));
+                                    tell(&table, format!("checks every row of {table} against column {}'s constraints while it blocks reads and writes to it", quote_ident(&def.colname)));
                                 }
                             }
                             // A foreign key made enforced again checks every row; a not null made
@@ -3531,8 +3915,10 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                     }
                     if !i.concurrent {
                         made.insert(i.idxname.clone());
-                        if let Some(table) = i.relation.as_ref().and_then(|r| places.table(r)) {
-                            add(&table, format!("builds an index on {table} while it blocks writes to it"));
+                        if let Some((table, r)) = i.relation.as_ref().and_then(|r| Some((places.table(r)?, r))) {
+                            if !alone(&table, r) {
+                                add(&table, format!("builds an index on {table} while it blocks writes to it"));
+                            }
                             locked.insert(table);
                         }
                     }
@@ -3582,7 +3968,7 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
         if identified.contains(&(table.clone(), column)) {
             add(&table, what);
         } else {
-            warn(&table, what);
+            tell(&table, what);
         }
     }
     // The default partition a table there before became earlier in the file, by its parent as written.
@@ -3614,7 +4000,7 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
     // (a rename after it changes no constraint): its own checks and foreign keys, and those of the
     // tables whose foreign keys reference it; a virtual not null column's new expression. Said
     // where the table the read is of wasn't copied, which says that already.
-    let mut column_reads: Vec<Hazard> = Vec::new();
+    let (mut column_reads, mut null_reads): (Vec<Hazard>, Vec<Hazard>) = (Vec::new(), Vec::new());
     for (table, column) in &retyped {
         let literal = |s: &str| format!("'{}'", s.replace('\'', "''"));
         let rows = db
@@ -3645,7 +4031,7 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
             .and_then(|r| r.first().map(|r| r.text("read") == "true"))
             .unwrap_or(false);
         if read {
-            column_reads.push(Hazard { table: table.clone(), what: format!("checks every row of {table} for a null in {} while it blocks reads and writes to it", quote_ident(column)) });
+            null_reads.push(Hazard { table: table.clone(), what: format!("checks every row of {table} for a null in {} while it blocks reads and writes to it", quote_ident(column)) });
         }
     }
     // Which index each name the file has moved names, by its schema as the catalog resolves it: the
@@ -3778,7 +4164,31 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
         let unknown: Vec<String> = ahead.keys.iter().filter(|(tables, k)| !tables.iter().any(|t| known.contains(&(t.clone(), k.clone())))).map(|(_, k)| k.clone()).collect();
         ahead.indexes.extend(unknown);
     }
-    run(db, m).await?;
+    // The file runs once, with a note taken after each statement of what Postgres then says of it. A
+    // run the notes themselves fail is undone whole, and the file runs as written.
+    let tables: Vec<&str> = before.values().filter(|s| s.kind != "i").map(|s| s.oid.as_str()).collect();
+    let noted = if tables.is_empty() || crate::sql::runs_alone(&m.sql, Dialect::Postgres) { None } else { crate::observed::File::of(&m.sql, &tables) };
+    let mut noted = noted.map(|file| (Migration { sql: file.sql.clone(), ..m.clone() }, file));
+    if let Some((with_notes, _)) = &noted {
+        if run(db, with_notes).await.is_err() {
+            noted = None;
+            // The note's query outlasts the rollback, and the next file prepares its own.
+            let _ = db.exec("deallocate reylo_note").await;
+        }
+    }
+    let seen = match &noted {
+        Some((_, file)) => file.seen(db).await,
+        None => {
+            run(db, m).await?;
+            None
+        }
+    };
+    // A partition goes by the partitioned table where the file locks that too: a lock taken there
+    // reaches each of its partitions, which one database may have and another not.
+    let whole = |table: &str| -> String {
+        let root = before.get(table).filter(|s| s.root != s.oid && seen.as_ref().is_some_and(|seen| seen.held.contains(&s.root))).and_then(|s| before.iter().find(|(_, r)| r.oid == s.root));
+        root.map_or(table, |(root, _)| root.as_str()).to_string()
+    };
     let mut found: Vec<String> = Vec::new();
     for (k, ((at, sequence), was)) in reads.iter().zip(&was).enumerate() {
         let now = db.rows(&fed(sequence)).await.map(|rows| columns(&rows)).unwrap_or_default();
@@ -3788,31 +4198,32 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
         // it, or one there after that the file makes ahead of it.
         let dropped = |i: &String| ahead.indexes.contains(i);
         let served = |then: &[String], after: &[String]| then.iter().any(|i| after.contains(i) || !dropped(i)) || after.iter().any(|i| !then.contains(i) && ahead.indexes.contains(i));
-        let mut read: Vec<(String, String)> = Vec::new();
+        let mut read: Vec<String> = Vec::new();
         match was {
-            None => read.extend(now.iter().filter(|(_, _, _, _, _, after)| after.is_empty()).map(|(t, oid, _, _, _, _)| (t.clone(), oid.clone()))),
+            None => read.extend(now.iter().filter(|(_, _, _, _, _, after)| after.is_empty()).map(|(_, oid, _, _, _, _)| oid.clone())),
             Some(was) => {
-                for (t, oid, rel, num, col, after) in &now {
+                for (_, oid, rel, num, col, after) in &now {
                     let unserved = match was.iter().find(|(_, o, _, n, _, _)| o == oid && n == num) {
                         Some((_, _, _, _, _, then)) => !served(then, after),
                         // Given to the column ahead of the read: by a default set there, or ownership.
                         None => (ahead.fed.contains(&(rel.clone(), col.clone(), owner.clone())) || ahead.owned.contains(&owner)) && !served(&[], after),
                     };
                     if unserved {
-                        read.push((t.clone(), oid.clone()));
+                        read.push(oid.clone());
                     }
                 }
                 // Taken from the column after the read, where no default change ahead of it took it.
-                for (t, oid, rel, _, col, then) in was.iter().filter(|(_, o, _, n, _, _)| !now.iter().any(|(_, o2, _, n2, _, _)| o2 == o && n2 == n)) {
+                for (_, oid, rel, _, col, then) in was.iter().filter(|(_, o, _, n, _, _)| !now.iter().any(|(_, o2, _, n2, _, _)| o2 == o && n2 == n)) {
                     if !served(then, &[]) && !ahead.defaults.contains(&(rel.clone(), col.clone())) {
-                        read.push((t.clone(), oid.clone()));
+                        read.push(oid.clone());
                     }
                 }
             }
         }
-        for (table, oid) in read {
-            if before.values().any(|s| s.oid == oid) && !truncated_at.iter().any(|(t, line)| *t == table && line < at) && !found.contains(&table) {
-                found.push(table);
+        // By the name it had before the file, as every lock's table goes.
+        for (table, _) in read.iter().filter_map(|oid| before.iter().find(|(_, s)| s.oid == *oid)) {
+            if !truncated_at.iter().any(|(t, line)| t == table && line < at) && !found.contains(table) {
+                found.push(table.clone());
             }
         }
     }
@@ -3826,31 +4237,63 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
     // built again, reading every row while its table's lock blocks reads and writes.
     let after = storage(db).await?;
     let moved = |s: &Stored| after.values().any(|a| a.oid == s.oid && a.file != s.file);
+    // A table emptied with its partitioned table, or by a cascade, gets new storage with no row copied.
+    let emptied = |oid: &str| seen.as_ref().is_some_and(|seen| seen.emptied.contains(oid));
     let mut copied: BTreeSet<String> = BTreeSet::new();
     for (table, s) in before.iter().filter(|(_, s)| s.kind == "r" || s.kind == "m") {
-        if !truncated.contains(table) && moved(s) {
+        if !truncated.contains(table) && moved(s) && !emptied(&s.oid) {
             copied.insert(table.clone());
-            hazards.retain(|h| &h.table != table);
-            hazards.push(Hazard { table: table.clone(), what: format!("rewrites {table}, copying every row while it blocks reads and writes to it") });
+            let table = whole(table);
+            hazards.retain(|h| h.table != table);
+            hazards.push(Hazard { what: format!("rewrites {table}, copying every row while it blocks reads and writes to it"), table });
         }
     }
-    for hazard in column_reads {
-        if !copied.contains(&hazard.table) && !unknown.contains(&hazard) {
-            unknown.push(hazard);
+    for (reads, list) in [(column_reads, &mut unknown), (null_reads, &mut told)] {
+        for hazard in reads {
+            if !copied.contains(&hazard.table) && !list.contains(&hazard) {
+                list.push(hazard);
+            }
         }
     }
     // Postgres builds an index again under its name with a new oid, so an index is followed by its
-    // name: there with other storage, where the file didn't make one of that name itself.
-    let rebuilt = |name: &str, s: &Stored| after.get(name).is_some_and(|a| a.kind == "i" && (a.oid != s.oid || a.file != s.file));
+    // name: there with other storage, where the file didn't make one of that name itself, nor drop its
+    // table and make another.
+    let kept = |table: &str| before.get(table).is_some_and(|b| after.values().any(|a| a.oid == b.oid));
+    let rebuilt = |name: &str, s: &Stored| after.get(name).is_some_and(|a| a.kind == "i" && (a.oid != s.oid || a.file != s.file)) && kept(&s.table);
     for (index, s) in before.iter().filter(|(_, s)| s.kind == "i") {
-        if !truncated.contains(&s.table) && !copied.contains(&s.table) && !reindexed.contains(&s.table) && !made.contains(&s.name) && rebuilt(index, s) {
-            let hazard = Hazard { table: s.table.clone(), what: format!("builds {index} again, reading every row of {} while it blocks reads and writes to it", s.table) };
+        if !truncated.contains(&s.table) && !copied.contains(&s.table) && !reindexed.contains(&s.table) && !made.contains(&s.name) && rebuilt(index, s) && !before.get(&s.table).is_some_and(|t| emptied(&t.oid)) {
+            let table = whole(&s.table);
+            let hazard = Hazard { what: format!("builds {index} again, reading every row of {table} while it blocks reads and writes to it"), table };
             if !hazards.contains(&hazard) {
                 hazards.push(hazard);
             }
         }
     }
-    Ok(Watched { hazards, unknown })
+    let by_oid: BTreeMap<&str, (&String, &str)> = before.iter().filter(|(_, s)| s.kind != "i").map(|(table, s)| (s.oid.as_str(), (table, s.kind.as_str()))).collect();
+    let named = |oid: &str| by_oid.get(oid).copied();
+    let mut waits: Vec<Wait> = Vec::new();
+    for w in seen.iter().flat_map(|seen| &seen.waits) {
+        // Nobody writes to a materialized view, and a table truncated has no row to read.
+        let (Some((table, "r" | "p")), Some((read, _))) = (named(&w.table), named(&w.read)) else { continue };
+        if truncated_at.iter().any(|(t, line)| t == read && *line <= w.line) {
+            continue;
+        }
+        let (table, read) = (whole(table), whole(read));
+        // One dropped for good leaves nothing to write to once the wait ends.
+        if !before.get(&table).is_some_and(|b| after.values().any(|a| a.oid == b.oid || (&a.schema, &a.name) == (&b.schema, &b.name))) {
+            continue;
+        }
+        let it = if table == read { "it" } else { table.as_str() };
+        let modes = if w.reads_too { "reads and writes" } else { "writes" };
+        let what = match (w.sure, w.earlier) {
+            (true, true) => format!("reads every row of {read} while an earlier statement's lock blocks writes to {it}"),
+            (true, false) => format!("reads every row of {read} while it blocks {modes} to {it}"),
+            (false, true) => format!("may read every row of {read} while an earlier statement's lock blocks writes to {it}"),
+            (false, false) => format!("may read every row of {read} while it blocks {modes} to {it}"),
+        };
+        waits.push(Wait { hazard: Hazard { table, what }, read, sure: w.sure });
+    }
+    Ok(Watched { hazards, told, unknown, waits, ..Watched::default() })
 }
 
 #[cfg(test)]
@@ -3925,13 +4368,27 @@ mod tests {
         assert_eq!(Some(true), switches_keys("alter table t /*!90000 enable keys, */ rename to u", syntax::mysql::Options { version: 90001, ..options }));
         assert_eq!(Some(true), switches_keys("alter table t rename to \"u\", enable keys", syntax::mysql::Options { ansi_quotes: true, ..options }));
         let tried = |s: &str| with_option(s, "lock=none").map(|(t, s)| format!("{t}: {s}"));
+        // Only the algorithm the try opens with goes, not a name or a string that reads as one.
+        for (forced, plain) in [
+            ("alter table c algorithm=inplace, modify column `algorithm=inplace x` varchar(21)", "alter table c modify column `algorithm=inplace x` varchar(21)"),
+            ("alter table c algorithm=inplace, comment 'algorithm=inplace, '", "alter table c comment 'algorithm=inplace, '"),
+            ("alter table c algorithm=inplace partition by hash (id) partitions 4", "alter table c partition by hash (id) partitions 4"),
+        ] {
+            assert_eq!(unforced(forced), plain);
+        }
         assert_eq!(tried("alter table people modify column mood enum('ok') not null").as_deref(), Some("people: alter table people lock=none, modify column mood enum('ok') not null"));
         assert_eq!(tried("alter table readings\n  modify column level tinyint,\n  modify column code varchar(3)").as_deref(), Some("readings: alter table readings\n  lock=none, modify column level tinyint,\n  modify column code varchar(3)"));
         // A partitioning clause takes the option before it with no comma.
         assert_eq!(tried("alter table m partition by hash (id) partitions 4").as_deref(), Some("m: alter table m lock=none partition by hash (id) partitions 4"));
         assert_eq!(tried("alter table `order` remove partitioning").as_deref(), Some("order: alter table `order` lock=none remove partitioning"));
         assert_eq!(tried("alter table `a``` modify column n bigint").as_deref(), Some("a`: alter table `a``` lock=none, modify column n bigint"));
-        assert_eq!(mysql_tables_made(["create table `a``` (id int); create table if not exists b (id int); create table C (id int)"]), ["a`".to_string(), "c".to_string()].into_iter().collect());
+        let made = |there: &str| {
+            let mut made = BTreeSet::new();
+            mysql_make_tables("create table `a``` (id int); create table if not exists `B` (id int); create table C (id int)", &[there.to_string()].into(), &mut made);
+            made
+        };
+        assert_eq!(made("b"), ["a`".to_string(), "c".to_string()].into());
+        assert_eq!(made("a"), ["a`".to_string(), "b".to_string(), "c".to_string()].into());
         assert_eq!(tried("alter table m add partition (partition p2 values less than (3))").as_deref(), Some("m: alter table m lock=none, add partition (partition p2 values less than (3))"));
         assert_eq!(tried("create table t (id int)"), None);
         assert_eq!(tried("alter table app.users add column bio text"), None);
@@ -4202,7 +4659,7 @@ mod tests {
 
     /// What a watched run says, each line as the dry run and `migrate new` print it under the migration.
     fn said(watched: &Watched) -> Vec<String> {
-        watched.hazards.iter().chain(&watched.unknown).map(|h| h.what.clone()).collect()
+        watched.hazards.iter().chain(&watched.told).chain(&watched.unknown).map(|h| h.what.clone()).collect()
     }
 
     /// A try MySQL stops ends the file's tries, never a verdict: an instant try killed on a copy that took
@@ -4278,6 +4735,64 @@ mod tests {
         assert_eq!(kind(db.script_ran("alter table a add column x int").await), "ran");
     }
 
+    /// A MySQL file whose statement gave up waiting for a lock runs again, but not once a change of it
+    /// is in place: a backup that starts during a trigger's swap holds back the statement after its
+    /// `alter table`. Nor does a data change whose rollback isn't known to have undone it all.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_change_mysql_committed_runs_once_whatever_waits_after_it() {
+        fn waits(sql: &str, on: &str) -> Result<Vec<crate::db::Row>, Error> {
+            match sql.starts_with(on) {
+                true => Err(Error { code: Some("1205".into()), ..Error::new("Lock wait timeout exceeded; try restarting transaction".into()) }),
+                false => Ok(vec![]),
+            }
+        }
+        async fn runs(answer: fn(&str) -> Result<Vec<crate::db::Row>, Error>, sql: &str, first: &str) -> usize {
+            let sent = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+            let mut db = Db::Host(Box::new(Scripted { sent: sent.clone(), answer }));
+            let m = crate::commands::Migration { name: "20261027100000_swap.sql".into(), time: String::new(), path: Default::default(), sql: sql.into() };
+            assert!(crate::commands::run(&mut db, &m).await.is_err());
+            let sent = sent.lock().unwrap();
+            sent.iter().filter(|s| s.starts_with(first)).count()
+        }
+        // The codes of the warnings after the statement that waited, and after the rollback, of which the
+        // session keeps `most`: none where it can't be read, `late` where it can only after the rollback.
+        fn warned(sql: &str, waited: &[&str], back: &[&str], most: &str) -> Result<Vec<crate::db::Row>, Error> {
+            std::thread_local!(static BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+            let row = |column: &str, value: &str| crate::db::Row::new(vec![column.into()], vec![Some(value.into())]);
+            match sql {
+                "show warnings" => Ok(if BACK.get() { back } else { waited }.iter().map(|code| row("Code", code)).collect()),
+                "select @@max_error_count" if most.is_empty() || (most == "late" && !BACK.get()) => Err(Error::new("Connection lost".into())),
+                "select @@max_error_count" => Ok(vec![row("m", if most == "late" { "1024" } else { most })]),
+                _ => {
+                    BACK.set(sql == "rollback");
+                    waits(sql, "update")
+                }
+            }
+        }
+        let swap = "lock tables users write;\nalter table users add column n int;\ndrop trigger users_touch;\ncreate trigger users_touch before update on users for each row set new.n = 1;\nunlock tables;\n";
+        assert_eq!(runs(|sql| waits(sql, "drop trigger"), swap, "alter table").await, 1);
+        assert_eq!(runs(|sql| waits(sql, "alter table"), swap, "alter table").await, 10);
+        assert_eq!(runs(|sql| waits(sql, "alter table"), "alter table users add column n int", "alter table").await, 10);
+        let data = "insert into log values (1);\nupdate users set n = 1;\n";
+        assert_eq!(runs(|sql| warned(sql, &["1205"], &[], "1024"), data, "insert").await, 10);
+        assert_eq!(runs(|sql| warned(sql, &["1287", "1205"], &[], "1024"), data, "insert").await, 10);
+        assert_eq!(runs(|sql| warned(sql, &["1205"], &["1196"], "1024"), data, "insert").await, 1);
+        assert_eq!(runs(|sql| warned(sql, &["1205"], &[], ""), data, "insert").await, 1);
+        assert_eq!(runs(|sql| warned(sql, &["1205"], &[], "1"), data, "insert").await, 1);
+        // With `innodb_rollback_on_timeout`, the wait rolls back and warns itself, and the rollback after doesn't.
+        assert_eq!(runs(|sql| warned(sql, &["1205", "1196"], &[], "1024"), data, "insert").await, 1);
+        assert_eq!(runs(|sql| warned(sql, &["1205", "1196"], &[], "late"), data, "insert").await, 1);
+        // What follows a procedure with a `case` is sent with it, so the procedure may be in place.
+        let hidden = "create procedure p(x int) begin case x when 1 then select 1; else select 2; end case; end; alter table users add column n int;";
+        assert_eq!(runs(|sql| waits(sql, "create procedure"), hidden, "create procedure").await, 1);
+        assert_eq!(runs(|sql| waits(sql, "create procedure"), "create procedure p() begin select 1; select 2; end;", "create procedure").await, 10);
+        // A procedure called may have committed before it waited, but not a statement before the call.
+        let called = "update users set n = 1;\ncall refresh();\n";
+        assert_eq!(runs(|sql| warned(sql, &["1205"], &[], "1024"), called, "update").await, 10);
+        assert_eq!(runs(|sql| waits(sql, "call"), called, "update").await, 1);
+        assert_eq!(runs(|sql| waits(sql, "execute"), "execute refresh", "execute").await, 1);
+    }
+
     /// An index built beside the rest is the answer itself: InnoDB's ids, which MySQL leaves unanswered
     /// here, are never read for it, and so never end the tries.
     #[tokio::test(flavor = "current_thread")]
@@ -4312,6 +4827,83 @@ mod tests {
         let (watched, copies, _) = watched_on("lock tables users write; alter table users rename index a to b; alter table users add column n int; alter table users add column m int; unlock tables", answer).await;
         assert_eq!(watched.err().and_then(|e| e.code).as_deref(), Some("1205"));
         assert_eq!(copies, 1);
+    }
+
+    /// A migration that gave up waiting for a lock says how long its tries took together, as measured:
+    /// here, where each waits a tenth of a second and a pause between them takes no time, a second, not
+    /// the pauses' sum or the last try's wait.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_lock_wait_given_up_on_says_the_time_it_took() {
+        fn answer(sql: &str) -> Result<Vec<crate::db::Row>, Error> {
+            if sql == "alter table users add column n int" {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                return Err(Error { code: Some("1205".into()), ..Error::new("Lock wait timeout exceeded; try restarting transaction".into()) });
+            }
+            users_only(sql).unwrap_or(Ok(vec![]))
+        }
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut db = Db::Host(Box::new(Scripted { sent: sent.clone(), answer }));
+        let file = Migration { name: "locked".into(), time: String::new(), path: Default::default(), sql: "alter table users add column n int".into() };
+        let started = std::time::Instant::now();
+        let e = run(&mut db, &file).await.unwrap_err();
+        let took = started.elapsed().as_secs_f64().round() as u64;
+        assert_eq!(e.code.as_deref(), Some("reylo-lock-held"));
+        assert_eq!(sent.lock().unwrap().iter().filter(|s| *s == "alter table users add column n int").count(), 10);
+        let said: u64 = e.message.split(" tries over ").nth(1).and_then(|rest| rest.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{}", e.message));
+        assert!((1..=took).contains(&said), "{}", e.message);
+    }
+
+    /// A session that couldn't be set back runs nothing more, whatever the change asked for came to, and
+    /// says the change's own failure first.
+    #[test]
+    fn a_session_not_set_back_ends_the_tries() {
+        let e = |m: &str| Error::new(m.into());
+        let failed: [fn() -> Asked<()>; 3] = [|| Ok(Err(Refusal(Error::new("reset".into())))), || Err(Ended::Unchecked(Error::new("reset".into()))), || Err(Ended::Unknown(Error::new("reset".into())))];
+        for reset in failed {
+            assert!(matches!(settled(Ok(Ok(Told::Waited)), reset()), Err(Ended::Unknown(e)) if e.message == "reset"));
+            assert!(matches!(settled(Ok(Ok(Told::Ran)), reset()), Err(Ended::Unknown(e)) if e.message == "reset"));
+            assert!(matches!(settled(Err(Ended::Unchecked(e("change"))), reset()), Err(Ended::Unknown(e)) if e.message == "change"));
+            assert!(matches!(settled(Ok(Err(Refusal(e("change")))), reset()), Err(Ended::Unknown(e)) if e.message == "change"));
+            assert!(matches!(settled(Err(Ended::Unknown(e("change"))), reset()), Err(Ended::Unknown(e)) if e.message == "change"));
+        }
+        let reset = || Ok(Ok(()));
+        assert!(matches!(settled(Ok(Ok(Told::Waited)), reset()), Ok(Ok(Told::Waited))));
+        assert!(matches!(settled(Ok(Err(Refusal(e("no")))), reset()), Ok(Err(Refusal(_)))));
+        assert!(matches!(settled(Ok(Ok(Told::Lost(e("gone")))), reset()), Err(Ended::Unchecked(e)) if e.message == "gone"));
+        assert!(matches!(settled(Err(Ended::Unknown(e("change"))), reset()), Err(Ended::Unknown(_))));
+    }
+
+    /// A partition dropped, which MySQL waits for before it reads the lock asked for, is said to block
+    /// writes where MySQL copies the table for it: with `algorithm=copy`, or with `old_alter_table` on; and
+    /// another session's lock, as a backup's, is no answer. On the server `REYLO_TEST_MYSQL` names.
+    #[cfg(feature = "cli")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_wait_is_an_answer_only_where_mysql_gave_it() {
+        let Ok(url) = std::env::var("REYLO_TEST_MYSQL") else { return };
+        let name = format!("reylo_waits_{}", std::process::id());
+        let mut db = Db::Mysql(crate::db::open_mysql(&format!("{}/mysql", url.trim_end_matches('/'))).await.unwrap());
+        db.exec(&format!("create database {name}")).await.unwrap();
+        db.exec(&format!("use {name}")).await.unwrap();
+        let reads = "blocks writes to r while it reads every row";
+        for (old, change, says) in [("off", "drop partition p0", ""), ("on", "drop partition p0", reads), ("off", "algorithm=copy, drop partition p0", reads), ("off", "algorithm=`copy`, drop partition p0", reads), ("off", "/*!99999 algorithm=copy, */ drop partition p0", ""), ("off", "algorithm=copy, /*!99999 algorithm=inplace, */ drop partition p0", reads), ("on", "algorithm=inplace, drop partition p0", ""), ("off", "optimize partition p0", "")] {
+            db.exec("drop table if exists r").await.unwrap();
+            db.exec("create table r (id int not null primary key, v int) partition by range (id) (partition p0 values less than (10), partition p1 values less than (20))").await.unwrap();
+            db.exec(&format!("set session old_alter_table = {old}")).await.unwrap();
+            let file = Migration { name: "r".into(), time: String::new(), path: Default::default(), sql: format!("alter table r {change}") };
+            let found = run_watched(&mut db, &file).await.unwrap();
+            assert_eq!(said(&found).join(" / "), says, "{old}: {change}");
+        }
+        db.exec("set session old_alter_table = off").await.unwrap();
+        let mut backup = db.beside().await.unwrap().unwrap();
+        backup.exec("lock instance for backup").await.unwrap();
+        let file = Migration { name: "r".into(), time: String::new(), path: Default::default(), sql: "alter table r modify column v bigint".into() };
+        let held = async {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            backup.exec("unlock instance").await.unwrap();
+        };
+        let (found, ()) = tokio::join!(run_watched(&mut db, &file), held);
+        assert_eq!(said(&found.unwrap()), ["rewrites r, copying every row while it blocks writes to it"]);
+        db.exec(&format!("drop database {name}")).await.unwrap();
     }
 
     /// A table named in double quotes, as `ANSI_QUOTES` reads them, on the server `REYLO_TEST_MYSQL`
@@ -4387,8 +4979,8 @@ mod tests {
         assert!(!mysql_reading(&mut Tries(&mut db)).await.unwrap().backslash_escapes);
         // `without` leaves out a table's lines, whether they are known.
         let line = |table: &str| Hazard { table: table.into(), what: String::new() };
-        let of = || Watched { hazards: vec![line("a"), line("B")], unknown: vec![line("B"), line("c")] };
-        let left = of().without(&["b".to_string()].into_iter().collect());
+        let of = || Watched { hazards: vec![line("a"), line("B")], unknown: vec![line("B"), line("c")], ..Watched::default() };
+        let left = of().without(&["b".to_string()].into_iter().collect(), Dialect::Mysql);
         assert_eq!((left.hazards, left.unknown), (vec![line("a")], vec![line("c")]));
         // What an executable comment holds is read as the server's version says.
         let written = db.rows("select version() as v").await.unwrap()[0].text("v").to_string();
@@ -4402,6 +4994,11 @@ mod tests {
         assert!(run_watched(&mut db, &file).await.is_err());
         db.exec("create table free (id int)").await.unwrap();
         db.exec(&format!("drop database {name}")).await.unwrap();
+        fn mysql_tables_made<'a>(sqls: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
+            let mut made = BTreeSet::new();
+            sqls.into_iter().for_each(|sql| mysql_make_tables(sql, &BTreeSet::new(), &mut made));
+            made
+        }
         assert!(mysql_tables_made(["create table \"t\"\"t\" (id int)"]).contains("t\"t"));
         let pairs = |s: &str| renamed_pairs(&crate::sql::tokenize(s, Dialect::Mysql));
         assert_eq!(pairs("rename table a to `B`, c to d"), Some(vec!["a".into(), "b".into(), "c".into(), "d".into()]));
@@ -4413,8 +5010,94 @@ mod tests {
             assert!(mysql_tables_made(["create table b (id int)", rename]).is_empty(), "{rename}");
             assert!(mysql_tables_made([rename, "create table b (id int)"]).contains("b"), "{rename}");
         }
+        for rename in ["alter table a rename to b", "rename table x to y, a to b"] {
+            let made = mysql_tables_made(["create table a (id int)", rename]);
+            assert!(made.contains("a") && made.contains("b"), "{rename}: {made:?}");
+        }
         for not in ["alter table a rename column c to b", "alter table a rename index c to b", "alter table a rename key c to b", "alter table a comment 'rename to b'", "alter table b add c int"] {
             assert!(mysql_tables_made(["create table b (id int)", not]).contains("b"), "{not}");
+        }
+    }
+
+    /// The line that names a table a file blocks, as the database prints the name or as a person may
+    /// write it.
+    #[test]
+    fn a_file_names_the_tables_it_blocks() {
+        use Dialect::{Mysql, Postgres};
+        assert_eq!(blocks_lines(["orders", "billing.\"Order\"", "orders"]), ["-- blocks writes: orders", "-- blocks writes: billing.\"Order\""]);
+        // Each table as the database prints it, and the schema and name it is.
+        let left = |sql: &str, blocked: &[(&str, &str, &str)], d: Dialect| -> Vec<String> {
+            let blocked = blocked.iter().map(|(shown, schema, name)| (*shown, Table { schema: schema.to_string(), name: name.to_string(), ..Table::default() })).collect();
+            unsaid(sql, blocked, d).into_iter().collect()
+        };
+        let orders = ("orders", "public", "orders");
+        let billing = ("billing.orders", "billing", "orders");
+        let archive = ("archive.orders", "archive", "orders");
+        let quoted = ("\"Orders\"", "public", "Orders");
+        let dotted = ("\"a.b\"", "public", "a.b");
+        for (said, table, names) in [
+            ("orders", orders, true),
+            ("Orders", orders, true),
+            ("public.orders", orders, true),
+            ("archive.orders", orders, false),
+            ("orders", billing, true),
+            ("BILLING.\"orders\"", billing, true),
+            ("public.orders", billing, false),
+            ("\"Orders\"", orders, false),
+            ("orders", quoted, false),
+            ("\"Orders\"", quoted, true),
+            ("\"a.b\"", dotted, true),
+            ("a.b", dotted, false),
+            ("b", dotted, false),
+            ("orders_old", orders, false),
+            ("", orders, false),
+        ] {
+            assert_eq!(left(&format!("-- blocks writes: {said}\nselect 1;"), &[table], Postgres).is_empty(), names, "{said} for {table:?}");
+        }
+        for (said, table, names) in [("orders", "orders", true), ("`Orders`", "orders", true), ("shop.orders", "orders", true), ("orders", "order lines", false), ("`order lines`", "order lines", true), ("a`b", "a`b", true), ("order.items", "order.items", true), ("`order.items`", "order.items", true)] {
+            assert_eq!(left(&format!("-- blocks writes: {said}\nselect 1;"), &[(table, "", table)], Mysql).is_empty(), names, "{said} for {table}");
+        }
+        let says = |sql: &str| left(sql, &[orders], Postgres).is_empty();
+        assert!(says("-- loses data: orders.note\r\n\r\n--blocks writes: users\n  -- blocks writes:  orders  \r\nselect 1;"));
+        assert!(says("set time zone 'UTC';\n-- blocks writes: orders\nselect 2;"));
+        assert!(!says("select '\n-- blocks writes: orders\n';"));
+        assert!(!says("/*\n-- blocks writes: orders\n*/"));
+        // Tables of one name: a line with no schema is the one printed so, else the only one left.
+        let (first, second) = (("orders", "archive", "orders"), ("public.orders", "public", "orders"));
+        for (lines, blocked, unnamed) in [
+            (&["archive.orders"][..], &[archive, orders][..], &["orders"][..]),
+            (&["orders"], &[archive, orders], &["archive.orders"]),
+            (&["orders"], &[archive, billing], &["archive.orders", "billing.orders"]),
+            (&["orders", "billing.orders"], &[archive, billing], &[]),
+            // As another database's search_path prints them.
+            (&["orders", "archive.orders"], &[first, second], &[]),
+        ] {
+            let sql: String = lines.iter().map(|l| format!("-- blocks writes: {l}\n")).collect();
+            assert_eq!(left(&sql, blocked, Postgres), unnamed, "{lines:?} for {blocked:?}");
+        }
+    }
+
+    /// A file keeps what either replay saw of it, whichever of them ran further.
+    #[test]
+    fn a_change_keeps_what_either_replay_saw() {
+        let held = |tables: &str| Watched {
+            hazards: tables.split_whitespace().map(|t| Hazard { table: t.into(), what: format!("rewrites {t}") }).collect(),
+            unknown: vec![Hazard { table: "u".into(), what: "may read u".into() }],
+            ..Watched::default()
+        };
+        let of = |files: &[&str]| files.iter().map(|tables| held(tables)).collect::<Vec<_>>();
+        for (one, other, both) in [
+            (&["logs"][..], &["events"][..], &["logs events"][..]),
+            (&["logs", "users"], &["events logs"], &["logs events", "users"]),
+            (&["logs"], &["events", "users"], &["logs events", "users"]),
+            (&[], &["events"], &["events"]),
+            (&["events"], &[], &["events"]),
+            (&[], &[], &[]),
+        ] {
+            let found = on_either(of(one), of(other));
+            let tables: Vec<String> = found.iter().map(|w| w.hazards.iter().map(|h| h.table.as_str()).collect::<Vec<_>>().join(" ")).collect();
+            assert_eq!(tables, both, "{one:?} and {other:?}");
+            assert!(found.iter().all(|w| w.unknown.len() == 1), "{one:?} and {other:?}: each said once");
         }
     }
 

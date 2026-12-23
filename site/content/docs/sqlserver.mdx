@@ -182,7 +182,7 @@ Decimals and money come back as their exact text, with their scale:
 ```ts twoslash tab="main.ts"
 import totals from "./ss_totals.sql";
 
-const sums = await totals.run(db);
+const sums = await db.run(totals);
 //    ^?
 ```
 
@@ -201,7 +201,7 @@ A date or a time comes back as its ISO 8601 text, with as many digits as its typ
 ```ts twoslash tab="main.ts"
 import recentOrders from "./ss_recent_orders.sql";
 
-const recent = await recentOrders.run(db, { since: "2026-10-01T00:00:00Z" });
+const recent = await db.run(recentOrders, { since: "2026-10-01T00:00:00Z" });
 //    ^?
 ```
 
@@ -230,7 +230,7 @@ Compare non-null expressions with columns from a `left join`:
 ```ts twoslash tab="main.ts"
 import usersWithOrders from "./ss_users_with_orders.sql";
 
-const rows = await usersWithOrders.run(db);
+const rows = await db.run(usersWithOrders);
 //    ^?
 ```
 
@@ -256,7 +256,7 @@ Inserting one row with `output` returns that single row:
 ```ts twoslash tab="main.ts"
 import addUser from "./ss_add_user.sql";
 
-const user = await addUser.run(db, { name: "Ada", email: "ada@example.com" });
+const user = await db.run(addUser, { name: "Ada", email: "ada@example.com" });
 //    ^?
 ```
 
@@ -349,7 +349,7 @@ A file can hold a whole T-SQL batch:
 ```ts twoslash tab="main.ts"
 import recentByDays from "./ss_recent_by_days.sql";
 
-const recent = await recentByDays.run(db, { days: 7 });
+const recent = await db.run(recentByDays, { days: 7 });
 //    ^?
 ```
 
@@ -377,7 +377,7 @@ A subquery that ends in `for json path` is typed as the array it builds, and `.r
 ```ts twoslash tab="main.ts"
 import ordersByUser from "./ss_orders_by_user.sql";
 
-const users = await ordersByUser.run(db);
+const users = await db.run(ordersByUser);
 //    ^?
 ```
 
@@ -395,17 +395,18 @@ from users u
 
 How Reylo infers nested JSON shapes:
 
-- **A NULL value leaves its key out** of the object, so a nullable column's key is optional. With `include_null_values`, it's `null` instead.
+- **A NULL value leaves its key out** of the object, so a nullable column's key is optional. With `include_null_values`, it's `null` instead. In SQL Server 2022's `json_object`, a NULL value is `null` too, and `absent on null` leaves its key out.
 - **Over no rows the subquery is NULL.** Wrap it in `isnull(…, '[]')` for an empty array.
 - **A name with dots**, as `o.total as [amount.value]`, nests its last part in objects named by the others.
 - **One object** instead of an array comes from `without_array_wrapper`, where the subquery returns at most one row, as with `top 1`. A `root('name')` wraps the whole in an object of that key.
 - **Inside a document**, a nested `for json` subquery is written as the JSON it builds. So are `json_query(…)` and `isnull(…, '[]')` of one, and SQL Server 2022's `json_object` and `json_array`. A `without_array_wrapper` subquery there, or `isnull` of one, is a string unless `json_query(…)` wraps it. So is any other text. A decimal keeps its exact digits as a string, as in a column. A `bigint` is a JSON number, and a `bit` is `true` or `false`. Dates, times, and binary data are strings.
+- **A `case` or `iif`** is text, even when every branch builds JSON. At the top it's a `string`, and inside a document it's written as one.
 - **JSON array aggregates** on SQL Server 2025 and Azure SQL return parsed arrays with typed items, including built objects. A `json_arrayagg(v order by id)` call skips SQL nulls unless `null on null`, returning `[]` if all are skipped. Over zero rows it returns `null`. A plain `select json_arrayagg(v) as xs from t` without `group by`, `having` or `top` returns one row. Decimals keep exact digits as strings, and unsafe `bigint` values inside it throw.
 - **Floats inside JSON** keep 16 significant digits for `float` and 8 for `real`. So `0.30000000000000004` comes back as `0.3`, and the largest `float` comes back as `Infinity`. Use `convert(varchar(30), d, 3)` to write all 17 digits as text.
 - **Spatial and hierarchy columns** are refused inside `json_object()` and `json_array()`, naming the column that holds the document. SQL Server 2025 rejects `hierarchyid`, `geometry`, and `geography` at run time. SQL Server 2022 writes empty XML strings instead. Convert them with `h.ToString()` or `g.STAsText()`.
 - **SQL Server 2025's `json` type** (`json_object(… RETURNING json)` or a `json` column) writes numbers with exponents as scale-10 decimals. Values like `1e-7` become `0.0000001000`, and anything below `5e-11` becomes `0`. Unpaired surrogates are written as `U+FFFD`.
 - **SQL Server 2025's `JSON_OBJECTAGG(tag : cost)`** returns a parsed map with typed values rather than raw `nvarchar`. Over no rows it returns `null`, and `ABSENT ON NULL` omits SQL nulls. Decimals keep exact digits as strings, and integers past `2^53 - 1` throw.
-- **A `json_query` path** like `json_query(doc, '$.child')` picks a nested value that may be missing. Reylo types it as nullable JSON.
+- **A `json_query` path** like `json_query(doc, '$.child')` picks a nested value that may be missing. Reylo types it as nullable JSON, since SQL Server has no JSON Schema check to type it by.
 - **Joined tables under `for json auto`** nest by rules of their own, so such a document is any JSON. Over one table it's typed as `path` is.
 
 ## Database errors
@@ -424,13 +425,14 @@ With [`.try()`](/docs/typescript/api#try), an error SQL Server raised comes back
 
 ## Driver
 
-Reylo runs SQL Server queries on `mssql`. Pass `.run()` a `ConnectionPool`, a `Transaction`, or a `Request`:
+Reylo runs SQL Server queries on `mssql`. Pass a `ConnectionPool`, or a `Transaction` your app opened:
 
 ```ts twoslash tab="main.ts"
 // tedious's decimalAsString, until a release of tedious declares it (tediousjs/tedious#1839)
 declare module "mssql" { interface IOptions { decimalAsString?: boolean } }
 // ---cut---
 import sql from "mssql";
+import { reylo } from "reylo/mssql";
 import getUser from "./ss_get_user.sql";
 
 const pool = await new sql.ConnectionPool({
@@ -441,12 +443,8 @@ const pool = await new sql.ConnectionPool({
   options: { decimalAsString: true },
 }).connect();
 
-const user = await getUser.run(pool, { id: 1 });
-
-const tx = new sql.Transaction(pool);
-await tx.begin();
-await getUser.run(tx, { id: 1 });
-await tx.commit();
+const db = reylo(pool);
+const user = await db.run(getUser, { id: 1 });
 ```
 
 ```sql tab="ss_get_user.sql" dialect="sqlserver"
@@ -454,6 +452,8 @@ select id, name, email from users where id = @id
 ```
 
 Set `options.decimalAsString` so the pool reads exact decimals once tedious ships it ([tediousjs/tedious#1839](https://github.com/tediousjs/tedious/pull/1839)). Leave `options.useUTC` on, its default. Calling `.run()` on a pool with `useUTC: false` throws. Reylo decodes results itself, so other pool options don't affect Reylo queries. An [`AbortSignal`](/docs/typescript/api#cancellation) is checked before a query is sent; a running query finishes normally.
+
+Use `mssql` 11 or later. Versions 8–10 reject `bigint` parameters past 2^53. Versions 7 and older can store non-ASCII `varchar` characters as different ones, so Reylo refuses them there.
 
 ## Migrations
 

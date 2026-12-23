@@ -362,7 +362,10 @@ pub const RELATION_COLUMNS_QUERY: RelationQuery = RelationQuery::new(concat!(
 ///   operands may reach.
 /// - `builtin b`, `builtin l`, `builtin f`: a built-in overload of a name a user also defined,
 ///   whose arguments are all among the common types below, with the type it returns and how
-///   many of its arguments have defaults.
+///   many of its arguments have defaults. A function's also where `implicit` has a row, since a
+///   call of any name then resolves by its arguments' types, a call among them included.
+/// - `returns`: a function name of those (the second column) every built-in overload of which
+///   returns one type, with that type.
 /// - `reach`: per argument type of a user's overload (the fourth column), the built-in types the
 ///   server converts to it implicitly (`can_coerce_type`): the same base type, an implicit cast
 ///   between the base types, an array of elements that convert so, and for a polymorphic type
@@ -399,7 +402,9 @@ pub const RELATION_COLUMNS_QUERY: RelationQuery = RelationQuery::new(concat!(
 /// - `column`: a function name (the second column) that some row type, a table's, a view's or a
 ///   composite type's, has an attribute of, or that names an OUT, INOUT or TABLE parameter of some
 ///   function, a column of the rows it returns: such a call over such a row is that column.
-/// - `type`: a function name a user's type also has.
+/// - `type`: a function name a user's type also has, a row type (a table's, a view's or a composite
+///   type) aside: a call of one argument may be a cast to such a type, and never to a row's
+///   (`FuncNameAsType`).
 /// - `cast`: a type a cast may target and keep its argument's nullability, with its oid: a
 ///   built-in one, or a type of a user's, an array type included, that no other type has the name
 ///   of; no user's type has a built-in one's name, and no user's cast function targets it. A
@@ -483,7 +488,9 @@ pub const TRUST_QUERY: &str = "WITH RECURSIVE \
     u.defaults OPERATOR(pg_catalog.>) 0 OR (u.flags OPERATOR(pg_catalog.&) 1) OPERATOR(pg_catalog.=) 1 OR u.n OPERATOR(pg_catalog.=) 0 \
     OR EXISTS (SELECT 1 FROM pg_catalog.generate_series(1, u.n) AS i \
     WHERE u.args[i]::pg_catalog.oid OPERATOR(pg_catalog.=) ANY (SELECT r.u FROM reach r UNION ALL SELECT p.u FROM pseudo p)) \
-    FROM users u) \
+    FROM users u), \
+    converting AS (SELECT c.oid FROM pg_catalog.pg_cast c WHERE c.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND c.castcontext OPERATOR(pg_catalog.=) 'i'::pg_catalog.\"char\" \
+    AND c.castmethod OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" AND c.casttarget OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid) \
     SELECT 'user '::pg_catalog.text OPERATOR(pg_catalog.||) r.kind, r.name, r.args, r.defaults::pg_catalog.int8, r.flags::pg_catalog.int8 FROM reached r WHERE r.reached \
     UNION ALL SELECT 'opaque '::pg_catalog.text OPERATOR(pg_catalog.||) r.kind, r.name, NULL, r.n::pg_catalog.int8, pg_catalog.bit_or(r.flags)::pg_catalog.int8 FROM reached r \
     WHERE NOT r.reached GROUP BY r.kind, r.name, r.n \
@@ -494,9 +501,13 @@ pub const TRUST_QUERY: &str = "WITH RECURSIVE \
     AND (o.oprleft OPERATOR(pg_catalog.=) '0'::pg_catalog.oid OR o.oprleft OPERATOR(pg_catalog.=) ANY ('{25,1043,1042,19,18,21,23,20,1700,700,701,16,2950,17,1082,1083,1266,1114,1184,1186,114,3802,26,869,650,829,774,790,1560,1562,142,3614,3615}'::pg_catalog.oid[])) AND o.oprright OPERATOR(pg_catalog.=) ANY ('{25,1043,1042,19,18,21,23,20,1700,700,701,16,2950,17,1082,1083,1266,1114,1184,1186,114,3802,26,869,650,829,774,790,1560,1562,142,3614,3615}'::pg_catalog.oid[]) \
     UNION ALL SELECT 'builtin f', p.proname::pg_catalog.text, \
     ARRAY(SELECT p.proargtypes[i]::pg_catalog.int8 FROM pg_catalog.generate_series(0, p.pronargs OPERATOR(pg_catalog.-) 1) AS i ORDER BY i), p.prorettype::pg_catalog.int8, p.pronargdefaults::pg_catalog.int8 \
-    FROM pg_catalog.pg_proc p WHERE p.oid OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid AND p.proname::pg_catalog.text OPERATOR(pg_catalog.=) ANY (SELECT r.name FROM reached r WHERE r.kind OPERATOR(pg_catalog.=) 'f'::pg_catalog.text) \
+    FROM pg_catalog.pg_proc p WHERE p.oid OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid AND (p.proname::pg_catalog.text OPERATOR(pg_catalog.=) ANY (SELECT r.name FROM reached r WHERE r.kind OPERATOR(pg_catalog.=) 'f'::pg_catalog.text) OR (p.proname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($2::pg_catalog.text[]) AND EXISTS (SELECT 1 FROM converting))) \
     AND p.provariadic OPERATOR(pg_catalog.=) '0'::pg_catalog.oid \
     AND NOT EXISTS (SELECT 1 FROM pg_catalog.generate_series(0, p.pronargs OPERATOR(pg_catalog.-) 1) AS i WHERE NOT (p.proargtypes[i] OPERATOR(pg_catalog.=) ANY ('{25,1043,1042,19,18,21,23,20,1700,700,701,16,2950,17,1082,1083,1266,1114,1184,1186,114,3802,26,869,650,829,774,790,1560,1562,142,3614,3615}'::pg_catalog.oid[]))) \
+    UNION ALL SELECT DISTINCT 'returns', p.proname::pg_catalog.text, NULL::pg_catalog.int8[], p.prorettype::pg_catalog.int8, NULL::pg_catalog.int8 \
+    FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) p.prorettype WHERE p.oid OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid AND (p.proname::pg_catalog.text OPERATOR(pg_catalog.=) ANY (SELECT r.name FROM reached r WHERE r.kind OPERATOR(pg_catalog.=) 'f'::pg_catalog.text) OR (p.proname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($2::pg_catalog.text[]) AND EXISTS (SELECT 1 FROM converting))) \
+    AND t.typtype OPERATOR(pg_catalog.<>) 'p'::pg_catalog.\"char\" \
+    AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_proc o WHERE o.oid OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid AND o.proname OPERATOR(pg_catalog.=) p.proname AND o.prorettype OPERATOR(pg_catalog.<>) p.prorettype) \
     UNION ALL SELECT 'reach', NULL, ARRAY(SELECT r.s::pg_catalog.int8 FROM reach r WHERE r.u OPERATOR(pg_catalog.=) g.u ORDER BY r.s), g.u::pg_catalog.int8, NULL FROM (SELECT DISTINCT r.u FROM reach r) g \
     UNION ALL SELECT 'any', NULL, NULL, p.u::pg_catalog.int8, NULL FROM pseudo p \
     UNION ALL SELECT 'base', NULL, NULL, g.u::pg_catalog.int8, g.b::pg_catalog.int8 FROM targets g WHERE g.u OPERATOR(pg_catalog.<>) g.b \
@@ -555,7 +566,7 @@ pub const TRUST_QUERY: &str = "WITH RECURSIVE \
     HAVING NOT pg_catalog.bool_or(EXISTS (SELECT 1 FROM pg_catalog.generate_series(0, p.pronargs OPERATOR(pg_catalog.-) 1) AS i \
     WHERE NOT (p.proargtypes[i] OPERATOR(pg_catalog.=) ANY ('{2283,2277,2776,3500,3831,4537,2276,2249,2287}'::pg_catalog.oid[])))) \
     UNION ALL SELECT 'type', t.typname::pg_catalog.text, NULL, NULL, NULL FROM pg_catalog.pg_type t \
-    WHERE t.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND t.typname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($2::pg_catalog.text[]) \
+    WHERE t.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND t.typname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($2::pg_catalog.text[]) AND t.typrelid OPERATOR(pg_catalog.=) '0'::pg_catalog.oid \
     UNION ALL SELECT 'cast', t.typname::pg_catalog.text, \
     CASE WHEN a.t IS NOT NULL THEN ARRAY[a.t::pg_catalog.int8] END, \
     t.oid::pg_catalog.int8, \
@@ -921,23 +932,19 @@ pub(crate) fn catalog_in(host: &Host, functions: &[String], relations: &[String]
 
 /// The columns of the relations `sql` reads, for a statement with a scalar subquery, where an
 /// aggregate is the subquery's own only if a column it reads is one of the subquery's FROM
-/// ([`crate::levels`]), and for one over a relation a CHECK of which [`infer::implied`] reads; no
-/// columns for any other statement. `sql` is in the server's `$n` form. For the main statement
+/// ([`crate::levels`]), for one with a subscript, which reads JSON only on a `jsonb` column
+/// ([`infer::subscripts`]), and for one over a relation a CHECK of which [`infer::implied`] reads;
+/// no columns for any other statement. `sql` is in the server's `$n` form. For the main statement
 /// this is the question the row-count proof asks of the same relations, so it costs no query of
 /// its own.
 fn level_columns(sql: &str, host: &Host) -> Lazy<Columns> {
-    columns_or_checked(crate::levels::needed(sql) || infer::narrows_by_name(sql), sql, host)
+    let columns = columns_where(true, sql, host)?;
+    Some(if columns.checked() || reads_by_columns(sql) { columns } else { Columns::default() })
 }
 
-/// [`columns_where`], and where nothing else needs them, the columns all the same of a statement
-/// one of whose relations holds a CHECK [`infer::implied`] reads, which names their columns: a
-/// statement that reads such a relation is read as one that needs them is.
-fn columns_or_checked(needed: bool, sql: &str, host: &Host) -> Lazy<Columns> {
-    if needed {
-        return columns_where(true, sql, host);
-    }
-    let columns = columns_where(true, sql, host)?;
-    Some(if columns.checked() { columns } else { Columns::default() })
+/// Whether the text of a statement alone says that how it is read turns on its relations' columns.
+fn reads_by_columns(sql: &str) -> bool {
+    crate::levels::needed(sql) || infer::narrows_by_name(sql) || infer::subscripts(sql)
 }
 
 /// The columns [`jsonshape::plan`] reads for `sql`, for a host that plans the shapes itself: none,
@@ -1276,7 +1283,7 @@ impl WrittenRows {
             let target = self.targets.contains_key(&raw.table);
             let others = raw.table != 0 && !target;
             if (self.taken_over && (own || !others)) || (raw.attnum > 0 && target) {
-                *col = DescribedColumn { nullable: true, nullable_items: None, distinct_items: false, values: None, document: None, non_finite: Default::default(), facts: Default::default(), whole_row: false, ..col.clone() };
+                *col = DescribedColumn { nullable: true, nullable_items: None, distinct_items: false, values: None, document: None, document_unsure: false, non_finite: Default::default(), facts: Default::default(), whole_row: false, ..col.clone() };
             }
         }
     }
@@ -2211,9 +2218,11 @@ impl<'a> Engine<'a> {
             out.push(match (shape, built) {
                 (Some(shape), _) if jsonshape::is_json(&registry, col.type_oid) => {
                     let resolved = jsonshape::resolve(shape, &outcomes, &registry, params);
-                    // The document under the column's own type's name, `json` or `jsonb`.
+                    // The document under the column's own type's name, `json` or `jsonb`. The
+                    // statement's describe and its shape each read the same value soundly, so it is
+                    // NULL only where both say it may be.
                     let ty = Type { label: registry.render(col.type_oid).label, ..resolved.ty };
-                    Some(Shaped { ty, nullable: !resolved.non_null, unresolved: resolved.unresolved })
+                    Some(Shaped { ty, nullable: col.nullable && !resolved.non_null, unresolved: resolved.unresolved })
                 }
                 // A whole row of no type the catalog has, or an array of them: the row's fields,
                 // as a probe of its columns reads them.
@@ -2638,8 +2647,7 @@ impl<'a> Engine<'a> {
         // The columns a leaf plan reads are a catalog query, answered in a later round when not
         // yet asked; the leaves wait for it where the plan needs them, and go on without them where
         // only a CHECK might, as they would where the relations hold none.
-        let needed = crate::levels::needed(sql) || infer::narrows_by_name(sql);
-        let Some(columns) = level_columns(sql, self.host).or_else(|| (!needed).then(Columns::default)) else { return };
+        let Some(columns) = level_columns(sql, self.host).or_else(|| (!reads_by_columns(sql)).then(Columns::default)) else { return };
         let plan = infer::plan(sql, Dialect::Postgres, trust, &columns);
         if let Some(set) = &plan.set_op {
             self.prewarm_probe(&set.left, trust);
@@ -3277,9 +3285,9 @@ impl<'a> Engine<'a> {
                 };
                 // A view's column holds what the view's own statement gives it, and so keeps the
                 // JSON Schema a CHECK holds the column it reads to.
-                let document = match view_columns.get(&col.table) {
-                    Some(Some(columns)) if col.attnum > 0 && !degraded => columns.get(col.attnum as usize - 1).and_then(|c| c.document.clone()),
-                    _ => None,
+                let (document, document_unsure) = match view_columns.get(&col.table) {
+                    Some(Some(columns)) if col.attnum > 0 && !degraded => columns.get(col.attnum as usize - 1).map_or((None, false), |c| (c.document.clone(), c.document_unsure)),
+                    _ => (None, false),
                 };
                 // A whole-row reference (attribute 0) of the relation whose row type the column is,
                 // or a view's column that is one in the view's own statement.
@@ -3291,7 +3299,7 @@ impl<'a> Engine<'a> {
                 // A bare name read as an alias's row is the row where the describe names it so,
                 // whatever else degrades the column's provenance ([`DescribedColumn::own_row`]).
                 let read_whole = col.table != 0 && col.attnum == 0 && registry.get(col.oid).and_then(|t| t.relid) == Some(col.table);
-                DescribedColumn { name: col.name.clone(), type_oid: col.oid, typmod: col.typmod, type_name: registry.name(col.oid), nullable, nullable_items: None, distinct_items: false, nested: None, values: None, document, non_finite: Default::default(), facts: Default::default(), whole_row, own_row: read_whole }
+                DescribedColumn { name: col.name.clone(), type_oid: col.oid, typmod: col.typmod, type_name: registry.name(col.oid), nullable, nullable_items: None, distinct_items: false, nested: None, values: None, document, document_unsure, non_finite: Default::default(), facts: Default::default(), whole_row, own_row: read_whole }
             })
             .collect();
         let columns = columns
@@ -3305,7 +3313,11 @@ impl<'a> Engine<'a> {
                 // What the item settled of its column's values holds here too.
                 Some(Some((with, item))) => DescribedColumn {
                     nullable: item.nullable || with.as_ref().is_some_and(|query| nullable_tables.iter().any(|t| t == query)),
-                    document: col.document.clone().or_else(|| item.document.clone()),
+                    document: col.document.clone().or_else(|| item.document.as_ref().map(|(document, _)| document.clone())),
+                    document_unsure: match &col.document {
+                        Some(_) => col.document_unsure,
+                        None => item.document.as_ref().is_some_and(|(_, unsure)| *unsure),
+                    },
                     values: col.values.clone().or_else(|| item.values.clone()),
                     ..col
                 },
@@ -3428,7 +3440,7 @@ impl<'a> Engine<'a> {
                     .columns
                     .iter()
                     .enumerate()
-                    .map(|(i, c)| ItemColumn { name: query.columns.get(i).cloned().unwrap_or_else(|| c.name.clone()), nullable: c.nullable, document: c.document.clone(), values: c.values.clone() })
+                    .map(|(i, c)| ItemColumn { name: query.columns.get(i).cloned().unwrap_or_else(|| c.name.clone()), nullable: c.nullable, document: c.document.clone().map(|document| (document, c.document_unsure)), values: c.values.clone() })
                     .collect();
                 let refuted: Vec<usize> = columns.iter().enumerate().filter_map(|(at, c)| (c.nullable && !assumed.contains(&at)).then_some(at)).collect();
                 if !read_itself || refuted.is_empty() {
@@ -3869,7 +3881,7 @@ impl<'a> Engine<'a> {
         for (col, read) in described.columns.iter_mut().zip(reads) {
             match read {
                 Some(read) if read.text => col.values = read.strings(),
-                Some(read) if !read.schema.is_boolean() => col.document = Some(read.schema),
+                Some(read) if !read.schema.is_boolean() => (col.document, col.document_unsure) = (Some(read.schema), !read.as_written),
                 _ => {}
             }
         }
@@ -4477,13 +4489,14 @@ struct Checks {
 }
 
 /// One column of a FROM item's own settled result ([`Engine::item_columns`]): its name, whether it
-/// may be NULL, and the schema and the strings the item settled its values to, as for a read of
-/// a JSON column at literal keys inside it ([`infer::json_read`]).
+/// may be NULL, and the schema, with whether it is unsure ([`DescribedColumn::document_unsure`]), and
+/// the strings the item settled its values to, as for a read of a JSON column at literal keys inside
+/// it ([`infer::json_read`]).
 #[derive(Debug, Clone)]
 struct ItemColumn {
     name: String,
     nullable: bool,
-    document: Option<Value>,
+    document: Option<(Value, bool)>,
     values: Option<Vec<String>>,
 }
 

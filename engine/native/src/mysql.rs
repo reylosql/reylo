@@ -240,8 +240,11 @@ impl Connection {
             self.reopen().await?;
             result = self.read(text, own).await;
         }
-        // A lock is answered as on every round; any other failure as `open`'s is.
-        result.map_err(|e| answers::lock(&e).map_or_else(|| failure(&e), |locked| crate::failed(&ReplayError::Host(locked), false)))
+        // The server's error is answered as `open`'s is; a lock and any other failure as on every round.
+        result.map_err(|e| match &e {
+            mysql_async::Error::Server(_) if answers::lock(&e).is_none() => failure(&e),
+            _ => crate::failed(&ReplayError::Host(answers::failed(e, |m| m)), false),
+        })
     }
 
     /// [`Connection::rows`], once over the connection as it is.
@@ -362,13 +365,17 @@ async fn plan(conn: &mut Conn, analysis: &Analysis, fold: bool) -> Result<crate:
     // Each read takes bytes: with no `character_set_results`, a literal comes back in its column's
     // own set, which mysql_async ends the process on where it reads it as a `String`.
     let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
-    let explained: Result<Option<Vec<u8>>, mysql_async::Error> = conn.exec_first(format!("explain format=json {}", analysis.rewritten.sql), values).await;
+    let explained: Result<Option<Vec<u8>>, mysql_async::Error> = match answers::prepare(conn, &format!("explain format=json {}", analysis.rewritten.sql)).await {
+        Ok(Some(statement)) => conn.exec_first(statement, values).await,
+        Ok(None) => Ok(None),
+        Err(e) => Err(e),
+    };
     let plan = match explained {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return Ok(Default::default()),
-        // A lock, or a connection lost: the host's. A statement the server or the driver won't
-        // explain (one whose text the driver reads a `:name` in) has no plan to read.
-        Err(e) if answers::lock(&e).is_some() || matches!(e, mysql_async::Error::Io(_)) => return Err(answers::failed(e, |m| m)),
+        // A lock, or a connection lost: the host's. A statement the server won't explain has no
+        // plan to read.
+        Err(e) if answers::lock(&e).is_some() || answers::lost(&e) => return Err(answers::failed(e, |m| m)),
         Err(e) => return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {e}")), reads: None }),
     };
     let Ok(plan) = serde_json::from_str::<Value>(&text(plan)) else { return Ok(Default::default()) };
@@ -879,6 +886,11 @@ mod tests {
 
     /// [`relay`], which writes each text statement its connections send into `sent`.
     async fn relay_into(base: &str, refused: Option<&'static str>, stalled: Option<&'static str>, log: Sent) -> String {
+        relay_logging(base, refused, stalled, log, Sent::default()).await
+    }
+
+    /// [`relay_into`], which writes the text of each statement its connections prepare into `prepares`.
+    async fn relay_logging(base: &str, refused: Option<&'static str>, stalled: Option<&'static str>, log: Sent, prepares: Sent) -> String {
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::{TcpListener, TcpStream};
@@ -895,7 +907,7 @@ mod tests {
                 let (mut answered, mut asks) = TcpStream::connect(&server).await.expect("the test server").into_split();
                 let silent = std::sync::Arc::new(AtomicBool::new(false));
                 let silenced = silent.clone();
-                let log = log.clone();
+                let (log, prepares) = (log.clone(), prepares.clone());
                 tokio::spawn(async move {
                     let (mut bytes, mut pending) = (vec![0; 1 << 16], Vec::new());
                     while let Ok(n @ 1..) = sent.read(&mut bytes).await {
@@ -906,6 +918,10 @@ mod tests {
                             // COM_QUERY: a text statement.
                             if packet.len() > 5 && packet[4] == 0x03 {
                                 log.lock().unwrap().push(String::from_utf8_lossy(&packet[5..]).into_owned());
+                            }
+                            // COM_STMT_PREPARE.
+                            if packet.len() > 5 && packet[4] == 0x16 {
+                                prepares.lock().unwrap().push(String::from_utf8_lossy(&packet[5..]).into_owned());
                             }
                             if packet.len() > 5 && holds(&packet[5..], refused) {
                                 packet[5] = b'x';
@@ -970,6 +986,111 @@ mod tests {
                 read.push((was.0, before));
             }
             assert_eq!(read, [(json!("utf8mb4"), vec![vec![json!("é")]]), (json!("latin1"), vec![vec![json!("\u{fffd}")]]), (Value::Null, vec![vec![json!("\u{fffd}")]])]);
+        });
+    }
+
+    /// A text with a colon in a string, a quoted name or a comment is prepared once, byte for byte
+    /// as it is written.
+    #[test]
+    fn a_statement_with_a_colon_is_prepared_as_it_is_written() {
+        live(|base| async move {
+            let prepares = Sent::default();
+            let mut conn = Conn::from_url(relay_logging(&base, None, None, Sent::default(), prepares.clone()).await).await.expect("the test server");
+            for sql in [
+                "select 'urn:example'",
+                r#"select cast('{"a:b": "c:d"}' as json) as j, ? as p"#,
+                r#"select j->>'$."a:b"' from (select json_object('a:b', '10:30') as j) t where j <> ?"#,
+                "select 3 - 1 as `g:sale_price`, ? as `é:b`",
+                "select ? -- see a:b\n as n",
+                "/* a:b */ select /* it's c:d */ ?;\n",
+                "select @n := ?",
+            ] {
+                prepares.lock().unwrap().clear();
+                let prepared = answers::prepare(&mut conn, sql).await;
+                assert!(matches!(&prepared, Ok(Some(_))), "{sql}: {prepared:?}");
+                assert_eq!(*prepares.lock().unwrap(), [sql]);
+            }
+            conn.disconnect().await.unwrap();
+        });
+    }
+
+    /// A `:name` as code is no MySQL. Where the client refuses the text, or the server can't parse the
+    /// `?` the client sends in its place, the error is the server's, of the text as it is written, and
+    /// a later statement is analyzed over the same session.
+    #[test]
+    fn a_name_the_client_takes_is_refused_by_the_server_and_the_next_statement_is_analyzed() {
+        live(|base| async move {
+            let mut connection = Session::open(&base).await.expect("the test server").connection;
+            let was = session(&mut connection).await;
+            for (sql, near) in [("insert into t values ::rows(?)", "::rows(?)"), ("insert into t values ::rows(1)", "::rows(1)"), ("select ?, :a", ":a")] {
+                let prepared = answers::prepare(connection.conn.as_mut().expect(OPEN), sql).await;
+                let Err(mysql_async::Error::Server(e)) = &prepared else { panic!("{sql}: {prepared:?}") };
+                assert!(e.code == 1064 && e.message.ends_with(&format!(" near '{near}' at line 1")), "{sql}: {e}");
+                next(&mut connection).await;
+            }
+            for (sql, start, near) in [("select ::rows(:a), :b", 7, "::rows(?), ?"), ("select ::rows(1)", 7, "::rows(1)"), ("select 1 a “x”", 11, "“x”")] {
+                let refused = refusal(&mut connection, sql).await;
+                assert_eq!((refused.server_code.as_deref(), refused.start), (Some("1064"), start), "{sql}");
+                assert!(refused.message.ends_with(&format!(" near '{near}' at line 1 (ER_PARSE_ERROR)")), "{sql}: {}", refused.message);
+                assert!(sql.is_char_boundary(refused.start + refused.length), "{sql}: {}", refused.length);
+                next(&mut connection).await;
+            }
+            assert_eq!(session(&mut connection).await, was);
+        });
+    }
+
+    /// The one diagnostic of a statement refused.
+    async fn refusal(connection: &mut Connection, sql: &str) -> reylo_engine_core::api::Diagnostic {
+        let mut analysis = connection.analyze(sql).await.expect(sql);
+        assert_eq!(analysis.diagnostics.len(), 1, "{sql}: {:?}", analysis.diagnostics);
+        analysis.diagnostics.remove(0)
+    }
+
+    /// A statement analyzed after one refused.
+    async fn next(connection: &mut Connection) {
+        let analysis = connection.analyze("select cast(:a as signed) as a").await.expect("analyzed");
+        assert!(analysis.diagnostics.is_empty() && analysis.params.len() == 1, "{:?}", analysis.diagnostics);
+    }
+
+    /// A quoted name the client takes for code after a `-`, beside a placeholder, is refused with the
+    /// space that has it read as MySQL reads it, and with the space it is typed.
+    #[test]
+    fn a_quote_the_client_skips_is_refused_with_the_space_to_write() {
+        live(|base| async move {
+            let db = format!("reylo_skipped_{}", std::process::id());
+            let mut admin = open(&base).await.expect("the test server").0;
+            for sql in [format!("drop database if exists {db}"), format!("create database {db}"), format!("create table {db}.products (id int primary key, price int not null, discount int not null)")] {
+                admin.query_drop(sql).await.unwrap();
+            }
+            let mut connection = Session::open(&base).await.expect("the test server").connection;
+            let refused = refusal(&mut connection, &format!("select `price`-`discount` as `g:sale_price` from {db}.products where id = :id")).await;
+            assert!(refused.server_code.is_none() && refused.message.contains("put a space between a - or / and the quote after it"), "{}", refused.message);
+            next(&mut connection).await;
+            let analysis = connection.analyze(&format!("select `price` - `discount` as `g:sale_price` from {db}.products where id = :id")).await.expect("analyzed");
+            assert!(analysis.diagnostics.is_empty(), "{:?}", analysis.diagnostics);
+            assert_eq!(analysis.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["g:sale_price"]);
+            admin.query_drop(format!("drop database {db}")).await.unwrap();
+        });
+    }
+
+    /// The server's own PREPARE reads a statement the client refuses as the session does, a backslash
+    /// an escape or a character of its own.
+    #[test]
+    fn a_statement_the_client_refuses_is_read_in_the_sessions_own_mode() {
+        live(|base| async move {
+            let mut conn = open(&base).await.expect("the test server").0;
+            let (alone, escaping) = (r"select ?, 'a' like 'b' escape '\', 10 -'1:b'", r"select ?, 'it\'s', 10 -'1:b'");
+            for (mode, read, unread) in [("NO_BACKSLASH_ESCAPES", alone, escaping), ("", escaping, alone)] {
+                conn.query_drop(format!("set session sql_mode = '{mode}'")).await.unwrap();
+                let prepared = answers::prepare(&mut conn, read).await;
+                assert!(matches!(&prepared, Ok(None)), "{mode}: {read}: {prepared:?}");
+                for (sql, near) in [(unread, "1:b''"), (r"select ?, :a, 'x\y'", r":a, 'x\y''")] {
+                    let prepared = answers::prepare(&mut conn, sql).await;
+                    let Err(mysql_async::Error::Server(e)) = &prepared else { panic!("{mode}: {sql}: {prepared:?}") };
+                    assert!(e.code == 1064 && e.message.contains(&format!("{near} at line 1")), "{mode}: {sql}: {e}");
+                }
+            }
+            conn.disconnect().await.unwrap();
         });
     }
 

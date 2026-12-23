@@ -1,0 +1,1 @@
+select json_object('x': 'null'::jsonb, 'y': m.doc, 'z': null::text, 'id': m.id absent on null) as kept, json_object('x': 'null'::jsonb, 'y': m.doc, 'z': null::text, 'id': m.id absent on null returning jsonb) as dropped from member m

@@ -1,5 +1,8 @@
 captured_object.sql: many () -> { j: jsonb? }
 captured_row.sql: many () -> { j: jsonb? }
+case_captured.sql: many () -> { j: jsonb? }
+case_captured_row.sql: many () -> { j: jsonb? }
+coalesce_captured.sql: many () -> { j: jsonb }
 named_like_a_users_function.sql: many () -> { j: json? }
 object_aggregate_named_like_a_users_function.sql: many () -> { j: jsonb? }
 qualified_aggregate.sql: many () -> { j: json }

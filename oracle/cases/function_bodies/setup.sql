@@ -145,3 +145,15 @@ create function g_strict(x text) returns text language sql stable strict as $$ s
 create function f_through_strict(x text) returns text language sql stable as $$ select g_strict(x) $$;
 create function g_strict_set(x text) returns table (v text) language sql stable strict as $$ select 'x' $$;
 create function f_through_strict_set(x text) returns table (v text) language sql stable as $$ select v from g_strict_set(x) $$;
+
+-- A whole row or a column a body reads by its FROM item's name alone, which an output may share.
+create function post_comments(p bigint) returns table (comments jsonb) language sql stable as $$ select coalesce(jsonb_agg(comments), '[]') from comments where post_id = p $$;
+create function page_comments(p bigint) returns table (comments jsonb) language sql stable as $$ select comments from post_comments(p) $$;
+create table status (id bigint primary key, status text not null);
+create function current_status(p bigint) returns table (status text) language sql stable as $$ select status from status where id = p $$;
+create function comment_docs(p bigint) returns table (doc jsonb) language sql stable as $$ select to_jsonb(c) from comments c where c.post_id = p $$;
+create function post_docs(p bigint) returns table (id bigint, docs jsonb) language sql stable as $$ select t.id, coalesce(jsonb_agg(c) filter (where c is not null), '[]') from posts t left join comments c on c.post_id = t.id where t.id = p group by t.id $$;
+create function comments_in(ids jsonb) returns table (id bigint, body text) language sql stable as $$ select id, body from comments where id::text in (select x from jsonb_array_elements_text(ids) x) $$;
+create function id_texts(id bigint) returns table (v text) language sql stable as $$ select id::text from comments union all select id::text from posts $$;
+create function doc_rows(p bigint) returns table (id bigint, doc jsonb) language sql stable as $$ select comments.id, to_jsonb(comments) from comments where post_id = p $$;
+create function doc_rows_of(p bigint, unused bigint) returns table (id bigint, doc jsonb) language sql stable as $$ select id, doc from doc_rows(p) $$;

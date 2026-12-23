@@ -10,7 +10,7 @@ Aurora DSQL is a Postgres 16, so the [Postgres](https://reylo.dev/docs/postgres)
 | The type check reads | The cluster's endpoint, signed in as `admin` with your AWS credentials |
 | Queries run on | `pg`, or any [Postgres driver](https://reylo.dev/docs/postgres#drivers), with an IAM token for each connection |
 | Migrations | One DDL statement per file, asynchronous index builds and constraint validation, a shadow cluster for each check |
-| Not supported | Triggers, enums, extensions, arrays in columns, `serial`, row-level security, partitions, `truncate` |
+| Not supported | Enums, extensions, arrays in columns, `serial`, row-level security, partitions, `truncate`, event triggers |
 
 ```sql
 create table users (
@@ -56,20 +56,21 @@ Pass a `pg` pool whose password is a function. Each new connection then signs a 
 ```ts
 import { DsqlSigner } from "@aws-sdk/dsql-signer";
 import pg from "pg";
+import { reylo } from "reylo/pg";
 import getUser from "./get_user.sql";
 
 const hostname = "abc123.dsql.us-east-1.on.aws";
 const signer = new DsqlSigner({ hostname, region: "us-east-1" });
 
-const db = new pg.Pool({
+const db = reylo(new pg.Pool({
   host: hostname,
   user: "admin",
   database: "postgres",
   ssl: true,
   password: () => signer.getDbConnectAdminAuthToken(),
-});
+}));
 
-const user = await getUser.run(db, { id });
+const user = await db.run(getUser, { id });
 ```
 
 `get_user.sql`:
@@ -90,22 +91,18 @@ DSQL's transactions are optimistic. A transaction that conflicts with another fa
 
 ```ts
 for (let attempt = 1; ; attempt++) {
-  const client = await db.connect();
   try {
-    await client.query("begin");
-    await moveCredits.run(client, { from, to, amount });
-    await client.query("commit");
+    await db.transaction((tx) => tx.run(moveCredits, { from, to, amount }));
     break;
   } catch (error) {
-    await client.query("rollback");
     if (error.code !== "40001" || attempt === 5) throw error;
-  } finally {
-    client.release();
   }
 }
 ```
 
 A transaction changes 3,000 rows at most. Split a larger write into batches.
+
+Nested transactions and `tx.try()` work as on Postgres. A [migration](https://reylo.dev/docs/aurora-dsql#migrations) can't use savepoints, since Reylo manages its transactions.
 
 ## Migrations
 
@@ -115,6 +112,7 @@ On a DSQL endpoint, Reylo Migrate works within its rules:
 - An index is built with `create index async`. Each deploy waits for the build before it goes on, and a failed build fails the migration.
 - On an existing table, Reylo adds a check or foreign key with `not valid`, then runs `alter table async … validate constraint` in a separate migration unless the schema specifies `not valid`. If an existing row violates the constraint, the validation fails. The constraint still applies to new writes.
 - A column added with a default is added bare, and its default set after. The rows already in the table keep null, and the migration says so.
+- A changed trigger is replaced in place. Some changes take several files, such as renaming a trigger or changing its function with it. Until the last file runs, a write may get neither the old behavior nor the new. A comment in the first file names the table.
 - One run uses a database at a time. Each command that changes the schema or its history writes a row in `__reylo_migrations_lock` and deletes it when the run ends. A second run started meanwhile is refused without waiting.
 
 Write an index this way in `schema.sql` too:
@@ -246,11 +244,13 @@ DSQL refuses these, and so does Reylo Migrate, before any change:
 | `alter column … type` | A new column, the values copied over, the old one dropped |
 | Arrays, ranges, geometric types, `money`, `xml`, `tsvector` | `jsonb`, or a table of its own |
 | `create type`: enums, composites, ranges | A domain, or a check |
-| Triggers, rules, policies, extensions, partitions, materialized views, `truncate`, temporary tables | |
+| A trigger on `truncate` | A trigger on `delete` |
+| Event triggers, rules, policies, extensions, partitions, materialized views, `truncate`, temporary tables | |
 
 These work as on Postgres:
 
 - Views, domains and sequences
 - SQL and PL/pgSQL functions and procedures
+- Triggers on tables and views
 - Identity columns and stored generated columns
 - Unique, partial and expression indexes, built `async`

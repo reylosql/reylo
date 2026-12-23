@@ -1,0 +1,1 @@
+select json_object('id': m.id, 'name': m.name, 'bio': m.bio, 'score': m.score absent on null) as o, json_object('id': m.id, 'bio': m.bio, 'doc': m.doc absent on null returning jsonb) as b from member m

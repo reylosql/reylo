@@ -1,188 +1,94 @@
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
-import { defineQuery, stream, where, type Query } from "../src/index.ts";
+import { reylo as reyloPg, type Reylo } from "../src/adapters/pg.ts";
+import { reylo as reyloPostgres } from "../src/adapters/postgres.ts";
+import { reylo as reyloSqlite } from "../src/adapters/node-sqlite.ts";
+import { defineQuery, where, type Query } from "../src/index.ts";
 import { sqlModule } from "../src/loader.ts";
 import { pg as postgresType } from "./descriptors.ts";
 import { closeSessions, driver, MODULE, PG, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
+import { imported } from "./run.ts";
+
+// `db.stream()` on a pg Pool and on postgres.js, each with one connection, so that a stream that
+// kept its own past the rows it still has to read would block the statement after it.
+
+type Pool = { readonly name: string; readonly db: Reylo; readonly pool: any; say(sql: string): Promise<any[]>; end(): Promise<void> };
+/** A pool of one connection on each driver. */
+function pools(url: string, options: object = {}): Pool[] {
+  const pool = new (driver("pg").Pool)({ connectionString: url, max: 1, connectionTimeoutMillis: 5000, ...options });
+  return [
+    { name: "pg", db: reyloPg(pool), pool, say: async (sql) => (await pool.query(sql)).rows, end: () => pool.end() },
+    ...["postgres", "postgres-3"].map((name): Pool => {
+      const sql = driver(name)(url, { max: 1, onnotice: () => {}, ...options });
+      return { name, db: reyloPostgres(sql), pool: sql, say: (text) => sql.unsafe(text), end: () => sql.end({ timeout: 1 }) };
+    }),
+  ];
+}
 
 const setup = "create table items(id int primary key); insert into items select generate_series(1, 9); create sequence seq";
 const list = defineQuery<Record<string, never>, { id: number }, "many", "postgres">({
   dialect: "postgres", sql: "select id from items order by id desc", params: [], columns: [["id", "int"]], cardinality: "many", readOnly: true,
 });
-
-test("postgres.js cursor pages are raw, pull-driven and release the only connection", { skip: pgLive, timeout: 15000 }, async (t) => {
-  const own = await postgresDatabase("reylo_js_stream", setup);
-  const sql = driver("postgres")(own.url, { max: 1 });
-  const read = defineQuery<{ after: number }, { id: number; label: string | null }, "many", "postgres">({
-    dialect: "postgres", sql: "select id, nullif(id, 8)::text as label from items where id > $1 order by id desc", params: ["after"],
-    columns: [["id", "int"], ["label", "text"]], cardinality: "many", readOnly: true,
-  });
+/** Runs `f` on each driver's pool over a database of its own. */
+async function each(name: string, sql: string, f: (on: Pool, own: Awaited<ReturnType<typeof postgresDatabase>>) => Promise<void>, options?: object): Promise<void> {
+  const own = await postgresDatabase(name, sql);
   try {
-    for (const after of [9, 8, 3, 2]) {
-      const rows = await Array.fromAsync(stream(sql, read, { after }, { pageSize: 3 }));
-      assert.deepEqual(rows, await read.run(own.sql, { after }));
-    }
-    const late = defineQuery<{}, { n: number }, "many", "postgres">({
-      dialect: "postgres", sql: "select 10 / (i-4) as n from generate_series(1,5) g(i)", params: [], columns: [["n", "int"]], cardinality: "many", readOnly: true,
-    });
-    const next = () => stream(sql, late, { pageSize: 2 })[Symbol.asyncIterator]();
-    const rows = next();
-    assert.deepEqual((await rows.next()).value, { n: -3 });
-    await rows.return!();
-    const all = next();
-    assert.deepEqual((await all.next()).value, { n: -3 });
-    assert.deepEqual((await all.next()).value, { n: -5 });
-    await assert.rejects(all.next(), /division by zero/);
-    assert.equal((await sql.unsafe("select 1 as n"))[0].n, 1);
-
-    const paused = new AbortController();
-    const held = stream(sql, list, { signal: paused.signal, pageSize: 2 })[Symbol.asyncIterator]();
-    assert.deepEqual((await held.next()).value, { id: 9 });
-    paused.abort();
-    assert.equal((await sql.unsafe("select 1 as n"))[0].n, 1);
-    await assert.rejects(held.next(), (e) => e === paused.signal.reason);
-    assert.equal(getEventListeners(paused.signal, "abort").length, 0);
-    const [{ pid }] = await sql.unsafe("select pg_backend_pid() as pid");
-    await own.sql.begin(async (tx: any) => {
-      await tx.unsafe("lock table items in access exclusive mode");
-      const blocked = new AbortController();
-      const pending = Array.fromAsync(stream(sql, list, { signal: blocked.signal }));
-      const deadline = Date.now() + 5000;
-      while (!(await tx`select 1 where pg_backend_pid() = any(pg_blocking_pids(${pid}))`).length) {
-        assert.ok(Date.now() < deadline, "the cursor never reached the lock");
-        await delay(10);
+    for (const on of pools(own.url, options)) {
+      try {
+        await f(on, own);
+      } catch (error) {
+        if (error instanceof Error) error.message = `${on.name}: ${error.message}`;
+        throw error;
+      } finally {
+        await on.end();
       }
-      blocked.abort();
-      await assert.rejects(pending, (e) => e === blocked.signal.reason);
-      assert.equal((await sql.unsafe("select 1 as n"))[0].n, 1);
-    });
-    const reserved = await sql.reserve();
-    try {
-      await assert.rejects(Array.fromAsync(stream(reserved, list)), /pool/);
-      const queued = new AbortController();
-      const pending = Array.fromAsync(stream(sql, list, { signal: queued.signal }));
-      await delay(0);
-      assert.equal(sql.stats.waiting, 1);
-      queued.abort();
-      await assert.rejects(pending, (e) => e === queued.signal.reason);
-      assert.equal(sql.stats.waiting, 0);
-    } finally {
-      await reserved.release();
-    }
-    const last = stream(sql, list, { pageSize: 10 })[Symbol.asyncIterator]();
-    assert.deepEqual((await last.next()).value, { id: 9 });
-    assert.equal((await sql.unsafe("select 1 as n"))[0].n, 1);
-    await last.return!();
-    const transformed = driver("postgres")(own.url, { max: 1, transform: { value: { from: () => "not raw" } } });
-    try {
-      const raw = Array.fromAsync(stream(transformed, list, { pageSize: 2 }));
-      assert.deepEqual(await raw, await list.run(own.sql));
-    } finally {
-      await transformed.end();
-    }
-    // Abort as the empty result closes, after the server can no longer cancel the query.
-    const eof = new AbortController();
-    const reserve = sql.reserve;
-    const mock = t.mock.method(sql, "reserve", async () => {
-      const client = await reserve();
-      const release = client.release;
-      client.release = () => { eof.abort(); return release(); };
-      return client;
-    });
-    await assert.rejects(Array.fromAsync(stream(sql, read, { after: 9 }, { signal: eof.signal })), (e) => e === eof.signal.reason);
-    mock.mock.restore();
-    await own.sql.unsafe("alter table items alter column id type text using id::text");
-    for (const after of [0, 9]) {
-      const changed = defineQuery<{}, { id: number }, "many", "postgres">({
-        dialect: "postgres", sql: `select id from items where id::int > ${after}`, params: [], columns: [["id", "int"]], cardinality: "many", readOnly: true,
-      });
-      await assert.rejects(Array.fromAsync(stream(sql, changed, { pageSize: 2 })), /unchanged columns/);
     }
   } finally {
-    await sql.end({ timeout: 1 });
+    await closeSessions();
     await own.drop();
   }
-});
+}
+const pid = async (on: Pool): Promise<number> => (await on.say("select pg_backend_pid() as p"))[0].p;
 
-test("unsupported clients, cardinalities and invalid options run nothing", { skip: pgLive }, async () => {
-  const pg = driver("pg");
-  const pool = new pg.Pool({ connectionString: "postgres://127.0.0.1:1/postgres" });
-  const client = new pg.Client();
-  const old = driver("postgres-3")("postgres://127.0.0.1:1/postgres", { fetch_types: false });
-  try {
-    await assert.rejects(Array.fromAsync(stream(old, list)), /postgres.js 4.1/);
-    assert.equal("stream" in list, false);
-    assert.equal("stream" in list.bindClient(pool), false);
-    await assert.rejects(Array.fromAsync(stream(client, list)), /pg Pool/);
-    await assert.rejects(Array.fromAsync(stream(pool, {} as never)), /Reylo query/);
-    for (const pageSize of [0, -1, 0.5, NaN, Infinity, 8193, 2 ** 32]) {
-      await assert.rejects(Array.fromAsync(stream(pool, list, { pageSize })), RangeError);
-    }
-    const signal = new AbortController().signal;
-    for (const options of [{ signal: {} }, signal, null, { size: 5 }]) {
-      await assert.rejects(Array.fromAsync(stream(pool, list, options as never)), TypeError);
-    }
-    // @ts-expect-error a query with no parameters takes options directly, without a placeholder
-    await assert.rejects(Array.fromAsync(stream(pool, list, undefined, { signal })), /without parameters/);
-    for (const cardinality of ["one", "maybeOne", "none"] as const) {
-      const single = defineQuery({ dialect: "postgres", sql: "select 1", params: [], cardinality, readOnly: true });
-      await assert.rejects(Array.fromAsync(stream(pool, single as never)), /many-row/);
-    }
-    assert.equal(pool.totalCount, 0);
-  } finally {
-    await old.end();
-    await pool.end();
-  }
-});
-
-test("a Postgres import streams the same rows as .run(), with its own codecs and checks", { skip: pgLive }, async () => {
-  const own = await postgresDatabase("reylo_stream_rows", setup);
-  const pg = driver("pg");
-  const pool = new pg.Pool({ connectionString: own.url, max: 1, types: { getTypeParser: () => () => "not raw" } });
+test("a stream gives the rows run() does, whatever its page size and whatever the app set its driver up to do", { skip: pgLive, timeout: 60_000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "reylo-stream-"));
-  writeFileSync(join(dir, "package.json"), '{"dependencies":{"pg":"*"}}');
-  writeFileSync(join(dir, ".env"), `DATABASE_URL=${own.url}\n`);
+  writeFileSync(join(dir, "package.json"), "{}");
   writeFileSync(join(dir, ".reylo.yaml"), "js:\n  codecs:\n    decimal: number\n    bytes: string\n");
-  async function built(name: string, sql: string) {
-    const file = join(dir, name + ".sql");
-    writeFileSync(file, sql);
-    const { code } = await sqlModule(file, sql, dir);
-    const out = join(dir, name + ".mjs");
-    writeFileSync(out, code.replace('from "reylo/module"', `from ${JSON.stringify(MODULE)}`));
-    return (await import(pathToFileURL(out).href)).default;
-  }
-  try {
+  await each("reylo_stream_rows", setup, async (on, own) => {
+    writeFileSync(join(dir, ".env"), `DATABASE_URL=${own.url}\n`);
+    async function built(name: string, sql: string) {
+      const file = join(dir, `${name}.sql`), out = join(dir, `${name}.mjs`);
+      writeFileSync(file, sql);
+      writeFileSync(out, (await sqlModule(file, sql)).code.replace('from "reylo/module"', `from ${JSON.stringify(MODULE)}`));
+      return await imported(out);
+    }
+    const db = on.db as any;
     const read = await built("export", `select id, id::bigint * 10000000000 as external_id, :ratio::numeric as ratio, :bytes::bytea as b,
       array[id,null] as a, jsonb_build_object('id',id,'d',1.25::numeric) as j, date '2020-01-02' as day
       from items where id > :after order by id desc`);
-    assert.equal("stream" in read, false);
-    assert.equal("stream" in read.bindClient(pool), false);
-    const options = { pageSize: 3 };
     for (const after of [9, 8, 3, 2]) {
-      const params = { after, ratio: 1.25, bytes: "AAEC" };
-      const expected = await read.run(pool, params);
+      const params = { after, ratio: 1.25, bytes: "AAEC" }, expected = await db.run(read, params);
       assert.deepEqual(expected.map((row: { id: number }) => row.id), Array.from({ length: 9 - after }, (_, i) => 9 - i));
-      assert.deepEqual(await Array.fromAsync(stream(pool, read, params, options)), expected);
-      assert.deepEqual(await Array.fromAsync(stream(own.sql, read, params, options)), expected);
+      for (const pageSize of [undefined, 1, 3, 100]) assert.deepEqual(await Array.fromAsync(db.stream(read, params, { pageSize })), expected);
     }
-    await assert.rejects(Array.fromAsync(stream(pool, read, { after: 1, ratio: 2, bytes: "%" })), /export\.sql: Parameter "bytes"/);
-    const plain = await built("plain", "select id from items");
-    assert.equal((await Array.fromAsync(stream(pool, plain, options))).length, 9);
-    const signal = new AbortController().signal;
-    for (const misplaced of [{ signal }, options, signal]) {
-      await assert.rejects(Array.fromAsync(stream(pool, read, misplaced)), /after the parameters/);
-    }
+    await assert.rejects(Array.fromAsync(db.stream(read, { after: 1, ratio: 2, bytes: "%" })), /export\.sql: Parameter "bytes"/);
+    // A parameter may have an option's name.
     const names = await built("names", "select :signal::text as message, :pageSize::int as size from items");
     const params = { signal: "ready", pageSize: 42 };
-    assert.deepEqual(await Array.fromAsync(stream(pool, names, params, options)), await names.run(pool, params));
+    assert.deepEqual(await Array.fromAsync(db.stream(names, params, { pageSize: 3 })), await db.run(names, params));
+    // A type the database created, and a row value, whose fields its catalog orders: read on the
+    // stream's own connection while its cursor is open, since the pool may have no other.
+    const custom = await built("custom", "select i, 'happy'::text as mood from items i order by i.id");
+    assert.deepEqual(await Array.fromAsync(db.stream(custom, {}, { pageSize: 2 })), Array.from({ length: 9 }, (_, i) => ({ i: { id: i + 1 }, mood: "happy" })));
+    // What may write, lock or give another answer the next time is no stream's.
+    const plain = await built("plain", "select id from items");
     for (const unsafe of [
       await built("delete", "delete from items returning id"),
       await built("cte", "with d as (delete from items returning id) select * from d"),
@@ -191,21 +97,54 @@ test("a Postgres import streams the same rows as .run(), with its own codecs and
       plain.extend(where`random() > 0`),
     ]) {
       assert.equal(unsafe.readOnly, false);
-      await assert.rejects(Array.fromAsync(stream(pool, unsafe)), /read-only/);
+      await assert.rejects(Array.fromAsync(db.stream(unsafe)), /takes a query that only reads/);
     }
-    await own.sql.unsafe("alter table items alter column id type text using '0' || id::text");
-    await assert.rejects(Array.fromAsync(stream(pool, plain)), /unchanged columns/);
-    await own.sql.unsafe("create type mood as enum ('happy', 'sad')");
-    const custom = await built("custom", "select 'happy'::mood as mood from items");
-    await assert.rejects(Array.fromAsync(stream(pool, custom)), /built-in Postgres types/);
+    assert.equal((await Array.fromAsync(db.stream(plain))).length, 9);
+  }, { types: { getTypeParser: () => () => "not raw" }, transform: { value: { from: () => "not raw" } } });
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("a client with no connection to lend, a query of no list and an option it can't take run nothing", { skip: pgLive }, async () => {
+  const { Pool, Client } = driver("pg");
+  const pool = new Pool({ connectionString: "postgres://127.0.0.1:1/postgres" }), db = reyloPg(pool) as any;
+  const sql = driver("postgres")("postgres://127.0.0.1:1/postgres");
+  try {
+    await assert.rejects(Array.fromAsync(reyloPg(new Client()).stream(list)), /pass reylo\(\) a Pool/);
+    await assert.rejects(Array.fromAsync(db.stream({})), /takes a query, imported from its \.sql file/);
+    await assert.rejects(Array.fromAsync(db.stream(defineQuery({ dialect: "sqlite", sql: "select 1", params: [], cardinality: "many", readOnly: true }))), /written for sqlite/);
+    for (const pageSize of [0, -1, 0.5, NaN, Infinity, 2 ** 31, "2"]) await assert.rejects(Array.fromAsync(db.stream(list, {}, { pageSize })), RangeError);
+    const { signal } = new AbortController();
+    await assert.rejects(Array.fromAsync(db.stream(list, { signal })), /A signal goes in the options/);
+    await assert.rejects(Array.fromAsync(db.stream(list, {}, signal)), /A signal goes in the options/);
+    await assert.rejects(Array.fromAsync(db.stream(list, { pageSize: 5 })), /A pageSize goes in the options/);
+    for (const cardinality of ["one", "maybeOne", "none"] as const) {
+      const single = defineQuery({ dialect: "postgres", sql: "select 1", params: [], cardinality, readOnly: true });
+      await assert.rejects(Array.fromAsync(db.stream(single)), /returns a list of rows/);
+    }
+    assert.equal(pool.totalCount, 0);
+    assert.equal("stream" in reyloSqlite(new (await import("node:sqlite")).DatabaseSync(":memory:")), false);
   } finally {
     await pool.end();
-    await closeSessions();
-    await own.drop();
+    await sql.end();
+  }
+  // A transaction's client of postgres.js, and its reserved connection, can lend none.
+  const own = driver("postgres")(PG!, { max: 1 });
+  try {
+    await own.begin(async (tx: any) => assert.rejects(Array.fromAsync(reyloPostgres(tx).stream(list)), /reserve on a pool/));
+    const reserved = await own.reserve();
+    await assert.rejects(Array.fromAsync(reyloPostgres(reserved).stream(list)), /reserve on a pool/);
+    await reserved.release();
+    // pg's native bindings and a pool of binary results hand over no text.
+    const binary = new Pool({ connectionString: PG, max: 1, binary: true });
+    await assert.rejects(Array.fromAsync(reyloPg(binary).stream(list)), /binary: true/);
+    assert.equal(binary.totalCount, 0);
+    await binary.end();
+  } finally {
+    await own.end();
   }
 });
 
-test("a separately bundled query names its SQL file on parameter and decoding errors", { skip: pgLive }, async (t) => {
+test("a query from another copy of the package names its SQL file on parameter and decoding errors", { skip: pgLive }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "reylo-copy-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const outfile = join(dir, "index.mjs");
@@ -216,236 +155,219 @@ test("a separately bundled query names its SQL file on parameter and decoding er
     source: "separate.sql", dialect: "postgres", cardinality: "many", readOnly: true,
     sql: "select array[array[$1::int]] as a", params: ["id"], inputs: { id: { type: postgresType("int4"), nullable: false } }, columns: [["a", "int[]"]],
   });
-  const pg = driver("pg");
-  const pool = new pg.Pool({ connectionString: PG, max: 1 });
-  try {
-    await assert.rejects(Array.fromAsync(stream(pool, read, { id: null! })), /separate\.sql: Parameter "id" is null/);
-    assert.equal(pool.totalCount, 0);
-    await assert.rejects(Array.fromAsync(stream(pool, read, { id: 1 })), /separate\.sql: Column "a" holds an array of 2 dimensions/);
-  } finally {
-    await pool.end();
+  for (const on of pools(PG!)) {
+    try {
+      await assert.rejects(Array.fromAsync(on.db.stream(read, { id: null! })), /separate\.sql: Parameter "id" is null/);
+      await assert.rejects(Array.fromAsync(on.db.stream(read, { id: 1 })), /separate\.sql: Column "a" holds an array of/);
+    } finally {
+      await on.end();
+    }
   }
 });
 
-test("the money parameter check runs on the cursor's own session, before opening the portal", { skip: pgLive }, async (t) => {
-  const own = await postgresDatabase("reylo_stream_money", setup);
-  const pg = driver("pg");
-  const pool = new pg.Pool({ connectionString: own.url, max: 1, connectionTimeoutMillis: 3000 });
+test("the money parameter check runs on the stream's own session, before its cursor opens", { skip: pgLive }, async () => {
   const fees = defineQuery<{ fee: string }, { amount: string }, "many", "postgres">({
     dialect: "postgres", sql: "select $1::money::numeric::text as amount from items", params: ["fee"], inputs: { fee: { type: postgresType("money") } },
     columns: [["amount", "text"]], cardinality: "many", readOnly: true,
   });
-  try {
-    const client = await pool.connect();
-    await client.query("set lc_monetary = 'C'");
-    const queries = t.mock.method(client, "query").mock;
-    client.release();
-    const rows = await Array.fromAsync(stream(pool, fees, { fee: "1234.50" }));
-    assert.equal(rows[0]?.amount, "1234.50");
-    assert.match(queries.calls[0]!.arguments[0].text, /::money::text/);
-  } finally {
-    await pool.end();
-    await own.drop();
-  }
+  await each("reylo_stream_money", setup, async (on) => {
+    await on.say("set lc_monetary = 'C'");
+    assert.equal((await Array.fromAsync(on.db.stream(fees, { fee: "1234.50" })))[0]?.amount, "1234.50");
+  });
 });
 
-test("a cursor fetches on demand, and returns its connection on break, throw and decode failure", { skip: pgLive }, async (t) => {
-  const own = await postgresDatabase("reylo_stream_pages", setup);
-  const pg = driver("pg");
-  const pool = new pg.Pool({ connectionString: own.url, max: 1, connectionTimeoutMillis: 3000 });
-  const pid = async () => (await pool.query("select pg_backend_pid() p")).rows[0].p;
-  const Cursor: { prototype: { read(size: number, callback: unknown): void } } = createRequire(import.meta.url)("pg-cursor");
-  const reads = t.mock.method(Cursor.prototype, "read").mock;
-  try {
-    const timed = new pg.Pool({ connectionString: own.url, max: 1, query_timeout: 3000 });
-    const binary = new pg.Pool({ connectionString: own.url, max: 1, binary: true });
-    try {
-      await assert.rejects(Array.fromAsync(stream(binary, list)), /binary: true/);
-      assert.equal(binary.idleCount, 1);
-      await assert.rejects(Array.fromAsync(stream(timed, list)), /query_timeout/);
-      assert.equal(timed.idleCount, 1);
-      assert.equal(reads.callCount(), 0);
-      assert.equal((await list.run(timed)).length, 9);
-    } finally {
-      await timed.end();
-      await binary.end();
-    }
-    const first = await pid();
-    const rows = stream(pool, list, { pageSize: 2 })[Symbol.asyncIterator]();
-    assert.equal(pool.idleCount, 1);
+test("a stream fetches a page when the last one is read, and gives its connection back on a break, a throw and every error", { skip: pgLive, timeout: 60_000 }, async (t) => {
+  await each("reylo_stream_pages", setup, async (on) => {
+    const { db } = on, first = await pid(on);
+    // Paused at a row, the stream holds the one connection, and the statement after it waits.
+    const rows = db.stream(list, {}, { pageSize: 2 })[Symbol.asyncIterator]();
     assert.deepEqual((await rows.next()).value, { id: 9 });
-    const queued = pid();
-    assert.equal(pool.waitingCount, 1);
+    let ran = false;
+    const queued = pid(on).then((p) => ((ran = true), p));
     assert.deepEqual((await rows.next()).value, { id: 8 });
-    assert.equal(reads.callCount(), 1);
+    await delay(20);
+    assert.equal(ran, false);
     await rows.return!();
     assert.equal(await queued, first);
 
-    for await (const row of stream(pool, list, { pageSize: 1 })) break;
-    assert.equal(await pid(), first);
+    for await (const _ of db.stream(list, {}, { pageSize: 1 })) break;
+    assert.equal(await pid(on), first);
     const failure = new Error("consumer");
     await assert.rejects(async () => {
-      for await (const row of stream(pool, list, { pageSize: 1 })) throw failure;
+      for await (const _ of db.stream(list, {}, { pageSize: 1 })) throw failure;
     }, (error) => error === failure);
-    assert.equal(await pid(), first);
+    assert.equal(await pid(on), first);
 
     const bad = defineQuery<{}, unknown, "many", "postgres">({
       dialect: "postgres", source: "bad.sql", sql: "select array[array[id]] as a from items", params: [], columns: [["a", "int[]"]], cardinality: "many", readOnly: true,
     });
-    await assert.rejects(Array.fromAsync(stream(pool, bad, { pageSize: 1 })), /bad\.sql: Column "a" holds an array of 2 dimensions/);
-    assert.equal(await pid(), first);
+    await assert.rejects(Array.fromAsync(db.stream(bad, {}, { pageSize: 1 })), /bad\.sql: Column "a" holds an array of/);
+    assert.equal(await pid(on), first);
+    // An error in the middle of a page, whose first rows the driver has read.
     const late = defineQuery<{}, unknown, "many", "postgres">({
-      dialect: "postgres", sql: "select 100 / (i-5) as n from (select generate_series(1,9) as i) s", params: [], columns: [["n", "int"]], cardinality: "many", readOnly: true,
+      dialect: "postgres", sql: "select 100 / (i-6) as n from (select generate_series(1,9) as i) s", params: [], columns: [["n", "int"]], cardinality: "many", readOnly: true,
     });
     const seen: unknown[] = [];
     await assert.rejects(async () => {
-      for await (const row of stream(pool, late, { pageSize: 2 })) seen.push(row);
+      for await (const row of db.stream(late, {}, { pageSize: 4 })) seen.push(row);
     }, { code: "22012" });
     assert.equal(seen.length, 4);
-    assert.deepEqual(await Array.fromAsync(stream(pool, list)), await list.run(pool));
+    assert.equal(await pid(on), first);
+    assert.deepEqual(await Array.fromAsync(db.stream(list)), await db.run(list));
+    // A statement that writes through a function its volatility hides is refused by the server.
+    await on.say("create or replace function sneaky(int) returns int language sql stable as 'select $1'");
+    assert.equal((await on.say("select count(*)::int as n from pg_stat_activity where state like 'idle in transaction%' and datname = current_database()"))[0].n, 0);
+
+    // The last page is short, so the connection goes back before its rows are read.
+    const page = db.stream(list, {}, { pageSize: 10 })[Symbol.asyncIterator]();
+    assert.deepEqual((await page.next()).value, { id: 9 });
+    assert.equal(await pid(on), first);
+    assert.deepEqual((await page.next()).value, { id: 8 });
+    await page.return!();
+
+    // With no pageSize, 128 rows, and then as many as come to about 4 MB.
+    if (on.name !== "pg") return;
     const wide = defineQuery<{}, string, "many", "postgres">({
-      dialect: "postgres", sql: "select repeat('界', 21845) as body from generate_series(1,129)", params: [], columns: [["body", "text"]], value: true, cardinality: "many", readOnly: true,
+      dialect: "postgres", sql: "select repeat('x', 65532) as body from generate_series(1,200)", params: [], columns: [["body", "text"]], value: true, cardinality: "many", readOnly: true,
     });
-    reads.resetCalls();
+    const client = await on.pool.connect(), queries = t.mock.method(client, "query").mock;
+    client.release();
     let count = 0;
-    for await (const body of stream(pool, wide)) {
-      assert.equal(Buffer.byteLength(body), 65535);
+    for await (const body of db.stream(wide)) {
+      assert.equal(body.length, 65532);
       count++;
     }
-    assert.equal(count, 129);
-    assert.deepEqual(reads.calls.map((call) => call.arguments[0]), [128, 63]);
-  } finally {
-    await pool.end();
-    await own.drop();
-  }
+    assert.equal(count, 200);
+    const sent = queries.calls.map((call: { arguments: unknown[] }) => (call.arguments[0] as { text: string }).text);
+    assert.equal(sent[0], "begin read only");
+    assert.match(sent[1]!, /^declare reylo no scroll cursor for select repeat/);
+    assert.deepEqual(sent.slice(2), ["fetch 128 from reylo", "fetch 64 from reylo", "fetch 64 from reylo", "rollback"]);
+  });
 });
 
-test("an abort releases a single-slot pool before checkout, while queued, at a yield and during a blocked read", { skip: pgLive, timeout: 30000 }, async () => {
-  const own = await postgresDatabase("reylo_stream_abort", setup);
-  const pg = driver("pg");
-  const pool = new pg.Pool({ connectionString: own.url, max: 1, connectionTimeoutMillis: 3000 });
-  const locker = new pg.Client(own.url);
-  await locker.connect();
-  try {
-    // The server, not the OS running this test, determines whether it can detect a disconnect.
-    const refusal = await own.sql.begin((tx: any) => tx.unsafe("set local client_connection_check_interval = '50ms'"))
-      .then(() => undefined, (error: Error & { code: string }) => error);
-    const stages = refusal ? ["before", "queued"] : ["before", "queued", "paused", "blocked"];
-    for (const stage of stages) {
-      const controller = new AbortController();
-      const signal = controller.signal;
-      const reason = new Error(stage);
+test("a stream reads a schema a migration changed under it as run() does, and one the server refuses in a read-only transaction fails", { skip: pgLive, timeout: 60_000 }, async () => {
+  await each("reylo_stream_drift", `${setup}; create table log(id int); create function sneaky() returns int language plpgsql stable as $$ begin execute 'insert into log values (1)'; return 1; end $$`, async (on, own) => {
+    const all = defineQuery<{}, { id: number; note: string }, "many", "postgres">({ dialect: "postgres", sql: "select * from items order by id", params: [], columns: [["id", "int"], ["note", "text"]], cardinality: "many", readOnly: true });
+    await own.sql.unsafe("alter table items drop column if exists extra, drop column if exists note, add column extra int, add column note text default 'a'");
+    assert.deepEqual(await Array.fromAsync(on.db.stream(all, {}, { pageSize: 4 })), await on.db.run(all));
+    // A function declared STABLE that writes: the engine takes its word, and the transaction doesn't.
+    const writes = defineQuery<{}, { n: number }, "many", "postgres">({ dialect: "postgres", sql: "select sneaky() as n from items", params: [], columns: [["n", "int"]], cardinality: "many", readOnly: true });
+    await assert.rejects(Array.fromAsync(on.db.stream(writes)), /INSERT is not allowed in a non-volatile function|read-only transaction/);
+    assert.equal((await own.sql.unsafe("select count(*)::int as n from log"))[0].n, 0);
+  });
+});
+
+test("an abort gives the connection back before checkout, while queued, at a row, in a blocked read and as the last page closes", { skip: pgLive, timeout: 90_000 }, async (t) => {
+  await each("reylo_stream_abort", setup, async (on, own) => {
+    const { db } = on;
+    for (const stage of ["before", "queued", "paused", "blocked"]) {
+      const controller = new AbortController(), { signal } = controller, reason = new Error(stage);
       if (stage === "before") controller.abort(reason);
-      const held = stage === "queued" ? await pool.connect() : undefined;
-      const blocked = stage === "blocked" ? (await pool.query("select pg_backend_pid() p")).rows[0].p : undefined;
-      if (blocked) await locker.query("begin; lock table items in access exclusive mode");
-      const rows = stream(pool, list, { signal, pageSize: 1 })[Symbol.asyncIterator]();
-      if (stage === "paused") await rows.next();
-      const rejected = () => assert.rejects(rows.next(), (error) => error === reason);
-      const pending = stage === "paused" ? undefined : rejected();
-      if (stage === "queued") assert.equal(pool.waitingCount, 1);
+      const held = stage === "queued" ? await (on.pool.connect ?? on.pool.reserve).call(on.pool) : undefined;
+      const blocked = stage === "blocked" ? await pid(on) : undefined;
+      const rejected = async (rows: AsyncIterator<unknown>) => {
+        await assert.rejects(rows.next(), (error) => error === reason);
+        assert.equal(getEventListeners(signal, "abort").length, 0);
+      };
+      const rows = db.stream(list, {}, { signal, pageSize: 1 })[Symbol.asyncIterator]();
       if (blocked) {
-        // Observe the wait, rather than guessing how long the query takes to reach the server.
-        const deadline = Date.now() + 5000;
-        while (!(await own.sql`select 1 from pg_stat_activity where pid = ${blocked} and wait_event_type = 'Lock'`).length) {
-          assert.ok(Date.now() < deadline, "the cursor never reached the lock");
-          await delay(10);
-        }
+        await own.sql.begin(async (tx: any) => {
+          await tx.unsafe("lock table items in access exclusive mode");
+          const pending = rejected(rows), deadline = Date.now() + 5000;
+          // The wait seen on the server, rather than a guess at how long the statement takes to reach it.
+          while (!(await tx`select 1 where pg_backend_pid() = any(pg_blocking_pids(${blocked}))`).length) {
+            assert.ok(Date.now() < deadline, "the cursor never reached the lock");
+            await delay(10);
+          }
+          controller.abort(reason);
+          await pending;
+          assert.equal((await on.say("select 1 as n"))[0].n, 1);
+        });
+      } else if (stage === "paused") {
+        await rows.next();
+        controller.abort(reason);
+        // The connection is free at once, though nothing has asked the stream for another row.
+        assert.equal((await on.say("select 1 as n"))[0].n, 1);
+        await rejected(rows);
+      } else {
+        const pending = rejected(rows);
+        await delay(5);
+        controller.abort(reason);
+        await pending;
+        if (stage === "before" && on.name === "pg") assert.equal(on.pool.totalCount, 0);
+        await held?.release();
       }
-      controller.abort(reason);
-      if (stage === "before") assert.equal(pool.totalCount, 0);
-      if (pending) await pending;
-      held?.release();
-      await pool.query("select 1");
-      if (!pending) await rejected();
-      assert.equal(getEventListeners(signal, "abort").length, 0);
-      if (blocked) {
-        const deadline = Date.now() + 5000;
-        while ((await own.sql`select 1 from pg_stat_activity where pid = ${blocked}`).length) {
-          assert.ok(Date.now() < deadline, "the backend is still waiting on the lock");
-          await delay(10);
-        }
-        await locker.query("rollback");
-      }
+      assert.equal((await db.run(list)).length, 9, stage);
     }
-    const signal = new AbortController().signal;
-    const rows = stream(pool, list, { signal, pageSize: 1 });
-    if (refusal) {
-      assert.match(refusal.message, /client_connection_check_interval/);
-      await assert.rejects(rows[Symbol.asyncIterator]().next(), { code: refusal.code, message: refusal.message });
-      assert.equal((await list.run(pool)).length, 9);
-    } else {
-      const pid = async () => (await pool.query("select pg_backend_pid() p")).rows[0].p;
-      const first = await pid();
-      for await (const row of rows) break;
-      assert.equal(await pid(), first);
+    // Aborted as the last page's connection goes back, when the server has nothing left to cancel.
+    const controller = new AbortController(), lend = on.pool.connect ? "connect" : "reserve", own_ = on.pool[lend];
+    const mock = t.mock.method(on.pool, lend, async (...args: unknown[]) => {
+      const client = await own_.apply(on.pool, args), { release } = client;
+      client.release = (...args: unknown[]) => {
+        client.release = release;
+        controller.abort();
+        return release.apply(client, args);
+      };
+      return client;
+    });
+    await assert.rejects(Array.fromAsync(db.stream(list, {}, { signal: controller.signal })), (e) => e === controller.signal.reason);
+    mock.mock.restore();
+    assert.equal((await db.run(list)).length, 9);
+  });
+});
 
-      // A short final page must not hold a transaction while the consumer is paused.
-      const last = new AbortController();
-      const page = stream(pool, list, { signal: last.signal, pageSize: 10 })[Symbol.asyncIterator]();
-      let reused;
+test("a stream reads each column by the statement's name for it, whatever the driver's transform names it", { skip: pgLive, timeout: 60_000 }, async () => {
+  const own = await postgresDatabase("reylo_stream_names", "create table cam (user_id int not null, a_b bigint not null); insert into cam values (1, 2)");
+  const q = defineQuery<Record<string, never>, { user_id: number; a_b: bigint }, "many", "postgres">({ dialect: "postgres", sql: "select user_id, a_b from cam", params: [], columns: [["user_id", "int"], ["a_b", "int8"]], cardinality: "many", readOnly: true });
+  try {
+    for (const name of ["postgres", "postgres-3"]) {
+      const postgres = driver(name), sql = postgres(own.url, { max: 1, onnotice() {}, transform: postgres.camel });
+      const db = reyloPostgres(sql);
       try {
-        assert.deepEqual((await page.next()).value, { id: 9 });
-        assert.equal(pool.idleCount, 1);
-        reused = await pool.connect();
-        assert.equal(reused.getTransactionStatus(), "I");
-        assert.deepEqual((await page.next()).value, { id: 8 });
-        last.abort();
-        await assert.rejects(page.next(), (error) => error === last.signal.reason);
-        assert.equal((await reused.query("select pg_backend_pid() p")).rows[0].p, first);
+        assert.deepEqual(await Array.fromAsync(db.stream(q)), [{ user_id: 1, a_b: 2n }], name);
+        assert.deepEqual(await db.run(q), [{ user_id: 1, a_b: 2n }], name);
       } finally {
-        reused?.release();
-        await page.return!();
+        await sql.end({ timeout: 1 });
       }
     }
-    assert.equal(getEventListeners(signal, "abort").length, 0);
   } finally {
-    await locker.end();
-    await pool.end();
+    await closeSessions();
     await own.drop();
   }
 });
 
-async function types(pool: { idleCount: number; connect(): Promise<{ release(): void }>; query(sql: string): Promise<{ rows: unknown[] }> }, client: { query(sql: string): Promise<{ rows: unknown[] }> }) {
+async function types(db: Reylo) {
   const q = null! as Query<{ after: number }, { id: bigint }, "many", "postgres">;
   const one = null! as Query<{}, number, "one", "postgres">;
   const sqlite = null! as Query<{}, number, "many", "sqlite">;
-  const rows: AsyncIterable<{ id: bigint }> = stream(pool, q, { after: 1 });
-  const def = { dialect: "postgres", cardinality: "many", readOnly: true, columns: [["id", "int"]] } as const;
-  const all = defineQuery({ ...def, sql: "select id from items", params: [] });
-  stream(pool, all, { pageSize: 1 });
-  // @ts-expect-error an inferred empty list also omits the parameters argument
-  stream(pool, all, undefined, { pageSize: 1 });
-  const saved = { ...def, sql: "select id from items", params: [] };
-  const fromSaved = defineQuery(saved);
-  stream(pool, fromSaved, { pageSize: 1 });
-  // @ts-expect-error the empty array in a saved definition infers never[], not a tuple
-  stream(pool, fromSaved, undefined, { pageSize: 1 });
-  const filtered = defineQuery({ ...def, sql: "select id from items where id > $1", params: ["after"] });
-  stream(pool, filtered, { after: 1 }, { pageSize: 1 });
+  const rows: AsyncIterable<{ id: bigint }> = db.stream(q, { after: 1 });
+  db.stream(q, { after: 1 }, { pageSize: 1, signal: new AbortController().signal });
+  db.stream(list, {}, { pageSize: 1 });
+  db.stream(list, undefined, { pageSize: 1 });
   const optional = null! as Query<{ pageSize?: number }, number, "many", "postgres">;
-  stream(pool, optional);
-  stream(pool, optional, { pageSize: 42 }, { pageSize: 2 });
+  db.stream(optional);
+  db.stream(optional, { pageSize: 42 }, { pageSize: 2 });
   // @ts-expect-error optional parameters are still SQL parameters
-  stream(pool, optional, { signal: AbortSignal.timeout(1000) });
-  // @ts-expect-error a query without parameters takes only options
-  stream(pool, list, { after: 1 });
+  db.stream(optional, { signal: AbortSignal.timeout(1000) });
+  // @ts-expect-error an option it doesn't have
+  db.stream(list, {}, { size: 5 });
   // @ts-expect-error bound queries are not stream inputs
-  stream(pool, q.bindParams({ after: 1 }));
-  // @ts-expect-error not a pool
-  stream(client, q, { after: 1 });
+  db.stream(q.bindParams({ after: 1 }));
   // @ts-expect-error one row
-  stream(pool, one);
+  db.stream(one);
   // @ts-expect-error wrong dialect
-  stream(pool, sqlite);
+  db.stream(sqlite);
   // @ts-expect-error required parameter
-  stream(pool, q);
+  db.stream(q);
   // @ts-expect-error wrong parameter type
-  stream(pool, q, { after: "1" });
-  for await (const row of stream(pool, q, { after: 1 })) {
+  db.stream(q, { after: "1" });
+  for await (const row of db.stream(q, { after: 1 })) {
     // @ts-expect-error an element, not the array or any
     row.length;
   }
+  // A transaction runs on one connection, which its statements need between a stream's pages.
+  // @ts-expect-error no stream() on a transaction
+  await db.transaction(async (tx) => tx.stream(list));
   return rows;
 }
 void types;

@@ -1,0 +1,1 @@
+select (doc -> 'pair' -> 1)::int as count, (doc['pair'][-1])::text as last_text, (doc -> 'n' -> 0)::numeric as n, (doc -> 'note' -> 0)::text as note_text, (doc -> 'mix' -> 0)::text as mix_text, (doc -> 'opt' -> 0)::int as opt, (doc -> 'e' -> '0')::boolean as ekey from docs

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { accept, buildEnvironment, currentBatch, finishBuild, observe, observeMembership, observeVersion, snapshotEnvironment, type BuildInputs } from "../src/build-inputs.ts";
+import { accept, buildEnvironment, currentBatch, finishBuild, observe, observeVersion, snapshotEnvironment, type BuildInputs } from "../src/build-inputs.ts";
 
 test("different reads of one input invalidate the module snapshot", async () => {
   const inputs: BuildInputs = new Map();
@@ -15,32 +15,34 @@ test("different reads of one input invalidate the module snapshot", async () => 
   assert.equal(finishBuild(build), false);
 });
 
-test("a build rechecks file versions after workspace validation", () => {
+test("a build rechecks its modules' file versions at its end", () => {
   const root = mkdtempSync(join(tmpdir(), "reylo-build-check-"));
   const file = join(root, ".env");
   try {
     writeFileSync(file, "first\n");
     const build = {}, inputs: BuildInputs = new Map();
     observe(inputs, file);
-    observeMembership(inputs, () => true, () => { writeFileSync(file, "second value\n"); return true; });
     assert.ok(accept(build, inputs));
+    assert.ok(finishBuild(build));
+    writeFileSync(file, "second value\n");
     assert.equal(finishBuild(build), false);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("a load checks file versions after workspace validation", async () => {
+test("a load rechecks the file versions it observed", async () => {
   const root = mkdtempSync(join(tmpdir(), "reylo-load-check-"));
   const file = join(root, ".env");
   try {
     writeFileSync(file, "first\n");
     const inputs: BuildInputs = new Map();
     observe(inputs, file);
-    observeMembership(inputs, () => { writeFileSync(file, "second value\n"); return true; });
+    assert.ok(await currentBatch(inputs));
+    writeFileSync(file, "second value\n");
     assert.equal(await currentBatch(inputs), false);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("batched loads sample shared files after all workspace checks", async () => {
+test("concurrent loads recheck a file they share after the last of them asks", async () => {
   const root = mkdtempSync(join(tmpdir(), "reylo-batch-check-"));
   const file = join(root, ".env");
   try {
@@ -48,9 +50,9 @@ test("batched loads sample shared files after all workspace checks", async () =>
     const first: BuildInputs = new Map(), second: BuildInputs = new Map();
     observe(first, file);
     observe(second, file);
-    observeMembership(first, () => true);
-    observeMembership(second, () => { writeFileSync(file, "second value\n"); return true; });
-    assert.deepEqual(await Promise.all([currentBatch(first), currentBatch(second)]), [false, false]);
+    const checked = currentBatch(first);
+    writeFileSync(file, "second value\n");
+    assert.deepEqual(await Promise.all([checked, currentBatch(second)]), [false, false]);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

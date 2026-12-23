@@ -1,0 +1,1 @@
+select i.id, coalesce((select jsonb_object_agg(e.label, e.size) from extra e where e.item_id = i.id), '{}') as filled, coalesce((select jsonb_object_agg(e.label, e.size) from extra e where e.item_id = i.id), jsonb_build_array(i.tag)) as doc from item i

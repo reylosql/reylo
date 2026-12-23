@@ -4,7 +4,7 @@ derived.sql: at_most_one () -> { totals: json? }
 duplicates.sql: one () -> { last_key: json { *: string }? }
 every_type.sql: one () -> { notes: json { *: string? }?, dates: json { *: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)? }?, times: json { *: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)? }?, raws: json { *: string(/^base64:type[0-9]+:/)? }?, bits: json { *: string(/^base64:type[0-9]+:/)? }?, ratios: json { *: number(double)? }?, oks: json { *: int8? }? }
 fallback.sql: one () -> { totals: json { *: number(decimal) }, casted: json { *: number(decimal) } }
-fallback_other.sql: one () -> { list: json?, filled: json? }
+fallback_other.sql: one () -> { list: json never[] | { *: number(decimal) }, filled: json { *: number(decimal) } | { a: int64 } }
 grouped.sql: many () -> { bucket: varchar(≤20), totals: json { *: number(decimal) }, quantities: json { *: int64? } }
 guard_in_document.sql: many () -> { bucket: varchar(≤20), text_guard: json { k: string }, object_guard: json { k: { *: number(decimal) } } }
 guarded_values.sql: one () -> { as_text: json { *: string }?, as_object: json { *: { id: int32 } }?, parsed: json { *: { id: int32 } }? }

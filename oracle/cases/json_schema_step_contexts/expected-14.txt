@@ -1,0 +1,1 @@
+casts.sql: many () -> { count: int4, last_text: text(¬NUL), n: numeric, note_text: text(¬NUL), mix_text: text(¬NUL)?, opt: int4?, ekey: bool? }

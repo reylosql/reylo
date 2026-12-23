@@ -574,8 +574,9 @@ pub(crate) fn decode(value: &str) -> String {
 mod tests {
     use serde_json::{json, Value};
 
-    /// The hash that names each analysis in `reylo/.cache/` covers every file of the crate: one left
-    /// out would let an analysis the edited code shapes otherwise keep the name of one it shaped before.
+    /// The hash that names each analysis in `reylo/.cache/` covers every file of the crate but its
+    /// tests, which shape none: one left out would let an analysis the edited code shapes otherwise
+    /// keep the name of one it shaped before.
     #[test]
     fn the_cache_fingerprint_hashes_every_source_of_the_crate() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -584,7 +585,7 @@ mod tests {
         let hashed: Vec<&str> = list.split(',').map(|entry| entry.trim().trim_matches('"')).filter(|entry| !entry.is_empty()).collect();
         for entry in std::fs::read_dir(root).unwrap().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || name == "Cargo.toml" {
+            if name.starts_with('.') || name == "Cargo.toml" || name == "tests" {
                 continue;
             }
             assert!(hashed.contains(&name.as_str()), "{name} is not in the cache fingerprint");

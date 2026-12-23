@@ -1,10 +1,14 @@
 // The mariadb connector, a MySQL client, against the MySQL container (--port, --target): Pool,
 // Connection, PoolConnection, a PoolConnection inside beginTransaction(), and the callback API's
-// Connection (mariadb/callback).
+// Connection (mariadb/callback), through reylo/mariadb. mariadb 2 has no execute(), so that adapter
+// refuses it by name (S9) and it runs with --adapter mariadb-hyperdrive, which writes each value into
+// the text, as mariadb 3 does with it too.
 import { args, lazy, manualTx, notRun, requireFrom, runJob } from "../lib/harness.ts";
 
 const a = args();
-const meta = { pkg: "mariadb", version: a.version!, target: a.target! };
+const adapter = a.adapter ?? "mariadb";
+const two = a.version!.startsWith("2.");
+const meta = { pkg: adapter === "mariadb" || two ? "mariadb" : `mariadb (reylo/${adapter})`, version: a.version!, target: a.target! };
 // MySQL 8.4's caching_sha2_password needs the server's RSA key when the connection has no TLS.
 const config = { host: "127.0.0.1", port: Number(a.port), user: "root", password: "porg", database: "driver_matrix", allowPublicKeyRetrieval: true };
 
@@ -41,8 +45,10 @@ await runJob(meta, async () => {
   return {
     ...meta,
     dialect: "mysql",
+    adapter,
     count: async (tag) => Number((await pool.query("select count(*) as n from scratch where tag = ?", [tag]))[0].n),
     shapes: [
+      ...(two ? [{ name: "Pool, on reylo/mariadb", adapter: "mariadb", kind: "async" as const, refused: /This mariadb has no execute\(\): .*reylo\/mariadb-hyperdrive/, scope: (fn: any) => fn(pool) }] : []),
       { name: "Pool", kind: "async", scope: (fn) => fn(pool) },
       { name: "Connection", kind: "async", scope: async (fn) => fn(await conn()) },
       {
@@ -83,7 +89,11 @@ await runJob(meta, async () => {
         }),
       },
       { name: "callback Connection (mariadb/callback)", kind: "async", scope: async (fn) => fn(await cbConn()) },
-      { name: "callback Pool (mariadb/callback)", kind: "async", scope: (fn) => fn(cbPool) },
+      {
+        name: "callback Pool (mariadb/callback)",
+        kind: "async",
+        scope: (fn) => fn(cbPool),
+      },
       {
         name: "callback PoolConnection in beginTransaction() (mariadb/callback)",
         kind: "async",

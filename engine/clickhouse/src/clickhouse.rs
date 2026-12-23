@@ -46,7 +46,7 @@
 //!
 //! No list of values shows that a type holds for every value, so the run time holds the types each
 //! result comes back with against the ones read here: it takes a type the one read here keeps,
-//! each value as the type read here gives it, and refuses any other (src/decode-clickhouse.ts). A
+//! each value as the type read here gives it, and refuses any other (src/drivers-clickhouse.ts). A
 //! parameter that names a column or a table, `{c:Identifier}`, changes what the statement reads,
 //! and is refused.
 //!

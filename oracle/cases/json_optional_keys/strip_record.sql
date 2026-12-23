@@ -1,0 +1,1 @@
+select jsonb_strip_nulls(jsonb_object_agg(m.id, m.bio)) as bios, jsonb_strip_nulls(jsonb_object_agg(m.id, jsonb_build_object('bio', m.bio, 'doc', m.doc))) as nested, json_object('all': json_objectagg(m.name : m.bio), 'given': json_objectagg(m.name : m.bio absent on null) absent on null) as o from member m

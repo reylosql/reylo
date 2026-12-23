@@ -3,12 +3,11 @@ import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
-import { defineQuery, defineSqliteQuery, where } from "../src/index.ts";
-import { syncSqliteDriver } from "../src/decode-sqlite.ts";
-import { lite } from "./descriptors.ts";
-import { whileRunning } from "../src/execute.ts";
+import { whileRunning } from "../src/cancel.ts";
+import { defineQuery, where } from "../src/index.ts";
 import { CLICKHOUSE, clickhouseLive, DRIVERS, driver, MYSQL, mysqlLive, PG, PG_TLS, pgLive, postgresDatabase } from "./helpers.ts";
+import { on } from "./run.ts";
+import { pgPool } from "./stand-ins.ts";
 
 // What a signal does to a call: an aborted one sends nothing, a driver that takes a signal gets it,
 // a statement it cancels rejects with its reason, and one the database finished first resolves.
@@ -19,16 +18,8 @@ const sleep = defineQuery<{ s: number }, string, "many", "postgres">({ dialect: 
 const readSleep = defineQuery<{ s: number }, string, "many", "postgres">({ dialect: "postgres", sql: "select pg_sleep($1)::text", params: ["s"], value: true, readOnly: true });
 const one = defineQuery<Record<never, never>, number, "one", "postgres">({ dialect: "postgres", sql: "select 1", params: [], cardinality: "one", value: true });
 
-/** A client that fails the test if anything reaches it. */
-const untouchable = new Proxy(
-  {},
-  {
-    get(_target, key) {
-      if (key === "then") return undefined;
-      throw new Error(`the client was read (${String(key)}) after the signal had aborted`);
-    },
-  },
-) as never;
+/** A client that fails the test if anything is sent on it. */
+const untouchable = pgPool(async () => assert.fail("a statement was sent after the signal had aborted"));
 
 /** The abort listeners on `signal`, as Node counts them. */
 const listeners = (signal: AbortSignal) => getEventListeners(signal, "abort").length;
@@ -36,46 +27,34 @@ const listeners = (signal: AbortSignal) => getEventListeners(signal, "abort").le
 test("an aborted signal rejects with its reason and touches nothing: .run() and .try(), with parameters and without", async () => {
   const reason = new Error("gone");
   const signal = AbortSignal.abort(reason);
-  await assert.rejects(sleep.run(untouchable, { s: 1 }, { signal }), (e) => e === reason);
-  await assert.rejects(one.run(untouchable, {}, { signal }), (e) => e === reason);
-  await assert.rejects(one.run(untouchable, undefined, { signal }), (e) => e === reason);
-  await assert.rejects(sleep.try(untouchable, { s: 1 }, { signal }), (e) => e === reason);
+  await assert.rejects(async () => on(untouchable).run(sleep, { s: 1 }, { signal }), (e) => e === reason);
+  await assert.rejects(async () => on(untouchable).run(one, {}, { signal }), (e) => e === reason);
+  await assert.rejects(async () => on(untouchable).run(one, undefined, { signal }), (e) => e === reason);
+  await assert.rejects(async () => on(untouchable).try(sleep, { s: 1 }, { signal }), (e) => e === reason);
   // The default reason is the AbortError the signal made.
-  await assert.rejects(one.run(untouchable, {}, { signal: AbortSignal.abort() }), { name: "AbortError" });
+  await assert.rejects(async () => on(untouchable).run(one, {}, { signal: AbortSignal.abort() }), { name: "AbortError" });
 });
 
-test("the options are { signal }, and on Postgres { savepoint }, and anything else is refused before the statement runs", async () => {
-  const signal = new AbortController().signal;
-  await assert.rejects(one.run(untouchable, {}, signal as never), { name: "TypeError", message: "The options after the parameters are an object, { signal }; got an AbortSignal itself: pass { signal }." });
-  await assert.rejects(one.run(untouchable, {}, { sginal: signal } as never), { name: "TypeError", message: 'The options after the parameters take signal and savepoint; got "sginal".' });
-  await assert.rejects(one.run(untouchable, {}, { signal: "soon" } as never), { name: "TypeError", message: "The option signal takes an AbortSignal; got string." });
-  await assert.rejects(one.try(untouchable, {}, null as never), { name: "TypeError", message: "The options after the parameters are an object, { signal }; got null." });
-  // A signal among the parameters, which a statement that takes none would otherwise ignore.
-  await assert.rejects(one.run(untouchable, { signal } as never), { name: "TypeError", message: "The statement takes no parameter named signal: pass the signal in the options after the parameters, as .run(db, {}, { signal })." });
-  await assert.rejects(sleep.run(untouchable, { s: 1, signal } as never), { name: "TypeError", message: "The statement takes no parameter named signal: pass the signal in the options after the parameters, as .run(db, { ... }, { signal })." });
+test("in a transaction, a call whose signal has aborted sends nothing, a savepoint included, and the transaction goes on", async () => {
+  const sent: string[] = [], signal = AbortSignal.abort(new Error("gone"));
+  const client = { ...pgPool(async (text) => (sent.push(text), { rows: [] })), release() {} };
+  const pool = { ...client, connect: async () => client };
+  await on(pool).transaction(async (tx: any) => {
+    for (const call of [() => tx.try(sleep, { s: 1 }, { signal }), () => tx.run(sleep, { s: 1 }, { signal })]) await assert.rejects(call, (e) => e === signal.reason);
+  });
+  assert.deepEqual(sent, ["begin", "commit"]);
 });
 
-test(".runSync(), .trySync() and the function .bindClient() returns take no options, and refuse a signal before the statement runs", async () => {
-  const signal = new AbortController().signal;
-  for (const options of [{ signal }, signal, {}, null, { sginal: signal }]) {
-    const run = (...args: unknown[]) => (one.runSync as (...a: unknown[]) => unknown)(untouchable, {}, ...args);
-    const tryRun = (...args: unknown[]) => (one.trySync as (...a: unknown[]) => unknown)(untouchable, {}, ...args);
-    assert.throws(() => run(options), { name: "TypeError", message: "Only .run() and .try() take options after the parameters: .runSync() takes the parameters alone." });
-    // Thrown, never returned as the database's error.
-    assert.throws(() => tryRun(options), { name: "TypeError", message: "Only .run() and .try() take options after the parameters: .trySync() takes the parameters alone." });
-  }
-  // The function .bindClient() returns is a callback too, so only an argument that carries a signal is refused.
-  for (const options of [{ signal }, signal]) {
-    await assert.rejects((one.bindClient(untouchable) as (...a: unknown[]) => Promise<unknown>)({}, options), { name: "TypeError", message: "Only .run() and .try() take options after the parameters: the function .bindClient() returns takes the parameters alone." });
-  }
-  // Its index and array, as Array.prototype.map passes them, go through.
-  const db = new DatabaseSync(":memory:");
-  const echo = defineSqliteQuery<{ v: number }, number, "one">({ sql: "select ? as v", params: ["v"], cardinality: "one", value: true, inputs: { v: { type: lite("integer"), kind: "int", nullable: false } }, columns: [["v", "int"]], drivers: [syncSqliteDriver] });
-  assert.deepEqual(await Promise.all([{ v: 1 }, { v: 2 }].map(echo.bindClient(db as never))), [1, 2]);
-  db.close();
-  assert.throws(() => one.runSync(untouchable, { signal } as never), { name: "TypeError", message: "The statement takes no parameter named signal, and .runSync() takes no signal: only .run() and .try() do." });
-  assert.throws(() => one.trySync(untouchable, { signal } as never), { name: "TypeError", message: "The statement takes no parameter named signal, and .trySync() takes no signal: only .run() and .try() do." });
-  await assert.rejects(sleep.bindClient(untouchable)({ s: 1, signal } as never), { name: "TypeError", message: "The statement takes no parameter named signal, and the function .bindClient() returns takes no signal: only .run() and .try() do." });
+test("a signal passed where the call would not see it is refused before the statement runs: as the options themselves, and among the parameters", async () => {
+  const signal = new AbortController().signal, refused = { name: "TypeError", message: "A signal goes in the options, after the parameters: db.run(query, {}, { signal })." };
+  await assert.rejects(async () => on(untouchable).run(one, {}, signal as never), refused);
+  await assert.rejects(async () => on(untouchable).run(one, { signal } as never), refused);
+  await assert.rejects(async () => on(untouchable).run(sleep, { s: 1, signal } as never), refused);
+  await assert.rejects(async () => on(untouchable).try(one, { signal } as never), refused);
+  // A parameter of that name is the statement's own.
+  const seen: unknown[] = [];
+  await on(pgPool(async (_, values) => (seen.push(...values), { rows: [] }))).run(defineQuery<{ signal: string }, {}, "many", "postgres">({ dialect: "postgres", sql: "select $1", params: ["signal"] }), { signal: "green" });
+  assert.deepEqual(seen, ["green"]);
 });
 
 test("whileRunning: the cancel runs once, on abort, the listener goes when the statement settles, and the result waits for the cancel", async () => {
@@ -111,7 +90,7 @@ test("a driver that can't cancel a statement once sent runs it to its end: PGlit
   const db = new PGlite();
   try {
     const signal = AbortSignal.timeout(50);
-    assert.deepEqual(await sleep.run(db, { s: 0.3 }, { signal }), [""]);
+    assert.deepEqual(await on(db).run(sleep, { s: 0.3 }, { signal }), [""]);
     assert.equal(signal.aborted, true);
     assert.equal(listeners(signal), 0);
   } finally {
@@ -190,29 +169,29 @@ test("pg: on a Pool, a running statement is cancelled on the server, a write too
     assert.equal(listeners(controller.signal), 0);
   };
   try {
-    await cancelsRunning((signal) => sleep.run(pool, { s: 5 }, { signal }), "select pg_sleep($1)::text");
-    await cancelsRunning((signal) => sleep.try(pool, { s: 5 }, { signal }), "select pg_sleep($1)::text");
+    await cancelsRunning((signal) => on(pool).run(sleep, { s: 5 }, { signal }), "select pg_sleep($1)::text");
+    await cancelsRunning((signal) => on(pool).try(sleep, { s: 5 }, { signal }), "select pg_sleep($1)::text");
     // The cancelled statement's connection is destroyed, so a request that lands late stops nothing of the next borrower's.
     assert.equal(pool.totalCount, 0);
-    assert.equal(await one.run(pool), 1);
+    assert.equal(await on(pool).run(one), 1);
     // A statement that finished first resolves, and its connection goes back to the pool.
-    assert.deepEqual(await sleep.run(pool, { s: 0.05 }, { signal: AbortSignal.timeout(2000) }), [""]);
+    assert.deepEqual(await on(pool).run(sleep, { s: 0.05 }, { signal: AbortSignal.timeout(2000) }), [""]);
     assert.equal(pool.totalCount, 1);
     // A cancelled write writes nothing.
     const write = defineQuery<Record<never, never>, never, "none", "postgres">({ dialect: "postgres", sql: "insert into cancelled_write select 1 from pg_sleep(5)", params: [], cardinality: "none" });
-    await cancelsRunning((signal) => write.run(pool, {}, { signal }), "insert into cancelled_write select 1 from pg_sleep(5)");
+    await cancelsRunning((signal) => on(pool).run(write, {}, { signal }), "insert into cancelled_write select 1 from pg_sleep(5)");
     assert.equal((await own.sql`select count(*)::int as n from cancelled_write`)[0].n, 0);
     // A wait for the pool's one connection ends when the signal aborts, and the connection that comes later goes back unused.
     const held = await pool.connect();
-    const { ms, error } = await timed(() => one.run(pool, {}, { signal: AbortSignal.timeout(150) }));
+    const { ms, error } = await timed(() => on(pool).run(one, {}, { signal: AbortSignal.timeout(150) }));
     assert.equal((error as Error)?.name, "TimeoutError");
     assert.ok(ms < 1000, `took ${ms} ms`);
     held.release();
-    assert.equal(await one.run(pool), 1);
-    await assert.rejects(sleep.run(pool, { s: 1 }, { signal: AbortSignal.abort() }), { name: "AbortError" });
+    assert.equal(await on(pool).run(one), 1);
+    await assert.rejects(async () => on(pool).run(sleep, { s: 1 }, { signal: AbortSignal.abort() }), { name: "AbortError" });
     // A connection lost under the statement rejects it, as on pool.query(), and its client goes.
     const pid = await backend(pool);
-    const lost = assert.rejects(sleep.run(pool, { s: 5 }, { signal: new AbortController().signal }), { code: "57P01" });
+    const lost = assert.rejects(async () => on(pool).run(sleep, { s: 5 }, { signal: new AbortController().signal }), { code: "57P01" });
     await running("select pg_sleep($1)::text", pid);
     await own.sql`select pg_terminate_backend(${pid}::int)`;
     await lost;
@@ -228,7 +207,7 @@ test("pg: on a Pool, a running statement is cancelled on the server, a write too
     });
     try {
       const controller = new AbortController();
-      const pending = assert.rejects(one.run(setup, {}, { signal: controller.signal }), { name: "AbortError" });
+      const pending = assert.rejects(async () => on(setup).run(one, {}, { signal: controller.signal }), { name: "AbortError" });
       await running("select pg_sleep(0.3)");
       controller.abort();
       await pending;
@@ -237,7 +216,7 @@ test("pg: on a Pool, a running statement is cancelled on the server, a write too
       await settled(setupRuns);
       assert.equal(setupRuns.length, 2);
       assert.equal(setup.idleCount, 1);
-      assert.equal(await one.run(setup, {}, { signal: new AbortController().signal }), 1);
+      assert.equal(await on(setup).run(one, {}, { signal: new AbortController().signal }), 1);
     } finally {
       await setup.end();
     }
@@ -251,7 +230,7 @@ test("pg: on a Pool, a running statement is cancelled on the server, a write too
     try {
       const setupWrite = defineQuery<Record<never, never>, never, "none", "postgres">({ dialect: "postgres", sql: "insert into setup_write values (1)", params: [], cardinality: "none" });
       const controller = new AbortController();
-      const pending = assert.rejects(setupWrite.run(fresh, {}, { signal: controller.signal }), { name: "AbortError" });
+      const pending = assert.rejects(async () => on(fresh).run(setupWrite, {}, { signal: controller.signal }), { name: "AbortError" });
       await running("select pg_sleep(0.4)");
       controller.abort();
       await pending;
@@ -270,10 +249,10 @@ test("pg: on a Pool, a running statement is cancelled on the server, a write too
       void running("select pg_sleep(0.3)").then(() => c.end());
     });
     try {
-      await assert.rejects(one.run(closing, {}, { signal: new AbortController().signal }));
+      await assert.rejects(async () => on(closing).run(one, {}, { signal: new AbortController().signal }));
       await new Promise((r) => setTimeout(r, 50));
       assert.equal(closing.totalCount, 0);
-      assert.equal(await one.run(closing, {}, { signal: new AbortController().signal }), 1);
+      assert.equal(await on(closing).run(one, {}, { signal: new AbortController().signal }), 1);
     } finally {
       await closing.end();
     }
@@ -288,17 +267,17 @@ test("pg: on a Pool, a running statement is cancelled on the server, a write too
     };
     const wrapper = new Wrapped({ connectionString: own.url, max: 1 });
     try {
-      assert.deepEqual(await runsToItsEnd((signal) => sleep.run(wrapper as never, { s: 0.3 }, { signal })), [""]);
+      assert.deepEqual(await runsToItsEnd((signal) => on(wrapper as never).run(sleep, { s: 0.3 }, { signal })), [""]);
       assert.equal(wrapped, 1);
     } finally {
       await wrapper.end();
     }
     // A Client or a PoolClient is its caller's, who may have queued statements behind this one for a late cancel request to stop.
-    assert.deepEqual(await runsToItsEnd((signal) => sleep.run(client, { s: 0.3 }, { signal })), [""]);
-    await assert.rejects(sleep.run(client, { s: 1 }, { signal: AbortSignal.abort() }), { name: "AbortError" });
+    assert.deepEqual(await runsToItsEnd((signal) => on(client).run(sleep, { s: 0.3 }, { signal })), [""]);
+    await assert.rejects(async () => on(client).run(sleep, { s: 1 }, { signal: AbortSignal.abort() }), { name: "AbortError" });
     const checkedOut = await pool.connect();
     try {
-      assert.deepEqual(await runsToItsEnd((signal) => sleep.run(checkedOut, { s: 0.3 }, { signal })), [""]);
+      assert.deepEqual(await runsToItsEnd((signal) => on(checkedOut).run(sleep, { s: 0.3 }, { signal })), [""]);
     } finally {
       checkedOut.release();
     }
@@ -306,7 +285,7 @@ test("pg: on a Pool, a running statement is cancelled on the server, a write too
     await client.query("create temp table taken (id int primary key); insert into taken values (1)");
     const duplicate = defineQuery<Record<never, never>, never, "none", "postgres">({ dialect: "postgres", sql: "insert into taken select 1 from pg_sleep(0.3)", params: [], cardinality: "none" });
     const signal = AbortSignal.timeout(100);
-    const result = await duplicate.try(client, {}, { signal });
+    const result = await on(client).try(duplicate, {}, { signal });
     assert.equal(signal.aborted, true);
     assert.equal(result.error?.code, "23505");
     assert.deepEqual(warnings, []);
@@ -323,8 +302,8 @@ test("pg: on a Pool over TLS, the cancel request reaches the server", { skip: pg
   const pool = new pg.Pool({ connectionString: PG_TLS, ssl: { rejectUnauthorized: false }, max: 1 });
   try {
     assert.equal((await pool.query("select ssl from pg_stat_ssl where pid = pg_backend_pid()")).rows[0].ssl, true);
-    await cancels((signal) => sleep.run(pool, { s: 5 }, { signal }));
-    assert.equal(await one.run(pool), 1);
+    await cancels((signal) => on(pool).run(sleep, { s: 5 }, { signal }));
+    assert.equal(await on(pool).run(one), 1);
   } finally {
     await pool.end();
   }
@@ -333,35 +312,35 @@ test("pg: on a Pool over TLS, the cancel request reaches the server", { skip: pg
 test("postgres.js 4.2 and Drizzle's Postgres driver: a running statement is cancelled on the server, inside a transaction too; on postgres.js 3 it runs to its end", { skip: pgLive }, async () => {
   const v3 = driver("postgres-3")(PG!, { max: 1, onnotice: () => {} });
   try {
-    assert.deepEqual(await runsToItsEnd((signal) => sleep.run(v3, { s: 0.3 }, { signal })), [""]);
-    await assert.rejects(sleep.run(v3, { s: 1 }, { signal: AbortSignal.abort() }), { name: "AbortError" });
+    assert.deepEqual(await runsToItsEnd((signal) => on(v3).run(sleep, { s: 0.3 }, { signal })), [""]);
+    await assert.rejects(async () => on(v3).run(sleep, { s: 1 }, { signal: AbortSignal.abort() }), { name: "AbortError" });
   } finally {
     await v3.end();
   }
   for (const name of ["postgres"]) {
     const sql = driver(name)(PG!, { max: 1, onnotice: () => {} });
     try {
-      await cancels((signal) => sleep.run(sql, { s: 5 }, { signal }));
-      assert.equal(await one.run(sql), 1);
+      await cancels((signal) => on(sql).run(sleep, { s: 5 }, { signal }));
+      assert.equal(await on(sql).run(one), 1);
       // On a pool, a statement with a signal runs on a connection reserved for it alone, so no other caller's statement is pipelined behind it for a late cancel request to stop.
-      const reserving = sleep.run(sql, { s: 0.3 }, { signal: new AbortController().signal });
+      const reserving = on(sql).run(sleep, { s: 0.3 }, { signal: new AbortController().signal });
       await new Promise((r) => setTimeout(r, 100));
       assert.equal(sql.stats.leased, 1);
       assert.deepEqual(await reserving, [""]);
       assert.equal(sql.stats.leased, 0);
       // A query waiting for the pool's one connection is cancelled before it is sent, which postgres.js reports as its own 57014.
-      const holding = sleep.run(sql, { s: 0.5 });
-      await cancels((signal) => sleep.run(sql, { s: 5 }, { signal }), 100);
+      const holding = on(sql).run(sleep, { s: 0.5 });
+      await cancels((signal) => on(sql).run(sleep, { s: 5 }, { signal }), 100);
       assert.deepEqual(await holding, [""]);
       // A cancelled statement fails its transaction, as any error does, and postgres.js rolls it back.
       await assert.rejects(
         sql.begin(async (tx: unknown) => {
-          await cancels((signal) => sleep.run(tx as never, { s: 5 }, { signal }));
-          await one.run(tx as never);
+          await cancels((signal) => on(tx as never).run(sleep, { s: 5 }, { signal }));
+          await on(tx as never).run(one);
         }),
         { name: "PostgresError" },
       );
-      assert.equal(await one.run(sql), 1);
+      assert.equal(await on(sql).run(one), 1);
     } finally {
       await sql.end();
     }
@@ -370,12 +349,12 @@ test("postgres.js 4.2 and Drizzle's Postgres driver: a running statement is canc
   const { createPool } = driver("drizzle-orm/postgres/client");
   const pool = createPool(PG);
   try {
-    await cancels((signal) => readSleep.run(pool, { s: 5 }, { signal }));
-    assert.equal(await one.run(pool), 1);
-    assert.deepEqual(await runsToItsEnd((signal) => sleep.run(pool, { s: 0.3 }, { signal })), [""]);
+    await cancels((signal) => on(pool).run(readSleep, { s: 5 }, { signal }));
+    assert.equal(await on(pool).run(one), 1);
+    assert.deepEqual(await runsToItsEnd((signal) => on(pool).run(sleep, { s: 0.3 }, { signal })), [""]);
     const rows = defineQuery<{}, { n: number }, "many", "postgres">({ dialect: "postgres", sql: "select 1 as n", params: [], columns: [["n", "int"]], cardinality: "many", outer: {}, readOnly: true });
     const filtered = rows.extend(where`exists (select from pg_sleep(0.3))`);
-    assert.deepEqual(await runsToItsEnd((signal) => filtered.run(pool, {}, { signal })), [{ n: 1 }]);
+    assert.deepEqual(await runsToItsEnd((signal) => on(pool).run(filtered, {}, { signal })), [{ n: 1 }]);
   } finally {
     await pool.end();
   }
@@ -386,12 +365,12 @@ test("Knex: a wait for a connection of an exhausted pool ends when the signal ab
   try {
     const held = knex.transaction();
     const tx = await held;
-    const { ms, error } = await timed(() => one.run(knex, {}, { signal: AbortSignal.timeout(150) }));
+    const { ms, error } = await timed(() => on(knex).run(one, {}, { signal: AbortSignal.timeout(150) }));
     assert.equal((error as Error)?.name, "TimeoutError");
     assert.ok(ms < 1000, `took ${ms} ms`);
     await tx.commit();
-    assert.equal(await one.run(knex), 1);
-    assert.deepEqual(await runsToItsEnd((signal) => sleep.run(knex, { s: 0.3 }, { signal })), [""]);
+    assert.equal(await on(knex).run(one), 1);
+    assert.deepEqual(await runsToItsEnd((signal) => on(knex).run(sleep, { s: 0.3 }, { signal })), [""]);
   } finally {
     await knex.destroy();
   }
@@ -405,19 +384,19 @@ test("ClickHouse: a running statement that writes nothing is killed on the serve
   const mayWrite = defineQuery<Record<never, never>, number, "many", "clickhouse">({ dialect: "clickhouse", sql: "select sleepEachRow(0.1) from numbers(3) settings max_block_size = 1", params: [], value: true });
   const once = defineQuery<Record<never, never>, number, "one", "clickhouse">({ dialect: "clickhouse", sql: "select 1", params: [], cardinality: "one", value: true });
   try {
-    await cancels((signal) => slow.run(client, {}, { signal }));
-    await cancels((signal) => slow.try(client, {}, { signal }));
+    await cancels((signal) => on(client).run(slow, {}, { signal }));
+    await cancels((signal) => on(client).try(slow, {}, { signal }));
     // On a client with one socket, which the statement holds, the abort frees it for the KILL, before the response has begun and once its rows are streaming.
     const single = createClient({ url: CLICKHOUSE, log: { level: 127 }, max_open_connections: 1 });
     try {
-      await cancels((signal) => slow.run(single, {}, { signal }));
-      await cancels((signal) => slow.run(single, {}, { signal }), 1200);
-      assert.equal(await once.run(single), 1);
+      await cancels((signal) => on(single).run(slow, {}, { signal }));
+      await cancels((signal) => on(single).run(slow, {}, { signal }), 1200);
+      assert.equal(await on(single).run(once), 1);
     } finally {
       await single.close();
     }
-    assert.equal(await once.run(client), 1);
-    assert.deepEqual(await runsToItsEnd((signal) => mayWrite.run(client, {}, { signal })), [0, 0, 0]);
+    assert.equal(await on(client).run(once), 1);
+    assert.deepEqual(await runsToItsEnd((signal) => on(client).run(mayWrite, {}, { signal })), [0, 0, 0]);
     // The KILL is asynchronous: each killed query leaves the server's list of processes once it stops, within a few of its blocks.
     const running = async () => {
       const left = await client.query({ query: "select count() as n from system.processes where query like '%sleepEachRow(0.5)%' and query not like '%system.processes%'", format: "JSONEachRow" });
@@ -442,8 +421,8 @@ test("mysql2 takes the signal of a statement that writes nothing, in execute()'s
   const write = defineQuery<Record<never, never>, never, "none", "mysql">({ dialect: "mysql", sql: "delete from t", params: [], cardinality: "none" });
   const read = defineQuery<Record<never, never>, unknown, "many", "mysql">({ dialect: "mysql", sql: "select 1", params: [], readOnly: true });
   const signal = new AbortController().signal;
-  await write.run(client as never, {}, { signal });
-  await read.run(client as never, {}, { signal });
+  await on(client as never).run(write, {}, { signal });
+  await on(client as never).run(read, {}, { signal });
   assert.deepEqual(seen.map((options) => (options as { signal?: unknown }).signal), [undefined, signal]);
 });
 
@@ -459,12 +438,12 @@ test("MySQL: a signal is checked before the statement is sent, and a statement s
   const knex = driver("knex")({ client: "mysql2", connection: MYSQL, pool: { min: 0, max: 1 } });
   try {
     for (const client of [conn, pool, mariaPool, mariaConn, knex]) {
-      assert.deepEqual(await runsToItsEnd((signal) => mysqlSleep.run(client, { s: 0.15 }, { signal })), [0n, 0n]);
-      await assert.rejects(mysqlOne.run(client, {}, { signal: AbortSignal.abort() }), { name: "AbortError" });
+      assert.deepEqual(await runsToItsEnd((signal) => on(client).run(mysqlSleep, { s: 0.15 }, { signal })), [0n, 0n]);
+      await assert.rejects(async () => on(client).run(mysqlOne, {}, { signal: AbortSignal.abort() }), { name: "AbortError" });
     }
     const checkedOut = await pool.getConnection();
     try {
-      assert.deepEqual(await runsToItsEnd((signal) => mysqlSleep.run(checkedOut, { s: 0.15 }, { signal })), [0n, 0n]);
+      assert.deepEqual(await runsToItsEnd((signal) => on(checkedOut).run(mysqlSleep, { s: 0.15 }, { signal })), [0n, 0n]);
     } finally {
       checkedOut.release();
     }

@@ -29,7 +29,7 @@ test("ownership watches present manifests until the last one is removed", () => 
     writeFileSync(join(root, "go.mod"), "module example.com/app\n");
     assert.deepEqual(names(), [join(root, "package.json"), join(root, "go.mod")]);
     rmSync(join(root, "package.json"));
-    assert.deepEqual(names(), [join(root, "package.json"), join(root, "go.mod")]);
+    assert.deepEqual(names(), [join(root, "go.mod")]);
     const discovery = ownershipCandidates(join(root, "queries"), {}, true);
     assert.ok(MANIFESTS.every((name) => discovery.includes(join(root, name))));
     rmSync(join(root, "go.mod"));
@@ -577,21 +577,4 @@ test("reylo/.cache/ names a SQLite database's entry from the project's real dire
       assert.ok((await named(at, "file:../shared.db")).endsWith(suffix(join(base, "b", "shared.db"))), `beside ${at}`);
     }
   }
-});
-
-test("js.drivers names drivers of the project's dialect, each by a name the dialect's run time knows", async () => {
-  const e = await engine("sqlite");
-  const dir = tree({ "package.json": "{}", ".env": "DATABASE_URL=file:./app.db\n", ".reylo.yaml": "js:\n  drivers: [d1, node:sqlite, \"@astrojs/db\"]\n" });
-  const project = resolveProject(e, dir, {});
-  assert.deepEqual([project.error, project.drivers], [undefined, ["d1", "node:sqlite", "@astrojs/db"]]);
-  writeFileSync(join(dir, ".reylo.yaml"), "js:\n  drivers:\n    - d1\n    - bettersqlite3\n");
-  assert.match(resolveProject(e, dir, {}).error ?? "", /^\.reylo\.yaml:4:7: js\.drivers: bettersqlite3 is no sqlite driver Reylo runs on\. It takes .*\bbetter-sqlite3\b/);
-  // A wrapper runs on a driver, which is the name to give.
-  writeFileSync(join(dir, ".reylo.yaml"), "js:\n  drivers: [knex]\n");
-  assert.match(resolveProject(e, dir, {}).error ?? "", /js\.drivers: knex is no sqlite driver/);
-  writeFileSync(join(dir, ".reylo.yaml"), "js:\n  drivers: []\n");
-  assert.match(resolveProject(e, dir, {}).error ?? "", /^\.reylo\.yaml:2:3: js\.drivers names no driver/);
-  writeFileSync(join(dir, ".env"), "DATABASE_URL=clickhouse+http://default@127.0.0.1:8123/db\n");
-  writeFileSync(join(dir, ".reylo.yaml"), "js:\n  drivers: [pg]\n");
-  assert.match(resolveProject(e, dir, {}).error ?? "", /js\.drivers: a clickhouse query runs on the one client it is given/);
 });

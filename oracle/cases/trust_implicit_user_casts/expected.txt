@@ -1,5 +1,5 @@
 aggregates.sql: one () -> { rounded_sum: numeric, rounded_bare_sum: numeric?, abs_avg: numeric, rounded_max: numeric }
-builtin_control.sql: many () -> { r: text(¬NUL), l: text(¬NUL)?, k: bool, f: text(¬NUL) }
+builtin_control.sql: many () -> { r: text(¬NUL), l: text(¬NUL), k: bool, f: text(¬NUL) }
 enum_like.sql: many () -> { v: bool? }
 enum_replace.sql: many () -> { v: text(¬NUL)? }
 grouped.sql: many () -> { k: int4, rounded: numeric, rounded_int_sum: numeric, average: numeric } key (k)

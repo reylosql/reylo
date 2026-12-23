@@ -176,7 +176,7 @@ await migrate(pool, { driftCheck: false });
 How `migrate()` runs:
 
 - **WebAssembly engine:** Passing a client runs the same deploy as the CLI in WebAssembly for Node, Bun, and Deno ([Postgres](https://reylo.dev/docs/migrate/postgres#programmatic-api), [MySQL](https://reylo.dev/docs/migrate/mysql#programmatic-api), and [SQLite](https://reylo.dev/docs/migrate/sqlite#programmatic-api)). Connect directly on Postgres and MySQL, never through a transaction pooler. On Postgres, known transaction poolers (Neon `-pooler`, Supabase port 6543, Prisma Postgres `pooled.db.prisma.io`, PlanetScale port 6432, and Xata `-pooler`) are refused before connecting, and a run through any other that keeps its lock fails at the end and names the `pg_terminate_backend` query to clear it.
-- **Bundled vs. on-disk migrations:** Reylo's Vite, Rollup, Rolldown, esbuild, Next.js (`withReylo`), webpack, and Rspack plugins bundle your migrations when you pass a client. Unbundled setups, externalized `reylo`, and `migrate()` / `migrate({ url })` read `reylo/` or [`dir`](https://reylo.dev/docs/configuration#dir) from disk at run time across all dialects, including SQL Server (preview).
+- **Bundled vs. on-disk migrations:** Reylo's Vite, Rollup, Rolldown, esbuild, Bun, Next.js (`withReylo`), webpack, and Rspack plugins bundle your migrations when you pass a client. Unbundled setups, externalized `reylo`, and `migrate()` / `migrate({ url })` read `reylo/` or [`dir`](https://reylo.dev/docs/configuration#dir) from disk at run time across all dialects, including SQL Server (preview).
 
 A bundle embeds migrations from the project it's built in. To bundle another package's migrations in a monorepo, pass `project` to the plugin:
 
@@ -621,6 +621,22 @@ $ reylo migrate new widen_amount --blocking
   ! rewrites payments, copying every row while it blocks reads and writes to it
 ```
 
+Passing `--blocking` writes a `-- blocks writes:` line at the top of the file:
+
+`20261104150000_widen_amount.sql`:
+
+```sql
+-- blocks writes: payments
+alter table payments alter column amount type bigint;
+```
+
+Without that line, `reylo migrate deploy --dry-run` exits 1 on Postgres and MySQL when a migration blocks writes while reading every row:
+
+- For small tables, add one comment per blocked table: table copies, plain indexes, checks or foreign keys without `not valid`, `alter domain`, or locks inside `do` blocks and functions. Name both tables of a foreign key, and name a partitioned table rather than its partitions.
+- A full-table `update`, `insert … select`, or `create table … as` after an earlier lock on that table in the same file (such as `alter table`) holds that lock. Move the backfill to its own migration.
+- Table names may be schema-qualified or bare, quoted or unquoted, and sit in any `--` comment.
+- Real deploys, uncertain locks, and tables created by earlier pending migrations never ask. If a new table takes an existing table's name, blocking it still fails. Adding comments leaves the lock checksum unchanged.
+
 On a large table, writes wait for as long as the copy takes. To avoid copying the table, add a new column and backfill it in batches. Swap the two in a later migration.
 
 ### Partitioning a table
@@ -644,6 +660,7 @@ $ reylo migrate new partition_users
   A table is partitioned only when it's created, so this migration drops users and its rows to create it again.
   To keep the rows, add this SQL to the generated migration:
     -- at the top
+    -- blocks writes: users
     lock table users in exclusive mode;
     create table users_rows as select * from users;
     -- right after it creates users and its partitions
@@ -660,6 +677,7 @@ Write it with `--drop users`, and add those lines:
 `20261104150000_partition_users.sql`:
 
 ```sql
+-- blocks writes: users -- [!code ++]
 lock table users in exclusive mode; -- [!code ++]
 create table users_rows as select * from users; -- [!code ++]
 -- loses data: users

@@ -26,7 +26,6 @@ import { createRequire } from "node:module";
 import { dirname, join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { CARRIERS, carriersOf, CLOUDFLARE, UNPACKAGED, type SqliteDriverName } from "./installed-drivers.ts";
 import { packageDir } from "./project.ts";
 import { statementError } from "./server-errors.ts";
 
@@ -418,47 +417,34 @@ interface Driver {
 }
 
 /**
- * The type check's driver for each name that declares a SQLite driver (src/installed-drivers.ts),
- * every one of which has one: Cloudflare's two SQLites are asked through the project's wrangler.
+ * The packages that bring another driver's, by the name of the driver they bring: an adapter or a
+ * framework that runs the app's queries on that driver and hands out its client. Prisma's adapters
+ * run them on the driver they are named for, Astro DB's `db` and Payload's SQLite adapter on
+ * libSQL's client, and Effect SQL's clients on the driver each wraps.
  */
-const ASKED = {
-  "better-sqlite3": "better-sqlite3",
-  "@libsql/client": "@libsql/client",
-  libsql: "libsql",
-  sqlite3: "sqlite3",
-  "@vscode/sqlite3": "@vscode/sqlite3",
-  "@tursodatabase/database": "@tursodatabase/database",
-  "sql.js": "sql.js",
-  "sql.js-fts5": "sql.js-fts5",
-  "@sqlite.org/sqlite-wasm": "@sqlite.org/sqlite-wasm",
-  d1: "wrangler",
-  "durable-object": "wrangler",
-  "node:sqlite": "node:sqlite",
-  "bun:sqlite": "bun:sqlite",
-  bun: "bun:sqlite",
-  sqlite: "sqlite",
-  "@libsql/client-wasm": "@libsql/client-wasm",
-  "@tursodatabase/database-wasm": "@tursodatabase/database-wasm",
-  "@tursodatabase/serverless": "@tursodatabase/serverless",
-  "@tursodatabase/sync": "@tursodatabase/sync",
-} as const satisfies Record<SqliteDriverName, string>;
+export const CARRIERS: Readonly<Record<string, string>> = {
+  "@prisma/adapter-better-sqlite3": "better-sqlite3",
+  "@effect/sql-sqlite-node": "better-sqlite3",
+  "@prisma/adapter-libsql": "@libsql/client",
+  "@astrojs/db": "@libsql/client",
+  "@payloadcms/db-sqlite": "@libsql/client",
+  "@effect/sql-libsql": "@libsql/client",
+  "@libsql/kysely-libsql": "@libsql/client",
+  "@effect/sql-sqlite-bun": "bun:sqlite",
+};
 
-/** The names the package `carrier` brings (src/installed-drivers.ts). */
-function carried(carrier: string): readonly string[] {
-  const brings = (CARRIERS.sqlite as Record<string, string | readonly string[]>)[carrier];
-  return brings === undefined ? [] : typeof brings === "string" ? [brings] : brings;
+/** The packages that bring `name`'s driver (`CARRIERS`). */
+function carriersOf(name: string): string[] {
+  return Object.keys(CARRIERS).filter((carrier) => CARRIERS[carrier] === name);
 }
 
-/** The packages that bring the type check's driver `name`: each name `ASKED` gives it that is a package, then the packages that bring one (src/installed-drivers.ts). */
-function bringing(name: string): string[] {
-  const declared = Object.entries(ASKED).filter(([, asked]) => asked === name).map(([d]) => d);
-  return [...declared.filter((d) => UNPACKAGED[d] === undefined), ...declared.flatMap((d) => carriersOf("sqlite", d))];
-}
+/** Cloudflare's tools, any one of which declares D1 and Durable Objects, whatever its tests or its build use it for: the app runs on Cloudflare. */
+export const CLOUDFLARE = ["wrangler", "miniflare", "@cloudflare/vite-plugin", "@cloudflare/vitest-pool-workers", "@cloudflare/workers-types", "@opennextjs/cloudflare", "@sveltejs/adapter-cloudflare", "@astrojs/cloudflare", "@nuxthub/core", "@react-router/cloudflare", "@remix-run/cloudflare"];
 
-/**
- * Each SQLite an app may run on, in the order a message lists them: every name that declares a
- * driver the run time takes is one of these (`ASKED`).
- */
+/** The packages that bring the driver of the package `name`: itself, then those that bring its. */
+const bringing = (name: string): string[] => [name, ...carriersOf(name)];
+
+/** Each SQLite an app may run on, in the order a message lists them. */
 export const DRIVERS: readonly Driver[] = [
   {
     name: "better-sqlite3",
@@ -499,9 +485,9 @@ export const DRIVERS: readonly Driver[] = [
   { name: "sql.js-fts5", from: bringing("sql.js-fts5"), check: openSqlJs("sql.js-fts5") },
   { name: "@sqlite.org/sqlite-wasm", from: bringing("@sqlite.org/sqlite-wasm"), check: openSqliteWasm },
   // Cloudflare D1 and a Durable Object's SQL storage, which the project's wrangler runs locally.
-  { name: "wrangler", from: ["wrangler", ...CLOUDFLARE.filter((t) => t !== "wrangler")], check: openD1 },
+  { name: "wrangler", from: CLOUDFLARE, check: openD1 },
   { name: "node:sqlite", from: [], check: async (_require, path) => sync("node:sqlite", new DatabaseSync(path, { readOnly: true, timeout: LOCK_WAIT }) as unknown as SyncDatabase) },
-  { name: "bun:sqlite", from: bringing("bun:sqlite"), check: { unchecked: "Bun's drivers run in Bun, which this Node cannot load" } },
+  { name: "bun:sqlite", from: carriersOf("bun:sqlite"), check: { unchecked: "Bun's drivers run in Bun, which this Node cannot load" } },
   { name: "sqlite", from: bringing("sqlite"), check: { unchecked: "it runs on the driver it is given, which is asked as itself" } },
   { name: "@libsql/client-wasm", from: bringing("@libsql/client-wasm"), check: { unchecked: "a build for the browser, which this Node does not load" } },
   { name: "@tursodatabase/database-wasm", from: bringing("@tursodatabase/database-wasm"), check: { unchecked: "a build for the browser, which this Node does not load" } },
@@ -774,29 +760,11 @@ function readManifest(file: string): Manifest | undefined {
 /**
  * The drivers each statement is prepared on, with where each is installed, resolved afresh each
  * time: each a package the project's package.json depends on brings and this Node can open; else
- * node:sqlite, unless the app runs on Bun or the package is a workspace's root. `named`, the
- * project file's `js.drivers`, names them outright: each this Node can open, from its own package
- * or one that brings it, wherever either resolves from the project.
+ * node:sqlite, unless the app runs on Bun or the package is a workspace's root.
  */
-function projectChecks(root: string, named?: readonly string[]): Check[] {
+function projectChecks(root: string): Check[] {
   const file = join(packageDir(root), "package.json");
   const require = createRequire(file);
-  if (named !== undefined) {
-    // A package by the name it is installed under, where the package.json aliases it (`"lite": "npm:sqlite3@6"`).
-    const installed = (name: string) => readManifest(file)?.declared.get(name) ?? name;
-    const asked = new Set(named.flatMap((n) => [n, ...carried(n)]).map((n) => (ASKED as Record<string, string | undefined>)[n]));
-    return DRIVERS.flatMap((driver): Check[] => {
-      if (!asked.has(driver.name) || typeof driver.check !== "function") return [];
-      if (driver.name === "node:sqlite") return [{ driver, dir: undefined }];
-      const [own] = driver.from;
-      for (const from of driver.from) {
-        const at = find(require, installed(from)) ?? find(require, from);
-        const dir = at === undefined || from === own ? at : find(createRequire(join(at, "package.json")), own!);
-        if (dir !== undefined) return [{ driver, dir }];
-      }
-      return [];
-    });
-  }
   const manifest = readManifest(file);
   if (!manifest) return [];
   const { declared } = manifest;
@@ -834,8 +802,8 @@ function readOr(file: string): string {
 }
 
 /** Each of the project's drivers with its installed version, or `null` where it has none: what the statements are prepared on too. node:sqlite's is this Node's SQLite. */
-export function projectDriverVersions(root: string, named?: readonly string[]): [string, string | null][] {
-  return projectChecks(root, named).map(({ driver, dir }) => {
+export function projectDriverVersions(root: string): [string, string | null][] {
+  return projectChecks(root).map(({ driver, dir }) => {
     if (dir === undefined) return [driver.name, process.versions.sqlite ?? null];
     try {
       return [driver.name, (JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as { version?: string }).version ?? null];
@@ -846,21 +814,21 @@ export function projectDriverVersions(root: string, named?: readonly string[]): 
 }
 
 /** The SQLite drivers the project's statements are prepared on, by the name a message gives each. */
-export function projectDrivers(root: string, named?: readonly string[]): string[] {
-  return projectChecks(root, named).map((c) => c.driver.name);
+export function projectDrivers(root: string): string[] {
+  return projectChecks(root).map((c) => c.driver.name);
 }
 
 /** Opens each of the project's drivers on the database at `path`, read-only; one that cannot load or open it is left out. */
-export async function openProjectDrivers(root: string, path: string, named?: readonly string[]): Promise<SqliteDriver[]> {
+export async function openProjectDrivers(root: string, path: string): Promise<SqliteDriver[]> {
   if (path === ":memory:") return [];
-  const found = projectChecks(root, named);
+  const found = projectChecks(root);
   if (!found.length) return [];
   const require = createRequire(join(packageDir(root), "package.json"));
   const settled = await Promise.allSettled(found.map(({ driver, dir }) => (async () => (driver.check as Open)(require, path, dir))()));
   const opened = settled.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
   // Where every driver the app depends on runs none of its statements, they run on node:sqlite.
   const manifest = readManifest(join(packageDir(root), "package.json"));
-  if (named === undefined && settled.every((r) => r.status === "rejected" && r.reason instanceof NotUsed) && manifest && nodeRuns(manifest)) {
+  if (settled.every((r) => r.status === "rejected" && r.reason instanceof NotUsed) && manifest && nodeRuns(manifest)) {
     const node = await (NODE_SQLITE.check as Open)(require, path, undefined).catch(() => undefined);
     return node ? [node] : [];
   }

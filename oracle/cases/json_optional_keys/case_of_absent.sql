@@ -1,0 +1,1 @@
+select m.id, case when m.score > 0 then json_object('kind': 'scored', 'score': m.score, 'bio': m.bio absent on null returning jsonb) else jsonb_build_object('kind', 'plain', 'bio', m.bio) end as o, case when m.score > 0 then jsonb_strip_nulls(jsonb_build_object('bio', m.bio)) else jsonb_strip_nulls(to_jsonb(p)) end as s from member m left join post p on p.member_id = m.id
