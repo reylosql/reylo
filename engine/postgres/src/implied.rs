@@ -71,8 +71,8 @@ impl Conditions<'_> {
                     })?,
                     (AExprKind::AexprIn, NodeEnum::List(list)) => self.one_of(&operator, left, &list.items)?,
                     // `IN` and `NOT IN` as the server prints them, a `varchar` column's list under a cast.
-                    (AExprKind::AexprOpAny, _) if operator == "=" => self.one_of(&operator, left, elements(right)?)?,
-                    (AExprKind::AexprOpAll, _) if operator == "<>" => self.one_of(&operator, left, elements(right)?)?,
+                    (AExprKind::AexprOpAny, _) if operator == "=" => self.one_of_array(&operator, left, right)?,
+                    (AExprKind::AexprOpAll, _) if operator == "<>" => self.one_of_array(&operator, left, right)?,
                     _ => return None,
                 };
                 match operator.as_str() {
@@ -97,6 +97,19 @@ impl Conditions<'_> {
             Some(value)
         });
         Some(Condition::one_of(name, values.collect::<Option<_>>()?))
+    }
+
+    /// That a column is one of an array's elements. An array has a type of its own, `text[]` where a
+    /// string in it has no cast, and a `char` column is compared with one as `text`, where the spaces
+    /// at the end of a literal count, as they do not in `=` or IN.
+    fn one_of_array(&self, operator: &str, column: &Node, array: &Node) -> Option<Condition> {
+        let cast = |node: &Node| matches!(node.node, Some(NodeEnum::TypeCast(_)));
+        let elements = elements(array)?;
+        let text = cast(array) || !elements.iter().all(cast);
+        if text && (self.column)(column)?.1 == oid::BPCHAR {
+            return None;
+        }
+        self.one_of(operator, column, elements)
     }
 }
 
@@ -246,6 +259,16 @@ mod tests {
                     "((tier)::text = ANY ((ARRAY['gold'::character varying, 'silver'::character varying])::text[])) = (note IS NOT NULL)",
                 ]),
             ],
+            // `k` a `char(3)`.
+            vec![
+                json!("padded"),
+                json!(["id", "k", "note"]),
+                json!([23, 1042, 25]),
+                json!(vec![true; 3]),
+                json!(false),
+                json!([23, 1042, 25]),
+                json!(["k = 'A '::bpchar OR note IS NOT NULL"]),
+            ],
             vec![
                 json!("members"),
                 json!(["id", "active", "note", "reason", "deleted_at", "deleted_by", "nick"]),
@@ -315,6 +338,18 @@ mod tests {
         assert_eq!(held("SELECT m.nick FROM orgs o LEFT JOIN members m ON m.id = o.id WHERE m.note <> ALL (ARRAY[]::text[])"), [false]);
         // `where kind <> 'service'` leaves every other kind, among them one with no name.
         assert_eq!(held("SELECT name FROM tokens WHERE kind <> 'service'"), [false]);
+    }
+
+    #[test]
+    fn a_char_column_reads_an_array_only_as_its_own_type() {
+        let held = |test: &str| held(&format!("SELECT note FROM padded WHERE {test}"));
+        for blanks_ignored in ["k <> 'A '", "k NOT IN ('A ', 'C ')", "k <> ALL (ARRAY['A '::bpchar])"] {
+            assert_eq!(held(blanks_ignored), [true], "{blanks_ignored}");
+        }
+        // `text`, by which the stored 'A' is not 'A '.
+        for as_text in ["k <> ALL (ARRAY['A '])", "k <> ALL (ARRAY['A ']::text[])", "k <> ALL (ARRAY['A '::bpchar]::text[])", "NOT k = ANY (ARRAY['A '])", "k <> 'A '::text"] {
+            assert_eq!(held(as_text), [false], "{as_text}");
+        }
     }
 
     #[test]

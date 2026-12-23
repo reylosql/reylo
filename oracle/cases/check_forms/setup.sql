@@ -45,3 +45,7 @@ insert into shifts values (1, true, '5'), (2, false, null);
 -- A list each of whose elements a cast cuts, and a list of none, which a row of NULLs passes.
 create table members2 (id integer primary key, kind text, nick text, name text, check (nick is not null), check (kind <> 'service' or name is not null));
 insert into members2 values (1, 'ser', 'n', null), (2, 'service', 'n', 'x');
+-- A char column, which `=` and IN compare without the spaces at a literal's end, and an array of text
+-- with them: the stored 'A' is 'A ' to the CHECK, and is not among `array['A ']`.
+create table padded (id integer primary key, k char(3) not null, note text, check (k = 'A ' or note is not null));
+insert into padded values (1, 'A', null), (2, 'B', 'x');

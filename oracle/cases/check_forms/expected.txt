@@ -4,6 +4,14 @@ agree.sql: many () -> { archived_by: text(¬NUL), published_at: text(¬NUL) }
 agree_other.sql: many () -> { archived_by: text(¬NUL)? }
 any_contact.sql: many () -> { phone: text(¬NUL)?, email: text(¬NUL)? }
 by_param.sql: many (status: text(¬NUL)) -> { published_at: text(¬NUL)? }
+char_array.sql: many () -> { note: text(¬NUL)? }
+char_bpchar_array.sql: many () -> { note: text(¬NUL) }
+char_cast_twice.sql: many () -> { note: text(¬NUL)? }
+char_ne.sql: many () -> { note: text(¬NUL) }
+char_not_any.sql: many () -> { note: text(¬NUL)? }
+char_not_in.sql: many () -> { note: text(¬NUL) }
+char_text.sql: many () -> { note: text(¬NUL)? }
+char_text_array.sql: many () -> { note: text(¬NUL)? }
 cut_list.sql: many () -> { name: text(¬NUL)? }
 deleted.sql: many () -> { archived_by: text(¬NUL) }
 derived.sql: many () -> { published_at: text(¬NUL) }
