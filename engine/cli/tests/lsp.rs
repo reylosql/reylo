@@ -334,7 +334,7 @@ fn an_editor_gets_types_completion_jumps_and_errors() {
 
 #[test]
 fn a_table_read_whole_where_an_index_could_narrow_it_is_a_warning_on_its_name() {
-    let project = Project::new("scan");
+    let project = Project::with("scan", &format!("{SCHEMA}create index folded on users (name collate nocase);"));
     let mut client = Client::start(&project.0);
     let uri = project.uri("by_name.sql");
     let text = "select id from users where name = :name";

@@ -1,7 +1,7 @@
 //! An external Rust host can build and take apart the plan and its catalogs
 //! without knowing how the CLI identifies a foreign key check.
 
-use reylo_engine::scans::{PgCatalog, Planned, Scan, SqliteCatalog};
+use reylo_engine::scans::{Btree, Op, PgCatalog, Planned, Scan, SqliteCatalog};
 
 #[test]
 fn a_host_can_construct_and_match_the_plan_and_catalogs() {
@@ -35,4 +35,13 @@ fn a_host_can_construct_and_match_the_plan_and_catalogs() {
     assert!(reylo_engine::scans::sqlite(&[], &[], &sqlite).is_empty());
     let SqliteCatalog { roots, leading } = sqlite;
     assert!(roots.is_empty() && leading.is_empty());
+
+    let op = Op { addr: 1, opcode: "OpenRead".into(), p1: 0, p2: 2, p3: 0 };
+    let Op { addr, opcode, p1, p2, p3 } = op;
+    assert_eq!((addr, opcode.as_str(), p1, p2, p3), (1, "OpenRead", 0, 2, 0));
+    let tree = Btree { table: "items".into(), columns: vec!["owner_id".into()], index: true };
+    let Btree { table, columns, index } = tree;
+    assert_eq!(table, "items");
+    assert_eq!(columns, ["owner_id"]);
+    assert!(index);
 }

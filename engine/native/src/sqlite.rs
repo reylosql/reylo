@@ -354,9 +354,22 @@ fn sqlite_scans(db: &Db, sql: &str, scope: Scope) -> rusqlite::Result<Vec<Findin
     // Its parameters, unbound, plan as nulls: the program is the same for any value.
     let nulls = |stmt: &rusqlite::Statement<'_>| rusqlite::params_from_iter(std::iter::repeat_n(rusqlite::types::Null, stmt.parameter_count()));
     let mut explain = db.prepare(&format!("explain {sql}"))?;
-    let ops = explain
-        .query_map(nulls(&explain), |row| Ok(crate::scans::Op { addr: row.get(0)?, opcode: row.get(1)?, p1: row.get(2)?, p2: row.get(3)?, p3: row.get(4)? }))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut rows = explain.query(nulls(&explain))?;
+    let mut ops = Vec::new();
+    let mut checks = SqliteChecks::default();
+    let mut program = 0;
+    while let Some(row) = rows.next()? {
+        let op = crate::scans::Op { addr: row.get(0)?, opcode: row.get(1)?, p1: row.get(2)?, p2: row.get(3)?, p3: row.get(4)? };
+        if op.addr == 0 && !ops.is_empty() {
+            program += 1;
+        }
+        if matches!(op.opcode.as_str(), "Eq" | "Ne" | "Lt" | "Le" | "Gt" | "Ge") {
+            if let Some(coll) = row.get_ref(5)?.as_str().ok().and_then(comparison_collation) {
+                checks.comparisons.insert((program, op.addr), coll.to_string());
+            }
+        }
+        ops.push(op);
+    }
     // The plans of the programs its triggers and foreign key actions run follow its own, in
     // `explain`'s order, for the columns of their automatic indexes.
     let automatic = || -> rusqlite::Result<Vec<Vec<String>>> {
@@ -369,7 +382,17 @@ fn sqlite_scans(db: &Db, sql: &str, scope: Scope) -> rusqlite::Result<Vec<Findin
     let opened: std::collections::HashSet<(i64, i64)> = ops.iter().filter(|o| o.opcode == "OpenRead" || o.opcode == "OpenWrite").map(|o| (o.p3, o.p2)).collect();
     // A foreign key's check, in any program, is a loop that counts against the statement's keys.
     let checks_keys = scope == Scope::WithKeys && ops.iter().any(|o| o.opcode == "FkCounter");
-    crate::scans::sqlite_reading(&ops, scope, automatic, || scan_catalog(db, &opened, checks_keys))
+    crate::scans::sqlite_reading(&ops, scope, automatic, || {
+        scan_catalog(db, &opened, checks_keys, &mut checks)?;
+        Ok(checks)
+    })
+}
+
+/// EXPLAIN prints a comparison's P4 as the first 18 bytes of the collation name
+/// and the encoding. A possibly truncated name can't rule out an index.
+fn comparison_collation(p4: &str) -> Option<&str> {
+    let (name, encoding) = p4.rsplit_once('-')?;
+    (!name.is_empty() && name.len() < 18 && matches!(encoding, "8" | "16LE" | "16BE")).then_some(name)
 }
 
 /// What each root page of each database holds ([`crate::scans::SqliteCatalog`]), its columns in
@@ -380,35 +403,48 @@ fn sqlite_scans(db: &Db, sql: &str, scope: Scope) -> rusqlite::Result<Vec<Findin
 /// each one's check where the programs open the table it refers to ([`key_lookup`]). Only the
 /// tables the program opens, by database and root page (`opened`), and their indexes and keys, are
 /// read.
-fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>, checks_keys: bool) -> rusqlite::Result<SqliteChecks> {
-    let mut checks = SqliteChecks::default();
+fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>, checks_keys: bool, checks: &mut SqliteChecks) -> rusqlite::Result<()> {
     let catalog = &mut checks.catalog;
     let databases: Vec<(i64, String)> = db.prepare("select seq, name from pragma_database_list")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-    let index_columns = |index: &str, schema: &str| -> rusqlite::Result<Vec<String>> { db.prepare("select coalesce(name, '') from pragma_index_xinfo(?1, ?2) order by seqno")?.query_map([index, schema], |r| r.get(0))?.collect() };
     for (seq, schema) in databases {
         let quoted = format!("\"{}\"", schema.replace('"', "\"\""));
         let objects: Vec<(String, String, String, i64)> = db.prepare(&format!("select type, name, tbl_name, rootpage from {quoted}.sqlite_schema where rootpage > 0"))?.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
         let tables: std::collections::HashSet<&String> = objects.iter().filter(|(_, _, _, root)| opened.contains(&(seq, *root))).map(|(_, _, table, _)| table).collect();
         for (kind, object, table, root) in objects.iter().filter(|(_, _, table, _)| tables.contains(table)).cloned() {
+            let mut index_columns = |index: &str, partial: bool| -> rusqlite::Result<Vec<String>> {
+                let mut statement = db.prepare("select coalesce(name, ''), coll from pragma_index_xinfo(?1, ?2) order by seqno")?;
+                let mut rows = statement.query([index, &schema])?;
+                let mut columns = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let name: String = row.get(0)?;
+                    if columns.is_empty() && !name.is_empty() && !partial {
+                        match row.get_ref(1)?.as_str().ok().filter(|s| !s.is_empty()) {
+                            Some(coll) => checks.collated.entry(table.clone()).or_default().push((name.clone(), coll.to_string())),
+                            None => catalog.leading.entry(table.clone()).or_default().push(name.clone()),
+                        }
+                    }
+                    columns.push(name);
+                }
+                Ok(columns)
+            };
             let columns: Vec<String> = if kind == "index" {
-                let columns = index_columns(&object, &schema)?;
                 // A partial index serves only the rows its WHERE keeps.
                 let partial: bool = db.prepare("select coalesce((select partial from pragma_index_list(?1, ?2) where name = ?3), 0)")?.query_row([&table, &schema, &object], |r| r.get(0))?;
-                if let Some(first) = columns.first().filter(|c| !c.is_empty() && !partial) {
-                    catalog.leading.entry(table.clone()).or_default().push(first.clone());
-                }
-                columns
+                index_columns(&object, partial)?
             } else {
                 let pk: Option<String> = db.prepare("select name from pragma_index_list(?1, ?2) where origin = 'pk'")?.query_map([&table, &schema], |r| r.get(0))?.next().transpose()?;
                 let without_rowid: bool = db.prepare("select coalesce((select wr from pragma_table_list(?1) where schema = ?2), 0)")?.query_row([&table, &schema], |r| r.get(0))?;
                 let table_columns: Vec<(String, i64, i64)> = db.prepare("select name, hidden, pk from pragma_table_xinfo(?1, ?2) order by cid")?.query_map([&table, &schema], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
-                // An INTEGER PRIMARY KEY, or a WITHOUT ROWID table's key, serves a filter on its column.
-                if let Some((first, _, _)) = table_columns.iter().filter(|(_, _, pk)| *pk == 1).next() {
-                    catalog.leading.entry(table.clone()).or_default().push(first.clone());
-                }
-                match pk.filter(|_| without_rowid) {
-                    Some(index) => index_columns(&index, &schema)?,
-                    None => table_columns.iter().filter(|(_, hidden, _)| *hidden != 2).chain(table_columns.iter().filter(|(_, hidden, _)| *hidden == 2)).map(|(name, _, _)| name.clone()).collect(),
+                // A WITHOUT ROWID table is its primary index. Other primary indexes
+                // have their own sqlite_schema row; only a rowid has no index.
+                match pk {
+                    Some(index) if without_rowid => index_columns(&index, false)?,
+                    _ => {
+                        if let Some((first, _, _)) = table_columns.iter().find(|(_, _, pos)| *pos == 1).filter(|_| pk.is_none()) {
+                            catalog.leading.entry(table.clone()).or_default().push(first.clone());
+                        }
+                        table_columns.iter().filter(|(_, hidden, _)| *hidden != 2).chain(table_columns.iter().filter(|(_, hidden, _)| *hidden == 2)).map(|(name, _, _)| name.clone()).collect()
+                    }
                 }
             };
             catalog.roots.insert((seq, root), crate::scans::Btree { table, columns, index: kind == "index" });
@@ -432,7 +468,7 @@ fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>, checks_
             checks.foreign_keys.insert(table.clone(), keys.collect());
         }
     }
-    Ok(checks)
+    Ok(())
 }
 
 /// Whether SQLite can look the rows of `child` that refer to a row of `parent` up by an index, as
@@ -1022,6 +1058,61 @@ mod tests {
         // A UNIQUE that aborts deletes nothing.
         assert_eq!(reached("abort", "unique"), (vec!["p".to_string()], false));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_sqlite_index_serves_the_comparison_only_under_its_collation() {
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch(
+            "create table events (id integer primary key, pid text, name text) strict;
+             create index folded on events (pid collate nocase);
+             create index named on events (name);
+             create table parents (id text primary key) strict;
+             create table tags (tag text collate nocase primary key) without rowid;
+             create trigger added after insert on parents begin
+                 update events set name = 'new' where pid = new.id;
+             end;",
+        )
+        .unwrap();
+        let check = |sql: &str, expected: &[&str]| {
+            for scope in [Scope::Statement, Scope::WithKeys] {
+                let scans = sqlite_scans(&db, sql, scope).unwrap();
+                assert_eq!(scans.iter().map(|f| f.scan.table.as_str()).collect::<Vec<_>>(), expected, "{sql}");
+            }
+        };
+        // A table scan, a covering index scan and a trigger's own program.
+        check("select name from events where pid = ?1", &["events"]);
+        check("select id from events where pid >= ?1", &["events"]);
+        check("insert into parents values (?1)", &["events"]);
+        check("select name from events where pid collate nocase = ?1", &[]);
+        check("select id from parents where id collate nocase = ?1", &["parents"]);
+        check("select tag from tags where tag collate binary = ?1", &["tags"]);
+        // Force the loop even with a usable index, so every term is checked
+        // against the catalog, not just the plan SQLite chose.
+        check("select * from events not indexed where pid is null", &[]);
+        check("select * from events not indexed where pid = ?1 and name = ?2", &[]);
+        check("select * from events not indexed where pid = ?1 or name = ?2", &["events"]);
+        check("select * from events not indexed where pid collate nocase = ?1 or name = ?2", &[]);
+        check("select * from events not indexed where pid collate nocase = ?1 or pid = ?2", &["events"]);
+        // A low-selectivity index can be passed up even without NOT INDEXED.
+        db.execute_batch("insert into events (pid) values ('a'), ('a'), ('a'); analyze").unwrap();
+        check("select name from events where pid collate nocase = ?1", &[]);
+        check("select name from events where pid = ?1", &["events"]);
+        db.execute_batch("create index exact on events (pid)").unwrap();
+        check("select * from events not indexed where pid = ?1", &[]);
+        check("select * from events not indexed where pid collate nocase = ?1", &[]);
+        db.execute_batch("drop index folded").unwrap();
+        check("select * from events where pid collate nocase = ?1", &["events"]);
+    }
+
+    #[test]
+    fn a_comparisons_collation_must_be_named_in_full() {
+        assert_eq!(comparison_collation("BINARY-8"), Some("BINARY"));
+        assert_eq!(comparison_collation("a-b-16LE"), Some("a-b"));
+        assert_eq!(comparison_collation("NOCASE-16BE"), Some("NOCASE"));
+        for p4 in ["", "-8", "NOCASE", "BINARY-?", "123456789012345678-8"] {
+            assert_eq!(comparison_collation(p4), None);
+        }
     }
 
     #[test]

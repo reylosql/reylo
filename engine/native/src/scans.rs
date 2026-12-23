@@ -6,8 +6,8 @@
 //! A plan's shape alone doesn't say that an index is missing: the planner also reads a table whole
 //! where it judges that cheaper, as it hashes a join over a whole index or keeps a generic plan for
 //! an optional filter. So each table a plan reads whole is a candidate, kept only where the catalog
-//! confirms it: the condition compares a column of the table in a way an index serves, and no index
-//! on the table starts with such a column. A condition no index could serve (`status <> :s`) is no
+//! confirms it: the condition compares a column of the table in a way an index serves, and no usable
+//! index starts with such a column. A condition no index could serve (`status <> :s`) is no
 //! finding either.
 //!
 //! Each database's plan says it its own way, so each is read by its own function here, over the
@@ -865,6 +865,12 @@ pub struct SqliteCatalog {
 #[derive(Clone, Default)]
 pub(crate) struct SqliteChecks {
     pub catalog: SqliteCatalog,
+    /// Indexes whose leading column has a known collation. A rowid or a host's
+    /// column-only index stays in `catalog.leading`.
+    pub collated: HashMap<String, Vec<(String, String)>>,
+    /// Comparison collations by program and instruction address. A trigger
+    /// starts numbering its instructions at zero again.
+    pub comparisons: HashMap<(usize, i64), String>,
     pub foreign_keys: HashMap<String, Vec<SqliteKey>>,
 }
 
@@ -919,8 +925,8 @@ pub(crate) fn sqlite_reading<E>(listing: &[Op], scope: Scope, automatic: impl Fn
     let mut out: Vec<Finding> = Vec::new();
     // How many automatic indexes the programs before this one build, whose lists come first.
     let mut built = 0;
-    for ops in listing.chunk_by(|a, b| b.addr > a.addr) {
-        for finding in sqlite_program(ops, built, &automatic, breaks_keys, &catalog)? {
+    for (program, ops) in listing.chunk_by(|a, b| b.addr > a.addr).enumerate() {
+        for finding in sqlite_program(ops, program, built, &automatic, breaks_keys, &catalog)? {
             let scan = &finding.scan;
             if !out.iter().any(|s| {
                 let cols = &s.scan.columns;
@@ -968,14 +974,15 @@ impl<T, E, F: FnOnce() -> Result<T, E>> Lazy<T, F> {
 /// test ([`TESTS`]), reads the table whole to filter it. Each test is traced back through its
 /// registers to the column it compares, read bare or through a function. The loop is held to the
 /// catalog, as the module's comment says: it is reported unless an index starts with a column one
-/// of its tests compares bare. A test that compares another table's column is a join; a trigger's
-/// `old` and `new` values, which the program reads from the one that runs it (`Param`), are no
-/// table's. A table SQLite builds an automatic index of, for a join, is a join no index serves, on
-/// the columns `explain query plan` names for it (`automatic`, one list per automatic index, in the
-/// program's order). A loop behind an `FkIfZero 0`, which looks for the rows a parent's new key
-/// repairs, is read only where the statement can break a key (`breaks_keys`). The program's
-/// automatic indexes take the statement's lists from the `built`-th on.
-fn sqlite_program<E>(ops: &[Op], built: usize, automatic: &Lazy<Vec<Vec<String>>, impl FnOnce() -> Result<Vec<Vec<String>>, E>>, breaks_keys: bool, catalog: &Lazy<SqliteChecks, impl FnOnce() -> Result<SqliteChecks, E>>) -> Result<Vec<Finding>, E> {
+/// of its tests compares bare, under the same collation. A test that compares another table's
+/// column is a join; a trigger's `old` and `new` values, which the program reads from the one that
+/// runs it (`Param`), are no table's. Where SQLite builds an automatic index for a join, no
+/// saved index serves it. The columns come from `explain query plan` (`automatic`, one list per
+/// automatic index, in the program's order). A loop behind an `FkIfZero 0`, which looks for the
+/// rows a parent's new key repairs, is read only where the statement can break a key
+/// (`breaks_keys`). The program's automatic indexes take the statement's lists from the
+/// `built`-th on.
+fn sqlite_program<E>(ops: &[Op], program: usize, built: usize, automatic: &Lazy<Vec<Vec<String>>, impl FnOnce() -> Result<Vec<Vec<String>>, E>>, breaks_keys: bool, catalog: &Lazy<SqliteChecks, impl FnOnce() -> Result<SqliteChecks, E>>) -> Result<Vec<Finding>, E> {
     // What each cursor reads, once a loop is to be held to the catalog.
     let mut opened: Option<HashMap<i64, &Btree>> = None;
     // Each automatic index the program builds takes the next list, whatever fills it: a table's
@@ -1058,18 +1065,26 @@ fn sqlite_program<E>(ops: &[Op], built: usize, automatic: &Lazy<Vec<Vec<String>>
             }
             (mine, other, same_row)
         };
-        let leading = catalog.leading.get(&read.table).map(Vec::as_slice).unwrap_or_default();
-        let served = |cols: &[(String, bool)]| cols.iter().any(|(c, bare)| *bare && leading.contains(c));
         let (mut columns, mut join) = (Vec::new(), false);
         for (cols, other, _) in skips.iter().chain(&branches).map(|t| read_test(t)) {
             columns.extend(cols.into_iter().map(|(c, _)| c));
             join |= other;
         }
         let columns = unique(columns);
-        // An AND is served by an index on any of its terms. An OR's branches run from its first
-        // test to where they meet, the furthest a branch jumps to, and the OR is served only by an
-        // index on each; a test outside them is a term of the AND around it.
-        let reading = |tests: &[&Op]| -> Vec<Vec<(String, bool)>> { tests.iter().map(|t| read_test(t).0).filter(|cols| !cols.is_empty()).collect() };
+        let leading = catalog.leading.get(&read.table).map(Vec::as_slice).unwrap_or_default();
+        let collated = checks.collated.get(&read.table).map(Vec::as_slice).unwrap_or_default();
+        // IS NULL needs no collation. Where SQLite names none, keep the column-only
+        // check: the plan may have passed up a usable index on cost alone.
+        let served = |test: &Op| {
+            let cols = read_test(test).0;
+            if cols.is_empty() {
+                return None;
+            }
+            let comparison = checks.comparisons.get(&(program, test.addr));
+            Some(cols.iter().any(|(c, bare)| {
+                *bare && (leading.contains(c) || collated.iter().any(|(name, coll)| name == c && comparison.is_none_or(|p| p.eq_ignore_ascii_case(coll))))
+            }))
+        };
         // An AND is served by an index on any of its terms. An OR's arms are the tests its branches
         // can jump over, from a branch to where it lands, grouped where their spans overlap; an OR
         // is served only by an index on each arm. A branch jumps where its comparison holds, so a
@@ -1089,15 +1104,14 @@ fn sqlite_program<E>(ops: &[Op], built: usize, automatic: &Lazy<Vec<Vec<String>>
             }
         }
         let tests: Vec<&Op> = skips.iter().chain(&branches).copied().collect();
-        let terms: Vec<&Op> = tests.iter().copied().filter(|t| !spans.iter().any(|&(from, to, _)| t.addr >= from && t.addr < to)).collect();
-        let mut parts: Vec<bool> = reading(&terms).iter().map(|cols| served(cols)).collect();
+        let terms = tests.iter().copied().filter(|t| !spans.iter().any(|&(from, to, _)| t.addr >= from && t.addr < to));
+        let mut parts: Vec<bool> = terms.filter_map(served).collect();
         for &(from, to, unservable) in &spans {
             let span: Vec<&Op> = tests.iter().copied().filter(|t| t.addr >= from && t.addr < to).collect();
             // An arm comparing two columns of one row is one no index serves, as `<>` is.
             let unservable = unservable || span.iter().any(|t| read_test(t).2);
-            let arms = reading(&span);
-            if !unservable && !arms.is_empty() {
-                parts.push(arms.iter().all(|cols| served(cols)));
+            if !unservable {
+                parts.extend(span.into_iter().filter_map(served).reduce(|a, b| a && b));
             }
         }
         // A loop that counts the rows it keeps against the statement's foreign keys is a key's
@@ -1855,7 +1869,7 @@ mod tests {
         assert_eq!(host[0].message("SQLite"), "SQLite reads every row of calls: no index serves its filter on workspace_id");
         let key = |references: &str, lookup: Option<bool>| SqliteKey { columns: vec!["workspace_id".into()], references: references.into(), lookup };
         let said = |ops: &[Op], checks: &SqliteChecks| sqlite_reading(ops, Scope::WithKeys, || Ok::<_, ()>(vec![]), || Ok(checks.clone())).unwrap().iter().map(|s| s.message("SQLite")).collect::<Vec<_>>();
-        let checks = |catalog, keys| SqliteChecks { catalog, foreign_keys: [("calls".to_string(), keys)].into_iter().collect() };
+        let checks = |catalog, keys| SqliteChecks { catalog, foreign_keys: [("calls".to_string(), keys)].into_iter().collect(), ..Default::default() };
         let messages = |ops: &[Op], leading: &[(&str, &[&str])]| said(ops, &checks(sample(leading), vec![key("workspaces", None)]));
         // The statement's loop counts the calls against the key (`FkCounter`): the key's check,
         // named by its columns among calls' keys. The cascade's, alone, filters by the key it is passed.
