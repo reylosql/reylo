@@ -1196,68 +1196,6 @@ order by id
 
 </InferenceCard>
 
-TypeScript narrows it by key:
-
-```ts twoslash
-import postLinks from "./post_links.sql";
-
-for (const { post } of await postLinks.run(db)) {
-  if ("draft" in post) console.log(`Draft: ${post.draft}`);
-  else console.log(`/posts/${post.id}: ${post.title}`);
-}
-```
-
-A `coalesce` infers a union too. It's never null when its last value isn't:
-
-<InferenceCard>
-
-```sql file="latest_activity.sql" dialect="postgres"
-select u.name,
-  coalesce(
-    (
-      select jsonb_build_object('post_id', p.id, 'title', p.title)
-      from posts p
-      where p.user_id = u.id
-      order by p.id desc
-      limit 1
-    ),
-    jsonb_build_object('joined', u.created_at)
-  ) as latest
-from users u
-```
-
-```sql file="latest_activity.sql" dialect="mysql"
-select u.name,
-  coalesce(
-    (
-      select json_object('post_id', p.id, 'title', p.title)
-      from posts p
-      where p.user_id = u.id
-      order by p.id desc
-      limit 1
-    ),
-    json_object('joined', u.created_at)
-  ) as latest
-from users u
-```
-
-```sql file="latest_activity.sql" dialect="sqlite"
-select u.name,
-  coalesce(
-    (
-      select json_object('post_id', p.id, 'title', p.title)
-      from posts p
-      where p.user_id = u.id
-      order by p.id desc
-      limit 1
-    ),
-    json_object('joined', u.created_at)
-  ) as latest
-from users u
-```
-
-</InferenceCard>
-
 ## Nested fetching
 
 Fetch each row's related rows with a subquery. Postgres collects them into an array of rows, MySQL and SQLite into JSON, SQL Server with `for json path`, and Reylo types every field:

@@ -33,6 +33,7 @@ const SHOWN = [
   'returning-inserts:4',
   'unions',
   'json',
+  'json-unions',
   'json-schema',
   'oneof',
   'bulk-inserts',
