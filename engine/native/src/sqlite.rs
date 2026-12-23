@@ -1095,9 +1095,18 @@ mod tests {
         check("select * from events not indexed where pid collate nocase = ?1 or name = ?2", &[]);
         check("select * from events not indexed where pid collate nocase = ?1 or pid = ?2", &["events"]);
         // A low-selectivity index can be passed up even without NOT INDEXED.
-        db.execute_batch("insert into events (pid) values ('a'), ('a'), ('a'); analyze").unwrap();
+        db.execute_batch("insert into events (pid, name) values ('a', 'open'), ('a', 'open'), ('a', 'open'); analyze").unwrap();
         check("select name from events where pid collate nocase = ?1", &[]);
         check("select name from events where pid = ?1", &["events"]);
+        // Either arm can use named, even with an unindexed conjunct.
+        check("select * from events where name = 'open' or (name = 'closed' and pid = 'b')", &[]);
+        check("select * from events where (name = 'closed' and pid = 'b') or name = 'open'", &[]);
+        check("select * from events where (pid = 'b' and name = 'closed') or (name = 'open' and pid > 'a')", &[]);
+        // An arm with no matching index still needs one, in either order.
+        check("select * from events where pid = 'a' or (name = 'closed' and pid = 'b')", &["events"]);
+        check("select * from events where (name = 'closed' and pid = 'b') or pid = 'a'", &["events"]);
+        check("select * from events where (name = 'open' and pid = 'b') or pid collate nocase = 'a'", &[]);
+        check("select * from events where (name = 'open' or pid = 'b') and pid collate nocase = 'a'", &[]);
         db.execute_batch("create index exact on events (pid)").unwrap();
         check("select * from events not indexed where pid = ?1", &[]);
         check("select * from events not indexed where pid collate nocase = ?1", &[]);

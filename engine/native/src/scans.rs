@@ -894,7 +894,7 @@ pub(crate) struct SqliteKey {
 /// as `distinct` makes.
 const TESTS: [&str; 6] = ["Ne", "Lt", "Le", "Gt", "Ge", "NotNull"];
 
-/// The tests an OR's earlier branches make, each jumping forward in the loop's body when it holds.
+/// The comparisons that can jump to another arm of a condition or past it.
 const BRANCHES: [&str; 8] = ["Eq", "Ne", "Lt", "Le", "Gt", "Ge", "IsNull", "NotNull"];
 
 /// The scans of a SQLite statement, from `explain`'s listing of it: the statement's own program,
@@ -1033,13 +1033,12 @@ fn sqlite_program<E>(ops: &[Op], program: usize, built: usize, automatic: &Lazy<
             .chain(ops.iter().filter(own).filter(|o| o.opcode == "DeferredSeek" && o.p1 == cursor).map(|o| o.p3))
             .chain(ops.iter().filter(own).filter(|o| matches!(o.opcode.as_str(), "NotFound" | "NotExists" | "SeekRowid" | "Found") && o.p1 != cursor && same_table(o.p1) && own_key(o)).map(|o| o.p1))
             .collect();
-        // Where the condition is an OR, the earlier branches' tests, which jump forward into the
-        // body when they hold.
+        // An OR's earlier tests can skip the rest of an arm or jump past the next one.
         let last = skips.iter().map(|o| o.addr).max().expect("a loop that skips a row");
         let branches: Vec<&Op> = ops.iter().filter(own).filter(|o| BRANCHES.contains(&o.opcode.as_str()) && o.addr < last && o.p2 > o.addr && o.p2 < to).collect();
         // Each test's columns of this table, read bare or through a function, and whether it reads
         // another table's.
-        let read_test = |test: &Op| -> (Vec<(String, bool)>, bool, bool) {
+        let read_test = |test: &Op| -> (Vec<(String, bool)>, bool) {
             let mut mine = Vec::new();
             let mut other = false;
             let regs: &[i64] = if test.opcode == "NotNull" || test.opcode == "IsNull" { &[test.p1] } else { &[test.p1, test.p3] };
@@ -1059,18 +1058,20 @@ fn sqlite_program<E>(ops: &[Op], program: usize, built: usize, automatic: &Lazy<
                 }
             }
             // Two columns of one row, compared with each other, which no index on either narrows.
-            let same_row = mine.len() == 2;
-            if same_row {
+            if mine.len() == 2 {
                 mine.clear();
             }
-            (mine, other, same_row)
+            (mine, other)
         };
         let (mut columns, mut join) = (Vec::new(), false);
-        for (cols, other, _) in skips.iter().chain(&branches).map(|t| read_test(t)) {
+        for (cols, other) in skips.iter().chain(&branches).map(|t| read_test(t)) {
             columns.extend(cols.into_iter().map(|(c, _)| c));
             join |= other;
         }
         let columns = unique(columns);
+        if columns.is_empty() {
+            continue;
+        }
         let leading = catalog.leading.get(&read.table).map(Vec::as_slice).unwrap_or_default();
         let collated = checks.collated.get(&read.table).map(Vec::as_slice).unwrap_or_default();
         // IS NULL needs no collation. Where SQLite names none, keep the column-only
@@ -1085,35 +1086,6 @@ fn sqlite_program<E>(ops: &[Op], program: usize, built: usize, automatic: &Lazy<
                 *bare && (leading.contains(c) || collated.iter().any(|(name, coll)| name == c && comparison.is_none_or(|p| p.eq_ignore_ascii_case(coll))))
             }))
         };
-        // An AND is served by an index on any of its terms. An OR's arms are the tests its branches
-        // can jump over, from a branch to where it lands, grouped where their spans overlap; an OR
-        // is served only by an index on each arm. A branch jumps where its comparison holds, so a
-        // `Ne` or `NotNull` there is `<>` or `is not null`, which no index serves: an OR with such
-        // an arm is a term no index could serve, and no finding of its own.
-        let mut spans: Vec<(i64, i64, bool)> = Vec::new();
-        let mut sorted: Vec<&&Op> = branches.iter().collect();
-        sorted.sort_by_key(|b| b.addr);
-        for b in sorted {
-            let unservable = b.opcode == "Ne" || b.opcode == "NotNull";
-            match spans.last_mut() {
-                Some(last) if b.addr < last.1 => {
-                    last.1 = last.1.max(b.p2);
-                    last.2 |= unservable;
-                }
-                _ => spans.push((b.addr, b.p2, unservable)),
-            }
-        }
-        let tests: Vec<&Op> = skips.iter().chain(&branches).copied().collect();
-        let terms = tests.iter().copied().filter(|t| !spans.iter().any(|&(from, to, _)| t.addr >= from && t.addr < to));
-        let mut parts: Vec<bool> = terms.filter_map(served).collect();
-        for &(from, to, unservable) in &spans {
-            let span: Vec<&Op> = tests.iter().copied().filter(|t| t.addr >= from && t.addr < to).collect();
-            // An arm comparing two columns of one row is one no index serves, as `<>` is.
-            let unservable = unservable || span.iter().any(|t| read_test(t).2);
-            if !unservable {
-                parts.extend(span.into_iter().filter_map(served).reduce(|a, b| a && b));
-            }
-        }
         // A loop that counts the rows it keeps against the statement's foreign keys is a key's
         // check: SQLite looks up the rows that refer to a row the statement deletes, or whose key
         // it changes, by the key's columns, which name the key among the table's, and the program
@@ -1131,9 +1103,13 @@ fn sqlite_program<E>(ops: &[Op], program: usize, built: usize, automatic: &Lazy<
         // Whether an index serves the key's check is SQLite's word where it was asked.
         let is_served = match key.and_then(|(key, _)| key.lookup) {
             Some(lookup) => lookup,
-            None => parts.is_empty() || parts.iter().any(|served| *served),
+            None if branches.is_empty() => skips.iter().copied().any(|t| served(t) == Some(true)),
+            None => {
+                let tests: Vec<_> = ops.iter().filter(own).filter(|o| o.addr <= last && o.p2 > o.addr && o.p2 <= to && BRANCHES.contains(&o.opcode.as_str())).collect();
+                !sqlite_missing_index(&tests, to, served)
+            }
         };
-        if columns.is_empty() || is_served {
+        if is_served {
             continue;
         }
         match key {
@@ -1147,6 +1123,50 @@ fn sqlite_program<E>(ops: &[Op], program: usize, built: usize, automatic: &Lazy<
         }
     }
     Ok(out)
+}
+
+/// Follow SQLite's short-circuit tests back from the loop body. An index on any
+/// term serves an AND (take the better coverage), but every arm of an OR needs
+/// one (take the worse). A path no index could narrow, like `<>` alone, isn't
+/// a missing index. Keep one answer per instruction, not one per path.
+fn sqlite_missing_index(tests: &[&Op], next: i64, served: impl Fn(&Op) -> Option<bool>) -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Coverage { Unindexable, Missing, Indexed }
+    use Coverage::*;
+
+    let mut paths = vec![Unindexable; tests.len() + 1];
+    let mut jumps_on_match = vec![false; tests.len()];
+    for (i, test) in tests.iter().enumerate().rev() {
+        let fallthrough = paths[i + 1];
+        // A jump to Next rejects the row, so that path needs no index.
+        // Otherwise it skips the right operand and reaches its fallthrough,
+        // the opposite of its last jump. This distinguishes (A AND B) OR C
+        // from A OR B OR C.
+        let (yes, no) = if test.p2 == next {
+            (fallthrough, Indexed)
+        } else {
+            let target = tests.partition_point(|op| op.addr < test.p2);
+            if target == i + 1 {
+                paths[i] = fallthrough;
+                continue;
+            }
+            jumps_on_match[i] = !jumps_on_match[target - 1];
+            if jumps_on_match[i] { (paths[target], fallthrough) } else { (fallthrough, paths[target]) }
+        };
+        let indexable = if jumps_on_match[i] {
+            !matches!(test.opcode.as_str(), "Ne" | "NotNull")
+        } else {
+            TESTS.contains(&test.opcode.as_str())
+        };
+        let term = match indexable.then(|| served(test)).flatten() {
+            None => Unindexable,
+            Some(false) => Missing,
+            Some(true) => Indexed,
+        };
+        // The comparison can narrow the matching path, not the alternative.
+        paths[i] = term.max(yes).min(no);
+    }
+    paths[0] == Missing
 }
 
 /// The register an instruction writes.
