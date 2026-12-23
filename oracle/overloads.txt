@@ -1,8 +1,10 @@
 # Every built-in overload in pg_operator and pg_proc, on PostgreSQL 14, 18 and 19 (the servers CI's
 # oracle runs on), of the names `postgres_operator_names` and `postgres_function_names` give, and
-# every built-in cast in pg_cast to a type of pg_catalog. The oracle fails a run on a server with an overload
-# this file does not list or notes `unchecked` (oracle/src/overloads.rs): `--bless` adds a missing
-# one as `unchecked`, and its note is replaced once it is read against what the rules claim of it.
+# every built-in cast in pg_cast to a type of pg_catalog, and every built-in function of no argument
+# that returns one value, whose line says why where the rules do not read it. The oracle fails a run
+# on a server with an overload this file does not list or notes `unchecked` (oracle/src/overloads.rs):
+# `--bless` adds a missing one as `unchecked`, and its note is replaced once it is read against what
+# the rules claim of it.
 #
 # A line with no note was called, on each of those servers that has it, with some values of its
 # argument types (infinities, NaN, empty ranges and arrays, open and closed paths, JSON's null), and
@@ -327,8 +329,11 @@ function count() returns bigint, aggregate, not strict
 function cume_dist("any") returns double precision, aggregate, not strict  # no value returned
 function cume_dist() returns double precision, window, not strict  # no value returned
 function current_database() returns name
+function current_query() returns text, not strict  # not read: NULL where the backend runs no client's statement
+function current_schema() returns name  # not read: NULL where no schema of the search path exists
 function current_setting(text) returns text  # no value returned
 function current_setting(text, boolean) returns text  # NULL for a setting that does not exist: read as never NULL only in its form of one argument
+function current_user() returns name  # not read: written as a keyword, which the rules read as an SQL value function
 function date_bin(interval, timestamp with time zone, timestamp with time zone) returns timestamp with time zone
 function date_bin(interval, timestamp without time zone, timestamp without time zone) returns timestamp without time zone
 function date_part(text, date) returns double precision  # NULL for an infinite source but for a field that grows with time: read by the field and the source type
@@ -380,6 +385,14 @@ function generate_series(timestamp with time zone, timestamp with time zone, int
 function generate_series(timestamp without time zone, timestamp without time zone, interval) returns setof timestamp without time zone
 function generate_subscripts(anyarray, integer) returns setof integer
 function generate_subscripts(anyarray, integer, boolean) returns setof integer
+function get_current_ts_config() returns regconfig
+function getdatabaseencoding() returns name
+function getpgusername() returns name
+function icu_unicode_version() returns text  # not read: NULL where the server is built without ICU
+function inet_client_addr() returns inet, not strict  # not read: NULL over a Unix socket
+function inet_client_port() returns integer, not strict  # not read: NULL over a Unix socket
+function inet_server_addr() returns inet, not strict  # not read: NULL over a Unix socket
+function inet_server_port() returns integer, not strict  # not read: NULL over a Unix socket
 function initcap(text) returns text
 function int4multirange() returns int4multirange
 function int4multirange(int4range) returns int4multirange
@@ -434,6 +447,7 @@ function lag(anycompatible, integer, anycompatible) returns anycompatible, windo
 function lag(anyelement) returns anyelement, window  # no value returned
 function lag(anyelement, integer) returns anyelement, window  # no value returned
 function last_value(anyelement) returns anyelement, window  # no value returned
+function lastval() returns bigint  # no value returned
 function lead(anycompatible, integer, anycompatible) returns anycompatible, window  # no value returned
 function lead(anyelement) returns anyelement, window  # no value returned
 function lead(anyelement, integer) returns anyelement, window  # no value returned
@@ -564,7 +578,73 @@ function pg_advisory_xact_lock(integer, integer) returns void  # no value return
 function pg_advisory_xact_lock_shared(bigint) returns void  # no value returned
 function pg_advisory_xact_lock_shared(integer, integer) returns void  # no value returned
 function pg_backend_pid() returns integer
+function pg_backup_start_time() returns timestamp with time zone  # not read: NULL where no backup runs; PostgreSQL 14's alone
+function pg_client_encoding() returns name
+function pg_conf_load_time() returns timestamp with time zone
+function pg_control_checkpoint() returns record  # not read: returns a row
+function pg_control_init() returns record  # not read: returns a row
+function pg_control_recovery() returns record  # not read: returns a row
+function pg_control_system() returns record  # not read: returns a row
+function pg_current_logfile() returns text, not strict  # not read: NULL where no log collector writes the log
+function pg_current_snapshot() returns pg_snapshot
+function pg_current_wal_flush_lsn() returns pg_lsn
+function pg_current_wal_insert_lsn() returns pg_lsn
+function pg_current_wal_lsn() returns pg_lsn
 function pg_current_xact_id() returns xid8
+function pg_current_xact_id_if_assigned() returns xid8  # not read: NULL before the transaction writes
+function pg_event_trigger_table_rewrite_oid() returns oid  # no value returned
+function pg_event_trigger_table_rewrite_reason() returns integer  # no value returned
+function pg_export_snapshot() returns text
+function pg_get_multixact_stats() returns record  # not read: returns a row
+function pg_get_wal_replay_pause_state() returns text  # no value returned
+function pg_get_wal_summarizer_state() returns record  # not read: returns a row
+function pg_is_in_backup() returns boolean  # not read: PostgreSQL 14's alone
+function pg_is_in_recovery() returns boolean
+function pg_is_wal_replay_paused() returns boolean  # no value returned
+function pg_jit_available() returns boolean
+function pg_last_committed_xact() returns record  # not read: returns a row
+function pg_last_wal_receive_lsn() returns pg_lsn  # not read: NULL on a primary
+function pg_last_wal_replay_lsn() returns pg_lsn  # not read: NULL on a primary
+function pg_last_xact_replay_timestamp() returns timestamp with time zone  # not read: NULL on a primary
+function pg_log_standby_snapshot() returns pg_lsn
+function pg_my_temp_schema() returns oid
+function pg_notification_queue_usage() returns double precision
+function pg_numa_available() returns boolean
+function pg_postmaster_start_time() returns timestamp with time zone
+function pg_reload_conf() returns boolean
+function pg_replication_origin_session_is_setup() returns boolean
+function pg_rotate_logfile() returns boolean
+function pg_rotate_logfile_old() returns boolean  # not read: PostgreSQL 14's alone
+function pg_stat_get_archiver() returns record, not strict  # not read: returns a row
+function pg_stat_get_bgwriter_buf_written_checkpoints() returns bigint  # not read: a counter of a statistics view, which reads it
+function pg_stat_get_bgwriter_buf_written_clean() returns bigint  # not read: a counter of a statistics view, which reads it
+function pg_stat_get_bgwriter_maxwritten_clean() returns bigint  # not read: a counter of a statistics view, which reads it
+function pg_stat_get_bgwriter_requested_checkpoints() returns bigint  # not read: a counter of a statistics view, which reads it
+function pg_stat_get_bgwriter_stat_reset_time() returns timestamp with time zone  # not read: a counter of a statistics view, which reads it
+function pg_stat_get_bgwriter_timed_checkpoints() returns bigint  # not read: a counter of a statistics view, which reads it
+function pg_stat_get_buf_alloc() returns bigint  # not read: a counter of a statistics view, which reads it
+function pg_stat_get_buf_fsync_backend() returns bigint  # not read: a counter of a statistics view, which reads it
+function pg_stat_get_buf_written_backend() returns bigint  # not read: a counter of a statistics view, which reads it
+function pg_stat_get_checkpoint_sync_time() returns double precision  # not read: a counter of a statistics view, which reads it
+function pg_stat_get_checkpoint_write_time() returns double precision  # not read: a counter of a statistics view, which reads it
+function pg_stat_get_checkpointer_buffers_written() returns bigint  # not read: a counter of a statistics view, which reads it
+function pg_stat_get_checkpointer_num_performed() returns bigint  # not read: a counter of a statistics view, which reads it
+function pg_stat_get_checkpointer_num_requested() returns bigint  # not read: a counter of a statistics view, which reads it
+function pg_stat_get_checkpointer_num_timed() returns bigint  # not read: a counter of a statistics view, which reads it
+function pg_stat_get_checkpointer_restartpoints_performed() returns bigint  # not read: a counter of a statistics view, which reads it
+function pg_stat_get_checkpointer_restartpoints_requested() returns bigint  # not read: a counter of a statistics view, which reads it
+function pg_stat_get_checkpointer_restartpoints_timed() returns bigint  # not read: a counter of a statistics view, which reads it
+function pg_stat_get_checkpointer_slru_written() returns bigint  # not read: a counter of a statistics view, which reads it
+function pg_stat_get_checkpointer_stat_reset_time() returns timestamp with time zone  # not read: a counter of a statistics view, which reads it
+function pg_stat_get_checkpointer_sync_time() returns double precision  # not read: a counter of a statistics view, which reads it
+function pg_stat_get_checkpointer_write_time() returns double precision  # not read: a counter of a statistics view, which reads it
+function pg_stat_get_recovery() returns record, not strict  # not read: returns a row
+function pg_stat_get_snapshot_timestamp() returns timestamp with time zone  # not read: NULL where no statistics snapshot is taken
+function pg_stat_get_wal() returns record, not strict  # not read: returns a row
+function pg_stat_get_wal_receiver() returns record, not strict  # not read: returns a row
+function pg_stop_backup() returns pg_lsn  # not read: PostgreSQL 14's alone
+function pg_switch_wal() returns pg_lsn
+function pg_trigger_depth() returns integer
 function pg_try_advisory_lock(bigint) returns boolean
 function pg_try_advisory_lock(integer, integer) returns boolean
 function pg_try_advisory_lock_shared(bigint) returns boolean
@@ -573,6 +653,7 @@ function pg_try_advisory_xact_lock(bigint) returns boolean
 function pg_try_advisory_xact_lock(integer, integer) returns boolean
 function pg_try_advisory_xact_lock_shared(bigint) returns boolean
 function pg_try_advisory_xact_lock_shared(integer, integer) returns boolean
+function pi() returns double precision
 function position(bit, bit) returns integer
 function position(bytea, bytea) returns integer
 function position(text, text) returns integer
@@ -615,6 +696,7 @@ function rpad(text, integer, text) returns text
 function rtrim(bytea, bytea) returns bytea
 function rtrim(text) returns text
 function rtrim(text, text) returns text
+function session_user() returns name  # not read: written as a keyword, which the rules read as an SQL value function
 function sign(double precision) returns double precision
 function sign(numeric) returns numeric
 function similar_to_escape(text) returns text
@@ -647,6 +729,8 @@ function sum(money) returns money, aggregate, not strict
 function sum(numeric) returns numeric, aggregate, not strict
 function sum(real) returns real, aggregate, not strict
 function sum(smallint) returns bigint, aggregate, not strict
+function system_user() returns text  # not read: NULL where the session's authentication names no user, as trust does
+function timeofday() returns text
 function timezone(interval, time with time zone) returns time with time zone
 function timezone(interval, timestamp with time zone) returns timestamp without time zone
 function timezone(interval, timestamp without time zone) returns timestamp with time zone
@@ -689,6 +773,9 @@ function tstzmultirange(tstzrange[]) returns tstzmultirange
 function tstzrange(timestamp with time zone, timestamp with time zone) returns tstzrange, not strict
 function tstzrange(timestamp with time zone, timestamp with time zone, text) returns tstzrange, not strict
 function txid_current() returns bigint
+function txid_current_if_assigned() returns bigint  # not read: NULL before the transaction writes
+function txid_current_snapshot() returns txid_snapshot
+function unicode_version() returns text
 function unnest(anyarray) returns setof anyelement  # a NULL element is a NULL row
 function unnest(anymultirange) returns setof anyrange
 function unnest(tsvector) returns setof record  # a row with NULL fields

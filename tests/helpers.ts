@@ -6,7 +6,6 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { connect, createServer, type AddressInfo, type Socket } from "node:net";
 import { DatabaseSync } from "node:sqlite";
-import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { reportedDiagnostics } from "../src/mapper-diagnostics.ts";
 import { EngineCore, type Dialect } from "../src/engine-core.ts";
@@ -164,13 +163,15 @@ export async function postgresDatabase(prefix: string, setup?: string) {
   const url = new URL(PG!);
   url.pathname = `/${name}`;
   const sql = postgres(url.href, { max: 1, onnotice: () => {} });
-  const drop = async () => {
-    await sql.end();
-    // A driver's pool may say it has ended before the server has closed its sessions, as pg's does,
-    // and a forced drop would end those with an error the pool raises in whatever test runs then.
-    for (let waits = 0; waits < 50 && (await admin.unsafe(`select 1 from pg_stat_activity where datname = '${name}'`)).length; waits++) await delay(10);
-    await admin.unsafe(`drop database if exists ${name} with (force)`);
-    await admin.end();
+  const drop = async (force = false) => {
+    try {
+      await sql.end();
+      // pg's Pool.end() can resolve before its clients disconnect. Let Postgres wait for them:
+      // forcing the drop sends a closing client 57P01, which the pool raises as an error.
+      await admin.unsafe(`drop database if exists ${name}${force ? " with (force)" : ""}`);
+    } finally {
+      await admin.end();
+    }
   };
   if (setup) {
     try {
@@ -181,7 +182,8 @@ export async function postgresDatabase(prefix: string, setup?: string) {
       throw e;
     }
   }
-  return { url: url.href, sql, drop };
+  // Only force a drop where the test leaves a session open on purpose, as analyze() does between calls.
+  return { url: url.href, sql, drop: () => drop(), forceDrop: () => drop(true) };
 }
 
 /**

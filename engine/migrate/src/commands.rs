@@ -1716,6 +1716,9 @@ impl Settings {
 async fn run_undone(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, applied: Option<usize>) -> Result<(), Failure> {
     let undone = db.dialect() != Dialect::Mysql;
     let settings = Settings::read(db).await;
+    // The whole wait is measured, from the first try: each statement's own wait for its lock as well
+    // as the pauses between tries.
+    let started = crate::time::Instant::now();
     let mut tries = 1;
     loop {
         match run_once(db, m, record, applied).await {
@@ -1736,7 +1739,7 @@ async fn run_undone(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, ap
                 }
                 tries += 1;
             }
-            Err(Ran::Waited(e)) => return Err(Failure { error: Error { code: Some(LOCK_HELD.into()), ..Error::new(format!("Migration {} gave up waiting for a lock after {LOCK_TRIES} tries over {} seconds: {e}{}", m.name, LOCK_PAUSES.iter().take(LOCK_TRIES - 1).sum::<u64>(), holders(db).await)) }, undone, breach: None }),
+            Err(Ran::Waited(e)) => return Err(Failure { error: Error { code: Some(LOCK_HELD.into()), ..Error::new(format!("Migration {} gave up waiting for a lock after {LOCK_TRIES} tries over {} seconds: {e}{}", m.name, started.elapsed().as_secs_f64().round() as u64, holders(db).await)) }, undone, breach: None }),
         }
     }
 }

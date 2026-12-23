@@ -1,0 +1,1 @@
+with input as (select coalesce(null::pg_snapshot, pg_current_snapshot()) as snapshot) select input.snapshot::text as snapshot, pg_visible_in_snapshot(pg_current_xact_id(), input.snapshot) as visible, txid_current_snapshot()::text as txid_snapshot, array[pg_current_snapshot()] as snapshots from input

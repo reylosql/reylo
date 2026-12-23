@@ -175,6 +175,34 @@ test("a json or jsonb column of a Postgres query reads as its value", { skip: no
   }
 });
 
+test("Postgres: dropping a test database lets the last client disconnect without terminating it", { skip: pgLive }, async () => {
+  const { url, drop } = await postgresDatabase("reylo_closing");
+  const last = driver("postgres")(url, { max: 1 });
+  // Hold a session past the start of DROP, as a pool can after end() resolves. Only let it go
+  // once the server holds the database lock, without guessing how long either connection takes.
+  let pid: number;
+  try {
+    pid = (await last`select pg_backend_pid() as pid`)[0].pid;
+  } catch (error) {
+    await last.end();
+    await drop();
+    throw error;
+  }
+  const disconnect = async () => {
+    try {
+      const deadline = Date.now() + 10_000;
+      while (!(await last`select 1 from pg_locks where locktype = 'object' and classid = 'pg_database'::regclass
+        and objid = (select oid from pg_database where datname = current_database()) and mode = 'AccessExclusiveLock' and granted`).length) {
+        assert.ok(Date.now() < deadline, "the drop never locked the database");
+      }
+      assert.equal((await last`select pg_backend_pid() as pid`)[0].pid, pid);
+    } finally {
+      await last.end();
+    }
+  };
+  await Promise.all([drop(), disconnect()]);
+});
+
 test("Postgres: where the role or the database sets another DateStyle than ISO, a statement that returns a date is an error before it runs", { skip: pgLive }, async () => {
   const { url, sql, drop } = await postgresDatabase("reylo_datestyle", "create table orders (id int primary key, ships_on date not null, placed_at timestamptz not null, days date[] not null)");
   try {
@@ -502,8 +530,8 @@ test("Postgres: statements a host sends at once are analyzed together, their pla
     });
     assert.deepEqual(during.answers.map((answer: any) => answer.status), ["analysis", "locked", "analysis"]);
     assert.deepEqual([during.answers[0], during.answers[2]], [alone.answers[0], alone.answers[1]].map((answer, at) => ({ ...answer, id: [1, 3][at] })));
-    // What shows that a command line's window may keep its catalog is never asked here.
-    assert.equal(proxy.count("txid_current_snapshot"), 0);
+    // What shows that a command line's window may keep its catalog is never asked here: the call, since the built-ins the engine looks up by name include it.
+    assert.equal(proxy.count("pg_catalog.txid_current_snapshot()"), 0);
   } finally {
     proxy.close();
     await drop();

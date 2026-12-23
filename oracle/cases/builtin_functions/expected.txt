@@ -6,11 +6,14 @@ grouping_key_by_name.sql: many () -> { one: int4(1)?, label: text(¬NUL, 'x')?, 
 grouping_key_by_position.sql: many () -> { kind: text(¬NUL)?, n: int8, tagged: text(¬NUL) }
 grouping_key_set_returning.sql: many () -> { g: int4?, n: int8 }
 grouping_sets.sql: many () -> { kind: text(¬NUL)?, rolled: int4, n: int8 }
+no_argument_json.sql: one () -> { doc: json { snapshot: string, xid: string, pi: number(double) | 'NaN' | 'Infinity' | '-Infinity', lsn: string, standby: boolean } }
 predicates.sql: many () -> { listed: bool, unlisted: bool, with_null: bool?, of_null: bool?, between: bool, outside: bool, any_listed: bool, all_listed: bool, any_null: bool?, any_column: bool?, json: bool, note_json: bool? }
 random_bounds.sql: many () -> { unbounded: float8, bounded: int4, nullable_bound: int4?, built: json { r: int32? } }
 ranges.sql: many () -> { empty: bool, unbounded_below: bool, unbounded_above: bool, closed_below: bool, closed_above: bool, none: bool, multi_unbounded: bool, starts: timestamptz? }
 row_comparisons.sql: many () -> { same: bool, same_note: bool?, before: bool, listed: bool, listed_note: bool?, between: bool }
 session.sql: one () -> { version: text(¬NUL), pid: int4, db: name(¬NUL), xid: int8, xact: xid8, zone: text(¬NUL), missing: text(¬NUL)?, locked: void, took: bool, released: bool, who: name(¬NUL), schema: name(¬NUL)? }
+session_state.sql: one () -> { pi: float8, clock: text(¬NUL), depth: int4, temp_schema: oid, who: name(¬NUL), encoding: name(¬NUL), client_encoding: name(¬NUL), ts_config: regconfig, started: timestamptz, loaded: timestamptz, standby: bool, lsn: pg_lsn, insert_lsn: pg_lsn, flush_lsn: pg_lsn, jit: bool, queue: float8, origin: bool, tau: float8 }
+session_state_18.sql: one () -> { unicode: text(¬NUL), numa: bool }
 set_returning.sql: many () -> { a: int4?, b: int4? }
 set_returning_distinct_on.sql: many () -> { g: int4? }
 set_returning_group_by.sql: many () -> { g: int4? }
@@ -20,6 +23,7 @@ set_returning_null.sql: many () -> { a: int4 }
 set_returning_one.sql: many () -> { a: int4, b: timestamptz }
 set_returning_order_by.sql: many () -> { g: int4? }
 set_returning_order_by_json.sql: many () -> { o: json { g: int32? } }
+snapshots.sql: one () -> { snapshot: text(¬NUL), visible: bool?, txid_snapshot: text(¬NUL), snapshots: pg_snapshot[] }
 strings.sql: many () -> { five: interval, days: interval, head: text(¬NUL), tail: text(¬NUL), rest: text(¬NUL), matched: text(¬NUL)?, similar: text(¬NUL)?, at_a: int4, formatted: text(¬NUL), with_null: text(¬NUL), null_format: text(¬NUL)? }
 system_columns.sql: many () -> { xmin: xid, ctid: tid, tableoid: oid, cmin: cid, xmax: xid, other: tid?, text: text(¬NUL) }
 time_zones.sql: many () -> { utc: timestamp, paris: timestamptz, clock_utc: timetz(offset), here: timestamp }
