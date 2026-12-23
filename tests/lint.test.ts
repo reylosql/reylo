@@ -109,6 +109,13 @@ test("SQLite: lint and analyze check the collation a filter or join compares by"
   check(either);
   check(cast);
   check(joined);
+  const converted = "select name from events where cast(pid as text) = :p";
+  check(converted, "filter");
+  const indexed = new DatabaseSync(join(root, "app.db"));
+  indexed.exec("create index converted on events (cast(pid as text)); insert into events (pid) values ('a'), ('a'), ('a'); analyze");
+  indexed.close();
+  check(converted);
+  check("select name from events where cast(pid as TEXT) = :p", "filter");
 });
 
 test("SQLite: lint and analyze report the same filter columns once across a union", () => {

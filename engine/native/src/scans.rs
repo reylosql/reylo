@@ -868,6 +868,10 @@ pub(crate) struct SqliteChecks {
     /// Indexes whose leading column has a known collation. A rowid or a host's
     /// column-only index stays in `catalog.leading`.
     pub collated: HashMap<String, Vec<(String, String)>>,
+    /// Leading casts matching the statement's type name, and the same casts
+    /// stored anywhere in an index, by database, root page and column number.
+    pub cast_indexes: HashMap<String, Vec<(String, String)>>,
+    pub stored_casts: HashMap<(i64, i64, usize), String>,
     /// Comparison collations by program and instruction address. A trigger
     /// starts numbering its instructions at zero again.
     pub comparisons: HashMap<(usize, i64), String>,
@@ -990,14 +994,14 @@ fn sqlite_program<E>(ops: &[Op], program: usize, built: usize, automatic: &Lazy<
     let loop_of = |start: &Op| ops.iter().find(|o| o.addr > start.addr && (o.opcode == "Next" || o.opcode == "Prev") && o.p1 == start.p1).map(|n| (start.addr, n.addr));
     let loops: Vec<(i64, i64, i64)> = ops.iter().filter(|o| o.opcode == "Rewind" || o.opcode == "Last").filter_map(|s| loop_of(s).map(|(a, b)| (s.p1, a, b))).collect();
     // Cast changes a register in place. Keep the source for the column name
-    // and for lookup values, but only the uncast key can use its index.
+    // and lookup values, and distinguish a single cast from a nested one.
     let source = |reg: i64, at: i64| {
-        let mut cast = false;
+        let mut casts = 0;
         for op in ops.iter().rev().filter(|o| o.addr < at && writes(o) == Some(reg)) {
             if op.opcode != "Cast" {
-                return Some((op, cast));
+                return Some((op, casts));
             }
-            cast = true;
+            casts += 1;
         }
         None
     };
@@ -1036,7 +1040,7 @@ fn sqlite_program<E>(ops: &[Op], program: usize, built: usize, automatic: &Lazy<
         let same_table = |c: i64| opened.get(&c).is_some_and(|b| b.table == read.table);
         let own_key = |seek: &Op| match seek.opcode.as_str() {
             "NotFound" | "Found" => read.index,
-            _ => source(seek.p3, seek.addr).is_some_and(|(w, cast)| !cast && w.opcode == "IdxRowid" && w.p1 == cursor),
+            _ => source(seek.p3, seek.addr).is_some_and(|(w, casts)| casts == 0 && w.opcode == "IdxRowid" && w.p1 == cursor),
         };
         let rows: Vec<i64> = std::iter::once(cursor)
             .chain(ops.iter().filter(own).filter(|o| o.opcode == "DeferredSeek" && o.p1 == cursor).map(|o| o.p3))
@@ -1045,10 +1049,19 @@ fn sqlite_program<E>(ops: &[Op], program: usize, built: usize, automatic: &Lazy<
         // An OR's earlier tests can skip the rest of an arm or jump past the next one.
         let last = skips.iter().map(|o| o.addr).max().expect("a loop that skips a row");
         let branches: Vec<&Op> = ops.iter().filter(own).filter(|o| BRANCHES.contains(&o.opcode.as_str()) && o.addr < last && o.p2 > o.addr && o.p2 < to).collect();
+        let leading = catalog.leading.get(&read.table).map(Vec::as_slice).unwrap_or_default();
+        // IS NULL needs no collation. Where SQLite names none, keep the column-only
+        // check: the plan may have passed up a usable index on cost alone.
+        let matches_key = |keys: &[(String, String)], column: &str, test: &Op| {
+            let comparison = checks.comparisons.get(&(program, test.addr));
+            keys.iter().any(|(name, coll)| name.eq_ignore_ascii_case(column) && comparison.is_none_or(|p| p.eq_ignore_ascii_case(coll)))
+        };
+        let cast_key = |column: &str, test: &Op| program == 0 && checks.cast_indexes.get(&read.table).is_some_and(|keys| matches_key(keys, column, test));
         // The column a test can narrow, and whether it reads another table's.
         // A rowid needs no index or column name in the finding.
+        enum Operand { Bare, Cast, Expression }
         enum Tested<'a> {
-            Column(&'a String, bool),
+            Column(&'a String, Operand),
             Rowid,
         }
         let read_test = |test: &Op| {
@@ -1056,10 +1069,10 @@ fn sqlite_program<E>(ops: &[Op], program: usize, built: usize, automatic: &Lazy<
             let mut other = false;
             let regs: &[i64] = if test.opcode == "NotNull" || test.opcode == "IsNull" { &[test.p1] } else { &[test.p1, test.p3] };
             for &reg in regs {
-                let Some((w, cast)) = source(reg, test.addr) else { continue };
-                let (column, is_bare) = match w.opcode.as_str() {
+                let Some((w, casts)) = source(reg, test.addr) else { continue };
+                let (column, mut operand) = match w.opcode.as_str() {
                     "Rowid" | "IdxRowid" if rows.contains(&w.p1) && regs.len() == 2 => {
-                        if cast {
+                        if casts > 1 || (casts == 1 && !leading.iter().any(|c| cast_key(c, test))) {
                             return (None, false);
                         }
                         // SQLite loads constants and parameters in the initialization
@@ -1077,19 +1090,27 @@ fn sqlite_program<E>(ops: &[Op], program: usize, built: usize, automatic: &Lazy<
                             _ => (None, false),
                         };
                     }
-                    "Column" => (Some(w), !cast),
-                    "Function" | "PureFunc" => (source(w.p2, w.addr).map(|(c, _)| c).filter(|c| c.opcode == "Column"), false),
-                    _ => (None, false),
+                    "Column" => (Some(w), match casts { 0 => Operand::Bare, 1 => Operand::Cast, _ => Operand::Expression }),
+                    "Function" | "PureFunc" => (source(w.p2, w.addr).map(|(c, _)| c).filter(|c| c.opcode == "Column"), Operand::Expression),
+                    _ => continue,
                 };
                 let Some(c) = column else { continue };
                 let Some(b) = opened.get(&c.p1) else { continue };
-                let Some(name) = usize::try_from(c.p2).ok().and_then(|k| b.columns.get(k)) else { continue };
+                let Ok(k) = usize::try_from(c.p2) else { continue };
+                let Some(mut name) = b.columns.get(k) else { continue };
+                if program == 0 && name.is_empty() && b.index {
+                    let root = ops.iter().rev().find(|o| o.addr < c.addr && o.p1 == c.p1 && matches!(o.opcode.as_str(), "OpenRead" | "OpenWrite"));
+                    if let Some(column) = root.and_then(|o| checks.stored_casts.get(&(o.p3, o.p2, k))) {
+                        name = column;
+                        operand = if matches!(operand, Operand::Bare) { Operand::Cast } else { Operand::Expression };
+                    }
+                }
                 if rows.contains(&c.p1) {
                     // No index narrows a comparison of two columns of this row.
                     if mine.is_some() {
                         return (None, false);
                     }
-                    mine = Some(Tested::Column(name, is_bare));
+                    mine = Some(Tested::Column(name, operand));
                 } else {
                     other = true;
                 }
@@ -1107,16 +1128,11 @@ fn sqlite_program<E>(ops: &[Op], program: usize, built: usize, automatic: &Lazy<
         if columns.is_empty() {
             continue;
         }
-        let leading = catalog.leading.get(&read.table).map(Vec::as_slice).unwrap_or_default();
-        let collated = checks.collated.get(&read.table).map(Vec::as_slice).unwrap_or_default();
-        // IS NULL needs no collation. Where SQLite names none, keep the column-only
-        // check: the plan may have passed up a usable index on cost alone.
         let served = |test: &Op| match read_test(test).0? {
             Tested::Rowid => Some(true),
-            Tested::Column(c, bare) => {
-                let comparison = checks.comparisons.get(&(program, test.addr));
-                Some(bare && (leading.contains(c) || collated.iter().any(|(name, coll)| name == c && comparison.is_none_or(|p| p.eq_ignore_ascii_case(coll)))))
-            }
+            Tested::Column(c, Operand::Bare) => Some(leading.contains(c) || checks.collated.get(&read.table).is_some_and(|keys| matches_key(keys, c, test))),
+            Tested::Column(c, Operand::Cast) => Some(cast_key(c, test)),
+            Tested::Column(_, Operand::Expression) => Some(false),
         };
         // A loop that counts the rows it keeps against the statement's foreign keys is a key's
         // check: SQLite looks up the rows that refer to a row the statement deletes, or whose key

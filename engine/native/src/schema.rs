@@ -424,12 +424,17 @@ enum SqliteTok {
     Word { upper: String, raw: String, end: usize, depth: usize },
     /// Quoted identifier (`"..."`, `` `...` ``, `[...]`) with its unescaped name.
     QuotedIdent { name: String, depth: usize },
-    /// Delimiter (`(`, `)`, `,`).
+    /// Delimiter, or another significant byte when reading an expression.
     Punct { ch: u8, start: usize, depth: usize },
 }
 
 #[cfg(any(feature = "sqlite", test))]
 fn sqlite_scan_tokens(sql: &str) -> Vec<SqliteTok> {
+    sqlite_tokens(sql, false)
+}
+
+#[cfg(any(feature = "sqlite", test))]
+fn sqlite_tokens(sql: &str, expressions: bool) -> Vec<SqliteTok> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -451,6 +456,9 @@ fn sqlite_scan_tokens(sql: &str) -> Vec<SqliteTok> {
                 i = (i + 2).min(len);
             }
             b'\'' => {
+                if expressions {
+                    tokens.push(SqliteTok::Punct { ch: b'\'', start: i, depth });
+                }
                 i += 1;
                 while i < len {
                     if bytes[i] == b'\'' {
@@ -511,15 +519,18 @@ fn sqlite_scan_tokens(sql: &str) -> Vec<SqliteTok> {
                 tokens.push(SqliteTok::Punct { ch: b',', start: i, depth });
                 i += 1;
             }
-            b if b.is_ascii_alphabetic() || b == b'_' => {
+            b if b.is_ascii_alphabetic() || b == b'_' || (expressions && !b.is_ascii()) => {
                 let start = i;
-                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') {
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$' || (expressions && !bytes[i].is_ascii())) {
                     i += 1;
                 }
                 let raw = sql[start..i].to_string();
                 tokens.push(SqliteTok::Word { upper: raw.to_ascii_uppercase(), raw, end: i, depth });
             }
             _ => {
+                if expressions && !bytes[i].is_ascii_whitespace() {
+                    tokens.push(SqliteTok::Punct { ch: bytes[i], start: i, depth });
+                }
                 i += 1;
             }
         }
@@ -530,6 +541,95 @@ fn sqlite_scan_tokens(sql: &str) -> Vec<SqliteTok> {
 #[cfg(any(feature = "sqlite", test))]
 fn is_sqlite_word(tok: &SqliteTok, depth: usize, word: &str) -> bool {
     matches!(tok, SqliteTok::Word { upper, depth: d, .. } if *d == depth && upper == word)
+}
+
+/// A direct CAST of a named column. SQLite compares the resolved column but the
+/// exact type name: even `text` and `TEXT` have the same opcode and different keys.
+#[cfg(feature = "sqlite")]
+fn sqlite_cast<'a>(sql: &'a str, tokens: &'a [SqliteTok]) -> Option<(&'a str, &'a str, &'a [SqliteTok])> {
+    use SqliteTok::*;
+    let [Word { upper, .. }, Punct { ch: b'(', depth, .. }, rest @ ..] = tokens else { return None };
+    if upper != "CAST" {
+        return None;
+    }
+    let mut rest = rest;
+    while let [Punct { ch: b'(', .. }, inner @ ..] = rest {
+        rest = inner;
+    }
+    while let [Word { .. } | QuotedIdent { .. }, Punct { ch: b'.', .. }, tail @ ..] = rest {
+        rest = tail;
+    }
+    let [column, rest @ ..] = rest else { return None };
+    let name = match column {
+        Word { raw, .. } | QuotedIdent { name: raw, .. } => raw,
+        _ => return None,
+    };
+    let mut rest = rest;
+    while let [Punct { ch: b')', depth: d, .. }, tail @ ..] = rest {
+        if d == depth {
+            return None;
+        }
+        rest = tail;
+    }
+    let [Word { upper, end, .. }, ty @ ..] = rest else { return None };
+    if upper != "AS" {
+        return None;
+    }
+    let close = ty.iter().position(|t| matches!(t, Punct { ch: b')', depth: d, .. } if d == depth))?;
+    let Punct { start, .. } = ty[close] else { return None };
+    let ty_name = match &ty[..close] {
+        [Word { raw, .. } | QuotedIdent { name: raw, .. }] => raw.as_str(),
+        _ => sql[*end..start].trim(),
+    };
+    Some((name, ty_name, &ty[close + 1..]))
+}
+
+/// Only a type the statement uses unambiguously for this column can identify
+/// the cast in its program. A cast of a parameter has no bearing on the key.
+#[cfg(feature = "sqlite")]
+pub(crate) fn sqlite_statement_casts(sql: &str) -> HashMap<String, String> {
+    let tokens = sqlite_tokens(sql, true);
+    let mut casts = HashMap::new();
+    for i in 0..tokens.len() {
+        if let Some((name, ty, _)) = sqlite_cast(sql, &tokens[i..]) {
+            let prior = casts.entry(name.to_ascii_lowercase()).or_insert_with(|| ty.to_string());
+            if prior.as_str() != ty {
+                prior.clear();
+            }
+        }
+    }
+    casts.retain(|_, ty| !ty.is_empty());
+    casts
+}
+
+/// A cast must be the entire index term, not part of a larger expression.
+/// The index pragma supplies its collation and position.
+#[cfg(feature = "sqlite")]
+pub(crate) fn sqlite_index_casts(sql: &str) -> Vec<Option<(String, String)>> {
+    use SqliteTok::*;
+    let tokens = sqlite_tokens(sql, true);
+    let Some(open) = tokens.iter().position(|t| matches!(t, Punct { ch: b'(', depth: 0, .. })) else { return Vec::new() };
+    let keys = &tokens[open + 1..];
+    let end = keys.iter().position(|t| matches!(t, Punct { ch: b')', depth: 0, .. })).unwrap_or(keys.len());
+    keys[..end]
+        .split(|t| matches!(t, Punct { ch: b',', depth: 1, .. }))
+        .map(|mut key| {
+            while let [Punct { ch: b'(', .. }, inner @ ..] = key {
+                key = inner;
+            }
+            let (name, ty, mut rest) = sqlite_cast(sql, key)?;
+            loop {
+                rest = match rest {
+                    [Punct { ch: b')', .. }, tail @ ..] => tail,
+                    [Word { upper, .. }, Word { .. } | QuotedIdent { .. }, tail @ ..] if upper == "COLLATE" => tail,
+                    [] => break,
+                    [Word { upper, .. }] if upper == "ASC" || upper == "DESC" => break,
+                    _ => return None,
+                };
+            }
+            Some((name.to_string(), ty.to_string()))
+        })
+        .collect()
 }
 
 /// True when `CREATE TABLE` DDL declares `PRIMARY KEY ... AUTOINCREMENT` as SQL keywords
