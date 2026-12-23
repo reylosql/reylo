@@ -4604,12 +4604,14 @@ mod tests {
         assert_eq!(copies, 1);
     }
 
-    /// A migration that gave up waiting for a lock says how long its tries took, as measured: here,
-    /// where neither a statement's wait nor a pause between tries takes any time, not the pauses' sum.
+    /// A migration that gave up waiting for a lock says how long its tries took together, as measured:
+    /// here, where each waits a tenth of a second and a pause between them takes no time, a second, not
+    /// the pauses' sum or the last try's wait.
     #[tokio::test(flavor = "current_thread")]
     async fn a_lock_wait_given_up_on_says_the_time_it_took() {
         fn answer(sql: &str) -> Result<Vec<crate::db::Row>, Error> {
             if sql == "alter table users add column n int" {
+                std::thread::sleep(std::time::Duration::from_millis(100));
                 return Err(Error { code: Some("1205".into()), ..Error::new("Lock wait timeout exceeded; try restarting transaction".into()) });
             }
             users_only(sql).unwrap_or(Ok(vec![]))
@@ -4623,7 +4625,7 @@ mod tests {
         assert_eq!(e.code.as_deref(), Some("reylo-lock-held"));
         assert_eq!(sent.lock().unwrap().iter().filter(|s| *s == "alter table users add column n int").count(), 10);
         let said: u64 = e.message.split(" tries over ").nth(1).and_then(|rest| rest.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{}", e.message));
-        assert!(said <= took, "{}", e.message);
+        assert!((1..=took).contains(&said), "{}", e.message);
     }
 
     /// A table named in double quotes, as `ANSI_QUOTES` reads them, on the server `REYLO_TEST_MYSQL`
