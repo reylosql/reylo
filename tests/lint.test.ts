@@ -94,14 +94,17 @@ test("SQLite: lint and analyze check the collation a filter or join compares by"
     }
   };
   const filter = "select id from events where pid = :p";
+  const either = "select name from events where id = 1 or pid = :p";
   const joined = "select name from parents cross join events on parents.id = events.pid where parents.id > :p";
   check(filter, "filter");
+  check(either, "filter");
   check(joined, "join");
   check("select name from events where pid collate nocase = :p");
   const db = new DatabaseSync(join(root, "app.db"));
   db.exec("create index exact on events (pid)");
   db.close();
   check(filter);
+  check(either);
   check(joined);
 });
 

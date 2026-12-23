@@ -991,7 +991,7 @@ fn sqlite_program<E>(ops: &[Op], program: usize, built: usize, automatic: &Lazy<
     let loop_of = |start: &Op| ops.iter().find(|o| o.addr > start.addr && (o.opcode == "Next" || o.opcode == "Prev") && o.p1 == start.p1).map(|n| (start.addr, n.addr));
     let loops: Vec<(i64, i64, i64)> = ops.iter().filter(|o| o.opcode == "Rewind" || o.opcode == "Last").filter_map(|s| loop_of(s).map(|(a, b)| (s.p1, a, b))).collect();
     // The last instruction before `at` that writes register `reg`.
-    let writer = |reg: i64, at: i64| ops.iter().filter(|o| o.addr < at && writes(o) == Some(reg)).last();
+    let writer = |reg: i64, at: i64| ops.iter().rev().find(|o| o.addr < at && writes(o) == Some(reg));
     let mut out = Vec::new();
     for &(cursor, from, to) in &loops {
         if !breaks_keys && ops.iter().any(|o| o.opcode == "FkIfZero" && o.p1 == 0 && o.addr < from && o.p2 > to) {
@@ -1036,14 +1036,34 @@ fn sqlite_program<E>(ops: &[Op], program: usize, built: usize, automatic: &Lazy<
         // An OR's earlier tests can skip the rest of an arm or jump past the next one.
         let last = skips.iter().map(|o| o.addr).max().expect("a loop that skips a row");
         let branches: Vec<&Op> = ops.iter().filter(own).filter(|o| BRANCHES.contains(&o.opcode.as_str()) && o.addr < last && o.p2 > o.addr && o.p2 < to).collect();
-        // Each test's columns of this table, read bare or through a function, and whether it reads
-        // another table's.
-        let read_test = |test: &Op| -> (Vec<(String, bool)>, bool) {
-            let mut mine = Vec::new();
+        // The column a test can narrow, and whether it reads another table's.
+        // A rowid needs no index or column name in the finding.
+        enum Tested<'a> {
+            Column(&'a String, bool),
+            Rowid,
+        }
+        let read_test = |test: &Op| {
+            let mut mine = None;
             let mut other = false;
             let regs: &[i64] = if test.opcode == "NotNull" || test.opcode == "IsNull" { &[test.p1] } else { &[test.p1, test.p3] };
             for &reg in regs {
                 let (column, is_bare) = match writer(reg, test.addr) {
+                    Some(w) if matches!(w.opcode.as_str(), "Rowid" | "IdxRowid") && rows.contains(&w.p1) && regs.len() == 2 => {
+                        // SQLite loads constants and parameters in the initialization
+                        // code after the loop. Don't count a value computed from this row.
+                        let input = if reg == test.p1 { test.p3 } else { test.p1 };
+                        let value = writer(input, test.addr).or_else(|| {
+                            let init = ops.first().filter(|op| op.opcode == "Init")?;
+                            ops.iter().rev().find(|op| op.addr >= init.p2 && writes(op) == Some(input))
+                        });
+                        return match value {
+                            Some(v) if VALUES.contains(&v.opcode.as_str()) => (Some(Tested::Rowid), false),
+                            Some(v) if matches!(v.opcode.as_str(), "Column" | "Rowid" | "IdxRowid") && !rows.contains(&v.p1) && opened.contains_key(&v.p1) => {
+                                (Some(Tested::Rowid), true)
+                            }
+                            _ => (None, false),
+                        };
+                    }
                     Some(w) if w.opcode == "Column" => (Some(w), true),
                     Some(w) if w.opcode == "Function" || w.opcode == "PureFunc" => (writer(w.p2, w.addr).filter(|c| c.opcode == "Column"), false),
                     _ => (None, false),
@@ -1052,20 +1072,22 @@ fn sqlite_program<E>(ops: &[Op], program: usize, built: usize, automatic: &Lazy<
                 let Some(b) = opened.get(&c.p1) else { continue };
                 let Some(name) = usize::try_from(c.p2).ok().and_then(|k| b.columns.get(k)) else { continue };
                 if rows.contains(&c.p1) {
-                    mine.push((name.clone(), is_bare));
+                    // No index narrows a comparison of two columns of this row.
+                    if mine.is_some() {
+                        return (None, false);
+                    }
+                    mine = Some(Tested::Column(name, is_bare));
                 } else {
                     other = true;
                 }
             }
-            // Two columns of one row, compared with each other, which no index on either narrows.
-            if mine.len() == 2 {
-                mine.clear();
-            }
             (mine, other)
         };
         let (mut columns, mut join) = (Vec::new(), false);
-        for (cols, other) in skips.iter().chain(&branches).map(|t| read_test(t)) {
-            columns.extend(cols.into_iter().map(|(c, _)| c));
+        for (column, other) in skips.iter().chain(&branches).map(|t| read_test(t)) {
+            if let Some(Tested::Column(name, _)) = column {
+                columns.push(name.clone());
+            }
             join |= other;
         }
         let columns = unique(columns);
@@ -1076,15 +1098,12 @@ fn sqlite_program<E>(ops: &[Op], program: usize, built: usize, automatic: &Lazy<
         let collated = checks.collated.get(&read.table).map(Vec::as_slice).unwrap_or_default();
         // IS NULL needs no collation. Where SQLite names none, keep the column-only
         // check: the plan may have passed up a usable index on cost alone.
-        let served = |test: &Op| {
-            let cols = read_test(test).0;
-            if cols.is_empty() {
-                return None;
+        let served = |test: &Op| match read_test(test).0? {
+            Tested::Rowid => Some(true),
+            Tested::Column(c, bare) => {
+                let comparison = checks.comparisons.get(&(program, test.addr));
+                Some(bare && (leading.contains(c) || collated.iter().any(|(name, coll)| name == c && comparison.is_none_or(|p| p.eq_ignore_ascii_case(coll)))))
             }
-            let comparison = checks.comparisons.get(&(program, test.addr));
-            Some(cols.iter().any(|(c, bare)| {
-                *bare && (leading.contains(c) || collated.iter().any(|(name, coll)| name == c && comparison.is_none_or(|p| p.eq_ignore_ascii_case(coll))))
-            }))
         };
         // A loop that counts the rows it keeps against the statement's foreign keys is a key's
         // check: SQLite looks up the rows that refer to a row the statement deletes, or whose key
@@ -1169,11 +1188,15 @@ fn sqlite_missing_index(tests: &[&Op], next: i64, served: impl Fn(&Op) -> Option
     paths[0] == Missing
 }
 
+/// Literals, bound values and trigger parameters, independent of the row.
+const VALUES: [&str; 8] = ["Integer", "Int64", "Real", "String", "String8", "Blob", "Variable", "Param"];
+
 /// The register an instruction writes.
 fn writes(op: &Op) -> Option<i64> {
     match op.opcode.as_str() {
         "Column" | "Function" | "PureFunc" => Some(op.p3),
-        "Variable" | "Copy" | "SCopy" | "Integer" | "String8" | "Null" | "IdxRowid" | "Rowid" | "Param" => Some(op.p2),
+        "Copy" | "SCopy" | "Null" | "IdxRowid" | "Rowid" => Some(op.p2),
+        code if VALUES.contains(&code) => Some(op.p2),
         _ => None,
     }
 }

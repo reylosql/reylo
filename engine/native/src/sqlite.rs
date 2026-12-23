@@ -1087,6 +1087,15 @@ mod tests {
         check("select name from events where pid collate nocase = ?1", &[]);
         check("select id from parents where id collate nocase = ?1", &["parents"]);
         check("select tag from tags where tag collate binary = ?1", &["tags"]);
+        // A rowid lookup serves its own arm, whether read from the table or
+        // a covering index. A comparison within the row isn't a lookup.
+        check("select * from events where id = 1 or pid = 'a'", &["events"]);
+        check("select id from events indexed by folded where pid = ?1 or id = ?2", &["events"]);
+        check("select * from events where rowid > 4000000000 or pid = ?1", &["events"]);
+        check("select * from events where id <> 1 or pid = ?1", &[]);
+        check("select * from events where id = pid or pid = ?1", &[]);
+        check("select * from events where pid = ?1 or id = pid + 1", &[]);
+        check("select * from events where id = 1 or pid collate nocase = ?1", &[]);
         // Force the loop even with a usable index, so every term is checked
         // against the catalog, not just the plan SQLite chose.
         check("select * from events not indexed where pid is null", &[]);
@@ -1108,6 +1117,7 @@ mod tests {
         check("select * from events where (name = 'open' and pid = 'b') or pid collate nocase = 'a'", &[]);
         check("select * from events where (name = 'open' or pid = 'b') and pid collate nocase = 'a'", &[]);
         db.execute_batch("create index exact on events (pid)").unwrap();
+        check("select * from events not indexed where id = 1 or pid = 'a'", &[]);
         check("select * from events not indexed where pid = ?1", &[]);
         check("select * from events not indexed where pid collate nocase = ?1", &[]);
         db.execute_batch("drop index folded").unwrap();
