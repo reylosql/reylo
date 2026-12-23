@@ -84,6 +84,20 @@ const BASICS: Basic[] = [
     },
   },
   {
+    name: "one row by a unique column of the rows not deleted",
+    params: { email: "ada@example.com" },
+    returns: "maybeOne",
+    row: "{ id: number }",
+    value: { id: 2 },
+    on: {
+      postgres: "select id from members where email = :email and deleted_at is null",
+      mysql: { sql: "select id from members where email = :email and deleted_at is null", returns: "many", value: [{ id: 2 }], because: "MySQL has no unique index with a WHERE" },
+      sqlite: "select id from members where email = :email and deleted_at is null",
+      sqlserver: { sql: "select id from members where email = :email and deleted_at is null", returns: "many", value: [{ id: 2 }], because: "Reylo reads no filtered unique index on SQL Server yet" },
+      clickhouse: { sql: "select id from members where email = {email: String} and deleted_at is null", returns: "many", value: [{ id: 2 }], because: NO_KEY },
+    },
+  },
+  {
     name: "one row by its primary key, named in another case",
     params: { id: 1 },
     returns: "maybeOne",
@@ -237,10 +251,14 @@ const BASICS: Basic[] = [
 
 const ROWS = `
 insert into customers (id, email, nickname) values (1, 'ada@example.com', null), (2, 'bob@example.com', 'Bob');
-insert into orders (id, customer_id, total, status) values (10, 1, 5, 'paid'), (11, 1, 7, 'open');`;
+insert into orders (id, customer_id, total, status) values (10, 1, 5, 'paid'), (11, 1, 7, 'open');
+insert into members (id, email, deleted_at) values (1, 'ada@example.com', 20261201), (2, 'ada@example.com', null);`;
+/** The usual unique column of a table whose rows are marked deleted rather than removed, where a database has an index for it. */
+const LIVE = "create unique index members_live on members (email) where deleted_at is null;";
 const tables = (int: string, text: string, status: string, end = "") => `
 create table customers (id ${int} not null primary key, email ${text} not null unique, nickname ${text})${end};
-create table orders (id ${int} not null primary key, customer_id ${int} not null references customers (id), total ${int} not null, status ${status} not null)${end};${ROWS}`;
+create table orders (id ${int} not null primary key, customer_id ${int} not null references customers (id), total ${int} not null, status ${status} not null)${end};
+create table members (id ${int} not null primary key, email ${text} not null, deleted_at ${int})${end};${ROWS}`;
 const LISTED = "varchar(10) check (status in ('open', 'paid'))";
 
 /** Each database: why its queries can't run here, if they can't, and a database of the test's own with the tables. */
@@ -248,7 +266,7 @@ const DATABASES: Record<Dialect, { skip: string | false; open: () => Promise<{ u
   postgres: {
     skip: pgLive,
     async open() {
-      const db = await postgresDatabase("reylo_basic", tables("int", "varchar(100)", LISTED));
+      const db = await postgresDatabase("reylo_basic", tables("int", "varchar(100)", LISTED) + LIVE);
       return { url: db.url, client: db.sql, close: () => db.drop() };
     },
   },
@@ -265,14 +283,14 @@ const DATABASES: Record<Dialect, { skip: string | false; open: () => Promise<{ u
     async open() {
       const file = join(mkdtempSync(join(tmpdir(), "reylo-basic-db-")), "app.db");
       const client = new DatabaseSync(file);
-      client.exec(tables("integer", "text", "text check (status in ('open', 'paid'))", " strict"));
+      client.exec(tables("integer", "text", "text check (status in ('open', 'paid'))", " strict") + LIVE);
       return { url: `file:${file}`, client, close: () => client.close() };
     },
   },
   sqlserver: {
     skip: sqlserverLive,
     async open() {
-      const db = await sqlserverDatabase("reylo_basic", tables("int", "nvarchar(100)", LISTED), {}, "SQL_Latin1_General_CP1_CI_AS");
+      const db = await sqlserverDatabase("reylo_basic", tables("int", "nvarchar(100)", LISTED) + LIVE, {}, "SQL_Latin1_General_CP1_CI_AS");
       return { url: db.url, client: db.pool, close: () => db.drop() };
     },
   },
@@ -281,7 +299,8 @@ const DATABASES: Record<Dialect, { skip: string | false; open: () => Promise<{ u
     async open() {
       const db = await clickhouseDatabase("reylo_basic", `
 create table customers (id Int32, email String, nickname Nullable(String)) engine = MergeTree order by id;
-create table orders (id Int32, customer_id Int32, total Int32, status Enum8('open' = 1, 'paid' = 2)) engine = MergeTree order by id;${ROWS}`);
+create table orders (id Int32, customer_id Int32, total Int32, status Enum8('open' = 1, 'paid' = 2)) engine = MergeTree order by id;
+create table members (id Int32, email String, deleted_at Nullable(Int32)) engine = MergeTree order by id;${ROWS}`);
       return { url: db.url, client: db.client, close: () => db.drop() };
     },
   },
