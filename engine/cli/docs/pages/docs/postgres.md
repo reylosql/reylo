@@ -472,7 +472,7 @@ group by u.id
 
 **Aggregates over no rows**
 
-Over no rows, JSON aggregates return SQL null on all Postgres versions. On Postgres 16 to 18, `json_array(select …)` returns SQL null too, while Postgres 19+ returns an empty array. Wrap them in `coalesce(…, '[]')` or `coalesce(…, '{}')` for a non-null result (matching casts work too). Any other default infers the column as `Json`.
+Over no rows, JSON aggregates return SQL null on all Postgres versions. On Postgres 16 to 18, `json_array(select …)` returns SQL null too, while Postgres 19+ returns an empty array. Wrap them in `coalesce(…, '[]')` or `coalesce(…, '{}')` for a non-null result (matching casts work too). A default that builds JSON infers a union. Any other default infers the column as `Json`.
 
 - `jsonb_agg(1) filter (where false)` → `null`
 - `coalesce(jsonb_agg(1) filter (where false), '[]')` → `[]`
@@ -556,14 +556,16 @@ from users u
 join totals t on t.user_id = u.id
 ```
 
-**Through a `case`**
+**Through a `case` or `coalesce`**
 
-A `case` whose one branch builds JSON and whose other branches are `null` keeps that branch's type, and is nullable.
+A `case` or `coalesce` whose values all build JSON infers [a union of their shapes](https://reylo.dev/docs/typescript/inference#json-unions). A `null` branch or a missing `else` makes it nullable. Mixing in a stored or literal JSON value leaves it `Json`.
 
 ```sql
-select case when total > 100
-  then jsonb_build_object('id', id)
-end as big_order
+select id,
+  case
+    when paid then jsonb_build_object('placed_at', placed_at, 'ships_on', ships_on)
+    else jsonb_build_object('unpaid_since', placed_at)
+  end as status
 from orders
 ```
 
