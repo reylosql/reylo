@@ -1,0 +1,1 @@
+select coalesce(doc->>'$.kind', 'zzz') as a, ifnull(doc->'$.kind', json_array()) as b, cast(doc->'$.kind' as json) as c, concat(doc->>'$.kind', '!') as d, doc->>'$.kind' = 'open' as e, json_array(doc->>'$.kind', 'zzz') as f, upper(doc->>'$.kind') as g, json_unquote(json_extract(doc, '$.kind', '$.n')) as h, doc->>'$.kind[0]' as i from t

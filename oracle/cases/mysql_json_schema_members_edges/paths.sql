@@ -1,0 +1,1 @@
+select doc->>'$.sub.plan' as p, doc->'$.sub.plan.x' as px, doc->>'$.arr.x' as ax, doc->'$.n.x' as nx, doc->>'$.Kind' as kc, json_extract(doc, '$.sub.plan') as e, json_unquote(json_extract(doc, '$.sub.plan')) as u, doc->>"$.sub.plan" as dq, doc->>'$.sub.extra' as se from t

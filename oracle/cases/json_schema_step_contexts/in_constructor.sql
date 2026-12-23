@@ -1,0 +1,1 @@
+select jsonb_build_object('m', doc -> 'mix' -> 0, 'e', doc['e'][0], 'v', doc -> 'name' -> 0, 'r', raw #> '{a,b,c}') as o, jsonb_build_array(doc -> 'pair' -> -1, doc['dict'][007]) as a, to_jsonb(doc -> 'e' -> 0) as t from docs

@@ -1,0 +1,1 @@
+select doc['dict'][007] as seven, doc['dict']['007'] as oh_seven, doc #> '{dict,007}' as path_oh_seven, doc['dict'][0] as zero, doc['dict'][-1] as minus, doc -> 'dict' -> 0 as arrow_zero, doc #> '{dict,01}' as oh_one, doc #> '{dict," 1"}' as space_one from docs

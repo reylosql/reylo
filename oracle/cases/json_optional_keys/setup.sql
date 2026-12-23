@@ -27,3 +27,5 @@ insert into numbered values (1, 9007199254740991, 1234567890123456.123456789012,
 create type place as (street text, zip text);
 create table address (id int primary key, home place not null, places place[]);
 insert into address values (1, row('elm', null), array[row(null, '1')::place, null]), (2, row(null, null), null);
+create table settings (id int primary key, prefs jsonb not null check (jsonb_matches_schema('{"type": "object", "properties": {"kind": {"enum": ["app", "site"]}, "theme": {"type": "string"}, "nick": {"type": ["string", "null"]}, "size": {"type": "object", "properties": {"w": {"type": ["integer", "null"]}}, "required": ["w"], "additionalProperties": false}}, "required": ["kind", "nick"]}', prefs)));
+insert into settings values (1, '{"kind": "app", "theme": "dark", "nick": "n", "size": {"w": 1}}'), (2, '{"kind": "site", "nick": null}'), (3, '{"kind": "app", "nick": null, "size": {"w": null}}');

@@ -1,0 +1,1 @@
+select doc #> '{ deep , 0 , 0 , k }' as a, doc #> E'{deep,\t-1,0,k}' as b, doc #> '{deep," 0","+0",k}' as c, doc #> array['deep', '-1']::varchar[] as d, doc -> 'pair' -> (-1) as e, doc -> 'pair' -> - 2 as f, doc #> U&'{deep,-1,\0030,k}' as g from docs

@@ -329,7 +329,7 @@ SQLite doesn't enforce a `BOOLEAN` column, so it can hold 2, `'yes'` or a `BLOB`
 
 ### JSON
 
-SQLite has no JSON type, so a stored document is `TEXT`, typed `string`. JSON your query builds is typed from what you put in it, and comes back parsed:
+SQLite has no JSON type and no JSON Schema check, so a stored document is `TEXT`, typed `string`. JSON your query builds is typed from what you put in it, and comes back parsed:
 
 ```ts twoslash tab="main.ts"
 import orderSummaries from "./lite_order_summaries.sql";

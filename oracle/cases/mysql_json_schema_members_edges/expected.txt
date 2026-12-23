@@ -1,0 +1,69 @@
+aggregates.sql: one (lim: int32) -> { ks: json ('open' | 'closed')[]?, m: json { *: 'open' | 'closed' }?, mx: text?, o: json { a: (('pro' | 'free')[])? } }
+alias_levels.sql: many () -> { o: json { k: any }? }
+alias_levels2.sql: many () -> { v: json { x: { k: any }? } }
+alias_levels3.sql: many () -> { v: json { x: ({ k: 'open' | 'closed' })? } }
+all_of.sql: many () -> { k: text('b' | 'c'), j: json 'b' | 'c' }
+const_schema.sql: many () -> { k: text, j: json, o: json { k: any, u: string } }
+correlated_nofrom.sql: many () -> { v: json { x: ({ k: ('open' | 'closed')? })? }, k: text? }
+correlated_on.sql: many () -> { v: json { x: { k: any }? } }
+correlated_outer_nullable.sql: many () -> { v: json { x: ({ k: ('open' | 'closed')?, n: string? })? } }
+correlated_two_levels.sql: many () -> { v: json { x: ({ y: ({ k: ('open' | 'closed')?, m: any })? })? } }
+derived_in_subquery.sql: many () -> { v: json { x: { k: any }? } }
+derived_named_like_table.sql: many () -> { v: json { x: { k: any }? }, w: json { k: any } }
+derived_outer.sql: many () -> { k: text?, o: json? }
+derived_plain.sql: many () -> { k: text, o: json? }
+distinct_limit.sql: at_most_one () -> { k: text('open' | 'closed') }
+drafts.sql: many () -> { ak: text, az: text?, bk: text, ck: text('a' | 'b'), o: json { a: any, b: any, c: 'a' | 'b' } }
+escapes.sql: many () -> { k: text('' | ' a ' | 'null' | 'tab\there' | 'q"uote' | 'é' | '😀' | 'x\u{1}y' | 'back\\slash'), j: json '' | ' a ' | 'null' | 'tab	here' | 'q"uote' | 'é' | '😀' | 'xy' | 'back\slash', u: text('' | ' a ' | 'null' | 'tab\there' | 'q"uote' | 'é' | '😀' | 'x\u{1}y' | 'back\\slash'), o: json { k: '' | ' a ' | 'null' | 'tab	here' | 'q"uote' | 'é' | '😀' | 'xy' | 'back\slash' } }
+group_having.sql: many () -> { k: text('open' | 'closed'), o: json { k: 'open' | 'closed' } }
+group_key.sql: many () -> { k: text('open' | 'closed'), n: bigint }
+insert_select.sql: none () -> {  }
+json_null.sql: many () -> { j: json string?, u: text, o: json { j: string??, u: string }, a: json [string??] }
+json_table.sql: many () -> { o: json { k: any, j: string? }, k: text? }
+keyword_names.sql: many () -> { r: text('r'), e: text('e'), ty: text('t'), q: text('q'), i: text('i'), o: json { r: 'r', e: 'e' } }
+lateral.sql: many () -> { o: json { k: any, l: int32 }, k: text? }
+level0_read_in_level2.sql: many (m: int32) -> { o: json { y: ({ k: 'open' | 'closed' })?, n: int64 } }
+natural_joins.sql: many () -> { k: text?, o: json { k: any } }
+natural_left.sql: many () -> { k: text('open' | 'closed'), o: json { k: 'open' | 'closed' } }
+nested_join.sql: many () -> { k: text?, o: json { k: any } }
+no_type.sql: many () -> { k: text('a' | 'b')?, j: json 'a' | 'b'?, o: json { k: ('a' | 'b')?, j: ('a' | 'b')? } }
+not_reads.sql: many () -> { a: text, b: json?, c: json?, d: text?, e: boolean?, f: json ['open' | 'closed', string], g: text?, h: text?, i: text? }
+not_reads_in_doc.sql: many () -> { o: json { a: string, b: string?, c: string?, d: string?, e: string?, f: any } }
+one_of.sql: many () -> { k: text('a' | 'b')?, v: json { k: ('a' | 'b')?, j: ('a' | 'b')? } }
+optional_column.sql: many () -> { k: text('x' | 'y')?, j: json 'x' | 'y'?, o: json { k: ('x' | 'y')?, u: ('x' | 'y')? } }
+params.sql: many (p: varchar, k: text) -> { k: text('open' | 'closed'), o: json { k: 'open' | 'closed', p: string? } }
+path_escapes.sql: many () -> { k: text('open' | 'closed'), o: json { k: 'open' | 'closed' } }
+paths.sql: many () -> { p: text('pro' | 'free'), px: json?, ax: text?, nx: json?, kc: text?, e: json 'pro' | 'free', u: text('pro' | 'free'), dq: text('pro' | 'free'), se: text? }
+patterns.sql: many () -> { k: text, j: json 'x' | integer, z: text, kx: text?, other: text?, v: json { k: 'x' | integer, o: string? } }
+refs.sql: many () -> { k: text('a' | 'b'), v: json { k: 'a' | 'b' } }
+right_join_null.sql: many () -> { k: text('open' | 'closed')?, o: json { k: ('open' | 'closed')?, p: ('pro' | 'free')? } }
+right_join_preserved.sql: many () -> { k: text('open' | 'closed'), p: json 'pro' | 'free', o: json { k: 'open' | 'closed' } }
+rollup_key.sql: many () -> { k: text('open' | 'closed')?, n: bigint }
+rollup_key_json.sql: many () -> { p: json 'pro' | 'free'?, n: bigint }
+self_join.sql: many () -> { k: text('open' | 'closed'), kb: text('open' | 'closed')?, o: json { a: { plan: 'pro' | 'free', *: any }, b: ({ plan: 'pro' | 'free', *: any })? } }
+straight.sql: many () -> { k: text('open' | 'closed') }
+subquery_outer_unqualified.sql: many () -> { v: json { x: ({ k: 'open' | 'closed', n: string? })? } }
+subquery_outer_unqualified_nullable.sql: many () -> { v: json { x: ({ k: ('open' | 'closed')? })? } }
+subquery_shadow_unqualified.sql: many () -> { v: json { x: { k: any }? } }
+two_tables.sql: many () -> { ka: text('open' | 'closed'), kb: text('z')?, o: json { a: 'open' | 'closed', b: 'z'? } }
+union_arms.sql: many () -> { k: text?, o: json? }
+union_paren.sql: many () -> { k: text? }
+update_where.sql: none (k: text) -> {  }
+using_json_left.sql: many () -> { k: text('z'), o: json { k: 'z' } }
+using_json_right.sql: many () -> { k: text('open' | 'closed'), o: json { k: 'open' | 'closed' } }
+using_right.sql: many () -> { k: text('open' | 'closed')?, o: json { k: ('open' | 'closed')? } }
+view_outer.sql: many () -> { k: text?, s: json? }
+view_reads.sql: many () -> { k: text?, s: json?, o: json { k: string? } }
+where_keeps_nulls.sql: many () -> { k: text('open' | 'closed')?, o: json { k: ('open' | 'closed')? } }
+where_keeps_nulls2.sql: many () -> { k: text('open' | 'closed')?, o: json { k: ('open' | 'closed')? } }
+where_keeps_nulls3.sql: many () -> { k: text('open' | 'closed')?, o: json { k: ('open' | 'closed')? } }
+where_keeps_nulls4.sql: many () -> { k: text('open' | 'closed')?, o: json { k: ('open' | 'closed')? } }
+wildcard_after.sql: many () -> { k: text('open' | 'closed'), id: int, team: int, doc: json, opt: json? }
+wildcard_before.sql: many () -> { id: int, team: int, doc: json, opt: json?, k: text('open' | 'closed') }
+wildcards_mixed.sql: many () -> { id: int, team: int, doc: json, opt: json?, wa: int?, wb: text(≤65535 bytes, UTF-8)?, k: text?, xk: text?, xa: int?, xb: json? }
+wildcards_nullable_after.sql: many () -> { k: text('open' | 'closed'), wa: int?, wb: text(≤65535 bytes, UTF-8)?, o: json?, xa: int?, xb: json? }
+wildcards_two.sql: many () -> { wa: int?, wb: text(≤65535 bytes, UTF-8)?, k: text?, xa: int?, xb: json? }
+window_partition.sql: many () -> { o: json { k: 'open' | 'closed' }, r: bigint, k: text('open' | 'closed') }
+windows.sql: many () -> { k: text('open' | 'closed')?, o: json { k: ('open' | 'closed')?, c: int64? }, w: json { f: any, l: string? } }
+with_reads.sql: many () -> { k: text?, o: json { k: string? } }
+with_shadow_in_subquery.sql: many () -> { v: json { x: { k: any }? } }

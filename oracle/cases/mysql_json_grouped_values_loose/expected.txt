@@ -1,5 +1,5 @@
-a_nested_rowless_having.sql: one () -> { o: json { k: string }? }
-a_nested_rowless_sub.sql: one () -> { o: json { n: int64, s: { k: string, x: string? }? } }
+a_nested_rowless_having.sql: one () -> { o: json { k: string? }? }
+a_nested_rowless_sub.sql: one () -> { o: json { n: int64, s: { k: string?, x: string? }? } }
 a_nested_rowless_top.sql: one () -> { o: json? }
 a_nested_rowless_top_item.sql: one () -> { n: bigint, o: json? }
 agg_outer_row_bare.sql: one () -> { n: bigint, o: json? }
@@ -41,12 +41,12 @@ loose_sub_no_from_agg.sql: many () -> { id: int, o: json { x: string?, m: int32?
 loose_sub_outer_bare.sql: many () -> { o: json { nm: string, x: string?, c: int64 }? }
 loose_top_grouped_outer.sql: many () -> { o: json { k: string, c: int64 }? }
 loose_truth_beside_agg_no_group.sql: many () -> { o: json { t: (boolean | int64)?, b: (boolean | int64)?, n: int64 } }
-mid_having_agg.sql: one () -> { o: json { k: int32, c: int64 }? }
+mid_having_agg.sql: one () -> { o: json { k: int32?, c: int64 }? }
 mid_having_agg_expr.sql: one () -> { o: json { k: string?, c: int64 }? }
 multi_rollup.sql: many () -> { id: int | bigint?, o: json { t: string?, k: int32?, a: ({ p: int32?, u: int32? }?)[]?, i: { q: int32?, k2: int32?, pt: string? }? }? }
 nested_agg_mid_sub.sql: one () -> { o: json { m: any, t: string?, x: string? }? }
 nested_agg_top.sql: many () -> { o: json? }
-nested_two_rowless.sql: one () -> { o: json { n: int64, s: { c: int64, t: { k: string }? }? } }
+nested_two_rowless.sql: one () -> { o: json { n: int64, s: { c: int64, t: { k: string? }? }? } }
 over_corr_mid.sql: one () -> { o: json { n: int64, s: { c: int64, w: uint64 }? } }
 over_corr_plain_col_mid.sql: one () -> { o: json { n: int64, w: any } }
 over_corr_top.sql: one () -> { o: json? }
@@ -65,8 +65,11 @@ rollup_objectagg_gc.sql: many () -> { o: json { o: { *: int32 }?, g: string?, t:
 rollup_sub_loose.sql: one () -> { o: json { u: int32?, t: string? }? }
 rollup_truth.sql: many () -> { id: int | bigint?, o: json { t: (boolean | int64)?, c: int64? }? }
 rollup_ungrouped.sql: many () -> { id: int | bigint?, o: json { k: int32?, c: int64? }? }
-rowless_arrayagg_outer_mid.sql: one () -> { o: json { n: int64, s: { a: ({ k: string, p: int32 })[]? }? } }
+rowless_arrayagg_outer_mid.sql: one () -> { o: json { n: int64, s: { a: ({ k: string?, p: int32 })[]? }? } }
 rowless_arrayagg_outer_top.sql: one () -> { o: json? }
+rowless_hidden_table.sql: one () -> { o: json { n: int64, s: { k: string?, o: int32 }? } }
+rowless_inner_with.sql: one () -> { o: json { n: int64, s: { k: int32? }? } }
+rowless_lateral.sql: one () -> { o: json { n: int64, s: { k: int32?, p: int32 }? } }
 rowless_max_outer.sql: one () -> { o: json { n: int64, s: { m: string?, c: int64 }? } }
 rowless_qualified_case.sql: one () -> { o: json { n: int64, s: { c: int64, k: int32? }? } }
 rowless_sub_arrayagg_value.sql: one () -> { o: json { n: int64, s: int32[]? } }

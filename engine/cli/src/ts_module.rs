@@ -1024,6 +1024,47 @@ pub(crate) fn literal(value: &Value) -> String {
     }
 }
 
+/// A statement's text as its file has it, as the run time writes it (src/query.ts, `written`): a
+/// colon and the parameter's name for each placeholder, which is found by its form alone. `None`
+/// where a form found is no parameter's.
+fn written(sql: &str, order: &[&str]) -> Option<String> {
+    let mut text = String::with_capacity(sql.len());
+    let (mut rest, mut places) = (sql, 0_usize);
+    while let Some(at) = rest.find(['$', '@', '?']) {
+        let from = at + if rest[at..].starts_with("@p_") { 3 } else { 1 };
+        let digits = rest[from..].bytes().take_while(u8::is_ascii_digit).count();
+        let (end, place) = match rest.as_bytes()[at] {
+            b'?' => {
+                places += 1;
+                (at + 1, places)
+            }
+            mark if digits > 0 && (mark == b'$' || from == at + 3) => (from + digits, rest[from..from + digits].parse().ok()?),
+            _ => {
+                text.push_str(&rest[..=at]);
+                rest = &rest[at + 1..];
+                continue;
+            }
+        };
+        text.push_str(&rest[..at]);
+        text.push(':');
+        text.push_str(order.get(place.checked_sub(1)?)?);
+        rest = &rest[end..];
+    }
+    Some(text + rest)
+}
+
+/// What a module or a generated file passes `query(...)` after its statement for the file's own
+/// text: nothing where the run time writes it from the statement, with the line break most files end
+/// in, an empty string where it writes it without one, and else `raw`, an expression that holds it.
+pub(crate) fn raw_argument(m: &ModuleInput<'_>, raw: &str) -> String {
+    let order: Vec<&str> = items(&m.analysis["rewritten"]["order"]).iter().filter_map(Value::as_str).collect();
+    match written(&compiled_text(m.analysis), &order).as_deref().and_then(|text| m.raw.strip_prefix(text)) {
+        Some("\n") => String::new(),
+        Some("") => r#", """#.into(),
+        _ => format!(", {raw}"),
+    }
+}
+
 /// The full text of a bundler `.sql` module.
 pub(crate) fn module_code(m: &ModuleInput<'_>) -> String {
     let (statement, pieces) = module_statement(m, "sql", "", false);
@@ -1034,7 +1075,7 @@ pub(crate) fn module_code(m: &ModuleInput<'_>) -> String {
     lines.push(format!("export const sql = {};", js_string(&sql)));
     lines.push(if m.raw == sql { "export const raw = sql;".into() } else { format!("export const raw = {};", js_string(m.raw)) });
     lines.push(format!("export const params = {};", json!(m.params)));
-    lines.push(format!("export default /* @__PURE__ */ query({FORMAT}, {statement}{});", if m.raw == sql { "" } else { ", raw" }));
+    lines.push(format!("export default /* @__PURE__ */ query({FORMAT}, {statement}{});", raw_argument(m, "raw")));
     lines.push(String::new());
     lines.join("\n")
 }
@@ -1151,6 +1192,7 @@ pub(crate) fn handle_emit(request: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reylo_engine_core::lex;
 
     #[test]
     fn plans_and_types_every_union_in_json_union_plans_json_as_src_render_ts_does() {
@@ -1163,6 +1205,18 @@ mod tests {
             assert_eq!(json_numbers(&case["type"], dialect, decimal.as_deref()).unwrap_or(Value::Null), case["plan"], "{name}");
             assert_eq!(crate::typescript::render_type(&case["type"], dialect, &case["codecs"]), case["ts"].as_str().unwrap(), "{name}");
         }
+    }
+
+    #[test]
+    fn writes_a_files_text_back_from_the_statement_the_engine_sends() {
+        let sql = "select id from t where a = :id and b = :id and c = :org.id or d = :length";
+        for dialect in [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlite, Dialect::Sqlserver] {
+            let sent = lex::rewrite(sql, &lex::lex(sql, dialect).unwrap(), dialect.binds());
+            let order: Vec<&str> = sent.order.iter().map(String::as_str).collect();
+            assert_eq!(written(&sent.sql, &order).as_deref(), Some(sql), "{}: {}", dialect.name(), sent.sql);
+        }
+        assert_eq!(written("select '$' || '@p_' || $1", &["a"]).as_deref(), Some("select '$' || '@p_' || :a"));
+        assert_eq!(written("select '$2', $1", &["a"]), None);
     }
 
     #[test]

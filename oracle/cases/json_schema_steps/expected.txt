@@ -1,0 +1,10 @@
+arrows.sql: many () -> { first_kind: text(¬NUL, 'open' | 'closed'), last_id: jsonb integer, second_kind: text(¬NUL, 'open' | 'closed')?, count: jsonb integer, last: text(¬NUL), before_last: jsonb integer | 'a' | 'b' | string?, not_index: jsonb?, zero_key: jsonb integer }
+functions.sql: many () -> { kind: text(¬NUL, 'open' | 'closed'), last: jsonb integer | boolean, raw_kind: text(¬NUL, 'open' | 'closed'), raw_first: json string | integer, row: jsonb integer[] }
+in_constructor.sql: many () -> { o: jsonb { kind: 'open' | 'closed', cell: integer, last: string } }
+paths.sql: many () -> { kind: text(¬NUL, 'open' | 'closed'), cell: jsonb integer, flag: jsonb boolean?, minus: jsonb boolean?, first: jsonb integer, count: jsonb integer, nothing: jsonb? }
+raw_paths.sql: many () -> { dup: json?, kept: json integer, chained: json integer?, sibling: text(¬NUL)?, own: text(¬NUL), second: text(¬NUL)?, kind: text(¬NUL, 'open' | 'closed') }
+repeated_key.sql: many () -> { path: json?, path_text: text(¬NUL)?, arrows: json integer?, arrows_text: text(¬NUL)?, binary_path: jsonb integer? }
+scalars.sql: many () -> { name: jsonb string, note: text(¬NUL)?, note_json: jsonb string?, none: jsonb?, raw_name: json?, path_name: jsonb?, sub_name: jsonb? }
+subscripts.sql: many () -> { kind: jsonb 'open' | 'closed', cell: jsonb integer, count: jsonb integer, id: jsonb integer, tag: text(¬NUL)?, some_tags: text(¬NUL)?[]? }
+tested.sql: many () -> { second: jsonb { kind: 'open' | 'closed', id: integer, tags?: string[], *: any }, kind: text(¬NUL, 'open' | 'closed'), id: jsonb integer, o: jsonb { k: 'open' | 'closed', b: integer } }
+tested_inside.sql: many () -> { kind: text(¬NUL, 'open' | 'closed'), light: jsonb integer? }

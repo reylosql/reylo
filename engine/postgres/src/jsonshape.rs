@@ -2808,12 +2808,12 @@ fn leave_out(ty: &mut Type) {
 
 /// A document as `json[b]_strip_nulls` leaves it ([`Shape::Stripped`]): each object in it, at any
 /// depth, without its null keys. Two items of an array, or two alternatives, that differed only by
-/// such a key are alike now, and a value a JSON Schema describes may no longer keep to it.
+/// such a key are alike now, and an object a JSON Schema describes may no longer keep to it.
 fn strip(ty: &mut Type) {
     leave_out(ty);
     match &mut ty.kind {
         Kind::Array(array) => array.distinct = false,
-        Kind::Json(json) => json.schema = None,
+        Kind::Json(json) => json.schema = json.schema.take().filter(crate::schema_type::is_scalar),
         // One with a name is a type's own (`inet`), and holds no object.
         Kind::Union(union) if ty.label.is_none() => {
             let mut members = std::mem::take(&mut union.members);
@@ -4152,7 +4152,7 @@ mod tests {
     const BYTEA: u32 = 17;
 
     fn column(name: &str, type_oid: u32, type_name: &str, nullable: bool) -> DescribedColumn {
-        DescribedColumn { name: name.into(), type_oid, typmod: -1, type_name: type_name.into(), nullable, nullable_items: None, distinct_items: false, nested: None, values: None, document: None, non_finite: Default::default(), facts: Default::default(), whole_row: false, own_row: false }
+        DescribedColumn { name: name.into(), type_oid, typmod: -1, type_name: type_name.into(), nullable, nullable_items: None, distinct_items: false, nested: None, values: None, document: None, document_unsure: false, non_finite: Default::default(), facts: Default::default(), whole_row: false, own_row: false }
     }
 
     #[test]

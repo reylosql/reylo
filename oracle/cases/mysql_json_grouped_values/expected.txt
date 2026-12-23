@@ -1,5 +1,5 @@
-a_nested_rowless_grouped_inner.sql: one () -> { o: json { n: int64, s: { k: string, c: int64 }? } }
-a_nested_rowless_sub.sql: one () -> { o: json { n: int64, s: { k: string }? } }
+a_nested_rowless_grouped_inner.sql: one () -> { o: json { n: int64, s: { k: string?, c: int64 }? } }
+a_nested_rowless_sub.sql: one () -> { o: json { n: int64, s: { k: string? }? } }
 a_nested_rowless_top.sql: one () -> { o: json? }
 a_nested_rowless_two.sql: one () -> { o: json? }
 agg_outer_row_anyvalue.sql: one () -> { n: bigint, o: json? }
@@ -51,7 +51,7 @@ own_with_grouped_sub_on.sql: many () -> { id: int, o: json { m: int64?, a: int32
 r_arrayagg_outer_col.sql: many () -> { id: int | bigint?, o: json { a: ({ k: int32?, p: int32? }?)[] }? }
 r_arrayagg_outer_col_expr.sql: many () -> { id: int | bigint?, o: json { a: int64?[] }? }
 r_arrayagg_outer_col_ungrouped.sql: many () -> { id: int | bigint?, o: json { a: ({ k: int32?, p: int32? }?)[]? }? }
-r_arrayagg_rowless_outer_col.sql: one () -> { o: json { n: int64, a: ({ k: string, p: int32 })[]? } }
+r_arrayagg_rowless_outer_col.sql: one () -> { o: json { n: int64, a: ({ k: string?, p: int32 })[]? } }
 r_arrayagg_sub_in_arg.sql: many () -> { id: int | bigint?, o: json ({ k: int32? }?)[]? }
 r_cte_rollup_json.sql: many () -> { o: json? }
 r_derived_rollup_json.sql: many () -> { o: json? }
@@ -97,6 +97,9 @@ rollup_window_items.sql: many () -> { user_id: int | bigint?, w: json int32?[] }
 rollup_window_object.sql: many () -> { user_id: int | bigint?, w: json ({ u: int32? }?)[] }
 rowless_arrayagg_outer_item.sql: one () -> { n: bigint, o: json? }
 rowless_arrayagg_outer_top.sql: one () -> { o: json? }
+rowless_latest.sql: many () -> { id: int, o: json { total: int64, latest: { id: int32, title: string, up: string?, short: string?, by: string?, like: boolean }? } }
+rowless_latest_derived.sql: many () -> { id: int, o: json { total: int64, latest: { id: int32, title: string }?, recent: { id: int32, title: string }? } }
+rowless_latest_joined.sql: many () -> { id: int, o: json { total: int64, latest: { id: int32, title: string, by: string, reply: string?, author: string }? } }
 rowless_mid_one_row_sub.sql: one () -> { o: json { n: int64, s: { c: int64, k: string? }? } }
 rowless_strings.sql: one () -> { o: json { k: string?, c: string, a: int32[]? } }
 rowless_uncorrelated_sub.sql: one () -> { o: json? }

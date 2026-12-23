@@ -352,15 +352,65 @@ MySQL writes text in `utf16`, `utf16le`, `utf32`, or `ucs2` into JSON as its byt
 
 - `json_object('k', CONVERT(CONVERT('Ada' USING utf16) USING utf8mb4))` → `{ k: "Ada" }`
 
+**Values read from the column**
+
+A value read with `->`, `->>`, or `json_extract` is typed by the schema there. It's non-null where the schema requires each key:
+
+```sql
+-- Schema
+create table orders (
+  id bigint auto_increment primary key,
+  details json not null check (json_schema_valid('{
+    "type": "object",
+    "properties": {
+      "status": { "enum": ["open", "shipped"] },
+      "customer": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string" },
+          "plan": { "enum": ["free", "pro"] }
+        },
+        "required": ["name", "plan"],
+        "additionalProperties": false
+      }
+    },
+    "required": ["status", "customer"]
+  }', details))
+);
+```
+
+MySQL:
+
+```sql
+select details ->> '$.status' as status,
+  json_arrayagg(details -> '$.customer') as customers,
+  json_arrayagg(details ->> '$.customer.plan') as plans
+from orders
+group by details ->> '$.status'
+```
+
+```ts
+// Params
+void
+// Returns
+{
+  status: "open" | "shipped";
+  customers: { name: string; plan: "free" | "pro" }[];
+  plans: ("free" | "pro")[];
+}[]
+```
+
+A path takes plain keys such as `$.customer.plan`. An array index, a wildcard, or a quoted key gives `Json`, or `string` for `->>`.
+
 **Where a schema's type applies**
 
-A schema's type reaches the column when you select it straight from its table, and inside `json_object`, `json_array`, `json_arrayagg`, or `json_objectagg`. Anywhere else, such as through a subquery or in an expression, it's `Json`.
+A schema's type reaches the column and the values read from it when you select them straight from its table, and inside `json_object`, `json_array`, `json_arrayagg`, or `json_objectagg`. Anywhere else, such as through a subquery or in an expression, it's `Json`.
 
 MySQL:
 
 ```sql
 select json_object('p', payload) as wrapped,
-  json_extract(payload, '$.x') as x
+  json_set(payload, '$.seen', true) as marked
 from events
 ```
 
@@ -368,7 +418,7 @@ from events
 // Params
 void
 // Returns
-{ wrapped: { p: { x: number; code?: string } }; x: Json }[]
+{ wrapped: { p: { x: number; code?: string } }; marked: Json }[]
 ```
 
 **An empty array or object as a default**

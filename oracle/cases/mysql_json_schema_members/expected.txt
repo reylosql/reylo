@@ -1,0 +1,23 @@
+aggregated.sql: one () -> { customers: json ({ plan: 'pro' | 'free', id: integer, prefs?: boolean[] })[]?, kinds: json ('open' | 'closed' | 'pending')[]? }
+arrow.sql: many () -> { kind: json 'open' | 'closed' | 'pending', customer: json { plan: 'pro' | 'free', id: integer, prefs?: boolean[] }, plan: json 'pro' | 'free', cost: json number?, visible: json boolean }
+built.sql: many () -> { o: json { kind: 'open' | 'closed' | 'pending', text: 'open' | 'closed' | 'pending', customer: { plan: 'pro' | 'free', id: integer, prefs?: boolean[] }, empty: null, label: string??, n: int64 }, t: json [boolean, 'pro' | 'free'] }
+choice.sql: many () -> { o: json { v: 'open' | 'closed' | 'pending', c: 'pro' | 'free' } | { w: boolean }, kept: json { x: 'open' | 'closed' | 'pending' } }
+choice_undone.sql: many () -> { discarded: json?, kept: json { x: string? } }
+choice_undone_beside.sql: many () -> { discarded: json?, kept: json { x: 'pro' | 'free', n: int32 } }
+coalesce_unread.sql: many () -> { o: json { v: int32 }, kept: json { x: string?, p: 'pro' | 'free' } }
+coalesced.sql: many () -> { o: json { k: ('open' | 'closed')? } | { p: 'pro' | 'free' } }
+derived.sql: many () -> { kind: text? }
+extract.sql: at_most_one (id: int32) -> { kind: json 'open' | 'closed' | 'pending', id: json integer }
+grouped.sql: many () -> { customers: json ({ plan: 'pro' | 'free', id: integer, prefs?: boolean[] })[], kind: text('open' | 'closed' | 'pending') }
+nulls.sql: many () -> { blank: json null, blank_text: text, label: json string??, label_text: text?, item: json { sku: integer, *: any }??, sku: json integer? }
+outer_join.sql: many () -> { kind: json 'open' | 'closed' | 'pending'?, o: json { k: ('open' | 'closed' | 'pending')? } }
+rollup.sql: many () -> { kind: text('open' | 'closed' | 'pending')?, k: json 'open' | 'closed' | 'pending'?, n: bigint }
+shadowed.sql: many () -> { o: json { k: any }? }
+subquery.sql: many () -> { o: json { own: ({ k: any, outer: 'open' | 'closed' | 'pending' })? } }
+twice.sql: many () -> { kind: text?, other_case: json?, tag: json?, every: json? }
+unchecked.sql: many () -> { kind: json?, o: json { k: string? } }
+union_schema.sql: many () -> { kind: json 'open' | 'closed'?, id: json string | integer?, kind_text: text('open' | 'closed')?, o: json { c: ({ id: string, *: any } | { id?: integer, *: any })? } }
+unlisted.sql: many () -> { maybe_text: text?, maybe: json 'a' | null?, digits_text: text?, cost_text: text?, customer_text: text }
+unquoted.sql: many () -> { kind: text('open' | 'closed' | 'pending'), plan: text('pro' | 'free'), again: text('open' | 'closed' | 'pending'), words: text('it''s' | 'a\\b' | 'café')? }
+view.sql: many () -> { kind: json?, moved: text? }
+with_query.sql: many () -> { kind: json? }

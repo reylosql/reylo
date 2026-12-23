@@ -19,3 +19,4 @@ lateral.sql 160000
 params.sql 160000
 beside_shadowed_alias.sql 160000
 beside_merge.sql 170000
+checked_read.sql 160000
