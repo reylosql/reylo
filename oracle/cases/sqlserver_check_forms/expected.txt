@@ -14,9 +14,9 @@ either_branch.sql: many () -> { radius: int?, side: int? }
 free_branch.sql: many () -> { radius: int?, side: int? }
 in_expression.sql: many () -> { at: varchar(≤20 bytes, windows-1252) }
 inactive.sql: many () -> { note: varchar(≤20 bytes, windows-1252)?, reason: varchar(≤20 bytes, windows-1252) }
-joined.sql: many () -> { published_at: varchar(≤20 bytes, windows-1252)?, name: varchar(≤20 bytes, windows-1252)? }
+joined.sql: many () -> { published_at: varchar(≤20 bytes, windows-1252), name: varchar(≤20 bytes, windows-1252)? }
 left_join.sql: many () -> { published_at: varchar(≤20 bytes, windows-1252)? }
-left_join_where.sql: many () -> { published_at: varchar(≤20 bytes, windows-1252)? }
+left_join_where.sql: many () -> { published_at: varchar(≤20 bytes, windows-1252) }
 listed.sql: many () -> { published_at: varchar(≤20 bytes, windows-1252) }
 no_email.sql: many () -> { phone: varchar(≤20 bytes, windows-1252) }
 not_a_branch.sql: many () -> { radius: int?, side: int? }

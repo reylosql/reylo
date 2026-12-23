@@ -953,22 +953,21 @@ mod tests {
         // Every request for keys, as the tables each names.
         let keys = || asked.borrow_mut().drain(..).filter(|(sql, _)| sql.contains("sys.index_columns")).map(|(_, names)| names).collect::<Vec<_>>();
         assert_eq!(keys(), [[json!("tokens")]]);
-        // A join's tables are asked of together, where their keys may bound it, and their CHECKs hold
-        // no column of its rows.
-        for (sql, names, cardinality) in [
-            ("select t.name from tokens t join dbo.tokens u on u.id = t.id where t.kind = 'service' and t.id = 1", vec![vec![json!("tokens"), json!("dbo.tokens")]], Cardinality::AtMostOne),
-            ("select t.name from tokens u left join tokens t on t.id = u.id and t.kind = 'service' where u.id = 1", vec![vec![json!("tokens"), json!("tokens")]], Cardinality::AtMostOne),
-            ("select t.name from tokens t join tokens u on u.id = t.id where t.kind = 'service'", vec![vec![json!("tokens"), json!("tokens")]], Cardinality::Many),
+        // A join's tables are asked of together, where their keys may bound it, and their CHECKs come
+        // with the keys: of a table whose row is there, and none where nothing was asked.
+        for (sql, names, cardinality, nullable) in [
+            ("select t.name from tokens t join dbo.tokens u on u.id = t.id where t.kind = 'service' and t.id = 1", vec![vec![json!("tokens"), json!("dbo.tokens")]], Cardinality::AtMostOne, false),
+            ("select t.name from tokens u left join tokens t on t.id = u.id and t.kind = 'service' where u.id = 1", vec![vec![json!("tokens"), json!("tokens")]], Cardinality::AtMostOne, true),
+            ("select t.name from tokens t join tokens u on u.id = t.id where t.kind = 'service'", vec![vec![json!("tokens"), json!("tokens")]], Cardinality::Many, false),
             // Nothing equals a value, and a TOP 1 bounds the rest.
-            ("select t.name from tokens t join tokens u on u.id = t.id where t.id > 1", vec![], Cardinality::Many),
-            ("select top 1 t.name from tokens t join tokens u on u.id = t.id where t.id = 1", vec![], Cardinality::AtMostOne),
-            ("select name from tokens", vec![], Cardinality::Many),
-            ("update tokens set name = null output inserted.name where id = 1", vec![vec![json!("tokens")]], Cardinality::AtMostOne),
-            ("update tokens set name = null where id = 1", vec![], Cardinality::Many),
+            ("select t.name from tokens t join tokens u on u.id = t.id where t.id > 1", vec![], Cardinality::Many, true),
+            ("select top 1 t.name from tokens t join tokens u on u.id = t.id where t.id = 1", vec![], Cardinality::AtMostOne, true),
+            ("select name from tokens", vec![], Cardinality::Many, true),
+            ("update tokens set name = null output inserted.name where id = 1", vec![vec![json!("tokens")]], Cardinality::AtMostOne, true),
+            ("update tokens set name = null where id = 1", vec![], Cardinality::Many, true),
         ] {
             let a = analyzed(sql, &answer);
-            assert!(a.columns[0].nullable, "{sql}");
-            assert_eq!((a.cardinality, keys()), (cardinality, names), "{sql}");
+            assert_eq!((a.columns[0].nullable, a.cardinality, keys()), (nullable, cardinality, names), "{sql}");
         }
         // Keys the server refuses to tell bound nothing.
         let refused = analyzed("select t.name from tokens t join tokens u on u.id = t.id where t.id = 1", &|sql, params| if sql == FIRST_RESULT_SET { answer(sql, params) } else { Err(crate::api::DbError { message: "permission denied".into(), code: Some("229".into()), position: None }) });
