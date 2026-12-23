@@ -9,7 +9,7 @@ import { docComment } from "./doc-comment.ts";
 import { NO_PARAMS, UNTYPED } from "./query-module.ts";
 import type { Codecs } from "./codecs.ts";
 import { analysisWithBases, analysisWithNestedArrays } from "./engine-type.ts";
-import { ident, lastOfEachName, orNull, renderParamType, renderType } from "./render.ts";
+import { ident, idType, lastOfEachName, orNull, renderParamType, renderType } from "./render.ts";
 
 type Placeholder = Lexed["placeholders"][number];
 
@@ -159,7 +159,14 @@ export function placeholdersOf(analysis: Pick<Analysis, "rewritten">, dialect: D
 export type ModuleOptions = { strictParams?: boolean; codecs?: Codecs; allowNestedArrays?: boolean; brandIds?: boolean };
 
 function withIdentity(slot: { identity?: string }, type: string, brandIds: boolean): string {
-  return !brandIds || slot.identity === undefined ? type : `Id<${type}, ${JSON.stringify(slot.identity)}>`;
+  return !brandIds || slot.identity === undefined ? type : idType(type, slot.identity);
+}
+
+/** In `key = any(:ids)` the key identifies the elements, not the array. */
+function paramSlotType(q: Analysis["params"][number], dialect: Dialect, codecs: Codecs, brandIds: boolean): string {
+  const list = dialect === "postgres" && q.type.kind === "array";
+  const type = renderParamType(q.type, dialect, false, q.members, codecs, list && brandIds ? q.identity : undefined);
+  return list ? type : withIdentity(q, type, brandIds);
 }
 
 /**
@@ -184,14 +191,15 @@ export function moduleTypes(sql: string, written: Analysis, dialect: Dialect, le
   if (dialect === "postgres" && analysis.kind === undefined) return { diagnostics, params: "unknown", row: "unknown", cardinality, names, queryError: queryErrorType(dialect, undefined) };
   // A family the project file's `js.codecs` gives another type is that type (src/codecs.ts).
   const kept = lastOfEachName(analysis.columns);
-  const columns = kept.map((c) => {
+  const columnType = (c: Analysis["columns"][number]) => {
     const type = withIdentity(c, renderType(c.type, dialect, codecs), brandIds);
-    return [`${ident(c.name)}: ${c.nullable ? orNull(type) : type}`, c.comment] as const;
-  });
+    return c.nullable ? orNull(type) : type;
+  };
+  const columns = kept.map((c) => [`${ident(c.name)}: ${columnType(c)}`, c.comment] as const);
   const row = analysis.value || !columns.length ? undefined : objectTypeAt(columns);
   // A parameter is typed from its context (a column it is compared with or written to, a CAST);
   // one no context types is `unknown`.
-  const typed = analysis.params.map((q) => [q.name, paramType(q, withIdentity(q, renderParamType(q.type, dialect, false, q.members, codecs), brandIds)), q.comment] as const);
+  const typed = analysis.params.map((q) => [q.name, paramType(q, paramSlotType(q, dialect, codecs, brandIds)), q.comment] as const);
   // A parameter that takes null may be left out, which binds NULL; so may one the engine says the
   // caller may leave out, a typed JSON parameter whose schema has a `default`.
   const optional = new Set(analysis.params.filter((q) => q.nullable || q.optional).map((q) => q.name));
@@ -201,7 +209,7 @@ export function moduleTypes(sql: string, written: Analysis, dialect: Dialect, le
     diagnostics,
     params: paramTypes.length ? objectType(paramTypes) : NO_PARAMS,
     // A statement whose one column has no name gives that column's values, with no key to document.
-    row: analysis.value ? (analysis.columns[0]!.nullable ? orNull(renderType(analysis.columns[0]!.type, dialect, codecs)) : renderType(analysis.columns[0]!.type, dialect, codecs)) : (row?.text ?? "never"),
+    row: analysis.value ? columnType(analysis.columns[0]!) : (row?.text ?? "never"),
     keys: row?.at.map((start, i) => ({ name: kept[i]!.name, column: analysis.columns.indexOf(kept[i]!), start, length: ident(kept[i]!.name).length, field: row.end[i]! - start })),
     cardinality,
     names,

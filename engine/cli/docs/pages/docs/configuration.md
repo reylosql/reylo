@@ -241,7 +241,7 @@ dir: db
 
 ## `js.brand_ids`
 
-By default, TypeScript distinguishes [Postgres IDs](https://reylo.dev/docs/postgres#ids) by their primary key.
+TypeScript distinguishes primary-key IDs by default. That applies to [Postgres](https://reylo.dev/docs/postgres#ids), [MySQL](https://reylo.dev/docs/mysql#ids), [SQLite](https://reylo.dev/docs/sqlite#ids) and [SQL Server](https://reylo.dev/docs/sqlserver#ids).
 
 To use plain types for both parameters and results:
 

@@ -121,7 +121,7 @@ test("analyze prints each statement's parameters and what .run() resolves to wit
     [
       "// q/broken.sql\ntype Params = unknown;\ntype Returns = unknown;\n",
       "// q/count.sql\ntype Returns = { n: number };\n",
-      "// q/get_user.sql\ntype Params = { id: number };\ntype Returns = { id: number; name: string; email: string | null } | null;\n",
+      '// q/get_user.sql\ntype Id<T, K extends string> = T & { readonly "~reylo:id"?: K };\ntype Params = { id: Id<number, "main.users.id"> };\ntype Returns = { id: Id<number, "main.users.id">; name: string; email: string | null } | null;\n',
     ].join("\n"),
   );
   new DatabaseSync(join(root, "app.db")).exec("create table docs (body blob not null, at datetime not null)");
@@ -206,8 +206,9 @@ test("analyze reads a workspace package's file with that package's project, as t
   const typed = (args: string[], env: Record<string, string> = {}) => spawnSync(nativeBinary(), ["analyze", "--format", "typescript", ...args], { cwd: root, env: { ...inherited(), ...env }, encoding: "utf8" });
   const fromRoot = typed(["packages", "q"]);
   assert.equal(fromRoot.status, 0, fromRoot.stderr);
-  assert.equal(fromRoot.stdout, "// packages/app/q/members.sql\ntype Returns = { id: number; photo: string }[];\n\n// q/get_user.sql\ntype Params = { id: number };\ntype Returns = { name: string } | null;\n");
-  assert.equal(spawnSync(nativeBinary(), ["analyze", "--format", "typescript", "q/members.sql"], { cwd: app, env: inherited(), encoding: "utf8" }).stdout, "type Returns = { id: number; photo: string }[];\n");
+  const id = 'type Id<T, K extends string> = T & { readonly "~reylo:id"?: K };\n';
+  assert.equal(fromRoot.stdout, `// packages/app/q/members.sql\n${id}type Returns = { id: Id<number, "main.members.id">; photo: string }[];\n\n// q/get_user.sql\n${id}type Params = { id: Id<number, "main.users.id"> };\ntype Returns = { name: string } | null;\n`);
+  assert.equal(spawnSync(nativeBinary(), ["analyze", "--format", "typescript", "q/members.sql"], { cwd: app, env: inherited(), encoding: "utf8" }).stdout, `${id}type Returns = { id: Id<number, "main.members.id">; photo: string }[];\n`);
   // A statement of no file takes the working directory's project, and REYLO_CONFIG names one for every statement.
   assert.match(typed(["--sql", "select id from members"]).stderr, /no such table: members/);
   assert.match(typed(["packages/app/q/members.sql"], { REYLO_CONFIG: ".reylo.yaml" }).stderr, /no such table: members/);

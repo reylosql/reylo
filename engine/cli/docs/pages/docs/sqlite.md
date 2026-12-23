@@ -133,7 +133,7 @@ from orders
 void
 // Returns
 {
-  id: number;
+  id: Id<number, "main.orders.id">;
   total_cents: number;
   receipt: Uint8Array | null;
 }[]
@@ -194,7 +194,7 @@ import userOrders from "./lite_user_orders.sql";
 
 const rows = await userOrders.run(db);
 //    ^? const rows: {
-//           id: number;
+//           id: Id<number, "main.users.id">;
 //           github_id: bigint | null;
 //           orders: number;
 //       }[]
@@ -233,6 +233,32 @@ An integer written in the query past 2^53 comes back as a `bigint`. A value comp
 - `9007199254740993` → `9007199254740993n`
 - `github_id + 0` → `throws TypeError`
 - `cast(9007199254740993 as text)` → `"9007199254740993"`
+
+### IDs
+
+In TypeScript, an unambiguous foreign key takes the ID type of its primary key:
+
+`main.ts`:
+
+```ts
+import orders from "./lite_orders_by_user.sql";
+
+const rows = await orders.run(db, { user: 42 });
+//    ^? const rows: {
+//           id: Id<number, "main.orders.id">;
+//           user_id: Id<number, "main.users.id">;
+//       }[]
+```
+
+`lite_orders_by_user.sql`:
+
+```sql
+select id, user_id from orders where user_id = :user
+```
+
+Reylo distinguishes single-column primary keys with integer or text affinity. Each key is named `main.table.column`. Direct comparisons and write bindings carry the key's ID type too.
+
+You can pass a plain value or an ID of the right type. Composite and alternate unique keys keep plain types. So do casts, expressions, and views. Widening an ID to a plain primitive loses the distinction. To turn off the check for a project, set [`js.brand_ids`](https://reylo.dev/docs/configuration#jsbrand_ids) to `false`.
 
 ### Decimals
 
@@ -285,7 +311,7 @@ import userFlags from "./lite_user_flags.sql";
 
 const rows = await userFlags.run(db);
 //    ^? const rows: {
-//           id: number;
+//           id: Id<number, "main.users.id">;
 //           active: boolean;
 //           starts_with_a: boolean;
 //       }[]
@@ -565,7 +591,7 @@ where name = coalesce(:name::nullable(text), name)
 // Params
 { name?: string | null }
 // Returns
-{ id: number; name: string }[]
+{ id: Id<number, "main.users.id">; name: string }[]
 ```
 
 **Written to a nullable column**
@@ -582,7 +608,7 @@ values (:user_id, :total_cents, :ships_on)
 ```ts
 // Params
 {
-  user_id: number;
+  user_id: Id<number, "main.users.id">;
   total_cents: number;
   ships_on?: string | null;
 }

@@ -151,6 +151,25 @@ When an expression's type depends on the value you pass, it's typed as every typ
 
 </Pairs>
 
+### IDs
+
+In TypeScript, an unambiguous foreign key takes the ID type of its primary key:
+
+```ts twoslash tab="main.ts"
+import orders from "./my_orders_by_user.sql";
+
+const rows = await orders.run(db, { user: 42 });
+//    ^?
+```
+
+```sql tab="my_orders_by_user.sql" dialect="mysql"
+select id, user_id from orders where user_id = :user
+```
+
+Reylo distinguishes single-column integer, `char`, and `varchar` primary keys. Boolean `tinyint(1)` keys stay plain. Each key is named `table.column` in the current database. Direct comparisons and write bindings carry the key's ID type too.
+
+You can pass a plain value or an ID of the right type. Composite and alternate unique keys keep plain types. So do casts, expressions, and views. Widening an ID to a plain primitive loses the distinction. To turn off the check for a project, set [`js.brand_ids`](/docs/configuration#jsbrand_ids) to `false`.
+
 ### Decimals
 
 A `DECIMAL` comes back as its exact text, keeping the column's scale. So do `SUM(…)`, `AVG(…)` and division, since MySQL computes them as `DECIMAL`: `sum(total)` returns `"19.75"`, and `id / 2` returns `"0.5000"`.

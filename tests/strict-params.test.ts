@@ -85,7 +85,7 @@ test("SQLite: a parameter as a whole sort or group key is error reylo17 at the p
   const why = "since a parameter is a value and not a column's name; choose the column with";
   assert.deepEqual(out["sorted.sql"]!.diagnostics, [{ messageText: `order by :sort sorts every row by the same value, ${why} case :sort when 'name' then name end`, start: sorted.indexOf(":sort"), length: ":sort::text".length, code: 17 }]);
   assert.match(out["sorted.sql"]!.text, /export type Params = \{ sort: string \}/);
-  assert.match(out["sorted.sql"]!.text, /export type Row = \{ id: number; name: string \}/);
+  assert.match(out["sorted.sql"]!.text, /export type Row = \{ id: Id<number, "main\.users\.id">; name: string \}/);
   // A parameter nothing else types stays unknown with no second error: the key is the one to fix.
   assert.deepEqual(out["grouped.sql"]!.diagnostics.map((d) => [d.code, d.start, d.messageText]), [[17, grouped.indexOf(":g"), `group by :g puts every row in one group, ${why} case :g when 'name' then name end`]]);
   assert.match(out["grouped.sql"]!.text, /export type Row = \{ n: number \}/);

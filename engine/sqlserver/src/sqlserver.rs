@@ -37,10 +37,10 @@ pub const DATABASE_CODE_PAGE: &str = "select convert(int, collationproperty(conv
 
 /// The first result set's columns, given the parameters' declarations (`@P2`, NULL for none), in
 /// browse mode, which names each column's source and adds the source's hidden key columns. A
-/// statement the server refuses is one row with its error in the last two columns, not an error.
+/// statement the server refuses is one row with its error in columns 13 and 14, not an error.
 /// A CLR type's `system_type_name` may be NULL, where its own name stands in (`geography`).
-pub const FIRST_RESULT_SET: &str = "select is_hidden, column_ordinal, name, is_nullable, coalesce(system_type_name, user_type_name), max_length, precision, scale, convert(int, collationproperty(collation_name, 'CodePage')), \
-    source_schema, source_table, source_column, is_part_of_unique_key, error_number, error_message \
+pub const FIRST_RESULT_SET: &str = "select is_hidden, column_ordinal, name, is_nullable, coalesce(system_type_name, user_type_name) as type_name, max_length, precision, scale, convert(int, collationproperty(collation_name, 'CodePage')) as code_page, \
+    source_schema, source_table, source_column, is_part_of_unique_key, error_number, error_message, source_server, source_database \
     from sys.dm_exec_describe_first_result_set(@P1, @P2, 1) order by column_ordinal";
 
 /// One column of the first result set, as [`FIRST_RESULT_SET`] reads it.
@@ -145,9 +145,13 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     let mut unchanged = !wider.is_empty();
     // Compare every describe the result depends on, including the values inside a JSON
     // document: its outer column stays nvarchar(max) even when a field's type changes.
+    let mut ids = crate::ids::keys(statements.as_deref(), !rewritten.order.is_empty());
     let mut describe = |sql: &str| {
         let ask = |params: Value| host.query(FIRST_RESULT_SET, vec![json!(sql), params], Scope::Statement);
-        let result = ask(declared.clone());
+        let result = match ids.as_mut().filter(|_| sql == rewritten.sql) {
+            Some(keys) => keys.describe(host, sql, declared.clone()),
+            None => ask(declared.clone()),
+        };
         let others: Vec<_> = wider.iter().map(|d| ask(json!(d))).collect();
         let result = result?;
         for other in others {
@@ -296,6 +300,9 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         does: None,
         places: Default::default(),
     };
+    if let Some(ids) = ids {
+        ids.apply(&mut analysis, &rows);
+    }
     crate::analysis::names(sql, Dialect::Sqlserver, &mut analysis, targets.as_deref(), &|_| None);
     Some(analysis)
 }
@@ -721,6 +728,63 @@ mod tests {
     }
 
     #[test]
+    fn a_browse_origin_needs_the_same_database_table_and_primary_key() {
+        let local = "select x.id as person from dbo.people x where x.id = :p";
+        for (sql, server, database, table, identity) in [
+            (local, None, Some("app"), "people", Some("dbo.people.id")),
+            (local, None, Some("other"), "people", None),
+            (local, Some("remote"), Some("app"), "people", None),
+            (local, None, None, "people", None),
+            (local, None, Some("app"), "People", None),
+            ("select cast(id as int) as person from people", None, Some("app"), "people", None),
+            ("select id from other.dbo.people", None, Some("other"), "people", None),
+            ("select id from remote.app.dbo.people", Some("remote"), Some("app"), "people", None),
+        ] {
+            let a = analyzed(sql, &|q, args| {
+                if q.contains(FIRST_RESULT_SET) {
+                    let mut c = column("person", false, "int", 4, 10, 0);
+                    c[9..13].clone_from_slice(&[json!("dbo"), json!(table), json!("id"), json!(true)]);
+                    c.extend([json!(server), json!(database)]);
+                    if args.len() == 2 {
+                        return Ok(vec![c]);
+                    }
+                    assert!(!sql.contains("other.") && !sql.contains("remote."));
+                    assert_eq!(args[2..], [json!("[dbo].[people]")]);
+                    let mut key = vec![Value::Null; 17];
+                    key.extend([json!(0), json!("app"), json!("dbo"), json!("people"), json!("id"), json!("int"), json!("dbo"), json!("people"), json!("id")]);
+                    return Ok(vec![c, key]);
+                }
+                if q == UNDECLARED {
+                    return Ok(vec![vec![json!(1), json!("@p_1"), json!(56), json!("int"), json!(4), json!(10), json!(0)]]);
+                }
+                Ok(vec![])
+            });
+            assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
+            assert_eq!(a.columns[0].identity.as_deref(), identity, "{sql}");
+        }
+    }
+
+    #[test]
+    fn all_id_sources_come_with_the_one_describe() {
+        for (sql, names) in [
+            ("select 1 from a cross join b", vec![]),
+            ("select x.id from people x", vec!["[people]"]),
+            ("select a.id from a join dbo.b b on b.id = a.owner", vec!["[a]", "[dbo].[b]"]),
+            ("select id from people for system_time as of '2025-01-01'", vec![]),
+            ("delete from people output deleted.id", vec!["[people]"]),
+        ] {
+            let asked = std::cell::Cell::new(0);
+            analyzed(sql, &|q, args| {
+                assert!(q.contains(FIRST_RESULT_SET), "{q}");
+                assert_eq!(args[2..], names, "{sql}");
+                asked.set(asked.get() + 1);
+                Ok(vec![column("id", false, "int", 4, 10, 0)])
+            });
+            assert_eq!(asked.get(), 1, "{sql}");
+        }
+    }
+
+    #[test]
     fn comparing_all_max_cannot_clear_two_independent_bindings() {
         let text = Some(Described { name: "varchar(30)".into(), max_length: 30, precision: 0, scale: 0, code_page: 1252 });
         let id = Some(Described { name: "int".into(), max_length: 4, precision: 10, scale: 0, code_page: 0 });
@@ -735,7 +799,7 @@ mod tests {
                 assert_eq!(params, [json!("select id, name from users where id = @p_1")]);
                 return Ok(vec![vec![json!(1), json!("@p_1"), json!(56), json!("int"), json!(4), json!(10), json!(0)]]);
             }
-            if sql == FIRST_RESULT_SET {
+            if sql.contains(FIRST_RESULT_SET) {
                 assert_eq!(params[1], json!("@p_1 int"));
                 return Ok(vec![column("id", false, "int", 4, 10, 0), column("name", true, "nvarchar(50)", 100, 0, 0)]);
             }
@@ -756,7 +820,7 @@ mod tests {
                 if query == crate::cardinality::UNIQUE_KEYS {
                     return Ok(vec![vec![json!(1), json!("id"), json!("int"), Value::Null]]);
                 }
-                if query == FIRST_RESULT_SET {
+                if query.contains(FIRST_RESULT_SET) {
                     return Ok(vec![column("id", true, "int", 4, 10, 0), column("n", true, "int", 4, 10, 0)]);
                 }
                 Ok(vec![])
@@ -877,7 +941,7 @@ mod tests {
                 if query == UNDECLARED {
                     return Ok(params.iter().enumerate().map(|(i, (ty, length))| vec![json!(i + 1), json!(format!("@p_{}", i + 1)), json!(0), json!(ty), json!(length), json!(0), json!(0)]).collect());
                 }
-                if query != FIRST_RESULT_SET {
+                if !query.contains(FIRST_RESULT_SET) {
                     return Ok(vec![]);
                 }
                 let text = args[0].as_str().unwrap();

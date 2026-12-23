@@ -278,11 +278,17 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
                 continue;
             }
         }
+        // The key belongs to the whole statement where the database types every use as one; where
+        // it types each apart, it is the one every use takes on its own, and none where any use
+        // takes none or another.
+        let identity = match typing {
+            Typing::Shared(_) => param.identity.clone(),
+            Typing::Apart => typed.first().and_then(|(_, p)| p.identity.clone()).filter(|key| typed.len() == uses.len() && typed.iter().all(|(_, p)| p.identity.as_ref() == Some(key))),
+        };
         // The narrowest use's parameter, with what any use adds: the comment of a column it is
-        // written to, and the cast.
-        // The key and the declaration the server saw belong to the whole
-        // statement, not the narrowest use.
-        let mut taken = Param { ty, identity: param.identity.clone(), bind_length: param.bind_length, ..narrowest.clone() };
+        // written to, and the cast. The declaration the server saw belongs to the whole statement,
+        // not the narrowest use.
+        let mut taken = Param { ty, identity, bind_length: param.bind_length, ..narrowest.clone() };
         taken.nullable = typed.iter().all(|(_, p)| p.nullable);
         for (_, p) in &typed {
             taken.comment = taken.comment.or_else(|| p.comment.clone());

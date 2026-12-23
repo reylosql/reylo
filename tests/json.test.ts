@@ -522,7 +522,7 @@ test("MySQL: a DECIMAL inside JSON is its exact digits, a string, as a DECIMAL c
   const window = `select json_object('amount', amount, 'total', sum(amount) over w) as doc from prices where id = 1 window w as (order by id)\n`;
   try {
     const declared = await declarations(root, { "doc.sql": doc });
-    assert.deepEqual(types(declared["doc.sql"]!).slice(-1), ["export type Row = { id: number; doc: { amount: string; total: string | null }; amounts: string[] | null };"]);
+    assert.deepEqual(types(declared["doc.sql"]!).slice(-1), ['export type Row = { id: Id<number, "prices.id">; doc: { amount: string; total: string | null }; amounts: string[] | null };']);
     await closeSessions();
     const read = await built(root, "doc", doc);
     const amounts = ["1.23456789012345678901", "0.00000000000000000000"];

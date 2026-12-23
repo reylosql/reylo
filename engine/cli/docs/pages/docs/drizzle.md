@@ -146,14 +146,14 @@ const db = drizzle("app.db");
 const user = db.transaction((tx) => {
   return createUser.runSync(tx, { id: "u_1", email: "ada@example.com" });
   //     ^? const createUser: Query<{
-  //            id: string;
+  //            id: Id<string, "main.users.id">;
   //            email: string;
   //        }, {
-  //            id: string;
+  //            id: Id<string, "main.users.id">;
   //            email: string;
   //            active: boolean;
   //        }, "one", "sqlite", QueryError> & {
-  //            readonly $id: Column<"id", string>;
+  //            readonly $id: Column<"id", Id<string, "main.users.id">>;
   //            readonly $email: Column<"email", string>;
   //            readonly $active: Column<"active", boolean>;
   //        } & {

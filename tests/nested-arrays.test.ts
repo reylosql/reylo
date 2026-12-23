@@ -104,3 +104,25 @@ test("a Postgres array parameter is typed with one dimension by default, and at 
   const column = { ...analysis, columns: [{ name: "docs", nullable: false, type: { kind: "array", label: "_jsonb", element: { nullable: true, type: { kind: "json", label: "jsonb" } } } }] } as unknown as Analysis;
   assert.match(moduleTypes("", column, "postgres", undefined, { allowNestedArrays: true }).row, /docs: Json\[\]/);
 });
+
+test("a list of IDs marks each element with its key, at any depth, optional or not, and unmarked under brand_ids: false", () => {
+  const int = (bits: number, label: string) => ({ kind: "integer", bits, label });
+  const arrayOf = (label: string, type: object) => ({ kind: "array", label, element: { type } });
+  const ids = {
+    params: [
+      { name: "ids", type: arrayOf("_int4", int(32, "int4")), identity: "public.authors.id" },
+      { name: "wide", type: arrayOf("_int8", int(64, "int8")), identity: "public.big.id", nullable: true },
+      { name: "id", type: int(64, "int8"), identity: "public.big.id" },
+    ],
+    columns: [],
+    cardinality: "many",
+    kind: "select",
+    diagnostics: [],
+    rewritten: { sql: "select from big where id = any($1) or id = any($2) or id = $3", spans: [], order: [] },
+  } as unknown as Analysis;
+  const wide = 'Id<number | bigint | string, "public.big.id">';
+  const author = 'Id<number, "public.authors.id">';
+  assert.equal(moduleTypes("", ids, "postgres", undefined).params, `{ ids: ${author}[]; wide?: ${wide}[] | null; id: ${wide} }`);
+  assert.equal(moduleTypes("", ids, "postgres", undefined, { allowNestedArrays: true }).params, `{ ids: NestedArray<${author}>; wide?: NestedArray<${wide}> | null; id: ${wide} }`);
+  assert.equal(moduleTypes("", ids, "postgres", undefined, { brandIds: false }).params, "{ ids: number[]; wide?: (number | bigint | string)[] | null; id: number | bigint | string }");
+});

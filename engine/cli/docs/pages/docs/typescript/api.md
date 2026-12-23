@@ -1196,7 +1196,7 @@ import getUser from "./get_user.sql";
 const db = new Database("app.db");
 const user = getUser.runSync(db, { id: 1 });
 //    ^? const user: {
-//           id: number;
+//           id: Id<number, "main.users.id">;
 //           name: string;
 //           email: string | null;
 //       } | null
@@ -1361,9 +1361,9 @@ import getUser from "./get_user.sql";
 
 getUser.readOnly;
 //      ^? Postgres: Query<{ id: number; }, { id: Id<number, "public.users.id">; name: string; email: string | null; }, "maybeOne", "postgres", QueryError>.readOnly: boolean
-//         MySQL: Query<{ id: number; }, { id: number; name: string; email: string | null; }, "maybeOne", "mysql", QueryError>.readOnly: boolean
-//         SQLite: Query<{ id: number; }, { id: number; name: string; email: string | null; }, "maybeOne", "sqlite", QueryError>.readOnly: boolean
-//         SQL Server: Query<{ id: number; }, { id: number; name: string; email: string | null; }, "maybeOne", "sqlserver", Readonly<SqlserverErrorFields>>.readOnly: boolean
+//         MySQL: Query<{ id: number; }, { id: Id<number, "users.id">; name: string; email: string | null; }, "maybeOne", "mysql", QueryError>.readOnly: boolean
+//         SQLite: Query<{ id: number; }, { id: Id<number, "main.users.id">; name: string; email: string | null; }, "maybeOne", "sqlite", QueryError>.readOnly: boolean
+//         SQL Server: Query<{ id: number; }, { id: Id<number, "dbo.users.id">; name: string; email: string | null; }, "maybeOne", "sqlserver", Readonly<SqlserverErrorFields>>.readOnly: boolean
 ```
 
 It is `true` only when the query can't write or have side effects, so it's safe to retry after a lost connection. It is `false` whenever Reylo can't tell, or for:

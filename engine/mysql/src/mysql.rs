@@ -580,6 +580,17 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         }
         typed.spatial.get(&(table.to_string(), column.to_ascii_lowercase())).cloned()
     };
+    // A result column that reads a key's column bare holds that key's values, by the same origin
+    // ([`crate::mysql_ids`]), where its type holds them too.
+    let bare = parsed.as_ref().map(|statement| crate::mysql_ids::bare_columns(statement, raw.columns.len())).unwrap_or_default();
+    let identity_of = |c: &crate::api::MysqlColumn, position: usize, ty: &Type| -> Option<String> {
+        let (table, column) = (c.org_table.as_deref()?, c.org_name.as_deref()?);
+        if column.is_empty() || !bare.get(position).copied().unwrap_or(false) || !traced.as_ref()?.iter().any(|t| t.eq_ignore_ascii_case(table)) {
+            return None;
+        }
+        let (name, family) = typed.keys.of(table, column)?;
+        family.holds(ty).then(|| name.clone())
+    };
     // The character set a result column's table column stores its values in, by the same origin.
     let charset_of = |c: &crate::api::MysqlColumn| -> Option<String> {
         let (table, column) = (c.org_table.as_deref()?, c.org_name.as_deref()?);
@@ -696,7 +707,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
                 Some(Some(written)) => reylo_engine_core::literal::narrow(&ty, written).unwrap_or(ty),
                 _ => ty,
             };
-            Column { comment: comment_of(c), ..Column::new(c.name.clone(), ty, !not_null) }
+            Column { identity: identity_of(c, position, &ty), comment: comment_of(c), ..Column::new(c.name.clone(), ty, !not_null) }
         })
         .collect();
     // A parameter MySQL types from a NULL beside it has NULL's type, a binary string, which says
@@ -743,7 +754,8 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
                 _ => ty,
             };
             let ty = if index.is_some_and(|i| by_null.contains(&i)) { Type::unknown() } else { ty };
-            Param { nullable: nullable.contains(name), comment: typed.comments.get(name).cloned(), ..Param::new(name.clone(), ty) }
+            let identity = typed.identities.get(name).filter(|(_, family)| family.holds(&ty)).map(|(key, _)| key.clone());
+            Param { identity, nullable: nullable.contains(name), comment: typed.comments.get(name).cloned(), ..Param::new(name.clone(), ty) }
         })
         .collect();
     let kind = kind(read.as_ref());

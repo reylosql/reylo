@@ -130,7 +130,7 @@ test("the type check runs the content mapper after the project's own hook, and f
   const bad = app(`${ROW}export const id: User["id"] = "one";\n`);
   await assert.rejects(hook({ projectDir: bad, distDir: join(bad, ".next") }), /Failed to type check/);
   const output = printed.mock.calls.map((call) => String(call.arguments[0])).join("\n");
-  assert.match(output, /main\.ts\(3,14\): error TS2322: Type 'string' is not assignable to type 'number'\./);
+  assert.match(output, /main\.ts\(3,14\): error TS2322: Type 'string' is not assignable to type 'Id<number, "main\.users\.id">'\./);
 });
 
 test("on a first build the type check runs next typegen, which writes next-env.d.ts", async (t) => {

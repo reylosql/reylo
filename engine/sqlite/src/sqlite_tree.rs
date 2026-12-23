@@ -23,7 +23,7 @@ static LOCK: Mutex<()> = Mutex::new(());
 /// The version of the tree's format, which the walker writes as the tree's first member
 /// (`REYLO_TREE_VERSION` in `csrc/reylo_sqlite.c`): a tree of another is refused, by both numbers,
 /// before anything in it is read. A change to what either side reads or writes moves both.
-pub const TREE_VERSION: u32 = 10;
+pub const TREE_VERSION: u32 = 11;
 
 #[derive(Debug, Deserialize)]
 #[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
@@ -225,6 +225,23 @@ pub struct ColumnInfo {
     /// The column declares a DEFAULT other than the bare `NULL`, which an INSERT that leaves it out
     /// writes.
     pub has_default: bool,
+    /// The key whose values the column holds ([`Key`]), written for the columns of the table the
+    /// statement writes ([`Tree::dml`]), which a parameter may be written whole to; `None` for
+    /// none, and absent for any other table's.
+    #[serde(default)]
+    pub key: Option<Key>,
+}
+
+/// The single-column PRIMARY KEY whose values a column holds: its own, or the one its foreign key
+/// references, as `columnKey` in `csrc/reylo_sqlite.c` decides. Its table and column are as their
+/// DDL spells them.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Key {
+    pub table: String,
+    pub column: String,
+    /// The key column's affinity.
+    pub affinity: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -583,6 +600,10 @@ pub struct Node {
     /// The column's collation, which a comparison with it uses where the column decides.
     #[serde(default)]
     pub coll: Option<String>,
+    /// The key whose values the column holds ([`Key`]); `None` for none, and for the rowid of a
+    /// table with no `INTEGER PRIMARY KEY`. Boxed, as every node carries the member and few have one.
+    #[serde(default)]
+    pub key: Option<Box<Key>>,
     // A variable's and a function's.
     #[serde(default)]
     pub name: Option<String>,
@@ -715,7 +736,7 @@ impl Members for Node {
             "column" => {
                 members.extend(["cursor", "index", "table", "register"]);
                 if self.table.is_some() {
-                    members.extend(["column", "affinity", "notNull", "rowid", "outer", "strict", "view", "generated", "subtype"]);
+                    members.extend(["column", "affinity", "notNull", "rowid", "outer", "strict", "view", "generated", "subtype", "key"]);
                 }
             }
             "variable" => members.extend(["name", "index"]),
@@ -893,7 +914,7 @@ mod tests {
 
     /// A prepared statement's tree, `select a from t`, as the walker writes it.
     fn tree() -> Value {
-        let column = json!({ "op": "column", "aff": "none", "outerOn": false, "innerOn": false, "cursor": 0, "index": 0, "register": false, "table": "t", "column": "a", "declared": "", "affinity": "blob", "coll": "BINARY", "notNull": false, "rowid": false, "generated": false, "subtype": false, "outer": false, "strict": false, "view": false });
+        let column = json!({ "op": "column", "aff": "none", "outerOn": false, "innerOn": false, "cursor": 0, "index": 0, "register": false, "table": "t", "column": "a", "declared": "", "affinity": "blob", "coll": "BINARY", "notNull": false, "rowid": false, "generated": false, "subtype": false, "outer": false, "strict": false, "view": false, "key": null });
         let from = json!({ "cursor": 0, "table": "t", "alias": null, "outer": false, "right": false, "leftOfRight": false, "tabFunc": false, "args": [], "vectorTable": null, "cte": false, "recursive": false, "view": false, "virtual": false, "subquery": null, "on": null });
         let statement = json!({ "id": 1, "columns": [{ "name": "a", "named": false, "expr": column }], "from": [from], "where": null, "groupBy": [], "having": null, "orderBy": [], "limit": null, "offset": null, "distinct": false, "aggregate": false, "values": false, "window": false });
         json!({ "version": TREE_VERSION, "statement": statement, "dml": null, "updateFrom": null, "returning": null, "ddlSelect": null, "columns": [{ "name": "a", "declared": null }], "params": [], "readonly": true, "tables": {}, "virtualTables": {}, "hostTables": {}, "views": [], "hostCalls": false, "unsafeCalls": [], "triggers": [], "pragma": null, "schemaErrors": [] })
@@ -910,6 +931,10 @@ mod tests {
         let mut t = tree();
         t["statement"]["columns"][0]["expr"].as_object_mut().unwrap().remove("outer");
         assert!(read(&t).unwrap_err().contains("missing field `outer` of a `column` node"), "{:?}", read(&t));
+        // And the key its values are, which a default would read as none: as unsound as a key it is not.
+        let mut t = tree();
+        t["statement"]["columns"][0]["expr"].as_object_mut().unwrap().remove("key");
+        assert!(read(&t).unwrap_err().contains("missing field `key` of a `column` node"), "{:?}", read(&t));
         // Every node's own, and a FROM item's.
         for (at, member) in [("/statement/columns/0/expr", "outerOn"), ("/statement/from/0", "outer"), ("/statement", "where"), ("", "readonly"), ("", "schemaErrors")] {
             let mut t = tree();

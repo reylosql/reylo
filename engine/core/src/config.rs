@@ -117,7 +117,7 @@ pub struct Js {
     /// check, which knows each dialect's (src/installed-drivers.ts).
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
     pub drivers: Option<Vec<String>>,
-    /// Whether TypeScript distinguishes Postgres IDs by their primary key. On when absent.
+    /// Whether TypeScript distinguishes IDs by their primary key. On when absent.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
     pub brand_ids: Option<bool>,
 }

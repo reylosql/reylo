@@ -1134,8 +1134,10 @@ fn select_origins<'a>(s: &'a Select, ctes: &[Cte<'a>], enclosed: bool, keys: &'a
             Placed::Item(i, c) => through(i, &c),
             _ => None,
         },
-        SelectItem::Wildcard(_) if !from.merged && from.items.len() == 1 => through(0, name),
-        SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _) => match n.0.as_slice() {
+        // A star alone must have supplied the name. Beside other items it might omit a
+        // same-named INVISIBLE column and leave the name to a different expression.
+        SelectItem::Wildcard(_) if s.projection.len() == 1 && !from.merged && from.items.len() == 1 => through(0, name),
+        SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _) if s.projection.len() == 1 => match n.0.as_slice() {
             [ObjectNamePart::Identifier(q)] => from.named(&q.value).and_then(|i| through(i, name)),
             _ => None,
         },

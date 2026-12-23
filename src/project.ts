@@ -64,7 +64,7 @@ export type ResolvedProject = {
   strictParams: boolean;
   /** Whether a Postgres array column may hold nested arrays, typed at any depth and with nothing refused, as a parameter of its type takes them: false unless the file says `allow_nested_arrays: true`. */
   allowNestedArrays: boolean;
-  /** Whether TypeScript distinguishes Postgres IDs by their primary key. */
+  /** Whether TypeScript distinguishes IDs by their primary key. */
   brandIds: boolean;
   /** Whether each statement carries a sqlcommenter comment naming its file (src/sqlcommenter.ts): true unless the file says `sqlcommenter: false`. */
   sqlcommenter: boolean;

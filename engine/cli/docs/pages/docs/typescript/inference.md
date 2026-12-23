@@ -93,7 +93,7 @@ where name like concat('%', :q::text, '%')
 { id: Id<number, "public.users.id">; name: string }[]
 ```
 
-MySQL and SQLite:
+MySQL:
 
 ```sql
 select id, name
@@ -105,7 +105,22 @@ where name like concat('%', :q::text, '%')
 // Params
 { q: string }
 // Returns
-{ id: number; name: string }[]
+{ id: Id<number, "users.id">; name: string }[]
+```
+
+SQLite:
+
+```sql
+select id, name
+from users
+where name like concat('%', :q::text, '%')
+```
+
+```ts
+// Params
+{ q: string }
+// Returns
+{ id: Id<number, "main.users.id">; name: string }[]
 ```
 
 Where nothing gives a parameter a type:

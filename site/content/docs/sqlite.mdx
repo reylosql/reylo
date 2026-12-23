@@ -231,6 +231,25 @@ An integer written in the query past 2^53 comes back as a `bigint`. A value comp
 
 </Rules>
 
+### IDs
+
+In TypeScript, an unambiguous foreign key takes the ID type of its primary key:
+
+```ts twoslash tab="main.ts"
+import orders from "./lite_orders_by_user.sql";
+
+const rows = await orders.run(db, { user: 42 });
+//    ^?
+```
+
+```sql tab="lite_orders_by_user.sql" dialect="sqlite"
+select id, user_id from orders where user_id = :user
+```
+
+Reylo distinguishes single-column primary keys with integer or text affinity. Each key is named `main.table.column`. Direct comparisons and write bindings carry the key's ID type too.
+
+You can pass a plain value or an ID of the right type. Composite and alternate unique keys keep plain types. So do casts, expressions, and views. Widening an ID to a plain primitive loses the distinction. To turn off the check for a project, set [`js.brand_ids`](/docs/configuration#jsbrand_ids) to `false`.
+
 ### Decimals
 
 SQLite has no decimal type: a `NUMERIC` or `DECIMAL` column holds whatever was stored, so it's typed `number | string`. Store exact amounts as integers of the smallest unit, as `orders.total_cents` does; here it holds 1250 and 1251:

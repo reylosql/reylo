@@ -729,7 +729,7 @@ export function lastOfEachName<T extends { name: string }>(items: readonly T[]):
  * statement builds with NULL elements (`array_agg` over a left join is `(string | null)[]`) goes
  * back into a row.
  */
-export function renderParamType(t: EngineType, dialect: Dialect = "postgres", inRow = false, members?: readonly { readonly written: string }[], codecs: Codecs = {}): string {
+export function renderParamType(t: EngineType, dialect: Dialect = "postgres", inRow = false, members?: readonly { readonly written: string }[], codecs: Codecs = {}, elementKey?: string): string {
   // A family the project file's `js.codecs` gives another type takes that type alone.
   const codec = leafCodec(t, dialect, codecs);
   if (codec !== undefined) return codecType(codec, t, (e) => renderParamType(e, dialect, true), true);
@@ -801,9 +801,15 @@ export function renderParamType(t: EngineType, dialect: Dialect = "postgres", in
     if (dialect === "postgres" && kind === "text" && bareName(t.element.type) === "record") return "string | string[]";
     if (kind.endsWith("[]")) {
       const inner = inRow && t.element.type.kind !== "never" ? orNull(renderParamType(t.element.type, dialect, inRow, undefined, codecs)) : renderParamType(t.element.type, dialect, false, undefined, codecs);
-      if (nestsAnyDeep(t) && inner !== "never") return `NestedArray<${inner}>`;
-      return /[|&]/.test(inner) ? `(${inner})[]` : `${inner}[]`;
+      const element = elementKey === undefined ? inner : idType(inner, elementKey);
+      if (nestsAnyDeep(t) && element !== "never") return `NestedArray<${element}>`;
+      return elementKey === undefined && /[|&]/.test(element) ? `(${element})[]` : `${element}[]`;
     }
   }
   return renderType(t, dialect, codecs);
+}
+
+/** A value's type as an ID of `key`, a type reference no union needs parentheses around. */
+export function idType(type: string, key: string): string {
+  return `Id<${type}, ${JSON.stringify(key)}>`;
 }
