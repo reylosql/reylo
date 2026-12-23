@@ -35,10 +35,10 @@ assert.equal(books[0].price, "12.50");
 assert.deepEqual(books[0].profile, { bio: "First programmer" });
 
 // A nested transaction undoes its own work alone, and `tx.try()` leaves the transaction usable, each
-// on a savepoint; `mistake` undoes the one, and a key that names no author fails the other.
+// on a savepoint: `mistake` undoes the one, and a price past the column's precision fails the other.
 const mistake = new Error("undo the nested transaction");
 const book = (title: string, author_id = author.id) => ({ author_id, title, price: null, published: null });
-const nested = async (on: typeof db) => {
+const nested = async (on: Pick<typeof db, "transaction">) => {
   await on.transaction(async (tx) => {
     await tx.run(addBook, book("Kept"));
     await assert.rejects(tx.transaction(async (inner) => {
@@ -59,7 +59,7 @@ await nested(db);
 // it refuses a savepoint outside one, as Postgres does.
 const held = await pool.connect();
 await assert.rejects(held.query("savepoint outside"), { code: "25P01" });
-await nested(reylo(held) as unknown as typeof db);
+await nested(reylo(held));
 await held.query("begin");
 await reylo(held).transaction((tx) => tx.run(addBook, book("The app's own")));
 await held.query("rollback");
