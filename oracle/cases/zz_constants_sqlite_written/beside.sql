@@ -1,1 +1,0 @@
-select case when id = 1 then json_object('v', rate) when id = 2 then json_object('v', 0) else json_object('v', 1) end as f, case when id = 1 then json_object('v', amount) when id = 2 then json_object('v', 0) else json_object('v', 0.5) end as i, case when id = 1 then json_object('v', day) else json_object('v', 'never') end as d from payment

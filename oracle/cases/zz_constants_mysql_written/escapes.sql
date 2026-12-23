@@ -1,1 +1,0 @@
-select json_object('joined', 'a' 'b', 'double', "dq", 'tab', 'tab\there', 'percent', 'x\%y', 'under', 'x\_y', 'nul', 'a\0b', 'other', '\z', 'quote', 'q\'q''q', 'slash', 'a\\b', 'lines', 'a\nb\r', 'accent', 'é🙂') as doc

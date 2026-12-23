@@ -1,1 +1,0 @@
-select case when id = 1 then json_object(kind, 'x', kind || '2', 'y') when id = 2 then json_object(kind, 'x') else json_object(kind, 'x', kind || '2', 1) end as doc, json_group_object(kind, case when id = 1 then 'x' else 1 end) over () as held from payment

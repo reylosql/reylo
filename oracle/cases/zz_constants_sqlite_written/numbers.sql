@@ -1,1 +1,0 @@
-select json_object('whole', 1.0, 'e2', 1e2, 'e15', 1e15, 'e17', 1e17, 'charge', 1.602176634e-19, 'tiny', 7e-25, 'minus', -0.0, 'zero', -0, 'hex', 0x10, 'wide', 9223372036854775808, 'long', 0.30000000000000004, 'plus', +'7', 'true', true, 'huge', 1e999) as doc

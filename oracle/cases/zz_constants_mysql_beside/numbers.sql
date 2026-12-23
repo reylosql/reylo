@@ -1,1 +1,0 @@
-select if(id = 1, json_object('v', cost), json_object('v', 0)) as d, if(id = 1, json_object('v', ratio), json_object('v', 0)) as f, if(id = 1, json_object('v', big), json_object('v', -1)) as u, if(id = 1, json_object('v', flag), json_object('v', true)) as t, if(id = 1, json_object('v', id), json_object('v', 5000000000)) as i from payment

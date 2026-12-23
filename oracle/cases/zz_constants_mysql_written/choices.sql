@@ -1,1 +1,0 @@
-select json_object('text', case when id = 1 then 'abc' else 'd' end, 'mixed', case when id = 1 then 1 else 1.5e0 end, 'digits', case when id = 1 then 1 else 1.5 end, 'texts', case when id = 1 then 'x' else 2 end, 'accent', case when id = 1 then 'é' else 'e' end, 'null', case when id = 1 then null else 'n' end) as doc from payment

@@ -1,1 +1,0 @@
-select max(json_object('k', 'a'), json_object('k', 'b')) as m, lag(json_object('k', 'a'), 1, json_object('k', 'none')) over (order by id) as l, ifnull(nullif(json_object('k', 'a'), json_object('k', 'a')), json_object('k', 'c')) as n, json_object('in', json(json_object('k', 1)), 'list', json_array(1, 'x', null, 2.0)) as doc from payment

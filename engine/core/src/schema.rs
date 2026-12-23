@@ -901,8 +901,8 @@ mod tests {
         assert_eq!(Type::one_of(Type::integer(32), vec!["1".into()]).json_schema(WIRE), json!({"type": "integer", "format": "int32", "enum": [1]}));
         assert_eq!(Type::one_of(Type::integer(64), vec!["1".into()]).json_schema(WIRE), json!({"type": "string", "format": "int64", "enum": ["1"]}));
         assert_eq!(Type::one_of(Type::boolean(), vec!["true".into()]).json_schema(WIRE), json!({"type": "boolean", "enum": [true]}));
-        // Inside a document, of a number written beside the text of its NaN: each value a number.
-        assert_eq!(Type::one_of(float8(), vec!["1.5".into(), "2".into()]).json_schema(IN_JSON), json!({"enum": [1.5, 2]}));
+        // Inside a document, of a number written beside the text of its NaN: each value one of the number's.
+        assert_eq!(Type::one_of(float8(), vec!["1.5".into(), "2".into()]).json_schema(IN_JSON), json!({"type": "number", "format": "double", "enum": [1.5, 2]}));
         // A result's elements may be NULL, as any Postgres array's may, unless the statement shows
         // they are not; a parameter's are strict.
         let ints = Type::array(Slot::nullable(Type::integer(32)));
