@@ -207,9 +207,39 @@ function postgresMessages(client: boolean, each: (type: number, message: Buffer)
   };
 }
 
+type Requests = (string[] | null)[];
+
+/**
+ * Count round trips from here on each connection: the first request, then each sent with none unanswered.
+ * An earlier request can still be waiting for ReadyForQuery (null) when the first goes out: the client can
+ * act on an error before that arrives. Its answer belongs to the earlier request, not the first one counted.
+ */
+export function measureTrips(events: Requests[]): () => number {
+  const from = events.map((stream) => stream.length);
+  return () => {
+    let trips = 0;
+    for (const [connection, stream] of events.entries()) {
+      let unanswered = 0;
+      let first = true;
+      for (const [at, request] of stream.entries()) {
+        if (request === null) {
+          unanswered--;
+          continue;
+        }
+        if (at >= (from[connection] ?? 0)) {
+          if (first || unanswered === 0) trips++;
+          first = false;
+        }
+        unanswered++;
+      }
+    }
+    return trips;
+  };
+}
+
 /**
  * A proxy in front of the TCP server `url` names, which keeps what its clients send, to count the statements in
- * it, and counts the round trips they waited on: each request sent while the connection had none unanswered.
+ * it, and counts the round trips they waited on (`measureTrips`).
  * Every request is answered with one ReadyForQuery: the startup, a simple query and the extended protocol's Sync.
  * It passes each message on whole and in its order, as `alter` gives it back where there is one, once it has, and keeps the text of each simple
  * query, in the order they were sent, and how many connections were made through it. Once `cut`, it closes every
@@ -219,16 +249,15 @@ function postgresMessages(client: boolean, each: (type: number, message: Buffer)
  * says how many statements matching a pattern waited on the server at once at most: each parsed in a request sent
  * and not yet answered, a statement's Parse going with the request that ends it.
  */
-export async function recording(url: string, alter?: (type: number, message: Buffer) => Buffer | Promise<Buffer>): Promise<{ url: string; count: (text: string) => number; trips: () => number; queries: () => string[]; opened: () => number; most: (pattern: RegExp) => number; cut: () => void; refuse: (refusing: boolean) => void; close: () => void }> {
+export async function recording(url: string, alter?: (type: number, message: Buffer) => Buffer | Promise<Buffer>): Promise<{ url: string; count: (text: string) => number; measureTrips: () => () => number; queries: () => string[]; opened: () => number; most: (pattern: RegExp) => number; cut: () => void; refuse: (refusing: boolean) => void; close: () => void }> {
   const { hostname, port } = new URL(url);
   let sent = "";
-  let trips = 0;
   let opened = 0;
   let cut = false;
   let refusing = false;
   const queries: string[] = [];
   // Each connection's requests, by the statements each parsed, and a null for each answer.
-  const events: (string[] | null)[][] = [];
+  const events: Requests[] = [];
   const sockets = new Set<Socket>();
   const server = createServer((client) => {
     opened++;
@@ -242,9 +271,8 @@ export async function recording(url: string, alter?: (type: number, message: Buf
         upstream.destroy();
       });
     }
-    let unanswered = 0;
     let parsed: string[] = [];
-    const asks: (string[] | null)[] = [];
+    const asks: Requests = [];
     events.push(asks);
     let passing = Promise.resolve();
     const asked = postgresMessages(true, (type, message) => {
@@ -262,15 +290,12 @@ export async function recording(url: string, alter?: (type: number, message: Buf
         }
         // The startup, a simple query ('Q') and a Sync ('S') each ask for a ReadyForQuery.
         if (type !== 0 && type !== 0x51 && type !== 0x53) return;
-        if (unanswered === 0) trips++;
-        unanswered++;
         asks.push(parsed);
         parsed = [];
       });
     });
     const answered = postgresMessages(false, (type) => {
       if (type !== 0x5a) return;
-      unanswered--;
       asks.push(null);
     });
     client.on("data", asked);
@@ -286,7 +311,7 @@ export async function recording(url: string, alter?: (type: number, message: Buf
   return {
     url: at.href,
     count: (text) => sent.split(text).length - 1,
-    trips: () => trips,
+    measureTrips: () => measureTrips(events),
     queries: () => [...queries],
     opened: () => opened,
     most: (pattern) => {
