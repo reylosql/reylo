@@ -125,8 +125,11 @@ test("each statement finds what it needs, on Postgres", { skip: pgLive }, async 
       const now = await run(sql).then(() => undefined, (error) => error.code as string);
       if (verdict === "refused") await run("rollback");
       if (verdict === "accepted" && now) failed.push(`${name}: ${now}`);
+      if (verdict !== "refused" || !now || now === code || !UNREADY.includes(now)) continue;
       // Which collations there are is the operating system's to say: Windows has no `en_US`.
-      if (verdict === "refused" && now && now !== code && UNREADY.includes(now) && !name.startsWith("table_collate_")) unready.push(name);
+      const [, collation] = (now === "42704" && /\bcollate "([^"]+)"/.exec(sql)) || [];
+      if (collation && !(await client.query("select 1 from pg_collation where collname = $1", [collation])).rowCount) continue;
+      unready.push(name);
     }
     assert.deepEqual([failed, unready], [[], REFUSED_FIRST]);
   } finally {
