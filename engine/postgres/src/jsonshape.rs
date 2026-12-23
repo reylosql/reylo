@@ -4693,7 +4693,7 @@ mod tests {
     #[test]
     fn a_key_a_null_value_leaves_out_is_optional() {
         let registry = TypeRegistry::with_builtins();
-        let outcome = |columns: Vec<DescribedColumn>| Some(Outcome { columns, outer_join: false, present: None, built: Vec::new() });
+        let outcome = |columns: Vec<DescribedColumn>| Some(Outcome { columns, outer_join: false, present: None, built: Vec::new(), constants: Vec::new() });
         let read = |sql: &str, columns: Vec<DescribedColumn>| {
             let r = resolve(&edited(sql).columns[0].1, &[outcome(columns)], &registry, &[]);
             (r.ty.short(), r.non_null)

@@ -541,6 +541,8 @@ test("Postgres: a key a statement leaves out where its value is null is typed as
     // beside one that holds a float under its key.
     "apart.sql": "select case when id < 3 then json_object('cost': cost, 'note': note absent on null returning jsonb) else jsonb_build_object('kept', cost) end as doc from amounts order by id\n",
     "mixed.sql": "select case when id < 3 then json_object('n': cost absent on null) else json_object('n': ratio, 'cost': cost absent on null) end as doc from amounts order by id\n",
+    // Documents with a kind of their own stay apart where only one may leave a key they share out.
+    "tagged.sql": "select case when id < 3 then json_object('kind': 'noted', 'note': note absent on null returning jsonb) else jsonb_build_object('kind', 'plain', 'note', cost::text) end as doc from amounts order by id\n",
   };
   const pg = driver("pg");
   const client = new pg.Client({ connectionString: own.url });
@@ -554,6 +556,7 @@ test("Postgres: a key a statement leaves out where its value is null is typed as
     assert.equal(row("fill.sql"), 'export type Row = { id: Id<number, "public.amounts.id">; before: { id: number; note?: string }[] };');
     assert.equal(row("apart.sql"), "export type Row = { doc: { cost?: string; note?: string } | { kept: string | null } };");
     assert.equal(row("mixed.sql"), 'export type Row = { doc: { n?: number | "NaN" } | { n?: number | "NaN" | "Infinity" | "-Infinity"; cost?: number | "NaN" } };');
+    assert.equal(row("tagged.sql"), 'export type Row = { doc: { kind: "noted"; note?: string } | { kind: "plain"; note: string | null } };');
     await closeSessions();
     const read = Object.fromEntries(await Promise.all(Object.entries(statements).map(async ([file, sql]) => [file, await built(root, file.replace(".sql", ""), sql)] as const)));
     for (const db of [own.sql, client]) {
@@ -570,6 +573,7 @@ test("Postgres: a key a statement leaves out where its value is null is typed as
       assert.deepEqual(((await on(db).run(read["fill.sql"]!)) as object[]).map((r) => ({ ...r })), [{ id: 1, before: [] }, { id: 2, before: [{ id: 1, note: "a" }] }, { id: 3, before: [{ id: 1, note: "a" }, { id: 2 }] }]);
       assert.deepEqual(await docs("apart.sql"), [{ cost: "1234567890123456.123456789012", note: "a" }, {}, { kept: "0.100000000000" }]);
       assert.deepEqual(await docs("mixed.sql"), [{ n: Number("1234567890123456.123456789012") }, {}, { n: 1.25, cost: 0.1 }]);
+      assert.deepEqual(await docs("tagged.sql"), [{ kind: "noted", note: "a" }, { kind: "noted" }, { kind: "plain", note: "0.100000000000" }]);
     }
   } finally {
     await client.end();
