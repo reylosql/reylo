@@ -1,0 +1,1 @@
+select json_object('id': m.id, 'inner': json_build_object('bio', m.bio), 'list': json_build_array(m.bio, m.score), 'feel': m.feel absent on null) as o, json_object('posts': (select json_agg(json_object('title': p.title, 'body': p.body absent on null)) from post p where p.member_id = m.id) absent on null returning jsonb) as p from member m

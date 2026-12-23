@@ -451,16 +451,17 @@ func set(names ...string) map[string]bool {
 }
 
 // jsonTag accepts only names encoding/json reads literally. An invalid name falls back
-// to the Go field name, a comma starts options, and "-" alone hides the field.
-func jsonTag(key string, omitEmpty bool) (string, error) {
+// to the Go field name, a comma starts options, and "-" alone hides the field. A tag's option,
+// where it has one, says when a nil field's key is left out.
+func jsonTag(key, option string) (string, error) {
 	invalid := strings.IndexFunc(key, func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !strings.ContainsRune("!#$%&()*+-./:;<=>?@[]^_{|}~ ", r)
 	})
 	if key == "" || invalid >= 0 {
 		return "", fmt.Errorf("encoding/json cannot represent %q as a struct tag name", key)
 	}
-	if omitEmpty {
-		key += ",omitempty"
+	if option != "" {
+		key += "," + option
 	} else if key == "-" {
 		key += ","
 	}
@@ -487,12 +488,21 @@ func (m *mapper) structType(fields []Slot, at place) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		omitEmpty := at.param && f.Optional && !f.Nullable
-		tag, err := jsonTag(f.Name, omitEmpty)
+		leftOut, option := f.Optional && !f.Nullable, ""
+		switch {
+		case leftOut && at.param:
+			option = "omitempty"
+		case leftOut || !at.param && f.Optional && ft == "json.RawMessage":
+			// A key a document leaves out: nil, and left out again where the row is written as JSON. An
+			// empty array there is a value, and so is a null read as any JSON, whose bytes are there. One
+			// read as a pointer is nil too, and is written as the null it may be.
+			option = "omitzero"
+		}
+		tag, err := jsonTag(f.Name, option)
 		if err != nil {
 			return "", fmt.Errorf("%s: %w", at.where, err)
 		}
-		if omitEmpty {
+		if leftOut && at.param {
 			// A `?` member, not null with a default: nil leaves the key out, so the default applies. A
 			// member that may be null is nil for NULL.
 			if m.pkg.dialect == "mysql" {

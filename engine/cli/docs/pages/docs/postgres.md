@@ -350,7 +350,7 @@ from orders o
 join users u on u.id = o.user_id
 ```
 
-A key given twice in one object is an error, or `Json` under an edit that keeps it. With `||`, a shared key takes the right side's value. A JSON value inside built JSON may be `null`, even from a `not null` column, since it can hold JSON's `null`. A JSON Schema `CHECK` that refuses null rules that out.
+A key given twice in one object is an error. Under an edit that keeps it, or where null keys are left out, that object is `Json`. With `||`, a shared key takes the right side's value. A JSON value inside built JSON may be `null`, even from a `not null` column, since it can hold JSON's `null`. A JSON Schema `CHECK` that refuses null rules that out.
 
 A schema's type carries through an aggregate, and `to_jsonb` of a row is typed column by column, enums included:
 
@@ -439,6 +439,43 @@ select id,
 from orders
 ```
 
+Wrap built JSON in `jsonb_strip_nulls`, and each key that may be null is optional, at every depth:
+
+`main.ts`:
+
+```ts
+import userProfiles from "./pg_user_profiles.sql";
+
+const users = await db.run(userProfiles);
+//    ^? const users: {
+//           profile: {
+//               name: string;
+//               email?: string;
+//               last_order?: {
+//                   placed_at: string;
+//                   ships_on?: string;
+//               };
+//           };
+//       }[]
+```
+
+`pg_user_profiles.sql`:
+
+```sql
+select jsonb_strip_nulls(jsonb_build_object(
+  'name', u.name,
+  'email', u.email,
+  'last_order', (
+    select jsonb_build_object('placed_at', o.placed_at, 'ships_on', o.ships_on)
+    from orders o
+    where o.user_id = u.id
+    order by o.id desc
+    limit 1
+  )
+)) as profile
+from users u
+```
+
 What changes inside JSON:
 
 **Values inside a document**
@@ -520,6 +557,26 @@ Reylo infers typed items for `json_arrayagg(x)` and `json_array(select x …)`, 
 
 - `json_arrayagg(null::int)` → `[]`
 - `json_arrayagg(null::int null on null)` → `[null]`
+
+**Leaving null keys out**
+
+Under `absent on null`, `json_object` leaves out its own null keys. A nested object keeps its nulls:
+
+```sql
+select json_object('name': name, 'email': email absent on null) as contact
+from users
+```
+
+A null in an array stays, whichever you use:
+
+- `jsonb_strip_nulls(jsonb_build_object('a', null, 'b', jsonb_build_object('c', null)))` → `{ b: {} }`
+- `jsonb_strip_nulls(jsonb_build_object('a', jsonb_build_array(1, null)))` → `{ a: [1, null] }`
+- `json_object('a': null, 'b': jsonb_build_object('c', null) absent on null)` → `{ b: { c: null } }`
+
+These calls stay `Json`:
+
+- `jsonb_strip_nulls(x, true)` on Postgres 18+, which strips arrays too
+- `jsonb_strip_nulls(doc)` over a stored column, or a column of a `with` query or a subquery in `from`
 
 **Object aggregates**
 

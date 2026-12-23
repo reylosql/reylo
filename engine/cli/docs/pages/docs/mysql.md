@@ -293,7 +293,7 @@ from orders o
 join users u on u.id = o.user_id
 ```
 
-Passing a duplicate key to `json_object()` is a type error. Inside `json_object`, an aggregate can sit beside the query's columns wherever its `group by` allows. So `json_object('name', u.name, 'posts', count(*))` with `group by u.id` is `{ name: string; posts: number }`. A `JSON` column inside built JSON may be `null`, even when `NOT NULL`, since it can hold JSON's `null`.
+A `NULL` value is a JSON `null` under its key, since MySQL has no clause to leave the key out. Passing a duplicate key to `json_object()` is a type error. Inside `json_object`, an aggregate can sit beside the query's columns wherever its `group by` allows. So `json_object('name', u.name, 'posts', count(*))` with `group by u.id` is `{ name: string; posts: number }`. A `JSON` column inside built JSON may be `null`, even when `NOT NULL`, since it can hold JSON's `null`.
 
 A schema's type carries through `json_arrayagg`:
 

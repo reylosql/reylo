@@ -1,0 +1,1 @@
+select jsonb_strip_nulls(to_jsonb(m)) as o, json_strip_nulls(row_to_json(p)) as p, jsonb_strip_nulls(to_jsonb(x)) as x from member m join post p on p.member_id = m.id cross join lateral (select m.bio as a, p.body as b) x

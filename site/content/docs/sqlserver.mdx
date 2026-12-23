@@ -394,7 +394,7 @@ from users u
 
 How Reylo infers nested JSON shapes:
 
-- **A NULL value leaves its key out** of the object, so a nullable column's key is optional. With `include_null_values`, it's `null` instead.
+- **A NULL value leaves its key out** of the object, so a nullable column's key is optional. With `include_null_values`, it's `null` instead. In SQL Server 2022's `json_object`, a NULL value is `null` too, and `absent on null` leaves its key out.
 - **Over no rows the subquery is NULL.** Wrap it in `isnull(…, '[]')` for an empty array.
 - **A name with dots**, as `o.total as [amount.value]`, nests its last part in objects named by the others.
 - **One object** instead of an array comes from `without_array_wrapper`, where the subquery returns at most one row, as with `top 1`. A `root('name')` wraps the whole in an object of that key.

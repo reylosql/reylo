@@ -946,7 +946,7 @@ impl Builder<'_> {
                         // ([`crate::analysis::repeated_field`]).
                         let Some(keys) = args.iter().step_by(2).map(|k| string_const(k)).collect::<Option<Vec<String>>>() else { return Shape::Unknown };
                         let values = self.values(e, args.iter().skip(1).step_by(2).copied());
-                        Shape::Object { fields: keys.into_iter().zip(values).collect(), non_null: true }
+                        Shape::Object { fields: keys.into_iter().zip(values).collect(), non_null: true, skips_nulls: false }
                     }
                     // The value it takes, where both are JSON the statement builds ([`Builder::choice`]).
                     "if" => self.choice(e).unwrap_or_else(|| self.leaf(e)),
@@ -1612,7 +1612,7 @@ fn leaves(shape: &Shape, out: &mut HashSet<(usize, usize)>) {
             leaves(right, out);
         }
         Shape::Without { object, .. } => leaves(object, out),
-        Shape::Nullable(inner) => leaves(inner, out),
+        Shape::Nullable(inner) | Shape::Stripped(inner) => leaves(inner, out),
         Shape::Guarded { shape, .. } => leaves(shape, out),
         Shape::Row { .. } | Shape::Param(_) | Shape::Unknown => {}
     }
@@ -1620,7 +1620,7 @@ fn leaves(shape: &Shape, out: &mut HashSet<(usize, usize)>) {
 
 fn force_nullable(shape: Shape) -> Shape {
     match shape {
-        Shape::Object { fields, .. } => Shape::Object { fields, non_null: false },
+        Shape::Object { fields, skips_nulls, .. } => Shape::Object { fields, non_null: false, skips_nulls },
         Shape::Array { items, distinct, skips_nulls, .. } => Shape::Array { items, non_null: false, distinct, skips_nulls },
         Shape::Record { values, skips_nulls, .. } => Shape::Record { values, non_null: false, skips_nulls },
         Shape::Tuple { items, skips_nulls, .. } => Shape::Tuple { items, non_null: false, skips_nulls },
@@ -2046,7 +2046,7 @@ fn empty_value(e: &Expr) -> Option<Shape> {
         },
         _ => return None,
     };
-    Some(if array { Shape::Tuple { items: Vec::new(), non_null: true, skips_nulls: false } } else { Shape::Object { fields: Vec::new(), non_null: true } })
+    Some(if array { Shape::Tuple { items: Vec::new(), non_null: true, skips_nulls: false } } else { Shape::Object { fields: Vec::new(), non_null: true, skips_nulls: false } })
 }
 
 #[cfg(test)]
@@ -2069,8 +2069,8 @@ mod tests {
         assert_eq!(plan.probes[0].wider.as_deref(), Some("SELECT p.id, p.title FROM users u, posts p"));
         assert_eq!(plan.probes[1].sql, "SELECT u.email, u.id + ? FROM users u");
         assert_eq!(plan.probes[1].wider, None);
-        let posts = Shape::Array { items: Box::new(Shape::Object { fields: vec![("id".into(), Shape::Column { probe: 0, index: 0 }), ("title".into(), Shape::Column { probe: 0, index: 1 })], non_null: true }), non_null: true, distinct: false, skips_nulls: false };
-        let meta = Shape::Object { fields: vec![("email".into(), Shape::Column { probe: 1, index: 0 }), ("n".into(), Shape::Column { probe: 1, index: 1 })], non_null: true };
+        let posts = Shape::Array { items: Box::new(Shape::Object { fields: vec![("id".into(), Shape::Column { probe: 0, index: 0 }), ("title".into(), Shape::Column { probe: 0, index: 1 })], non_null: true, skips_nulls: false }), non_null: true, distinct: false, skips_nulls: false };
+        let meta = Shape::Object { fields: vec![("email".into(), Shape::Column { probe: 1, index: 0 }), ("n".into(), Shape::Column { probe: 1, index: 1 })], non_null: true, skips_nulls: false };
         assert_eq!(plan.columns, vec![(1, posts), (2, meta)]);
     }
 
@@ -2082,7 +2082,7 @@ mod tests {
         let plan = plan(&q, &Columns::new());
         assert_eq!(plan.probes.iter().map(|p| p.sql.as_str()).collect::<Vec<_>>(), ["SELECT u.id, u.name = 'x', NULL, u.n FROM users u"]);
         assert_eq!(plan.booleans, vec![(0, 1)]);
-        let object = Shape::Object { fields: vec![("n".into(), column(0, 3))], non_null: true };
+        let object = Shape::Object { fields: vec![("n".into(), column(0, 3))], non_null: true, skips_nulls: false };
         assert_eq!(plan.columns, vec![(0, tuple(vec![column(0, 0), column(0, 1), column(0, 2), object], true)), (1, tuple(vec![], true))]);
         // Inside an aggregate, the array reads its own comparison.
         let list = super::plan(&query("select json_arrayagg(json_array(u.id = 1)) as list from users u"), &Columns::new());
@@ -2347,7 +2347,7 @@ mod tests {
         // over an empty constructor, whose type is every constructor's.
         assert!(matches!(shape("coalesce(json_object('id', u.id), ?)"), Some(Shape::Object { non_null: true, .. })));
         assert!(matches!(shape("coalesce(json_object('id', u.id), u.name)"), Some(Shape::Object { non_null: true, .. })));
-        let object = |index: usize| Shape::Object { fields: vec![("id".to_string(), Shape::Column { probe: 0, index })], non_null: true };
+        let object = |index: usize| Shape::Object { fields: vec![("id".to_string(), Shape::Column { probe: 0, index })], non_null: true, skips_nulls: false };
         let planned = |item: &str| super::plan(&query(&format!("select {item} as o from users u")), &Columns::new());
         for (item, sql, parsed) in [
             ("json_object('k', coalesce(json_object('id', u.id), '{}'))", "SELECT u.id, coalesce(json_object(), '{}') FROM users u", false),
@@ -2399,7 +2399,7 @@ mod tests {
         assert_eq!(shaped.probes.iter().map(|p| p.sql.as_str()).collect::<Vec<_>>(), ["SELECT u.id, u.id = 1 FROM users u"]);
         let Some((0, Shape::Record { values, non_null: true, .. })) = shaped.columns.first() else { panic!("{:?}", shaped.columns) };
         // The object in it reads its comparison itself, before the aggregate copies the document.
-        assert!(matches!(values.as_ref(), Shape::Object { fields, non_null: true } if fields.len() == 2));
+        assert!(matches!(values.as_ref(), Shape::Object { fields, non_null: true, skips_nulls: false } if fields.len() == 2));
         assert_eq!((shaped.booleans.clone(), shaped.either.clone()), (vec![(0, 1)], vec![]));
         let plan_of = |sql: &str| plan(&query(sql), &Columns::new());
         // Over a window it has a row where its frame always holds the current one.
@@ -2438,7 +2438,7 @@ mod tests {
         let planned = |sql: &str| plan(&query(sql), &Columns::new());
         let first = |sql: &str| planned(sql).columns.into_iter().next().map(|(_, s)| s);
         let probes = |sql: &str| planned(sql).probes.into_iter().map(|p| p.sql).collect::<Vec<_>>();
-        let object = |key: &str, index: usize| Shape::Object { fields: vec![(key.to_string(), Shape::Column { probe: 0, index })], non_null: true };
+        let object = |key: &str, index: usize| Shape::Object { fields: vec![(key.to_string(), Shape::Column { probe: 0, index })], non_null: true, skips_nulls: false };
         // Each branch's values, in one probe; never NULL where every branch is a constructor.
         let both = "select case when u.id > 1 then json_object('a', u.id) else json_object('b', u.name) end as o from users u";
         assert_eq!(first(both), Some(Shape::Choice { arms: vec![object("a", 0), object("b", 1)], first: false }));
@@ -2448,7 +2448,7 @@ mod tests {
         assert!(matches!(first("select case when u.id > 1 then json_object('a', u.id) when u.id > 0 then json_array() end as o from users u"), Some(Shape::Nullable(inner)) if matches!(*inner, Shape::Choice { .. })));
         assert!(matches!(first("select case u.id when 1 then json_object('a', u.id) when 2 then (null) else json_object('b', 1) end as o from users u"), Some(Shape::Nullable(_))));
         for sql in ["select if(u.id > 1, json_object('a', u.id), null) as o from users u", "select case when u.id > 1 then json_object('a', u.id) end as o from users u"] {
-            assert_eq!(first(sql), Some(Shape::Object { fields: vec![("a".to_string(), Shape::Column { probe: 0, index: 0 })], non_null: false }), "{sql}");
+            assert_eq!(first(sql), Some(Shape::Object { fields: vec![("a".to_string(), Shape::Column { probe: 0, index: 0 })], non_null: false, skips_nulls: false }), "{sql}");
         }
         // A branch that may find no row is NULL where it does, and so is the whole.
         let found = "(select json_object('t', p.title) from posts p where p.user_id = u.id limit 1)";
@@ -2622,7 +2622,7 @@ mod tests {
     fn a_key_given_twice_stays_twice() {
         let plan = plan(&query("select json_object('id', u.id, 'name', u.name, 'id', u.email) as o from users u"), &Columns::new());
         let fields = vec![("id".to_string(), Shape::Column { probe: 0, index: 0 }), ("name".to_string(), Shape::Column { probe: 0, index: 1 }), ("id".to_string(), Shape::Column { probe: 0, index: 2 })];
-        assert_eq!(plan.columns, vec![(0, Shape::Object { fields, non_null: true })]);
+        assert_eq!(plan.columns, vec![(0, Shape::Object { fields, non_null: true, skips_nulls: false })]);
     }
 
     #[test]

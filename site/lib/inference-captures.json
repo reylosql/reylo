@@ -1945,6 +1945,46 @@
         }
       }
     },
+    "pg_json_absent.sql": {
+      "841a5d5011d44bbc": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "contact",
+                "type": {
+                  "kind": "json",
+                  "schema": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "email": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "name"
+                    ],
+                    "additionalProperties": false,
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                  },
+                  "label": "json"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{ contact: Json<Contact> }>\n\npub struct Contact {\n    pub name: String,\n    pub email: Option<String>,\n}"
+        }
+      }
+    },
     "pg_json_any.sql": {
       "0048a29042ec121d": {
         "descriptor": {
@@ -3396,6 +3436,46 @@
         "rust": {
           "params": "Query { name: &'a str, email: &'a str }",
           "returns": "{ id: i32, name: String }"
+        }
+      }
+    },
+    "user_contacts.sql": {
+      "13c00d3d83042f50": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "contact",
+                "type": {
+                  "kind": "json",
+                  "schema": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "email": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "name"
+                    ],
+                    "additionalProperties": false,
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                  },
+                  "label": "jsonb"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{ contact: Json<Contact> }>\n\npub struct Contact {\n    pub name: String,\n    pub email: Option<String>,\n}"
         }
       }
     },
@@ -8663,6 +8743,44 @@
                     "max": 100
                   },
                   "label": "nvarchar"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+        }
+      }
+    },
+    "user_contacts.sql": {
+      "f1bb66d52ac17b59": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "contact",
+                "type": {
+                  "kind": "json",
+                  "schema": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "email": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "name"
+                    ],
+                    "additionalProperties": false,
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                  }
                 }
               }
             ]

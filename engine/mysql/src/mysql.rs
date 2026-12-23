@@ -3480,7 +3480,7 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
         _ => ty,
     };
     match shape {
-        Shape::Object { fields, non_null } => {
+        Shape::Object { fields, non_null, skips_nulls: false } => {
             let fields = fields
                 .iter()
                 .map(|(k, s)| {

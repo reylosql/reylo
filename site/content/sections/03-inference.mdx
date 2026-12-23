@@ -1196,6 +1196,26 @@ order by id
 
 </InferenceCard>
 
+## Optional JSON keys [#optional-json-keys]
+
+When built JSON leaves out null keys, those keys are optional:
+
+<InferenceCard>
+
+```sql file="user_contacts.sql" dialect="postgres"
+select
+  jsonb_strip_nulls(jsonb_build_object('name', name, 'email', email)) as contact
+from users
+```
+
+```sql file="user_contacts.sql" dialect="sqlserver"
+select
+  json_object('name': name, 'email': email absent on null) as contact
+from users
+```
+
+</InferenceCard>
+
 ## Nested fetching
 
 Fetch each row's related rows with a subquery. Postgres collects them into an array of rows, MySQL and SQLite into JSON, SQL Server with `for json path`, and Reylo types every field:
