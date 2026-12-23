@@ -179,7 +179,7 @@ If Reylo can't ask, the migration runs as written with a warning. That happens:
 - If your user can't `SELECT` from the table
 - If the migration has a `/*!80000 … */` version comment
 
-MySQL cancels the check before it changes anything, with a few exceptions:
+The check has a few limits:
 
 - **Another session is altering the table**, or one linked to it by a foreign key. A change that blocks writes can pass the check.
 - **The check loses its connection.** MySQL may make the change, so the deploy stops. Run `reylo migrate deploy --dry-run` to see what was applied, then `reylo migrate history push` to record it.
