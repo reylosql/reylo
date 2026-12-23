@@ -51,3 +51,9 @@ create schema inner_id;
 create function inner_id.second_id() returns int language sql stable as $$ select 2 $$;
 create schema outer_id;
 create function outer_id.second_id() returns int language sql stable as $$ select inner_id.second_id() $$;
+-- A function's search path holds in the functions it calls, whose names it may find elsewhere.
+create function pick() returns int language sql stable as $$ select 1 $$;
+create schema tenant;
+create function tenant.pick() returns int language sql stable as $$ select (nextval('public.turns') % 2 + 1)::int $$;
+create function picked() returns int language sql stable as $$ select pick() $$;
+create function tenant.lookup() returns int language sql stable set search_path = tenant, public as $$ select public.picked() $$;

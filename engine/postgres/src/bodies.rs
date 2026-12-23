@@ -1510,7 +1510,7 @@ pub(crate) fn belied_labels(catalog: &mut cardinality::Catalog, host: &Host) -> 
     let mut pending = false;
     let mut belied = Vec::new();
     for name in names {
-        match quiet_function(&name, &|_| true, true, MAX_LEVELS, &mut Vec::new(), host) {
+        match quiet_function(&name, &|_| true, true, false, MAX_LEVELS, &mut Vec::new(), host) {
             Some(true) => {}
             Some(false) => belied.push(name),
             None => pending = true,
@@ -1541,8 +1541,8 @@ fn both(a: Option<bool>, b: Option<bool>) -> Option<bool> {
 /// `levels` levels down at most, a function met again on the way (`path`) counting as volatile. A
 /// materialized view holds its rows, so what its definition calls does not count. An overload in another language, or labelled
 /// volatile, is taken at its label; where `required`, a name the catalog gives no such overload of
-/// that the engine reads counts as volatile.
-fn quiet_function(name: &str, called: &dyn Fn(&Function) -> bool, required: bool, levels: usize, path: &mut Vec<String>, host: &Host) -> Lazy<bool> {
+/// that the engine reads counts as volatile. `moved` says a function on the way sets a search path.
+fn quiet_function(name: &str, called: &dyn Fn(&Function) -> bool, required: bool, moved: bool, levels: usize, path: &mut Vec<String>, host: &Host) -> Lazy<bool> {
     if levels == 0 {
         return Some(false);
     }
@@ -1559,14 +1559,14 @@ fn quiet_function(name: &str, called: &dyn Fn(&Function) -> bool, required: bool
             return Some(false);
         }
         path.push(f.signature.clone());
-        quiet = both(quiet, quiet_body(f, levels, path, host));
+        quiet = both(quiet, quiet_body(f, moved, levels, path, host));
         path.pop();
     }
     quiet
 }
 
 /// [`quiet_function`] of one overload.
-fn quiet_body(f: &Function, levels: usize, path: &mut Vec<String>, host: &Host) -> Lazy<bool> {
+fn quiet_body(f: &Function, moved: bool, levels: usize, path: &mut Vec<String>, host: &Host) -> Lazy<bool> {
     let Some(body) = body_statement(f) else { return Some(false) };
     let mut texts = vec![body];
     texts.extend(f.defaults.as_ref().map(|defaults| format!("SELECT {defaults}")));
@@ -1578,10 +1578,11 @@ fn quiet_body(f: &Function, levels: usize, path: &mut Vec<String>, host: &Host) 
             return Some(false);
         }
         quiet = both(quiet, crate::errors::calls_nothing_volatile(text, host));
-        // A function's own search path may find another function than the session's does.
-        let finds = f.settings.iter().any(|setting| setting.starts_with("search_path="));
+        // A function's own search path may find another function than the session's does, in its body
+        // and in the body of each function called there, at every level.
+        let moved = moved || f.settings.iter().any(|setting| setting.starts_with("search_path="));
         for (schema, name) in calls_of(&value) {
-            quiet = both(quiet, quiet_function(&name, &|f| (finds && schema.is_none()) || may_call(schema.as_deref(), f), false, levels - 1, path, host));
+            quiet = both(quiet, quiet_function(&name, &|f| (moved && schema.is_none()) || may_call(schema.as_deref(), f), false, moved, levels - 1, path, host));
         }
         let mut called = Vec::new();
         // What a view it reads calls, through views inside views, or a policy of a table it reads.
@@ -1601,7 +1602,7 @@ fn quiet_body(f: &Function, levels: usize, path: &mut Vec<String>, host: &Host) 
         called.sort_unstable();
         called.dedup();
         for name in called {
-            quiet = both(quiet, quiet_function(&name, &|_| true, false, levels - 1, path, host));
+            quiet = both(quiet, quiet_function(&name, &|_| true, false, moved, levels - 1, path, host));
         }
     }
     quiet
