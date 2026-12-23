@@ -3161,7 +3161,8 @@ async fn ask(db: &mut Db, reader: &mut Db, sql: &str) -> Result<Told, crate::db:
         while !over.load(Ordering::Relaxed) {
             let waits = reader.rows(&format!("select 1 from information_schema.processlist where id = {id} and state = 'Waiting for table metadata lock'")).await;
             if waits.is_ok_and(|rows| !rows.is_empty()) {
-                cancelled |= reader.exec(&format!("kill query {id}")).await.is_ok();
+                // In parentheses, since ProxySQL takes a bare number for one of its own clients'.
+                cancelled |= reader.exec(&format!("kill query ({id})")).await.is_ok();
             }
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         }
