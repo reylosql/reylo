@@ -7,6 +7,8 @@
 //! unions match `reylo analyze` exactly without duplicating type-inference logic. ClickHouse's
 //! come from its catalog, the declared types its describe of such a SELECT answers with.
 
+#[cfg(feature = "sqlite")]
+use crate::scans::SqliteCast;
 use reylo_engine_core::types::{DialectVersion, Type};
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver", feature = "clickhouse", test))]
 use reylo_engine_core::types::Kind;
@@ -546,7 +548,7 @@ fn is_sqlite_word(tok: &SqliteTok, depth: usize, word: &str) -> bool {
 /// A direct CAST of a named column. SQLite compares the resolved column but the
 /// exact type name: even `text` and `TEXT` have the same opcode and different keys.
 #[cfg(feature = "sqlite")]
-fn sqlite_cast<'a>(sql: &'a str, tokens: &'a [SqliteTok]) -> Option<(&'a str, &'a str, &'a [SqliteTok])> {
+fn sqlite_cast<'a>(sql: &str, tokens: &'a [SqliteTok]) -> Option<(&'a str, SqliteCast, &'a [SqliteTok])> {
     use SqliteTok::*;
     let [Word { upper, .. }, Punct { ch: b'(', depth, .. }, rest @ ..] = tokens else { return None };
     if upper != "CAST" {
@@ -565,11 +567,16 @@ fn sqlite_cast<'a>(sql: &'a str, tokens: &'a [SqliteTok]) -> Option<(&'a str, &'
         _ => return None,
     };
     let mut rest = rest;
-    while let [Punct { ch: b')', depth: d, .. }, tail @ ..] = rest {
-        if d == depth {
-            return None;
-        }
-        rest = tail;
+    let mut input_collation = None;
+    loop {
+        rest = match rest {
+            [Punct { ch: b')', depth: d, .. }, tail @ ..] if d != depth => tail,
+            [Word { upper, .. }, Word { raw, .. } | QuotedIdent { name: raw, .. }, tail @ ..] if upper == "COLLATE" && input_collation.is_none() => {
+                input_collation = Some(raw.to_ascii_lowercase());
+                tail
+            }
+            _ => break,
+        };
     }
     let [Word { upper, end, .. }, ty @ ..] = rest else { return None };
     if upper != "AS" {
@@ -581,31 +588,52 @@ fn sqlite_cast<'a>(sql: &'a str, tokens: &'a [SqliteTok]) -> Option<(&'a str, &'
         [Word { raw, .. } | QuotedIdent { name: raw, .. }] => raw.as_str(),
         _ => sql[*end..start].trim(),
     };
-    Some((name, ty_name, &ty[close + 1..]))
+    Some((name, SqliteCast { ty: ty_name.to_string(), input_collation }, &ty[close + 1..]))
 }
 
-/// Only a type the statement uses unambiguously for this column can identify
-/// the cast in its program. A cast of a parameter has no bearing on the key.
+/// Only a predicate can supply a comparison's cast, never a result column.
+/// Parentheses inherit the clause until a subquery starts its own. Among the
+/// casts on one column, P2 distinguishes affinities but not type spellings.
 #[cfg(feature = "sqlite")]
-pub(crate) fn sqlite_statement_casts(sql: &str) -> HashMap<String, String> {
+pub(crate) fn sqlite_filter_casts(sql: &str) -> HashMap<(String, i64), Option<SqliteCast>> {
+    use SqliteTok::*;
     let tokens = sqlite_tokens(sql, true);
     let mut casts = HashMap::new();
-    for i in 0..tokens.len() {
-        if let Some((name, ty, _)) = sqlite_cast(sql, &tokens[i..]) {
-            let prior = casts.entry(name.to_ascii_lowercase()).or_insert_with(|| ty.to_string());
-            if prior.as_str() != ty {
-                prior.clear();
-            }
+    let mut outer = Vec::new();
+    let mut filter = false;
+    for (i, token) in tokens.iter().enumerate() {
+        match token {
+            Punct { ch: b'(', .. } => outer.push(filter),
+            Punct { ch: b')', .. } => filter = outer.pop().unwrap_or(false),
+            Word { upper, .. } if matches!(upper.as_str(), "ON" | "WHERE" | "HAVING") => filter = true,
+            Word { upper, .. } if matches!(upper.as_str(), "SELECT" | "RETURNING" | "ORDER" | "LIMIT" | "GROUP" | "SET") => filter = false,
+            _ => {}
+        }
+        if !filter {
+            continue;
+        }
+        let Some((name, cast, _)) = sqlite_cast(sql, &tokens[i..]) else { continue };
+        // SQLITE_AFF_BLOB through SQLITE_AFF_REAL.
+        let p2 = match crate::engines::sqlite::sqlite::affinity(&cast.ty) {
+            "blob" => 65,
+            "text" => 66,
+            "numeric" => 67,
+            "integer" => 68,
+            "real" => 69,
+            _ => continue,
+        };
+        let prior = casts.entry((name.to_ascii_lowercase(), p2)).or_insert_with(|| Some(cast.clone()));
+        if prior.as_ref() != Some(&cast) {
+            *prior = None;
         }
     }
-    casts.retain(|_, ty| !ty.is_empty());
     casts
 }
 
 /// A cast must be the entire index term, not part of a larger expression.
 /// The index pragma supplies its collation and position.
 #[cfg(feature = "sqlite")]
-pub(crate) fn sqlite_index_casts(sql: &str) -> Vec<Option<(String, String)>> {
+pub(crate) fn sqlite_index_casts(sql: &str) -> Vec<Option<(String, SqliteCast)>> {
     use SqliteTok::*;
     let tokens = sqlite_tokens(sql, true);
     let Some(open) = tokens.iter().position(|t| matches!(t, Punct { ch: b'(', depth: 0, .. })) else { return Vec::new() };
@@ -617,7 +645,7 @@ pub(crate) fn sqlite_index_casts(sql: &str) -> Vec<Option<(String, String)>> {
             while let [Punct { ch: b'(', .. }, inner @ ..] = key {
                 key = inner;
             }
-            let (name, ty, mut rest) = sqlite_cast(sql, key)?;
+            let (name, cast, mut rest) = sqlite_cast(sql, key)?;
             loop {
                 rest = match rest {
                     [Punct { ch: b')', .. }, tail @ ..] => tail,
@@ -627,7 +655,7 @@ pub(crate) fn sqlite_index_casts(sql: &str) -> Vec<Option<(String, String)>> {
                     _ => return None,
                 };
             }
-            Some((name.to_string(), ty.to_string()))
+            Some((name.to_string(), cast))
         })
         .collect()
 }

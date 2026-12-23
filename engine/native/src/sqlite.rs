@@ -407,13 +407,15 @@ fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>, checks_
     let catalog = &mut checks.catalog;
     // When SQLite reads an expression straight from a covering index it
     // doesn't emit a Cast opcode. Check the statement even in that case.
-    let casts = if sql.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"cast")) { crate::schema::sqlite_statement_casts(sql) } else { HashMap::new() };
+    if sql.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"cast")) {
+        checks.casts = crate::schema::sqlite_filter_casts(sql);
+    }
     let databases: Vec<(i64, String)> = db.prepare("select seq, name from pragma_database_list")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
     for (seq, schema) in databases {
         let quoted = format!("\"{}\"", schema.replace('"', "\"\""));
         let objects: Vec<(String, String, String, i64, Option<String>)> = db
             .prepare(&format!("select type, name, tbl_name, rootpage, case when ?1 and type = 'index' then sql end from {quoted}.sqlite_schema where rootpage > 0"))?
-            .query_map([!casts.is_empty()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+            .query_map([!checks.casts.is_empty()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let tables: std::collections::HashSet<&String> = objects.iter().filter(|(_, _, _, root, _)| opened.contains(&(seq, *root))).map(|(_, _, table, _, _)| table).collect();
         for (kind, object, table, root, ddl) in objects.iter().filter(|(_, _, table, _, _)| tables.contains(table)).cloned() {
@@ -429,12 +431,11 @@ fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>, checks_
                         .as_deref()
                         .filter(|_| cid == -2)
                         .and_then(|ddl| expressions.get_or_init(|| crate::schema::sqlite_index_casts(ddl)).get(columns.len()))
-                        .and_then(Option::as_ref)
-                        .filter(|(column, ty)| casts.get(&column.to_ascii_lowercase()) == Some(ty));
-                    if let Some((column, _)) = cast {
-                        checks.stored_casts.insert((seq, root, columns.len()), column.clone());
+                        .and_then(Option::as_ref);
+                    if let Some((column, expr)) = cast {
+                        checks.stored_casts.insert((seq, root, columns.len()), (column.clone(), expr.clone()));
                         if columns.is_empty() && !partial {
-                            checks.cast_indexes.entry(table.clone()).or_default().push((column.clone(), row.get(1)?));
+                            checks.cast_indexes.entry(table.clone()).or_default().push((column.clone(), expr.clone(), row.get(1)?));
                         }
                     }
                     if columns.is_empty() && !name.is_empty() && !partial {
@@ -1171,6 +1172,20 @@ mod tests {
         check("select name from events where cast(pid as text) = 'a'", &[]);
         db.execute_batch("analyze").unwrap();
         check("select name from events where cast(pid as text) = 'a'", &[]);
+        // Neither the projection nor the sort supplies the filter's cast.
+        check("select name, cast(pid as integer) from events where cast(pid as text) = ?1", &[]);
+        check("select name, cast(pid as integer) from events where cast(pid as text) = 'a'", &[]);
+        check("select name, cast(pid as text) from events where cast(pid as integer) = ?1", &["events"]);
+        check("select name, cast(pid as integer) from events not indexed where cast(pid as text) = ?1", &[]);
+        check("select name, cast(pid as text) from events not indexed where cast(pid as integer) = ?1", &["events"]);
+        check("select name, cast(pid as text) from events where cast(pid as TEXT) = ?1", &["events"]);
+        check("select name, cast(pid as TEXT) from events where cast(pid as text) = ?1", &[]);
+        check("select name, cast(pid as text) from events where cast(pid as varchar) = ?1", &["events"]);
+        check("select name from events where (cast(pid as text) = ?1) order by cast(pid as TEXT)", &[]);
+        // In a predicate, the Cast instruction tells text from integer but not text from TEXT.
+        check("select name from events not indexed where cast(pid as text) = 'a' and cast(pid as integer) = 0", &[]);
+        check("select name from events not indexed where cast(pid as text) = 'a' or cast(pid as integer) = 0", &["events"]);
+        check("select name from events not indexed where cast(pid as text) = 'a' or cast(pid as TEXT) = 'b'", &["events"]);
         check("select name from events not indexed where cast(events.\"PID\" as text) = ?1", &[]);
         check("select name from events not indexed where cast(pid as text) = cast(?1 as text)", &[]);
         check("select name from events not indexed where cast(cast(pid as text) as integer) = 1", &["events"]);
@@ -1189,6 +1204,7 @@ mod tests {
         )
         .unwrap();
         check("select name from events where cast(pid as text) = 'a'", &["events"]);
+        check("select name, cast(pid as integer) from events indexed by second where cast(pid as text) = ?1", &["events"]);
         db.execute_batch("create index folded on events ((cast(pid as text) collate nocase) desc, name); analyze").unwrap();
         check("select * from events not indexed where cast(pid as text) collate nocase = ?1", &[]);
         check("select name from events where cast(pid as text) = 'a'", &["events"]);
@@ -1199,6 +1215,31 @@ mod tests {
         check("select name from events not indexed where cast(id as text) = '1' and pid = 'a'", &["events"]);
         db.execute_batch("create index by_id on events (cast(id as text))").unwrap();
         check("select name from events not indexed where cast(id as text) = '1' and pid = 'a'", &[]);
+        check("select cast(id as integer) from events not indexed where cast(id as text) = '1' and pid = 'a'", &[]);
+        check("select cast(id as text) from events not indexed where cast(id as integer) = 1 and pid = 'a'", &["events"]);
+    }
+
+    #[test]
+    fn a_collation_inside_a_sqlite_cast_is_part_of_the_index_expression() {
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch(
+            "create table events (pid text, name text) strict;
+             insert into events values ('a', 'open'), ('a', 'open'), ('a', 'open');
+             create index folded on events (cast(pid as text) collate nocase);",
+        )
+        .unwrap();
+        let projections = |expected: &[&str]| {
+            check_scans(&db, "select name from events where cast(pid collate nocase as text) = 'a'", expected);
+            check_scans(&db, "select cast(pid as text) from events where cast(pid collate nocase as text) = 'a'", expected);
+        };
+        projections(&["events"]);
+        db.execute_batch("analyze").unwrap();
+        projections(&["events"]);
+        db.execute_batch("drop index folded; create index inside on events (cast(pid collate nocase as text) collate nocase); analyze").unwrap();
+        projections(&[]);
+        check_scans(&db, "select name from events not indexed where cast((pid collate NOCASE) as text) = ?1", &[]);
+        check_scans(&db, "select name from events not indexed where cast(pid as text) collate nocase = ?1", &["events"]);
+        check_scans(&db, "select name from events not indexed where cast(pid collate binary as text) collate nocase = ?1", &["events"]);
     }
 
     #[test]
