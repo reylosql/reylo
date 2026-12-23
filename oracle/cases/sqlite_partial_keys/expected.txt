@@ -1,0 +1,56 @@
+active_both.sql: at_most_one () -> { id: INTEGER }
+active_half.sql: many () -> { id: INTEGER }
+active_param.sql: many (active: int64) -> { id: INTEGER }
+alias_binary.sql: at_most_one () -> { id: INTEGER }
+badge_code.sql: at_most_one () -> { id: INTEGER }
+badge_code_is.sql: many () -> { id: INTEGER }
+code_equal.sql: at_most_one (code: string(UTF-8, ill-formed)) -> { id: INTEGER }
+delete_dropped.sql: many () -> { id: INTEGER }
+delete_live.sql: at_most_one () -> { id: INTEGER }
+derived.sql: at_most_one () -> { id: INTEGER }
+derived_outside.sql: many () -> { id: INTEGER }
+grants_compound.sql: at_most_one () -> { scope: TEXT(string(UTF-8, ill-formed) | bytes) }
+grants_dropped.sql: many () -> { scope: TEXT(string(UTF-8, ill-formed) | bytes) }
+handle_nocase.sql: many () -> { id: INTEGER }
+join_full_group.sql: many () -> { id: INTEGER }
+join_inner_on.sql: at_most_one () -> { id: INTEGER, member: INTEGER }
+join_left_on.sql: at_most_one () -> { id: INTEGER, member: INTEGER? }
+join_left_where.sql: at_most_one () -> { id: INTEGER, member: INTEGER? }
+join_other_on.sql: many () -> { id: INTEGER, team: INTEGER? }
+join_reversed.sql: at_most_one () -> { id: INTEGER, team: INTEGER }
+join_right.sql: many () -> { id: INTEGER }
+join_right_after.sql: at_most_one () -> { id: INTEGER }
+join_right_group.sql: many () -> { id: INTEGER }
+join_self_other.sql: many () -> { id: INTEGER, other: INTEGER }
+join_self_own.sql: at_most_one () -> { id: INTEGER, other: INTEGER }
+level_archived.sql: many () -> { id: INTEGER }
+level_flagged.sql: at_most_one () -> { id: INTEGER }
+level_kept.sql: at_most_one () -> { id: INTEGER }
+level_kept_not_one.sql: many () -> { id: INTEGER }
+level_kept_zero.sql: at_most_one () -> { id: INTEGER }
+level_present.sql: at_most_one () -> { id: INTEGER }
+level_present_other.sql: many () -> { id: INTEGER }
+level_present_same.sql: at_most_one () -> { id: INTEGER }
+level_ranked.sql: many () -> { id: INTEGER }
+live_deleted.sql: many () -> { id: INTEGER }
+live_dropped.sql: many () -> { id: INTEGER, email: TEXT(string(UTF-8, ill-formed) | bytes) }
+live_either.sql: many () -> { id: INTEGER }
+live_params.sql: at_most_one (tenant: int64, email: string(UTF-8, ill-formed)) -> { id: INTEGER }
+live_pinned.sql: at_most_one () -> { id: INTEGER, email: TEXT(string(UTF-8, ill-formed) | bytes) }
+live_unpinned.sql: many () -> { id: INTEGER }
+lowered_function.sql: many () -> { id: INTEGER }
+owner_disjunct.sql: at_most_one () -> { id: INTEGER }
+owner_in.sql: many () -> { id: INTEGER }
+owner_in_both.sql: at_most_one () -> { id: INTEGER }
+plan_active_off.sql: many () -> { id: INTEGER }
+plan_active_two.sql: at_most_one () -> { id: INTEGER }
+plan_top.sql: at_most_one () -> { id: INTEGER }
+plan_top_any_case.sql: many () -> { id: INTEGER }
+plan_top_binary.sql: many () -> { id: INTEGER }
+restore.sql: at_most_one () -> { id: INTEGER }
+update_dropped.sql: many () -> { id: INTEGER }
+update_from_dropped.sql: many () -> { id: INTEGER }
+update_from_live.sql: at_most_one () -> { id: INTEGER }
+update_live.sql: at_most_one () -> { id: INTEGER }
+view_read.sql: at_most_one () -> { id: INTEGER }
+with_query.sql: at_most_one () -> { id: INTEGER }
