@@ -1600,14 +1600,11 @@ impl<'a> From<'a> {
         let inside = |i: usize| scopes[i].get_or_init(|| self.inside(i, catalog));
         let varies = self.varying_items(catalog);
         // Which items stand in every row whatever their joins: the rows a seed is of, none an outer
-        // join may leave as NULLs, and those a condition of every row rejects the NULLs of, with what
-        // each such join leaves out beside them. An inner join's ON is no such condition inside an
-        // outer join's side.
-        let nulled_with = |i: usize, j: usize| self.outer.iter().all(|join| !join.0.contains(&i) || join.0.contains(&j));
+        // join may leave as NULLs, and those whose NULLs a condition of every row rejects. An inner
+        // join's ON is no such condition inside an outer join's side.
         let every_row = |c: &&Conjunct| c.inner && c.may_pin.as_ref().is_none_or(|sides| !self.outer.iter().any(|join| sides.iter().all(|k| join.0.contains(k))));
         let strict: Vec<Vec<infer::Strict>> = if self.outer.is_empty() { Vec::new() } else { self.conjuncts.iter().filter(every_row).map(|c| infer::strict_in(c.node)).collect() };
-        let rejected: Vec<usize> = (0..n).filter(|j| self.items[*j].nullable && strict.iter().any(|s| self.null_in(s, *j, catalog))).collect();
-        let stands: Vec<bool> = (0..n).map(|i| constant || done[i] || !self.items[i].nullable || rejected.iter().any(|j| nulled_with(i, *j))).collect();
+        let stands: Vec<bool> = (0..n).map(|i| constant || done[i] || !self.items[i].nullable || strict.iter().any(|s| self.null_in(s, i, catalog))).collect();
         let turns = if constant { Vec::new() } else { self.turns(&varies, catalog) };
         loop {
             let mut changed = false;
@@ -1677,15 +1674,16 @@ impl<'a> From<'a> {
         fixed
     }
 
-    /// Whether one of `strict` is a column of item `i`, by calls of the built-ins alone: what is NULL
-    /// with it is NULL where an outer join leaves the item as NULLs.
+    /// Whether one of `strict` is a column of item `i`, or of one that every outer join leaves as NULLs
+    /// with it, by calls of the built-ins alone: what is NULL with that column is NULL where `i` is.
     fn null_in(&self, strict: &[infer::Strict], i: usize, catalog: &Catalog) -> bool {
         let built_in = |call: &infer::StrictCall| match call.kind {
             Kind::Cast => catalog.cast_targets.as_ref().is_none_or(|targets| targets.contains(&call.name)),
             Kind::Function => !catalog.user_functions.contains(&call.name),
             _ => !catalog.user_operators.contains(&call.name),
         };
-        strict.iter().any(|s| s.expr.is_none() && s.calls.iter().all(built_in) && self.placed(&s.column.iter().map(String::as_str).collect::<Vec<_>>(), catalog).is_some_and(|(j, _)| j == i))
+        let with = |j: usize| self.outer.iter().all(|(nulled, ..)| !nulled.contains(&i) || nulled.contains(&j));
+        strict.iter().any(|s| s.expr.is_none() && s.calls.iter().all(built_in) && self.placed(&s.column.iter().map(String::as_str).collect::<Vec<_>>(), catalog).is_some_and(|(j, _)| with(j)))
     }
 
     /// Whether a value is NULL wherever an outer join leaves item `i` as NULLs ([`From::null_in`]), as a
@@ -5094,6 +5092,7 @@ mod tests {
             format!("{post} where u.id = p.author_id + 0"),
             format!("{post} where u.id = coalesce(p.author_id, p.id)"),
             format!("{post} where u.id = nullif(p.author_id, 0)"),
+            "select u.id from users u left join (posts p join comments c on c.post_id = p.id) on p.author_id = u.id and p.id = 1 and c.id = 2 where u.id = coalesce(c.post_id, p.author_id)".into(),
             format!("{post} where u.id = greatest(p.author_id, p.id)"),
             format!("{post} where u.id = p.author_id::int8"),
             format!("{post} left join users v on v.id = p.author_id where u.id = 1"),
