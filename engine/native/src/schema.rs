@@ -611,47 +611,87 @@ fn sqlite_after_cast(mut rest: &[SqliteTok]) -> &[SqliteTok] {
 pub(crate) fn sqlite_filter_casts(sql: &str, catalog: &crate::scans::SqliteCatalog) -> HashMap<(String, i64), Option<SqliteCast>> {
     use std::collections::HashSet;
     use SqliteTok::*;
+    #[derive(Default)]
+    struct Select {
+        sources: Vec<String>,
+        unqualified: HashSet<String>,
+        end: Option<usize>,
+    }
     let tokens = sqlite_tokens(sql, true);
     let mut candidates = Vec::new();
-    let columns: HashSet<_> = catalog.roots.values().filter(|b| !b.index).flat_map(|b| &b.columns).map(|c| c.to_ascii_lowercase()).collect();
-    let mut local = HashSet::new();
+    let mut columns = HashMap::<String, HashSet<String>>::new();
+    for table in catalog.roots.values().filter(|b| !b.index) {
+        columns.entry(table.table.to_ascii_lowercase()).or_default().extend(table.columns.iter().map(|c| c.to_ascii_lowercase()));
+    }
+    let mut queries = vec![Select::default()];
     let mut last_read = HashMap::new();
-    let mut ends = HashMap::new();
     let mut outer = Vec::new();
-    let mut select = None;
+    let mut select = 0;
+    let mut from = false;
     let mut filter = false;
     let mut after_cast = 0;
     for (i, token) in tokens.iter().enumerate() {
         if i < after_cast {
             continue;
         }
+        // Only the tables in this arm's FROM list can supply a column
+        // ahead of its own result alias, not those in another SELECT.
+        let source = match token {
+            Word { upper, .. } if upper == "FROM" => !matches!(tokens[..i].last(), Some(Word { upper, .. }) if upper == "DISTINCT"),
+            Word { upper, .. } if upper == "JOIN" => true,
+            Punct { ch: b',', .. } => from,
+            _ => false,
+        };
+        if source {
+            from = true;
+            filter = false;
+            let mut rest = &tokens[i + 1..];
+            while let [Punct { ch: b'(', .. }, inner @ ..] = rest {
+                rest = inner;
+            }
+            if let [_, Punct { ch: b'.', .. }, tail @ ..] = rest {
+                rest = tail;
+            }
+            match rest.first() {
+                Some(Word { upper, .. }) if matches!(upper.as_str(), "SELECT" | "WITH" | "VALUES") => {}
+                Some(Word { raw, .. } | QuotedIdent { name: raw, .. }) => queries[select].sources.push(raw.to_ascii_lowercase()),
+                _ => {}
+            }
+            continue;
+        }
         match token {
-            Punct { ch: b'(', .. } => outer.push((select, filter, i)),
+            Punct { ch: b'(', .. } => {
+                // A FROM item or WITH body can expose result names to a
+                // later predicate. A scalar subquery can't.
+                let exports = (from && !filter) || matches!(tokens[..i].last(), Some(Word { upper, .. }) if matches!(upper.as_str(), "AS" | "MATERIALIZED"));
+                outer.push((select, filter, from, exports));
+                from = false;
+            }
             Punct { ch: b')', .. } => {
-                if let Some((scope, clause, open)) = outer.pop() {
-                    if select == Some(open) {
-                        ends.insert(open, i);
+                if let Some((scope, clause, inputs, exports)) = outer.pop() {
+                    if select != scope && exports {
+                        queries[select].end = Some(i);
                     }
-                    (select, filter) = (scope, clause);
+                    (select, filter, from) = (scope, clause, inputs);
                 }
             }
             Word { upper, .. } if upper == "SELECT" => {
-                select = outer.last().map(|&(_, _, open)| open);
+                select = queries.len();
+                queries.push(Select::default());
+                from = false;
                 filter = false;
             }
-            Word { upper, .. } if matches!(upper.as_str(), "ON" | "WHERE" | "HAVING") => filter = true,
-            Word { upper, .. } if matches!(upper.as_str(), "RETURNING" | "ORDER" | "LIMIT" | "GROUP" | "SET") => filter = false,
+            Word { upper, .. } if upper == "ON" => filter = true,
+            Word { upper, .. } if matches!(upper.as_str(), "WHERE" | "HAVING") => (from, filter) = (false, true),
+            Word { upper, .. } if matches!(upper.as_str(), "RETURNING" | "ORDER" | "LIMIT" | "GROUP" | "SET") => (from, filter) = (false, false),
             // A parameter, collation, qualifier or function isn't a column reference.
             Word { raw, .. } | QuotedIdent { name: raw, .. } if filter
                 && !matches!(tokens[..i].last(), Some(Punct { ch: b':' | b'@' | b'$', .. }))
                 && !matches!(tokens[..i].last(), Some(Word { upper, .. }) if upper == "COLLATE")
                 && !matches!(tokens.get(i + 1), Some(Punct { ch: b'.' | b'(', .. })) => {
-                // SQLite's lookupName considers a SELECT's own aliases only
-                // for unqualified names no input supplied.
                 let name = raw.to_ascii_lowercase();
-                let qualified = matches!(tokens[..i].last(), Some(Punct { ch: b'.', .. }));
-                if !qualified && !columns.contains(&name) {
-                    local.insert((select, name.clone()));
+                if !matches!(tokens[..i].last(), Some(Punct { ch: b'.', .. })) {
+                    queries[select].unqualified.insert(name.clone());
                 }
                 last_read.insert(name, i);
             }
@@ -678,8 +718,10 @@ pub(crate) fn sqlite_filter_casts(sql: &str, catalog: &crate::scans::SqliteCatal
         if let Some(alias) = alias {
             // Once a subquery or CTE closes, its result can be read as an
             // input, even by a qualified name or one shared with its source.
-            let input = select.and_then(|open| ends.get(&open)).zip(last_read.get(&alias)).is_some_and(|(end, at)| at > end);
-            if !input && !local.contains(&(select, alias)) {
+            let query = &queries[select];
+            let input = query.end.zip(last_read.get(&alias)).is_some_and(|(end, &at)| at > end);
+            let local = query.unqualified.contains(&alias) && !query.sources.iter().any(|s| columns.get(s).is_some_and(|cols| cols.contains(&alias)));
+            if !input && !local {
                 continue;
             }
         }

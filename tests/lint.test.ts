@@ -117,12 +117,13 @@ test("SQLite: lint and analyze check the collation a filter or join compares by"
   covering.close();
   check(alias, "filter");
   const indexed = new DatabaseSync(join(root, "app.db"));
-  indexed.exec("drop index second; create index converted on events (cast(pid as text)); insert into events (pid) values ('a'), ('a'), ('a'); analyze");
+  indexed.exec("drop index second; create index converted on events (cast(pid as text)); create table tags (k text) strict; insert into events (pid) values ('a'), ('a'), ('a'); analyze");
   indexed.close();
   check(alias);
   check(converted);
   check("select cast(pid as varchar) as pid from events not indexed where events.pid is not null and cast(pid as text) = 'a'");
   check("select cast(pid as text) as pid from events not indexed where events.pid is not null and cast(pid as varchar) = 'a'", "filter");
+  check("select cast(pid as varchar) as k, (select count(*) from tags) as n from events where k = 'a' or cast(pid as text) = 'b'", "filter");
   check("select name from events where cast(pid as TEXT) = :p", "filter");
   check("select name, cast(pid as integer) as display from events where cast(pid as text) = 'a'");
   check("select name, cast(pid as text) as display from events where cast(pid as integer) = :p", "filter");

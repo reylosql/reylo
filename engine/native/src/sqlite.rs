@@ -486,7 +486,7 @@ fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>, checks_
             checks.foreign_keys.insert(table.clone(), keys.collect());
         }
     }
-    if sql.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"cast")) {
+    if !checks.cast_indexes.is_empty() && sql.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"cast")) {
         checks.casts = crate::schema::sqlite_filter_casts(sql, catalog);
     }
     Ok(())
@@ -1260,6 +1260,31 @@ mod tests {
         check_scans(&db, "with q as (select name, cast(pid as text) as pid from events not indexed) select name from q where pid = 'a'", &[]);
         check_scans(&db, "with q as (select name, cast(pid as text) as pid from events not indexed), r as (select name from q where q.pid = 'a') select name from r", &[]);
         check_scans(&db, "select cast(pid as varchar) as k from events where k = 'a' or cast(pid as text) = 'b'", &["events"]);
+    }
+
+    #[test]
+    fn only_a_sqlite_selects_own_inputs_shadow_its_cast_alias() {
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch(
+            "create table events (pid text, name text) strict;
+             create table tags (k text, pid text) strict;
+             insert into events values ('a', 'open'), ('a', 'open'), ('a', 'open');
+             create index converted on events (cast(pid as text));
+             analyze",
+        )
+        .unwrap();
+        // The same name in a different SELECT doesn't hide the alias.
+        let sql = "select cast(pid as varchar) as k, (select count(*) from tags) as n from events where k = 'a' or cast(pid as text) = 'b'";
+        check_scans(&db, sql, &["events"]);
+        check_scans(&db, "select cast(pid as text) as k, (select count(*) from tags) as n from events not indexed where k = 'a'", &[]);
+        check_scans(&db, "select cast(pid as varchar) as k from events where exists (select 1 from tags) and (k = 'a' or cast(pid as text) = 'b')", &["events"]);
+        check_scans(&db, "select (select cast(pid as varchar) as name from tags) as n from events where name is not null and cast(pid as text) = 'a'", &[]);
+        // In the same SELECT, k is the joined table's column, not the cast.
+        for from in ["events e cross join tags", "events e, main.[tags] t", "tags join events e on k is not null"] {
+            check_scans(&db, &format!("select cast(e.pid as varchar) as k from {from} where k is not null and cast(e.pid as text) = 'a'"), &[]);
+        }
+        db.execute_batch("alter table tags rename column k to other").unwrap();
+        check_scans(&db, sql, &["events"]);
     }
 
     #[test]
