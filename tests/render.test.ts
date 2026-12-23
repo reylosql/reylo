@@ -248,23 +248,31 @@ test("the run time leaves a document as its database wrote it, NaN's text includ
   assert.deepEqual(numbersInJson([[7]], nests, "doc"), [[7]]);
   assert.throws(() => numbersInJson([[2 ** 53]], nests, "doc"), /at \/0\/0, the integer 9007199254740992/);
   assert.throws(() => numbersInJson([[7], [7]], nests, "doc"), /a Postgres array of more than one dimension/);
-  // Beside another type's, an array of more dimensions is refused where every type it may be refuses it.
-  const lists = { either: [{ items: { items: "integer", flat: true } }, { items: false, elements: [{ items: "integer", flat: true }] }] } as const;
-  assert.throws(() => numbersInJson([[[7]]], lists, "doc"), /a Postgres array of more than one dimension/);
-  assert.deepEqual(numbersInJson([[7], [7]], lists, "doc"), [[7], [7]]);
-  const beside = jsonNumbers(checked({ anyOf: [{ type: "array", items: { type: "integer", format: "int64" } }, { type: "array", prefixItems: [{ type: "integer", format: "int64" }], items: false }] }))!;
-  assert.throws(() => numbersInJson([[2 ** 53]], beside, "doc"), /a Postgres array of more than one dimension/);
-  const deeper = jsonNumbers(checked({ anyOf: [{ type: "array", items: { type: "array", items: { type: "integer", format: "int32" } } }, { type: "array", prefixItems: [{ type: "integer", format: "int64" }], items: false }] }))!;
-  assert.throws(() => numbersInJson([[[1]]], deeper, "doc"), /a Postgres array of more than one dimension/);
-  assert.deepEqual(numbersInJson([[1]], deeper, "doc"), [[1]]);
-  assert.deepEqual(numbersInJson([[[7]]], { either: [...lists.either, { items: false }] }, "doc"), [[[7]]]);
-  // Every integer is refused first, whichever side of an array only another type allows it stands on.
-  const float = { type: "number" }, flat = { type: "array", items: { type: "integer", format: "int32" } }, held = { type: "array", items: { anyOf: [{ type: "array", prefixItems: [flat], items: false }, float] } };
-  for (const [members, at] of [[[flat, { type: "integer", format: "int64" }], 1], [[{ type: "integer", format: "int64" }, flat], 0]] as const) {
-    const plan = jsonNumbers(checked({ anyOf: [{ type: "array", prefixItems: members, items: false }, held] }))!;
-    const doc = (n: number) => (at ? [[[1]], n] : [n, [[1]]]);
-    assert.throws(() => numbersInJson(doc(2 ** 53), plan, "doc"), new RegExp(`at /${at}, the integer 9007199254740992`));
-    assert.deepEqual(numbersInJson(doc(27), plan, "doc"), doc(27));
+  // In a union it is held to one level where none of the types may hold an array in an array there, and every integer is read whichever type the value is.
+  const list = (items: object) => ({ type: "array", items }), tuple = (...prefixItems: object[]) => ({ type: "array", prefixItems, items: false });
+  const big = { type: "integer", format: "int64" }, small = { type: "integer", format: "int32" }, text = { type: "string" }, past = 2 ** 53;
+  const deeper = /a Postgres array of more than one dimension/, integer = /, the integer 9007199254740992/;
+  const unions: [types: object[], returned: unknown[][], refused: [doc: unknown[], error: RegExp][]][] = [
+    [[list(big), tuple(big)], [[7], [7, 7]], [[[[past]], deeper], [[past], integer]]],
+    [[list(list(big)), tuple(big)], [[[7]], [7]], [[[[[7]]], deeper]]],
+    [[list({ type: "object", properties: { xs: list(small) }, required: ["xs"], additionalProperties: false }), tuple(big)], [[{ xs: [7] }]], [[[{ xs: [[7]] }], deeper]]],
+    ...[[], [text], [big]].map((slot): (typeof unions)[number] => [[list(list(big)), tuple(list(big), ...slot)], [[[7]], [[7], [7]]], [[[[7], [[past]]], deeper], [[[[past]], [7]], deeper]]]),
+    [[list(list(big)), tuple(list(big), list(list(big)))], [[[7], [7]], [[7], [[8]]]], [[[[7], [[past]]], integer], [[[[past]], [7]], deeper]]],
+    // One type's nesting at one position or key lets none through at another's.
+    [[list(list(big)), tuple(tuple(list(big)), text)], [[[7], [7]], [[[8]], "a"]], [[[[7], [[7]]], deeper], [[[[past]], "a"], integer]]],
+    [[list(big), tuple(tuple({ type: "string", format: "date-time" }))], [[["infinity"]]], [[[[7]], deeper]]],
+    [[list(text), { enum: [[["x"]], "k"] }], [["x"], [["x"]]], [[[["y"]], deeper]]],
+    [[list(text), tuple(big), { enum: [[{ format: "x" }, ["y"]]] }], [[{ format: "x" }, ["y"]]], [[[["y"]], deeper]]],
+    [[list({ anyOf: [{ type: "object", properties: { a: list(text) }, additionalProperties: list(text) }, { type: "object", additionalProperties: list(text) }, { type: "object", properties: { k: {} }, additionalProperties: false }] }), tuple({ type: "object", properties: { b: text }, additionalProperties: false })], [[{ k: [["x"]] }], [{ b: "x" }]], [[[{ c: [["x"]] }], deeper]]],
+    [[tuple(list(small), big), list({ anyOf: [tuple(list(small)), { type: "number" }] })], [[[[1]], 27]], [[[[[1]], past], integer]]],
+    [[tuple(big, list(small)), list({ anyOf: [tuple(list(small)), { type: "number" }] })], [[27, [[1]]]], [[[past, [[1]]], integer]]],
+  ];
+  for (const [types, returned, refused] of unions) {
+    for (const anyOf of [types, [...types].reverse()]) {
+      const plan = jsonNumbers(checked({ anyOf }))!;
+      for (const doc of returned) assert.deepEqual(numbersInJson(structuredClone(doc), plan, "doc"), doc, JSON.stringify([anyOf, doc]));
+      for (const [doc, error] of refused) assert.throws(() => numbersInJson(structuredClone(doc), plan, "doc"), error, JSON.stringify([anyOf, doc]));
+    }
   }
   // Outside JSON a float is a number already, and a row value is its text.
   assert.equal(jsonNumbers(pg("float8")), undefined);

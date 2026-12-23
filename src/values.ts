@@ -28,7 +28,7 @@
 // This module runs in every generated module's process, so it names no Node type: a Buffer is
 // reached through `globalThis` where one exists.
 import { asList, bareName, holdsWholeArrays, isMysqlSet, namedFields, type EngineType } from "./engine-type.ts";
-import { validate } from "./json-schema.ts";
+import { describes, type validate } from "./json-schema.ts";
 import type { AnyClient, QueryModule } from "./execute.ts";
 import { lastOfEach } from "./row.ts";
 
@@ -64,9 +64,8 @@ export type Columns = readonly (readonly [name: string, kind: Kind, delimiter?: 
  * one level; `keys` for an object's fields, `others` for every key they don't name; and `either`
  * where a place may hold values of different kinds, the readings of each (a number or text, an
  * array, an object), the value's own kind picking them: one, or several where none reads a decimal,
- * one for each type the value may be. They refuse an integer any of them refuses, and an array of
- * more than one level where each of them does. A null element or named field skips the reading that
- * applies everywhere else.
+ * which refuse what any of them refuses. A null element or named field skips the reading that
+ * applies everywhere else, and an array held to one level nests where the value is one of `nested`.
  */
 export type JsonNumbers =
   | "integer"
@@ -74,7 +73,7 @@ export type JsonNumbers =
   | JsonDecimal
   | { readonly items: JsonNumbers | false; readonly elements?: readonly (JsonNumbers | null)[]; readonly deep?: true; readonly flat?: true; readonly nested?: readonly Parameters<typeof validate>[0][] }
   | { readonly keys: readonly (readonly [key: string, at: JsonNumbers | null])[]; readonly others?: JsonNumbers }
-  | { readonly either: readonly JsonNumbers[] };
+  | { readonly either: readonly JsonNumbers[]; readonly nested?: readonly Parameters<typeof validate>[0][] };
 
 /** A decimal inside a JSON value: its digits, or the codec `js.codecs.decimal` gives it (src/codecs.ts). */
 export type JsonDecimal = "decimal" | `decimal:${string}`;
@@ -290,14 +289,10 @@ function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefine
   if (typeof at === "object" && "either" in at) {
     const kind = v === null || typeof v !== "object" ? "string" : Array.isArray(v) ? "items" : "keys";
     const before = walk.deeper;
-    let deeper: boolean | undefined;
-    for (const inner of at.either) {
-      if (typeof inner === "string" ? kind !== "string" : !(kind in inner)) continue;
-      walk.deeper = false;
-      v = read(v, inner, walk, holder, key);
-      deeper = deeper !== false && walk.deeper;
-    }
-    walk.deeper = before || deeper === true;
+    walk.deeper = false;
+    for (const inner of at.either) if (typeof inner === "string" ? kind === "string" : kind in inner) v = read(v, inner, walk, holder, key);
+    if (walk.deeper && at.nested?.some((schema) => describes(schema, v))) walk.deeper = false;
+    walk.deeper ||= before;
     return v;
   }
   if (at === "integer" || at === "unsigned") {
@@ -337,7 +332,7 @@ function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefine
     }
     // A JSON tuple can stand beside a SQL array in a union. Only the tuple's own shape admits
     // nesting; a multidimensional SQL array still fails the check.
-    if (nests && !at.nested?.some((schema) => validate(schema, v) === undefined)) walk.deeper = true;
+    if (nests && !at.nested?.some((schema) => describes(schema, v))) walk.deeper = true;
     return v;
   }
   // An array in another arm of a union has indexes, not object keys.

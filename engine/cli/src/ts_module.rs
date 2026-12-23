@@ -444,7 +444,7 @@ fn reading(alternatives: &[&Value], dialect: Dialect, decimal: Option<&str>, roo
             }
         }
     }
-    Some(either(kinds.into_iter().collect::<Option<Vec<_>>>()?))
+    Some(either(kinds.into_iter().collect::<Option<Vec<_>>>()?, Vec::new()))
 }
 
 /// The kinds of value a plan reads apart (src/values.ts, `read`; src/render.ts, `KINDS`): a number
@@ -469,17 +469,33 @@ fn admits_kind(schema: &Value, kind: ValueKind) -> bool {
     }
 }
 
-/// One plan of several readings (src/values.ts), each once (src/render.ts, `either`).
-fn either(readings: impl IntoIterator<Item = Option<Value>>) -> Option<Value> {
-    let mut parts: Vec<Value> = Vec::new();
+/// One plan of several readings (src/values.ts), each once, and what they let nest beside `nested`
+/// (src/render.ts, `either`).
+fn either(readings: impl IntoIterator<Item = Option<Value>>, nested: Vec<Value>) -> Option<Value> {
+    let (mut parts, mut schemas) = (Vec::new(), Vec::new());
     for at in readings.into_iter().flatten() {
         for part in parts_of(&at) {
             if !parts.contains(part) {
                 parts.push(part.clone());
             }
         }
+        schemas.extend(nested_of(&at));
     }
-    if parts.len() > 1 { Some(json!({ "either": parts })) } else { parts.pop() }
+    schemas.extend(nested);
+    if parts.is_empty() || (parts.len() == 1 && schemas.is_empty()) {
+        return parts.pop();
+    }
+    let mut plan = Map::new();
+    plan.insert("either".into(), Value::Array(parts));
+    if !schemas.is_empty() {
+        plan.insert("nested".into(), Value::Array(schemas));
+    }
+    Some(Value::Object(plan))
+}
+
+/// The schemas a plan of several readings lets nest (src/render.ts, `nestedOf`).
+fn nested_of(at: &Value) -> Vec<Value> {
+    if at.get("either").is_some() { items(&at["nested"]).to_vec() } else { Vec::new() }
 }
 
 /// A plan's readings, each of one kind of value (src/values.ts, `partsOf`).
@@ -492,14 +508,15 @@ pub(crate) fn parts_of(at: &Value) -> Vec<&Value> {
 
 /// A plan's reading of `kind`, none where it has none (src/render.ts, `readingOf`).
 fn reading_of(at: &Value, kind: ValueKind) -> Option<Value> {
-    either(parts_of(at).into_iter().map(|part| {
+    let parts = parts_of(at).into_iter().map(|part| {
         let of = match part {
             Value::String(_) => ValueKind::Value,
             _ if part.get("items").is_some() => ValueKind::Array,
             _ => ValueKind::Object,
         };
         (of == kind).then(|| part.clone())
-    }))
+    });
+    either(parts, nested_of(at).into_iter().filter(|s| admits_kind(s, kind)).collect())
 }
 
 /// What a union's values of one kind read as (src/render.ts, `ofKind`), `None` where their decimals
@@ -531,8 +548,7 @@ fn of_kind(values: &[&Value], kind: ValueKind, dialect: Dialect, decimal: Option
 /// hold a number anywhere, nor text the decimal's codec takes for NaN's or an infinity's: such text
 /// is the decimal's only where the type holds the two at one place, as members of a union the schema
 /// names (`named`). Where their plans differ and none reads a decimal, it is all of them
-/// (`either`), a value with no plan as one that reads nothing. `Some(None)` where they hold nothing
-/// to read.
+/// (`either`). `Some(None)` where they hold nothing to read.
 fn agreement(values: &[&Value], kind: ValueKind, dialect: Dialect, decimal: Option<&str>, root: bool, named: bool) -> Option<Option<Value>> {
     let plans: Vec<Option<Value>> = values.iter().map(|s| schema_numbers(s, dialect, decimal, root).and_then(|at| reading_of(&at, kind))).collect();
     let read: Vec<&Value> = plans.iter().flatten().collect();
@@ -547,21 +563,9 @@ fn agreement(values: &[&Value], kind: ValueKind, dialect: Dialect, decimal: Opti
         if kind == ValueKind::Value {
             return Some(Some("unsigned".into()));
         }
-        // An array of more dimensions than its type has is refused where each of them refuses it, so on
-        // Postgres each that holds no array in an array says so.
-        let flat = kind == ValueKind::Array && dialect == Dialect::Postgres;
-        let nothing = if kind == ValueKind::Array { json!({ "items": false }) } else { json!({ "keys": [] }) };
-        let parts = values.iter().zip(&plans).flat_map(|(s, at)| {
-            let held = flat && !nests_arrays(s);
-            parts_of(at.as_ref().unwrap_or(&nothing)).into_iter().map(move |part| {
-                let mut part = part.clone();
-                if held {
-                    part["flat"] = Value::Bool(true);
-                }
-                Some(part)
-            })
-        });
-        return Some(either(parts));
+        // An array too deep for one of them may be another's own, which that one's schema tells.
+        let nested = if read.iter().any(|at| holds_flat(at)) { values.iter().filter(|s| nests_arrays(s)).map(|s| (*s).clone()).collect() } else { Vec::new() };
+        return Some(either(read.into_iter().cloned().map(Some), nested));
     }
     let strays = Cell::new(false);
     for (schema, _) in values.iter().zip(&plans).filter(|(_, plan)| plan.is_none()) {
@@ -577,10 +581,19 @@ fn agreement(values: &[&Value], kind: ValueKind, dialect: Dialect, decimal: Opti
     (!strays.get()).then_some(Some(shared))
 }
 
-/// Whether an array a schema admits may hold an array (src/render.ts, `nestsArrays`).
+/// Whether a plan holds an array to one dimension anywhere (src/render.ts, `holdsFlat`).
+fn holds_flat(at: &Value) -> bool {
+    let inner = |of: &str| at.get(of).is_some_and(holds_flat);
+    let any = |of: &str| items(&at[of]).iter().any(holds_flat);
+    at["flat"] == true || inner("items") || inner("others") || any("elements") || any("either") || items(&at["keys"]).iter().any(|pair| holds_flat(&pair[1]))
+}
+
+/// Whether a value a schema admits may hold an array in an array (src/render.ts, `nestsArrays`).
 fn nests_arrays(schema: &Value) -> bool {
     flattened(&[schema]).into_iter().any(|s| {
-        admits_array(s) && (s.as_object().is_some_and(schema_nests) || s.get("items").is_none_or(admits_array) || items(&s["prefixItems"]).iter().any(admits_array))
+        let held = |item: &Value| admits_array(item) || nests_arrays(item);
+        (admits_array(s) && (s.get("items").is_none_or(held) || items(&s["prefixItems"]).iter().any(held)))
+            || (admits_kind(s, ValueKind::Object) && (nests_arrays(&unnamed(s)) || s.as_object().is_some_and(|m| properties_of(m).values().any(nests_arrays))))
     })
 }
 
@@ -719,17 +732,13 @@ fn shared_guards(at: &mut Value, schema: &Value, strays: &Cell<bool>, own: bool)
     if let Some(branches) = schema["anyOf"].as_array() {
         return branches.iter().all(|branch| shared_guards(at, branch, strays, own));
     }
-    if let Some(parts) = at.get_mut("either").and_then(Value::as_array_mut) {
-        // Only a decimal's reading is dropped: one that reads nothing is an alternative's (`agreement`).
-        parts.retain_mut(|inner| {
-            let decimal = plan_holds_decimal(inner);
-            shared_guards(inner, schema, strays, own) || !decimal
+    if at.get("either").is_some() {
+        let parts = parts_of(at).into_iter().map(|part| {
+            let mut part = part.clone();
+            shared_guards(&mut part, schema, strays, own).then_some(part)
         });
-        if parts.len() > 1 {
-            return true;
-        }
-        let Some(only) = parts.pop() else { return false };
-        *at = only;
+        let Some(kept) = either(parts.collect::<Vec<_>>(), nested_of(at)) else { return false };
+        *at = kept;
         return true;
     }
     if let Some(leaf) = at.as_str() {
@@ -741,10 +750,14 @@ fn shared_guards(at: &mut Value, schema: &Value, strays: &Cell<bool>, own: bool)
         }
         return !admits_number(schema);
     }
+    let array = at.get("items").is_some();
     if (schema.get("enum").is_some() || schema.get("const").is_some()) && !holds_number(schema) {
+        if array && at["flat"] == true && admits_array(schema) {
+            let nested = at.as_object_mut().unwrap().entry("nested").or_insert_with(|| json!([]));
+            nested.as_array_mut().unwrap().push(schema.clone());
+        }
         return true;
     }
-    let array = at.get("items").is_some();
     let kinds = schema.as_object().map(kinds_of).unwrap_or_default();
     if !kinds.is_empty() && !kinds.iter().any(|k| k == if array { "array" } else { "object" }) {
         return true;
@@ -752,7 +765,7 @@ fn shared_guards(at: &mut Value, schema: &Value, strays: &Cell<bool>, own: bool)
     if array {
         let prefix = items(&schema["prefixItems"]);
         let rest = schema.get("items").unwrap_or(&Value::Bool(true));
-        if at["flat"] == true && nests_arrays(schema) {
+        if at["flat"] == true && (admits_array(rest) || prefix.iter().any(admits_array)) {
             let nested = at.as_object_mut().unwrap().entry("nested").or_insert_with(|| json!([]));
             nested.as_array_mut().unwrap().push(if schema.is_object() { schema.clone() } else { json!({}) });
         }
