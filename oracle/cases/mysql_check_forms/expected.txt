@@ -29,11 +29,16 @@ no_email.sql: many () -> { phone: varchar(≤20) }
 not_a_branch.sql: many () -> { radius: int?, side: int? }
 not_draft.sql: many () -> { published_at: varchar(≤20) }
 not_one.sql: many () -> { note: varchar(≤20)?, reason: varchar(≤20)? }
+numbers_agree.sql: many () -> { reason: varchar(≤20)? }
+numbers_equal.sql: many () -> { reason: varchar(≤20)? }
+numbers_listed.sql: many () -> { reason: varchar(≤20)? }
+numbers_unequal.sql: many () -> { note: varchar(≤20)? }
 one_branch.sql: many () -> { radius: int, side: int? }
 other_branch.sql: many () -> { radius: int?, side: int }
 padded_draft.sql: many () -> { published_at: varchar(≤20)? }
 padded_queued.sql: many () -> { published_at: varchar(≤20) }
 published.sql: many () -> { published_at: varchar(≤20) }
+roman_collation.sql: many () -> { name: varchar(≤20)? }
 shift_off.sql: many () -> { phone: varchar(≤20)? }
 shift_on.sql: many () -> { phone: varchar(≤20) }
 side_known.sql: many () -> { radius: int?, side: int }

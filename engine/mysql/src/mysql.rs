@@ -6415,7 +6415,7 @@ mod tests {
         fn query(&self, sql: &str, params: &[Value]) -> impl std::future::Future<Output = Result<Result<Vec<Vec<Value>>, reylo_engine_core::api::DbError>, String>> + Send {
             self.asked.lock().unwrap().push(format!("{sql} {params:?}"));
             let checks = if self.checked { json!(r#"["((`kind` <> _utf8mb4\\'service\\') or (`name` is not null))"]"#) } else { Value::Null };
-            let typed = |name: &str| vec![json!("tokens"), json!(name), json!("varchar"), json!("varchar(10)"), json!(""), json!(""), json!("utf8mb4"), Value::Null, json!(0)];
+            let typed = |name: &str| vec![json!("tokens"), json!(name), json!("varchar"), json!("varchar(10)"), json!(""), json!(""), json!("utf8mb4"), Value::Null, json!(0), json!("utf8mb4_0900_ai_ci")];
             let rows = match sql {
                 DEFINITIONS_QUERY => vec![vec![json!("tokens"), Value::Null, json!("app"), checks]],
                 crate::mysql_params::TYPES_QUERY => vec![typed("kind"), typed("name")],

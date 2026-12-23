@@ -4,6 +4,7 @@ agree.sql: many () -> { archived_by: text(¬NUL), published_at: text(¬NUL) }
 agree_other.sql: many () -> { archived_by: text(¬NUL)? }
 any_contact.sql: many () -> { phone: text(¬NUL)?, email: text(¬NUL)? }
 by_param.sql: many (status: text(¬NUL)) -> { published_at: text(¬NUL)? }
+cut_list.sql: many () -> { name: text(¬NUL)? }
 deleted.sql: many () -> { archived_by: text(¬NUL) }
 derived.sql: many () -> { published_at: text(¬NUL) }
 draft.sql: many () -> { published_at: text(¬NUL)? }
@@ -11,6 +12,7 @@ draft_capital.sql: many () -> { published_at: text(¬NUL)? }
 draft_padded.sql: many () -> { published_at: text(¬NUL)? }
 either.sql: many () -> { status: text(¬NUL), published_at: text(¬NUL)? }
 either_branch.sql: many () -> { radius: int4?, side: int4? }
+empty_list.sql: many () -> { nick: text(¬NUL)? }
 enum_free.sql: many () -> { invoice: text(¬NUL)? }
 enum_ne.sql: many () -> { invoice: text(¬NUL) }
 enum_paid.sql: many () -> { invoice: text(¬NUL) }

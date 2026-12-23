@@ -10,6 +10,7 @@ draft_capital.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | b
 draft_padded.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | bytes)? }
 either.sql: many () -> { status: TEXT(string(UTF-8, ill-formed) | bytes), published_at: TEXT(string(UTF-8, ill-formed) | bytes)? }
 either_branch.sql: many () -> { radius: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, side: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
+empty_list.sql: many () -> { phone: TEXT(string(UTF-8, ill-formed) | bytes)? }
 free_branch.sql: many () -> { radius: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, side: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
 in_expression.sql: many () -> { at: string(UTF-8, ill-formed) }
 inactive.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)?, reason: TEXT(string(UTF-8, ill-formed) | bytes) }
@@ -26,6 +27,10 @@ nocase_capital.sql: many () -> { closed_by: TEXT(string(UTF-8, ill-formed) | byt
 nocase_done.sql: many () -> { closed_by: TEXT(string(UTF-8, ill-formed) | bytes) }
 not_a_branch.sql: many () -> { radius: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, side: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
 not_draft.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | bytes) }
+numbers_agree.sql: many () -> { reason: TEXT(string(UTF-8, ill-formed) | bytes)? }
+numbers_equal.sql: many () -> { reason: TEXT(string(UTF-8, ill-formed) | bytes)? }
+numbers_listed.sql: many () -> { reason: TEXT(string(UTF-8, ill-formed) | bytes)? }
+numbers_unequal.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
 off_call.sql: many () -> { phone: TEXT(string(UTF-8, ill-formed) | bytes)? }
 on_call.sql: many () -> { phone: TEXT(string(UTF-8, ill-formed) | bytes) }
 on_call_true.sql: many () -> { phone: TEXT(string(UTF-8, ill-formed) | bytes) }

@@ -37,10 +37,10 @@ const CHECKS_QUERY: &str = "select tc.table_name, cc.check_clause from informati
 /// `data_type`, its `column_type` (`tinyint(1)`, `bit(1)`, `bigint unsigned`), its `extra`, its
 /// comment, empty for none (a view's column has its table column's), its character set, NULL
 /// for a column that is no text, the SRID a spatial column's `SRID` attribute fixes, NULL for
-/// none, and whether its table is a view. Each table is named as a column's origin in the prepare names it,
-/// which with `lower_case_table_names` 2 (macOS) is in lower case, while the catalog keeps the case
+/// none, whether its table is a view, and its collation, NULL as its character set is. Each table is
+/// named as a column's origin in the prepare names it, which with `lower_case_table_names` 2 (macOS) is in lower case, while the catalog keeps the case
 /// the table was made with.
-pub(crate) const TYPES_QUERY: &str = "select if(@@lower_case_table_names = 2, lower(c.table_name), c.table_name), c.column_name, c.data_type, c.column_type, c.extra, c.column_comment, c.character_set_name, c.srs_id, t.table_type = 'VIEW' from information_schema.columns c \
+pub(crate) const TYPES_QUERY: &str = "select if(@@lower_case_table_names = 2, lower(c.table_name), c.table_name), c.column_name, c.data_type, c.column_type, c.extra, c.column_comment, c.character_set_name, c.srs_id, t.table_type = 'VIEW', c.collation_name from information_schema.columns c \
     join information_schema.tables t on t.table_schema = c.table_schema and t.table_name = c.table_name \
     where c.table_schema = database() and c.table_name = ? order by c.table_name, c.ordinal_position";
 

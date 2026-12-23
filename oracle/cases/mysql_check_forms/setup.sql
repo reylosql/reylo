@@ -46,6 +46,15 @@ create table versions (id integer not null primary key, seen integer not null, l
 insert into versions values (1, 1, 2, null), (2, 1, 1, 'n');
 create table stock (id integer not null primary key, counted integer, booked integer, reason varchar(20), check ((counted = booked) = (reason is null)));
 insert into stock values (1, 5, 5, null), (2, 5, 6, 'r');
--- A collation that takes `i` for `j`.
+-- Collations of one language, which take `i` for `j`, `ch` for `c` and `ccs` for `cscs`; and a
+-- binary one, whose rows of the same kinds the CHECK tells apart.
 create table roman (id integer primary key, kind varchar(20) collate utf8mb4_roman_ci not null, name varchar(20), check (kind = 'jay' or name is not null));
 insert into roman values (1, 'jay', null), (2, 'iay', null);
+create table lithuanian (id integer primary key, kind varchar(20) collate utf8mb4_lithuanian_ci not null, name varchar(20), check (kind = 'ch' or name is not null));
+insert into lithuanian values (1, 'ch', null);
+create table hungarian (id integer primary key, kind varchar(20) collate utf8mb4_hu_0900_ai_ci not null, name varchar(20), check (kind = 'ccs' or name is not null));
+insert into hungarian values (1, 'ccs', null);
+create table binaries (id integer primary key, kind varchar(20) collate utf8mb4_bin not null, name varchar(20), check (kind = 'ch' or name is not null));
+insert into binaries values (1, 'ch', null), (2, 'c', 'n');
+create table swedish (id integer primary key, kind varchar(20) character set latin1 collate latin1_swedish_ci not null, name varchar(20), check (kind = 'vip' or name is not null));
+insert into swedish values (1, 'vip', null), (2, 'wip', 'n');

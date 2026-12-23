@@ -85,15 +85,24 @@ pub(crate) fn columns(q: &Query, host: &Host) -> Lazy<Vec<Vec<String>>> {
 }
 
 /// A column of [`crate::mysql_params::TYPES_QUERY`]'s, and what it compares with; none for a virtual
-/// generated one, which each read computes again in its own session.
+/// generated one, which each read computes again in its own session. A string compares as written
+/// under a collation of no one language ([`common`]).
 fn compares(row: &Vec<serde_json::Value>) -> Option<(String, Compares)> {
     let text = |at: usize| row.get(at).and_then(as_str).map(str::to_ascii_lowercase);
     let compares = match text(2)?.as_str() {
-        "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" => Compares::Strings,
+        "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" if text(9).is_some_and(|collation| common(&collation)) => Compares::Strings,
         "tinyint" | "smallint" | "mediumint" | "int" | "bigint" => Compares::Integers,
         _ => Compares::Neither,
     };
     (!text(4)?.contains("virtual generated")).then_some((text(1)?, compares))
+}
+
+/// Whether a collation takes two printable ASCII strings for one only by their case or the spaces
+/// they end in, as each of a common character set's that is of no one language does (measured over
+/// 26,715 strings on MySQL 8.4): `utf8mb4_lithuanian_ci` takes `ch` for `c`, and `utf8mb4_la_0900_ai_ci`
+/// `i` for `j`.
+fn common(collation: &str) -> bool {
+    collation == "latin1_swedish_ci" || collation.split_once('_').is_some_and(|(set, rest)| ["utf8mb4", "utf8mb3", "utf8", "latin1", "ascii"].contains(&set) && ["0900", "general", "unicode", "bin"].contains(&rest.split('_').next().unwrap_or(rest)))
 }
 
 /// [`columns`], of the tables `read`, by name as written.
@@ -184,7 +193,7 @@ mod tests {
         // more, under a session whose character set was latin1.
         let table = |checks: &[&str], columns: &[(&str, &str, &str)]| Table {
             checks: checks.iter().map(|text| parse_expr(&check_clause(text).unwrap()).unwrap()).collect(),
-            columns: columns.iter().filter_map(|(name, ty, extra)| compares(&vec!["t".into(), (*name).into(), (*ty).into(), (*ty).into(), (*extra).into()])).collect(),
+            columns: columns.iter().filter_map(|(name, ty, extra)| compares(&vec!["t".into(), (*name).into(), (*ty).into(), (*ty).into(), (*extra).into(), "".into(), "utf8mb4".into(), serde_json::Value::Null, 0.into(), "utf8mb4_0900_ai_ci".into()])).collect(),
         };
         let read = HashMap::from([
             ("tokens".to_string(), table(
@@ -217,6 +226,16 @@ mod tests {
         // one element's COLLATE compares, and a binary string say nothing.
         for sql in ["select name from tokens where kind = ?", "select extra from perks where year = 2024", "select extra from perks where label = 'x'", "select extra from perks where kind = 'user'", "select name from tokens where kind = _binary'service'"] {
             assert!(held(sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_collation_of_one_language_compares_no_string_as_written() {
+        for collation in ["utf8mb4_0900_ai_ci", "utf8mb4_0900_as_cs", "utf8mb4_0900_bin", "utf8mb4_bin", "utf8mb4_general_ci", "utf8mb4_unicode_ci", "utf8mb4_unicode_520_ci", "utf8mb3_general_ci", "latin1_swedish_ci", "latin1_bin", "ascii_general_ci"] {
+            assert!(common(collation), "{collation}");
+        }
+        for collation in ["utf8mb4_lithuanian_ci", "utf8mb4_hu_0900_ai_ci", "utf8mb4_la_0900_ai_ci", "utf8mb4_roman_ci", "utf8mb3_lithuanian_ci", "macce_general_ci", "swe7_bin", "binary", "gbk_chinese_ci"] {
+            assert!(!common(collation), "{collation}");
         }
     }
 

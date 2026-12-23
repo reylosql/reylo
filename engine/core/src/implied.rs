@@ -18,6 +18,9 @@ pub enum Condition {
     Not(Box<Condition>),
     /// Two conditions compared with `=`: `(kind = 'service') = (name is not null)`.
     Same(Box<Condition>, Box<Condition>),
+    /// The column, a number, is 1 where the condition is TRUE and 0 where it is FALSE: `active =
+    /// (note is not null)`, where a database has no booleans of its own.
+    Flag(String, Box<Condition>),
     /// The column is NULL.
     Null(String),
     /// The column equals one of these literals, under its own collation. An engine reads one only
@@ -68,13 +71,9 @@ impl Condition {
     /// it is 1 or 0 as the condition is TRUE or FALSE (`active = (note is not null)`), and another
     /// such column as a number, which says nothing of either's truth.
     pub fn same(left: (Condition, Option<String>), right: (Condition, Option<String>)) -> Condition {
-        let flag = |column: String, of: Condition| {
-            let is = |n: &str| OneOf(column.clone(), vec![Literal::Number(n.into())]);
-            Any(vec![All(vec![is("1"), of.clone()]), All(vec![is("0"), Condition::not(of)])])
-        };
         match (left, right) {
             ((Other, _), _) | (_, (Other, _)) | ((_, Some(_)), (_, Some(_))) => Other,
-            ((_, Some(column)), (of, None)) | ((of, None), (_, Some(column))) => flag(column, of),
+            ((_, Some(column)), (of, None)) | ((of, None), (_, Some(column))) => Flag(column, Box::new(of)),
             ((left, None), (right, None)) => Same(Box::new(left), Box::new(right)),
         }
     }
@@ -101,6 +100,14 @@ impl Condition {
             }
             Not(of) => known(of).map(|v| !v),
             Same(a, b) => Some(known(a)? == known(b)?),
+            Flag(column, of) => {
+                let is = |n: &str| known(&OneOf(column.clone(), vec![Literal::Number(n.into())]));
+                match known(of) {
+                    Some(v) => is(if v { "1" } else { "0" }),
+                    // Whichever the condition is, a column that is neither 1 nor 0 equals it nowhere.
+                    None => (is("1") == Some(false) && is("0") == Some(false)).then_some(false),
+                }
+            }
             Null(column) if column == null => Some(true),
             Null(_) => facts.iter().find_map(|fact| match fact {
                 Not(of) if **of == *self => Some(false),
@@ -120,7 +127,7 @@ impl Condition {
     fn tested<'c>(&'c self, out: &mut Vec<&'c str>) {
         match self {
             All(of) | Any(of) => of.iter().for_each(|c| c.tested(out)),
-            Not(of) => of.tested(out),
+            Not(of) | Flag(_, of) => of.tested(out),
             Same(a, b) => [a, b].iter().for_each(|c| c.tested(out)),
             Null(column) if !out.contains(&column.as_str()) => out.push(column),
             _ => {}
@@ -129,18 +136,12 @@ impl Condition {
 }
 
 /// Whether two literals are two values of a column that compares with both: numbers that differ, or
-/// printable ASCII strings that differ past what a collation takes for one. That is their case, the
-/// spaces they end in (a `char`'s, and a padding collation's) and the letters some languages write
-/// as one, `i`, `j` and `y`, and `u`, `v` and `w`. A few collations of one language merge a pair of
-/// letters too (Lithuanian `ch` and `c`), which this does not know.
+/// printable ASCII strings that differ past their case and the spaces they end in, which a `char` and
+/// a padding collation ignore. An engine reads a string only beside a column whose collation takes
+/// no other two for one, as one of a language's own may (Lithuanian `ch` and `c`, Latin `i` and `j`).
 fn differ(a: &Literal, b: &Literal) -> bool {
-    let folded = |text: &str| -> Option<Vec<u8>> {
-        let fold = |b: u8| match b.to_ascii_lowercase() {
-            b'v' | b'w' => b'u',
-            b'j' | b'y' => b'i',
-            b => b,
-        };
-        text.bytes().all(|b| (b' '..=b'~').contains(&b)).then(|| text.trim_end_matches(' ').bytes().map(fold).collect())
+    let folded = |text: &str| {
+        text.bytes().all(|b| (b' '..=b'~').contains(&b)).then(|| text.trim_end_matches(' ').to_ascii_lowercase())
     };
     match (a, b) {
         (Literal::Text(a), Literal::Text(b)) => folded(a).zip(folded(b)).is_some_and(|(a, b)| a != b),
@@ -228,6 +229,8 @@ mod tests {
         assert_eq!(held(&[flag.clone()], &[Condition::not(number("0"))], false), ["note"]);
         assert!(held(&[flag], &[number("0")], false).is_empty());
         assert!(held(&[Condition::not(Condition::same((null("note"), None), truth("active")))], &[Condition::not(number("0"))], false).is_empty());
+        assert!(held(&[Condition::not(Condition::same((null("note"), None), truth("active")))], &[number("5")], false).is_empty());
+        assert_eq!(held(&[Any(vec![Condition::same(truth("active"), (is("kind", &["a"]), None)), Condition::holds("note")])], &[number("5")], false), ["note"]);
         // `ordered = shipped` compares two numbers, not whether each is 0.
         assert_eq!(Condition::same(truth("ordered"), truth("shipped")), Other);
         // `deleted_at is null or deleted_by is not null`, and `name is not null` alone.
@@ -251,6 +254,12 @@ mod tests {
         assert_eq!(held(&[check], &[is("kind", &["kind0"])], false), ["name"]);
         // 19 ORs, and of each of 20 branches the AND, the kind and, of the one the WHERE names, `name`.
         assert_eq!(VISITED.get(), 19 + 20 * 2 + 2);
+        // `f0 = (f1 = (… = (name is not null)))`: each flag, and its number's one test.
+        let flags = (0..20).fold(Condition::holds("name"), |of, n| Condition::same((Condition::not(OneOf(format!("f{n}"), vec![Literal::Number("0".into())])), Some(format!("f{n}"))), (of, None)));
+        let facts: Vec<Condition> = (0..20).map(|n| OneOf(format!("f{n}"), vec![Literal::Number("1".into())])).collect();
+        VISITED.set(0);
+        assert_eq!(held(&[flags], &facts, false), ["name"]);
+        assert_eq!(VISITED.get(), 20 * 2 + 2);
     }
 
     #[test]
@@ -268,10 +277,10 @@ mod tests {
     }
 
     #[test]
-    fn literals_differ_only_where_every_collation_tells_them_apart() {
+    fn literals_differ_past_their_case_and_the_spaces_they_end_in() {
         let differs = |a: &str, b: &str| differ(&Literal::Text(a.into()), &Literal::Text(b.into()));
         assert!(differs("service", "user") && differs("a_b", "ab"));
-        for (a, b) in [("open", "OPEN"), ("open", "open  "), ("vale", "wale"), ("is", "ys"), ("jay", "iay"), ("strasse", "stra\u{df}e"), ("a", "a\u{0}")] {
+        for (a, b) in [("open", "OPEN"), ("open", "open  "), ("strasse", "stra\u{df}e"), ("a", "a\u{0}")] {
             assert!(!differs(a, b), "{a:?} {b:?}");
         }
         assert!(differ(&Literal::Number("1".into()), &Literal::Number("2".into())));
