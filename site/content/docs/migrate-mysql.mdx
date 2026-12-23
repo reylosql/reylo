@@ -153,6 +153,25 @@ $ reylo migrate new widen_amount --blocking
 
 For large tables, add a new column and backfill it in batches. Swap the columns in a later migration.
 
+Running `reylo migrate deploy` asks your production server too, since its version or settings can change the answer:
+
+```terminal
+$ reylo migrate deploy
+Applying to mysql://app@db.example.com:3306/app
+  ✗ 20261104150500_utf8mb4_posts.sql  not applied
+
+✗ Migration 20261104150500_utf8mb4_posts.sql would block writes to posts on this server
+  MySQL says: LOCK=NONE is not supported for this operation. Try LOCK=SHARED.
+  On a large table, writes wait until it finishes.
+  If the table is small, say so at the top of the file, then deploy again:
+    -- blocks writes: posts
+    reylo migrate deploy
+```
+
+Adding the comment leaves the lock checksum unchanged. Reylo skips empty tables, tables the same deploy creates, and statements that set `LOCK` themselves.
+
+If Reylo can't ask, the migration runs as written with a warning. That happens on Vitess and PlanetScale, or if your user can't `SELECT` from the table.
+
 ### Combined table changes
 
 MySQL commits each DDL statement on its own, so each generated migration holds one schema change. Reylo combines a table's column, index, and check edits with its table options in one `ALTER TABLE`:

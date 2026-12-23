@@ -6063,7 +6063,32 @@ async fn deploy_once(db: &mut Db, opts: &Options, log: Log<'_>, applied: &mut Ve
     let mut rows = Rows::new(format!("Applying to {}", shown_url(&opts.url)), plan.pending.iter().map(|m| m.name.as_str()));
     let d = db.dialect();
     let mut code = 0;
+    #[cfg(feature = "cli")]
+    let there = match d {
+        Dialect::Mysql => db.rows("select lower(table_name) as t from information_schema.tables where table_schema = database()").await?.iter().map(|r| r.text("t").to_string()).collect(),
+        _ => BTreeSet::new(),
+    };
     for m in &plan.pending {
+        #[cfg(feature = "cli")]
+        if d == Dialect::Mysql {
+            let stopped = match crate::locks::ask_server(db, &m.sql, &there).await {
+                crate::locks::Says::Nothing => None,
+                crate::locks::Says::Unasked(table, e) => {
+                    rows.row(log, &paint("yellow", "!"), &m.name, &format!("not checked for blocking writes to {table}: {}", e.message));
+                    None
+                }
+                crate::locks::Says::Blocks(tables, e) => Some(("not applied", would_block_problem(m, &e, &tables), e)),
+                crate::locks::Says::MayHaveRun(e) => Some(("failed", deploy_failure(m, &e, d, false, false), e)),
+            };
+            if let Some((what, problem, e)) = stopped {
+                rows.row(log, &paint("bold red", "✗"), &m.name, what);
+                applied.push(serde_json::json!({ "name": m.name, "state": "failed", "error": e.message }));
+                log("");
+                print_problems(&[problem], log);
+                code = 1;
+                break;
+            }
+        }
         let at = crate::time::Instant::now();
         match runs.run(db, m).await {
             Ok(()) => {
@@ -6778,6 +6803,18 @@ async fn rows_failure(db: &mut Db, opts: &Options, m: &Migration, f: &Failure, r
         format!("If the rows are right and only development ran {files}, delete {them}, then take {them} off development and write the replacement")
     };
     Some(problem.fix(lead, &["reylo migrate dev", "reylo migrate new <name>", "reylo migrate dev"]))
+}
+
+/// The refusal of a migration this MySQL server would block writes for, where its file doesn't say so.
+#[cfg(feature = "cli")]
+fn would_block_problem(m: &Migration, e: &Error, tables: &[String]) -> Problem {
+    let mut steps = crate::locks::blocks_lines(tables.iter().map(String::as_str));
+    steps.push("reylo migrate deploy".into());
+    let of = if tables.len() == 1 { tables[0].clone() } else { format!("{} tables", tables.len()) };
+    Problem::new("blocks-writes", format!("Migration {} would block writes to {of} on this server", m.name))
+        .note(format!("MySQL says: {}", e.message))
+        .note(WRITES_WAIT)
+        .fix("If the table is small, say so at the top of the file, then deploy again", &steps.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
 /// A migration deploy ran that failed: its error, what of it may be in place, and what to do next.

@@ -2324,7 +2324,7 @@ async fn a_check_the_rows_break_stops_its_change_partway(mut p: P) {
         // Blank lines before the statement, as a file edited by hand may have.
         p.file("20261027110001_remove_ok_2.sql", "\n\nalter table people validate constraint people_mood;\n");
     } else {
-        p.file("20261027110000_remove_ok.sql", "\n\nalter table people drop check people_mood, add constraint people_mood check (mood in ('happy', 'sad'));\n");
+        p.file("20261027110000_remove_ok.sql", "-- blocks writes: people\n\nalter table people drop check people_mood, add constraint people_mood check (mood in ('happy', 'sad'));\n");
     }
     p.output();
     assert_eq!(p.migrate().await, 1, "{}", p.peek());
@@ -2364,7 +2364,7 @@ async fn a_failure_the_file_caused_is_not_blamed_on_the_rows(mut p: P) {
     let files: Vec<&str> = if p.d == Dialect::Postgres {
         vec!["alter table people add column nick text not null;\n", "alter table people alter column score type bigint using (-score);\nalter table people add constraint people_score check (score > 0);\n"]
     } else {
-        vec!["alter table people add column bonus int not null default 0, add constraint people_bonus check (bonus > 0);\n"]
+        vec!["-- blocks writes: people\nalter table people add column bonus int not null default 0, add constraint people_bonus check (bonus > 0);\n"]
     };
     for sql in files {
         p.file("20261027110000_change.sql", sql);
@@ -2677,7 +2677,7 @@ async fn a_foreign_key_the_rows_break_stops_its_change_partway(mut p: P) {
     } else {
         p.schema(&format!("create table teams (id {int} primary key);\ncreate table people (id {int} primary key, team_id {int}, nick varchar(10), constraint people_team foreign key (team_id) references teams (id));"));
         p.file("20261027110000_team.sql", "alter table people add column nick varchar(10);\n");
-        p.file("20261027110001_team_2.sql", "alter table people add constraint people_team foreign key (team_id) references teams (id);\n");
+        p.file("20261027110001_team_2.sql", "-- blocks writes: people\n-- blocks writes: teams\nalter table people add constraint people_team foreign key (team_id) references teams (id);\n");
     }
     p.output();
     assert_eq!(p.migrate().await, 1, "{}", p.peek());
@@ -2734,7 +2734,7 @@ async fn a_unique_index_the_rows_break_lists_the_duplicates(mut p: P) {
         // An index dropped by one file and built again by the next, beside a `check` of its name:
         // the check doesn't stand in for the index.
         std::fs::remove_file(p.dir.join("migrations").join("20261027110000_email.sql")).unwrap();
-        p.file("20261027110000_named.sql", "alter table users add constraint users_email check (id > 0);\n");
+        p.file("20261027110000_named.sql", "-- blocks writes: users\nalter table users add constraint users_email check (id > 0);\n");
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         p.file("20261027120000_rebuild.sql", "drop index users_email on users;\n");
         p.file("20261027120001_rebuild_2.sql", "alter table users add unique key users_email (email);\n");
@@ -5629,6 +5629,157 @@ async fn a_change_that_cant_hold_a_value_fails_on_it_whatever_the_sql_mode() {
         assert_eq!(p.rows("select cast(c as char) as c from t").await[0].text("c"), kept, "{before} to {after} kept the row");
         assert_eq!(mode, "NO_ENGINE_SUBSTITUTION", "the session's own sql_mode is back after the change");
     }
+}
+
+/// A deploy asks MySQL itself whether each change blocks writes to a table with rows, whatever wrote
+/// its file: one that would isn't run, until the file says so. One that lets writes through, one that
+/// only changes the definition, one that names its own lock and one on an empty table run.
+#[tokio::test(flavor = "current_thread")]
+async fn a_deploy_runs_no_change_mysql_would_block_writes_for_unsaid() {
+    let changes = [
+        ("alter table t modify column n bigint", false),
+        ("alter table t algorithm=copy, add column d int", false),
+        ("create index idx_s on t (s) algorithm=copy", false),
+        ("alter table t add key idx_n (n)", true),
+        ("alter table `t`\n  add column d int,\n  add key idx_n (n)", true),
+        ("create index idx_n on t (n) -- by n", true),
+        ("drop index idx_s0 on t", true),
+        ("alter table t rename to u", true),
+        ("alter table t rename to u, algorithm=inplace", true),
+        ("alter table t lock=default, rename to u", true),
+        ("alter table t modify column n bigint /*!80000 null */", false),
+        ("alter table t modify column n bigint /*!99999 , add column z int */", false),
+        ("alter table t modify column n bigint comment '/*!99999 */'", false),
+        ("alter table t /*!99999 modify column n bigint, */ add column d int", true),
+        ("alter table t add column d int /*!99999 , modify column n bigint */", true),
+        ("alter table t disable keys", true),
+        ("alter table t algorithm=instant, add column d int", true),
+        ("alter table t lock=shared, modify column n bigint", true),
+        ("-- blocks writes: t\nalter table t modify column n bigint", true),
+    ];
+    for (change, runs) in changes {
+        for rows in [true, false] {
+            let Some(mut p) = P::new(Dialect::Mysql).await else { return };
+            p.file("20261027100000_t.sql", "create table t (id int primary key, n int, s varchar(10), key idx_s0 (s));");
+            assert_eq!(p.migrate().await, 0, "{}", p.peek());
+            if rows {
+                p.exec("insert into t values (1, 2, 'a')").await;
+            }
+            p.file("20261027110000_change.sql", &format!("{change};\n"));
+            p.output();
+            let runs = runs || !rows;
+            assert_eq!(p.migrate().await, if runs { 0 } else { 1 }, "{change} (rows: {rows}): {}", p.peek());
+            let out = p.output();
+            assert_eq!(p.history().await.len(), if runs { 2 } else { 1 }, "{change}: {out}");
+            if !runs {
+                let columns = p.rows("select count(*) as c, sum(data_type = 'bigint') as b from information_schema.columns where table_schema = database() and table_name = 't'").await;
+                assert_eq!((columns[0].text("c"), columns[0].text("b")), ("3", "0"), "{change} changed nothing");
+                assert_has!(&out, r"✗ Migration 20261027110000_change\.sql would block writes to t on this server\n  MySQL says: (?:LOCK=NONE|ALGORITHM)[^\n]+\n(?:  [^\n]+\n)*    -- blocks writes: t\n    reylo migrate deploy");
+                // The line, which leaves the file the one its lock lists, lets it run.
+                p.file("20261027110000_change.sql", &format!("-- blocks writes: t\n{change};\n"));
+                assert_eq!(p.migrate().await, 0, "{change}: {}", p.peek());
+            }
+        }
+    }
+}
+
+/// A table a deploy makes takes no writes yet, whatever rows its files give it, so a new database runs
+/// every file. One that was there before is asked of, and a foreign key's parent beside its child.
+#[tokio::test(flavor = "current_thread")]
+async fn a_deploy_asks_nothing_of_the_tables_it_makes() {
+    let Some(mut p) = P::new(Dialect::Mysql).await else { return };
+    p.file("init.sql", "create table plans (id int primary key, price int);\ncreate table notes (id int primary key);");
+    p.file("20261027100001_seed.sql", "insert into plans values (1, 5);");
+    p.file("20261027100002_price.sql", "alter table plans modify column price bigint;");
+    p.file("20261027100005_users.sql", "create table users (id int primary key, tier int);");
+    p.file("20261027100006_seed.sql", "insert into users values (1, 1);");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.output();
+    let key = "alter table users add constraint users_tier foreign key (tier) references plans (id);";
+    p.file("20261027110000_key.sql", key);
+    assert_eq!(p.migrate().await, 1, "{}", p.peek());
+    assert_has!(p.output(), r"would block writes to 2 tables on this server\n(?:  [^\n]+\n)*    -- blocks writes: plans\n    -- blocks writes: users\n    reylo migrate deploy");
+    p.file("20261027110000_key.sql", &format!("-- blocks writes: users\n{key}"));
+    assert_eq!(p.migrate().await, 1, "{}", p.peek());
+    assert_has!(p.output(), r"would block writes to plans on this server");
+    p.file("20261027110000_key.sql", &format!("-- blocks writes: users\n-- blocks writes: plans\n{key}"));
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+}
+
+/// The question a deploy asks reaches no replica: MySQL logs the change as its file has it, once.
+#[tokio::test(flavor = "current_thread")]
+async fn a_deploy_logs_a_change_as_it_is_written() {
+    let Some(mut p) = P::new(Dialect::Mysql).await else { return };
+    p.file("20261027100000_t.sql", "create table t (id int primary key, n int);");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.exec("insert into t values (1, 1)").await;
+    let at = match p.try_rows("show binary log status").await {
+        Ok(rows) => rows,
+        Err(_) => p.rows("show master status").await,
+    };
+    let (file, position) = (at[0].text("File").to_string(), at[0].text("Position").to_string());
+    p.file("20261027110000_key.sql", "alter table t add key k (n);");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    let base = p.url.rsplit_once('/').unwrap().1.to_string();
+    let logged: Vec<String> = p.rows(&format!("show binlog events in '{file}' from {position}")).await.iter().map(|r| r.text("Info").to_string()).filter(|i| i.contains(&format!("use `{base}`")) && i.contains("alter table")).collect();
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(logged[0].contains("alter table t add key k (n)"), "{logged:?}");
+}
+
+/// The answer is the deploy's own server's: a plain index lets writes through on the server its
+/// migration was written on, and copies the table on one with `old_alter_table` on. The file names no
+/// lock, so a new database, whose tables are empty, runs it on either.
+#[tokio::test(flavor = "current_thread")]
+async fn a_deploy_asks_the_server_it_deploys_to() {
+    for rows in [true, false] {
+        let Some(mut p) = P::new(Dialect::Mysql).await else { return };
+        p.schema("create table t (id int primary key, n int);");
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "t", &Default::default(), log).await).await, 0, "{}", p.peek());
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        if rows {
+            p.exec("insert into t values (1, 2)").await;
+        }
+        p.schema("create table t (id int primary key, n int, key idx_n (n));");
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "idx", &Default::default(), log).await).await, 0, "{}", p.peek());
+        let file = p.files().pop().unwrap();
+        assert_eq!(std::fs::read_to_string(p.dir.join("migrations").join(file)).unwrap(), "alter table t add key idx_n (n);\n");
+        p.relock();
+        let mut db = Db::connect(&p.url, &p.dir).await.unwrap();
+        db.exec("set session old_alter_table = on").await.unwrap();
+        let ran = reylo_migrate::deploy_on_host(&mut db, &p.opts()).await.unwrap();
+        db.close().await;
+        let out = ran.lines.join("\n");
+        assert_eq!(ran.code, i32::from(rows), "{out}");
+        if rows {
+            assert_has!(&out, r"would block writes to t on this server\n  MySQL says: LOCK=NONE is not supported\. Reason: COPY algorithm requires a lock");
+        }
+    }
+}
+
+/// A change a deploy can't ask about, here by an account that may change the table and not read it, runs as
+/// its file has it, and the deploy says that it wasn't checked.
+#[tokio::test(flavor = "current_thread")]
+async fn a_deploy_that_cant_ask_says_so_and_runs() {
+    let Some(mut p) = P::new(Dialect::Mysql).await else { return };
+    p.file("20261027100000_t.sql", "create table t (id int primary key, n int);");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.exec("insert into t values (1, 1)").await;
+    p.file("20261027110000_wide.sql", "alter table t modify column n bigint;");
+    p.relock();
+    let base = p.url.rsplit_once('/').unwrap().1.to_string();
+    let user = format!("u{}", base.trim_start_matches("mtest_"));
+    p.exec(&format!("create user '{user}'@'%'")).await;
+    p.exec(&format!("grant alter, create, drop, insert, index on `{base}`.* to '{user}'@'%'")).await;
+    p.exec(&format!("grant select, insert, update, delete on `{base}`.`__reylo_migrations` to '{user}'@'%'")).await;
+    let url = p.url.replacen("root@", &format!("{user}@"), 1);
+    let mut db = Db::connect(&url, &p.dir).await.unwrap();
+    let ran = reylo_migrate::deploy_on_host(&mut db, &Options { drift_check: false, url: url.clone(), ..p.opts() }).await.unwrap();
+    db.close().await;
+    p.exec(&format!("drop user '{user}'@'%'")).await;
+    let out = ran.lines.join("\n");
+    assert_eq!(ran.code, 0, "{out}");
+    assert_has!(&out, r"  ! 20261027110000_wide\.sql  not checked for blocking writes to t: SELECT command denied to user[^\n]+\n  ✓ 20261027110000_wide\.sql  applied");
+    assert_eq!(p.history().await.len(), 2);
 }
 
 /// A shadow database's changes are logged as their files have them, on the server they are made on: a
