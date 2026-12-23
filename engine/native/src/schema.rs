@@ -632,7 +632,7 @@ fn sqlite_cte_names(before: &[SqliteTok]) -> Option<Vec<Option<String>>> {
 /// Keep casts written in predicates and those named there by an alias.
 /// P2 distinguishes affinities on the same column but not type spellings.
 #[cfg(feature = "sqlite")]
-pub(crate) fn sqlite_filter_casts(sql: &str, catalog: &crate::scans::SqliteCatalog) -> crate::scans::SqliteFilterCasts {
+pub(crate) fn sqlite_filter_casts(sql: &str, catalog: &crate::scans::SqliteCatalog, target: Option<&str>) -> crate::scans::SqliteFilterCasts {
     use std::collections::HashSet;
     use SqliteTok::*;
     #[derive(Default)]
@@ -758,6 +758,7 @@ pub(crate) fn sqlite_filter_casts(sql: &str, catalog: &crate::scans::SqliteCatal
         candidates.push((qualifier, name.to_ascii_lowercase(), cast, output, select));
     }
     let mut casts = HashMap::new();
+    let target = target.map(str::to_ascii_lowercase);
     for (qualifier, name, cast, output, select) in candidates {
         let query = &queries[select];
         if let Some(slot) = output {
@@ -782,7 +783,13 @@ pub(crate) fn sqlite_filter_casts(sql: &str, catalog: &crate::scans::SqliteCatal
         });
         let table = match sources.next() {
             Some((table, _)) if sources.next().is_none() => table,
-            // An UPDATE, or a SELECT through a view, may not name its table.
+            // The outer predicate can read the write target without a FROM.
+            // Triggers and nested queries can open any number of other tables.
+            None if select == 0 => {
+                let Some(target) = &target else { continue };
+                target
+            }
+            // A SELECT through a view may not name the table it reads.
             None if columns.len() == 1 => columns.keys().next().unwrap(),
             _ => continue,
         };

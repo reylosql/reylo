@@ -136,6 +136,11 @@ test("SQLite: lint and analyze check the collation a filter or join compares by"
   for (const body of [`${events} union all ${archive}`, `${archive} union all ${events}`]) {
     check(`select name from (${body}) where k collate nocase = 'a'`, "filter");
   }
+  const audited = new DatabaseSync(join(root, "app.db"));
+  audited.exec("create trigger audit_update after update on events begin insert into archive values (new.pid, new.name); end");
+  audited.close();
+  check("update events set name = 'b' where cast(pid as text) = 'a'");
+  check("update events set name = 'b' where cast(pid as TEXT) = 'a'", "filter");
 });
 
 test("SQLite: lint and analyze report the same filter columns once across a union", () => {

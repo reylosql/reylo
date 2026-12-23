@@ -336,7 +336,8 @@ fn failure(e: crate::HostError) -> Failure {
 /// `explain` lists without running them. A statement the SQLite here won't compile (one that calls
 /// a function only the app's driver has) is unchecked, with SQLite's error.
 fn plan(db: &Db, analysis: &Analysis, scope: Scope) -> Report {
-    match sqlite_scans(db, &analysis.rewritten.sql, scope) {
+    let target = analysis.tables.as_ref().and_then(|t| t.write.first()).map(String::as_str);
+    match sqlite_scans(db, &analysis.rewritten.sql, scope, target) {
         Ok(scans) => Report { scans, ..Default::default() },
         Err(e) => {
             // The message alone: an input error's own text repeats the whole statement.
@@ -350,7 +351,7 @@ fn plan(db: &Db, analysis: &Analysis, scope: Scope) -> Report {
 }
 
 /// [`plan`]'s scans, or SQLite's error.
-fn sqlite_scans(db: &Db, sql: &str, scope: Scope) -> rusqlite::Result<Vec<Finding>> {
+fn sqlite_scans(db: &Db, sql: &str, scope: Scope, target: Option<&str>) -> rusqlite::Result<Vec<Finding>> {
     // Its parameters, unbound, plan as nulls: the program is the same for any value.
     let nulls = |stmt: &rusqlite::Statement<'_>| rusqlite::params_from_iter(std::iter::repeat_n(rusqlite::types::Null, stmt.parameter_count()));
     let mut explain = db.prepare(&format!("explain {sql}"))?;
@@ -383,7 +384,10 @@ fn sqlite_scans(db: &Db, sql: &str, scope: Scope) -> rusqlite::Result<Vec<Findin
     // A foreign key's check, in any program, is a loop that counts against the statement's keys.
     let checks_keys = scope == Scope::WithKeys && ops.iter().any(|o| o.opcode == "FkCounter");
     crate::scans::sqlite_reading(&ops, scope, automatic, || {
-        scan_catalog(db, &opened, checks_keys, sql, &mut checks)?;
+        scan_catalog(db, &opened, checks_keys, &mut checks)?;
+        if !checks.cast_indexes.is_empty() && sql.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"cast")) {
+            checks.casts = crate::schema::sqlite_filter_casts(sql, &checks.catalog, target);
+        }
         Ok(checks)
     })
 }
@@ -403,7 +407,7 @@ fn comparison_collation(p4: &str) -> Option<&str> {
 /// each one's check where the programs open the table it refers to ([`key_lookup`]). Only the
 /// tables the program opens, by database and root page (`opened`), and their indexes and keys, are
 /// read.
-fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>, checks_keys: bool, sql: &str, checks: &mut SqliteChecks) -> rusqlite::Result<()> {
+fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>, checks_keys: bool, checks: &mut SqliteChecks) -> rusqlite::Result<()> {
     let catalog = &mut checks.catalog;
     let databases: Vec<(i64, String)> = db.prepare("select seq, name from pragma_database_list")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
     for (seq, schema) in databases {
@@ -485,9 +489,6 @@ fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>, checks_
             });
             checks.foreign_keys.insert(table.clone(), keys.collect());
         }
-    }
-    if !checks.cast_indexes.is_empty() && sql.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"cast")) {
-        checks.casts = crate::schema::sqlite_filter_casts(sql, catalog);
     }
     Ok(())
 }
@@ -1083,9 +1084,45 @@ mod tests {
 
     fn check_scans(db: &Db, sql: &str, expected: &[&str]) {
         for scope in [Scope::Statement, Scope::WithKeys] {
-            let scans = sqlite_scans(db, sql, scope).unwrap();
+            let scans = sqlite_scans(db, sql, scope, None).unwrap();
             assert_eq!(scans.iter().map(|f| f.scan.table.as_str()).collect::<Vec<_>>(), expected, "{sql}");
         }
+    }
+
+    #[test]
+    fn a_sqlite_write_uses_the_targets_cast_even_when_a_trigger_opens_another_table() {
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch(
+            "create table events (pid text, name text) strict;
+             create table audit_log (pid text, name text) strict;
+             create index converted on events (cast(pid as text));
+             insert into events values ('a', 'one'), ('a', 'two'), ('a', 'three');
+             analyze",
+        )
+        .unwrap();
+        let check = |sql: &str, expected: &[&str]| {
+            let analysis = answers::analyze_with(&db, sql, &mut AnswerCache::until_cleared(), &[]).unwrap();
+            assert!(analysis.diagnostics.is_empty(), "{sql}: {:?}", analysis.diagnostics);
+            for scope in [Scope::Statement, Scope::WithKeys] {
+                let report = plan(&db, &analysis, scope);
+                assert_eq!(report.unchecked, None, "{sql}");
+                assert_eq!(report.scans.iter().map(|f| f.scan.table.as_str()).collect::<Vec<_>>(), expected, "{sql}");
+            }
+        };
+        let update = "update events set name = 'b' where cast(pid as text) = 'a'";
+        check(update, &[]);
+        db.execute_batch(
+            "create trigger audit_update after update on events begin insert into audit_log values (new.pid, new.name); end;
+             create trigger audit_delete after delete on events begin insert into audit_log values (old.pid, old.name); end;",
+        )
+        .unwrap();
+        check(update, &[]);
+        check("update events as e not indexed set name = 'b' where cast(e.pid as text) = 'a'", &[]);
+        check("update events set name = (select max(name) from audit_log) where cast(pid as text) = 'a'", &[]);
+        check("delete from events where cast(pid as text) = 'a'", &[]);
+        check("update events set name = 'b' where cast(pid as TEXT) = 'a'", &["events"]);
+        check("delete from events where cast(pid as text) collate nocase = 'a'", &["events"]);
+        check("update events set name = (select max(name) from audit_log where cast(pid as text) = 'a') where cast(pid as text) = 'a'", &["audit_log"]);
     }
 
     #[test]
@@ -1338,7 +1375,7 @@ mod tests {
             "select name from labels where k = 'a'",
         ] {
             for scope in [Scope::Statement, Scope::WithKeys] {
-                let scans = sqlite_scans(&db, sql, scope).unwrap();
+                let scans = sqlite_scans(&db, sql, scope, None).unwrap();
                 assert_eq!(scans.len(), 1, "{sql}");
                 assert_eq!(scans[0].scan.columns, ["pid"], "{sql}");
             }
@@ -1388,7 +1425,7 @@ mod tests {
         let sql = "select * from events where kind = ?1 and source = ?2
                    union all select * from events where source = ?3 and kind = ?4
                    union all select * from events where kind = ?5 and label = ?6";
-        let columns = |scope| sqlite_scans(&db, sql, scope).unwrap().into_iter().map(|f| f.scan.columns).collect::<Vec<_>>();
+        let columns = |scope| sqlite_scans(&db, sql, scope, None).unwrap().into_iter().map(|f| f.scan.columns).collect::<Vec<_>>();
         assert_eq!(columns(Scope::Statement), [["kind", "source"], ["source", "kind"], ["kind", "label"]]);
         assert_eq!(columns(Scope::WithKeys), [["kind", "source"], ["kind", "label"]]);
     }
@@ -1412,7 +1449,7 @@ mod tests {
         )
         .unwrap();
         let read_on = |db: &Db, sql: &str| {
-            let mut found: Vec<String> = sqlite_scans(db, sql, Scope::WithKeys).unwrap().iter().map(|s| format!("{}{}: {}", s.scan.table, s.foreign_key.as_ref().map_or(if s.scan.join { " (join)".to_string() } else { String::new() }, |to| format!(" (key to {to})")), s.scan.columns.join(", "))).collect();
+            let mut found: Vec<String> = sqlite_scans(db, sql, Scope::WithKeys, None).unwrap().iter().map(|s| format!("{}{}: {}", s.scan.table, s.foreign_key.as_ref().map_or(if s.scan.join { " (join)".to_string() } else { String::new() }, |to| format!(" (key to {to})")), s.scan.columns.join(", "))).collect();
             found.sort();
             found
         };
@@ -1647,7 +1684,7 @@ mod tests {
             db
         };
         let kept = |db: &Db| db.query_row("pragma cache_size", [], |r| r.get::<_, i64>(0)).unwrap() == 77;
-        let scans = |db: &Db| sqlite_scans(db, "select id from users where email = ?1", Scope::WithKeys).unwrap().len();
+        let scans = |db: &Db| sqlite_scans(db, "select id from users where email = ?1", Scope::WithKeys, None).unwrap().len();
         let db = marked(file.open().unwrap());
         assert_eq!(scans(&db), 1);
         // One unwritten since is given again.
@@ -1948,9 +1985,9 @@ mod tests {
             // What the window steps around: a PRAGMA's flag, set as SQLite prepares it, holds for
             // every later plan on the connection that prepared it.
             let db = File::new(path.to_str().unwrap()).open().unwrap();
-            assert_eq!(sqlite_scans(&db, "delete from orgs where id = ?1", Scope::WithKeys).unwrap().len(), 1);
-            sqlite_scans(&db, "pragma foreign_keys = off", Scope::WithKeys).unwrap();
-            assert_eq!(sqlite_scans(&db, "delete from orgs where id = ?1", Scope::WithKeys).unwrap().len(), 0);
+            assert_eq!(sqlite_scans(&db, "delete from orgs where id = ?1", Scope::WithKeys, Some("orgs")).unwrap().len(), 1);
+            sqlite_scans(&db, "pragma foreign_keys = off", Scope::WithKeys, None).unwrap();
+            assert_eq!(sqlite_scans(&db, "delete from orgs where id = ?1", Scope::WithKeys, Some("orgs")).unwrap().len(), 0);
             drop(db);
             let mut host = Host::open(&path);
             for plans in [true, false] {
