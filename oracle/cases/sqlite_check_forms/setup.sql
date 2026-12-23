@@ -68,3 +68,6 @@ insert into agreed values (1, '', null), (2, 0, 'n'), (3, 1, null);
 -- '-1.0' is another text than '-1', and two integers past 64 bits are one REAL.
 create table spelled (id integer primary key, t text not null, n numeric not null, note text, big text, check (t <> -1 or note is not null), check (n = 9223372036854775808 or big is not null));
 insert into spelled values (1, '-1.0', 9223372036854775808, null, null), (2, '-1', 1, 'n', 'b');
+-- A negated value that is NULL where no arm of its CASE is taken.
+create table ledger (id integer primary key, status integer not null, amount integer not null, note text, check (amount <> -(case when status = 1 then 1 end) or note is not null));
+insert into ledger values (1, 0, -1, null), (2, 1, 5, null);

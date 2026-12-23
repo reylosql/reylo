@@ -1618,15 +1618,14 @@ fn condition(n: &Node, own: &dyn Fn(&Node) -> Option<String>) -> Condition {
     let numeric = |n: &Node| matches!(n.affinity.as_deref(), Some("integer" | "real" | "numeric"));
     let one_of = |of: &Node, values: &[&Node]| {
         let collated = of.coll.as_deref().is_none_or(|c| ["BINARY", "NOCASE", "RTRIM"].iter().any(|own| c.eq_ignore_ascii_case(own)));
+        // SQLite reads an integer past 64 bits as a REAL, which other integers equal.
+        let integer = |text: &str| text.parse::<i64>().ok().map(|n| Literal::Number(n.to_string()));
         // SQLite writes `in ('a')` as `= +'a'`.
-        let literals = values.iter().map(|v| v.left.as_deref().filter(|_| v.op == "pos").unwrap_or(v)).map(|v| match v.op.as_str() {
-            "string" if !numeric(of) && collated => literals_of(v)?.pop(),
-            // SQLite reads an integer past 64 bits as a REAL, which other integers equal.
-            "integer" | "neg" => match literals_of(v)?.pop()? {
-                Literal::Number(n) => n.parse::<i64>().ok().map(|n| Literal::Number(n.to_string())),
-                _ => None,
-            },
-            "truefalse" => literals_of(v)?.pop().map(|v| Literal::Number(if v == Literal::Boolean(true) { "1" } else { "0" }.into())),
+        let literals = values.iter().map(|v| v.left.as_deref().filter(|_| v.op == "pos").unwrap_or(v)).map(|v| match (v.op.as_str(), v.left.as_deref()) {
+            ("string", _) if !numeric(of) && collated => v.value.clone().map(Literal::Text),
+            ("integer", _) => integer(v.value.as_deref()?),
+            ("neg", Some(digits)) if digits.op == "integer" => integer(&format!("-{}", digits.value.as_deref()?)),
+            ("truefalse", _) => integer(if v.value.as_deref()?.eq_ignore_ascii_case("true") { "1" } else { "0" }),
             _ => None,
         });
         Some(Condition::one_of(column(of)?, literals.collect::<Option<_>>()?))
