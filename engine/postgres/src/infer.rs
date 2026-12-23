@@ -646,10 +646,10 @@ pub enum Expr {
     /// The JSON a column holds read at literal keys and indexes (`doc -> 'a' -> 0`,
     /// `doc #>> '{a,0}'`, `doc['a'][0]`, `jsonb_extract_path(doc, 'a', '0')`): the column, one step
     /// per operator, call or subscript ([`JsonStep`]), whether the last gives text (`->>`, `#>>`,
-    /// `_text`) rather than JSON, and whether every server reads the keys as they are written
-    /// ([`keys_as_written`]). Typed and non-null as the JSON Schema a CHECK holds the column to
-    /// says ([`json_read`]).
-    JsonPath { base: Box<Expr>, path: Vec<JsonStep>, text: bool, as_written: bool },
+    /// `_text`) rather than JSON, whether every server reads the keys as they are written
+    /// ([`keys_as_written`]), and whether a test of the statement finds a read inside it. Typed and
+    /// non-null as the JSON Schema a CHECK holds the column to says ([`json_read`]).
+    JsonPath { base: Box<Expr>, path: Vec<JsonStep>, text: bool, as_written: bool, tested: bool },
     /// A call of an operator or a function whose name a user or an extension also defined: what
     /// the built-in's rule says of it where its arguments' types resolve it to the built-in
     /// ([`Check`]), and nothing elsewhere.
@@ -2388,7 +2388,7 @@ pub fn json_read(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> Option<Json
         Expr::Narrowed(inner) => (inner.as_ref(), true),
         _ => (expr, false),
     };
-    let Expr::JsonPath { base, path, text, as_written } = expr else { return None };
+    let Expr::JsonPath { base, path, text, as_written, tested: inside } = expr else { return None };
     let (column, narrowed) = match base.as_ref() {
         Expr::Leaf(i) => (*i, false),
         Expr::Narrowed(inner) => match inner.as_ref() {
@@ -2402,6 +2402,10 @@ pub fn json_read(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> Option<Json
         return None;
     }
     let as_written = *as_written && !col.document_unsure;
+    // A read the statement tests is typed only by keys every server reads as they are written.
+    if !as_written && (tested || *inside) {
+        return None;
+    }
     let (schema, found) = crate::schema_type::at_steps(col.document.as_ref()?, path, col.type_oid == oid::JSONB, as_written)?;
     let non_null = tested || ((narrowed || !col.nullable) && found && !(*text && crate::schema_type::admits(&schema, &serde_json::Value::Null)));
     Some(JsonRead { schema, non_null, type_oid: if *text { oid::TEXT } else { col.type_oid }, text: *text, as_written })
@@ -3197,12 +3201,18 @@ impl Reader<'_> {
     /// written, which is one value wherever the row computes it: `j->>'name'` after `WHERE
     /// j->>'name' IS NOT NULL`, `max(a)` after `HAVING max(a) > 0`.
     fn read(&mut self, expr: &Node) -> Expr {
-        let tested = !matches!(expr.node.as_ref(), Some(NodeEnum::ColumnRef(_) | NodeEnum::AConst(_) | NodeEnum::ParamRef(_)) | None) && self.narrowed.iter().any(|n| n.expr.is_some()) && {
-            let key = written(expr);
-            self.narrowed.iter().any(|n| n.expr.as_ref() == Some(&key))
-        };
+        let tested = self.tested(expr);
         let read = self.read_node(expr);
         if tested { Expr::Narrowed(Box::new(read)) } else { read }
+    }
+
+    /// Whether a test the row passed was strict in this same expression ([`Reader::read`]); a column's
+    /// tests narrow it where it is read.
+    fn tested(&self, expr: &Node) -> bool {
+        !matches!(expr.node.as_ref(), Some(NodeEnum::ColumnRef(_) | NodeEnum::AConst(_) | NodeEnum::ParamRef(_)) | None) && self.narrowed.iter().any(|n| n.expr.is_some()) && {
+            let key = written(expr);
+            self.narrowed.iter().any(|n| n.expr.as_ref() == Some(&key))
+        }
     }
 
     fn read_node(&mut self, expr: &Node) -> Expr {
@@ -3824,13 +3834,14 @@ impl Reader<'_> {
             return Expr::Unknown;
         }
         // A read of a read is one path from the column, whatever a test finds of the read inside it.
+        let tested = self.tested(left);
         match self.read_node(left) {
-            Expr::JsonPath { base, mut path, text: false, as_written: before } => {
+            Expr::JsonPath { base, mut path, text: false, as_written: before, tested: inside } => {
                 path.push(step);
-                Expr::JsonPath { base, path, text, as_written: before && as_written }
+                Expr::JsonPath { base, path, text, as_written: before && as_written, tested: inside || tested }
             }
-            base @ Expr::Leaf(_) => Expr::JsonPath { base: Box::new(base), path: vec![step], text, as_written },
-            Expr::Narrowed(inner) if matches!(*inner, Expr::Leaf(_)) => Expr::JsonPath { base: Box::new(Expr::Narrowed(inner)), path: vec![step], text, as_written },
+            base @ Expr::Leaf(_) => Expr::JsonPath { base: Box::new(base), path: vec![step], text, as_written, tested: false },
+            Expr::Narrowed(inner) if matches!(*inner, Expr::Leaf(_)) => Expr::JsonPath { base: Box::new(Expr::Narrowed(inner)), path: vec![step], text, as_written, tested: false },
             _ => Expr::Unknown,
         }
     }
