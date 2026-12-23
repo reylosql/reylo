@@ -14,9 +14,14 @@ do $$ begin
 exception when others then raise notice 'no ICU: %', sqlerrm;
 end $$;
 
--- 2. A NOT ENFORCED CHECK (PostgreSQL 18) made ENFORCED after a row that breaks it, which 18 refuses
--- of any CHECK and 19 of one a row breaks.
-create table ne (id int primary key, kind text not null, body text, constraint ne_body check (kind <> 'x' or body is not null) not enforced);
+-- 2. A NOT ENFORCED CHECK (PostgreSQL 18; before it, none) made ENFORCED after a row that breaks it,
+-- which 18 refuses of any CHECK and 19 of one a row breaks.
+create table ne (id int primary key, kind text not null, body text);
+do $$ begin
+  if current_setting('server_version_num')::int >= 180000 then
+    execute 'alter table ne add constraint ne_body check (kind <> ''x'' or body is not null) not enforced';
+  end if;
+end $$;
 insert into ne values (1, 'x', null);
 do $$ begin
   execute 'alter table ne alter constraint ne_body enforced';
