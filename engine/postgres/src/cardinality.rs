@@ -1600,13 +1600,18 @@ impl<'a> From<'a> {
         let inside = |i: usize| scopes[i].get_or_init(|| self.inside(i, catalog));
         let varies = self.varying_items(catalog);
         // Which items stand in every row whatever their joins: the rows a seed is of, none an outer
-        // join may leave as NULLs, and those whose NULLs a WHERE conjunct rejects.
-        let stands: Vec<bool> = (0..n)
-            .map(|i| constant || done[i] || !self.items[i].nullable || self.conjuncts.iter().any(|c| c.may_pin.is_none() && self.null_in(infer::strict_in(c.node), i, catalog)))
-            .collect();
+        // join may leave as NULLs, and those a condition of every row rejects the NULLs of, with what
+        // each such join leaves out beside them. An inner join's ON is no such condition inside an
+        // outer join's side.
+        let nulled_with = |i: usize, j: usize| self.outer.iter().all(|join| !join.0.contains(&i) || join.0.contains(&j));
+        let every_row = |c: &&Conjunct| c.inner && c.may_pin.as_ref().is_none_or(|sides| !self.outer.iter().any(|join| sides.iter().all(|k| join.0.contains(k))));
+        let strict: Vec<Vec<infer::Strict>> = if self.outer.is_empty() { Vec::new() } else { self.conjuncts.iter().filter(every_row).map(|c| infer::strict_in(c.node)).collect() };
+        let rejected: Vec<usize> = (0..n).filter(|j| self.items[*j].nullable && strict.iter().any(|s| self.null_in(s, *j, catalog))).collect();
+        let stands: Vec<bool> = (0..n).map(|i| constant || done[i] || !self.items[i].nullable || rejected.iter().any(|j| nulled_with(i, *j))).collect();
+        let turns = if constant { Vec::new() } else { self.turns(&varies, catalog) };
         loop {
             let mut changed = false;
-            let steady = self.fixed(&done, &varies, &stands, catalog);
+            let steady = self.fixed(&done, &varies, &stands, &turns);
             for i in 0..n {
                 if done[i] {
                     continue;
@@ -1635,16 +1640,38 @@ impl<'a> From<'a> {
         }
     }
 
-    /// What each item is to a value that reads it, once `done` ones are determined. Beside one row of
-    /// its other side, an outer join leaves its items as NULLs or not at all; and one whose ON reads
-    /// fixed items alone, but those it may leave so together, does so in every row or in none.
-    fn fixed(&self, done: &[bool], varies: &[bool], stands: &[bool], catalog: &Catalog) -> Vec<Fixed> {
+    /// What decides whether each outer join finds a match or leaves its side as NULLs: the items of its
+    /// other side that the side's LATERAL subqueries and functions read, and those its ON reads. `None`
+    /// where that is more than the proof reads: a volatile call, a name it cannot place, or an item
+    /// of neither side.
+    fn turns(&self, varies: &[bool], catalog: &Catalog) -> Vec<(Option<Vec<usize>>, Option<Vec<usize>>)> {
+        let volatile = !self.outer.is_empty() && self.clause.iter().any(|item| calls_volatile(item, catalog));
+        self.outer
+            .iter()
+            .map(|(nulled, kept, on)| {
+                let read = |node: &protobuf::Node| -> Option<Vec<usize>> { self.reads(node, catalog)?.into_iter().map(|(j, _)| j).filter(|j| !nulled.contains(j)).map(|j| kept.contains(&j).then_some(j)).collect() };
+                let within = |j: usize| match &self.items[j].source {
+                    Source::Subquery(sub, true) => read(&protobuf::Node { node: Some(NodeEnum::SelectStmt(Box::new((*sub).clone()))) }),
+                    Source::Function(f) => read(&protobuf::Node { node: Some(NodeEnum::RangeFunction((*f).clone())) }),
+                    Source::Opaque => None,
+                    _ => Some(Vec::new()),
+                };
+                let side = if volatile || nulled.clone().any(|j| varies[j]) { None } else { nulled.clone().map(within).collect::<Option<Vec<_>>>() };
+                (side.map(|read| read.concat()), on.and_then(read))
+            })
+            .collect()
+    }
+
+    /// What each item is to a value that reads it, once `done` ones are determined. An outer join
+    /// leaves its side as NULLs in every row or in none where what decides it ([`From::turns`]) is the
+    /// same in every row, as all of its other side may be.
+    fn fixed(&self, done: &[bool], varies: &[bool], stands: &[bool], turns: &[(Option<Vec<usize>>, Option<Vec<usize>>)]) -> Vec<Fixed> {
         let mut fixed: Vec<Fixed> = (0..done.len()).map(|i| if !done[i] || varies[i] { Fixed::No } else if stands[i] { Fixed::Yes } else { Fixed::OrNull }).collect();
-        let alike = |fixed: &[Fixed], (nulled, kept, on): &(std::ops::Range<usize>, std::ops::Range<usize>, Option<&protobuf::Node>)| {
-            let reads_fixed = |on: &protobuf::Node| !calls_volatile(on, catalog) && self.reads(on, catalog).is_some_and(|read| read.iter().all(|(j, _)| nulled.contains(j) || fixed[*j] == Fixed::Yes));
-            kept.clone().all(|j| fixed[j] == Fixed::Yes) || on.is_some_and(reads_fixed)
+        let alike = |fixed: &[Fixed], at: usize| {
+            let same = |read: &Option<Vec<usize>>| read.as_ref().is_some_and(|read| read.iter().all(|j| fixed[*j] == Fixed::Yes));
+            same(&turns[at].0) && (same(&turns[at].1) || self.outer[at].1.clone().all(|j| fixed[j] == Fixed::Yes))
         };
-        while let Some(i) = (0..fixed.len()).find(|i| fixed[*i] == Fixed::OrNull && self.outer.iter().filter(|join| join.0.contains(i)).all(|join| alike(&fixed, join))) {
+        while let Some(i) = (0..fixed.len()).find(|i| fixed[*i] == Fixed::OrNull && (0..self.outer.len()).filter(|at| self.outer[*at].0.contains(i)).all(|at| alike(&fixed, at))) {
             fixed[i] = Fixed::Yes;
         }
         fixed
@@ -1652,7 +1679,7 @@ impl<'a> From<'a> {
 
     /// Whether one of `strict` is a column of item `i`, by calls of the built-ins alone: what is NULL
     /// with it is NULL where an outer join leaves the item as NULLs.
-    fn null_in(&self, strict: Vec<infer::Strict>, i: usize, catalog: &Catalog) -> bool {
+    fn null_in(&self, strict: &[infer::Strict], i: usize, catalog: &Catalog) -> bool {
         let built_in = |call: &infer::StrictCall| match call.kind {
             Kind::Cast => catalog.cast_targets.as_ref().is_none_or(|targets| targets.contains(&call.name)),
             Kind::Function => !catalog.user_functions.contains(&call.name),
@@ -1662,9 +1689,16 @@ impl<'a> From<'a> {
     }
 
     /// Whether a value is NULL wherever an outer join leaves item `i` as NULLs ([`From::null_in`]), as a
-    /// COALESCE of nothing but such values is.
+    /// NULLIF of such a value is, and a COALESCE, GREATEST or LEAST of nothing else.
     fn null_with(&self, value: &protobuf::Node, i: usize, catalog: &Catalog) -> bool {
-        self.null_in(infer::answering(value), i, catalog) || matches!(value.node.as_ref(), Some(NodeEnum::CoalesceExpr(c)) if c.args.iter().all(|arg| self.null_with(arg, i, catalog)))
+        let all = |args: &[protobuf::Node]| args.iter().all(|arg| self.null_with(arg, i, catalog));
+        self.null_in(&infer::answering(value), i, catalog)
+            || match value.node.as_ref() {
+                Some(NodeEnum::CoalesceExpr(c)) => all(&c.args),
+                Some(NodeEnum::MinMaxExpr(m)) => all(&m.args),
+                Some(NodeEnum::AExpr(e)) if e.kind == protobuf::AExprKind::AexprNullif as i32 => e.lexpr.as_deref().is_some_and(|of| self.null_with(of, i, catalog)),
+                _ => false,
+            }
     }
 
     /// Whether the equalities pin every column of one of `keys`, the keys of subquery or WITH
@@ -1856,12 +1890,13 @@ impl<'a> From<'a> {
         let full = catalog.unique_keys.get(&relation).into_iter().flatten().map(|key| (key, None));
         let partial = catalog.partial_keys.get(&relation).into_iter().flatten().map(|(key, predicate)| (key, Some(predicate.as_str())));
         let nulls_equal = |key: &Vec<String>, predicate: Option<&str>| catalog.nulls_not_distinct.get(&relation).is_some_and(|keys| keys.iter().any(|(k, p)| k == key && p.as_deref() == predicate));
+        let equated = |part: &String| self.conjuncts.iter().any(|c| usable(c) && self.equates(c.node, i, &relation, part, done, catalog));
         full.chain(partial).any(|(key, predicate)| {
             let is_null = nulls_equal(key, predicate);
             !key.is_empty()
-                && key.iter().all(|part| {
-                    checked_constant(catalog, &relation, part) || self.conjuncts.iter().any(|c| usable(c) && (self.equates(c.node, i, &relation, part, done, catalog) || (is_null && self.tests_null(c.node, i, part))))
-                })
+                && key.iter().all(|part| checked_constant(catalog, &relation, part) || equated(part) || (is_null && self.conjuncts.iter().any(|c| usable(c) && self.tests_null(c.node, i, part))))
+                // A row of NULLs an outer join adds passes a CHECK and an IS NULL, but no equality.
+                && (!constant || !item.nullable || key.iter().any(equated))
                 && predicate.is_none_or(|p| self.restricts(i, p))
         })
     }
@@ -5043,6 +5078,13 @@ mod tests {
             "select u.id from users u left join (select author_id from posts limit 1) p on p.author_id = u.id where u.id = coalesce(p.author_id, 1)".into(),
             "select u.id from users u left join (posts p join comments c on c.post_id = p.id) on p.author_id = u.id and p.id = 1 and c.id = 2 where u.id = coalesce(p.author_id, 1)".into(),
             "select u.id from users u left join posts p on p.id = 1 and random() > 0.5 where u.id = coalesce(p.author_id, 1)".into(),
+            // Whether the post is there turns on the user, through a LATERAL subquery or a function
+            // beside it, a volatile call inside the join, or a name of the subquery before it.
+            "select u.id from users u left join (posts p cross join lateral (select 1 from comments c where c.post_id = u.id) l) on p.id = 1 where u.id = coalesce(p.author_id, 1)".into(),
+            "select u.id from users u left join (posts p join abs(u.id) f(n) on f.n = p.author_id) on p.id = 1 where u.id = coalesce(p.author_id, 1)".into(),
+            "select u.id from users u left join (posts p join comments c on c.post_id = p.id and random() < 0.5) on p.id = 1 and c.id = 2 where u.id = coalesce(p.author_id, 1)".into(),
+            "select u.id from users u cross join (users w left join (posts p cross join lateral (select 1 from comments c where c.post_id = u.id) l) on p.id = 1) where w.id = 1 and u.id = coalesce(p.author_id, 1)".into(),
+            "select a.uid from (select id as uid, name as bio from users) a left join posts p on p.id = 1 and p.title = bio cross join profiles c where c.user_id = 1 and a.uid = coalesce(p.author_id, 1)".into(),
         ] {
             assert!(at(&c, &sql).is_err(), "{sql}");
         }
@@ -5051,11 +5093,13 @@ mod tests {
             format!("{post} where u.id = p.author_id"),
             format!("{post} where u.id = p.author_id + 0"),
             format!("{post} where u.id = coalesce(p.author_id, p.id)"),
+            format!("{post} where u.id = nullif(p.author_id, 0)"),
+            format!("{post} where u.id = greatest(p.author_id, p.id)"),
             format!("{post} where u.id = p.author_id::int8"),
             format!("{post} left join users v on v.id = p.author_id where u.id = 1"),
             // The post is there or not beside every row, by an ON of fixed values alone.
             format!("{post} join users v on v.id = coalesce(p.author_id, 1) where u.id = 1"),
-            format!("{post} and p.score > random() join users v on v.id = coalesce(p.author_id, 1) where u.id = 1"),
+            "select v.id from users u left join lateral (select author_id from posts where author_id = u.id order by id desc limit 1) p on true join users v on v.id = coalesce(p.author_id, 1) where u.id = 1".into(),
             format!("{post} and p.id in (select post_id from comments) join users v on v.id = coalesce(p.author_id, 1) where u.id = 1"),
             "select v.id from users u left join posts p using (id) join users v on v.id = coalesce(p.author_id, 1) where u.id = 1 and p.id = 1".into(),
             "select u.id from users u left join posts p on p.id = 1 where u.id = coalesce(p.author_id, 1)".into(),
@@ -5063,6 +5107,8 @@ mod tests {
             // Or there in every row, by the WHERE.
             "select u.id from users u left join posts p on p.author_id = u.id where p.id = 1 and u.id = coalesce(p.author_id, 1)".into(),
             format!("{post} where u.id = coalesce(p.author_id, 1) and p.title is not null"),
+            format!("{post} join users v on v.id = p.author_id where u.id = coalesce(p.author_id, 1)"),
+            "select u.id from users u left join (posts p join comments c on c.post_id = p.id) on p.author_id = u.id where c.id = 2 and u.id = coalesce(p.author_id, 1)".into(),
         ] {
             assert_eq!(at(&c, &sql), Ok(()), "{sql}");
         }
