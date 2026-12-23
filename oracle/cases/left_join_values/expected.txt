@@ -10,6 +10,7 @@ by_later_on.sql: many () -> { id: int4, other: int4 } key (id), (other)
 by_lateral.sql: many () -> { id: int4, member: int4? } key (id)
 by_lateral_of_another.sql: many () -> { id: int4, member: int4? } key (id)
 by_limit_one.sql: many () -> { id: int4, tenant: int4? } key (id)
+by_merged_alias.sql: many () -> { id: int4, member: int4? } key (id)
 by_null_test.sql: many () -> { id: int4, member: int4? } key (id)
 by_one_row.sql: many () -> { id: int4, tenant: int4? } key (id)
 by_partial_key.sql: many () -> { id: int4, member: int4? }
@@ -23,14 +24,16 @@ current_plan_listed.sql: at_most_one () -> { id: int4, name: text(¬NUL) }
 current_plan_using.sql: many () -> { id: int4, name: text(¬NUL) }
 current_plan_view.sql: at_most_one () -> { name: text(¬NUL)? }
 current_plans.sql: many () -> { id: int4, name: text(¬NUL) } key (id)
+distinct_by_expression.sql: many () -> { id: int4? } key (id)
 distinct_checked.sql: many () -> { tag: int4? } key (tag)
 grouped.sql: many () -> { id: int4, n: int8 } key (id)
 grouped_by_checked.sql: many () -> { id: int4? } key (id)
-grouped_by_null_key.sql: many () -> { id: int4? } key (id)
 grouped_by_pinned.sql: at_most_one () -> { id: int4 }
 grouped_full.sql: many () -> { id: int4, n: int8 }
 in_view.sql: many () -> { id: int4 } key (id)
 joined_later.sql: at_most_one () -> { id: int4, name: text(¬NUL) }
+key_repeated.sql: many () -> { team: int4, id: int4 }
+key_repeated_read.sql: many () -> { id: int4 }
 latest_plan.sql: many () -> { id: int4, name: text(¬NUL) }
 left_fixed.sql: at_most_one () -> { id: int4, other: int4 }
 left_fixed_group.sql: at_most_one () -> { id: int4, other: int4 }
