@@ -9,6 +9,7 @@ beside_grouping.sql: many () -> { good: jsonb { s: int32?, b: string? }?, s: jso
 beside_merge.sql: many () -> { good: jsonb { id: int64, b: string?, m: string }, s: jsonb { act?: any, b?: any } }
 beside_shadowed_alias.sql: many () -> { id: int8, good: jsonb { t: string, c: { bio?: any } }?, stripped: jsonb { t: any, c: { bio?: any } }? } key (id)
 case_of_absent.sql: many () -> { id: int8, o: jsonb { kind: 'scored', score?: int32, bio?: string } | { kind: 'plain', bio: string? }, s: jsonb { bio?: string } | { id: int64, member_id: int64, title: string, body?: string, meta?: any }? }
+cast_beside_constant.sql: many () -> { doc: jsonb { feel: any } | { feel: 'none' } }
 checked_read.sql: many () -> { stripped: jsonb { kind: 'app' | 'site', theme?: string, text?: string, nick?: string??, size?: any, in: { theme?: string } }, absent: jsonb { kind: 'app' | 'site', theme?: string, nick?: string??, size?: { w: integer? } }, bare: jsonb? }
 coalesce_fill.sql: many () -> { id: int8, posts: jsonb ({ title: string, body?: string })[], bodies: jsonb { *: string }, metas: json any[], o: jsonb { posts: ({ id: int64, member_id?: int64, title: string, body?: string, meta?: any })[] } } key (id)
 coalesce_first.sql: many () -> { o: jsonb { bio?: string } | { bio: string?, none: true }, never: jsonb { bio?: string }, stored: jsonb { k: any } }
