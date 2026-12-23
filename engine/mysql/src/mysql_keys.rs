@@ -1003,14 +1003,22 @@ fn renamed_names(names: Vec<String>, columns: &[String]) -> Option<Vec<String>> 
     (columns.len() == names.len()).then(|| columns.to_vec())
 }
 
-/// The query's own name for the column a column list calls `column`.
+/// Where a query's own `names` hold `name`, where one column alone has it. A query under a column
+/// list, and a later side of a set operation, may name two columns alike: what reads them goes by
+/// position, and their name tells neither from the other.
+fn sole_position(names: &[String], name: &str) -> Option<usize> {
+    let mut found = names.iter().enumerate().filter(|(_, n)| *n == name).map(|(i, _)| i);
+    found.next().filter(|_| found.next().is_none())
+}
+
+/// The query's own name for the column a column list calls `column`, where no other has it.
 fn inner_name(column: &str, columns: &[String], names: impl FnOnce() -> Option<Vec<String>>) -> Option<String> {
     if columns.is_empty() {
         return Some(column.to_string());
     }
-    let names = names()?;
+    let names = names().filter(|names| names.len() == columns.len())?;
     let at = columns.iter().position(|c| c == column)?;
-    (columns.len() == names.len()).then(|| names[at].clone())
+    sole_position(&names, &names[at]).map(|at| names[at].clone())
 }
 
 /// `keys` of a query's rows, each column by the name a column list gives it; a key whose column the
@@ -1020,14 +1028,7 @@ fn renamed_keys(keys: Vec<Key>, columns: &[String], names: impl FnOnce() -> Opti
         return keys;
     }
     let Some(names) = names().filter(|n| n.len() == columns.len()) else { return Vec::new() };
-    let at = |name: &str| {
-        let mut found = names.iter().enumerate().filter(|(_, n)| *n == name).map(|(i, _)| i);
-        match (found.next(), found.next()) {
-            (Some(i), None) => Some(i),
-            _ => None,
-        }
-    };
-    keys.into_iter().filter_map(|key| key.into_iter().map(|p| Some(Part { name: columns[at(&p.name)?].clone(), class: p.class })).collect()).collect()
+    keys.into_iter().filter_map(|key| key.into_iter().map(|p| Some(Part { name: columns[sole_position(&names, &p.name)?].clone(), class: p.class })).collect()).collect()
 }
 
 /// The names of a query's output columns, in lower case, where the engine can tell them all.
@@ -1107,10 +1108,12 @@ fn body_origins<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &
         SetExpr::Select(s) => select_origins(s, ctes, enclosed, keys, name, sole),
         SetExpr::Query(q) => body_origins(&q.body, &ctes_of(q, ctes), enclosed, keys, name, sole),
         SetExpr::SetOperation { left, right, .. } => {
-            let at = body_columns(left, ctes, enclosed, keys, Reading::Names)?.iter().position(|(n, _)| n == name)?;
-            let other = body_columns(right, ctes, enclosed, keys, Reading::Names)?.get(at)?.0.clone();
+            let names = |side: &'a SetExpr| Some(body_columns(side, ctes, enclosed, keys, Reading::Names)?.into_iter().map(|(n, _)| n).collect::<Vec<_>>());
+            let (at, others) = (sole_position(&names(left)?, name)?, names(right)?);
+            let other = others.get(at)?;
+            sole_position(&others, other)?;
             let mut out = body_origins(left, ctes, enclosed, keys, name, sole)?;
-            out.extend(body_origins(right, ctes, enclosed, keys, &other, sole)?);
+            out.extend(body_origins(right, ctes, enclosed, keys, other, sole)?);
             Some(out)
         }
         _ => None,
