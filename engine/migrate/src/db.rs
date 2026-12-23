@@ -448,10 +448,15 @@ pub(crate) fn failed(e: Error, d: Dialect) -> Ran {
 
 /// Whether MySQL answered that it refused the statement, after which nothing of it runs on: not where
 /// the connection was lost, which has no code of the server's, nor where the statement was stopped or
-/// lost behind a proxy that still answers, as Vitess does (`ER_SERVER_SHUTDOWN`, `ER_UNKNOWN_ERROR`,
-/// `ER_QUERY_INTERRUPTED`, `CR_SERVER_GONE_ERROR`, `CR_SERVER_LOST`, `ER_QUERY_TIMEOUT`).
+/// lost behind a proxy that still answers, as Vitess does (`ER_SERVER_SHUTDOWN`,
+/// `ER_QUERY_INTERRUPTED`, `CR_SERVER_GONE_ERROR`, `CR_SERVER_LOST`, `ER_QUERY_TIMEOUT`, and, where it
+/// names the tablet it asked, `ER_UNKNOWN_ERROR` and `ER_INTERNAL_ERROR`).
 pub(crate) fn mysql_refused(e: &Error) -> bool {
-    e.code.as_deref().and_then(|c| c.parse::<u16>().ok()).is_some_and(|c| !matches!(c, 1053 | 1105 | 1317 | 2006 | 2013 | 3024))
+    match e.code.as_deref().and_then(|c| c.parse::<u16>().ok()) {
+        None | Some(1053 | 1317 | 2006 | 2013 | 3024) => false,
+        Some(1105 | 1815) => !e.message.contains("vttablet") && !e.message.contains("target: "),
+        Some(_) => true,
+    }
 }
 
 impl From<Error> for Ran {
@@ -1092,7 +1097,7 @@ impl Db {
         let (mut locked, mut at) = (false, Progress::default());
         for statement in crate::sql::split_statements(sql, Dialect::Mysql) {
             let locks = crate::sql::locks_tables(&statement);
-            let commits = !locks && crate::sql::kind_of(&statement, Dialect::Mysql) == crate::sql::Kind::Commits;
+            let commits = crate::sql::may_commit(&statement);
             let head = crate::sql::head(&statement, 1);
             at.committed |= (commits && at.changed) || head == "CALL" || !crate::sql::one_to_mysql(&statement);
             let ran = async {
@@ -1117,7 +1122,7 @@ impl Db {
                 self.unlock(locked).await;
                 return Err((e, at));
             }
-            at.committed |= commits;
+            at.committed |= commits && !locks;
             at.changed |= !locks && head != "SET";
             locked = (locked || locks) && !crate::sql::unlocks_tables(&statement);
         }

@@ -1741,17 +1741,14 @@ async fn run_undone(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, ap
     }
 }
 
-/// Whether MySQL's statement before this may have rolled back and left rows in place: those written to a
-/// table of an engine without transactions, as MyISAM's, of which it warns (1196). A session's
-/// `max_error_count` can drop the warning but not its count, read by the variable, since Vitess
-/// (PlanetScale's MySQL) can't read `show count(*) warnings`. Of the count, `errors` are the
-/// statement's own, which Vitess counts but doesn't show. Warnings that can't be read are no word that
-/// none stayed.
-async fn rollback_left_rows(db: &mut Db, errors: usize) -> bool {
-    let Ok(told) = db.rows("show warnings").await else { return true };
-    let Ok(count) = db.rows("select @@warning_count").await else { return true };
-    let count = count.first().and_then(|r| r.first()).and_then(|n| n.parse::<usize>().ok());
-    told.iter().any(|w| w.text("Code") == "1196") || count.is_none_or(|n| n > told.len() + errors)
+/// Whether MySQL's statement before this rolled back and may have left rows in place: those written to a
+/// table of an engine without transactions, as MyISAM's, of which it warns (1196), unless it already
+/// keeps as many warnings as the session's `max_error_count` allows. None where that can't be read.
+async fn rollback_left_rows(db: &mut Db) -> Option<bool> {
+    let told = db.rows("show warnings").await.ok()?;
+    let most = db.rows("select @@max_error_count").await.ok()?;
+    let most = most.first()?.first()?.parse::<usize>().ok()?;
+    Some(told.iter().any(|w| w.text("Code") == "1196") || told.len() >= most)
 }
 
 /// Takes out the row of a migration marked started, so that the file can run again; whether it is gone.
@@ -2015,10 +2012,11 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, appl
     let result = match result {
         Err(e) => {
             // On MySQL a rollback leaves the rows in a table without transactions, and so does the one a
-            // deadlock makes itself; one that failed, as where the connection was lost, says nothing.
-            let mut left = d == Dialect::Mysql && rollback_left_rows(db, 1).await;
+            // deadlock makes itself, which Vitess answers nothing after. One that failed, as where the
+            // connection was lost, says nothing.
+            let mut left = d == Dialect::Mysql && rollback_left_rows(db).await == Some(true);
             let rolled_back = db.exec("rollback").await.is_ok();
-            left |= d == Dialect::Mysql && (!rolled_back || rollback_left_rows(db, 0).await);
+            left |= d == Dialect::Mysql && !(rolled_back && rollback_left_rows(db).await == Some(false));
             Err(if left { Ran::Partly(e.into_error()) } else { e })
         }
         ran => ran,
