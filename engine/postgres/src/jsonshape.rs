@@ -16,7 +16,8 @@
 //! `coalesce(json[b]_agg(…), '[]')` — which is what makes a nested array non-null, as `'{}'`
 //! does an object aggregate —
 //! `to_json` / `to_jsonb` / `row_to_json` over a whole row, jsonb's `||` of two objects and `-` of
-//! a key, and any nesting of those. SQLite spells the first two `json_object` and
+//! a key, a `CASE` or a `coalesce` whose values all build JSON, as one of them, and any nesting of
+//! those. SQLite spells the first two `json_object` and
 //! `json_group_array`, which are recognised too; it has no row constructor. Everything else is
 //! JSON the build cannot explain — a stored column, a `||` of anything else, a function's return —
 //! and nothing is claimed for it.
@@ -216,6 +217,26 @@ pub(crate) fn refine(was: &mut Type, now: &Type) -> bool {
             return true;
         }
     }
+    // Each reading is sound alone, so one of several documents is the second's where each is one of the
+    // first's or fills one in, which loses nothing: several may have been one while an edit in each was JSON.
+    if let Kind::Union(after) = &now.kind {
+        let before = match &was.kind {
+            Kind::Union(before) => before.members.as_slice(),
+            _ => std::slice::from_ref(&*was),
+        };
+        let fills = |member: &Type| {
+            before.iter().any(|was| {
+                let mut was = was.clone();
+                refine(&mut was, member);
+                was == *member
+            })
+        };
+        let gained = was != now && after.members.iter().all(fills);
+        if gained {
+            *was = now.clone();
+        }
+        return gained;
+    }
     match (&mut was.kind, &now.kind) {
         (Kind::Json(JsonType { content: Some(was), .. }), Kind::Json(JsonType { content: Some(now), .. })) => slot(was, now),
         (Kind::Array(was), Kind::Array(now)) if was.size == now.size && was.distinct == now.distinct => slot(&mut was.element, &now.element),
@@ -319,9 +340,11 @@ fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edit
         if !is_constructor(val, edited) && !builder.reads_lateral(val) && !builder.reads_anonymous_row(val) {
             continue;
         }
-        let shape = builder.walk(val);
-        if shape != Shape::Unknown {
-            columns.push((place, shape));
+        // A target read as one value is left to the statement's own describe, which reads it already.
+        let mark = builder.mark();
+        match builder.walk(val) {
+            shape if one_value(&shape) => builder.rewind(mark),
+            shape => columns.push((place, shape)),
         }
     }
     // A probe that reads one of the statement's own CTEs carries them, so a constructor reading
@@ -390,7 +413,7 @@ fn as_json_holds(ty: Type, registry: &TypeRegistry) -> Type {
 /// not build ([`may_be_json_null`]), which a document holds as a null, whatever `NOT NULL` or
 /// `CHECK` keeps SQL's NULL out of the column the value comes from.
 fn json_null_slots(ty: &mut Type) {
-    each_slot(ty, |nullable, ty| {
+    each_slot(ty, &|nullable, ty| {
         *nullable |= may_be_json_null(ty);
         json_null_slots(ty);
     });
@@ -402,14 +425,14 @@ fn hide_repeated(ty: &mut Type) {
     if crate::analysis::repeated_field(ty).is_none() {
         return;
     }
-    each_slot(ty, |_, child| hide_repeated(child));
+    each_slot(ty, &|_, child| hide_repeated(child));
     if crate::analysis::repeated_field(ty).is_some() {
         *ty = Type::json();
     }
 }
 
-/// Each immediate slot of a document a statement built.
-fn each_slot(ty: &mut Type, slot: impl Fn(&mut bool, &mut Type)) {
+/// Each immediate slot of a document a statement built, or of each document it may be.
+fn each_slot(ty: &mut Type, slot: &dyn Fn(&mut bool, &mut Type)) {
     match &mut ty.kind {
         Kind::Struct(record) => {
             for field in &mut record.fields {
@@ -423,6 +446,7 @@ fn each_slot(ty: &mut Type, slot: impl Fn(&mut bool, &mut Type)) {
         Kind::Tuple(tuple) => tuple.elements.iter_mut().for_each(|s| slot(&mut s.nullable, &mut s.ty)),
         Kind::Map(map) => slot(&mut map.value.nullable, &mut map.value.ty),
         Kind::Json(JsonType { content: Some(content), .. }) => slot(&mut content.nullable, &mut content.ty),
+        Kind::Union(union) => union.members.iter_mut().for_each(|member| each_slot(member, slot)),
         _ => {}
     }
 }
@@ -482,7 +506,7 @@ pub fn oids(shape: &Shape, probes: &[Option<Outcome>], param_oids: &[u32], out: 
     match shape {
         Shape::Object { fields, .. } => fields.iter().for_each(|(_, s)| oids(s, probes, param_oids, out)),
         Shape::Array { items, .. } | Shape::Record { values: items, .. } => oids(items, probes, param_oids, out),
-        Shape::Tuple { items, .. } => items.iter().for_each(|s| oids(s, probes, param_oids, out)),
+        Shape::Tuple { items, .. } | Shape::Choice { arms: items, .. } => items.iter().for_each(|s| oids(s, probes, param_oids, out)),
         Shape::Nullable(inner) | Shape::Without { object: inner, .. } => oids(inner, probes, param_oids, out),
         Shape::Merge { left, right } => {
             oids(left, probes, param_oids, out);
@@ -727,6 +751,13 @@ impl Draft {
     }
 }
 
+/// Where the drafts stood at one point of the walk ([`Builder::mark`]): how many there were, and how
+/// many values each held.
+struct Mark {
+    drafts: usize,
+    items: Vec<usize>,
+}
+
 /// An aggregate call that builds JSON, as the walk reads it, whichever syntax wrote it: a
 /// function's (`json_agg(x)`, `json_object_agg(k, x)`, `array_agg(x)`) or SQL/JSON's
 /// (`JSON_OBJECTAGG(k : x)`, `JSON_ARRAYAGG(x)`).
@@ -877,53 +908,50 @@ impl Builder<'_> {
                 };
                 Shape::Array { items: Box::new(items), non_null: self.trust.empty_json_array(), distinct: false, skips_nulls: c.absent_on_null }
             }
-            // `coalesce(x, …)` is `x` where `x` stands alone or is never NULL, and an array under
-            // `'[]'` is that array or an empty one, so never NULL, as is an object aggregate under
-            // `'{}'`. Under any other default it may be that default, of any shape, so it is one
-            // value the build reads as it is.
+            // `coalesce(x, …)` is `x` where `x` stands alone or is never NULL. Where every value it
+            // may reach builds JSON, it is the first of them that is not NULL ([`Builder::coalesced`]).
+            // Under any other default it may be that default, of any shape, so it is one value the
+            // build reads as it is.
             Some(NodeEnum::CoalesceExpr(c)) => {
-                let Some(first) = c.args.first() else { return Shape::Unknown };
-                // What the walk drafts for `x` goes unread where the whole is one value.
-                let drafted = self.drafts.clone();
-                match (self.walk(first), &c.args[1..]) {
-                    (shape, []) => shape,
-                    (shape @ (Shape::Object { non_null: true, .. } | Shape::Array { non_null: true, .. } | Shape::Record { non_null: true, .. } | Shape::Tuple { non_null: true, .. }), _) => shape,
-                    (Shape::Record { values, skips_nulls, .. }, [default]) if Empty::of(default) == Some(Empty::Object) => Shape::Record { values, non_null: true, skips_nulls },
-                    (Shape::Array { items, distinct, skips_nulls, .. }, [default]) if Empty::of(default) == Some(Empty::Array) || (is_array_agg(first) && is_empty_sql_array(default)) => {
-                        // A typed empty array is the type both take, and a cast to it may make two
-                        // elements one (`int8` to `float8`); a document or a bare `'{}'` casts nothing.
-                        let casts = is_array_agg(first) && !matches!(default.node.as_ref(), Some(NodeEnum::AConst(_)));
-                        Shape::Array { items, non_null: true, distinct: distinct && !casts, skips_nulls }
-                    }
+                // A NULL before `x` is no value, though its type may be the whole's where `x` is no JSON.
+                let Some(at) = c.args.iter().position(|a| !is_null_const(a)) else { return self.leaf(expr) };
+                let values = &c.args[at..];
+                // What the walks draft goes unread where the whole is one value.
+                let mark = self.mark();
+                let head = match (self.walk(&values[0]), &values[1..]) {
+                    (shape, []) if at == 0 => return shape,
+                    (shape, _) if never_null(&shape) => return shape,
                     // A placeholder is the whole's type under a default that cannot widen it, and it
                     // resolves nullable. Under any other one the whole is no probe's to read, since a
                     // probe binds nothing: `coalesce($1::int, 1.5)` is a numeric.
-                    (shape @ Shape::Param(_), defaults) if defaults.iter().all(keeps_param_type) => shape,
+                    (shape @ Shape::Param(_), defaults) if at == 0 && defaults.iter().all(keeps_param_type) => return shape,
                     // An `x` the build cannot explain leaves the whole unexplained too, and it
                     // costs no probe: one may aggregate in a way no probe without a GROUP BY takes.
-                    (Shape::Unknown, _) => {
-                        self.drafts = drafted;
-                        Shape::Unknown
+                    (Shape::Unknown, _) if at == 0 => {
+                        self.rewind(mark);
+                        return Shape::Unknown;
                     }
-                    _ => {
-                        self.drafts = drafted;
-                        // An aggregate there goes in a probe of its own, under a context id of its
-                        // own over the same `FROM`: a probe without the statement's GROUP BY
-                        // would fail beside a bare column of the context's own probe. Where the
-                        // statement's own expressions have a probe that carries it, that one does.
-                        // It is read under the same GROUP BY, where it needs one.
-                        let from = Level::of(&self.stack[self.stack.len() - 1].from, self.withs.last().unwrap_or(&Withs::default()), self.columns);
-                        if !crate::infer::aggregates(expr, self.dialect, self.trust, None, Some(&self.fields), &|n| from.column_type(n, self.columns)) || self.outside_aggregates(self.stack.len() - 1) {
-                            return self.leaf(expr);
-                        }
-                        let top = self.stack.len() - 1;
-                        let apart = self.apart(self.stack[top].ctx);
-                        let ctx = std::mem::replace(&mut self.stack[top].ctx, apart);
-                        let shape = self.leaf(expr);
-                        self.stack[top].ctx = ctx;
-                        shape
-                    }
+                    (shape, _) => shape,
+                };
+                if let Some(shape) = self.coalesced(values, head) {
+                    return shape;
                 }
+                self.rewind(mark);
+                // An aggregate there goes in a probe of its own, under a context id of its
+                // own over the same `FROM`: a probe without the statement's GROUP BY
+                // would fail beside a bare column of the context's own probe. Where the
+                // statement's own expressions have a probe that carries it, that one does.
+                // It is read under the same GROUP BY, where it needs one.
+                let from = Level::of(&self.stack[self.stack.len() - 1].from, self.withs.last().unwrap_or(&Withs::default()), self.columns);
+                if !crate::infer::aggregates(expr, self.dialect, self.trust, None, Some(&self.fields), &|n| from.column_type(n, self.columns)) || self.outside_aggregates(self.stack.len() - 1) {
+                    return self.leaf(expr);
+                }
+                let top = self.stack.len() - 1;
+                let apart = self.apart(self.stack[top].ctx);
+                let ctx = std::mem::replace(&mut self.stack[top].ctx, apart);
+                let shape = self.leaf(expr);
+                self.stack[top].ctx = ctx;
+                shape
             }
             // `u.*` as a value, a function's argument (`jsonb_agg(u.*)`, `jsonb_build_object('u',
             // u.*)`), is the whole row, as `u` is: never the row's columns one by one, which is
@@ -940,12 +968,21 @@ impl Builder<'_> {
                 None if self.anonymous_row(expr) => self.whole(&bare_alias(expr).expect("an item's alias")),
                 None => self.leaf(expr),
             },
-            // A CASE whose one branch builds JSON and whose others are NULL: that branch's shape,
-            // nullable. Two branches that build JSON may build two shapes.
-            Some(NodeEnum::CaseExpr(c)) => match case_branch(c, self.edited) {
-                Some(built) => force_nullable(self.walk(built)),
-                None => self.leaf(expr),
-            },
+            // A CASE whose every branch that is not NULL builds JSON: the branch it takes, NULL where
+            // it may take a NULL one.
+            Some(NodeEnum::CaseExpr(c)) => {
+                let mark = self.mark();
+                match case_arms(c, self.edited).and_then(|(arms, or_null)| Some((self.alternatives(&arms)?, or_null))) {
+                    Some((arms, or_null)) => {
+                        let shape = one_of(arms, false);
+                        if or_null { force_nullable(shape) } else { shape }
+                    }
+                    None => {
+                        self.rewind(mark);
+                        self.leaf(expr)
+                    }
+                }
+            }
             // A cast to JSON of what the statement builds is that value, in its shape. Of anything
             // else (a text column, a literal, a parameter) it is JSON the build knows nothing of:
             // the cast is then the value to read, of type `json` or `jsonb`, never its operand's,
@@ -953,11 +990,11 @@ impl Builder<'_> {
             Some(NodeEnum::TypeCast(t)) => match (t.arg.as_deref(), casts_to_json(t)) {
                 (Some(arg), true) => {
                     // What the walk drafts for the operand goes unread where the cast is the value.
-                    let drafted = self.drafts.clone();
+                    let mark = self.mark();
                     match self.walk(arg) {
                         shape if builds(&shape) => shape,
                         _ => {
-                            self.drafts = drafted;
+                            self.rewind(mark);
                             Shape::Nullable(Box::new(self.leaf(expr)))
                         }
                     }
@@ -995,14 +1032,71 @@ impl Builder<'_> {
             // A LATERAL subquery's is the column its FROM shows, one value.
             Some(NodeEnum::AExpr(a)) if self.edited && edits(a) && !self.stack.iter().any(|f| f.from_item) => {
                 // What the walk drafts for its operands goes unread where the whole is one value.
-                let drafted = self.drafts.clone();
+                let mark = self.mark();
                 self.object(expr).unwrap_or_else(|| {
-                    self.drafts = drafted;
+                    self.rewind(mark);
                     self.leaf(expr)
                 })
             }
             _ => self.leaf(expr),
         }
+    }
+
+    /// Where the drafts stand, to go back to with [`Builder::rewind`].
+    fn mark(&self) -> Mark {
+        Mark { drafts: self.drafts.len(), items: self.drafts.iter().map(|d| d.items.len()).collect() }
+    }
+
+    /// Back to where the drafts stood at `mark`, so that what the walk drafted since goes unread. The
+    /// LATERAL reads it made still count ([`MAX_LATERAL`]), which bounds the work of every walk, those
+    /// undone included.
+    fn rewind(&mut self, mark: Mark) {
+        self.drafts.truncate(mark.drafts);
+        for (draft, items) in self.drafts.iter_mut().zip(mark.items) {
+            draft.items.truncate(items);
+        }
+    }
+
+    /// What each of a CASE's branches builds, each walked once, where every one is a value a choice
+    /// may take ([`alternative`]); `None` where one is not, and the caller undoes what the walks
+    /// drafted.
+    fn alternatives(&mut self, arms: &[&Node]) -> Option<Vec<Shape>> {
+        arms.iter().map(|arm| Some(self.walk(arm)).filter(alternative)).collect()
+    }
+
+    /// `coalesce(x, …)` where `head`, the shape of `x`, may be NULL: the first of its values that is
+    /// not NULL, where every one it may reach builds JSON ([`is_constructor`]) and is a value a
+    /// choice may take ([`alternative`]), each walked once. A NULL value is none of them, and the last
+    /// it may reach is one never NULL, or the empty value after an aggregate, which is that aggregate
+    /// where it is NULL ([`filled`]). `None` where a value is no such value; the caller undoes what
+    /// the walks drafted.
+    fn coalesced(&mut self, values: &[Node], head: Shape) -> Option<Shape> {
+        if !alternative(&head) {
+            return None;
+        }
+        let mut arms = vec![(&values[0], head)];
+        for value in &values[1..] {
+            let (node, last) = arms.last_mut().expect("the first value");
+            if never_null(last) {
+                break;
+            }
+            if let Some(full) = filled(last, node, value) {
+                *last = full;
+                break;
+            }
+            if is_null_const(value) {
+                continue;
+            }
+            if !is_constructor(value, self.edited) {
+                return None;
+            }
+            let shape = self.walk(value);
+            if !alternative(&shape) {
+                return None;
+            }
+            arms.push((value, shape));
+        }
+        Some(one_of(arms.into_iter().map(|(_, shape)| shape).collect(), true))
     }
 
     /// The arity of an aggregate whose items the walk reads. Besides JSON's, `array_agg(s)` of
@@ -1778,9 +1872,9 @@ fn is_constructor(expr: &Node, edited: bool) -> bool {
             OBJECT_FNS.contains(&name.as_str()) || json_aggregate(&name) || ROW_FNS.contains(&name.as_str()) || TUPLE_FNS.contains(&name.as_str()) || name == ARRAY_TO_JSON
         }
         Some(NodeEnum::JsonObjectConstructor(_) | NodeEnum::JsonArrayConstructor(_) | NodeEnum::JsonObjectAgg(_) | NodeEnum::JsonArrayAgg(_) | NodeEnum::JsonArrayQueryConstructor(_)) => true,
-        Some(NodeEnum::CoalesceExpr(c)) => c.args.first().is_some_and(|a| is_constructor(a, edited)),
+        Some(NodeEnum::CoalesceExpr(c)) => c.args.iter().find(|a| !is_null_const(a)).is_some_and(|a| is_constructor(a, edited)),
         Some(NodeEnum::TypeCast(t)) => casts_to_json(t) && t.arg.as_deref().is_some_and(|a| is_constructor(a, edited)),
-        Some(NodeEnum::CaseExpr(c)) => case_branch(c, edited).is_some(),
+        Some(NodeEnum::CaseExpr(c)) => case_arms(c, edited).is_some(),
         Some(NodeEnum::AExpr(a)) => edited && edits(a),
         Some(NodeEnum::SubLink(s)) => {
             s.sub_link_type == protobuf::SubLinkType::ExprSublink as i32
@@ -2052,22 +2146,67 @@ fn column_names(body: &SelectStmt, lists: &[Vec<Node>]) -> Option<Vec<Option<Str
     Some(names)
 }
 
-/// The one branch of a CASE that builds JSON, where every other branch is NULL (no `ELSE` is
-/// `ELSE NULL`). A CASE has a `WHEN`, so with one such branch it always has a NULL one too.
-fn case_branch(c: &protobuf::CaseExpr, edited: bool) -> Option<&Node> {
-    let mut built: Option<&Node> = None;
+/// The branches of a CASE that are not NULL, where every one builds JSON ([`is_constructor`]) and there
+/// is one, and whether it may take a NULL one: a branch of NULL, or none it takes where no `WHEN`
+/// holds, as no `ELSE` is `ELSE NULL`.
+fn case_arms(c: &protobuf::CaseExpr, edited: bool) -> Option<(Vec<&Node>, bool)> {
     let results = c.args.iter().map(|w| match w.node.as_ref() {
         Some(NodeEnum::CaseWhen(w)) => w.result.as_deref(),
         _ => None,
     });
+    let mut arms = Vec::new();
+    let mut or_null = c.defresult.is_none();
     for result in results.chain(c.defresult.as_deref().map(Some)) {
         match result {
-            Some(r) if is_null_const(r) => {}
-            Some(r) if built.is_none() && is_constructor(r, edited) => built = Some(r),
+            Some(r) if is_null_const(r) => or_null = true,
+            Some(r) if is_constructor(r, edited) => arms.push(r),
             _ => return None,
         }
     }
-    built
+    (!arms.is_empty()).then_some((arms, or_null))
+}
+
+/// The value a CASE or a `coalesce` takes among `arms` ([`Shape::Choice`]), a lone one itself.
+fn one_of(mut arms: Vec<Shape>, first: bool) -> Shape {
+    if arms.len() == 1 { arms.remove(0) } else { Shape::Choice { arms, first } }
+}
+
+/// `shape`, an aggregate's, as `coalesce` reads it under `default`, the empty value of its kind, which
+/// it takes where `value` is NULL (`coalesce(x, '[]')`): that array, or that object of any keys, never
+/// NULL. A typed empty array is the type both take, and a cast to it may make two elements one
+/// (`int8` to `float8`); a document or a bare `'{}'` casts nothing.
+fn filled(shape: &Shape, value: &Node, default: &Node) -> Option<Shape> {
+    match shape {
+        Shape::Record { values, skips_nulls, .. } if Empty::of(default) == Some(Empty::Object) => Some(Shape::Record { values: values.clone(), non_null: true, skips_nulls: *skips_nulls }),
+        Shape::Array { items, distinct, skips_nulls, .. } if Empty::of(default) == Some(Empty::Array) || (is_array_agg(value) && is_empty_sql_array(default)) => {
+            let casts = is_array_agg(value) && !matches!(default.node.as_ref(), Some(NodeEnum::AConst(_)));
+            Some(Shape::Array { items: items.clone(), non_null: true, distinct: *distinct && !casts, skips_nulls: *skips_nulls })
+        }
+        _ => None,
+    }
+}
+
+/// Whether a target's shape reads it as one value, or as nothing: what the statement's own describe
+/// reads already.
+fn one_value(shape: &Shape) -> bool {
+    match shape {
+        Shape::Column { .. } | Shape::Unknown => true,
+        Shape::Nullable(inner) => one_value(inner),
+        _ => false,
+    }
+}
+
+/// Whether a shape is a constructor's that is never NULL, an edit of such, or a choice of them that
+/// never is: a CASE's every branch, or one value of a `coalesce`.
+fn never_null(shape: &Shape) -> bool {
+    match shape {
+        Shape::Object { non_null, .. } | Shape::Array { non_null, .. } | Shape::Record { non_null, .. } | Shape::Tuple { non_null, .. } => *non_null,
+        Shape::Merge { left, right } => never_null(left) && never_null(right),
+        Shape::Without { object, .. } => never_null(object),
+        Shape::Choice { arms, first: false } => arms.iter().all(never_null),
+        Shape::Choice { arms, first: true } => arms.iter().any(never_null),
+        _ => false,
+    }
 }
 
 /// A NULL constant, under casts.
@@ -2549,6 +2688,34 @@ impl ResolveCtx<'_> {
             // A placeholder carries the type the statement's own describe gave it; whether it
             // arrived null is the caller's business, so the field stays nullable.
             Shape::Nullable(inner) => (self.node(inner, path, unresolved).0, false),
+            // One of several values, each as the JSON it holds: a CASE's is NULL where the branch it
+            // takes is, and a `coalesce`'s only where every value is, none read past the first that
+            // never is.
+            Shape::Choice { arms, first } => {
+                let (mut members, mut lost) = (Vec::with_capacity(arms.len()), Vec::new());
+                let mut non_null = !*first;
+                for arm in arms {
+                    let (ty, arm_non_null) = self.node(arm, path, &mut lost);
+                    members.push(content(ty));
+                    if !*first {
+                        non_null &= arm_non_null;
+                    } else if arm_non_null {
+                        non_null = true;
+                        break;
+                    }
+                }
+                // Two branches may leave the same path untyped.
+                for path in lost {
+                    if !unresolved.contains(&path) {
+                        unresolved.push(path);
+                    }
+                }
+                // A member that claims nothing, any JSON or a value of no known type, holds every other.
+                (match members.iter().position(untyped) {
+                    Some(at) => members.swap_remove(at),
+                    None => Type::union(members),
+                }, non_null)
+            }
             Shape::Param(n) => match self.param_oids.get((*n as usize).saturating_sub(1)) {
                 Some(o) => (self.registry.render(*o), false),
                 None => {
@@ -2803,23 +2970,37 @@ fn returns_json(output: Option<&protobuf::JsonOutput>) -> bool {
     output.and_then(|o| o.type_name.as_ref()).is_none_or(|t| t.array_bounds.is_empty() && crate::infer::builtin_name(&t.names).is_some_and(|n| n == "json" || n == "jsonb"))
 }
 
-/// Whether a shape is JSON the statement builds, alone or where it may be NULL (a scalar
-/// subquery's). A value read as it is (a column, a placeholder), nullable or not, is none: a leaf
-/// is nullable under grouping sets, in a RETURNING's old or new row and beside a set-returning call.
+/// Whether a shape is JSON the statement builds, alone, where it may be NULL (a scalar subquery's),
+/// or as every value of a choice. A value read as it is (a column, a placeholder), nullable or not,
+/// is none: a leaf is nullable under grouping sets, in a RETURNING's old or new row and beside a
+/// set-returning call. Nor is a whole row, whose shape a cast to JSON does not keep.
 fn builds(shape: &Shape) -> bool {
     match shape {
         Shape::Object { .. } | Shape::Array { .. } | Shape::Record { .. } | Shape::Tuple { .. } | Shape::Merge { .. } | Shape::Without { .. } => true,
+        Shape::Choice { arms, .. } => arms.iter().all(builds),
         Shape::Nullable(inner) => builds(inner),
         _ => false,
     }
 }
 
-/// Whether a cast is to `json` or `jsonb` itself: `x::jsonb[]` is an array of them.
+/// Whether a shape is a value a choice may take ([`Shape::Choice`]): JSON the statement builds
+/// ([`builds`]), or a whole row's (`to_jsonb(u)`), NULL where it may be, or a choice of either.
+fn alternative(shape: &Shape) -> bool {
+    match shape {
+        Shape::Row { .. } | Shape::RowOrValue { row: Some(_), .. } => true,
+        Shape::Choice { arms, .. } => arms.iter().all(alternative),
+        Shape::Nullable(inner) => alternative(inner),
+        shape => builds(shape),
+    }
+}
+
+/// Whether a cast is to `json` or `jsonb` itself: `x::jsonb[]` is an array of them, and a type of
+/// either name in another schema is somebody else's.
 fn casts_to_json(t: &protobuf::TypeCast) -> bool {
     t.type_name
         .as_ref()
         .filter(|tn| tn.array_bounds.is_empty())
-        .and_then(|tn| last_string(&tn.names))
+        .and_then(|tn| crate::infer::builtin_name(&tn.names))
         .is_some_and(|n| n == "json" || n == "jsonb")
 }
 
@@ -3255,6 +3436,46 @@ mod tests {
     }
 
     #[test]
+    fn a_coalesce_of_values_that_build_json_is_the_first_that_is_not_null() {
+        let first = |sql: &str| shapes(sql).columns.into_iter().next().map(|(_, s)| s);
+        let found = "(SELECT jsonb_build_object('title', p.title) FROM posts p WHERE p.author_id = u.id LIMIT 1)";
+        assert!(matches!(first(&format!("SELECT coalesce({found}, jsonb_build_object('id', u.id)) AS o FROM users u")), Some(Shape::Choice { first: true, arms }) if arms.len() == 2));
+        // A value never NULL is the last it reads: what follows it is neither walked nor probed.
+        let p = shapes(&format!("SELECT coalesce({found}, jsonb_build_object('id', u.id), jsonb_build_object('email', u.email)) AS o FROM users u"));
+        assert!(matches!(&p.columns[0].1, Shape::Choice { arms, .. } if arms.len() == 2));
+        assert!(p.probes.iter().all(|q| !q.sql.contains("email")), "{:?}", p.probes);
+        // A NULL value is none of them; `'[]'` after an array is that array where it is NULL.
+        assert!(matches!(first(&format!("SELECT coalesce({found}, NULL, jsonb_build_object('id', u.id)) AS o FROM users u")), Some(Shape::Choice { arms, .. }) if arms.len() == 2));
+        assert!(matches!(first("SELECT coalesce(jsonb_agg(p.id), '[]') AS o FROM posts p"), Some(Shape::Array { non_null: true, .. })));
+        let nested = "(SELECT jsonb_agg(p.id) FROM posts p WHERE p.author_id = u.id)";
+        assert!(matches!(first(&format!("SELECT coalesce({nested}, {nested}, '[]') AS o FROM users u")), Some(Shape::Choice { arms, .. }) if matches!(arms[1], Shape::Array { non_null: true, .. })));
+        // So is `'{}'` after an object aggregate that object, and a default the whole may be.
+        let titles = "jsonb_object_agg(p.id, p.title)";
+        assert!(matches!(first(&format!("SELECT coalesce({titles}, '{{}}') AS o FROM posts p")), Some(Shape::Record { non_null: true, .. })));
+        assert!(matches!(first(&format!("SELECT coalesce({titles}, jsonb_build_object('none', true)) AS o FROM posts p")), Some(Shape::Choice { arms, .. }) if matches!(arms[..], [Shape::Record { .. }, Shape::Object { .. }])));
+        assert!(matches!(first(&format!("SELECT coalesce(NULL::jsonb, {found}, jsonb_build_object('id', u.id)) AS o FROM users u")), Some(Shape::Choice { arms, .. }) if arms.len() == 2));
+        assert!(matches!(first("SELECT coalesce(NULL, jsonb_agg(p.id)) AS o FROM posts p"), Some(Shape::Array { non_null: false, .. })));
+        // Before a value that is no JSON, its type is the whole's: `coalesce(NULL::numeric, id)` is a numeric.
+        let p = shapes("SELECT jsonb_build_object('n', coalesce(NULL::numeric, u.id)) AS o FROM users u");
+        assert_eq!(p.probes.iter().map(|q| q.sql.as_str()).collect::<Vec<_>>(), ["SELECT COALESCE(NULL::numeric, u.id) AS a0 FROM users u"]);
+        // A choice of whole rows is a value of another.
+        let rows = "coalesce((SELECT to_jsonb(p) FROM posts p WHERE p.author_id = u.id LIMIT 1), jsonb_build_object('miss', true))";
+        assert!(matches!(first(&format!("SELECT CASE WHEN u.id = 1 THEN {rows} ELSE jsonb_build_array(u.id) END AS o FROM users u")), Some(Shape::Choice { arms, .. }) if matches!(&arms[0], Shape::Choice { .. })));
+        // A value the build cannot explain leaves the whole one value, with nothing the others drafted.
+        let q = shapes(&format!("SELECT jsonb_build_object('d', coalesce({found}, u.doc)) AS o FROM users u"));
+        assert!(matches!(&q.columns[0].1, Shape::Object { fields, .. } if fields[0].1 == Shape::Column { probe: 0, index: 0 }));
+        assert_eq!(q.probes.len(), 1, "{:?}", q.probes);
+    }
+
+    #[test]
+    fn a_target_read_as_one_value_is_left_to_the_describe() {
+        let found = |i: usize| format!("(SELECT jsonb_build_object('title', p.title) FROM posts p WHERE p.id = {i})");
+        let q = shapes(&format!("SELECT {} AS p, coalesce({}, u.doc) AS d FROM users u", found(1), found(2)));
+        assert_eq!(q.columns.iter().map(|(at, _)| *at).collect::<Vec<_>>(), [0]);
+        assert_eq!(q.probes.len(), 1, "{:?}", q.probes);
+    }
+
+    #[test]
     fn a_coalesce_read_as_one_value_probes_an_aggregate_apart() {
         // Under `'{}'` the whole aggregate is one value, which a probe beside `title` would fail:
         // it has no GROUP BY.
@@ -3295,7 +3516,11 @@ mod tests {
 
     #[test]
     fn postgres_own_json_object_reads_its_strings_as_no_keys() {
-        assert_eq!(shapes("SELECT json_object('{a}', '{b}') AS o").columns[0].1, Shape::Column { probe: 0, index: 0 });
+        // As a target it is one value, the describe's; inside a document a column of the probe.
+        let p = shapes("SELECT json_object('{a}', '{b}') AS o");
+        assert!(p.columns.is_empty() && p.probes.is_empty());
+        let p = shapes("SELECT jsonb_build_object('o', json_object('{a}', '{b}')) AS o");
+        assert!(matches!(&p.columns[0].1, Shape::Object { fields, .. } if fields[0].1 == Shape::Column { probe: 0, index: 0 }));
     }
 
     #[test]
@@ -3469,7 +3694,8 @@ mod tests {
         // A value FORMAT JSON parses as JSON is of no shape the build reads; a RETURNING that is no
         // JSON is a value a probe reads.
         assert_eq!(array("SELECT JSON_ARRAYAGG(p.body FORMAT JSON) AS t FROM posts p"), Some((Shape::Unknown, false, false, true)));
-        assert!(matches!(shapes("SELECT JSON_ARRAYAGG(p.title RETURNING text) AS t FROM posts p").columns[0].1, Shape::Column { .. }));
+        let text = shapes("SELECT jsonb_build_object('t', JSON_ARRAYAGG(p.title RETURNING text)) AS o FROM posts p");
+        assert!(matches!(&text.columns[0].1, Shape::Object { fields, .. } if matches!(fields[0].1, Shape::Column { .. })), "{text:?}");
         // The values of a JSON_ARRAY(SELECT …) query that are not NULL, and NULL over no row before 19.
         assert_eq!(array("SELECT JSON_ARRAY(SELECT p.title FROM posts p ORDER BY p.id) AS t"), Some((value.clone(), false, false, true)));
         assert_eq!(shapes("SELECT JSON_ARRAY(SELECT p.title FROM posts p ORDER BY p.id) AS t").probes[0].sql, "SELECT p.title AS a0 FROM posts p");
@@ -3543,11 +3769,12 @@ mod tests {
     #[test]
     fn a_constructor_is_the_built_in_one_only() {
         // A name qualified with a schema is that schema's function, and a name a user has also
-        // defined may resolve to theirs: both are read as any other expression, a column of the
-        // probe, whose type and nullability are the describe's.
-        let leaf = |p: &Plan| matches!(p.columns[0].1, Shape::Column { .. });
+        // defined may resolve to theirs: both are read as any other expression, the statement's own
+        // describe for a target, and a column of the probe inside a document.
+        let leaf = |p: &Plan| p.columns.is_empty() && p.probes.is_empty();
         assert!(leaf(&shapes("SELECT app.json_build_object('a', u.name) AS o FROM users u")));
         assert!(leaf(&shapes("SELECT app.to_jsonb(u) AS o FROM users u")));
+        assert!(matches!(&shapes("SELECT json_build_object('o', app.to_jsonb(u)) AS o FROM users u").columns[0].1, Shape::Object { fields, .. } if matches!(fields[0].1, Shape::Column { .. })));
         assert!(matches!(shapes("SELECT pg_catalog.json_build_object('a', u.name) AS o FROM users u").columns[0].1, Shape::Object { .. }));
         let trust = Trust { shadowed: ["jsonb_build_object", "to_jsonb", "json_agg", "jsonb_agg", "json_agg_strict", "jsonb_agg_strict", "jsonb_object_agg"].into_iter().map(String::from).collect(), ..Trust::default() };
         let columns: Columns = [("users", vec!["id", "name"])].into_iter().collect();
@@ -3567,9 +3794,14 @@ mod tests {
         }
         assert!(crate::infer::postgres_function_names().contains(&"jsonb_agg_strict"));
         // The subquery is one row by an aggregate only where the name is the built-in's.
-        let p = plan("SELECT (SELECT coalesce(json_agg(u.name), '[]') FROM users u) AS o", Dialect::Postgres, &trust, &columns, false);
-        assert!(matches!(p.columns[0].1, Shape::Nullable(_)), "{:?}", p.columns);
+        let p = plan("SELECT json_build_object('o', (SELECT coalesce(json_agg(u.name), '[]') FROM users u)) AS o", Dialect::Postgres, &trust, &columns, false);
+        assert!(matches!(&p.columns[0].1, Shape::Object { fields, .. } if matches!(fields[0].1, Shape::Nullable(_))), "{:?}", p.columns);
         assert!(crate::infer::postgres_function_names().contains(&"jsonb_build_object"));
+        // So is a cast to a type of JSON's name in another schema: what it holds is that type's.
+        let p = shapes("SELECT jsonb_build_object('k', CASE WHEN u.id > 1 THEN jsonb_build_object('a', u.id)::app.jsonb ELSE jsonb_build_object('b', u.id)::pg_catalog.jsonb END) AS o FROM users u");
+        assert!(matches!(&p.columns[0].1, Shape::Object { fields, .. } if matches!(fields[0].1, Shape::Column { .. })), "{:?}", p.columns);
+        let p = shapes("SELECT jsonb_build_object('k', jsonb_build_object('a', u.id)::pg_catalog.jsonb) AS o FROM users u");
+        assert!(matches!(&p.columns[0].1, Shape::Object { fields, .. } if matches!(fields[0].1, Shape::Object { .. })), "{:?}", p.columns);
     }
 
     #[test]
@@ -3701,12 +3933,24 @@ mod tests {
     }
 
     #[test]
-    fn a_case_whose_one_branch_builds_json_and_the_others_are_null_is_that_branch() {
+    fn a_case_whose_branches_build_json_is_the_branch_it_takes() {
         let first = |sql: &str| shapes(sql).columns.into_iter().next().map(|(_, s)| s);
+        // One branch that builds, the others NULL: that branch, nullable.
         assert!(matches!(first("SELECT CASE WHEN id > 1 THEN jsonb_build_object('a', 1) END AS o FROM t"), Some(Shape::Object { non_null: false, .. })));
         assert!(matches!(first("SELECT CASE WHEN id > 1 THEN NULL ELSE jsonb_build_object('a', 1) END AS o FROM t"), Some(Shape::Object { non_null: false, .. })));
-        assert!(matches!(first("SELECT CASE WHEN id > 1 THEN jsonb_build_object('a', 1) ELSE jsonb_build_object('a', 1) END AS o FROM t"), None));
+        // Several that build: one of them, NULL where a branch is NULL or no ELSE is.
+        assert!(matches!(first("SELECT CASE WHEN id > 1 THEN jsonb_build_object('a', 1) ELSE jsonb_build_array(2) END AS o FROM t"), Some(Shape::Choice { first: false, arms }) if arms.len() == 2));
+        assert!(matches!(first("SELECT CASE WHEN id > 1 THEN jsonb_build_object('a', 1) WHEN id > 0 THEN jsonb_build_array(2) END AS o FROM t"), Some(Shape::Nullable(inner)) if matches!(*inner, Shape::Choice { .. })));
+        assert!(matches!(first("SELECT CASE id WHEN 1 THEN jsonb_build_object('a', 1) WHEN 2 THEN NULL ELSE to_jsonb(u) END AS o FROM users u"), Some(Shape::Nullable(inner)) if matches!(&*inner, Shape::Choice { arms, .. } if matches!(arms[1], Shape::Row { .. }))));
+        // A branch of JSON the build cannot explain, JSON's null among it, leaves the whole one value.
         assert!(matches!(first("SELECT CASE WHEN id > 1 THEN jsonb_build_object('a', 1) ELSE '{}' END AS o FROM t"), None));
+        assert!(matches!(first("SELECT CASE WHEN id > 1 THEN jsonb_build_object('a', 1) ELSE 'null'::jsonb END AS o FROM t"), None));
+        // So does one whose walk finds no shape, with nothing the other branches drafted.
+        let p = shapes("SELECT jsonb_build_object('o', CASE WHEN u.id > 1 THEN jsonb_build_object('a', u.email) ELSE jsonb_build_object('b') END) AS o FROM users u");
+        assert_eq!(p.probes.iter().map(|q| q.sql.as_str()).collect::<Vec<_>>(), ["SELECT CASE WHEN u.id > 1 THEN jsonb_build_object('a', u.email) ELSE jsonb_build_object('b') END AS a0 FROM users u"]);
+        // One branch or several, a value the build cannot explain is the whole CASE's.
+        let p = shapes("SELECT jsonb_build_object('k', CASE WHEN u.id > 1 THEN to_jsonb(u.name) END) AS o FROM users u");
+        assert!(matches!(&p.columns[0].1, Shape::Object { fields, .. } if matches!(fields[0].1, Shape::Column { .. })), "{:?}", p.columns);
         // A CASE whose ELSE builds goes by the constructor's name, one whose ELSE is NULL by `case`.
         assert_eq!(first_name("SELECT CASE WHEN id > 1 THEN NULL ELSE jsonb_build_object('a', 1) END FROM t").as_deref(), Some("jsonb_build_object"));
         assert_eq!(first_name("SELECT CASE WHEN id > 1 THEN jsonb_build_object('a', 1) END FROM t").as_deref(), Some("case"));
@@ -3834,6 +4078,31 @@ mod tests {
         assert!(r.non_null);
         assert!(r.unresolved.is_empty());
         assert_eq!(r.ty.short(), "json ({ id: uuid, body: text(¬NUL), score: int4? })[]");
+    }
+
+    #[test]
+    fn a_choice_resolves_to_one_of_its_values() {
+        let registry = TypeRegistry::with_builtins();
+        let outcome = |columns| Some(Outcome { columns, outer_join: false, present: None, built: Vec::new() });
+        let resolved = |sql: &str, outcomes: &[Option<Outcome>]| resolve(&shapes(sql).columns[0].1, outcomes, &registry, &[]);
+        let users = || outcome(vec![column("a0", oid::INT8, "int8", false), column("a1", oid::TEXT, "text", true)]);
+        // A CASE is NULL only where a branch it may take is.
+        let r = resolved("SELECT CASE WHEN u.id > 1 THEN jsonb_build_object('id', u.id) ELSE jsonb_build_object('name', u.name) END AS o FROM users u", &[users()]);
+        assert!(r.non_null);
+        assert_eq!(r.ty.short(), "json { id: int8 } | { name: text(¬NUL)? }");
+        let r = resolved("SELECT CASE WHEN u.id > 1 THEN jsonb_build_object('id', u.id) WHEN u.id > 0 THEN NULL ELSE jsonb_build_object('name', u.name) END AS o FROM users u", &[users()]);
+        assert!(!r.non_null);
+        // A `coalesce` is NULL only where every value is, and reads none past one that never is.
+        let found = "(SELECT jsonb_build_object('title', p.title) FROM posts p WHERE p.author_id = u.id LIMIT 1)";
+        let titles = || outcome(vec![column("a0", oid::TEXT, "text", false)]);
+        let r = resolved(&format!("SELECT coalesce({found}, jsonb_build_object('id', u.id)) AS o FROM users u"), &[titles(), users()]);
+        assert!(r.non_null);
+        assert_eq!(r.ty.short(), "json { title: text(¬NUL) } | { id: int8 }");
+        let r = resolved(&format!("SELECT coalesce({found}, {found}) AS o FROM users u"), &[titles(), titles()]);
+        assert!(!r.non_null);
+        // Two values that leave one path untyped name it once.
+        let r = resolved("SELECT CASE WHEN u.id > 1 THEN jsonb_build_object('id', u.id) ELSE jsonb_build_object('id', u.name) END AS o FROM users u", &[None]);
+        assert_eq!(r.unresolved, vec!["id"]);
     }
 
     #[test]
@@ -3994,8 +4263,10 @@ mod tests {
         ] {
             assert!(matches!(record(sql), Some((_, false))), "{sql}");
         }
+        // A NULL fallback is no value, so the whole is the object, NULL over no rows still.
+        assert_eq!(record("SELECT coalesce(jsonb_object_agg(p.id, p.title), NULL) AS t FROM posts p"), Some((value.clone(), false)));
         // Any other fallback may be the value, of any shape.
-        for fallback in ["'[]'", "'{\"a\": 1}'", "'{}'::text", "jsonb_build_object()", "NULL"] {
+        for fallback in ["'[]'", "'{\"a\": 1}'", "'{}'::text", "jsonb_build_object()"] {
             assert!(!matches!(shapes(&format!("SELECT coalesce(jsonb_object_agg(p.id, p.title), {fallback}) AS t FROM posts p")).columns.first(), Some((_, Shape::Record { .. }))), "{fallback}");
         }
         // Its values may be built too.
@@ -4138,8 +4409,15 @@ mod tests {
         ] {
             let trust = Trust { shadowed: [name.to_string()].into_iter().collect(), ..Trust::default() };
             let p = plan(sql, Dialect::Postgres, &trust, &columns, true);
-            assert_eq!(p.columns, vec![(0, Shape::Column { probe: 0, index: 0 })], "{name}: {sql}");
+            assert!(p.columns.is_empty(), "{name}: {sql}: {:?}", p.columns);
         }
+        // An edit is a value a choice may take, where the edits are read.
+        let sql = "SELECT CASE WHEN u.id > 1 THEN to_jsonb(u) - 'doc' ELSE jsonb_build_object('n', 1) END AS o FROM users u";
+        assert_eq!(edited(sql).columns, vec![(0, Shape::Choice { arms: vec![without_doc(), object("n", 1, 0)], first: false })]);
+        assert!(shapes(sql).columns.is_empty());
+        // One of objects never NULL is never NULL, so what follows it in a coalesce is never read.
+        let sql = "SELECT coalesce(jsonb_build_object('a', 1) || jsonb_build_object('b', 2), u.doc) AS o FROM users u";
+        assert_eq!(edited(sql).columns, vec![(0, merge(object("a", 0, 0), object("b", 0, 1)))]);
     }
 
     #[test]
@@ -4194,6 +4472,17 @@ mod tests {
         assert_eq!(refined(&shifting_array(1, serde_json::json!({})), &strings), shifting_array(1, serde_json::json!({})));
         assert_eq!(refined(&strings, &fixed), strings);
         assert_eq!(refined(&fixed, &any), fixed);
+        // One of several documents is filled where that loses nothing of any of them, two an edit in
+        // each left one document among them.
+        let either = |a: &Type, b: &Type| Type::union(vec![a.clone(), b.clone()]);
+        let (user, other) = (|ty: &Type| structure(&[("user", ty.clone(), false)]), structure(&[("other", int.clone(), false)]));
+        let (any, first, second) = (user(&Type::json()), user(&structure(&[("n", int.clone(), false)])), user(&structure(&[("s", strings.clone(), false)])));
+        assert_eq!(refined(&either(&any, &other), &either(&first, &other)), either(&first, &other));
+        assert_eq!(refined(&any, &either(&first, &second)), either(&first, &second));
+        assert_eq!(refined(&either(&any, &other), &Type::union(vec![first.clone(), second.clone(), other.clone()])), Type::union(vec![first.clone(), second.clone(), other.clone()]));
+        assert_eq!(refined(&either(&first, &other), &either(&any, &other)), either(&first, &other));
+        let lost = structure(&[("other", Type::json(), false)]);
+        assert_eq!(refined(&either(&any, &other), &either(&first, &lost)), either(&any, &other));
         assert_eq!(refined(&tuple(known.clone(), was_values), &tuple(Type::json(), now_values.clone())), tuple(known, now_values));
     }
 

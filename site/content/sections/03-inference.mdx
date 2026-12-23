@@ -1158,6 +1158,44 @@ where exists (select 1 from posts p where p.user_id = u.id and p.published_at > 
 
 </InferenceCard>
 
+## JSON unions [#json-unions]
+
+A `case` that builds JSON in each branch infers a union of the shapes:
+
+<InferenceCard>
+
+```sql file="post_links.sql" dialect="postgres"
+select
+  case
+    when published_at is null then jsonb_build_object('draft', title)
+    else jsonb_build_object('id', id, 'title', title)
+  end as post
+from posts
+order by id
+```
+
+```sql file="post_links.sql" dialect="mysql"
+select
+  case
+    when published_at is null then json_object('draft', title)
+    else json_object('id', id, 'title', title)
+  end as post
+from posts
+order by id
+```
+
+```sql file="post_links.sql" dialect="sqlite"
+select
+  case
+    when published_at is null then json_object('draft', title)
+    else json_object('id', id, 'title', title)
+  end as post
+from posts
+order by id
+```
+
+</InferenceCard>
+
 ## Nested fetching
 
 Fetch each row's related rows with a subquery. Postgres collects them into an array of rows, MySQL and SQLite into JSON, SQL Server with `for json path`, and Reylo types every field:

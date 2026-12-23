@@ -1,0 +1,2 @@
+duplicate_key.sql: the engine refused it: reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.
+placeholder_branch.sql: the engine refused it: reylo20: MySQL takes the parameter ? as a value here, not as a JSON document, so the JSON text bound for it would be stored or compared as a string: cast it, as in cast(? as json).

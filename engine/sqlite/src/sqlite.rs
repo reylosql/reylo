@@ -33,6 +33,9 @@ enum Ty {
     Tuple { items: Vec<(Ty, bool)> },
     /// A JSON object of any keys, each value one of these, with whether it may be null.
     Record { values: Vec<(Ty, bool)> },
+    /// One of these documents, each JSON a constructor built ([`choice`]): what a `CASE`, `iif`,
+    /// `coalesce`, `min`, `max`, `lag` or a compound hands back where each of its values builds one.
+    Choice { options: Vec<Ty> },
     Json { schema: Option<serde_json::Value> },
     Unknown,
 }
@@ -339,7 +342,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     }
     // The parameters cast to `nullable(…)`, by the `?n` the tree names each by.
     let nullable_params: HashSet<String> = lexed.params.iter().enumerate().filter(|(_, name)| marked.contains(name)).map(|(k, _)| format!("?{}", k + 1)).collect();
-    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), unwritable: std::cell::RefCell::new(None), checked: std::cell::RefCell::new(HashSet::new()), recursion: std::cell::RefCell::new(Vec::new()), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()), bound: std::cell::RefCell::new(HashMap::new()), stable_columns: std::cell::RefCell::new(HashMap::new()), groups: groups(&t) };
+    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), parsed: std::cell::RefCell::new(HashMap::new()), unwritable: std::cell::RefCell::new(None), checked: std::cell::RefCell::new(HashSet::new()), recursion: std::cell::RefCell::new(Vec::new()), own_document: std::cell::Cell::new(false), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()), bound: std::cell::RefCell::new(HashMap::new()), stable_columns: std::cell::RefCell::new(HashMap::new()), groups: groups(&t) };
     let a = Analyzer { nullable_values: a.bare_nullable().into_iter().chain(a.nullable_params.iter().cloned()).collect(), ..a };
     // A command (DDL, a PRAGMA, a transaction's control) has no tree to read: SQLite's prepare
     // says what it takes and returns, and nothing says where a column comes from, so each is of
@@ -387,6 +390,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         written: std::cell::RefCell::new(HashSet::new()),
         level: std::cell::RefCell::new(Level::default()),
         shapes: std::cell::RefCell::new(HashMap::new()),
+        parsed: std::cell::RefCell::new(HashMap::new()),
         unwritable: std::cell::RefCell::new(None),
         checked: std::cell::RefCell::new(HashSet::new()),
         recursion: std::cell::RefCell::new(Vec::new()),
@@ -911,7 +915,7 @@ fn descriptor(ty: &Ty, declared: Option<&str>, computed: bool, exact: bool) -> T
             (None, "number") => Type::union(vec![int64(), real()]),
             _ => Type::unknown(),
         },
-        Ty::Object { .. } | Ty::List { .. } | Ty::Tuple { .. } | Ty::Record { .. } => Type::json_of(crate::types::Slot::non_null(content(ty))),
+        Ty::Object { .. } | Ty::List { .. } | Ty::Tuple { .. } | Ty::Record { .. } | Ty::Choice { .. } => Type::json_of(crate::types::Slot::non_null(content(ty))),
         Ty::Json { schema: Some(schema) } => Type::json_schema_of(schema.clone()),
         Ty::Json { schema: None } => Type::json(),
         Ty::Unknown => Type::unknown(),
@@ -964,6 +968,7 @@ fn content(ty: &Ty) -> Type {
             let rest = crate::types::Slot::new(ty, values.iter().any(|(_, nullable)| *nullable));
             reylo_engine_core::shape::record(rest)
         }
+        Ty::Choice { options } => Type::union(options.iter().map(content).collect()),
         Ty::Scalar { name } if name == LAX => Type::union(vec![int64(), real()]).named("INTEGER"),
         other => {
             let ty = descriptor(other, None, false, false);
@@ -1098,7 +1103,9 @@ fn is_integral(t: &Ty) -> bool {
 /// one is a 64-bit column's (`coalesce(user_id, 0)`: any integer is exact as a BigInt), [`LAX`] for
 /// one of an INTEGER and a value that may be a REAL, `numeric` for a mix with a NUMERIC value,
 /// `number` for another mix of numbers, each value keeping its own storage class
-/// (`coalesce(n, 1.5)` is the INTEGER `n` where it is not NULL), unknown otherwise.
+/// (`coalesce(n, 1.5)` is the INTEGER `n` where it is not NULL), one of several documents where
+/// each builds one ([`choice`]): the text SQLite hands back is one of them whatever it did to their
+/// subtype, unknown otherwise.
 fn shared(facts: &[&Fact]) -> Ty {
     let known: Vec<&Ty> = facts.iter().map(|f| &f.ty).filter(|t| !matches!(t, Ty::Unknown)).collect();
     let Some(first) = known.first() else { return Ty::Unknown };
@@ -1110,10 +1117,10 @@ fn shared(facts: &[&Fact]) -> Ty {
     if known.iter().all(|t| t == first) {
         return (*first).clone();
     }
-    if let Some(ty) = same_json(&known) {
+    if let Some(ty) = widened(&known).filter(is_built) {
         return ty;
     }
-    if let Some(ty) = widened(&known).filter(is_built) {
+    if let Some(ty) = choice(&known) {
         return ty;
     }
     let known: Vec<Ty> = known.iter().map(|t| textual(t)).collect();
@@ -1163,7 +1170,76 @@ fn values_type(values: &[(&Node, &Fact)], typing: &dyn Fn(&Node) -> bool) -> Ty 
 
 /// Whether a type is JSON a constructor built, which SQLite returns as text.
 fn is_built(t: &Ty) -> bool {
-    matches!(t, Ty::Object { .. } | Ty::List { .. } | Ty::Tuple { .. } | Ty::Record { .. } | Ty::Json { .. })
+    matches!(t, Ty::Object { .. } | Ty::List { .. } | Ty::Tuple { .. } | Ty::Record { .. } | Ty::Choice { .. } | Ty::Json { .. })
+}
+
+/// The most documents a [`Ty::Choice`] holds, its own and those of every choice inside them
+/// ([`documents_within`]): a value one of more is typed as none of them, the text it is, or any
+/// JSON inside a document. A choice inside another keeps the document a constructor built where any
+/// JSON stood before, so the count also bounds how many deep they nest, which is otherwise only
+/// SQLite's own bound on an expression's depth.
+const MAX_DOCUMENTS: usize = 64;
+
+/// How many documents the choices inside a type hold, at any depth.
+fn documents_within(t: &Ty) -> usize {
+    match t {
+        Ty::Choice { options } => options.len() + options.iter().map(documents_within).sum::<usize>(),
+        Ty::Object { fields } => fields.iter().map(|f| documents_within(&f.ty)).sum(),
+        Ty::List { of, .. } => documents_within(of),
+        Ty::Tuple { items } | Ty::Record { values: items } => items.iter().map(|(t, _)| documents_within(t)).sum(),
+        _ => 0,
+    }
+}
+
+/// The most values a document `json()` reads back through a query holds for its type to stand
+/// ([`Analyzer::parsed`]): one of more is any JSON. A WITH query that writes the one before it twice
+/// holds twice its values, so a chain of them would otherwise hold a number exponential in its text.
+const MAX_VALUES: usize = 1024;
+
+/// How many values a document of a type holds in its fields and items, at any depth.
+fn values_within(t: &Ty) -> usize {
+    match t {
+        Ty::Choice { options } => options.iter().map(values_within).sum(),
+        Ty::Object { fields } => fields.iter().map(|f| 1 + values_within(&f.ty)).sum(),
+        Ty::List { of, .. } => 1 + values_within(of),
+        Ty::Tuple { items } | Ty::Record { values: items } => items.iter().map(|(t, _)| 1 + values_within(t)).sum(),
+        _ => 0,
+    }
+}
+
+/// The documents several values are, where each builds one whose shape the statement says (an
+/// object, an array or a choice of them, never any JSON): one of them, each listed once and a
+/// choice's own options in its place, up to [`MAX_DOCUMENTS`], an empty array (`json_array()`)
+/// beside a list one of the list's (`coalesce(json_group_array(x), json_array())` is the list).
+/// `None` where a value is anything else, as text beside a document is, or where they are more.
+fn choice(types: &[&Ty]) -> Option<Ty> {
+    let mut options: Vec<Ty> = Vec::new();
+    for t in types {
+        let each = match t {
+            Ty::Choice { options } => options.as_slice(),
+            _ => std::slice::from_ref(*t),
+        };
+        for o in each {
+            if !matches!(o, Ty::Object { .. } | Ty::List { .. } | Ty::Tuple { .. } | Ty::Record { .. }) {
+                return None;
+            }
+            if !options.contains(o) {
+                if options.len() == MAX_DOCUMENTS {
+                    return None;
+                }
+                options.push(o.clone());
+            }
+        }
+    }
+    if options.iter().any(|o| matches!(o, Ty::List { .. })) {
+        options.retain(|o| !matches!(o, Ty::Tuple { items } if items.is_empty()));
+    }
+    match options.len() {
+        0 => None,
+        1 => options.pop(),
+        n if n + options.iter().map(documents_within).sum::<usize>() > MAX_DOCUMENTS => None,
+        _ => Some(Ty::Choice { options }),
+    }
 }
 
 /// A type as SQLite's storage class: built JSON is text.
@@ -1172,36 +1248,28 @@ fn textual(t: &Ty) -> Ty {
 }
 
 /// The one type several are where they differ only in that one holds an INTEGER where another
-/// holds a [`LAX`], at any depth of a document: the [`LAX`].
+/// holds a [`LAX`], or a value that may be null where another's may not, at any depth of a
+/// document: the [`LAX`], which may be null.
 fn widened(types: &[&Ty]) -> Option<Ty> {
     fn widen(a: &Ty, b: &Ty) -> Option<Ty> {
         match (a, b) {
             _ if a == b => Some(a.clone()),
             (Ty::Scalar { name: x }, Ty::Scalar { name: y }) if matches!((x.as_str(), y.as_str()), ("integer", LAX) | (LAX, "integer")) => Some(Ty::Scalar { name: LAX.into() }),
             (Ty::Object { fields: f }, Ty::Object { fields: g }) if f.len() == g.len() => {
-                let fields = f.iter().zip(g).map(|(f, g)| (f.name == g.name && f.nullable == g.nullable).then(|| widen(&f.ty, &g.ty).map(|ty| TyField { ty, ..f.clone() })).flatten()).collect::<Option<Vec<_>>>()?;
+                let fields = f.iter().zip(g).map(|(f, g)| (f.name == g.name).then(|| widen(&f.ty, &g.ty).map(|ty| TyField { ty, nullable: f.nullable || g.nullable, ..f.clone() })).flatten()).collect::<Option<Vec<_>>>()?;
                 Some(Ty::Object { fields })
             }
-            (Ty::List { of: x, nullable_items: n }, Ty::List { of: y, nullable_items: m }) if n == m => Some(Ty::List { of: Box::new(widen(x, y)?), nullable_items: *n }),
+            (Ty::List { of: x, nullable_items: n }, Ty::List { of: y, nullable_items: m }) => Some(Ty::List { of: Box::new(widen(x, y)?), nullable_items: *n || *m }),
             (Ty::Tuple { items: x }, Ty::Tuple { items: y }) if x.len() == y.len() => Some(Ty::Tuple { items: widen_each(x, y)? }),
             (Ty::Record { values: x }, Ty::Record { values: y }) if x.len() == y.len() => Some(Ty::Record { values: widen_each(x, y)? }),
             _ => None,
         }
     }
     fn widen_each(x: &[(Ty, bool)], y: &[(Ty, bool)]) -> Option<Vec<(Ty, bool)>> {
-        x.iter().zip(y).map(|((a, n), (b, m))| (n == m).then(|| Some((widen(a, b)?, *n))).flatten()).collect()
+        x.iter().zip(y).map(|((a, n), (b, m))| Some((widen(a, b)?, *n || *m))).collect()
     }
     let (first, rest) = types.split_first()?;
     rest.iter().try_fold((*first).clone(), |acc, t| widen(&acc, t))
-}
-
-/// The one JSON shape several types are, where they differ only in that one is an empty array
-/// (`json_array()`) and the others one list: the list.
-fn same_json(types: &[&Ty]) -> Option<Ty> {
-    let empty = |t: &Ty| matches!(t, Ty::Tuple { items } if items.is_empty());
-    let lists: Vec<&Ty> = types.iter().copied().filter(|t| !empty(t)).collect();
-    let first = lists.first()?;
-    (matches!(first, Ty::List { .. }) && lists.iter().all(|t| t == first)).then(|| (*first).clone())
 }
 
 /// Whether a value carries SQLite's JSON subtype, which makes a JSON function that reads it nest
@@ -1315,6 +1383,8 @@ struct Analyzer<'a> {
     level: std::cell::RefCell<Level>,
     /// The JSON each constructor builds, by its node ([`Analyzer::shape`]).
     shapes: std::cell::RefCell<HashMap<usize, Option<Ty>>>,
+    /// What `json()` reads in its argument ([`Analyzer::parsed`]), by the argument's address.
+    parsed: std::cell::RefCell<HashMap<usize, Option<Fact>>>,
     /// Why the first value a JSON function writes that core's table of JSON writers refuses
     /// cannot be written ([`Analyzer::refuse_unwritten`]).
     unwritable: std::cell::RefCell<Option<String>>,
@@ -1324,6 +1394,9 @@ struct Analyzer<'a> {
     /// The recursive WITH queries being settled, innermost last: each one's name and what its reads
     /// of itself are taken to be ([`Analyzer::recursive_column`]).
     recursion: std::cell::RefCell<Vec<(String, Vec<Fact>)>>,
+    /// Whether what was typed since it was last unset reads a document of a recursive WITH query's own
+    /// ([`Analyzer::parsed`]).
+    own_document: std::cell::Cell<bool>,
     /// Each recursive WITH query's settled columns, by its node.
     settled: std::cell::RefCell<HashMap<usize, Vec<Fact>>>,
     /// What [`Analyzer::exactly_one`] (`true`) and [`Analyzer::at_most_one`] (`false`) found of each
@@ -2060,10 +2133,12 @@ impl Analyzer<'_> {
         // WITH query's columns within this one, holds under that assumption alone: each round
         // starts from what was known before the first, and only the round that settles keeps its own.
         let shapes = self.shapes.borrow().clone();
+        let parsed = self.parsed.borrow().clone();
         let nested = self.settled.borrow().clone();
         let mut settled = None;
         for _ in 0..=width + 1 {
             *self.shapes.borrow_mut() = shapes.clone();
+            *self.parsed.borrow_mut() = parsed.clone();
             *self.settled.borrow_mut() = nested.clone();
             self.recursion.borrow_mut().push((name.to_string(), assumed.clone()));
             let got: Vec<Fact> = (0..width).map(|k| self.select_column(sub, k, scope)).collect();
@@ -2076,6 +2151,7 @@ impl Analyzer<'_> {
         }
         if settled.is_none() {
             *self.shapes.borrow_mut() = shapes;
+            *self.parsed.borrow_mut() = parsed;
             *self.settled.borrow_mut() = nested;
         }
         let facts = settled.unwrap_or_else(|| vec![Fact::unknown(); width]);
@@ -2129,6 +2205,7 @@ impl Analyzer<'_> {
                     _ => None,
                 };
                 if let Some(inner) = inner {
+                    self.own_document.set(self.own_document.get() || (f.recursive && f.subquery.is_none() && is_built(&inner.ty)));
                     return Fact { ty: inner.ty, non_null: !lone && (narrowed || (inner.non_null && ((!f.outer && !n.outer) || reduced))) };
                 }
                 break;
@@ -2180,8 +2257,8 @@ impl Analyzer<'_> {
 
     /// Each value a JSON function writes into a document, as core's table of JSON writers reads it
     /// ([`reylo_engine_core::schema::refused`]): a blob, which SQLite reads as JSONB, is refused
-    /// where it is handed to the function, whatever type the document then takes (a `CASE` of
-    /// two shapes is any JSON, and `json_set`'s document is), the first one found kept.
+    /// where it is handed to the function, whatever type the document then takes (a `CASE` of a
+    /// document and text is any JSON, and `json_set`'s document is), the first one found kept.
     fn refuse_unwritten(&self, n: &Node, scope: &ScopeStack) {
         if self.unwritable.borrow().is_some() {
             return;
@@ -2223,10 +2300,11 @@ impl Analyzer<'_> {
 
     /// Whether JSON a constructor builds ([`Analyzer::shape`]) is never NULL. Every constructor
     /// reads a NULL as a null (`[null]`, `{}`) but `json()` and `jsonb()`, which are NULL where
-    /// their argument is: a scalar subquery that finds no row, at any depth of them.
+    /// their argument is, at any depth of them: a scalar subquery that finds no row, or a `CASE` that
+    /// takes no branch.
     fn built_non_null(&self, n: &Node, scope: &ScopeStack) -> bool {
         match (self.builtin_name(n), n.args.as_slice()) {
-            (Some("json" | "jsonb"), [a]) if !n.agg && !n.window => if a.op == "select" { self.type_of(a, scope).non_null } else { self.built_non_null(a, scope) },
+            (Some("json" | "jsonb"), [a]) if !n.agg && !n.window => self.parsed(a, scope).is_some_and(|f| f.non_null),
             _ => true,
         }
     }
@@ -2623,25 +2701,34 @@ impl Analyzer<'_> {
     /// `jsonb_*` constructor. A `jsonb_*` call is a blob, which stays one.
     fn built_text(&self, n: &Node, scope: &ScopeStack) -> Option<Ty> {
         match self.builtin_name(n)? {
-            "json_object" | "json_array" | "json_group_array" | "json_group_object" => self.shape(n, scope),
-            "json" if n.args.len() == 1 && !n.agg && !n.window => self.shape(&n.args[0], scope).or_else(|| self.subquery_shape(&n.args[0], scope)),
+            "json_object" | "json_array" | "json_group_array" | "json_group_object" | "json" => self.shape(n, scope),
             _ => None,
         }
     }
 
-    /// The JSON a scalar subquery's one column builds, which `json()` of the subquery marks as
-    /// JSON again whether or not the subquery's value kept SQLite's subtype ([`Analyzer::carry`]).
-    /// None for a compound or a `VALUES` list, whose rows the first arm's column does not type.
-    fn subquery_shape(&self, n: &Node, scope: &ScopeStack) -> Option<Ty> {
-        if n.op != "select" {
-            return None;
+    /// The JSON `json()` reads in its argument, and whether it is never NULL: what a constructor
+    /// builds, or a document whose text the argument is (a choice of them, a scalar subquery's, a
+    /// subquery's column), which it marks as JSON again whether or not the value kept SQLite's subtype
+    /// ([`Analyzer::carry`]). None for one of too many values ([`MAX_VALUES`]), or where it is a document
+    /// a recursive WITH query reads of itself, which each row could nest once more, so that no one type
+    /// is every row's. Worked out once, as
+    /// [`Analyzer::shape`] is: a chain of them reads each for its type and its nullability.
+    fn parsed(&self, n: &Node, scope: &ScopeStack) -> Option<Fact> {
+        let key = n as *const Node as usize;
+        if let Some(found) = self.parsed.borrow().get(&key) {
+            return found.clone();
         }
-        let sub = n.select.as_deref()?;
-        if sub.columns.len() != 1 || sub.prior.is_some() || !sub.rows.is_empty() || sub.values {
-            return None;
-        }
-        let col = sub.columns.first()?;
-        self.within(sub, scope, |inner| self.built_text(&col.expr, inner))
+        let fact = match self.shape(n, scope) {
+            Some(ty) => Some(Fact { ty, non_null: self.built_non_null(n, scope) }),
+            None => {
+                let around = self.own_document.replace(false);
+                let fact = self.type_of(n, scope);
+                let own = self.own_document.replace(around);
+                Some(fact).filter(|f| !own && is_built(&f.ty) && !matches!(f.ty, Ty::Json { .. }) && values_within(&f.ty) <= MAX_VALUES)
+            }
+        };
+        self.parsed.borrow_mut().insert(key, fact.clone());
+        fact
     }
 
     /// The built-in a call resolves to: none where the host registers a scalar function of that
@@ -2711,16 +2798,24 @@ impl Analyzer<'_> {
                 let (ty, nullable) = value(&n.args[1]);
                 Some(Ty::Record { values: vec![(ty, nullable)] })
             }
-            "json" | "jsonb" if !aggregate && n.args.len() == 1 => self.shape(&n.args[0], scope).or_else(|| self.subquery_shape(&n.args[0], scope)),
+            "json" | "jsonb" if !aggregate && n.args.len() == 1 => self.parsed(&n.args[0], scope).map(|f| f.ty),
             _ => None,
         }
     }
 
     /// A value as a JSON function reads it: its type inside the document, whether it is never
     /// NULL, and whether it carries the JSON subtype. A value that does not carries the type it
-    /// has anywhere ([`in_json`]); one that does nests as the JSON it is, where every way it can
-    /// take builds the same; a value the engine cannot follow is any JSON.
+    /// has anywhere ([`in_json`]); one that does nests as the JSON it is, one of the documents
+    /// its ways build ([`choice`]); a value the engine cannot follow is any JSON, and so is one
+    /// that may be read from an index on it ([`Node::indexed`]), as the text the index stored.
     fn json_fact(&self, n: &Node, scope: &ScopeStack) -> JsonFact {
+        match self.json_fact_here(n, scope) {
+            f if n.indexed && f.carry != Carry::No => JsonFact { ty: Ty::Unknown, non_null: f.non_null, carry: Carry::Maybe },
+            f => f,
+        }
+    }
+
+    fn json_fact_here(&self, n: &Node, scope: &ScopeStack) -> JsonFact {
         let plain = || {
             let f = self.type_of(n, scope);
             JsonFact { ty: in_json(&f.ty), non_null: f.non_null, carry: Carry::No }
@@ -2815,12 +2910,20 @@ impl Analyzer<'_> {
             return Some(JsonFact { ty: Ty::Unknown, non_null, carry: Carry::Maybe });
         }
         let types: Vec<&Ty> = facts.iter().map(|f| &f.ty).collect();
-        let ty = if types.iter().all(|t| *t == types[0]) { types[0].clone() } else { same_json(&types).or_else(|| widened(&types)).unwrap_or(Ty::Unknown) };
+        let ty = if types.iter().all(|t| *t == types[0]) { types[0].clone() } else { widened(&types).or_else(|| choice(&types)).unwrap_or(Ty::Unknown) };
         Some(JsonFact { ty, non_null, carry: Carry::Yes })
     }
 
-    /// Whether a value carries SQLite's JSON subtype ([`Carry`]).
+    /// Whether a value carries SQLite's JSON subtype ([`Carry`]): not for certain where SQLite may
+    /// read it from an index on it ([`Node::indexed`]), which keeps none.
     fn carry(&self, n: &Node, scope: &ScopeStack) -> Carry {
+        match self.carry_here(n, scope) {
+            Carry::Yes if n.indexed => Carry::Maybe,
+            carry => carry,
+        }
+    }
+
+    fn carry_here(&self, n: &Node, scope: &ScopeStack) -> Carry {
         match n.op.as_str() {
             "function" => {
                 let Some(name) = self.builtin_name(n) else { return Carry::Maybe };
@@ -7729,6 +7832,7 @@ mod tests {
             ("nullif(json_array(id), 'x')", "[number] | null"),
             ("iif(id > 1, json_array(id), json_array(0))", "[number]"),
             ("case when id > 1 then json_object('x', id) end", "{ x: number } | null"),
+            ("case when id > 1 then json_array(id) else json_object('a', 1) end", "[number] | { a: number }"),
             ("json_array(id) collate nocase", "[number]"),
             ("+json_array(id)", "[number]"),
             ("likely(json_array(id))", "[number]"),
@@ -7770,7 +7874,6 @@ mod tests {
             "doc ->> '$.a'",
             "json_pretty(json_array(1))",
             "case when id > 1 then json_array(id) else 'x' end",
-            "case when id > 1 then json_array(id) else json_object('a', 1) end",
         ] {
             let sql = format!("select json_object('a', {expr}) as o from (select *, json_array(id) as x from users) users, (select post from titled)");
             assert_eq!(json_typed(&sql), "o: { a: unknown }", "{expr}");
@@ -7814,7 +7917,7 @@ mod tests {
     fn built_json_beside_other_text_is_the_text_it_is() {
         // SQLite returns built JSON as text: where a value may be other text, it is a string.
         assert_eq!(
-            json_typed("select coalesce(json_array(id), 'x') as a, case when id > 1 then json_object('a', 1) else json_object('b', 2) end as b, coalesce(doc, json_array()) as c, iif(id > 1, json_array(id), null) as d from users"),
+            json_typed("select coalesce(json_array(id), 'x') as a, case when id > 1 then json_object('a', 1) else 'x' end as b, coalesce(doc, json_array()) as c, iif(id > 1, json_array(id), null) as d from users"),
             "a: [number]; b: string; c: string; d: [number] | null"
         );
         assert_eq!(json_typed("select json_array(id) as a from users union all select 'x'"), "a: string");
@@ -7824,6 +7927,109 @@ mod tests {
         let a = marked("select coalesce(CAST(:doc AS TEXT), json_array()) as d, json_object('a', :a) as o from users where json_array(id) = :j", &json_ddl(), &["doc"]);
         assert_eq!(shown(&a), "d: string; o: { a: unknown }");
         assert_eq!(a.params.iter().map(|p| format!("{} {} {}", p.name, ts(&p.ty, false), affinity_of(&p.ty).unwrap_or(""))).collect::<Vec<_>>(), ["doc string text", "a unknown ", "j string text"]);
+    }
+
+    #[test]
+    fn a_value_that_is_one_of_several_documents_is_typed_as_each() {
+        for (expr, ty) in [
+            ("case when id > 1 then json_object('a', 1) else json_object('b', 2) end", "{ a: number } | { b: number }"),
+            ("iif(id > 1, json_array(id), json_object('n', name))", "[number] | { n: string }"),
+            ("coalesce((select json_object('a', 1) where id > 1), json_array(name))", "[string] | { a: number }"),
+            ("ifnull((select json_object('a', 1) where id > 1), json_array(name))", "[string] | { a: number }"),
+            ("max(json_object('a', id), json_array(id))", "[number] | { a: number }"),
+            // A choice among choices lists each document once.
+            ("case when id > 2 then json_object('a', 1) when id > 1 then case when id = 2 then json_object('b', 2) else json_array() end else json_object('a', 1) end", "[] | { a: number } | { b: number }"),
+            // With no ELSE, NULL where no WHEN holds.
+            ("case when id > 1 then json_object('a', 1) when id = 1 then json_array(1) end", "[number] | { a: number } | null"),
+            // Through a scalar subquery, which hands its column's text back as it is.
+            ("(select case when id > 1 then json_object('a', 1) else json_array(2) end)", "[number] | { a: number }"),
+            // Inside a document, where each keeps SQLite's JSON subtype.
+            ("json_object('d', case when id > 1 then json_object('a', 1) else json_array(id) end)", "{ d: [number] | { a: number } }"),
+            ("json_object('d', coalesce(case when id > 1 then json_object('a', 1) end, json_array(id)))", "{ d: [number] | { a: number } }"),
+            ("json_group_array(iif(id > 1, json_object('a', id), json_array(name)))", "([string] | { a: number })[]"),
+            // `json()` of one marks it as JSON again, whatever it was read through, NULL where it is.
+            ("json(iif(id > 1, json_object('a', id), json_array(name)))", "[string] | { a: number }"),
+            ("json_object('d', json((select case when id > 1 then json_object('a', 1) else json_array(2) end)))", "{ d: [number] | { a: number } }"),
+            ("json_object('d', json(case when id > 1 then json_object('a', 1) when id = 1 then json_array(2) end))", "{ d: [number] | { a: number } | null }"),
+        ] {
+            assert_eq!(json_typed(&format!("select {expr} as v from users")), format!("v: {ty}"), "{expr}");
+        }
+        // An aggregate or a window call that hands one of them back.
+        assert_eq!(json_typed("select max(case when id > 1 then json_object('a', id) else json_array(id) end) as v from users"), "v: [number] | { a: number } | null");
+        assert_eq!(json_typed("select lag(json_object('p', id), 1, json_array(0)) over (order by id) as v from users"), "v: [number] | { p: number } | null");
+        // A compound's arms, and a subquery's or a view's column read whole.
+        assert_eq!(json_typed("select json_object('u', id) as v from users union all select json_array(name) from users"), "v: [string] | { u: number }");
+        assert_eq!(json_typed("select v from (select case when id > 1 then json_object('a', 1) else json_array(id) end as v from users)"), "v: [number] | { a: number }");
+        // Beside text, a value the engine cannot follow, or a document of any JSON, it is the text it is,
+        // and any JSON inside a document; so is a choice read back through a column, a scalar subquery or
+        // `lag`, which drop the subtype on some SQLite, inside a document.
+        for (expr, ty) in [
+            ("case when id > 1 then json_object('a', 1) else 'x' end", "string"),
+            ("case when id > 1 then json_object('a', 1) else doc end", "string | null"),
+            ("case when id > 1 then json_object('a', 1) else json(doc) end", "string | null"),
+            ("case when id > 1 then json_object('a', 1) else json_extract(doc, '$') end", "unknown | null"),
+            ("json_object('d', case when id > 1 then json_object('a', 1) else 'x' end)", "{ d: unknown }"),
+            ("json_object('d', case when id > 1 then json_object('a', 1) else json_extract(doc, '$') end)", "{ d: unknown }"),
+            ("json_object('d', (select case when id > 1 then json_object('a', 1) else json_array(2) end))", "{ d: unknown }"),
+            ("json_object('d', lag(json_object('p', id), 1, json_array(0)) over (order by id))", "{ d: unknown }"),
+            ("json_object('d', max(json_object('a', id), json_array(id)))", "{ d: unknown }"),
+            ("json_object('d', cast(case when id > 1 then json_object('a', 1) else json_array(2) end as text))", "{ d: unknown }"),
+        ] {
+            assert_eq!(json_typed(&format!("select {expr} as v from users")), format!("v: {ty}"), "{expr}");
+        }
+        assert_eq!(json_typed("select json_object('d', v) as o from (select case when id > 1 then json_object('a', 1) else json_array(id) end as v from users)"), "o: { d: unknown }");
+        assert_eq!(json_typed("select json_object('d', json(v)) as o from (select case when id > 1 then json_object('a', 1) else json_array(id) end as v from users)"), "o: { d: [number] | { a: number } }");
+        // A chain of queries that each write the one before twice is typed to a size its text bounds.
+        let doubled = |k: usize| format!("with q0(v) as materialized (select json_array(1)), {} select v from q{k}", (1..=k).map(|i| format!("q{i}(v) as materialized (select json_array(json(v), json(v)) from q{})", i - 1)).collect::<Vec<_>>().join(", "));
+        assert_eq!(json_typed(&doubled(2)), "v: [[[number], [number]], [[number], [number]]]");
+        assert!(json_typed(&doubled(12)).len() < 20_000);
+        // A recursive query's own document, which each row may nest once more, is any JSON through `json()`.
+        assert_eq!(
+            json_typed("with recursive r (n, doc) as (select 1, json_object('n', 1) union all select n + 1, iif(n % 2 = 1, json_array(n, json(doc)), json_object('n', n, 'one', json(iif(n > 2, json_array(n), json_object('m', n))))) from r where n < 6) select doc from r"),
+            "doc: [number, unknown | null] | { n: number } | { n: number; one: [number] | { m: number } }"
+        );
+        // A parameter beside them is bound as the text they are.
+        let a = marked("select coalesce(:p, case when id > 1 then json_object('a', 1) else json_array(2) end) as v from users", &json_ddl(), &[]);
+        assert_eq!(shown(&a), "v: string");
+        assert_eq!(a.params.iter().map(|p| format!("{} {}", p.name, ts(&p.ty, false))).collect::<Vec<_>>(), ["p string"]);
+        // A key written twice in one of them is refused as it is in a lone object.
+        let refused = |sql: &str| analyze_ddl(sql, &json_ddl(), &Extras::default()).analysis.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>();
+        assert!(!refused("select json_object('a', 1, 'a', 2) as v").is_empty());
+        assert_eq!(refused("select case when id > 1 then json_object('a', 1, 'a', 2) else json_array(1) end as v from users"), refused("select json_object('a', 1, 'a', 2) as v"));
+        // SQLite may read a value from an index on it, as the text the index stored with no subtype:
+        // a document it may read so is any JSON inside another, through a choice, an aggregate's
+        // argument or itself, an indexed VIRTUAL column's expression included. At the top of a column,
+        // and for a value that carries no subtype anyway, the index changes nothing.
+        let mut indexed = json_ddl();
+        indexed.extend(["create index users_a on users (json_object('a', id))", "create index users_pick on users (case when id > 2 then json_object('p', id) else json_array(name) end)", "create index users_lower on users (lower(name))", "create table gen (id integer primary key, a integer not null, j text as (json_object('g', a)) virtual)", "create index gen_j on gen (j)"].map(String::from));
+        let typed = |sql: &str| shown(&analyze_ddl(sql, &indexed, &Extras::default()).analysis);
+        for (sql, ty) in [
+            ("select json_object('d', case when id > 1 then json_object('a', id) else json_array(name) end) as v from users", "v: { d: unknown }"),
+            ("select json_object('d', case when id > 1 then json_object('a', id) else json_object('a', 0) end) as v from users", "v: { d: unknown }"),
+            ("select json_object('d', case when id > 2 then json_object('p', id) else json_array(name) end) as v from users", "v: { d: unknown }"),
+            ("select json_group_array(json_object('a', id)) as v from users group by id % 2", "v: unknown[]"),
+            ("select json_object('d', case when a > 1 then json_object('g', a) else json_array(a) end) as v from gen", "v: { d: unknown }"),
+            // A subquery's, a view's or a WITH query's column SQLite may flatten into the expression it stands for.
+            ("select json_object('d', case when sid > 1 then json_object('a', sid) else json_array(name) end) as v from (select id as sid, name from users)", "v: { d: unknown }"),
+            ("select case when id > 1 then json_object('a', id) else json_array(name) end as v from users", "v: [string] | { a: number }"),
+            // Another table's or another column's document no index of these is.
+            ("select json_object('d', case when id > 1 then json_object('a', title) else json_array(id) end) as v from posts", "v: { d: [number] | { a: string } }"),
+            ("select json_object('d', case when id > 1 then json_object('a', name) else json_array(id) end) as v from users", "v: { d: [number] | { a: string } }"),
+            ("select json_object('n', lower(name), 'd', case when id > 1 then json_object('b', id) else json_array(name) end) as v from users", "v: { n: string; d: [string] | { b: number } }"),
+        ] {
+            assert_eq!(typed(sql), ty, "{sql}");
+        }
+        // A chain of them, each read through `json()`, is worked out in one pass over it.
+        let chain = (0..40).fold("json_array(id)".to_string(), |s, i| format!("json(iif(id > {i}, json_object('a', id), {s}))"));
+        assert_eq!(json_typed(&format!("select json_object('d', {chain}) as v from users")), "v: { d: [number] | { a: number } }");
+        // Up to 64 documents, counting those of a choice inside one, and the text past them.
+        let arms = |k: usize| (0..k).map(|i| format!("when id = {i} then json_object('k{i}', id)")).collect::<Vec<_>>().join(" ");
+        assert_eq!(json_typed(&format!("select case {} end as v from users", arms(MAX_DOCUMENTS))).matches("{ k").count(), MAX_DOCUMENTS);
+        assert_eq!(json_typed(&format!("select case {} end as v from users", arms(MAX_DOCUMENTS + 1))), "v: string | null");
+        let fields = |k: usize| (0..k).map(|i| format!("'f{i}', case when id > {i} then json_object('x', id) else json_array(name) end")).collect::<Vec<_>>().join(", ");
+        let wide = |k: usize| json_typed(&format!("select case when id = 1 then json_object({}) else json_array(id) end as v from users", fields(k)));
+        assert!(wide(31).starts_with("v: [number] | { f0: [string] | { x: number }"), "{}", wide(31));
+        assert_eq!(wide(32), "v: string");
     }
 
     #[test]

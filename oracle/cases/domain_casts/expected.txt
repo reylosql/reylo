@@ -2,9 +2,9 @@ array_domain_infinite.sql: many () -> { whole: time?[], moments: time?[], times:
 array_domain_items.sql: many () -> { items: public.amount_item[], nested: public.amount_item[], docs: public.amount_item?[], built: public.amounts(numeric?[])?[], arrays: public.amounts(numeric?[])?[] }
 array_domain_jsonb_null.sql: one () -> { whole: numeric?[], nested: numeric?[], literal: numeric?[], built: public.amounts(numeric?[])?[], numbers: numeric?[] }
 array_domain_kept.sql: many () -> { amounts: numeric[], literal: numeric[], cast_first: numeric[], moments: time[], nested: numeric[] }
-array_domain_user_cast.sql: one () -> { whole: text(¬NUL)?[]?, texts: text(¬NUL)?[]? }
+array_domain_user_cast.sql: one () -> { whole: text(¬NUL)?[]?, texts: text(¬NUL)?[] }
 array_type_name.sql: many () -> { numbers: numeric?[], times: time?[], docs: numeric?[], moments: time?[], kept: numeric[] }
-base_user_cast.sql: one () -> { scalar: text(¬NUL)?, built: public.label(¬NUL)?[], whole: public.label(¬NUL)?[]?, texts: text(¬NUL)?[] }
+base_user_cast.sql: one () -> { scalar: text(¬NUL)?, built: public.label(¬NUL)?[], whole: public.label(¬NUL)?[], texts: text(¬NUL)?[] }
 deep_domains.sql: many () -> { resolved: numeric, past: numeric?, doc_resolved: numeric?, doc_past: numeric?, items: unknown[] }
 finite.sql: one () -> { scalar: time, built: public.moment[], clock: public.moment[], literals: public.moment[], typed: time }
 infinite.sql: many () -> { scalar: time?, built: public.moment?[], whole: public.moment?[], stamped: public.moment?[], moments: public.moment?[], times: time?[] }

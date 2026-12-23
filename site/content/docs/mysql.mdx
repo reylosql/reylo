@@ -370,7 +370,7 @@ from events
 
 **An empty array or object as a default**
 
-Over no rows, `json_arrayagg` and `json_objectagg` return `NULL`. With `coalesce` or `ifnull`, `json_object()` or `cast('{}' as json)` keeps an object's type, and `json_array()` keeps an array's. Without `group by`, any other JSON default leaves it `Json`. Under `group by`, the aggregate is never `NULL`, so any JSON default keeps its type. A plain string like `'{}'` makes the value `string`, or `Json` inside built JSON without `group by`.
+Over no rows, `json_arrayagg` and `json_objectagg` return `NULL`. With `coalesce` or `ifnull`, `json_object()` or `cast('{}' as json)` keeps an object's type, and `json_array()` keeps an array's. Without `group by`, a default that builds other JSON infers a union, and any other JSON leaves it `Json`. Under `group by`, the aggregate is never `NULL`, so any JSON default keeps its type. A plain string like `'{}'` makes the value `string`, or `Json` inside built JSON without `group by`.
 
 <InferenceCard>
 
@@ -378,6 +378,23 @@ Over no rows, `json_arrayagg` and `json_objectagg` return `NULL`. With `coalesce
 select coalesce(json_arrayagg(id), json_array()) as ids
 from orders
 where user_id = :user_id
+```
+
+</InferenceCard>
+
+**Through a `case`, `if`, or `coalesce`**
+
+A `case`, `if`, `coalesce`, or `ifnull` whose values all build JSON infers [a union of their shapes](/docs/typescript/inference?example=json-unions). A `null` branch or a missing `else` makes it nullable. Mixing in text or a `JSON` column makes it `string` or `Json`.
+
+<InferenceCard>
+
+```sql file="my_json_choice.sql" dialect="mysql"
+select name,
+  case
+    when active then json_object('email', email, 'since', created_at)
+    else json_object('inactive', true)
+  end as status
+from users
 ```
 
 </InferenceCard>

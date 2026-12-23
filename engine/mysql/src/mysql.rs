@@ -3496,6 +3496,22 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
         }
         // A value the query may hand back NULL whatever its probe says ([`crate::mysql_shape`]).
         Shape::Nullable(inner) => (resolve(inner, outcomes, plan, flows, documents, views, inside).0, false),
+        // One of several values the statement builds: a `CASE`'s is NULL where the branch it takes
+        // is, and a `coalesce`'s only where every value it may take is.
+        Shape::Choice { arms, first } => {
+            let mut members = Vec::with_capacity(arms.len());
+            let mut non_null = !*first;
+            for arm in arms {
+                let (ty, arm_non_null) = resolve(arm, outcomes, plan, flows, documents, views, inside);
+                members.push(ty);
+                if *first {
+                    non_null |= arm_non_null;
+                } else {
+                    non_null &= arm_non_null;
+                }
+            }
+            (Type::union(members), non_null)
+        }
         _ => (Type::unknown(), false),
     }
 }

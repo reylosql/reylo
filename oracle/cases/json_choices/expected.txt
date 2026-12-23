@@ -1,0 +1,34 @@
+coalesce_case.sql: many () -> { doc: jsonb [string] | { ok: int32 } }
+coalesce_fill.sql: many () -> { doc: jsonb int32?[] | { label: string } }
+coalesce_found.sql: many () -> { doc: jsonb { label: string } | { missing: int32 } }
+coalesce_maybe.sql: many () -> { doc: jsonb [int32?] | { label: string }? }
+coalesce_object_aggregate.sql: many () -> { id: int4, filled: jsonb { *: int32? }, doc: jsonb [string] | { *: int32? } } key (id)
+coalesce_stops.sql: many () -> { doc: jsonb { label: string } | { id: int32 } }
+coalesce_stored.sql: many () -> { doc: jsonb? }
+decimals_agreed.sql: many () -> { doc: jsonb { cost: number(decimal) | 'NaN', n: int32 } | { cost: number(decimal) | 'NaN', note: string? } }
+decimals_apart.sql: many () -> { doc: jsonb { cost: number(decimal) | 'NaN', n: int32 } | { cost: int32, note: string? } }
+edited_branch_inside.sql: many () -> { doc: jsonb { id: int32, doc: string[] | { n: int32, qty: int64? } } }
+edited_branches.sql: many () -> { doc: jsonb { id: int32, tag: string, note: string?, qty: int64?, ok: boolean? } | { id: int32, note: string? } }
+grouping_sets.sql: many () -> { doc: jsonb { all: int64? } | { tag: string?, n: int64? }? }
+in_aggregate.sql: one () -> { docs: jsonb ({ id: int32 } | { tag: string, cost: number(decimal) | 'NaN' })[]? }
+in_grouped_aggregate.sql: many () -> { tag: text(¬NUL), docs: jsonb ([string?] | { id: int32 })[] } key (tag)
+in_window.sql: many () -> { docs: jsonb ({ id: int32 } | { id: int32, tag: string, note: string?, cost: number(decimal) | 'NaN', qty: int64?, ok: boolean?, raw: any })[] }
+inside_object.sql: many () -> { doc: jsonb { pick: ([string] | { n: int32 })?, id: int32 } }
+json_branches.sql: many () -> { doc: json [string] | { n: int32 } }
+json_null_branch.sql: many () -> { doc: jsonb }
+lateral.sql: many () -> { doc: jsonb [string] | { n: int32 } }
+many_branches.sql: many () -> { doc: jsonb { a: int32? } | { b: int32? } | { c: int32? } | { d: int32? } | { e: int32? } | { f: int32? } | { g: int32? } | { h: int32? } | { i: int32? }?, other: jsonb { id: int32 } }
+nested_case.sql: many () -> { doc: jsonb [number(decimal) | 'NaN'] | { yes: int32 } | { no: string } }
+nested_rows.sql: many () -> { id: int4, leading_null: jsonb [string] | { yes: int32 }, rows_nested: jsonb [int32] | { id: int32, item_id: int32?, label: string, size: int32? } | { miss: boolean }, outer_row: jsonb { id: int32, item_id: int32, label: string, size: int32? } | { none: int32 } | { id: int32 } }
+no_else.sql: many () -> { doc: jsonb { n: int32 } | { note: string? }? }
+null_branch.sql: many () -> { doc: jsonb [string, int64?] | { n: int32 }? }
+object_aggregate.sql: one () -> { doc: jsonb { *: number(decimal) | 'NaN' } | { none: int64 }? }
+of_aggregates.sql: one () -> { doc: jsonb int32[] | { n: int64 }? }
+scalar_subquery.sql: many () -> { doc: jsonb { big: string } | { small: int32? }? }
+simple_case.sql: many () -> { doc: jsonb [int32, string?] | { a: int32 } | { id: int32, tag: string, note: string?, cost: number(decimal) | 'NaN', qty: int64?, ok: boolean?, raw: any } }
+stored_branch.sql: many () -> { doc: jsonb? }
+through_derived.sql: many () -> { doc: jsonb [string] | { n: int32 } }
+through_with.sql: many () -> { doc: jsonb [string] | { n: int32 } }
+two_objects.sql: many () -> { doc: jsonb { id: int32, ok: boolean? } | { tag: string, note: string? } }
+typed_null_branch.sql: many () -> { doc: jsonb [string, int64?] | { n: int32 }? }
+whole_row_outer.sql: many () -> { doc: jsonb { id: int32, item_id: int32, label: string, size: int32? } | { item: int32 }? }

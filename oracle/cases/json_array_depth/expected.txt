@@ -1,6 +1,6 @@
 aggregate.sql: one () -> { j: jsonb int32?[][]? }
 column.sql: many () -> { j: jsonb { a: int32?[], s: string?[]? } }
-constructed.sql: one () -> { j: jsonb { a: int32[] } }
+constructed.sql: one () -> { j: jsonb { a: int32[][] } }
 lateral.sql: one () -> { j: jsonb { a: int32?[] } }
 literal.sql: one () -> { j: jsonb { a: int32[] } }
 to_jsonb_column.sql: many () -> { j: jsonb }

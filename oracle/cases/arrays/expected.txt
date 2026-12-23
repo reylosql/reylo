@@ -11,6 +11,7 @@ domain_cast.sql: many () -> { cast_one: int4?[][], appended: int4?[][], sliced: 
 domain_cast_aggregate.sql: one () -> { stacked: int4?[][]? }
 domain_cast_subquery.sql: one () -> { rows_of: int4?[][] }
 domain_elements.sql: many () -> { one: public.int_list(int4?[])?[], held: public.int_list(int4?[])?[], either: public.int_list(int4?[])?[], rows_of: public.int_list(int4?[])?[], doc: json { a: int32?[]?[] } }
+domain_items_cast.sql: many () -> { items: text(¬NUL)?[], collected: text(¬NUL)?[], rows_of_items: text(¬NUL)?[][], doc: jsonb { items: string?[] } }
 json_nested.sql: many () -> { doc: json { stacked: int32?[][], pair: int32?[][] } }
 nested.sql: at_most_one (id: int4) -> { stacked: int4?[][], pair: int4?[][], literal: int4?[][], rows_of: int4?[][] }
 never_null_functions.sql: many () -> { id: int4, objects: jsonb[], nicks: text(¬NUL)[], times: timestamptz[], days: date[], lists: json[] } key (id)
