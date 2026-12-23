@@ -159,7 +159,7 @@ const CARDINALITY = ["none", "one", "maybeOne"] as const;
  */
 const written = ({ sql, params }: Statement): string => {
   let places = 0;
-  return sql.replace(/\$(\d+)|@p_\d+|\?/g, (_, number?: number) => {
+  return sql.replace(/(?:\$|@p_)(\d+)|\?/g, (_, number?: number) => {
     const p = params[number ? number - 1 : places++]!;
     return `:${((typeof p === "number" ? params[p] : p) as readonly [string])[0]}`;
   });

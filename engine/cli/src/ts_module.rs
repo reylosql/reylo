@@ -1029,26 +1029,22 @@ pub(crate) fn literal(value: &Value) -> String {
 /// where a form found is no parameter's.
 fn written(sql: &str, order: &[&str]) -> Option<String> {
     let mut text = String::with_capacity(sql.len());
-    let (mut rest, mut places) = (sql, 0);
+    let (mut rest, mut places) = (sql, 0_usize);
     while let Some(at) = rest.find(['$', '@', '?']) {
-        let digits = |from: usize| rest[from..].bytes().take_while(u8::is_ascii_digit).count();
-        let (end, number) = match rest.as_bytes()[at] {
-            b'?' => (at + 1, None),
-            b'$' if digits(at + 1) > 0 => {
-                let end = at + 1 + digits(at + 1);
-                (end, Some(rest[at + 1..end].parse::<usize>().ok()?))
+        let from = at + if rest[at..].starts_with("@p_") { 3 } else { 1 };
+        let digits = rest[from..].bytes().take_while(u8::is_ascii_digit).count();
+        let (end, place) = match rest.as_bytes()[at] {
+            b'?' => {
+                places += 1;
+                (at + 1, places)
             }
-            b'@' if rest[at..].starts_with("@p_") && digits(at + 3) > 0 => (at + 3 + digits(at + 3), None),
+            mark if digits > 0 && (mark == b'$' || from == at + 3) => (from + digits, rest[from..from + digits].parse().ok()?),
             _ => {
                 text.push_str(&rest[..=at]);
                 rest = &rest[at + 1..];
                 continue;
             }
         };
-        let place = number.unwrap_or_else(|| {
-            places += 1;
-            places
-        });
         text.push_str(&rest[..at]);
         text.push(':');
         text.push_str(order.get(place.checked_sub(1)?)?);
@@ -1196,6 +1192,7 @@ pub(crate) fn handle_emit(request: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reylo_engine_core::lex;
 
     #[test]
     fn plans_and_types_every_union_in_json_union_plans_json_as_src_render_ts_does() {
@@ -1208,6 +1205,18 @@ mod tests {
             assert_eq!(json_numbers(&case["type"], dialect, decimal.as_deref()).unwrap_or(Value::Null), case["plan"], "{name}");
             assert_eq!(crate::typescript::render_type(&case["type"], dialect, &case["codecs"]), case["ts"].as_str().unwrap(), "{name}");
         }
+    }
+
+    #[test]
+    fn writes_a_files_text_back_from_the_statement_the_engine_sends() {
+        let sql = "select id from t where a = :id and b = :id and c = :org.id or d = :length";
+        for dialect in [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlite, Dialect::Sqlserver] {
+            let sent = lex::rewrite(sql, &lex::lex(sql, dialect).unwrap(), dialect.binds());
+            let order: Vec<&str> = sent.order.iter().map(String::as_str).collect();
+            assert_eq!(written(&sent.sql, &order).as_deref(), Some(sql), "{}: {}", dialect.name(), sent.sql);
+        }
+        assert_eq!(written("select '$' || '@p_' || $1", &["a"]).as_deref(), Some("select '$' || '@p_' || :a"));
+        assert_eq!(written("select '$2', $1", &["a"]), None);
     }
 
     #[test]
