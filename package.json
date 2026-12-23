@@ -119,10 +119,12 @@
   },
   "peerDependencies": {
     "effect": "^4.1.6",
+    "mssql": "*",
     "slonik": ">=49.12.0"
   },
   "peerDependenciesMeta": {
     "effect": { "optional": true },
+    "mssql": { "optional": true },
     "slonik": { "optional": true }
   }
 }

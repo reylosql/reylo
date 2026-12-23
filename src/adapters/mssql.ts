@@ -1,5 +1,5 @@
 // reylo/mssql: the mssql package over tedious, for SQL Server.
-// @ts-ignore -- the app's own package, which Reylo does not depend on
+// @ts-ignore -- the app's own package, an optional peer, which a checkout doesn't install
 import sql from "mssql";
 import { adapt, between, OPEN, type Kind } from "../adapter.ts";
 import type { AsyncTransaction } from "../adapter-types.ts";

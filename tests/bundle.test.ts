@@ -3,7 +3,8 @@
 // of one query has a budget, which a change that adds to every app must raise here to pass.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { isBuiltin } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -250,4 +251,13 @@ console.log(JSON.stringify([...files].sort()));`)) as string[];
   for (const entry of ["clauses.ts", "module.ts", "adapters/pg.ts", "adapters/node-sqlite.ts"]) {
     assert.deepEqual(loaded(entry).filter((file) => /^(?:migrate|errors\.ts|error-codes-(?!sqlite)|build-time|tooling|engine\.ts|native)/.test(file)), [], entry);
   }
+});
+
+test("each package an entry point imports is one package.json declares, so that a strict install finds it", async () => {
+  const { exports, dependencies = {}, peerDependencies = {} } = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as Record<string, Record<string, string>>;
+  const entryPoints = Object.values(exports!).filter((file) => typeof file === "string" && file.endsWith(".ts")).map((file) => join(ROOT, file));
+  const { metafile } = await build({ entryPoints, bundle: true, platform: "node", format: "esm", write: false, outdir: "out", metafile: true, packages: "external", logLevel: "silent" });
+  const imported = new Set(Object.values(metafile!.outputs).flatMap((o) => o.imports).filter((i) => i.external && !isBuiltin(i.path)).map((i) => i.path.split("/").slice(0, i.path.startsWith("@") ? 2 : 1).join("/")));
+  assert.deepEqual([...imported].filter((name) => !(name in dependencies || name in peerDependencies)), []);
+  assert.ok(imported.has("mssql"));
 });
