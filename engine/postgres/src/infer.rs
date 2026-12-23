@@ -2546,8 +2546,12 @@ fn items_nesting(items: &[Expr], leaves: Option<&[DescribedColumn]>, is_array: &
     let mut flat = true;
     for item in items {
         match item {
-            // A nested constructor is a row of the result, one level over its own nesting.
-            Expr::Array { items, .. } => return items_nesting(items, leaves, is_array).map(|n| Nesting { rows: n.rows + 1, ..n }),
+            // A nested constructor is a row of the result, one level over its own nesting. A literal
+            // beside one says nothing of its depth, which another item may.
+            Expr::Array { items, .. } => match items_nesting(items, leaves, is_array) {
+                Some(n) => return Some(Nesting { rows: n.rows + 1, ..n }),
+                None => flat = false,
+            },
             _ => {
                 // Whether an element may be NULL says nothing of its type.
                 let typed = match item {
@@ -2901,8 +2905,12 @@ fn may_hold_jsonb(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> bool {
         Expr::Call(call) => match (call.fact(leaves).map(|(fact, _)| fact), &call.claim) {
             (None, _) => true,
             (Some(Fact { type_oid: Some(ty), .. }), _) => of_type(ty),
-            // `array_remove(a, x)` holds what `a` does.
-            (_, Claim::Removed(_)) => call.args.first().is_none_or(|a| may_hold_jsonb(a, leaves)),
+            // `array_remove(a, x)` holds what `a` does, a literal `a` being an array of `x`'s type.
+            (_, Claim::Removed(_)) => match call.args.as_slice() {
+                [array, value] if spelled_array(array) => may_hold_jsonb(value, leaves),
+                [array, ..] => may_hold_jsonb(array, leaves),
+                [] => true,
+            },
             (_, Claim::NonNull(_) | Claim::Every(_, Ty::Opaque) | Claim::Nullable(Ty::Opaque)) => true,
             (_, Claim::Array(_) | Claim::Every(..) | Claim::Nullable(_)) => any(&call.args),
         },
