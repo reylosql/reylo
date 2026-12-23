@@ -10,6 +10,8 @@ compound_parameter.sql: many (p: int64) -> { v: INTEGER(int64 | float(11,52) | s
 compound_text.sql: many () -> { v: unknown }
 compound_text_first.sql: many () -> { v: unknown }
 compound_untyped.sql: many () -> { v: unknown? }
+declared_differently.sql: many (day: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)) -> { id: INTEGER }
+declared_differently_after.sql: many (day: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)) -> { id: INTEGER }
 declared_parameters.sql: many (since: date(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), before: datetime(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), ok: boolean(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)) -> { d: date(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), latest: datetime(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
 iif_json.sql: many () -> { v: unknown? }
 iif_untyped.sql: many () -> { v: unknown? }

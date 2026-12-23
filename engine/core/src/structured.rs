@@ -455,6 +455,12 @@ fn mysql_text(base: &str) -> bool {
     matches!(base, "text" | "varchar" | "char" | "character" | "character varying" | "bpchar" | "uuid")
 }
 
+/// Whether `:p::name` casts a parameter to the type `name` names: any where the database reads the
+/// cast itself, and elsewhere one [`cast_around`] writes.
+pub(crate) fn castable(name: &str, dialect: Dialect) -> bool {
+    reads_casts(dialect) || dialect == Dialect::Clickhouse || plain_type_at(name, 0).is_some_and(|(written, end)| end == name.len() && cast_around(&written, dialect, Spot::Expression, &Server::default()).is_ok())
+}
+
 /// What a `::type` cast after a parameter is written as on MySQL, SQLite or SQL Server: the text
 /// before and after the placeholder, none for the bare placeholder, or why the dialect cannot cast to it.
 fn cast_around(written: &str, dialect: Dialect, spot: Spot, server: &Server) -> Result<Option<(String, String)>, String> {

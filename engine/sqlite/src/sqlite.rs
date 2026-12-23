@@ -31,7 +31,7 @@ enum Ty {
     Scalar { name: String },
     /// A `numeric` scalar that is a column's value as it is, under the type its table declares, as
     /// written (`DATE`, `uuid`, `BOOLEAN`): what a parameter beside it is, and what a value passed
-    /// on (`max(created_at)`) still is. Two of different names are both `numeric` ([`undeclared`]).
+    /// on (`max(created_at)`) still is. Two of different names are both `numeric` ([`one_name`]).
     Declared { name: String },
     Object { fields: Vec<TyField> },
     List { of: Box<Ty>, nullable_items: bool },
@@ -1055,6 +1055,17 @@ fn undeclared(t: &Ty) -> Ty {
     if matches!(t, Ty::Declared { .. }) { affinity_type("numeric") } else { t.clone() }
 }
 
+/// The one type two are where they differ in no more than their columns' declared names: that type,
+/// under the name where both declare one, in whichever case each table writes it, and under none
+/// where they don't, since either's name would be wrong for the other's value.
+fn one_name(a: &Ty, b: &Ty) -> Option<Ty> {
+    match (a, b) {
+        (Ty::Declared { name: x }, Ty::Declared { name: y }) if x.eq_ignore_ascii_case(y) => Some(a.clone()),
+        _ if a == b => Some(a.clone()),
+        _ => Some(undeclared(a)).filter(|t| *t == undeclared(b)),
+    }
+}
+
 /// Whether a declared type names a 64-bit integer: `BIGINT`, `INT8` or `UNSIGNED BIG INT`, the
 /// names SQLite's own documentation lists for one, in any case, with any spacing between words and
 /// a size after it ignored (`bigint(20)`, as a MySQL dump writes it). `INTEGER`, `INT` and the
@@ -1172,8 +1183,8 @@ fn shared(facts: &[&Fact]) -> Ty {
     if known.len() < facts.len() && known.iter().any(|t| is_built(t)) {
         return Ty::Scalar { name: "text".into() };
     }
-    if known.iter().all(|t| t == first) {
-        return (*first).clone();
+    if let Some(ty) = known.iter().try_fold((*first).clone(), |ty, t| one_name(&ty, t)) {
+        return ty;
     }
     if let Some(ty) = widened(&known).filter(is_built) {
         return ty;
@@ -2351,15 +2362,8 @@ impl Analyzer<'_> {
         // A column SQLite 3.54 reads from t and an app's earlier SQLite from the columns of
         // `merged_from`: t's type where each of those is of it, else of either type, unknown.
         let own = self.own_column(n, scope);
-        let merged: Vec<Ty> = n.merged_from.iter().map(|m| self.own_column(m, scope).ty).collect();
-        if merged.iter().all(|m| *m == own.ty) {
-            return own;
-        }
-        // Either column's name would be wrong for the other's value.
-        if merged.iter().all(|m| undeclared(m) == undeclared(&own.ty)) {
-            return Fact { ty: undeclared(&own.ty), ..own };
-        }
-        Fact::unknown()
+        let ty = n.merged_from.iter().try_fold(own.ty.clone(), |ty, m| one_name(&ty, &self.own_column(m, scope).ty));
+        ty.map_or_else(Fact::unknown, |ty| Fact { ty, ..own })
     }
 
     fn own_column(&self, n: &Node, scope: &ScopeStack) -> Fact {
@@ -3527,9 +3531,14 @@ impl Analyzer<'_> {
         }
         // The tree was prepared over the `?n` rewrite (see `analyze`): SQLite's `?k` is the lexer's
         // k-th parameter, whatever the author wrote.
-        let mut typed: HashMap<&str, &Fact> = HashMap::new();
+        // One written more than once is of its first use's type, named only where its uses agree
+        // ([`one_name`]); uses of two types are compared, and refused, in `uses.rs`.
+        let mut typed: HashMap<&str, Fact> = HashMap::new();
         for (name, fact, _) in found.iter().filter(|(_, f, _)| !matches!(f.ty, Ty::Unknown)) {
-            typed.entry(name.as_str()).or_insert(fact);
+            let first = typed.entry(name.as_str()).or_insert_with(|| fact.clone());
+            if let Some(ty) = one_name(&first.ty, &fact.ty) {
+                first.ty = ty;
+            }
         }
         let mut bound = HashMap::new();
         // A parameter written once takes an identity where every place the walk finds it has that
@@ -3554,7 +3563,7 @@ impl Analyzer<'_> {
             .enumerate()
             .map(|(k, name)| {
                 let numbered = format!("?{}", k + 1);
-                let fact = typed.get(numbered.as_str()).map(|f| (*f).clone()).unwrap_or_else(Fact::unknown);
+                let fact = typed.get(numbered.as_str()).cloned().unwrap_or_else(Fact::unknown);
                 // As it is bound ([`bound_as`]), which is what its value is wherever the statement hands it back.
                 let ty = bound_as(&fact.ty);
                 bound.insert(numbered.clone(), ty.clone());
@@ -8216,8 +8225,11 @@ mod tests {
         assert_eq!(params("select 1 from events where at between :from and :to"), ["timestamptz", "timestamptz"]);
         assert_eq!(params("insert into events (id, day, at, done) values (:id, :day, :at, :done)"), ["uuid", "DATE", "timestamptz", "BOOLEAN"]);
         assert_eq!(params("update events set ended = coalesce(:ended, ended), done = :done"), ["timestamptz", "BOOLEAN"]);
-        // One used beside columns of two names is of the first, and one arithmetic takes is a number.
-        assert_eq!(params("select 1 from events e join owners o on o.event = e.id where e.day = :day and o.day = :day"), ["DATE"]);
+        // One used beside columns of two names is of neither, in either order, and of a name both
+        // tables declare in their own case. One arithmetic takes is a number.
+        assert_eq!(params("select 1 from events e, owners o where e.day = :day and o.day = :day"), ["NUMERIC"]);
+        assert_eq!(params("select 1 from events e, owners o where o.day = :day and e.day = :day"), ["NUMERIC"]);
+        assert_eq!(params("select 1 from events e, owners o where e.id = :id and o.event = :id and o.id = :id"), ["uuid"]);
         assert_eq!(params("select day - :days from events"), ["NUMERIC"]);
         // So is a value passed on whole; one of two names, or computed, is not.
         assert_eq!(columns("select max(at) as a, coalesce(ended, at) as b, case when done then at end as c, (select at from events) as d from events"), ["timestamptz"; 4]);

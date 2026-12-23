@@ -607,7 +607,7 @@ impl Types {
         }
         let (ty, leaf) = match self.dialect {
             Dialect::Postgres => self.postgres(t, label)?,
-            Dialect::Sqlite => self.sqlite(t, label)?,
+            Dialect::Sqlite => self.sqlite(t, label, at)?,
             Dialect::Mysql => self.mysql(t, label)?,
         };
         let leaf = match (at, leaf) {
@@ -829,14 +829,14 @@ impl Types {
     /// A SQLite type's Rust type. A column that is not STRICT holds what its declared type's
     /// affinity stores, a union the engine names by the declared type; the Rust type is the one
     /// that declaration means, and a value of another storage class is refused when read.
-    fn sqlite(&mut self, t: &Type, label: &str) -> syn::Result<(TokenStream2, Leaf)> {
+    fn sqlite(&mut self, t: &Type, label: &str, at: Use) -> syn::Result<(TokenStream2, Leaf)> {
         Ok(match &t.kind {
             Kind::Boolean(_) => (quote!(bool), Leaf::Plain),
             // Every SQLite integer is 64 bits wide.
             Kind::Integer(_) => (quote!(i64), Leaf::Plain),
             Kind::Float(_) => (quote!(f64), Leaf::Plain),
             Kind::String(_) => (quote!(::std::string::String), Leaf::Plain),
-            Kind::Enum(e) | Kind::Literal(e) => self.sqlite(&e.ty, label)?,
+            Kind::Enum(e) | Kind::Literal(e) => self.sqlite(&e.ty, label, at)?,
             Kind::Bytes(_) => (quote!(::std::vec::Vec<u8>), Leaf::Plain),
             Kind::Json(j) => self.json_column(j, label)?,
             Kind::Union(_) => match t.label.as_deref() {
@@ -846,11 +846,7 @@ impl Types {
                     Affinity::Real => (quote!(f64), Leaf::Plain),
                     Affinity::Text => (quote!(::std::string::String), Leaf::Plain),
                     Affinity::Blob => (quote!(::std::vec::Vec<u8>), Leaf::Plain),
-                    // A date or a time is stored as its text, which a cast to real would turn into a number.
-                    Affinity::Numeric => {
-                        let to = if is_date(declared) { "text" } else { "real" };
-                        return Err(syn::Error::new(self.span, format!("{label} is declared {declared}, which holds an integer, a real or text: cast it in the statement, as `cast({label} as {to})`")));
-                    }
+                    Affinity::Numeric => return Err(self.undecided(label, declared, at)),
                 },
                 // A number SQLite computes from what may be either (`ceil(price)` of a NUMERIC).
                 None => return Err(syn::Error::new(self.span, format!("{label} is an integer or a real, by the value: cast it in the statement to the one it holds, as `cast({label} as integer)` or `cast({label} as real)`"))),
@@ -1826,6 +1822,33 @@ impl Types {
         syn::Error::new(self.span, format!("{label} is a date or time: enable reylo's jiff, time or chrono feature"))
     }
 
+    /// A value SQLite stores as any kind, whatever its column is declared, with the casts to what one
+    /// of its name holds: to a number only where the name says one, since SQLite reads other text cast
+    /// to a real as the number it begins with (`'2024-10-20'` as 2024). `NUMERIC` is also what the
+    /// engine names a value of columns declared differently, which may be two dates.
+    fn undecided(&self, label: &str, declared: &str, at: Use) -> syn::Error {
+        let name = declared.to_ascii_uppercase();
+        let holds: &[(&str, &str)] = if name == "NUMERIC" {
+            &[("real", ""), ("text", " for a date or other text")]
+        } else if ["NUM", "DEC", "MONEY"].iter().any(|n| name.starts_with(n)) {
+            &[("real", "")]
+        } else if name.contains("DATE") || name.contains("TIME") {
+            &[("text", ""), ("integer", " for Unix time")]
+        } else if name.contains("UUID") || name.contains("GUID") {
+            &[("text", ""), ("blob", " for its 16 bytes")]
+        } else {
+            &[("text", "")]
+        };
+        let written = match at {
+            Use::Param if label.bytes().all(|b| b.is_ascii_digit()) => format!("?{label}"),
+            Use::Param => format!(":{label}"),
+            Use::Column | Use::StructField => label.to_string(),
+        };
+        let casts: Vec<String> = holds.iter().map(|(to, when)| if at == Use::StructField { format!("`{written} {to}`{when}") } else { format!("`cast({written} as {to})`{when}") }).collect();
+        let how = if at == Use::StructField { "write its type in the row as the one it holds" } else { "cast it in the statement to the one it holds" };
+        syn::Error::new(self.span, format!("{written} is declared {declared}, which can hold an integer, a real, text or bytes: {how}, as {}", casts.join(", or ")))
+    }
+
     fn any_value(&self, label: &str) -> syn::Error {
         syn::Error::new(self.span, format!("{label} may hold a value of any type: cast it in the statement, as `cast({label} as integer)`"))
     }
@@ -2176,13 +2199,6 @@ fn affinity(declared: &str) -> Affinity {
     } else {
         Affinity::Numeric
     }
-}
-
-/// A SQLite column declared as a date or a time (DATE, DATETIME, TIMESTAMP, TIME), whose values are
-/// written as text.
-fn is_date(declared: &str) -> bool {
-    let d = declared.to_ascii_uppercase();
-    d.contains("DATE") || d.contains("TIME")
 }
 
 /// A SQLite column declared BOOLEAN, which the loader reads as a truth value too.
@@ -2573,11 +2589,29 @@ mod tests {
     }
 
     #[test]
-    fn a_sqlite_date_is_cast_to_text_not_real() {
+    fn a_sqlite_value_is_cast_to_what_a_column_of_its_name_holds() {
+        use reylo_engine_core::types::{Field, Slot};
         let declared = |name: &str| Type::union(vec![Type::integer(64), Type::double(), Type::string()]).named(name);
-        assert!(column(Dialect::Sqlite, declared("DATE")).unwrap_err().contains("as `cast(c as text)`"));
-        assert!(column(Dialect::Sqlite, declared("DATETIME")).unwrap_err().contains("as `cast(c as text)`"));
-        assert!(column(Dialect::Sqlite, declared("NUMERIC")).unwrap_err().contains("as `cast(c as real)`"));
+        for (names, casts) in [
+            (&["DATE", "datetime", "timestamptz", "TIME"][..], "as `cast(c as text)`, or `cast(c as integer)` for Unix time"),
+            (&["uuid", "UUID"], "as `cast(c as text)`, or `cast(c as blob)` for its 16 bytes"),
+            (&["json", "STRING", "enum('a', 'b')"], "as `cast(c as text)`"),
+            (&["DECIMAL(10, 2)", "number", "money"], "as `cast(c as real)`"),
+            (&["NUMERIC"], "as `cast(c as real)`, or `cast(c as text)` for a date or other text"),
+        ] {
+            for name in names {
+                let error = column(Dialect::Sqlite, declared(name)).unwrap_err();
+                assert!(error.starts_with(&format!("c is declared {name}, ")) && error.ends_with(&format!("cast it in the statement to the one it holds, {casts}")), "{error}");
+            }
+        }
+        // A parameter is written as the statement writes it, and a row's member by its type there.
+        let mut types = Types::new(Dialect::Sqlite, Options::default(), BTreeMap::new(), Span::call_site(), false);
+        let mut param = |t: &Type, name: &str| types.param(t, false, name).map(|(s, _)| s.ty().to_string()).map_err(|e| e.to_string());
+        assert!(param(&declared("DATE"), "since").unwrap_err().contains("as `cast(:since as text)`, or `cast(:since as integer)`"));
+        assert!(param(&declared("DATE"), "1").unwrap_err().contains("as `cast(?1 as text)`"));
+        assert_eq!(param(&declared("BOOLEAN"), "open"), Ok("bool".into()));
+        let rows = Type::array(Slot::non_null(Type::structure(vec![Field::new("at", declared("DATE"), false)])));
+        assert!(param(&rows, "rows").unwrap_err().ends_with("write its type in the row as the one it holds, as `at text`, or `at integer` for Unix time"));
     }
 
     #[test]

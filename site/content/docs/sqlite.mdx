@@ -93,7 +93,7 @@ In Rust, `#[reylo::sql]` writes these types. A value of another kind than the de
 | `BLOB` | `Vec<u8>` |
 | `BOOLEAN`, `BOOL` | `bool` |
 | A comparison, `IS NULL`, `IN`, `BETWEEN`, `LIKE`, `GLOB`, `EXISTS`, `NOT`, `AND`, `OR` | `bool` |
-| `NUMERIC`, `DECIMAL`, `DATE`, `DATETIME`, and any other name | a compile error asking for a cast, as `cast(x as real)` |
+| `NUMERIC`, `DECIMAL`, `DATE`, `DATETIME`, `UUID`, and any other name | a compile error asking for a cast to what the column holds, such as `cast(x as text)` |
 | No type, or `ANY` in a `STRICT` table | a compile error asking for a cast |
 | `count(*)`, `length(…)` | `i64` |
 | `json_object(…)`, `json_group_array(…)` | sqlx's `Json` of what it builds |

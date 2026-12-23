@@ -246,7 +246,7 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
             let (ty, p) = (&here.ty, &lexed.placeholders[*k]);
             let written = &sql[p.start..p.end];
             let at = if i == 0 { "its first use" } else { "an earlier use" };
-            differ.push(diag(format!("The parameter {written} is {} here and {} at {at}: {}.", ty.short(), there.short(), fix(written, ty, there)), p.start, p.end - p.start, CODE));
+            differ.push(diag(format!("The parameter {written} is {} here and {} at {at}: {}.", ty.short(), there.short(), fix(written, ty, there, dialect)), p.start, p.end - p.start, CODE));
             continue;
         };
         // The parameter is bound once, as the type the database reads the statement with, and a
@@ -256,7 +256,7 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         let Some(ty) = bound_as(&narrowest.ty, &param.ty, dialect) else {
             let p = &lexed.placeholders[*nk];
             let written = &sql[p.start..p.end];
-            differ.push(diag(format!("The parameter {written} is {} here, and the statement binds it as {}: {}.", narrowest.ty.short(), param.ty.short(), fix(written, &narrowest.ty, &param.ty)), p.start, p.end - p.start, CODE));
+            differ.push(diag(format!("The parameter {written} is {} here, and the statement binds it as {}: {}.", narrowest.ty.short(), param.ty.short(), fix(written, &narrowest.ty, &param.ty, dialect)), p.start, p.end - p.start, CODE));
             continue;
         };
         // A typed JSON parameter's schema and whether it may be left out are the caller's to meet,
@@ -344,17 +344,19 @@ fn bound_as(narrowest: &Type, bound: &Type, dialect: Dialect) -> Option<Type> {
         _ if declared => None,
         _ if std::mem::discriminant(&narrowest.kind) == std::mem::discriminant(&bound.kind) && narrowest.label == bound.label => Some(narrowest.clone()),
         (Kind::String(_), Kind::String(_)) => Some(Type { label: bound.label.clone(), ..narrowest.clone() }),
+        // One union under two names: the statement's own reading of the parameter names it.
+        (Kind::Union(a), Kind::Union(b)) if a == b => Some(bound.clone()),
         _ => None,
     }
 }
 
 /// What makes two uses typed `ty` and `there` agree. A cast to one of the types does where their
-/// names tell them apart; two types of one kind and name differ in what the name leaves out, as a
-/// pattern, which a cast may not carry. Reading the value once in a `with` makes them one use
-/// either way.
-fn fix(written: &str, ty: &Type, there: &Type) -> String {
+/// names tell them apart and the database has a cast to it (SQLite has none to a `BOOLEAN`); two
+/// types of one kind and name differ in what the name leaves out, as a pattern, which a cast may
+/// not carry. Reading the value once in a `with` makes them one use either way.
+fn fix(written: &str, ty: &Type, there: &Type, dialect: Dialect) -> String {
     let with = "select it once in a with and read it from there";
-    let labels: Vec<&String> = [&ty.label, &there.label].into_iter().flatten().collect();
+    let labels: Vec<&String> = [&ty.label, &there.label].into_iter().flatten().filter(|l| crate::structured::castable(l, dialect)).collect();
     match labels.as_slice() {
         [a, b] if a != b => format!("cast each use to one type, as in {written}::{a} or {written}::{b}, or {with}"),
         [a] => format!("cast each use to one type, as in {written}::{a}, or {with}"),
@@ -404,6 +406,9 @@ fn within(a: &Type, b: &Type) -> bool {
             }
             _ => false,
         },
+        // A union is its members, whatever each column of it is declared: a SQLite DATE and a
+        // DATETIME both hold any value a NUMERIC column stores.
+        (Kind::Union(a), Kind::Union(b)) => a == b,
         // An enum's labels: among another enum's, or text that holds the type they are of, or that
         // only a size or the code points limit, which each label is held to.
         (Kind::Enum(e) | Kind::Literal(e), Kind::Enum(f) | Kind::Literal(f)) => within(&e.ty, &f.ty) && e.values.iter().all(|v| f.values.iter().any(|w| w.value == v.value)),
