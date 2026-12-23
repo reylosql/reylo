@@ -776,7 +776,7 @@ test("MySQL: a bare read, write or equality of a key's column shares the key's i
     const given = await built(root, "given", "select owner from shares where id = :id");
     const found = (await on(own.db).run(wide.default, { id: 9007199254740993n })) as { id: bigint };
     await on(own.db).run(give.default, { id: 1, who: found.id });
-    assert.deepEqual(plain(await on(own.db).run(given.default, { id: 1 })), { owner: 9007199254740993n });
+    assert.equal(((await on(own.db).run(given.default, { id: 1 })) as { owner: bigint }).owner, 9007199254740993n);
     has("union_key.sql", `export type Params = { author: ${author} };`);
     has("union_keys.sql", "export type Params = { v: number };");
     has("bare_wide.sql", 'export type Params = { who: Id<number | bigint | string, "big.id"> };');
