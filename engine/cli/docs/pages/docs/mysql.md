@@ -392,7 +392,7 @@ where user_id = :user_id
 
 **Through a `case`, `if`, or `coalesce`**
 
-A `case`, `if`, `coalesce`, or `ifnull` whose values all build JSON infers [a union of their shapes](https://reylo.dev/docs/typescript/inference#json-unions). A `null` branch or a missing `else` makes it nullable. Mixing in text or a `JSON` column makes it `string` or `Json`.
+A `case`, `if`, `coalesce`, or `ifnull` whose values all build JSON infers [a union of their shapes](https://reylo.dev/docs/typescript/inference?example=json-unions). A `null` branch or a missing `else` makes it nullable. Mixing in text or a `JSON` column makes it `string` or `Json`.
 
 MySQL:
 

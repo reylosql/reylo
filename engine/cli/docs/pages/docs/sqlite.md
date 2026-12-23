@@ -375,7 +375,7 @@ SQLite reads a `BLOB` inside a JSON constructor as JSONB. Raw bytes like `x'01'`
 
 **Through a `case`, `iif`, or `coalesce`**
 
-A value that's always one of several built documents infers [a union of their shapes](https://reylo.dev/docs/typescript/inference#json-unions), and comes back parsed. That covers:
+A value that's always one of several built documents infers [a union of their shapes](https://reylo.dev/docs/typescript/inference?example=json-unions), and comes back parsed. That covers:
 
 - `case`, `iif`, `coalesce`, and `ifnull`
 - `min`, `max`, `lag`, and `lead`

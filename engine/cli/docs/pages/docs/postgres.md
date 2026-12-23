@@ -404,6 +404,41 @@ const row = await userRow.run(db, { id: 1 });
 select to_jsonb(u) as "user" from users u where u.id = :id::int
 ```
 
+A `case` that builds JSON in each branch is a union of the shapes, which TypeScript narrows by key:
+
+`main.ts`:
+
+```ts
+import orderStatus from "./pg_order_status.sql";
+
+const orders = await orderStatus.run(db);
+//    ^? const orders: {
+//           id: Id<bigint, "public.orders.id">;
+//           status: {
+//               placed_at: string;
+//               ships_on: string | null;
+//           } | {
+//               unpaid_since: string;
+//           };
+//       }[]
+
+for (const { id, status } of orders) {
+  if ("unpaid_since" in status) console.log(`Remind order ${id}`);
+  else console.log(`Order ${id} ships on ${status.ships_on}`);
+}
+```
+
+`pg_order_status.sql`:
+
+```sql
+select id,
+  case
+    when paid then jsonb_build_object('placed_at', placed_at, 'ships_on', ships_on)
+    else jsonb_build_object('unpaid_since', placed_at)
+  end as status
+from orders
+```
+
 What changes inside JSON:
 
 **Values inside a document**
@@ -558,15 +593,21 @@ join totals t on t.user_id = u.id
 
 **Through a `case` or `coalesce`**
 
-A `case` or `coalesce` whose values all build JSON infers [a union of their shapes](https://reylo.dev/docs/typescript/inference#json-unions). A `null` branch or a missing `else` makes it nullable. Mixing in a stored or literal JSON value leaves it `Json`.
+A `case` or `coalesce` whose values all build JSON infers a union of their shapes. A `null` branch or a missing `else` makes it nullable. Mixing in a stored or literal JSON value leaves it `Json`.
 
 ```sql
-select id,
-  case
-    when paid then jsonb_build_object('placed_at', placed_at, 'ships_on', ships_on)
-    else jsonb_build_object('unpaid_since', placed_at)
-  end as status
-from orders
+select u.name,
+  coalesce(
+    (
+      select jsonb_build_object('last_order', o.placed_at)
+      from orders o
+      where o.user_id = u.id
+      order by o.id desc
+      limit 1
+    ),
+    jsonb_build_object('joined', u.created_at)
+  ) as activity
+from users u
 ```
 
 Reylo reads these JSON Schema validators, each by the keywords and draft it enforces:

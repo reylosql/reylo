@@ -1717,90 +1717,6 @@
         }
       }
     },
-    "latest_activity.sql": {
-      "f4418711e0703308": {
-        "descriptor": {
-          "params": [],
-          "result": {
-            "kind": "table",
-            "cardinality": "many",
-            "columns": [
-              {
-                "name": "name",
-                "type": {
-                  "kind": "string",
-                  "code_points": [
-                    [
-                      1,
-                      1114111
-                    ]
-                  ],
-                  "label": "text"
-                }
-              },
-              {
-                "name": "latest",
-                "type": {
-                  "kind": "json",
-                  "schema": {
-                    "anyOf": [
-                      {
-                        "type": "object",
-                        "properties": {
-                          "post_id": {
-                            "type": "integer",
-                            "format": "int32",
-                            "minimum": -2147483648,
-                            "maximum": 2147483647
-                          },
-                          "title": {
-                            "type": "string"
-                          }
-                        },
-                        "required": [
-                          "post_id",
-                          "title"
-                        ],
-                        "additionalProperties": false
-                      },
-                      {
-                        "type": "object",
-                        "properties": {
-                          "joined": {
-                            "anyOf": [
-                              {
-                                "type": "string",
-                                "pattern": "^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$"
-                              },
-                              {
-                                "enum": [
-                                  "infinity",
-                                  "-infinity"
-                                ]
-                              }
-                            ]
-                          }
-                        },
-                        "required": [
-                          "joined"
-                        ],
-                        "additionalProperties": false
-                      }
-                    ],
-                    "$schema": "https://json-schema.org/draft/2020-12/schema"
-                  },
-                  "label": "jsonb"
-                }
-              }
-            ]
-          }
-        },
-        "rust": {
-          "params": "pub struct Query;",
-          "returns": "Vec<{ name: String, latest: serde_json::Value }>"
-        }
-      }
-    },
     "old_and_new_values.sql": {
       "a4fa72ad00dd89f3": {
         "descriptor": {
@@ -1965,8 +1881,8 @@
         }
       }
     },
-    "pg_json_case.sql": {
-      "e47d05eb2b47c166": {
+    "pg_json_fallback.sql": {
+      "8e3a3dfe95df1a1d": {
         "descriptor": {
           "params": [],
           "result": {
@@ -1974,15 +1890,20 @@
             "cardinality": "many",
             "columns": [
               {
-                "name": "id",
+                "name": "name",
                 "type": {
-                  "kind": "integer",
-                  "bits": 64,
-                  "label": "int8"
+                  "kind": "string",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
                 }
               },
               {
-                "name": "status",
+                "name": "activity",
                 "type": {
                   "kind": "json",
                   "schema": {
@@ -1990,7 +1911,7 @@
                       {
                         "type": "object",
                         "properties": {
-                          "placed_at": {
+                          "last_order": {
                             "anyOf": [
                               {
                                 "type": "string",
@@ -2003,39 +1924,17 @@
                                 ]
                               }
                             ]
-                          },
-                          "ships_on": {
-                            "anyOf": [
-                              {
-                                "anyOf": [
-                                  {
-                                    "type": "string",
-                                    "pattern": "^[0-9]{4,}-[0-9]{2}-[0-9]{2}( BC)?$"
-                                  },
-                                  {
-                                    "enum": [
-                                      "infinity",
-                                      "-infinity"
-                                    ]
-                                  }
-                                ]
-                              },
-                              {
-                                "type": "null"
-                              }
-                            ]
                           }
                         },
                         "required": [
-                          "placed_at",
-                          "ships_on"
+                          "last_order"
                         ],
                         "additionalProperties": false
                       },
                       {
                         "type": "object",
                         "properties": {
-                          "unpaid_since": {
+                          "joined": {
                             "anyOf": [
                               {
                                 "type": "string",
@@ -2051,7 +1950,7 @@
                           }
                         },
                         "required": [
-                          "unpaid_since"
+                          "joined"
                         ],
                         "additionalProperties": false
                       }
@@ -2061,17 +1960,12 @@
                   "label": "jsonb"
                 }
               }
-            ],
-            "unique": [
-              [
-                "id"
-              ]
             ]
           }
         },
         "rust": {
           "params": "pub struct Query;",
-          "returns": "Vec<{ id: i64, status: serde_json::Value }>"
+          "returns": "Vec<{ name: String, activity: serde_json::Value }>"
         }
       }
     },
@@ -4461,79 +4355,6 @@
         }
       }
     },
-    "latest_activity.sql": {
-      "9577a524c96b3b5d": {
-        "descriptor": {
-          "params": [],
-          "result": {
-            "kind": "table",
-            "cardinality": "many",
-            "columns": [
-              {
-                "name": "name",
-                "type": {
-                  "kind": "string",
-                  "encoding": "UTF-8",
-                  "size": {
-                    "unit": "byte",
-                    "max": 65535
-                  },
-                  "label": "text"
-                }
-              },
-              {
-                "name": "latest",
-                "type": {
-                  "kind": "json",
-                  "schema": {
-                    "anyOf": [
-                      {
-                        "type": "object",
-                        "properties": {
-                          "post_id": {
-                            "type": "integer",
-                            "format": "int32",
-                            "minimum": -2147483648,
-                            "maximum": 2147483647
-                          },
-                          "title": {
-                            "type": "string"
-                          }
-                        },
-                        "required": [
-                          "post_id",
-                          "title"
-                        ],
-                        "additionalProperties": false
-                      },
-                      {
-                        "type": "object",
-                        "properties": {
-                          "joined": {
-                            "type": "string",
-                            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?$"
-                          }
-                        },
-                        "required": [
-                          "joined"
-                        ],
-                        "additionalProperties": false
-                      }
-                    ],
-                    "$schema": "https://json-schema.org/draft/2020-12/schema"
-                  },
-                  "label": "json"
-                }
-              }
-            ]
-          }
-        },
-        "rust": {
-          "params": "pub struct Query;",
-          "returns": "Vec<{ name: String, latest: serde_json::Value }>"
-        }
-      }
-    },
     "my_json_choice.sql": {
       "62558b59ba82e0ac": {
         "descriptor": {
@@ -6212,72 +6033,6 @@
         "rust": {
           "params": "Query { role: &'a str }",
           "returns": "Vec<{ id: i64, name: String }>"
-        }
-      }
-    },
-    "latest_activity.sql": {
-      "9577a524c96b3b5d": {
-        "descriptor": {
-          "params": [],
-          "result": {
-            "kind": "table",
-            "cardinality": "many",
-            "columns": [
-              {
-                "name": "name",
-                "type": {
-                  "kind": "string",
-                  "encoding": "UTF-8",
-                  "ill_formed": true,
-                  "label": "TEXT"
-                }
-              },
-              {
-                "name": "latest",
-                "type": {
-                  "kind": "json",
-                  "schema": {
-                    "anyOf": [
-                      {
-                        "type": "object",
-                        "properties": {
-                          "post_id": {
-                            "type": "integer",
-                            "format": "int64"
-                          },
-                          "title": {
-                            "type": "string"
-                          }
-                        },
-                        "required": [
-                          "post_id",
-                          "title"
-                        ],
-                        "additionalProperties": false
-                      },
-                      {
-                        "type": "object",
-                        "properties": {
-                          "joined": {
-                            "type": "string"
-                          }
-                        },
-                        "required": [
-                          "joined"
-                        ],
-                        "additionalProperties": false
-                      }
-                    ],
-                    "$schema": "https://json-schema.org/draft/2020-12/schema"
-                  }
-                }
-              }
-            ]
-          }
-        },
-        "rust": {
-          "params": "pub struct Query;",
-          "returns": "Vec<{ name: String, latest: serde_json::Value }>"
         }
       }
     },

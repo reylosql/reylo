@@ -40,6 +40,7 @@ const SHOWN = [
   'returning-inserts:4',
   'unions',
   'json',
+  'json-unions',
   'json-schema',
   // The longest queries last, so that clicking through in order meets the short ones first.
   'oneof',
@@ -47,6 +48,9 @@ const SHOWN = [
   'nested-fetching',
   'typed-json:2',
 ];
+
+/** The examples the docs' card alone shows a tab for, beside those the homepage's and /typescript's share with it. */
+const DOCS_ONLY = new Set(['json-unions']);
 
 /** A tab's own name and caption where the card is a later one in its section, whose heading and lede lean on the card before it. */
 const OWN: Record<string, { title?: string; lede?: string }> = {
@@ -414,7 +418,7 @@ function ExamplesBody({ docs, language }: { docs: boolean; language?: LanguageNa
   const shown: Dialect = example.variants[dialect] ? dialect : (Object.keys(example.variants)[0] as Dialect);
   const tabs = (
     <div className="rh-tabs" role="tablist" aria-label="Examples">
-      {EXAMPLES.map((e, i) => (
+      {EXAMPLES.map((e, i) => (docs || !DOCS_ONLY.has(e.id)) && (
         <button key={e.id} type="button" role="tab" aria-selected={i === at} className={i === at ? 'on' : undefined} onClick={() => setAt(i)}>
           {e.title}
         </button>
