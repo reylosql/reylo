@@ -6,6 +6,9 @@ bracket_own.sql: many () -> { note: nvarchar(≤10 units, UTF-16, ill-formed) }
 case_qualifier.sql: many () -> { name: nvarchar(≤10 units, UTF-16, ill-formed)? }
 cte.sql: many () -> { name: nvarchar(≤10 units, UTF-16, ill-formed)? }
 derived.sql: many () -> { name: nvarchar(≤10 units, UTF-16, ill-formed)? }
+dollar_identity.sql: many () -> { note: nvarchar(≤10 units, UTF-16, ill-formed)? }
+dollar_identity_bracketed.sql: many () -> { note: nvarchar(≤10 units, UTF-16, ill-formed) }
+dollar_identity_joined.sql: many () -> { note: nvarchar(≤10 units, UTF-16, ill-formed)? }
 expression.sql: many () -> { shout: nvarchar(≤10 units, UTF-16, ill-formed) }
 identitycol.sql: many () -> { note: nvarchar(≤10 units, UTF-16, ill-formed)? }
 identitycol_bracketed.sql: many () -> { note: nvarchar(≤10 units, UTF-16, ill-formed) }
