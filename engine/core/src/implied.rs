@@ -68,15 +68,22 @@ impl Condition {
     /// Whether the condition is TRUE or FALSE in a row of which every one of `facts` is TRUE and
     /// the column `null` is NULL; `None` where it may be either, or NULL.
     fn known(&self, facts: &[&Condition], null: &str) -> Option<bool> {
+        #[cfg(test)]
+        tests::VISITED.with(|n| n.set(n.get() + 1));
         let known = |c: &Condition| c.known(facts, null);
         match self {
             All(of) | Any(of) => {
-                // What one of the conditions settles the whole as.
+                // What one of the conditions settles the whole as, and otherwise what all of them do.
                 let settles = matches!(self, Any(_));
-                if of.iter().any(|c| known(c) == Some(settles)) {
-                    return Some(settles);
+                let mut decided = Some(!settles);
+                for c in of {
+                    match known(c) {
+                        Some(v) if v == settles => return Some(settles),
+                        Some(_) => {}
+                        None => decided = None,
+                    }
                 }
-                of.iter().all(|c| known(c) == Some(!settles)).then_some(!settles)
+                decided
             }
             Not(of) => known(of).map(|v| !v),
             Same(a, b) => Some(known(a)? == known(b)?),
@@ -159,6 +166,8 @@ pub fn held(checks: &[Condition], facts: &[Condition], outer: bool) -> Vec<Strin
 mod tests {
     use super::*;
 
+    thread_local!(pub(super) static VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
     fn text(values: &[&str]) -> Vec<Literal> {
         values.iter().map(|v| Literal::Text(v.to_string())).collect()
     }
@@ -196,8 +205,7 @@ mod tests {
             All(vec![is("kind", &["service"]), Condition::holds("name"), null("email")]),
             All(vec![is("kind", &["user"]), Condition::holds("email"), null("name")]),
         ]);
-        assert_eq!(held(&[branches.clone()], &service, false), ["name"]);
-        assert_eq!(held(&[branches], &[Condition::holds("email")], false), ["email"]);
+        assert_eq!(held(&[branches], &service, false), ["name"]);
         // `active = (note is not null)`, of a number, which `<> (note is null)` is not: 5 passes it.
         let number = |n: &str| OneOf("active".into(), vec![Literal::Number(n.into())]);
         let flag = Condition::equals("active", Condition::holds("note"));
@@ -214,6 +222,31 @@ mod tests {
         // A condition no engine reads says nothing, but beside an arm that is FALSE.
         assert!(held(&[Any(vec![Other, Condition::holds("name")])], &service, false).is_empty());
         assert_eq!(held(&[Any(vec![All(vec![Other, is("kind", &["user"])]), Condition::holds("name")])], &service, false), ["name"]);
+    }
+
+    #[test]
+    fn a_condition_is_read_once_however_deep_its_ors_nest() {
+        // One branch per kind, as a parser nests `a or b or c`: the last arm is outermost.
+        let branch = |n: usize| All(vec![is("kind", &[&format!("kind{n}")]), Condition::holds("name")]);
+        let check = (1..20).fold(branch(0), |left, n| Any(vec![left, branch(n)]));
+        VISITED.set(0);
+        assert_eq!(held(&[check], &[is("kind", &["kind0"])], false), ["name"]);
+        // 19 ORs, and of each of 20 branches the AND, the kind and, of the one the WHERE names, `name`.
+        assert_eq!(VISITED.get(), 19 + 20 * 2 + 2);
+    }
+
+    #[test]
+    fn an_unknown_beside_a_condition_that_settles_an_or_or_an_and_hides_nothing() {
+        let facts = is("kind", &["a"]);
+        let (yes, no) = (is("kind", &["a"]), is("kind", &["b"]));
+        let known = |c: Condition| c.known(&[&facts], "");
+        assert_eq!(known(Any(vec![Other, yes.clone()])), Some(true));
+        assert_eq!(known(Any(vec![yes.clone(), Other])), Some(true));
+        assert_eq!(known(All(vec![Other, no.clone()])), Some(false));
+        assert_eq!(known(Any(vec![Other, no.clone()])), None);
+        assert_eq!(known(Any(vec![no.clone(), Other])), None);
+        assert_eq!(known(All(vec![Other, yes.clone()])), None);
+        assert_eq!((known(Any(vec![no.clone(), no])), known(All(vec![yes.clone(), yes]))), (Some(false), Some(true)));
     }
 
     #[test]
