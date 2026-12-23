@@ -10,7 +10,7 @@ import { Session } from "../src/analyze.ts";
 import { sqlModule } from "../src/loader.ts";
 import { renderType } from "../src/render.ts";
 import { defineQuery } from "../src/index.ts";
-import { DRIVERS, PG, MYSQL, INDEX, MODULE, driver, sqliteWasmCopy } from "./helpers.ts";
+import { DRIVERS, PG, MYSQL, INDEX, MODULE, driver, postgresDatabase, sqliteWasmCopy } from "./helpers.ts";
 
 // Reylo's one representation per SQL type (src/values.ts), on the real drivers, each set up by the
 // app against it: the module a build step writes, run on each, must give the same rows, and each
@@ -89,20 +89,11 @@ test("Postgres: one row on every driver, however the app set its driver up; the 
   const postgres = driver("postgres");
   const pgPromise = require("pg-promise");
   const { PGlite } = require("@electric-sql/pglite");
-  const admin = new pg.Client(PG);
-  await admin.connect();
-  const name = `reylo_representation_${process.pid}`;
-  await admin.query(`drop database if exists ${name}`);
-  await admin.query(`create database ${name}`);
-  const url = new URL(PG!);
-  url.pathname = `/${name}`;
+  const database = await postgresDatabase("reylo_representation", PG_SCHEMA);
+  const url = new URL(database.url);
   const root = project("pg", "postgres");
   const parsers = { 20: pg.types.getTypeParser(20), 1700: pg.types.getTypeParser(1700) };
   try {
-    const setup = new pg.Client(url.href);
-    await setup.connect();
-    await setup.query(PG_SCHEMA);
-    await setup.end();
     const q = await built(root, url.href, "all_types", PG_SELECT);
     // pg, with a global int8 parser that returns a string and numeric to a float, a pool table and a connect listener.
     pg.types.setTypeParser(20, (x: string) => `${x}`);
@@ -247,8 +238,7 @@ test("Postgres: one row on every driver, however the app set its driver up; the 
   } finally {
     pg.types.setTypeParser(20, parsers[20]);
     pg.types.setTypeParser(1700, parsers[1700]);
-    await admin.query(`drop database if exists ${name} with (force)`);
-    await admin.end();
+    await database.drop();
   }
 });
 

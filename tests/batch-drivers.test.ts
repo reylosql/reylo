@@ -207,9 +207,9 @@ test("batch() on Neon's neon() function runs one transaction() in one request, a
 
 test("batch() refuses a client whose driver runs no batch of its own, naming the ones that do", { skip: pgLive || sqliteSkip }, async (t) => {
   const { url, drop } = await postgresDatabase("reylo_batch_refused");
-  t.after(drop);
   const pool = new (driver("pg").Pool)({ connectionString: url });
   t.after(() => pool.end());
+  t.after(drop);
   const one = defineQuery<{}, { n: number }, "one", "postgres">({ dialect: "postgres", sql: "select 1 as n", params: [], cardinality: "one", columns: [["n", "int"]] });
   await assert.rejects(batch(pool as never, [one.bindParams()]), /^TypeError: batch\(\) takes Neon's neon\(\) function; a Drizzle database over one of them, whose batch runs the statements as one\. On any other client, run each query with \.run\(\) inside the driver's own transaction\.$/);
   const local = new (driver("better-sqlite3"))(":memory:");
