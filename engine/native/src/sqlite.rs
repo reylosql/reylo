@@ -1096,6 +1096,14 @@ mod tests {
         check("select * from events where id = pid or pid = ?1", &[]);
         check("select * from events where pid = ?1 or id = pid + 1", &[]);
         check("select * from events where id = 1 or pid collate nocase = ?1", &[]);
+        // Casting the key prevents a lookup. Casting the lookup value doesn't.
+        check("select name from events where cast(id as text) = '1' and pid = 'a'", &["events"]);
+        check("select id from events indexed by folded where pid = ?1 and cast(id as text) = ?2", &["events"]);
+        check("select * from events where id = cast(?1 as integer) or pid = ?2", &["events"]);
+        check("select * from events where cast(id as text) = ?1 or pid = ?2", &[]);
+        check("select * from events where cast(name as text) = ?1 and pid = ?2", &["events"]);
+        // The sum can overwrite the register that held the first arm's rowid.
+        check("select * from events where id = 1 or (id + 1 = 2 and pid = 'a')", &["events"]);
         // Force the loop even with a usable index, so every term is checked
         // against the catalog, not just the plan SQLite chose.
         check("select * from events not indexed where pid is null", &[]);
@@ -1117,11 +1125,15 @@ mod tests {
         check("select * from events where (name = 'open' and pid = 'b') or pid collate nocase = 'a'", &[]);
         check("select * from events where (name = 'open' or pid = 'b') and pid collate nocase = 'a'", &[]);
         db.execute_batch("create index exact on events (pid)").unwrap();
+        check("select name from events not indexed where cast(id as text) = '1' and pid = 'a'", &[]);
+        check("select name from events where cast(pid as text) = 'a'", &["events"]);
         check("select * from events not indexed where id = 1 or pid = 'a'", &[]);
         check("select * from events not indexed where pid = ?1", &[]);
         check("select * from events not indexed where pid collate nocase = ?1", &[]);
         db.execute_batch("drop index folded").unwrap();
         check("select * from events where pid collate nocase = ?1", &["events"]);
+        db.execute_batch("create index converted on events (cast(pid as text))").unwrap();
+        check("select name from events where cast(pid as text) = 'a'", &[]);
     }
 
     #[test]

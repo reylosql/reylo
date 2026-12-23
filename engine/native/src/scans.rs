@@ -972,11 +972,10 @@ impl<T, E, F: FnOnce() -> Result<T, E>> Lazy<T, F> {
 /// it reads whole whether it filters the rows or not, so the program is read instead: a loop that
 /// starts at a table's (or an index's) first row and goes to its next, and that skips a row on a
 /// test ([`TESTS`]), reads the table whole to filter it. Each test is traced back through its
-/// registers to the column it compares, read bare or through a function. The loop is held to the
-/// catalog, as the module's comment says: it is reported unless an index starts with a column one
-/// of its tests compares bare, under the same collation. A test that compares another table's
-/// column is a join; a trigger's `old` and `new` values, which the program reads from the one that
-/// runs it (`Param`), are no table's. Where SQLite builds an automatic index for a join, no
+/// registers to the column it compares, read bare or through a cast or function. A bare key
+/// can use its index under the same collation. A test that compares another table's column is
+/// a join; a trigger's `old` and `new` values, which the program reads from the one that runs
+/// it (`Param`), are no table's. Where SQLite builds an automatic index for a join, no
 /// saved index serves it. The columns come from `explain query plan` (`automatic`, one list per
 /// automatic index, in the program's order). A loop behind an `FkIfZero 0`, which looks for the
 /// rows a parent's new key repairs, is read only where the statement can break a key
@@ -990,8 +989,18 @@ fn sqlite_program<E>(ops: &[Op], program: usize, built: usize, automatic: &Lazy<
     let autoindexes: Vec<(i64, i64, usize)> = ops.iter().filter(|o| o.opcode == "OpenAutoindex").enumerate().map(|(k, o)| (o.addr, o.p1, built + k)).collect();
     let loop_of = |start: &Op| ops.iter().find(|o| o.addr > start.addr && (o.opcode == "Next" || o.opcode == "Prev") && o.p1 == start.p1).map(|n| (start.addr, n.addr));
     let loops: Vec<(i64, i64, i64)> = ops.iter().filter(|o| o.opcode == "Rewind" || o.opcode == "Last").filter_map(|s| loop_of(s).map(|(a, b)| (s.p1, a, b))).collect();
-    // The last instruction before `at` that writes register `reg`.
-    let writer = |reg: i64, at: i64| ops.iter().rev().find(|o| o.addr < at && writes(o) == Some(reg));
+    // Cast changes a register in place. Keep the source for the column name
+    // and for lookup values, but only the uncast key can use its index.
+    let source = |reg: i64, at: i64| {
+        let mut cast = false;
+        for op in ops.iter().rev().filter(|o| o.addr < at && writes(o) == Some(reg)) {
+            if op.opcode != "Cast" {
+                return Some((op, cast));
+            }
+            cast = true;
+        }
+        None
+    };
     let mut out = Vec::new();
     for &(cursor, from, to) in &loops {
         if !breaks_keys && ops.iter().any(|o| o.opcode == "FkIfZero" && o.p1 == 0 && o.addr < from && o.p2 > to) {
@@ -1027,7 +1036,7 @@ fn sqlite_program<E>(ops: &[Op], program: usize, built: usize, automatic: &Lazy<
         let same_table = |c: i64| opened.get(&c).is_some_and(|b| b.table == read.table);
         let own_key = |seek: &Op| match seek.opcode.as_str() {
             "NotFound" | "Found" => read.index,
-            _ => writer(seek.p3, seek.addr).is_some_and(|w| w.opcode == "IdxRowid" && w.p1 == cursor),
+            _ => source(seek.p3, seek.addr).is_some_and(|(w, cast)| !cast && w.opcode == "IdxRowid" && w.p1 == cursor),
         };
         let rows: Vec<i64> = std::iter::once(cursor)
             .chain(ops.iter().filter(own).filter(|o| o.opcode == "DeferredSeek" && o.p1 == cursor).map(|o| o.p3))
@@ -1047,25 +1056,29 @@ fn sqlite_program<E>(ops: &[Op], program: usize, built: usize, automatic: &Lazy<
             let mut other = false;
             let regs: &[i64] = if test.opcode == "NotNull" || test.opcode == "IsNull" { &[test.p1] } else { &[test.p1, test.p3] };
             for &reg in regs {
-                let (column, is_bare) = match writer(reg, test.addr) {
-                    Some(w) if matches!(w.opcode.as_str(), "Rowid" | "IdxRowid") && rows.contains(&w.p1) && regs.len() == 2 => {
+                let Some((w, cast)) = source(reg, test.addr) else { continue };
+                let (column, is_bare) = match w.opcode.as_str() {
+                    "Rowid" | "IdxRowid" if rows.contains(&w.p1) && regs.len() == 2 => {
+                        if cast {
+                            return (None, false);
+                        }
                         // SQLite loads constants and parameters in the initialization
                         // code after the loop. Don't count a value computed from this row.
                         let input = if reg == test.p1 { test.p3 } else { test.p1 };
-                        let value = writer(input, test.addr).or_else(|| {
+                        let value = source(input, test.addr).or_else(|| {
                             let init = ops.first().filter(|op| op.opcode == "Init")?;
-                            ops.iter().rev().find(|op| op.addr >= init.p2 && writes(op) == Some(input))
+                            source(input, i64::MAX).filter(|(op, _)| op.addr >= init.p2)
                         });
                         return match value {
-                            Some(v) if VALUES.contains(&v.opcode.as_str()) => (Some(Tested::Rowid), false),
-                            Some(v) if matches!(v.opcode.as_str(), "Column" | "Rowid" | "IdxRowid") && !rows.contains(&v.p1) && opened.contains_key(&v.p1) => {
+                            Some((v, _)) if VALUES.contains(&v.opcode.as_str()) => (Some(Tested::Rowid), false),
+                            Some((v, _)) if matches!(v.opcode.as_str(), "Column" | "Rowid" | "IdxRowid") && !rows.contains(&v.p1) && opened.contains_key(&v.p1) => {
                                 (Some(Tested::Rowid), true)
                             }
                             _ => (None, false),
                         };
                     }
-                    Some(w) if w.opcode == "Column" => (Some(w), true),
-                    Some(w) if w.opcode == "Function" || w.opcode == "PureFunc" => (writer(w.p2, w.addr).filter(|c| c.opcode == "Column"), false),
+                    "Column" => (Some(w), !cast),
+                    "Function" | "PureFunc" => (source(w.p2, w.addr).map(|(c, _)| c).filter(|c| c.opcode == "Column"), false),
                     _ => (None, false),
                 };
                 let Some(c) = column else { continue };
@@ -1191,11 +1204,14 @@ fn sqlite_missing_index(tests: &[&Op], next: i64, served: impl Fn(&Op) -> Option
 /// Literals, bound values and trigger parameters, independent of the row.
 const VALUES: [&str; 8] = ["Integer", "Int64", "Real", "String", "String8", "Blob", "Variable", "Param"];
 
-/// The register an instruction writes.
+/// The register an instruction writes. Even an expression we don't trace
+/// can overwrite the register that held a key in an earlier comparison.
 fn writes(op: &Op) -> Option<i64> {
     match op.opcode.as_str() {
+        "Cast" | "AddImm" => Some(op.p1),
         "Column" | "Function" | "PureFunc" => Some(op.p3),
-        "Copy" | "SCopy" | "Null" | "IdxRowid" | "Rowid" => Some(op.p2),
+        "Add" | "Subtract" | "Multiply" | "Divide" | "Remainder" | "Concat" | "BitAnd" | "BitOr" | "ShiftLeft" | "ShiftRight" | "And" | "Or" => Some(op.p3),
+        "Copy" | "SCopy" | "IntCopy" | "Null" | "IdxRowid" | "Rowid" | "Not" | "BitNot" | "ZeroOrNull" => Some(op.p2),
         code if VALUES.contains(&code) => Some(op.p2),
         _ => None,
     }
