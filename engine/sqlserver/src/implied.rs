@@ -2,7 +2,7 @@
 //! ([`reylo_engine_core::implied`] has the rule every database shares).
 //!
 //! One reader takes a CHECK, as `sys.check_constraints` prints it (`([kind]<>'service' OR [name] IS
-//! NOT NULL)`), and the WHERE to the same [`Condition`]. A literal reads only
+//! NOT NULL)`), the WHERE and an inner join's ON to the same [`Condition`]. A literal reads only
 //! beside a column whose type compares with it as written: a string with a string, a whole number
 //! with an integer or a `bit`. SQL Server reads a date by the session's DATEFORMAT, and converts an
 //! integer beside a `real` to one, which holds fewer digits.
@@ -11,7 +11,7 @@ use crate::cardinality::Keys;
 use crate::nulls::{filtered, item_expr, lone_select, parse_ref, strip};
 use reylo_engine_core::implied::{held, Condition};
 use reylo_engine_core::literal::{canonical_number, Literal};
-use sqlparser::ast::{BinaryOperator, Expr, Query, Select, Statement, TableFactor, TableWithJoins, UnaryOperator, Value};
+use sqlparser::ast::{BinaryOperator, Expr, JoinConstraint, JoinOperator, Query, Select, Statement, TableFactor, UnaryOperator, Value};
 use std::collections::HashSet;
 
 /// What a column's type compares with as written.
@@ -34,53 +34,81 @@ fn tells_apart(collation: &str) -> bool {
     !names(&["Hungarian", "Welsh", "Maori", "Mohawk", "SQL_Scandinavian"]) && !(collation.contains("_AI") && names(&["Swedish", "Estonian", "Frisian"]))
 }
 
-/// The name that qualifies the columns of the one table a lone SELECT reads, joined to none. It is a
-/// table of the session's database as it is now, not `FOR SYSTEM_TIME`, whose history no CHECK
-/// tested, and not under a hint that reads rows a CHECK is yet to refuse
-/// ([`crate::reads::uncommitted`]). Under a WITH query a one-part name may be the query's, whose
-/// name a collation compares.
-fn item<'a>(q: &Query, s: &'a Select) -> Option<&'a str> {
-    let [TableWithJoins { relation: TableFactor::Table { name, alias, args: None, with_hints, version: None, .. }, joins }] = s.from.as_slice() else { return None };
+/// The name that qualifies the columns of a table a lone SELECT reads. It is a table of the session's
+/// database as it is now, not `FOR SYSTEM_TIME`, whose history no CHECK tested, and not under a hint
+/// that reads rows a CHECK is yet to refuse ([`crate::reads::uncommitted`]). Under a WITH query a
+/// one-part name may be the query's, whose name a collation compares.
+fn item<'a>(q: &Query, table: &'a TableFactor) -> Option<&'a str> {
+    let TableFactor::Table { name, alias, args: None, with_hints, version: None, .. } = table else { return None };
     let named = alias.as_ref().map(|a| &a.name).or(name.0.last()?.as_ident())?;
-    let read = joins.is_empty() && !crate::reads::uncommitted(with_hints) && name.0.len() <= 2 && (name.0.len() == 2 || q.with.is_none()) && alias.as_ref().is_none_or(|a| a.columns.is_empty());
+    let read = !crate::reads::uncommitted(with_hints) && name.0.len() <= 2 && (name.0.len() == 2 || q.with.is_none()) && alias.as_ref().is_none_or(|a| a.columns.is_empty());
     read.then_some(&named.value)
 }
 
-/// The columns of a lone SELECT's list and those its expressions read (`refs`), each as the
-/// statement writes it, that the CHECKs of the table it reads hold to a value in every row its WHERE
-/// keeps. The CHECKs come with the `keys` its row count asks for: none where it asks for none.
-pub(crate) fn columns(statement: &Statement, refs: &[String], keys: &Keys) -> HashSet<String> {
-    let Some((q, s)) = lone_select(statement) else { return HashSet::new() };
-    let Some(item) = item(q, s) else { return HashSet::new() };
-    // A database whose collation tells case apart holds `Name` and `name` apart, so names compare as
-    // written.
-    let typed = |name: &str| {
-        let column = keys.columns.iter().find(|c| c.name == name && !c.computed)?;
-        let compares = match column.ty.as_str() {
-            "char" | "varchar" | "nchar" | "nvarchar" if !column.collation.as_deref().is_some_and(tells_apart) => Compares::Neither,
-            "char" | "varchar" => Compares::Strings { unicode: false },
-            "nchar" | "nvarchar" => Compares::Strings { unicode: true },
-            "bit" | "tinyint" | "smallint" | "int" | "bigint" => Compares::Integers,
-            _ => Compares::Neither,
+/// The tables a SELECT joins, in order, each with whether a left join may make its row one of NULLs,
+/// and the tests every row the SELECT returns passed, each with how many of the tables it may name:
+/// its WHERE, and each inner join's ON, since no left join after it nulls a table it joined. A left
+/// join's ON holds only of the rows it matched, so it is no test. Any other join has no [`Keys`].
+fn joined(s: &Select) -> Option<(Vec<(&TableFactor, bool)>, Vec<(usize, &Expr)>)> {
+    let [from] = s.from.as_slice() else { return None };
+    let (mut tables, mut tests) = (vec![(&from.relation, false)], s.selection.iter().map(|filter| (from.joins.len() + 1, filter)).collect::<Vec<_>>());
+    for join in &from.joins {
+        let outer = match &join.join_operator {
+            JoinOperator::Join(JoinConstraint::On(on)) | JoinOperator::Inner(JoinConstraint::On(on)) => {
+                tests.push((tables.len() + 1, on));
+                false
+            }
+            JoinOperator::Left(JoinConstraint::On(_)) | JoinOperator::LeftOuter(JoinConstraint::On(_)) => true,
+            _ => return None,
         };
-        Some((name.to_string(), compares))
-    };
-    let own = |e: &Expr| match strip(e) {
-        Expr::Identifier(name) => typed(&name.value),
-        Expr::CompoundIdentifier(parts) if parts.len() == 2 && parts[0].value == item => typed(&parts[1].value),
-        _ => None,
-    };
-    let mut facts = Vec::new();
-    if let Some(filter) = &s.selection {
-        facts.push(condition(filter, &own));
-        let mut strict = HashSet::new();
-        filtered(filter, &mut strict);
-        facts.extend(strict.iter().filter_map(|text| own(&parse_ref(text))).map(|(name, _)| Condition::holds(name)));
+        tables.push((&join.relation, outer));
     }
-    let checks: Vec<Condition> = keys.checks.iter().map(|(_, definition)| condition(&parse_ref(definition), &own)).collect();
-    let held = held(&checks, &facts, false);
-    let read = s.projection.iter().filter_map(item_expr).map(|e| strip(e).clone()).chain(refs.iter().map(|r| parse_ref(r)));
-    read.filter(|e| own(e).is_some_and(|(name, _)| held.contains(&name))).map(|e| e.to_string()).collect()
+    Some((tables, tests))
+}
+
+/// The columns of a lone SELECT's list and those its expressions read (`refs`), each as the
+/// statement writes it, that the CHECKs of the table each is of hold to a value in every row the
+/// SELECT returns. The CHECKs come with the `keys` its row count asks for: none where it asks for none.
+pub(crate) fn columns(statement: &Statement, refs: &[String], keys: &Keys) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let Some((q, s)) = lone_select(statement) else { return out };
+    let Some((tables, tests)) = joined(s) else { return out };
+    let read: Vec<Expr> = s.projection.iter().filter_map(item_expr).map(|e| strip(e).clone()).chain(refs.iter().map(|r| parse_ref(r))).collect();
+    // A table's place in the FROM is its place in `keys`.
+    for (place, (table, outer)) in tables.into_iter().enumerate() {
+        let Some(item) = item(q, table) else { continue };
+        // A database whose collation tells case apart holds `Name` and `name` apart, so names compare
+        // as written.
+        let typed = |name: &str| {
+            let column = keys.columns.iter().find(|c| c.table == place && c.name == name && !c.computed)?;
+            let compares = match column.ty.as_str() {
+                "char" | "varchar" | "nchar" | "nvarchar" if !column.collation.as_deref().is_some_and(tells_apart) => Compares::Neither,
+                "char" | "varchar" => Compares::Strings { unicode: false },
+                "nchar" | "nvarchar" => Compares::Strings { unicode: true },
+                "bit" | "tinyint" | "smallint" | "int" | "bigint" => Compares::Integers,
+                _ => Compares::Neither,
+            };
+            Some((name.to_string(), compares))
+        };
+        // A bare name is the one table's that has a column of it, since the server refuses it of two,
+        // and a bare `user` is the function.
+        let own = |e: &Expr| match strip(e) {
+            Expr::Identifier(name) => typed(&name.value).filter(|_| !crate::batch::is_reserved(&name.value, name.quote_style)),
+            Expr::CompoundIdentifier(parts) if parts.len() == 2 && parts[0].value == item => typed(&parts[1].value),
+            _ => None,
+        };
+        let mut facts = Vec::new();
+        for (_, test) in tests.iter().filter(|(named, _)| place < *named) {
+            facts.push(condition(test, &own));
+            let mut strict = HashSet::new();
+            filtered(test, &mut strict);
+            facts.extend(strict.iter().filter_map(|text| own(&parse_ref(text))).map(|(name, _)| Condition::holds(name)));
+        }
+        let checks: Vec<Condition> = keys.checks.iter().filter(|(table, _)| *table == place).map(|(_, definition)| condition(&parse_ref(definition), &own)).collect();
+        let held = held(&checks, &facts, outer);
+        out.extend(read.iter().filter(|e| own(e).is_some_and(|(name, _)| held.contains(&name))).map(|e| e.to_string()));
+    }
+    out
 }
 
 /// A CHECK or a WHERE as a condition of the table's row, whose columns `own` names.
@@ -130,11 +158,18 @@ mod tests {
     /// What the catalog says of a table whose columns are `types`, each with its collation where it
     /// is not the default one, and whose CHECKs SQL Server 2022 prints as `definitions`.
     fn answered(definitions: &[&str], types: &[(&str, &str)]) -> Keys {
-        let columns = types.iter().map(|(name, ty)| {
-            let (ty, collation) = ty.split_once(' ').unwrap_or((ty, "SQL_Latin1_General_CP1_CI_AS"));
-            json!([0, null, name, ty, if ty.contains("char") { json!(collation) } else { json!(null) }, 0, null])
+        joining(&[(definitions, types)])
+    }
+
+    /// The same of each table a SELECT joins.
+    fn joining(tables: &[(&[&str], &[(&str, &str)])]) -> Keys {
+        let rows = tables.iter().enumerate().flat_map(|(place, (definitions, types))| {
+            let columns = types.iter().map(move |(name, ty)| {
+                let (ty, collation) = ty.split_once(' ').unwrap_or((ty, "SQL_Latin1_General_CP1_CI_AS"));
+                json!([place, null, name, ty, if ty.contains("char") { json!(collation) } else { json!(null) }, 0, null])
+            });
+            columns.chain(definitions.iter().map(move |d| json!([place, null, null, null, null, null, d])))
         });
-        let rows = columns.chain(definitions.iter().map(|d| json!([0, null, null, null, null, null, d])));
         Keys::read(&rows.map(|row| row.as_array().unwrap().clone()).collect::<Vec<_>>())
     }
 
@@ -164,6 +199,10 @@ mod tests {
         for sql in ["select name from tokens where kind = @p_1", "select name from tokens where kind = 'service' or id = 1", "select name from tokens where kind = N'service'", "select Name from tokens where kind = 'service'"] {
             assert!(held(sql, &tokens).is_empty(), "{sql}");
         }
+        // A bare `user` is the function, and `[user]` a column.
+        let audits = answered(&["([user]<>'dbo' OR [note] IS NOT NULL)"], &[("user", "varchar"), ("note", "nvarchar")]);
+        assert!(held("select note from audits where user = 'dbo'", &audits).is_empty());
+        assert_eq!(held("select note from audits where [user] = 'dbo'", &audits), ["note"]);
         // An integer beside a `real` is one, and 16777217 is 16777216.
         assert!(held("select x from rl where r = 16777216", &answered(&["([r]=(16777217) OR [x] IS NOT NULL)"], &[("r", "real"), ("x", "nvarchar")])).is_empty());
         // A collation that takes `w` for `v`, and one of a language that takes no letter for another.
@@ -177,13 +216,46 @@ mod tests {
     }
 
     #[test]
-    fn a_check_holds_a_column_of_one_table_as_it_is_now() {
+    fn a_check_holds_a_joined_tables_column_where_its_row_is_there() {
+        let orgs: (&[&str], &[(&str, &str)]) = (&[], &[("id", "int"), ("name", "nvarchar")]);
+        let members: (&[&str], &[(&str, &str)]) = (&["([nick] IS NOT NULL)", "([kind]<>'x' OR [note] IS NOT NULL)"], &[("org", "int"), ("kind", "varchar"), ("nick", "nvarchar"), ("note", "nvarchar")]);
+        let second = joining(&[orgs, members, members]);
+        for (from, held_by) in [
+            ("join members m on m.org = o.id where m.kind = 'x'", &["m.nick", "m.note"][..]),
+            ("join members m on m.org = o.id and m.kind = 'x'", &["m.nick", "m.note"]),
+            ("left join members m on m.org = o.id where m.kind = 'x'", &["m.nick", "m.note"]),
+            // A left join's own ON tests only the rows it matched.
+            ("left join members m on m.org = o.id and m.kind = 'x' where o.id = 1", &[]),
+            ("left join members m on m.org = o.id and m.kind = 'x' where m.org is not null", &["m.nick"]),
+            // The WHERE may keep a row the left join made one of NULLs.
+            ("left join members m on m.org = o.id where m.org is null", &[]),
+            ("left join members m on m.org = o.id where m.kind = 'x' or o.id = 1", &[]),
+            // An inner join after it keeps none where its ON needs a value of the row.
+            ("left join members m on m.org = o.id join members n on n.org = m.org where o.id = 1", &["m.nick"]),
+            ("left join members m on m.org = o.id join members n on n.org = o.id where o.id = 1", &[]),
+            ("left join members m on m.org = o.id join members n on n.org = m.org or n.org = o.id", &[]),
+            // A bare name in an ON is of a table joined by then, though a later one has it too.
+            ("join members m on m.org = o.id and kind = 'x' join members n on n.org = m.org", &["m.nick", "m.note"]),
+            ("join members n on n.org = o.id and kind = 'x' join members m on m.org = n.org", &["m.nick"]),
+            // Rows of the table itself that a CHECK may be about to refuse, or of another it joins.
+            ("join members m with (nolock) on m.org = o.id where m.kind = 'x'", &[]),
+            ("with (nolock) join members m on m.org = o.id where m.kind = 'x'", &["m.nick", "m.note"]),
+            ("right join members m on m.org = o.id where m.kind = 'x'", &[]),
+        ] {
+            assert_eq!(held(&format!("select m.nick, m.note from orgs o {from}"), &second), held_by, "{from}");
+        }
+        let first = joining(&[members, orgs]);
+        assert_eq!(held("select m.nick, note from members m left join orgs o on o.id = m.org where kind = 'x'", &first), ["m.nick", "note"]);
+        assert_eq!(held("select m.nick, note from members m left join orgs o on o.id = m.org and m.kind = 'x' where m.org = 1", &first), ["m.nick"]);
+    }
+
+    #[test]
+    fn a_check_holds_a_column_of_a_table_as_it_is_now() {
         let tokens = answered(&["([kind]<>'service' OR [name] IS NOT NULL)"], &[("id", "int"), ("kind", "varchar"), ("name", "nvarchar")]);
         assert_eq!(held("select t.name from dbo.tokens t where t.kind = 'service'", &tokens), ["t.name"]);
         assert_eq!(held("select name from tokens with (updlock, readpast) where kind = 'service'", &tokens), ["name"]);
         for sql in [
-            // A join, an aggregate of its own, and no table.
-            "select t.name from tokens t join orgs o on o.id = t.org where t.kind = 'service'",
+            // A join with no ON, an aggregate of its own, and no table.
             "select t.name from tokens t, orgs o where t.kind = 'service'",
             "select max(name) as name from tokens where kind = 'service'",
             "select name from openjson('[]') with (kind varchar(10), name nvarchar(10)) where kind = 'service'",
