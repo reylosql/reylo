@@ -1814,7 +1814,7 @@ async fn limit_lock_wait(db: &mut Db) -> Result<(), Error> {
     }
 }
 
-async fn reset_lock_wait(db: &mut Db) -> Result<(), Error> {
+pub(crate) async fn reset_lock_wait(db: &mut Db) -> Result<(), Error> {
     match db.dialect() {
         // The server's own value, which `= default` would set: Vitess (PlanetScale's MySQL) refuses
         // that ("unsupported: DEFAULT for @@lock_wait_timeout"), and takes a number.

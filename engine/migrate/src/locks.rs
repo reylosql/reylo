@@ -3021,18 +3021,21 @@ pub(crate) async fn ask_server(db: &mut Db, sql: &str, there: &BTreeSet<String>)
     let Some((table, online)) = with_option(&alter.text, "lock=none") else { return Says::Nothing };
     let takes_none = words_of(&alter.tokens).windows(2).any(|w| match (w[0].as_str(), w[1].as_str()) {
         ("RENAME", next) => !matches!(next, "COLUMN" | "INDEX" | "KEY"),
-        ("DISABLE" | "ENABLE", "KEYS") | ("ANALYZE" | "CHECK" | "EXCHANGE" | "OPTIMIZE" | "REPAIR", "PARTITION") => true,
+        ("DISABLE" | "ENABLE", "KEYS") | ("DISCARD" | "IMPORT", "TABLESPACE") | ("ANALYZE" | "CHECK" | "EXCHANGE" | "OPTIMIZE" | "REPAIR", "PARTITION") => true,
         _ => false,
     });
-    let instant = named_option(&alter.text, "ALGORITHM").is_some_and(|(value, ..)| value == "INSTANT");
-    if takes_none || instant || named_lock(&alter.text).is_some() || !there.contains(&table.to_lowercase()) {
+    if takes_none || named_lock(&alter.text).is_some() || !there.contains(&table.to_lowercase()) {
         return Says::Nothing;
     }
     let parents = mysql_parents(std::slice::from_ref(alter), &[Hazard { table: table.clone(), what: String::new() }]);
-    let blocked: Vec<String> = std::iter::once(table.clone()).chain(parents.into_iter().map(|w| w.hazard.table)).collect();
+    let blocked: Vec<String> = std::iter::once(table.clone()).chain(parents.into_iter().map(|w| w.hazard.table)).filter(|t| there.contains(&t.to_lowercase())).collect();
     let left = unsaid(sql, blocked.iter().map(|t| (t.as_str(), Table { name: t.to_lowercase(), ..Table::default() })).collect(), Dialect::Mysql);
     if left.is_empty() {
         return Says::Nothing;
+    }
+    // One the server skips could take the clause with it.
+    if !crate::sql::gates(sql, Dialect::Mysql).is_empty() {
+        return Says::Unasked(table, Error::new("it has a comment that only some servers run".into()));
     }
     match ask_beside(db, &alter.tokens[2].text, &online).await {
         Ok(Told::Lost(e)) => Says::Unasked(table, e),
@@ -3040,8 +3043,9 @@ pub(crate) async fn ask_server(db: &mut Db, sql: &str, there: &BTreeSet<String>)
         Err(crate::db::Ran::Partly(e)) => Says::MayHaveRun(e),
         Err(ran) => match ran.into_error() {
             e if online_refused(&e) => Says::Blocks(left.into_iter().collect(), e),
-            // Refused for what the file itself gets wrong, which its own run says.
-            e if crate::db::mysql_refused(&e) && !unanswered(&e) => Says::Nothing,
+            // Refused for what the file itself gets wrong, which its own run says; but `create index` needs
+            // less of a grant than the `alter table` asked for.
+            e if crate::db::mysql_refused(&e) && !unanswered(&e) && e.code.as_deref() != Some("1142") => Says::Nothing,
             e => Says::Unasked(table, e),
         },
     }
@@ -3074,6 +3078,8 @@ async fn ask_beside(db: &mut Db, table: &str, online: &str) -> Result<Told, crat
     let told = ask(db, &mut reader, online).await;
     let held = reader.rows("select 1").await.is_ok();
     reader.close().await;
+    // Where it can't be set back, the connection is gone, which the file's own run says.
+    let _ = crate::commands::reset_lock_wait(db).await;
     may_have_run(told, held)
 }
 

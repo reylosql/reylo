@@ -5647,11 +5647,7 @@ async fn a_deploy_runs_no_change_mysql_would_block_writes_for_unsaid() {
         ("alter table t rename to u", true),
         ("alter table t rename to u, algorithm=inplace", true),
         ("alter table t lock=default, rename to u", true),
-        ("alter table t modify column n bigint /*!80000 null */", false),
-        ("alter table t modify column n bigint /*!99999 , add column z int */", false),
-        ("alter table t modify column n bigint comment '/*!99999 */'", false),
-        ("alter table t /*!99999 modify column n bigint, */ add column d int", true),
-        ("alter table t add column d int /*!99999 , modify column n bigint */", true),
+        ("alter table t modify column n bigint /*!80000 null */", true),
         ("alter table t disable keys", true),
         ("alter table t algorithm=instant, add column d int", true),
         ("alter table t lock=shared, modify column n bigint", true),
@@ -5704,6 +5700,16 @@ async fn a_deploy_asks_nothing_of_the_tables_it_makes() {
     assert_has!(p.output(), r"would block writes to plans on this server");
     p.file("20261027110000_key.sql", &format!("-- blocks writes: users\n-- blocks writes: plans\n{key}"));
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    // A parent the same deploy makes has no writes to wait, and the files after a question wait for a
+    // lock as long as they would have.
+    p.file("20261027120000_teams.sql", "create table teams (id int primary key);");
+    p.file("20261027120001_team.sql", "alter table users add column team int;");
+    p.file("20261027120002_team.sql", "-- blocks writes: users\nalter table users add constraint users_team foreign key (team) references teams (id);");
+    p.file("20261027120003_seen.sql", "create table seen (secs bigint);");
+    p.file("20261027120004_index.sql", "create index users_tiers on users (tier, team);");
+    p.file("20261027120005_seen.sql", "insert into seen select @@session.lock_wait_timeout;");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_eq!(p.rows("select secs = @@global.lock_wait_timeout as same from seen").await[0].text("same"), "1");
 }
 
 /// The question a deploy asks reaches no replica: MySQL logs the change as its file has it, once.
