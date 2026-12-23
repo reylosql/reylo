@@ -2529,10 +2529,15 @@ pub fn nesting(expr: &Expr, leaves: Option<&[DescribedColumn]>, is_array: &dyn F
         Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::TypedAs(inner, _) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => nesting(inner, leaves, is_array),
         // Converting an array element by element keeps its dimensions.
         Expr::Converted(c) => return nesting(&c.values, leaves, is_array),
-        // So does a cast to an array type. Of an array that collects a column's values it says
-        // nothing: the describe gives a domain over an array as that array, and each value of one is
-        // a single element of the cast's.
-        Expr::Every(operands, Ty::Is(ty)) if is_array(*ty) == Some(true) => operands.first().and_then(|array| nesting(array, leaves, is_array)).filter(|n| n.element.is_none()),
+        // So does a cast to an array type, and a cast written on an element keeps it an array.
+        // Without the leaf probe an element is an array only where the statement writes it as one:
+        // the describe gives a column of a domain over an array as that array, and each value of
+        // one is a single element of the cast's.
+        Expr::Every(operands, Ty::Is(ty)) if is_array(*ty) == Some(true) => operands.first().and_then(|array| {
+            let read = nesting(array, leaves, is_array)?;
+            let written = if leaves.is_some() { nesting(array, None, is_array) } else { Some(read) };
+            Some(Nesting { element: written.and_then(|n| n.element).map(|_| *ty), ..read })
+        }),
         Expr::Call(call) => match (call.fact(leaves), &call.claim) {
             (Some(_), Claim::Array(_)) => items_nesting(&call.args, leaves, is_array),
             _ => None,
