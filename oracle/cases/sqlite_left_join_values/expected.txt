@@ -1,0 +1,21 @@
+arithmetic.sql: at_most_one () -> { id: INTEGER, member: INTEGER }
+bare.sql: at_most_one () -> { id: INTEGER, member: INTEGER }
+by_case.sql: many () -> { id: INTEGER, member: INTEGER? }
+by_coalesce.sql: many () -> { id: INTEGER, member: INTEGER? }
+by_later_left_on.sql: many () -> { id: INTEGER, other: INTEGER }
+by_later_on.sql: many () -> { id: INTEGER, other: INTEGER }
+by_limit_one.sql: many () -> { id: INTEGER, tenant: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
+by_null_test.sql: many () -> { id: INTEGER, member: INTEGER? }
+by_one_row.sql: many () -> { id: INTEGER, tenant: int64? }
+by_partial_key.sql: many () -> { id: INTEGER, member: INTEGER? }
+distinct_value.sql: many () -> { team: int64 }
+grouped.sql: many () -> { id: INTEGER, n: int64 }
+grouped_full.sql: many () -> { id: INTEGER, n: int64 }
+in_view.sql: many () -> { id: INTEGER }
+left_fixed.sql: at_most_one () -> { id: INTEGER, other: INTEGER }
+left_fixed_param.sql: at_most_one (id: int64) -> { id: INTEGER, other: INTEGER? }
+member_key.sql: at_most_one () -> { team: INTEGER }
+own_on.sql: at_most_one () -> { id: INTEGER, member: INTEGER? }
+update_from.sql: at_most_one () -> { id: INTEGER }
+where_matches.sql: at_most_one () -> { id: INTEGER, member: INTEGER }
+where_not_null.sql: at_most_one () -> { id: INTEGER, member: INTEGER }
