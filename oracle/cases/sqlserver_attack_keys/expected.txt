@@ -35,6 +35,8 @@ trig_insert_select.sql: many () -> { n: int? }
 trig_update.sql: many (v: int?, id: int) -> { n: int? }
 tt_all.sql: many () -> { id: int, v: int }
 tt_asof.sql: many () -> { id: int, v: int }
+user_bracketed.sql: at_most_one () -> { id: int }
+user_function.sql: many () -> { id: int }
 view_fanout.sql: many (id: int) -> { id: int, v: int? }
 words_ab.sql: many () -> { id: int, w: varchar(≤10 bytes, windows-1252) }
 words_ae.sql: many () -> { id: int, w: varchar(≤10 bytes, windows-1252) }

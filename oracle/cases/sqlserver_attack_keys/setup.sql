@@ -46,6 +46,8 @@ create table odd (n int identity(1, 1) not null, [identitycol] int not null, [$i
 set identity_insert odd on;
 insert into odd (n, [identitycol], [$identity]) values (1, 1, 1), (1, 2, 2);
 set identity_insert odd off;
+create table logins (id int identity(1, 1) not null primary key, [user] nvarchar(20) not null constraint logins_user unique);
+insert into logins values (N'ada'), (N'grace');
 create table trig (
   id int not null primary key,
   v int null
