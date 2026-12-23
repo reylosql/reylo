@@ -23,7 +23,10 @@ distinct_reads_a_type.sql: many () -> { d: date?, id: int4? }
 domain_cast.sql: many () -> { v: int4? }
 field_by_no_row.sql: one () -> { v: text(¬NUL), w: text(¬NUL) }
 field_of_a_built_row.sql: one () -> { v: text(¬NUL)? }
+field_of_a_named_type.sql: one () -> { v: text(¬NUL)? }
 field_of_a_null_row.sql: one () -> { v: text(¬NUL)? }
+field_past_a_default.sql: many () -> { v: text(¬NUL)? }
+field_past_a_default_in_json.sql: one () -> { doc: jsonb { v: string? } }
 grouped_keeps_a_name.sql: many () -> { v: text(¬NUL)?, n: int8? }
 inout_column.sql: many () -> { id: int4, title: text(¬NUL) }
 key.sql: at_most_one (id: int4) -> { id: int4, name: text(¬NUL), note: text(¬NUL)? }
@@ -36,6 +39,7 @@ key_of_a_table.sql: at_most_one (id: int4) -> { id: int4, name: text(¬NUL) }
 key_or_all.sql: many () -> { id: int4, name: text(¬NUL) } key (id)
 key_per_row.sql: many () -> { title: text(¬NUL), name: text(¬NUL) }
 key_rounded.sql: many () -> { id: int8, name: text(¬NUL) } key (id)
+key_through_a_namesake.sql: at_most_one (id: int4) -> { id: int4, name: text(¬NUL) }
 key_twice.sql: at_most_one (a: int4, b: int4) -> { id: int4, name: text(¬NUL) }
 key_wider.sql: at_most_one (id: int8) -> { id: int4, name: text(¬NUL) }
 lateral.sql: many () -> { name: text(¬NUL), title: text(¬NUL), note: text(¬NUL)? }

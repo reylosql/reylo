@@ -1,7 +1,9 @@
 coin.sql: many () -> { id: int4 } key (id)
 defaulted.sql: many () -> { id: int4 } key (id)
 honest.sql: at_most_one () -> { id: int4 }
+honest_namesake.sql: at_most_one () -> { id: int4 }
 honest_nested.sql: at_most_one () -> { id: int4 }
+namesake.sql: many () -> { id: int4 } key (id)
 nested.sql: many () -> { id: int4 } key (id)
 operator.sql: many () -> { id: int4 } key (id)
 other_language.sql: at_most_one () -> { id: int4 }
