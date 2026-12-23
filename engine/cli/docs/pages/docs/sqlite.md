@@ -159,7 +159,7 @@ void
 
 **`CHECK` constraints**
 
-A `CHECK` constraint can make a column non-null ([Nullability](https://reylo.dev/docs/sqlite#nullability)), but doesn't narrow its type:
+A `text` column whose `CHECK` limits it to a list is the union of that list. A column under `collate nocase` or `collate rtrim` stays a `string`, since its check lets `'ADMIN'` or `'admin '` in:
 
 ```sql
 -- Schema
@@ -180,7 +180,7 @@ from members
 // Params
 void
 // Returns
-{ role: string }[]
+{ role: "admin" | "member" }[]
 ```
 
 ### Integers
@@ -566,6 +566,7 @@ A parameter accepts the same values `.run()` returns for its type. You can pass 
 | A `BIGINT`, `INT8` or `UNSIGNED BIG INT` column | `number` or `bigint` |
 | `REAL` | `number` |
 | `TEXT` | `string` |
+| A `TEXT` column a `CHECK` limits to a list | the union of the list, written into the column with no cast |
 | `BLOB` | `Uint8Array` |
 | `NUMERIC`, a `BOOLEAN` or `DATE` column's included | `number`, `string` or `boolean` |
 | A typed JSON parameter | what its schema admits |

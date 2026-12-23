@@ -496,7 +496,7 @@ MySQL validates every schema as draft 4, whatever its `$schema` says. So `const`
 
 ### Enums and sets
 
-An `ENUM` is the union of its labels, and a `SET` a JavaScript `Set` of them.
+An `ENUM` is the union of its labels, and a `SET` a JavaScript `Set` of them. A `varchar` column limited by `check (status in ('open', 'paid'))` stays a `string`, since MySQL lets `'OPEN'` past that check. Declare it `enum('open', 'paid')` to get the union.
 
 MySQL keeps a `SET`'s members once each, in the order the column declares them. A parameter written to a `SET` column, or compared with one, takes a `Set` too, or an array under [`js.codecs`](https://reylo.dev/docs/configuration#jscodecs). To send a `Set` as JSON, spread it into an array first, since JSON has no sets.
 
