@@ -66,14 +66,14 @@ const app = async (adapter: string) =>
 
 /** The most bytes each adapter's bundle of one query has, minified, and then gzipped, where a hundred or so are the difference between one zlib and another. */
 const BUDGET: Record<string, readonly [minified: number, gzipped: number]> = {
-  "better-sqlite3": [18500, 8100],
-  "bun-sql": [33500, 14100],
-  "bun-sqlite": [18500, 8100],
+  "better-sqlite3": [18600, 8100],
+  "bun-sql": [33600, 14100],
+  "bun-sqlite": [18600, 8100],
   "clickhouse": [40200, 15800],
   "d1": [21800, 9400],
   "drizzle": [16700, 7500],
-  "durable-objects": [19100, 8300],
-  "knex": [34100, 14000],
+  "durable-objects": [19100, 8400],
+  "knex": [34200, 14000],
   "kybersql": [20600, 8900],
   "libsql": [22500, 9700],
   "mariadb": [20100, 8800],
@@ -82,7 +82,7 @@ const BUDGET: Record<string, readonly [minified: number, gzipped: number]> = {
   "mysql2": [20000, 8800],
   "mysql2-hyperdrive": [22300, 9800],
   "neon": [16300, 7300],
-  "node-sqlite": [18500, 8100],
+  "node-sqlite": [18600, 8100],
   "pg": [20600, 8900],
   "pg-promise": [16800, 7500],
   "pglite": [16700, 7500],
@@ -92,7 +92,7 @@ const BUDGET: Record<string, readonly [minified: number, gzipped: number]> = {
   "sql.js": [17900, 7900],
   "sqlite": [21700, 9300],
   "sqlite-wasm": [18100, 7900],
-  "sqlite3": [21700, 9300],
+  "sqlite3": [21800, 9300],
   "turso": [23800, 10100],
   "watch": [6600, 3300],
 };

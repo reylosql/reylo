@@ -541,20 +541,23 @@ function syncMethods(kind: SyncKind, client: Client, level: SyncLevel): any {
  * What opens a transaction on SQLite: one that takes the write lock at once, waiting for it as long as
  * the connection waits for any. A plain `begin` takes it at the first write, and once the
  * transaction has read, SQLite refuses that write at once where another connection has written since.
+ * Inside a transaction, SQLite takes the lock for that one, then refuses the statement.
  */
 export const IMMEDIATE = "begin immediate";
-/** Whether `begin immediate` failed only since the file can't be written, on Turso's engine: SQLite opens a transaction that reads. */
-export const readsOnly = (error: unknown): boolean => /readonly/i.test(String((error as Error | undefined)?.message));
+const says = (error: unknown, what: RegExp): boolean => what.test(String((error as Error | undefined)?.message));
+/** Whether SQLite refused `IMMEDIATE` since the connection is in a transaction, which holds the write lock now. */
+export const isInside = (error: unknown): boolean => says(error, /within a transaction/);
+/** Whether Turso's engine refused it since the file can't be written, where SQLite opens a transaction that reads. */
+export const readsOnly = (error: unknown): boolean => says(error, /readonly/i);
 
-/** Opens a transaction on SQLite, or says the connection is in one already, which refuses another whatever its kind. */
+/** Opens a transaction on SQLite, or says the connection is in one already. */
 const opened = (say: (sql: string) => unknown): boolean => {
   try {
     say(IMMEDIATE);
     return true;
   } catch (error) {
-    if (!begun(() => say("begin"))) return false;
-    if (readsOnly(error)) return true;
-    say("rollback");
+    if (readsOnly(error)) return begun(() => say("begin"));
+    if (isInside(error)) return false;
     throw error;
   }
 };

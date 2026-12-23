@@ -1100,12 +1100,42 @@ for (const [name, subpath] of [...FILES, ["Turso", "turso"]] as const) {
       await (other.raw ? reylo(other).run(q.add, { id: 3, name: "joined" }) : reylo(other).transaction((tx: any) => tx.run(q.add, { id: 3, name: "joined" })));
       await file.say(other, "commit");
       await db.transaction((tx: any) => tx.run(q.add, { id: 4, name: "next" }));
+      // One opened inside a plain `begin` of the app's takes the lock for that one, or runs nothing either, and leaves the app its transaction. Turso's goes in with no question asked.
+      if (!client.raw && name !== "Turso") {
+        await file.say(client, "begin");
+        await file.say(other, "begin immediate");
+        assert.match((await failed(() => db.transaction(() => void (ran = true)))).message, locked);
+        assert.equal(ran, false);
+        await file.say(other, "rollback");
+        await db.transaction((tx: any) => tx.run(q.get, { id: 0 }));
+        assert.match((await failed(() => reylo(other).run(q.add, { id: 5, name: "other" }))).message, locked);
+        await file.say(client, "rollback");
+      }
       const reads = reylo(await file.connect(true));
       assert.deepEqual(await reads.transaction((tx: any) => tx.run(q.get, { id: 4 })), await db.run(q.get, { id: 4 }), "a file opened to be read alone, which Knex can't ask of sqlite3");
     } finally {
       await file.close();
     }
     if (name !== "Turso") assert.deepEqual(file.names(), ["z", "read, then written", "joined", "next"]);
+  });
+}
+
+for (const [name, subpath] of FILES) {
+  test(`${name}: a transaction leaves the foreign keys the connection defers to its commit`, async () => {
+    const { reylo } = await import(`../src/adapters/${subpath}.ts`);
+    const file = sharedFile(name), client = await file.connect(), db = reylo(client);
+    const write = (sql: string) => defineQuery({ dialect: "sqlite", sql, params: [], columns: [], cardinality: "none" });
+    try {
+      for (const sql of ["create table parent (id integer primary key)", "create table child (parent_id integer references parent)", "pragma foreign_keys = on", "pragma defer_foreign_keys = on"]) await file.say(client, sql);
+      await db.transaction((tx: any) => {
+        const child = tx.run(write("insert into child values (1)")), parent = () => tx.run(write("insert into parent values (1)"));
+        return child instanceof Promise ? child.then(parent) : parent();
+      });
+      // SQLite clears the setting as a transaction ends, so the next one holds each row to its key at once.
+      assert.match((await failed(() => db.transaction((tx: any) => tx.run(write("insert into child values (2)"))))).message, /FOREIGN KEY constraint failed/);
+    } finally {
+      await file.close();
+    }
   });
 }
 
