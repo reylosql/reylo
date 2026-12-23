@@ -1,15 +1,16 @@
-//! The columns a table's CHECKs hold to a value in the rows a SELECT keeps, on SQL Server
-//! ([`reylo_engine_core::implied`] has the rule every database shares).
+//! The columns a table's CHECKs hold to a value in the rows a SELECT keeps, on SQL Server, and the
+//! filtered indexes that hold every row a statement keeps ([`reylo_engine_core::implied`] has the
+//! rules every database shares).
 //!
-//! One reader takes a CHECK, as `sys.check_constraints` prints it (`([kind]<>'service' OR [name] IS
-//! NOT NULL)`), the WHERE and an inner join's ON to the same [`Condition`]. A literal reads only
+//! One reader takes a CHECK or an index's filter, as the catalog prints it (`([kind]<>'service' OR
+//! [name] IS NOT NULL)`), the WHERE and a join's ON to the same [`Condition`]. A literal reads only
 //! beside a column whose type compares with it as written: a string with a string, a whole number
 //! with an integer or a `bit`. SQL Server reads a date by the session's DATEFORMAT, and converts an
 //! integer beside a `real` to one, which holds fewer digits.
 
-use crate::cardinality::Keys;
+use crate::cardinality::{column_of, same_name, Column, Keys, Lookup};
 use crate::nulls::{filtered, item_expr, lone_select, parse_ref, strip};
-use reylo_engine_core::implied::{held, Condition};
+use reylo_engine_core::implied::{held, implied, Condition};
 use reylo_engine_core::literal::{canonical_number, Literal};
 use sqlparser::ast::{BinaryOperator, Expr, Ident, JoinConstraint, JoinOperator, Query, Select, Statement, TableFactor, UnaryOperator, Value};
 use std::collections::HashSet;
@@ -32,6 +33,36 @@ enum Compares {
 fn tells_apart(collation: &str) -> bool {
     let names = |languages: &[&str]| languages.iter().any(|language| collation.contains(language));
     !names(&["Hungarian", "Welsh", "Maori", "Mohawk", "SQL_Scandinavian"]) && !(collation.contains("_AI") && names(&["Swedish", "Estonian", "Frisian"]))
+}
+
+/// A column by its name in the catalog, with what its type compares with. None for a computed one,
+/// which a row may give two values.
+fn typed(column: &Column) -> Option<(String, Compares)> {
+    let compares = match column.ty.as_str() {
+        "char" | "varchar" | "nchar" | "nvarchar" if !column.collation.as_deref().is_some_and(tells_apart) => Compares::Neither,
+        "char" | "varchar" => Compares::Strings { unicode: false },
+        "nchar" | "nvarchar" => Compares::Strings { unicode: true },
+        "bit" | "tinyint" | "smallint" | "int" | "bigint" => Compares::Integers,
+        _ => Compares::Neither,
+    };
+    (!column.computed).then(|| (column.name.clone(), compares))
+}
+
+/// Whether each row of `table` that a lookup returns meets a unique index's `filter`, by its WHERE,
+/// its inner joins' ONs and, for the table a left join joins, that join's: a row it made one of NULLs
+/// is none of the table's. A column that equals anything holds a value, which is all
+/// `([code] IS NOT NULL)` asks.
+pub(crate) fn filter_met(filter: &str, table: usize, lookup: &Lookup, keys: &Keys) -> bool {
+    let named = |name: &str| typed(keys.columns.iter().find(|c| c.table == table && same_name(&c.name, name, Some(keys)))?);
+    let own = |e: &Expr, scope: usize| column_of(e, &lookup.tables[..scope], Some(keys)).filter(|(t, _)| *t == table).and_then(|(_, name)| named(name));
+    let tests = lookup.tests.iter().filter(|test| test.only.is_none_or(|only| only == table));
+    let equal = lookup.equal.iter().filter(|(t, _, _)| *t == table).filter_map(|(_, name, _)| named(name));
+    let facts: Vec<Condition> = tests.map(|test| condition(test.condition, &|e| own(e, test.scope))).chain(equal.map(|(name, _)| Condition::holds(name))).collect();
+    let of_index = |e: &Expr| match strip(e) {
+        Expr::Identifier(name) => named(&name.value),
+        _ => None,
+    };
+    implied(&condition(&parse_ref(filter), &of_index), &facts)
 }
 
 /// The name that qualifies the columns of a table a lone SELECT reads. It is a table of the session's
@@ -81,18 +112,8 @@ pub(crate) fn columns(statement: &Statement, refs: &[String], keys: &Keys) -> Ha
         let Some(item) = item(q, table).filter(|_| !definitions.is_empty()) else { continue };
         // A database whose collation tells case apart holds `Name` and `name` apart, so names compare
         // as written.
-        let typed = |name: &str| {
-            let column = keys.columns.iter().find(|c| c.table == place && c.name == name && !c.computed)?;
-            let compares = match column.ty.as_str() {
-                "char" | "varchar" | "nchar" | "nvarchar" if !column.collation.as_deref().is_some_and(tells_apart) => Compares::Neither,
-                "char" | "varchar" => Compares::Strings { unicode: false },
-                "nchar" | "nvarchar" => Compares::Strings { unicode: true },
-                "bit" | "tinyint" | "smallint" | "int" | "bigint" => Compares::Integers,
-                _ => Compares::Neither,
-            };
-            Some((name.to_string(), compares))
-        };
-        let column = |name: &Ident| typed(&name.value).filter(|_| crate::reads::names_column(name));
+        let named = |name: &str| typed(keys.columns.iter().find(|c| c.table == place && c.name == name)?);
+        let column = |name: &Ident| named(&name.value).filter(|_| crate::reads::names_column(name));
         // A name with no table is of the one that has a column of it: the server refuses it of two.
         let own = |e: &Expr| match strip(e) {
             Expr::Identifier(name) => column(name),

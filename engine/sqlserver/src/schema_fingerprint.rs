@@ -9,8 +9,8 @@
 //! procedure, trigger), synonym and sequence of the database that the server did not ship itself,
 //! a line: a column with its type, length, precision, scale, nullability, collation, identity,
 //! whether it is hidden and its default; an index with its key columns in order in its one line,
-//! whether each is included, and whether the index is unique, a primary key, filtered (by what) or
-//! disabled, and whether it ignores duplicate keys; a module by a hash of its definition; a synonym by what it
+//! whether each is included, and whether the index is unique, a primary key, filtered (and by what,
+//! which a login may not be let read), disabled or hypothetical, and whether it ignores duplicate keys; a module by a hash of its definition; a synonym by what it
 //! names; a sequence by its type; each reference a view, a function, a computed column, a
 //! constraint or a security policy makes, and whether the database it names exists,
 //! by what it names and what that resolves to; a trigger by its table (none for the database's DDL
@@ -43,6 +43,12 @@ mod tests {
     #[test]
     fn the_fingerprint_reads_what_the_engine_reads() {
         assert!(super::QUERY.contains(crate::cardinality::IGNORES_CASE));
+        // Every column of an index, too: a login that may not read a filter still sees there is one.
+        for query in [crate::cardinality::unique_keys(1).as_str(), crate::cardinality::IGNORES_DUPLICATES, crate::ids::KEYS] {
+            for column in query.split(|c: char| !(c.is_ascii_lowercase() || c == '_' || c == '.')).filter(|word| word.starts_with("i.") || word.starts_with("ic.")) {
+                assert!(super::QUERY.contains(column), "the engine reads {column}, which the fingerprint doesn't");
+            }
+        }
         // The describe procedures read the catalog the lines above cover.
         let described = ["sys.dm_exec_describe_first_result_set", "sys.sp_describe_undeclared_parameters"];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");

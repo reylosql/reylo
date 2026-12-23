@@ -756,9 +756,10 @@ No match is a key: ClickHouse enforces no unique key, and a table's primary key 
 Also a key match:
 
 - a join on the joined table's key
+- a unique index with a filter, when the query includes it
 - a `top 1`, `top (1)`, or `fetch next 1 rows only`
 
-A key column SQL Server converts to compare it, such as a `varchar` key compared with a number, gives `many`, and so does a filtered unique index or one SQL Server has disabled.
+A key column SQL Server converts to compare it, such as a `varchar` key compared with a number, gives `many`, and so does a unique index SQL Server has disabled.
 
 </Dialect>
 </DialectTabs>

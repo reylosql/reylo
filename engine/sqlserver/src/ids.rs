@@ -17,10 +17,10 @@ use sqlparser::ast::{BinaryOperator, Expr, FromTable, Ident, JoinConstraint, Joi
 /// or an invisible target cannot make another reference unambiguous. A column in both a primary
 /// and a foreign key is neither's. Only names in the current database are looked up by object id.
 /// `folds` is whether the database reads a name in either case ([`crate::cardinality::IGNORES_CASE`]).
-const KEYS: &str = "pk as (
-    select i.object_id, i.index_id, k.column_id
-    from sys.indexes i join sys.index_columns k on k.object_id = i.object_id and k.index_id = i.index_id
-    where i.is_primary_key = 1 and i.is_disabled = 0 and i.is_hypothetical = 0 and i.has_filter = 0 and k.key_ordinal = 1
+pub(crate) const KEYS: &str = "pk as (
+    select i.object_id, i.index_id, ic.column_id
+    from sys.indexes i join sys.index_columns ic on ic.object_id = i.object_id and ic.index_id = i.index_id
+    where i.is_primary_key = 1 and i.is_disabled = 0 and i.is_hypothetical = 0 and i.has_filter = 0 and ic.key_ordinal = 1
       and not exists (select 1 from sys.index_columns z where z.object_id = i.object_id and z.index_id = i.index_id and z.key_ordinal > 1)
 ), ids (slot, db, owner_schema, owner_table, col, ty, key_schema, key_table, key_name, folds) as (
 select t.slot, db_name(), object_schema_name(c.object_id), object_name(c.object_id), c.name, type_name(c.system_type_id),

@@ -313,6 +313,7 @@ left join orders o on o.user_id = u.id
 Reylo infers how many rows a query returns from its keys, aggregates, and `top`:
 
 - **A key**: `where id = @id` on a primary key or a unique key returns at most one row. It doesn't count when SQL Server converts the key to a type where two keys can be equal. Compared with a number, the `varchar` keys `'01'` and `'1'` both equal `1`. Compared with a `real`, the `int` keys `16777216` and `16777217` are equal too.
+- **A filtered unique index** counts when the query includes the index's filter, such as `deleted_at is null`. The filter can test for null, or use `=`, `<>`, or `in` with strings and whole numbers. When it's just `code is not null`, `where code = @code` is enough.
 - **A join on keys** returns at most one row: `where o.id = @id` finds the order, and `on u.id = o.user_id` its user. Inner and left joins count. The columns compared must share a type and a collation, or both be integers.
 - **A read of the past** with `for system_time as of` returns any number of rows, even by a key. Two transactions that overlap can leave two rows with the same key at one instant. Add `top 1` to get a row or `null`.
 - **A `top 1`**, `top (1)`, or `fetch next 1 rows only` returns at most one row.
@@ -568,7 +569,7 @@ What Reylo can't type or run on SQL Server yet, and what to do instead:
 | A connection your app sets to `read uncommitted`, which can read a row before SQL Server refuses it for breaking a `check`: a column read as non-null through the check can then be `NULL`. Reylo reads the setting, and `with (nolock)`, only where the query file has them | Keep the default isolation level, or declare the column `not null` |
 | A connection your app sets to `ansi_nulls off`, where `kind not in ('draft', 'sent')` also keeps the rows whose `kind` is `NULL`. A column read as non-null through that `where` can then be `NULL` | Leave `ansi_nulls` on, its default |
 | A connection your app sets to `concat_null_yields_null off`, which computes a computed column again. A unique key on one can then find two rows, and `.run()` throws | Leave `concat_null_yields_null` on, its default |
-| A key lookup that reads its row twice while another transaction moves it, most often `with (nolock)` or under `read uncommitted`: `.run()` then throws | Leave out `nolock`, and turn on `read_committed_snapshot` |
+| A key lookup that returns two rows because another transaction changes them during the read, and `.run()` then throws. It can read one row twice as it moves, most often `with (nolock)` or under `read uncommitted`. By a filtered unique index on a small table, it can also read a soft-deleted row and its replacement | Leave out `nolock` and turn on `read_committed_snapshot`, the default on Azure SQL Database, or add `top 1` to the query |
 | A batch that returns several result sets | A file for each result set |
 | A temporary table, which SQL Server describes in no batch | A table variable: `declare @t table (id int)` |
 | A cursor | A `select`, into a table variable where the batch reads the rows in steps |

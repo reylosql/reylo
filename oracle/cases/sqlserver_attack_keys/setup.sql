@@ -39,6 +39,15 @@ create table idk2 (
   v int null
 );
 create unique index idk2_id on idk2 (id) with (ignore_dup_key = on);
+-- A table a variable's name may be taken for, and columns the words for the identity one may be.
+create table [@v] (id int not null primary key);
+insert into [@v] values (1);
+create table odd (n int identity(1, 1) not null, [identitycol] int not null, [$identity] int not null, constraint odd_k unique ([identitycol]), constraint odd_d unique ([$identity]));
+set identity_insert odd on;
+insert into odd (n, [identitycol], [$identity]) values (1, 1, 1), (1, 2, 2);
+set identity_insert odd off;
+create table logins (id int identity(1, 1) not null primary key, [user] nvarchar(20) not null constraint logins_user unique);
+insert into logins values (N'ada'), (N'grace');
 create table trig (
   id int not null primary key,
   v int null
