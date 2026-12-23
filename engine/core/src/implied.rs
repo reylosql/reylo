@@ -1,5 +1,5 @@
 //! The columns a table's CHECKs hold to a value in the rows a statement reads: the rule every
-//! database shares.
+//! database shares. And the lists a CHECK keeps a column to ([`Condition::lists`]).
 //!
 //! A row passes a CHECK that is TRUE or NULL. So a column holds a value in every row for which the
 //! CHECK would be FALSE were it NULL: `name`, by `check (kind <> 'service' or name is not null)`,
@@ -116,6 +116,21 @@ impl Condition {
                 _ => None,
             }),
             Other => None,
+        }
+    }
+
+    /// The lists the condition keeps a column to, of a CHECK whose columns an engine names one of
+    /// alone: a test of the column, each of an AND, or one beside its own `is null` under an OR, which
+    /// only lets NULL through as well.
+    pub fn lists(&self) -> Vec<&[Literal]> {
+        match self {
+            OneOf(_, values) => vec![values],
+            All(of) => of.iter().flat_map(Condition::lists).collect(),
+            Any(of) => match of.as_slice() {
+                [Null(_), list] | [list, Null(_)] => list.lists(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
         }
     }
 
@@ -288,6 +303,17 @@ mod tests {
         }
         assert!(differ(&Literal::Number("1".into()), &Literal::Number("2".into())));
         assert!(!differ(&Literal::Number("1".into()), &Literal::Text("2".into())));
+    }
+
+    #[test]
+    fn a_check_keeps_a_column_to_each_list_it_tests() {
+        let status = is("status", &["open", "paid"]);
+        assert_eq!(status.lists(), [text(&["open", "paid"])]);
+        assert_eq!(Any(vec![null("status"), status.clone()]).lists(), [text(&["open", "paid"])]);
+        assert_eq!(All(vec![status.clone(), Other, is("status", &["paid"])]).lists(), [text(&["open", "paid"]), text(&["paid"])]);
+        for loose in [Any(vec![status.clone(), Other]), Condition::not(status.clone()), Condition::same((status, None), (Condition::holds("name"), None))] {
+            assert!(loose.lists().is_empty(), "{loose:?}");
+        }
     }
 
     #[test]
