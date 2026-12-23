@@ -913,25 +913,27 @@ impl Builder<'_> {
             // Under any other default it may be that default, of any shape, so it is one value the
             // build reads as it is.
             Some(NodeEnum::CoalesceExpr(c)) => {
-                let Some(first) = c.args.first() else { return Shape::Unknown };
+                // A NULL before `x` is no value, though its type may be the whole's where `x` is no JSON.
+                let Some(at) = c.args.iter().position(|a| !is_null_const(a)) else { return self.leaf(expr) };
+                let values = &c.args[at..];
                 // What the walks draft goes unread where the whole is one value.
                 let mark = self.mark();
-                let head = match (self.walk(first), &c.args[1..]) {
-                    (shape, []) => return shape,
+                let head = match (self.walk(&values[0]), &values[1..]) {
+                    (shape, []) if at == 0 => return shape,
                     (shape, _) if never_null(&shape) => return shape,
                     // A placeholder is the whole's type under a default that cannot widen it, and it
                     // resolves nullable. Under any other one the whole is no probe's to read, since a
                     // probe binds nothing: `coalesce($1::int, 1.5)` is a numeric.
-                    (shape @ Shape::Param(_), defaults) if defaults.iter().all(keeps_param_type) => return shape,
+                    (shape @ Shape::Param(_), defaults) if at == 0 && defaults.iter().all(keeps_param_type) => return shape,
                     // An `x` the build cannot explain leaves the whole unexplained too, and it
                     // costs no probe: one may aggregate in a way no probe without a GROUP BY takes.
-                    (Shape::Unknown, _) => {
+                    (Shape::Unknown, _) if at == 0 => {
                         self.rewind(mark);
                         return Shape::Unknown;
                     }
                     (shape, _) => shape,
                 };
-                if let Some(shape) = self.coalesced(&c.args, head) {
+                if let Some(shape) = self.coalesced(values, head) {
                     return shape;
                 }
                 self.rewind(mark);
@@ -1870,7 +1872,7 @@ fn is_constructor(expr: &Node, edited: bool) -> bool {
             OBJECT_FNS.contains(&name.as_str()) || json_aggregate(&name) || ROW_FNS.contains(&name.as_str()) || TUPLE_FNS.contains(&name.as_str()) || name == ARRAY_TO_JSON
         }
         Some(NodeEnum::JsonObjectConstructor(_) | NodeEnum::JsonArrayConstructor(_) | NodeEnum::JsonObjectAgg(_) | NodeEnum::JsonArrayAgg(_) | NodeEnum::JsonArrayQueryConstructor(_)) => true,
-        Some(NodeEnum::CoalesceExpr(c)) => c.args.first().is_some_and(|a| is_constructor(a, edited)),
+        Some(NodeEnum::CoalesceExpr(c)) => c.args.iter().find(|a| !is_null_const(a)).is_some_and(|a| is_constructor(a, edited)),
         Some(NodeEnum::TypeCast(t)) => casts_to_json(t) && t.arg.as_deref().is_some_and(|a| is_constructor(a, edited)),
         Some(NodeEnum::CaseExpr(c)) => case_arms(c, edited).is_some(),
         Some(NodeEnum::AExpr(a)) => edited && edits(a),
@@ -2982,10 +2984,11 @@ fn builds(shape: &Shape) -> bool {
 }
 
 /// Whether a shape is a value a choice may take ([`Shape::Choice`]): JSON the statement builds
-/// ([`builds`]), or a whole row's (`to_jsonb(u)`), NULL where it may be.
+/// ([`builds`]), or a whole row's (`to_jsonb(u)`), NULL where it may be, or a choice of either.
 fn alternative(shape: &Shape) -> bool {
     match shape {
         Shape::Row { .. } | Shape::RowOrValue { row: Some(_), .. } => true,
+        Shape::Choice { arms, .. } => arms.iter().all(alternative),
         Shape::Nullable(inner) => alternative(inner),
         shape => builds(shape),
     }
@@ -3450,6 +3453,14 @@ mod tests {
         let titles = "jsonb_object_agg(p.id, p.title)";
         assert!(matches!(first(&format!("SELECT coalesce({titles}, '{{}}') AS o FROM posts p")), Some(Shape::Record { non_null: true, .. })));
         assert!(matches!(first(&format!("SELECT coalesce({titles}, jsonb_build_object('none', true)) AS o FROM posts p")), Some(Shape::Choice { arms, .. }) if matches!(arms[..], [Shape::Record { .. }, Shape::Object { .. }])));
+        assert!(matches!(first(&format!("SELECT coalesce(NULL::jsonb, {found}, jsonb_build_object('id', u.id)) AS o FROM users u")), Some(Shape::Choice { arms, .. }) if arms.len() == 2));
+        assert!(matches!(first("SELECT coalesce(NULL, jsonb_agg(p.id)) AS o FROM posts p"), Some(Shape::Array { non_null: false, .. })));
+        // Before a value that is no JSON, its type is the whole's: `coalesce(NULL::numeric, id)` is a numeric.
+        let p = shapes("SELECT jsonb_build_object('n', coalesce(NULL::numeric, u.id)) AS o FROM users u");
+        assert_eq!(p.probes.iter().map(|q| q.sql.as_str()).collect::<Vec<_>>(), ["SELECT COALESCE(NULL::numeric, u.id) AS a0 FROM users u"]);
+        // A choice of whole rows is a value of another.
+        let rows = "coalesce((SELECT to_jsonb(p) FROM posts p WHERE p.author_id = u.id LIMIT 1), jsonb_build_object('miss', true))";
+        assert!(matches!(first(&format!("SELECT CASE WHEN u.id = 1 THEN {rows} ELSE jsonb_build_array(u.id) END AS o FROM users u")), Some(Shape::Choice { arms, .. }) if matches!(&arms[0], Shape::Choice { .. })));
         // A value the build cannot explain leaves the whole one value, with nothing the others drafted.
         let q = shapes(&format!("SELECT jsonb_build_object('d', coalesce({found}, u.doc)) AS o FROM users u"));
         assert!(matches!(&q.columns[0].1, Shape::Object { fields, .. } if fields[0].1 == Shape::Column { probe: 0, index: 0 }));

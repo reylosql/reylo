@@ -1191,6 +1191,22 @@ fn documents_within(t: &Ty) -> usize {
     }
 }
 
+/// The most values a document `json()` reads back through a query holds for its type to stand
+/// ([`Analyzer::parsed`]): one of more is any JSON. A WITH query that writes the one before it twice
+/// holds twice its values, so a chain of them would otherwise hold a number exponential in its text.
+const MAX_VALUES: usize = 1024;
+
+/// How many values a document of a type holds in its fields and items, at any depth.
+fn values_within(t: &Ty) -> usize {
+    match t {
+        Ty::Choice { options } => options.iter().map(values_within).sum(),
+        Ty::Object { fields } => fields.iter().map(|f| 1 + values_within(&f.ty)).sum(),
+        Ty::List { of, .. } => 1 + values_within(of),
+        Ty::Tuple { items } | Ty::Record { values: items } => items.iter().map(|(t, _)| 1 + values_within(t)).sum(),
+        _ => 0,
+    }
+}
+
 /// The documents several values are, where each builds one whose shape the statement says (an
 /// object, an array or a choice of them, never any JSON): one of them, each listed once and a
 /// choice's own options in its place, up to [`MAX_DOCUMENTS`], an empty array (`json_array()`)
@@ -2693,8 +2709,9 @@ impl Analyzer<'_> {
     /// The JSON `json()` reads in its argument, and whether it is never NULL: what a constructor
     /// builds, or a document whose text the argument is (a choice of them, a scalar subquery's, a
     /// subquery's column), which it marks as JSON again whether or not the value kept SQLite's subtype
-    /// ([`Analyzer::carry`]). None where it is a document a recursive WITH query reads of itself, which
-    /// each row could nest once more, so that no one type is every row's. Worked out once, as
+    /// ([`Analyzer::carry`]). None for one of too many values ([`MAX_VALUES`]), or where it is a document
+    /// a recursive WITH query reads of itself, which each row could nest once more, so that no one type
+    /// is every row's. Worked out once, as
     /// [`Analyzer::shape`] is: a chain of them reads each for its type and its nullability.
     fn parsed(&self, n: &Node, scope: &ScopeStack) -> Option<Fact> {
         let key = n as *const Node as usize;
@@ -2707,7 +2724,7 @@ impl Analyzer<'_> {
                 let around = self.own_document.replace(false);
                 let fact = self.type_of(n, scope);
                 let own = self.own_document.replace(around);
-                Some(fact).filter(|f| !own && is_built(&f.ty) && !matches!(f.ty, Ty::Json { .. }))
+                Some(fact).filter(|f| !own && is_built(&f.ty) && !matches!(f.ty, Ty::Json { .. }) && values_within(&f.ty) <= MAX_VALUES)
             }
         };
         self.parsed.borrow_mut().insert(key, fact.clone());
@@ -7962,6 +7979,10 @@ mod tests {
         }
         assert_eq!(json_typed("select json_object('d', v) as o from (select case when id > 1 then json_object('a', 1) else json_array(id) end as v from users)"), "o: { d: unknown }");
         assert_eq!(json_typed("select json_object('d', json(v)) as o from (select case when id > 1 then json_object('a', 1) else json_array(id) end as v from users)"), "o: { d: [number] | { a: number } }");
+        // A chain of queries that each write the one before twice is typed to a size its text bounds.
+        let doubled = |k: usize| format!("with q0(v) as materialized (select json_array(1)), {} select v from q{k}", (1..=k).map(|i| format!("q{i}(v) as materialized (select json_array(json(v), json(v)) from q{})", i - 1)).collect::<Vec<_>>().join(", "));
+        assert_eq!(json_typed(&doubled(2)), "v: [[[number], [number]], [[number], [number]]]");
+        assert!(json_typed(&doubled(12)).len() < 20_000);
         // A recursive query's own document, which each row may nest once more, is any JSON through `json()`.
         assert_eq!(
             json_typed("with recursive r (n, doc) as (select 1, json_object('n', 1) union all select n + 1, iif(n % 2 = 1, json_array(n, json(doc)), json_object('n', n, 'one', json(iif(n > 2, json_array(n), json_object('m', n))))) from r where n < 6) select doc from r"),

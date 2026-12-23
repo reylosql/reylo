@@ -25,6 +25,7 @@ if_one_branch.sql: many () -> { doc: json { id: int32, price: number(decimal) }?
 ifnull_objects.sql: many () -> { doc: json [int32, string] | { v: int32 } }
 in_arrayagg.sql: one () -> { doc: json ([int32, string?] | { id: int32 })[]? }
 json_null_branch.sql: many () -> { doc: json? }
+leading_null.sql: many () -> { leading_null: json [string] | { yes: int32 }, sure: json { v: { cost: number(decimal) } | { other: int32 }, w: [int32] } }
 nested_choice.sql: many () -> { doc: json [string] | { a: int32 } | {} }
 nested_in_object.sql: many () -> { doc: json { label: string, pair: [int32, number(decimal)] | { tag: string } } }
 nested_text.sql: many () -> { doc: json { d: string? } }

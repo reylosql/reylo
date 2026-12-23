@@ -854,12 +854,14 @@ impl Builder<'_> {
                     // is whatever is bound, and `cast('x' as date)` is NULL. Where every other argument
                     // builds JSON too, it is the first of them that is not NULL ([`Builder::coalesced`]).
                     "coalesce" | "ifnull" => {
-                        let Some((first, rest)) = args.split_first() else { return self.leaf(e) };
+                        // A NULL before the first value is no value.
+                        let nulls = args.iter().take_while(|a| is_null(a)).count();
+                        let Some((first, rest)) = args[nulls..].split_first() else { return self.leaf(e) };
                         let Some(kind) = core(first) else { return self.leaf(e) };
-                        // A first value that is a constructor only for the choices in it leaves the
-                        // whole one value, as any other first value does, unless they build, and
-                        // where it may be NULL, unless what follows it builds too.
-                        let by_choice = kind == Core::Choice;
+                        // A first value that is a constructor only for the choices in it, or after a
+                        // NULL, leaves the whole one value, as any other first value does, unless it
+                        // builds, and where it may be NULL, unless what follows it builds too.
+                        let by_choice = kind == Core::Choice || nulls > 0;
                         let reads = self.branches_read(e);
                         let found = self.attempt(|b| {
                             let shape = b.walk_as(first, reads);
@@ -872,8 +874,10 @@ impl Builder<'_> {
                             if rest.iter().all(|a| is_empty(&shape, a)) {
                                 return Some(Ok(filled(shape)));
                             }
-                            if builds(&shape) && !never_null(&shape) {
-                                return b.coalesced(&shape, rest, reads).map(Ok).or_else(|| (!by_choice).then_some(Err(shape)));
+                            // Never NULL, it is the value whatever follows it, still JSON where that is too.
+                            if builds(&shape) {
+                                let lone = never_null(&shape) || !by_choice;
+                                return b.coalesced(&shape, rest, reads).map(Ok).or_else(|| lone.then_some(Err(shape)));
                             }
                             Some(Err(shape))
                         });
@@ -1158,9 +1162,8 @@ impl Builder<'_> {
         Some(if or_null { force_nullable(shape) } else { shape })
     }
 
-    /// `coalesce(x, …)` where `x`, `first`, builds JSON and may be NULL: the first of its values that
-    /// is not NULL, where every other value builds JSON too, each walked once in a probe of the
-    /// choice's own. A NULL value is none of them. One never NULL is the last it may take, and an
+    /// `coalesce(x, …)` where `x`, `first`, builds JSON: the first of its values that is not NULL,
+    /// where every other value builds JSON too, each walked once in a probe of the choice's own. A NULL value is none of them. One never NULL is the last it may take, and an
     /// empty value of an aggregate's own kind after it is that aggregate where it is NULL
     /// ([`is_empty`]); MySQL types the whole by those after them all the same, so each must build
     /// too, and is walked for that alone. `None` where a value builds none, with nothing drafted.
@@ -1169,15 +1172,15 @@ impl Builder<'_> {
         let shape = self.attempt(|b| {
             let mut arms = vec![first.clone()];
             let mut values = values.iter().copied().filter(|v| !is_null(v));
-            for value in values.by_ref() {
+            let mut reached = never_null(first);
+            while !reached {
+                let Some(value) = values.next() else { break };
                 let last = arms.last_mut().expect("the first value");
                 if is_empty(last, value) {
                     *last = filled(std::mem::replace(last, Shape::Unknown));
                     // A key of a query that groups WITH ROLLUP may be NULL itself ([`Builder::walk`]).
-                    if b.rolled_up() {
-                        continue;
-                    }
-                    break;
+                    reached = !b.rolled_up();
+                    continue;
                 }
                 let shape = match empty_value(value) {
                     Some(empty) if b.rolled_up() => force_nullable(empty),
@@ -1187,11 +1190,8 @@ impl Builder<'_> {
                 if !builds(&shape) {
                     return None;
                 }
-                let last = never_null(&shape);
+                reached = never_null(&shape);
                 arms.push(shape);
-                if last {
-                    break;
-                }
             }
             let mark = b.mark();
             let typed = values.all(|v| empty_value(v).is_some() || builds(&b.walk_as(v, reads)));
@@ -1451,7 +1451,7 @@ fn core(e: &Expr) -> Option<Core> {
         Expr::Function(f) => match name(f).as_str() {
             "json_object" | "json_arrayagg" | "json_objectagg" => Some(Core::Constructor),
             "json_array" => Some(Core::Tuple),
-            "coalesce" | "ifnull" => args(f).and_then(|a| a.first().copied()).and_then(core),
+            "coalesce" | "ifnull" => args(f).and_then(|a| a.into_iter().find(|a| !is_null(a))).and_then(core),
             "if" => branches(e).map(|_| Core::Choice),
             _ => None,
         },
@@ -2209,6 +2209,15 @@ mod tests {
             assert!(matches!(first(&format!("select coalesce({titles}, null, {empty}) as o from users u")), Some(Shape::Record { non_null: true, .. })), "{empty}");
         }
         assert!(matches!(first(&format!("select coalesce({titles}, json_array()) as o from users u")), Some(Shape::Choice { arms, .. }) if matches!(arms[..], [Shape::Record { .. }, Shape::Tuple { non_null: true, .. }])));
+        // A NULL before the first value is no value.
+        assert_eq!(choice(&format!("select coalesce(null, {found}, json_object('id', u.id)) as o from users u")), (2, true));
+        assert_eq!(first("select ifnull(null, json_object('id', u.id)) as o from users u"), first("select json_object('id', u.id) as o from users u"));
+        // One never NULL is the value whatever JSON follows it, inside a document too, which needs no
+        // probe of the whole, and so is one of another choice.
+        let sure = "ifnull(json_object('cost', u.n), json_object())";
+        let p = planned(&format!("select json_object('v', case when u.id > 1 then {sure} else json_object('other', u.id) end, 'w', {sure}) as o from users u"));
+        assert!(matches!(&p.columns[0].1, Shape::Object { fields, .. } if matches!((&fields[0].1, &fields[1].1), (Shape::Choice { arms, .. }, Shape::Object { non_null: true, .. }) if arms.len() == 2)), "{:?}", p.columns);
+        assert!(p.probes.iter().all(|q| !q.sql.to_lowercase().contains("ifnull")), "{:?}", p.probes);
         // A value that builds none leaves the whole unexplained, with nothing the ones after the first
         // drafted.
         let field = |sql: &str| {
