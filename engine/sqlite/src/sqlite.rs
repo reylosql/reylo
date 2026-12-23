@@ -4077,11 +4077,27 @@ impl Analyzer<'_> {
         let terms = conjuncts(sel.where_.as_ref());
         let keys: Vec<Vec<&Vec<String>>> = sel.from.iter().map(|f| self.item_keys(f, &sel.from, &terms)).collect();
         let varies = self.varying_items(sel);
+        let seeded = done.clone();
+        // Which items stand in every row: no LEFT JOIN's right side, but where a term rejects its NULLs.
+        let present: Vec<bool> = sel.from.iter().map(|f| !f.outer || terms.iter().any(|t| filters(t, &sel.from) && strict_all(t, self.extras).iter().any(|x| x.op == "column" && x.cursor == f.cursor))).collect();
         loop {
             let mut changed = false;
             // A determined item's columns are one value each for pinning another item, but for one
             // whose statement SQLite may run again for each row it meets ([`Self::varying_items`]).
-            let steady: Vec<bool> = done.iter().zip(&varies).map(|(d, v)| *d && !v).collect();
+            let mut steady: Vec<Fixed> = Vec::with_capacity(n);
+            for (i, f) in sel.from.iter().enumerate() {
+                // An ON that reads fixed values alone finds the item's row beside every row before it,
+                // or beside none.
+                let alike = |t: &Node| !self.calls_volatile(t) && cursors(t).is_some_and(|read| read.iter().all(|c| *c == f.cursor || index.get(c).is_none_or(|i| steady.get(*i) == Some(&Fixed::Yes))));
+                let fixed = if !done[i] || varies[i] {
+                    Fixed::No
+                } else if constant || seeded[i] || present[i] || terms.iter().filter(|t| own_outer(t, f)).all(|t| alike(t)) {
+                    Fixed::Yes
+                } else {
+                    Fixed::OrNull
+                };
+                steady.push(fixed);
+            }
             for i in 0..n {
                 if done[i] {
                     continue;
@@ -4126,18 +4142,18 @@ impl Analyzer<'_> {
     }
 
     /// Whether some one of `keys`, of the table read through `cursor`, has every column equated by
-    /// one of `terms` to a value: one that reads no column of this FROM's undetermined items (a
-    /// column of a determined item is one value, and so is an enclosing query's), calls nothing
-    /// that changes from row to row, and carries no COLLATE.
-    fn key_pinned(&self, keys: &[&Vec<String>], cursor: i64, terms: &[&Node], done: &[bool], index: &HashMap<i64, usize>) -> bool {
-        let pins: Vec<&str> = terms.iter().flat_map(|t| self.pins(t, cursor, done, index)).collect();
+    /// one of `terms` to a value: one that reads of this FROM only `fixed` items' columns
+    /// ([`Self::pinned_columns`]; an enclosing query's column is one value), calls nothing that
+    /// changes from row to row, and carries no COLLATE.
+    fn key_pinned(&self, keys: &[&Vec<String>], cursor: i64, terms: &[&Node], fixed: &[Fixed], index: &HashMap<i64, usize>) -> bool {
+        let pins: Vec<&str> = terms.iter().flat_map(|t| self.pins(t, cursor, fixed, index)).collect();
         keys.iter().any(|key| !key.is_empty() && key.iter().all(|c| pins.iter().any(|p| p.eq_ignore_ascii_case(c))))
     }
 
     /// Whether `terms` equate every column of one of `keys` (output positions of the subquery read
     /// through `cursor`) to a value, as [`Self::key_pinned`] equates a table's.
-    fn derived_pinned(&self, keys: &[Vec<i64>], cursor: i64, terms: &[&Node], done: &[bool], index: &HashMap<i64, usize>) -> bool {
-        let pinned: Vec<i64> = terms.iter().flat_map(|t| self.pinned_columns(t, cursor, done, index)).map(|c| c.index).collect();
+    fn derived_pinned(&self, keys: &[Vec<i64>], cursor: i64, terms: &[&Node], fixed: &[Fixed], index: &HashMap<i64, usize>) -> bool {
+        let pinned: Vec<i64> = terms.iter().flat_map(|t| self.pinned_columns(t, cursor, fixed, index)).map(|c| c.index).collect();
         keys.iter().any(|key| !key.is_empty() && key.iter().all(|p| pinned.contains(p)))
     }
 
@@ -4206,7 +4222,7 @@ impl Analyzer<'_> {
                 // A key column the select list leaves out still counts where the WHERE pins it to
                 // one value.
                 let fixed = |c: &str| {
-                    let none = vec![false; n];
+                    let none = vec![Fixed::No; n];
                     terms.iter().filter(|t| !t.outer_on).any(|t| self.pins(t, f.cursor, &none, &index).iter().any(|name| name.eq_ignore_ascii_case(c)))
                 };
                 for key in self.item_keys(f, &sel.from, &terms).into_iter().filter(|k| !k.is_empty()) {
@@ -4265,14 +4281,18 @@ impl Analyzer<'_> {
     }
 
     /// The columns of `cursor` a term equates to a value ([`Self::pinned_columns`]), by name.
-    fn pins<'n>(&self, t: &'n Node, cursor: i64, done: &[bool], index: &HashMap<i64, usize>) -> Vec<&'n str> {
-        self.pinned_columns(t, cursor, done, index).into_iter().filter_map(|col| col.column.as_deref()).collect()
+    fn pins<'n>(&self, t: &'n Node, cursor: i64, fixed: &[Fixed], index: &HashMap<i64, usize>) -> Vec<&'n str> {
+        self.pinned_columns(t, cursor, fixed, index).into_iter().filter_map(|col| col.column.as_deref()).collect()
     }
 
     /// The columns of `cursor` a term equates to a value ([`Self::holds_to_one_value`]), where the
-    /// value reads no column of `cursor` and of this FROM only `done` items' (through `index`).
-    fn pinned_columns<'n>(&self, t: &'n Node, cursor: i64, done: &[bool], index: &HashMap<i64, usize>) -> Vec<&'n Node> {
-        let read = |other: &Node| other.select.is_none() && cursors(other).is_some_and(|read| read.iter().all(|c| *c != cursor && index.get(c).is_none_or(|i| done[*i])));
+    /// value reads no column of `cursor` and of this FROM only `fixed` items' (through `index`). Of an
+    /// item that is a row of NULLs in some rows, the value must be NULL there, which equals nothing:
+    /// `m.tenant` is, and `coalesce(m.tenant, 1)` is a second value.
+    fn pinned_columns<'n>(&self, t: &'n Node, cursor: i64, fixed: &[Fixed], index: &HashMap<i64, usize>) -> Vec<&'n Node> {
+        let null_of = |other: &Node, c: i64| answering(other, self.extras).iter().any(|x| x.op == "column" && x.cursor == c);
+        let one = |other: &Node, c: i64| c != cursor && index.get(&c).is_none_or(|i| fixed[*i] == Fixed::Yes || fixed[*i] == Fixed::OrNull && null_of(other, c));
+        let read = |other: &Node| other.select.is_none() && cursors(other).is_some_and(|read| read.iter().all(|c| one(other, *c)));
         compared(t).into_iter().filter(|(col, _, _)| col.op == "column" && col.cursor == cursor).filter(|(col, value, collation)| self.holds_to_one_value(col, value, collation, &read)).map(|(col, _, _)| col).collect()
     }
 
@@ -4306,19 +4326,18 @@ impl Analyzer<'_> {
     fn pinned(&self, sel: &Sel, e: &Node, constant: &[bool]) -> bool {
         let index: HashMap<i64, usize> = sel.from.iter().enumerate().map(|(i, f)| (f.cursor, i)).collect();
         let varies = self.varying_items(sel);
-        let constant: Vec<bool> = constant.iter().zip(&varies).map(|(c, v)| *c && !v).collect();
-        let constant = constant.as_slice();
+        let constant: Vec<Fixed> = constant.iter().zip(&varies).map(|(c, v)| if *c && !v { Fixed::Yes } else { Fixed::No }).collect();
         if e.op == "column" {
             // A varying item's column is no one value, a WHERE's equality with it included: a
             // flattened subquery computes it again in the WHERE and in the select list.
             if index.get(&e.cursor).is_some_and(|i| varies[*i]) {
                 return false;
             }
-            if index.get(&e.cursor).is_some_and(|i| constant[*i]) {
+            if index.get(&e.cursor).is_some_and(|i| constant[*i] == Fixed::Yes) {
                 return true;
             }
             let terms = conjuncts(sel.where_.as_ref());
-            return terms.iter().filter(|t| filters(t, &sel.from)).flat_map(|t| self.pins(t, e.cursor, constant, &index)).any(|c| e.column.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(c)));
+            return terms.iter().filter(|t| filters(t, &sel.from)).flat_map(|t| self.pins(t, e.cursor, &constant, &index)).any(|c| e.column.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(c)));
         }
         e.select.is_none() && !self.calls_volatile(e) && cursors(e).is_some_and(|read| read.iter().all(|c| !index.contains_key(c)))
     }
@@ -4798,6 +4817,17 @@ fn conjuncts(n: Option<&Node>) -> Vec<&Node> {
         }
     }
     out
+}
+
+/// What a determined item of a FROM is to a value that reads it.
+#[derive(Clone, Copy, PartialEq)]
+enum Fixed {
+    /// Not determined, or not one value each time it is read.
+    No,
+    /// One row, and a row of NULLs beside those rows of a LEFT JOIN's left side its ON finds none for.
+    OrNull,
+    /// The same row, or the same row of NULLs, in every row.
+    Yes,
 }
 
 /// Whether a WHERE's term is TRUE of every row a SELECT of `from` returns: one of an outer join's ON
@@ -6839,6 +6869,23 @@ mod tests {
             ("select t.tenant from teams t join members m on t.tenant = 1 full join teams u on u.id = t.id group by t.tenant", "many"),
             ("select m.id from teams t join members m on m.tenant = t.tenant right join teams u on u.id = t.id where m.id = :id group by m.id", "at_most_one"),
             ("select t.id from teams t right join teams u on u.id = t.tenant join members m on t.id = 1 group by t.id", "at_most_one"),
+            // A LEFT JOIN's right side is a row in some rows and NULLs in others: a value of it pins a
+            // table only where it is NULL with it, which equals nothing.
+            ("select t.id from teams t left join members m on m.tenant = t.id and m.id = 1 where t.id = coalesce(m.active, 1)", "many"),
+            ("select t.id from teams t left join members m on m.tenant = t.id and m.email = 'x' and m.tenant = 2 and m.deleted_at is null where t.id = coalesce(m.active, 1)", "many"),
+            ("select t.id from teams t left join members m on m.tenant = t.id and m.id = 1 where t.id = case when m.active is null then 1 else m.active end", "many"),
+            ("select t.id from teams t left join (select id, tenant from members limit 1) m on m.tenant = t.id where t.id = ifnull(m.id, 1)", "many"),
+            ("select u.id from teams t left join members m on m.tenant = t.id and m.id = 1 join teams u on u.id = coalesce(m.active, 1) where t.id = u.id", "many"),
+            ("select t.id, u.id as other from teams t left join members m on m.tenant = t.id and m.id = 1 left join teams u on u.id = coalesce(m.active, 1) where t.id = u.tenant", "many"),
+            ("select t.id from teams t left join members m on m.tenant = t.id and m.id = 1 where t.id = m.active", "at_most_one"),
+            ("select t.id from teams t left join members m on m.tenant = t.id and m.id = 1 where t.id = m.active + 1", "at_most_one"),
+            // Where its ON reads only fixed values, or a term rejects its NULLs, it is one or the other.
+            ("select t.id, u.id as other from teams t left join members m on m.tenant = t.id and m.id = 1 join teams u on u.id = coalesce(m.active, 1) where t.id = 1", "at_most_one"),
+            ("select t.id from teams t left join members m on m.id = 1 where t.id = coalesce(m.active, 1)", "at_most_one"),
+            ("select t.id from teams t left join members m on m.id = 1 and random() > 0 where t.id = coalesce(m.active, 1)", "many"),
+            ("select t.id from teams t left join members m on m.tenant = t.id where m.id = 1 and t.id = coalesce(m.active, 1)", "at_most_one"),
+            ("select t.id from teams t left join members m on m.tenant = t.id and m.id = 1 where t.id = coalesce(m.active, 1) and m.notes is not null", "at_most_one"),
+            ("select team from (select t.id as team, m.id as member from teams t left join members m on m.tenant = t.id where t.id = coalesce(m.active, 1)) where member = 1", "at_most_one"),
             // Writes.
             ("update members set notes = :n where tenant = :t and email = :e and deleted_at is null returning id", "at_most_one"),
             ("update members set notes = :n where tenant = :t and email = :e returning id", "many"),
