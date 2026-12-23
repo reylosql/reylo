@@ -12,6 +12,8 @@ derived_outside.sql: many () -> { id: INTEGER }
 grants_compound.sql: at_most_one () -> { scope: TEXT(string(UTF-8, ill-formed) | bytes) }
 grants_dropped.sql: many () -> { scope: TEXT(string(UTF-8, ill-formed) | bytes) }
 handle_nocase.sql: many () -> { id: INTEGER }
+join_after_right.sql: at_most_one () -> { id: INTEGER? }
+join_before_full_column.sql: many () -> { tenant: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
 join_before_full_id.sql: many () -> { id: INTEGER? }
 join_before_right.sql: many () -> { id: INTEGER? }
 join_before_right_id.sql: many () -> { id: INTEGER? }
