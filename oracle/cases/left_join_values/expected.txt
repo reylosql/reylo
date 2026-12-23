@@ -1,10 +1,14 @@
 arithmetic.sql: at_most_one () -> { id: int4, member: int4 }
 bare.sql: at_most_one () -> { id: int4, member: int4 }
+by_bare_name.sql: many () -> { team: int4, member: int4? } key (team)
 by_case.sql: many () -> { id: int4, member: int4? } key (id)
 by_coalesce.sql: many () -> { id: int4, member: int4? } key (id)
+by_function.sql: many () -> { id: int4, member: int4? } key (id)
 by_group_of_two.sql: many () -> { id: int4, note: int4? } key (id)
 by_later_left_on.sql: many () -> { id: int4, other: int4 } key (id), (other)
 by_later_on.sql: many () -> { id: int4, other: int4 } key (id), (other)
+by_lateral.sql: many () -> { id: int4, member: int4? } key (id)
+by_lateral_of_another.sql: many () -> { id: int4, member: int4? } key (id)
 by_limit_one.sql: many () -> { id: int4, tenant: int4? } key (id)
 by_null_test.sql: many () -> { id: int4, member: int4? } key (id)
 by_one_row.sql: many () -> { id: int4, tenant: int4? } key (id)
@@ -18,14 +22,23 @@ current_plan_listed.sql: at_most_one () -> { id: int4, name: text(¬NUL) }
 current_plan_using.sql: many () -> { id: int4, name: text(¬NUL) }
 current_plan_view.sql: at_most_one () -> { name: text(¬NUL)? }
 current_plans.sql: many () -> { id: int4, name: text(¬NUL) } key (id)
+distinct_checked.sql: many () -> { tag: int4? } key (tag)
 grouped.sql: many () -> { id: int4, n: int8 } key (id)
+grouped_by_checked.sql: many () -> { id: int4? } key (id)
+grouped_by_null_key.sql: many () -> { id: int4? } key (id)
+grouped_by_pinned.sql: at_most_one () -> { id: int4 }
 grouped_full.sql: many () -> { id: int4, n: int8 }
 in_view.sql: many () -> { id: int4 } key (id)
+joined_later.sql: at_most_one () -> { id: int4, name: text(¬NUL) }
+latest_plan.sql: many () -> { id: int4, name: text(¬NUL) }
 left_fixed.sql: at_most_one () -> { id: int4, other: int4 }
 left_fixed_group.sql: at_most_one () -> { id: int4, other: int4 }
+left_fixed_lateral.sql: at_most_one () -> { id: int4, other: int4 }
 left_fixed_param.sql: at_most_one (1: int4) -> { id: int4, other: int4? }
 member_key.sql: at_most_one () -> { team: int4 }
+nullif_of_member.sql: at_most_one () -> { id: int4, member: int4? }
 own_on.sql: at_most_one () -> { id: int4, member: int4? }
 update_from.sql: at_most_one () -> { id: int4 }
 where_matches.sql: at_most_one () -> { id: int4, member: int4 }
+where_matches_group.sql: at_most_one () -> { id: int4, member: int4? }
 where_not_null.sql: at_most_one () -> { id: int4, member: int4 }
