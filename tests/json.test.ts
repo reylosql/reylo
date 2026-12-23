@@ -494,7 +494,7 @@ test("Postgres: a key a statement leaves out where its value is null is typed as
     assert.equal(row("count.sql"), "export type Row = { doc: { qty?: number } };");
     assert.equal(row("fill.sql"), 'export type Row = { id: Id<number, "public.amounts.id">; before: { id: number; note?: string }[] };');
     assert.equal(row("apart.sql"), "export type Row = { doc: { cost?: string; note?: string } | { kept: string | null } };");
-    assert.equal(row("mixed.sql"), "export type Row = { doc: { n?: number } | { n?: number; cost?: number } };");
+    assert.equal(row("mixed.sql"), 'export type Row = { doc: { n?: number | "NaN" } | { n?: number | "NaN" | "Infinity" | "-Infinity"; cost?: number | "NaN" } };');
     await closeSessions();
     const read = Object.fromEntries(await Promise.all(Object.entries(statements).map(async ([file, sql]) => [file, await built(root, file.replace(".sql", ""), sql)] as const)));
     for (const db of [own.sql, client]) {
