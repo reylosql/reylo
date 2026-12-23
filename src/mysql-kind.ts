@@ -58,10 +58,10 @@ export const beginOrNest = (say: Say): Around => async (c, f, gone) => {
   return between((sql) => say(c, sql), nested ? savepoint() : TRANSACTION, () => f(c), gone, nested ? undefined : () => {});
 };
 
-const onMysql2: Say = (c, sql) => promised(c).query(sql);
+export const onMysql2: Say = (c, sql) => promised(c).query(sql);
 /** The adapter's kind on a mysql2 pool or connection, whose statements `driver` runs. A promise wrapper holds its connection, and the callback API makes a new wrapper each time it is asked for one. */
 export const mysql2Kind = (driver: Driver): Kind => ({ ...mysql(onMysql2), driver, pool: isPool, connection: (c) => c.connection ?? c, begin: mysqlTransaction(onMysql2, isPool, (c) => promised(c).getConnection()) });
 
-const onMariadb: Say = (c, sql) => answer((done) => c.query(sql, undefined, done));
+export const onMariadb: Say = (c, sql) => answer((done) => c.query(sql, undefined, done));
 /** The same on a mariadb pool or connection. */
 export const mariadbKind = (driver: Driver): Kind => ({ ...mysql(onMariadb), driver, pool: isPool, begin: mysqlTransaction(onMariadb, isPool, (c) => answer((done) => c.getConnection(done))) });

@@ -2,12 +2,12 @@
 import { adapt, type Kind } from "../adapter.ts";
 import type { AsyncTransaction } from "../adapter-types.ts";
 import { sqlite3 as driver } from "../drivers-sqlite.ts";
-import { sqlite } from "../sqlite-kind.ts";
+import { onSqlite3, sqlite } from "../sqlite-kind.ts";
 
 /** The `sqlite3` package's Database. */
 export type Client = { all(sql: string, ...args: any[]): unknown; each(sql: string, ...args: any[]): unknown; exec(sql: string, callback?: any): unknown; getDatabaseInstance?: never };
 
-const kind: Kind = { ...sqlite((c, sql) => new Promise<void>((resolve, reject) => c.exec(sql, (error: Error | null) => (error ? reject(error) : resolve())))), driver };
+const kind: Kind = { ...sqlite(onSqlite3), driver };
 
 /** Reylo on a `sqlite3` database. */
 export interface Reylo extends AsyncTransaction<"sqlite"> {}

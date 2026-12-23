@@ -4,6 +4,8 @@ import type { AnyClient } from "./definition.ts";
 import { readSqliteError } from "./query-error.ts";
 
 type Say = (c: AnyClient, sql: string) => PromiseLike<unknown>;
+/** A statement on the sqlite3 package's database, which answers through callbacks. */
+export const onSqlite3: Say = (c, sql) => new Promise<void>((resolve, reject) => c.exec(sql, (error: Error | null) => (error ? reject(error) : resolve())));
 
 /** Whether SQLite took a `begin`, which it refuses inside a transaction, the app's own included. */
 const begun = async (say: Say, c: AnyClient) => {

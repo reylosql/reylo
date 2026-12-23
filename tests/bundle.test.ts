@@ -73,7 +73,7 @@ const BUDGET: Record<string, readonly [minified: number, gzipped: number]> = {
   "d1": [21800, 9400],
   "drizzle": [16700, 7500],
   "durable-objects": [19100, 8400],
-  "knex": [34200, 14000],
+  "knex": [34400, 14100],
   "kybersql": [20600, 8900],
   "libsql": [22500, 9700],
   "mariadb": [20100, 8800],
@@ -92,7 +92,7 @@ const BUDGET: Record<string, readonly [minified: number, gzipped: number]> = {
   "sql.js": [17900, 7900],
   "sqlite": [21700, 9300],
   "sqlite-wasm": [18100, 7900],
-  "sqlite3": [21800, 9300],
+  "sqlite3": [21800, 9400],
   "turso": [23800, 10100],
   "watch": [6600, 3300],
 };

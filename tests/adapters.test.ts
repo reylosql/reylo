@@ -1139,6 +1139,26 @@ for (const [name, subpath] of FILES) {
   });
 }
 
+for (const [name] of FILES.filter(([, subpath]) => subpath === "knex")) {
+  test(`${name}: a transaction, a nested one and a try() that fails show the app's Knex listeners no statement of Reylo's own`, async () => {
+    const { reylo } = await import("../src/adapters/knex.ts");
+    const file = sharedFile(name), client = await file.connect(), db = reylo(client) as any, q = queries("sqlite"), errors: string[] = [], sent: string[] = [];
+    client.on("query-error", (error: Error) => errors.push(error.message));
+    client.on("query", ({ sql }: { sql: string }) => sent.push(sql.replace(/trx\d+/, "trx")));
+    try {
+      await db.transaction(async (tx: any) => {
+        await tx.transaction((inner: any) => inner.run(q.add, { id: 1, name: "a" }));
+        assert.ok((await tx.try(q.add, { id: 1, name: "again" })).error);
+      });
+      assert.deepEqual(errors, []);
+      assert.deepEqual(sent, ["BEGIN;", "SAVEPOINT trx;", "RELEASE SAVEPOINT trx;", "COMMIT;"]);
+      assert.deepEqual(file.names(), ["z", "a"]);
+    } finally {
+      await file.close();
+    }
+  });
+}
+
 test("Turso: a transaction waits for one the app opened with transactionAsync(), rather than join it", async () => {
   const { reylo } = await import("../src/adapters/turso.ts");
   const own = await named("Turso").open(), q = queries("sqlite") as any, db = reylo(own.client) as any;

@@ -7,9 +7,9 @@ import { mariadb, mysql2 } from "../drivers-mysql.ts";
 import { pg } from "../drivers-postgres.ts";
 import { sqlite3, syncSqlite } from "../drivers-sqlite.ts";
 import type { AnyClient } from "../definition.ts";
-import { mysql } from "../mysql-kind.ts";
+import { mysql, onMariadb, onMysql2, type Say } from "../mysql-kind.ts";
 import { postgres } from "../postgres-kind.ts";
-import { opened, sqlite } from "../sqlite-kind.ts";
+import { onSqlite3, opened, sqlite } from "../sqlite-kind.ts";
 import type { Driver } from "../statement.ts";
 
 /** A Knex instance, or a transaction of one. */
@@ -40,23 +40,30 @@ const lent = (driver: Driver, name: string): Driver => ({
 /** Knex's own transaction, which inside another one is a savepoint. By default it resolves where the callback throws `undefined`. */
 const around: Around = (c, f) => c.transaction(f, { doNotRejectOnRollback: false });
 const own = { within: (c: AnyClient) => !!c.isTransaction && !c.isCompleted?.(), pool: (c: AnyClient) => !c.isTransaction, begin: around, nest: around };
-const say = (c: AnyClient, sql: string): PromiseLike<unknown> => c.raw(sql);
-const onSqlite = sqlite(say);
+/** A statement of Reylo's own on the connection of a transaction, sent as its queries are, past Knex: one SQLite is asked to refuse would reach the app's `query-error` listeners. */
+const past = (say: Say): Say => async (c, sql) => {
+  const connection = await c.client.acquireConnection();
+  try {
+    return await say(connection, sql);
+  } finally {
+    await c.client.releaseConnection(connection);
+  }
+};
 /** Where a commit fails, as while another process reads the file, Knex gives the connection back with its transaction still open, and it opens one that takes no write lock. So this one takes the lock in Knex's, which keeps the settings SQLite clears as a transaction ends, and ends inside it, leaving Knex an empty one to commit. */
-const sqliteKind: Partial<Kind> & typeof onSqlite = {
-  ...onSqlite,
+const onSqlite = (say: Say) => ({
+  ...sqlite(say),
   ...own,
   begin: (c, f, gone) => (c.isTransaction ? around(c, f, gone) : around(c, async (tx) => {
     await opened(say, tx);
     return between((sql) => say(tx, sql), OPEN, () => f(tx), gone, () => {}).finally(() => say(tx, "begin"));
   }, gone)),
-};
+}) satisfies Partial<Kind>;
 const KINDS: Readonly<Record<string, Kind>> = {
   pg: { ...postgres, driver: lent(pg, "pg"), ...own },
-  mysql2: { ...mysql(say), driver: lent(mysql2, "mysql2"), ...own },
-  mariadb: { ...mysql(say), driver: lent(mariadb, "mariadb"), ...own, serial: () => true },
-  "better-sqlite3": { ...sqliteKind, driver: lent(syncSqlite, "better-sqlite3") },
-  sqlite3: { ...sqliteKind, driver: lent(sqlite3, "sqlite3") },
+  mysql2: { ...mysql(past(onMysql2)), driver: lent(mysql2, "mysql2"), ...own },
+  mariadb: { ...mysql(past(onMariadb)), driver: lent(mariadb, "mariadb"), ...own, serial: () => true },
+  "better-sqlite3": { ...onSqlite(past(async (c, sql) => c.exec(sql))), driver: lent(syncSqlite, "better-sqlite3") },
+  sqlite3: { ...onSqlite(past(onSqlite3)), driver: lent(sqlite3, "sqlite3") },
 };
 
 /** Reylo on a Knex instance. It takes a query for the instance's own database. */
