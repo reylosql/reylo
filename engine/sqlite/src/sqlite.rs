@@ -1597,7 +1597,7 @@ fn level_of(sel: &Sel, tables: &HashMap<String, TableInfo>, extras: &Extras, sta
         let Some(info) = item.table.as_ref().filter(|_| item.subquery.is_none() && !item.cte && !item.virtual_ && !item.tab_func).and_then(|t| tables.get(t)).filter(|info| !info.checks.is_empty()) else { continue };
         let tests: Vec<&Node> = terms.iter().copied().filter(|t| !(t.inner_on && item.left_of_right)).collect();
         let facts = facts(&tests, info, extras, &|n| n.cursor == item.cursor);
-        let checks: Vec<Condition> = info.checks.iter().map(|c| condition(c, &|n| stored(info, n))).collect();
+        let checks: Vec<Condition> = info.checks.iter().map(|c| condition(c, &|n| stored_column(info, n))).collect();
         narrowed.extend(held(&checks, &facts, item.outer || item.left_of_right).into_iter().map(|column| (item.cursor, column)));
     }
     let reduced = strict.into_iter().filter(|c| outer.contains(c)).collect();
@@ -1607,7 +1607,7 @@ fn level_of(sel: &Sel, tables: &HashMap<String, TableInfo>, extras: &Extras, sta
 
 /// The column of the table an expression is, but a generated one, which may be computed again where it
 /// is read.
-fn stored(info: &TableInfo, n: &Node) -> Option<String> {
+fn stored_column(info: &TableInfo, n: &Node) -> Option<String> {
     n.column.clone().filter(|column| info.columns.iter().any(|c| c.name == *column && !c.generated))
 }
 
@@ -1615,7 +1615,7 @@ fn stored(info: &TableInfo, n: &Node) -> Option<String> {
 /// each column that holds a value, since a term is NULL where it is. `own` tells the table's columns
 /// from another item's.
 fn facts(terms: &[&Node], info: &TableInfo, extras: &Extras, own: &dyn Fn(&Node) -> bool) -> Vec<Condition> {
-    let read = |n: &Node| stored(info, n).filter(|_| own(n));
+    let read = |n: &Node| stored_column(info, n).filter(|_| own(n));
     terms.iter().flat_map(|t| std::iter::once(condition(t, &read)).chain(strict_all(t, extras).into_iter().filter_map(read).map(Condition::holds))).collect()
 }
 
@@ -4121,7 +4121,7 @@ impl Analyzer<'_> {
     /// ([`implied`]).
     fn table_keys<'k>(&self, info: &'k TableInfo, terms: &[&Node], own: &dyn Fn(&Node) -> bool) -> Vec<&'k Vec<String>> {
         let facts = if info.partial_keys.is_empty() { Vec::new() } else { facts(terms, info, self.extras, own) };
-        let partial = info.partial_keys.iter().filter(|key| implied(&condition(&key.where_, &|n| stored(info, n)), &facts)).map(|key| &key.columns);
+        let partial = info.partial_keys.iter().filter(|key| implied(&condition(&key.where_, &|n| stored_column(info, n)), &facts)).map(|key| &key.columns);
         info.unique_keys.iter().chain(partial).collect()
     }
 
