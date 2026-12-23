@@ -16,6 +16,7 @@ left_join.sql: many () -> { id: INTEGER, status: TEXT(UTF-8, ill-formed, 'open' 
 left_join_view.sql: many () -> { id: INTEGER, state: TEXT(UTF-8, ill-formed, 'open' | 'paid')? }
 loose_columns.sql: many () -> { nocase: TEXT(string(UTF-8, ill-formed) | bytes)?, rtrimmed: TEXT(string(UTF-8, ill-formed) | bytes)?, cast_down: TEXT(string(UTF-8, ill-formed) | bytes)?, compared: TEXT(string(UTF-8, ill-formed) | bytes)? }
 mixed_union.sql: many () -> { mixed: TEXT(UTF-8, ill-formed, '1' | '2' | 'x')? }
+null_first.sql: many () -> { first: TEXT(UTF-8, ill-formed, 'a' | 'b')?, middle: TEXT(UTF-8, ill-formed, 'a' | 'b')? }
 one_item.sql: many () -> { one: TEXT(UTF-8, ill-formed, 'only'), mixed: TEXT(UTF-8, ill-formed, '1' | '2')? }
 one_param_compared.sql: at_most_one (status: string(UTF-8, ill-formed, 'open' | 'paid'), id: int64) -> { status: TEXT(UTF-8, ill-formed, 'open' | 'paid') }
 one_param_two_columns.sql: none (id: int64, status: string(UTF-8, ill-formed, 'open' | 'paid')) -> {  }
