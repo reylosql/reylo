@@ -5099,7 +5099,7 @@ mod tests {
             format!("{post} left join users v on v.id = p.author_id where u.id = 1"),
             // The post is there or not beside every row, by an ON of fixed values alone.
             format!("{post} join users v on v.id = coalesce(p.author_id, 1) where u.id = 1"),
-            "select v.id from users u left join lateral (select author_id from posts where author_id = u.id order by id desc limit 1) p on true join users v on v.id = coalesce(p.author_id, 1) where u.id = 1".into(),
+            "select v.id from users u left join (posts p cross join lateral (select 1 from comments c where c.post_id = u.id limit 1) l) on p.author_id = u.id and p.id = 1 join users v on v.id = coalesce(p.author_id, 1) where u.id = 1".into(),
             format!("{post} and p.id in (select post_id from comments) join users v on v.id = coalesce(p.author_id, 1) where u.id = 1"),
             "select v.id from users u left join posts p using (id) join users v on v.id = coalesce(p.author_id, 1) where u.id = 1 and p.id = 1".into(),
             "select u.id from users u left join posts p on p.id = 1 where u.id = coalesce(p.author_id, 1)".into(),
