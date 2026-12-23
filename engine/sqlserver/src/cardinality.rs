@@ -84,7 +84,7 @@ pub fn unique_keys(n: usize) -> String {
 /// index that ignores a duplicate rather than refuse it, or the name is no user table of this
 /// database (a view, a synonym, a table of another database), whose indexes aren't read.
 pub const IGNORES_DUPLICATES: &str = "select case when parsename(@P1, 3) is null and parsename(@P1, 4) is null and objectproperty(object_id(@P1), 'IsUserTable') = 1 \
-    then (select count(*) from sys.indexes where object_id = object_id(@P1) and ignore_dup_key = 1) else 1 end";
+    then (select count(*) from sys.indexes i where i.object_id = object_id(@P1) and i.ignore_dup_key = 1) else 1 end";
 
 /// A column of a table a lookup reads, by the table's place in it: its name as the catalog writes
 /// it, its type's name and its collation, and the unique index whose key it is in, if any. One the
