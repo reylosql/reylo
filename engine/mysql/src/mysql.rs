@@ -3568,7 +3568,7 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
 /// JSON Schema ([`member_found`]).
 #[derive(Debug, Clone)]
 struct Found {
-    /// The canonical schema of the values at its keys ([`crate::schema_type::at_path`]).
+    /// The canonical schema of the values at its keys ([`crate::schema_type::at_steps`]).
     schema: Value,
     /// Whether it finds one for certain: the column is never NULL, and each key's object holds the
     /// key. MySQL answers a member that is not there with SQL NULL, and a JSON null that is with JSON's
@@ -3585,8 +3585,8 @@ fn member_found(read: &crate::mysql_shape::Member, outcomes: &[Option<MysqlDescr
     let (probe, index) = read.column;
     let column = outcomes.get(probe)?.as_ref()?.columns.get(index)?;
     let schema = documents.get(probe)?.get(index)?.as_ref()?;
-    let keys: Vec<&str> = read.keys.iter().map(String::as_str).collect();
-    let (schema, found) = crate::schema_type::at_path(schema, &keys, false)?;
+    let steps: Vec<_> = read.keys.iter().cloned().map(crate::schema_type::JsonStep::Key).collect();
+    let (schema, found) = crate::schema_type::at_steps(schema, &steps, true, true)?;
     Some(Found { schema, certain: found && column.flags & 1 != 0, text: read.text })
 }
 

@@ -53,6 +53,7 @@ use crate::levels::{Columns, Level, Withs};
 use crate::pgtypes::oid;
 use crate::resolution::{Kind, Operand, Shared};
 use crate::returning::Rows;
+use crate::schema_type::JsonStep;
 use syntax::postgres::protobuf::{self, node::Node as NodeEnum, Node, ParseResult, RawStmt, SelectStmt};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -175,6 +176,8 @@ pub(crate) fn never_null_series(name: &str, arity: usize) -> bool {
 /// by the names the server takes for them, are total on every source; any other is total where the
 /// source is a time of day, which has no infinity.
 pub const POSTGRES_DATE_PARTS: &[&str] = &["extract", "date_part"];
+/// The functions that read JSON at a path, as `#>` and `#>>` do ([`Reader::extract_path`]).
+const POSTGRES_JSON_PATHS: &[&str] = &["json_extract_path", "jsonb_extract_path", "json_extract_path_text", "jsonb_extract_path_text"];
 const MONOTONIC_FIELDS: &[&str] = &["year", "years", "decade", "decades", "century", "centuries", "millennium", "millennia", "epoch"];
 /// `time` and `timetz`, the sources of `extract` that have no infinity.
 const TIMES_OF_DAY: &[u32] = &[oid::TIME, TIMETZ];
@@ -520,7 +523,7 @@ pub fn postgres_function_names() -> &'static [&'static str] {
         let lists: &[&[&'static str]] = &[
             FUNCTIONS, POSTGRES_TOTAL, &typed, POSTGRES_NEVER_NULL, POSTGRES_NO_ARGUMENT_NEVER_NULL, POSTGRES_TOTAL_ONE_ARGUMENT, POSTGRES_FIRST_ARG,
             POSTGRES_GROUPED, POSTGRES_GROUPED_NEVER_NULL, POSTGRES_GROUPED_JSON, POSTGRES_ORDERED_SET, POSTGRES_STRICT, POSTGRES_WINDOW,
-            POSTGRES_FRAME_VALUES, POSTGRES_DATE_PARTS, &["substring", "uuid_extract_version", POSTGRES_ENUM_RANGE, "unnest"], crate::jsonshape::POSTGRES_FUNCTIONS,
+            POSTGRES_FRAME_VALUES, POSTGRES_DATE_PARTS, &["substring", "uuid_extract_version", POSTGRES_ENUM_RANGE, "unnest"], POSTGRES_JSON_PATHS, crate::jsonshape::POSTGRES_FUNCTIONS,
             &constructors,
         ];
         let from = FROM_FUNCTIONS.iter().map(|(name, ..)| *name).collect::<Vec<_>>();
@@ -641,11 +644,13 @@ pub enum Expr {
     /// An element `unnest` gives of the inner array: non-null where the array is a column's whose
     /// elements the leaf probe says are never NULL, as a CHECK keeps them ([`column_items`]).
     Unnested(Box<Expr>),
-    /// The JSON a column holds read at literal keys (`doc -> 'a'`, `doc #>> '{a,b}'`): the column,
-    /// the keys, whether the read gives text (`->>`, `#>>`) rather than JSON, and whether a key
-    /// Postgres reads as an integer may index an array (`#>`, `#>>`). Typed and non-null as the JSON
-    /// Schema a CHECK holds the column to says ([`json_read`]).
-    JsonPath { base: Box<Expr>, path: Vec<String>, text: bool, indexes: bool },
+    /// The JSON a column holds read at literal keys and indexes (`doc -> 'a' -> 0`,
+    /// `doc #>> '{a,0}'`, `doc['a'][0]`, `jsonb_extract_path(doc, 'a', '0')`): the column, one step
+    /// per operator, call or subscript ([`JsonStep`]), whether the last gives text (`->>`, `#>>`,
+    /// `_text`) rather than JSON, and whether every server reads the keys as they are written
+    /// ([`keys_as_written`]). Typed and non-null as the JSON Schema a CHECK holds the column to
+    /// says ([`json_read`]).
+    JsonPath { base: Box<Expr>, path: Vec<JsonStep>, text: bool, as_written: bool },
     /// A call of an operator or a function whose name a user or an extension also defined: what
     /// the built-in's rule says of it where its arguments' types resolve it to the built-in
     /// ([`Check`]), and nothing elsewhere.
@@ -2354,8 +2359,8 @@ fn no_row(node: &Node) -> bool {
 pub struct JsonRead {
     /// The canonical schema of the values found there ([`crate::schema_type`]).
     pub schema: serde_json::Value,
-    /// Whether the read is never NULL: the column is not, each key's object holds the key for
-    /// certain, and the text read finds no JSON null, which it answers with SQL NULL.
+    /// Whether the read is never NULL: the column is not, each step finds a value for certain, and
+    /// the text read finds no JSON null, which it answers with SQL NULL.
     pub non_null: bool,
     /// What the read gives: the column's own JSON type, or `text`.
     pub type_oid: u32,
@@ -2388,10 +2393,10 @@ impl JsonRead {
 }
 
 /// What an [`Expr::JsonPath`] finds: only a `json` or `jsonb` column a CHECK holds to a JSON
-/// Schema says anything, each step reading that schema's object at its key as the server reads
-/// the value's ([`crate::schema_type::at_path`]). `None` for any other read.
+/// Schema says anything, each step reading that schema's values as the server reads the value's
+/// ([`crate::schema_type::at_steps`]). `None` for any other read.
 pub fn json_read(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> Option<JsonRead> {
-    let Expr::JsonPath { base, path, text, indexes } = expr else { return None };
+    let Expr::JsonPath { base, path, text, as_written } = expr else { return None };
     let (column, narrowed) = match base.as_ref() {
         Expr::Leaf(i) => (*i, false),
         Expr::Narrowed(inner) => match inner.as_ref() {
@@ -2404,8 +2409,7 @@ pub fn json_read(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> Option<Json
     if col.type_oid != oid::JSONB && col.type_oid != oid::JSON {
         return None;
     }
-    let keys: Vec<&str> = path.iter().map(String::as_str).collect();
-    let (schema, found) = crate::schema_type::at_path(col.document.as_ref()?, &keys, *indexes)?;
+    let (schema, found) = crate::schema_type::at_steps(col.document.as_ref()?, path, col.type_oid == oid::JSONB, *as_written)?;
     let non_null = (narrowed || !col.nullable) && found && !(*text && crate::schema_type::admits(&schema, &serde_json::Value::Null));
     Some(JsonRead { schema, non_null, type_oid: if *text { oid::TEXT } else { col.type_oid }, text: *text })
 }
@@ -3565,6 +3569,7 @@ impl Reader<'_> {
                     None => Expr::Unknown,
                 }
             }
+            Some(NodeEnum::AIndirection(i)) if self.dialect == Dialect::Postgres => self.json_subscript(i),
             Some(NodeEnum::SubLink(s)) => self.sublink(s),
             // `CURRENT_SCHEMA` is NULL where no schema of the search path exists.
             Some(NodeEnum::SqlvalueFunction(v)) if v.op == protobuf::SqlValueFunctionOp::SvfopCurrentSchema as i32 => Expr::Unknown,
@@ -3629,6 +3634,9 @@ impl Reader<'_> {
 
     fn call_unfiltered(&mut self, f: &protobuf::FuncCall) -> Expr {
         let Some(name) = builtin_name(&f.funcname) else { return Expr::Unknown };
+        if self.dialect == Dialect::Postgres && POSTGRES_JSON_PATHS.contains(&name.as_str()) {
+            return self.extract_path(f, &name);
+        }
         if f.func_variadic {
             return Expr::Unknown;
         }
@@ -3801,26 +3809,83 @@ impl Reader<'_> {
         owner.is_some_and(|at| self.nonempty.get(at) == Some(&true) && self.trust.keeps_owner(at, depth))
     }
 
-    /// A read of JSON at literal keys with the built-in `->`, `->>`, `#>` or `#>>`: an
-    /// [`Expr::JsonPath`] over a column, a read of a read at more keys extending it. A key that
-    /// is not a literal (a parameter, an expression, an integer that indexes an array), and a read
-    /// of anything but a column, claims nothing.
+    /// A read of JSON at a literal key or index with the built-in `->`, `->>`, `#>` or `#>>`
+    /// ([`Reader::json_step`]). A key that is not a literal (a parameter, an expression) claims
+    /// nothing.
     fn json_path(&mut self, op: &str, a: &protobuf::AExpr) -> Expr {
         let (Some(left), Some(right)) = (a.lexpr.as_deref(), a.rexpr.as_deref()) else { return Expr::Unknown };
         if !self.trust.builtin(op) {
             return Expr::Unknown;
         }
-        let indexes = op.starts_with('#');
-        let keys = if indexes { text_array(right) } else { string_literal(right).map(|key| vec![key]) };
-        let Some(keys) = keys else { return Expr::Unknown };
-        let text = op.ends_with(">>");
+        let (step, as_written) = if op.starts_with('#') {
+            (text_array(right).map(JsonStep::Path), keys_as_written(right, self.trust))
+        } else if let Some(key) = string_literal(right) {
+            (Some(JsonStep::Key(key)), keys_as_written(right, self.trust))
+        } else {
+            (integer_literal(right).and_then(|n| i32::try_from(n).ok()).map(JsonStep::Element), true)
+        };
+        match step {
+            Some(step) => self.json_step(left, step, op.ends_with(">>"), as_written),
+            None => Expr::Unknown,
+        }
+    }
+
+    /// `left`'s JSON read by one more step: an [`Expr::JsonPath`] over a column, a read of a read
+    /// extending it. A read of anything but a column or a read of one ([`json_source`]), and of a
+    /// read's text, claims nothing, and leaves no column inside it for the leaf probe to answer for.
+    fn json_step(&mut self, left: &Node, step: JsonStep, text: bool, as_written: bool) -> Expr {
+        if !json_source(left) {
+            return Expr::Unknown;
+        }
         match self.read(left) {
-            Expr::JsonPath { base, mut path, text: false, indexes: before } => {
-                path.extend(keys);
-                Expr::JsonPath { base, path, text, indexes: before || indexes }
+            Expr::JsonPath { base, mut path, text: false, as_written: before } => {
+                path.push(step);
+                Expr::JsonPath { base, path, text, as_written: before && as_written }
             }
-            base @ Expr::Leaf(_) => Expr::JsonPath { base: Box::new(base), path: keys, text, indexes },
-            Expr::Narrowed(inner) if matches!(*inner, Expr::Leaf(_)) => Expr::JsonPath { base: Box::new(Expr::Narrowed(inner)), path: keys, text, indexes },
+            base @ Expr::Leaf(_) => Expr::JsonPath { base: Box::new(base), path: vec![step], text, as_written },
+            Expr::Narrowed(inner) if matches!(*inner, Expr::Leaf(_)) => Expr::JsonPath { base: Box::new(Expr::Narrowed(inner)), path: vec![step], text, as_written },
+            _ => Expr::Unknown,
+        }
+    }
+
+    /// A subscript of `jsonb` (`doc['a'][0]`), which reads its value at each key in one call, as
+    /// `#>` does, an integer read as its text ([`JsonStep::Extract`]). Only a column the catalog says
+    /// is `jsonb`, and a read of one, takes it: any other subscript (`tags[1]`, an array's) claims
+    /// nothing.
+    fn json_subscript(&mut self, i: &protobuf::AIndirection) -> Expr {
+        let Some(arg) = i.arg.as_deref() else { return Expr::Unknown };
+        let key = |key: &Node| string_literal(key).filter(|_| keys_as_written(key, self.trust)).or_else(|| integer_literal(key).and_then(|n| i32::try_from(n).ok()).map(|n| n.to_string()));
+        let keys = i
+            .indirection
+            .iter()
+            .map(|n| match n.node.as_ref() {
+                Some(NodeEnum::AIndices(x)) if !x.is_slice && x.lidx.is_none() => key(x.uidx.as_deref()?),
+                _ => None,
+            })
+            .collect::<Option<Vec<String>>>();
+        let jsonb = match arg.node.as_ref() {
+            Some(NodeEnum::ColumnRef(_)) => self.scope.as_ref().and_then(|scope| scope.last()).and_then(|level| level.column_type(arg, self.columns)) == Some(oid::JSONB),
+            _ => true,
+        };
+        match keys {
+            Some(keys) if jsonb => self.json_step(arg, JsonStep::Extract(keys), false, true),
+            _ => Expr::Unknown,
+        }
+    }
+
+    /// A call of `json[b]_extract_path[_text]` at literal keys, which reads its first argument at
+    /// each in one call, as `#>` does: given one by one, or as an array after `VARIADIC`. Anything
+    /// else, a call of a name a user also defined among them, claims nothing.
+    fn extract_path(&mut self, f: &protobuf::FuncCall, name: &str) -> Expr {
+        let keys = match f.args.as_slice() {
+            _ if !self.trust.builtin(name) => None,
+            [_, keys @ ..] if !keys.iter().all(|key| keys_as_written(key, self.trust)) => None,
+            [_, path] if f.func_variadic => text_array(path),
+            [_, keys @ ..] if !f.func_variadic && !keys.is_empty() => keys.iter().map(string_literal).collect(),
+            _ => None,
+        };
+        match (keys, f.args.first()) {
+            (Some(keys), Some(doc)) => self.json_step(doc, JsonStep::Extract(keys), name.ends_with("_text"), true),
             _ => Expr::Unknown,
         }
     }
@@ -6386,6 +6451,57 @@ fn assignments(list: &[Node]) -> Vec<(String, Option<&Node>)> {
         .collect()
 }
 
+/// Whether every server reads the literal keys of a JSON read ([`string_literal`],
+/// [`text_array`]) as they are written: strings with no backslash
+/// ([`crate::literals::as_written`]) and no space outside ASCII, which an array's input keeps,
+/// each bare or under one cast to the built-in `text` or `varchar`, with no length to cut a key to
+/// and no type of a user's of the name to read it as ([`Trust::resolves`]).
+fn keys_as_written(node: &Node, trust: &Trust) -> bool {
+    match node.node.as_ref() {
+        Some(NodeEnum::AConst(c)) => matches!(c.val.as_ref(), Some(protobuf::a_const::Val::Sval(s)) if crate::literals::as_written(&s.sval) && s.sval.chars().all(|c| c.is_ascii() || !c.is_whitespace())),
+        Some(NodeEnum::AArrayExpr(a)) => a.elements.iter().all(|key| keys_as_written(key, trust)),
+        Some(NodeEnum::TypeCast(t)) => {
+            let built_in = |n: &protobuf::TypeName| n.typmods.is_empty() && builtin_name(&n.names).is_some_and(|name| n.names.len() == 2 || trust.resolves(Kind::Cast, &name, &[Operand::Unknown]).is_some());
+            t.type_name.as_ref().is_some_and(built_in) && t.arg.as_deref().is_some_and(|arg| !matches!(arg.node, Some(NodeEnum::TypeCast(_))) && keys_as_written(arg, trust))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a node is what a read of JSON takes a step on ([`Reader::json_step`]): a column, or a
+/// read of one that gives JSON, by an operator, a function or a subscript.
+fn json_source(node: &Node) -> bool {
+    match node.node.as_ref() {
+        Some(NodeEnum::ColumnRef(_)) => true,
+        Some(NodeEnum::AExpr(a)) => a.kind == protobuf::AExprKind::AexprOp as i32 && builtin_name(&a.name).is_some_and(|op| op == "->" || op == "#>"),
+        Some(NodeEnum::FuncCall(f)) => builtin_name(&f.funcname).is_some_and(|name| POSTGRES_JSON_PATHS.contains(&name.as_str()) && !name.ends_with("_text")),
+        Some(NodeEnum::AIndirection(i)) => i.indirection.iter().all(|n| matches!(&n.node, Some(NodeEnum::AIndices(x)) if !x.is_slice)),
+        _ => false,
+    }
+}
+
+/// Whether a statement subscripts a column (`doc['a']`, `tags[1]`), which reads JSON only where
+/// the catalog's columns say it is `jsonb` ([`Reader::json_subscript`]).
+pub fn subscripts(sql: &str) -> bool {
+    use serde_json::Value;
+    fn column(indirection: &Value) -> bool {
+        let indices = |list: &Vec<Value>| list.iter().all(|n| n.pointer("/node/AIndices").is_some_and(|x| x.get("is_slice").and_then(Value::as_bool) != Some(true)));
+        indirection.pointer("/arg/node/ColumnRef").is_some() && indirection.get("indirection").and_then(Value::as_array).is_some_and(indices)
+    }
+    fn walk(v: &Value) -> bool {
+        match v {
+            Value::Object(map) => map.iter().any(|(key, child)| (key == "AIndirection" && column(child)) || walk(child)),
+            Value::Array(items) => items.iter().any(walk),
+            _ => false,
+        }
+    }
+    sql.contains('[') && crate::stack::kept(&SUBSCRIPTS, sql, || crate::stack::run(|| crate::stack::view(sql).is_ok_and(|parsed| parsed.json().is_ok_and(walk))))
+}
+
+thread_local! {
+    static SUBSCRIPTS: RefCell<Vec<(String, bool)>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Whether narrowing needs the FROM's columns: a qualified read may be a field call,
 /// even inside a CASE or an aggregate filter. A nested ON sees only part of the FROM,
 /// so even bare names must be resolved there. A star needs the columns to expand it.
@@ -8312,8 +8428,17 @@ mod tests {
 
     #[test]
     fn a_json_read_at_literal_keys_is_typed_by_the_columns_schema() {
+        // A read's keys in order, whether it gives text, and whether a step reads a key as `#>`
+        // does, which may read an array's element at it.
         let path = |sql: &str| match pg(sql).head.into_iter().next().flatten() {
-            Some(Expr::JsonPath { path, text, indexes, .. }) => Some((path, text, indexes)),
+            Some(Expr::JsonPath { path, text, .. }) => {
+                let keys = path.iter().flat_map(|step| match step {
+                    JsonStep::Key(key) => vec![key.clone()],
+                    JsonStep::Element(n) => vec![n.to_string()],
+                    JsonStep::Path(keys) | JsonStep::Extract(keys) => keys.clone(),
+                });
+                Some((keys.collect::<Vec<_>>(), text, path.iter().any(|step| matches!(step, JsonStep::Path(_)))))
+            }
             _ => None,
         };
         let keys = |list: &[&str]| list.iter().map(|k| k.to_string()).collect::<Vec<_>>();
@@ -8323,11 +8448,10 @@ mod tests {
         assert_eq!(path(r#"SELECT doc #> '{a, "b c", "d\"e"}' FROM t"#), Some((keys(&["a", "b c", "d\"e"]), false, true)));
         assert_eq!(path("SELECT doc #>> ARRAY['a', 'b'] FROM t"), Some((keys(&["a", "b"]), true, true)));
         assert_eq!(path("SELECT doc #> '{}'::text[] FROM t"), Some((vec![], false, true)));
-        // A key that is no literal, an array index, a read of a read's text and of anything but a
-        // column claim nothing.
+        // A key that is no literal, a read of a read's text and of anything but a column claim
+        // nothing.
         for sql in [
             "SELECT doc -> $1 FROM t",
-            "SELECT doc -> 0 FROM t",
             "SELECT doc -> '0'::int FROM t",
             "SELECT doc #> '{a,NULL}' FROM t",
             "SELECT doc #> '{{a}}' FROM t",
@@ -8350,6 +8474,162 @@ mod tests {
         assert_eq!(read("SELECT doc -> 'b' FROM t", doc(false, oid::JSONB)), Fact { non_null: false, type_oid: Some(oid::JSONB) });
         assert_eq!(read("SELECT doc -> 'a' FROM t", col(false, oid::JSONB)).non_null, false);
         assert_eq!(read("SELECT doc -> 'a' FROM t", doc(false, oid::TEXT)).non_null, false);
+    }
+
+    #[test]
+    fn a_json_read_takes_one_step_per_operator_call_and_subscript() {
+        let typed = Columns::from_rows(&[vec![
+            serde_json::json!("t"),
+            serde_json::json!(["doc", "raw", "tags", "h"]),
+            serde_json::json!([oid::JSONB, oid::JSON, oid::TEXT_ARRAY, 16_500]),
+        ]]);
+        let steps_in = |sql: &str, trust: &Trust| match super::plan(sql, Dialect::Postgres, trust, &typed).head.into_iter().next().flatten() {
+            Some(Expr::JsonPath { path, text, .. }) => Some((path, text)),
+            _ => None,
+        };
+        let steps = |sql: &str| steps_in(sql, &Trust::default());
+        let key = |k: &str| JsonStep::Key(k.to_string());
+        let at = |keys: &[&str]| JsonStep::Path(keys.iter().map(|k| k.to_string()).collect());
+        let extract = |keys: &[&str]| JsonStep::Extract(keys.iter().map(|k| k.to_string()).collect());
+        // An integer arrow reads an array's element, a string one an object's member, each one
+        // step; `#>` one step of its keys.
+        assert_eq!(steps("SELECT doc -> 'a' -> 0 ->> -1 FROM t"), Some((vec![key("a"), JsonStep::Element(0), JsonStep::Element(-1)], true)));
+        assert_eq!(steps("SELECT doc -> '0' FROM t"), Some((vec![key("0")], false)));
+        assert_eq!(steps("SELECT doc #> '{a,0}' -> 'b' FROM t"), Some((vec![at(&["a", "0"]), key("b")], false)));
+        // A subscript of a `jsonb` column is one call at its keys, an integer read as its text;
+        // of a read, it extends the read.
+        assert_eq!(steps("SELECT doc['data'][0]['kind'] FROM t"), Some((vec![extract(&["data", "0", "kind"])], false)));
+        assert_eq!(steps("SELECT t.doc['a'][-1] FROM t"), Some((vec![extract(&["a", "-1"])], false)));
+        assert_eq!(steps("SELECT (doc -> 'states')[1] FROM t"), Some((vec![key("states"), extract(&["1"])], false)));
+        assert_eq!(steps("SELECT (jsonb_extract_path(doc, 'a'))['b'] FROM t"), Some((vec![extract(&["a"]), extract(&["b"])], false)));
+        // The extraction functions, keys given one by one or after VARIADIC, qualified by
+        // `pg_catalog` or not.
+        assert_eq!(steps("SELECT jsonb_extract_path_text(doc, 'data', '0', 'kind') FROM t"), Some((vec![extract(&["data", "0", "kind"])], true)));
+        assert_eq!(steps("SELECT pg_catalog.json_extract_path(raw, VARIADIC ARRAY['a', 'b']) FROM t"), Some((vec![extract(&["a", "b"])], false)));
+        assert_eq!(steps("SELECT jsonb_extract_path(doc, VARIADIC '{}') FROM t"), Some((vec![extract(&[])], false)));
+        assert_eq!(steps("SELECT jsonb_extract_path(doc -> 'a', 'b') ->> 0 FROM t"), Some((vec![key("a"), extract(&["b"]), JsonStep::Element(0)], true)));
+        // Nothing else: an array's subscript and slice, an `hstore`'s, a subscript of a column no
+        // catalog types or of anything but a read, a key that is no literal, a call qualified by
+        // another schema, and one of a name a user also defined.
+        for sql in [
+            "SELECT tags[1] FROM t",
+            "SELECT tags[1:2] FROM t",
+            "SELECT h['k'] FROM t",
+            "SELECT doc['a':'b'] FROM t",
+            "SELECT doc[$1] FROM t",
+            "SELECT x['a'] FROM u",
+            "SELECT (doc || '{}')['a'] FROM t",
+            "SELECT (ARRAY[doc])[1] FROM t",
+            "SELECT (doc ->> 'a')[1] FROM t",
+            "SELECT jsonb_extract_path(doc, $1) FROM t",
+            "SELECT jsonb_extract_path(doc) FROM t",
+            "SELECT jsonb_extract_path(doc, VARIADIC $1) FROM t",
+            "SELECT public.jsonb_extract_path(doc, 'a') FROM t",
+        ] {
+            assert_eq!(steps(sql), None, "{sql}");
+        }
+        let shadowed = Trust { shadowed: ["jsonb_extract_path".to_string()].into_iter().collect(), ..Trust::default() };
+        assert_eq!(steps_in("SELECT jsonb_extract_path(doc, 'a') FROM t", &shadowed), None);
+        assert_eq!(steps_in("SELECT pg_catalog.jsonb_extract_path(doc, 'a') FROM t", &shadowed), None);
+        assert_eq!(steps_in("SELECT doc['a'] FROM t", &shadowed), Some((vec![extract(&["a"])], false)));
+        // The catalog's columns are asked for a subscript of a column, and for no other.
+        for (sql, asks) in [
+            ("SELECT tags[1] FROM t", true),
+            ("SELECT t.doc['a'][0] FROM t", true),
+            ("SELECT tags[1:2] FROM t", false),
+            ("SELECT (array_agg(tags))[1] FROM t", false),
+            ("SELECT '[1]'::jsonb -> 0", false),
+            ("UPDATE t SET tags[1] = 'a'", false),
+        ] {
+            assert_eq!(subscripts(sql), asks, "{sql}");
+        }
+        // What reads no JSON reads no column the leaf probe must answer for.
+        for sql in [
+            "SELECT tags[1] FROM t",
+            "SELECT (tags[1:2])[1] FROM t",
+            "SELECT (ARRAY[doc])[1] FROM t",
+            "SELECT jsonb_extract_path(jsonb_build_object('a', tags), 'a') FROM t",
+            "SELECT jsonb_build_object('a', tags) -> 'a' FROM t",
+        ] {
+            assert!(super::plan(sql, Dialect::Postgres, &Trust::default(), &typed).sources.is_empty(), "{sql}");
+        }
+
+        // The read resolves against the column's schema, as `jsonb`'s or `json`'s steps read it.
+        let schema = serde_json::json!({"type": "object", "properties": {"a": {"type": "array", "items": {"enum": ["x", "y"]}, "minItems": 1}}, "required": ["a"], "additionalProperties": false});
+        let doc = |type_oid: u32| DescribedColumn { document: Some(schema.clone()), ..col(false, type_oid) };
+        let expr = |sql: &str| super::plan(sql, Dialect::Postgres, &Trust::default(), &typed).head.into_iter().next().flatten().expect("a claim");
+        let read = |sql: &str, leaf: DescribedColumn| resolve(&expr(sql), Some(&[leaf]));
+        assert_eq!(read("SELECT doc['a'][0] FROM t", doc(oid::JSONB)), Fact { non_null: true, type_oid: Some(oid::JSONB) });
+        assert_eq!(read("SELECT doc -> 'a' ->> -1 FROM t", doc(oid::JSONB)), Fact { non_null: true, type_oid: Some(oid::TEXT) });
+        assert_eq!(read("SELECT doc -> 'a' ->> 1 FROM t", doc(oid::JSONB)), Fact { non_null: false, type_oid: Some(oid::TEXT) });
+        assert_eq!(read("SELECT json_extract_path_text(raw, 'a', '0') FROM t", doc(oid::JSON)), Fact { non_null: true, type_oid: Some(oid::TEXT) });
+        assert_eq!(read("SELECT json_extract_path_text(raw, 'a', '-1') FROM t", doc(oid::JSON)), Fact { non_null: false, type_oid: None });
+        assert_eq!(json_read(&expr("SELECT doc #>> '{a,0}' FROM t"), Some(&[doc(oid::JSONB)])).and_then(|r| r.strings()), Some(vec!["x".to_string(), "y".to_string()]));
+    }
+
+    #[test]
+    fn a_json_read_past_an_objects_keys_is_typed_only_where_every_server_reads_them_alike() {
+        let typed = Columns::from_rows(&[vec![serde_json::json!("t"), serde_json::json!(["doc", "raw"]), serde_json::json!([oid::JSONB, oid::JSON])]]);
+        // `a` and `aaaa` hold arrays of different values, and `o` an object keyed as an array is.
+        let list = |value: &str| serde_json::json!({"type": "array", "items": {"enum": [value]}, "minItems": 1});
+        let object = serde_json::json!({"type": "object", "properties": {"0": {"enum": ["z"]}, "b": {"enum": ["b"]}}, "required": ["0"], "additionalProperties": false});
+        let schema = serde_json::json!({"type": "object", "properties": {"a": list("x"), "aaaa": list("y"), "o": object}, "required": ["a", "aaaa", "o"], "additionalProperties": false});
+        // What the read finds: the strings of a text read, or that it finds JSON at all.
+        let found_in = |sql: &str, trust: &Trust| {
+            let expr = super::plan(sql, Dialect::Postgres, trust, &typed).head.into_iter().next().flatten().expect("a claim");
+            let type_oid = if sql.contains("raw") { oid::JSON } else { oid::JSONB };
+            json_read(&expr, Some(&[DescribedColumn { document: Some(schema.clone()), ..col(false, type_oid) }])).map(|r| r.strings().unwrap_or_default())
+        };
+        let found = |sql: &str| found_in(sql, &Trust::default());
+        let is = |value: &str| Some(vec![value.to_string()]);
+        for (sql, value) in [
+            ("SELECT doc -> 'aaaa' ->> 0 FROM t", "y"),
+            ("SELECT doc -> 'aaaa'::text ->> 0 FROM t", "y"),
+            ("SELECT doc -> 'aaaa'::varchar ->> 0 FROM t", "y"),
+            ("SELECT doc #>> '{aaaa,0}' FROM t", "y"),
+            ("SELECT doc #>> '{aaaa,0}'::text[] FROM t", "y"),
+            ("SELECT doc #>> ARRAY['aaaa'::text, '0'] FROM t", "y"),
+            ("SELECT jsonb_extract_path_text(doc, 'aaaa'::text, '0') FROM t", "y"),
+            ("SELECT jsonb_extract_path_text(doc, VARIADIC '{aaaa,0}'::text[]) FROM t", "y"),
+            ("SELECT doc['aaaa'] ->> 0 FROM t", "y"),
+            (r"SELECT doc -> E'aa\x61a' ->> 0 FROM t", "y"),
+        ] {
+            assert_eq!(found(sql), is(value), "{sql}");
+        }
+        // A cast's length cuts a key, `standard_conforming_strings = off` reads a backslash as an
+        // escape, and an array's input keeps a space outside ASCII.
+        for sql in [
+            "SELECT doc -> 'aaaa'::varchar(1) ->> 0 FROM t",
+            "SELECT doc -> 'aaaa'::varchar(1)::text ->> 0 FROM t",
+            "SELECT doc #>> '{aaaa,0}'::varchar(1)[] FROM t",
+            "SELECT doc #>> ARRAY['aaaa'::varchar(1), '0'] FROM t",
+            "SELECT jsonb_extract_path_text(doc, 'aaaa'::varchar(1), '0') FROM t",
+            "SELECT doc['aaaa'::varchar(1)] FROM t",
+            "SELECT doc['aaaa'::varchar(1)][0] FROM t",
+            r"SELECT doc -> 'a\b' ->> 0 FROM t",
+            r"SELECT doc #>> '{a\b,0}' FROM t",
+            "SELECT doc #>> '{aaaa\u{a0},0}' FROM t",
+        ] {
+            assert_eq!(found(sql), None, "{sql:?}");
+        }
+        // Nor where a type of a user's named `text` may come first on the search path, unless the
+        // cast names the built-in's schema, as the grammar does for `varchar`.
+        let catalog = Trust { cast_targets: Some(HashSet::new()), ..Trust::default() };
+        assert_eq!(found_in("SELECT doc -> 'aaaa'::text ->> 0 FROM t", &catalog), None);
+        assert_eq!(found_in("SELECT jsonb_extract_path_text(doc, VARIADIC '{aaaa,0}'::text[]) FROM t", &catalog), None);
+        assert_eq!(found_in("SELECT doc -> 'aaaa'::pg_catalog.text ->> 0 FROM t", &catalog), is("y"));
+        assert_eq!(found_in("SELECT doc -> 'aaaa'::varchar ->> 0 FROM t", &catalog), is("y"));
+        // An operator's read at objects' keys alone follows them as they are written, a digit's
+        // among them, whatever is after it in the path of another read.
+        assert_eq!(found("SELECT doc -> 'o' ->> '0' FROM t"), is("z"));
+        assert_eq!(found("SELECT doc #>> '{o,0}' FROM t"), is("z"));
+        assert_eq!(found("SELECT doc #>> '{o,0}'::varchar(1)[] FROM t"), is("z"));
+        assert_eq!(found("SELECT doc -> 'aaaa'::varchar(4) FROM t"), Some(vec![]));
+        // `json` may give a key twice, which one call reads the last match of: a path is typed only
+        // where its later keys are held for certain, and one key after another wherever.
+        for (sql, value) in [("SELECT raw #>> '{o,b}' FROM t", None), ("SELECT json_extract_path_text(raw, 'o', 'b') FROM t", None), ("SELECT raw -> 'o' ->> 'b' FROM t", is("b")), ("SELECT raw #>> '{o,0}' FROM t", is("z")), ("SELECT doc #>> '{o,b}' FROM t", is("b"))] {
+            assert_eq!(found(sql), value.or(Some(vec![])), "{sql}");
+        }
     }
 
     #[test]
