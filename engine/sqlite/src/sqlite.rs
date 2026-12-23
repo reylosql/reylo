@@ -4086,12 +4086,13 @@ impl Analyzer<'_> {
             // whose statement SQLite may run again for each row it meets ([`Self::varying_items`]).
             let mut steady: Vec<Fixed> = Vec::with_capacity(n);
             for (i, f) in sel.from.iter().enumerate() {
-                // An ON that reads fixed values alone finds the item's row beside every row before it,
-                // or beside none.
-                let alike = |t: &Node| !self.calls_volatile(t) && cursors(t).is_some_and(|read| read.iter().all(|c| *c == f.cursor || index.get(c).is_none_or(|i| steady.get(*i) == Some(&Fixed::Yes))));
+                // Beside one row before it, a LEFT JOIN's right side is its row or its NULLs; and an ON
+                // that reads fixed values alone finds the row beside every row before it, or none.
+                let alone = steady.iter().all(|before| *before == Fixed::Yes);
+                let alike = |t: &Node| !node_calls(t, &|n| self.varies(n)) && cursors(t).is_some_and(|read| read.iter().all(|c| *c == f.cursor || index.get(c).is_none_or(|i| steady.get(*i) == Some(&Fixed::Yes))));
                 let fixed = if !done[i] || varies[i] {
                     Fixed::No
-                } else if constant || seeded[i] || present[i] || terms.iter().filter(|t| own_outer(t, f)).all(|t| alike(t)) {
+                } else if constant || seeded[i] || present[i] || alone || terms.iter().filter(|t| own_outer(t, f)).all(|t| alike(t)) {
                     Fixed::Yes
                 } else {
                     Fixed::OrNull
@@ -4290,10 +4291,16 @@ impl Analyzer<'_> {
     /// item that is a row of NULLs in some rows, the value must be NULL there, which equals nothing:
     /// `m.tenant` is, and `coalesce(m.tenant, 1)` is a second value.
     fn pinned_columns<'n>(&self, t: &'n Node, cursor: i64, fixed: &[Fixed], index: &HashMap<i64, usize>) -> Vec<&'n Node> {
-        let null_of = |other: &Node, c: i64| answering(other, self.extras).iter().any(|x| x.op == "column" && x.cursor == c);
-        let one = |other: &Node, c: i64| c != cursor && index.get(&c).is_none_or(|i| fixed[*i] == Fixed::Yes || fixed[*i] == Fixed::OrNull && null_of(other, c));
+        let one = |other: &Node, c: i64| c != cursor && index.get(&c).is_none_or(|i| fixed[*i] == Fixed::Yes || fixed[*i] == Fixed::OrNull && self.null_with(other, c));
         let read = |other: &Node| other.select.is_none() && cursors(other).is_some_and(|read| read.iter().all(|c| one(other, *c)));
         compared(t).into_iter().filter(|(col, _, _)| col.op == "column" && col.cursor == cursor).filter(|(col, value, collation)| self.holds_to_one_value(col, value, collation, &read)).map(|(col, _, _)| col).collect()
+    }
+
+    /// Whether an expression is NULL wherever every column of `cursor` is: it answers NULL for one of
+    /// them ([`answering`]), or is a `coalesce` of nothing but such expressions.
+    fn null_with(&self, n: &Node, cursor: i64) -> bool {
+        let coalesces = n.op == "function" && matches!(n.name.as_deref(), Some("coalesce" | "ifnull")) && self.extras.function(n.name.as_deref().unwrap_or(""), n.args.len()).is_none();
+        answering(n, self.extras).iter().any(|x| x.op == "column" && x.cursor == cursor) || coalesces && n.args.iter().all(|arg| self.null_with(arg, cursor))
     }
 
     /// Whether comparing column `col` with `value` holds it to one value: under a comparison that
@@ -4987,16 +4994,18 @@ fn scalar_subquery_value(n: &Node) -> bool {
 /// Whether `found` holds of any expression of a SELECT, at any depth: its subqueries', its FROM
 /// items' and its set operation's arms' included.
 fn select_calls(sel: &Sel, found: &dyn Fn(&Node) -> bool) -> bool {
-    fn node(n: &Node, found: &dyn Fn(&Node) -> bool) -> bool {
-        found(n)
-            || n.left.iter().chain(n.right.iter()).chain(n.filter_where.iter()).any(|b| node(b, found))
-            || n.list.iter().chain(&n.args).chain(&n.order_by).chain(&n.partition_by).any(|c| node(c, found))
-            || n.select.as_deref().is_some_and(|s| select_calls(s, found))
-    }
     sel.arms().any(|sel| {
-        sel.from.iter().any(|f| f.args.iter().chain(f.on.iter()).any(|n| node(n, found)) || f.subquery.as_deref().is_some_and(|s| select_calls(s, found)))
-            || sel.columns.iter().map(|c| &c.expr).chain(sel.rows.iter().flatten()).chain(sel.where_.iter()).chain(&sel.group_by).chain(sel.having.iter()).chain(&sel.order_by).chain(sel.limit.iter()).chain(sel.offset.iter()).any(|n| node(n, found))
+        sel.from.iter().any(|f| f.args.iter().chain(f.on.iter()).any(|n| node_calls(n, found)) || f.subquery.as_deref().is_some_and(|s| select_calls(s, found)))
+            || sel.columns.iter().map(|c| &c.expr).chain(sel.rows.iter().flatten()).chain(sel.where_.iter()).chain(&sel.group_by).chain(sel.having.iter()).chain(&sel.order_by).chain(sel.limit.iter()).chain(sel.offset.iter()).any(|n| node_calls(n, found))
     })
+}
+
+/// [`select_calls`], of an expression.
+fn node_calls(n: &Node, found: &dyn Fn(&Node) -> bool) -> bool {
+    found(n)
+        || n.left.iter().chain(n.right.iter()).chain(n.filter_where.iter()).any(|b| node_calls(b, found))
+        || n.list.iter().chain(&n.args).chain(&n.order_by).chain(&n.partition_by).any(|c| node_calls(c, found))
+        || n.select.as_deref().is_some_and(|s| select_calls(s, found))
 }
 
 /// Whether a SELECT reads only columns of its own FROM items, at any depth: none of a query around
@@ -6881,7 +6890,13 @@ mod tests {
             ("select t.id from teams t left join members m on m.tenant = t.id and m.id = 1 where t.id = m.active + 1", "at_most_one"),
             // Where its ON reads only fixed values, or a term rejects its NULLs, it is one or the other.
             ("select t.id, u.id as other from teams t left join members m on m.tenant = t.id and m.id = 1 join teams u on u.id = coalesce(m.active, 1) where t.id = 1", "at_most_one"),
+            ("select t.id, u.id as other from teams t left join members m on m.tenant = t.id and m.id = 1 and m.deleted_at > unixepoch() and random() > 0 join teams u on u.id = coalesce(m.active, 1) where t.id = 1", "at_most_one"),
+            ("select t.id, u.id as other from teams t left join members m on m.tenant = t.id and m.id = 1 and m.active in (select tenant from teams) join teams u on u.id = coalesce(m.active, 1) where t.id = 1", "at_most_one"),
             ("select t.id from teams t left join members m on m.id = 1 where t.id = coalesce(m.active, 1)", "at_most_one"),
+            ("select t.id from teams t left join members m on m.id = 1 and m.deleted_at > unixepoch() where t.id = coalesce(m.active, 1)", "at_most_one"),
+            // A value of nothing but its columns is NULL with them.
+            ("select t.id from teams t left join members m on m.tenant = t.id and m.id = 1 where t.id = coalesce(m.active, ifnull(m.deleted_at, m.id))", "at_most_one"),
+            ("select t.id from teams t left join members m on m.tenant = t.id and m.id = 1 where t.id = coalesce(m.active, ifnull(m.deleted_at, t.tenant))", "many"),
             ("select t.id from teams t left join members m on m.id = 1 and random() > 0 where t.id = coalesce(m.active, 1)", "many"),
             ("select t.id from teams t left join members m on m.tenant = t.id where m.id = 1 and t.id = coalesce(m.active, 1)", "at_most_one"),
             ("select t.id from teams t left join members m on m.tenant = t.id and m.id = 1 where t.id = coalesce(m.active, 1) and m.notes is not null", "at_most_one"),
