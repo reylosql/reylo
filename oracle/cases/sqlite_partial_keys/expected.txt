@@ -12,6 +12,9 @@ derived_outside.sql: many () -> { id: INTEGER }
 grants_compound.sql: at_most_one () -> { scope: TEXT(string(UTF-8, ill-formed) | bytes) }
 grants_dropped.sql: many () -> { scope: TEXT(string(UTF-8, ill-formed) | bytes) }
 handle_nocase.sql: many () -> { id: INTEGER }
+join_before_full_id.sql: many () -> { id: INTEGER? }
+join_before_right.sql: many () -> { id: INTEGER? }
+join_before_right_id.sql: many () -> { id: INTEGER? }
 join_full_group.sql: many () -> { id: INTEGER }
 join_inner_on.sql: at_most_one () -> { id: INTEGER, member: INTEGER }
 join_left_on.sql: at_most_one () -> { id: INTEGER, member: INTEGER? }
@@ -19,7 +22,7 @@ join_left_where.sql: at_most_one () -> { id: INTEGER, member: INTEGER? }
 join_other_on.sql: many () -> { id: INTEGER, team: INTEGER? }
 join_reversed.sql: at_most_one () -> { id: INTEGER, team: INTEGER }
 join_right.sql: many () -> { id: INTEGER }
-join_right_after.sql: at_most_one () -> { id: INTEGER }
+join_right_after.sql: many () -> { id: INTEGER }
 join_right_group.sql: many () -> { id: INTEGER }
 join_self_other.sql: many () -> { id: INTEGER, other: INTEGER }
 join_self_own.sql: at_most_one () -> { id: INTEGER, other: INTEGER }
