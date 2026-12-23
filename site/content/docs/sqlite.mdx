@@ -345,7 +345,7 @@ from orders o
 join users u on u.id = o.user_id
 ```
 
-Passing a duplicate key to `json_object()` is a type error.
+A `NULL` value is a JSON `null` under its key, since SQLite has no clause to leave the key out. Passing a duplicate key to `json_object()` is a type error.
 
 What changes inside JSON:
 

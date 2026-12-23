@@ -41,6 +41,7 @@ const SHOWN = [
   'unions',
   'json',
   'json-unions',
+  'optional-json-keys',
   'json-schema',
   // The longest queries last, so that clicking through in order meets the short ones first.
   'oneof',
@@ -50,7 +51,7 @@ const SHOWN = [
 ];
 
 /** The examples the docs' card alone shows, beside those the homepage's and /typescript's share with it. */
-const DOCS_ONLY = new Set(['json-unions']);
+const DOCS_ONLY = new Set(['json-unions', 'optional-json-keys']);
 
 /** A tab's own name and caption where the card is a later one in its section, whose heading and lede lean on the card before it. */
 const OWN: Record<string, { title?: string; lede?: string }> = {
