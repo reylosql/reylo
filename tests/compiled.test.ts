@@ -502,6 +502,23 @@ test("Postgres: Slonik runs a built statement split at the engine's places of it
   }
 });
 
+test("SQLite: the hover checks the collation of the filter's index", async () => {
+  const root = project("file:./app.db");
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec("create table events (id integer primary key, pid text) strict; create index folded on events (pid collate nocase)");
+  db.close();
+  try {
+    const declared = await declarations(root, {
+      "exact.sql": "select id from events where pid = :p\n",
+      "folded.sql": "select id from events where pid collate nocase = :p\n",
+    });
+    assert.match(declared["exact.sql"]!, /SQLite reads every row of events: no index serves its filter on pid/);
+    assert.doesNotMatch(declared["folded.sql"]!, /reads every row/);
+  } finally {
+    await closeSessions();
+  }
+});
+
 test("SQLite: the hover keeps the first order of the same filter columns across a union", async () => {
   const root = project("file:./app.db");
   const db = new DatabaseSync(join(root, "app.db"));
