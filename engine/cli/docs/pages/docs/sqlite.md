@@ -159,7 +159,7 @@ void
 
 **`CHECK` constraints**
 
-A `CHECK` constraint doesn't narrow a type, since `pragma ignore_check_constraints` lets any connection skip it.
+A `CHECK` constraint decides whether a column can be null ([Nullability](https://reylo.dev/docs/sqlite#nullability)), and doesn't narrow its type:
 
 ```sql
 -- Schema
@@ -507,6 +507,7 @@ Each column can be null unless Reylo can tell it [never is](https://reylo.dev/do
 - **Non-null aggregates.** Over a non-empty group, unfiltered `min`, `max` and `group_concat` infer non-null for a non-null argument. A positive `having` count like `having count(note) > 0` also covers an unfiltered call on that stable column. That holds even when the `having` count has a `filter`. Unfiltered `sum` and `avg` additionally need a non-generated integer column of a `STRICT` table or `rowid`. Adding a `filter` to one of those calls leaves it nullable, even beside a matching `having` filter. That `filter` narrows arguments inside the call without guaranteeing a matching row.
 - **Window aggregates.** In a frame guaranteed to include the current row with no `filter`, `min` and `max` follow a non-null argument. Under that same unfiltered frame, `sum` and `avg` follow a non-null, non-generated integer column of a `STRICT` table or `rowid`. Window `group_concat` stays nullable.
 - **What a write returns.** A column a write sets to a non-null value isn't null in `returning`. A `before` trigger on the write turns this off.
+- **Check constraints.** A column is non-null wherever a check would fail if it were null. With `check (kind <> 'service' or name is not null)`, `name` is non-null under `where kind = 'service'`. So is one held by `check ((kind = 'service') = (name is not null))`, by a branch per kind, or by `check (email is not null or phone is not null)` where the other column is null. Write the kind as a literal, since Reylo doesn't know a parameter's value.
 - **An aggregate's `filter (where …)`** narrows its own arguments the same way `where` narrows the select list.
 - **Testing a view, subquery, or non-recursive `with` query column** narrows it only when every read returns the same value. SQLite may evaluate it again, so a test won't narrow columns calling `random()` or date/time functions. Nor does it narrow columns with a scalar subquery or a function outside Reylo's table.
 
@@ -1007,6 +1008,7 @@ What Reylo can't type on SQLite, and what to do instead:
 | Declared types outside a `STRICT` table, which SQLite doesn't enforce, so Reylo's types there are optimistic. A value of another kind makes `.run()` throw where a query returns it as it is, but it's returned as it is inside JSON a query builds, and a function of it, such as `ceil()` or `substr()`, can return `NULL` where Reylo types a value | Make tables `strict` where you can |
 | A `rows(…)` or `row(…)` member whose name holds a backslash or a double quote: it's an error, since SQLite before 3.47, as in libSQL, reads a double quote's member from another key, and MySQL can misread either character | Rename the member, and for an insert its column |
 | A `rows(…)` or `row(…)` member whose name starts with `reylo.` (in any case), reserved for Reylo's own columns and tables: it's an error | Rename the member, and for an insert its column |
+| Rows written under `pragma ignore_check_constraints`, which skips every `check`: a type read from the check can be wrong for them | Look for them with `pragma integrity_check` |
 | Functions your app registers, or an extension's, which Reylo's SQLite doesn't have: the type check fails with "no such function" | Call the function in TypeScript on what `.run()` returns |
 | A function your app registers under a built-in's name, such as `lower`, which your connection then calls: Reylo types it as SQLite's built-in | Register it under a name of its own |
 | Attached databases and `TEMP` tables, since the type check reads one database file | None: a query on one is an error in the type check |

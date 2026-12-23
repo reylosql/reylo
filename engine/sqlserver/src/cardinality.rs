@@ -41,7 +41,7 @@ use sqlparser::ast::{BinaryOperator, DataType, ExactNumberInfo, Expr, FromTable,
 /// that database's.
 ///
 /// Then, with no index's id, each CHECK of the table that holds of every row it holds
-/// ([`crate::nulls::checked`]): enabled, trusted (not added or enabled again `WITH NOCHECK`, which
+/// ([`crate::implied`]): enabled, trusted (not added or enabled again `WITH NOCHECK`, which
 /// leaves the rows there unchecked) and enforced on a replication agent's writes too. Its row is
 /// NULL, its definition, and the table's columns with their system types' names as JSON, which say
 /// what its comparisons mean.

@@ -381,15 +381,8 @@ fn every_query_the_engine_defines_is_checked() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let checked: Vec<&str> = queries().iter().map(|(name, _)| *name).collect::<Vec<_>>().into_iter().map(|n| n.rsplit("::").next().unwrap()).collect();
     let mut defined = Vec::new();
-    let mut sources = Vec::new();
-    let mut directories = vec![root];
-    while let Some(directory) = directories.pop() {
-        for entry in std::fs::read_dir(&directory).unwrap().flatten() {
-            if entry.path().is_dir() { directories.push(entry.path()) } else { sources.push(entry.path()) }
-        }
-    }
-    for path in sources {
-        let source = std::fs::read_to_string(path).unwrap();
+    for entry in std::fs::read_dir(&root).unwrap().flatten() {
+        let source = std::fs::read_to_string(entry.path()).unwrap();
         for line in source.lines() {
             let Some(rest) = line.split("const ").nth(1) else { continue };
             let name: String = rest.chars().take_while(|c| c.is_ascii_uppercase() || *c == '_').collect();

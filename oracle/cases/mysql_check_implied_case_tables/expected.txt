@@ -1,0 +1,3 @@
+alone.sql: many () -> { name: varchar(≤10)? }
+join.sql: many () -> { name: varchar(≤10)? }
+join_reversed.sql: many () -> { name: varchar(≤10)? }

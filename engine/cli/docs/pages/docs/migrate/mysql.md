@@ -389,7 +389,7 @@ Every command except `deploy`, `status`, and `db wipe` replays migrations on thr
 
 ### Preflight dry runs
 
-Run `reylo migrate deploy --dry-run` in CI before deploying. It changes nothing on your target database and tests pending migrations on shadow databases instead:
+Run `reylo migrate deploy --dry-run` in CI before deploying. It tests pending migrations on shadow databases and changes nothing in your target database:
 
 ```terminal
 $ reylo migrate deploy --dry-run --url $PROD_URL
@@ -407,6 +407,10 @@ $ reylo migrate deploy --dry-run --url $PROD_URL
   Fix the rows, or the migration if no database has run it, then try again:
     reylo migrate deploy --dry-run
 ```
+
+Shadow databases are made on the same server by default, so they reach its replicas too. Set [`shadow_url`](https://reylo.dev/docs/configuration#shadow_url) to keep them off production.
+
+Use it if a replica runs another MySQL version or storage engine. A migration that replica can't run stops it, and so can an `ALTER TABLE` that changes nothing, such as dropping an index and adding it back.
 
 A dry run runs these preflight checks:
 

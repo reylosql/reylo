@@ -1,0 +1,5 @@
+dbl.sql: many () -> { x: varchar(≤10)? }
+dec_exact.sql: many () -> { x: varchar(≤10)? }
+fne.sql: many () -> { x: varchar(≤10)? }
+ignore.sql: many () -> { name: varchar(≤10) }
+strnum.sql: many () -> { x: varchar(≤10)? }

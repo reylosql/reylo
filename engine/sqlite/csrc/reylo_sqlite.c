@@ -1212,6 +1212,8 @@ static void tables(sqlite3_str *s){
       closeArr(s); sqlite3_str_appendchar(s, 1, ',');
     }
     closeArr(s); sqlite3_str_appendchar(s, 1, ',');
+    /* The CHECKs every row of the table passed. */
+    key(s, "checks"); exprList(s, pTab->pCheck, 0); sqlite3_str_appendchar(s, 1, ',');
     closeObj(s); sqlite3_str_appendchar(s, 1, ',');
   }
   closeObj(s);

@@ -1,0 +1,4 @@
+date.sql: many () -> { x: varchar(≤10)? }
+datetime.sql: many () -> { x: varchar(≤10)? }
+time_control.sql: many () -> { x: varchar(≤10)? }
+year.sql: many () -> { x: varchar(≤10)? }

@@ -178,10 +178,10 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     // as a `use`, may move the batch to another database's tables.
     let followed = read.as_ref().is_some_and(|r| r.understood);
     let written: Vec<_> = if followed { all.iter().map(|s| crate::params::columns(s, host)).collect() } else { Vec::new() };
-    // The CHECKs of the table a lookup reads, in the answer its keys came in, read only where the
-    // engine follows every statement, as a written table's columns are, and the batch reads what is
-    // committed.
-    let looked_up = parsed.filter(|_| followed && !all.iter().any(|s| crate::reads::sets_uncommitted(s))).and_then(|s| Some((s, crate::nulls::checked_table(s, &plan.refs)?)));
+    // The CHECKs of the table a lookup reads (`implied`), in the answer its keys come in: read only
+    // where the engine follows every statement, as a written table's columns are, and none has the
+    // batch read what is not committed.
+    let looked_up = parsed.filter(|_| followed && !all.iter().any(|s| crate::reads::sets_uncommitted(s))).and_then(|s| Some((s, crate::implied::table(s, &plan.refs)?)));
     let checks = looked_up.map(|(s, table)| (s, host.query(crate::cardinality::UNIQUE_KEYS, vec![json!(table)], Scope::Statement)));
     let described = described?;
     let probe = match probe {
@@ -217,11 +217,10 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     let described: Vec<Described1> = rows.iter().filter(|r| !r.first().and_then(as_bool).unwrap_or(false)).map(described_column).collect();
     // A probe the server refused narrows nothing.
     let probed: Option<Vec<bool>> = probe.and_then(|p| p.ok()).filter(|rows| rows.iter().all(|r| r.get(13).is_none_or(Value::is_null))).map(|rows| rows.iter().filter(|r| !r.first().and_then(as_bool).unwrap_or(false)).map(|r| r.get(3).and_then(as_bool).unwrap_or(true)).collect());
-    let checked = match checks {
-        Some((s, rows)) => crate::nulls::checked(s, &plan.refs, &crate::nulls::Checked::of(&rows?.unwrap_or_default())),
-        None => Default::default(),
-    };
-    let never_null = crate::nulls::never_null_checked(parsed, &plan, probed.as_deref(), described.len(), &levels, &checked);
+    if let Some((s, rows)) = checks {
+        plan.checked = crate::implied::columns(s, &plan.refs, &rows?.unwrap_or_default());
+    }
+    let never_null = crate::nulls::never_null(parsed, &plan, probed.as_deref(), described.len(), &levels);
     // Every aggregate a rule asked the server to place, placed: until then each read as the outer
     // query's, and a rule bounded nothing by it.
     levels.settled()?;

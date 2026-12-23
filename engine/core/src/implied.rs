@@ -1,47 +1,157 @@
-//! The columns a table's CHECKs hold to a value in the rows a statement reads: the part of the rule
-//! every database shares.
+//! The columns a table's CHECKs hold to a value in the rows a statement reads: the rule every
+//! database shares.
 //!
-//! A row of a table passes each CHECK its database enforces for it, which a CHECK does where it is
-//! TRUE or NULL. One whose top level is a disjunction `B1 OR … OR col IS NOT NULL` therefore holds
-//! `col` to a value in every row where each other branch is FALSE: the last branch must then pass,
-//! and `IS NOT NULL` is never NULL. A branch that holds `col IS NOT NULL` among its conjuncts does
-//! the same, since it is FALSE wherever the column is NULL, and a branch is FALSE where one of its
-//! conjuncts is. Each conjunct of a CHECK's top-level AND is a CHECK of its own, since an AND is
-//! FALSE wherever one of its sides is. A database's engine reads its CHECKs, as its server prints
-//! them, into such branches of conjuncts, and says which conjuncts the statement's own facts about
-//! the row make FALSE; nothing here evaluates an expression.
+//! A row passes a CHECK that is TRUE or NULL. So a column holds a value in every row for which the
+//! CHECK would be FALSE were it NULL: `name`, by `check (kind <> 'service' or name is not null)`,
+//! where the WHERE keeps `kind = 'service'` alone. An engine reads a CHECK, as its server prints
+//! it, and the tests every row it returns passed into the same [`Condition`], of two tests of one
+//! column each, and [`held`] supposes each column NULL in turn. Nothing here evaluates an
+//! expression: whatever else a CHECK holds is [`Condition::Other`], which is never known.
 
-/// A conjunct of a CHECK's branch, as a database's engine reads it.
-pub trait Conjunct {
-    /// The column a conjunct `col IS NOT NULL` tests.
-    fn holds(&self) -> Option<&str>;
-}
+use crate::literal::Literal;
 
-/// A column a CHECK holds to a value, with what proved each other branch FALSE, and whether any
-/// branch needed proving: a CHECK of `col IS NOT NULL` alone holds in every row of the table, but
-/// not in the row of NULLs an outer join adds, which no fact about the table's own row passed.
+/// A CHECK, or a test a statement makes of a row, as far as it tests one column at a time.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Held<P> {
-    pub column: String,
-    pub proofs: Vec<P>,
-    pub factual: bool,
+pub enum Condition {
+    All(Vec<Condition>),
+    Any(Vec<Condition>),
+    Not(Box<Condition>),
+    /// Two conditions compared with `=`: `(kind = 'service') = (name is not null)`.
+    Same(Box<Condition>, Box<Condition>),
+    /// The column is NULL.
+    Null(String),
+    /// The column equals one of these literals, under its own collation. An engine reads one only
+    /// where the column's type compares with each literal as it is written: a string with a string,
+    /// a whole number with an integer.
+    OneOf(String, Vec<Literal>),
+    Other,
 }
 
-/// The columns one CHECK, given as its branches of conjuncts, holds to a value in a row where
-/// `falsified` proves a conjunct FALSE, with the proof it gives.
-pub fn held<C: Conjunct, P: Clone>(branches: &[Vec<C>], falsified: impl Fn(&C) -> Option<P>) -> Vec<Held<P>> {
-    let mut out = Vec::new();
-    for (at, branch) in branches.iter().enumerate() {
-        let columns: Vec<&str> = branch.iter().filter_map(Conjunct::holds).collect();
-        if columns.is_empty() {
-            continue;
-        }
-        let proofs: Option<Vec<P>> = branches.iter().enumerate().filter(|(i, _)| *i != at).map(|(_, other)| other.iter().find_map(&falsified)).collect();
-        let Some(proofs) = proofs else { continue };
-        for column in columns {
-            out.push(Held { column: column.to_string(), proofs: proofs.clone(), factual: branches.len() > 1 });
+use Condition::*;
+
+impl Condition {
+    /// A NOT, which of a boolean column is the column's other value.
+    pub fn not(of: Condition) -> Condition {
+        match of {
+            Not(of) => *of,
+            OneOf(column, values) if matches!(values[..], [Literal::Boolean(_)]) => OneOf(column, values.into_iter().map(|v| if v == Literal::Boolean(true) { Literal::Boolean(false) } else { Literal::Boolean(true) }).collect()),
+            of => Not(Box::new(of)),
         }
     }
+
+    /// The column holds a value, as a test that keeps no row where it is NULL says.
+    pub fn holds(column: impl Into<String>) -> Condition {
+        Condition::not(Null(column.into()))
+    }
+
+    /// An OR. Equalities of one column are one test of it, as a server that has no IN prints a list.
+    pub fn any(of: Vec<Condition>) -> Condition {
+        let mut list: Option<(String, Vec<Literal>)> = None;
+        for arm in &of {
+            match (arm, &mut list) {
+                (OneOf(c, values), None) => list = Some((c.clone(), values.clone())),
+                (OneOf(c, values), Some((column, found))) if c == column => found.extend(values.iter().cloned()),
+                _ => return Any(of),
+            }
+        }
+        list.map_or(Any(of), |(column, values)| OneOf(column, values))
+    }
+
+    /// `active = (note is not null)`, of a number column where a database has no other booleans: 1
+    /// where the condition is TRUE, and 0 where it is FALSE.
+    pub fn equals(column: impl Into<String>, of: Condition) -> Condition {
+        let column = column.into();
+        let is = |n: &str| OneOf(column.clone(), vec![Literal::Number(n.into())]);
+        Any(vec![All(vec![is("1"), of.clone()]), All(vec![is("0"), Condition::not(of)])])
+    }
+
+    /// Whether the condition is TRUE or FALSE in a row of which every one of `facts` is TRUE and
+    /// the column `null` is NULL; `None` where it may be either, or NULL.
+    fn known(&self, facts: &[&Condition], null: &str) -> Option<bool> {
+        let known = |c: &Condition| c.known(facts, null);
+        match self {
+            All(of) | Any(of) => {
+                // What one of the conditions settles the whole as.
+                let settles = matches!(self, Any(_));
+                if of.iter().any(|c| known(c) == Some(settles)) {
+                    return Some(settles);
+                }
+                of.iter().all(|c| known(c) == Some(!settles)).then_some(!settles)
+            }
+            Not(of) => known(of).map(|v| !v),
+            Same(a, b) => Some(known(a)? == known(b)?),
+            Null(column) if column == null => Some(true),
+            Null(_) => facts.iter().find_map(|fact| match fact {
+                Not(of) if **of == *self => Some(false),
+                fact => (*fact == self).then_some(true),
+            }),
+            OneOf(column, values) => facts.iter().find_map(|fact| match fact {
+                OneOf(of, kept) if of == column && kept.iter().all(|k| values.contains(k)) => Some(true),
+                OneOf(of, kept) if of == column && kept.iter().all(|k| values.iter().all(|v| differ(k, v))) => Some(false),
+                Not(out) => matches!(&**out, OneOf(of, out) if of == column && values.iter().all(|v| out.contains(v))).then_some(false),
+                _ => None,
+            }),
+            Other => None,
+        }
+    }
+
+    /// The columns the condition tests for NULL.
+    fn tested<'c>(&'c self, out: &mut Vec<&'c str>) {
+        match self {
+            All(of) | Any(of) => of.iter().for_each(|c| c.tested(out)),
+            Not(of) => of.tested(out),
+            Same(a, b) => [a, b].iter().for_each(|c| c.tested(out)),
+            Null(column) if !out.contains(&column.as_str()) => out.push(column),
+            _ => {}
+        }
+    }
+}
+
+/// Whether two literals are two values of a column that compares with both, under every collation
+/// of every database: numbers that differ, or printable ASCII strings that differ past their case,
+/// the spaces they end in (which a `char` and a padding collation ignore) and the letters some
+/// languages' collations take for one (Swedish `v` and `w`, Lithuanian `i` and `y`).
+fn differ(a: &Literal, b: &Literal) -> bool {
+    let folded = |text: &str| -> Option<Vec<u8>> {
+        let fold = |b: u8| match b.to_ascii_lowercase() {
+            b'w' => b'v',
+            b'y' => b'i',
+            b => b,
+        };
+        text.bytes().all(|b| (b' '..=b'~').contains(&b)).then(|| text.trim_end_matches(' ').bytes().map(fold).collect())
+    };
+    match (a, b) {
+        (Literal::Text(a), Literal::Text(b)) => folded(a).zip(folded(b)).is_some_and(|(a, b)| a != b),
+        (Literal::Number(a), Literal::Number(b)) => a != b,
+        (Literal::Boolean(a), Literal::Boolean(b)) => a != b,
+        _ => false,
+    }
+}
+
+/// The columns a table's CHECKs hold to a value in each of its rows of which every one of `facts`,
+/// the tests a statement makes of that row, is TRUE (each side of an AND a test of its own). Where the row may be one of NULLs that an outer
+/// join adds (`outer`), which no CHECK tested, some fact must be none of such a row's.
+pub fn held(checks: &[Condition], facts: &[Condition], outer: bool) -> Vec<String> {
+    fn each<'c>(fact: &'c Condition, out: &mut Vec<&'c Condition>) {
+        match fact {
+            All(of) => of.iter().for_each(|fact| each(fact, out)),
+            fact => out.push(fact),
+        }
+    }
+    let mut tests = Vec::new();
+    facts.iter().for_each(|fact| each(fact, &mut tests));
+    let facts = tests.as_slice();
+    let mut out: Vec<String> = Vec::new();
+    if outer && !facts.iter().any(|fact| matches!(fact, OneOf(..)) || matches!(fact, Not(of) if matches!(**of, Null(_) | OneOf(..)))) {
+        return out;
+    }
+    for check in checks {
+        let mut columns = Vec::new();
+        check.tested(&mut columns);
+        out.extend(columns.into_iter().filter(|c| check.known(facts, c) == Some(false)).map(String::from));
+    }
+    out.sort();
+    out.dedup();
     out
 }
 
@@ -49,34 +159,77 @@ pub fn held<C: Conjunct, P: Clone>(branches: &[Vec<C>], falsified: impl Fn(&C) -
 mod tests {
     use super::*;
 
-    #[derive(Debug)]
-    enum Atom {
-        Holds(&'static str),
-        Other(bool),
+    fn text(values: &[&str]) -> Vec<Literal> {
+        values.iter().map(|v| Literal::Text(v.to_string())).collect()
     }
 
-    impl Conjunct for Atom {
-        fn holds(&self) -> Option<&str> {
-            match self {
-                Atom::Holds(column) => Some(column),
-                Atom::Other(_) => None,
-            }
-        }
+    fn is(column: &str, values: &[&str]) -> Condition {
+        OneOf(column.into(), text(values))
     }
 
-    fn found(branches: &[Vec<Atom>]) -> Vec<(String, bool)> {
-        held(branches, |atom| matches!(atom, Atom::Other(true)).then_some(())).into_iter().map(|h| (h.column, h.factual)).collect()
+    fn null(column: &str) -> Condition {
+        Null(column.into())
     }
 
     #[test]
-    fn a_column_is_held_where_every_other_branch_is_false() {
-        // `B OR col IS NOT NULL`, with B proved FALSE and then not.
-        assert_eq!(found(&[vec![Atom::Other(true)], vec![Atom::Holds("name")]]), [("name".to_string(), true)]);
-        assert_eq!(found(&[vec![Atom::Other(false)], vec![Atom::Holds("name")]]), []);
-        // A branch is FALSE where one of its conjuncts is.
-        assert_eq!(found(&[vec![Atom::Other(false), Atom::Other(true)], vec![Atom::Holds("name")]]), [("name".to_string(), true)]);
-        // `col IS NOT NULL` alone needs no fact, and among a branch's conjuncts holds as alone.
-        assert_eq!(found(&[vec![Atom::Holds("nick")]]), [("nick".to_string(), false)]);
-        assert_eq!(found(&[vec![Atom::Other(true)], vec![Atom::Other(false), Atom::Holds("a"), Atom::Holds("b")]]), [("a".to_string(), true), ("b".to_string(), true)]);
+    fn a_check_false_of_a_null_holds_the_column() {
+        let service = [is("kind", &["service"])];
+        // `kind <> 'service' or name is not null`
+        let either = Any(vec![Condition::not(is("kind", &["service"])), Condition::holds("name")]);
+        assert_eq!(held(&[either.clone()], &service, false), ["name"]);
+        assert_eq!(held(&[either.clone()], &[All(vec![Other, All(service.to_vec())])], false), ["name"]);
+        assert!(held(&[either.clone()], &[], false).is_empty());
+        assert!(held(&[either.clone()], &[is("kind", &["user"])], false).is_empty());
+        assert!(held(&[either.clone()], &[is("kind", &["service", "user"])], false).is_empty());
+        // `kind = 'draft' or name is not null`, where the WHERE names another kind, or not that one.
+        let draft = Any(vec![is("kind", &["draft"]), Condition::holds("name")]);
+        assert_eq!(held(&[draft.clone()], &service, false), ["name"]);
+        assert_eq!(held(&[draft.clone()], &[is("kind", &["service", "user"])], false), ["name"]);
+        assert_eq!(held(&[draft.clone()], &[Condition::not(is("kind", &["draft", "old"]))], false), ["name"]);
+        assert!(held(&[draft], &[Condition::not(is("kind", &["old"]))], false).is_empty());
+        // `(kind = 'service') = (name is not null)`
+        let same = Same(Box::new(is("kind", &["service"])), Box::new(Condition::holds("name")));
+        assert_eq!(held(&[same.clone()], &service, false), ["name"]);
+        assert!(held(&[same], &[is("kind", &["user"])], false).is_empty());
+        // `kind = 'service' and name is not null and email is null or kind = 'user' and …`
+        let branches = Any(vec![
+            All(vec![is("kind", &["service"]), Condition::holds("name"), null("email")]),
+            All(vec![is("kind", &["user"]), Condition::holds("email"), null("name")]),
+        ]);
+        assert_eq!(held(&[branches.clone()], &service, false), ["name"]);
+        assert_eq!(held(&[branches], &[Condition::holds("email")], false), ["email"]);
+        // `active = (note is not null)`, of a number, which `<> (note is null)` is not: 5 passes it.
+        let number = |n: &str| OneOf("active".into(), vec![Literal::Number(n.into())]);
+        let flag = Condition::equals("active", Condition::holds("note"));
+        assert_eq!(held(&[flag.clone()], &[Condition::not(number("0"))], false), ["note"]);
+        assert!(held(&[flag], &[number("0")], false).is_empty());
+        assert!(held(&[Condition::not(Condition::equals("active", null("note")))], &[Condition::not(number("0"))], false).is_empty());
+        // `deleted_at is null or deleted_by is not null`, and `name is not null` alone.
+        let pair = Any(vec![null("deleted_at"), Condition::holds("deleted_by")]);
+        assert_eq!(held(&[pair.clone()], &[Condition::holds("deleted_at")], false), ["deleted_by"]);
+        assert_eq!(held(&[pair, Condition::holds("name")], &[], false), ["name"]);
+        // A row of NULLs an outer join adds passed no CHECK, but no test of a column either.
+        assert!(held(&[Condition::holds("name")], &[null("kind")], true).is_empty());
+        assert_eq!(held(&[Condition::holds("name")], &service, true), ["name"]);
+        // A condition no engine reads says nothing, but beside an arm that is FALSE.
+        assert!(held(&[Any(vec![Other, Condition::holds("name")])], &service, false).is_empty());
+        assert_eq!(held(&[Any(vec![All(vec![Other, is("kind", &["user"])]), Condition::holds("name")])], &service, false), ["name"]);
+    }
+
+    #[test]
+    fn literals_differ_only_where_every_collation_tells_them_apart() {
+        let differs = |a: &str, b: &str| differ(&Literal::Text(a.into()), &Literal::Text(b.into()));
+        assert!(differs("service", "user") && differs("a_b", "ab"));
+        for (a, b) in [("open", "OPEN"), ("open", "open  "), ("vale", "wale"), ("is", "ys"), ("strasse", "stra\u{df}e"), ("a", "a\u{0}")] {
+            assert!(!differs(a, b), "{a:?} {b:?}");
+        }
+        assert!(differ(&Literal::Number("1".into()), &Literal::Number("2".into())));
+        assert!(!differ(&Literal::Number("1".into()), &Literal::Text("2".into())));
+    }
+
+    #[test]
+    fn equalities_of_one_column_are_one_list() {
+        assert_eq!(Condition::any(vec![is("kind", &["a"]), is("kind", &["b"])]), is("kind", &["a", "b"]));
+        assert!(matches!(Condition::any(vec![is("kind", &["a"]), is("tier", &["b"])]), Any(_)));
     }
 }

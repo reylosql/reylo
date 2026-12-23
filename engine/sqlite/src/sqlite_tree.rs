@@ -208,6 +208,8 @@ pub struct TableInfo {
     pub autoincrement: bool,
     pub columns: Vec<ColumnInfo>,
     pub unique_keys: Vec<Vec<String>>,
+    /// The table's CHECKs, each over its own columns.
+    pub checks: Vec<Node>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -1,0 +1,37 @@
+active.sql: many () -> { note: text(¬NUL), reason: text(¬NUL)? }
+agree.sql: many () -> { archived_by: text(¬NUL), published_at: text(¬NUL) }
+agree_other.sql: many () -> { archived_by: text(¬NUL)? }
+any_contact.sql: many () -> { phone: text(¬NUL)?, email: text(¬NUL)? }
+by_param.sql: many (status: text(¬NUL)) -> { published_at: text(¬NUL)? }
+deleted.sql: many () -> { archived_by: text(¬NUL) }
+derived.sql: many () -> { published_at: text(¬NUL) }
+draft.sql: many () -> { published_at: text(¬NUL)? }
+draft_capital.sql: many () -> { published_at: text(¬NUL)? }
+draft_padded.sql: many () -> { published_at: text(¬NUL)? }
+either.sql: many () -> { status: text(¬NUL), published_at: text(¬NUL)? }
+either_branch.sql: many () -> { radius: int4?, side: int4? }
+enum_free.sql: many () -> { invoice: text(¬NUL)? }
+enum_ne.sql: many () -> { invoice: text(¬NUL) }
+enum_paid.sql: many () -> { invoice: text(¬NUL) }
+free_branch.sql: many () -> { radius: int4?, side: int4? }
+in_expression.sql: many () -> { at: text(¬NUL) }
+inactive.sql: many () -> { note: text(¬NUL)?, reason: text(¬NUL) }
+joined.sql: many () -> { published_at: text(¬NUL), name: text(¬NUL)? }
+json_agg.sql: many () -> { id: int4, posts: json ({ at: string? })[]? } key (id)
+json_all.sql: many () -> { doc: json { at: string?, status: string } }
+json_object.sql: many () -> { doc: json { at: string, status: string } }
+left_join.sql: many () -> { published_at: text(¬NUL)? }
+left_join_where.sql: many () -> { published_at: text(¬NUL) }
+listed.sql: many () -> { published_at: text(¬NUL) }
+no_email.sql: many () -> { phone: text(¬NUL) }
+not_a_branch.sql: many () -> { radius: int4?, side: int4? }
+not_draft.sql: many () -> { published_at: text(¬NUL) }
+one_branch.sql: many () -> { radius: int4, side: int4? }
+other_branch.sql: many () -> { radius: int4?, side: int4 }
+published.sql: many () -> { published_at: text(¬NUL) }
+returning.sql: many () -> { published_at: text(¬NUL) }
+side_known.sql: many () -> { radius: int4?, side: int4 }
+star.sql: many () -> { id: int4, org_id: int4?, status: text(¬NUL), published_at: text(¬NUL), archived_by: text(¬NUL) } key (id)
+varchar_gold.sql: many () -> { card: text(¬NUL) }
+varchar_list.sql: many () -> { card: text(¬NUL) }
+varchar_other.sql: many () -> { card: text(¬NUL)? }

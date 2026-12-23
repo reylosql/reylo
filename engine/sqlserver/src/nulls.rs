@@ -8,7 +8,8 @@
 //!   statement's own FROM and WHERE: the engine describes that probe ([`Plan::probe`]) where its
 //!   answer can narrow a column, so an outer join's null-extended columns stay nullable;
 //! - and where the WHERE's top-level conjuncts filter out its NULLs (`x = …`, `x is not null`,
-//!   `x like …`, `x in (…)`, `x between …`);
+//!   `x like …`, `x in (…)`, `x between …`), or a CHECK holds it in the rows they keep
+//!   ([`crate::implied`]);
 //! - `count` and `count_big`, the ranking functions, `concat`, `isnumeric`, the clock and `newid`
 //!   are never NULL, and so is a scalar subquery of one count that returns one row, which one whose
 //!   count is a query's around it does not ([`crate::levels`]); `isnull(a, b)` is not where either is not, `coalesce(…)` where one argument is
@@ -45,11 +46,14 @@ pub struct Plan {
     pub refs: Vec<String>,
     /// Whether the probe's answer can change a column's nullability, so that it is worth asking.
     pub decides: bool,
+    /// The columns a CHECK holds to a value in the rows the WHERE keeps ([`crate::implied`]), each
+    /// as the statement writes it, once the CHECKs are read.
+    pub checked: HashSet<String>,
 }
 
 /// The lone SELECT the rules read: a query that is one SELECT with no wildcard, no `INTO` and no
 /// `FOR JSON` or `FOR XML`, which make one column of every other.
-fn lone_select(statement: &Statement) -> Option<(&Query, &Select)> {
+pub(crate) fn lone_select(statement: &Statement) -> Option<(&Query, &Select)> {
     let Statement::Query(q) = statement else { return None };
     if q.for_clause.is_some() {
         return None;
@@ -61,7 +65,7 @@ fn lone_select(statement: &Statement) -> Option<(&Query, &Select)> {
     Some((q, s))
 }
 
-fn item_expr(item: &SelectItem) -> Option<&Expr> {
+pub(crate) fn item_expr(item: &SelectItem) -> Option<&Expr> {
     match item {
         SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
         _ => None,
@@ -114,11 +118,11 @@ pub fn plan(statement: &Statement, levels: &Levels) -> Plan {
     probe.order_by = None;
     probe.limit_clause = None;
     probe.fetch = None;
-    Plan { probe: Some(probe.to_string()), refs, decides }
+    Plan { probe: Some(probe.to_string()), refs, decides, checked: HashSet::new() }
 }
 
 /// A column reference as the statement wrote it, back from its text.
-fn parse_ref(text: &str) -> Expr {
+pub(crate) fn parse_ref(text: &str) -> Expr {
     sqlparser::parser::Parser::new(&sqlparser::dialect::MsSqlDialect {})
         .try_with_sql(text)
         .and_then(|mut p| p.parse_expr())
@@ -128,22 +132,16 @@ fn parse_ref(text: &str) -> Expr {
 /// Which result columns are never NULL by the rules, by position among `count` columns; none where
 /// the statement is not one the rules read, or its list is not the result's.
 pub fn never_null(statement: Option<&Statement>, plan: &Plan, probed: Option<&[bool]>, count: usize, levels: &Levels) -> Vec<bool> {
-    never_null_checked(statement, plan, probed, count, levels, &HashSet::new())
-}
-
-/// [`never_null`], with what a table's CHECKs hold to a value besides (`checked`, what
-/// [`checked`] found), which the analysis reads where it asked the catalog for the CHECKs.
-pub(crate) fn never_null_checked(statement: Option<&Statement>, plan: &Plan, probed: Option<&[bool]>, count: usize, levels: &Levels, checked: &HashSet<String>) -> Vec<bool> {
     let none = vec![false; count];
     let Some((_, s)) = statement.and_then(lone_select) else { return none };
     if s.projection.len() != count {
         return none;
     }
     let (g, nonempty) = groups(s);
-    // Each column the WHERE keeps no NULL of, each a table's CHECKs hold to a value in the rows
-    // the WHERE keeps ([`checked`]), and each the probe described as not NULL.
+    // Each column the WHERE keeps no NULL of, each a CHECK holds, and each the probe described as
+    // not NULL.
     let mut known = filtered_by(s, g);
-    known.extend(checked.iter().cloned());
+    known.extend(plan.checked.iter().cloned());
     if let Some(probed) = probed.filter(|p| p.len() == plan.refs.len()) {
         known.extend(plan.refs.iter().zip(probed).filter(|(_, nullable)| !**nullable).map(|(r, _)| r.clone()));
     }
@@ -169,7 +167,7 @@ fn filtered_by(s: &Select, g: Grouping) -> HashSet<String> {
 
 /// The columns the WHERE's top-level conjuncts keep no NULL of: a row where one is NULL makes the
 /// conjunct unknown, and the WHERE drops it.
-fn filtered(e: &Expr, out: &mut HashSet<String>) {
+pub(crate) fn filtered(e: &Expr, out: &mut HashSet<String>) {
     let column = |e: &Expr, out: &mut HashSet<String>| {
         if let Expr::Identifier(_) | Expr::CompoundIdentifier(_) = strip(e) {
             out.insert(strip(e).to_string());
@@ -196,7 +194,7 @@ fn filtered(e: &Expr, out: &mut HashSet<String>) {
     }
 }
 
-fn strip(e: &Expr) -> &Expr {
+pub(crate) fn strip(e: &Expr) -> &Expr {
     match e {
         Expr::Nested(inner) => strip(inner),
         _ => e,
@@ -418,79 +416,6 @@ mod tests {
         Parser::parse_sql(&MsSqlDialect {}, sql).unwrap().pop().unwrap()
     }
 
-    /// The rows [`crate::cardinality::UNIQUE_KEYS`] answers with for a table whose CHECKs SQL
-    /// Server 2022 prints as `definitions`: its primary key's, and one for each CHECK.
-    fn answered(definitions: &[&str], types: &[(&str, &str)]) -> Vec<Vec<serde_json::Value>> {
-        let types = serde_json::to_string(&types.iter().map(|(n, t)| serde_json::json!({ "n": n, "t": t })).collect::<Vec<_>>()).unwrap();
-        let key = serde_json::json!([1, "id", "int", null]);
-        std::iter::once(key).chain(definitions.iter().map(|d| serde_json::json!([null, d, types, null]))).map(|row| row.as_array().unwrap().clone()).collect()
-    }
-
-    #[test]
-    fn a_check_holds_a_column_the_where_settles_its_other_branches_for() {
-        let tokens = Checked::of(&answered(
-            &["([kind]<>'service' OR [name] IS NOT NULL)", "(NOT ([kind]='refresh' OR [kind]='user') OR [user_id] IS NOT NULL)", "([secret] IS NOT NULL OR NOT [kind]='service')"],
-            &[("kind", "varchar"), ("name", "nvarchar"), ("secret", "nvarchar"), ("user_id", "int")],
-        ));
-        let members = Checked::of(&answered(
-            &["([active]=(0) OR [note] IS NOT NULL)", "([deleted_at] IS NULL OR [deleted_by] IS NOT NULL)", "([nick] IS NOT NULL)"],
-            &[("active", "bit"), ("note", "nvarchar"), ("deleted_at", "datetime2"), ("deleted_by", "nvarchar"), ("nick", "nvarchar")],
-        ));
-        // An integer compared with a `real` is converted to one, and 16777217 to 16777216.
-        let rl = Checked::of(&answered(&["([r]=(16777217) OR [x] IS NOT NULL)"], &[("r", "real"), ("x", "nvarchar")]));
-        let held = |sql: &str, found: &Checked| {
-            let mut held: Vec<String> = checked(&parse(sql), &[], found).into_iter().collect();
-            held.sort();
-            held
-        };
-        assert_eq!(held("select name, secret, user_id from tokens where kind = 'service'", &tokens), ["name", "secret"]);
-        assert_eq!(held("select t.user_id, t.name from tokens t where 'refresh' = t.kind", &tokens), ["t.user_id"]);
-        assert_eq!(held("select note, deleted_by, nick from members where active = 1 and deleted_at > @p_1", &members), ["deleted_by", "nick", "note"]);
-        // A parameter's value is unknown, and an OR may not have tested the column.
-        assert!(held("select name from tokens where kind = @p_1", &tokens).is_empty());
-        assert!(held("select name from tokens where kind = 'service' or id = 1", &tokens).is_empty());
-        assert!(held("select x from rl where r = 16777216", &rl).is_empty());
-        // A database whose collation keeps case holds `Name` and `name` apart.
-        assert!(held("select Name from tokens where kind = 'service'", &tokens).is_empty());
-        // A column an expression reads, where the rules read it.
-        assert!(checked(&parse("select upper(name) as shout from tokens where kind = 'service'"), &["name".to_string()], &tokens).contains("name"));
-        // A table with no such CHECK, and one with no key.
-        assert!(held("select name from tokens where kind = 'service'", &Checked::of(&answered(&[], &[]))).is_empty());
-        assert_eq!(held("select nick from members where id = 1", &Checked::of(&answered(&["([nick] IS NOT NULL)"], &[("nick", "nvarchar")])[1..])), ["nick"]);
-    }
-
-    #[test]
-    fn a_table_s_checks_are_read_where_its_keys_are_asked() {
-        let table = |sql: &str| checked_table(&parse(sql), &[]);
-        assert_eq!(table("select name from tokens where kind = 'service'").as_deref(), Some("tokens"));
-        assert_eq!(table("select t.name from dbo.tokens t where t.kind = 'service'").as_deref(), Some("dbo.tokens"));
-        assert_eq!(table("select name from tokens with (updlock, readpast) where kind = 'service'").as_deref(), Some("tokens"));
-        for sql in [
-            // No row count asks for a key: no WHERE, a join, an aggregate of its own, no table.
-            "select name from tokens",
-            "select t.name from tokens t join orgs o on o.id = t.org where t.kind = 'service'",
-            "select t.name from tokens t, orgs o where t.kind = 'service'",
-            "select max(name) as name from tokens where kind = 'service'",
-            "select name from openjson('[]') with (name nvarchar(10)) where name = 'a'",
-            // A list that reads no column.
-            "select 1 as one from tokens where kind = 'service'",
-            // A WITH query may go by the table's name under a collation that folds case or accents
-            // past ASCII; history rows, which no CHECK checked; columns the statement renames; and
-            // another database's table.
-            "with Tokens2 as (select 1 as id) select name from tokens where kind = 'service'",
-            "select name from tokens for system_time as of '2015-01-01' where kind = 'service'",
-            "select t.name from tokens as t (id, name) where t.name = 'service'",
-            "select name from other.dbo.tokens where kind = 'service'",
-            // Rows no transaction has committed, which a CHECK may be about to refuse.
-            "select name from tokens with (nolock) where kind = 'service'",
-            "select name from tokens with (index(1), ReadUncommitted) where kind = 'service'",
-            "select name from tokens (nolock) where kind = 'service'",
-            "select t.name from tokens t (nolock) where t.kind = 'service'",
-        ] {
-            assert_eq!(table(sql), None, "{sql}");
-        }
-    }
-
     #[test]
     fn plans_a_probe_of_the_columns_the_rules_read() {
         let s = parse("select top 5 upper(p.name) as n, count(*) as c, dateadd(day, 1, c.at) as d, coalesce(c.title, p.name) as t from parent p left join child c on c.parent_id = p.id where p.id > @p_1 group by p.name, c.at, c.title order by n");
@@ -698,215 +623,4 @@ mod tests {
         assert!(plan(&s, &Levels::text()).probe.is_none());
         assert_eq!(never_null(Some(&s), &plan(&s, &Levels::text()), None, 7, &Levels::text()), [true, false, true, true, true, false, false]);
     }
-}
-
-/// What [`checked`] reads of a table: the definitions of its enabled, trusted CHECKs, and each
-/// column's system type by its name.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Checked {
-    pub(crate) definitions: Vec<String>,
-    pub(crate) types: Vec<(String, String)>,
-}
-
-impl Checked {
-    /// The CHECKs among the rows [`crate::cardinality::UNIQUE_KEYS`] answers with, those of no index.
-    pub(crate) fn of(rows: &[Vec<serde_json::Value>]) -> Checked {
-        let checks: Vec<_> = rows.iter().filter(|row| row.first().is_some_and(serde_json::Value::is_null)).collect();
-        let text = |row: &[serde_json::Value], at: usize| row.get(at).and_then(serde_json::Value::as_str).map(str::to_string);
-        let columns: Vec<serde_json::Value> = checks.first().and_then(|row| text(row, 2)).and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
-        Checked {
-            definitions: checks.iter().filter_map(|row| text(row, 1)).collect(),
-            types: columns.iter().filter_map(|c| Some((c.get("n")?.as_str()?.to_string(), c.get("t")?.as_str()?.to_string()))).collect(),
-        }
-    }
-}
-
-/// What a column's type makes a CHECK's comparison of it mean: a string compares by its collation,
-/// an integer or a `bit` exactly; anything else (a float or a decimal an integer converts to, a date
-/// read in the session's DATEFORMAT) reads no literal for certain.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Kind {
-    String,
-    Integer,
-    Other,
-}
-
-impl Kind {
-    fn of(type_name: &str) -> Kind {
-        match type_name.to_ascii_lowercase().as_str() {
-            "char" | "varchar" | "nchar" | "nvarchar" => Kind::String,
-            "bit" | "tinyint" | "smallint" | "int" | "bigint" => Kind::Integer,
-            _ => Kind::Other,
-        }
-    }
-}
-
-/// The one table a lone SELECT reads, joined to none, whose CHECKs [`checked`] reads: the name its
-/// columns are qualified with, and its own, both as written. It is a table of the session's database
-/// read as it is now, never one read `FOR SYSTEM_TIME`, whose history rows no CHECK checked, nor
-/// what may be a WITH query of its name: a database's collation may fold case and accents in names
-/// past ASCII (`Äpfel` and `apfel`), so under any WITH query a one-part name may be one. Nor is it
-/// one read `WITH (NOLOCK)`, which finds rows a CHECK is yet to refuse ([`crate::reads::uncommitted`]).
-fn checked_item(q: &Query, s: &Select) -> Option<(String, String)> {
-    use sqlparser::ast::{TableFactor, TableWithJoins};
-    let [TableWithJoins { relation: TableFactor::Table { name, alias, args: None, with_hints, version: None, .. }, joins }] = s.from.as_slice() else { return None };
-    let named = alias.as_ref().map(|a| &a.name).or(name.0.last()?.as_ident())?;
-    let read = joins.is_empty() && !crate::reads::uncommitted(with_hints) && name.0.len() <= 2 && (name.0.len() == 2 || q.with.is_none()) && alias.as_ref().is_none_or(|a| a.columns.is_empty());
-    read.then(|| (named.value.clone(), name.to_string()))
-}
-
-/// The table, as written, whose CHECKs [`checked`] reads for a statement: the one a lone SELECT
-/// reads, where its list reads a column they may narrow (`refs` are [`Plan::refs`]) and the row
-/// count asks for the table's keys, whose answer carries them ([`crate::cardinality::looked_up`]).
-pub(crate) fn checked_table(statement: &Statement, refs: &[String]) -> Option<String> {
-    let (q, s) = lone_select(statement)?;
-    let (_, table) = checked_item(q, s)?;
-    let reads = !refs.is_empty() || s.projection.iter().filter_map(item_expr).any(|e| matches!(strip(e), Expr::Identifier(_) | Expr::CompoundIdentifier(_)));
-    (reads && crate::cardinality::looked_up(statement).as_ref() == Some(&table)).then_some(table)
-}
-
-/// One conjunct of a branch of a CHECK ([`reylo_engine_core::implied`]), in the shapes
-/// `engine/postgres/src/infer/implied.rs` reads on Postgres, as SQL Server prints them (`[kind]<>'service'`, `[active]=(0)`): `col IS NOT NULL`;
-/// `col <> v`, `NOT col = v` and `col NOT IN (v, …)` (printed `NOT (col = v OR …)`), FALSE where the
-/// column equals a value; `col =
-/// n` of an integer, FALSE where the column equals another integer; `col IS NULL`; anything else,
-/// never FALSE for certain. SQL Server has no truth-valued column: a `bit` is compared with 0 or 1.
-#[derive(Debug, Clone, PartialEq)]
-enum Atom {
-    Holds(String),
-    Differs(String, Vec<Expr>),
-    Is(String, i64),
-    Missing(String),
-    Other,
-}
-
-/// A bare column of a CHECK, as the server prints it: a database whose collation tells case apart
-/// holds `Name` and `name` apart, so names compare as written.
-fn checked_column(e: &Expr) -> Option<String> {
-    match strip(e) {
-        Expr::Identifier(i) => Some(i.value.clone()),
-        _ => None,
-    }
-}
-
-impl reylo_engine_core::implied::Conjunct for Atom {
-    fn holds(&self) -> Option<&str> {
-        match self {
-            Atom::Holds(column) => Some(column),
-            _ => None,
-        }
-    }
-}
-
-impl Atom {
-    fn read(e: &Expr) -> Atom {
-        let read = || -> Option<Atom> {
-            Some(match strip(e) {
-                Expr::IsNotNull(inner) => Atom::Holds(checked_column(inner)?),
-                Expr::IsNull(inner) => Atom::Missing(checked_column(inner)?),
-                Expr::BinaryOp { left, op: BinaryOperator::NotEq, right } => Atom::Differs(checked_column(left)?, vec![strip(right).clone()]),
-                Expr::BinaryOp { left, op: BinaryOperator::Eq, right } => Atom::Is(checked_column(left)?, integer(right)?),
-                Expr::InList { expr, list, negated: true } => Atom::Differs(checked_column(expr)?, list.iter().map(|v| strip(v).clone()).collect()),
-                // SQL Server prints `col NOT IN (a, b)` as `NOT (col = a OR col = b)`.
-                Expr::UnaryOp { op: UnaryOperator::Not, expr } => {
-                    let mut column = None;
-                    let mut values = Vec::new();
-                    for arm in terms(expr, &BinaryOperator::Or) {
-                        let Expr::BinaryOp { left, op: BinaryOperator::Eq, right } = strip(&arm) else { return None };
-                        let c = checked_column(left)?;
-                        if column.get_or_insert_with(|| c.clone()) != &c {
-                            return None;
-                        }
-                        values.push(strip(right).clone());
-                    }
-                    Atom::Differs(column?, values)
-                }
-                _ => return None,
-            })
-        };
-        read().unwrap_or(Atom::Other)
-    }
-}
-
-/// The operands of an AND or an OR, through nested ones of the same and parentheses.
-fn terms(e: &Expr, of: &BinaryOperator) -> Vec<Expr> {
-    match strip(e) {
-        Expr::BinaryOp { left, op, right } if op == of => terms(left, of).into_iter().chain(terms(right, of)).collect(),
-        other => vec![other.clone()],
-    }
-}
-
-/// Whether a test's literal and a CHECK's are one value: the same number, or the same string of
-/// the same kind (`'…'` or `N'…'`), ASCII, so that it is the same characters in every code page.
-fn same_checked_literal(test: &Expr, check: &Expr) -> bool {
-    match (strip(test), strip(check)) {
-        (Expr::Value(a), Expr::Value(b)) => {
-            a.value == b.value
-                && match &a.value {
-                    Value::Number(..) => true,
-                    Value::SingleQuotedString(s) | Value::NationalStringLiteral(s) => s.is_ascii(),
-                    _ => false,
-                }
-        }
-        _ => false,
-    }
-}
-
-/// The columns of a lone SELECT's list, and those its expressions read that the rules read (`refs`,
-/// [`Plan::refs`]), each as the statement writes it, that the enforced and trusted CHECKs of the one
-/// table it reads (`found`, asked of [`checked_table`]) hold to a value in every row the WHERE
-/// keeps. A row of a table passes each of its CHECKs, TRUE or NULL, so one shaped `B1 OR … OR col IS
-/// NOT NULL` holds `col` to a value wherever each other branch is FALSE, which a branch is where a
-/// conjunct of it is ([`Atom`]), and a conjunct is where a top-level test of the WHERE says so: an
-/// equality with a literal, or a test that keeps no NULL of the column ([`filtered`]). A CHECK of
-/// the column alone needs no test.
-pub(crate) fn checked(statement: &Statement, refs: &[String], found: &Checked) -> HashSet<String> {
-    let Some((q, s)) = lone_select(statement) else { return HashSet::new() };
-    let Some((item, _)) = checked_item(q, s) else { return HashSet::new() };
-    let mine = |e: &Expr| -> Option<String> {
-        match strip(e) {
-            Expr::Identifier(c) => Some(c.value.clone()),
-            Expr::CompoundIdentifier(parts) if parts.len() == 2 && parts[0].value == item => Some(parts[1].value.clone()),
-            _ => None,
-        }
-    };
-    let tests: Vec<Expr> = s.selection.as_ref().map(|w| terms(w, &BinaryOperator::And)).unwrap_or_default();
-    let mut kept = HashSet::new();
-    if let Some(w) = s.selection.as_ref() {
-        filtered(w, &mut kept);
-    }
-    let kept: HashSet<String> = kept.iter().filter_map(|text| mine(&parse_ref(text))).collect();
-    let kind = |c: &str| found.types.iter().find(|(name, _)| name == c).map_or(Kind::Other, |(_, t)| Kind::of(t));
-    let equals: Vec<(String, &Expr)> = tests.iter().filter_map(|t| match t {
-        Expr::BinaryOp { left, op: BinaryOperator::Eq, right } => match (mine(left), mine(right)) {
-            (Some(c), None) => Some((c, strip(right))),
-            (None, Some(c)) => Some((c, strip(left))),
-            _ => None,
-        },
-        _ => None,
-    }).collect();
-    // A string compares as one with a string column, a number as one with an integer column.
-    let falsified = |atom: &Atom| match atom {
-        Atom::Differs(c, values) => {
-            let read = |w: &Expr| match strip(w) {
-                Expr::Value(v) if matches!(v.value, Value::Number(..)) => kind(c) == Kind::Integer,
-                _ => kind(c) == Kind::String,
-            };
-            equals.iter().any(|(f, v)| f == c && values.iter().any(|w| read(w) && same_checked_literal(v, w)))
-        }
-        Atom::Is(c, n) => kind(c) == Kind::Integer && equals.iter().any(|(f, v)| f == c && integer(v).is_some_and(|m| m != *n)),
-        Atom::Missing(c) => kept.contains(c),
-        Atom::Holds(_) | Atom::Other => false,
-    };
-    let mut held = HashSet::new();
-    for definition in &found.definitions {
-        let check = parse_ref(definition);
-        for clause in terms(&check, &BinaryOperator::And) {
-            let branches: Vec<Vec<Atom>> = terms(&clause, &BinaryOperator::Or).iter().map(|b| terms(b, &BinaryOperator::And).iter().map(Atom::read).collect()).collect();
-            held.extend(reylo_engine_core::implied::held(&branches, |atom| falsified(atom).then_some(())).into_iter().map(|h| h.column));
-        }
-    }
-    // Each column the list reads as an item of its own, and each the rules read in an expression.
-    let read = s.projection.iter().filter_map(item_expr).map(|e| strip(e).clone()).chain(refs.iter().map(|r| parse_ref(r)));
-    read.filter(|e| mine(e).is_some_and(|c| held.contains(&c))).map(|e| e.to_string()).collect()
 }

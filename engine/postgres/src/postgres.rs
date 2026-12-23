@@ -933,7 +933,7 @@ pub(crate) fn catalog_in(host: &Host, functions: &[String], relations: &[String]
 /// The columns of the relations `sql` reads, for a statement with a scalar subquery, where an
 /// aggregate is the subquery's own only if a column it reads is one of the subquery's FROM
 /// ([`crate::levels`]), for one with a subscript, which reads JSON only on a `jsonb` column
-/// ([`infer::subscripts`]), and for one over a relation a CHECK of which [`infer::implied`] reads;
+/// ([`infer::subscripts`]), and for one over a relation a CHECK of which [`crate::implied`] reads;
 /// no columns for any other statement. `sql` is in the server's `$n` form. For the main statement
 /// this is the question the row-count proof asks of the same relations, so it costs no query of
 /// its own.

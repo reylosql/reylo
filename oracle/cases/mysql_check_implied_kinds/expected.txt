@@ -1,0 +1,7 @@
+enum.sql: many () -> { n1: varchar(≤10) }
+enum_index.sql: many () -> { n1: varchar(≤10)? }
+flag.sql: many () -> { n4: varchar(≤10) }
+set.sql: many () -> { n2: varchar(≤10)? }
+set_order.sql: many () -> { n2: varchar(≤10)? }
+text.sql: many () -> { n3: varchar(≤10) }
+unsigned.sql: many () -> { n5: varchar(≤10) }

@@ -11,6 +11,7 @@ pub mod capabilities;
 pub mod does;
 pub mod errors;
 pub mod host;
+mod implied;
 pub mod mysql;
 pub mod mysql_derived;
 pub mod mysql_json_collation;

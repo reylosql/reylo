@@ -31,11 +31,10 @@ use std::collections::HashMap;
 /// The columns of the relations a statement names, in order, by the name the statement writes
 /// (`posts`, `app.posts`): the first two columns of [`crate::cardinality::COLUMNS_QUERY`]'s rows,
 /// and the third, each column's type (a domain's by its base type), where the host gave it. A
-/// relation that is missing is one whose columns are not known. Then the CHECKs every row a scan
-/// of the relation reads holds, as [`crate::infer::implied`] reads them, from the seventh, and
-/// each column's base type's `typtype`, from the eighth.
+/// relation that is missing is one whose columns are not known. Then the CHECKs of the seventh,
+/// which every row a scan of the relation reads passed ([`crate::implied`]).
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct Columns(HashMap<String, Vec<String>>, HashMap<String, Vec<Option<u32>>>, HashMap<String, Vec<crate::infer::implied::Clause>>, HashMap<String, Vec<Option<char>>>);
+pub struct Columns(HashMap<String, Vec<String>>, HashMap<String, Vec<Option<u32>>>, HashMap<String, Vec<String>>);
 
 impl Columns {
     pub fn from_rows(rows: &[Vec<Value>]) -> Columns {
@@ -44,28 +43,17 @@ impl Columns {
             let types: Vec<Option<u32>> = row.get(2)?.as_array()?.iter().map(crate::host::as_u32).collect();
             Some((crate::host::as_str(row.first()?)?.to_string(), types))
         };
-        let checked = |row: &Vec<Value>| {
-            let clauses: Vec<crate::infer::implied::Clause> = crate::host::as_strings(row.get(6)?)?.iter().flat_map(|check| crate::infer::implied::Clause::read(check)).collect();
-            Some((crate::host::as_str(row.first()?)?.to_string(), clauses))
-        };
-        let kinds = |row: &Vec<Value>| Some((crate::host::as_str(row.first()?)?.to_string(), row.get(7)?.as_array()?.iter().map(|v| crate::host::as_str(v).and_then(|t| t.chars().next())).collect()));
-        Columns(rows.iter().filter_map(named).collect(), rows.iter().filter_map(typed).collect(), rows.iter().filter_map(checked).collect(), rows.iter().filter_map(kinds).collect())
+        let checked = |row: &Vec<Value>| Some((crate::host::as_str(row.first()?)?.to_string(), crate::host::as_strings(row.get(6)?)?));
+        Columns(rows.iter().filter_map(named).collect(), rows.iter().filter_map(typed).collect(), rows.iter().filter_map(checked).collect())
     }
 
-    /// The `typtype` of a relation's column's base type (`b`, `e` for an enum, `c` for a row type),
-    /// where the host said; none for a virtual generated column, whose stored row holds no value.
-    pub(crate) fn typtype(&self, relation: &str, column: &str) -> Option<char> {
-        let position = self.0.get(relation)?.iter().position(|c| c == column)?;
-        self.3.get(relation)?.get(position).copied().flatten()
-    }
-
-    /// Whether a relation holds a CHECK [`crate::infer::implied`] reads.
+    /// Whether a CHECK of a relation may hold a column to a value.
     pub(crate) fn checked(&self) -> bool {
-        self.2.values().any(|clauses| !clauses.is_empty())
+        self.2.values().any(|checks| !checks.is_empty())
     }
 
-    /// What the CHECKs every row a scan of `relation` reads holds say ([`crate::infer::implied`]).
-    pub(crate) fn checks(&self, relation: &str) -> &[crate::infer::implied::Clause] {
+    /// The CHECKs of `relation` every row a scan of it reads passed, as the server prints them.
+    pub(crate) fn checks(&self, relation: &str) -> &[String] {
         self.2.get(relation).map_or(&[], Vec::as_slice)
     }
 
@@ -90,7 +78,7 @@ impl Columns {
 
 impl<R: Into<String>, C: Into<String>> FromIterator<(R, Vec<C>)> for Columns {
     fn from_iter<I: IntoIterator<Item = (R, Vec<C>)>>(iter: I) -> Self {
-        Columns(iter.into_iter().map(|(r, c)| (r.into(), c.into_iter().map(Into::into).collect())).collect(), HashMap::new(), HashMap::new(), HashMap::new())
+        Columns(iter.into_iter().map(|(r, c)| (r.into(), c.into_iter().map(Into::into).collect())).collect(), HashMap::new(), HashMap::new())
     }
 }
 
@@ -392,10 +380,14 @@ impl Level {
         }
     }
 
-    /// The catalog relation the one item of this FROM that goes by `name` scans, under its
-    /// [`Columns`] key: a table, view or other relation the FROM names, never a WITH query.
-    pub(crate) fn relation_of(&self, name: &str) -> Option<&str> {
-        self.qualified(&[name]).and_then(|item| item.relation.as_deref())
+    /// Each table of this FROM, a view or another relation among them but never a WITH query: the
+    /// name no other item goes by, and its [`Columns`] key. None whose columns an alias renames.
+    pub(crate) fn tables<'l>(&'l self, columns: &'l Columns) -> impl Iterator<Item = (&'l str, &'l str)> {
+        self.items.iter().filter_map(|item| {
+            let (name, relation) = (item.name.as_deref()?, item.relation.as_deref()?);
+            let own = item.shown.names.iter().map(Option::as_deref).eq(columns.of(relation)?.iter().map(|c| Some(c.as_str())));
+            (own && self.qualified(&[name]).is_some()).then_some((name, relation))
+        })
     }
 
     /// Whether `qualifier.column` reads a column of the one item of this FROM that goes by
