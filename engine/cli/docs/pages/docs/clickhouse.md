@@ -94,6 +94,8 @@ How Reylo uses your client:
 
 Reylo asks your live ClickHouse server to [`DESCRIBE`](https://clickhouse.com/docs/sql-reference/statements/describe-table) each query and reads every column's exact type without executing it. ClickHouse evaluates scalar subqueries during `DESCRIBE`, so Reylo also describes queries with every table treated as empty. Each column takes whichever type holds both results, or `unknown` if neither does.
 
+Each type-check request times out after 60 seconds, with no setting to change it. If a slow scalar subquery hits that limit, only that file fails while the rest still type-check. Make the subquery read fewer rows, or type-check against a database with the same schema and less data.
+
 ClickHouse folds constant calls during type checking. Reylo types executable, WebAssembly and AI functions only when an argument cannot fold to a constant. In a statement, use ClickHouse's built-in `materialize(…)`:
 
 ```sql
@@ -240,6 +242,8 @@ Selecting one of these types raises a type-check error suggesting an alternative
 | `JSON`, `Dynamic` | `toJSONString(x)`, or extract a typed path like `x.price::Float64` |
 | `AggregateFunction` | `finalizeAggregation(x)` or an aggregate with `-Merge` |
 | Intervals, `Time`, `Time64` | `toString(x)` or `toInt64(x)` |
+
+ClickHouse has no JSON Schema check, so give each value you read out of a `JSON` column a type, as in `x.price::Float64`.
 
 ClickHouse has no JSON array or object aggregates. Its `groupArray()` returns a native array, and `Map(K, V)` holds key-value data. Reylo represents maps as `{ key, value }` pairs because keys can repeat, while `toJSONString()` returns plain text.
 
