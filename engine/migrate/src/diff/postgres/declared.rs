@@ -208,8 +208,9 @@ pub(super) struct Declared {
     /// Tables whose expressions are not followed: a column's type changed after its declaration,
     /// which casts what the server stores, or columns copied with `like`.
     pub untrusted: BTreeSet<String>,
-    /// What each SQL function's body names that the file made before it, by the function's id.
-    pub body_deps: BTreeMap<String, BTreeSet<String>>,
+    /// By its id, what the file made before an object that its statement needs and the server doesn't
+    /// record it on: what a SQL function's body names, and the tables a table's foreign keys reference.
+    pub needs: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// The search_path a statement sets: the schemas it names, in order, there or not, or `base`, the
@@ -402,7 +403,7 @@ impl Reader<'_> {
     /// the body as it ran the file, so what it needs is there by then, and what the file makes later
     /// isn't what it names. Every overload of a name counts, since which one a call takes is the
     /// server's to say.
-    fn body_deps(&self, f: &protobuf::CreateFunctionStmt) -> BTreeSet<String> {
+    fn body_needs(&self, f: &protobuf::CreateFunctionStmt) -> BTreeSet<String> {
         let Some(named) = body_names(f) else { return BTreeSet::new() };
         let own = f.options.iter().find_map(|o| match &o.node {
             Some(N::DefElem(d)) if d.defname == "set" => path_set(d.arg.as_deref()?.node.as_ref()?, &self.base),
@@ -453,13 +454,15 @@ impl Reader<'_> {
             (matching.len() == 1).then(|| matching[0].to_string())
         };
         if let Some(id) = id {
-            let mut deps = self.body_deps(f);
-            deps.remove(&id);
-            self.out.body_deps.insert(id.clone(), deps);
+            let mut needs = self.body_needs(f);
+            needs.remove(&id);
+            self.out.needs.insert(id.clone(), needs);
             self.made.insert(id.clone());
             self.statement(id, text);
         } else {
-            // An overload this cannot tell apart: none of the name keeps a declaration.
+            // An overload this cannot tell apart: none of the name keeps a declaration, and any of
+            // them may be the one made.
+            self.made.extend(self.schema.objects.keys().filter(|k| k.starts_with(&prefix)).cloned());
             self.out.statements.retain(|k, _| !k.starts_with(&prefix));
         }
     }
@@ -551,6 +554,15 @@ impl Reader<'_> {
                         _ => {}
                     }
                 }
+                let referenced: Vec<String> = find(c, "pktable")
+                    .iter()
+                    .filter_map(|r| {
+                        let parts: Vec<String> = ["schemaname", "relname"].iter().filter_map(|k| r[*k].as_str().filter(|s| !s.is_empty()).map(String::from)).collect();
+                        self.existing(&parts, "table").map(|q| format!("table {q}"))
+                    })
+                    .filter(|id| self.made.contains(id) && *id != format!("table {table}"))
+                    .collect();
+                self.out.needs.insert(format!("table {table}"), referenced.into_iter().collect());
             }
             N::AlterTableStmt(a) => {
                 let Some((table, relname)) = a.relation.as_ref().and_then(|r| self.relation(r)) else { return };
@@ -773,13 +785,14 @@ impl Reader<'_> {
 }
 
 /// What `sql` declares of `schema`, under the search_path `base` (the schemas that exist in it).
-pub(super) fn read(schema: &Schema, sql: &str, base: &[String]) -> Declared {
+/// `grammar` is the same text as Postgres's parser reads it, each statement at its place in `sql`.
+pub(super) fn read(schema: &Schema, sql: &str, grammar: &str, base: &[String]) -> Declared {
     let mut reader = Reader { schema, path: base.to_vec(), base: base.to_vec(), out: Declared::default(), given: BTreeSet::new(), made: BTreeSet::new() };
     reader.keep_existing();
     reader.base = reader.path.clone();
     // The tree is read and dropped a level at a time.
     syntax::postgres::on_deep_stack(|| {
-        if let Ok(parsed) = syntax::postgres::parse(sql, 0) {
+        if let Ok(parsed) = syntax::postgres::parse(grammar, 0) {
             for raw in &parsed.protobuf.stmts {
                 reader.read(sql, raw);
             }
@@ -1016,7 +1029,7 @@ mod tests {
             create view v as select x from t;
             set search_path = other, public;
             create view w as select x from t;";
-        let d = read(&schema, sql, &["public".to_string()]);
+        let d = read(&schema, sql, sql, &["public".to_string()]);
         assert_eq!(d.expressions.get("check constraint public.t.t_x_check").map(String::as_str), Some("x > 0"));
         assert_eq!(d.expressions.get("check constraint public.t.t_x_check1").map(String::as_str), Some("x < 9"));
         assert_eq!(d.statements.get("index public.t_x_idx").map(String::as_str), Some("CREATE INDEX t_x_idx ON t USING btree (x)"));

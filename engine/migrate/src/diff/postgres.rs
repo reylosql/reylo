@@ -25,10 +25,11 @@ pub(crate) use declared::{path_set, quote_ident};
 pub async fn declare(db: &mut Db, schema: &mut Schema, sql: &str) -> Result<(), Error> {
     let rows = db.rows("select format('%s', array_to_json(current_schemas(false))) as path").await?;
     let path: Vec<String> = rows.first().and_then(|r| serde_json::from_str(r.text("path")).ok()).unwrap_or_default();
-    let found = declared::read(schema, sql, &path);
+    let grammar = if db.is_dsql() { crate::dsql::as_postgres(sql).into() } else { std::borrow::Cow::Borrowed(sql) };
+    let found = declared::read(schema, sql, &grammar, &path);
     declared::apply(schema, &found);
     if db.is_dsql() {
-        wait_for_bodies(schema, found.body_deps);
+        add_needs(schema, found.needs);
     }
     // An index whose partitions' indexes are attached to it is made on its table alone, as the
     // server renders it, whatever the file wrote: each of those is made and attached on its own.
@@ -43,13 +44,14 @@ pub async fn declare(db: &mut Db, schema: &mut Schema, sql: &str) -> Result<(), 
     Ok(())
 }
 
-/// Has each SQL function depend on what its body names, on Aurora DSQL: it checks the body as the
-/// function is made, as Postgres does, and refuses the setting that puts the check off.
-fn wait_for_bodies(schema: &mut Schema, body_deps: BTreeMap<String, BTreeSet<String>>) {
-    for (id, deps) in body_deps {
-        let deps: Vec<String> = deps.into_iter().filter(|d| schema.objects.contains_key(d)).collect();
-        if let Some(function) = schema.objects.get_mut(&id) {
-            function.deps.extend(deps);
+/// Has each object depend on what its statement needs, on Aurora DSQL: it checks a SQL function's body
+/// as the function is made, as Postgres does, and refuses the setting that puts the check off, and it
+/// takes a new table's foreign keys only in its `create table`.
+fn add_needs(schema: &mut Schema, needs: BTreeMap<String, BTreeSet<String>>) {
+    for (id, needs) in needs {
+        let needs: Vec<String> = needs.into_iter().filter(|n| schema.objects.contains_key(n)).collect();
+        if let Some(object) = schema.objects.get_mut(&id) {
+            object.deps.extend(needs);
         }
     }
 }
@@ -4886,7 +4888,7 @@ impl Alterer for PostgresAlterer {
     /// aside), so where the plan makes those too it can't put them first. Its bodies are checked when
     /// they run instead, as pg_dump makes them; the replay of schema.sql has already run each one.
     /// Aurora DSQL refuses the setting that puts the check off, so there the order holds instead
-    /// ([`wait_for_bodies`]).
+    /// ([`add_needs`]).
     fn finish(&self, statements: &mut Vec<String>) {
         static ROUTINE: std::sync::LazyLock<regex::Regex> =
             std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)^create\s+(or\s+replace\s+)?(function|procedure|operator)\b").expect("a valid pattern"));
@@ -6530,7 +6532,7 @@ mod tests {
     /// Each schema as Aurora DSQL's plan makes it, in a database that checks each body as its function
     /// is made, on the server `REYLO_TEST_PG` names, and skipped without it.
     #[tokio::test(flavor = "current_thread")]
-    async fn dsql_makes_a_sql_function_after_what_its_body_names() {
+    async fn dsql_makes_each_object_after_what_its_statement_needs() {
         let Ok(url) = std::env::var("REYLO_TEST_PG") else { return };
         let mut admin = Db::Postgres(crate::db::open_postgres(&url).await.unwrap(), false);
         let names = ["declared", "planned"].map(|n| format!("reylo_dsql_bodies_{n}_{}", std::process::id()));
@@ -6563,6 +6565,22 @@ mod tests {
                 "select a()",
                 "30",
             ),
+            // A table whose key references one made with a function, and a function that reads it, beside
+            // statements only DSQL reads.
+            (
+                format!(
+                    "create function new_ref() returns int language sql as $$ select 7 $$;\ncreate table customers (id int primary key default new_ref());\ncreate table a_orders (id int primary key, customer int references customers (id));\ncreate index async a_orders_customer on a_orders (customer);\nalter table async a_orders validate constraint a_orders_customer_fkey;\n{}",
+                    sql("a_count", "select count(*)::int + n from a_orders")
+                ),
+                "select a_count(1)",
+                "1",
+            ),
+            // An overload that takes a table's row.
+            (
+                "create table people (id int);\ncreate table teams (id int);\ncreate function label(p people) returns int language sql as $$ select p.id $$;\ncreate function label(t teams) returns int language sql as $$ select t.id + 1 $$;\ncreate function a_label() returns int language sql as $$ select label(row(4)::teams) $$;\n".to_string(),
+                "select a_label()",
+                "5",
+            ),
             // A domain whose check calls a function.
             (
                 format!("{}create domain even as int check (value = halved(value) * 2);\n{}", sql("halved", "select n / 2"), sql("an_even", "select n::even::int")),
@@ -6579,16 +6597,19 @@ mod tests {
             }
             let mut planned = open.pop().unwrap();
             let mut declared = open.pop().unwrap();
-            declared.exec(&schema).await.unwrap();
+            let grammar = crate::dsql::as_postgres(&schema);
+            declared.exec(&grammar).await.unwrap();
             let mut target = read(&mut declared).await.unwrap();
-            let found = super::declared::read(&target, &schema, &["public".to_string()]);
+            let found = super::declared::read(&target, &schema, &grammar, &["public".to_string()]);
             super::declared::apply(&mut target, &found);
-            wait_for_bodies(&mut target, found.body_deps);
+            add_needs(&mut target, found.needs);
             let mut alterer = PostgresAlterer::read(&mut planned, 160000).await.unwrap();
             alterer.dsql = true;
             let plan = super::super::plan(&read(&mut planned).await.unwrap(), &target, &alterer);
-            for statement in plan.runnable() {
-                planned.exec(statement).await.unwrap_or_else(|e| panic!("{e}\n{statement}\nin\n{}", plan.statements.join("\n")));
+            let statements = crate::dsql::plan(&plan.statements);
+            for statement in statements.iter().filter(|s| !s.starts_with("--")) {
+                let here = statement.replacen("create index async", "create index", 1);
+                planned.exec(&here).await.unwrap_or_else(|e| panic!("{e}\n{statement}\nin\n{}", statements.join("\n")));
             }
             assert_eq!(planned.rows(&format!("select ({query})::text as v")).await.unwrap()[0].text("v"), answer, "{query}");
             planned.close().await;

@@ -291,6 +291,19 @@ fn without_async(statement: &Statement) -> (String, bool) {
     (text, true)
 }
 
+/// `sql` with each statement's DSQL keyword `async` blanked, for Postgres's own grammar, which reads
+/// none of a file that holds one: every other byte stays where it is.
+pub(crate) fn as_postgres(sql: &str) -> String {
+    let mut out = sql.to_string();
+    for statement in split_statements(sql, Dialect::Postgres).iter().filter(|s| async_job(s).is_some()) {
+        let token = statement.tokens.iter().find(|t| t.text.eq_ignore_ascii_case("async")).expect("an async token");
+        if out.get(token.start..token.end).is_some_and(|word| word.eq_ignore_ascii_case("async")) {
+            out.replace_range(token.start..token.end, &" ".repeat(token.end - token.start));
+        }
+    }
+    out
+}
+
 fn string(node: &syntax::postgres::protobuf::Node) -> Option<&str> {
     match &node.node {
         Some(N::String(s)) => Some(s.sval.as_str()),
@@ -1046,6 +1059,14 @@ mod tests {
         ] {
             assert!(refusals(statement).is_empty(), "{statement}: {:?}", refusals(statement));
         }
+    }
+
+    #[test]
+    fn a_file_is_read_past_each_async_with_every_other_byte_in_place() {
+        let sql = "create table async (é text default 'create index async');\nCREATE UNIQUE INDEX ASYNC i ON async (é); -- async\nalter table async async validate constraint c;\ncreate index async_i on async (é);";
+        let read = as_postgres(sql);
+        assert_eq!(read, sql.replace("INDEX ASYNC", "INDEX      ").replace("table async async", "table       async"));
+        assert_eq!(syntax::postgres::parse(&read, 0).unwrap().protobuf.stmts.len(), 4);
     }
 
     #[test]
