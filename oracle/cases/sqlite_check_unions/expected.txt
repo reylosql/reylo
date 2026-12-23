@@ -3,8 +3,10 @@ expression.sql: many () -> { shout: string(UTF-8, ill-formed), same: string(UTF-
 grouped.sql: many () -> { status: TEXT(UTF-8, ill-formed, 'open' | 'paid'), n: int64 }
 insert_cast.sql: none (id: int64, status: string(UTF-8, ill-formed)) -> {  }
 insert_loose.sql: none (id: int64, status: string(UTF-8, ill-formed)?) -> {  }
+insert_or_ignore.sql: none (id: int64, status: string(UTF-8, ill-formed)) -> {  }
 insert_params.sql: one (id: int64, status: string(UTF-8, ill-formed, 'open' | 'paid'), tier: string(UTF-8, ill-formed, 'free' | 'pro')?, plan: string(UTF-8, ill-formed, 'a' | 'b'), note: string(UTF-8, ill-formed)?, new_status: string(UTF-8, ill-formed, 'open' | 'paid')) -> { status: TEXT(UTF-8, ill-formed, 'open' | 'paid'), tier: varchar(10)(UTF-8, ill-formed, 'free' | 'pro')? }
 insert_rows.sql: none (a: int64, first: string(UTF-8, ill-formed, 'open' | 'paid'), b: int64, second: string(UTF-8, ill-formed, 'open' | 'paid')) -> {  }
+insert_triggered.sql: none (id: int64, s: string(UTF-8, ill-formed)?) -> {  }
 insert_view.sql: none (id: unknown, state: unknown) -> {  }
 insert_view_returning.sql: at_most_one () -> { state: unknown? }
 json_choice.sql: many () -> { doc: json { s: 'open' | 'paid' | 'n/a' } }
@@ -13,6 +15,8 @@ json_object.sql: many () -> { doc: json { status: 'open' | 'paid', tier: ('free'
 left_join.sql: many () -> { id: INTEGER, status: TEXT(UTF-8, ill-formed, 'open' | 'paid')? }
 left_join_view.sql: many () -> { id: INTEGER, state: TEXT(UTF-8, ill-formed, 'open' | 'paid')? }
 loose_columns.sql: many () -> { nocase: TEXT(string(UTF-8, ill-formed) | bytes)?, rtrimmed: TEXT(string(UTF-8, ill-formed) | bytes)?, cast_down: TEXT(string(UTF-8, ill-formed) | bytes)?, compared: TEXT(string(UTF-8, ill-formed) | bytes)? }
+mixed_union.sql: many () -> { mixed: TEXT(UTF-8, ill-formed, '1' | '2' | 'x')? }
+one_item.sql: many () -> { one: TEXT(UTF-8, ill-formed, 'only'), mixed: TEXT(UTF-8, ill-formed, '1' | '2')? }
 one_param_compared.sql: at_most_one (status: string(UTF-8, ill-formed, 'open' | 'paid'), id: int64) -> { status: TEXT(UTF-8, ill-formed, 'open' | 'paid') }
 one_param_two_columns.sql: none (id: int64, status: string(UTF-8, ill-formed, 'open' | 'paid')) -> {  }
 other_columns.sql: many () -> { level: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, kind: TEXT(string(UTF-8, ill-formed) | bytes)?, untyped: unknown?, digits: TEXT(string(UTF-8, ill-formed) | bytes)? }
@@ -22,7 +26,9 @@ subquery.sql: many () -> { s: TEXT(UTF-8, ill-formed, 'open' | 'paid') }
 union_constant.sql: many () -> { status: TEXT(UTF-8, ill-formed, 'open' | 'paid' | 'other') }
 union_other_table.sql: many () -> { status: TEXT(UTF-8, ill-formed, 'open' | 'paid') }
 union_text.sql: many () -> { status: TEXT(string(UTF-8, ill-formed) | bytes)? }
+update_or_ignore.sql: none (status: string(UTF-8, ill-formed), id: int64) -> {  }
 update_param.sql: at_most_one (status: string(UTF-8, ill-formed, 'open' | 'paid'), id: int64) -> { status: TEXT(UTF-8, ill-formed, 'open' | 'paid') }
+update_untriggered.sql: none (s: string(UTF-8, ill-formed, 'open' | 'paid')?, id: int64) -> {  }
 view.sql: many () -> { state: TEXT(UTF-8, ill-formed, 'open' | 'paid') }
 view_union.sql: many () -> { state: TEXT(UTF-8, ill-formed, 'open' | 'paid' | 'a' | 'b') }
 where_param.sql: many (status: string(UTF-8, ill-formed)) -> { id: INTEGER }
