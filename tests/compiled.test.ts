@@ -686,6 +686,7 @@ test("MySQL: a bare read, write or equality of a key's column shares the key's i
     create table big(id bigint unsigned primary key);
     create view author_names as select id from authors;
     create table sessions(id int primary key, \`current_user\` varchar(20) not null, foreign key (\`current_user\`) references tags(id));
+    create table switches(id int primary key, \`@@version\` varchar(20) not null, foreign key (\`@@version\`) references tags(id));
     create table shares(id int primary key, owner bigint unsigned not null, foreign key (owner) references big(id));
   `);
   try {
@@ -703,6 +704,11 @@ test("MySQL: a bare read, write or equality of a key's column shares the key's i
       "star_expression.sql": "select d.id from (select p.*, p.writer + 1 as id from hidden_posts p) d where d.id = :v",
       "bare_wide.sql": "select s.id, b.id as owner_id from shares s join big b on b.id = s.owner where owner = :who",
       "called_bare.sql": "select id from sessions where current_user = :who",
+      "called_aliased.sql": "select id from (select id, current_user as actor from sessions) d where d.actor = :who",
+      "called_cte.sql": "with d as (select id, current_user as actor from sessions) select id from d where actor = :who",
+      "called_quoted_aliased.sql": "select id from (select id, `current_user` as actor from sessions) d where d.actor = :who",
+      "variable_aliased.sql": "select id from (select id, @@version as actor from switches) d where d.actor = :who",
+      "variable_quoted.sql": "select id from (select id, `@@version` as actor from switches) d where d.actor = :who",
       "called_quoted.sql": "select id from sessions where `current_user` = :who",
       "star_window.sql": "select id from (select b.*, row_number() over (order by b.id) as rn from big b) d where id = :id",
       "bare_join.sql": "select p.id from posts p join authors a on a.id = p.writer where writer = :author",
@@ -755,8 +761,9 @@ test("MySQL: a bare read, write or equality of a key's column shares the key's i
     has("delete.sql", `export type Params = { author: ${author} };`);
     for (const file of ["delete_using.sql", "star_alias.sql"]) has(file, `export type Params = { author: ${author} };`);
     assert.doesNotMatch(files["star_expression.sql"]!, /Id</);
-    assert.doesNotMatch(/export type Params = .*/.exec(files["called_bare.sql"]!)![0], /Id</);
-    has("called_quoted.sql", `export type Params = { who: ${tag} };`);
+    // Without quotes, `current_user` is the function and `@@version` the variable, even beside a column of that name.
+    for (const file of ["called_bare", "called_aliased", "called_cte", "variable_aliased"]) assert.doesNotMatch(/export type Params = .*/.exec(files[file + ".sql"]!)![0], /Id</, file);
+    for (const file of ["called_quoted", "called_quoted_aliased", "variable_quoted"]) has(file + ".sql", `export type Params = { who: ${tag} };`);
     has("bare_wide.sql", 'export type Params = { who: Id<number | bigint | string, "big.id"> };');
     has("bare_wide.sql", 'owner_id: Id<bigint, "big.id">');
     has("star_window.sql", 'export type Params = { id: Id<number | bigint | string, "big.id"> };');

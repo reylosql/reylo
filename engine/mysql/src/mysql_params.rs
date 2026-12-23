@@ -544,7 +544,6 @@ fn compared_select<'a>(from: &[&'a TableWithJoins], filters: Vec<&'a Expr>, havi
     };
     let column = |e: &Expr| -> Vec<(String, Target)> {
         match e {
-            // `current_user` is the function, even beside a column of that name.
             Expr::Identifier(i) if !crate::mysql::names_column(i) => Vec::new(),
             Expr::Identifier(i) if among && !using.iter().any(|name| name.eq_ignore_ascii_case(&i.value)) => vec![(String::new(), Target::Among(tables.iter().map(|(_, table)| table.clone()).collect(), i.value.to_ascii_lowercase()))],
             _ => origins(e).into_iter().map(|(table, name)| (table, Target::Name(name))).collect(),

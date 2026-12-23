@@ -23,7 +23,7 @@
 //! two strings of different collations compare under one the server picks, and an exact number
 //! compared with a FLOAT or DOUBLE compares as a double.
 
-use crate::mysql::{builtin, casts_to_text, compares_as_is, const_limit, deterministic, is_dual, is_variable, one_before_limit, output_position, reads_column, select_of, value_class, Class, Keys};
+use crate::mysql::{builtin, casts_to_text, compares_as_is, const_limit, deterministic, is_dual, is_variable, names_column, one_before_limit, output_position, reads_column, select_of, value_class, Class, Keys};
 use crate::mysql_names::Reads;
 use syntax::mysql::ast::{self, Distinct, Expr, GroupByExpr, JoinConstraint, JoinOperator, ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor, TableWithJoins};
 use std::cell::RefCell;
@@ -366,7 +366,12 @@ impl<'a> From<'a> {
 
     fn place_expr(&self, e: &Expr) -> Option<Placed> {
         match e {
-            Expr::Identifier(i) if !is_variable(e) => Some(self.place(std::slice::from_ref(i))),
+            _ if is_variable(e) => None,
+            // A system variable (`@@version`, `@@session.sql_mode`) is no item's, though one may have
+            // a column of that name in quotes.
+            Expr::Identifier(i) if !names_column(i) => Some(Placed::Outside),
+            Expr::CompoundIdentifier(parts) if parts.first().is_some_and(|i| !names_column(i)) => Some(Placed::Outside),
+            Expr::Identifier(i) => Some(self.place(std::slice::from_ref(i))),
             Expr::CompoundIdentifier(parts) => Some(self.place(parts)),
             Expr::Nested(inner) => self.place_expr(inner),
             _ => None,

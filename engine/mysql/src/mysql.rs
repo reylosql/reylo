@@ -2707,11 +2707,9 @@ fn constant_keys(sql: &str, statement: &Statement, rewritten: &lex::Rewritten) -
 }
 
 /// Whether a name with no table names a column. The parser reads a variable (`@n`, `@@version`,
-/// `@@session.sql_mode`) and a word MySQL reserves for a function it calls without parentheses as
-/// identifiers; quoted, each is a column's name.
+/// `@@session.sql_mode`) as an identifier; quoted, it is a column's name.
 pub(crate) fn names_column(name: &ast::Ident) -> bool {
-    const CALLED_BARE: [&str; 4] = ["current_user", "utc_date", "utc_time", "utc_timestamp"];
-    name.quote_style.is_some() || !(name.value.starts_with('@') || CALLED_BARE.iter().any(|f| name.value.eq_ignore_ascii_case(f)))
+    name.quote_style.is_some() || !name.value.starts_with('@')
 }
 
 /// Whether an expression is a user variable, which the parser reads as a name, `@x` and `` @`x` ``
