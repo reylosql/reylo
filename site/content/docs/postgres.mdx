@@ -690,7 +690,7 @@ Text, numbers, and booleans you write into JSON are typed as themselves. A `nume
 select jsonb_build_object(
   'kind', 'daily',
   'version', 2,
-  'rate', 1.50,
+  'final', true,
   'orders', count(*)
 ) as report
 from orders

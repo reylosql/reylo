@@ -121,14 +121,16 @@ const EXACT: i128 = (1 << 53) - 1;
 
 /// `ty` narrowed to `literals` ([`narrow`]) for a value inside a JSON document the statement
 /// builds. A document's decimal is read by its digits as written (`1.50`), where a list names the
-/// number they are (`1.5`), so it keeps every value; and so does a whole number past [`EXACT`],
-/// which is refused rather than read.
+/// number they are (`1.5`), so it keeps every value; and so does an integer past [`EXACT`], which is
+/// refused rather than read.
 pub fn narrow_inside(ty: &Type, literals: &[Literal]) -> Option<Type> {
-    let read = |l: &Literal| !matches!(l, Literal::Number(n) if canonical_number(n).is_none_or(|n| n.parse::<i128>().is_ok_and(|n| n.abs() > EXACT)));
-    if matches!(ty.base().kind, Kind::Decimal(_)) || !literals.iter().all(read) {
-        return None;
-    }
-    narrow(ty, literals)
+    let narrowed = narrow(ty, literals)?;
+    let kept = match &ty.base().kind {
+        Kind::Decimal(_) => false,
+        Kind::Integer(_) => narrowed.list()?.texts().all(|n| n.parse::<i128>().is_ok_and(|n| n.abs() <= EXACT)),
+        _ => true,
+    };
+    kept.then_some(narrowed)
 }
 
 /// Whether a text type holds a string as written: every character one its code points and its
@@ -291,6 +293,7 @@ mod tests {
         assert_eq!(narrow_inside(&text, &[Literal::Text("user".into())]), narrow(&text, &[Literal::Text("user".into())]));
         assert_eq!(narrow_inside(&int4, &[number("1")]).unwrap().short(), "int4(1)");
         assert_eq!(narrow_inside(&numeric, &[number("1.50")]), None);
+        assert!(narrow_inside(&float8, &[number("1e17")]).is_some());
         let int8 = Type::integer(64);
         assert_eq!((narrow_inside(&int8, &[number("9007199254740991")]).is_some(), narrow_inside(&int8, &[number("-9007199254740992")])), (true, None));
         assert_eq!(narrow(&text, &[]), None);

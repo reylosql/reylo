@@ -1,0 +1,1 @@
+select json_object('whole', 1e0, 'e15', 1e15, 'e17', 1e17, 'e39', 1e39, 'small', 1e-7, 'charge', 1.602176634e-19, 'tiny', 7e-25, 'minus', -0e0, 'digits', 123456789012345e0, 'zeros', 007, 'point', .5, 'dot', 1.) as doc

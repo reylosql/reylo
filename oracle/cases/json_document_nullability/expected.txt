@@ -3,7 +3,7 @@ frame_current.sql: many () -> { o: jsonb int32[] }
 lateral_limit.sql: many (n: int8) -> { o: jsonb { n: int32 }? }
 lateral_offset.sql: many () -> { o: jsonb { n: int32 }? }
 lateral_where.sql: many () -> { o: jsonb { n: int32 }? }
-merge_old.sql: many () -> { o: jsonb { id: int32, x: int32, flag: boolean, y: int32? } | { new: boolean } }
+merge_old.sql: many () -> { o: jsonb { id: int32, x: int32, flag: boolean, y: int32? } | { new: true } }
 returning_old.sql: one (id: int4) -> { o: jsonb { id: int32, x: int32, flag: boolean, y: int32? }? }
 rollup_aggregate.sql: many () -> { o: jsonb int32[]? }
 rollup_beside_key.sql: many () -> { o: jsonb { a: int32? }? }

@@ -4,7 +4,7 @@ derived.sql: at_most_one () -> { totals: json? }
 duplicates.sql: one () -> { last_key: json { *: string }? }
 every_type.sql: one () -> { notes: json { *: string? }?, dates: json { *: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)? }?, times: json { *: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)? }?, raws: json { *: string(/^base64:type[0-9]+:/)? }?, bits: json { *: string(/^base64:type[0-9]+:/)? }?, ratios: json { *: number(double)? }?, oks: json { *: int8? }? }
 fallback.sql: one () -> { totals: json { *: number(decimal) }, casted: json { *: number(decimal) } }
-fallback_other.sql: one () -> { list: json never[] | { *: number(decimal) }, filled: json { *: number(decimal) } | { a: int64 } }
+fallback_other.sql: one () -> { list: json never[] | { *: number(decimal) }, filled: json { *: number(decimal) } | { a: 1 } }
 grouped.sql: many () -> { bucket: varchar(≤20), totals: json { *: number(decimal) }, quantities: json { *: int64? } }
 guard_in_document.sql: many () -> { bucket: varchar(≤20), text_guard: json { k: string }, object_guard: json { k: { *: number(decimal) } } }
 guarded_values.sql: one () -> { as_text: json { *: string }?, as_object: json { *: { id: int32 } }?, parsed: json { *: { id: int32 } }? }
@@ -30,7 +30,7 @@ truth.sql: one () -> { big: json { *: (boolean | int64)? }?, nested: json { *: {
 wide_subqueries.sql: many () -> { w0: json ({ tag: string, cost: number(decimal) })[]?, w1: json ({ tag: string, cost: number(decimal) })[]?, w2: json ({ tag: string, cost: number(decimal) })[]?, w3: json ({ tag: string, cost: number(decimal) })[]?, w4: json ({ tag: string, cost: number(decimal) })[]?, w5: json ({ tag: string, cost: number(decimal) })[]?, w6: json ({ tag: string, cost: number(decimal) })[]?, by_id: json { *: number(decimal) }?, doc: json { price: number(decimal), quantity: int64? } }
 window_frames.sql: many () -> { id: int, running: json { *: int64? }, previous: json { *: int64? }? }
 windows_in_subquery.sql: many () -> { id: int, doc: json { cost: number(decimal)?, costs: number(decimal)?[]?, sums: { *: any }? }? }
-windows_over_a_case.sql: many () -> { doc: json { cost: number(decimal), popular: { *: int64 } } }
+windows_over_a_case.sql: many () -> { doc: json { cost: number(decimal), popular: { *: 1 | 0 } } }
 windows_over_alias.sql: many () -> { g: int, costs: json number(decimal)[], counts: json { *: any }, doc: json { cost: number(decimal), counts: { *: int64 } } }
 windows_over_groups.sql: many () -> { costs: json number(decimal)[], counts: json { *: int64 }, doc: json { costs: number(decimal)[], counts: { *: int64 } } }
 with_query.sql: many () -> { bucket: varchar(≤20), totals: json?, j: json { b: string, t: any } }

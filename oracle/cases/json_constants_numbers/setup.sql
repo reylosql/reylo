@@ -1,0 +1,3 @@
+-- Numbers a server writes another way than the statement does, and numbers beside another kind's.
+create table fee (id int primary key, cost numeric(8,2) not null, ratio float8 not null, small real not null, big int8 not null, at timestamptz not null, day date not null, ref uuid not null, note text);
+insert into fee values (1, 3.10, 0.5, 0.1, 5, '2026-01-02', '2026-01-02', '00000000-0000-4000-8000-000000000000', null), (2, 4.00, 1.5, 2.5, 6, '2026-01-02', '2026-01-02', '00000000-0000-4000-8000-000000000001', 'n'), (3, 'NaN', 'NaN', 'Infinity', 7, 'infinity', 'infinity', '00000000-0000-4000-8000-000000000002', 'o');

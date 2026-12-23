@@ -972,7 +972,7 @@ fn content(ty: &Ty) -> Type {
             let rest = crate::types::Slot::new(ty, values.iter().any(|(_, nullable)| *nullable));
             reylo_engine_core::shape::record(rest)
         }
-        Ty::Choice { options } => Type::union(options.iter().map(content).collect()),
+        Ty::Choice { options } => reylo_engine_core::shape::one_of(options.iter().map(content).collect()),
         Ty::Constant { of, values } => {
             let ty = content(of);
             narrow_inside(&ty, values).unwrap_or(ty)
@@ -2155,7 +2155,9 @@ impl Analyzer<'_> {
         let parsed = self.parsed.borrow().clone();
         let nested = self.settled.borrow().clone();
         let mut settled = None;
-        for _ in 0..=width + 1 {
+        // A round for each column that comes out nullable, and one for each the constants of a
+        // later row's document add to.
+        for _ in 0..=2 * (width + 1) {
             *self.shapes.borrow_mut() = shapes.clone();
             *self.parsed.borrow_mut() = parsed.clone();
             *self.settled.borrow_mut() = nested.clone();

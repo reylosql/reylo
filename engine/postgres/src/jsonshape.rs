@@ -230,7 +230,8 @@ pub(crate) fn refine(was: &mut Type, now: &Type) -> bool {
         }
     }
     // Each reading is sound alone, so one of several documents is the second's where each is one of the
-    // first's or fills one in, which loses nothing: several may have been one while an edit in each was JSON.
+    // first's or fills one in, which loses nothing: several may have been one while an edit in each was
+    // JSON, a document that lists the constants of each among them.
     if let Kind::Union(after) = &now.kind {
         let before = match &was.kind {
             Kind::Union(before) => before.members.as_slice(),
@@ -240,7 +241,7 @@ pub(crate) fn refine(was: &mut Type, now: &Type) -> bool {
             before.iter().any(|was| {
                 let mut was = was.clone();
                 refine(&mut was, member);
-                was == *member
+                was == *member || reylo_engine_core::shape::one_of(vec![was.clone(), member.clone()]) == was
             })
         };
         let gained = was != now && after.members.iter().all(fills);

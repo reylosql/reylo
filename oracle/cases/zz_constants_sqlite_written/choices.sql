@@ -1,0 +1,1 @@
+select json_object('a', case when id = 1 then 'x' when id = 2 then 2 end, 'b', case when id = 1 then 1 else 2.5 end, 'c', case when id = 1 then true else 'no' end, 'd', case when id = 1 then null else 'n' end) as doc from payment

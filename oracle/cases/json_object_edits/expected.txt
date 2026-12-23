@@ -35,7 +35,7 @@ json_operand.sql: many () -> { doc: jsonb }
 lateral.sql: many () -> { doc: jsonb? }
 left_join_absent.sql: many () -> { doc: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any, carried: int32 }? }
 many_rows_in_one.sql: many () -> { edited: jsonb { b: { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean?, doc: any }, c: { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean?, doc: any }, d: { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean?, doc: any }, e: { id: int32, amount_id: int32?, label: string, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? }, f: { id: int32, amount_id: int32?, label: string, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? }, g: { id: int32, amount_id: int32?, label: string, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? }, h: { id: int32, amount_id: int32?, label: string, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? }, i: { id: int32, amount_id: int32?, label: string, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? }, j: { id: int32, amount_id: int32?, label: string, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? }, k: { id: int32, amount_id: int32?, label: string, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? }, l: { id: int32, amount_id: int32?, label: string, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? }, m: { id: int32, amount_id: int32?, label: string, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? } }, beside: jsonb { cost: number(decimal) | 'NaN' } }
-nested_edit_in_operand.sql: many () -> { doc: jsonb { a: int32, b: int32 } }
+nested_edit_in_operand.sql: many () -> { doc: jsonb { a: 1, b: 2 } }
 nested_in_object.sql: many () -> { doc: jsonb { info: { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any, details: { star: int32 } } } }
 null_over_value.sql: many () -> { doc: jsonb { qty: int64? } }
 object_under_row.sql: many () -> { doc: jsonb { extra: int64?, id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any } }
@@ -44,7 +44,7 @@ over_budget.sql: many () -> { a: jsonb { id: int32, bucket: string, tag: string,
 parameter.sql: many (1: int4) -> { doc: jsonb { k: int32?, id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any } }
 renamed_alias.sql: many () -> { doc: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any } }
 repeated_key_in_operand.sql: one () -> { doc: jsonb }
-repeated_key_overridden.sql: one () -> { doc: jsonb { a: string } }
+repeated_key_overridden.sql: one () -> { doc: jsonb { a: 'x' } }
 returning.sql: one () -> { doc: jsonb { id: int32, amount_id: int32?, label: string } }
 right_join_absent.sql: many () -> { doc: jsonb { id: int32, amount_id: int32, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? }? }
 row_merge.sql: many () -> { doc: jsonb { id: int32, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any, bucket: int32, check: boolean? } }
@@ -63,9 +63,9 @@ tablesample_absent.sql: many () -> { doc: jsonb { id: int32, amount_id: int32, w
 tablesample_renamed.sql: many () -> { doc: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any } }
 tablesample_whole_row.sql: many () -> { doc: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean?, doc: any } }
 text_key.sql: many () -> { doc: jsonb }
-unusual_keys.sql: many () -> { doc: jsonb { id: int32, bucket: string, tag: string, note: string?, ok: boolean?, doc: any, __proto__: number(decimal) | 'NaN', constructor: int32, a/b: boolean?, a~b: string, : int32, 32: boolean } }
+unusual_keys.sql: many () -> { doc: jsonb { id: int32, bucket: string, tag: string, note: string?, ok: boolean?, doc: any, __proto__: number(decimal) | 'NaN', constructor: int32, a/b: boolean?, a~b: string, : 1, 32: true } }
 unusual_keys_removed.sql: many () -> { doc: jsonb { constructor: string, k: string? } }
-value_over_null.sql: many () -> { doc: jsonb { qty: int32 } }
+value_over_null.sql: many () -> { doc: jsonb { qty: 0 } }
 variable_key.sql: many () -> { doc: jsonb }
 with_queries_beside.sql: many () -> { edited: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any }, beside: jsonb { cost: number(decimal) | 'NaN' }, doc: jsonb { doc: { cost: number(decimal) | 'NaN' }, edited: { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any } } }
 with_query.sql: many () -> { doc: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any } }

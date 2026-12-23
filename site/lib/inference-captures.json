@@ -2416,6 +2416,76 @@
         }
       }
     },
+    "pg_json_written.sql": {
+      "c35765052b5cf4fd": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "one",
+            "columns": [
+              {
+                "name": "report",
+                "type": {
+                  "kind": "json",
+                  "schema": {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "daily"
+                        ]
+                      },
+                      "version": {
+                        "type": "integer",
+                        "format": "int32",
+                        "minimum": -2147483648,
+                        "maximum": 2147483647,
+                        "enum": [
+                          2
+                        ]
+                      },
+                      "rate": {
+                        "anyOf": [
+                          {
+                            "type": "number",
+                            "format": "decimal"
+                          },
+                          {
+                            "enum": [
+                              "NaN",
+                              "Infinity",
+                              "-Infinity"
+                            ]
+                          }
+                        ]
+                      },
+                      "orders": {
+                        "type": "integer",
+                        "format": "int64"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "version",
+                      "rate",
+                      "orders"
+                    ],
+                    "additionalProperties": false,
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                  },
+                  "label": "jsonb"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "report_rate holds a decimal inside JSON, which no Rust number reads exactly: cast it to text inside the JSON, as `x::text`"
+        }
+      }
+    },
     "pg_orders_per_day.sql": {
       "3e9a16c1790f873e": {
         "descriptor": {
@@ -2627,8 +2697,8 @@
         }
       }
     },
-    "post_links.sql": {
-      "c0748d32b35b0e78": {
+    "post_states.sql": {
+      "8cd32e20bb0200d6": {
         "descriptor": {
           "params": [],
           "result": {
@@ -2644,18 +2714,31 @@
                       {
                         "type": "object",
                         "properties": {
-                          "draft": {
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "draft"
+                            ]
+                          },
+                          "title": {
                             "type": "string"
                           }
                         },
                         "required": [
-                          "draft"
+                          "kind",
+                          "title"
                         ],
                         "additionalProperties": false
                       },
                       {
                         "type": "object",
                         "properties": {
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "published"
+                            ]
+                          },
                           "id": {
                             "type": "integer",
                             "format": "int32",
@@ -2667,6 +2750,7 @@
                           }
                         },
                         "required": [
+                          "kind",
                           "id",
                           "title"
                         ],
@@ -4700,7 +4784,7 @@
       }
     },
     "my_json_choice.sql": {
-      "62558b59ba82e0ac": {
+      "068a704913357d0e": {
         "descriptor": {
           "params": [],
           "result": {
@@ -4726,10 +4810,32 @@
                       {
                         "type": "object",
                         "properties": {
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "active"
+                            ]
+                          },
                           "email": {
                             "type": [
                               "string",
                               "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "email"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "inactive"
                             ]
                           },
                           "since": {
@@ -4738,20 +4844,8 @@
                           }
                         },
                         "required": [
-                          "email",
+                          "kind",
                           "since"
-                        ],
-                        "additionalProperties": false
-                      },
-                      {
-                        "type": "object",
-                        "properties": {
-                          "inactive": {
-                            "type": "boolean"
-                          }
-                        },
-                        "required": [
-                          "inactive"
                         ],
                         "additionalProperties": false
                       }
@@ -4950,6 +5044,63 @@
         }
       }
     },
+    "my_json_written.sql": {
+      "12629fef98433926": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "one",
+            "columns": [
+              {
+                "name": "report",
+                "type": {
+                  "kind": "json",
+                  "schema": {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "daily"
+                        ]
+                      },
+                      "version": {
+                        "type": "integer",
+                        "format": "int64",
+                        "enum": [
+                          2
+                        ]
+                      },
+                      "rate": {
+                        "type": "number",
+                        "format": "decimal"
+                      },
+                      "orders": {
+                        "type": "integer",
+                        "format": "int64"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "version",
+                      "rate",
+                      "orders"
+                    ],
+                    "additionalProperties": false,
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                  },
+                  "label": "json"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "report_rate holds a decimal inside JSON, which no Rust number reads exactly: cast it to text inside the JSON, as `x::text`"
+        }
+      }
+    },
     "my_param_insert.sql": {
       "f8eac0fdbf26948f": {
         "descriptor": {
@@ -5116,8 +5267,8 @@
         }
       }
     },
-    "post_links.sql": {
-      "d9b8101598c7317f": {
+    "post_states.sql": {
+      "42dffa49644b770e": {
         "descriptor": {
           "params": [],
           "result": {
@@ -5133,18 +5284,31 @@
                       {
                         "type": "object",
                         "properties": {
-                          "draft": {
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "draft"
+                            ]
+                          },
+                          "title": {
                             "type": "string"
                           }
                         },
                         "required": [
-                          "draft"
+                          "kind",
+                          "title"
                         ],
                         "additionalProperties": false
                       },
                       {
                         "type": "object",
                         "properties": {
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "published"
+                            ]
+                          },
                           "id": {
                             "type": "integer",
                             "format": "int32",
@@ -5156,6 +5320,7 @@
                           }
                         },
                         "required": [
+                          "kind",
                           "id",
                           "title"
                         ],
@@ -6525,7 +6690,7 @@
       }
     },
     "lite_json_choice.sql": {
-      "5838b2963c3c8e95": {
+      "ca45a3a3926c4bc7": {
         "descriptor": {
           "params": [],
           "result": {
@@ -6549,8 +6714,11 @@
                       {
                         "type": "object",
                         "properties": {
-                          "name": {
-                            "type": "string"
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "active"
+                            ]
                           },
                           "email": {
                             "type": [
@@ -6560,7 +6728,7 @@
                           }
                         },
                         "required": [
-                          "name",
+                          "kind",
                           "email"
                         ],
                         "additionalProperties": false
@@ -6568,13 +6736,19 @@
                       {
                         "type": "object",
                         "properties": {
-                          "inactive_id": {
-                            "type": "integer",
-                            "format": "int64"
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "inactive"
+                            ]
+                          },
+                          "since": {
+                            "type": "string"
                           }
                         },
                         "required": [
-                          "inactive_id"
+                          "kind",
+                          "since"
                         ],
                         "additionalProperties": false
                       }
@@ -6589,6 +6763,66 @@
         "rust": {
           "params": "pub struct Query;",
           "returns": "Vec<{ id: i64, profile: serde_json::Value }>"
+        }
+      }
+    },
+    "lite_json_written.sql": {
+      "d21fe79c9b28763f": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "one",
+            "columns": [
+              {
+                "name": "report",
+                "type": {
+                  "kind": "json",
+                  "schema": {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "daily"
+                        ]
+                      },
+                      "version": {
+                        "type": "integer",
+                        "format": "int64",
+                        "enum": [
+                          2
+                        ]
+                      },
+                      "final": {
+                        "type": "integer",
+                        "format": "int64",
+                        "enum": [
+                          1
+                        ]
+                      },
+                      "orders": {
+                        "type": "integer",
+                        "format": "int64"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "version",
+                      "final",
+                      "orders"
+                    ],
+                    "additionalProperties": false,
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "{ report: Json<Report> }\n\npub struct Report {\n    pub kind: String,\n    pub version: i64,\n    pub r#final: i64,\n    pub orders: i64,\n}"
         }
       }
     },
@@ -6811,8 +7045,8 @@
         }
       }
     },
-    "post_links.sql": {
-      "d9b8101598c7317f": {
+    "post_states.sql": {
+      "42dffa49644b770e": {
         "descriptor": {
           "params": [],
           "result": {
@@ -6828,18 +7062,31 @@
                       {
                         "type": "object",
                         "properties": {
-                          "draft": {
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "draft"
+                            ]
+                          },
+                          "title": {
                             "type": "string"
                           }
                         },
                         "required": [
-                          "draft"
+                          "kind",
+                          "title"
                         ],
                         "additionalProperties": false
                       },
                       {
                         "type": "object",
                         "properties": {
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "published"
+                            ]
+                          },
                           "id": {
                             "type": "integer",
                             "format": "int64"
@@ -6849,6 +7096,7 @@
                           }
                         },
                         "required": [
+                          "kind",
                           "id",
                           "title"
                         ],

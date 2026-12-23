@@ -2,7 +2,7 @@ case_else_name.sql: many () -> { jsonb_build_object: jsonb { n: string }?, case:
 case_inside_object.sql: many () -> { o: jsonb { c: { n: string }? } }
 case_no_else.sql: many () -> { o: jsonb { n: string }? }
 case_object.sql: many () -> { o: jsonb { n: string }? }
-case_two_shapes.sql: many () -> { o: jsonb { a: int32 } | { b: int32 } }
+case_two_shapes.sql: many () -> { o: jsonb { a: 1 } | { b: 2 } }
 case_under_rollup.sql: many () -> { o: jsonb { n: string? }? }
 inside_object.sql: many () -> { j: jsonb { teams: string[]? } }
 lateral_after_comma.sql: many () -> { o: jsonb { n: string, motto: string? } }

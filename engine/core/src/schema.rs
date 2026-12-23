@@ -535,25 +535,23 @@ impl Type {
         }
         match &self.kind {
             Kind::Boolean(_) => json!({"type": "boolean"}),
-            // An enum's or a literal's values as its base writes them: a boolean or a number as
-            // itself where its schema, or one of its members (a number's beside the text of its
-            // NaN), is a JSON number or boolean, else as its text; with its base's schema where that
-            // is one kind.
+            // An enum's or a literal's values as its base writes them, over its base's schema where
+            // that is one kind: a boolean or a number as itself, over the number's where its text for
+            // NaN stands beside it, and any other as its text.
             Kind::Enum(e) | Kind::Literal(e) => {
                 let mut base = e.ty.json_schema(opts);
                 let kind = |s: &Value| s.get("type").and_then(Value::as_str).map(str::to_owned);
-                let kinds: Vec<String> = match base.get("anyOf").and_then(Value::as_array) {
-                    Some(members) => members.iter().filter_map(kind).collect(),
-                    None => kind(&base).into_iter().collect(),
-                };
-                let as_json = |v: &str| -> Value {
-                    if kinds.iter().any(|k| k == "boolean") {
-                        Value::Bool(v == "true")
-                    } else if kinds.iter().any(|k| k == "integer" || k == "number") {
-                        serde_json::from_str::<serde_json::Number>(v).map(Value::Number).unwrap_or_else(|_| Value::String(v.into()))
-                    } else {
-                        Value::String(v.into())
+                let number = |s: &Value| matches!(kind(s).as_deref(), Some("integer" | "number"));
+                let read = |v: &str| serde_json::from_str::<serde_json::Number>(v).ok().map(Value::Number);
+                if let Some(at) = base.get("anyOf").and_then(Value::as_array).and_then(|members| members.iter().position(number)) {
+                    if e.texts().all(|v| read(v).is_some()) {
+                        base = base["anyOf"][at].take();
                     }
+                }
+                let as_json = |v: &str| match kind(&base).as_deref() {
+                    Some("boolean") => Value::Bool(v == "true"),
+                    Some("integer" | "number") => read(v).unwrap_or_else(|| v.into()),
+                    _ => v.into(),
                 };
                 let values: Vec<Value> = e.texts().map(as_json).collect();
                 match &mut base {

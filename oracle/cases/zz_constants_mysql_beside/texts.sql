@@ -1,0 +1,1 @@
+select if(id = 1, json_object('v', latin), json_object('v', 'é')) as l, if(id = 1, json_object('v', state), json_object('v', 'gone')) as e, if(id = 1, json_object('v', day), json_object('v', 'never')) as d, if(id = 1, json_object('v', cost), json_object('v', 'free')) as c, if(id = 1, json_object('v', kind), json_object('v', 'a constant longer than the column')) as k from payment

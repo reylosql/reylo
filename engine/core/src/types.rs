@@ -1355,9 +1355,15 @@ impl Type {
     }
 
     /// Whether `value` is one of this type's values as rule 7 reads an enum's: a value it does not
-    /// read, as a date written in another form of ISO 8601, is taken as one.
+    /// read, as a date written in another form of ISO 8601, is taken as one, and none is of a type
+    /// held to a pattern, a format or a divisor, which it does not read either.
     pub(crate) fn holds(&self, value: &str) -> bool {
-        enum_value(&self.kind, value).is_ok()
+        let unread = match &self.kind {
+            Kind::String(t) => t.pattern.is_some() || t.media_type.is_some(),
+            Kind::Integer(IntegerType { multiple_of, .. }) | Kind::Float(FloatType { multiple_of, .. }) | Kind::Decimal(DecimalType { multiple_of, .. }) => multiple_of.is_some(),
+            _ => false,
+        };
+        !unread && enum_value(&self.kind, value).is_ok()
     }
 
     /// Text that is one of `values`.

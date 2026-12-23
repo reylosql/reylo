@@ -27,7 +27,7 @@ natural_joins.sql: many () -> { k: text?, o: json { k: any } }
 natural_left.sql: many () -> { k: text('open' | 'closed'), o: json { k: 'open' | 'closed' } }
 nested_join.sql: many () -> { k: text?, o: json { k: any } }
 no_type.sql: many () -> { k: text('a' | 'b')?, j: json 'a' | 'b'?, o: json { k: ('a' | 'b')?, j: ('a' | 'b')? } }
-not_reads.sql: many () -> { a: text, b: json?, c: json?, d: text?, e: boolean?, f: json ['open' | 'closed', string], g: text?, h: text?, i: text? }
+not_reads.sql: many () -> { a: text, b: json?, c: json?, d: text?, e: boolean?, f: json ['open' | 'closed', 'zzz'], g: text?, h: text?, i: text? }
 not_reads_in_doc.sql: many () -> { o: json { a: string, b: string?, c: string?, d: string?, e: string?, f: any } }
 one_of.sql: many () -> { k: text('a' | 'b')?, v: json { k: ('a' | 'b')?, j: ('a' | 'b')? } }
 optional_column.sql: many () -> { k: text('x' | 'y')?, j: json 'x' | 'y'?, o: json { k: ('x' | 'y')?, u: ('x' | 'y')? } }

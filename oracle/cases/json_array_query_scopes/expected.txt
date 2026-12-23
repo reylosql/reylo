@@ -7,7 +7,7 @@ joined_derived.sql: one () -> { n: int8 }
 local_alias_column.sql: many () -> { id: int4, m: text(¬NUL)?, ms: text(¬NUL)?[]? } key (id)
 local_alias_grouped.sql: many () -> { id: int4, doc: jsonb { n: int64, costs: ((((number(decimal) | 'NaN')[])?)[])? } } key (id)
 local_alias_no_from.sql: one () -> { doc: jsonb { n: int64, costs: ((((number(decimal) | 'NaN')[])?)[])? } }
-local_alias_order.sql: many () -> { id: int4, doc: jsonb { ones: int32[]? } } key (id)
+local_alias_order.sql: many () -> { id: int4, doc: jsonb { ones: 1[]? } } key (id)
 nested_derived.sql: one () -> { tags: jsonb string[]?[]? }
 nested_grouped.sql: many () -> { region: text(¬NUL), tags: jsonb string[]?[], longest: text(¬NUL)? } key (region)
 nested_scalar.sql: many () -> { id: int4, kinds: jsonb string[]?[]? } key (id)

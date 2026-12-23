@@ -1,0 +1,1 @@
+select json_build_object('e15', 1e15::float8, 'one', 1::float8, 'minus', '-0'::float8, 'e17', 1e17::float8, 'e39', 1e39::float8, 'seven', '7.0'::float8) as doc, json_build_object('of', case when id = 1 then 1::float8 else 0.5 end) as choice from fee

@@ -1,0 +1,1 @@
+select json_object('one', case when id = 1 then true end, 'two', case when id = 1 then true else false end, 'mixed', case when id = 1 then true else 2 end, 'plain', (true), 'not', not true, 'minus', -1) as doc from payment

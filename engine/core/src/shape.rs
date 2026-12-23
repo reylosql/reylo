@@ -107,24 +107,22 @@ fn joined(a: &Type, b: &Type) -> Option<Type> {
     })
 }
 
-/// Two types of one kind, one of which at least lists its values, as one: the type of the two that
-/// holds the values of both, listing them where both do. A database may give a constant a type of
-/// its own beside a column's (MySQL's `0` is a `bigint`, and its `'card'` a `varchar(4)`).
+/// Two types, one of which at least lists its values, as one: the type of the two that holds the
+/// values of both, listing them where both do. A database may give a constant a type of its own
+/// beside a column's (MySQL's `0` is a `bigint`, and its `'card'` a `varchar(4)`), and a float's
+/// type holds a whole number, which JSON writes as it writes a float's.
 fn listed(a: &Type, b: &Type) -> Option<Type> {
-    let (x, y) = (a.base(), b.base());
-    if std::mem::discriminant(&x.kind) != std::mem::discriminant(&y.kind) {
-        return None;
-    }
-    let holds = |ty: &&Type| [a, b].into_iter().filter_map(Type::list).all(|list| list.texts().all(|value| ty.holds(value)));
-    match (a.list(), b.list()) {
-        (None, _) => Some(a).filter(holds).cloned(),
-        (_, None) => Some(b).filter(holds).cloned(),
-        (Some(first), Some(second)) => {
-            let ty = [x, y].into_iter().find(holds)?;
-            let over = |list: &EnumType, of: &Type| Type { kind: EnumType { ty: Box::new(ty.clone()), values: list.values.clone() }.into_kind(), ..of.clone() };
-            Some(Type::union(vec![over(first, a), over(second, b)]))
-        }
-    }
+    let holds = |(ty, other): &(&Type, &Type)| {
+        let (of, beside) = (ty.base(), other.base());
+        let one_kind = std::mem::discriminant(&of.kind) == std::mem::discriminant(&beside.kind) || matches!((&of.kind, &beside.kind), (Kind::Float(_), Kind::Integer(_)));
+        one_kind && other.list().is_some() && [ty, other].into_iter().filter_map(|t| t.list()).all(|list| list.texts().all(|value| of.holds(value)))
+    };
+    let (ty, _) = [(a, b), (b, a)].into_iter().find(holds)?;
+    let over = |of: &Type| Some(Type { kind: EnumType { ty: Box::new(ty.base().clone()), values: of.list()?.values.clone() }.into_kind(), ..of.clone() });
+    Some(match (over(a), over(b)) {
+        (Some(a), Some(b)) => Type::union(vec![a, b]),
+        _ => ty.clone(),
+    })
 }
 
 /// Whether a type is one [`record`] makes.
@@ -147,7 +145,7 @@ pub struct Probe {
 mod tests {
     use super::*;
     use crate::literal::{narrow, Literal};
-    use crate::types::{Field, Size, TupleType};
+    use crate::types::{Field, FloatType, IntegerType, Size, TupleType};
 
     fn text(constant: &str) -> Type {
         narrow(&Type::string(), &[Literal::Text(constant.into())]).unwrap()
@@ -186,6 +184,17 @@ mod tests {
         let wide = |n: &str| object(&[("n", narrow(&Type::integer(64), &[Literal::Number(n.into())]).unwrap())]);
         assert_eq!(shown(&[wide("0"), object(&[("n", int.clone())])]), "{ n: int32 }");
         assert_eq!(shown(&[wide("4294967296"), object(&[("n", int.clone())])]), "{ n: int64(4294967296) } | { n: int32 }");
+        // A whole number is one of a float's values, and no float is an integer's, which JSON may write otherwise.
+        let float = Type::new(Kind::Float(FloatType { exponent_bits: 11, mantissa_bits: 52, ..FloatType::default() }));
+        let real = |n: &str| object(&[("n", narrow(&float, &[Literal::Number(n.into())]).unwrap())]);
+        assert_eq!(shown(&[wide("0"), object(&[("n", float.clone())])]), "{ n: float(11,52) }");
+        assert_eq!(shown(&[wide("0"), real("1")]), "{ n: float(11,52, 0 | 1) }");
+        assert_eq!(shown(&[real("1"), object(&[("n", int.clone())])]), "{ n: float(11,52, 1) } | { n: int32 }");
+        // Nor is a constant sure to keep to a pattern or a divisor, which the check of a value reads neither of.
+        let lower = Type::new(Kind::String(StringType { pattern: Some("^[a-z]+$".into()), ..StringType::default() }));
+        assert_eq!(one_of(vec![object(&[("k", text("N/A"))]), object(&[("k", lower)])]).members().len(), 2);
+        let fives = Type::new(Kind::Integer(IntegerType { bits: Some(64), multiple_of: Some("5".into()), ..IntegerType::default() }));
+        assert_eq!(one_of(vec![wide("3"), object(&[("n", fives)])]).members().len(), 2);
         // Both booleans are the boolean, and what each joins to is a valid type.
         let flag = |b: bool| object(&[("ok", narrow(&Type::boolean(), &[Literal::Boolean(b)]).unwrap())]);
         assert_eq!(shown(&[flag(true), flag(false)]), "{ ok: boolean }");
