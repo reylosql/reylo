@@ -22,4 +22,4 @@ select_service.sql: many (org_id: int32) -> { id: int, name: varchar(≤20), sec
 select_user.sql: many () -> { name: varchar(≤20)?, user_id: int }
 self_join.sql: many () -> { name: varchar(≤20)? }
 view.sql: many () -> { name: varchar? }
-with_named_like.sql: at_most_one () -> { name: varbinary? }
+with_named_like.sql: at_most_one () -> { name: varchar? }
