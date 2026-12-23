@@ -162,19 +162,19 @@ pub fn never_null(statement: Option<&Statement>, plan: &Plan, probed: Option<&[b
 /// The columns a lone SELECT's WHERE keeps no NULL of in every row it returns: none where grouping
 /// sets null a grouped column in the rows that sum others up.
 fn filtered_by(s: &Select, g: Grouping) -> HashSet<String> {
-    let mut out = HashSet::new();
+    let mut out = Vec::new();
     if let Some(w) = s.selection.as_ref().filter(|_| g != Grouping::Sets) {
         filtered(w, &mut out);
     }
-    out
+    out.into_iter().map(Expr::to_string).collect()
 }
 
 /// The columns the WHERE's top-level conjuncts keep no NULL of: a row where one is NULL makes the
 /// conjunct unknown, and the WHERE drops it.
-pub(crate) fn filtered(e: &Expr, out: &mut HashSet<String>) {
-    let column = |e: &Expr, out: &mut HashSet<String>| {
+pub(crate) fn filtered<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+    let column = |e: &'a Expr, out: &mut Vec<&'a Expr>| {
         if let Expr::Identifier(_) | Expr::CompoundIdentifier(_) = strip(e) {
-            out.insert(strip(e).to_string());
+            out.push(strip(e));
         }
     };
     match e {

@@ -77,7 +77,8 @@ pub(crate) fn columns(statement: &Statement, refs: &[String], keys: &Keys) -> Ha
     let read: Vec<Expr> = s.projection.iter().filter_map(item_expr).map(|e| strip(e).clone()).chain(refs.iter().map(|r| parse_ref(r))).collect();
     // A table's place in the FROM is its place in `keys`.
     for (place, (table, outer)) in tables.into_iter().enumerate() {
-        let Some(item) = item(q, table) else { continue };
+        let definitions: Vec<&String> = keys.checks.iter().filter(|(table, _)| *table == place).map(|(_, definition)| definition).collect();
+        let Some(item) = item(q, table).filter(|_| !definitions.is_empty()) else { continue };
         // A database whose collation tells case apart holds `Name` and `name` apart, so names compare
         // as written.
         let typed = |name: &str| {
@@ -103,11 +104,11 @@ pub(crate) fn columns(statement: &Statement, refs: &[String], keys: &Keys) -> Ha
         let mut facts = Vec::new();
         for (_, test) in tests.iter().filter(|(named, _)| place < *named) {
             facts.push(condition(test, &own));
-            let mut strict = HashSet::new();
+            let mut strict = Vec::new();
             filtered(test, &mut strict);
-            facts.extend(strict.iter().filter_map(|text| own(&parse_ref(text))).map(|(name, _)| Condition::holds(name)));
+            facts.extend(strict.into_iter().filter_map(&own).map(|(name, _)| Condition::holds(name)));
         }
-        let checks: Vec<Condition> = keys.checks.iter().filter(|(table, _)| *table == place).map(|(_, definition)| condition(&parse_ref(definition), &own)).collect();
+        let checks: Vec<Condition> = definitions.into_iter().map(|definition| condition(&parse_ref(definition), &own)).collect();
         let held = held(&checks, &facts, outer);
         out.extend(read.iter().filter(|e| own(e).is_some_and(|(name, _)| held.contains(&name))).map(|e| e.to_string()));
     }
@@ -209,9 +210,9 @@ mod tests {
             assert!(held(&format!("select note from audits t where {word} = 'x'"), &audits).is_empty(), "{word}");
             assert_eq!(held(&format!("select note from audits t where {column} = 'x'"), &audits), ["note"], "{column}");
         }
-        // `[a]]b]` is a column of its own, and no test of `a`.
-        let bracketed = answered(&["([a] IS NULL OR [note] IS NOT NULL)"], &[("a", "int"), ("a]b", "int"), ("note", "nvarchar")]);
-        assert!(held("select note from brk where [a]]b] = 1", &bracketed).is_empty());
+        // `[a]]b]` and `[a]]--b]` are columns of their own, and no test of `a`.
+        let bracketed = answered(&["([a] IS NULL OR [note] IS NOT NULL)"], &[("a", "int"), ("a]b", "int"), ("a]--b", "int"), ("note", "nvarchar")]);
+        assert!(held("select note from brk where [a]]b] = 1 and [a]]--b] = 1", &bracketed).is_empty());
         assert_eq!(held("select note from brk where [a] = 1", &bracketed), ["note"]);
         // An integer beside a `real` is one, and 16777217 is 16777216.
         assert!(held("select x from rl where r = 16777216", &answered(&["([r]=(16777217) OR [x] IS NOT NULL)"], &[("r", "real"), ("x", "nvarchar")])).is_empty());

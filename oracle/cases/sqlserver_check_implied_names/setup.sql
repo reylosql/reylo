@@ -12,5 +12,5 @@ create table marked (id int not null primary key, [@kind] varchar(10) null, note
 insert into marked values (1, 'y', null), (2, 'x', N'n');
 create table odd (n int identity not null primary key, [identitycol] int null, note nvarchar(10) null, check ([identitycol] <> 1 or note is not null));
 insert into odd ([identitycol], note) values (5, null), (1, N'n');
-create table brk (id int not null primary key, [a] int null, [a]]b] int null, note nvarchar(10) null, check ([a] is null or note is not null));
-insert into brk values (1, null, 1, null), (2, 1, 2, N'n');
+create table brk (id int not null primary key, [a] int null, [a]]b] int null, [a]]--b] int null, note nvarchar(10) null, check ([a] is null or note is not null));
+insert into brk values (1, null, 1, 1, null), (2, 1, 2, 2, N'n');
