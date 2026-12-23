@@ -248,7 +248,7 @@ impl Keys<'_> {
                 return true;
             };
             if let (Some(table), Some(key)) = (self.tables.get_mut(slot as usize), Key::read(&row[18..])) {
-                self.folds = row.last().and_then(as_bool).unwrap_or(false);
+                self.folds = row.last().and_then(Value::as_u64) == Some(1);
                 table.keys.push(key);
             }
             false

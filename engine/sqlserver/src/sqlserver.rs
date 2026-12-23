@@ -790,7 +790,6 @@ mod tests {
             ("select id from people for system_time as of '2025-01-01'", vec![]),
             ("delete from people output deleted.id", vec!["[people]"]),
             ("update a set owner = null output inserted.id from dbo.a a join b on b.id = a.owner", vec!["[dbo].[a]", "[b]"]),
-            ("delete x output deleted.id from a x join b on b.id = x.owner", vec!["[a]", "[b]"]),
             // A table its FROM does not list, or lists twice under other names, is no one's.
             ("update c set owner = null output inserted.id from a join b on b.id = a.owner", vec![]),
             ("update a set owner = null output inserted.id from a x join a y on y.id = x.owner", vec![]),

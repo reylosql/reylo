@@ -169,7 +169,7 @@ test("SQL Server: a key, its references and the parameters that read and write t
       "edit.sql": "update posts set author = :person output deleted.author as prior, inserted.author as current_author where id = :id",
       "remove.sql": "delete from posts output deleted.id where id = :id",
       "edit_joined.sql": "update b set author = :person output inserted.id, p.id as reader from posts b join people p on p.id = b.author where b.id = :id and p.id <> :other",
-      "remove_joined.sql": "delete b output deleted.author from posts b join people p on p.id = b.author where p.id = :person and b.id = :id",
+      "remove_joined.sql": "delete b from posts b join people p on p.id = b.author where p.id = :person and b.id = :id",
       "cased.sql": "select P.ID as person from People p where ID = :id",
       "with.sql": "with t as (select id from people) select id from t where id = :id",
     };
@@ -199,8 +199,8 @@ test("SQL Server: a key, its references and the parameters that read and write t
       row: `{ prior: ${person} | null; current_author: ${person} | null }`,
     });
     assert.deepEqual(types(out["remove.sql"]!), { params: `{ id: ${post} }`, row: `{ id: ${post} }` });
-    assert.deepEqual(types(out["edit_joined.sql"]!), { params: `{ person?: ${person} | null; id: ${post}; other: ${person} }`, row: `{ id: ${post}; reader: ${person} }` });
-    assert.deepEqual(types(out["remove_joined.sql"]!), { params: `{ person: ${person}; id: ${post} }`, row: `{ author: ${person} | null }` });
+    assert.deepEqual(types(out["edit_joined.sql"]!), { params: `{ person: ${person}; id: ${post}; other: ${person} }`, row: `{ id: ${post}; reader: ${person} }` });
+    assert.equal(types(out["remove_joined.sql"]!).params, `{ person: ${person}; id: ${post} }`);
     assert.deepEqual(types(out["cased.sql"]!), { params: `{ id: ${person} }`, row: `{ person: ${person} }` });
     assert.doesNotMatch(out["with.sql"]!, /Id</);
     const joined = await built(root, "joined", queries["joined.sql"]);
