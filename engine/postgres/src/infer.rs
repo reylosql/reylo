@@ -622,9 +622,8 @@ pub enum Expr {
     /// The inner expression, which proves non-null only where it holds no `jsonb` value for
     /// certain: the argument of a cast to a number or a boolean ([`POSTGRES_JSONB_NULL_CASTS`]).
     NotJsonb(Box<Expr>),
-    /// The inner array read whole, a column, cast to a number or a boolean array: a JSON null
-    /// among its elements becomes NULL, so they are non-null only where none is `jsonb`
-    /// ([`items_nullable`]). The array itself, and its type, are the inner one's.
+    /// The inner array cast to a number or a boolean array: a JSON null among its elements becomes
+    /// NULL, so they are non-null only where none is `jsonb` ([`may_hold_jsonb`]). The array itself, and its type, are the inner one's.
     NotJsonbItems(Box<Expr>),
     /// The inner expression, which cannot be NULL where it is read: a column inside a CASE arm
     /// that runs only where it is not NULL. Its type is the inner one's.
@@ -2448,7 +2447,7 @@ pub fn items_nullable(expr: &Expr, leaves: Option<&[DescribedColumn]>, is_array:
         // A JSON null among the elements becomes NULL in the cast, which a CHECK that keeps out
         // SQL NULL lets through.
         Expr::NotJsonbItems(inner) => match items_nullable(inner, leaves, is_array) {
-            Some(false) if may_hold_jsonb_items(inner, leaves) => None,
+            Some(false) if may_hold_jsonb(inner, leaves) => Some(true),
             items => items,
         },
         Expr::Every(operands, ty) | Expr::Any(operands, ty) => operands_items(operands, *ty, leaves, is_array),
@@ -2886,80 +2885,37 @@ fn set_calls_in(targets: &serde_json::Value, trust: &Trust) -> usize {
     walk(targets, trust)
 }
 
-/// Whether an array's elements may be `jsonb` values: its type is `jsonb[]`, or one a database
-/// defined, which may be a domain over it, or the rules name no type for it.
-fn may_hold_jsonb_items(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> bool {
-    resolve(expr, leaves).type_oid.is_none_or(|ty| ty == oid::JSONB_ARRAY || ty >= FIRST_USER_OID)
-}
-
-/// An array cast to a number or a boolean array, whose elements a JSON null among them makes
-/// NULL: every element the array is built from, read as one that is non-null only where it holds
-/// no `jsonb` value for certain ([`Expr::NotJsonb`]), and an array read whole (a column, a cast) as one
-/// whose elements are non-null only where none is `jsonb` ([`Expr::NotJsonbItems`]). The array
-/// itself is as it was.
-fn elements_not_jsonb(expr: Expr) -> Expr {
+/// Whether an array may hold `jsonb` values, or a value may be one: its type is `jsonb[]` or
+/// `jsonb`, or one a database defined, which may be a domain over either; or the rules name no type
+/// for it and something it is made of may hold one.
+fn may_hold_jsonb(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> bool {
+    let of_type = |ty: u32| ty == oid::JSONB_ARRAY || ty == oid::JSONB || ty >= FIRST_USER_OID;
+    let any = |parts: &[Expr]| parts.iter().any(|part| may_hold_jsonb(part, leaves));
     match expr {
-        Expr::Array { non_null, items, converted } => Expr::Array {
-            non_null,
-            items: items
-                .into_iter()
-                .map(|item| match item {
-                    // A nested constructor is a row of the array, its elements the array's.
-                    Expr::Array { .. } => elements_not_jsonb(item),
-                    other => Expr::NotJsonb(Box::new(other)),
-                })
-                .collect(),
-            converted,
+        Expr::Every(_, Ty::Is(ty)) | Expr::Any(_, Ty::Is(ty)) => of_type(*ty),
+        Expr::Every(_, Ty::Opaque) | Expr::Any(_, Ty::Opaque) => true,
+        Expr::Every(parts, _) | Expr::Any(parts, _) | Expr::Array { items: parts, .. } => any(parts),
+        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => may_hold_jsonb(inner, leaves),
+        Expr::Converted(c) => may_hold_jsonb(&c.values, leaves),
+        Expr::Trusted(t) => may_hold_jsonb(if t.holds(leaves) { &t.then } else { &t.otherwise }, leaves),
+        Expr::Call(call) => match (call.fact(leaves).map(|(fact, _)| fact), &call.claim) {
+            (None, _) => true,
+            (Some(Fact { type_oid: Some(ty), .. }), _) => of_type(ty),
+            // `array_remove(a, x)` holds what `a` does.
+            (_, Claim::Removed(_)) => call.args.first().is_none_or(|a| may_hold_jsonb(a, leaves)),
+            (_, Claim::NonNull(_) | Claim::Every(_, Ty::Opaque) | Claim::Nullable(Ty::Opaque)) => true,
+            (_, Claim::Array(_) | Claim::Every(..) | Claim::Nullable(_)) => any(&call.args),
         },
-        // An array of a type of its own, whatever it was built from: `ARRAY[name]::jsonb[]` holds
-        // `jsonb` values, and `docs::text[]` none.
-        cast @ Expr::Every(_, Ty::Is(_) | Ty::Opaque) => Expr::NotJsonbItems(Box::new(cast)),
-        Expr::Every(operands, ty) => Expr::Every(operands.into_iter().map(elements_not_jsonb).collect(), ty),
-        Expr::Any(operands, ty) => Expr::Any(operands.into_iter().map(elements_not_jsonb).collect(), ty),
-        Expr::Nullable(inner) => Expr::Nullable(Box::new(elements_not_jsonb(*inner))),
-        Expr::Guarded(inner, types) => Expr::Guarded(Box::new(elements_not_jsonb(*inner)), types),
-        Expr::NotJsonb(inner) => Expr::NotJsonb(Box::new(elements_not_jsonb(*inner))),
-        Expr::Narrowed(inner) => Expr::Narrowed(Box::new(elements_not_jsonb(*inner))),
-        Expr::TypedAs(inner, at) => Expr::TypedAs(Box::new(elements_not_jsonb(*inner)), at),
-        Expr::NotRow(inner, overloads) => Expr::NotRow(Box::new(elements_not_jsonb(*inner)), overloads),
-        Expr::CastsToPath(inner, types) => Expr::CastsToPath(Box::new(elements_not_jsonb(*inner)), types),
-        unnested @ Expr::Unnested(_) => unnested,
-        Expr::Call(mut call) => {
-            call.args = match call.claim {
-                Claim::Array(_) => call.args.into_iter().map(|item| match item {
-                    Expr::Array { .. } => elements_not_jsonb(item),
-                    other => Expr::NotJsonb(Box::new(other)),
-                }).collect(),
-                _ => call.args.into_iter().map(elements_not_jsonb).collect(),
-            };
-            Expr::Call(call)
-        }
-        Expr::Trusted(mut t) => {
-            t.then = elements_not_jsonb(t.then);
-            t.otherwise = elements_not_jsonb(t.otherwise);
-            Expr::Trusted(t)
-        }
-        Expr::Converted(mut c) => {
-            c.values = elements_not_jsonb(c.values);
-            Expr::Converted(c)
-        }
-        leaf @ Expr::Leaf(_) => Expr::NotJsonbItems(Box::new(leaf)),
-        other => other,
+        Expr::NonNull(_) | Expr::Unknown | Expr::Unread(_) | Expr::Leaf(_) | Expr::Row(..) | Expr::JsonPath { .. } | Expr::Unnested(_) | Expr::TypedAs(..) => resolve(expr, leaves).type_oid.is_none_or(of_type),
     }
 }
 
-/// Whether an `ARRAY[…]` holds a nested one beside an element written otherwise, which is then an
-/// array too, one that may hold a NULL: the literal of `ARRAY[ARRAY['a'], '{NULL}']`.
-fn mixes_nested(array: &protobuf::AArrayExpr) -> bool {
-    let nested = |e: &Node| matches!(e.node, Some(NodeEnum::AArrayExpr(_)));
-    array.elements.iter().any(nested) && !array.elements.iter().all(nested)
-}
-
 /// The elements an `ARRAY[…]` constructor writes, the elements of nested ones flattened; `None`
-/// where it holds an array written otherwise ([`mixes_nested`]), whose elements it does not write.
+/// where it holds an array written otherwise beside a nested one (`ARRAY[ARRAY['a'], '{NULL}']`).
 fn array_elements(node: &Node) -> Option<Vec<&Node>> {
     let Some(NodeEnum::AArrayExpr(a)) = node.node.as_ref() else { return None };
-    if mixes_nested(a) {
+    let nested = a.elements.iter().filter(|e| matches!(e.node, Some(NodeEnum::AArrayExpr(_)))).count();
+    if nested != 0 && nested != a.elements.len() {
         return None;
     }
     let mut out = Vec::new();
@@ -3331,11 +3287,14 @@ impl Reader<'_> {
                             // Each element is cast as one value is, keeping its nullability but
                             // where a JSON null cast to a number or a boolean is NULL
                             // (`ARRAY['null'::jsonb]::int[]` is `{NULL}`).
-                            let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&to) && !self.trust.jsonb_casts_raise { elements_not_jsonb(operand) } else { operand };
+                            let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&to) && !self.trust.jsonb_casts_raise { Expr::NotJsonbItems(Box::new(operand)) } else { operand };
+                            // An array of a type the rules do not name may be of `jsonb` values unless
+                            // the catalog says its elements convert to another built-in type.
+                            let unnamed = if self.trust.cast_oids.get(to).is_some_and(|o| *o < FIRST_USER_OID && *o != oid::JSONB) { Ty::Unknown } else { Ty::Opaque };
                             // The written type: the domain's own where the cast has no bounds, and
                             // the built-in array type where it does.
                             let ty = if bounds {
-                                POSTGRES_CASTS.iter().find(|(n, _)| *n == name).and_then(|(_, o)| crate::pgtypes::builtin_array_of(*o)).map_or(Ty::Opaque, Ty::Is)
+                                POSTGRES_CASTS.iter().find(|(n, _)| *n == name).and_then(|(_, o)| crate::pgtypes::builtin_array_of(*o)).map_or(unnamed, Ty::Is)
                             } else {
                                 self.cast_type(&name)
                             };
@@ -3487,13 +3446,15 @@ impl Reader<'_> {
             // Postgres converts the elements to their common type ([`Conversion`]).
             Some(NodeEnum::AArrayExpr(a)) => {
                 let converted = self.conversion(&a.elements.iter().collect::<Vec<_>>(), |_| Role::Converted);
-                // The SQL alone does not say a literal or a parameter is an array.
-                let mixed = mixes_nested(a);
-                let items = a.elements.iter().map(|e| match self.read(e) {
-                    _ if mixed && fixed_operand(e, self.trust).is_some() => Expr::Array { non_null: false, items: vec![Expr::Unknown], converted: None },
-                    item => item,
-                });
-                Expr::Array { non_null: true, items: items.collect(), converted }
+                let mut items: Vec<Expr> = a.elements.iter().map(|e| self.read(e)).collect();
+                // Beside an array a literal or a parameter is an array too, which may hold a NULL:
+                // `ARRAY[ARRAY['a'], '{NULL}']`, `ARRAY[array_agg(x), '{NULL}']`.
+                if items.iter().any(|item| matches!(item, Expr::Array { .. })) {
+                    for (item, _) in items.iter_mut().zip(&a.elements).filter(|(_, e)| fixed_operand(e, self.trust).is_some()) {
+                        *item = Expr::Array { non_null: false, items: vec![Expr::Unknown], converted: None };
+                    }
+                }
+                Expr::Array { non_null: true, items, converted }
             }
             Some(NodeEnum::CoalesceExpr(c)) if !c.args.is_empty() => {
                 let values = Expr::Any(c.args.iter().map(|a| self.read(a)).collect(), self.common());
@@ -5329,9 +5290,7 @@ impl Reader<'_> {
     /// An `ARRAY[…]` cast to an array of `to`, each of its `items` as a cast of its own is. One that
     /// may be an array itself, which the server casts whole, proves nothing of its elements.
     fn cast_elements(&mut self, array: &protobuf::AArrayExpr, items: Vec<Expr>, to: &str) -> Expr {
-        let mixed = mixes_nested(array);
         let items = array.elements.iter().zip(items).map(|(e, item)| match (e.node.as_ref(), item) {
-            _ if mixed => Expr::Unknown,
             (Some(NodeEnum::AArrayExpr(a)), Expr::Array { items, .. }) => self.cast_elements(a, items, to),
             (_, item) => {
                 let scalar = match fixed_operand(e, self.trust) {
