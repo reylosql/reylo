@@ -222,7 +222,7 @@ A column can be null only when ClickHouse types it as `Nullable` or `Variant`. C
 - **An aggregate over no rows** like `max(total)` returns the type's default value. Use its `-OrNull` combinator (`maxOrNull(total)`) to return `NULL`.
 - **A scalar subquery** is also described with empty tables. Any `NULL` from an empty table stays nullable even when your dev database has rows.
 
-A `check` makes no column non-null, since ClickHouse tests it on inserts alone. An `alter table … update` can break it.
+A `check` changes no column's type or nullability, since ClickHouse tests it on inserts alone. An `alter table … update` can break it.
 
 A default left join returns non-null columns from the joined table:
 

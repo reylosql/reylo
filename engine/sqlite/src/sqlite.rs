@@ -1618,7 +1618,8 @@ fn condition(n: &Node, own: &dyn Fn(&Node) -> Option<String>) -> Condition {
     let numeric = |n: &Node| matches!(n.affinity.as_deref(), Some("integer" | "real" | "numeric"));
     let one_of = |of: &Node, values: &[&Node]| {
         let collated = of.coll.as_deref().is_none_or(|c| ["BINARY", "NOCASE", "RTRIM"].iter().any(|own| c.eq_ignore_ascii_case(own)));
-        let literals = values.iter().map(|v| match v.op.as_str() {
+        // SQLite writes `in ('a')` as `= +'a'`.
+        let literals = values.iter().map(|v| v.left.as_deref().filter(|_| v.op == "pos").unwrap_or(v)).map(|v| match v.op.as_str() {
             "string" if !numeric(of) && collated => literals_of(v)?.pop(),
             // SQLite reads an integer past 64 bits as a REAL, which other integers equal.
             "integer" | "neg" => match literals_of(v)?.pop()? {
@@ -2027,9 +2028,10 @@ impl Analyzer<'_> {
         let exact = |n: &Node| n.affinity.as_deref() == Some("text") && !n.generated && n.coll.as_deref().is_none_or(|c| c.eq_ignore_ascii_case("BINARY"));
         let own = |n: &Node| n.column.clone().filter(|c| c.eq_ignore_ascii_case(column) && exact(n));
         let checks: Vec<Condition> = self.tree.tables.get(table)?.checks.iter().map(|c| condition(c, &own)).collect();
-        let mut lists = checks.iter().flat_map(Condition::lists);
+        // A list with a number in it, which the column holds as text, is no list of these strings.
+        let mut lists = checks.iter().flat_map(Condition::lists).filter(|list| list.iter().all(|v| matches!(v, Literal::Text(_))));
         let first = lists.next()?.to_vec();
-        Some(lists.fold(first, |kept, list| kept.into_iter().filter(|v| list.contains(v)).collect())).filter(|kept| kept.iter().all(|v| matches!(v, Literal::Text(_))))
+        Some(lists.fold(first, |kept, list| kept.into_iter().filter(|v| list.contains(v)).collect()))
     }
 
     /// Per result column, whether it is a truth value ([`SqliteAnalysis::booleans`]).
@@ -3223,6 +3225,16 @@ impl Analyzer<'_> {
 
     // ---- written values ----------------------------------------------------------------------
 
+    /// Whether a BEFORE or INSTEAD OF trigger on the table fires on the write.
+    fn triggered(&self, dml: &tree::Dml) -> bool {
+        let events = match dml.kind.as_str() {
+            "update" => TRIGGER_ROW_UPDATE,
+            _ if dml.upserts.iter().any(|u| u.do_update) => TRIGGER_ROW_INSERT | TRIGGER_ROW_UPDATE,
+            _ => TRIGGER_ROW_INSERT,
+        };
+        self.skipping.get(&dml.table.to_ascii_lowercase()).is_some_and(|mask| mask & events != 0)
+    }
+
     /// The target's columns (lowercase) an INSERT, an upsert or an UPDATE with a RETURNING writes
     /// a non-null value to in every row it returns: each value of every row an INSERT writes to
     /// the column, its VALUES or its SELECT's column, and each value every DO UPDATE of an upsert
@@ -3234,12 +3246,7 @@ impl Analyzer<'_> {
     fn written_non_null(&self) -> HashSet<String> {
         let t = self.tree;
         let (Some(dml), Some(_)) = (&t.dml, &t.returning) else { return HashSet::new() };
-        let events = match dml.kind.as_str() {
-            "update" => TRIGGER_ROW_UPDATE,
-            _ if dml.upserts.iter().any(|u| u.do_update) => TRIGGER_ROW_INSERT | TRIGGER_ROW_UPDATE,
-            _ => TRIGGER_ROW_INSERT,
-        };
-        if self.skipping.get(&dml.table.to_ascii_lowercase()).is_some_and(|mask| mask & events != 0) {
+        if self.triggered(dml) {
             return HashSet::new();
         }
         let scope: ScopeStack = Vec::new();
@@ -3321,7 +3328,8 @@ impl Analyzer<'_> {
         let mut fills: HashMap<String, bool> = HashMap::new();
         let mut refused: Vec<(String, String, String)> = Vec::new();
         // The values the CHECKs keep a bare parameter to, by each column it fills: a column with no
-        // list limits none.
+        // list limits none, nor does one whose row OR IGNORE or a trigger may skip over the value.
+        let listing = t.dml.as_ref().filter(|dml| dml.on_error != "ignore" && !self.triggered(dml));
         let mut kept: HashMap<String, Vec<Literal>> = HashMap::new();
         let mut fill = |v: &Node, target: &Option<Fact>, column: Option<&str>| {
             let Some(target) = target else { return };
@@ -3330,7 +3338,7 @@ impl Analyzer<'_> {
             let Some(name) = (if bare { v.name.as_ref() } else { cast_variable(v, self.extras) }) else { return };
             if bare {
                 *fills.entry(name.clone()).or_insert(true) &= !refuses;
-                if let Some(list) = t.dml.as_ref().zip(column).and_then(|(dml, column)| self.listed(&dml.table, column)) {
+                if let Some(list) = listing.zip(column).and_then(|(dml, column)| self.listed(&dml.table, column)) {
                     kept.entry(name.clone()).and_modify(|known| known.retain(|v| list.contains(v))).or_insert(list);
                 }
             }
@@ -6209,8 +6217,11 @@ mod tests {
     fn a_check_keeps_a_text_column_to_the_strings_it_lists() {
         let ddl = [
             "create table orders (id integer primary key, status text not null check (status in ('open', 'paid')), tier varchar(10) check (tier is null or tier in ('free', 'pro', 'max') and tier <> 'max' and tier in ('free', 'pro')), note text)",
-            "create table loose (id integer primary key, a text collate nocase check (a in ('open')), b text collate rtrim check (b in ('open')), c text check (upper(c) in ('OPEN')), d text check (d in ('open') or id = 1), n integer check (n in (1, 2)), u check (u in ('open')))",
+            "create table loose (id integer primary key, a text collate nocase check (a in ('open', 'paid')), b text collate rtrim check (b in ('open', 'paid')), c text check (upper(c) in ('OPEN', 'PAID')), d text check (d in ('open', 'paid') or id = 1), e text check (e in ('open' collate nocase)), n integer check (n in (1, 2)), m text check (m in ('1', 2)), u check (u in ('open', 'paid')))",
+            "create table odd (id integer primary key, one text check (one in ('only')), a text check (a in ('1', '2') and a in ('1', 2)))",
             "create view v as select id, status as s from orders",
+            "create table lowered (id integer primary key, s text check (s in ('open', 'paid')))",
+            "create trigger lower_s before insert on lowered begin insert into orders (id, status) values (new.id, lower(new.s)); select raise(ignore); end",
         ]
         .map(String::from);
         let short = |sql: &str| {
@@ -6223,7 +6234,8 @@ mod tests {
         assert_eq!(listed("select x.s from (select s from v) x"), 2);
         assert_eq!(listed("select status from orders union all select 'other'"), 3);
         assert_eq!(listed("select status from orders union all select note from orders"), 0);
-        assert_eq!(listed("select a, b, c, d, n, u from loose"), 0);
+        assert_eq!(listed("select a, b, c, d, e, n, m, u from loose"), 0);
+        assert_eq!((listed("select one from odd"), listed("select a from odd")), (1, 2));
         assert_eq!(listed("select upper(status) as s from orders"), 0);
         assert_eq!(listed("update orders set note = 'x' returning status"), 2);
         // A bare parameter written whole to the column takes its list, and one compared or cast none.
@@ -6236,6 +6248,10 @@ mod tests {
         assert_eq!(params("insert into orders (id, status) values (:id, :status::text)"), 0);
         assert_eq!(params("select id from orders where status = :status"), 0);
         assert_eq!(params("insert into loose (id, a) values (:id, :a)"), 0);
+        // A row SQLite may skip over a value outside the list, rather than refuse it.
+        assert_eq!(params("insert or ignore into orders (id, status) values (:id, :status)"), 0);
+        assert_eq!(params("update or ignore orders set status = :status"), 0);
+        assert_eq!((params("insert into lowered (id, s) values (:id, :s)"), params("update lowered set s = :s")), (0, 2));
     }
 
     #[test]
