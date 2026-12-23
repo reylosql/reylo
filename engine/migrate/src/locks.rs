@@ -3052,14 +3052,17 @@ impl Tries<'_> {
     /// one whose other connection is lost as it waits. Without that connection it isn't asked for, and
     /// the locks go unchecked.
     async fn ask(&mut self, table: &str, sql: &str) -> Asked<Told> {
+        // A host's session is the only one it gives.
+        if !matches!(self.0, Db::Mysql(_)) {
+            return Ok(self.script(sql).await?.map(|()| Told::Ran));
+        }
+        if let Some(takes) = self.takes(sql).await? {
+            return Ok(takes.map(|()| Told::Waited));
+        }
         // A connection the server has no room for at the moment is asked for again too.
         let Some(mut reader) = self.asked(async |db: &mut Db| db.beside().await.map_err(crate::db::Ran::Failed)).await?? else {
             return Ok(self.script(sql).await?.map(|()| Told::Ran));
         };
-        if let Some(takes) = self.takes(sql).await? {
-            reader.close().await;
-            return Ok(takes.map(|()| Told::Waited));
-        }
         reader.exec("start transaction").await.map_err(Ended::Unchecked)?;
         reader.rows(&format!("select 1 from `{}` limit 1", table.replace('`', "``"))).await.map_err(Ended::Unchecked)?;
         // Were it never cancelled, it would give up here.
@@ -3162,8 +3165,9 @@ async fn ask(db: &mut Db, reader: &mut Db, sql: &str) -> Result<Told, crate::db:
     let (ran, (cancelled, held)) = tokio::join!(asks, cancels);
     match ran {
         Ok(()) => Ok(Told::Ran),
-        // Only a wait for the table that this cancelled: another lock's, as a backup's, says nothing.
-        Err(Ran::Failed(e)) if held && cancelled && e.code.as_deref() == Some("1317") => Ok(Told::Waited),
+        // Only a wait for the table, seen and cancelled: another lock's, as a backup's, says nothing. A
+        // proxy that answers the `kill` itself leaves the wait to run out.
+        Err(Ran::Failed(e)) if held && cancelled && matches!(e.code.as_deref(), Some("1317" | "1205")) => Ok(Told::Waited),
         Err(e) => Err(e),
     }
 }
@@ -3173,7 +3177,7 @@ async fn ask(db: &mut Db, reader: &mut Db, sql: &str) -> Result<Told, crate::db:
 fn settled(told: Asked<Told>, reset: Asked<()>) -> Asked<Told> {
     match (told, reset) {
         (Err(Ended::Unknown(e)), _) => Err(Ended::Unknown(e)),
-        (Err(Ended::Unchecked(e)), Err(_) | Ok(Err(_))) => Err(Ended::Unknown(e)),
+        (Err(Ended::Unchecked(e)) | Ok(Err(Refusal(e)) | Ok(Told::Lost(e))), Err(_) | Ok(Err(_))) => Err(Ended::Unknown(e)),
         (Ok(_), Err(Ended::Unchecked(e) | Ended::Unknown(e)) | Ok(Err(Refusal(e)))) => Err(Ended::Unknown(e)),
         (Ok(Ok(Told::Lost(e))), Ok(Ok(()))) => Err(Ended::Unchecked(e)),
         (told, Ok(Ok(()))) => told,
@@ -4851,6 +4855,7 @@ mod tests {
             assert!(matches!(settled(Ok(Ok(Told::Waited)), reset()), Err(Ended::Unknown(e)) if e.message == "reset"));
             assert!(matches!(settled(Ok(Ok(Told::Ran)), reset()), Err(Ended::Unknown(e)) if e.message == "reset"));
             assert!(matches!(settled(Err(Ended::Unchecked(e("change"))), reset()), Err(Ended::Unknown(e)) if e.message == "change"));
+            assert!(matches!(settled(Ok(Err(Refusal(e("change")))), reset()), Err(Ended::Unknown(e)) if e.message == "change"));
             assert!(matches!(settled(Err(Ended::Unknown(e("change"))), reset()), Err(Ended::Unknown(e)) if e.message == "change"));
         }
         let reset = || Ok(Ok(()));
