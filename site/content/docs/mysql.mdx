@@ -363,7 +363,6 @@ A value read with `->`, `->>`, or `json_extract` is typed by the schema there. I
 ```sql schema dialect="mysql"
 create table orders (
   id bigint auto_increment primary key,
-  user_id int not null,
   details json not null check (json_schema_valid('{
     "type": "object",
     "properties": {
