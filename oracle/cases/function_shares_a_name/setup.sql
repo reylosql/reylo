@@ -38,6 +38,9 @@ create function by_name.orgs(p_name text) returns table (id int, name text) lang
 -- A function that returns no set returns one row, of NULLs where its body finds none.
 create schema single;
 create function single.orgs(p_id int) returns public.orgs language sql stable begin atomic select * from public.orgs where id = p_id; end;
+-- A lookup through a function of the same name keeps the key, and so does the one it calls.
+create schema wrapped;
+create function wrapped.orgs(p_id int) returns setof public.orgs language sql stable begin atomic select * from keyed.orgs(p_id); end;
 create schema unnamed;
 create function unnamed.todos(int) returns setof public.todos language sql stable begin atomic select * from public.todos where org = $1; end;
 create schema counted;
@@ -100,8 +103,7 @@ create function orgs(o orgs) returns text language sql stable begin atomic selec
 create schema through;
 create function through.todos() returns setof public.todos language sql stable begin atomic select * from api.todos(); end;
 create schema itself;
-create function itself.todos(p int) returns table (id int, note text) language sql stable begin atomic select id, note from public.todos; end;
-create or replace function itself.todos(p int) returns table (id int, note text) language sql stable begin atomic select id, note from public.todos where p = 0 union all select id, note from itself.todos(p - 1) where p > 0; end;
+create function itself.todos(p int) returns table (id int, note text) language sql stable as $$ select id, note from public.todos where p = 0 union all select id, note from itself.todos(p - 1) where p > 0 $$;
 
 -- A server without the fix of Postgres bug 19848 gives the arguments of a body stored parsed the
 -- names of all the function's, outputs among them: `a` is the second input here, and the first in a
@@ -178,3 +180,7 @@ create function distinct_name.memos(memo text) returns table (v text) language s
 create table marks (id int primary key);
 create table pages (id int primary key, marks text);
 create function marks(x text) returns text language sql stable as $$ select coalesce(x, 'none') $$;
+-- The same with an argument the call leaves out, and a table that goes by a built-in type's name.
+create table sheets (id int primary key, notes text);
+create function notes(x text, fallback text default 'none') returns text language sql stable as $$ select coalesce(x, fallback) $$;
+create table point (id int primary key, marks text);

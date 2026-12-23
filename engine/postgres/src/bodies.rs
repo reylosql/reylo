@@ -526,6 +526,9 @@ struct Argument {
     aggregates: bool,
     /// The types it casts to, by the name the statement writes: a cast may be a user's.
     casts: Vec<String>,
+    /// Whether it may be a row that no name in it says: one it builds, or a cast to a type that is not
+    /// for certain one of the server's own scalars.
+    row: bool,
     /// Whether it writes a COLLATE.
     collates: bool,
     /// Its one bare name, which may be a column or a FROM item's whole row.
@@ -551,12 +554,20 @@ impl Argument {
         let mut calls = Vec::new();
         let mut aggregates = false;
         let mut casts = Vec::new();
+        let mut row = false;
         let mut collates = false;
         each_object("", val, &mut |key, map| match key {
             "CollateClause" => collates = true,
             "ColumnRef" => columns.push(names_of(map.get("fields"))),
             "SubLink" => subquery = true,
-            "TypeCast" => casts.extend(names_of(map.get("type_name").and_then(|n| n.get("names"))).last().cloned()),
+            "RowExpr" => row = true,
+            "TypeCast" => {
+                let mut names = names_of(map.get("type_name").and_then(|n| n.get("names")));
+                let name = names.pop();
+                let scalar = name.as_ref().is_some_and(|name| crate::infer::POSTGRES_CASTS.iter().any(|(scalar, _)| scalar == name));
+                row |= !scalar || names.pop().is_some_and(|schema| schema != "pg_catalog");
+                casts.extend(name);
+            }
             "FuncCall" => {
                 calls.extend(names_of(map.get("funcname")).last().cloned());
                 aggregates |= map.get("agg_star").and_then(Value::as_bool).unwrap_or(false) || !map.get("over").is_none_or(Value::is_null);
@@ -582,7 +593,7 @@ impl Argument {
             },
             _ => None,
         };
-        Some(Argument { text: text.trim().to_string(), never_null: inner(val), columns, subquery, calls, aggregates, casts, collates, bare, whole_row: None })
+        Some(Argument { text: text.trim().to_string(), never_null: inner(val), columns, subquery, calls, aggregates, casts, row, collates, bare, whole_row: None })
     }
 }
 
@@ -747,33 +758,32 @@ fn settings_allow(f: &Function, body: &Value, functions: &[Function]) -> bool {
     holds
 }
 
-/// The names of the functions a body calls.
-fn called_names(body: &Value) -> Vec<String> {
-    let mut names = Vec::new();
+/// The functions a body calls, each by its schema, where the body writes one, and its name.
+fn calls_of(body: &Value) -> Vec<(Option<String>, String)> {
+    let mut calls = Vec::new();
     each_object("", body, &mut |key, map| {
         if key == "FuncCall" {
-            names.extend(names_of(map.get("funcname")).last().cloned());
+            let mut names = names_of(map.get("funcname"));
+            calls.extend(names.pop().map(|name| (names.pop(), name)));
         }
     });
+    calls.sort_unstable();
+    calls.dedup();
+    calls
+}
+
+/// The names of the functions a body calls.
+fn called_names(body: &Value) -> Vec<String> {
+    let mut names: Vec<String> = calls_of(body).into_iter().map(|(_, name)| name).collect();
     names.sort_unstable();
     names.dedup();
     names
 }
 
-/// Whether a body may call `f`, its own function: by its name alone, or with its schema. A function of
-/// the name in another schema is another function.
-fn calls_itself(body: &Value, f: &Function) -> bool {
-    let mut calls = false;
-    each_object("", body, &mut |key, map| {
-        if key == "FuncCall" {
-            calls |= match names_of(map.get("funcname")).as_slice() {
-                [name] => *name == f.name && f.visible,
-                [schema, name] => *name == f.name && *schema == f.schema,
-                _ => false,
-            };
-        }
-    });
-    calls
+/// Whether a call by `schema` and name may be of `f`, whose name it is: in the schema, or found by the
+/// search path. A function of the name in another schema is another function.
+fn may_call(schema: Option<&str>, f: &Function) -> bool {
+    schema.map_or(f.visible, |schema| schema == f.schema)
 }
 
 /// Whether a body's one expression may stand in the caller's query in place of a scalar subquery: no
@@ -1273,12 +1283,12 @@ fn replacement(sql: &str, opaque: &[(usize, usize)], call: &Call, f: &Function, 
     if args.iter().any(|a| a.aggregates) || argument_calls.iter().any(|name| !called_there.iter().any(|f| f.name == *name) || called_there.iter().any(|f| f.name == *name && (f.kind != "f" || f.set))) {
         return Some(None);
     }
-    // A call of one argument may be no call: `price(t)` is `t.price` where no function of the name
-    // takes the row, and so is `price(null::t)`. A name qualified with its schema is only ever a
-    // function, so the server says which by preparing the statement with one. An argument that names
-    // nothing is a row only by a cast, to neither a built-in type nor the one the function takes.
-    if let ([arg], None) = (args.as_slice(), &call.schema) {
-        if !arg.names_nothing() || arg.casts.iter().any(|cast| f.input_typenames.first() != Some(cast) && !crate::infer::POSTGRES_CASTS.iter().any(|(name, _)| name == cast)) {
+    // A call written with one argument may be no call: `price(t)` is `t.price` where no function of the
+    // name takes the row, and so is `price(null::t)`. A name qualified with its schema is only ever a
+    // function, so the server says which by preparing the statement with one.
+    let written = call.call.get("args").and_then(Value::as_array).map_or(0, Vec::len);
+    if let (Some(arg), 1, None) = (args.first(), written, &call.schema) {
+        if !arg.names_nothing() || arg.row {
             let qualified = format!("{}{}.{}", &sql[..call.location], identifier(&f.schema), &sql[call.location..]);
             if !prepares(&qualified, host)? {
                 return Some(None);
@@ -1500,7 +1510,7 @@ pub(crate) fn belied_labels(catalog: &mut cardinality::Catalog, host: &Host) -> 
     let mut pending = false;
     let mut belied = Vec::new();
     for name in names {
-        match quiet_function(&name, true, MAX_LEVELS, &mut Vec::new(), host) {
+        match quiet_function(&name, &|_| true, true, MAX_LEVELS, &mut Vec::new(), host) {
             Some(true) => {}
             Some(false) => belied.push(name),
             None => pending = true,
@@ -1523,8 +1533,8 @@ fn both(a: Option<bool>, b: Option<bool>) -> Option<bool> {
     }
 }
 
-/// Whether each `language sql` overload of `name` that is not labelled volatile answers alike for
-/// every call of it in a statement: its body, and the defaults of its arguments, which a call that
+/// Whether each `language sql` overload of `name` that `called` picks and is not labelled volatile answers
+/// alike for every call of it in a statement: its body, and the defaults of its arguments, which a call that
 /// leaves one out runs, call nothing volatile, read no view that does, sample no table without
 /// `REPEATABLE`, and call no such function of a user's, directly, in FROM, through an operator or
 /// in a view it reads (views inside views included), whose own body is volatile ([`quiet_body`]),
@@ -1532,21 +1542,26 @@ fn both(a: Option<bool>, b: Option<bool>) -> Option<bool> {
 /// materialized view holds its rows, so what its definition calls does not count. An overload in another language, or labelled
 /// volatile, is taken at its label; where `required`, a name the catalog gives no such overload of
 /// that the engine reads counts as volatile.
-fn quiet_function(name: &str, required: bool, levels: usize, path: &mut Vec<String>, host: &Host) -> Lazy<bool> {
-    if levels == 0 || path.iter().any(|p| p == name) {
+fn quiet_function(name: &str, called: &dyn Fn(&Function) -> bool, required: bool, levels: usize, path: &mut Vec<String>, host: &Host) -> Lazy<bool> {
+    if levels == 0 {
         return Some(false);
     }
     let functions = functions_named(&[name.to_string()], host)?;
-    let labelled: Vec<&Function> = functions.iter().filter(|f| f.name == name && f.sql && !f.volatile).collect();
+    // A call the catalog's schemas do not settle, as one of `pg_temp`, may be of any of the name.
+    let settled = functions.iter().any(|f| f.name == name && called(f));
+    let labelled: Vec<&Function> = functions.iter().filter(|f| f.name == name && f.sql && !f.volatile && (called(f) || !settled)).collect();
     if labelled.is_empty() {
         return Some(!required);
     }
-    path.push(name.to_string());
     let mut quiet = Some(true);
     for f in labelled {
+        if path.contains(&f.signature) {
+            return Some(false);
+        }
+        path.push(f.signature.clone());
         quiet = both(quiet, quiet_body(f, levels, path, host));
+        path.pop();
     }
-    path.pop();
     quiet
 }
 
@@ -1563,7 +1578,12 @@ fn quiet_body(f: &Function, levels: usize, path: &mut Vec<String>, host: &Host) 
             return Some(false);
         }
         quiet = both(quiet, crate::errors::calls_nothing_volatile(text, host));
-        let mut called = called_names(&value);
+        // A function's own search path may find another function than the session's does.
+        let finds = f.settings.iter().any(|setting| setting.starts_with("search_path="));
+        for (schema, name) in calls_of(&value) {
+            quiet = both(quiet, quiet_function(&name, &|f| (finds && schema.is_none()) || may_call(schema.as_deref(), f), false, levels - 1, path, host));
+        }
+        let mut called = Vec::new();
         // What a view it reads calls, through views inside views, or a policy of a table it reads.
         match crate::errors::reached_functions(text, host) {
             Some(Some(reached)) => called.extend(reached),
@@ -1581,7 +1601,7 @@ fn quiet_body(f: &Function, levels: usize, path: &mut Vec<String>, host: &Host) 
         called.sort_unstable();
         called.dedup();
         for name in called {
-            quiet = both(quiet, quiet_function(&name, false, levels - 1, path, host));
+            quiet = both(quiet, quiet_function(&name, &|_| true, false, levels - 1, path, host));
         }
     }
     quiet
@@ -1669,7 +1689,7 @@ pub(crate) fn expand(sql: &str, nullable: &HashSet<String>, host: &Host, session
             // A body that calls itself is read no further than itself.
             let Ok(parsed) = crate::stack::view(&body.text) else { continue };
             let Ok(body_value) = parsed.json() else { continue };
-            if calls_itself(&body_value, f) {
+            if calls_of(&body_value).iter().any(|(schema, name)| *name == f.name && may_call(schema.as_deref(), f)) {
                 continue;
             }
             match replacement(&current, &lexed.opaque, call, f, &body, &with_names, &nullable, &mut next, host, session) {
