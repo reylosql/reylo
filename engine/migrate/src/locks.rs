@@ -1836,9 +1836,9 @@ impl From<Vec<Hazard>> for Watched {
 
 /// Runs a MySQL file as `deploy` runs it, saying where its `alter table`, on a table that was there
 /// before it ran, blocks writes to it while it reads every row. That is MySQL's own answer: the
-/// statement runs first with `lock=none`, which MySQL refuses where the change can't let writes
-/// through (a column's type changed, which copies the table, a table partitioned anew, partitions
-/// reorganized), and otherwise makes as it is. Refused, it runs with `lock=shared`, which MySQL takes
+/// statement is asked for first with `lock=none` ([`Tries::ask`]), which MySQL refuses where the change
+/// can't let writes through (a column's type changed, which copies the table, a table partitioned anew,
+/// partitions reorganized). Refused, it is asked for with `lock=shared`, which MySQL takes
 /// wherever it copies or reads the table, so the change blocks writes while it does. Where MySQL
 /// refuses that too, the change takes the exclusive lock of a rename or of keys enabled or disabled,
 /// which reads no row, but for `enable keys` on a MyISAM table whose keys are disabled, which rebuilds
@@ -1935,7 +1935,7 @@ fn unchecked_locks(e: &Error) -> Hazard {
 }
 
 /// [`mysql_watched`]'s try of a file of one `alter table`, or one index made or dropped, on its table, with `lock=none`, then
-/// `lock=shared`: one MySQL takes runs the statement itself.
+/// `lock=shared`.
 async fn single_try(db: &mut Tries<'_>, statements: &[crate::sql::Statement], found: &mut Watched) -> Result<Runs, Ended> {
     let [one] = statements else { return Ok(Runs::AsWritten) };
     // An index made or dropped on its own is the `alter table` that makes or drops it.
@@ -1972,20 +1972,24 @@ async fn single_try(db: &mut Tries<'_>, statements: &[crate::sql::Statement], fo
     };
     // A table in double quotes isn't known to be copied where its engine keeps no rows of its own.
     let sure = !quoted || mysql_engines(db).await?.get(&table.to_lowercase()).is_some_and(|e| holds_rows(e));
-    match db.script(&with_lock("none")).await? {
-        Ok(()) => return Ok(Runs::Already),
+    let runs = |told: Told| match told {
+        Told::Waited => Runs::AsWritten,
+        Told::Ran | Told::Lost(_) => Runs::Already,
+    };
+    match db.ask(&table, &with_lock("none")).await? {
+        Ok(told) => return Ok(runs(told)),
         Err(Refusal(e)) if online_refused(&e) => {}
         // A statement that fails for its own reasons fails the same way as written.
         Err(Refusal(_)) => return Ok(Runs::AsWritten),
     }
-    match db.script(&with_lock("shared")).await? {
-        Ok(()) if !sure => {
+    match db.ask(&table, &with_lock("shared")).await? {
+        Ok(told) if !sure => {
             found.unknown.push(Hazard { what: format!("may block writes to {table} while it reads every row: its engine may keep no rows of its own"), table });
-            Ok(Runs::Already)
+            Ok(runs(told))
         }
-        Ok(()) => {
+        Ok(told) => {
             found.hazards.push(Hazard { what: mysql_hazard(written, &table, false), table });
-            Ok(Runs::Already)
+            Ok(runs(told))
         }
         Err(Refusal(e)) if online_refused(&e) => {
             let options = mysql_reading(db).await?;
@@ -2138,8 +2142,8 @@ async fn locked_tries(db: &mut Tries<'_>, statements: &[crate::sql::Statement], 
                     Some(Text::Try(tried, own)) => match make_copy(db, &copy, &table, indexes.get(&key), indexed).await? {
                         Ok(copied) => {
                             faithful = copied.faithful;
-                            let answer = match db.script(&tried).await? {
-                                Ok(()) => (!own).then_some(false),
+                            let answer = match db.ask(&copy, &tried).await? {
+                                Ok(_) => (!own).then_some(false),
                                 Err(Refusal(e)) => (online_refused(&e) && !copied.stricter).then_some(true),
                             };
                             db.exec(&format!("drop table {copy}")).await??;
@@ -2268,8 +2272,8 @@ fn index_as_alter(tokens: &[crate::sql::Token]) -> Option<crate::sql::Statement>
 /// whatever else the table has: an index built.
 async fn probe(db: &mut Tries<'_>, copy: &str, t: &Try, refused: bool, stricter: bool) -> Result<(Option<bool>, bool), Ended> {
     let copies = |blocks: bool| (blocks && !stricter).then_some(true);
-    let answer = match db.script(&t.instant).await? {
-        Ok(()) => ((!t.in_place).then_some(false), false),
+    let answer = match db.ask(copy, &t.instant).await? {
+        Ok(_) => ((!t.in_place).then_some(false), false),
         Err(Refusal(e)) if online_refused(&e) => match &t.own {
             Some(in_place) => {
                 // The ids are read before the change only where whether it rebuilt the table is the
@@ -2278,7 +2282,13 @@ async fn probe(db: &mut Tries<'_>, copy: &str, t: &Try, refused: bool, stricter:
                     Some(false) => innodb_ids(db, copy).await,
                     _ => Ok(None),
                 };
-                match db.script(in_place).await? {
+                let made = match db.ask(copy, in_place).await? {
+                    // Its ids are read from the change made, which MySQL makes in place unasked, as it
+                    // can't make it instantly.
+                    Ok(Told::Waited) if t.beside == Some(false) => db.script(&unforced(in_place)).await?,
+                    told => told.map(drop),
+                };
+                match made {
                     Err(Refusal(e)) if online_refused(&e) => (copies(refused), false),
                     Ok(()) => match t.beside {
                         None => (None, false),
@@ -2338,6 +2348,13 @@ async fn innodb_ids(db: &mut Tries<'_>, table: &str) -> Result<Option<BTreeMap<S
 /// Whether `table` of the database is InnoDB's: not where MySQL refuses the read.
 async fn innodb(db: &mut Tries<'_>, table: &str) -> Result<bool, Ended> {
     Ok(db.rows(&format!("select engine as e from information_schema.tables where table_schema = database() and table_name = '{table}'")).await?.is_ok_and(|rows| rows.first().is_some_and(|r| r.text("e").eq_ignore_ascii_case("InnoDB"))))
+}
+
+/// An in-place try ([`Try::own`]) without the algorithm it opens with, which no other text comes before
+/// but the copy's own name.
+fn unforced(in_place: &str) -> String {
+    let (head, rest) = in_place.split_once("algorithm=inplace").unwrap_or((in_place, ""));
+    format!("{head}{}", rest.strip_prefix(", ").or_else(|| rest.strip_prefix(' ')).unwrap_or(rest))
 }
 
 /// What a copy took of the earlier statements of the file.
@@ -3016,6 +3033,31 @@ impl Tries<'_> {
         self.asked(async |db: &mut Db| db.script_ran(sql).await).await
     }
 
+    /// Asks MySQL for a change to `table` that names an algorithm or a lock its file doesn't, without
+    /// making it. Another connection reads the table meanwhile, whose metadata lock the change needs to
+    /// start: MySQL refuses one it can't make so before it gets there, and one it can waits, where that
+    /// connection cancels it. MySQL logs nothing of either, so no replica is sent a clause it may refuse
+    /// where this server takes it (one of another version, or with `old_alter_table` on), which would
+    /// stop it. Without the other connection the locks go unchecked.
+    async fn ask(&mut self, table: &str, sql: &str) -> Asked<Told> {
+        let unchecked = |told: Told| match told {
+            Told::Lost(e) => Err(Ended::Unchecked(e)),
+            told => Ok(told),
+        };
+        let Some(mut reader) = self.0.beside().await.map_err(Ended::Unchecked)? else { return Ok(self.script(sql).await?.map(|()| Told::Ran)) };
+        reader.exec("start transaction").await.map_err(Ended::Unchecked)?;
+        reader.rows(&format!("select 1 from `{}` limit 1", table.replace('`', "``"))).await.map_err(Ended::Unchecked)?;
+        // Were it never cancelled, it would give up here.
+        self.exec("set session lock_wait_timeout = 2").await??;
+        let told = self.asked(async |db: &mut Db| ask(db, &mut reader, sql).await).await;
+        reader.close().await;
+        self.exec("set session lock_wait_timeout = default").await??;
+        Ok(match told? {
+            Ok(told) => Ok(unchecked(told)?),
+            Err(refusal) => Err(refusal),
+        })
+    }
+
     async fn asked<T>(&mut self, mut step: impl AsyncFnMut(&mut Db) -> Result<T, crate::db::Ran>) -> Asked<T> {
         use crate::db::Ran;
         let (mut asks, mut wait) = (1, std::time::Duration::from_millis(20));
@@ -3036,6 +3078,52 @@ impl Tries<'_> {
             wait *= 2;
             asks += 1;
         }
+    }
+}
+
+/// What came of a change asked for ([`Tries::ask`]) that MySQL can make so.
+#[derive(Debug)]
+enum Told {
+    /// It waited for the table, and none of it ran.
+    Waited,
+    /// It ran: nothing held it back.
+    Ran,
+    /// It wasn't asked for, since the connection that would hold it back is gone.
+    Lost(Error),
+}
+
+/// Runs `sql`, which `reader` cancels once it waits for the table `reader` holds.
+async fn ask(db: &mut Db, reader: &mut Db, sql: &str) -> Result<Told, crate::db::Ran> {
+    use crate::db::Ran;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // Asked again after a moment's failure, it is held back by the same read, or not asked for.
+    if let Err(e) = reader.rows("select 1").await {
+        return Ok(Told::Lost(e));
+    }
+    let id = db.rows("select connection_id() as id").await?.first().map_or(String::new(), |r| r.text("id").to_string());
+    let over = AtomicBool::new(false);
+    let asks = async {
+        let ran = db.script_ran(sql).await;
+        over.store(true, Ordering::Relaxed);
+        ran
+    };
+    let cancels = async {
+        let mut cancelled = false;
+        while !over.load(Ordering::Relaxed) {
+            let waits = reader.rows(&format!("select 1 from information_schema.processlist where id = {id} and state = 'Waiting for table metadata lock'")).await;
+            if waits.is_ok_and(|rows| !rows.is_empty()) {
+                cancelled |= reader.exec(&format!("kill query {id}")).await.is_ok();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        // Its table is held from the read on, while the connection lasts.
+        (cancelled, reader.rows("select 1").await.is_ok())
+    };
+    let (ran, (cancelled, held)) = tokio::join!(asks, cancels);
+    match ran {
+        Ok(()) => Ok(Told::Ran),
+        Err(Ran::Failed(e)) if held && (cancelled && e.code.as_deref() == Some("1317") || e.code.as_deref() == Some("1205")) => Ok(Told::Waited),
+        Err(e) => Err(e),
     }
 }
 
@@ -4209,6 +4297,14 @@ mod tests {
         assert_eq!(Some(true), switches_keys("alter table t /*!90000 enable keys, */ rename to u", syntax::mysql::Options { version: 90001, ..options }));
         assert_eq!(Some(true), switches_keys("alter table t rename to \"u\", enable keys", syntax::mysql::Options { ansi_quotes: true, ..options }));
         let tried = |s: &str| with_option(s, "lock=none").map(|(t, s)| format!("{t}: {s}"));
+        // Only the algorithm the try opens with goes, not a name or a string that reads as one.
+        for (forced, plain) in [
+            ("alter table c algorithm=inplace, modify column `algorithm=inplace x` varchar(21)", "alter table c modify column `algorithm=inplace x` varchar(21)"),
+            ("alter table c algorithm=inplace, comment 'algorithm=inplace, '", "alter table c comment 'algorithm=inplace, '"),
+            ("alter table c algorithm=inplace partition by hash (id) partitions 4", "alter table c partition by hash (id) partitions 4"),
+        ] {
+            assert_eq!(unforced(forced), plain);
+        }
         assert_eq!(tried("alter table people modify column mood enum('ok') not null").as_deref(), Some("people: alter table people lock=none, modify column mood enum('ok') not null"));
         assert_eq!(tried("alter table readings\n  modify column level tinyint,\n  modify column code varchar(3)").as_deref(), Some("readings: alter table readings\n  lock=none, modify column level tinyint,\n  modify column code varchar(3)"));
         // A partitioning clause takes the option before it with no comma.

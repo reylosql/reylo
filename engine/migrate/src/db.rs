@@ -948,6 +948,18 @@ impl Db {
         }
     }
 
+    /// Another connection to a MySQL session's database, as its account; None on a host's session, which
+    /// is the only one it gives.
+    #[cfg(feature = "cli")]
+    pub(crate) async fn beside(&mut self) -> Result<Option<Db>, Error> {
+        let Db::Mysql(conn) = self else { return Ok(None) };
+        let mut other = Db::Mysql(mysql_async::Conn::new(conn.opts().clone()).await.map_err(mysql_error)?);
+        if let Some(name) = self.rows("select database() as d").await?.first().and_then(|r| r.get("d").map(str::to_string)) {
+            other.exec(&format!("use `{}`", name.replace('`', "``"))).await?;
+        }
+        Ok(Some(other))
+    }
+
     pub fn dialect(&self) -> Dialect {
         match self {
             #[cfg(feature = "cli")]

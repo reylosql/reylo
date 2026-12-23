@@ -5631,6 +5631,50 @@ async fn a_change_that_cant_hold_a_value_fails_on_it_whatever_the_sql_mode() {
     }
 }
 
+/// A shadow database's changes are logged as their files have them, on the server they are made on: a
+/// lock or an algorithm Reylo names to ask what a change blocks, which a replica may refuse where the
+/// server takes it, is in none.
+#[tokio::test(flavor = "current_thread")]
+async fn a_shadow_logs_no_clause_its_files_lack() {
+    let Some(mut p) = P::new(Dialect::Mysql).await else { return };
+    // Tables no other scenario has, by which their changes are found among every one the server logs.
+    let (t, u) = (format!("logged_{}", std::process::id()), format!("logged_too_{}", std::process::id()));
+    let base = format!("create table {t} (id int primary key, n int, s varchar(20), key k (n));\ncreate table {u} (id int primary key, n int);");
+    p.schema(&base);
+    p.file("20261027100000_a.sql", &format!("create table {t} (id int primary key, n int, s varchar(20), key k (n));"));
+    p.file("20261027100001_b.sql", &format!("create table {u} (id int primary key, n int);"));
+    p.relock();
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    let at = match p.try_rows("show binary log status").await {
+        Ok(rows) => rows,
+        Err(_) => p.rows("show master status").await,
+    };
+    let (file, position) = (at[0].text("File").to_string(), at[0].text("Position").to_string());
+    // One let through, one that copies its table, one that only renames, and changes under `lock tables`.
+    p.file("20261027110000_c.sql", &format!("alter table {t} add key j (s);"));
+    p.file("20261027110001_d.sql", &format!("-- blocks writes: {u}\nalter table {u} modify column n bigint;"));
+    p.file("20261027110002_e.sql", &format!("-- blocks writes: {t}\nlock tables {t} write;\nalter table {t} add column d int;\nalter table {t} drop key k, add column e int;\nalter table {t} modify column n bigint;\nunlock tables;"));
+    p.file("20261027110003_f.sql", &format!("alter table {u} rename to {u}_2;"));
+    p.schema(&format!("create table {t} (id int primary key, n bigint, s varchar(20), d int, e int, key j (s));\ncreate table {u}_2 (id int primary key, n bigint);"));
+    p.relock();
+    p.output();
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    // Each logged statement opens with the database it ran in; a shadow of this scenario is one that made its table.
+    let logged: Vec<(String, String)> = p.rows(&format!("show binlog events in '{file}' from {position}")).await.iter().filter_map(|r| r.text("Info").strip_prefix("use `")?.split_once("`; ").map(|(d, s)| (d.to_string(), s.to_string()))).collect();
+    let shadows: std::collections::BTreeSet<&String> = logged.iter().filter(|(_, s)| s.starts_with(&format!("create table {t} "))).map(|(d, _)| d).collect();
+    let changes: Vec<&String> = logged.iter().filter(|(d, s)| shadows.contains(d) && s.trim_start().to_lowercase().starts_with("alter table")).map(|(_, s)| s).collect();
+    for made in [format!("alter table {t} add key j (s)"), format!("alter table {u} modify column n bigint"), format!("alter table {t} drop key k, add column e int")] {
+        assert!(changes.iter().any(|s| s.contains(&made)), "{made} is logged: {changes:?}");
+    }
+    // A clause that names either, outside quotes.
+    let names = |s: &str| reylo_migrate::sql::tokenize(s, Dialect::Mysql).windows(2).any(|w| matches!(w[0].upper().as_str(), "LOCK" | "ALGORITHM") && w[1].text == "=");
+    for (statement, named) in [(format!("alter table {t} LOCK = NONE, add key j (s)"), true), (format!("alter table {u} lock=shared, modify column n bigint"), true), ("alter table __reylo_lock_probe_0 algorithm=instant, add column d int".into(), true), (format!("alter table {t} comment 'lock=none'"), false)] {
+        assert_eq!(names(&statement), named, "{statement}");
+    }
+    let named: Vec<&&String> = changes.iter().filter(|s| names(s)).collect();
+    assert!(named.is_empty(), "{named:?}");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn mysql_introspects_and_replays_a_trigger_with_an_unquoted_unicode_name() {
     let Some(mut p) = P::new(Dialect::Mysql).await else { return };
