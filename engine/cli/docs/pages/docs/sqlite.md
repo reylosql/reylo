@@ -243,7 +243,7 @@ In TypeScript, an unambiguous foreign key takes the ID type of its primary key:
 ```ts
 import orders from "./lite_orders_by_user.sql";
 
-const rows = await orders.run(db, { user: 42 });
+const rows = await db.run(orders, { user: 42 });
 //    ^? const rows: {
 //           id: Id<number, "main.orders.id">;
 //           user_id: Id<number, "main.users.id">;
@@ -425,7 +425,7 @@ from users
 void
 // Returns
 {
-  id: number;
+  id: Id<number, "main.users.id">;
   profile:
     | { kind: "active"; email: string | null }
     | { kind: "inactive"; since: string };

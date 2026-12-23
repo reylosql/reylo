@@ -219,7 +219,7 @@ import ordersByUsers, { type Params } from "./pg_orders_by_users.sql";
 //                                  users: Id<number, "public.users.id">[];
 //                              }
 
-const rows = await ordersByUsers.run(db, { users: [1, 2] });
+const rows = await db.run(ordersByUsers, { users: [1, 2] });
 ```
 
 `pg_orders_by_users.sql`:

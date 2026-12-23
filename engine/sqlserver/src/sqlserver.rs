@@ -1013,7 +1013,7 @@ mod tests {
         let asked = std::cell::RefCell::new(Vec::new());
         let answer = |sql: &str, params: &[Value]| {
             asked.borrow_mut().push((sql.to_string(), params.to_vec()));
-            if sql == FIRST_RESULT_SET {
+            if sql.contains(FIRST_RESULT_SET) {
                 return Ok(vec![column("name", true, "nvarchar(20)", 40, 0, 0)]);
             }
             // `tokens (id int primary key, kind varchar, name nvarchar)` and its CHECK, for each table.
@@ -1033,7 +1033,7 @@ mod tests {
         // The keys bound the row count as they do with no CHECK beside them.
         assert_eq!(a.cardinality, Cardinality::AtMostOne);
         // Every request for keys, as the tables each names.
-        let keys = || asked.borrow_mut().drain(..).filter(|(sql, _)| sql.contains("sys.index_columns")).map(|(_, names)| names).collect::<Vec<_>>();
+        let keys = || asked.borrow_mut().drain(..).filter(|(sql, _)| sql.contains("sys.index_columns") && !sql.contains(FIRST_RESULT_SET)).map(|(_, names)| names).collect::<Vec<_>>();
         assert_eq!(keys(), [[json!("tokens")]]);
         // A join's tables are asked of together, where their keys may bound it, and their CHECKs hold
         // no column of its rows.

@@ -123,7 +123,7 @@ test("SQLite: a value that is one of the documents a statement builds is typed a
   lite.exec("create table users (id integer primary key, name text not null); insert into users values (1, 'a'), (2, 'b'), (3, 'c')");
   try {
     const raw = "select id, case when id = 1 then json_object('a', id) when id = 2 then json_array(name) end as top, json_object('d', iif(id > 2, json_object('n', name), json_array(id))) as inside, case when id = 1 then json_object('a', id) else 'none' end as mixed from users order by id\n";
-    assert.deepEqual(types((await declarations(root, { "choice.sql": raw }))["choice.sql"]!).at(-1), "export type Row = { id: number; top: [string] | { a: number } | null; inside: { d: [number] | { n: string } }; mixed: string };");
+    assert.deepEqual(types((await declarations(root, { "choice.sql": raw }))["choice.sql"]!).at(-1), 'export type Row = { id: Id<number, "main.users.id">; top: [string] | { a: number } | null; inside: { d: [number] | { n: string } }; mixed: string };');
     const rows = (await on(lite).run(await built(root, "choice", raw))) as object[];
     assert.deepEqual(rows.map((r) => ({ ...r })), [
       { id: 1, top: { a: 1 }, inside: { d: [1] }, mixed: '{"a":1}' },

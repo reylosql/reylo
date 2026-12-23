@@ -525,7 +525,7 @@ import getUser from "./get_user.sql";
 const db = reylo(new Database("app.db"));
 const user = db.run(getUser, { id: 1 });
 //    ^? const user: {
-//           id: number;
+//           id: Id<number, "main.users.id">;
 //           name: string;
 //           email: string | null;
 //       } | null
