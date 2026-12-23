@@ -105,6 +105,27 @@ func TestJSONFields(t *testing.T) {
 	}
 }
 
+// TestOptionalKeys leaves an absent key out where a row is written back as JSON, but for one that may
+// be there and null, which a nil pointer does not tell apart.
+func TestOptionalKeys(t *testing.T) {
+	schema := json.RawMessage(`{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"raw":{},"nick":{"type":["string","null"]}}}`)
+	d := Descriptor{Result: &Table{Cardinality: "one", Columns: []Slot{{Name: "doc", Type: &Type{Kind: "json", Schema: schema}}}}}
+	d.Dialect.Name = "postgres"
+	files, err := Generate(pgx, "db", []string{"r.sql"}, []Descriptor{d})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var all strings.Builder
+	for _, f := range files {
+		all.Write(f)
+	}
+	for _, tag := range []string{`json:"id"`, `json:"name,omitzero"`, `json:"tags,omitzero"`, `json:"raw,omitzero"`, `json:"nick"`} {
+		if !strings.Contains(all.String(), tag) {
+			t.Errorf("no %s", tag)
+		}
+	}
+}
+
 // TestTargets refuses a database a generator doesn't write for, naming the one that does.
 func TestTargets(t *testing.T) {
 	for _, c := range []struct {

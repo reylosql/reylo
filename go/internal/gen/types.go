@@ -492,9 +492,10 @@ func (m *mapper) structType(fields []Slot, at place) (string, error) {
 		switch {
 		case leftOut && at.param:
 			option = "omitempty"
-		case leftOut:
-			// A key a document leaves out, never null where it is there: nil, and left out again where the
-			// row is written as JSON. An empty array there is a value.
+		case leftOut || !at.param && f.Optional && ft == "json.RawMessage":
+			// A key a document leaves out: nil, and left out again where the row is written as JSON. An
+			// empty array there is a value, and so is a null read as any JSON, whose bytes are there. One
+			// read as a pointer is nil too, and is written as the null it may be.
 			option = "omitzero"
 		}
 		tag, err := jsonTag(f.Name, option)
