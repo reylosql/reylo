@@ -59,3 +59,12 @@ insert into shifts2 values (1, 'n', '5');
 -- A number compared with a condition that is NULL is NULL, and the CHECK passes, whatever the number.
 create table opted (id integer primary key, active integer not null, kind text, note text, check (active = (kind = 'a') or note is not null));
 insert into opted values (1, 5, null, null), (2, 5, 'a', 'kept'), (3, 1, 'a', null), (4, 0, 'b', null);
+-- Text an integer column keeps is false where it is no number, and is not 0: a flag as a truth value
+-- and one compared with 0 are two tests.
+create table loose_flags (id integer primary key, active integer, note text, reason text, check (active <> 0 or note is not null), check (not active or reason is not null));
+insert into loose_flags values (1, '', null, null), (2, 'true', null, null), (3, 0, 'n', null), (4, 1, null, 'r');
+create table agreed (id integer primary key, active integer not null, note text, check ((active <> 0) = (note is null)));
+insert into agreed values (1, '', null), (2, 0, 'n'), (3, 1, null);
+-- '-1.0' is another text than '-1', and two integers past 64 bits are one REAL.
+create table spelled (id integer primary key, t text not null, n numeric not null, note text, big text, check (t <> -1 or note is not null), check (n = 9223372036854775808 or big is not null));
+insert into spelled values (1, '-1.0', 9223372036854775808, null, null), (2, '-1', 1, 'n', 'b');

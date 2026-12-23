@@ -53,3 +53,4 @@ shift_off.sql: many () -> { phone: varchar(≤20)? }
 shift_on.sql: many () -> { phone: varchar(≤20) }
 side_known.sql: many () -> { radius: int?, side: int }
 swedish_wip.sql: many () -> { name: varchar(≤20) }
+zero_date.sql: many () -> { note: varchar(≤20)? }

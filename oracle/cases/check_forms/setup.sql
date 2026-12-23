@@ -49,3 +49,7 @@ insert into members2 values (1, 'ser', 'n', null), (2, 'service', 'n', 'x');
 -- with them: the stored 'A' is 'A ' to the CHECK, and is not among `array['A ']`.
 create table padded (id integer primary key, k char(3) not null, note text, check (k = 'A ' or note is not null));
 insert into padded values (1, 'A', null), (2, 'B', 'x');
+-- A range type of the database's own, whose empty range has many spellings.
+create type hours as range (subtype = int4);
+create table shifted (id integer primary key, h hours not null, note text, check (h = 'empty' or note is not null));
+insert into shifted values (1, 'empty', null), (2, '[1,2)', 'n');

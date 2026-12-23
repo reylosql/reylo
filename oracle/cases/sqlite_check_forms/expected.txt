@@ -11,10 +11,16 @@ draft_padded.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | by
 either.sql: many () -> { status: TEXT(string(UTF-8, ill-formed) | bytes), published_at: TEXT(string(UTF-8, ill-formed) | bytes)? }
 either_branch.sql: many () -> { radius: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, side: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
 empty_list.sql: many () -> { phone: TEXT(string(UTF-8, ill-formed) | bytes)? }
+flag_0.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes) }
+flag_1.sql: many () -> { reason: TEXT(string(UTF-8, ill-formed) | bytes) }
+flag_agreed.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
 flag_agrees.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
 flag_beside_kind.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes) }
 flag_beside_null.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
 flag_kind_null.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
+flag_ne_0.sql: many () -> { reason: TEXT(string(UTF-8, ill-formed) | bytes)? }
+flag_not.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
+flag_true.sql: many () -> { reason: TEXT(string(UTF-8, ill-formed) | bytes) }
 free_branch.sql: many () -> { radius: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, side: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
 in_expression.sql: many () -> { at: string(UTF-8, ill-formed) }
 inactive.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)?, reason: TEXT(string(UTF-8, ill-formed) | bytes) }
@@ -27,6 +33,8 @@ left_join.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | bytes
 left_join_where.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | bytes) }
 level_any.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
 listed.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | bytes) }
+negated_decimal.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
+negated_integer.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes) }
 no_email.sql: many () -> { phone: TEXT(string(UTF-8, ill-formed) | bytes) }
 nocase.sql: many () -> { closed_by: TEXT(string(UTF-8, ill-formed) | bytes)? }
 nocase_capital.sql: many () -> { closed_by: TEXT(string(UTF-8, ill-formed) | bytes)? }
@@ -42,6 +50,7 @@ on_call.sql: many () -> { phone: TEXT(string(UTF-8, ill-formed) | bytes) }
 on_call_true.sql: many () -> { phone: TEXT(string(UTF-8, ill-formed) | bytes) }
 one_branch.sql: many () -> { radius: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), side: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
 other_branch.sql: many () -> { radius: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, side: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
+past_64_bits.sql: many () -> { big: TEXT(string(UTF-8, ill-formed) | bytes)? }
 published.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | bytes) }
 rtrim.sql: many () -> { staged_by: TEXT(string(UTF-8, ill-formed) | bytes)? }
 rtrim_done.sql: many () -> { staged_by: TEXT(string(UTF-8, ill-formed) | bytes) }

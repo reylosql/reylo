@@ -19,7 +19,7 @@ use crate::lex::{self, Lexed, Target};
 use crate::sqlite_tree::{self as tree, From, Node, Sel, Tree};
 use crate::types::{Cardinality, Field, FloatType, Kind, StatementKind, StringType, TupleType, Type};
 use reylo_engine_core::implied::{held, Condition};
-use reylo_engine_core::literal::{canonical_number, narrow, narrow_inside, Literal};
+use reylo_engine_core::literal::{narrow, narrow_inside, Literal};
 
 /// What the analysis reasons in: a value's storage class by the affinity name SQLite gives it
 /// (`integer`, `real`, `text`, `blob`, `numeric`; `int8` for a value a column declared 64 bits wide
@@ -1620,8 +1620,9 @@ fn condition(n: &Node, own: &dyn Fn(&Node) -> Option<String>) -> Condition {
         let collated = of.coll.as_deref().is_none_or(|c| ["BINARY", "NOCASE", "RTRIM"].iter().any(|own| c.eq_ignore_ascii_case(own)));
         let literals = values.iter().map(|v| match v.op.as_str() {
             "string" if !numeric(of) && collated => literals_of(v)?.pop(),
+            // SQLite reads an integer past 64 bits as a REAL, which other integers equal.
             "integer" | "neg" => match literals_of(v)?.pop()? {
-                Literal::Number(n) => canonical_number(&n).map(Literal::Number),
+                Literal::Number(n) => n.parse::<i64>().ok().map(|n| Literal::Number(n.to_string())),
                 _ => None,
             },
             "truefalse" => literals_of(v)?.pop().map(|v| Literal::Number(if v == Literal::Boolean(true) { "1" } else { "0" }.into())),
@@ -1641,8 +1642,8 @@ fn condition(n: &Node, own: &dyn Fn(&Node) -> Option<String>) -> Condition {
             let equal = one_of(l, &[r]).or_else(|| one_of(r, &[l])).unwrap_or_else(|| Condition::same((read(l), column(l)), (read(r), column(r))));
             Some(if op == "=" { equal } else { Condition::not(equal) })
         }
-        // A number is true where it is not 0.
-        ("column", ..) if numeric(n) => column(n).map(|c| Condition::not(Condition::OneOf(c, vec![Literal::Number("0".into())]))),
+        // Text a table that is not STRICT keeps in the column is false where it is no number, and is not 0.
+        ("column", ..) if numeric(n) => column(n).map(|c| Condition::OneOf(c, vec![Literal::Boolean(true)])),
         _ => None,
     };
     known.unwrap_or(Condition::Other)

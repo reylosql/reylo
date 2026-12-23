@@ -536,6 +536,7 @@ What Reylo can't type or run on SQL Server yet, and what to do instead:
 | --- | --- |
 | Reading `decimal`, `numeric`, `money`, `smallmoney`, or `datetimeoffset` columns at runtime | Waits on tedious ([tediousjs/tedious#1839](https://github.com/tediousjs/tedious/pull/1839), [tediousjs/tedious#1840](https://github.com/tediousjs/tedious/pull/1840)); `.run()` throws on them until both ship |
 | A connection your app sets to `read uncommitted`, which can read a row before SQL Server refuses it for breaking a `check`: a column read as non-null through the check can then be `NULL`. Reylo reads the setting, and `with (nolock)`, only where the query file has them | Keep the default isolation level, or declare the column `not null` |
+| A connection your app sets to `ansi_nulls off`, where `kind not in ('draft', 'sent')` also keeps the rows whose `kind` is `NULL`. A column read as non-null through that `where` can then be `NULL` | Leave `ansi_nulls` on, its default |
 | A batch that returns several result sets | A file for each result set |
 | A temporary table, which SQL Server describes in no batch | A table variable: `declare @t table (id int)` |
 | A cursor | A `select`, into a table variable where the batch reads the rows in steps |

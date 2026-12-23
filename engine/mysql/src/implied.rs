@@ -85,8 +85,9 @@ pub(crate) fn columns(q: &Query, host: &Host) -> Lazy<Vec<Vec<String>>> {
 }
 
 /// A column of [`crate::mysql_params::TYPES_QUERY`]'s, and what it compares with; none for a virtual
-/// generated one, which each read computes again in its own session. A string compares as written
-/// under a collation of no one language ([`common`]).
+/// generated one, which each read computes again in its own session, nor for a NOT NULL date, whose
+/// `is null` in a WHERE is a test for the zero date. A string compares as written under a collation
+/// of no one language ([`common`]).
 fn compares(row: &Vec<serde_json::Value>) -> Option<(String, Compares)> {
     let text = |at: usize| row.get(at).and_then(as_str).map(str::to_ascii_lowercase);
     let compares = match text(2)?.as_str() {
@@ -94,7 +95,8 @@ fn compares(row: &Vec<serde_json::Value>) -> Option<(String, Compares)> {
         "tinyint" | "smallint" | "mediumint" | "int" | "bigint" => Compares::Integers,
         _ => Compares::Neither,
     };
-    (!text(4)?.contains("virtual generated")).then_some((text(1)?, compares))
+    let zero_date = matches!(text(2)?.as_str(), "date" | "datetime") && text(10).as_deref() != Some("yes");
+    (!zero_date && !text(4)?.contains("virtual generated")).then_some((text(1)?, compares))
 }
 
 /// Whether a collation takes two printable ASCII strings for one only by their case or the spaces
@@ -161,7 +163,7 @@ fn condition(e: &Expr, own: &dyn Fn(&Expr) -> Option<(String, Compares)>) -> Con
 }
 
 /// A literal as a column that `compares` so reads it. A string is ASCII with no backslash, one
-/// value in every session's character set and SQL mode, and MySQL prints a CHECK's with the
+/// value in every session's SQL mode and character set but `swe7`, and MySQL prints a CHECK's with the
 /// character set of the session that made it; a binary one compares its bytes.
 fn literal(e: &Expr, compares: Compares) -> Option<Literal> {
     match (strip(e), compares) {
@@ -193,7 +195,7 @@ mod tests {
         // more, under a session whose character set was latin1.
         let table = |checks: &[&str], columns: &[(&str, &str, &str)]| Table {
             checks: checks.iter().map(|text| parse_expr(&check_clause(text).unwrap()).unwrap()).collect(),
-            columns: columns.iter().filter_map(|(name, ty, extra)| compares(&vec!["t".into(), (*name).into(), (*ty).into(), (*ty).into(), (*extra).into(), "".into(), "utf8mb4".into(), serde_json::Value::Null, 0.into(), "utf8mb4_0900_ai_ci".into()])).collect(),
+            columns: columns.iter().filter_map(|(name, ty, extra)| compares(&vec!["t".into(), (*name).into(), (*ty).into(), (*ty).into(), (*extra).into(), "".into(), "utf8mb4".into(), serde_json::Value::Null, 0.into(), "utf8mb4_0900_ai_ci".into(), if *extra == "NOT NULL" { "NO" } else { "YES" }.into()])).collect(),
         };
         let read = HashMap::from([
             ("tokens".to_string(), table(
@@ -205,8 +207,8 @@ mod tests {
                 &[("id", "int", ""), ("active", "tinyint", ""), ("note", "varchar", ""), ("reason", "varchar", ""), ("deleted_at", "datetime", ""), ("deleted_by", "varchar", ""), ("nick", "varchar", "")],
             )),
             ("perks".to_string(), table(
-                &["((`tier` = 0) or (`perk` is not null))", r"((`label` <> _utf8mb4\'x\') or (`extra` is not null))", "((`year` <> 2024) or (`extra` is not null))", r"((`kind` not in (_utf8mb4\'user\',(_utf8mb4\'x\' collate utf8mb4_bin))) or (`extra` is not null))"],
-                &[("id", "int", ""), ("tier", "int", ""), ("perk", "varchar", ""), ("extra", "varchar", ""), ("year", "year", ""), ("kind", "varchar", ""), ("label", "varchar", "VIRTUAL GENERATED")],
+                &["((`tier` = 0) or (`perk` is not null))", r"((`label` <> _utf8mb4\'x\') or (`extra` is not null))", "((`year` <> 2024) or (`extra` is not null))", r"((`kind` not in (_utf8mb4\'user\',(_utf8mb4\'x\' collate utf8mb4_bin))) or (`extra` is not null))", "((`closed_at` is not null) or (`extra` is not null))"],
+                &[("id", "int", ""), ("tier", "int", ""), ("perk", "varchar", ""), ("extra", "varchar", ""), ("year", "year", ""), ("kind", "varchar", ""), ("label", "varchar", "VIRTUAL GENERATED"), ("closed_at", "datetime", "NOT NULL")],
             )),
         ]);
         let q = query(sql);
@@ -223,8 +225,8 @@ mod tests {
         assert_eq!(held("select note from members where not (active is true)"), ["members.nick"]);
         assert_eq!(held("select perk from perks where tier = 2"), ["perks.perk"]);
         // A parameter's value, a year MySQL reads two ways, a column each read computes again, a list
-        // one element's COLLATE compares, and a binary string say nothing.
-        for sql in ["select name from tokens where kind = ?", "select extra from perks where year = 2024", "select extra from perks where label = 'x'", "select extra from perks where kind = 'user'", "select name from tokens where kind = _binary'service'"] {
+        // one element's COLLATE compares, a binary string, and the zero date's test say nothing.
+        for sql in ["select name from tokens where kind = ?", "select extra from perks where year = 2024", "select extra from perks where label = 'x'", "select extra from perks where kind = 'user'", "select name from tokens where kind = _binary'service'", "select extra from perks where closed_at is null"] {
             assert!(held(sql).is_empty(), "{sql}");
         }
     }

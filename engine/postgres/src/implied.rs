@@ -144,8 +144,8 @@ fn literal(node: &Node, ty: u32) -> Option<(Literal, Operand)> {
     };
     Some(match (&value, cast) {
         // Of the database's own types, an enum: only a literal of the type compares, and an array's or
-        // a range's spells one value many ways.
-        (Literal::Text(label), cast) if ty >= FIRST_USER_OID && !label.starts_with(['{', '[', '(']) => (value, cast.map_or(Operand::Unknown, |_| Operand::Is(ty))),
+        // a range's spells one value many ways, in brackets or after spaces.
+        (Literal::Text(label), cast) if ty >= FIRST_USER_OID && !label.starts_with(['{', '[', '(', ' ']) => (value, cast.map_or(Operand::Unknown, |_| Operand::Is(ty))),
         (Literal::Text(_), None) if !string.is_empty() => (value, Operand::Unknown),
         (Literal::Text(_), Some(cast)) if cast.typmods.is_empty() && cast.array_bounds.is_empty() && string.contains(&builtin_name(&cast.names)?.as_str()) => (value, Operand::Is(if ty == oid::BPCHAR { ty } else { oid::TEXT })),
         (Literal::Number(n), None) if matches!(ty, oid::INT2 | oid::INT4 | oid::INT8) && !n.contains(['.', 'e', 'E']) => (value, Operand::Is(oid::INT4)),
