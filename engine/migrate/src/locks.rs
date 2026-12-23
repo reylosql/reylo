@@ -4588,14 +4588,14 @@ mod tests {
             sent.iter().filter(|s| s.starts_with(first)).count()
         }
         // The codes of the warnings after the statement that waited, and after the rollback, of which the
-        // session keeps `most`.
+        // session keeps `most`: none where it can't be read, `late` where it can only after the rollback.
         fn warned(sql: &str, waited: &[&str], back: &[&str], most: &str) -> Result<Vec<crate::db::Row>, Error> {
             std::thread_local!(static BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
             let row = |column: &str, value: &str| crate::db::Row::new(vec![column.into()], vec![Some(value.into())]);
             match sql {
                 "show warnings" => Ok(if BACK.get() { back } else { waited }.iter().map(|code| row("Code", code)).collect()),
-                "select @@max_error_count" if most.is_empty() => Err(Error::new("Connection lost".into())),
-                "select @@max_error_count" => Ok(vec![row("m", most)]),
+                "select @@max_error_count" if most.is_empty() || (most == "late" && !BACK.get()) => Err(Error::new("Connection lost".into())),
+                "select @@max_error_count" => Ok(vec![row("m", if most == "late" { "1024" } else { most })]),
                 _ => {
                     BACK.set(sql == "rollback");
                     waits(sql, "update")
@@ -4614,7 +4614,7 @@ mod tests {
         assert_eq!(runs(|sql| warned(sql, &["1205"], &[], "1"), data, "insert").await, 1);
         // With `innodb_rollback_on_timeout`, the wait rolls back and warns itself, and the rollback after doesn't.
         assert_eq!(runs(|sql| warned(sql, &["1205", "1196"], &[], "1024"), data, "insert").await, 1);
-        assert_eq!(runs(|sql| warned(sql, &["1205", "1196"], &[], ""), data, "insert").await, 1);
+        assert_eq!(runs(|sql| warned(sql, &["1205", "1196"], &[], "late"), data, "insert").await, 1);
         // What follows a procedure with a `case` is sent with it, so the procedure may be in place.
         let hidden = "create procedure p(x int) begin case x when 1 then select 1; else select 2; end case; end; alter table users add column n int;";
         assert_eq!(runs(|sql| waits(sql, "create procedure"), hidden, "create procedure").await, 1);
