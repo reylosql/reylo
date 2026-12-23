@@ -4873,14 +4873,44 @@ mod tests {
         assert!(matches!(settled(Err(Ended::Unknown(e("change"))), reset()), Err(Ended::Unknown(_))));
     }
 
-    /// A partition dropped, which MySQL waits for before it reads the lock asked for, is said to block
-    /// writes where MySQL copies the table for it: with `algorithm=copy`, or with `old_alter_table` on; and
-    /// another session's lock, as a backup's, is no answer. On the server `REYLO_TEST_MYSQL` names.
+    /// Only a wait for the table is an answer, and only it is cancelled: not one for another lock, here a
+    /// row's, which runs out by itself. No test here may take a lock past its own tables, as a backup's,
+    /// which holds up every other test's changes on the server they share. On the one `REYLO_TEST_MYSQL`
+    /// names.
     #[cfg(feature = "cli")]
     #[tokio::test(flavor = "current_thread")]
-    async fn a_wait_is_an_answer_only_where_mysql_gave_it() {
+    async fn a_wait_for_another_lock_is_no_answer() {
         let Ok(url) = std::env::var("REYLO_TEST_MYSQL") else { return };
         let name = format!("reylo_waits_{}", std::process::id());
+        let mut db = Db::Mysql(crate::db::open_mysql(&format!("{}/mysql", url.trim_end_matches('/'))).await.unwrap());
+        db.exec(&format!("create database {name}")).await.unwrap();
+        db.exec(&format!("use {name}")).await.unwrap();
+        db.exec("create table r (id int not null primary key, v int)").await.unwrap();
+        db.exec("insert into r values (1, 1)").await.unwrap();
+        db.exec("set session innodb_lock_wait_timeout = 1, lock_wait_timeout = 2").await.unwrap();
+        let mut reader = db.beside().await.unwrap().unwrap();
+        reader.exec("start transaction").await.unwrap();
+        reader.rows("select v from r where id = 1 for update").await.unwrap();
+        match ask(&mut db, &mut reader, "update r set v = 2 where id = 1").await {
+            Err(ran) => assert_eq!(ran.into_error().code.as_deref(), Some("1205")),
+            told => panic!("{told:?}"),
+        }
+        let told = ask(&mut db, &mut reader, "alter table r lock=none, add key k (v)").await;
+        assert!(matches!(told, Ok(Told::Waited)), "{told:?}");
+        reader.exec("rollback").await.unwrap();
+        let left = db.rows("select v, (select count(*) from information_schema.statistics where table_schema = database() and index_name = 'k') as k from r").await.unwrap();
+        assert_eq!((left[0].text("v"), left[0].text("k")), ("1", "0"));
+        db.exec(&format!("drop database {name}")).await.unwrap();
+    }
+
+    /// A partition dropped, which MySQL waits for before it reads the lock asked for, is said to block
+    /// writes where MySQL copies the table for it: with `algorithm=copy`, or with `old_alter_table` on. On
+    /// the server `REYLO_TEST_MYSQL` names.
+    #[cfg(feature = "cli")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_dropped_partition_blocks_writes_where_mysql_copies_its_table() {
+        let Ok(url) = std::env::var("REYLO_TEST_MYSQL") else { return };
+        let name = format!("reylo_parts_{}", std::process::id());
         let mut db = Db::Mysql(crate::db::open_mysql(&format!("{}/mysql", url.trim_end_matches('/'))).await.unwrap());
         db.exec(&format!("create database {name}")).await.unwrap();
         db.exec(&format!("use {name}")).await.unwrap();
@@ -4893,16 +4923,6 @@ mod tests {
             let found = run_watched(&mut db, &file).await.unwrap();
             assert_eq!(said(&found).join(" / "), says, "{old}: {change}");
         }
-        db.exec("set session old_alter_table = off").await.unwrap();
-        let mut backup = db.beside().await.unwrap().unwrap();
-        backup.exec("lock instance for backup").await.unwrap();
-        let file = Migration { name: "r".into(), time: String::new(), path: Default::default(), sql: "alter table r modify column v bigint".into() };
-        let held = async {
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-            backup.exec("unlock instance").await.unwrap();
-        };
-        let (found, ()) = tokio::join!(run_watched(&mut db, &file), held);
-        assert_eq!(said(&found.unwrap()), ["rewrites r, copying every row while it blocks writes to it"]);
         db.exec(&format!("drop database {name}")).await.unwrap();
     }
 
