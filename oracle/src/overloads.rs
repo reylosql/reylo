@@ -1,5 +1,5 @@
 //! Every built-in overload of the operators, functions and casts the Postgres rules read, held to
-//! `oracle/overloads.txt`.
+//! `oracle/overloads.txt`, with every built-in function of no argument that returns one value.
 //!
 //! A rule reads a built-in by its name, or a cast by its target type, and says what holds of every
 //! overload of it: `+` answers for every pair of non-null operands, `lower` is NULL only for a NULL
@@ -8,7 +8,10 @@
 //! overload, with what it was checked by at its top, and each one's result type and strictness, so
 //! that a release that changes one shows too. A run on a server with an overload the file does not list fails, so a
 //! new one is read against the rules before they trust it. A line's note after `#` says how the rules
-//! handle an overload the claim of its name does not hold for. `--bless` adds the server's missing
+//! handle an overload the claim of its name does not hold for. A function of no argument is listed
+//! whether the rules read it or not, and noted with why where they do not, so that one a release
+//! adds is read against them too: such a function never answering NULL is the whole of a claim
+//! for it ([`infer::POSTGRES_NO_ARGUMENT_NEVER_NULL`]). `--bless` adds the server's missing
 //! overloads to the file noted `unchecked`, which fails every run until the note is replaced.
 
 use reylo_engine::engines::postgres::infer;
@@ -36,7 +39,9 @@ const QUERY: &str = "SELECT 'operator ' || o.oprname::pg_catalog.text || ' (' ||
     UNION SELECT 'function ' || p.proname::pg_catalog.text || '(' || pg_catalog.oidvectortypes(p.proargtypes) || ') returns ' \
     || CASE WHEN p.proretset THEN 'setof ' ELSE '' END || pg_catalog.format_type(p.prorettype, NULL) \
     || CASE p.prokind WHEN 'a' THEN ', aggregate' WHEN 'w' THEN ', window' ELSE '' END || CASE WHEN p.proisstrict THEN '' ELSE ', not strict' END \
-    FROM pg_catalog.pg_proc p WHERE p.oid OPERATOR(pg_catalog.<) 16384 AND p.proname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($2::pg_catalog.text[]) \
+    FROM pg_catalog.pg_proc p WHERE p.oid OPERATOR(pg_catalog.<) 16384 AND (p.proname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($2::pg_catalog.text[]) \
+    OR p.pronargs OPERATOR(pg_catalog.=) 0 AND p.prokind OPERATOR(pg_catalog.=) 'f' AND NOT p.proretset AND (p.prorettype OPERATOR(pg_catalog.=) 2249 \
+    OR (SELECT t.typtype FROM pg_catalog.pg_type t WHERE t.oid OPERATOR(pg_catalog.=) p.prorettype) OPERATOR(pg_catalog.<>) 'p')) \
     UNION SELECT 'cast ' || pg_catalog.format_type(c.castsource, NULL) || ' as ' || pg_catalog.format_type(c.casttarget, NULL) \
     || CASE c.castmethod WHEN 'f' THEN ' by ' || f.proname::pg_catalog.text || CASE WHEN f.proisstrict THEN '' ELSE ', not strict' END WHEN 'i' THEN ' by input and output' ELSE ' unchanged' END \
     FROM pg_catalog.pg_cast c JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) c.casttarget LEFT JOIN pg_catalog.pg_proc f ON f.oid OPERATOR(pg_catalog.=) c.castfunc \

@@ -72,7 +72,6 @@ pub fn newest_entry(queries: &Path, statement: &str) -> Option<Value> {
 }
 
 /// A TTL hit can answer from the current entry, but cannot change the offline choice.
-#[cfg(any(feature = "generate", feature = "postgres", feature = "mysql"))]
 pub fn needs_recheck(file: &Path, entry: Option<&Value>, schema: &str, read: SystemTime) -> bool {
     if let Some(e) = entry {
         if e["schema"] == schema {
@@ -227,13 +226,10 @@ mod tests {
         write("a");
         write("b");
         let before = read_entry(&file);
-        #[cfg(any(feature = "generate", feature = "postgres", feature = "mysql"))]
-        {
-            let later = SystemTime::now() + Duration::from_secs(1);
-            assert!(needs_recheck(&file, before.as_ref(), "a", later));
-            assert!(!needs_recheck(&file, before.as_ref(), "b", later));
-            assert!(!needs_recheck(&file, before.as_ref(), "c", later));
-        }
+        let later = SystemTime::now() + Duration::from_secs(1);
+        assert!(needs_recheck(&file, before.as_ref(), "a", later));
+        assert!(!needs_recheck(&file, before.as_ref(), "b", later));
+        assert!(!needs_recheck(&file, before.as_ref(), "c", later));
         write("c");
         assert_eq!(matching(Some(&file), before.as_ref(), dialect, "a").unwrap()["of"], "a");
         forget_entry(&file, before.as_ref());
@@ -260,7 +256,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(any(feature = "generate", feature = "postgres", feature = "mysql"))]
     #[test]
     fn a_sibling_arriving_after_the_ttl_check_needs_a_live_fingerprint() {
         let dir = std::env::temp_dir().join(format!("reylo-late-sibling-{}", std::process::id()));

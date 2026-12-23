@@ -269,7 +269,10 @@ pub fn refusals(sql: &str) -> Vec<Refusal> {
     out
 }
 
-use syntax::postgres::protobuf::{node::Node as N, AlterDomainType, AlterTableType as At, ConstrType, ObjectType, SortByDir, SortByNulls};
+use syntax::postgres::protobuf::{node::Node as N, AlterDomainType, AlterTableType as At, ConstrType, ObjectType, SortByDir, SortByNulls, TransactionStmtKind};
+
+/// `TRIGGER_TYPE_TRUNCATE` of Postgres's `pg_trigger.h`, the bit of `CreateTrigStmt::events` for `ON TRUNCATE`.
+const TRIGGER_TYPE_TRUNCATE: i32 = 1 << 5;
 
 /// The statement's text with the DSQL keyword `async` left out, which the
 /// parser, Postgres's own grammar, does not read, and whether it had one.
@@ -415,7 +418,8 @@ fn refused(node: &N, is_async: bool, domains: &[String]) -> Vec<(String, Option<
                 out.push((format!("DSQL runs functions in SQL and PL/pgSQL alone, not {language}"), None));
             }
         }
-        N::CreateTrigStmt(_) | N::CreateEventTrigStmt(_) => no("DSQL has no triggers", None),
+        N::CreateTrigStmt(t) if t.events & TRIGGER_TYPE_TRUNCATE != 0 => no("DSQL has no TRUNCATE triggers: use a DELETE trigger", None),
+        N::CreateEventTrigStmt(_) => no("DSQL has no event triggers", None),
         N::ViewStmt(v) if v.view.as_ref().is_some_and(|r| r.relpersistence == "t") => no("DSQL has no temporary views", None),
         N::RenameStmt(r) if is(r.rename_type, ObjectType::ObjectType) || is(r.rename_type, ObjectType::ObjectPolicy) => {
             no(if is(r.rename_type, ObjectType::ObjectPolicy) { "DSQL has no row-level security" } else { "DSQL has no types of a user's but domains" }, None)
@@ -444,7 +448,9 @@ fn refused(node: &N, is_async: bool, domains: &[String]) -> Vec<(String, Option<
         N::DiscardStmt(_) => no("DSQL has no DISCARD", None),
         N::PrepareStmt(_) => no("DSQL has no SQL-level PREPARE", None),
         N::SecLabelStmt(_) => no("DSQL has no security labels", None),
-        N::TransactionStmt(t) if matches!(t.kind, 3 | 4 | 5 | 6 | 7) => no("DSQL has no savepoints or prepared transactions", None),
+        N::TransactionStmt(t) if matches!(TransactionStmtKind::try_from(t.kind), Ok(TransactionStmtKind::TransStmtPrepare | TransactionStmtKind::TransStmtCommitPrepared | TransactionStmtKind::TransStmtRollbackPrepared)) => {
+            no("DSQL has no prepared transactions", None)
+        }
         N::DropStmt(d) if d.concurrent => no("DSQL refuses DROP INDEX CONCURRENTLY", Some("drop index <name>")),
         N::DropStmt(d) if is(d.remove_type, ObjectType::ObjectDomain) && d.behavior == 2 => no("DSQL refuses DROP DOMAIN … CASCADE", None),
         N::GrantStmt(g) if is(g.objtype, ObjectType::ObjectDatabase) || is(g.objtype, ObjectType::ObjectType) || is(g.objtype, ObjectType::ObjectDomain) => {
@@ -752,6 +758,7 @@ pub(crate) fn plan(statements: &[String]) -> Vec<String> {
         tables.push(text);
     }
     let mut tables = tables.into_iter();
+    let gaps = trigger_gaps(statements);
     let mut out: Vec<String> = Vec::new();
     for (at, statement) in statements.iter().enumerate() {
         if folded[at] {
@@ -775,12 +782,87 @@ pub(crate) fn plan(statements: &[String]) -> Vec<String> {
             out.extend(split);
             continue;
         }
+        out.extend(gaps.get(&at).into_iter().flatten().cloned());
         out.push(planned(statement));
     }
     // A key left apart goes after every table is made.
     let last_table = out.iter().rposition(|s| created_table(s).is_some()).map_or(0, |at| at + 1);
     out.splice(last_table..last_table, apart);
     out
+}
+
+/// What a statement does to the triggers a write to a table or a view meets.
+enum Touch {
+    /// Makes or drops a trigger on `on`, or sets when it fires, which runs `function` where the
+    /// statement names it.
+    Trigger { on: String, function: Option<String> },
+    /// Replaces a trigger's function.
+    Function(String),
+    MadeView(String),
+    DroppedViews(Vec<String>),
+}
+
+fn touch(statement: &str) -> Option<Touch> {
+    let parsed = syntax::postgres::parse(statement, 0).ok()?;
+    let [raw] = parsed.protobuf.stmts.as_slice() else { return None };
+    let relation = |r: &syntax::postgres::protobuf::RangeVar| if r.schemaname.is_empty() { quote_if_needed(&r.relname) } else { format!("{}.{}", quote_if_needed(&r.schemaname), quote_if_needed(&r.relname)) };
+    let parts = |names: &[syntax::postgres::protobuf::Node]| names.iter().filter_map(string).map(quote_if_needed).collect::<Vec<_>>();
+    let dropped = |object: &syntax::postgres::protobuf::Node| match &object.node {
+        Some(N::List(names)) => parts(&names.items),
+        _ => vec![],
+    };
+    match raw.stmt.as_ref()?.node.as_ref()? {
+        N::CreateTrigStmt(t) => Some(Touch::Trigger { on: relation(t.relation.as_ref()?), function: Some(parts(&t.funcname).join(".")) }),
+        // A trigger is dropped by its name after its table's.
+        N::DropStmt(d) if is(d.remove_type, ObjectType::ObjectTrigger) => {
+            let (_, on) = dropped(d.objects.first()?).split_last().map(|(name, on)| (name.clone(), on.join(".")))?;
+            Some(Touch::Trigger { on, function: None })
+        }
+        N::AlterTableStmt(a) if a.cmds.iter().any(|c| matches!(&c.node, Some(N::AlterTableCmd(c)) if matches!(At::try_from(c.subtype), Ok(At::AtEnableTrig | At::AtDisableTrig | At::AtEnableAlwaysTrig | At::AtEnableReplicaTrig)))) => {
+            Some(Touch::Trigger { on: relation(a.relation.as_ref()?), function: None })
+        }
+        N::CreateFunctionStmt(f) if f.replace && f.return_type.as_ref().and_then(|t| t.names.last()).and_then(string) == Some("trigger") => {
+            Some(Touch::Function(parts(&f.funcname).join(".")))
+        }
+        N::ViewStmt(v) => Some(Touch::MadeView(relation(v.view.as_ref()?))),
+        N::DropStmt(d) if is(d.remove_type, ObjectType::ObjectView) => Some(Touch::DroppedViews(d.objects.iter().map(|o| dropped(o).join(".")).collect())),
+        _ => None,
+    }
+}
+
+/// The comments a plan's statements take, by their place in it, where more than one of them changes
+/// what a write to a table meets: DSQL commits each alone, so that a write between two may meet
+/// triggers neither schema has (one of two replaced, one firing before it is switched off, an old one
+/// that runs its new function), or none (one dropped to be made again, a view made again without its
+/// own). A table or a view the plan itself makes has no writers yet.
+fn trigger_gaps(statements: &[String]) -> std::collections::BTreeMap<usize, Vec<String>> {
+    let touches: Vec<_> = statements.iter().map(|s| touch(s)).collect();
+    let mut gaps: std::collections::BTreeMap<usize, Vec<String>> = Default::default();
+    let mut seen: Vec<&str> = Vec::new();
+    for t in &touches {
+        let Some(Touch::Trigger { on, .. }) = t else { continue };
+        if seen.iter().any(|s| same_table(s, on)) {
+            continue;
+        }
+        seen.push(on);
+        let made_view = touches.iter().any(|t| matches!(t, Some(Touch::MadeView(v)) if same_table(v, on)));
+        let dropped_view = touches.iter().any(|t| matches!(t, Some(Touch::DroppedViews(views)) if views.iter().any(|v| same_table(v, on))));
+        if statements.iter().filter_map(|s| created_table(s)).any(|made| same_table(made, on)) || made_view && !dropped_view {
+            continue;
+        }
+        // A trigger dropped or set may run any of them: its statement doesn't say.
+        let runs = |f: &str| touches.iter().flatten().any(|t| matches!(t, Touch::Trigger { on: table, function } if same_table(table, on) && function.as_ref().is_none_or(|g| same_table(f, g))));
+        let mut changes = touches.iter().enumerate().filter(|(_, t)| match t {
+            Some(Touch::Trigger { on: table, .. }) => same_table(table, on),
+            Some(Touch::Function(f)) => runs(f),
+            Some(Touch::MadeView(v)) => same_table(v, on),
+            _ => false,
+        });
+        if let (Some((first, _)), Some(_)) = (changes.next(), changes.next()) {
+            gaps.entry(first).or_default().push(format!("-- Aurora DSQL commits each migration on its own: until the last of these runs, a write to {on} may meet neither its old triggers nor its new ones"));
+        }
+    }
+    gaps
 }
 
 /// The table a `create table` makes, as it names it.
@@ -872,6 +954,67 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{} disagreements:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    #[test]
+    fn triggers_and_savepoints_pass_and_the_rest_is_refused() {
+        for ok in [
+            "create trigger t before insert on a for each row execute function f()",
+            "create constraint trigger t after insert on a deferrable initially deferred for each row execute function f()",
+            "create trigger t after insert or update on a for each statement execute function f()",
+            "savepoint s",
+            "rollback to savepoint s",
+            "release savepoint s",
+            "commit",
+        ] {
+            assert!(refusals(ok).is_empty(), "{ok}");
+        }
+        for (bad, why) in [
+            ("create trigger t after truncate on a for each statement execute function f()", "TRUNCATE triggers"),
+            ("create trigger t after insert or truncate on a for each statement execute function f()", "TRUNCATE triggers"),
+            ("create event trigger t on ddl_command_start execute function f()", "no event triggers"),
+            ("prepare transaction 'x'", "no prepared transactions"),
+        ] {
+            let found = refusals(bad);
+            assert_eq!(found.len(), 1, "{bad}");
+            assert!(found[0].why.contains(why), "{bad}: {}", found[0].why);
+        }
+    }
+
+    #[test]
+    fn a_change_of_triggers_in_several_statements_says_what_a_write_between_them_meets() {
+        let planned = |statements: &[&str]| plan(&statements.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let gap = |on: &str| format!("-- Aurora DSQL commits each migration on its own: until the last of these runs, a write to {on} may meet neither its old triggers nor its new ones");
+        let replaced = r#"create or replace trigger "T r" before insert on t for each row execute function f()"#;
+        let other = "create trigger other before update on t for each row execute function g()";
+        let constraint = r#"create constraint trigger "T r" after insert on public.t for each row execute function f()"#;
+        let (off, replica, dropped) = (r#"alter table t disable trigger "T r""#, r#"alter table t enable replica trigger "T r""#, r#"drop trigger "T r" on t"#);
+        let function = "create or replace function public.f() returns trigger language plpgsql as $$ begin return null; end $$";
+        let on = "alter table t enable trigger other";
+        for statements in [[replaced, off], [replaced, replica], [dropped, constraint], [dropped, other], [function, replaced], [off, on], [function, off]] {
+            assert_eq!(planned(&statements), [gap("t").as_str(), statements[0], statements[1]]);
+        }
+        // A function that triggers of two tables run opens a gap for each.
+        let on_u = "create or replace trigger x before insert on u for each row execute function f()";
+        assert_eq!(planned(&[function, replaced, on_u]), [gap("t").as_str(), &gap("u"), function, replaced, on_u]);
+        // A view made again is written through to its table until its trigger is made too.
+        let (view, on_view) = ("create view v as select * from t", "create trigger i instead of delete on v for each row execute function f()");
+        assert_eq!(planned(&["drop view v", view, on_view]), ["drop view v", &gap("v"), view, on_view]);
+        // Nothing is said of one change, of two that no write meets together, or of what the plan makes.
+        let new_function = "create function f() returns trigger language plpgsql as $$ begin return new; end $$";
+        let elsewhere = "create or replace trigger x before insert on u for each row execute function h()";
+        for quiet in [
+            &[replaced][..],
+            &[off],
+            &[function],
+            &[new_function, replaced],
+            &[replaced, elsewhere],
+            &[function, elsewhere],
+            &["create table t (id int primary key)", replaced, off],
+            &[view, on_view],
+        ] {
+            assert_eq!(planned(quiet), quiet);
+        }
     }
 
     #[test]

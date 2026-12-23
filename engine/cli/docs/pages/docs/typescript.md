@@ -32,7 +32,7 @@ To install Reylo, you'll need:
 - **TypeScript 7.1 or later** — install with `npm i -D typescript`
 - **Node 24 or later**
 - **A running dev database** — Reylo reads your current schema from it ([Database](https://reylo.dev/docs/typescript#database) points Reylo at it):
-  - **Postgres** — 14 to 19, including Neon and PGlite
+  - **Postgres** — 14 to 19, including Neon and [PGlite](https://pglite.dev/)
   - **MySQL** — 8.0.38 or later, including PlanetScale
   - **SQLite** — including Cloudflare D1 and Durable Objects, Turso and libSQL
   - **ClickHouse** — 25.11 or later, in preview
@@ -131,12 +131,12 @@ preload = ["reylo/register"]
 preload = ["reylo/register"]
 ```
 
-For Bun's bundler, use the esbuild plugin:
+For Bun's bundler, use the `reylo/bun` plugin:
 
 `build.ts`:
 
 ```ts
-import reylo from "reylo/esbuild";
+import reylo from "reylo/bun";
 
 await Bun.build({
   entrypoints: ["main.ts"],

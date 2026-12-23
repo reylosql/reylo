@@ -1,6 +1,6 @@
 // What every Reylo bundler plugin takes, read in one place, so that each adapter takes the same
-// options and refuses the same mistakes: Vite, Rollup and Rolldown (src/vite.ts), esbuild and Bun
-// (src/esbuild.ts), webpack and Rspack (src/webpack.ts), Turbopack (src/turbopack.ts) and Next.js
+// options and refuses the same mistakes: Vite, Rollup and Rolldown (src/vite.ts), esbuild
+// (src/esbuild.ts), Bun (src/bun.ts), webpack and Rspack (src/webpack.ts), Turbopack (src/turbopack.ts) and Next.js
 // (src/next.ts).
 import { resolve } from "node:path";
 
