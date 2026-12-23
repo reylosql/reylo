@@ -125,7 +125,8 @@ test("each statement finds what it needs, on Postgres", { skip: pgLive }, async 
       const now = await run(sql).then(() => undefined, (error) => error.code as string);
       if (verdict === "refused") await run("rollback");
       if (verdict === "accepted" && now) failed.push(`${name}: ${now}`);
-      if (verdict === "refused" && now && now !== code && UNREADY.includes(now)) unready.push(name);
+      // Which collations there are is the operating system's to say: Windows has no `en_US`.
+      if (verdict === "refused" && now && now !== code && UNREADY.includes(now) && !name.startsWith("table_collate_")) unready.push(name);
     }
     assert.deepEqual([failed, unready], [[], REFUSED_FIRST]);
   } finally {
