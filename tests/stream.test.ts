@@ -14,6 +14,7 @@ import { defineQuery, where, type Query } from "../src/index.ts";
 import { sqlModule } from "../src/loader.ts";
 import { pg as postgresType } from "./descriptors.ts";
 import { closeSessions, driver, MODULE, PG, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
+import { imported } from "./run.ts";
 
 // `db.stream()` on a pg Pool and on postgres.js, each with one connection, so that a stream that
 // kept its own past the rows it still has to read would block the statement after it.
@@ -66,7 +67,7 @@ test("a stream gives the rows run() does, whatever its page size and whatever th
       const file = join(dir, `${name}.sql`), out = join(dir, `${name}.mjs`);
       writeFileSync(file, sql);
       writeFileSync(out, (await sqlModule(file, sql)).code.replace('from "reylo/module"', `from ${JSON.stringify(MODULE)}`));
-      return (await import(pathToFileURL(out).href)).default;
+      return await imported(out);
     }
     const db = on.db as any;
     const read = await built("export", `select id, id::bigint * 10000000000 as external_id, :ratio::numeric as ratio, :bytes::bytea as b,

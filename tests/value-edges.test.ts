@@ -3,14 +3,13 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { Session } from "../src/analyze.ts";
 import { sqlModule } from "../src/loader.ts";
 import { renderType } from "../src/render.ts";
 import { columnKind, textDecoder } from "../src/values.ts";
 import { pg as pgType } from "./descriptors.ts";
 import { DRIVERS, MODULE, MYSQL, driver, mysqlDatabase, mysqlLive, pgLive, postgresDatabase } from "./helpers.ts";
-import { on } from "./run.ts";
+import { imported, on } from "./run.ts";
 
 // Values at the edges of what each type holds, as `.run()` gives them.
 
@@ -57,7 +56,7 @@ test("Postgres: a date or a timestamptz outside 0000–9999 comes back in ISO 86
     const { code } = await sqlModule(file, sql);
     const out = join(root, `${name}.mjs`);
     writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-    return (await import(pathToFileURL(out).href)).default;
+    return await imported(out);
   };
   try {
     const columns = await built("columns", "select d, at, ds, r, tr from e order by id");
@@ -119,7 +118,7 @@ test("MySQL: a CHAR comes back without its padding, or with it where the session
     const { code } = await sqlModule(file, sql);
     const out = join(root, `${name}.mjs`);
     writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-    return (await import(pathToFileURL(out).href)).default;
+    return await imported(out);
   };
   const u = new URL(MYSQL!);
   const mysql2 = await driver("mysql2/promise").createConnection(own.url);

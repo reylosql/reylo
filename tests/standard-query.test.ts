@@ -15,7 +15,7 @@ import type { EngineType } from "../src/engine-type.ts";
 import type { StandardQueryV1 } from "../src/standard-query.ts";
 import type { Dialect } from "../src/definition.ts";
 import { closeSessions, declarations, DRIVERS, handWritten, PG, pgLive, MODULE, transform } from "./helpers.ts";
-import { on } from "./run.ts";
+import { on, type AnyQuery } from "./run.ts";
 
 // Every import is a Standard Query: `~standard.query` holds the statement, its database, and the
 // two mappings a driver calls, `encode` (the input to the values it binds, each in the database's
@@ -338,7 +338,7 @@ test("sqlite: node:sqlite runs a built import as a Standard Query, with its own 
     statement.setReturnArrays(true);
     statement.setReadBigInts(true);
     const input = { ok: true, min: 1 };
-    const output = sq.decode(statement.all(...sq.encode(input)) as unknown as unknown[][]);
+    const output = sq.decode(statement.all(...(sq.encode(input) as never[])) as unknown as unknown[][]);
     assert.deepEqual(output, await on(conn).run(query, input));
     assert.deepEqual(output, [
       { id: 1, name: "ada", ok: true, big: 9007199254740993n, data: new Uint8Array([0, 255]) },
@@ -416,7 +416,7 @@ test("postgres: a built import's columns decode the types the database created a
     const sql = "select id, mood, moods, prefs, history, at, big from notes order by id";
     const query = await built(root, "notes", sql);
     const sq = query["~standard"].query;
-    assert.deepEqual(sq.columns.map((c: { name: string }) => c.name), ["id", "mood", "moods", "prefs", "history", "at", "big"]);
+    assert.deepEqual(sq.columns!.map((c: { name: string }) => c.name), ["id", "mood", "moods", "prefs", "history", "at", "big"]);
     // The server's own text, every parser off: decode, and the same rows through each column's decoder.
     const raw = (await pool.query({ text: sq.text, values: sq.encode({}), rowMode: "array", types: { getTypeParser: () => (x: string) => x } })).rows;
     const decoded = sq.decode(raw);
@@ -452,7 +452,7 @@ test("postgres: a built import's columns decode the types the database created a
 });
 
 /** A module built for `sql` in `root` and imported. */
-async function built(root: string, name: string, sql: string) {
+async function built(root: string, name: string, sql: string): Promise<AnyQuery> {
   const file = join(root, `${name}.sql`);
   writeFileSync(file, sql);
   const { code } = await sqlModule(file, sql);

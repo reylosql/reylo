@@ -63,15 +63,15 @@ type On = Omit<AsyncTransaction<Dialect>, "run" | "try"> & { run<Q>(query: IsAny
 /** `run()` and `try()` on the adapter that takes `client`. */
 export const on = (client: unknown): On =>
   ({
-    run: (query: Query<any, any, any, any>, ...args: unknown[]) => reyloFor(client, query.dialect).run(query, ...args),
-    try: (query: Query<any, any, any, any>, ...args: unknown[]) => reyloFor(client, query.dialect).try(query, ...args),
+    run: (query: AnyQuery, ...args: unknown[]) => reyloFor(client, query.dialect).run(query, ...args),
+    try: (query: AnyQuery, ...args: unknown[]) => reyloFor(client, query.dialect).try(query, ...args),
     transaction: (f: never) => reyloFor(client).transaction(f),
   }) as never;
 
 /** `on()` for a SQLite driver that answers at once, whose calls return no promise. */
 export const onSync = on as unknown as (client: unknown) => SyncTransaction<"sqlite">;
 
-const defined = new WeakMap<object, Query<any, any, any, any>>();
+const defined = new WeakMap<object, AnyQuery>();
 /** A definition as a query, one for each a test wrote, so that what the run time keeps by statement it keeps as for an app's. */
 export function defineTest<D extends Dialect>(q: QueryModule<D>): Query<any, any, any, D> {
   let query = defined.get(q);
@@ -81,6 +81,11 @@ export function defineTest<D extends Dialect>(q: QueryModule<D>): Query<any, any
   }
   return query as never;
 }
+
+/** A query of whatever parameters and rows, with the members a query has, where `any` would let a test call one it lost. */
+export type AnyQuery = Query<any, any, any, any, any>;
+/** The query of a module a build step wrote to `file`. */
+export const imported = async (file: string): Promise<AnyQuery> => (await import(pathToFileURL(file).href)).default;
 
 /** The rows of a statement: its result with no cardinality held to. */
 export const execute = (client: unknown, q: QueryModule, params?: Record<string, unknown>): any => on(client).run(defineTest(q), params);

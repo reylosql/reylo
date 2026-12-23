@@ -5,13 +5,12 @@ import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from
 import { connect, createServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { Session } from "../src/analyze.ts";
 import { sqlModule } from "../src/loader.ts";
 import { defineQuery } from "../src/index.ts";
 import { mssqlWriteWhole } from "../src/module.ts";
 import { DRIVERS, INDEX, ROOT, declarations, sqlserverDatabase, sqlserverLive, transform } from "./helpers.ts";
-import { defineTest, on } from "./run.ts";
+import { defineTest, imported, on } from "./run.ts";
 
 // SQL Server end to end, on the throwaway server REYLO_TEST_SQLSERVER names, each test in a database
 // of its own: the types the content mapper writes for a statement, read from the server, and the
@@ -38,7 +37,7 @@ async function built(root: string, name: string, sql: string) {
     const { code } = await sqlModule(file, sql);
     const out = join(root, `${name}.mjs`);
     writeFileSync(out, code.replace(`from "reylo"`, `from ${JSON.stringify(INDEX)}`));
-    return (await import(pathToFileURL(out).href)).default;
+    return await imported(out);
   } finally {
     for (const session of Session.opened()) await session.close();
   }

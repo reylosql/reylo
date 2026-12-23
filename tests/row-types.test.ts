@@ -5,11 +5,10 @@ import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { Session } from "../src/analyze.ts";
 import { sqlModule } from "../src/loader.ts";
 import { clickhouseDatabase, clickhouseLive, closeSessions, DRIVERS, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
-import { on } from "./run.ts";
+import { imported, on, type AnyQuery } from "./run.ts";
 
 // Every type of each database, at the edges of what it holds, as `.run()` returns it and as the
 // server writes it inside each kind of JSON document it builds, held to the type the content mapper
@@ -50,17 +49,15 @@ function project(url: string, drivers: string[] = []): string {
   return root;
 }
 
-type Built = any;
-
 /** The module a build step writes for `sql` in `root`, imported. */
-async function built(root: string, name: string, sql: string): Promise<Built> {
+async function built(root: string, name: string, sql: string): Promise<AnyQuery> {
   const file = join(root, `${name}.sql`);
   writeFileSync(file, sql);
   try {
     const { code } = await sqlModule(file, sql);
     const out = join(root, `${name}.mjs`);
     writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-    return ((await import(pathToFileURL(out).href)) as { default: Built }).default;
+    return await imported(out);
   } finally {
     for (const session of Session.opened()) await session.close();
   }
@@ -73,7 +70,7 @@ type Case = readonly [name: string, column: string, values: readonly string[]];
  * Each case's statements, built and run, and everything the module says of the rows held to them
  * (above). The problems, one line each, so that one run names every type a writer gets wrong.
  */
-async function check(root: string, cases: readonly Case[], statements: (table: string, c: Case) => readonly string[], run: (q: Built) => Promise<unknown>): Promise<string[]> {
+async function check(root: string, cases: readonly Case[], statements: (table: string, c: Case) => readonly string[], run: (q: AnyQuery) => Promise<unknown>): Promise<string[]> {
   const problems: string[] = [];
   const typed: { file: string; about: string; rows: unknown }[] = [];
   for (const [i, c] of cases.entries()) {
@@ -82,7 +79,7 @@ async function check(root: string, cases: readonly Case[], statements: (table: s
     for (const [j, sql] of [...statements(`t${i}`, c), ...(refused ? [`select c from t${i}`] : [])].entries()) {
       const about = `${c[0]}: ${sql}`;
       const document = refused && /json/i.test(sql);
-      let q: Built;
+      let q: AnyQuery;
       try {
         q = await built(root, `q${i}_${j}`, `${sql}\n`);
       } catch (e) {

@@ -11,7 +11,7 @@ import { sqlModule } from "../src/loader.ts";
 import { renderType } from "../src/render.ts";
 import { defineQuery } from "../src/index.ts";
 import { DRIVERS, PG, MYSQL, MODULE, driver, postgresDatabase, sqliteWasmCopy } from "./helpers.ts";
-import { on, through } from "./run.ts";
+import { imported, on, through } from "./run.ts";
 
 // Reylo's one representation per SQL type (src/values.ts), on the real drivers, each set up by the
 // app against it: the module a build step writes, run on each, must give the same rows, and each
@@ -40,7 +40,7 @@ async function built(root: string, url: string, name: string, sql: string) {
     const { code } = await sqlModule(file, sql);
     const out = join(root, `${name}.mjs`);
     writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-    return (await import(pathToFileURL(out).href)).default;
+    return await imported(out);
   } finally {
     for (const session of Session.opened()) await session.close();
   }

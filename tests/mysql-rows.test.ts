@@ -7,8 +7,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
-import { execute, on, through, type QueryModule } from "./run.ts";
+import { execute, imported, on, through, type QueryModule } from "./run.ts";
 import { sqlModule } from "../src/loader.ts";
 import type { Columns } from "../src/values.ts";
 import { closeSessions, driver, MODULE, mysqlDatabase, mysqlLive, retypedWarnings } from "./helpers.ts";
@@ -136,7 +135,7 @@ test("mysql: a built module's rows on mysql2, mariadb and Drizzle, hold the colu
     writeFileSync(join(root, `${name}.sql`), sql);
     const { code } = await sqlModule(join(root, `${name}.sql`), sql);
     writeFileSync(join(root, `${name}.mjs`), code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-    return (await import(pathToFileURL(join(root, `${name}.mjs`)).href)).default;
+    return await imported(join(root, `${name}.mjs`));
   };
   const modules = Object.fromEntries(await Promise.all(Object.keys(statements).map(async (name) => [name, await load(name)] as const)));
   const u = new URL(own.url);
@@ -160,17 +159,17 @@ test("mysql: a built module's rows on mysql2, mariadb and Drizzle, hold the colu
   ];
   /** Every client's rows of a module, and those of a transaction Drizzle hands out, on its own connection. */
   const each = async (name: string, expected: unknown[], where: string) => {
-    for (const [client, c] of clients) assert.deepEqual(withKeys(await on(c).run(modules[name])), withKeys(expected), `${client}: ${where}`);
-    assert.deepEqual(withKeys(await db.transaction((tx: unknown) => on(tx).run(modules[name]))), withKeys(expected), `a Drizzle transaction: ${where}`);
+    for (const [client, c] of clients) assert.deepEqual(withKeys(await on(c).run(modules[name]!)), withKeys(expected), `${client}: ${where}`);
+    assert.deepEqual(withKeys(await db.transaction((tx: unknown) => on(tx).run(modules[name]!))), withKeys(expected), `a Drizzle transaction: ${where}`);
   };
   const items = [{ id: 1, sku: "a", qty: 2, code: 9007199254740993n, flag: true, made: "2026-12-15T09:31:00.500" }, { id: 2, sku: "b", qty: null, code: -3n, flag: false, made: null }];
   await each("all", items, "as built");
   await each("shared", items.map((r) => ({ k: r.sku, n: r.flag })), "shared names");
-  const names = (await on(maria).run(modules.names))[0];
+  const names = (await on(maria).run(modules.names!))[0];
   assert.deepEqual(Object.keys(names), ["0", "12", "2000", "__proto__", 'a"b', "x`y", "back\\slash", "éllo", "constructor"]);
   assert.equal(Object.getOwnPropertyDescriptor(names, "__proto__")?.value, 1);
-  await each("names", (await on(maria).run(modules.names)) as unknown[], "names that are no identifier");
-  await each("expressions", (await on(maria).run(modules.expressions)) as unknown[], "expressions");
+  await each("names", (await on(maria).run(modules.names!)) as unknown[], "names that are no identifier");
+  await each("expressions", (await on(maria).run(modules.expressions!)) as unknown[], "expressions");
   // Each migration under `select *`, and what the module's rows hold of it. A column renamed is another column, in its place or not.
   retypedWarnings.expected = true;
   const without = (name: string) => items.map((row) => ({ ...row, [name]: undefined }));

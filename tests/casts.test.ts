@@ -4,10 +4,9 @@ import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { sqlModule } from "../src/loader.ts";
 import { DRIVERS, mysqlLive, MODULE, closeSessions, plain, mysqlDatabase } from "./helpers.ts";
-import { on } from "./run.ts";
+import { on, imported } from "./run.ts";
 
 // A parameter's `::type` on MySQL and SQLite, which have no `::`: the build writes the dialect's
 // own cast, and the run time checks the value against the type, since both databases' casts turn
@@ -33,11 +32,10 @@ async function built(root: string, url: string, name: string, sql: string) {
   const { code } = await sqlModule(file, sql);
   const out = join(root, `${name}.mjs`);
   writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-  const module = await import(pathToFileURL(out).href);
-  const text = module.default.sql as string;
+  const query = await imported(out), text = query.sql;
   const comment = `/*file='${name}.sql'*/`;
-  assert.equal(module.default["~standard"].query.text, module.default["~standard"].query.dialect === "sqlite" ? `${comment} ${text}` : `${text} ${comment}`);
-  return { query: module.default, text, code };
+  assert.equal(query["~standard"].query.text, query.dialect === "sqlite" ? `${comment} ${text}` : `${text} ${comment}`);
+  return { query, text, code };
 }
 
 test("SQLite: a cast is SQLite's own, a date's to TEXT, JSON's through json(), and a value the cast would change is refused", async () => {

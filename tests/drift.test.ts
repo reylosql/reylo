@@ -8,14 +8,13 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { pathToFileURL } from "node:url";
 import { sqlModule } from "../src/loader.ts";
 import { defineQuery, type QueryTrace } from "../src/index.ts";
 import { MODULE as STATEMENT } from "../src/query-internals.ts";
 import type { Statement } from "../src/statement.ts";
 import { DecodeError } from "../src/values.ts";
 import { closeSessions, driver, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, retypedWarnings } from "./helpers.ts";
-import { on, through } from "./run.ts";
+import { imported, on, through } from "./run.ts";
 import { bunSql, pgPool } from "./stand-ins.ts";
 
 // Each test here runs a module on a schema a migration changed under it, and checks the warnings it emits itself.
@@ -41,7 +40,7 @@ test("postgres: after a migration adds a column under select *, a created type t
     writeFileSync(join(root, `${name}.sql`), sql);
     const { code } = await sqlModule(join(root, `${name}.sql`), sql);
     writeFileSync(join(root, `${name}.mjs`), code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-    return (await import(pathToFileURL(join(root, `${name}.mjs`)).href)).default;
+    return await imported(join(root, `${name}.mjs`));
   };
   const items = await built("items", "select * from items order by id");
   // A plain enum, which a later query on a client reads after a drifted one.
@@ -223,7 +222,7 @@ test("postgres: a table whose columns are in another order than the build's is r
     writeFileSync(join(root, `${name}.sql`), sql);
     const { code } = await sqlModule(join(root, `${name}.sql`), sql);
     writeFileSync(join(root, `${name}.mjs`), code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-    return (await import(pathToFileURL(join(root, `${name}.mjs`)).href)).default;
+    return await imported(join(root, `${name}.mjs`));
   };
   const star = await build("star", "select * from accounts where id = :id");
   const listed = await build("listed", "select account_type, id from accounts where id = :id");
@@ -319,7 +318,7 @@ test("postgres: a column a migration retyped since the build is read as the type
     writeFileSync(join(root, `${name}.sql`), sql);
     const { code } = await sqlModule(join(root, `${name}.sql`), sql);
     writeFileSync(join(root, `${name}.mjs`), code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-    return (await import(pathToFileURL(join(root, `${name}.mjs`)).href)).default;
+    return await imported(join(root, `${name}.mjs`));
   };
   // Matched by name, since a column was added under `select *`, and by position.
   const all = await built("all_users", "select * from users where id = :id");
@@ -414,7 +413,7 @@ test("postgres: a migration between two runs of a module on one client is read o
   writeFileSync(join(root, "things.sql"), "select * from things order by id");
   const { code } = await sqlModule(join(root, "things.sql"), "select * from things order by id");
   writeFileSync(join(root, "things.mjs"), code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-  const things = (await import(pathToFileURL(join(root, "things.mjs")).href)).default;
+  const things = await imported(join(root, "things.mjs"));
   const changed: (readonly string[] | undefined)[] = [];
   const channel = tracingChannel<any>("reylo:query");
   const handlers = { start() {}, end() {}, asyncStart() {}, error() {}, asyncEnd(context: QueryTrace) { changed.push(context.changed); } };
@@ -463,7 +462,7 @@ test("mysql: a migration between two runs of a module on one client is read on t
   writeFileSync(join(root, "things.sql"), "select * from things order by id");
   const { code } = await sqlModule(join(root, "things.sql"), "select * from things order by id");
   writeFileSync(join(root, "things.mjs"), code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-  const things = (await import(pathToFileURL(join(root, "things.mjs")).href)).default;
+  const things = await imported(join(root, "things.mjs"));
   try {
     for (let i = 0; i < 2; i++) assert.deepEqual(await on(own.db).run(things), [{ id: 1, flag: true, label: "a" }]);
     // The truth value moves to the end, behind a column the module doesn't declare: it is still its
@@ -493,7 +492,7 @@ test("a statement that lists a table's columns with no `*`, `table t`, is read b
       const file = join(root, `q${i}.sql`), out = join(root, `q${i}.mjs`);
       writeFileSync(file, sql);
       writeFileSync(out, (await sqlModule(file, sql)).code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-      return (await import(pathToFileURL(out).href)).default;
+      return await imported(out);
     }));
   };
   const pool = new (driver("pg").Pool)({ connectionString: pgOwn.url }), js = driver("postgres")(pgOwn.url, { max: 1 });
@@ -503,9 +502,9 @@ test("a statement that lists a table's columns with no `*`, `table t`, is read b
       const [table, union, star] = await build(url);
       await closeSessions();
       await admin.query("alter table people drop column nick");
-      for (const c of clients) for (const q of [table, star]) assert.deepEqual((await on(c).run(q)).map((r: object) => ({ ...r })), [{ id: 1, nick: undefined, email: "e@x", city: "Oslo" }]);
+      for (const c of clients) for (const q of [table, star]) assert.deepEqual((await on(c).run(q!)).map((r: object) => ({ ...r })), [{ id: 1, nick: undefined, email: "e@x", city: "Oslo" }]);
       await admin.query(`alter table people add column nick varchar(9) not null default 'N'${admin === mysql2 ? " first" : ""}`);
-      for (const c of clients) for (const q of [table, star]) assert.deepEqual((await on(c).run(q)).map((r: object) => ({ ...r })), [{ id: 1, nick: "N", email: "e@x", city: "Oslo" }]);
+      for (const c of clients) for (const q of [table, star]) assert.deepEqual((await on(c).run(q!)).map((r: object) => ({ ...r })), [{ id: 1, nick: "N", email: "e@x", city: "Oslo" }]);
       void union;
     }
   } finally {

@@ -3,11 +3,10 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { Session } from "../src/analyze.ts";
 import { sqlModule } from "../src/loader.ts";
 import { closeSessions, driver, DRIVERS, MODULE } from "./helpers.ts";
-import { on } from "./run.ts";
+import { imported, on } from "./run.ts";
 
 // libSQL's own SQL, on a database file libSQL made: a vector column, its vector index (which adds
 // libSQL's own tables to the schema) and the functions and table-valued vector_top_k over them. The
@@ -89,7 +88,7 @@ test("on @libsql/client, .run() returns a vector as a Uint8Array, its distance a
     const { code } = await sqlModule(file, raw);
     const out = join(root, `q${files++}.mjs`);
     writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-    return (await import(pathToFileURL(out).href)).default;
+    return await imported(out);
   };
   const db = driver("@libsql/client").createClient({ url: `file:${join(root, "app.db")}` });
   try {

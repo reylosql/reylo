@@ -6,13 +6,12 @@ import { createRequire } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { Session } from "../src/analyze.ts";
 import { engine as loadEngine, type EngineIo } from "../src/engine.ts";
 import { sqlModule } from "../src/loader.ts";
 import { moduleTypes } from "../src/module-types.ts";
 import { DRIVERS, PG, MYSQL, pgLive, mysqlLive, MODULE, postgresDatabase, closeSessions, plain, mysqlDatabase, driver } from "./helpers.ts";
-import { on } from "./run.ts";
+import { imported, on } from "./run.ts";
 
 // Structured parameters (wiki/structured-params.md): a parameter cast to `rows(…)` or `row(…)` is
 // typed by its column list and written for its position; the run time checks each value, and a key
@@ -39,7 +38,7 @@ async function built(root: string, url: string, name: string, sql: string) {
   const { code } = await sqlModule(file, sql);
   const out = join(root, `${name}.mjs`);
   writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-  return (await import(pathToFileURL(out).href)).default;
+  return await imported(out);
 }
 
 async function analysis(root: string, url: string, sql: string) {

@@ -10,7 +10,7 @@ import { sqlModule } from "../src/loader.ts";
 import { defineQuery } from "../src/index.ts";
 import { nativeBinary } from "../src/native.ts";
 import { declarations, DRIVERS, handWritten, pgLive, mysqlLive, MODULE, plain, postgresDatabase, closeSessions, mysqlDatabase, ROOT } from "./helpers.ts";
-import { on } from "./run.ts";
+import { on, type AnyQuery } from "./run.ts";
 
 // A query's `sql` is the statement as Reylo sends it to the database, the engine's compiled text,
 // and `raw` the file as written. Both are the module's exports too,
@@ -35,7 +35,7 @@ async function built(root: string, name: string, raw: string) {
   const { code } = await sqlModule(file, raw);
   const out = join(root, `${name}.mjs`);
   writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-  return (await import(pathToFileURL(out).href)) as { default: any; sql: string; raw: string };
+  return (await import(pathToFileURL(out).href)) as { default: AnyQuery; sql: string; raw: string };
 }
 
 /** The declaration's lines that carry the two texts, their doc comments left out. */

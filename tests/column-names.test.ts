@@ -4,11 +4,10 @@ import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { sqlModule } from "../src/loader.ts";
 import { defineQuery } from "../src/index.ts";
 import { closeSessions, driver, DRIVERS, handWritten, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, sqliteWasm } from "./helpers.ts";
-import { on } from "./run.ts";
+import { imported, on } from "./run.ts";
 
 // A row's keys are the columns its type declares, whatever a driver or the database makes of a column with no alias. Such a column takes its name from the text it runs as on SQLite and MySQL, so the name depends on what Reylo sends and on who writes it.
 
@@ -33,8 +32,8 @@ async function built(root: string, raw: string) {
   const { code } = await sqlModule(file, raw);
   const out = join(root, `${name}.mjs`);
   writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-  const query = (await import(pathToFileURL(out).href)).default;
-  return { query, columns: query["~standard"].query.columns.map((c: { name: string }) => c.name) as string[] };
+  const query = await imported(out);
+  return { query, columns: query["~standard"].query.columns!.map((c: { name: string }) => c.name) as string[] };
 }
 
 /** One row under the columns declared. A statement whose one column has no alias gives the value alone, which stands under that column here. */

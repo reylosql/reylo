@@ -3,11 +3,10 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { Session } from "../src/analyze.ts";
 import { sqlModule } from "../src/loader.ts";
 import { DRIVERS, MODULE, MYSQL, driver, mysqlDatabase, mysqlLive, pgLive, postgresDatabase } from "./helpers.ts";
-import { on } from "./run.ts";
+import { imported, on } from "./run.ts";
 
 // A Postgres row value of known fields, and each built-in geometric type, is an object of its
 // fields, and a range an object of its bounds (src/values.ts): the run time decodes each from the
@@ -61,7 +60,7 @@ async function built(root: string, name: string, sql: string) {
   const { code } = await sqlModule(file, sql);
   const out = join(root, `${name}.mjs`);
   writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-  return (await import(pathToFileURL(out).href)).default;
+  return await imported(out);
 }
 
 test("a row value, a geometric type and a range go back in as they came out, on pg and postgres.js, in a structured parameter too", { skip: pgLive, timeout: 60_000 }, async () => {

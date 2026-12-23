@@ -5,13 +5,12 @@ import { Readable } from "node:stream";
 import { DatabaseSync } from "node:sqlite";
 import { arrayLiteral } from "../src/postgres-values.ts";
 import { columnKind } from "../src/values.ts";
-import { execute, executeSync, on, onSync, reyloFor, through, type QueryModule } from "./run.ts";
+import { execute, executeSync, imported, on, onSync, reyloFor, through, type QueryModule, type AnyQuery } from "./run.ts";
 import { defineQuery, type QueryDefinition } from "../src/index.ts";
 import type { EngineType, JsonSchema } from "../src/engine-type.ts";
 import { array, checked, field, lite as liteType, my as myType, oneOf, pg as pgType, record } from "./descriptors.ts";
 import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { pathToFileURL } from "node:url";
 import { engine as loadEngine, type EngineIo } from "../src/engine.ts";
 import { marksOf, sqlModule } from "../src/loader.ts";
 import { connect, createServer, type AddressInfo, type Socket } from "node:net";
@@ -1522,7 +1521,7 @@ test("mysql: through a server that refuses prepared statements, a statement whos
 });
 
 /** The module a build step writes for `raw` in a project whose database is `url`, imported. */
-async function builtModule(url: string, name: string, raw: string): Promise<any> {
+async function builtModule(url: string, name: string, raw: string): Promise<AnyQuery> {
   const root = mkdtempSync(join(tmpdir(), "reylo-execute-"));
   writeFileSync(join(root, "package.json"), "{}");
   writeFileSync(join(root, ".env"), `DATABASE_URL=${url}\n`);
@@ -1532,7 +1531,7 @@ async function builtModule(url: string, name: string, raw: string): Promise<any>
     const { code } = await sqlModule(file, raw);
     const out = join(root, `${name}.mjs`);
     writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-    return (await import(pathToFileURL(out).href)).default;
+    return await imported(out);
   } finally {
     await closeSessions();
   }
@@ -1718,8 +1717,8 @@ test("postgres: an array of a domain over an array type comes back as whole arra
     const cold = [await builtModule(own.url, "domain_arrays_cold", "select x from d where id = :id and true\n"), await builtModule(own.url, "domain_arrays_cold_nulls", "select x from d where id = :id and 1 = 1\n")];
     await lite.refreshArrayTypes();
     await lite.transaction(async (tx: never) => {
-      for (const [q, id] of [[cold[0], 2], [cold[1], 5]] as const) await assert.rejects(async () => on(tx).run(q, { id }), /Column "x" holds an array of (2 dimensions|more than one dimension), and its type has one/, `PGlite, a transaction's first run, row ${id}`);
-      assert.deepEqual({ ...((await on(tx).run(cold[0], { id: 1 })) as object) }, { x: [[1, 2], null, []] }, "PGlite, a transaction's next run");
+      for (const [q, id] of [[cold[0]!, 2], [cold[1]!, 5]] as const) await assert.rejects(async () => on(tx).run(q, { id }), /Column "x" holds an array of (2 dimensions|more than one dimension), and its type has one/, `PGlite, a transaction's first run, row ${id}`);
+      assert.deepEqual({ ...((await on(tx).run(cold[0]!, { id: 1 })) as object) }, { x: [[1, 2], null, []] }, "PGlite, a transaction's next run");
     });
     for (const [name, c] of [["pg", client], ["postgres.js", own.sql], ["PGlite", lite]] as const) {
       assert.deepEqual(plain((await on(c).run(byHand)) as object[]), [{ x: [[1, 2], null, []] }], `${name}, by hand`);

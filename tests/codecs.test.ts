@@ -8,14 +8,13 @@ import { Session } from "../src/analyze.ts";
 import { sqlModule } from "../src/loader.ts";
 import { analysisWithBases } from "../src/engine-type.ts";
 import { spawnSync } from "node:child_process";
-import { pathToFileURL } from "node:url";
 import { Decimal } from "decimal.js";
 import { BigNumber } from "bignumber.js";
 import { Big } from "big.js";
 import { clickhouseDatabase, clickhouseLive, DRIVERS, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, sqlserverDatabase, sqlserverLive, transform } from "./helpers.ts";
 import { array, field, lite, my, pg, record } from "./descriptors.ts";
 import { CLASS_TYPES, CODEC_TYPE, decodeCodec, decodePlan, encodeCodec, encodePlan, leafCodec, planLibraries, planOf, type Codec, type Codecs, type DecimalClass } from "../src/codecs.ts";
-import { execute, executeSync, type QueryModule, on } from "./run.ts";
+import { execute, executeSync, imported, on, type QueryModule } from "./run.ts";
 import { postgresJsSql } from "./stand-ins.ts";
 import { defineQuery } from "../src/index.ts";
 import { codecRuntime } from "../src/module.ts";
@@ -553,7 +552,7 @@ test("a project whose js.codecs.decimal names a library types each decimal as it
     // Run, the module gives the class's values and binds one back.
     const out = join(dir, "get.mjs");
     writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-    const query = (await import(pathToFileURL(out).href)).default;
+    const query = await imported(out);
     const [row] = await on(own.sql).run(query, { min: new Decimal("1") });
     assert.ok(row!.price instanceof Decimal);
     assert.equal(row!.price.toFixed(), "12345678901234567890.0123456789");
@@ -565,7 +564,7 @@ test("a project whose js.codecs.decimal names a library types each decimal as it
     const feesSql = "select fee from items where fee = :fee";
     writeFileSync(fees, feesSql);
     writeFileSync(join(dir, "fees.mjs"), (await sqlModule(fees, feesSql)).code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-    const byFee = (await import(pathToFileURL(join(dir, "fees.mjs")).href)).default;
+    const byFee = await imported(join(dir, "fees.mjs"));
     const [fee] = await on(own.sql).run(byFee, { fee: new Decimal("1234.50") });
     assert.ok(fee!.fee instanceof Decimal);
     assert.equal(fee!.fee.toFixed(), "1234.5");
@@ -779,7 +778,7 @@ async function codecModule(dir: string, name: string, sql: string) {
   writeFileSync(file, sql);
   const out = join(dir, `${name}.mjs`);
   writeFileSync(out, (await sqlModule(file, sql)).code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-  return { code: (await import("node:fs")).readFileSync(out, "utf8"), query: (await import(pathToFileURL(out).href)).default };
+  return { code: (await import("node:fs")).readFileSync(out, "utf8"), query: await imported(out) };
 }
 
 test("Postgres: a vector is its typed array and a network address ip-address's class, declared, built and run", { skip: pgLive }, async (t) => {

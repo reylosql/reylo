@@ -7,12 +7,11 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { sqlModule } from "../src/loader.ts";
 import { DecodeError } from "../src/values.ts";
 import { defineQuery } from "../src/index.ts";
 import { closeSessions, handWritten, MODULE } from "./helpers.ts";
-import { on } from "./run.ts";
+import { imported, on, onSync } from "./run.ts";
 
 /** A node:sqlite database whose statements answer `changed` of StatementSync's methods otherwise (undefined: they lack it), and whose reads hand back `rows` of what node:sqlite read. */
 function nodeSqliteWith(db: DatabaseSync, changed: Record<string, unknown>, rows = (read: unknown[]) => read) {
@@ -40,7 +39,7 @@ function sqliteProject(prefix: string, setup: string) {
     writeFileSync(join(root, `${name}.sql`), sql);
     const { code } = await sqlModule(join(root, `${name}.sql`), sql);
     writeFileSync(join(root, `${name}.mjs`), code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-    return (await import(pathToFileURL(join(root, `${name}.mjs`)).href)).default;
+    return await imported(join(root, `${name}.mjs`));
   };
   const clients = { "node:sqlite": db, "without setReturnArrays()": nodeSqliteWith(db, { setReturnArrays: undefined }) };
   return { db, built, clients };
@@ -92,7 +91,7 @@ test("sqlite: node:sqlite's reads of many rows and of few hold the same values i
     const sizes = [100, 1, 2, 0, 3, 1, 50, 1, 1, 1, 1, 1, 1, 64, 2, 200, 0];
     for (const [name, client] of Object.entries(clients)) {
       for (const n of sizes) {
-        const got = on(client).run(big, { n }) as Record<string, unknown>[];
+        const got = onSync(client).run(big, { n }) as Record<string, unknown>[];
         assert.deepEqual(got, expected(n), `${name}, ${n} rows`);
         for (const row of got) if (row.data !== null) assert.ok(row.data instanceof Uint8Array, name);
       }
@@ -122,7 +121,7 @@ test("sqlite: node:sqlite's rows read by position keep the last column of each n
     let refused: Error | undefined;
     for (const [name, client] of Object.entries(clients)) {
       for (let i = 0; i < 2; i++) {
-        const [row] = on(client).run(shadowed) as Record<string, unknown>[];
+        const [row] = onSync(client).run(shadowed) as Record<string, unknown>[];
         assert.deepEqual(Object.keys(row!), ["b", "__proto__", "c"], name);
         assert.equal(row!.b, 1, name);
         assert.equal(Object.getOwnPropertyDescriptor(row, "__proto__")?.value, 1, name);

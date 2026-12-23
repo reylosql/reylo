@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { Session } from "../src/analyze.ts";
 import { rowOf } from "../src/row.ts";
 import { sqlModule } from "../src/loader.ts";
@@ -12,7 +11,7 @@ import { canonical, kept, parseType, typeName } from "../src/clickhouse-types.ts
 import { internals, readRows } from "../src/drivers-clickhouse.ts";
 import type { Statement } from "../src/statement.ts";
 import { CLICKHOUSE, MODULE, ROOT, clickhouseDatabase, clickhouseLive, declarations, driver, handWritten, transform } from "./helpers.ts";
-import { on } from "./run.ts";
+import { imported, on } from "./run.ts";
 
 // ClickHouse end to end, on the throwaway server REYLO_TEST_CLICKHOUSE names, each test in a
 // database of its own: the types the content mapper writes for a statement, read from the server's
@@ -37,7 +36,7 @@ async function built(root: string, name: string, sql: string) {
     const { code } = await sqlModule(file, sql);
     const out = join(root, `${name}.mjs`);
     writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-    return (await import(pathToFileURL(out).href)).default;
+    return await imported(out);
   } finally {
     for (const session of Session.opened()) await session.close();
   }

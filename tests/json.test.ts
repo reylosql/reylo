@@ -5,11 +5,10 @@ import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { sqlModule } from "../src/loader.ts";
 import { reyloImport } from "../src/query-module.ts";
 import { closeSessions, declarations, driver, DRIVERS, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, transform } from "./helpers.ts";
-import { on } from "./run.ts";
+import { imported, on, type AnyQuery } from "./run.ts";
 
 // A `json` or `jsonb` value that nothing in the schema or the statement gives a shape is any JSON
 // value, `Json`, which `reylo` exports and a module imports where one of its types names it; so is
@@ -147,16 +146,14 @@ function project(url: string, driver: string): string {
   return root;
 }
 
-type Built = any;
-
 /** The module a build step writes for `raw`, imported: its default export. */
-async function built(root: string, name: string, raw: string): Promise<Built> {
+async function built(root: string, name: string, raw: string): Promise<AnyQuery> {
   const file = join(root, `${name}.sql`);
   writeFileSync(file, raw);
   const { code } = await sqlModule(file, raw);
   const out = join(root, `${name}.mjs`);
   writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-  return ((await import(pathToFileURL(out).href)) as { default: Built }).default;
+  return await imported(out);
 }
 
 /** A module's Params and Row lines. */
@@ -975,7 +972,7 @@ test("MySQL: a JSON_TABLE column that names no collation passes its value throug
   const own = await mysqlDatabase("reylo_json_table_collation", "create table people (id int primary key, name varchar(40) not null, legacy varchar(40) collate utf8mb4_unicode_ci not null); insert into people values (1, 'Ada', 'Ada'), (2, 'Alan', 'Alan'); create table notes (id int primary key, body text not null)");
   const root = project(own.url, "mysql2");
   const table = (column: string) => `json_table(:names::json('{"type": "array", "items": {"type": "string"}}'), '$[*]' columns (${column} path '$')) as j`;
-  const rows = async (query: Built, params: unknown) => ((await on(own.db).run(query, params)) as object[]).map((r) => ({ ...r }));
+  const rows = async (query: AnyQuery, params: unknown) => ((await on(own.db).run(query, params)) as object[]).map((r) => ({ ...r }));
   try {
     const collation = ((await own.rows("select @@collation_database as collation")) as { collation: string }[])[0]!.collation;
     // A value passed through: a column of the statement's rows, a value inserted, a value inside JSON, a null test.
