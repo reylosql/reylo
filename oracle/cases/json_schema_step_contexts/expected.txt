@@ -3,6 +3,9 @@ case_arms.sql: many () -> { v: jsonb?, w: jsonb? }
 casts.sql: many () -> { count: int4?, last_text: text(¬NUL), n: numeric?, note_text: text(¬NUL), mix_text: text(¬NUL)?, opt: int4?, ekey: bool? }
 coalesced.sql: many () -> { k: text(¬NUL), o: jsonb, p: text(¬NUL)? }
 cte_subscript.sql: many () -> { p: jsonb integer | boolean, p0: jsonb integer | boolean, abc: json integer, abd: text(¬NUL)?, elast: jsonb ('z' | 'a')??, e0: jsonb? }
+cut_key_derived.sql: many () -> { a: jsonb?, b: text(¬NUL)?, c: jsonb?, e: text(¬NUL)? }
+cut_key_view.sql: many () -> { a: jsonb?, b: jsonb? }
+cut_key_with.sql: many () -> { a: jsonb?, b: jsonb { d: any } }
 delete_returning.sql: at_most_one (id: int4) -> { k: text(¬NUL, 'p' | 'q'), gone: jsonb?, p: jsonb? }
 derived_alias.sql: many () -> { x: jsonb?, y: jsonb string }
 domain.sql: many () -> { first: jsonb integer, sub_first: jsonb integer, fn_last: jsonb integer, second: text(¬NUL)? }
