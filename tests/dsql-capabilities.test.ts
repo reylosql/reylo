@@ -82,26 +82,52 @@ test("the record replays as itself", async () => {
   assert.deepEqual([checked, changed, unsettled], [verdicts.length, [], []]);
 });
 
-// DSQL takes no more than Postgres does but for its own spellings, so what a cluster accepted fails here
-// only where the record leaves out what it stood on, which would leave its verdict unsettled on a new one.
-test("each accepted statement finds what it needs, on Postgres", { skip: pgLive }, async () => {
+/** SQLSTATEs of a name that isn't found, or is taken: a schema, relation, column, function, or a type or other object. */
+const UNREADY = ["3F000", "42P01", "42P07", "42703", "42883", "42704"];
+
+/** Refused before DSQL looks for what they name, which it can't make either, or which is a column renamed since. */
+const REFUSED_FIRST = [
+  "alter_col_type_using",
+  "alter_add_check",
+  "alter_validate_check",
+  "alter_add_excl",
+  "alter_type_add_value",
+  "matview_refresh",
+  "type_alter_rename",
+  "type_drop",
+  "function_python",
+  "policy_with_check",
+  "policy_alter",
+  "policy_drop",
+  "server_create",
+  "foreign_table",
+  "truncate",
+];
+
+// A statement that finds nothing it needs, or finds its name taken, can't be judged on a new cluster. Postgres
+// says so with none, since but for its own spellings DSQL takes no more than Postgres does.
+test("each statement finds what it needs, on Postgres", { skip: pgLive }, async () => {
   const db = await postgresDatabase("reylo_dsql_record");
   const client = new (driver("pg").Client)({ connectionString: db.url });
   // Roles are the server's, so these are named for this run; `admin` is the user of a cluster.
   const roles = ["t_role", "t_role2", "t_login"].map((role) => `${role}_${process.pid}`);
-  const spelled = (sql: string) =>
-    sql.replace(/^(create (?:unique )?index|alter table) async/, "$1").replace(/\b(t_role2?|t_login)\b/g, `$1_${process.pid}`).replace(/\badmin\b/g, "current_user");
-  const entries = record.statements
-    .filter(({ sql }) => !sql.startsWith("aws "))
-    .map(({ name, before = [], sql, verdict }): Entry => {
-      const made = verdict === "accepted" || verdict === "setup";
-      // What DSQL refused made nothing there, so it makes nothing here.
-      return { name, before: before.map(spelled), sql: made ? spelled(sql) : "select 1", verdict: made ? verdict : "setup" };
-    });
+  const run = (sql: string): Promise<unknown> =>
+    client.query(sql.replace(/^(create (?:unique )?index|alter table) async/, "$1").replace(/\b(t_role2?|t_login)\b/g, `$1_${process.pid}`).replace(/\badmin\b/g, "current_user"));
+  const failed: string[] = [];
+  const unready: string[] = [];
   try {
     await client.connect();
-    const { ran, changed, unsettled } = await replay(entries, (sql) => client.query(sql), async () => {});
-    assert.deepEqual([ran, changed, unsettled], [entries.length, [], []]);
+    for (const { name, before = [], sql, verdict, code } of record.statements) {
+      if (verdict === "invalid" || sql.startsWith("aws ")) continue;
+      for (const first of before) await run(first);
+      // What DSQL refused made nothing there, so it leaves nothing here.
+      if (verdict === "refused") await run("begin");
+      const now = await run(sql).then(() => undefined, (error) => error.code as string);
+      if (verdict === "refused") await run("rollback");
+      if (verdict === "accepted" && now) failed.push(`${name}: ${now}`);
+      if (verdict === "refused" && now && now !== code && UNREADY.includes(now)) unready.push(name);
+    }
+    assert.deepEqual([failed, unready], [[], REFUSED_FIRST]);
   } finally {
     await client.end();
     for (const role of roles) await db.sql.unsafe(`drop owned by ${role}; drop role ${role}`).simple().catch(() => {});
