@@ -1592,15 +1592,19 @@ mod tests {
         assert_eq!(param_ids("select d.writer from (select writer from posts union all select writer from drafts) d where d.writer = :a"), [p("a", &author)]);
         assert_eq!(param_ids("select d.writer from (select writer from posts union all select id from posts) d where d.writer = :x"), [p("x", &None)]);
         assert_eq!(param_ids("select d.writer from (select writer from posts union all select writer from drafts) d where d.writer = :x or d.writer + 1 = :x"), [p("x", &None)]);
-        // A set operation's later side, and a query under a column list, may name two columns alike:
-        // neither is traced by that name, and one named alone is.
+        // A set operation's sides and a column list pair columns by their place, whatever their
+        // names: a later side, and a query under a column list, may name two alike.
         let both = "from posts p join authors a on a.id = p.writer";
-        for (arm, x, y) in [("p.id, a.id", &None, &None), ("p.id, a.id as writer", &post, &author)] {
-            let first = if x.is_some() { "select id as x, writer as y from posts" } else { "select writer as x, id as y from posts" };
-            assert_eq!(param_ids(&format!("select d.y from ({first} union all select {arm} {both}) d where d.x = :x and d.y = :y")), [p("x", x), p("y", y)]);
-            assert_eq!(param_ids(&format!("select d.y from (select {arm} {both}) as d(x, y) where d.x = :x and d.y = :y")), [p("x", x), p("y", y)]);
-            assert_eq!(param_ids(&format!("with d(x, y) as (select {arm} {both}) select d.y from d where d.x = :x and d.y = :y")), [p("x", x), p("y", y)]);
+        let two = [p("x", &post), p("y", &author)];
+        for arm in ["p.id, a.id", "p.id, a.id as writer", "p.*, a.id from (select id from posts) p join authors a on true union all select p.id, a.id"] {
+            assert_eq!(param_ids(&format!("select d.y from (select {arm} {both}) as d(x, y) where d.x = :x and d.y = :y")), two, "{arm}");
+            assert_eq!(param_ids(&format!("with d(x, y) as (select {arm} {both}) select d.y from d where d.x = :x and d.y = :y")), two, "{arm}");
+            assert_eq!(param_ids(&format!("select d.y from (select id as x, writer as y from posts union all select {arm} {both}) d where d.x = :x and d.y = :y")), two, "{arm}");
+            assert_eq!(param_ids(&format!("select d.y from (select writer as x, id as y from posts union all select {arm} {both}) d where d.x = :x and d.y = :y")), [p("x", &None), p("y", &None)], "{arm}");
         }
+        // A star over a table hides how many columns come before a place, and a recursive query's own is unread.
+        assert_eq!(param_ids(&format!("select d.y from (select p.id, a.id, p.* {both}) as d(x, y, i, w, n) where d.y = :y and d.w = :w")), [p("y", &author), p("w", &None)]);
+        assert_eq!(param_ids("with recursive d(x) as (select id from posts union all select d.x from d) select x from d where d.x = :x"), [p("x", &None)]);
         // One name used twice for one key takes it; for two keys, or once elsewhere, it is plain.
         assert_eq!(param_ids("select id from posts where id = :p or id = :p"), [p("p", &post)]);
         assert_eq!(param_ids("select id from posts where id = :x or writer = :x"), [p("x", &None)]);

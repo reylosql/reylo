@@ -707,8 +707,8 @@ test("MySQL: a bare read, write or equality of a key's column shares the key's i
       "union_key.sql": "select d.writer from (select writer from posts union all select writer from hidden_posts) d where d.writer = :author",
       "union_keys.sql": "select d.writer from (select writer from posts union all select id from posts) d where d.writer = :v",
       "union_twice.sql": "select d.dst from (select writer as src, id as dst from posts union all select p.id, a.id from posts p join authors a on a.id = p.writer) d where d.dst = :v",
-      "renamed_twice.sql": "select d.y from (select p.id, a.id from posts p join authors a on a.id = p.writer) as d(x, y) where d.y = :v",
-      "renamed.sql": "select d.y from (select p.id, a.id as writer from posts p join authors a on a.id = p.writer) as d(x, y) where d.y = :author",
+      "renamed_twice.sql": "select d.y from (select p.id, a.id from posts p join authors a on a.id = p.writer) as d(x, y) where d.y = :author",
+      "renamed_wide.sql": "with d(low, high) as (select a.id, b.id from big a join big b on b.id > a.id) select high from d where high > :v and low = :who",
       "bare_wide.sql": "select s.id, b.id as owner_id from shares s join big b on b.id = s.owner where owner = :who",
       "called_bare.sql": "select id from sessions where current_user = :who",
       "called_aliased.sql": "select id from (select id, current_user as actor from sessions) d where d.actor = :who",
@@ -780,9 +780,10 @@ test("MySQL: a bare read, write or equality of a key's column shares the key's i
     const found = (await on(own.db).run(wide.default, { id: 9007199254740993n })) as { id: bigint };
     await on(own.db).run(give.default, { id: 1, who: found.id });
     assert.equal(((await on(own.db).run(given.default, { id: 1 })) as { owner: bigint }).owner, 9007199254740993n);
-    for (const file of ["union_key.sql", "renamed.sql"]) has(file, `export type Params = { author: ${author} };`);
-    // Two columns of one name in a later arm, or under a column list, are told apart by position alone.
-    for (const file of ["union_keys.sql", "union_twice.sql", "renamed_twice.sql"]) has(file, "export type Params = { v: number };");
+    // Two columns of one name in a later arm, or under a column list, are told apart by their place.
+    for (const file of ["union_key.sql", "renamed_twice.sql"]) has(file, `export type Params = { author: ${author} };`);
+    for (const file of ["union_keys.sql", "union_twice.sql"]) has(file, "export type Params = { v: number };");
+    has("renamed_wide.sql", 'export type Params = { v: number | bigint | string; who: Id<number | bigint | string, "big.id"> };');
     has("bare_wide.sql", 'export type Params = { who: Id<number | bigint | string, "big.id"> };');
     has("bare_wide.sql", 'owner_id: Id<bigint, "big.id">');
     has("star_window.sql", 'export type Params = { id: Id<number | bigint | string, "big.id"> };');

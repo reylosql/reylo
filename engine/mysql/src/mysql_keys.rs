@@ -424,8 +424,8 @@ impl<'a> From<'a> {
     fn held(&self, i: usize, column: &str) -> Held {
         match &self.items[i].source {
             Source::Table(t) => Held { class: self.keys.class_of(t, column), ty: self.keys.type_of(t, column).map(str::to_string) },
-            Source::Query(q, ctes, enclosed) => inner_name(column, &self.items[i].columns, || output_names(q, ctes, *enclosed, self.keys)).map_or_else(Held::default, |inner| output_held(q, ctes, *enclosed, self.keys, &inner)),
-            Source::Lateral(q, ctes) => output_held(q, ctes, true, self.keys, column),
+            Source::Query(q, ctes, enclosed) => Output::read(column, &self.items[i].columns).map_or_else(Held::default, |output| output_held(q, ctes, *enclosed, self.keys, output)),
+            Source::Lateral(q, ctes) => output_held(q, ctes, true, self.keys, Output::Named(column)),
             Source::Other => Held::default(),
         }
     }
@@ -747,6 +747,40 @@ impl<'a> From<'a> {
         }
     }
 
+    /// The item and the column that the select list passes through at place `at`, where it does and
+    /// the columns of each star before it are known.
+    fn output_at(&self, s: &Select, mut at: usize) -> Option<(usize, String)> {
+        for item in &s.projection {
+            let stars = match item {
+                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } if at == 0 => {
+                    return match self.place_expr(e)? {
+                        Placed::Item(i, column) => Some((i, column)),
+                        _ => None,
+                    }
+                }
+                SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. } => {
+                    at -= 1;
+                    continue;
+                }
+                SelectItem::Wildcard(_) if !self.merged => 0..self.items.len(),
+                SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _) => {
+                    let [ObjectNamePart::Identifier(q)] = name.0.as_slice() else { return None };
+                    let i = self.named(&q.value)?;
+                    i..i + 1
+                }
+                _ => return None,
+            };
+            for i in stars {
+                let mut columns = self.star(i)?;
+                if at < columns.len() {
+                    return Some((i, columns.swap_remove(at)));
+                }
+                at -= columns.len();
+            }
+        }
+        None
+    }
+
     /// The output name of column `column` of item `i`, where the select list keeps it unchanged. A
     /// `*` keeps no INVISIBLE column.
     fn output(&self, s: &Select, i: usize, column: &str) -> Option<String> {
@@ -1003,24 +1037,6 @@ fn renamed_names(names: Vec<String>, columns: &[String]) -> Option<Vec<String>> 
     (columns.len() == names.len()).then(|| columns.to_vec())
 }
 
-/// Where a query's own `names` hold `name`, where one column alone has it. A query under a column
-/// list, and a later side of a set operation, may name two columns alike: what reads them goes by
-/// position, and their name tells neither from the other.
-fn sole_position(names: &[String], name: &str) -> Option<usize> {
-    let mut found = names.iter().enumerate().filter(|(_, n)| *n == name).map(|(i, _)| i);
-    found.next().filter(|_| found.next().is_none())
-}
-
-/// The query's own name for the column a column list calls `column`, where no other has it.
-fn inner_name(column: &str, columns: &[String], names: impl FnOnce() -> Option<Vec<String>>) -> Option<String> {
-    if columns.is_empty() {
-        return Some(column.to_string());
-    }
-    let names = names().filter(|names| names.len() == columns.len())?;
-    let at = columns.iter().position(|c| c == column)?;
-    sole_position(&names, &names[at]).map(|at| names[at].clone())
-}
-
 /// `keys` of a query's rows, each column by the name a column list gives it; a key whose column the
 /// query's own names do not tell apart is dropped.
 fn renamed_keys(keys: Vec<Key>, columns: &[String], names: impl FnOnce() -> Option<Vec<String>>) -> Vec<Key> {
@@ -1028,7 +1044,14 @@ fn renamed_keys(keys: Vec<Key>, columns: &[String], names: impl FnOnce() -> Opti
         return keys;
     }
     let Some(names) = names().filter(|n| n.len() == columns.len()) else { return Vec::new() };
-    keys.into_iter().filter_map(|key| key.into_iter().map(|p| Some(Part { name: columns[sole_position(&names, &p.name)?].clone(), class: p.class })).collect()).collect()
+    let at = |name: &str| {
+        let mut found = names.iter().enumerate().filter(|(_, n)| *n == name).map(|(i, _)| i);
+        match (found.next(), found.next()) {
+            (Some(i), None) => Some(i),
+            _ => None,
+        }
+    };
+    keys.into_iter().filter_map(|key| key.into_iter().map(|p| Some(Part { name: columns[at(&p.name)?].clone(), class: p.class })).collect()).collect()
 }
 
 /// The names of a query's output columns, in lower case, where the engine can tell them all.
@@ -1058,17 +1081,45 @@ fn output_names(q: &Query, outer: &[Cte], enclosed: bool, keys: &Keys) -> Option
     Some(out)
 }
 
-/// What output column `name` of a query holds: what the column it passes through holds, and a set
+/// An output column of a query, as what reads it points at it: by its name, which a derived table's
+/// own columns never share, or by its place, as a column list and a set operation's sides pair
+/// theirs, whose names may repeat.
+#[derive(Clone, Copy)]
+enum Output<'n> {
+    Named(&'n str),
+    At(usize),
+}
+
+impl<'n> Output<'n> {
+    /// The output column read as `name` through a column list, which is empty where there is none.
+    fn read(name: &'n str, columns: &[String]) -> Option<Output<'n>> {
+        match columns {
+            [] => Some(Output::Named(name)),
+            _ => columns.iter().position(|c| c == name).map(Output::At),
+        }
+    }
+}
+
+/// What an output column of a query holds: what the column it passes through holds, and a set
 /// operation's what its two sides' make together ([`Held::joined`]).
-fn output_held(q: &Query, outer: &[Cte], enclosed: bool, keys: &Keys, name: &str) -> Held {
+fn output_held(q: &Query, outer: &[Cte], enclosed: bool, keys: &Keys, output: Output) -> Held {
     let ctes = ctes_of(q, outer);
     let Some(s) = plain(q) else {
-        return body_columns(&q.body, &ctes, enclosed, keys, Reading::All).and_then(|columns| columns.into_iter().find(|(n, _)| n == name)).map(|(_, held)| held).unwrap_or_default();
+        let mut columns = body_columns(&q.body, &ctes, enclosed, keys, Reading::All).unwrap_or_default().into_iter();
+        let column = match output {
+            Output::Named(name) => columns.find(|(n, _)| n == name),
+            Output::At(at) => columns.nth(at),
+        };
+        return column.map(|(_, held)| held).unwrap_or_default();
     };
     let from = From::read(s, &ctes, enclosed, true, keys);
     if from.refused.is_some() {
         return Held::default();
     }
+    let name = match output {
+        Output::Named(name) => name,
+        Output::At(at) => return from.output_at(s, at).map(|(i, column)| from.held(i, &column)).unwrap_or_default(),
+    };
     s.projection
         .iter()
         .find_map(|item| {
@@ -1099,28 +1150,28 @@ fn output_held(q: &Query, outer: &[Cte], enclosed: bool, keys: &Keys, name: &str
 /// INVISIBLE column of the name that the second reads.
 pub(crate) fn output_origins(q: &Query, outer: &[Cte], enclosed: bool, columns: &[String], name: &str, sole: bool) -> Vec<(String, String)> {
     let keys = Keys::default();
-    let Some(inner) = inner_name(name, columns, || output_names(q, outer, enclosed, &keys)) else { return Vec::new() };
-    body_origins(&q.body, &ctes_of(q, outer), enclosed, &keys, &inner, sole).unwrap_or_default()
+    let origins = |output| body_origins(&q.body, &ctes_of(q, outer), enclosed, &keys, output, sole);
+    Output::read(name, columns).and_then(origins).unwrap_or_default()
 }
 
-fn body_origins<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &'a Keys, name: &str, sole: bool) -> Option<Vec<(String, String)>> {
+fn body_origins<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &'a Keys, output: Output, sole: bool) -> Option<Vec<(String, String)>> {
     match body {
-        SetExpr::Select(s) => select_origins(s, ctes, enclosed, keys, name, sole),
-        SetExpr::Query(q) => body_origins(&q.body, &ctes_of(q, ctes), enclosed, keys, name, sole),
+        SetExpr::Select(s) => select_origins(s, ctes, enclosed, keys, output, sole),
+        SetExpr::Query(q) => body_origins(&q.body, &ctes_of(q, ctes), enclosed, keys, output, sole),
         SetExpr::SetOperation { left, right, .. } => {
-            let names = |side: &'a SetExpr| Some(body_columns(side, ctes, enclosed, keys, Reading::Names)?.into_iter().map(|(n, _)| n).collect::<Vec<_>>());
-            let (at, others) = (sole_position(&names(left)?, name)?, names(right)?);
-            let other = others.get(at)?;
-            sole_position(&others, other)?;
-            let mut out = body_origins(left, ctes, enclosed, keys, name, sole)?;
-            out.extend(body_origins(right, ctes, enclosed, keys, other, sole)?);
+            let at = match output {
+                Output::Named(name) => body_columns(left, ctes, enclosed, keys, Reading::Names)?.iter().position(|(n, _)| n == name)?,
+                Output::At(at) => at,
+            };
+            let mut out = body_origins(left, ctes, enclosed, keys, Output::At(at), sole)?;
+            out.extend(body_origins(right, ctes, enclosed, keys, Output::At(at), sole)?);
             Some(out)
         }
         _ => None,
     }
 }
 
-fn select_origins<'a>(s: &'a Select, ctes: &[Cte<'a>], enclosed: bool, keys: &'a Keys, name: &str, sole: bool) -> Option<Vec<(String, String)>> {
+fn select_origins<'a>(s: &'a Select, ctes: &[Cte<'a>], enclosed: bool, keys: &'a Keys, output: Output, sole: bool) -> Option<Vec<(String, String)>> {
     let from = From::read(s, ctes, enclosed, true, keys);
     if from.refused.is_some() {
         return None;
@@ -1131,8 +1182,15 @@ fn select_origins<'a>(s: &'a Select, ctes: &[Cte<'a>], enclosed: bool, keys: &'a
         }
         match &from.items[i].source {
             Source::Table(t) => Some(vec![(t.clone(), column.to_string())]),
-            Source::Query(q, ctes, enclosed) => body_origins(&q.body, &ctes_of(q, ctes), *enclosed, keys, &inner_name(column, &from.items[i].columns, || output_names(q, ctes, *enclosed, keys))?, sole),
+            Source::Query(q, ctes, enclosed) => body_origins(&q.body, &ctes_of(q, ctes), *enclosed, keys, Output::read(column, &from.items[i].columns)?, sole),
             _ => None,
+        }
+    };
+    let name = match output {
+        Output::Named(name) => name,
+        Output::At(at) => {
+            let (i, column) = from.output_at(s, at)?;
+            return through(i, &column);
         }
     };
     // An item written with the name supplies it, whatever stands beside it: a star that had the
