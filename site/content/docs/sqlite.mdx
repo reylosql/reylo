@@ -383,28 +383,54 @@ SQLite reads a `BLOB` inside a JSON constructor as JSONB. Raw bytes like `x'01'`
 
 </Pairs>
 
+**Through a `case`, `iif`, or `coalesce`**
+
+A value that's always one of several built documents infers [a union of their shapes](/docs/typescript/inference?example=json-unions), and comes back parsed. That covers:
+
+- `case`, `iif`, `coalesce`, and `ifnull`
+- `min`, `max`, `lag`, and `lead`
+- the arms of a `union`
+
+Mixing in text or a stored column makes it `string`, or `unknown` inside built JSON. So does a choice of more than 64 documents.
+
+<InferenceCard>
+
+```sql file="lite_json_choice.sql" dialect="sqlite"
+select id,
+  case
+    when active then json_object('name', name, 'email', email)
+    else json_object('inactive_id', id)
+  end as profile
+from users
+```
+
+</InferenceCard>
+
 **Built JSON inside built JSON**
 
-JSON you build can nest inside other JSON you build, directly or through `coalesce` and `case`. To nest a scalar subquery's JSON, wrap the subquery in `json(…)`. Without it, newer SQLite versions nest it as text, typed `Json`.
+JSON you build can nest inside other JSON you build, directly or through `case`, `iif`, and `coalesce`. To nest a scalar subquery's JSON, wrap the subquery in `json(…)`. Without it, newer SQLite versions nest it as text, typed `Json`.
 
 <Pairs>
 
 - `json_object('n', case when 1 then json_object('a', 1) end)` → `{ n: { a: 1 } }`
+- `json_object('n', iif(0, json_object('a', 1), json_array(2)))` → `{ n: [2] }`
 - `json_object('n', json((select json_object('a', 1))))` → `{ n: { a: 1 } }`
 
 </Pairs>
 
 **Where it stops being JSON**
 
-Built JSON read through a subquery's column, a view or `lag` loses SQLite's JSON marker. Reylo types it `unknown`. Build the JSON in the query that returns it.
+Built JSON read through a subquery's column, a view, or `lag` loses SQLite's JSON marker. Reylo types it `unknown` inside other built JSON. Wrap it in `json(…)` to nest it as JSON.
 
 - An aggregate's JSON loses the marker too in a query with a window function. Wrap the aggregate in `json(…)` to nest it as JSON.
 - A `VIRTUAL` generated column that calls a function is computed where it's read, so it may keep the marker. Inside built JSON, Reylo types it `unknown`.
 - The `value` column of `json_each` and `json_tree` can keep the marker for objects and arrays, even cast to text. Inside built JSON, Reylo types it `unknown`.
+- An index on a JSON expression stores its text alone. Inside built JSON, Reylo types an indexed expression `unknown`.
 
 <Pairs>
 
 - `json_object('n', (select j from (select json_object('a', 1) as j)))` → `{ n: "{\"a\":1}" }`
+- `json_object('n', (select json(j) from (select json_object('a', 1) as j)))` → `{ n: { a: 1 } }`
 
 </Pairs>
 

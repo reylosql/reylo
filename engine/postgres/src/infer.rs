@@ -2366,6 +2366,9 @@ pub struct JsonRead {
     pub type_oid: u32,
     /// Whether the read gives text.
     pub text: bool,
+    /// Whether every server reads each key on the way as it is written, which a read of an array
+    /// inside the values needs ([`DescribedColumn::document_unsure`]).
+    pub as_written: bool,
 }
 
 impl JsonRead {
@@ -2373,22 +2376,7 @@ impl JsonRead {
     /// a JSON null, which the read answers with SQL NULL), in an `enum` or a union of them: a
     /// JSON string reads as the string.
     pub fn strings(&self) -> Option<Vec<String>> {
-        fn collect(schema: &serde_json::Value, out: &mut Vec<String>) -> Option<()> {
-            if let Some(members) = schema.get("anyOf").and_then(serde_json::Value::as_array) {
-                return members.iter().try_for_each(|m| collect(m, out));
-            }
-            for value in schema.get("enum")?.as_array()? {
-                match value {
-                    serde_json::Value::String(s) if !out.contains(s) => out.push(s.clone()),
-                    serde_json::Value::String(_) | serde_json::Value::Null => {}
-                    _ => return None,
-                }
-            }
-            Some(())
-        }
-        let mut strings = Vec::new();
-        collect(&self.schema, &mut strings)?;
-        (!strings.is_empty()).then_some(strings)
+        crate::schema_type::listed_strings(&self.schema).map(|(strings, _)| strings)
     }
 }
 
@@ -2396,6 +2384,11 @@ impl JsonRead {
 /// Schema says anything, each step reading that schema's values as the server reads the value's
 /// ([`crate::schema_type::at_steps`]). `None` for any other read.
 pub fn json_read(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> Option<JsonRead> {
+    // What a test of the statement finds of the read is that it is not NULL.
+    let (expr, tested) = match expr {
+        Expr::Narrowed(inner) => (inner.as_ref(), true),
+        _ => (expr, false),
+    };
     let Expr::JsonPath { base, path, text, as_written } = expr else { return None };
     let (column, narrowed) = match base.as_ref() {
         Expr::Leaf(i) => (*i, false),
@@ -2409,9 +2402,10 @@ pub fn json_read(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> Option<Json
     if col.type_oid != oid::JSONB && col.type_oid != oid::JSON {
         return None;
     }
-    let (schema, found) = crate::schema_type::at_steps(col.document.as_ref()?, path, col.type_oid == oid::JSONB, *as_written)?;
-    let non_null = (narrowed || !col.nullable) && found && !(*text && crate::schema_type::admits(&schema, &serde_json::Value::Null));
-    Some(JsonRead { schema, non_null, type_oid: if *text { oid::TEXT } else { col.type_oid }, text: *text })
+    let as_written = *as_written && !col.document_unsure;
+    let (schema, found) = crate::schema_type::at_steps(col.document.as_ref()?, path, col.type_oid == oid::JSONB, as_written)?;
+    let non_null = tested || ((narrowed || !col.nullable) && found && !(*text && crate::schema_type::admits(&schema, &serde_json::Value::Null)));
+    Some(JsonRead { schema, non_null, type_oid: if *text { oid::TEXT } else { col.type_oid }, text: *text, as_written })
 }
 
 /// What the statement says about an array expression's elements, given the leaf probe and which
@@ -3837,7 +3831,8 @@ impl Reader<'_> {
         if !json_source(left) {
             return Expr::Unknown;
         }
-        match self.read(left) {
+        // A read of a read is one path from the column, whatever a test finds of the read inside it.
+        match self.read_node(left) {
             Expr::JsonPath { base, mut path, text: false, as_written: before } => {
                 path.push(step);
                 Expr::JsonPath { base, path, text, as_written: before && as_written }
@@ -6151,7 +6146,7 @@ impl WrittenReturning {
                         WrittenLeaf::Selected(i) => selected(*i),
                         WrittenLeaf::Other => false,
                     };
-                    DescribedColumn { name: String::new(), type_oid: oid::UNKNOWN, typmod: -1, type_name: String::new(), nullable: !non_null, nullable_items: None, distinct_items: false, nested: None, values: None, document: None, non_finite: Default::default(), facts: Default::default(), whole_row: false, own_row: false }
+                    DescribedColumn { name: String::new(), type_oid: oid::UNKNOWN, typmod: -1, type_name: String::new(), nullable: !non_null, nullable_items: None, distinct_items: false, nested: None, values: None, document: None, document_unsure: false, non_finite: Default::default(), facts: Default::default(), whole_row: false, own_row: false }
                 })
                 .collect();
             (!value.cast || uncast(column)) && resolve(&value.claim, Some(&leaves)).non_null
@@ -6819,7 +6814,7 @@ mod tests {
     }
 
     fn col(nullable: bool, type_oid: u32) -> DescribedColumn {
-        DescribedColumn { name: "a".into(), type_oid, typmod: -1, type_name: String::new(), nullable, nullable_items: None, distinct_items: false, nested: None, values: None, document: None, non_finite: Default::default(), facts: Default::default(), whole_row: false, own_row: false }
+        DescribedColumn { name: "a".into(), type_oid, typmod: -1, type_name: String::new(), nullable, nullable_items: None, distinct_items: false, nested: None, values: None, document: None, document_unsure: false, non_finite: Default::default(), facts: Default::default(), whole_row: false, own_row: false }
     }
 
     #[test]
@@ -8209,8 +8204,8 @@ mod tests {
         assert_eq!(p.leaves.as_deref(), Some("SELECT u AS a0 FROM users u WHERE u.id = NULL"));
         // The probe says whether it was the row after all: a column named like the alias is not,
         // whatever its type is named.
-        let row = DescribedColumn { name: "whole".into(), type_oid: 16500, typmod: -1, type_name: "users".into(), nullable: true, nullable_items: None, distinct_items: false, nested: None, values: None, document: None, non_finite: Default::default(), facts: Default::default(), whole_row: false, own_row: true };
-        let column = DescribedColumn { name: "whole".into(), type_oid: oid::TEXT, typmod: -1, type_name: "text".into(), nullable: true, nullable_items: None, distinct_items: false, nested: None, values: None, document: None, non_finite: Default::default(), facts: Default::default(), whole_row: false, own_row: false };
+        let row = DescribedColumn { name: "whole".into(), type_oid: 16500, typmod: -1, type_name: "users".into(), nullable: true, nullable_items: None, distinct_items: false, nested: None, values: None, document: None, document_unsure: false, non_finite: Default::default(), facts: Default::default(), whole_row: false, own_row: true };
+        let column = DescribedColumn { name: "whole".into(), type_oid: oid::TEXT, typmod: -1, type_name: "text".into(), nullable: true, nullable_items: None, distinct_items: false, nested: None, values: None, document: None, document_unsure: false, non_finite: Default::default(), facts: Default::default(), whole_row: false, own_row: false };
         let named_alike = DescribedColumn { type_oid: 16600, type_name: "users".into(), ..column.clone() };
         assert!(resolve(p.head[0].as_ref().unwrap(), Some(&[row])).non_null);
         assert!(!resolve(p.head[0].as_ref().unwrap(), Some(&[column])).non_null);
@@ -8575,11 +8570,12 @@ mod tests {
         let object = serde_json::json!({"type": "object", "properties": {"0": {"enum": ["z"]}, "b": {"enum": ["b"]}}, "required": ["0"], "additionalProperties": false});
         let schema = serde_json::json!({"type": "object", "properties": {"a": list("x"), "aaaa": list("y"), "o": object}, "required": ["a", "aaaa", "o"], "additionalProperties": false});
         // What the read finds: the strings of a text read, or that it finds JSON at all.
-        let found_in = |sql: &str, trust: &Trust| {
+        let read = |sql: &str, trust: &Trust, document_unsure: bool| {
             let expr = super::plan(sql, Dialect::Postgres, trust, &typed).head.into_iter().next().flatten().expect("a claim");
             let type_oid = if sql.contains("raw") { oid::JSON } else { oid::JSONB };
-            json_read(&expr, Some(&[DescribedColumn { document: Some(schema.clone()), ..col(false, type_oid) }])).map(|r| r.strings().unwrap_or_default())
+            json_read(&expr, Some(&[DescribedColumn { document: Some(schema.clone()), document_unsure, ..col(false, type_oid) }]))
         };
+        let found_in = |sql: &str, trust: &Trust| read(sql, trust, false).map(|r| r.strings().unwrap_or_default());
         let found = |sql: &str| found_in(sql, &Trust::default());
         let is = |value: &str| Some(vec![value.to_string()]);
         for (sql, value) in [
@@ -8612,6 +8608,12 @@ mod tests {
         ] {
             assert_eq!(found(sql), None, "{sql:?}");
         }
+        // Nor of a value a read at such a key gave a query inside this one, whose objects are read all
+        // the same.
+        let unsure = |sql: &str| read(sql, &Trust::default(), true).map(|r| (r.strings().unwrap_or_default(), r.as_written));
+        assert_eq!(unsure("SELECT doc -> 'aaaa' ->> 0 FROM t"), None);
+        assert_eq!(unsure("SELECT doc['aaaa'] FROM t"), None);
+        assert_eq!(unsure("SELECT doc -> 'o' ->> 'b' FROM t"), Some((vec!["b".to_string()], false)));
         // Nor where a type of a user's named `text` may come first on the search path, unless the
         // cast names the built-in's schema, as the grammar does for `varchar`.
         let catalog = Trust { cast_targets: Some(HashSet::new()), ..Trust::default() };

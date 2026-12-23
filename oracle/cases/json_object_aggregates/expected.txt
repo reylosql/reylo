@@ -9,7 +9,7 @@ edited_tuples.sql: one () -> { doc: jsonb { by_tag: ({ *: [{ id: int64, tag: str
 edited_values.sql: one () -> { m: jsonb { *: { id: int64, tag: string, bucket: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean? } }?, merged: json { *: { id: int64, tag: string, bucket: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean?, doc: any, n: int32 } }? }
 fallback_cast.sql: one () -> { totals: jsonb { *: number(decimal) | 'NaN' }, notes: json { *: string? } }
 fallback_literal.sql: one () -> { totals: jsonb { *: number(decimal) | 'NaN' }, notes: json { *: string? } }
-fallback_other.sql: one () -> { list: jsonb, filled: jsonb, built: jsonb }
+fallback_other.sql: one () -> { list: jsonb, filled: jsonb, built: jsonb { *: number(decimal) | 'NaN' } | {} }
 filter.sql: many () -> { bucket: text(¬NUL), notes: jsonb { *: string }?, none: jsonb { *: string? }? } key (bucket)
 grouped.sql: many () -> { bucket: text(¬NUL), totals: jsonb { *: number(decimal) | 'NaN' }, quantities: json { *: int64? } } key (bucket)
 grouped_empty.sql: many () -> { bucket: text(¬NUL), totals: jsonb { *: number(decimal) | 'NaN' } } key (bucket)

@@ -1,0 +1,1 @@
+select tag, if(grouping(tag) = 1, json_object('total', count(*)), json_object('t', tag, 'g', grouping(tag))) as doc, json_object('t', tag, 'n', count(*)) as o1, json_object('t', tag, 'm', max(id)) as o2, json_object('t', tag, 's', sum(price)) as o3, json_object('t', tag, 'a', min(id)) as o4, json_object('t', tag, 'q', max(quantity)) as o5 from entries group by tag with rollup

@@ -94,3 +94,6 @@ insert into ja values (1, '{"x": [1]}'), (2, '{"x": [2]}');
 insert into jb values (1, '{"x": ["s"]}'), (2, '{"x": ["t"]}');
 
 create view docs_view as select id, doc -> 'deep' as deep, doc -> 'pair' as pair, raw -> 'a' as a, raw #> '{a,b}' as ab, doc -> 'name' as name from docs;
+
+-- A key a cast's length cuts reads another member than the one written.
+create view cut_key as select id, doc -> 'name'::varchar(1) as d from docs;

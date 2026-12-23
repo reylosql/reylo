@@ -22,7 +22,7 @@ json_null.sql: many () -> { j: json string?, u: text, o: json { j: string??, u: 
 json_table.sql: many () -> { o: json { k: any, j: string? }, k: text? }
 keyword_names.sql: many () -> { r: text('r'), e: text('e'), ty: text('t'), q: text('q'), i: text('i'), o: json { r: 'r', e: 'e' } }
 lateral.sql: many () -> { o: json { k: any, l: int32 }, k: text? }
-level0_read_in_level2.sql: many (m: int32) -> { o: json { y: ({ k: ('open' | 'closed')? })?, n: int64 } }
+level0_read_in_level2.sql: many (m: int32) -> { o: json { y: ({ k: 'open' | 'closed' })?, n: int64 } }
 natural_joins.sql: many () -> { k: text?, o: json { k: any } }
 natural_left.sql: many () -> { k: text('open' | 'closed'), o: json { k: 'open' | 'closed' } }
 nested_join.sql: many () -> { k: text?, o: json { k: any } }
@@ -33,7 +33,7 @@ one_of.sql: many () -> { k: text('a' | 'b')?, v: json { k: ('a' | 'b')?, j: ('a'
 optional_column.sql: many () -> { k: text('x' | 'y')?, j: json 'x' | 'y'?, o: json { k: ('x' | 'y')?, u: ('x' | 'y')? } }
 params.sql: many (p: varchar, k: text) -> { k: text('open' | 'closed'), o: json { k: 'open' | 'closed', p: string? } }
 path_escapes.sql: many () -> { k: text('open' | 'closed'), o: json { k: 'open' | 'closed' } }
-paths.sql: many () -> { p: text('pro' | 'free'), px: json never?, ax: text?, nx: json never?, kc: text?, e: json 'pro' | 'free', u: text('pro' | 'free'), dq: text('pro' | 'free'), se: text? }
+paths.sql: many () -> { p: text('pro' | 'free'), px: json?, ax: text?, nx: json?, kc: text?, e: json 'pro' | 'free', u: text('pro' | 'free'), dq: text('pro' | 'free'), se: text? }
 patterns.sql: many () -> { k: text, j: json 'x' | integer, z: text, kx: text?, other: text?, v: json { k: 'x' | integer, o: string? } }
 refs.sql: many () -> { k: text('a' | 'b'), v: json { k: 'a' | 'b' } }
 right_join_null.sql: many () -> { k: text('open' | 'closed')?, o: json { k: ('open' | 'closed')?, p: ('pro' | 'free')? } }

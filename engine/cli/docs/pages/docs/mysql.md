@@ -324,7 +324,7 @@ What changes inside JSON:
 
 **Values inside a document**
 
-Inside JSON, a `DECIMAL` keeps its exact digits as a string, or uses your [`decimal` codec](https://reylo.dev/docs/configuration#jscodecs). A `BIGINT` past 2^53 throws an error naming its column, since `JSON.parse` rounds it. Numbers past 2^53 in untyped JSON are rounded. A `DATETIME` is MySQL's text, and a boolean may be `true` or `1`.
+Inside JSON, a `DECIMAL` keeps its exact digits as a string, or uses your [`decimal` codec](https://reylo.dev/docs/configuration#jscodecs). An object union reads every `DECIMAL` or none, returning `number` for all of them if any key conflicts. A conflict is another number, or plain text under a `decimal` codec; cast them to text. A `BIGINT` past 2^53 throws an error naming its column, since `JSON.parse` rounds it. Where a `BIGINT` shares a place with another number, magnitudes of 2^53–2^63 or 2^53–2^64 for `BIGINT UNSIGNED` throw; cast to text. Numbers past 2^53 in untyped JSON are rounded. A `DATETIME` is MySQL's text, and a boolean may be `true` or `1`.
 
 - `json_object('n', CAST(1.50 AS DECIMAL(10,2)))` → `{ n: "1.50" }`
 - `json_object('n', CAST(9007199254740993 AS SIGNED))` → `throws TypeError`
@@ -352,15 +352,65 @@ MySQL writes text in `utf16`, `utf16le`, `utf32`, or `ucs2` into JSON as its byt
 
 - `json_object('k', CONVERT(CONVERT('Ada' USING utf16) USING utf8mb4))` → `{ k: "Ada" }`
 
+**Values read from the column**
+
+A value read with `->`, `->>`, or `json_extract` is typed by the schema there. It's non-null where the schema requires each key:
+
+```sql
+-- Schema
+create table orders (
+  id bigint auto_increment primary key,
+  details json not null check (json_schema_valid('{
+    "type": "object",
+    "properties": {
+      "status": { "enum": ["open", "shipped"] },
+      "customer": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string" },
+          "plan": { "enum": ["free", "pro"] }
+        },
+        "required": ["name", "plan"],
+        "additionalProperties": false
+      }
+    },
+    "required": ["status", "customer"]
+  }', details))
+);
+```
+
+MySQL:
+
+```sql
+select details ->> '$.status' as status,
+  json_arrayagg(details -> '$.customer') as customers,
+  json_arrayagg(details ->> '$.customer.plan') as plans
+from orders
+group by details ->> '$.status'
+```
+
+```ts
+// Params
+void
+// Returns
+{
+  status: "open" | "shipped";
+  customers: { name: string; plan: "free" | "pro" }[];
+  plans: ("free" | "pro")[];
+}[]
+```
+
+A path takes plain keys such as `$.customer.plan`. An array index, a wildcard, or a quoted key gives `Json`, or `string` for `->>`.
+
 **Where a schema's type applies**
 
-A schema's type reaches the column when you select it straight from its table, and inside `json_object`, `json_array`, `json_arrayagg`, or `json_objectagg`. Anywhere else, such as through a subquery or in an expression, it's `Json`.
+A schema's type reaches the column and the values read from it when you select them straight from its table, and inside `json_object`, `json_array`, `json_arrayagg`, or `json_objectagg`. Anywhere else, such as through a subquery or in an expression, it's `Json`.
 
 MySQL:
 
 ```sql
 select json_object('p', payload) as wrapped,
-  json_extract(payload, '$.x') as x
+  json_set(payload, '$.seen', true) as marked
 from events
 ```
 
@@ -368,12 +418,12 @@ from events
 // Params
 void
 // Returns
-{ wrapped: { p: { x: number; code?: string } }; x: Json }[]
+{ wrapped: { p: { x: number; code?: string } }; marked: Json }[]
 ```
 
 **An empty array or object as a default**
 
-Over no rows, `json_arrayagg` and `json_objectagg` return `NULL`. With `coalesce` or `ifnull`, `json_object()` or `cast('{}' as json)` keeps an object's type, and `json_array()` keeps an array's. Without `group by`, any other JSON default leaves it `Json`. Under `group by`, the aggregate is never `NULL`, so any JSON default keeps its type. A plain string like `'{}'` makes the value `string`, or `Json` inside built JSON without `group by`.
+Over no rows, `json_arrayagg` and `json_objectagg` return `NULL`. With `coalesce` or `ifnull`, `json_object()` or `cast('{}' as json)` keeps an object's type, and `json_array()` keeps an array's. Without `group by`, a default that builds other JSON infers a union, and any other JSON leaves it `Json`. Under `group by`, the aggregate is never `NULL`, so any JSON default keeps its type. A plain string like `'{}'` makes the value `string`, or `Json` inside built JSON without `group by`.
 
 MySQL:
 
@@ -388,6 +438,33 @@ where user_id = :user_id
 { user_id: number }
 // Returns
 { ids: number[] }
+```
+
+**Through a `case`, `if`, or `coalesce`**
+
+A `case`, `if`, `coalesce`, or `ifnull` whose values all build JSON infers [a union of their shapes](https://reylo.dev/docs/typescript/inference?example=json-unions). A `null` branch or a missing `else` makes it nullable. Mixing in text or a `JSON` column makes it `string` or `Json`.
+
+MySQL:
+
+```sql
+select name,
+  case
+    when active then json_object('email', email, 'since', created_at)
+    else json_object('inactive', true)
+  end as status
+from users
+```
+
+```ts
+// Params
+void
+// Returns
+{
+  name: string;
+  status:
+    | { email: string | null; since: string }
+    | { inactive: boolean };
+}[]
 ```
 
 MySQL validates every schema as draft 4, whatever its `$schema` says. So `const`, `if`, `prefixItems` and `contains` don't narrow the type.
@@ -858,7 +935,8 @@ What Reylo can't type on MySQL, and what to do instead:
 | A `YEAR`, such as `year(d)`, that `coalesce`, `ifnull`, `if`, `case`, `greatest` or `least` merges with a `TINYINT`. MySQL before 9.2 sends the result as a `TINYINT`, so 2026 arrives as -22, and Reylo types it `tinyint` as the server reports | Make the year a wider number first: `coalesce(year(d) + 0, ti)` |
 | A `UNION` column with a `YEAR` on one side and a `TINYINT` on another. MySQL before 9.2 stores it as a `TINYINT`, so 2026 becomes 127 | Make the year a wider number in its own `select`: `select y + 0 as v … union all select ti …` |
 | The labels of an `ENUM` or a `SET` a query reads through an expression or a recursive `WITH` query, of an `ENUM` through a `UNION` with a side of another type, and of a `SET` through any `UNION`: it is typed `string`, or `Set<string>` | Select the column itself where you need the union |
-| Where in a query an error is, which MySQL doesn't say | None: the type check marks the whole query |
+| Where in a query an error is, which MySQL says only of a syntax error, by the text after it | None: the type check marks the whole query for any other error |
+| A quote (`` ` ``, `'` or `"`) directly after a `-` or `/`, with a colon and a lowercase name in a later string or quoted name, as in ``select `price`-`discount` as `g:sale_price` from products``: the query is an error where it has a parameter, and where it has none, Reylo reads the name as `g?` | Put a space around the operator: `` `price` - `discount` `` |
 | An `if` or a `case` that returns a `BIT` column, which MySQL sends as the column's bytes under a `DECIMAL` type, or as a number under a `BIT` one: it is typed `unknown` | Make the column a number first: `if(n > 0, enabled + 0, 0)` |
 | A `coalesce`, `ifnull`, `greatest`, `least` or `any_value` of `BIT` columns alone, which MySQL sends as the number's decimal digits under a `BIT` type, in a column or inside JSON: it is typed `unknown` | Make the column a number first: `coalesce(mask + 0, 0)` |
 | A `BIT` that a view, a derived table or a `WITH` query computes, which MySQL sends as bytes or as decimal digits by what computes it: read as a column, it is typed `unknown` | Make it a number where it is computed: `max(mask) + 0` |

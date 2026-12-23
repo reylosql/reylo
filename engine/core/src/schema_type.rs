@@ -1408,6 +1408,28 @@ pub fn at_steps(schema: &Value, steps: &[JsonStep], jsonb: bool, as_written: boo
     Some((at, found))
 }
 
+/// The strings a canonical schema keeps a value to, in an `enum` or a union of them, each once, and
+/// whether it admits JSON's null beside them; `None` where it admits another value, or no string.
+pub fn listed_strings(schema: &Value) -> Option<(Vec<String>, bool)> {
+    fn collect(schema: &Value, strings: &mut Vec<String>, null: &mut bool) -> Option<()> {
+        if let Some(members) = schema.get("anyOf").and_then(Value::as_array) {
+            return members.iter().try_for_each(|m| collect(m, strings, null));
+        }
+        for value in schema.get("enum")?.as_array()? {
+            match value {
+                Value::String(s) if strings.contains(s) => {}
+                Value::String(s) => strings.push(s.clone()),
+                Value::Null => *null = true,
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+    let (mut strings, mut null) = (Vec::new(), false);
+    collect(schema, &mut strings, &mut null)?;
+    (!strings.is_empty()).then_some((strings, null))
+}
+
 /// One call of a [`JsonStep::Path`] or a [`JsonStep::Extract`]. `json` is read as text, the whole
 /// path in one pass (`get_worker`), and in two ways that `jsonb`'s reading is not. Of a key an object
 /// holds twice it takes the value of the last place the whole path matches, where the validator read

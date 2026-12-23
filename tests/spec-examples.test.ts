@@ -47,7 +47,7 @@ test("the Postgres examples are what the engine writes", { skip: pgLive }, async
         if (example.setup) await db.sql.unsafe(example.setup).simple();
         held(name, example, await analyze({ url: db.url, sql: example.statement }));
       } finally {
-        await db.drop();
+        await db.forceDrop();
       }
     });
   }

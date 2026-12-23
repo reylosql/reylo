@@ -1,0 +1,1 @@
+merge into m using (values (1)) s (id) on m.id = s.id when matched then update set x = m.x + 1 when not matched then insert values (s.id, 1, true, null) returning coalesce(to_jsonb(old), jsonb_build_object('new', true)) as o

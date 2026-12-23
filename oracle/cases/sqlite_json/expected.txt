@@ -21,7 +21,7 @@ subquery_grouped.sql: one () -> { j: json { name: string, posts: int64 }? }
 subquery_grouped_nolimit.sql: one () -> { j: json { name: string, posts: int64 }? }
 subquery_json.sql: many () -> { o: json { sub: { n: string }?, agg: int64[], reach: string[], none: { n: string }? } }
 subquery_null.sql: many () -> { a: json [string?], o: json { a: [string?] }, g: json string?[] }
-top_level.sql: many (doc: string(UTF-8, ill-formed)?) -> { a: json [int64], b: string(UTF-8, ill-formed), c: string(UTF-8, ill-formed), d: json [int64]?, e: string(UTF-8, ill-formed), x: json { id: int64, name: string } }
+top_level.sql: many (doc: string(UTF-8, ill-formed)?) -> { a: json [int64], b: json { a: int64 } | { b: int64 }, c: string(UTF-8, ill-formed), d: json [int64]?, e: string(UTF-8, ill-formed), x: json { id: int64, name: string } }
 tree_value_cast.sql: many () -> { doc: json { k: any } }
 window_beside_aggregates.sql: many () -> { user_id: INTEGER, doc: json { ids: any }, top: json [any], counted: json { n: int64 }, total: int64 }
 windows.sql: many () -> { id: INTEGER, next: json int64[], w: json { w: any } }

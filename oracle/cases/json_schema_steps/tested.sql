@@ -1,0 +1,1 @@
+select doc -> 'data' -> 1 as second, doc -> 'data' -> 1 ->> 'kind' as kind, doc['data'][1]['id'] as id, jsonb_build_object('k', doc -> 'data' -> 1 ->> 'kind', 'b', doc -> 'a' -> 'b') as o from docs where doc -> 'data' -> 1 is not null and doc -> 'data' -> 1 ->> 'kind' is not null and doc['data'][1]['id'] is not null and doc -> 'a' -> 'b' is not null

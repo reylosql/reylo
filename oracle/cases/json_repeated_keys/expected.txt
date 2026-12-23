@@ -1,4 +1,5 @@
 arrays_of_keys.sql: one () -> { v: json? }
+case_branches.sql: many () -> { v: jsonb { k: string } | { j: int64 } } !! reylo14: Column 1 holds a row or a JSON object that names "k" twice, and JavaScript keeps only one of them. Give one of them another name.
 columns.sql: many () -> { v: jsonb { k: string } } !! reylo14: Column 1 holds a row or a JSON object that names "k" twice, and JavaScript keeps only one of them. Give one of them another name.
 inside_aggregate.sql: one () -> { v: jsonb ({ k: string })[]? } !! reylo14: Column 1 holds a row or a JSON object that names "k" twice, and JavaScript keeps only one of them. Give one of them another name.
 json_null_first.sql: one () -> { v: json { a: int32 } } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.

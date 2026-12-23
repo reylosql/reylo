@@ -1265,7 +1265,7 @@ impl WrittenRows {
             let target = self.targets.contains_key(&raw.table);
             let others = raw.table != 0 && !target;
             if (self.taken_over && (own || !others)) || (raw.attnum > 0 && target) {
-                *col = DescribedColumn { nullable: true, nullable_items: None, distinct_items: false, values: None, document: None, non_finite: Default::default(), facts: Default::default(), whole_row: false, ..col.clone() };
+                *col = DescribedColumn { nullable: true, nullable_items: None, distinct_items: false, values: None, document: None, document_unsure: false, non_finite: Default::default(), facts: Default::default(), whole_row: false, ..col.clone() };
             }
         }
     }
@@ -2200,9 +2200,11 @@ impl<'a> Engine<'a> {
             out.push(match (shape, built) {
                 (Some(shape), _) if jsonshape::is_json(&registry, col.type_oid) => {
                     let resolved = jsonshape::resolve(shape, &outcomes, &registry, params);
-                    // The document under the column's own type's name, `json` or `jsonb`.
+                    // The document under the column's own type's name, `json` or `jsonb`. The
+                    // statement's describe and its shape each read the same value soundly, so it is
+                    // NULL only where both say it may be.
                     let ty = Type { label: registry.render(col.type_oid).label, ..resolved.ty };
-                    Some(Shaped { ty, nullable: !resolved.non_null, unresolved: resolved.unresolved })
+                    Some(Shaped { ty, nullable: col.nullable && !resolved.non_null, unresolved: resolved.unresolved })
                 }
                 // A whole row of no type the catalog has, or an array of them: the row's fields,
                 // as a probe of its columns reads them.
@@ -3264,9 +3266,9 @@ impl<'a> Engine<'a> {
                 };
                 // A view's column holds what the view's own statement gives it, and so keeps the
                 // JSON Schema a CHECK holds the column it reads to.
-                let document = match view_columns.get(&col.table) {
-                    Some(Some(columns)) if col.attnum > 0 && !degraded => columns.get(col.attnum as usize - 1).and_then(|c| c.document.clone()),
-                    _ => None,
+                let (document, document_unsure) = match view_columns.get(&col.table) {
+                    Some(Some(columns)) if col.attnum > 0 && !degraded => columns.get(col.attnum as usize - 1).map_or((None, false), |c| (c.document.clone(), c.document_unsure)),
+                    _ => (None, false),
                 };
                 // A whole-row reference (attribute 0) of the relation whose row type the column is,
                 // or a view's column that is one in the view's own statement.
@@ -3278,7 +3280,7 @@ impl<'a> Engine<'a> {
                 // A bare name read as an alias's row is the row where the describe names it so,
                 // whatever else degrades the column's provenance ([`DescribedColumn::own_row`]).
                 let read_whole = col.table != 0 && col.attnum == 0 && registry.get(col.oid).and_then(|t| t.relid) == Some(col.table);
-                DescribedColumn { name: col.name.clone(), type_oid: col.oid, typmod: col.typmod, type_name: registry.name(col.oid), nullable, nullable_items: None, distinct_items: false, nested: None, values: None, document, non_finite: Default::default(), facts: Default::default(), whole_row, own_row: read_whole }
+                DescribedColumn { name: col.name.clone(), type_oid: col.oid, typmod: col.typmod, type_name: registry.name(col.oid), nullable, nullable_items: None, distinct_items: false, nested: None, values: None, document, document_unsure, non_finite: Default::default(), facts: Default::default(), whole_row, own_row: read_whole }
             })
             .collect();
         let columns = columns
@@ -3292,7 +3294,11 @@ impl<'a> Engine<'a> {
                 // What the item settled of its column's values holds here too.
                 Some(Some((with, item))) => DescribedColumn {
                     nullable: item.nullable || with.as_ref().is_some_and(|query| nullable_tables.iter().any(|t| t == query)),
-                    document: col.document.clone().or_else(|| item.document.clone()),
+                    document: col.document.clone().or_else(|| item.document.as_ref().map(|(document, _)| document.clone())),
+                    document_unsure: match &col.document {
+                        Some(_) => col.document_unsure,
+                        None => item.document.as_ref().is_some_and(|(_, unsure)| *unsure),
+                    },
                     values: col.values.clone().or_else(|| item.values.clone()),
                     ..col
                 },
@@ -3415,7 +3421,7 @@ impl<'a> Engine<'a> {
                     .columns
                     .iter()
                     .enumerate()
-                    .map(|(i, c)| ItemColumn { name: query.columns.get(i).cloned().unwrap_or_else(|| c.name.clone()), nullable: c.nullable, document: c.document.clone(), values: c.values.clone() })
+                    .map(|(i, c)| ItemColumn { name: query.columns.get(i).cloned().unwrap_or_else(|| c.name.clone()), nullable: c.nullable, document: c.document.clone().map(|document| (document, c.document_unsure)), values: c.values.clone() })
                     .collect();
                 let refuted: Vec<usize> = columns.iter().enumerate().filter_map(|(at, c)| (c.nullable && !assumed.contains(&at)).then_some(at)).collect();
                 if !read_itself || refuted.is_empty() {
@@ -3856,7 +3862,7 @@ impl<'a> Engine<'a> {
         for (col, read) in described.columns.iter_mut().zip(reads) {
             match read {
                 Some(read) if read.text => col.values = read.strings(),
-                Some(read) if !read.schema.is_boolean() => col.document = Some(read.schema),
+                Some(read) if !read.schema.is_boolean() => (col.document, col.document_unsure) = (Some(read.schema), !read.as_written),
                 _ => {}
             }
         }
@@ -4464,13 +4470,14 @@ struct Checks {
 }
 
 /// One column of a FROM item's own settled result ([`Engine::item_columns`]): its name, whether it
-/// may be NULL, and the schema and the strings the item settled its values to, as for a read of
-/// a JSON column at literal keys inside it ([`infer::json_read`]).
+/// may be NULL, and the schema, with whether it is unsure ([`DescribedColumn::document_unsure`]), and
+/// the strings the item settled its values to, as for a read of a JSON column at literal keys inside
+/// it ([`infer::json_read`]).
 #[derive(Debug, Clone)]
 struct ItemColumn {
     name: String,
     nullable: bool,
-    document: Option<Value>,
+    document: Option<(Value, bool)>,
     values: Option<Vec<String>>,
 }
 

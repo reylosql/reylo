@@ -1,0 +1,1 @@
+select cast(coalesce((select coalesce(json_object('cost', b.price), b.tag) from entries b where b.id = e.id - 1), json_object('cost', e.price)) as json) as doc, json_object('d', coalesce((select coalesce(json_object('a', b.id), b.tag) from entries b where b.id = e.id - 1), json_object('b', 1))) as inside from entries e

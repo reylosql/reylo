@@ -37,16 +37,6 @@ function project(dev: string): { root: string; migration: string } {
   return { root, migration: migration! };
 }
 
-/**
- * Ends a client of the test's, before its database is dropped. pg's Pool resolves `end()` while its
- * clients' sockets are still closing, and the drop's `force` then ends them, which the pool raises
- * as an error of its own: from here on, the test is done with it, so that error is no failure.
- */
-async function closed(client: { end(): Promise<unknown>; on?(event: string, listener: () => void): unknown }) {
-  client.on?.("error", () => {});
-  await client.end();
-}
-
 /** `reylo migrate status` on `url` in the project: 0 where every migration ran as locked. */
 function status(root: string, url: string) {
   const r = spawnSync(nativeBinary(), ["migrate", "status", "--url", url], { cwd: root, encoding: "utf8" });
@@ -90,7 +80,7 @@ test("migrate(client) runs the locked migrations on pg's Pool and Client and on 
         // The app's own queries go on on the same client.
         await (kind === "postgres.js" ? client`select 1` : client.query("select 1"));
       } finally {
-        await closed(client);
+        await client.end();
         await db.drop();
       }
     }
@@ -109,7 +99,7 @@ test("migrate(client): two instances that start at once run each migration once"
     const ran = await inProject(root, () => Promise.all(pools.map((p) => migrate(p))));
     assert.deepEqual(ran.flat(), [migration]);
   } finally {
-    await Promise.all(pools.map((p) => closed(p)));
+    await Promise.all(pools.map((p) => p.end()));
     await db.drop();
     await dev.drop();
   }
@@ -163,7 +153,7 @@ test("migrate(client) refuses the lock under its name before 0.8.0, a migration 
     await assert.rejects(inProject(root, () => migrate(pool)), /reylo-lock\.yaml/);
     assert.deepEqual(await db.sql`select to_regclass('users') as t`.then((rows: { t: unknown }[]) => rows[0]!.t), null);
   } finally {
-    await closed(pool);
+    await pool.end();
     await camel.end();
     await db.drop();
     await dev.drop();
@@ -185,7 +175,7 @@ test("migrate(client) refuses a migration edited after the database ran it, runn
     );
     assert.deepEqual(await db.sql`select to_regclass('extra') as t`.then((rows: { t: unknown }[]) => rows[0]!.t), null);
   } finally {
-    await closed(pool);
+    await pool.end();
     await db.drop();
     await dev.drop();
   }
@@ -347,7 +337,7 @@ test("migrate(client) rejects when its session is ended mid-migration, and the a
         // A new connection of the client's own.
         assert.deepEqual(kind === "pool" ? (await client.query("select 1 as one")).rows : [...(await client`select 1 as one`)], [{ one: 1 }], kind);
       } finally {
-        await closed(client);
+        await client.end();
         await db.drop();
       }
     }
@@ -380,7 +370,7 @@ test("migrate(client) runs a migration again once the lock it waited for is free
     assert.equal((await pool.query("select count(*)::int as n from information_schema.columns where table_name = 'users' and column_name = 'note'")).rows[0].n, 1);
   } finally {
     await holder.end();
-    await closed(pool);
+    await pool.end();
     await db.drop();
     await dev.drop();
   }
@@ -403,7 +393,7 @@ test("migrate(client) leaves out what the project file's migrate.exclude names",
     appendFileSync(join(root, ".reylo.yaml"), "migrate:\n  exclude:\n    tables: [public.cron_*]\n");
     assert.deepEqual(await inProject(root, () => migrate(pool)), ["20990101000000_more.sql"]);
   } finally {
-    await closed(pool);
+    await pool.end();
     await db.drop();
     await dev.drop();
   }
@@ -426,7 +416,7 @@ test("migrate(client) refuses a session inside a transaction the app opened, and
     assert.equal((await client.query("select count(*)::int as n from notes")).rows[0].n, 1);
     assert.equal((await client.query("select to_regclass('users') is null as none")).rows[0].none, true);
   } finally {
-    await closed(client);
+    await client.end();
     await db.drop();
     await dev.drop();
   }
@@ -479,7 +469,7 @@ test("migrate(client) reports a migration's constraint broken by rows the table 
         return true;
       });
     } finally {
-      await closed(client);
+      await client.end();
       await db.drop();
       await dev.drop();
     }
@@ -509,7 +499,7 @@ test("migrate(client) reports a NOT NULL broken by rows the table holds, by its 
         return true;
       });
     } finally {
-      await closed(client);
+      await client.end();
       await db.drop();
       await dev.drop();
     }

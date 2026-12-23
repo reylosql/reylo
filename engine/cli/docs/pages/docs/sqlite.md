@@ -6,7 +6,7 @@
 
 | | |
 | --- | --- |
-| SQLite versions | Reylo checks each query with its own SQLite 3.53, and again with your app's SQLite driver or `node:sqlite` ([Functions](https://reylo.dev/docs/sqlite#functions)) |
+| SQLite versions | Reylo checks each query with its own SQLite 3.54, and again with your app's SQLite driver or `node:sqlite` ([Functions](https://reylo.dev/docs/sqlite#functions)) |
 | Connection | A `sqlite:` URL in `DATABASE_URL` or [`direct_url`](https://reylo.dev/docs/configuration#direct_url). Relative paths resolve from `.reylo.yaml`, or else the nearest `package.json`, `Cargo.toml`, or `go.mod`. A query string holds [SQLite's URI options](https://sqlite.org/uri.html), such as `?immutable=1`, which the type check opens the file with, read-only whatever `mode` asks. Use `sqlite::memory:` for an in-memory database. |
 | Drivers | In TypeScript, `better-sqlite3`, `node:sqlite`, `bun:sqlite`, libSQL, Turso, SQLite Wasm, sql.js, Cloudflare D1 and Durable Objects, `sqlite3`, `sqlite` and `Bun.sql`, Drizzle over one of them, Knex over `better-sqlite3` or `sqlite3`, and Effect over `@effect/sql-sqlite-*`, `@effect/sql-d1` or `@effect/sql-libsql` ([Drivers](https://reylo.dev/docs/sqlite#drivers)); in Rust, sqlx |
 | Type checking | Reylo's engine reads the database file itself, so your project needs no driver for it |
@@ -323,7 +323,7 @@ SQLite doesn't enforce a `BOOLEAN` column, so it can hold 2, `'yes'` or a `BLOB`
 
 ### JSON
 
-SQLite has no JSON type, so a stored document is `TEXT`, typed `string`. JSON your query builds is typed from what you put in it, and comes back parsed:
+SQLite has no JSON type and no JSON Schema check, so a stored document is `TEXT`, typed `string`. JSON your query builds is typed from what you put in it, and comes back parsed:
 
 `main.ts`:
 
@@ -373,22 +373,58 @@ SQLite reads a `BLOB` inside a JSON constructor as JSONB. Raw bytes like `x'01'`
 - `json_object('b', hex(x'01'))` → `{ b: "01" }`
 - `json_object('b', json(jsonb('{"a":1}')))` → `{ b: { a: 1 } }`
 
+**Through a `case`, `iif`, or `coalesce`**
+
+A value that's always one of several built documents infers [a union of their shapes](https://reylo.dev/docs/typescript/inference?example=json-unions), and comes back parsed. That covers:
+
+- `case`, `iif`, `coalesce`, and `ifnull`
+- `min`, `max`, `lag`, and `lead`
+- the arms of a `union`
+
+Mixing in text or a stored column makes it `string`, or `unknown` inside built JSON. So does a choice of more than 64 documents.
+
+SQLite:
+
+```sql
+select id,
+  case
+    when active then json_object('name', name, 'email', email)
+    else json_object('inactive_id', id)
+  end as profile
+from users
+```
+
+```ts
+// Params
+void
+// Returns
+{
+  id: number;
+  profile:
+    | { name: string; email: string | null }
+    | { inactive_id: number };
+}[]
+```
+
 **Built JSON inside built JSON**
 
-JSON you build can nest inside other JSON you build, directly or through `coalesce` and `case`. To nest a scalar subquery's JSON, wrap the subquery in `json(…)`. Without it, newer SQLite versions nest it as text, typed `Json`.
+JSON you build can nest inside other JSON you build, directly or through `case`, `iif`, and `coalesce`. To nest a scalar subquery's JSON, wrap the subquery in `json(…)`. Without it, newer SQLite versions nest it as text, typed `Json`.
 
 - `json_object('n', case when 1 then json_object('a', 1) end)` → `{ n: { a: 1 } }`
+- `json_object('n', iif(0, json_object('a', 1), json_array(2)))` → `{ n: [2] }`
 - `json_object('n', json((select json_object('a', 1))))` → `{ n: { a: 1 } }`
 
 **Where it stops being JSON**
 
-Built JSON read through a subquery's column, a view or `lag` loses SQLite's JSON marker. Reylo types it `unknown`. Build the JSON in the query that returns it.
+Built JSON read through a subquery's column, a view, or `lag` loses SQLite's JSON marker. Reylo types it `unknown` inside other built JSON. Wrap it in `json(…)` to nest it as JSON.
 
 - An aggregate's JSON loses the marker too in a query with a window function. Wrap the aggregate in `json(…)` to nest it as JSON.
 - A `VIRTUAL` generated column that calls a function is computed where it's read, so it may keep the marker. Inside built JSON, Reylo types it `unknown`.
 - The `value` column of `json_each` and `json_tree` can keep the marker for objects and arrays, even cast to text. Inside built JSON, Reylo types it `unknown`.
+- An index on a JSON expression stores its text alone. Inside built JSON, Reylo types an indexed expression `unknown`.
 
 - `json_object('n', (select j from (select json_object('a', 1) as j)))` → `{ n: "{\"a\":1}" }`
+- `json_object('n', (select json(j) from (select json_object('a', 1) as j)))` → `{ n: { a: 1 } }`
 
 **Over no rows**
 
@@ -996,3 +1032,4 @@ What Reylo can't type on SQLite, and what to do instead:
 | A file of several statements, such as a migration | Put each statement in a file of its own |
 | A view, subquery or `WITH` query with six or more columns sharing one name (such as `select *` over joins): after `c0:4`, SQLite appends a random number each time it reads the schema or prepares the query, so the name differs between type checking and runtime and Reylo refuses a query that returns it | Give the columns distinct names with `as` where they're made |
 | A string in double quotes, such as `select "hello"`, which SQLite reads as text when no column has that name: `better-sqlite3`, `node:sqlite`, libSQL, Turso and SQLite Wasm refuse it, so the type check does too, with SQLite's message, though `sqlite3`, `sqlite` and `bun:sqlite` run it | Write the string in single quotes, `select 'hello'` |
+| Qualified `a.*` for a table left of a `RIGHT` or `FULL JOIN` with `USING` or `NATURAL`: SQLite 3.54 returns `a`'s column while earlier releases return the merged column, so Reylo types it `unknown` when those columns have different types | Name the column you mean, as `a.id` or `b.id`, instead of `a.*` |

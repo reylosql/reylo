@@ -50,16 +50,19 @@ test("Postgres: the playground keeps angle brackets in a key's values", { skip: 
   const { url, drop } = await postgresDatabase("reylo_play_ops", "create table ops (sign text primary key check (sign in ('<', '>')))");
   t.after(drop);
   const play = await startPlay({ cwd: project({}), port: 0, env: { DATABASE_URL: url } });
-  t.after(() => play.close());
-  const { body } = await get(`${play.url}api/analyze?q=${encodeURIComponent("select sign from ops where sign = :sign")}`);
-  assert.deepEqual(body.diagnostics, []);
-  assert.equal(body.params, '{ sign: Id<string, "public.ops.sign"> }');
-  assert.equal(body.element, '{ sign: Id<"<" | ">", "public.ops.sign"> }');
+  try {
+    const { body } = await get(`${play.url}api/analyze?q=${encodeURIComponent("select sign from ops where sign = :sign")}`);
+    assert.deepEqual(body.diagnostics, []);
+    assert.equal(body.params, '{ sign: Id<string, "public.ops.sign"> }');
+    assert.equal(body.element, '{ sign: Id<"<" | ">", "public.ops.sign"> }');
+  } finally {
+    await play.close();
+  }
 });
 
 test("a warmed playground reports a lost database on the first repeated query", { skip: pgLive }, async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
-  const { url, drop } = await postgresDatabase("reylo_play", "create table users (name text not null)");
+  const { url, forceDrop } = await postgresDatabase("reylo_play", "create table users (name text not null)");
   let query: string;
   try {
     const play = await startPlay({ cwd: project({}), port: 0, env: { DATABASE_URL: url } });
@@ -67,7 +70,7 @@ test("a warmed playground reports a lost database on the first repeated query", 
     query = `${play.url}api/analyze?q=select%20*%20from%20users`;
     assert.equal((await get(query)).body.returns, "{ name: string }[]");
   } finally {
-    await drop();
+    await forceDrop();
   }
   const { body } = await get(query);
   assert.equal(body.returns, "unknown");

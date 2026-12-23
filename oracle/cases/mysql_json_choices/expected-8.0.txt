@@ -1,0 +1,3 @@
+coalesce_text_after.sql: many () -> { doc: varchar, inside: json { k: any } }
+text_branch.sql: many () -> { doc: varchar? }
+top_guard.sql: many () -> { doc: varchar }

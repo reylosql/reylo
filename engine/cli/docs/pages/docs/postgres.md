@@ -404,6 +404,41 @@ const row = await userRow.run(db, { id: 1 });
 select to_jsonb(u) as "user" from users u where u.id = :id::int
 ```
 
+A `case` that builds JSON in each branch is a union of the shapes, which TypeScript narrows by key:
+
+`main.ts`:
+
+```ts
+import orderStatus from "./pg_order_status.sql";
+
+const orders = await orderStatus.run(db);
+//    ^? const orders: {
+//           id: Id<bigint, "public.orders.id">;
+//           status: {
+//               placed_at: string;
+//               ships_on: string | null;
+//           } | {
+//               unpaid_since: string;
+//           };
+//       }[]
+
+for (const { id, status } of orders) {
+  if ("unpaid_since" in status) console.log(`Remind order ${id}`);
+  else console.log(`Order ${id} ships on ${status.ships_on}`);
+}
+```
+
+`pg_order_status.sql`:
+
+```sql
+select id,
+  case
+    when paid then jsonb_build_object('placed_at', placed_at, 'ships_on', ships_on)
+    else jsonb_build_object('unpaid_since', placed_at)
+  end as status
+from orders
+```
+
 What changes inside JSON:
 
 **Values inside a document**
@@ -472,7 +507,7 @@ group by u.id
 
 **Aggregates over no rows**
 
-Over no rows, JSON aggregates return SQL null on all Postgres versions. On Postgres 16 to 18, `json_array(select …)` returns SQL null too, while Postgres 19+ returns an empty array. Wrap them in `coalesce(…, '[]')` or `coalesce(…, '{}')` for a non-null result (matching casts work too). Any other default infers the column as `Json`.
+Over no rows, JSON aggregates return SQL null on all Postgres versions. On Postgres 16 to 18, `json_array(select …)` returns SQL null too, while Postgres 19+ returns an empty array. Wrap them in `coalesce(…, '[]')` or `coalesce(…, '{}')` for a non-null result (matching casts work too). A default that builds JSON infers a union. Any other default infers the column as `Json`.
 
 - `jsonb_agg(1) filter (where false)` → `null`
 - `coalesce(jsonb_agg(1) filter (where false), '[]')` → `[]`
@@ -503,34 +538,76 @@ values (:kind, :payload)
 returning id
 ```
 
-**Keys read from the column**
+**Values read from the column**
 
-A key read with `->` or `->>` and a literal key is typed by the schema. It's non-null where the schema requires the key:
+A value read by literal keys and array indexes is typed by the schema there. It's non-null where `required` and `minItems` guarantee it:
 
 ```sql
 create extension if not exists pg_jsonschema;
 
-create table events (
+create table orders (
   id bigserial primary key,
-  payload jsonb not null check (jsonb_matches_schema('{
+  details jsonb not null check (jsonb_matches_schema('{
     "type": "object",
     "properties": {
-      "kind": { "enum": ["click", "key"] },
-      "x": { "type": "integer" }
+      "items": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+          "type": "object",
+          "properties": {
+            "sku": { "type": "string" },
+            "qty": { "type": "integer" },
+            "size": { "enum": ["S", "M", "L"] }
+          },
+          "required": ["sku", "qty", "size"],
+          "additionalProperties": false
+        }
+      }
     },
-    "required": ["kind"]
-  }', payload))
+    "required": ["items"]
+  }', details))
 );
 ```
 
 ```sql
-select payload ->> 'kind' as kind, payload -> 'x' as x
-from events
+select
+  details['items'][0] as first_item,
+  details #>> '{items,-1,size}' as last_size,
+  details -> 'items' -> 1 ->> 'size' as second_size
+from orders
+```
+
+The `extract_path` functions, such as `jsonb_extract_path_text(details, 'items', '0', 'sku')`, are typed the same way.
+
+A `json` column keeps both copies of a repeated key, and a path can read the one the check didn't validate. So a path to an optional key is `Json` there. Chain `->`, or use `jsonb`, to keep its type:
+
+```sql
+create extension if not exists pg_jsonschema;
+
+create table imports (
+  id bigserial primary key,
+  raw json not null check (json_matches_schema('{
+    "type": "object",
+    "properties": {
+      "shop": {
+        "type": "object",
+        "properties": { "region": { "enum": ["eu", "us"] } }
+      }
+    }
+  }', raw))
+);
+```
+
+```sql
+select raw #> '{shop,region}' as by_path,
+  raw -> 'shop' -> 'region' as by_arrows
+from imports
 ```
 
 **Where it doesn't**
 
-Most other uses are typed `Json`, such as another expression on the column or a column under a `union`.
+Most other uses are typed `Json`, such as a key given as a parameter, another expression on the column, or a column under a `union`.
 
 ```sql
 select payload || '{"seen": true}' as merged, to_jsonb(kind) as k
@@ -556,15 +633,23 @@ from users u
 join totals t on t.user_id = u.id
 ```
 
-**Through a `case`**
+**Through a `case` or `coalesce`**
 
-A `case` whose one branch builds JSON and whose other branches are `null` keeps that branch's type, and is nullable.
+A `case` or `coalesce` whose values all build JSON infers a union of their shapes. A `null` branch or a missing `else` makes it nullable. Mixing in a stored or literal JSON value leaves it `Json`.
 
 ```sql
-select case when total > 100
-  then jsonb_build_object('id', id)
-end as big_order
-from orders
+select u.name,
+  coalesce(
+    (
+      select jsonb_build_object('last_order', o.placed_at)
+      from orders o
+      where o.user_id = u.id
+      order by o.id desc
+      limit 1
+    ),
+    jsonb_build_object('joined', u.created_at)
+  ) as activity
+from users u
 ```
 
 Reylo reads these JSON Schema validators, each by the keywords and draft it enforces:

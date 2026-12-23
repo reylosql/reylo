@@ -123,7 +123,7 @@ srf_output_beside_key.sql: many () -> { s: int8, g: int4, k: int4? }
 srf_output_only.sql: many () -> { s: int8, g: int4 }
 subquery_order_agg.sql: one () -> { s: int8? }
 ungrouped.sql: one () -> { s: int8?, a: numeric?, lo: int4?, hi: int4?, every: bool?, ids: int4[]?, j: json int32[]?, jb: jsonb int32[]? }
-values_empty_set.sql: many () -> { s: int8, j: json int32[]? }
+values_empty_set.sql: many () -> { s: int8, j: json int32[] }
 values_source.sql: one () -> { s: int8, j: json int32[], a: int4[] }
 values_where.sql: one (n: int4) -> { s: int8?, j: json int32[]? }
 view.sql: many () -> { s: int8, j: json }

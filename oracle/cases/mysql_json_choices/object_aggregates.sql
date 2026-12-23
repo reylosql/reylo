@@ -1,0 +1,1 @@
+select if(count(*) > 1, json_objectagg(id, tag), json_object('none', count(*))) as doc, coalesce(json_objectagg(id, price), json_array()) as either, coalesce((select json_objectagg(n.id, n.note) from notes n where n.id > 5), null, json_object()) as filled from entries

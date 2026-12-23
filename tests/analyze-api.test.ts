@@ -99,7 +99,7 @@ test("analyze reads Postgres, its server's version, comments and the server's ow
     assert.deepEqual(user!.result.columns.map((c) => [c.name, c.type.kind, c.nullable ?? false, c.comment]), [["id", "integer", false, undefined], ["email", "string", false, undefined], ["bio", "string", true, "Shown on the profile page"]]);
     assert.deepEqual(missing!.diagnostics.map((d) => [d.code, "select emial from users".slice(d.start, d.end)]), [["42703", "emial"]]);
   } finally {
-    await db.drop();
+    await db.forceDrop();
   }
 });
 
@@ -516,7 +516,7 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
     // A table a read reaches through a view and a write through a cascade, around a cycle of foreign keys, is written.
     assert.deepEqual(crossed!.capabilities, { tables: { "public.hub_names": "read", "public.hubs": "write", "public.spokes": "write" } });
   } finally {
-    await db.drop();
+    await db.forceDrop();
   }
 });
 
@@ -566,7 +566,7 @@ test("reylo analyze says each read of a Postgres statement's plan, and tells non
     // The API makes no plan, so it has no word on them either.
     assert.equal((await analyze({ url: db.url, sql: "select id from invoices where org_id = :org_id" })).capabilities!.reads, undefined);
   } finally {
-    await db.drop();
+    await db.forceDrop();
   }
 });
 
@@ -585,7 +585,7 @@ test("analyze names an extension's own tables only where the statement runs that
     assert.deepEqual(tagged!.capabilities, { tables: { "public.hstore_own": "read", "public.tagged": "read" } });
     assert.deepEqual(plain!.capabilities, { tables: { "public.hstore_own": "read", "public.plain": "read" } });
   } finally {
-    await db.drop();
+    await db.forceDrop();
   }
 });
 
@@ -611,7 +611,7 @@ test("analyze reads the catalog as it stands at each call, though calls share a 
     await db.sql`alter table notes alter column body set not null`;
     assert.equal(await bodyNullable(db.url), false);
   } finally {
-    await db.drop();
+    await db.forceDrop();
   }
 });
 
@@ -754,7 +754,7 @@ test("analyze reads the fingerprint once for the calls of a batch, and once for 
   try {
     await sharesTheRead("postgres", db.url, async (sql) => void (await db.sql.unsafe(sql)));
   } finally {
-    await db.drop();
+    await db.forceDrop();
   }
 });
 
@@ -775,7 +775,7 @@ test("the calls of one batch to several databases read each database's fingerpri
   const one = sqliteFile("create table notes (id integer primary key, body text)");
   const two = sqliteFile("create table notes (id integer primary key, title text, body text)");
   const pg = await postgresDatabase("reylo_analyze_api_batches", "create table notes (id int primary key, topic text)");
-  t.after(() => pg.drop());
+  t.after(() => pg.forceDrop());
   const my = await mysqlDatabase("reylo_analyze_api_batches", "create table notes (id int primary key, author int, topic text)");
   t.after(() => my.drop());
   const expected: [string, string[]][] = [[`file:${one}`, ["id", "body"]], [`file:${two}`, ["id", "title", "body"]], [pg.url, ["id", "topic"]], [my.url, ["id", "author", "topic"]]];
@@ -789,7 +789,7 @@ test("the calls of one batch to several databases read each database's fingerpri
 
 test("analyze opens its connection again where the server closed it between calls", { skip: pgLive || mysqlLive }, async (t) => {
   const pg = await postgresDatabase("reylo_analyze_api_gone", "create table notes (id int primary key, body text)");
-  t.after(() => pg.drop());
+  t.after(() => pg.forceDrop());
   const my = await mysqlDatabase("reylo_analyze_api_gone", "create table notes (id int primary key, body text)");
   t.after(() => my.drop());
   assert.equal(await bodyNullable(pg.url), true);
@@ -858,7 +858,7 @@ test("analyze leaves out the plan that gives the hover its note of a table read 
   try {
     await leavesOutThePlan("postgres", db.url, db.url, "Postgres");
   } finally {
-    await db.drop();
+    await db.forceDrop();
   }
 });
 

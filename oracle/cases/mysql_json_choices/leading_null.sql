@@ -1,0 +1,1 @@
+select coalesce(null, case when id = 1 then json_object('yes', id) end, json_array(tag)) as leading_null, json_object('v', case when id > 1 then ifnull(json_object('cost', price), json_object()) else json_object('other', id) end, 'w', coalesce(json_array(id), json_object('x', 1))) as sure from entries

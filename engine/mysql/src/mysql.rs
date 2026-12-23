@@ -1858,53 +1858,43 @@ pub(crate) fn reads_row(e: &Expr, columns: &crate::mysql_shape::Columns) -> bool
 /// of those tables as the subquery names it, or bare ones a table of them has by the catalog
 /// (`columns`), which is the table the server resolves such a name to first. Anything else may
 /// read the outer row.
-fn uncorrelated(q: &Query, columns: &crate::mysql_shape::Columns) -> bool {
+pub(crate) fn uncorrelated(q: &Query, columns: &crate::mysql_shape::Columns) -> bool {
     let SetExpr::Select(s) = q.body.as_ref() else { return false };
     let grouped = !matches!(&s.group_by, GroupByExpr::Expressions(keys, modifiers) if keys.is_empty() && modifiers.is_empty());
     if q.with.is_some() || q.order_by.is_some() || s.having.is_some() || grouped {
         return false;
     }
-    let Some(own) = own_tables(&s.from, columns) else { return false };
-    s.selection.as_ref().is_none_or(|e| own_only(e, &own))
+    let mut own: Vec<(String, Option<&HashSet<String>>)> = Vec::new();
+    for t in &s.from {
+        let TableFactor::Table { name, alias, args: None, .. } = &t.relation else { return false };
+        let [ast::ObjectNamePart::Identifier(table)] = name.0.as_slice() else { return false };
+        if !t.joins.is_empty() || alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
+            return false;
+        }
+        own.push((alias.as_ref().map_or(&table.value, |a| &a.name.value).clone(), columns.get(&table.value)));
+    }
+    let mut own_only = |e: &Expr| {
+        reads_only(e, &mut |column| match column {
+            [name] => own.iter().all(|(_, columns)| columns.is_some()) && own.iter().any(|(_, columns)| columns.is_some_and(|c| c.contains(&name.value.to_ascii_lowercase()))),
+            [qualifier, _] => own.iter().any(|(name, _)| *name == qualifier.value),
+            _ => false,
+        })
+    };
+    s.selection.as_ref().is_none_or(&mut own_only)
         && s.projection.iter().all(|i| match i {
-            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => own_only(e, &own),
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => own_only(e),
             SelectItem::Wildcard(_) => true,
             _ => false,
         })
 }
 
-/// Whether an expression reads no column but those of the tables of `from` ([`uncorrelated`]): none
-/// of a query around it.
-pub(crate) fn reads_own(e: &Expr, from: &[TableWithJoins], columns: &crate::mysql_shape::Columns) -> bool {
-    own_tables(from, columns).is_some_and(|own| own_only(e, &own))
-}
-
-/// The tables of a FROM of tables alone, each by its bare name with no join and no column list of
-/// its alias's ([`Own`]); `None` for any other FROM.
-fn own_tables<'c>(from: &[TableWithJoins], columns: &'c crate::mysql_shape::Columns) -> Option<Own<'c>> {
-    let mut own: Own = Vec::new();
-    for t in from {
-        let TableFactor::Table { name, alias, args: None, .. } = &t.relation else { return None };
-        let [ast::ObjectNamePart::Identifier(table)] = name.0.as_slice() else { return None };
-        if !t.joins.is_empty() || alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
-            return None;
-        }
-        own.push((alias.as_ref().map_or(&table.value, |a| &a.name.value).clone(), columns.get(&table.value)));
-    }
-    Some(own)
-}
-
-/// The tables of a FROM a column may be read from as its own: each one's name as a qualifier names it,
-/// and its columns by the catalog, where it has them.
-type Own<'c> = Vec<(String, Option<&'c HashSet<String>>)>;
-
-/// Whether an expression reads no column but those of the tables `own` lists ([`uncorrelated`]).
-fn own_only(e: &Expr, own: &Own) -> bool {
-    let all = |e: &Expr| own_only(e, own);
+/// Whether an expression reads no column but those `own` takes, each as its parts, and no subquery.
+pub(crate) fn reads_only(e: &Expr, own: &mut dyn FnMut(&[ast::Ident]) -> bool) -> bool {
+    let mut all = |e: &Expr| reads_only(e, own);
     match e {
         Expr::Value(_) | Expr::TypedString { .. } => true,
-        Expr::Identifier(i) => own.iter().all(|(_, columns)| columns.is_some()) && own.iter().any(|(_, columns)| columns.is_some_and(|c| c.contains(&i.value.to_ascii_lowercase()))),
-        Expr::CompoundIdentifier(parts) => matches!(parts.as_slice(), [qualifier, _] if own.iter().any(|(name, _)| *name == qualifier.value)),
+        Expr::Identifier(i) => own(std::slice::from_ref(i)),
+        Expr::CompoundIdentifier(parts) => own(parts),
         // A window, a FILTER, an ordered set and a call's clauses (`group_concat`'s ORDER BY and
         // SEPARATOR) are parts the walk does not read, which may name a column of a query around.
         Expr::Function(f) if f.over.is_some() || f.filter.is_some() || !f.within_group.is_empty() => false,
@@ -1920,9 +1910,12 @@ fn own_only(e: &Expr, own: &Own) -> bool {
         },
         Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => all(inner),
         Expr::BinaryOp { left, right, .. } => all(left) && all(right),
-        Expr::Case { operand, conditions, else_result, .. } => operand.as_deref().is_none_or(all) && conditions.iter().all(|c| all(&c.condition) && all(&c.result)) && else_result.as_deref().is_none_or(all),
+        Expr::Case { operand, conditions, else_result, .. } => operand.as_deref().is_none_or(&mut all) && conditions.iter().all(|c| all(&c.condition) && all(&c.result)) && else_result.as_deref().is_none_or(&mut all),
         Expr::InList { expr, list, .. } => all(expr) && list.iter().all(all),
         Expr::Between { expr, low, high, .. } => all(expr) && all(low) && all(high),
+        Expr::Like { expr, pattern, escape_char: None, .. } | Expr::RLike { expr, pattern, .. } => all(expr) && all(pattern),
+        Expr::Trim { trim_what, expr, trim_characters: None, .. } => trim_what.as_deref().is_none_or(&mut all) && all(expr),
+        Expr::Substring { expr, substring_from, substring_for, .. } => all(expr) && substring_from.as_deref().is_none_or(&mut all) && substring_for.as_deref().is_none_or(&mut all),
         _ => false,
     }
 }
@@ -3560,6 +3553,22 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
         }
         // A value the query may hand back NULL whatever its probe says ([`crate::mysql_shape`]).
         Shape::Nullable(inner) => (resolve(inner, outcomes, plan, flows, documents, views, inside).0, false),
+        // One of several values the statement builds: a `CASE`'s is NULL where the branch it takes
+        // is, and a `coalesce`'s only where every value it may take is.
+        Shape::Choice { arms, first } => {
+            let mut members = Vec::with_capacity(arms.len());
+            let mut non_null = !*first;
+            for arm in arms {
+                let (ty, arm_non_null) = resolve(arm, outcomes, plan, flows, documents, views, inside);
+                members.push(ty);
+                if *first {
+                    non_null |= arm_non_null;
+                } else {
+                    non_null &= arm_non_null;
+                }
+            }
+            (Type::union(members), non_null)
+        }
         _ => (Type::unknown(), false),
     }
 }
@@ -3595,22 +3604,12 @@ fn member_found(read: &crate::mysql_shape::Member, outcomes: &[Option<MysqlDescr
 /// lists nothing but strings. MySQL unquotes a JSON string to its text, and any other value to its
 /// JSON text: a number to its digits, and JSON's null to `null`.
 fn member_type(ty: Type, found: &Found) -> Type {
-    fn strings(schema: &Value, out: &mut Vec<String>) -> Option<()> {
-        if let Some(members) = schema.get("anyOf").and_then(Value::as_array) {
-            return members.iter().try_for_each(|m| strings(m, out));
-        }
-        for value in schema.get("enum")?.as_array()? {
-            out.push(value.as_str()?.to_string());
-        }
-        Some(())
-    }
-    let any = matches!(&found.schema, Value::Bool(true)) || found.schema.as_object().is_some_and(|o| o.is_empty());
     if !found.text {
-        return if ty.is_json() && ty.schema().is_none() && !any { Type { kind: Type::json_schema_of(found.schema.clone()).kind, ..ty } } else { ty };
+        // `true` admits any value there, and `false` none, which the read answers with NULL.
+        return if ty.is_json() && ty.schema().is_none() && !found.schema.is_boolean() { Type { kind: Type::json_schema_of(found.schema.clone()).kind, ..ty } } else { ty };
     }
-    let mut listed = Vec::new();
-    match (&ty.kind, strings(&found.schema, &mut listed)) {
-        (TyKind::String(_), Some(())) if !listed.is_empty() => Type::one_of(ty, listed),
+    match (&ty.kind, crate::schema_type::listed_strings(&found.schema)) {
+        (TyKind::String(_), Some((listed, false))) => Type::one_of(ty, listed),
         _ => ty,
     }
 }

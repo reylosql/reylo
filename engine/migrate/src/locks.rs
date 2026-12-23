@@ -4568,6 +4568,64 @@ mod tests {
         assert_eq!(kind(db.script_ran("alter table a add column x int").await), "ran");
     }
 
+    /// A MySQL file whose statement gave up waiting for a lock runs again, but not once a change of it
+    /// is in place: a backup that starts during a trigger's swap holds back the statement after its
+    /// `alter table`. Nor does a data change whose rollback isn't known to have undone it all.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_change_mysql_committed_runs_once_whatever_waits_after_it() {
+        fn waits(sql: &str, on: &str) -> Result<Vec<crate::db::Row>, Error> {
+            match sql.starts_with(on) {
+                true => Err(Error { code: Some("1205".into()), ..Error::new("Lock wait timeout exceeded; try restarting transaction".into()) }),
+                false => Ok(vec![]),
+            }
+        }
+        async fn runs(answer: fn(&str) -> Result<Vec<crate::db::Row>, Error>, sql: &str, first: &str) -> usize {
+            let sent = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+            let mut db = Db::Host(Box::new(Scripted { sent: sent.clone(), answer }));
+            let m = crate::commands::Migration { name: "20261027100000_swap.sql".into(), time: String::new(), path: Default::default(), sql: sql.into() };
+            assert!(crate::commands::run(&mut db, &m).await.is_err());
+            let sent = sent.lock().unwrap();
+            sent.iter().filter(|s| s.starts_with(first)).count()
+        }
+        // The codes of the warnings after the statement that waited, and after the rollback, of which the
+        // session keeps `most`: none where it can't be read, `late` where it can only after the rollback.
+        fn warned(sql: &str, waited: &[&str], back: &[&str], most: &str) -> Result<Vec<crate::db::Row>, Error> {
+            std::thread_local!(static BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+            let row = |column: &str, value: &str| crate::db::Row::new(vec![column.into()], vec![Some(value.into())]);
+            match sql {
+                "show warnings" => Ok(if BACK.get() { back } else { waited }.iter().map(|code| row("Code", code)).collect()),
+                "select @@max_error_count" if most.is_empty() || (most == "late" && !BACK.get()) => Err(Error::new("Connection lost".into())),
+                "select @@max_error_count" => Ok(vec![row("m", if most == "late" { "1024" } else { most })]),
+                _ => {
+                    BACK.set(sql == "rollback");
+                    waits(sql, "update")
+                }
+            }
+        }
+        let swap = "lock tables users write;\nalter table users add column n int;\ndrop trigger users_touch;\ncreate trigger users_touch before update on users for each row set new.n = 1;\nunlock tables;\n";
+        assert_eq!(runs(|sql| waits(sql, "drop trigger"), swap, "alter table").await, 1);
+        assert_eq!(runs(|sql| waits(sql, "alter table"), swap, "alter table").await, 10);
+        assert_eq!(runs(|sql| waits(sql, "alter table"), "alter table users add column n int", "alter table").await, 10);
+        let data = "insert into log values (1);\nupdate users set n = 1;\n";
+        assert_eq!(runs(|sql| warned(sql, &["1205"], &[], "1024"), data, "insert").await, 10);
+        assert_eq!(runs(|sql| warned(sql, &["1287", "1205"], &[], "1024"), data, "insert").await, 10);
+        assert_eq!(runs(|sql| warned(sql, &["1205"], &["1196"], "1024"), data, "insert").await, 1);
+        assert_eq!(runs(|sql| warned(sql, &["1205"], &[], ""), data, "insert").await, 1);
+        assert_eq!(runs(|sql| warned(sql, &["1205"], &[], "1"), data, "insert").await, 1);
+        // With `innodb_rollback_on_timeout`, the wait rolls back and warns itself, and the rollback after doesn't.
+        assert_eq!(runs(|sql| warned(sql, &["1205", "1196"], &[], "1024"), data, "insert").await, 1);
+        assert_eq!(runs(|sql| warned(sql, &["1205", "1196"], &[], "late"), data, "insert").await, 1);
+        // What follows a procedure with a `case` is sent with it, so the procedure may be in place.
+        let hidden = "create procedure p(x int) begin case x when 1 then select 1; else select 2; end case; end; alter table users add column n int;";
+        assert_eq!(runs(|sql| waits(sql, "create procedure"), hidden, "create procedure").await, 1);
+        assert_eq!(runs(|sql| waits(sql, "create procedure"), "create procedure p() begin select 1; select 2; end;", "create procedure").await, 10);
+        // A procedure called may have committed before it waited, but not a statement before the call.
+        let called = "update users set n = 1;\ncall refresh();\n";
+        assert_eq!(runs(|sql| warned(sql, &["1205"], &[], "1024"), called, "update").await, 10);
+        assert_eq!(runs(|sql| waits(sql, "call"), called, "update").await, 1);
+        assert_eq!(runs(|sql| waits(sql, "execute"), "execute refresh", "execute").await, 1);
+    }
+
     /// An index built beside the rest is the answer itself: InnoDB's ids, which MySQL leaves unanswered
     /// here, are never read for it, and so never end the tries.
     #[tokio::test(flavor = "current_thread")]

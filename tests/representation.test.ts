@@ -10,7 +10,7 @@ import { Session } from "../src/analyze.ts";
 import { sqlModule } from "../src/loader.ts";
 import { renderType } from "../src/render.ts";
 import { defineQuery } from "../src/index.ts";
-import { DRIVERS, PG, MYSQL, INDEX, MODULE, driver, sqliteWasmCopy } from "./helpers.ts";
+import { DRIVERS, PG, MYSQL, INDEX, MODULE, driver, postgresDatabase, sqliteWasmCopy } from "./helpers.ts";
 
 // Reylo's one representation per SQL type (src/values.ts), on the real drivers, each set up by the
 // app against it: the module a build step writes, run on each, must give the same rows, and each
@@ -84,98 +84,105 @@ const PG_ROWS = [
   },
 ];
 
+/** Close each driver before the fixture drops its database, even if a comparison fails. */
+async function withClient<T extends { end(): unknown }>(client: T, check: (client: T) => Promise<void>) {
+  try {
+    await check(client);
+  } finally {
+    await client.end();
+  }
+}
+
 test("Postgres: one row on every driver, however the app set its driver up; the app's own queries keep its settings", { skip: pgLive, timeout: 120_000 }, async () => {
   const pg = require("pg");
   const postgres = driver("postgres");
   const pgPromise = require("pg-promise");
   const { PGlite } = require("@electric-sql/pglite");
-  const admin = new pg.Client(PG);
-  await admin.connect();
-  const name = `reylo_representation_${process.pid}`;
-  await admin.query(`drop database if exists ${name}`);
-  await admin.query(`create database ${name}`);
-  const url = new URL(PG!);
-  url.pathname = `/${name}`;
   const root = project("pg", "postgres");
   const parsers = { 20: pg.types.getTypeParser(20), 1700: pg.types.getTypeParser(1700) };
+  const database = await postgresDatabase("reylo_representation", PG_SCHEMA);
+  const url = new URL(database.url);
   try {
-    const setup = new pg.Client(url.href);
-    await setup.connect();
-    await setup.query(PG_SCHEMA);
-    await setup.end();
     const q = await built(root, url.href, "all_types", PG_SELECT);
     // pg, with a global int8 parser that returns a string and numeric to a float, a pool table and a connect listener.
     pg.types.setTypeParser(20, (x: string) => `${x}`);
     pg.types.setTypeParser(1700, parseFloat);
-    const client = new pg.Client(url.href);
-    await client.connect();
-    assert.deepEqual(plain(await q.run(client)), PG_ROWS, "pg Client with a global int8 parser");
-    const control = (await client.query("select created_by, tstz from t where id = 1")).rows[0];
-    assert.equal(control.created_by, "9007199254740993", "the control: the app's own query, an int8 its text");
-    assert.ok(control.tstz instanceof Date, "the control: pg's own timestamptz, a Date");
     // A query defined by hand carries no columns, so its types are read from the catalog as it runs.
     const byHand = defineQuery({ dialect: "postgres", sql: PG_SELECT, params: [], cardinality: "many" });
-    assert.deepEqual(plain(await byHand.run(client)), PG_ROWS, "pg Client, a query defined by hand");
-    await client.end();
-    const pool = new pg.Pool({ connectionString: url.href, max: 2, types: { getTypeParser: (oid: number, f?: string) => (oid === 1184 ? (x: string) => `app:${x}` : pg.types.getTypeParser(oid, f)) } });
-    pool.on("connect", (c: any) => c.setTypeParser(1082, (x: string) => `connect:${x}`));
-    assert.deepEqual(plain(await q.run(pool)), PG_ROWS, "pg Pool");
+    await withClient(new pg.Client(url.href), async (client) => {
+      await client.connect();
+      assert.deepEqual(plain(await q.run(client)), PG_ROWS, "pg Client with a global int8 parser");
+      const control = (await client.query("select created_by, tstz from t where id = 1")).rows[0];
+      assert.equal(control.created_by, "9007199254740993", "the control: the app's own query, an int8 its text");
+      assert.ok(control.tstz instanceof Date, "the control: pg's own timestamptz, a Date");
+      assert.deepEqual(plain(await byHand.run(client)), PG_ROWS, "pg Client, a query defined by hand");
+    });
+    await withClient(new pg.Pool({ connectionString: url.href, max: 2, types: { getTypeParser: (oid: number, f?: string) => (oid === 1184 ? (x: string) => `app:${x}` : pg.types.getTypeParser(oid, f)) } }), async (pool) => {
+      pool.on("connect", (c: any) => c.setTypeParser(1082, (x: string) => `connect:${x}`));
+      assert.deepEqual(plain(await q.run(pool)), PG_ROWS, "pg Pool");
+      const tx = await pool.connect();
+      try {
+        await tx.query("begin");
+        assert.deepEqual(plain(await q.run(tx)), PG_ROWS, "pg PoolClient in a transaction");
+        await tx.query("rollback");
+      } finally {
+        tx.release();
+      }
+    });
     // Methods named as Drizzle's driver names its own leave a pg Pool a pg Pool.
-    const helperPool = Object.assign(new pg.Pool({ connectionString: url.href, max: 1 }), { queryTyped() {}, acquire() {}, outsideTransaction() {}, parallel() {} });
-    assert.deepEqual(plain(await q.run(helperPool)), PG_ROWS, "a pg Pool with helpers named as Drizzle's");
-    await helperPool.end();
-    const tx = await pool.connect();
-    await tx.query("begin");
-    assert.deepEqual(plain(await q.run(tx)), PG_ROWS, "pg PoolClient in a transaction");
-    await tx.query("rollback");
-    tx.release();
-    await pool.end();
+    const helpers = { queryTyped() {}, acquire() {}, outsideTransaction() {}, parallel() {} };
+    await withClient(Object.assign(new pg.Pool({ connectionString: url.href, max: 1 }), helpers), async (helperPool) => {
+      assert.deepEqual(plain(await q.run(helperPool)), PG_ROWS, "a pg Pool with helpers named as Drizzle's");
+    });
     // binary: true, which pg 8 reads wrong, is refused.
-    const binary = new pg.Client({ connectionString: url.href, binary: true });
-    await binary.connect();
-    await assert.rejects(q.run(binary), /binary: true/);
-    await binary.end();
+    await withClient(new pg.Client({ connectionString: url.href, binary: true }), async (binary) => {
+      await binary.connect();
+      await assert.rejects(q.run(binary), /binary: true/);
+    });
     // pg-promise: the database and a transaction; its receive event is refused.
-    const pgp = pgPromise();
-    const db = pgp(url.href);
-    assert.deepEqual(plain(await q.run(db)), PG_ROWS, "pg-promise database");
-    assert.deepEqual(plain(await db.tx((t: unknown) => q.run(t))), PG_ROWS, "pg-promise transaction");
-    pgp.end();
-    const camel = pgPromise({ receive: ({ data }: { data: Record<string, unknown>[] }) => data.forEach((r) => ((r.createdBy = r.created_by), delete r.created_by)) });
-    const cdb = camel(url.href);
-    await assert.rejects(q.run(cdb), /receive event rewrites every result/);
-    camel.end();
+    await withClient(pgPromise(), async (pgp) => {
+      const db = pgp(url.href);
+      assert.deepEqual(plain(await q.run(db)), PG_ROWS, "pg-promise database");
+      assert.deepEqual(plain(await db.tx((t: unknown) => q.run(t))), PG_ROWS, "pg-promise transaction");
+    });
+    await withClient(pgPromise({ receive: ({ data }: { data: Record<string, unknown>[] }) => data.forEach((r) => ((r.createdBy = r.created_by), delete r.created_by)) }), async (camel) => {
+      const cdb = camel(url.href);
+      await assert.rejects(q.run(cdb), /receive event rewrites every result/);
+    });
     // postgres.js with BigInt and camelCase: Reylo's rows keep created_by, and its values.
-    const sql = postgres(url.href, { types: { bigint: postgres.BigInt }, transform: postgres.camel, onnotice: () => {} });
-    assert.deepEqual(plain(await q.run(sql)), PG_ROWS, "postgres.js with transform camel and types bigint");
-    assert.deepEqual(plain(await sql.begin((t: unknown) => q.run(t))), PG_ROWS, "postgres.js transaction");
-    const [own] = await sql`select created_by from t where id = 1`;
-    assert.deepEqual(own, { createdBy: 9007199254740993n }, "the control: the app's own query");
-    await sql.end();
+    await withClient(postgres(url.href, { types: { bigint: postgres.BigInt }, transform: postgres.camel, onnotice: () => {} }), async (sql) => {
+      assert.deepEqual(plain(await q.run(sql)), PG_ROWS, "postgres.js with transform camel and types bigint");
+      assert.deepEqual(plain(await sql.begin((t: unknown) => q.run(t))), PG_ROWS, "postgres.js transaction");
+      const [own] = await sql`select created_by from t where id = 1`;
+      assert.deepEqual(own, { createdBy: 9007199254740993n }, "the control: the app's own query");
+    });
     // Every option that changes what postgres.js gives its own queries, at once: from 4.2 none reaches Reylo's.
-    const everything = postgres(url.href, { types: { bigint: { ...postgres.BigInt, decode: () => "app's decode" }, text: { to: 25, from: [25], serialize: String, parse: (x: string) => `app:${x}` } }, transform: { ...postgres.camel, value: () => "app's value", row: (r: unknown) => ({ wrapped: r }) }, onnotice: () => {} });
-    assert.deepEqual(plain(await q.run(everything)), PG_ROWS, "postgres.js with types, decode and every transform");
-    assert.deepEqual(plain(await everything.begin((t: unknown) => q.run(t))), PG_ROWS, "its transaction");
-    await assert.rejects(byHand.run(everything), /transform\.row rewrites every row/, "a query defined by hand has no columns, so it keeps .raw(), and its names the app's");
-    const named = postgres(url.href, { transform: postgres.camel, onnotice: () => {} });
-    const [byHandRow] = (await byHand.run(named)) as Record<string, unknown>[];
-    assert.ok("createdBy" in byHandRow! && !("created_by" in byHandRow!), "a query defined by hand has the app's names");
-    await named.end();
-    const reserved = await everything.reserve();
-    assert.deepEqual(plain(await q.run(reserved)), PG_ROWS, "its reserved connection");
-    reserved.release();
-    const [app] = await everything`select created_by from t where id = 1`;
-    assert.ok("wrapped" in app, "the control: the app's own query");
-    await everything.end();
+    await withClient(postgres(url.href, { types: { bigint: { ...postgres.BigInt, decode: () => "app's decode" }, text: { to: 25, from: [25], serialize: String, parse: (x: string) => `app:${x}` } }, transform: { ...postgres.camel, value: () => "app's value", row: (r: unknown) => ({ wrapped: r }) }, onnotice: () => {} }), async (everything) => {
+      assert.deepEqual(plain(await q.run(everything)), PG_ROWS, "postgres.js with types, decode and every transform");
+      assert.deepEqual(plain(await everything.begin((t: unknown) => q.run(t))), PG_ROWS, "its transaction");
+      await assert.rejects(byHand.run(everything), /transform\.row rewrites every row/, "a query defined by hand has no columns, so it keeps .raw(), and its names the app's");
+      const reserved = await everything.reserve();
+      try {
+        assert.deepEqual(plain(await q.run(reserved)), PG_ROWS, "its reserved connection");
+      } finally {
+        reserved.release();
+      }
+      const [app] = await everything`select created_by from t where id = 1`;
+      assert.ok("wrapped" in app, "the control: the app's own query");
+    });
+    await withClient(postgres(url.href, { transform: postgres.camel, onnotice: () => {} }), async (named) => {
+      const [byHandRow] = (await byHand.run(named)) as Record<string, unknown>[];
+      assert.ok("createdBy" in byHandRow! && !("created_by" in byHandRow!), "a query defined by hand has the app's names");
+    });
     // Before 4.2, where a query takes no parsers past the app's transforms, the rows come through .raw(), which transform.row rewrites.
     const postgres3 = driver("postgres-3");
-    const sql3 = postgres3(url.href, { types: { bigint: postgres3.BigInt }, transform: postgres3.camel, onnotice: () => {} });
-    assert.deepEqual(plain(await q.run(sql3)), PG_ROWS, "postgres.js 3 with transform camel and types bigint");
-    assert.deepEqual(plain(await sql3.begin((t: unknown) => q.run(t))), PG_ROWS, "postgres.js 3's transaction");
-    await sql3.end();
-    const rowTransform = postgres3(url.href, { transform: { row: (r: unknown) => ({ wrapped: r }) }, onnotice: () => {} });
-    await assert.rejects(q.run(rowTransform), /transform\.row rewrites every row/);
-    await rowTransform.end();
+    await withClient(postgres3(url.href, { types: { bigint: postgres3.BigInt }, transform: postgres3.camel, onnotice: () => {} }), async (sql3) => {
+      assert.deepEqual(plain(await q.run(sql3)), PG_ROWS, "postgres.js 3 with transform camel and types bigint");
+      assert.deepEqual(plain(await sql3.begin((t: unknown) => q.run(t))), PG_ROWS, "postgres.js 3's transaction");
+    });
+    await withClient(postgres3(url.href, { transform: { row: (r: unknown) => ({ wrapped: r }) }, onnotice: () => {} }), async (rowTransform) => {
+      await assert.rejects(q.run(rowTransform), /transform\.row rewrites every row/);
+    });
     // Drizzle's driver with int8 as its digits, dates and times as Postgres's text and an app decoder on
     // uuid: its Pool, a transaction's and an acquired connection, a Connection, and a Drizzle database
     // and its transaction over the pool.
@@ -224,13 +231,16 @@ test("Postgres: one row on every driver, however the app set its driver up; the 
     assert.ok(!calls.includes(PG_SELECT), "Reylo's statement never reached the Data API");
     // PGlite, with the same schema and the app's own parsers on the instance.
     const lite = await PGlite.create({ parsers: { 20: (x: string) => Number(x), 1184: (x: string) => new Date(x) } });
-    await lite.exec(PG_SCHEMA);
-    assert.deepEqual(plain(await q.run(lite)), PG_ROWS, "PGlite");
-    assert.deepEqual(plain(await q.run(lite)), PG_ROWS, "PGlite, a later run");
-    assert.deepEqual(plain(await lite.transaction((t: unknown) => q.run(t))), PG_ROWS, "PGlite transaction");
-    const liteControl = (await lite.query("select created_by, tstz from t where id = 1")).rows[0];
-    assert.deepEqual([typeof liteControl.created_by, liteControl.tstz instanceof Date], ["number", true], "the control: the app's own query");
-    await lite.close();
+    try {
+      await lite.exec(PG_SCHEMA);
+      assert.deepEqual(plain(await q.run(lite)), PG_ROWS, "PGlite");
+      assert.deepEqual(plain(await q.run(lite)), PG_ROWS, "PGlite, a later run");
+      assert.deepEqual(plain(await lite.transaction((t: unknown) => q.run(t))), PG_ROWS, "PGlite transaction");
+      const liteControl = (await lite.query("select created_by, tstz from t where id = 1")).rows[0];
+      assert.deepEqual([typeof liteControl.created_by, liteControl.tstz instanceof Date], ["number", true], "the control: the app's own query");
+    } finally {
+      await lite.close();
+    }
     // Slonik, with its own parsers (a numeric a float, a timestamp epoch milliseconds, an interval
     // seconds) and one of the app's, on uuid: Reylo's rows keep the values, the app's queries its parsers.
     const { createPool, createTypeParserPreset, sql: slonikSql } = await import("slonik");
@@ -247,8 +257,7 @@ test("Postgres: one row on every driver, however the app set its driver up; the 
   } finally {
     pg.types.setTypeParser(20, parsers[20]);
     pg.types.setTypeParser(1700, parsers[1700]);
-    await admin.query(`drop database if exists ${name} with (force)`);
-    await admin.end();
+    await database.drop();
   }
 });
 
