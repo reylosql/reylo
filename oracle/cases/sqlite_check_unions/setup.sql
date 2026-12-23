@@ -25,6 +25,9 @@ create trigger open_orders_insert instead of insert on open_orders begin insert 
 -- A list of one, and two lists of a column, one with a number, which the column holds as text.
 create table lists (id integer primary key, one text not null check (one in ('only')), mixed text check (mixed in ('1', '2') and mixed in ('1', 2)));
 insert into lists values (1, 'only', '1'), (2, 'only', '2');
+-- An OR of equalities, with NULL let by before them.
+create table spelled (id integer primary key, first text check (first is null or first = 'a' or first = 'b'), middle text check (middle = 'a' or middle is null or middle = 'b'));
+insert into spelled values (1, 'a', null), (2, null, 'b');
 -- A trigger that writes the row itself, in lower case, and skips the statement's.
 create table lowered (id integer primary key, s text check (s in ('open', 'paid')));
 create trigger lowered_insert before insert on lowered when new.s <> lower(new.s) begin insert into lowered values (new.id, lower(new.s)); select raise(ignore); end;

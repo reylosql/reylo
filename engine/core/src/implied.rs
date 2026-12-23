@@ -48,17 +48,34 @@ impl Condition {
         Condition::not(Null(column.into()))
     }
 
-    /// An OR. Equalities of one column are one test of it, as a server that has no IN prints a list.
+    /// An OR, with the arms of each OR in it. Equalities of one column are one test of it, wherever
+    /// they stand among the arms, as a server that has no IN prints a list.
     pub fn any(of: Vec<Condition>) -> Condition {
-        let mut list: Option<(String, Vec<Literal>)> = None;
-        for arm in &of {
-            match (arm, &mut list) {
-                (OneOf(c, values), None) => list = Some((c.clone(), values.clone())),
-                (OneOf(c, values), Some((column, found))) if c == column => found.extend(values.iter().cloned()),
-                _ => return Any(of),
+        let mut of = of.into_iter();
+        // A parser nests `a or b or c` in its first arm, which is read already.
+        let mut arms = match of.next() {
+            Some(Any(arms)) => arms,
+            first => first.into_iter().collect(),
+        };
+        let each = of.flat_map(|arm| match arm {
+            Any(arms) => arms,
+            arm => vec![arm],
+        });
+        for arm in each {
+            let list = match &arm {
+                OneOf(column, _) => arms.iter().position(|known| matches!(known, OneOf(of, _) if of == column)),
+                _ => None,
+            };
+            match (list, arm) {
+                (Some(at), OneOf(_, values)) => {
+                    if let OneOf(_, found) = &mut arms[at] {
+                        found.extend(values);
+                    }
+                }
+                (_, arm) => arms.push(arm),
             }
         }
-        list.map_or(Any(of), |(column, values)| OneOf(column, values))
+        if arms.len() == 1 { arms.remove(0) } else { Any(arms) }
     }
 
     /// The column equals one of `values`, which none is where there are none: `not in ()` is TRUE of
@@ -345,5 +362,11 @@ mod tests {
     fn equalities_of_one_column_are_one_list() {
         assert_eq!(Condition::any(vec![is("kind", &["a"]), is("kind", &["b"])]), is("kind", &["a", "b"]));
         assert!(matches!(Condition::any(vec![is("kind", &["a"]), is("tier", &["b"])]), Any(_)));
+        // `kind is null or kind = 'a' or tier = 'x' or kind = 'b'`, as a parser nests it either way.
+        let list = Any(vec![null("kind"), is("kind", &["a", "b"]), is("tier", &["x"])]);
+        let arms = [null("kind"), is("kind", &["a"]), is("tier", &["x"]), is("kind", &["b"])];
+        assert_eq!(arms.clone().into_iter().reduce(|left, arm| Condition::any(vec![left, arm])), Some(list.clone()));
+        assert_eq!(arms.into_iter().rev().reduce(|right, arm| Condition::any(vec![arm, right])), Some(list));
+        assert_eq!(Condition::any(vec![null("kind"), Condition::any(vec![is("kind", &["a"]), is("kind", &["b"])])]).lists(), [text(&["a", "b"])]);
     }
 }
